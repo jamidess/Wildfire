@@ -35,6 +35,13 @@
 #include <queue>
 #include "v4color.h"
 
+#if LL_WINDOWS
+#include <memory>
+#include <optional>
+#include <vector>
+namespace firedodo_cef_frame_publication { class ViewerConsumer; }
+#endif
+
 class LLPluginClassMedia : public LLPluginProcessParentOwner
 {
     LOG_CLASS(LLPluginClassMedia);
@@ -52,6 +59,18 @@ public:
     void reset();
 
     void idle(void);
+
+#if LL_WINDOWS
+    struct NativeWorldFrame
+    {
+        U32 epoch, revision, width, height;
+        std::vector<U8> bgra;
+    };
+    void prepareNativeWorldFrameSeed();
+    void updateNativeWorldFrameBinding(bool requested);
+    U32 nativeWorldFrameEpoch() const;
+    std::optional<NativeWorldFrame> takeNativeWorldFrame();
+#endif
 
     // All of these may return 0 or an actual valid value.
     // Callers need to check the return for 0, and not use the values in that case.
@@ -421,6 +440,9 @@ protected:
 
 
     LLPluginProcessParent::ptr_t mPlugin;
+#if LL_WINDOWS
+    std::unique_ptr<firedodo_cef_frame_publication::ViewerConsumer> mNativeWorldFrame;
+#endif
 
     LLRect mDirtyRect;
 

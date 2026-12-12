@@ -16,6 +16,16 @@
   <string name="ServerComboTooltip">
     An existing grid or a grid URI
   </string>
+  <icon
+    follows="all"
+    left="0"
+    top="18"
+    height="598"
+    width="1024"
+    image_name="wildfire_login_hero"
+    scale_image="true"
+    name="wildfire_login_hero_bg"
+    visible="true" />
   <web_browser
     tab_stop="false"
     trusted_content="true"
@@ -27,7 +37,8 @@
     start_url=""
     top="18"
     height="598"
-    width="1024" />
+    width="1024"
+    visible="false" />
   <layout_stack
   follows="left|right|bottom"
   height="152"

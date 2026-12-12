@@ -30,6 +30,7 @@
 #include "lldrawpool.h"
 
 class LLGLSLShader;
+namespace firedodo_native { struct GrassFrameView; struct TerrainLightingParameters; }
 
 class LLDrawPoolSimple final : public LLRenderPass
 {
@@ -63,8 +64,15 @@ public:
 
     LLDrawPoolGrass();
 
+    // Observe Once intent even when no grass pool is dispatched this frame.
+    static void pollOnceDiagnostics();
+
     S32 getNumDeferredPasses() override { return 1; }
     void renderDeferred(S32 pass) override;
+private:
+    void captureNativeGrassGeometry(const std::vector<LLDrawInfo*>& draws,
+        const firedodo_native::GrassFrameView* view,bool native_requested,
+        const firedodo_native::TerrainLightingParameters* lighting);
 };
 
 class LLDrawPoolAlphaMask final : public LLRenderPass
@@ -85,6 +93,8 @@ public:
     void renderDeferred(S32 pass) override;
 };
 
+struct FiredodoMorphFullbrightPreviewInputs;
+
 class LLDrawPoolFullbrightAlphaMask final : public LLRenderPass
 {
 public:
@@ -100,8 +110,8 @@ public:
 
     S32 getNumPostDeferredPasses() override { return 1; }
     void renderPostDeferred(S32 pass) override;
+    void renderPostDeferred(S32 pass, const FiredodoMorphFullbrightPreviewInputs* preview);
 };
-
 
 class LLDrawPoolFullbright final : public LLRenderPass
 {
@@ -118,6 +128,7 @@ public:
 
     S32 getNumPostDeferredPasses() override { return 1; }
     void renderPostDeferred(S32 pass) override;
+    void renderPostDeferred(S32 pass, const FiredodoMorphFullbrightPreviewInputs* preview);
 };
 
 class LLDrawPoolGlow final : public LLRenderPass

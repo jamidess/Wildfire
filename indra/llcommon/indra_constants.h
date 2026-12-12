@@ -32,7 +32,8 @@
 class LLUUID;
 
 // <FS:Ansariel> Centralize definition of application name
-const std::string APP_NAME = "Firestorm";
+// Wildfire TPV isolation: dedicated AppData/LocalAppData profile & cache root (Wildfire_x64).
+const std::string APP_NAME = "Wildfire";
 
 static constexpr F32 REGION_WIDTH_METERS = 256.f;
 static constexpr S32 REGION_WIDTH_UNITS = 256;

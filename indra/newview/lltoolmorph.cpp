@@ -58,6 +58,8 @@
 #include "llviewerwindow.h"
 #include "llvoavatarself.h"
 #include "pipeline.h"
+#include "llviewershadermgr.h"
+#include "firedodo_viewer_d3d12_scopes_internal.h"
 
 
 //static
@@ -243,7 +245,10 @@ bool LLVisualParamHint::render()
 
     LLGLSUIDefault gls_ui;
     //LLGLState::verify(true);
-    mBackgroundp->draw(0, 0, mFullWidth, mFullHeight);
+    if (mBackgroundp)
+    {
+        mBackgroundp->draw(0, 0, mFullWidth, mFullHeight);
+    }
 
     gGL.matrixMode(LLRender::MM_PROJECTION);
     gGL.popMatrix();
@@ -301,8 +306,12 @@ bool LLVisualParamHint::render()
             << LL_ENDL;
         LLGLDepthTest gls_depth(GL_TRUE, GL_TRUE);
         gGL.flush();
+        FiredodoNativeRtt3DPreviewScope rtt3dScope;
         gGL.setSceneBlendType(LLRender::BT_REPLACE);
-        gPipeline.generateImpostor(gAgentAvatarp, true);
+        gPipeline.generateImpostor(
+            gAgentAvatarp,
+            /*preview_avatar=*/true,
+            /*for_profile=*/firedodoIsNativeD3D12ZeroGlModeActive());
         gGL.setSceneBlendType(LLRender::BT_ALPHA);
         gGL.flush();
     }
@@ -333,11 +342,12 @@ void LLVisualParamHint::draw(F32 alpha)
 {
     if (!mIsVisible) return;
 
+    LLGLSUIDefault gls_ui;
+    gUIProgram.bind();
     gGL.getTexUnit(0)->bind(this);
 
     gGL.color4f(1.f, 1.f, 1.f, alpha);
 
-    LLGLSUIDefault gls_ui;
     gGL.begin(LLRender::TRIANGLES);
     {
         gGL.texCoord2i(0, 1);

@@ -52,6 +52,7 @@
 #include "llavatarnamecache.h"
 
 #include "fsassetblacklist.h"
+#include "llviewershadermgr.h"
 
 constexpr S32 MAX_ANIMATIONS = 100;
 
@@ -252,13 +253,25 @@ void AnimationExplorer::onOwnedCheckToggled()
 void AnimationExplorer::draw()
 {
     LLFloater::draw();
+    if (!mPreviewCtrl)
+    {
+        return;
+    }
     LLRect r = mPreviewCtrl->getRect();
+    if (!mAnimationPreview && isAgentAvatarValid() && r.getWidth() > 0 && r.getHeight() > 0)
+    {
+        mAnimationPreview = new LLPreviewAnimation(r.getWidth(), r.getHeight());
+        mAnimationPreview->setZoom(2.0f);
+        startMotion(mCurrentAnimationID);
+    }
 
     if (mAnimationPreview)
     {
         mAnimationPreview->requestUpdate();
 
-        gGL.color3f(1.0f, 1.0f, 1.0f);
+        LLGLSUIDefault gls_ui;
+        gUIProgram.bind();
+        gGL.color4f(1.0f, 1.0f, 1.0f, 1.0f);
         gGL.getTexUnit(0)->bind(mAnimationPreview);
         gGL.begin(LLRender::TRIANGLES);
         {

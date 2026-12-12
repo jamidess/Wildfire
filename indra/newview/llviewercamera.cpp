@@ -25,9 +25,12 @@
  */
 
 #include "llviewerprecompiledheaders.h"
+#include "llgl.h"
+#include "llglviewport.h"
 
 #define LLVIEWERCAMERA_CPP
 #include "llviewercamera.h"
+#include "firedodo_dlss_history_probe.h"
 
 // Viewer includes
 #include "llagent.h"
@@ -44,6 +47,9 @@
 // [RLVa:KB] - RLVa-2.0.0
 #include "rlvactions.h"
 // [/RLVa:KB]
+// <FS:Firedodo> 3D-Guided Neural Rendering & DLSS Bridge
+#include "firedodo_render_bridge.h"
+// </FS:Firedodo>
 
 // Linden library includes
 #include "lldrawable.h"
@@ -56,7 +62,10 @@
 #include "llenvironment.h"
 
 // System includes
+#include <cstdint>
 #include <iomanip> // for setprecision
+
+extern bool gCubeSnapshot;
 
 LLTrace::CountStatHandle<> LLViewerCamera::sVelocityStat("camera_velocity");
 LLTrace::CountStatHandle<> LLViewerCamera::sAngularVelocityStat("camera_angular_velocity");
@@ -294,7 +303,8 @@ void LLViewerCamera::updateFrustumPlanes(LLCamera& camera, bool ortho, bool zfli
 void LLViewerCamera::setPerspective(bool for_selection,
                                     S32 x, S32 y_from_bot, S32 width, S32 height,
                                     bool limit_select_distance,
-                                    F32 z_near, F32 z_far)
+                                    F32 z_near, F32 z_far,
+                                    FiredodoCameraLateralProjection* camera_projection)
 {
     F32 fov_y, aspect;
     fov_y = getView();
@@ -354,7 +364,19 @@ void LLViewerCamera::setPerspective(bool for_selection,
         {
             z_far = MAX_FAR_CLIP;
         }
-        glViewport(x, y_from_bot, width, height);
+        extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+        extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+        extern void firedodoSetNativeUiCustomViewport(bool active, S32 x, S32 y, S32 width, S32 height) noexcept;
+        if (firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive())
+        {
+            firedodoSetNativeUiCustomViewport(true, x, y_from_bot, width, height);
+        }
+#if !LL_WINDOWS
+        else
+        {
+            llSetGLViewport(x, y_from_bot, width, height);
+        }
+#endif
         gGLViewport[0] = x;
         gGLViewport[1] = y_from_bot;
         gGLViewport[2] = width;
@@ -380,9 +402,74 @@ void LLViewerCamera::setPerspective(bool for_selection,
 
     proj_mat *= glm::perspective(fov_y,aspect,z_near,z_far);
 
+    // <FS:Firedodo> Apply Sub-Pixel Camera Jitter ONLY when active Temporal Anti-Aliasing/DLSS resolve is running.
+    // Without temporal accumulation, sub-pixel camera jitter vibrates the viewport at 60 FPS,
+    // causing severe flickering on shadows, glossy PBR specular highlights, and distant objects.
+    if (!for_selection && !gCubeSnapshot && width > 0 && height > 0)
+    {
+        mPrevJitter = mCurrentJitter;
+        if (this == LLViewerCamera::getInstance())
+            firedodo_dlss::historyProbe().jitter(LLFrameTimer::getFrameCount());
+        extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+        static LLCachedControl<bool> enableCameraJitter(gSavedSettings, "RenderCameraJitter", true);
+        if (!firedodoIsNativeD3D12FullCutoverActive()
+            && enableCameraJitter() && this == LLViewerCamera::getInstance() && mZoomFactor == 1.f
+            && LLPipeline::RenderFSAAType == 3
+            && FiredodoRenderBridge::getInstance().isPublicDLSSActive())
+        {
+            S32 jitterRenderW = 0;
+            S32 jitterRenderH = 0;
+#if LL_WINDOWS
+            extern bool firedodoGetNativeD3D12ActiveRenderSize(
+                std::uint32_t* outRenderWidth,
+                std::uint32_t* outRenderHeight,
+                std::uint32_t* outOutputWidth,
+                std::uint32_t* outOutputHeight) noexcept;
+            std::uint32_t dlssRenderW = 0u, dlssRenderH = 0u, dlssOutW = 0u, dlssOutH = 0u;
+            if (firedodoGetNativeD3D12ActiveRenderSize(&dlssRenderW, &dlssRenderH, &dlssOutW, &dlssOutH)
+                && dlssRenderW > 0u && dlssRenderH > 0u)
+            {
+                jitterRenderW = static_cast<S32>(dlssRenderW);
+                jitterRenderH = static_cast<S32>(dlssRenderH);
+            }
+#endif
+            if ((jitterRenderW <= 0 || jitterRenderH <= 0) && gPipeline.mRT
+                && gPipeline.mRT->screen.getWidth() > 0 && gPipeline.mRT->screen.getHeight() > 0)
+            {
+                jitterRenderW = gPipeline.mRT->screen.getWidth();
+                jitterRenderH = gPipeline.mRT->screen.getHeight();
+            }
+            if (jitterRenderW > 0 && jitterRenderH > 0)
+            {
+                // Input render size, not the full window passed to setPerspective.
+                // Frame-indexed sequence does not advance twice for repeated setup.
+                mCurrentJitter = FiredodoRenderBridge::getHaltonJitter(
+                    LLFrameTimer::getFrameCount(), jitterRenderW, jitterRenderH);
+                proj_mat[2][0] += mCurrentJitter.mV[VX];
+                proj_mat[2][1] += mCurrentJitter.mV[VY];
+            }
+            else
+            {
+                mCurrentJitter.set(0.f, 0.f);
+            }
+        }
+        else
+        {
+            mCurrentJitter.set(0.f, 0.f);
+        }
+    }
+    // </FS:Firedodo>
+
     gGL.loadMatrix(glm::value_ptr(proj_mat));
 
     set_current_projection(proj_mat);
+    if (camera_projection && !for_selection)
+    {
+        // Copy the camera's authored projection from this call before any other camera can publish.
+        *camera_projection = {proj_mat[0][0], proj_mat[1][1], proj_mat[2][0], proj_mat[2][1],
+                              proj_mat[2][3], mZoomFactor, mZoomSubregion,
+                              get_current_projection_revision(), camera_projection->mainWorld};
+    }
 
     gGL.matrixMode(LLRender::MM_MODELVIEW);
 
@@ -408,11 +495,30 @@ void LLViewerCamera::setPerspective(bool for_selection,
 
     }
 
-    // if not picking and not doing a snapshot, cache various GL matrices
+    // Cube rendering reloads this cache for every deferred pool. Keep the
+    // actual cube view here; cubeSnapshot restores the caller's matrix.
+    // Only temporal camera history below must exclude cube snapshots.
     if (!for_selection && mZoomFactor == 1.f)
     {
         // Save GL matrices for access elsewhere in code, especially project_world_to_screen
         set_current_modelview(modelview);
+        if (!gCubeSnapshot)
+        {
+            // <FS:Firedodo> Cache previous and current View-Projection matrix for temporal velocity calculation
+            glm::mat4 current_view_proj = proj_mat * modelview;
+            mPrevViewProjMatrix = mCurrentViewProjMatrix;
+            if (this == LLViewerCamera::getInstance())
+                firedodo_dlss::historyProbe().matrix(LLFrameTimer::getFrameCount());
+            mCurrentViewProjMatrix = LLMatrix4(glm::value_ptr(current_view_proj));
+            // Camera-centred sky: keep rotation/projection, remove translation.
+            // Advance under exactly the same history gate as scene matrices.
+            glm::mat4 sky_view = modelview;
+            sky_view[3] = glm::vec4(0.f, 0.f, 0.f, 1.f);
+            const glm::mat4 sky_view_proj = proj_mat * sky_view;
+            mPrevSkyViewProjMatrix = mCurrentSkyViewProjMatrix;
+            mCurrentSkyViewProjMatrix = LLMatrix4(glm::value_ptr(sky_view_proj));
+            // </FS:Firedodo>
+        }
     }
 
     updateFrustumPlanes(*this);
@@ -853,4 +959,3 @@ bool LLViewerCamera::isDefaultFOVChanged()
     }
     return false;
 }
-

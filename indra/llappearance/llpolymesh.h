@@ -313,6 +313,13 @@ public:
     LLPolyMeshSharedData *getSharedData() const;
     LLPolyMesh *getReferenceMesh() { return mReferenceMesh ? mReferenceMesh : this; }
 
+    // Firedodo Round 33: changes whenever the deformed vertex arrays of this mesh are handed out
+    // for writing (the morph targets write through the getWritable* and getScaled* accessors) and
+    // when the mesh is built. The values come from one global counter, so none is ever reused, and
+    // a LOD mesh that shares the arrays of its reference mesh reports the reference mesh's value.
+    // Data derived from getCoords() and getNormals() stays valid while the value stays the same.
+    U64 getVertexWriteEpoch() const { return mVertexEpochOwner->mVertexWriteEpoch; }
+
     // Get indices
     U32*    getIndices() { return mSharedData ? mSharedData->mTriangleIndices : NULL; }
 
@@ -330,6 +337,8 @@ public:
     U32             mCurVertexCount;
 private:
     void initializeForMorph();
+    // Firedodo Round 33: moves the vertex write epoch of the arrays this mesh uses.
+    void noteVertexWrite();
 
     // Dumps diagnostic information about the global mesh table
     static void dumpDiagInfo();
@@ -355,6 +364,11 @@ protected:
     LLVector2               *mTexCoords;
 
     LLPolyMesh              *mReferenceMesh;
+
+    // Firedodo Round 33: the mesh that owns the arrays this mesh uses (this, or the reference mesh
+    // of a LOD mesh that shares its arrays), and the vertex write epoch of this mesh's own arrays.
+    LLPolyMesh              *mVertexEpochOwner;
+    U64                     mVertexWriteEpoch;
 
     // global mesh list
     typedef std::map<std::string, LLPolyMeshSharedData*> LLPolyMeshSharedDataTable;

@@ -47,6 +47,9 @@
 class LLViewerMediaImpl;
 class LLUUID;
 class LLViewerMediaTexture;
+#if LL_WINDOWS
+LLUUID firedodoSelectedD3D12WorldMedia() noexcept;
+#endif
 class LLMediaEntry;
 class LLVOVolume;
 class LLMimeDiscoveryResponder;
@@ -271,8 +274,16 @@ public:
     void scaleTextureCoords(const LLVector2& texture_coords, S32 *x, S32 *y);
 
     void update();
-    bool preMediaTexUpdate(LLViewerMediaTexture*& media_tex, U8*& data, S32& data_width, S32& data_height, S32& x_pos, S32& y_pos, S32& width, S32& height);
-    void doMediaTexUpdate(LLViewerMediaTexture* media_tex, U8* data, S32 data_width, S32 data_height, S32 x_pos, S32 y_pos, S32 width, S32 height, bool sync);
+    bool preMediaTexUpdate(LLViewerMediaTexture*& media_tex, U8*& data, S32& data_width, S32& data_height,
+        S32& x_pos, S32& y_pos, S32& width, S32& height, bool restoreCurrentFrame = false);
+    bool doMediaTexUpdate(LLViewerMediaTexture* media_tex, U8* data, S32 data_width, S32 data_height, S32 x_pos, S32 y_pos, S32 width, S32 height, bool sync);
+    void setLoginMediaGlOnDemand(bool enabled) { mLoginMediaGlOnDemand = enabled; }
+    bool loginMediaGlOnDemand() const { return mLoginMediaGlOnDemand; }
+    LLViewerMediaTexture* prepareLoginMediaGlTexture(LLViewerMediaTexture* existing);
+    void recordLoginMediaDraw(bool native);
+#if LL_WINDOWS
+    const LLPluginClassMedia::NativeWorldFrame* getNativeWorldFrame(U64 resource) const;
+#endif
     void updateImagesMediaStreams();
     LLUUID getMediaTextureID() const;
 
@@ -440,6 +451,11 @@ public:
     LLNotificationPtr getCurrentNotification() const;
 
 private:
+#if LL_WINDOWS
+    bool hasNativeWorldFrameDemand() const;
+    void resetNativeWorldFrame();
+    void updateNativeWorldFrame();
+#endif
     bool isAutoPlayable() const;
     bool shouldShowBasedOnClass() const;
     bool isObscured() const;
@@ -449,6 +465,10 @@ private:
 private:
     // a single media url with some data and an impl.
     std::shared_ptr<LLPluginClassMedia> mMediaSource;
+#if LL_WINDOWS
+    std::optional<LLPluginClassMedia::NativeWorldFrame> mNativeWorldFrame;
+    U64 mNativeWorldFrameResource = 0u;
+#endif
     LLCoros::Mutex mLock;
     F64     mZoomFactor;
     LLUUID mTextureId;
@@ -470,6 +490,11 @@ private:
     S32 mTextureUsedHeight;
     bool mSuspendUpdates;
     bool mTextureUpdatePending = false;
+    bool mLoginMediaGlOnDemand = false;
+    bool mLoginMediaLastDrawNative = false;
+    U64 mLoginMediaGlUploads = 0;
+    U64 mLoginMediaNativeDraws = 0;
+    U64 mLoginMediaLegacyDraws = 0;
     bool mVisible;
     ECursorType mLastSetCursor;
     EMediaNavState mMediaNavState;

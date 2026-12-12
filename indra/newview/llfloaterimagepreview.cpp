@@ -62,6 +62,7 @@
 #include "llviewertexturelist.h"
 #include "llviewercontrol.h"
 #include "llstring.h"
+#include "firedodo_viewer_d3d12_scopes_internal.h"
 
 #include "llendianswizzle.h"
 
@@ -467,7 +468,10 @@ void LLFloaterImagePreview::onBtnOK()
 //-----------------------------------------------------------------------------
 void LLFloaterImagePreview::draw()
 {
+    LLGLSUIDefault gls_ui;
+    gUIProgram.bind();
     LLFloater::draw();
+    gUIProgram.bind();
     // LLRect r = getRect(); <FS:Beq/> set but unused
 
     if (mRawImagep.notNull())
@@ -477,33 +481,49 @@ void LLFloaterImagePreview::draw()
         if (iface)
             selected = iface->getFirstSelectedIndex();
 
-        if (selected <= 0)
+        const bool zeroGl = firedodoIsNativeD3D12ZeroGlModeActive();
+        if (mImagep.isNull())
         {
-            gl_rect_2d_checkerboard(mPreviewRect);
-
-            if(mImagep.notNull())
+            mImagep = LLViewerTextureManager::getLocalTexture(mRawImagep.get(), false);
+            if (mImagep.notNull())
             {
-                gGL.getTexUnit(0)->bindManual(LLTexUnit::TT_TEXTURE, mImagep->getTexName());
-            }
-            else
-            {
-                mImagep = LLViewerTextureManager::getLocalTexture(mRawImagep.get(), false) ;
-
-                gGL.getTexUnit(0)->unbind(mImagep->getTarget()) ;
-                gGL.getTexUnit(0)->bindManual(LLTexUnit::TT_TEXTURE, mImagep->getTexName());
-                stop_glerror();
-
+                if (zeroGl)
+                {
+                    gGL.getTexUnit(0)->bind(mImagep.get());
+                }
+                else
+                {
+                    gGL.getTexUnit(0)->unbind(mImagep->getTarget());
+                    gGL.getTexUnit(0)->bindManual(LLTexUnit::TT_TEXTURE, mImagep->getTexName());
+                    stop_glerror();
+                }
                 gGL.getTexUnit(0)->setTextureFilteringOption(LLTexUnit::TFO_BILINEAR);
-
                 gGL.getTexUnit(0)->setTextureAddressMode(LLTexUnit::TAM_CLAMP);
-                if (mAvatarPreview)
+                if (mAvatarPreview && mSculptedPreview)
                 {
                     mAvatarPreview->setTexture(mImagep->getTexName());
                     mSculptedPreview->setTexture(mImagep->getTexName());
                 }
             }
+        }
 
-            gGL.color3f(1.f, 1.f, 1.f);
+        if (selected <= 0)
+        {
+            gl_rect_2d_checkerboard(mPreviewRect);
+
+            if (mImagep.notNull())
+            {
+                if (zeroGl)
+                {
+                    gGL.getTexUnit(0)->bind(mImagep.get());
+                }
+                else
+                {
+                    gGL.getTexUnit(0)->bindManual(LLTexUnit::TT_TEXTURE, mImagep->getTexName());
+                }
+            }
+
+            gGL.color4f(1.f, 1.f, 1.f, 1.f);
             gGL.begin(LLRender::TRIANGLES);
             {
                 // <FS:Zi> Make preview area position to be not hard-coded
@@ -546,7 +566,7 @@ void LLFloaterImagePreview::draw()
         {
             if ((mAvatarPreview) && (mSculptedPreview))
             {
-                gGL.color3f(1.f, 1.f, 1.f);
+                gGL.color4f(1.f, 1.f, 1.f, 1.f);
 
                 if (selected == 9)
                 {
@@ -915,6 +935,10 @@ void LLImagePreviewAvatar::setPreviewTarget(const std::string& joint_name, const
     if (mTargetMesh)
     {
         mTargetMesh->setTestTexture(0);
+        if (firedodoIsNativeD3D12ZeroGlModeActive())
+        {
+            mTargetMesh->setTexture(nullptr);
+        }
     }
 
     if (male)
@@ -932,8 +956,26 @@ void LLImagePreviewAvatar::setPreviewTarget(const std::string& joint_name, const
     mDummyAvatar->mRoot->setVisible(false, true);
 
     mTargetMesh = dynamic_cast<LLViewerJointMesh*>(mDummyAvatar->mRoot->findJoint(mesh_name));
-    mTargetMesh->setTestTexture(mTextureName);
-    mTargetMesh->setVisible(true, false);
+    if (mTargetMesh)
+    {
+        if (firedodoIsNativeD3D12ZeroGlModeActive())
+        {
+            mTargetMesh->setTestTexture(0);
+            if (imagep)
+            {
+                LLPointer<LLViewerTexture> previewTex =
+                    LLViewerTextureManager::getLocalTexture(imagep, false);
+                mTargetMesh->setLayerSet(nullptr);
+                mTargetMesh->setTexture(previewTex.get());
+                mTargetMesh->setColor(1.f, 1.f, 1.f, 1.f);
+            }
+        }
+        else
+        {
+            mTargetMesh->setTestTexture(mTextureName);
+        }
+        mTargetMesh->setVisible(true, false);
+    }
     mCameraDistance = distance;
     mCameraZoom = 1.f;
     mCameraPitch = 0.f;
@@ -953,6 +995,10 @@ void LLImagePreviewAvatar::clearPreviewTexture(const std::string& mesh_name)
         if (mesh)
         {
             mesh->setTestTexture(0);
+            if (firedodoIsNativeD3D12ZeroGlModeActive())
+            {
+                mesh->setTexture(nullptr);
+            }
         }
     }
 }
@@ -1014,6 +1060,8 @@ bool LLImagePreviewAvatar::render()
 
     if (avatarp->mDrawable.notNull())
     {
+        gGL.flush();
+        FiredodoNativeRtt3DPreviewScope rtt3dScope;
         LLGLDepthTest gls_depth(GL_TRUE, GL_TRUE);
         // make sure alpha=0 shows avatar material color
         LLGLDisable no_blend(GL_BLEND);
@@ -1025,6 +1073,7 @@ bool LLImagePreviewAvatar::render()
             gPipeline.enableLightsPreview();
             avatarPoolp->renderAvatars(avatarp);  // renders only one avatar
         }
+        gGL.flush();
     }
 
     gGL.popUIMatrix();
@@ -1193,7 +1242,21 @@ bool LLImagePreviewSculpted::render()
     gGL.matrixMode(LLRender::MM_MODELVIEW);
     gGL.popMatrix();
 
-    glClear(GL_DEPTH_BUFFER_BIT);
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+    extern void firedodoRecordNativeD3D12BoundTargetOrMainClear(
+        bool clearColor, const float (&rgba)[4], bool clearDepth, float depth) noexcept;
+    if (firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive())
+    {
+        const float kZero[4] = {};
+        firedodoRecordNativeD3D12BoundTargetOrMainClear(false, kZero, true, 1.0f);
+    }
+#if !LL_WINDOWS
+    else
+    {
+        glClear(GL_DEPTH_BUFFER_BIT);
+    }
+#endif
 
     LLVector3 target_pos(0, 0, 0);
 
@@ -1215,23 +1278,30 @@ bool LLImagePreviewSculpted::render()
     const LLVolumeFace &vf = mVolume->getVolumeFace(0);
     U32 num_indices = vf.mNumIndices;
 
-    gPipeline.enableLightsAvatar();
+    {
+        gGL.flush();
+        FiredodoNativeRtt3DPreviewScope rtt3dScope;
+        gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
 
-    gObjectPreviewProgram.bind();
-    gPipeline.enableLightsPreview();
+        gPipeline.enableLightsAvatar();
 
-    gGL.pushMatrix();
-    const F32 SCALE = 1.25f;
-    gGL.scalef(SCALE, SCALE, SCALE);
-    const F32 BRIGHTNESS = 0.9f;
-    gGL.diffuseColor3f(BRIGHTNESS, BRIGHTNESS, BRIGHTNESS);
+        gObjectPreviewProgram.bind();
+        gPipeline.enableLightsPreview();
 
-    mVertexBuffer->setBuffer();
-    mVertexBuffer->draw(LLRender::TRIANGLES, num_indices, 0);
+        gGL.pushMatrix();
+        const F32 SCALE = 1.25f;
+        gGL.scalef(SCALE, SCALE, SCALE);
+        const F32 BRIGHTNESS = 0.9f;
+        gGL.diffuseColor3f(BRIGHTNESS, BRIGHTNESS, BRIGHTNESS);
 
-    gGL.popMatrix();
+        mVertexBuffer->setBuffer();
+        mVertexBuffer->draw(LLRender::TRIANGLES, num_indices, 0);
 
-    gObjectPreviewProgram.unbind();
+        gGL.popMatrix();
+        gGL.flush();
+
+        gObjectPreviewProgram.unbind();
+    }
 
     return true;
 }

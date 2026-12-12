@@ -27,6 +27,7 @@
 // Text editor widget to let users enter a single line.
 
 #include "linden_common.h"
+#include "llrendertargettelemetry.h"
 
 #define LLLINEEDITOR_CPP
 #include "lllineeditor.h"
@@ -52,6 +53,71 @@
 #include "lluictrlfactory.h"
 #include "llclipboard.h"
 #include "llmenugl.h"
+
+#include <atomic>
+#include <cstdint>
+
+namespace
+{
+    using FiredodoLluiEnterDynamicSubpassFn = uint8_t (*)() noexcept;
+    using FiredodoLluiLeaveDynamicSubpassFn = void (*)(uint8_t prevSubpass) noexcept;
+
+    std::atomic<FiredodoLluiEnterDynamicSubpassFn> gFiredodoLluiEnterDynamicSubpassFn{nullptr};
+    std::atomic<FiredodoLluiLeaveDynamicSubpassFn> gFiredodoLluiLeaveDynamicSubpassFn{nullptr};
+
+    struct FiredodoLluiDynamicSubpassScope
+    {
+        uint8_t prevSubpass = 0xFFu;
+
+        FiredodoLluiDynamicSubpassScope() noexcept
+        {
+            const auto fn = gFiredodoLluiEnterDynamicSubpassFn.load(std::memory_order_acquire);
+            if (fn)
+            {
+                prevSubpass = fn();
+            }
+        }
+
+        ~FiredodoLluiDynamicSubpassScope() noexcept
+        {
+            if (prevSubpass != 0xFFu)
+            {
+                const auto fn = gFiredodoLluiLeaveDynamicSubpassFn.load(std::memory_order_acquire);
+                if (fn)
+                {
+                    fn(prevSubpass);
+                }
+            }
+        }
+    };
+}
+
+void firedodoRegisterLluiDynamicSubpassHooks(
+    uint8_t (*enterFn)() noexcept,
+    void (*leaveFn)(uint8_t prevSubpass) noexcept) noexcept
+{
+    gFiredodoLluiEnterDynamicSubpassFn.store(enterFn, std::memory_order_release);
+    gFiredodoLluiLeaveDynamicSubpassFn.store(leaveFn, std::memory_order_release);
+}
+
+uint8_t firedodoLluiEnterDynamicSubpass() noexcept
+{
+    const auto fn = gFiredodoLluiEnterDynamicSubpassFn.load(std::memory_order_acquire);
+    return fn ? fn() : 0xFFu;
+}
+
+void firedodoLluiLeaveDynamicSubpass(uint8_t prevSubpass) noexcept
+{
+    if (prevSubpass == 0xFFu)
+    {
+        return;
+    }
+    const auto fn = gFiredodoLluiLeaveDynamicSubpassFn.load(std::memory_order_acquire);
+    if (fn)
+    {
+        fn(prevSubpass);
+    }
+}
 
 //
 // Imported globals
@@ -1898,6 +1964,7 @@ void LLLineEditor::drawBackground()
 //virtual
 void LLLineEditor::draw()
 {
+    llrt_telemetry::Scope widgetCPU(llrt_telemetry::Stage::UILineEditor);
     F32 alpha = getDrawContext().mAlpha;
     S32 text_len = mText.length();
     static LLUICachedControl<S32> lineeditor_cursor_thickness ("UILineEditorCursorThickness", 0);
@@ -2199,6 +2266,7 @@ void LLLineEditor::draw()
             F32 elapsed = mKeystrokeTimer.getElapsedTimeF32();
             if( (elapsed < CURSOR_FLASH_DELAY ) || (S32(elapsed * 2) & 1) )
             {
+                FiredodoLluiDynamicSubpassScope dynamicCursorSubpass;
                 S32 cursor_left = findPixelNearestPos();
                 cursor_left -= lineeditor_cursor_thickness / 2;
                 S32 cursor_right = cursor_left + lineeditor_cursor_thickness;

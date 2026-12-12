@@ -53,6 +53,13 @@ LLPopupView::~LLPopupView()
     LLUI::getInstance()->setPopupFuncs(LLUI::add_popup_t(), LLUI::remove_popup_t(), LLUI::clear_popups_t());
 }
 
+bool LLPopupView::hasVisiblePaintPopup() const
+{
+    for (const auto& handle : mPopups)
+        if (const auto* popup = handle.get(); popup && popup->getVisible()) return true;
+    return false;
+}
+
 void LLPopupView::draw()
 {
     S32 screen_x, screen_y;
@@ -84,6 +91,7 @@ void LLPopupView::draw()
             LLUI::pushMatrix();
             {
                 LLUI::translate( (F32) screen_x, (F32) screen_y);
+                noteActualDraw(this, *popup);
                 popup->draw();
             }
             LLUI::popMatrix();

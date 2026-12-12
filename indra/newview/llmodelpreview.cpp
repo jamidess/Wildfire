@@ -75,6 +75,7 @@
 // <AW: opensim-limits>
 #include "llworld.h"
 // </AW: opensim-limits>
+#include "firedodo_viewer_d3d12_scopes_internal.h"
 
 bool LLModelPreview::sIgnoreLoadedCallback = false;
 // <FS:Beq> fix up and restore stuff removed by lab
@@ -3051,6 +3052,12 @@ void LLModelPreview::updateStatusMessages()
 
     assert_main_thread();
 
+    if (!mFMP)
+    {
+        mModelNoErrors = true;
+        return;
+    }
+
     U32 has_physics_error{ PhysicsError::NONE }; // physics error bitmap
     //triangle/vertex/submesh count for each mesh asset for each lod
     std::vector<S32> tris[LLModel::NUM_LODS];
@@ -4366,14 +4373,15 @@ bool LLModelPreview::render()
 
         gGL.matrixMode(LLRender::MM_MODELVIEW);
         gGL.popMatrix();
+        gGL.flush();
         gUIProgram.unbind();
     }
 
     LLFloaterModelPreview* fmp = LLFloaterModelPreview::sInstance;
 
     bool has_skin_weights = false;
-    bool upload_skin = mFMP->childGetValue("upload_skin").asBoolean();
-    bool upload_joints = mFMP->childGetValue("upload_joints").asBoolean();
+    bool upload_skin = mFMP ? mFMP->childGetValue("upload_skin").asBoolean() : false;
+    bool upload_joints = mFMP ? mFMP->childGetValue("upload_joints").asBoolean() : false;
 
     if (upload_joints != mLastJointUpdate)
     {
@@ -4418,7 +4426,10 @@ bool LLModelPreview::render()
 
                     show_skin_weight = upload_skin && auto_enable_show_weights();
                     mViewOption["show_skin_weight"] = show_skin_weight;
-                    mFMP->childSetValue("show_skin_weight", show_skin_weight);
+                    if (mFMP)
+                    {
+                        mFMP->childSetValue("show_skin_weight", show_skin_weight);
+                    }
                     fmp->setViewOptionEnabled("show_skin_weight", upload_skin);
                     fmp->setViewOptionEnabled("show_joint_overrides", upload_skin);
                     fmp->setViewOptionEnabled("show_joint_positions", upload_skin);
@@ -4441,17 +4452,26 @@ bool LLModelPreview::render()
                     fmp->setViewOptionEnabled("show_joint_positions", upload_skin);
                 }
                 // </FS:Beq>
-                mFMP->childEnable("upload_skin");
+                if (mFMP)
+                {
+                    mFMP->childEnable("upload_skin");
+                }
                 // mFMP->childSetValue("show_skin_weight", show_skin_weight); // <FS:Beq/> BUG-229632
 
             }
             else if ((flags & LEGACY_RIG_FLAG_TOO_MANY_JOINTS) > 0)
             {
-                mFMP->childSetVisible("skin_too_many_joints", true);
+                if (mFMP)
+                {
+                    mFMP->childSetVisible("skin_too_many_joints", true);
+                }
             }
             else if ((flags & LEGACY_RIG_FLAG_UNKNOWN_JOINT) > 0)
             {
-                mFMP->childSetVisible("skin_unknown_joint", true);
+                if (mFMP)
+                {
+                    mFMP->childSetVisible("skin_unknown_joint", true);
+                }
             }
             // <FS:Beq> defensive code to wanr for incorrect flags - no behavioural change
             else
@@ -4463,7 +4483,10 @@ bool LLModelPreview::render()
     }
     else
     {
-        mFMP->childDisable("upload_skin");
+        if (mFMP)
+        {
+            mFMP->childDisable("upload_skin");
+        }
         if (fmp)
         {
             mViewOption["show_skin_weight"] = false;
@@ -4472,20 +4495,29 @@ bool LLModelPreview::render()
             fmp->disableViewOption("show_joint_positions");
 
             show_skin_weight = false;
-            mFMP->childSetValue("show_skin_weight", false);
+            if (mFMP)
+            {
+                mFMP->childSetValue("show_skin_weight", false);
+            }
             fmp->setViewOptionEnabled("show_skin_weight", show_skin_weight);
         }
     }
 
     if (upload_skin && !has_skin_weights)
     { //can't upload skin weights if model has no skin weights
-        mFMP->childSetValue("upload_skin", false);
+        if (mFMP)
+        {
+            mFMP->childSetValue("upload_skin", false);
+        }
         upload_skin = false;
     }
 
     if (!upload_skin && upload_joints)
     { //can't upload joints if not uploading skin weights
-        mFMP->childSetValue("upload_joints", false);
+        if (mFMP)
+        {
+            mFMP->childSetValue("upload_joints", false);
+        }
         upload_joints = false;
     }
 
@@ -4502,31 +4534,35 @@ bool LLModelPreview::render()
         }
     }
 
-    if (upload_skin && upload_joints)
+    if (mFMP)
     {
-        mFMP->childEnable("lock_scale_if_joint_position");
+        if (upload_skin && upload_joints)
+        {
+            mFMP->childEnable("lock_scale_if_joint_position");
+        }
+        else
+        {
+            mFMP->childDisable("lock_scale_if_joint_position");
+            mFMP->childSetValue("lock_scale_if_joint_position", false);
+        }
+
+        //Only enable joint offsets if it passed the earlier critiquing
+        if (isRigValidForJointPositionUpload())
+        {
+            mFMP->childSetEnabled("upload_joints", upload_skin);
+        }
     }
-    else
-    {
-        mFMP->childDisable("lock_scale_if_joint_position");
-        mFMP->childSetValue("lock_scale_if_joint_position", false);
-    }
 
-    //Only enable joint offsets if it passed the earlier critiquing
-    if (isRigValidForJointPositionUpload())
-    {
-        mFMP->childSetEnabled("upload_joints", upload_skin);
-    }
+    F32 physics_explode = mFMP ? (F32)mFMP->childGetValue("physics_explode").asReal() : 0.f;
 
-    F32 physics_explode = (F32)mFMP->childGetValue("physics_explode").asReal();
+    LLGLDepthTest gls_depth(GL_TRUE, GL_TRUE); // SL-12781 re-enable z-buffer for 3D model preview
 
-    LLGLDepthTest gls_depth(GL_TRUE); // SL-12781 re-enable z-buffer for 3D model preview
+    LLView* preview_panel = mFMP ? mFMP->findChildView("preview_panel") : nullptr;
+    LLRect preview_rect = preview_panel ? preview_panel->getRect() : LLRect(0, height, width, 0);
 
-    LLRect preview_rect;
-
-    preview_rect = mFMP->getChildView("preview_panel")->getRect();
-
-    F32 aspect = (F32)preview_rect.getWidth() / preview_rect.getHeight();
+    F32 aspect = (preview_rect.getHeight() > 0)
+        ? ((F32)preview_rect.getWidth() / preview_rect.getHeight())
+        : ((height > 0) ? ((F32)width / height) : 1.0f);
 
     LLViewerCamera::getInstance()->setAspect(aspect);
 
@@ -4547,6 +4583,14 @@ bool LLModelPreview::render()
         //render avatar previews every frame
         refresh();
     }
+
+    gGL.flush();
+    FiredodoNativeRtt3DPreviewParams rttParams{};
+    rttParams.ambientColor[0] = LLPipeline::PreviewAmbientColor.mV[0];
+    rttParams.ambientColor[1] = LLPipeline::PreviewAmbientColor.mV[1];
+    rttParams.ambientColor[2] = LLPipeline::PreviewAmbientColor.mV[2];
+    rttParams.clearDepthOnBegin = true;
+    FiredodoNativeRtt3DPreviewScope rtt3dScope(firedodoIsNativeD3D12ZeroGlModeActive(), &rttParams);
 
     gObjectPreviewProgram.bind(show_skin_weight);
 
@@ -4582,7 +4626,10 @@ bool LLModelPreview::render()
 
     if (!mModel[mPreviewLOD].empty())
     {
-        mFMP->childEnable("reset_btn");
+        if (mFMP)
+        {
+            mFMP->childEnable("reset_btn");
+        }
 
         bool regen = mVertexBuffer[mPreviewLOD].empty();
         if (!regen)
@@ -4632,6 +4679,7 @@ bool LLModelPreview::render()
                 auto num_models = mVertexBuffer[mPreviewLOD][model].size();
                 for (size_t i = 0; i < num_models; ++i)
                 {
+                    gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
                     if (show_textures)
                     {
                         auto materialCnt = instance.mModel->mMaterialList.size();
@@ -4681,10 +4729,31 @@ bool LLModelPreview::render()
                     gGL.diffuseColor4fv(edge_col().mV); // <FS:Beq/> restore changes removed by the lab
                     if (show_edges)
                     {
+                        extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+                        extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+                        extern void firedodoSetNativeUiTrackedPolygonWireframe(bool wireframe) noexcept;
                         gGL.setLineWidth(edge_width()); // <FS:Beq/> restore changes removed by the lab
-                        glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+                        if (firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive())
+                        {
+                            firedodoSetNativeUiTrackedPolygonWireframe(true);
+                        }
+#if !LL_WINDOWS
+                        else
+                        {
+                            glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+                        }
+#endif
                         buffer->drawRange(LLRender::TRIANGLES, 0, buffer->getNumVerts() - 1, buffer->getNumIndices(), 0);
-                        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+                        if (firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive())
+                        {
+                            firedodoSetNativeUiTrackedPolygonWireframe(false);
+                        }
+#if !LL_WINDOWS
+                        else
+                        {
+                            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+                        }
+#endif
                         gGL.setLineWidth(1.f); // <FS> Line width OGL core profile fix by Rye Mutt
                     }
                     buffer->unmapBuffer();
@@ -4694,7 +4763,21 @@ bool LLModelPreview::render()
 
             if (show_physics)
             {
-                glClear(GL_DEPTH_BUFFER_BIT);
+                extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+                extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+                extern void firedodoRecordNativeD3D12BoundTargetOrMainClear(
+                    bool clearColor, const float (&rgba)[4], bool clearDepth, float depth) noexcept;
+                if (firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive())
+                {
+                    const float kZero[4] = {};
+                    firedodoRecordNativeD3D12BoundTargetOrMainClear(false, kZero, true, 1.0f);
+                }
+#if !LL_WINDOWS
+                else
+                {
+                    glClear(GL_DEPTH_BUFFER_BIT);
+                }
+#endif
 
                 for (U32 pass = 0; pass < 2; pass++)
                 {
@@ -4812,10 +4895,20 @@ bool LLModelPreview::render()
                                     gGL.diffuseColor4fv(phys_edge_col().mV);
                                     gGL.setLineWidth(phys_edge_width());
                                     // </FS:Beq>
-                                    glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+                                    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+                                    extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+                                    extern void firedodoSetNativeUiTrackedPolygonWireframe(bool wireframe) noexcept;
+                                    const bool zeroGlOrUi = firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive();
+                                    if (zeroGlOrUi) { firedodoSetNativeUiTrackedPolygonWireframe(true); }
+#if !LL_WINDOWS
+                                    else { glPolygonMode(GL_FRONT_AND_BACK, GL_LINE); }
+#endif
                                     buffer->drawRange(LLRender::TRIANGLES, 0, buffer->getNumVerts() - 1, buffer->getNumIndices(), 0);
 
-                                    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+                                    if (zeroGlOrUi) { firedodoSetNativeUiTrackedPolygonWireframe(false); }
+#if !LL_WINDOWS
+                                    else { glPolygonMode(GL_FRONT_AND_BACK, GL_FILL); }
+#endif
                                     gGL.setLineWidth(1.f); // <FS> Line width OGL core profile fix by Rye Mutt
 
                                     buffer->unmapBuffer();
@@ -4828,12 +4921,23 @@ bool LLModelPreview::render()
                     // only do this if mDegenerate was set in the preceding mesh checks [Check this if the ordering ever breaks]
                     if (mHasDegenerate)
                     {
+                        extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+                        extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+                        extern void firedodoSetNativeUiTrackedPolygonWireframe(bool wireframe) noexcept;
+                        const bool zeroGlOrUi = firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive();
                         // <FS:Beq> restore older functionality lost in lab importer
                         // gGL.setLineWidth(PREVIEW_DEG_EDGE_WIDTH); // <FS> Line width OGL core profile fix by Rye Mutt
                         // glPointSize(PREVIEW_DEG_POINT_SIZE);
                         // gPipeline.enableLightsFullbright();
                         gGL.setLineWidth(deg_edge_width());
-                        glPointSize(deg_point_size());
+#if !LL_WINDOWS
+                        if (!zeroGlOrUi)
+                        {
+                            glPointSize(deg_point_size());
+                        }
+#else
+                        (void)zeroGlOrUi;
+#endif
                         // gPipeline.enableLightsFullbright(); // This may need to be restored when I fined the cause of the black rendering
                         // </FS:Beq>
                         //show degenerate triangles
@@ -4893,10 +4997,16 @@ bool LLModelPreview::render()
                                             if (ll_is_degenerate(v1, v2, v3))
                                             {
                                                 // <FS:Beq> restore (configurable) coloured overlay
-                                                glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+                                                if (zeroGlOrUi) { firedodoSetNativeUiTrackedPolygonWireframe(false); }
+#if !LL_WINDOWS
+                                                else { glPolygonMode(GL_FRONT_AND_BACK, GL_FILL); }
+#endif
                                                 gGL.diffuseColor4fv(deg_fill_col().mV);
                                                 buffer->draw(LLRender::TRIANGLES, 3, i);
-                                                glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+                                                if (zeroGlOrUi) { firedodoSetNativeUiTrackedPolygonWireframe(true); }
+#if !LL_WINDOWS
+                                                else { glPolygonMode(GL_FRONT_AND_BACK, GL_LINE); }
+#endif
                                                 gGL.diffuseColor3fv(deg_edge_col().mV);
                                                 gGL.color3fv(deg_edge_col().mV);
                                                 // </FS:Beq>
@@ -4904,6 +5014,10 @@ bool LLModelPreview::render()
                                                 buffer->draw(LLRender::POINTS, 3, i);
                                             }
                                         }
+                                        if (zeroGlOrUi) { firedodoSetNativeUiTrackedPolygonWireframe(false); }
+#if !LL_WINDOWS
+                                        else { glPolygonMode(GL_FRONT_AND_BACK, GL_FILL); }
+#endif
 
                                         buffer->unmapBuffer();
                                     }
@@ -4913,7 +5027,12 @@ bool LLModelPreview::render()
                             gGL.popMatrix();
                         }
                         gGL.setLineWidth(1.f); // <FS> Line width OGL core profile fix by Rye Mutt
-                        glPointSize(1.f);
+#if !LL_WINDOWS
+                        if (!zeroGlOrUi)
+                        {
+                            glPointSize(1.f);
+                        }
+#endif
                         gPipeline.enableLightsPreview();
                         gGL.setSceneBlendType(LLRender::BT_ALPHA);
                     }
@@ -4995,7 +5114,23 @@ bool LLModelPreview::render()
                         for (U32 i = 0; i < size; ++i)
                         {
                             model->mSkinInfo.updateHash();
-                            LLRenderPass::uploadMatrixPalette(mPreviewAvatar, &model->mSkinInfo);
+                            const float* nativePaletteFloats = nullptr;
+                            uint32_t nativePaletteCount = 0u;
+                            if (firedodoIsNativeRtt3DPreviewActive() && mPreviewAvatar.notNull())
+                            {
+                                const auto& palette =
+                                    mPreviewAvatar->updateSkinInfoCanonicalMatrixPalette(&model->mSkinInfo);
+                                nativePaletteCount = static_cast<uint32_t>(palette.size());
+                                if (nativePaletteCount > 0u)
+                                {
+                                    nativePaletteFloats =
+                                        reinterpret_cast<const float*>(palette.data());
+                                }
+                            }
+                            if (!firedodoIsNativeD3D12ZeroGlModeActive())
+                            {
+                                LLRenderPass::uploadMatrixPalette(mPreviewAvatar, &model->mSkinInfo);
+                            }
 
                             gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
 
@@ -5030,10 +5165,23 @@ bool LLModelPreview::render()
                             LLVertexBuffer::sGLRenderBuffer = 0;
                             LLVertexBuffer* buffer = mVertexBuffer[mPreviewLOD][model][i];
                             buffer->setBuffer();
-                            buffer->draw(LLRender::TRIANGLES, buffer->getNumIndices(), 0);
+                            {
+                                FiredodoNativeRttSkinPaletteScope skinScope(
+                                    nativePaletteCount > 0u,
+                                    nativePaletteFloats,
+                                    nativePaletteCount,
+                                    16u,
+                                    /*useWeight4=*/true,
+                                    /*showSkinWeightHeatmap=*/!show_textures);
+                                buffer->draw(LLRender::TRIANGLES, buffer->getNumIndices(), 0);
+                            }
 
                             if (show_edges)
                             {
+                                extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+                                extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+                                extern void firedodoSetNativeUiTrackedPolygonWireframe(bool wireframe) noexcept;
+                                const bool zeroGlOrUi = firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive();
                                 gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
                                 // <FS:Beq> restore behaviour removed by lab
                                 // gGL.diffuseColor4fv(PREVIEW_EDGE_COL.mV);
@@ -5041,9 +5189,22 @@ bool LLModelPreview::render()
                                 gGL.diffuseColor4fv(edge_col().mV);
                                 gGL.setLineWidth(edge_width());
                                 // </FS:Beq>
-                                glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+                                FiredodoNativeRttSkinPaletteScope edgeSkinScope(
+                                    nativePaletteCount > 0u,
+                                    nativePaletteFloats,
+                                    nativePaletteCount,
+                                    16u,
+                                    /*useWeight4=*/true,
+                                    /*showSkinWeightHeatmap=*/false);
+                                if (zeroGlOrUi) { firedodoSetNativeUiTrackedPolygonWireframe(true); }
+#if !LL_WINDOWS
+                                else { glPolygonMode(GL_FRONT_AND_BACK, GL_LINE); }
+#endif
                                 buffer->draw(LLRender::TRIANGLES, buffer->getNumIndices(), 0);
-                                glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+                                if (zeroGlOrUi) { firedodoSetNativeUiTrackedPolygonWireframe(false); }
+#if !LL_WINDOWS
+                                else { glPolygonMode(GL_FRONT_AND_BACK, GL_FILL); }
+#endif
                                 gGL.setLineWidth(1.f); // <FS> Line width OGL core profile fix by Rye Mutt
                             }
                         }
@@ -5082,9 +5243,10 @@ bool LLModelPreview::render()
         }
     }
 
-    gObjectPreviewProgram.unbind();
-
     gGL.popMatrix();
+    gGL.flush();
+
+    gObjectPreviewProgram.unbind();
 
     return true;
 }
@@ -5159,28 +5321,34 @@ void LLModelPreview::setPreviewLOD(S32 lod)
     {
         mPreviewLOD = lod;
 
-        LLComboBox* combo_box = mFMP->getChild<LLComboBox>("preview_lod_combo");
-        combo_box->setCurrentByIndex((NUM_LOD - 1) - mPreviewLOD); // combo box list of lods is in reverse order
-        mFMP->childSetValue("lod_file_" + lod_name[mPreviewLOD], mLODFile[mPreviewLOD]);
-
-        LLColor4 highlight_color = LLUIColorTable::instance().getColor("MeshImportTableHighlightColor");
-        LLColor4 normal_color = LLUIColorTable::instance().getColor("MeshImportTableNormalColor");
-
-        for (S32 i = 0; i <= LLModel::LOD_HIGH; ++i)
+        if (mFMP)
         {
-            const LLColor4& color = (i == lod) ? highlight_color : normal_color;
+            LLComboBox* combo_box = mFMP->findChild<LLComboBox>("preview_lod_combo");
+            if (combo_box)
+            {
+                combo_box->setCurrentByIndex((NUM_LOD - 1) - mPreviewLOD); // combo box list of lods is in reverse order
+            }
+            mFMP->childSetValue("lod_file_" + lod_name[mPreviewLOD], mLODFile[mPreviewLOD]);
 
-            mFMP->childSetColor(lod_status_name[i], color);
-            mFMP->childSetColor(lod_label_name[i], color);
-            mFMP->childSetColor(lod_triangles_name[i], color);
-            mFMP->childSetColor(lod_vertices_name[i], color);
-        }
+            LLColor4 highlight_color = LLUIColorTable::instance().getColor("MeshImportTableHighlightColor");
+            LLColor4 normal_color = LLUIColorTable::instance().getColor("MeshImportTableNormalColor");
 
-        LLFloaterModelPreview* fmp = (LLFloaterModelPreview*)mFMP;
-        if (fmp)
-        {
-            // make preview repopulate tab
-            fmp->clearAvatarTab();
+            for (S32 i = 0; i <= LLModel::LOD_HIGH; ++i)
+            {
+                const LLColor4& color = (i == lod) ? highlight_color : normal_color;
+
+                mFMP->childSetColor(lod_status_name[i], color);
+                mFMP->childSetColor(lod_label_name[i], color);
+                mFMP->childSetColor(lod_triangles_name[i], color);
+                mFMP->childSetColor(lod_vertices_name[i], color);
+            }
+
+            LLFloaterModelPreview* fmp = (LLFloaterModelPreview*)mFMP;
+            if (fmp)
+            {
+                // make preview repopulate tab
+                fmp->clearAvatarTab();
+            }
         }
     }
     refresh();

@@ -194,12 +194,17 @@ static bool handleRenderAvatarMouselookChanged(const LLSD& newvalue)
 
 static bool handleRenderFarClipChanged(const LLSD& newvalue)
 {
+    F32 draw_distance = (F32)newvalue.asReal();
+    if (draw_distance > 0.f)
+    {
+        gAgentCamera.mDrawDistance = draw_distance;
+        LLPipeline::RenderFarClip = draw_distance;
+    }
     if (LLStartUp::getStartupState() >= STATE_STARTED)
     {
-        F32 draw_distance = (F32)newvalue.asReal();
-    gAgentCamera.mDrawDistance = draw_distance;
-    LLWorld::getInstance()->setLandFarClip(draw_distance);
-    return true;
+        LLViewerCamera::getInstance()->setFar(draw_distance);
+        LLWorld::getInstance()->setLandFarClip(draw_distance);
+        return true;
     }
     return false;
 }
@@ -233,6 +238,12 @@ static bool handleDebugAvatarJointsChanged(const LLSD& newvalue)
 
 static bool handleDebugQualityPerformanceChanged(const LLSD& newvalue)
 {
+    // GPU recommendations can notify before initBase creates gFloaterView.
+    if (!gFloaterView)
+    {
+        return true;
+    }
+
     // control was set directly or after adjusting Preference setting, no need to update
     if (gSavedSettings.getU32("RenderQualityPerformance") != gSavedSettings.getU32("DebugQualityPerformance"))
     {
@@ -261,6 +272,11 @@ static bool handleAvatarHoverOffsetChanged(const LLSD& newvalue)
 bool handleSetShaderChanged(const LLSD& newvalue)
 // </FS:Ansariel>
 {
+    if (LLViewerShaderMgr::sSkipReload)
+    {
+        return true;
+    }
+
     // changing shader level may invalidate existing cached bump maps, as the shader type determines the format of the bump map it expects - clear and repopulate the bump cache
     gBumpImageList.destroyGL();
     gBumpImageList.restoreGL();
@@ -316,9 +332,16 @@ bool handleRenderTransparentWaterChanged(const LLSD& newvalue)
     if (gPipeline.isInit())
     {
         gPipeline.updateRenderTransparentWater();
-        gPipeline.releaseGLBuffers();
-        gPipeline.createGLBuffers();
-        LLViewerShaderMgr::instance()->setShaders();
+        if (LLViewerShaderMgr::sSkipReload)
+        {
+            gResizeScreenTexture = true;
+        }
+        else
+        {
+            gPipeline.releaseGLBuffers();
+            gPipeline.createGLBuffers();
+            LLViewerShaderMgr::instance()->setShaders();
+        }
     }
     LLWorld::getInstance()->updateWaterObjects();
     return true;
@@ -341,8 +364,15 @@ static bool handleReleaseGLBufferChanged(const LLSD& newvalue)
 {
     if (gPipeline.isInit())
     {
-        gPipeline.releaseGLBuffers();
-        gPipeline.createGLBuffers();
+        if (LLViewerShaderMgr::sSkipReload)
+        {
+            gResizeScreenTexture = true;
+        }
+        else
+        {
+            gPipeline.releaseGLBuffers();
+            gPipeline.createGLBuffers();
+        }
     }
     return true;
 }
@@ -354,15 +384,26 @@ static bool handleEnableEmissiveChanged(const LLSD& newvalue)
 
 static bool handleDisableVintageMode(const LLSD& newvalue)
 {
+    const bool prev_skip_reload = LLViewerShaderMgr::sSkipReload;
+    LLViewerShaderMgr::sSkipReload = true;
     gSavedSettings.setBOOL("RenderEnableEmissiveBuffer", newvalue.asBoolean());
     gSavedSettings.setBOOL("RenderHDREnabled", newvalue.asBoolean());
+    LLViewerShaderMgr::sSkipReload = prev_skip_reload;
+    if (!LLViewerShaderMgr::sSkipReload)
+    {
+        handleReleaseGLBufferChanged(newvalue);
+        handleSetShaderChanged(newvalue);
+    }
     return true;
 }
 
 static bool handleEnableHDR(const LLSD& newvalue)
 {
-    gPipeline.mReflectionMapManager.reset();
-    gPipeline.mHeroProbeManager.reset();
+    if (!LLViewerShaderMgr::sSkipReload)
+    {
+        gPipeline.mReflectionMapManager.reset();
+        gPipeline.mHeroProbeManager.reset();
+    }
     return handleReleaseGLBufferChanged(newvalue) && handleSetShaderChanged(newvalue);
 }
 
@@ -580,11 +621,27 @@ static bool handleReflectionProbeDetailChanged(const LLSD& newvalue)
     if (gPipeline.isInit())
     {
         LLPipeline::refreshCachedSettings();
-        gPipeline.mReflectionMapManager.reset();
-        gPipeline.mHeroProbeManager.reset();
-        gPipeline.releaseGLBuffers();
-        gPipeline.createGLBuffers();
-        LLViewerShaderMgr::instance()->setShaders();
+        if (!LLViewerShaderMgr::sSkipReload)
+        {
+            gPipeline.mReflectionMapManager.reset();
+            gPipeline.mHeroProbeManager.reset();
+            LLViewerShaderMgr::instance()->setShaders();
+        }
+    }
+    return true;
+}
+
+static bool handleReflectionProbeUpdateDetailChanged(const LLSD& newvalue)
+{
+    gPipeline.mReflectionMapManager.refreshSettings();
+    if (gPipeline.isInit())
+    {
+        LLPipeline::refreshCachedSettings();
+        if (!LLViewerShaderMgr::sSkipReload)
+        {
+            gPipeline.mReflectionMapManager.reset();
+            gPipeline.mHeroProbeManager.reset();
+        }
     }
     return true;
 }
@@ -1351,7 +1408,7 @@ void settings_setup_listeners()
     setting_setup_signal_listener(gSavedSettings, "RenderResolutionMultiplier", handleRenderResolutionDivisorChanged);
 // [/SL:KB]
     setting_setup_signal_listener(gSavedSettings, "RenderReflectionProbeLevel", handleReflectionProbeDetailChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderReflectionProbeDetail", handleReflectionProbeDetailChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderReflectionProbeDetail", handleReflectionProbeUpdateDetailChanged);
     setting_setup_signal_listener(gSavedSettings, "RenderReflectionProbeCount", handleReflectionProbeCountChanged);
     setting_setup_signal_listener(gSavedSettings, "RenderReflectionsEnabled", handleReflectionProbeDetailChanged);
 #if LL_DARWIN

@@ -687,12 +687,33 @@ void GLTFSceneManager::render(Asset& asset, U8 variant)
                     gPipeline.bindDeferredShader(gGLTFPBRMetallicRoughnessProgram.mGLTFVariants[variant]);
                 }
 
-                if (!rigged)
+                extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+                extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+                constexpr U32 kFiredodoSyntheticUboBase = 0x60000000u;
+                const bool skip_gltf_ubo_bind = firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive();
+                if (!skip_gltf_ubo_bind)
                 {
-                    glBindBufferBase(GL_UNIFORM_BUFFER, LLGLSLShader::UB_GLTF_NODES, asset.mNodesUBO);
-                }
+                    if (!rigged)
+                    {
+                        if (asset.mNodesUBO >= kFiredodoSyntheticUboBase)
+                        {
+                            asset.uploadTransforms();
+                        }
+                        if (asset.mNodesUBO != 0 && asset.mNodesUBO < kFiredodoSyntheticUboBase)
+                        {
+                            glBindBufferBase(GL_UNIFORM_BUFFER, LLGLSLShader::UB_GLTF_NODES, asset.mNodesUBO);
+                        }
+                    }
 
-                glBindBufferBase(GL_UNIFORM_BUFFER, LLGLSLShader::UB_GLTF_MATERIALS, asset.mMaterialsUBO);
+                    if (asset.mMaterialsUBO >= kFiredodoSyntheticUboBase)
+                    {
+                        asset.uploadMaterials();
+                    }
+                    if (asset.mMaterialsUBO != 0 && asset.mMaterialsUBO < kFiredodoSyntheticUboBase)
+                    {
+                        glBindBufferBase(GL_UNIFORM_BUFFER, LLGLSLShader::UB_GLTF_MATERIALS, asset.mMaterialsUBO);
+                    }
+                }
 
                 for (U32 i = 0; i < TEXTURE_TYPE_COUNT; ++i)
                 {
@@ -732,7 +753,20 @@ void GLTFSceneManager::render(Asset& asset, U8 variant)
                     LL_PROFILE_ZONE_NAMED_CATEGORY_GLTF("gltfdc - bind skin");
                     llassert(node.mSkin != INVALID_INDEX);
                     Skin& skin = asset.mSkins[node.mSkin];
-                    glBindBufferBase(GL_UNIFORM_BUFFER, LLGLSLShader::UB_GLTF_JOINTS, skin.mUBO);
+                    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+                    extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+                    constexpr U32 kFiredodoSyntheticUboBase = 0x60000000u;
+                    if (!firedodoIsNativeD3D12ZeroGlModeActive() && !firedodoIsNativeD3D12UiPassScopeActive())
+                    {
+                        if (skin.mUBO >= kFiredodoSyntheticUboBase)
+                        {
+                            skin.uploadMatrixPalette(asset);
+                        }
+                        if (skin.mUBO != 0 && skin.mUBO < kFiredodoSyntheticUboBase)
+                        {
+                            glBindBufferBase(GL_UNIFORM_BUFFER, LLGLSLShader::UB_GLTF_JOINTS, skin.mUBO);
+                        }
+                    }
                 }
                 else
                 {
@@ -771,6 +805,61 @@ void GLTFSceneManager::bindTexture(Asset& asset, TextureType texture_type, Textu
 
     if (channel > -1)
     {
+        extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+        extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+        if (firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive())
+        {
+            LLTexUnit* unit = gGL.getTexUnit(channel);
+            if (!unit)
+            {
+                return;
+            }
+            if (info.mIndex != INVALID_INDEX)
+            {
+                Texture& texture = asset.mTextures[info.mIndex];
+                LLViewerTexture* tex = asset.mImages[texture.mSource].mTexture;
+                if (tex)
+                {
+                    unit->bind(tex, true);
+                    if (texture.mSampler != -1)
+                    {
+                        const Sampler& sampler = asset.mSamplers[texture.mSampler];
+                        LLTexUnit::eTextureAddressMode addrMode = LLTexUnit::TAM_WRAP;
+                        if (sampler.mWrapS == GL_CLAMP_TO_EDGE)
+                        {
+                            addrMode = LLTexUnit::TAM_CLAMP;
+                        }
+                        else if (sampler.mWrapS == GL_MIRRORED_REPEAT)
+                        {
+                            addrMode = LLTexUnit::TAM_MIRROR;
+                        }
+                        unit->setTextureAddressMode(addrMode);
+                        unit->setTextureFilteringOption(
+                            sampler.mMagFilter == GL_NEAREST ? LLTexUnit::TFO_POINT : LLTexUnit::TFO_BILINEAR);
+                    }
+                    else
+                    {
+                        unit->setTextureAddressMode(LLTexUnit::TAM_WRAP);
+                        unit->setTextureFilteringOption(LLTexUnit::TFO_BILINEAR);
+                    }
+                }
+                else if (fallback)
+                {
+                    unit->bind(fallback, true);
+                }
+            }
+            else if (fallback)
+            {
+                unit->bind(fallback, true);
+            }
+            if (channel != 0)
+            {
+                gGL.getTexUnit(0)->activate();
+            }
+            return;
+        }
+
+#if !LL_WINDOWS
         glActiveTexture(GL_TEXTURE0 + channel);
 
         if (info.mIndex != INVALID_INDEX)
@@ -809,6 +898,7 @@ void GLTFSceneManager::bindTexture(Asset& asset, TextureType texture_type, Textu
         {
             glBindTexture(GL_TEXTURE_2D, fallback->getTexName());
         }
+#endif
     }
 }
 
@@ -1031,8 +1121,15 @@ void renderAssetDebug(LLViewerObject* obj, Asset* asset)
 #if 1
             if (gPipeline.hasRenderDebugMask(LLPipeline::RENDER_DEBUG_RAYCAST))
             {
+                extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+                extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+                extern void firedodoSetNativeUiTrackedPolygonWireframe(bool wireframe) noexcept;
+                const bool zeroGlOrUi = firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive();
                 gGL.flush();
-                glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+                if (zeroGlOrUi) { firedodoSetNativeUiTrackedPolygonWireframe(true); }
+#if !LL_WINDOWS
+                else { glPolygonMode(GL_FRONT_AND_BACK, GL_LINE); }
+#endif
 
                 // convert raycast to node local space
                 vec4 local_start = node.mAssetMatrixInv * start;
@@ -1050,7 +1147,10 @@ void renderAssetDebug(LLViewerObject* obj, Asset* asset)
                 }
 
                 gGL.flush();
-                glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+                if (zeroGlOrUi) { firedodoSetNativeUiTrackedPolygonWireframe(false); }
+#if !LL_WINDOWS
+                else { glPolygonMode(GL_FRONT_AND_BACK, GL_FILL); }
+#endif
             }
 #endif
             gGL.popMatrix();
@@ -1176,6 +1276,10 @@ void GLTFSceneManager::renderDebug()
             LLViewerObject* obj = drawable->getVObj();
             if (obj)
             {
+                extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+                extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+                extern void firedodoSetNativeUiTrackedPolygonWireframe(bool wireframe) noexcept;
+                const bool zeroGlOrUi = firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive();
                 gGL.pushMatrix();
                 gGL.multMatrix(obj->getGLTFAssetToAgentTransform().getF32ptr());
                 Asset* asset = obj->mGLTFAsset.get();
@@ -1183,7 +1287,10 @@ void GLTFSceneManager::renderDebug()
                 Primitive* primitive = &asset->mMeshes[node->mMesh].mPrimitives[primitive_hit];
 
                 gGL.flush();
-                glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+                if (zeroGlOrUi) { firedodoSetNativeUiTrackedPolygonWireframe(true); }
+#if !LL_WINDOWS
+                else { glPolygonMode(GL_FRONT_AND_BACK, GL_LINE); }
+#endif
                 gGL.color3f(1, 0, 1);
                 drawBoxOutline(intersection, LLVector4a(0.1f, 0.1f, 0.1f, 0.f));
 
@@ -1193,7 +1300,10 @@ void GLTFSceneManager::renderDebug()
                 drawBoxOutline(listener->mBounds[0], listener->mBounds[1]);
 
                 gGL.flush();
-                glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+                if (zeroGlOrUi) { firedodoSetNativeUiTrackedPolygonWireframe(false); }
+#if !LL_WINDOWS
+                else { glPolygonMode(GL_FRONT_AND_BACK, GL_FILL); }
+#endif
                 gGL.popMatrix();
             }
         }

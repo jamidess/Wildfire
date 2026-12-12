@@ -163,7 +163,7 @@ void main()
 
     // HUDs are rendered after gamma correction, output in sRGB space
     frag_color.rgb = linear_to_srgb(col);
-    frag_color.a = 0.0;
+    frag_color.a = 1.0;
 }
 
 #endif

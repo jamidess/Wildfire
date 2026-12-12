@@ -68,6 +68,8 @@
 #include "llvoavatarself.h"
 
 #include "aoengine.h"   // <FS:Zi> FIRE-32315: Animation preview sometimes fails when FS AO is enabled
+#include "llviewershadermgr.h"
+#include "firedodo_viewer_d3d12_scopes_internal.h"
 
 S32 LLFloaterBvhPreview::sOwnAvatarInstanceCount = 0; // <FS> Preview on own avatar
 
@@ -577,7 +579,9 @@ void LLFloaterBvhPreview::draw()
         if (!mUseOwnAvatar)
         {
         // </FS>
-        gGL.color3f(1.f, 1.f, 1.f);
+        LLGLSUIDefault gls_ui;
+        gUIProgram.bind();
+        gGL.color4f(1.f, 1.f, 1.f, 1.f);
         gGL.getTexUnit(0)->bind(mAnimPreview);
 
         gGL.begin(LLRender::TRIANGLES);
@@ -1588,8 +1592,11 @@ bool    LLPreviewAnimation::render()
     {
         avatarp->updateLOD();
 
+        gGL.flush();
+        FiredodoNativeRtt3DPreviewScope rtt3dScope;
         LLVertexBuffer::unbind();
-        LLGLDepthTest gls_depth(GL_TRUE);
+        LLGLDepthTest gls_depth(GL_TRUE, GL_TRUE);
+        LLGLDisable no_blend(GL_BLEND);
 
         LLFace* face = avatarp->mDrawable->getFace(0);
         if (face)
@@ -1599,6 +1606,7 @@ bool    LLPreviewAnimation::render()
             gPipeline.enableLightsPreview();
             avatarPoolp->renderAvatars(avatarp);  // renders only one avatar
         }
+        gGL.flush();
     }
 
     gGL.color4f(1,1,1,1);

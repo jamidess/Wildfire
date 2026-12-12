@@ -312,9 +312,8 @@ LLPanelLogin::LLPanelLogin(const LLRect &rect,
         onUpdateStartSLURL(start_slurl); // updates grid if needed
     }
 
-    std::string channel = LLVersionInfo::instance().getChannel();
-    std::string version = stringize(LLVersionInfo::instance().getShortVersion(), " (",
-                                    LLVersionInfo::instance().getBuild(), ')');
+    getChild<LLTextBox>("firedodo_identity")->setText(
+        LLVersionInfo::instance().getChannelAndVersion());
 
     LLTextBox* forgot_password_text = getChild<LLTextBox>("forgot_password_text");
     forgot_password_text->setClickedCallback(onClickForgotPassword, NULL);
@@ -908,19 +907,57 @@ void LLPanelLogin::loadLoginPage()
     params["login_content_version"] = gSavedSettings.getString("LoginContentVersion");
 
     // Make an LLURI with this augmented info
-    std::string url = login_page.scheme().empty()? login_page.authority() : login_page.scheme() + "://" + login_page.authority();
-    LLURI login_uri(LLURI::buildHTTP(url,
-                                     login_page.path(),
-                                     params));
+    const bool use_local_wildfire_login =
+        force_login_url.empty() &&
+        (login_page.asString().empty() ||
+         login_page.scheme() == "wildfire" ||
+         login_page.authority().find("phoenixviewer.com") != std::string::npos);
+
+    std::string target_url;
+    if (use_local_wildfire_login)
+    {
+        const std::string rel_path = gDirUtilp->add("common", gDirUtilp->add("wildfire_login", "index.html"));
+        std::string local_html = gDirUtilp->findSkinnedFilename("html", rel_path);
+        if (!local_html.empty())
+        {
+            std::string normalized = local_html;
+            std::replace(normalized.begin(), normalized.end(), '\\', '/');
+            std::string escaped_path;
+            escaped_path.reserve(normalized.size() + 16);
+            for (char c : normalized)
+            {
+                if (c == ' ')
+                    escaped_path += "%20";
+                else if (c == '#')
+                    escaped_path += "%23";
+                else
+                    escaped_path += c;
+            }
+            const std::string prefix = (!escaped_path.empty() && escaped_path[0] == '/') ? "file://" : "file:///";
+            target_url = prefix + escaped_path +
+                "?channel=" + LLURI::escape(params["channel"].asString()) +
+                "&version=" + LLURI::escape(params["version"].asString()) +
+                "&grid=" + LLURI::escape(params["grid"].asString());
+        }
+    }
+
+    if (target_url.empty())
+    {
+        std::string url = login_page.scheme().empty()? login_page.authority() : login_page.scheme() + "://" + login_page.authority();
+        LLURI login_uri(LLURI::buildHTTP(url,
+                                         login_page.path(),
+                                         params));
+        target_url = login_uri.asString();
+    }
 
     gViewerWindow->setMenuBackgroundColor(false, !LLGridManager::getInstance()->isInProductionGrid());
 
     if (sInstance->mWebBrowser)
     {
-        if (sInstance->mWebBrowser->getCurrentNavUrl() != login_uri.asString())
+        if (sInstance->mWebBrowser->getCurrentNavUrl() != target_url)
         {
-            LL_DEBUGS("AppInit") << "loading:    " << login_uri << LL_ENDL;
-            sInstance->mWebBrowser->navigateTo(login_uri.asString(), "text/html");
+            LL_DEBUGS("AppInit") << "loading:    " << target_url << LL_ENDL;
+            sInstance->mWebBrowser->navigateTo(target_url, "text/html");
         }
     }
     else

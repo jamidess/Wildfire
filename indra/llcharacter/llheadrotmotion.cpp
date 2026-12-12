@@ -36,6 +36,10 @@
 #include "v3dmath.h"
 #include "llcriticaldamp.h"
 
+extern bool firedodoIsInParallelAnimWorkerScope() noexcept;
+extern void firedodoDeferCharacterVisualParamWeight(LLCharacter* character, const char* param_name, F32 weight);
+extern void firedodoDeferCharacterVisualParamUpdate(LLCharacter* character);
+
 //-----------------------------------------------------------------------------
 // Constants
 //-----------------------------------------------------------------------------
@@ -180,8 +184,9 @@ bool LLHeadRotMotion::onUpdate(F32 time, U8* joint_mask)
     LLQuaternion    currentRootRotWorld = mRootJoint->getWorldRotation();
     LLQuaternion    currentInvRootRotWorld = ~currentRootRotWorld;
 
-    F32 head_slerp_amt = LLSmoothInterpolation::getInterpolant(HEAD_LOOKAT_LAG_HALF_LIFE);
-    F32 torso_slerp_amt = LLSmoothInterpolation::getInterpolant(TORSO_LOOKAT_LAG_HALF_LIFE);
+    const bool use_interp_cache = !firedodoIsInParallelAnimWorkerScope();
+    F32 head_slerp_amt = LLSmoothInterpolation::getInterpolant(HEAD_LOOKAT_LAG_HALF_LIFE, use_interp_cache);
+    F32 torso_slerp_amt = LLSmoothInterpolation::getInterpolant(TORSO_LOOKAT_LAG_HALF_LIFE, use_interp_cache);
 
     LLVector3* targetPos = (LLVector3*)mCharacter->getAnimationData("LookAtPoint");
 
@@ -495,6 +500,7 @@ bool LLEyeMotion::onUpdate(F32 time, U8* joint_mask)
     }
 
     // do blinking
+    const bool defer_blink_visual_params = firedodoIsInParallelAnimWorkerScope();
     if (!mEyesClosed && mEyeBlinkTimer.getElapsedTimeF32() >= mEyeBlinkTime)
     {
         F32 leftEyeBlinkMorph = mEyeBlinkTimer.getElapsedTimeF32() - mEyeBlinkTime;
@@ -502,9 +508,18 @@ bool LLEyeMotion::onUpdate(F32 time, U8* joint_mask)
 
         leftEyeBlinkMorph = llclamp(leftEyeBlinkMorph / EYE_BLINK_SPEED, 0.f, 1.f);
         rightEyeBlinkMorph = llclamp(rightEyeBlinkMorph / EYE_BLINK_SPEED, 0.f, 1.f);
-        mCharacter->setVisualParamWeight("Blink_Left", leftEyeBlinkMorph);
-        mCharacter->setVisualParamWeight("Blink_Right", rightEyeBlinkMorph);
-        mCharacter->updateVisualParams();
+        if (defer_blink_visual_params)
+        {
+            firedodoDeferCharacterVisualParamWeight(mCharacter, "Blink_Left", leftEyeBlinkMorph);
+            firedodoDeferCharacterVisualParamWeight(mCharacter, "Blink_Right", rightEyeBlinkMorph);
+            firedodoDeferCharacterVisualParamUpdate(mCharacter);
+        }
+        else
+        {
+            mCharacter->setVisualParamWeight("Blink_Left", leftEyeBlinkMorph);
+            mCharacter->setVisualParamWeight("Blink_Right", rightEyeBlinkMorph);
+            mCharacter->updateVisualParams();
+        }
 
         if (rightEyeBlinkMorph == 1.f)
         {
@@ -522,9 +537,18 @@ bool LLEyeMotion::onUpdate(F32 time, U8* joint_mask)
 
             leftEyeBlinkMorph = 1.f - llclamp(leftEyeBlinkMorph / EYE_BLINK_SPEED, 0.f, 1.f);
             rightEyeBlinkMorph = 1.f - llclamp(rightEyeBlinkMorph / EYE_BLINK_SPEED, 0.f, 1.f);
-            mCharacter->setVisualParamWeight("Blink_Left", leftEyeBlinkMorph);
-            mCharacter->setVisualParamWeight("Blink_Right", rightEyeBlinkMorph);
-            mCharacter->updateVisualParams();
+            if (defer_blink_visual_params)
+            {
+                firedodoDeferCharacterVisualParamWeight(mCharacter, "Blink_Left", leftEyeBlinkMorph);
+                firedodoDeferCharacterVisualParamWeight(mCharacter, "Blink_Right", rightEyeBlinkMorph);
+                firedodoDeferCharacterVisualParamUpdate(mCharacter);
+            }
+            else
+            {
+                mCharacter->setVisualParamWeight("Blink_Left", leftEyeBlinkMorph);
+                mCharacter->setVisualParamWeight("Blink_Right", rightEyeBlinkMorph);
+                mCharacter->updateVisualParams();
+            }
 
             if (rightEyeBlinkMorph == 0.f)
             {

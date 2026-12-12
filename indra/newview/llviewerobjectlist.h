@@ -155,6 +155,8 @@ public:
     // Only accessed by markDead in LLViewerObject
     void cleanupReferences(LLViewerObject *objectp);
 
+    void refreshManualReflectionProbe(LLViewerObject* objectp);
+
     S32 findReferences(LLDrawable *drawablep) const; // Find references to drawable in all objects, and return value.
     std::vector<LLUUID> findMeshObjectsBySculptID(LLUUID target_sculpt_id);
 
@@ -212,6 +214,8 @@ protected:
 
     typedef std::vector<LLPointer<LLViewerObject> > vobj_list_t;
 
+    void appendObjectToList(LLViewerObject* objectp);
+
     vobj_list_t mObjects;
     std::vector<LLPointer<LLViewerObject> > mActiveObjects;
 
@@ -221,6 +225,7 @@ protected:
     // uuid_set_t   mDeadObjects;
     uuid_multiset_t   mDeadObjects;
     // </FS:Beq>
+    std::vector<LLViewerObject*> mDeadCleanupQueue;
 
     std::unordered_map<LLUUID, LLPointer<LLViewerObject> > mUUIDObjectMap;
 
@@ -326,7 +331,11 @@ inline void LLViewerObjectList::removeFromMap(LLViewerObject *objectp)
     std::vector<LLPointer<LLViewerObject> >::iterator iter = std::find(mMapObjects.begin(), mMapObjects.end(), objectp);
     if (iter != mMapObjects.end())
     {
-        mMapObjects.erase(iter);
+        if (iter + 1 != mMapObjects.end())
+        {
+            *iter = std::move(mMapObjects.back());
+        }
+        mMapObjects.pop_back();
     }
 }
 

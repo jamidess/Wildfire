@@ -643,8 +643,7 @@ void LLVOPartGroup::getGeometry(S32 idx,
     }
 
 
-    if (!(part.mFlags & LLPartData::LL_PART_EMISSIVE_MASK))
-    { //not fullbright, needs normal
+    { // Always initialize pooled MAP_NORMAL vertices, including fullbright/emissive particles
         LLVector3 normal = -LLViewerCamera::getInstance()->getXAxis();
         *normalsp++   = normal;
         *normalsp++   = normal;
@@ -819,7 +818,7 @@ void LLParticlePartition::getGeometry(LLSpatialGroup* group)
     S32 geom_idx = 0;
     S32 indices_idx = 0;
 
-    LLSpatialGroup::drawmap_elem_t& draw_vec = group->mDrawMap[mRenderPass];
+    LLSpatialGroup::drawmap_elem_t& draw_vec = group->getOrCreateDrawMapEntry(mRenderPass);
 
     for (std::vector<LLFace*>::iterator i = mFaceList.begin(); i != mFaceList.end(); ++i)
     {

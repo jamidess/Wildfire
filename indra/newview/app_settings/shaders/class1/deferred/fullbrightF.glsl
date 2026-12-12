@@ -93,6 +93,10 @@ void main()
 
 #endif
 
+#else
+#ifndef IS_ALPHA
+    color.a = 1.0;
+#endif
 #endif
 
     frag_color = max(color, vec4(0));

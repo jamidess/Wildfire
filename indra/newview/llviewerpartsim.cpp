@@ -42,6 +42,7 @@
 #include "llspatialpartition.h"
 #include "llvoavatarself.h"
 #include "llvovolume.h"
+extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
 
 const F32 PART_SIM_BOX_SIDE = 16.f;
 
@@ -57,6 +58,14 @@ F32 LLViewerPartSim::sParticleBurstRate = 0.5f;
 const S32 LLViewerPartSim::MAX_PART_COUNT = 8192;
 const F32 LLViewerPartSim::PART_THROTTLE_THRESHOLD = 0.9f;
 const F32 LLViewerPartSim::PART_ADAPT_RATE_MULT = 2.0f;
+
+namespace
+{
+constexpr F32 kAvatarCloudMinBurstRateFloor = 0.25f;
+constexpr F32 kAvatarCloudSourceEmitFloor = 0.35f;
+static bool sUpdatingAvatarCloudSource = false;
+static S32 sActiveAvatarCloudSources = 0;
+}
 
 //static
 const F32 LLViewerPartSim::PART_THROTTLE_RESCALE = PART_THROTTLE_THRESHOLD / (1.0f-PART_THROTTLE_THRESHOLD);
@@ -588,7 +597,14 @@ bool LLViewerPartSim::shouldAddPart()
         return false;
     }
 
-    if ( sParticleCount > PART_THROTTLE_THRESHOLD*sMaxParticleCount)
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    const S32 cloud_part_cap = firedodoIsNativeD3D12ZeroGlModeActive()
+        ? llmin(MAX_PART_COUNT, 512)
+        : llmin(MAX_PART_COUNT, llmax(sMaxParticleCount, 4096));
+    const bool bypass_for_avatar_cloud =
+        sUpdatingAvatarCloudSource &&
+        (sParticleCount < cloud_part_cap);
+    if (!bypass_for_avatar_cloud && sParticleCount > PART_THROTTLE_THRESHOLD*sMaxParticleCount)
     {
         F32 frac = (F32)sParticleCount/(F32)sMaxParticleCount;
         frac -= PART_THROTTLE_THRESHOLD;
@@ -745,6 +761,7 @@ void LLViewerPartSim::updateSimulation()
         deldir = -1;
     }
 
+    S32 active_avatar_clouds = 0;
     S32 num_updates = 0;
     for (i = start; num_updates < count;)
     {
@@ -761,6 +778,8 @@ void LLViewerPartSim::updateSimulation()
         {
             bool upd = true;
             LLViewerObject* vobj = mViewerPartSources[i]->mSourceObjectp;
+            const bool is_avatar_cloud =
+                vobj && vobj->isAvatar() && !static_cast<LLVOAvatar*>(vobj)->isFullyLoaded();
 
             if (vobj && vobj->isAvatar() && ((LLVOAvatar*)vobj)->isInMuteList())
             {
@@ -788,7 +807,43 @@ void LLViewerPartSim::updateSimulation()
 
             if (upd)
             {
-                mViewerPartSources[i]->update(dt);
+                extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+                if (is_avatar_cloud && sParticleCount < MAX_PART_COUNT)
+                {
+                    ++active_avatar_clouds;
+                    const bool zero_gl_clouds = firedodoIsNativeD3D12ZeroGlModeActive();
+                    const bool is_self_cloud = (vobj->asAvatar() && vobj->asAvatar()->isSelf());
+                    bool allow_cloud_emit = true;
+                    if (zero_gl_clouds && !is_self_cloud)
+                    {
+                        U32 cloud_cadence = (sActiveAvatarCloudSources > 12) ? 6u
+                                          : ((sActiveAvatarCloudSources > 4) ? 3u : 2u);
+                        if (LLViewerCamera::getInstance())
+                        {
+                            const F32 dist_sq =
+                                (vobj->getRenderPosition() - LLViewerCamera::getInstance()->getOrigin()).lengthSquared();
+                            if (dist_sq > 4096.0f)
+                            {
+                                cloud_cadence = 12u;
+                            }
+                        }
+                        allow_cloud_emit =
+                            (((LLDrawable::getCurrentFrame() + static_cast<U32>(i)) % cloud_cadence) == 0u);
+                    }
+                    if (allow_cloud_emit)
+                    {
+                        const F32 saved_burst_rate = sParticleBurstRate;
+                        sParticleBurstRate = llmax(sParticleBurstRate, kAvatarCloudSourceEmitFloor);
+                        sUpdatingAvatarCloudSource = true;
+                        mViewerPartSources[i]->update(dt);
+                        sUpdatingAvatarCloudSource = false;
+                        sParticleBurstRate = saved_burst_rate;
+                    }
+                }
+                else
+                {
+                    mViewerPartSources[i]->update(dt);
+                }
             }
         }
 
@@ -804,7 +859,9 @@ void LLViewerPartSim::updateSimulation()
         }
         num_updates++;
     }
+    sActiveAvatarCloudSources = active_avatar_clouds;
 
+    const bool zero_gl_part_lod = firedodoIsNativeD3D12ZeroGlModeActive();
     count = (S32) mViewerPartGroups.size();
     for (i = 0; i < count; i++)
     {
@@ -814,9 +871,20 @@ void LLViewerPartSim::updateSimulation()
         if (vobj && !vobj->isDead() && vobj->mDrawable && !vobj->mDrawable->isDead())
         {
             LLSpatialGroup* group = vobj->mDrawable->getSpatialGroup();
-            if (group && !group->isVisible()) // && !group->isState(LLSpatialGroup::OBJECT_DIRTY))
+            if (group && !group->isVisible() && !group->isRecentlyVisible()) // && !group->isState(LLSpatialGroup::OBJECT_DIRTY))
             {
                 visirate = 8;
+            }
+            else if (zero_gl_part_lod && group && !group->isHUDGroup())
+            {
+                if (group->mDistance > 48.f)
+                {
+                    visirate = 4;
+                }
+                else if (group->mDistance > 24.f)
+                {
+                    visirate = 2;
+                }
             }
         }
 
@@ -894,6 +962,11 @@ void LLViewerPartSim::updatePartBurstRate()
         {
             sParticleBurstRate += 0.00125f ;
         }
+    }
+
+    if (sActiveAvatarCloudSources > 0 && sParticleCount < MAX_PART_COUNT)
+    {
+        sParticleBurstRate = llmax(sParticleBurstRate, kAvatarCloudMinBurstRateFloor);
     }
 }
 

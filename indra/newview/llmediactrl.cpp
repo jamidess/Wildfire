@@ -48,6 +48,12 @@
 #include "llviewermenu.h"
 #include "llviewermenufile.h" // LLFilePickerThread
 
+#if LL_WINDOWS
+#include "llrendertarget.h"
+#include "llstartup.h"
+#include "llthread.h"
+#endif
+
 // <FS:Zi> IME - International input compositing, i.e. for Japanese / Chinese text input
 #if LL_SDL2
 #include "llwindow.h"
@@ -166,7 +172,7 @@ LLMediaCtrl::~LLMediaCtrl()
     if (mMediaSource)
     {
         mMediaSource->remObserver( this );
-        mMediaSource = NULL;
+        unloadMediaSource();
     }
 }
 
@@ -788,6 +794,9 @@ bool LLMediaCtrl::ensureMediaSourceExists()
         if ( mMediaSource )
         {
             mMediaSource->setUsedInUI(true);
+#if LL_WINDOWS
+            mMediaSource->setLoginMediaGlOnDemand(false);
+#endif
             mMediaSource->setHomeURL(mHomePageUrl, mHomePageMimeType);
             mMediaSource->setTarget(mTarget);
             mMediaSource->setVisible( isInVisibleChain() );
@@ -822,6 +831,10 @@ bool LLMediaCtrl::ensureMediaSourceExists()
 //
 void LLMediaCtrl::unloadMediaSource()
 {
+#if LL_WINDOWS
+    mLoginMediaRefreshPending = nullptr;
+    if (mMediaSource) mMediaSource->setLoginMediaGlOnDemand(false);
+#endif
     mMediaSource = NULL;
 }
 
@@ -845,6 +858,10 @@ void LLMediaCtrl::draw()
         mUpdateScrolls = false;
         return;
     }
+
+#if LL_WINDOWS
+    mLoginMediaRefreshPending = nullptr;
+#endif
 
     // NOTE: optimization needed here - probably only need to do this once
     // unless tearoffs change the parent which they probably do.
@@ -870,10 +887,7 @@ void LLMediaCtrl::draw()
         if(media_plugin && (media_plugin->textureValid()))
         {
             media_texture = LLViewerTextureManager::findMediaTexture(mMediaTextureID);
-            if(media_texture)
-            {
-                draw_media = true;
-            }
+            draw_media = (media_texture != NULL);
         }
     }
 
@@ -891,66 +905,70 @@ void LLMediaCtrl::draw()
                 mUpdateScrolls = true;
             }
 
-            // scale texture to fit the space using texture coords
-            gGL.getTexUnit(0)->bind(media_texture);
-            LLColor4 media_color = LLColor4::white % alpha;
-            gGL.color4fv( media_color.mV );
-            F32 max_u = ( F32 )media_plugin->getWidth() / ( F32 )media_plugin->getTextureWidth();
-            F32 max_v = ( F32 )media_plugin->getHeight() / ( F32 )media_plugin->getTextureHeight();
-
             S32 x_offset, y_offset, width, height;
             calcOffsetsAndSize(&x_offset, &y_offset, &width, &height);
 
-            // draw the browser
-            gGL.begin(LLRender::TRIANGLES);
-            if (! media_plugin->getTextureCoordsOpenGL())
+            if (media_texture)
             {
-                // render using web browser reported width and height, instead of trying to invert GL scale
-                gGL.texCoord2f( max_u, 0.f );
-                gGL.vertex2i( x_offset + width, y_offset + height );
+                // scale texture to fit the space using texture coords
+                gGL.getTexUnit(0)->bind(media_texture);
+                LLColor4 media_color = LLColor4::white % alpha;
+                gGL.color4fv( media_color.mV );
+                F32 max_u = ( F32 )media_plugin->getWidth() / ( F32 )media_plugin->getTextureWidth();
+                F32 max_v = ( F32 )media_plugin->getHeight() / ( F32 )media_plugin->getTextureHeight();
 
-                gGL.texCoord2f( 0.f, 0.f );
-                gGL.vertex2i( x_offset, y_offset + height );
+                // draw the browser
+                gGL.begin(LLRender::TRIANGLES);
+                if (! media_plugin->getTextureCoordsOpenGL())
+                {
+                    // render using web browser reported width and height, instead of trying to invert GL scale
+                    gGL.texCoord2f( max_u, 0.f );
+                    gGL.vertex2i( x_offset + width, y_offset + height );
 
-                gGL.texCoord2f( 0.f, max_v );
-                gGL.vertex2i( x_offset, y_offset );
+                    gGL.texCoord2f( 0.f, 0.f );
+                    gGL.vertex2i( x_offset, y_offset + height );
 
-                gGL.texCoord2f(max_u, 0.f);
-                gGL.vertex2i(x_offset + width, y_offset + height);
+                    gGL.texCoord2f( 0.f, max_v );
+                    gGL.vertex2i( x_offset, y_offset );
 
-                gGL.texCoord2f(0.f, max_v);
-                gGL.vertex2i(x_offset, y_offset);
+                    gGL.texCoord2f(max_u, 0.f);
+                    gGL.vertex2i(x_offset + width, y_offset + height);
 
-                gGL.texCoord2f( max_u, max_v );
-                gGL.vertex2i( x_offset + width, y_offset );
+                    gGL.texCoord2f(0.f, max_v);
+                    gGL.vertex2i(x_offset, y_offset);
+
+                    gGL.texCoord2f( max_u, max_v );
+                    gGL.vertex2i( x_offset + width, y_offset );
+                }
+                else
+                {
+                    // render using web browser reported width and height, instead of trying to invert GL scale
+                    gGL.texCoord2f( max_u, max_v );
+                    gGL.vertex2i( x_offset + width, y_offset + height );
+
+                    gGL.texCoord2f( 0.f, max_v );
+                    gGL.vertex2i( x_offset, y_offset + height );
+
+                    gGL.texCoord2f( 0.f, 0.f );
+                    gGL.vertex2i( x_offset, y_offset );
+
+                    gGL.texCoord2f(max_u, max_v);
+                    gGL.vertex2i(x_offset + width, y_offset + height);
+
+                    gGL.texCoord2f(0.f, 0.f);
+                    gGL.vertex2i(x_offset, y_offset);
+
+                    gGL.texCoord2f( max_u, 0.f );
+                    gGL.vertex2i( x_offset + width, y_offset );
+                }
+                gGL.end();
             }
-            else
-            {
-                // render using web browser reported width and height, instead of trying to invert GL scale
-                gGL.texCoord2f( max_u, max_v );
-                gGL.vertex2i( x_offset + width, y_offset + height );
-
-                gGL.texCoord2f( 0.f, max_v );
-                gGL.vertex2i( x_offset, y_offset + height );
-
-                gGL.texCoord2f( 0.f, 0.f );
-                gGL.vertex2i( x_offset, y_offset );
-
-                gGL.texCoord2f(max_u, max_v);
-                gGL.vertex2i(x_offset + width, y_offset + height);
-
-                gGL.texCoord2f(0.f, 0.f);
-                gGL.vertex2i(x_offset, y_offset);
-
-                gGL.texCoord2f( max_u, 0.f );
-                gGL.vertex2i( x_offset + width, y_offset );
-            }
-            gGL.end();
+            draw_media = (media_texture != NULL);
         }
         gGL.popUIMatrix();
 
     }
-    else
+    if (!draw_media)
     {
         // Setting these will make LLPanel::draw draw the opaque background color.
         setBackgroundVisible(true);

@@ -38,6 +38,283 @@
 #include "hbxxh.h"
 #include "glm/gtc/type_ptr.hpp"
 
+#include <atomic>
+#include <cstring>
+#include <new>
+
+extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+extern bool firedodoTryDirectNativeUiFlush(
+    U32 mode,
+    U32 attributeMask,
+    U32 count,
+    const LLVector4a* vertices,
+    const LLVector2* texcoords,
+    const LLColor4U* colors) noexcept;
+
+namespace
+{
+struct FiredodoNativeTexUnitSidecar
+{
+    std::atomic<const LLTexture*> ownerTexture{nullptr};
+    std::atomic<const LLImageGL*> ownerImageGL{nullptr};
+    std::atomic<const LLRenderTarget*> ownerRenderTarget{nullptr};
+    std::atomic<U32> texName{0u};
+    std::atomic<bool> bindDepth{false};
+    std::atomic<bool> pending{false};
+    std::atomic<bool> explicitAddressOverride{false};
+    std::atomic<bool> explicitFilterOverride{false};
+    std::atomic<bool> hasMipMaps{false};
+    std::atomic<S32> addressMode{static_cast<S32>(LLTexUnit::TAM_WRAP)};
+    std::atomic<S32> filterOption{static_cast<S32>(LLTexUnit::TFO_BILINEAR)};
+
+    void reset() noexcept
+    {
+        ownerTexture.store(nullptr, std::memory_order_release);
+        ownerImageGL.store(nullptr, std::memory_order_release);
+        ownerRenderTarget.store(nullptr, std::memory_order_release);
+        texName.store(0u, std::memory_order_release);
+        bindDepth.store(false, std::memory_order_release);
+        pending.store(false, std::memory_order_release);
+        explicitAddressOverride.store(false, std::memory_order_release);
+        explicitFilterOverride.store(false, std::memory_order_release);
+        hasMipMaps.store(false, std::memory_order_release);
+        addressMode.store(static_cast<S32>(LLTexUnit::TAM_WRAP), std::memory_order_release);
+        filterOption.store(static_cast<S32>(LLTexUnit::TFO_BILINEAR), std::memory_order_release);
+    }
+};
+
+struct FiredodoTexUnitBank
+{
+    std::array<FiredodoNativeTexUnitSidecar, LL_NUM_TEXTURE_LAYERS> units{};
+    FiredodoTexUnitBank* next = nullptr;
+};
+
+static FiredodoTexUnitBank sFiredodoFallbackBank{};
+static std::atomic<bool> sFiredodoFallbackClaimed{false};
+static std::atomic<FiredodoTexUnitBank*> sFiredodoBankHead{&sFiredodoFallbackBank};
+
+std::array<FiredodoNativeTexUnitSidecar, LL_NUM_TEXTURE_LAYERS>& getLocalFiredodoTexUnits() noexcept
+{
+    thread_local FiredodoTexUnitBank* tBank = nullptr;
+    if (!tBank)
+    {
+        if (!sFiredodoFallbackClaimed.exchange(true, std::memory_order_acq_rel))
+        {
+            tBank = &sFiredodoFallbackBank;
+        }
+        else
+        {
+            auto* fresh = new (std::nothrow) FiredodoTexUnitBank();
+            if (fresh)
+            {
+                FiredodoTexUnitBank* expected = sFiredodoBankHead.load(std::memory_order_acquire);
+                do
+                {
+                    fresh->next = expected;
+                }
+                while (!sFiredodoBankHead.compare_exchange_weak(
+                    expected, fresh, std::memory_order_release, std::memory_order_acquire));
+                tBank = fresh;
+            }
+            else
+            {
+                tBank = &sFiredodoFallbackBank;
+            }
+        }
+    }
+    return tBank->units;
+}
+
+thread_local glm::mat4 sFiredodoTexture0Matrix = glm::identity<glm::mat4>();
+thread_local U8 sFiredodoColorWriteMask = 0x0Fu;
+thread_local std::array<U8, 4> sFiredodoBlendFactors{
+    static_cast<U8>(LLRender::BF_SOURCE_ALPHA),
+    static_cast<U8>(LLRender::BF_ONE_MINUS_SOURCE_ALPHA),
+    static_cast<U8>(LLRender::BF_SOURCE_ALPHA),
+    static_cast<U8>(LLRender::BF_ONE_MINUS_SOURCE_ALPHA)};
+
+using FiredodoMaterializeSyntheticImageGLFn = bool (*)(LLImageGL* image) noexcept;
+}
+
+void firedodoScrubNativeTexUnitOwnerTexture(const LLTexture* tex) noexcept
+{
+    if (!tex) return;
+    for (FiredodoTexUnitBank* bank = sFiredodoBankHead.load(std::memory_order_acquire);
+         bank != nullptr;
+         bank = bank->next)
+    {
+        for (auto& u : bank->units)
+        {
+            if (u.ownerTexture.load(std::memory_order_acquire) == tex)
+            {
+                u.reset();
+            }
+        }
+    }
+}
+
+void firedodoScrubNativeTexUnitOwnerImageGL(const LLImageGL* img, U32 retiredTexName) noexcept
+{
+    if (!img && retiredTexName == 0u) return;
+    for (FiredodoTexUnitBank* bank = sFiredodoBankHead.load(std::memory_order_acquire);
+         bank != nullptr;
+         bank = bank->next)
+    {
+        for (auto& u : bank->units)
+        {
+            const bool matchImg = (img != nullptr) && (u.ownerImageGL.load(std::memory_order_acquire) == img);
+            const bool matchName = (retiredTexName != 0u) &&
+                (u.texName.load(std::memory_order_acquire) == retiredTexName) &&
+                (u.ownerRenderTarget.load(std::memory_order_acquire) == nullptr);
+            if (matchImg || matchName)
+            {
+                u.ownerImageGL.store(nullptr, std::memory_order_release);
+                u.texName.store(0u, std::memory_order_release);
+                if (u.ownerTexture.load(std::memory_order_acquire) != nullptr)
+                {
+                    u.pending.store(true, std::memory_order_release);
+                }
+                else
+                {
+                    u.reset();
+                }
+            }
+        }
+    }
+}
+
+void firedodoScrubNativeTexUnitOwnerRenderTarget(const LLRenderTarget* rt) noexcept
+{
+    if (!rt) return;
+    for (FiredodoTexUnitBank* bank = sFiredodoBankHead.load(std::memory_order_acquire);
+         bank != nullptr;
+         bank = bank->next)
+    {
+        for (auto& u : bank->units)
+        {
+            if (u.ownerRenderTarget.load(std::memory_order_acquire) == rt)
+            {
+                u.reset();
+            }
+        }
+    }
+}
+
+void firedodoRegisterNativeD3D12MaterializeTextureHook(
+    FiredodoMaterializeSyntheticImageGLFn materializeFn) noexcept
+{
+    (void)materializeFn;
+}
+
+void firedodoResetNativeUiRenderStateForTest() noexcept
+{
+    for (auto& u : getLocalFiredodoTexUnits())
+    {
+        u.reset();
+    }
+    sFiredodoTexture0Matrix = glm::identity<glm::mat4>();
+    sFiredodoColorWriteMask = 0x0Fu;
+    sFiredodoBlendFactors = {
+        static_cast<U8>(LLRender::BF_SOURCE_ALPHA),
+        static_cast<U8>(LLRender::BF_ONE_MINUS_SOURCE_ALPHA),
+        static_cast<U8>(LLRender::BF_SOURCE_ALPHA),
+        static_cast<U8>(LLRender::BF_ONE_MINUS_SOURCE_ALPHA)};
+}
+
+void firedodoQueryNativeUiRenderState(
+    F32 (&outMvp)[16],
+    F32 (&outModelView)[16],
+    F32 (&outTexture0)[16],
+    U8& outBlendColorSrc,
+    U8& outBlendColorDst,
+    U8& outBlendAlphaSrc,
+    U8& outBlendAlphaDst,
+    U8& outColorWriteMask,
+    bool& outTex0Pending,
+    bool& outTex0BindDepth,
+    bool& outTex0ExplicitAddress,
+    bool& outTex0ExplicitFilter,
+    bool& outTex0HasMipMaps,
+    S32& outTex0AddressMode,
+    S32& outTex0FilterOption,
+    U32& outTex0Name,
+    const LLTexture*& outTex0OwnerTexture,
+    const LLImageGL*& outTex0OwnerImageGL,
+    const LLRenderTarget*& outTex0OwnerRenderTarget) noexcept
+{
+    const glm::mat4& mv = gGL.getModelviewMatrix();
+    const glm::mat4& proj = gGL.getProjectionMatrix();
+    const glm::mat4 mvp = proj * mv;
+    std::memcpy(outMvp, glm::value_ptr(mvp), sizeof(outMvp));
+    std::memcpy(outModelView, glm::value_ptr(mv), sizeof(outModelView));
+    std::memcpy(outTexture0, glm::value_ptr(sFiredodoTexture0Matrix), sizeof(outTexture0));
+
+    outBlendColorSrc = sFiredodoBlendFactors[0];
+    outBlendColorDst = sFiredodoBlendFactors[1];
+    outBlendAlphaSrc = sFiredodoBlendFactors[2];
+    outBlendAlphaDst = sFiredodoBlendFactors[3];
+    outColorWriteMask = sFiredodoColorWriteMask;
+
+    const FiredodoNativeTexUnitSidecar& u0 = getLocalFiredodoTexUnits()[0];
+    outTex0Pending = u0.pending.load(std::memory_order_acquire);
+    outTex0BindDepth = u0.bindDepth.load(std::memory_order_acquire);
+    outTex0ExplicitAddress = u0.explicitAddressOverride.load(std::memory_order_acquire);
+    outTex0ExplicitFilter = u0.explicitFilterOverride.load(std::memory_order_acquire);
+    outTex0HasMipMaps = u0.hasMipMaps.load(std::memory_order_acquire);
+    outTex0AddressMode = u0.addressMode.load(std::memory_order_acquire);
+    outTex0FilterOption = u0.filterOption.load(std::memory_order_acquire);
+    outTex0Name = u0.texName.load(std::memory_order_acquire);
+    outTex0OwnerTexture = u0.ownerTexture.load(std::memory_order_acquire);
+    outTex0OwnerImageGL = u0.ownerImageGL.load(std::memory_order_acquire);
+    outTex0OwnerRenderTarget = u0.ownerRenderTarget.load(std::memory_order_acquire);
+}
+
+void firedodoQueryNativeUiTexUnitSlot(
+    U32 unitIndex,
+    bool& outPending,
+    bool& outBindDepth,
+    bool& outExplicitAddress,
+    bool& outExplicitFilter,
+    bool& outHasMipMaps,
+    S32& outAddressMode,
+    S32& outFilterOption,
+    U32& outTexName,
+    const LLTexture*& outOwnerTexture,
+    const LLImageGL*& outOwnerImageGL,
+    const LLRenderTarget*& outOwnerRenderTarget) noexcept
+{
+    auto& units = getLocalFiredodoTexUnits();
+    if (static_cast<size_t>(unitIndex) >= units.size())
+    {
+        outPending = false;
+        outBindDepth = false;
+        outExplicitAddress = false;
+        outExplicitFilter = false;
+        outHasMipMaps = false;
+        outAddressMode = static_cast<S32>(LLTexUnit::TAM_WRAP);
+        outFilterOption = static_cast<S32>(LLTexUnit::TFO_BILINEAR);
+        outTexName = 0u;
+        outOwnerTexture = nullptr;
+        outOwnerImageGL = nullptr;
+        outOwnerRenderTarget = nullptr;
+        return;
+    }
+
+    const FiredodoNativeTexUnitSidecar& u = units[static_cast<size_t>(unitIndex)];
+    outPending = u.pending.load(std::memory_order_acquire);
+    outBindDepth = u.bindDepth.load(std::memory_order_acquire);
+    outExplicitAddress = u.explicitAddressOverride.load(std::memory_order_acquire);
+    outExplicitFilter = u.explicitFilterOverride.load(std::memory_order_acquire);
+    outHasMipMaps = u.hasMipMaps.load(std::memory_order_acquire);
+    outAddressMode = u.addressMode.load(std::memory_order_acquire);
+    outFilterOption = u.filterOption.load(std::memory_order_acquire);
+    outTexName = u.texName.load(std::memory_order_acquire);
+    outOwnerTexture = u.ownerTexture.load(std::memory_order_acquire);
+    outOwnerImageGL = u.ownerImageGL.load(std::memory_order_acquire);
+    outOwnerRenderTarget = u.ownerRenderTarget.load(std::memory_order_acquire);
+}
+
 #if LL_WINDOWS
 extern void APIENTRY gl_debug_callback(GLenum source,
                                 GLenum type,
@@ -56,10 +333,6 @@ F32 gGLModelView[16];
 F32 gGLLastModelView[16];
 F32 gGLLastProjection[16];
 F32 gGLProjection[16];
-
-// transform from last frame's camera space to this frame's camera space (and inverse)
-glm::mat4 gGLDeltaModelView;
-glm::mat4 gGLInverseDeltaModelView;
 
 S32 gGLViewport[4];
 
@@ -133,21 +406,7 @@ U32 LLTexUnit::getInternalType(eTextureType type)
 
 void LLTexUnit::refreshState(void)
 {
-    // We set dirty to true so that the tex unit knows to ignore caching
-    // and we reset the cached tex unit state
-
     gGL.flush();
-
-    glActiveTexture(GL_TEXTURE0 + mIndex);
-
-    if (mCurrTexType != TT_NONE)
-    {
-        glBindTexture(sGLTextureType[mCurrTexType], mCurrTexture);
-    }
-    else
-    {
-        glBindTexture(GL_TEXTURE_2D, 0);
-    }
 }
 
 void LLTexUnit::activate(void)
@@ -157,7 +416,6 @@ void LLTexUnit::activate(void)
     if ((S32)gGL.mCurrTextureUnitIndex != mIndex || gGL.mDirty)
     {
         gGL.flush();
-        glActiveTexture(GL_TEXTURE0 + mIndex);
         gGL.mCurrTextureUnitIndex = mIndex;
     }
 }
@@ -192,144 +450,197 @@ void LLTexUnit::disable(void)
 
 void LLTexUnit::bindFast(LLTexture* texture)
 {
-    LLImageGL* gl_tex = texture->getGLTexture();
-    texture->setActive();
-    glActiveTexture(GL_TEXTURE0 + mIndex);
-    gGL.mCurrTextureUnitIndex = mIndex;
-    mCurrTexture = gl_tex->getTexName();
-    mCurrTexType = gl_tex->getTarget();
-    if (!mCurrTexture)
+    if (mIndex < 0)
     {
-        LL_PROFILE_ZONE_NAMED_CATEGORY_PIPELINE("MISSING TEXTURE");
-        //if deleted, will re-generate it immediately
+        return;
+    }
+    LLImageGL* gl_tex = texture ? texture->getGLTexture() : nullptr;
+    if (!texture || !gl_tex)
+    {
+        if (texture)
+        {
+            texture->forceImmediateUpdate();
+            gl_tex = texture->getGLTexture();
+        }
+        if (!texture || !gl_tex)
+        {
+            gGL.mCurrTextureUnitIndex = mIndex;
+            mCurrTexture = 0u;
+            if (auto& units = getLocalFiredodoTexUnits(); static_cast<size_t>(mIndex) < units.size())
+            {
+                auto& u = units[static_cast<size_t>(mIndex)];
+                u.reset();
+                u.ownerTexture.store(texture, std::memory_order_release);
+                u.pending.store(true, std::memory_order_release);
+            }
+            return;
+        }
+    }
+    gGL.mCurrTextureUnitIndex = mIndex;
+    U32 texName = static_cast<U32>(gl_tex->getTexName());
+    if (texName == 0u)
+    {
         texture->forceImmediateUpdate();
         gl_tex->forceUpdateBindStats();
-        texture->bindDefaultImage(mIndex);
+        gl_tex = texture->getGLTexture();
+        texName = gl_tex ? static_cast<U32>(gl_tex->getTexName()) : 0u;
     }
-    glBindTexture(sGLTextureType[gl_tex->getTarget()], mCurrTexture);
-    mHasMipMaps = gl_tex->mHasMipMaps;
-    if (gl_tex->mTexOptionsDirty)
+    else
+    {
+        texture->setActive();
+    }
+    mCurrTexture = texName;
+    mCurrTexType = gl_tex ? gl_tex->getTarget() : TT_TEXTURE;
+    mHasMipMaps = gl_tex ? gl_tex->mHasMipMaps : false;
+    if (gl_tex)
     {
         gl_tex->mTexOptionsDirty = false;
-        setTextureAddressModeFast(gl_tex->mAddressMode, gl_tex->getTarget());
-        setTextureFilteringOptionFast(gl_tex->mFilterOption, gl_tex->getTarget());
+    }
+    if (auto& units = getLocalFiredodoTexUnits(); static_cast<size_t>(mIndex) < units.size())
+    {
+        auto& u = units[static_cast<size_t>(mIndex)];
+        u.ownerTexture.store(texture, std::memory_order_release);
+        u.ownerImageGL.store(gl_tex, std::memory_order_release);
+        u.ownerRenderTarget.store(nullptr, std::memory_order_release);
+        u.texName.store(texName, std::memory_order_release);
+        u.bindDepth.store(false, std::memory_order_release);
+        u.pending.store(texName == 0u, std::memory_order_release);
+        u.explicitAddressOverride.store(false, std::memory_order_release);
+        u.explicitFilterOverride.store(false, std::memory_order_release);
+        u.hasMipMaps.store(mHasMipMaps, std::memory_order_release);
+        u.addressMode.store(gl_tex ? static_cast<S32>(gl_tex->mAddressMode) : static_cast<S32>(TAM_WRAP), std::memory_order_release);
+        u.filterOption.store(gl_tex ? static_cast<S32>(gl_tex->mFilterOption) : static_cast<S32>(TFO_BILINEAR), std::memory_order_release);
     }
 }
 
 bool LLTexUnit::bind(LLTexture* texture, bool for_rendering, bool forceBind)
 {
+    (void)for_rendering;
+    (void)forceBind;
     LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
-    stop_glerror();
-    if (mIndex >= 0)
+    if (mIndex < 0)
     {
-        gGL.flush();
-
-        LLImageGL* gl_tex = NULL ;
-
-        if (texture != NULL && (gl_tex = texture->getGLTexture()))
-        {
-            if (gl_tex->getTexName()) //if texture exists
-            {
-                //in audit, replace the selected texture by the default one.
-                if ((mCurrTexture != gl_tex->getTexName()) || forceBind)
-                {
-                    activate();
-                    enable(gl_tex->getTarget());
-                    mCurrTexture = gl_tex->getTexName();
-                    glBindTexture(sGLTextureType[gl_tex->getTarget()], mCurrTexture);
-                    if(gl_tex->updateBindStats())
-                    {
-                        texture->setActive() ;
-                        texture->updateBindStatsForTester() ;
-                    }
-                    mHasMipMaps = gl_tex->mHasMipMaps;
-                    if (gl_tex->mTexOptionsDirty)
-                    {
-                        gl_tex->mTexOptionsDirty = false;
-                        setTextureAddressMode(gl_tex->mAddressMode);
-                        setTextureFilteringOption(gl_tex->mFilterOption);
-                    }
-                }
-            }
-            else
-            {
-                //if deleted, will re-generate it immediately
-                texture->forceImmediateUpdate() ;
-
-                gl_tex->forceUpdateBindStats() ;
-                return texture->bindDefaultImage(mIndex);
-            }
-        }
-        else
-        {
-            if (texture)
-            {
-                LL_DEBUGS() << "NULL LLTexUnit::bind GL image" << LL_ENDL;
-            }
-            else
-            {
-                LL_DEBUGS() << "NULL LLTexUnit::bind texture" << LL_ENDL;
-            }
-            return false;
-        }
-    }
-    else
-    { // mIndex < 0
         return false;
     }
 
-    return true;
+    gGL.flush();
+
+    LLImageGL* gl_tex = texture ? texture->getGLTexture() : nullptr;
+    if (texture != nullptr && gl_tex != nullptr)
+    {
+        U32 texName = static_cast<U32>(gl_tex->getTexName());
+        if (texName == 0u)
+        {
+            texture->forceImmediateUpdate();
+            gl_tex->forceUpdateBindStats();
+            gl_tex = texture->getGLTexture();
+            texName = gl_tex ? static_cast<U32>(gl_tex->getTexName()) : 0u;
+        }
+        gGL.mCurrTextureUnitIndex = mIndex;
+        mCurrTexType = gl_tex ? gl_tex->getTarget() : TT_TEXTURE;
+        mCurrTexture = texName;
+        mHasMipMaps = gl_tex ? gl_tex->mHasMipMaps : false;
+        if (texName != 0u && gl_tex)
+        {
+            if (gl_tex->updateBindStats())
+            {
+                texture->setActive();
+                texture->updateBindStatsForTester();
+            }
+            gl_tex->mTexOptionsDirty = false;
+        }
+        if (auto& units = getLocalFiredodoTexUnits(); static_cast<size_t>(mIndex) < units.size())
+        {
+            auto& u = units[static_cast<size_t>(mIndex)];
+            u.ownerTexture.store(texture, std::memory_order_release);
+            u.ownerImageGL.store(gl_tex, std::memory_order_release);
+            u.ownerRenderTarget.store(nullptr, std::memory_order_release);
+            u.texName.store(texName, std::memory_order_release);
+            u.bindDepth.store(false, std::memory_order_release);
+            u.pending.store(texName == 0u, std::memory_order_release);
+            u.explicitAddressOverride.store(false, std::memory_order_release);
+            u.explicitFilterOverride.store(false, std::memory_order_release);
+            u.hasMipMaps.store(mHasMipMaps, std::memory_order_release);
+            u.addressMode.store(gl_tex ? static_cast<S32>(gl_tex->mAddressMode) : static_cast<S32>(TAM_WRAP), std::memory_order_release);
+            u.filterOption.store(gl_tex ? static_cast<S32>(gl_tex->mFilterOption) : static_cast<S32>(TFO_BILINEAR), std::memory_order_release);
+        }
+        return texName != 0u;
+    }
+
+    if (texture)
+    {
+        texture->forceImmediateUpdate();
+    }
+    gGL.mCurrTextureUnitIndex = mIndex;
+    mCurrTexture = 0u;
+    if (auto& units = getLocalFiredodoTexUnits(); static_cast<size_t>(mIndex) < units.size())
+    {
+        auto& u = units[static_cast<size_t>(mIndex)];
+        u.reset();
+        u.ownerTexture.store(texture, std::memory_order_release);
+        u.pending.store(true, std::memory_order_release);
+    }
+    return false;
 }
 
 bool LLTexUnit::bind(LLImageGL* texture, bool for_rendering, bool forceBind, S32 usename)
 {
-    stop_glerror();
+    (void)for_rendering;
     if (mIndex < 0) return false;
 
-    U32 texname = usename ? usename : texture->getTexName();
-
-    if(!texture)
+    if (!texture)
     {
+        gGL.flush();
+        gGL.mCurrTextureUnitIndex = mIndex;
+        mCurrTexture = 0u;
+        if (auto& units = getLocalFiredodoTexUnits(); static_cast<size_t>(mIndex) < units.size())
+        {
+            auto& u = units[static_cast<size_t>(mIndex)];
+            u.reset();
+            u.pending.store(true, std::memory_order_release);
+        }
         LL_DEBUGS() << "NULL LLTexUnit::bind texture" << LL_ENDL;
         return false;
     }
 
-    if(!texname)
-    {
-        if(LLImageGL::sDefaultGLTexture && LLImageGL::sDefaultGLTexture->getTexName())
-        {
-            return bind(LLImageGL::sDefaultGLTexture) ;
-        }
-        stop_glerror();
-        return false ;
-    }
-
-    if ((mCurrTexture != texname) || forceBind)
+    U32 texname = usename ? static_cast<U32>(usename) : static_cast<U32>(texture->getTexName());
+    auto& units = getLocalFiredodoTexUnits();
+    const bool unitChanged =
+        (mCurrTexture != texname) ||
+        forceBind ||
+        (texname == 0u) ||
+        (static_cast<size_t>(mIndex) < units.size() &&
+         (units[static_cast<size_t>(mIndex)].pending.load(std::memory_order_acquire) ||
+          units[static_cast<size_t>(mIndex)].ownerImageGL.load(std::memory_order_acquire) != texture));
+    if (unitChanged)
     {
         gGL.flush();
-        stop_glerror();
-        activate();
-        stop_glerror();
-        enable(texture->getTarget());
-        stop_glerror();
-        mCurrTexture = texname;
-        glBindTexture(sGLTextureType[texture->getTarget()], mCurrTexture);
-        stop_glerror();
-        texture->updateBindStats();
-        mHasMipMaps = texture->mHasMipMaps;
-        if (texture->mTexOptionsDirty)
-        {
-            stop_glerror();
-            texture->mTexOptionsDirty = false;
-            setTextureAddressMode(texture->mAddressMode);
-            setTextureFilteringOption(texture->mFilterOption);
-            stop_glerror();
-        }
     }
-
-    stop_glerror();
-
-    return true;
+    gGL.mCurrTextureUnitIndex = mIndex;
+    mCurrTexType = texture->getTarget();
+    mCurrTexture = texname;
+    mHasMipMaps = texture->mHasMipMaps;
+    if (texname != 0u)
+    {
+        texture->updateBindStats();
+        texture->mTexOptionsDirty = false;
+    }
+    if (static_cast<size_t>(mIndex) < units.size())
+    {
+        auto& u = units[static_cast<size_t>(mIndex)];
+        u.ownerTexture.store(nullptr, std::memory_order_release);
+        u.ownerImageGL.store(texture, std::memory_order_release);
+        u.ownerRenderTarget.store(nullptr, std::memory_order_release);
+        u.texName.store(texname, std::memory_order_release);
+        u.bindDepth.store(false, std::memory_order_release);
+        u.pending.store(texname == 0u, std::memory_order_release);
+        u.explicitAddressOverride.store(false, std::memory_order_release);
+        u.explicitFilterOverride.store(false, std::memory_order_release);
+        u.hasMipMaps.store(mHasMipMaps, std::memory_order_release);
+        u.addressMode.store(static_cast<S32>(texture->mAddressMode), std::memory_order_release);
+        u.filterOption.store(static_cast<S32>(texture->mFilterOption), std::memory_order_release);
+    }
+    return texname != 0u;
 }
 
 bool LLTexUnit::bind(LLCubeMap* cubeMap)
@@ -344,37 +655,25 @@ bool LLTexUnit::bind(LLCubeMap* cubeMap)
         return false;
     }
 
-    if (mCurrTexture != cubeMap->mImages[0]->getTexName())
+    const U32 texName = cubeMap->mImages[0] ? static_cast<U32>(cubeMap->mImages[0]->getTexName()) : 0u;
+    gGL.mCurrTextureUnitIndex = mIndex;
+    mCurrTexType = LLTexUnit::TT_CUBE_MAP;
+    mCurrTexture = texName;
+    mHasMipMaps = cubeMap->mImages[0] ? cubeMap->mImages[0]->mHasMipMaps : false;
+    if (auto& units = getLocalFiredodoTexUnits(); static_cast<size_t>(mIndex) < units.size())
     {
-        if (LLCubeMap::sUseCubeMaps)
-        {
-            activate();
-            enable(LLTexUnit::TT_CUBE_MAP);
-            mCurrTexture = cubeMap->mImages[0]->getTexName();
-            glBindTexture(GL_TEXTURE_CUBE_MAP, mCurrTexture);
-            mHasMipMaps = cubeMap->mImages[0]->mHasMipMaps;
-            cubeMap->mImages[0]->updateBindStats();
-            if (cubeMap->mImages[0]->mTexOptionsDirty)
-            {
-                cubeMap->mImages[0]->mTexOptionsDirty = false;
-                setTextureAddressMode(cubeMap->mImages[0]->mAddressMode);
-                setTextureFilteringOption(cubeMap->mImages[0]->mFilterOption);
-            }
-            return true;
-        }
-        else
-        {
-            LL_WARNS() << "Using cube map without extension!" << LL_ENDL;
-            return false;
-        }
+        auto& u = units[static_cast<size_t>(mIndex)];
+        u.reset();
+        u.texName.store(texName, std::memory_order_release);
+        u.pending.store(texName == 0u, std::memory_order_release);
     }
-    return true;
+    return texName != 0u;
 }
 
 // LLRenderTarget is unavailible on the mapserver since it uses FBOs.
 bool LLTexUnit::bind(LLRenderTarget* renderTarget, bool bindDepth)
 {
-    if (mIndex < 0) return false;
+    if (mIndex < 0 || !renderTarget) return false;
 
     gGL.flush();
 
@@ -389,6 +688,26 @@ bool LLTexUnit::bind(LLRenderTarget* renderTarget, bool bindDepth)
         bindManual(renderTarget->getUsage(), renderTarget->getTexture());
     }
 
+    if (auto& units = getLocalFiredodoTexUnits(); static_cast<size_t>(mIndex) < units.size())
+    {
+        auto& u = units[static_cast<size_t>(mIndex)];
+        const U32 rttTexName = bindDepth ? renderTarget->getDepth() : renderTarget->getTexture();
+        u.ownerTexture.store(nullptr, std::memory_order_release);
+        u.ownerImageGL.store(nullptr, std::memory_order_release);
+        u.ownerRenderTarget.store(renderTarget, std::memory_order_release);
+        u.bindDepth.store(bindDepth, std::memory_order_release);
+        u.texName.store(rttTexName, std::memory_order_release);
+        u.pending.store(rttTexName == 0u, std::memory_order_release);
+        u.addressMode.store(
+            (renderTarget->getUsage() == LLTexUnit::TT_RECT_TEXTURE)
+                ? static_cast<S32>(TAM_CLAMP)
+                : static_cast<S32>(TAM_MIRROR),
+            std::memory_order_release);
+        u.filterOption.store(
+            bindDepth ? static_cast<S32>(TFO_POINT) : static_cast<S32>(TFO_BILINEAR),
+            std::memory_order_release);
+    }
+
     return true;
 }
 
@@ -399,44 +718,49 @@ bool LLTexUnit::bindManual(eTextureType type, U32 texture, bool hasMips)
         return false;
     }
 
-    if(mCurrTexture != texture)
+    auto& units = getLocalFiredodoTexUnits();
+    const bool wasPending = (static_cast<size_t>(mIndex) < units.size()) &&
+        units[static_cast<size_t>(mIndex)].pending.load(std::memory_order_acquire);
+    if (mCurrTexture != texture || wasPending)
     {
         gGL.flush();
-
-        activate();
-        enable(type);
-        mCurrTexture = texture;
-        glBindTexture(sGLTextureType[type], texture);
-        mHasMipMaps = hasMips;
+    }
+    gGL.mCurrTextureUnitIndex = mIndex;
+    mCurrTexType = type;
+    mCurrTexture = texture;
+    mHasMipMaps = hasMips;
+    if (static_cast<size_t>(mIndex) < units.size())
+    {
+        auto& u = units[static_cast<size_t>(mIndex)];
+        u.ownerTexture.store(nullptr, std::memory_order_release);
+        u.ownerImageGL.store(nullptr, std::memory_order_release);
+        u.ownerRenderTarget.store(nullptr, std::memory_order_release);
+        u.texName.store(texture, std::memory_order_release);
+        u.bindDepth.store(false, std::memory_order_release);
+        u.pending.store(false, std::memory_order_release);
+        u.explicitAddressOverride.store(false, std::memory_order_release);
+        u.explicitFilterOverride.store(false, std::memory_order_release);
+        u.hasMipMaps.store(hasMips, std::memory_order_release);
+        u.addressMode.store(static_cast<S32>(TAM_WRAP), std::memory_order_release);
+        u.filterOption.store(static_cast<S32>(TFO_BILINEAR), std::memory_order_release);
     }
     return true;
 }
 
 void LLTexUnit::unbind(eTextureType type)
 {
-    stop_glerror();
-
     if (mIndex < 0) return;
 
-    //always flush and activate for consistency
-    //   some code paths assume unbind always flushes and sets the active texture
     gGL.flush();
     activate();
 
-    // Disabled caching of binding state.
-    if (mCurrTexType == type)
+    if (mCurrTexType == type || mCurrTexType == TT_NONE)
     {
         mCurrTexture = 0;
-
-        if (type == LLTexUnit::TT_TEXTURE)
+        if (auto& units = getLocalFiredodoTexUnits(); static_cast<size_t>(mIndex) < units.size())
         {
-            glBindTexture(sGLTextureType[type], sWhiteTexture);
+            units[static_cast<size_t>(mIndex)].reset();
         }
-        else
-        {
-            glBindTexture(sGLTextureType[type], 0);
-        }
-        stop_glerror();
     }
 }
 
@@ -444,25 +768,23 @@ void LLTexUnit::unbindFast(eTextureType type)
 {
     activate();
 
-    // Disabled caching of binding state.
-    if (mCurrTexType == type)
+    if (mCurrTexType == type || mCurrTexType == TT_NONE)
     {
         mCurrTexture = 0;
-
-        if (type == LLTexUnit::TT_TEXTURE)
+        if (auto& units = getLocalFiredodoTexUnits(); static_cast<size_t>(mIndex) < units.size())
         {
-            glBindTexture(sGLTextureType[type], sWhiteTexture);
-        }
-        else
-        {
-            glBindTexture(sGLTextureType[type], 0);
+            units[static_cast<size_t>(mIndex)].reset();
         }
     }
 }
 
 void LLTexUnit::setTextureAddressMode(eTextureAddressMode mode)
 {
-    if (mIndex < 0 || mCurrTexture == 0) return;
+    auto& units = getLocalFiredodoTexUnits();
+    const bool hasPending = (mIndex >= 0) &&
+        (static_cast<size_t>(mIndex) < units.size()) &&
+        units[static_cast<size_t>(mIndex)].pending.load(std::memory_order_acquire);
+    if (mIndex < 0 || (mCurrTexture == 0 && !hasPending)) return;
 
     gGL.flush();
 
@@ -473,17 +795,21 @@ void LLTexUnit::setTextureAddressMode(eTextureAddressMode mode)
 
 void LLTexUnit::setTextureAddressModeFast(eTextureAddressMode mode, eTextureType tex_type)
 {
-    glTexParameteri(sGLTextureType[tex_type], GL_TEXTURE_WRAP_S, sGLAddressMode[mode]);
-    glTexParameteri(sGLTextureType[tex_type], GL_TEXTURE_WRAP_T, sGLAddressMode[mode]);
-    if (tex_type == TT_CUBE_MAP || tex_type == TT_CUBE_MAP_ARRAY || tex_type == TT_TEXTURE_3D)
+    (void)tex_type;
+    if (auto& units = getLocalFiredodoTexUnits(); mIndex >= 0 && static_cast<size_t>(mIndex) < units.size())
     {
-        glTexParameteri(sGLTextureType[tex_type], GL_TEXTURE_WRAP_R, sGLAddressMode[mode]);
+        units[static_cast<size_t>(mIndex)].explicitAddressOverride.store(true, std::memory_order_release);
+        units[static_cast<size_t>(mIndex)].addressMode.store(static_cast<S32>(mode), std::memory_order_release);
     }
 }
 
 void LLTexUnit::setTextureFilteringOption(LLTexUnit::eTextureFilterOptions option)
 {
-    if (mIndex < 0 || mCurrTexture == 0 || mCurrTexType == LLTexUnit::TT_MULTISAMPLE_TEXTURE) return;
+    auto& units = getLocalFiredodoTexUnits();
+    const bool hasPending = (mIndex >= 0) &&
+        (static_cast<size_t>(mIndex) < units.size()) &&
+        units[static_cast<size_t>(mIndex)].pending.load(std::memory_order_acquire);
+    if (mIndex < 0 || (mCurrTexture == 0 && !hasPending) || mCurrTexType == LLTexUnit::TT_MULTISAMPLE_TEXTURE) return;
 
     gGL.flush();
 
@@ -492,52 +818,11 @@ void LLTexUnit::setTextureFilteringOption(LLTexUnit::eTextureFilterOptions optio
 
 void LLTexUnit::setTextureFilteringOptionFast(LLTexUnit::eTextureFilterOptions option, eTextureType tex_type)
 {
-    if (option == TFO_POINT)
+    (void)tex_type;
+    if (auto& units = getLocalFiredodoTexUnits(); mIndex >= 0 && static_cast<size_t>(mIndex) < units.size())
     {
-        glTexParameteri(sGLTextureType[tex_type], GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    }
-    else
-    {
-        glTexParameteri(sGLTextureType[tex_type], GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    }
-
-    if (option >= TFO_TRILINEAR && mHasMipMaps)
-    {
-        glTexParameteri(sGLTextureType[tex_type], GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-    }
-    else if (option >= TFO_BILINEAR)
-    {
-        if (mHasMipMaps)
-        {
-            glTexParameteri(sGLTextureType[tex_type], GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
-        }
-        else
-        {
-            glTexParameteri(sGLTextureType[tex_type], GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        }
-    }
-    else
-    {
-        if (mHasMipMaps)
-        {
-            glTexParameteri(sGLTextureType[tex_type], GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
-        }
-        else
-        {
-            glTexParameteri(sGLTextureType[tex_type], GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        }
-    }
-
-    if (gGLManager.mHasAnisotropic)
-    {
-        if (LLImageGL::sGlobalUseAnisotropic && option == TFO_ANISOTROPIC)
-        {
-            glTexParameterf(sGLTextureType[tex_type], GL_TEXTURE_MAX_ANISOTROPY, gGLManager.mMaxAnisotropy);
-        }
-        else
-        {
-            glTexParameterf(sGLTextureType[tex_type], GL_TEXTURE_MAX_ANISOTROPY, 1.f);
-        }
+        units[static_cast<size_t>(mIndex)].explicitFilterOverride.store(true, std::memory_order_release);
+        units[static_cast<size_t>(mIndex)].filterOption.store(static_cast<S32>(option), std::memory_order_release);
     }
 }
 
@@ -621,15 +906,6 @@ GLint LLTexUnit::getTextureSourceType(eTextureBlendSrc src, bool isAlpha)
 // texture unit based on the currently set active texture in opengl.
 void LLTexUnit::debugTextureUnit(void)
 {
-    if (mIndex < 0) return;
-
-    GLint activeTexture;
-    glGetIntegerv(GL_ACTIVE_TEXTURE, &activeTexture);
-    if ((GL_TEXTURE0 + mIndex) != activeTexture)
-    {
-        U32 set_unit = (activeTexture - GL_TEXTURE0);
-        LL_WARNS() << "Incorrect Texture Unit!  Expected: " << set_unit << " Actual: " << mIndex << LL_ENDL;
-    }
 }
 
 LLLightState::LLLightState(S32 index)
@@ -851,53 +1127,16 @@ LLRender::~LLRender()
 
 bool LLRender::init(bool needs_vertex_buffer)
 {
-#if LL_WINDOWS
-    if (gGLManager.mHasDebugOutput && gDebugGL)
-    { //setup debug output callback
-        //glDebugMessageControl(GL_DONT_CARE, GL_DONT_CARE, GL_DEBUG_SEVERITY_LOW_ARB, 0, NULL, GL_TRUE);
-        glDebugMessageCallback((GLDEBUGPROC) gl_debug_callback, NULL);
-        glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
-    }
-#endif
-
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-
     gGL.setSceneBlendType(LLRender::BT_ALPHA);
     gGL.setAmbientLightColor(LLColor4::black);
 
-    glCullFace(GL_BACK);
-
-    // necessary for reflection maps
-    glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
-
-#if LL_WINDOWS
-    if (glGenVertexArrays == nullptr)
-    {
-        return false;
-    }
-#endif
-
-    { //bind a dummy vertex array object so we're core profile compliant
-        U32 ret;
-        glGenVertexArrays(1, &ret);
-        glBindVertexArray(ret);
-    }
+    mMaxLineWidthAliased = 10.f;
+    mMaxLineWidthSmooth = 10.f;
 
     if (needs_vertex_buffer)
     {
         initVertexBuffer();
     }
-
-    // <FS:Ansariel> Don't ignore OpenGL max line width
-    GLfloat range[2];
-    glGetFloatv(GL_ALIASED_LINE_WIDTH_RANGE, range);
-    stop_glerror();
-    mMaxLineWidthAliased = range[1];
-    glGetFloatv(GL_SMOOTH_LINE_WIDTH_RANGE, range);
-    stop_glerror();
-    mMaxLineWidthSmooth = range[1];
-    // </FS:Ansariel>
 
     return true;
 }
@@ -1158,6 +1397,10 @@ void LLRender::translatef(const GLfloat& x, const GLfloat& y, const GLfloat& z)
     {
         mMatrix[mMatrixMode][mMatIdx[mMatrixMode]] = glm::translate(mMatrix[mMatrixMode][mMatIdx[mMatrixMode]], glm::vec3(x, y, z));
         mMatHash[mMatrixMode]++;
+        if (mMatrixMode == MM_TEXTURE0)
+        {
+            sFiredodoTexture0Matrix = mMatrix[MM_TEXTURE0][mMatIdx[MM_TEXTURE0]];
+        }
     }
 }
 
@@ -1168,6 +1411,10 @@ void LLRender::scalef(const GLfloat& x, const GLfloat& y, const GLfloat& z)
     {
         mMatrix[mMatrixMode][mMatIdx[mMatrixMode]] = glm::scale(mMatrix[mMatrixMode][mMatIdx[mMatrixMode]], glm::vec3(x, y, z));
         mMatHash[mMatrixMode]++;
+        if (mMatrixMode == MM_TEXTURE0)
+        {
+            sFiredodoTexture0Matrix = mMatrix[MM_TEXTURE0][mMatIdx[MM_TEXTURE0]];
+        }
     }
 }
 
@@ -1178,6 +1425,10 @@ void LLRender::ortho(F32 left, F32 right, F32 bottom, F32 top, F32 zNear, F32 zF
     {
         mMatrix[mMatrixMode][mMatIdx[mMatrixMode]] *= glm::ortho(left, right, bottom, top, zNear, zFar);
         mMatHash[mMatrixMode]++;
+        if (mMatrixMode == MM_TEXTURE0)
+        {
+            sFiredodoTexture0Matrix = mMatrix[MM_TEXTURE0][mMatIdx[MM_TEXTURE0]];
+        }
     }
 }
 
@@ -1188,6 +1439,10 @@ void LLRender::rotatef(const GLfloat& a, const GLfloat& x, const GLfloat& y, con
     {
         mMatrix[mMatrixMode][mMatIdx[mMatrixMode]] = glm::rotate(mMatrix[mMatrixMode][mMatIdx[mMatrixMode]], glm::radians(a), glm::vec3(x,y,z));
         mMatHash[mMatrixMode]++;
+        if (mMatrixMode == MM_TEXTURE0)
+        {
+            sFiredodoTexture0Matrix = mMatrix[MM_TEXTURE0][mMatIdx[MM_TEXTURE0]];
+        }
     }
 }
 
@@ -1200,6 +1455,10 @@ void LLRender::pushMatrix()
         {
             mMatrix[mMatrixMode][mMatIdx[mMatrixMode]+1] = mMatrix[mMatrixMode][mMatIdx[mMatrixMode]];
             ++mMatIdx[mMatrixMode];
+            if (mMatrixMode == MM_TEXTURE0)
+            {
+                sFiredodoTexture0Matrix = mMatrix[MM_TEXTURE0][mMatIdx[MM_TEXTURE0]];
+            }
         }
         else
         {
@@ -1216,6 +1475,10 @@ void LLRender::popMatrix()
         {
             --mMatIdx[mMatrixMode];
             mMatHash[mMatrixMode]++;
+            if (mMatrixMode == MM_TEXTURE0)
+            {
+                sFiredodoTexture0Matrix = mMatrix[MM_TEXTURE0][mMatIdx[MM_TEXTURE0]];
+            }
         }
         else
         {
@@ -1230,6 +1493,10 @@ void LLRender::loadMatrix(const GLfloat* m)
     {
         mMatrix[mMatrixMode][mMatIdx[mMatrixMode]] = glm::make_mat4((GLfloat*) m);
         mMatHash[mMatrixMode]++;
+        if (mMatrixMode == MM_TEXTURE0)
+        {
+            sFiredodoTexture0Matrix = mMatrix[MM_TEXTURE0][mMatIdx[MM_TEXTURE0]];
+        }
     }
 }
 
@@ -1239,6 +1506,10 @@ void LLRender::multMatrix(const GLfloat* m)
     {
         mMatrix[mMatrixMode][mMatIdx[mMatrixMode]] *= glm::make_mat4(m);
         mMatHash[mMatrixMode]++;
+        if (mMatrixMode == MM_TEXTURE0)
+        {
+            sFiredodoTexture0Matrix = mMatrix[MM_TEXTURE0][mMatIdx[MM_TEXTURE0]];
+        }
     }
 }
 
@@ -1246,16 +1517,23 @@ void LLRender::matrixMode(eMatrixMode mode)
 {
     if (mode == MM_TEXTURE)
     {
-        U32 tex_index = gGL.getCurrentTexUnitIndex();
-        // the shaders don't actually reference anything beyond texture_matrix0/1 outside of terrain rendering
-        llassert(tex_index <= 3);
-        mode = eMatrixMode(MM_TEXTURE0 + tex_index);
-        if (mode > MM_TEXTURE3)
+        if (firedodoIsNativeD3D12UiPassScopeActive())
         {
-            // getCurrentTexUnitIndex() can go as high as 32 (LL_NUM_TEXTURE_LAYERS)
-            // Large value will result in a crash at mMatrix
-            LL_WARNS_ONCE() << "Attempted to assign matrix mode out of bounds: " << mode << LL_ENDL;
             mode = MM_TEXTURE0;
+        }
+        else
+        {
+            U32 tex_index = gGL.getCurrentTexUnitIndex();
+            // the shaders don't actually reference anything beyond texture_matrix0/1 outside of terrain rendering
+            llassert(tex_index <= 3);
+            mode = eMatrixMode(MM_TEXTURE0 + tex_index);
+            if (mode > MM_TEXTURE3)
+            {
+                // getCurrentTexUnitIndex() can go as high as 32 (LL_NUM_TEXTURE_LAYERS)
+                // Large value will result in a crash at mMatrix
+                LL_WARNS_ONCE() << "Attempted to assign matrix mode out of bounds: " << mode << LL_ENDL;
+                mode = MM_TEXTURE0;
+            }
         }
     }
 
@@ -1282,6 +1560,10 @@ void LLRender::loadIdentity()
 
         mMatrix[mMatrixMode][mMatIdx[mMatrixMode]] = glm::identity<glm::mat4>();
         mMatHash[mMatrixMode]++;
+        if (mMatrixMode == MM_TEXTURE0)
+        {
+            sFiredodoTexture0Matrix = mMatrix[MM_TEXTURE0][mMatIdx[MM_TEXTURE0]];
+        }
     }
 }
 
@@ -1378,6 +1660,36 @@ void LLRender::loadUIIdentity()
     mUIScale.back().splat(1);
 }
 
+using FiredodoNativeD3D12FullCutoverCheckFn = bool (*)() noexcept;
+using FiredodoNativeD3D12UiBatchRecordFn = bool (*)(
+    U32 mode,
+    U32 count,
+    const float* vertices4f,
+    const float* texcoords2f,
+    const std::uint8_t* colors4u,
+    U32 glTexName,
+    const float* uiTranslation3f,
+    const float* uiScale3f,
+    const LLAppliedScissor& scissor,
+    bool defaultFramebuffer) noexcept;
+
+static FiredodoNativeD3D12FullCutoverCheckFn sFiredodoNativeD3D12FullCutoverCheckFn = nullptr;
+static FiredodoNativeD3D12UiBatchRecordFn sFiredodoNativeD3D12UiBatchRecordFn = nullptr;
+static thread_local FiredodoNativeD3D12FullCutoverCheckFn sFiredodoNativeD3D12StartupForegroundCheck = nullptr;
+
+void firedodoRegisterNativeD3D12StartupForegroundCheck(FiredodoNativeD3D12FullCutoverCheckFn check) noexcept
+{
+    sFiredodoNativeD3D12StartupForegroundCheck = check;
+}
+
+void firedodoRegisterNativeD3D12UiRenderHooks(
+    FiredodoNativeD3D12FullCutoverCheckFn cutoverCheckFn,
+    FiredodoNativeD3D12UiBatchRecordFn uiBatchRecordFn) noexcept
+{
+    sFiredodoNativeD3D12FullCutoverCheckFn = cutoverCheckFn;
+    sFiredodoNativeD3D12UiBatchRecordFn = uiBatchRecordFn;
+}
+
 void LLRender::setColorMask(bool writeColor, bool writeAlpha)
 {
     setColorMask(writeColor, writeColor, writeColor, writeAlpha);
@@ -1387,21 +1699,16 @@ void LLRender::setColorMask(bool writeColorR, bool writeColorG, bool writeColorB
 {
     flush();
 
-    if (mCurrColorMask[0] != writeColorR ||
-        mCurrColorMask[1] != writeColorG ||
-        mCurrColorMask[2] != writeColorB ||
-        mCurrColorMask[3] != writeAlpha)
-    {
-        mCurrColorMask[0] = writeColorR;
-        mCurrColorMask[1] = writeColorG;
-        mCurrColorMask[2] = writeColorB;
-        mCurrColorMask[3] = writeAlpha;
+    sFiredodoColorWriteMask =
+        (writeColorR ? 0x01u : 0u) |
+        (writeColorG ? 0x02u : 0u) |
+        (writeColorB ? 0x04u : 0u) |
+        (writeAlpha  ? 0x08u : 0u);
 
-        glColorMask(writeColorR ? GL_TRUE : GL_FALSE,
-                    writeColorG ? GL_TRUE : GL_FALSE,
-                    writeColorB ? GL_TRUE : GL_FALSE,
-                    writeAlpha ? GL_TRUE : GL_FALSE);
-    }
+    mCurrColorMask[0] = writeColorR;
+    mCurrColorMask[1] = writeColorG;
+    mCurrColorMask[2] = writeColorB;
+    mCurrColorMask[3] = writeAlpha;
 }
 
 void LLRender::setSceneBlendType(eBlendType type)
@@ -1440,14 +1747,22 @@ void LLRender::blendFunc(eBlendFactor sfactor, eBlendFactor dfactor)
     llassert(sfactor < BF_UNDEF);
     llassert(dfactor < BF_UNDEF);
     if (mCurrBlendColorSFactor != sfactor || mCurrBlendColorDFactor != dfactor ||
-        mCurrBlendAlphaSFactor != sfactor || mCurrBlendAlphaDFactor != dfactor)
+        mCurrBlendAlphaSFactor != sfactor || mCurrBlendAlphaDFactor != dfactor ||
+        sFiredodoBlendFactors[0] != static_cast<U8>(sfactor) ||
+        sFiredodoBlendFactors[1] != static_cast<U8>(dfactor) ||
+        sFiredodoBlendFactors[2] != static_cast<U8>(sfactor) ||
+        sFiredodoBlendFactors[3] != static_cast<U8>(dfactor))
     {
+        flush();
         mCurrBlendColorSFactor = sfactor;
         mCurrBlendAlphaSFactor = sfactor;
         mCurrBlendColorDFactor = dfactor;
         mCurrBlendAlphaDFactor = dfactor;
-        flush();
-        glBlendFunc(sGLBlendFactor[sfactor], sGLBlendFactor[dfactor]);
+        sFiredodoBlendFactors = {
+            static_cast<U8>(sfactor),
+            static_cast<U8>(dfactor),
+            static_cast<U8>(sfactor),
+            static_cast<U8>(dfactor)};
     }
 }
 
@@ -1460,16 +1775,22 @@ void LLRender::blendFunc(eBlendFactor color_sfactor, eBlendFactor color_dfactor,
     llassert(alpha_dfactor < BF_UNDEF);
 
     if (mCurrBlendColorSFactor != color_sfactor || mCurrBlendColorDFactor != color_dfactor ||
-        mCurrBlendAlphaSFactor != alpha_sfactor || mCurrBlendAlphaDFactor != alpha_dfactor)
+        mCurrBlendAlphaSFactor != alpha_sfactor || mCurrBlendAlphaDFactor != alpha_dfactor ||
+        sFiredodoBlendFactors[0] != static_cast<U8>(color_sfactor) ||
+        sFiredodoBlendFactors[1] != static_cast<U8>(color_dfactor) ||
+        sFiredodoBlendFactors[2] != static_cast<U8>(alpha_sfactor) ||
+        sFiredodoBlendFactors[3] != static_cast<U8>(alpha_dfactor))
     {
+        flush();
         mCurrBlendColorSFactor = color_sfactor;
         mCurrBlendAlphaSFactor = alpha_sfactor;
         mCurrBlendColorDFactor = color_dfactor;
         mCurrBlendAlphaDFactor = alpha_dfactor;
-        flush();
-
-        glBlendFuncSeparate(sGLBlendFactor[color_sfactor], sGLBlendFactor[color_dfactor],
-                           sGLBlendFactor[alpha_sfactor], sGLBlendFactor[alpha_dfactor]);
+        sFiredodoBlendFactors = {
+            static_cast<U8>(color_sfactor),
+            static_cast<U8>(color_dfactor),
+            static_cast<U8>(alpha_sfactor),
+            static_cast<U8>(alpha_dfactor)};
     }
 }
 
@@ -1509,10 +1830,6 @@ void LLRender::setAmbientLightColor(const LLColor4& color)
 // <FS> Line width OGL core profile fix by Rye Mutt
 void LLRender::setLineWidth(F32 line_width)
 {
-    if (line_width > 1.f)
-    {
-        line_width = llmin(line_width, glIsEnabled(GL_LINE_SMOOTH) ? mMaxLineWidthSmooth : mMaxLineWidthAliased);
-    }
     if (mLineWidth != line_width || mDirty)
     {
         if (mMode == LLRender::LINES || mMode == LLRender::LINE_STRIP)
@@ -1520,7 +1837,6 @@ void LLRender::setLineWidth(F32 line_width)
             flush();
         }
         mLineWidth = line_width;
-        glLineWidth(line_width);
     }
 }
 // </FS>
@@ -1540,10 +1856,6 @@ bool LLRender::verifyTexUnitActive(U32 unitToVerify)
 
 void LLRender::clearErrors()
 {
-    while (glGetError())
-    {
-        //loop until no more error flags left
-    }
 }
 
 void LLRender::beginList(std::list<LLVertexBufferData> *list)
@@ -1649,6 +1961,10 @@ void LLRender::flush()
             LLVertexBuffer *vb;
 
             U32 attribute_mask = LLGLSLShader::sCurBoundShaderPtr->mAttributeMask;
+            if (attribute_mask == 0u)
+            {
+                attribute_mask = immediate_mask;
+            }
 
             if (sBufferDataList)
             {
@@ -1662,13 +1978,23 @@ void LLRender::flush()
                     mMatrix[MM_PROJECTION][mMatIdx[MM_PROJECTION]],
                     mMatrix[MM_TEXTURE0][mMatIdx[MM_TEXTURE0]]
                     );
+                drawBuffer(vb, mMode, count);
+            }
+            else if (firedodoTryDirectNativeUiFlush(
+                         mMode,
+                         attribute_mask,
+                         count,
+                         mVerticesp.get(),
+                         mTexcoordsp.get(),
+                         mColorsp.get()))
+            {
+                // Direct Zero-GL D3D12 UI batch bypass: skip HBXXH64, sVBCache, and LLVertexBuffer alloc/copy.
             }
             else
             {
                 vb = bufferfromCache(attribute_mask, count);
+                drawBuffer(vb, mMode, count);
             }
-
-            drawBuffer(vb, mMode, count);
         }
         else
         {
@@ -1766,7 +2092,10 @@ LLVertexBuffer* LLRender::genBuffer(U32 attribute_mask, S32 count)
     // mGLBuffer == 0 and then setupVertexBuffer would issue
     // glVertexAttribIPointer with a non-null offset against no bound
     // GL_ARRAY_BUFFER -> GL_INVALID_OPERATION in core profile.
-    if (!gGLManager.mIsApple)
+    if (!gGLManager.mIsApple &&
+        !LLVertexBuffer::sLazyGLBufferMode &&
+        !firedodoIsNativeD3D12ZeroGlModeActive() &&
+        !firedodoIsNativeD3D12UiPassScopeActive())
     {
         vb->setBuffer();
     }
@@ -2123,9 +2452,18 @@ void set_current_modelview(const glm::mat4& mat)
     copy_matrix(mat, gGLModelView);
 }
 
+// Projection and its revision are written and read on the render thread.
+static U64 sCurrentProjectionRevision = 0;
+
 void set_current_projection(const glm::mat4& mat)
 {
     copy_matrix(mat, gGLProjection);
+    ++sCurrentProjectionRevision;
+}
+
+U64 get_current_projection_revision() noexcept
+{
+    return sCurrentProjectionRevision;
 }
 
 void set_last_modelview(const glm::mat4& mat)

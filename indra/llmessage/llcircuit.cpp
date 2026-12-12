@@ -25,6 +25,21 @@
  */
 
 #include "linden_common.h"
+#include <atomic>
+
+// Firedodo Round 40: atomic counters for large forward packet gaps (>= 16 packets) that
+// LLCircuitData::checkPacketInID intentionally skips adding to mPotentialLostPackets.
+namespace
+{
+    std::atomic<U64> sFiredodoCircuitLargeGapEvents{0u};
+    std::atomic<U64> sFiredodoCircuitLargeGapPackets{0u};
+}
+
+void firedodoReadCircuitLargeGaps(U64& outEvents, U64& outPackets) noexcept
+{
+    outEvents = sFiredodoCircuitLargeGapEvents.load(std::memory_order_relaxed);
+    outPackets = sFiredodoCircuitLargeGapPackets.load(std::memory_order_relaxed);
+}
 
 #if LL_WINDOWS
 
@@ -756,6 +771,16 @@ void LLCircuitData::checkPacketInID(TPACKETID id, bool receive_resent)
             }
             else
             {
+                // Firedodo Round 40: count large forward gaps (>= 16 packets) skipped above.
+                if (id > index)
+                {
+                    const U32 large_gap = static_cast<U32>(id - index);
+                    if (large_gap >= 16u && large_gap < (LL_MAX_OUT_PACKET_ID / 2u))
+                    {
+                        sFiredodoCircuitLargeGapEvents.fetch_add(1u, std::memory_order_relaxed);
+                        sFiredodoCircuitLargeGapPackets.fetch_add(large_gap, std::memory_order_relaxed);
+                    }
+                }
                 // <FS:ND> Throttle to prevent log spam.
                 //LL_INFOS() << "packet_out_of_order - got packet " << id << " expecting " << index << " from " << mHost << LL_ENDL;
 

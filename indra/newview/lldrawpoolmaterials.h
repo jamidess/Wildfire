@@ -34,15 +34,20 @@
 #include "llvertexbuffer.h"
 #include "lldrawpool.h"
 
+#include <memory>
+
 class LLViewerTexture;
 class LLDrawInfo;
 class LLGLSLShader;
 
 class LLDrawPoolMaterials : public LLRenderPass
 {
+    struct NativeCapture;
+    std::unique_ptr<NativeCapture> mNativeCapture;
     LLGLSLShader *mShader;
 public:
     LLDrawPoolMaterials();
+    ~LLDrawPoolMaterials() override;
 
     enum
     {

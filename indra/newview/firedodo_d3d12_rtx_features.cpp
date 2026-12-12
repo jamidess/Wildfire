@@ -1,0 +1,2729 @@
+// <FS:Firedodo>
+// firedodo_d3d12_rtx_features.cpp
+// D3D12 SwapChain, Present, HDR10 ColorSpace, Debug OSD, and Retired RTX Feature Stubs Facade.
+
+#include "llviewerprecompiledheaders.h"
+#include "llappviewer.h"
+#include "llframetimer.h"
+#include "firedodo_render_bridge_internal.h"
+#include "firedodo_d3d12_render_packet_internal.h"
+#include "firedodo_d3d12_render_thread_internal.h"
+#include "firedodo_d3d12_caps_internal.h"
+#include "firedodo_d3d12_debug_text_atlas.h"
+#include "firedodo_dxr_static_arena_policy.h"
+#include "firedodo_dxr_quality_tier.h"
+#include "firedodo_framegen_submission.h"
+#include "firedodo_rr_guide_submission.h"
+#include "firedodo_rr_guide_probe.h"
+#include "firedodo_streamline_runtime.h"
+namespace firedodo_streamline
+{
+void* detachReflexFrameTokenForPresent() noexcept;
+void bindWorkerReflexFrameToken(void* token) noexcept;
+void releaseWorkerReflexFrameToken() noexcept;
+}
+#include "firedodo_streamline_framegen_delivery.h"
+#include "firedodo_streamline_fg_active_pilot.h"
+#include "firedodo_native_present_observer.h"
+#include "firedodo_native_rtx_budget_probe.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <new>
+#include <vector>
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002u
+#endif
+
+#include "firedodo_d3d12_rtx_shared_internal.h"
+#include "firedodo_d3d12_rtx_dlss_and_reflex_internal.h"
+#include "firedodo_d3d12_rtx_dxr_raytracing_internal.h"
+
+using namespace firedodo_d3d12_rtx;
+
+namespace
+{
+enum class Hdr10EnvMode : uint8_t
+{
+    Auto = 0u,
+    ForceOff = 1u,
+    ForceOn = 2u
+};
+
+Hdr10EnvMode queryHdr10EnvMode() noexcept
+{
+    const char* envVal = std::getenv("FIREDODO_D3D12_HDR10");
+    if (!envVal || envVal[0] == '\0')
+    {
+        return Hdr10EnvMode::Auto;
+    }
+    if (envVal[0] == '0' || _stricmp(envVal, "false") == 0 || _stricmp(envVal, "off") == 0)
+    {
+        return Hdr10EnvMode::ForceOff;
+    }
+    if (envVal[0] == '1' || _stricmp(envVal, "true") == 0 || _stricmp(envVal, "on") == 0)
+    {
+        return Hdr10EnvMode::ForceOn;
+    }
+    return Hdr10EnvMode::Auto;
+}
+
+struct WindowHdr10ProbeResult
+{
+    HMONITOR monitor = nullptr;
+    bool monitorIsHdr10 = false;
+    float maxLuminanceNits = 1000.0f;
+    float maxFullFrameLuminanceNits = 800.0f;
+    float minLuminanceNits = 0.001f;
+    float redPrimary[2] = { 0.708f, 0.292f };
+    float greenPrimary[2] = { 0.170f, 0.797f };
+    float bluePrimary[2] = { 0.131f, 0.046f };
+    float whitePoint[2] = { 0.3127f, 0.3290f };
+};
+
+HMONITOR sCurrentSwapChainMonitor = nullptr;
+void*    sCachedMonitorHwnd = nullptr;
+S32      sCachedMonitorWinW = 0;
+S32      sCachedMonitorWinH = 0;
+HMONITOR sCachedWindowMonitor = nullptr;
+float    sDisplayMaxFullFrameLuminance = 800.0f;
+constexpr float kHdr10PaperWhiteNits = 203.0f;
+
+float queryConfiguredHdr10PaperWhiteNits() noexcept
+{
+    if (gSavedSettings.controlExists("RenderHDR10PaperWhiteNits"))
+    {
+        const float nits = static_cast<float>(gSavedSettings.getF32("RenderHDR10PaperWhiteNits"));
+        if (std::isfinite(nits) && nits >= 80.0f && nits <= 400.0f)
+        {
+            return nits;
+        }
+    }
+    return kHdr10PaperWhiteNits;
+}
+
+WindowHdr10ProbeResult probeWindowHdr10Display(
+    HWND winHwnd,
+    ID3D12Device* dev,
+    IDXGIFactory1* optFactory) noexcept
+{
+    WindowHdr10ProbeResult res{};
+    res.monitor = winHwnd ? MonitorFromWindow(winHwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
+
+    IDXGIFactory1* factory = optFactory;
+    bool releaseFactory = false;
+    if (!factory && pfn_CreateDXGIFactory1)
+    {
+        if (SUCCEEDED(pfn_CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) && factory)
+        {
+            releaseFactory = true;
+        }
+        else
+        {
+            factory = nullptr;
+        }
+    }
+    if (!factory)
+    {
+        return res;
+    }
+
+    const LUID devLuid = dev ? dev->GetAdapterLuid() : LUID{ 0, 0 };
+    const bool haveDevLuid = (dev != nullptr);
+
+    auto inspectAdapterOutputs = [&](IDXGIAdapter1* adapter, bool requireMonitorMatch) -> bool
+    {
+        if (!adapter)
+        {
+            return false;
+        }
+        for (UINT outIdx = 0u;; ++outIdx)
+        {
+            IDXGIOutput* output = nullptr;
+            if (adapter->EnumOutputs(outIdx, &output) == DXGI_ERROR_NOT_FOUND || !output)
+            {
+                break;
+            }
+            DXGI_OUTPUT_DESC outDesc = {};
+            const bool haveOutDesc = SUCCEEDED(output->GetDesc(&outDesc));
+            const bool monMatch = (!requireMonitorMatch) ||
+                (res.monitor != nullptr && haveOutDesc && outDesc.Monitor == res.monitor);
+            if (monMatch)
+            {
+                IDXGIOutput6* output6 = nullptr;
+                if (SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput6), reinterpret_cast<void**>(&output6))) && output6)
+                {
+                    DXGI_OUTPUT_DESC1 desc1 = {};
+                    if (SUCCEEDED(output6->GetDesc1(&desc1)))
+                    {
+                        res.monitorIsHdr10 =
+                            (desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+                        res.maxLuminanceNits =
+                            (desc1.MaxLuminance > 80.0f && std::isfinite(desc1.MaxLuminance))
+                            ? desc1.MaxLuminance
+                            : 1000.0f;
+                        res.maxFullFrameLuminanceNits =
+                            (desc1.MaxFullFrameLuminance > 80.0f && std::isfinite(desc1.MaxFullFrameLuminance))
+                            ? desc1.MaxFullFrameLuminance
+                            : std::min(res.maxLuminanceNits, 800.0f);
+                        res.minLuminanceNits =
+                            (desc1.MinLuminance >= 0.0f && std::isfinite(desc1.MinLuminance))
+                            ? desc1.MinLuminance
+                            : 0.001f;
+                        if (desc1.RedPrimary[0] > 0.0f || desc1.RedPrimary[1] > 0.0f)
+                        {
+                            res.redPrimary[0] = desc1.RedPrimary[0];
+                            res.redPrimary[1] = desc1.RedPrimary[1];
+                            res.greenPrimary[0] = desc1.GreenPrimary[0];
+                            res.greenPrimary[1] = desc1.GreenPrimary[1];
+                            res.bluePrimary[0] = desc1.BluePrimary[0];
+                            res.bluePrimary[1] = desc1.BluePrimary[1];
+                            res.whitePoint[0] = desc1.WhitePoint[0];
+                            res.whitePoint[1] = desc1.WhitePoint[1];
+                        }
+                        output6->Release();
+                        output->Release();
+                        return true;
+                    }
+                    output6->Release();
+                }
+            }
+            output->Release();
+        }
+        return false;
+    };
+
+    bool foundOutput = false;
+    for (int pass = 0; pass < 2 && !foundOutput; ++pass)
+    {
+        for (UINT adIdx = 0u;; ++adIdx)
+        {
+            IDXGIAdapter1* adapter = nullptr;
+            if (factory->EnumAdapters1(adIdx, &adapter) == DXGI_ERROR_NOT_FOUND || !adapter)
+            {
+                break;
+            }
+            DXGI_ADAPTER_DESC1 adDesc = {};
+            adapter->GetDesc1(&adDesc);
+            const bool sameLuid = haveDevLuid &&
+                adDesc.AdapterLuid.LowPart == devLuid.LowPart &&
+                adDesc.AdapterLuid.HighPart == devLuid.HighPart;
+            if ((pass == 0 && sameLuid) || (pass == 1 && !sameLuid))
+            {
+                if (inspectAdapterOutputs(adapter, res.monitor != nullptr))
+                {
+                    foundOutput = true;
+                    adapter->Release();
+                    break;
+                }
+            }
+            adapter->Release();
+        }
+    }
+
+    if (!foundOutput)
+    {
+        IDXGIAdapter1* primaryAdapter = nullptr;
+        if (SUCCEEDED(factory->EnumAdapters1(0u, &primaryAdapter)) && primaryAdapter)
+        {
+            (void)inspectAdapterOutputs(primaryAdapter, false);
+            primaryAdapter->Release();
+        }
+    }
+
+    if (releaseFactory)
+    {
+        factory->Release();
+    }
+    return res;
+}
+
+bool resolveDesiredHdr10State(const WindowHdr10ProbeResult& probe, Hdr10EnvMode envMode) noexcept
+{
+    if (envMode == Hdr10EnvMode::ForceOff)
+    {
+        return false;
+    }
+    if (envMode == Hdr10EnvMode::ForceOn)
+    {
+        return true;
+    }
+    if (gHeadlessClient || gNonInteractive)
+    {
+        return false;
+    }
+    // R83 (B13 / Sec 4 #15): Support explicit Auto / On / Off HDR presentation modes
+    // while keeping mode 0 backward-compatible with the RenderDirectXHDR checkbox.
+    if (gSavedSettings.controlExists("RenderDirectXHDRMode"))
+    {
+        const U32 hdrMode = gSavedSettings.getU32("RenderDirectXHDRMode");
+        if (hdrMode == 1u)
+        {
+            return probe.monitorIsHdr10;
+        }
+        if (hdrMode == 2u)
+        {
+            return true;
+        }
+        if (hdrMode == 3u)
+        {
+            return false;
+        }
+    }
+    if (gSavedSettings.controlExists("RenderDirectXHDR"))
+    {
+        // R78 (B13): Always honor the saved RenderDirectXHDR boolean directly (do not fall through on
+        // isDefault(), which prevented unchecking the HDR box from turning HDR10 off on HDR displays).
+        return static_cast<bool>(gSavedSettings.getBOOL("RenderDirectXHDR")) && probe.monitorIsHdr10;
+    }
+    return false;
+}
+
+bool configureSwapChainHdr10ColorSpaceAndMetadata(
+    IDXGISwapChain3* sc3,
+    bool wantHdr10,
+    Hdr10EnvMode envMode,
+    const WindowHdr10ProbeResult& probe,
+    float& outPeakNits,
+    float& outMinNits) noexcept
+{
+    outPeakNits = (probe.maxLuminanceNits > 80.0f) ? probe.maxLuminanceNits : 1000.0f;
+    // R83 (B13 / Sec 4 #15): Allow manual HDR10 peak-nits calibration override when EDID reports inaccurate values.
+    if (gSavedSettings.controlExists("RenderHDR10PeakNitsOverride"))
+    {
+        const float peakOverride = static_cast<float>(gSavedSettings.getF32("RenderHDR10PeakNitsOverride"));
+        if (std::isfinite(peakOverride) && peakOverride > 0.0f)
+        {
+            outPeakNits = std::clamp(peakOverride, 200.0f, 4000.0f);
+        }
+    }
+    outMinNits = (probe.minLuminanceNits >= 0.0f) ? probe.minLuminanceNits : 0.001f;
+    const float maxFullFrameNits = std::min(
+        outPeakNits,
+        (probe.maxFullFrameLuminanceNits > 80.0f)
+        ? probe.maxFullFrameLuminanceNits
+        : std::min(outPeakNits, 800.0f));
+    sDisplayMaxFullFrameLuminance = maxFullFrameNits;
+    sCurrentSwapChainMonitor = probe.monitor;
+
+    const float paperWhiteNits = queryConfiguredHdr10PaperWhiteNits();
+    if (!sc3)
+    {
+        firedodoSetDirectNativeHdr10DisplayConfig(false, paperWhiteNits, outPeakNits, maxFullFrameNits);
+        return false;
+    }
+
+    IDXGISwapChain4* sc4 = nullptr;
+    (void)sc3->QueryInterface(__uuidof(IDXGISwapChain4), reinterpret_cast<void**>(&sc4));
+
+    bool hdrActive = false;
+    if (wantHdr10)
+    {
+        UINT csSupport = 0u;
+        const HRESULT hrSupport = sc3->CheckColorSpaceSupport(
+            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+            &csSupport);
+        const bool canPresentHdr10 =
+            SUCCEEDED(hrSupport) &&
+            ((csSupport & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) != 0u);
+        if (canPresentHdr10 || envMode == Hdr10EnvMode::ForceOn)
+        {
+            const HRESULT hrCs = sc3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+            hdrActive = SUCCEEDED(hrCs) || (envMode == Hdr10EnvMode::ForceOn);
+            if (sc4 && hdrActive)
+            {
+                auto encodeChromaticity50000 = [](float v) -> UINT16
+                {
+                    const float clamped = std::clamp(std::isfinite(v) ? v : 0.0f, 0.0f, 1.0f);
+                    return static_cast<UINT16>(clamped * 50000.0f + 0.5f);
+                };
+                DXGI_HDR_METADATA_HDR10 meta = {};
+                meta.RedPrimary[0] = encodeChromaticity50000(probe.redPrimary[0]);
+                meta.RedPrimary[1] = encodeChromaticity50000(probe.redPrimary[1]);
+                meta.GreenPrimary[0] = encodeChromaticity50000(probe.greenPrimary[0]);
+                meta.GreenPrimary[1] = encodeChromaticity50000(probe.greenPrimary[1]);
+                meta.BluePrimary[0] = encodeChromaticity50000(probe.bluePrimary[0]);
+                meta.BluePrimary[1] = encodeChromaticity50000(probe.bluePrimary[1]);
+                meta.WhitePoint[0] = encodeChromaticity50000(probe.whitePoint[0]);
+                meta.WhitePoint[1] = encodeChromaticity50000(probe.whitePoint[1]);
+                meta.MaxMasteringLuminance =
+                    static_cast<UINT>(std::clamp(outPeakNits, 100.0f, 10000.0f) + 0.5f);
+                meta.MinMasteringLuminance =
+                    static_cast<UINT>(std::clamp(outMinNits * 10000.0f, 1.0f, 50000.0f) + 0.5f);
+                meta.MaxContentLightLevel =
+                    static_cast<UINT16>(std::clamp(outPeakNits, 100.0f, 10000.0f) + 0.5f);
+                meta.MaxFrameAverageLightLevel =
+                    static_cast<UINT16>(std::clamp(maxFullFrameNits, 80.0f, 10000.0f) + 0.5f);
+                (void)sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(meta), &meta);
+            }
+        }
+    }
+
+    if (!hdrActive)
+    {
+        (void)sc3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+        if (sc4)
+        {
+            (void)sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, 0u, nullptr);
+        }
+    }
+
+    if (sc4)
+    {
+        sc4->Release();
+    }
+
+    firedodoSetDirectNativeHdr10DisplayConfig(hdrActive, paperWhiteNits, outPeakNits, maxFullFrameNits);
+    return hdrActive;
+}
+
+std::atomic<ID3D12Resource*> sLastDxrShadowHitDistRes{nullptr};
+std::atomic<ID3D12Resource*> sPrevFrameDxrShadowMaskRes{nullptr};
+} // namespace
+
+ID3D12Resource* firedodoGetLastDxrShadowHitDistResource() noexcept
+{
+    return sLastDxrShadowHitDistRes.load(std::memory_order_acquire);
+}
+
+ID3D12Resource* firedodoGetPrevFrameDxrShadowMaskResource() noexcept
+{
+    return sPrevFrameDxrShadowMaskRes.load(std::memory_order_acquire);
+}
+
+void firedodoInvalidatePrevFrameDxrShadowMaskResource() noexcept
+{
+    sPrevFrameDxrShadowMaskRes.store(nullptr, std::memory_order_release);
+    sLastDxrShadowHitDistRes.store(nullptr, std::memory_order_release);
+}
+
+void FiredodoRenderBridge::renderDebugOverlay(S32 screenWidth, S32 screenHeight)
+{
+    static LLCachedControl<bool> showOverlay(gSavedSettings, "RenderFiredodoDebugOverlay", true);
+    if (!showOverlay() || !gViewerWindow || !mInitialized)
+    {
+        return;
+    }
+
+    LLFontGL* font = LLFontGL::getFontMonospace();
+    if (!font)
+    {
+        font = LLFontGL::getFontSansSerif();
+    }
+    if (!font)
+    {
+        return;
+    }
+
+    std::uint32_t activeRenderW = 0u;
+    std::uint32_t activeRenderH = 0u;
+    std::uint32_t activeOutW = 0u;
+    std::uint32_t activeOutH = 0u;
+    S32 nativeW = (mSwapChainWidth > 0u)
+        ? static_cast<S32>(mSwapChainWidth)
+        : (gPipeline.mRT ? gPipeline.mRT->width : screenWidth);
+    S32 nativeH = (mSwapChainHeight > 0u)
+        ? static_cast<S32>(mSwapChainHeight)
+        : (gPipeline.mRT ? gPipeline.mRT->height : screenHeight);
+    S32 renderW = nativeW;
+    S32 renderH = nativeH;
+    if (firedodoGetNativeD3D12ActiveRenderSize(&activeRenderW, &activeRenderH, &activeOutW, &activeOutH) &&
+        activeRenderW > 0u && activeRenderH > 0u && activeOutW > 0u && activeOutH > 0u)
+    {
+        renderW = static_cast<S32>(activeRenderW);
+        renderH = static_cast<S32>(activeRenderH);
+        nativeW = static_cast<S32>(activeOutW);
+        nativeH = static_cast<S32>(activeOutH);
+    }
+    const F32 scalePct = (nativeW > 0)
+        ? (100.0f * static_cast<F32>(renderW) / static_cast<F32>(nativeW))
+        : 100.0f;
+
+    std::string dlssModeStr = "Disabled";
+    static LLCachedControl<U32> fsaaType(gSavedSettings, "RenderFSAAType", 0);
+    const EFiredodoDLSSMode curDlssMode = getDLSSMode();
+    const bool dlssRequested = fsaaType() == 3 && curDlssMode != EFiredodoDLSSMode::Disabled;
+    const auto vendor = getPresentationGpuVendor();
+    const auto upscaling = getNativeUpscalerStatus(dlssRequested);
+    const bool dlssActive = upscaling == firedodo_rtx::NativeUpscalerStatus::ActiveDlss;
+    if (dlssRequested)
+    {
+        switch (curDlssMode)
+        {
+            case EFiredodoDLSSMode::UltraPerformance:
+                dlssModeStr = "Ultra Performance";
+                break;
+            case EFiredodoDLSSMode::Performance:
+                dlssModeStr = "Performance";
+                break;
+            case EFiredodoDLSSMode::Balanced:
+                dlssModeStr = "Balanced";
+                break;
+            case EFiredodoDLSSMode::Quality:
+                dlssModeStr = "Quality";
+                break;
+            case EFiredodoDLSSMode::DLAA:
+                dlssModeStr = "DLAA Native";
+                break;
+            default:
+                dlssModeStr = "Enabled";
+                break;
+        }
+    }
+
+    const auto& neuralMats = FiredodoNeuralMaterials::getInstance();
+
+    const F32 renderFPS = static_cast<F32>(LLTrace::get_frame_recording().getPeriodMeanPerSec(LLStatViewer::FPS));
+    const LLColor4 fpsColor = (renderFPS >= 55.0f)
+        ? LLColor4(0.3f, 1.0f, 0.4f, 1.0f)
+        : ((renderFPS >= 30.0f) ? LLColor4(1.0f, 0.85f, 0.2f, 1.0f) : LLColor4(1.0f, 0.35f, 0.35f, 1.0f));
+
+    std::vector<std::pair<std::string, LLColor4>> lines;
+    lines.reserve(12);
+
+    if (vendor == EFiredodoGPUVendor::AMD)
+    {
+        lines.push_back({ "[ FIREDODO AMD D3D12 PIPELINE ]", LLColor4(0.92f, 0.35f, 0.25f, 1.0f) });
+    }
+    else if (vendor == EFiredodoGPUVendor::Intel)
+    {
+        lines.push_back({ "[ FIREDODO INTEL D3D12 PIPELINE ]", LLColor4(0.2f, 0.55f, 1.0f, 1.0f) });
+    }
+    else if (vendor == EFiredodoGPUVendor::NVIDIA)
+    {
+        lines.push_back({ mDLSSSupported ? "[ FIREDODO NVIDIA RTX D3D12 PIPELINE ]" : "[ FIREDODO NVIDIA D3D12 PIPELINE ]",
+                          LLColor4(0.46f, 0.73f, 0.0f, 1.0f) });
+    }
+    else
+    {
+        lines.push_back({ "[ FIREDODO D3D12 PIPELINE ]", LLColor4(0.7f, 0.7f, 0.7f, 1.0f) });
+    }
+
+    char fpsBuf[128];
+    if (firedodo_sl::sRuntime.dlssGActive)
+    {
+        snprintf(fpsBuf, sizeof(fpsBuf), "FPS: %.1f [Streamline v2 DLSS-G Active]", renderFPS);
+    }
+    else
+    {
+        snprintf(fpsBuf, sizeof(fpsBuf), "FPS: %.1f", renderFPS);
+    }
+    lines.push_back({ fpsBuf, fpsColor });
+
+    char gpuBuf[256];
+    const auto& gpuName = mD3D12Initialized ? mD3D12StatusName : mGPUModelName;
+    const U64 vram = mD3D12Initialized ? mD3D12StatusDedicatedVramBytes : mDedicatedVRAMBytes;
+    if (vendor == EFiredodoGPUVendor::NVIDIA && neuralMats.getComputeCapabilityMajor() > 0)
+    {
+        snprintf(gpuBuf, sizeof(gpuBuf), "GPU: %s (SM %u.%u | %llu MB VRAM)",
+                 gpuName.c_str(),
+                 neuralMats.getComputeCapabilityMajor(),
+                 neuralMats.getComputeCapabilityMinor(),
+                 static_cast<unsigned long long>(vram >> 20));
+    }
+    else
+    {
+        snprintf(gpuBuf, sizeof(gpuBuf), "GPU: %s (%llu MB VRAM)",
+                 gpuName.c_str(),
+                 static_cast<unsigned long long>(vram >> 20));
+    }
+    lines.push_back({ gpuBuf, LLColor4(0.9f, 0.95f, 1.0f, 1.0f) });
+
+    char srBuf[176];
+    if (dlssActive)
+    {
+        snprintf(srBuf, sizeof(srBuf), "Super Res: NVIDIA DLSS %s [Pre-Tonemap HDR] (%llu frames)",
+                 dlssModeStr.c_str(), static_cast<unsigned long long>(mDLSSEvaluationCount));
+    }
+    else if (dlssRequested)
+    {
+        const char* reason = upscaling == firedodo_rtx::NativeUpscalerStatus::RequestedUnavailable ? "unavailable" : "inactive";
+        snprintf(srBuf, sizeof(srBuf), "Super Res: %s | DLSS %s requested (%s)",
+                 firedodo_rtx::nativeUpscalerName(upscaling), dlssModeStr.c_str(), reason);
+    }
+    else
+    {
+        snprintf(srBuf, sizeof(srBuf), "Super Res: %s", firedodo_rtx::nativeUpscalerName(upscaling));
+    }
+    lines.push_back({ srBuf, dlssActive ? LLColor4(0.3f, 0.85f, 1.0f, 1.0f) : LLColor4(0.7f, 0.7f, 0.7f, 1.0f) });
+    if (fsaaType() == 1u || fsaaType() == 2u)
+    {
+        lines.push_back({ fsaaType() == 1u ? "Anti-aliasing: FXAA selected" : "Anti-aliasing: SMAA selected",
+                          LLColor4(0.7f, 0.7f, 0.7f, 1.0f) });
+    }
+
+    char resBuf[128];
+    snprintf(resBuf, sizeof(resBuf), "Resolution: %dx%d -> %dx%d (Scale: %.1f%%)", renderW, renderH, nativeW, nativeH, scalePct);
+    lines.push_back({ resBuf, LLColor4(0.9f, 0.95f, 1.0f, 1.0f) });
+
+    if (dlssActive)
+    {
+        // R80 (C8): Report actual dynamic Halton jitter phase count derived from live render/output scale.
+        const double scaleX = static_cast<double>(std::max(1, nativeW)) / static_cast<double>(std::max(1, renderW));
+        const double scaleY = static_cast<double>(std::max(1, nativeH)) / static_cast<double>(std::max(1, renderH));
+        const int haltonPhases = std::clamp<int>(
+            static_cast<int>(std::lround(8.0 * scaleX * scaleY)), 16, 64);
+        char guidBuf[160];
+        snprintf(guidBuf, sizeof(guidBuf),
+            "3D Guidance: Active (DXGI_FORMAT_R16G16_FLOAT Motion Vectors | %d-phase Halton Jitter)",
+            haltonPhases);
+        lines.push_back({ guidBuf, LLColor4(0.3f, 1.0f, 0.5f, 1.0f) });
+    }
+
+    char fgBuf[224];
+    firedodo_streamline::LiveFrameGenTelemetry slFg{};
+    firedodo_streamline::queryLiveFrameGenTelemetry(slFg);
+    static LLCachedControl<bool> fgRequested(gSavedSettings, "RenderDLSSFrameGen", false);
+    if (fgRequested() || (mIsNvidia && (mFrameGenSupported || slFg.runtimeReady || slFg.active)))
+    {
+        if (slFg.active)
+        {
+            const auto appPresents = static_cast<unsigned long long>(mD3D12PresentCount);
+            snprintf(fgBuf, sizeof(fgBuf),
+                "Frame Gen: Active (Streamline 2.14.16 | %llu app presents | SDK: %llu presented, %llu generated)",
+                appPresents,
+                static_cast<unsigned long long>(slFg.presentedFrames),
+                static_cast<unsigned long long>(slFg.generatedFrames));
+            lines.push_back({ fgBuf, LLColor4(0.3f, 1.0f, 0.5f, 1.0f) });
+        }
+        else if (slFg.runtimeReady && mFrameGenSupported)
+        {
+            snprintf(
+                fgBuf,
+                sizeof(fgBuf),
+                "Frame Gen: %s",
+                fgRequested() ? "Requested (waiting for Reflex/world)" : "Ready (Streamline 2.14.16)");
+            lines.push_back({ fgBuf, LLColor4(0.6f, 0.85f, 0.6f, 1.0f) });
+        }
+        else
+        {
+            const char* reason = (slFg.reason && slFg.reason[0] != '\0')
+                ? slFg.reason
+                : "Streamline or adapter support missing";
+            snprintf(fgBuf, sizeof(fgBuf), "Frame Gen: Unavailable (%s)", reason);
+            lines.push_back({ fgBuf, LLColor4(0.6f, 0.6f, 0.6f, 1.0f) });
+        }
+    }
+
+    if (mD3D12Device && mD3D12SwapChainActive)
+    {
+        char mcBuf[192];
+        snprintf(
+            mcBuf,
+            sizeof(mcBuf),
+            "D3D12 Multi-Core & GPU Offload: %u CPU Cores | %u GPU Transforms | %u Skinned | %u Memo Hits",
+            static_cast<unsigned int>(sD3D12MultiCoreWorkerCount),
+            static_cast<unsigned int>(sD3D12GpuTransformsLastFrame),
+            static_cast<unsigned int>(sD3D12GpuSkinningDrawsLastFrame),
+            static_cast<unsigned int>(sD3D12MultiCoreMemoHitsLastFrame));
+        lines.push_back({ mcBuf, LLColor4(0.3f, 1.0f, 0.65f, 1.0f) });
+
+        uint32_t bindlessActive = 0u;
+        uint32_t indirectActive = 0u;
+        uint32_t indirectBuckets = 0u;
+        uint64_t gpuBcnTotal = 0ull;
+        uint64_t gpuBcnDiskQueued = 0ull;
+        firedodoQueryDirectNativePhase11Telemetry(
+            &bindlessActive,
+            &indirectActive,
+            &indirectBuckets,
+            &gpuBcnTotal,
+            &gpuBcnDiskQueued);
+
+        char bindlessBuf[208];
+        snprintf(
+            bindlessBuf,
+            sizeof(bindlessBuf),
+            "Bindless & Indirect: SM 6.6 %s (Tier %u) | ExecuteIndirect %s (%u buckets)",
+            bindlessActive ? "Active" : "Fallback",
+            static_cast<unsigned int>(sD3D12ResourceBindingTier),
+            indirectActive ? "Active" : "CPU-Submit",
+            static_cast<unsigned int>(indirectBuckets));
+        lines.push_back({
+            bindlessBuf,
+            bindlessActive ? LLColor4(0.3f, 1.0f, 0.55f, 1.0f) : LLColor4(0.75f, 0.8f, 0.85f, 1.0f)
+        });
+
+        char bcnBuf[192];
+        snprintf(
+            bcnBuf,
+            sizeof(bcnBuf),
+            "GPU-BCn Pipeline: %llu encoded on GPU | %llu disk-cache queued",
+            static_cast<unsigned long long>(gpuBcnTotal),
+            static_cast<unsigned long long>(gpuBcnDiskQueued));
+        lines.push_back({ bcnBuf, LLColor4(0.35f, 0.95f, 0.8f, 1.0f) });
+
+        uint64_t uiHits = 0ull;
+        uint64_t uiMisses = 0ull;
+        uint64_t uiBypassed = 0ull;
+        bool uiLastFrameHit = false;
+        firedodoQueryNativeD3D12UiCacheStats(&uiHits, &uiMisses, &uiBypassed, &uiLastFrameHit);
+        const uint64_t uiTotalChecks = uiHits + uiMisses;
+        const double uiHitPct = (uiTotalChecks > 0ull)
+            ? (100.0 * static_cast<double>(uiHits) / static_cast<double>(uiTotalChecks))
+            : 0.0;
+        char uiCacheBuf[208];
+        snprintf(
+            uiCacheBuf,
+            sizeof(uiCacheBuf),
+            "UI Cache: %.1f%% hit [%s] (%llu hits | %llu misses | %llu bypassed)",
+            uiHitPct,
+            uiLastFrameHit ? "HIT" : "MISS",
+            static_cast<unsigned long long>(uiHits),
+            static_cast<unsigned long long>(uiMisses),
+            static_cast<unsigned long long>(uiBypassed));
+        lines.push_back({
+            uiCacheBuf,
+            uiLastFrameHit ? LLColor4(0.3f, 1.0f, 0.5f, 1.0f) : LLColor4(0.85f, 0.9f, 0.45f, 1.0f)
+        });
+    }
+
+    if (is3DGuidedNeuralRenderingEnabled())
+    {
+        lines.push_back({ "Experimental Neural Materials: Requested (unavailable in native D3D12)",
+                          LLColor4(0.6f, 0.6f, 0.6f, 1.0f) });
+    }
+
+    static_assert(firedodo_rtx::kDxgiRgba8Unorm == DXGI_FORMAT_R8G8B8A8_UNORM &&
+                  firedodo_rtx::kDxgiRgb10a2Unorm == DXGI_FORMAT_R10G10B10A2_UNORM);
+    char swapChainBuf[224];
+    if (mD3D12SwapChainActive && !mMainWindowNativePresenterQuarantined)
+    {
+        const auto* format = firedodo_rtx::swapChainFormatLabel(getNativeSwapChainFormat());
+        const auto* model = firedodo_rtx::nativeSwapChainModel;
+        const auto* display = firedodo_rtx::presentationModeLabel(firedodo_rtx::nativePresentationMode);
+        const bool hdr10Active = mSwapChainFormat == DXGI_FORMAT_R10G10B10A2_UNORM &&
+            (mHDRActive || firedodoIsDirectNativeHdr10Active());
+        if (hdr10Active)
+        {
+            // R80 (C8): Report live configured HDR10 paper-white nits instead of hardcoded 203 nits.
+            const float livePaperWhiteNits = queryConfiguredHdr10PaperWhiteNits();
+            snprintf(swapChainBuf, sizeof(swapChainBuf),
+                "HDR10 SwapChain: %s ST.2084 PQ | %s | Present: %s (%.0f nits UI | %.0f/%.0f nits Peak/FF | %llu frames)",
+                format, model, display, static_cast<double>(livePaperWhiteNits),
+                static_cast<double>(mDisplayMaxLuminance),
+                static_cast<double>(sDisplayMaxFullFrameLuminance), static_cast<unsigned long long>(mD3D12PresentCount));
+        }
+        else
+        {
+            snprintf(swapChainBuf, sizeof(swapChainBuf),
+                "SwapChain: D3D12 (%s | %s | Present: %s | %llu frames)",
+                format, model, display, static_cast<unsigned long long>(mD3D12PresentCount));
+        }
+        lines.push_back({ swapChainBuf, LLColor4(0.3f, 1.0f, 0.5f, 1.0f) });
+        const auto cwTelem = nativeContinuousWorldBridgeTelemetry();
+        const auto f4bTelem = nativeF4bFullWorldTelemetry();
+        const auto* cwOwner = static_cast<const firedodo_native::NativeContinuousWorldBridgeCoordinator*>(mNativeContinuousWorldBridge);
+        const std::size_t worldTexCount = (cwOwner && cwOwner->valid()) ? cwOwner->renderer().worldTextures().size() : 0u;
+        char cwBuf[224];
+        snprintf(cwBuf, sizeof(cwBuf), "Continuous World D3D12: Active [F4b Full World + CopyQueue] (%llu ticks | %llu bound | %zu tex | %llu aux-memo | fence %llu)",
+                 static_cast<unsigned long long>(cwTelem.ticksAccepted),
+                 static_cast<unsigned long long>(cwTelem.registeredDrawsBound),
+                 worldTexCount,
+                 static_cast<unsigned long long>(f4bTelem.skippedUnchangedAuxPasses),
+                 static_cast<unsigned long long>(cwTelem.lastSealedConsumerValue));
+        lines.push_back({ cwBuf, LLColor4(0.3f, 0.95f, 0.85f, 1.0f) });
+    }
+    else
+    {
+        lines.push_back({ mMainWindowNativePresenterQuarantined ? "SwapChain: D3D12 (Unavailable)" :
+                          "SwapChain: D3D12 (Initializing)", LLColor4(0.7f, 0.7f, 0.7f, 1.0f) });
+    }
+
+    char reflexBuf[224];
+    if (mReflexActive)
+    {
+        snprintf(
+            reflexBuf,
+            sizeof(reflexBuf),
+            "Reflex / Latency: %s [%s] (Sim: %.2fms | Sub: %.2fms | GPU: %.2fms | PCLat: %.2fms)",
+            sReflexPacer.backendName(),
+            (mReflexMode == 2 ? "ON+Boost" : "ON"),
+            sReflexPacer.emaSimUs * 0.001,
+            sReflexPacer.emaSubmitUs * 0.001,
+            sReflexPacer.emaGpuFrameExecUs * 0.001,
+            sReflexPacer.emaPcLatencyUs * 0.001);
+        lines.push_back({ reflexBuf, LLColor4(0.3f, 1.0f, 0.5f, 1.0f) });
+    }
+    else if (mReflexSupported)
+    {
+        snprintf(
+            reflexBuf,
+            sizeof(reflexBuf),
+            "Reflex / Latency: Off [MaxFrameLatency=2] (Sim: %.2fms | Sub: %.2fms | GPU: %.2fms)",
+            sReflexPacer.emaSimUs * 0.001,
+            sReflexPacer.emaSubmitUs * 0.001,
+            sReflexPacer.emaGpuFrameExecUs * 0.001);
+        lines.push_back({ reflexBuf, LLColor4(0.6f, 0.6f, 0.6f, 1.0f) });
+    }
+
+    const UINT64 totalBvhKb =
+        (mTLASSize + mBLASSize + dxrQueryAdditionalBlasBytes()) >> 10;
+    if (mDXRActive)
+    {
+        char dxrBuf[192];
+        snprintf(dxrBuf, sizeof(dxrBuf), "DXR Reflections (Single-Bounce HDR): Active [SM 6.6 Bindless RT Tier %s] (%llu rays | BVH %llu KB)",
+                 (mRaytracingTier >= 12 ? "1.2" : (mRaytracingTier >= 11 ? "1.1" : "1.0")),
+                 static_cast<unsigned long long>(mRaysDispatchedCount),
+                 static_cast<unsigned long long>(totalBvhKb));
+        lines.push_back({ dxrBuf, LLColor4(0.3f, 1.0f, 0.4f, 1.0f) });
+        std::uint32_t ptTier = 0u, ptReason = 0u, ptSkinCap = 0u, ptAvatars = 0u;
+        double ptEmaMs = 0.0;
+        firedodoGetActiveDxrQualitySnapshot(&ptTier, &ptReason, &ptSkinCap, &ptEmaMs, &ptAvatars);
+        char ptBuf[224];
+        snprintf(
+            ptBuf,
+            sizeof(ptBuf),
+            "Path Tracing Tier: Tier %u (%s) | Reason: %s | SkinCap: %u | DXR: %.2fms | Avatars: %u",
+            ptTier,
+            firedodo_dxr_tier::tierName(static_cast<firedodo_dxr_tier::QualityTier>(ptTier)),
+            firedodo_dxr_tier::reasonName(static_cast<firedodo_dxr_tier::TransitionReason>(ptReason)),
+            ptSkinCap,
+            ptEmaMs,
+            ptAvatars);
+        const LLColor4 ptCol = (ptTier >= 3u)
+            ? LLColor4(0.35f, 1.0f, 0.85f, 1.0f)
+            : ((ptTier == 2u) ? LLColor4(0.45f, 0.90f, 1.0f, 1.0f) : LLColor4(1.0f, 0.85f, 0.35f, 1.0f));
+        lines.push_back({ ptBuf, ptCol });
+
+        bool ommSm69 = false, ommEnabled = false, serHw = false;
+        std::uint32_t ommBlasCount = 0u;
+        std::uint64_t ommBytes = 0u;
+        firedodoGetDxrOmmRuntimeTelemetry(&ommSm69, &ommEnabled, &ommBlasCount, &ommBytes, &serHw);
+        char ommBuf[224];
+        snprintf(
+            ommBuf,
+            sizeof(ommBuf),
+            "DXR 1.2 OMM: %s (SM %s | %u OMM BLAS | %llu KB | SER HW: %s)",
+            (ommSm69 && ommEnabled) ? "Active" : (ommSm69 ? "Disabled" : "Fallback SM6.6"),
+            ommSm69 ? "6.9" : "6.6",
+            ommBlasCount,
+            static_cast<unsigned long long>(ommBytes >> 10u),
+            serHw ? "Ready" : "No");
+        lines.push_back({
+            ommBuf,
+            (ommSm69 && ommEnabled) ? LLColor4(0.45f, 1.0f, 0.65f, 1.0f) : LLColor4(0.75f, 0.75f, 0.75f, 1.0f) });
+    }
+    else if (mDXRSupported)
+    {
+        if (isDXREnabled() && mNativeRtxBudgetSuppressed)
+        {
+            lines.push_back({
+                "DXR Reflections (Single-Bounce HDR): Paused (VRAM pressure)",
+                LLColor4(1.0f, 0.78f, 0.25f, 1.0f)
+            });
+        }
+        else
+        {
+            lines.push_back({
+                isDXREnabled() ? "DXR Reflections (Single-Bounce HDR): Requested (inactive)" : "DXR Reflections (Single-Bounce HDR): Off",
+                LLColor4(0.6f, 0.6f, 0.6f, 1.0f)
+            });
+        }
+    }
+
+    if (mDLSSRRActive)
+    {
+        char rrBuf[160];
+        snprintf(rrBuf, sizeof(rrBuf), "Experimental DLSS-RR: Active [RTX Tensor Cores] (%llu evals denoised)",
+                 static_cast<unsigned long long>(mDLSSRREvaluationCount));
+        lines.push_back({ rrBuf, LLColor4(0.3f, 1.0f, 0.4f, 1.0f) });
+    }
+
+    // Calculate dimensions
+    S32 maxTextWidth = 0;
+    for (const auto& l : lines)
+    {
+        S32 w = font->getWidth(l.first);
+        if (w > maxTextWidth) maxTextWidth = w;
+    }
+
+    S32 lineHeight = font->getLineHeight() + 2;
+    S32 padding = 10;
+    S32 boxWidth = maxTextWidth + padding * 2;
+    S32 boxHeight = static_cast<S32>(lines.size()) * lineHeight + padding * 2;
+
+    S32 boxLeft = 15;
+    S32 boxTop = screenHeight - 45;
+    S32 boxRight = boxLeft + boxWidth;
+    S32 boxBottom = boxTop - boxHeight;
+
+    LLGLEnable blend(GL_BLEND);
+    gGL.setSceneBlendType(LLRender::BT_ALPHA);
+    LLGLDisable cull(GL_CULL_FACE);
+    LLGLDisable test(GL_DEPTH_TEST);
+
+    LLFontGL::sCurOrigin.set(0, 0);
+    const LLVector2 displayScale = gViewerWindow ? gViewerWindow->getDisplayScale() : LLVector2(1.f, 1.f);
+
+    gGL.getTexUnit(0)->enable(LLTexUnit::TT_TEXTURE);
+    gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+    gUIProgram.bind();
+    gGL.color4f(1.f, 1.f, 1.f, 1.f);
+    gGL.texCoord2f(0.f, 0.f);
+
+    // Render solid background box and NVIDIA green border using the same UI display scale
+    // that LLFontGL::renderUTF8 applies internally on High-DPI / 4K displays.
+    gGL.pushMatrix();
+    gGL.pushUIMatrix();
+    gGL.loadUIIdentity();
+    gGL.scaleUI(displayScale.mV[VX], displayScale.mV[VY], 1.f);
+    gl_rect_2d(boxLeft, boxTop, boxRight, boxBottom, LLColor4(0.04f, 0.05f, 0.07f, 0.92f), true);
+    gl_rect_2d(boxLeft, boxTop, boxRight, boxBottom, LLColor4(0.46f, 0.73f, 0.0f, 0.95f), false);
+    gGL.flush();
+    gGL.popUIMatrix();
+    gGL.popMatrix();
+
+    // Render text lines
+    S32 textY = boxTop - padding - font->getLineHeight();
+    for (const auto& l : lines)
+    {
+        font->renderUTF8(l.first, 0, boxLeft + padding, textY, l.second, LLFontGL::LEFT, LLFontGL::BASELINE);
+        LL_DEBUGS("FiredodoRtxOsd") << "[FiredodoRtxOsdLine] " << l.first << LL_ENDL;
+        textY -= lineHeight;
+    }
+
+    gGL.flush();
+    gUIProgram.unbind();
+}
+
+bool FiredodoRenderBridge::allocatePresentResources(U32 w, U32 h)
+{
+    firedodoSyncNativeD3D12ZeroGlModeFromSettings();
+    mPresentTexWidth = w;
+    mPresentTexHeight = h;
+    return true;
+}
+
+bool FiredodoRenderBridge::releasePresentResources()
+{
+    if (mPresentSharedD3D12)
+    {
+        if (!firedodo_d3d12_cutover::drainNativeD3D12Queue(
+                reinterpret_cast<ID3D12Device*>(mD3D12Device),
+                reinterpret_cast<ID3D12CommandQueue*>(mD3D12Queue),
+                reinterpret_cast<ID3D12Fence*>(mD3D12PresentFence),
+                reinterpret_cast<HANDLE>(mD3D12PresentFenceEvent), mD3D12PresentFenceValue,
+                "present-resource-release", true))
+        {
+            mMainWindowNativePresenterQuarantined = true;
+            return false;
+        }
+    }
+    firedodoBindDirectNativeD3D12UiOverlay(nullptr, false);
+    destroySharedD3D12GLTexture(mPresentSharedD3D12, mPresentGL, mPresentGLHandle);
+    mPresentTexWidth = 0;
+    mPresentTexHeight = 0;
+    return true;
+}
+bool FiredodoRenderBridge::initD3D12SwapChain(void* hwnd, U32 width, U32 height)
+{
+    if (!firedodo_streamline::frameGenPilotCanChangeSwapChainForTest()) return false;
+    if (!hwnd || width == 0 || height == 0)
+    {
+        return false;
+    }
+
+    if (!mD3D12Initialized)
+    {
+        if (!initD3D12Backend())
+        {
+            return false;
+        }
+    }
+
+    HWND winHwnd = static_cast<HWND>(hwnd);
+    ID3D12Device* dev = reinterpret_cast<ID3D12Device*>(mD3D12Device);
+    ID3D12CommandQueue* queue = reinterpret_cast<ID3D12CommandQueue*>(mD3D12Queue);
+    if (!dev || !queue)
+    {
+        return false;
+    }
+
+    const Hdr10EnvMode hdrEnvMode = queryHdr10EnvMode();
+    const WindowHdr10ProbeResult hdrProbe = probeWindowHdr10Display(winHwnd, dev, nullptr);
+    mHDRSupported = hdrProbe.monitorIsHdr10 || (hdrEnvMode == Hdr10EnvMode::ForceOn);
+    const bool wantHdr10 = resolveDesiredHdr10State(hdrProbe, hdrEnvMode);
+    const int desiredSwapFormat = wantHdr10
+        ? DXGI_FORMAT_R10G10B10A2_UNORM
+        : DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    // Check if swapchain already exists and needs resize or HDR10 <-> SDR format switch
+    if (mD3D12SwapChain)
+    {
+        IDXGISwapChain3* sc3 = reinterpret_cast<IDXGISwapChain3*>(mD3D12SwapChain);
+        if (mSwapChainWidth == width &&
+            mSwapChainHeight == height &&
+            mSwapChainFormat == desiredSwapFormat)
+        {
+            if (hdrProbe.monitor != sCurrentSwapChainMonitor || mHDRActive != wantHdr10)
+            {
+                mHDRActive = configureSwapChainHdr10ColorSpaceAndMetadata(
+                    sc3, wantHdr10, hdrEnvMode, hdrProbe, mDisplayMaxLuminance, mDisplayMinLuminance);
+            }
+            if (!allocatePresentResources(width, height))
+            {
+                return false;
+            }
+            mD3D12SwapChainActive = true;
+            mMainWindowNativePresenterActive = true;
+            return true;
+        }
+
+        firedodoFlushRenderThread();
+        firedodo_streamline::disableLiveFrameGen(true);
+        firedodo_streamline::discardReflexFrame();
+        if (!firedodo_d3d12_cutover::drainNativeD3D12Queue(
+                dev, queue, reinterpret_cast<ID3D12Fence*>(mD3D12PresentFence),
+                reinterpret_cast<HANDLE>(mD3D12PresentFenceEvent), mD3D12PresentFenceValue,
+                "swapchain-resize-present", false) ||
+            !firedodo_d3d12_cutover::drainNativeD3D12Queue(
+                dev, queue, reinterpret_cast<ID3D12Fence*>(mD3D12Fence),
+                reinterpret_cast<HANDLE>(mD3D12FenceEvent), mD3D12FenceValue,
+                "swapchain-resize-main", false))
+        {
+            mMainWindowNativePresenterQuarantined = true;
+            return false;
+        }
+
+        if (mSwapChainFormat != desiredSwapFormat)
+        {
+            releaseFrameGenResources();
+        }
+
+        for (int i = 0; i < 3; ++i)
+        {
+            sD3D12PresentAllocatorFenceValues[i] = 0;
+            if (mSwapChainBuffers[i])
+            {
+                reinterpret_cast<ID3D12Resource*>(mSwapChainBuffers[i])->Release();
+                mSwapChainBuffers[i] = nullptr;
+            }
+        }
+
+        constexpr UINT kSwapResizeFlags =
+            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+        int targetFormat = desiredSwapFormat;
+        HRESULT hr = sc3->ResizeBuffers(
+            3, width, height, static_cast<DXGI_FORMAT>(targetFormat), kSwapResizeFlags);
+        if (SUCCEEDED(hr) && targetFormat == DXGI_FORMAT_R10G10B10A2_UNORM)
+        {
+            const bool hdrApplied = configureSwapChainHdr10ColorSpaceAndMetadata(
+                sc3, true, hdrEnvMode, hdrProbe, mDisplayMaxLuminance, mDisplayMinLuminance);
+            if (!hdrApplied && hdrEnvMode != Hdr10EnvMode::ForceOn)
+            {
+                targetFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+                hr = sc3->ResizeBuffers(
+                    3, width, height, static_cast<DXGI_FORMAT>(targetFormat), kSwapResizeFlags);
+                (void)configureSwapChainHdr10ColorSpaceAndMetadata(
+                    sc3, false, hdrEnvMode, hdrProbe, mDisplayMaxLuminance, mDisplayMinLuminance);
+                mHDRActive = false;
+            }
+            else
+            {
+                mHDRActive = hdrApplied;
+            }
+        }
+        else if (SUCCEEDED(hr))
+        {
+            mHDRActive = configureSwapChainHdr10ColorSpaceAndMetadata(
+                sc3, false, hdrEnvMode, hdrProbe, mDisplayMaxLuminance, mDisplayMinLuminance);
+        }
+
+        if (SUCCEEDED(hr))
+        {
+            mSwapChainFormat = targetFormat;
+            mSwapChainWidth = width;
+            mSwapChainHeight = height;
+            for (int i = 0; i < 3; ++i)
+            {
+                ID3D12Resource* buf = nullptr;
+                sc3->GetBuffer(i, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&buf));
+                mSwapChainBuffers[i] = buf;
+            }
+            if (!allocatePresentResources(width, height) ||
+                !firedodoBindDirectNativeD3D12Context(mD3D12Device, mD3D12Queue, mSwapChainFormat))
+            {
+                LL_WARNS("Firedodo") << "Post-resize D3D12 context bind failed." << LL_ENDL;
+                mMainWindowNativePresenterQuarantined = true;
+                return false;
+            }
+            mD3D12SwapChainActive = true;
+            mMainWindowNativePresenterActive = true;
+            mMainWindowNativePresenterQuarantined = false;
+            LL_INFOS("Firedodo") << "D3D12 SwapChain resized to: " << width << "x" << height
+                                 << " (format: " << mSwapChainFormat
+                                 << ", HDR10: " << (mHDRActive ? "YES" : "NO") << ")" << LL_ENDL;
+            return true;
+        }
+        else
+        {
+            LL_WARNS("Firedodo") << "D3D12 SwapChain ResizeBuffers failed: 0x" << std::hex << hr << std::dec << LL_ENDL;
+            if (!releaseD3D12SwapChain()) return false;
+        }
+    }
+
+    IDXGIFactory4* factory4 = nullptr;
+    HRESULT hr = pfn_CreateDXGIFactory1(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory4));
+    if (FAILED(hr) || !factory4)
+    {
+        LL_WARNS("Firedodo") << "CreateDXGIFactory4 failed: 0x" << std::hex << hr << std::dec << LL_ENDL;
+        return false;
+    }
+
+    const WindowHdr10ProbeResult freshProbe = probeWindowHdr10Display(winHwnd, dev, factory4);
+    mHDRSupported = freshProbe.monitorIsHdr10 || (hdrEnvMode == Hdr10EnvMode::ForceOn);
+    const bool createHdr10 = resolveDesiredHdr10State(freshProbe, hdrEnvMode);
+    mSwapChainFormat = createHdr10 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (freshProbe.monitorIsHdr10)
+    {
+        LL_INFOS("Firedodo") << "HDR10 Display detected on window monitor! Peak: "
+                             << freshProbe.maxLuminanceNits << " nits, MaxFullFrame: "
+                             << freshProbe.maxFullFrameLuminanceNits << " nits, Min: "
+                             << freshProbe.minLuminanceNits << " nits." << LL_ENDL;
+    }
+
+    // Allocate present tracking before binding DXGI to the HWND
+    if (!allocatePresentResources(width, height))
+    {
+        factory4->Release();
+        return false;
+    }
+
+    constexpr UINT kSwapCreateFlags =
+        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    DXGI_SWAP_CHAIN_DESC1 scd = {};
+    scd.Width = width;
+    scd.Height = height;
+    scd.Format = static_cast<DXGI_FORMAT>(mSwapChainFormat);
+    scd.Stereo = FALSE;
+    scd.SampleDesc.Count = 1;
+    scd.SampleDesc.Quality = 0;
+    scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scd.BufferCount = 3;
+    scd.Scaling = DXGI_SCALING_STRETCH;
+    scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    scd.Flags = kSwapCreateFlags;
+
+    IDXGISwapChain1* sc1 = nullptr;
+    hr = factory4->CreateSwapChainForHwnd(queue, winHwnd, &scd, nullptr, nullptr, &sc1);
+    if (FAILED(hr) || !sc1)
+    {
+        LL_WARNS("Firedodo") << "CreateSwapChainForHwnd failed: 0x" << std::hex << hr << std::dec << LL_ENDL;
+        factory4->Release();
+        releasePresentResources();
+        return false;
+    }
+
+    factory4->MakeWindowAssociation(winHwnd, DXGI_MWA_NO_ALT_ENTER);
+    factory4->Release();
+
+    IDXGISwapChain3* sc3 = nullptr;
+    hr = sc1->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&sc3));
+    sc1->Release();
+    if (FAILED(hr) || !sc3)
+    {
+        LL_WARNS("Firedodo") << "Failed to QI IDXGISwapChain3." << LL_ENDL;
+        releasePresentResources();
+        return false;
+    }
+
+    mHDRActive = configureSwapChainHdr10ColorSpaceAndMetadata(
+        sc3, createHdr10, hdrEnvMode, freshProbe, mDisplayMaxLuminance, mDisplayMinLuminance);
+    if (createHdr10 && !mHDRActive && hdrEnvMode != Hdr10EnvMode::ForceOn)
+    {
+        mSwapChainFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+        (void)sc3->ResizeBuffers(
+            3, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, kSwapCreateFlags);
+        (void)configureSwapChainHdr10ColorSpaceAndMetadata(
+            sc3, false, hdrEnvMode, freshProbe, mDisplayMaxLuminance, mDisplayMinLuminance);
+    }
+
+    mD3D12SwapChain = sc3;
+    firedodo_streamline::rememberFrameGenPilotProxyQueueForTest(*sc3, *queue);
+    mSwapChainWidth = width;
+    mSwapChainHeight = height;
+
+    if (gSavedSettings.controlExists("RenderNVIDIAReflex"))
+    {
+        mReflexMode = std::clamp(static_cast<int>(gSavedSettings.getU32("RenderNVIDIAReflex")), 0, 2);
+    }
+    else
+    {
+        mReflexMode = 0;
+    }
+
+    closeSwapChainFrameLatencyWaitableObject();
+    (void)sc3->SetMaximumFrameLatency((mReflexMode > 0) ? 1u : 2u);
+    sSwapChainFrameLatencyWaitableObject = sc3->GetFrameLatencyWaitableObject();
+    sSwapChainLatencyTicketAcquired = false;
+    sWaitedSwapChainTicketFrame = ~U64{0u};
+
+    for (int i = 0; i < 3; ++i)
+    {
+        sD3D12PresentAllocatorFenceValues[i] = 0;
+        ID3D12Resource* buf = nullptr;
+        sc3->GetBuffer(i, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&buf));
+        mSwapChainBuffers[i] = buf;
+    }
+
+    mD3D12SwapChainActive = true;
+    mMainWindowNativePresenterActive = true;
+    mMainWindowNativePresenterQuarantined = false;
+    if (!firedodoBindDirectNativeD3D12Context(mD3D12Device, mD3D12Queue, mSwapChainFormat))
+    {
+        mMainWindowNativePresenterQuarantined = true;
+        return false;
+    }
+    firedodoRegisterNativeD3D12UiRenderHooks(
+        &firedodoIsNativeD3D12FullCutoverActive,
+        &firedodoRecordNativeD3D12UiBatch);
+    initReflex();
+
+    LL_INFOS("Firedodo") << "DirectX 12 " << firedodo_rtx::nativeSwapChainModel << " SwapChain active ("
+                         << width << "x" << height << ", format: " << mSwapChainFormat
+                         << ", HDR10: " << (mHDRActive ? "YES" : "NO")
+                         << ", peakNits: " << mDisplayMaxLuminance << ")!" << LL_ENDL;
+    return true;
+}
+
+bool FiredodoRenderBridge::releaseD3D12SwapChain()
+{
+    if (!firedodo_streamline::frameGenPilotCanChangeSwapChainForTest()) return false;
+    firedodoFlushRenderThread();
+    ScopedForceBridgeSyncDrain forceSyncDrain;
+    firedodo_streamline::disableLiveFrameGen(true);
+    auto* device = reinterpret_cast<ID3D12Device*>(mD3D12Device);
+    auto* queue = reinterpret_cast<ID3D12CommandQueue*>(mD3D12Queue);
+    if (!firedodo_d3d12_cutover::drainNativeD3D12Queue(device, queue,
+            reinterpret_cast<ID3D12Fence*>(mD3D12PresentFence),
+            reinterpret_cast<HANDLE>(mD3D12PresentFenceEvent), mD3D12PresentFenceValue,
+            "swapchain-present-release", true) ||
+        !firedodo_d3d12_cutover::drainNativeD3D12Queue(device, queue,
+            reinterpret_cast<ID3D12Fence*>(mD3D12Fence),
+            reinterpret_cast<HANDLE>(mD3D12FenceEvent), mD3D12FenceValue,
+            "swapchain-main-release", true) ||
+        !firedodoReleaseDirectNativeD3D12PresentResources())
+    {
+        mMainWindowNativePresenterQuarantined = true;
+        return false;
+    }
+    (void)firedodoFinishPendingAsyncDxrComputeOnDirectQueue();
+    sAsyncDxrCompute.drainAndRelease(true);
+    flushBridgeDeferredReleasesAssumedDrained();
+    flushDeferredNgxFeatureReleasesAssumedDrained();
+    disableStreamlineFrameGenMode();
+    sSlDlssGSessionFailed = false;
+    sLiveFrameGenInitDone = false;
+    releaseVRSResources();
+    releaseRTXDIResources();
+    releaseRTResources();
+    releaseDLSSRRResources();
+    releaseFrameGenResources();
+    shutdownMeshShaders();
+    if (!releasePresentResources()) return false;
+
+    for (int i = 0; i < 3; ++i)
+    {
+        sD3D12PresentAllocatorFenceValues[i] = 0;
+        sD3D12MainAllocatorFenceValues[i] = 0;
+        if (mSwapChainBuffers[i])
+        {
+            reinterpret_cast<ID3D12Resource*>(mSwapChainBuffers[i])->Release();
+            mSwapChainBuffers[i] = nullptr;
+        }
+    }
+    for (int i = 0; i < kD3D12AuxAllocatorRingSize; ++i)
+    {
+        sD3D12AuxAllocatorFenceValues[i] = 0;
+        sDxrAuxAllocatorBloated[i] = false;
+    }
+
+    closeSwapChainFrameLatencyWaitableObject();
+    if (mD3D12SwapChain)
+    {
+        if (sReflexPacer.backend == ReflexBackendKind::Streamline)
+        {
+            shutdownReflex();
+        }
+        reinterpret_cast<IDXGISwapChain3*>(mD3D12SwapChain)->Release();
+        mD3D12SwapChain = nullptr;
+    }
+
+    sCurrentSwapChainMonitor = nullptr;
+    sCachedWindowMonitor = nullptr;
+    sCachedMonitorHwnd = nullptr;
+    sCachedMonitorWinW = 0;
+    sCachedMonitorWinH = 0;
+    mHDRActive = false;
+    firedodoSetDirectNativeHdr10DisplayConfig(false, kHdr10PaperWhiteNits, 1000.0f, 800.0f);
+
+    mD3D12SwapChainActive = false;
+    mMainWindowNativePresenterActive = false;
+    mMainWindowNativePresenterQuarantined = false;
+    mDXRActive = false;
+    sNativeRtxBudgetSuppressedFlag.store(false, std::memory_order_relaxed);
+    sNativePtVramSoftPressureFlag.store(false, std::memory_order_relaxed);
+    resetNativeRtxBudgetHysteresis();
+    mVRSActive = false;
+    mDLSSRRActive = false;
+    mRTXDIActive = false;
+    mMeshShaderActive = false;
+    mPublicDLSSActive = false;
+    mDLSSNRActive = false;
+    mSwapChainWidth = 0;
+    mSwapChainHeight = 0;
+    firedodoShutdownRenderThread();
+    firedodoSyncNativeD3D12ZeroGlModeFromSettings();
+    return true;
+}
+
+bool firedodo_d3d12_debug_text::canRestoreTerminalLineInterop() noexcept
+{
+    return false;
+}
+
+namespace
+{
+thread_local FiredodoNativePresentObserver tNativePresentObserver;
+thread_local firedodo_gpu::NativeRtxBudgetProbe* tNativeRtxBudgetProbe = nullptr;
+thread_local firedodo_rr::NativeGuideProof* tNativeRrGuideProof = nullptr;
+}
+
+firedodo_rr::NativeGuideProof* firedodo_rr::exchangeGuideProofForTest(NativeGuideProof* proof) noexcept
+{
+    auto* previous = tNativeRrGuideProof;
+    tNativeRrGuideProof = proof;
+    return previous;
+}
+
+firedodo_rr::NativeGuideProof* firedodo_rr::currentGuideProofForTest() noexcept
+{
+    return tNativeRrGuideProof;
+}
+
+FiredodoNativePresentObserver firedodoExchangeNativePresentObserverForTest(
+    FiredodoNativePresentObserver observer) noexcept
+{
+    const auto previous = tNativePresentObserver;
+    tNativePresentObserver = observer;
+    return previous;
+}
+
+firedodo_gpu::NativeRtxBudgetProbe* firedodo_gpu::exchangeNativeRtxBudgetProbeForTest(
+    NativeRtxBudgetProbe* probe) noexcept
+{
+    auto* previous = tNativeRtxBudgetProbe;
+    tNativeRtxBudgetProbe = probe;
+    return previous;
+}
+
+namespace firedodo_d3d12_rtx
+{
+firedodo_gpu::NativeRtxBudgetProbe* currentNativeRtxBudgetProbe() noexcept
+{
+    return tNativeRtxBudgetProbe;
+}
+} // namespace firedodo_d3d12_rtx
+
+namespace
+{
+struct BridgeDispatchExtra
+{
+    FiredodoRenderBridge* bridge = nullptr;
+    FiredodoNativePresentObserver observer{};
+    firedodo_rr::NativeGuideProof* rrGuideProof = nullptr;
+    bool probeControlled = false;
+    std::atomic<bool> workerExecuted{false};
+};
+
+constexpr std::size_t kBridgeDispatchExtraSlots = 8u;
+std::array<BridgeDispatchExtra, kBridgeDispatchExtraSlots> sBridgeDispatchExtras{};
+std::atomic<std::size_t> sNextBridgeDispatchSlot{0u};
+
+struct StreamlineFrameScope
+{
+    bool active = false;
+    ~StreamlineFrameScope()
+    {
+        if (active) firedodo_streamline::discardReflexFrame();
+    }
+};
+
+struct WorkerStreamlineFrameScope
+{
+    bool active = false;
+    explicit WorkerStreamlineFrameScope(bool enable, void* token) noexcept
+        : active(enable)
+    {
+        if (active)
+        {
+            firedodo_streamline::bindWorkerReflexFrameToken(token);
+        }
+    }
+    ~WorkerStreamlineFrameScope() noexcept
+    {
+        if (active)
+        {
+            firedodo_streamline::releaseWorkerReflexFrameToken();
+        }
+    }
+};
+} // namespace
+
+bool FiredodoRenderBridge::presentD3D12()
+{
+    const auto quarantineRemovedDevice = [this](HRESULT failure = S_OK) {
+        if (!mD3D12SwapChain || !mD3D12Device)
+        {
+            return;
+        }
+        auto* device = static_cast<ID3D12Device*>(mD3D12Device);
+        const HRESULT removedReason = device->GetDeviceRemovedReason();
+        if (SUCCEEDED(removedReason) && failure != DXGI_ERROR_DEVICE_REMOVED &&
+            failure != DXGI_ERROR_DEVICE_RESET && failure != DXGI_ERROR_DEVICE_HUNG &&
+            failure != DXGI_ERROR_DRIVER_INTERNAL_ERROR)
+        {
+            return;
+        }
+
+        const HRESULT reason = FAILED(removedReason) ? removedReason : failure;
+        firedodoDiscardPendingAsyncDxrComputeOnDeviceLost();
+        sAsyncDxrCompute.drainAndRelease(false);
+        flushBridgeDeferredReleasesAssumedDrained();
+        closeSwapChainFrameLatencyWaitableObject();
+        mGpuBudgetDeviceLost = true;
+        invalidateGpuBudgetSnapshot();
+        sNativeRtxBudgetSuppressedFlag.store(false, std::memory_order_relaxed);
+    sNativePtVramSoftPressureFlag.store(false, std::memory_order_relaxed);
+        sNativePtVramSoftPressureFlag.store(false, std::memory_order_relaxed);
+        resetNativeRtxBudgetHysteresis();
+        mD3D12SwapChainActive = false;
+        mMainWindowNativePresenterQuarantined = true;
+        LL_WARNS("Firedodo") << "[D3D12PresenterDeviceLost] reason=" << static_cast<S32>(reason)
+                            << " presentedFrames=" << mD3D12PresentCount << LL_ENDL;
+
+        ID3D12DeviceRemovedExtendedData* dred = nullptr;
+        HRESULT abHr = E_NOINTERFACE;
+        HRESULT pfHr = E_NOINTERFACE;
+        U32 breadcrumbNodes = 0u;
+        U64 pageFaultVA = 0u;
+        U32 existingNodes = 0u;
+        U32 freedNodes = 0u;
+        if (SUCCEEDED(device->QueryInterface(__uuidof(ID3D12DeviceRemovedExtendedData), reinterpret_cast<void**>(&dred))) && dred)
+        {
+            D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT breadcrumbs{};
+            abHr = dred->GetAutoBreadcrumbsOutput(&breadcrumbs);
+            if (SUCCEEDED(abHr))
+            {
+                for (const D3D12_AUTO_BREADCRUMB_NODE* node = breadcrumbs.pHeadAutoBreadcrumbNode;
+                     node != nullptr && breadcrumbNodes < 256u;
+                     node = node->pNext)
+                {
+                    ++breadcrumbNodes;
+                }
+            }
+            D3D12_DRED_PAGE_FAULT_OUTPUT pageFault{};
+            pfHr = dred->GetPageFaultAllocationOutput(&pageFault);
+            if (SUCCEEDED(pfHr))
+            {
+                pageFaultVA = static_cast<U64>(pageFault.PageFaultVA);
+                for (const D3D12_DRED_ALLOCATION_NODE* n = pageFault.pHeadExistingAllocationNode;
+                     n != nullptr && existingNodes < 1024u;
+                     n = n->pNext)
+                {
+                    ++existingNodes;
+                }
+                for (const D3D12_DRED_ALLOCATION_NODE* n = pageFault.pHeadRecentFreedAllocationNode;
+                     n != nullptr && freedNodes < 1024u;
+                     n = n->pNext)
+                {
+                    ++freedNodes;
+                }
+            }
+            dred->Release();
+        }
+        LL_WARNS("Firedodo") << "[D3D12DredDump] removedReason=0x" << std::hex << static_cast<U32>(reason)
+                             << " autoBreadcrumbsHr=0x" << static_cast<U32>(abHr)
+                             << " breadcrumbNodes=" << std::dec << breadcrumbNodes
+                             << " pageFaultHr=0x" << std::hex << static_cast<U32>(pfHr)
+                             << " pageFaultVA=0x" << pageFaultVA
+                             << " existingNodes=" << std::dec << existingNodes
+                             << " freedNodes=" << freedNodes << LL_ENDL;
+        const bool dredWasActive =
+            firedodo_d3d12_caps::sessionDredConfiguredFlag().load(std::memory_order_relaxed);
+        if (firedodo_d3d12_caps::shouldArmAutoDredOnDeviceRemoval(dredWasActive) &&
+            firedodo_d3d12_caps::armAutoDredForNextLaunch(reason))
+        {
+            LL_WARNS("Firedodo") << "[D3D12AutoDred] armed=1 reason=0x"
+                                 << std::hex << static_cast<U32>(reason) << std::dec << LL_ENDL;
+        }
+    };
+
+    if (tActiveWorkerPresentPkt != nullptr)
+    {
+        const auto workerStart = std::chrono::steady_clock::now();
+        const FiredodoRenderFramePacket& pkt = *tActiveWorkerPresentPkt;
+        auto* const extra = static_cast<BridgeDispatchExtra*>(pkt.bridgeContext);
+        if (extra)
+        {
+            extra->workerExecuted.store(true, std::memory_order_release);
+        }
+        const bool probeControlled = (extra != nullptr && extra->probeControlled);
+
+        WorkerStreamlineFrameScope workerStreamlineFrame{
+            pkt.camera.reflexBackendStreamline,
+            pkt.camera.streamlineFrameToken};
+
+        if (mMainWindowNativePresenterQuarantined)
+        {
+            firedodoPumpDirectNativeD3D12DeferredRetirements();
+            return true;
+        }
+
+        const U32 targetW = pkt.camera.width;
+        const U32 targetH = pkt.camera.height;
+        if (!allocatePresentResources(targetW, targetH))
+        {
+            quarantineRemovedDevice();
+            pumpBridgeDeferredReleases(mD3D12Fence, mD3D12PresentFence);
+            firedodoPumpDirectNativeD3D12DeferredRetirements();
+            return true;
+        }
+
+        const auto tPump0 = std::chrono::steady_clock::now();
+        pumpBridgeDeferredReleases(mD3D12Fence, mD3D12PresentFence);
+        const auto tPump1 = std::chrono::steady_clock::now();
+
+        IDXGISwapChain3* const sc3 = reinterpret_cast<IDXGISwapChain3*>(mD3D12SwapChain);
+        ID3D12CommandQueue* const queue = reinterpret_cast<ID3D12CommandQueue*>(mD3D12Queue);
+        if (!sc3 || !queue || !mD3D12SwapChainActive)
+        {
+            firedodoPumpDirectNativeD3D12DeferredRetirements();
+            return true;
+        }
+
+        firedodoSetDirectNativeHdr10DisplayConfig(
+            mHDRActive,
+            kHdr10PaperWhiteNits,
+            mDisplayMaxLuminance,
+            sDisplayMaxFullFrameLuminance);
+
+        firedodoRegisterNativeD3D12UiRenderHooks(
+            &firedodoIsNativeD3D12FullCutoverActive,
+            &firedodoRecordNativeD3D12UiBatch);
+
+        const UINT backIdx = sc3->GetCurrentBackBufferIndex();
+        ID3D12Resource* const backBuf =
+            (backIdx < 3) ? reinterpret_cast<ID3D12Resource*>(mSwapChainBuffers[backIdx]) : nullptr;
+
+        if (!firedodoBindDirectNativeD3D12Context(mD3D12Device, mD3D12Queue, mSwapChainFormat))
+        {
+            quarantineRemovedDevice();
+            mMainWindowNativePresenterQuarantined = true;
+            return true;
+        }
+
+        const bool worldStartedWorker = pkt.camera.worldStarted;
+        const bool isFullCutoverActiveWorker = pkt.camera.isFullCutoverActive;
+        const bool runNativeFrameGenWorker = pkt.camera.runNativeFrameGen;
+        const bool runNativeDxrWorker = pkt.camera.runNativeDxr;
+        const bool runNativeDlssRrWorker = pkt.camera.runNativeDlssRr;
+
+        if (worldStartedWorker && isFullCutoverActiveWorker && runNativeFrameGenWorker)
+        {
+            if (!firedodo_streamline::isLiveFrameGenActive() && !sLiveFrameGenInitDone)
+            {
+                sLiveFrameGenInitDone = initFrameGeneration();
+            }
+        }
+        else
+        {
+            sSlDlssGSessionFailed = false;
+            sLiveFrameGenInitDone = false;
+            if (firedodo_sl::sRuntime.dlssGActive)
+            {
+                disableStreamlineFrameGenMode();
+            }
+        }
+        firedodoBindDirectNativeD3D12UiOverlay(nullptr, worldStartedWorker);
+
+        if (!runNativeDxrWorker)
+        {
+            mDXRActive = false;
+            const bool allowRetireNow =
+                !pkt.camera.nativeDxrRequested || probeControlled ||
+                sAllowDxrCacheRetireWhileSuppressed.load(std::memory_order_relaxed);
+            if (allowRetireNow)
+            {
+                if (hasAnyDxrAccelerationCaches() && !probeControlled && pkt.camera.gpuBudgetSuppressed)
+                {
+                    sNativeRtxBudgetHysteresis.retiredCacheBytes = std::max<UINT64>(
+                        sNativeRtxBudgetHysteresis.retiredCacheBytes,
+                        estimateLiveDxrAccelerationCacheBytes());
+                    sNativeRtxBudgetHysteresis.cachesRetiredInEpisode = true;
+                }
+                // R87 (VRAM A2): Fence-safely retire RT targets, BLAS caches, TLAS/scratch/instance buffers,
+                // and DLSS-RR feature when DXR is turned off or budget-retired so VRAM returns to the pool.
+                if (hasAnyDxrAccelerationCaches() || mRTReflectionSharedD3D12 || mRTShadowSharedD3D12)
+                {
+                    releaseRTResources();
+                }
+                if (mTLASBuffer || mScratchBuffer || mInstanceDescBuffer)
+                {
+                    extern void firedodoRetireIdleDxrTlasScratchAndInstFenceSafe(
+                        void*& tlasBuffer, UINT64& tlasSize, void*& scratchBuffer,
+                        void*& instBuffer, UINT& instCount,
+                        void* devicePtr, void* queuePtr,
+                        void* fencePtr, void* fenceEventPtr, UINT64& fenceValue,
+                        void* presentFencePtr, void* presentFenceEventPtr, UINT64& presentFenceValue,
+                        UINT64 presentCount) noexcept;
+                    firedodoRetireIdleDxrTlasScratchAndInstFenceSafe(
+                        mTLASBuffer, mTLASSize, mScratchBuffer, mInstanceDescBuffer, mInstanceCount,
+                        mD3D12Device, mD3D12Queue,
+                        mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
+                        mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
+                        mD3D12PresentCount);
+                }
+                if (mDLSSRRFeature || mDLSSRROutputD3D12)
+                {
+                    releaseDLSSRRResources();
+                }
+            }
+        }
+        else if (!runNativeDlssRrWorker && (mDLSSRRFeature || mDLSSRROutputD3D12))
+        {
+            releaseDLSSRRResources();
+        }
+
+        auto populateNativePack = [&pkt, targetW, targetH](Firedodo3DGuidancePack& outPack, U64 rrSubVal) noexcept {
+            outPack = Firedodo3DGuidancePack{};
+            outPack.mNativeRrWorldSubmission = rrSubVal;
+            if (pkt.camera.hasCamera)
+            {
+                outPack.mCameraPosition = LLVector3(
+                    pkt.camera.cameraPosition[0],
+                    pkt.camera.cameraPosition[1],
+                    pkt.camera.cameraPosition[2]);
+                outPack.mCameraForward = LLVector3(
+                    pkt.camera.cameraForward[0],
+                    pkt.camera.cameraForward[1],
+                    pkt.camera.cameraForward[2]);
+                outPack.mNearClip = pkt.camera.nearClip;
+                outPack.mFarClip = pkt.camera.farClip;
+                outPack.mFieldOfViewRad = pkt.camera.fieldOfViewRad;
+                std::memcpy(
+                    &outPack.mCurrentViewProj.mMatrix[0][0],
+                    pkt.camera.currentViewProj.data(),
+                    sizeof(pkt.camera.currentViewProj));
+                std::memcpy(
+                    &outPack.mPreviousViewProj.mMatrix[0][0],
+                    pkt.camera.previousViewProj.data(),
+                    sizeof(pkt.camera.previousViewProj));
+                outPack.mCameraJitter = LLVector2(
+                    pkt.camera.cameraJitter[0],
+                    pkt.camera.cameraJitter[1]);
+            }
+            float jx = 0.0f;
+            float jy = 0.0f;
+            std::uint32_t activeRw = targetW;
+            std::uint32_t activeRh = targetH;
+            std::uint32_t activeOw = 0u;
+            std::uint32_t activeOh = 0u;
+            (void)firedodoGetNativeD3D12ActiveRenderSize(&activeRw, &activeRh, &activeOw, &activeOh);
+            if (firedodoQueryDirectNativeJitterPixels(&jx, &jy) && activeRw > 0u && activeRh > 0u)
+            {
+                outPack.mCameraJitter.mV[0] = (-2.0f * jx) / static_cast<float>(activeRw);
+                outPack.mCameraJitter.mV[1] = (-2.0f * jy) / static_cast<float>(activeRh);
+            }
+        };
+
+        Firedodo3DGuidancePack prePostNativePack{};
+        bool dxrDispatchedViaPrePost = false;
+        struct DxrPrePostBridgeCtx
+        {
+            FiredodoRenderBridge* bridge = nullptr;
+            Firedodo3DGuidancePack* pack = nullptr;
+            decltype(populateNativePack)* fillPack = nullptr;
+            bool needRrSub = false;
+            bool traceDxrSunShadow = false;
+        };
+        DxrPrePostBridgeCtx prePostCtx{
+            this,
+            &prePostNativePack,
+            &populateNativePack,
+            runNativeDlssRrWorker || pkt.camera.activePilot,
+            pkt.settings.renderDxrTraceShadowMask
+        };
+        FiredodoDxrPrePostDispatch prePostDispatch{};
+        sLastDxrShadowHitDistRes.store(nullptr, std::memory_order_relaxed);
+        if (!runNativeDxrWorker)
+        {
+            sPrevFrameDxrShadowMaskRes.store(nullptr, std::memory_order_release);
+        }
+        if (runNativeDxrWorker)
+        {
+            prePostDispatch.context = &prePostCtx;
+            prePostDispatch.callback = [](void* rawCtx, uint64_t pendingWorldSub, ID3D12Resource** outReflectionTex) noexcept {
+                if (outReflectionTex) *outReflectionTex = nullptr;
+                sLastDxrShadowHitDistRes.store(nullptr, std::memory_order_relaxed);
+                auto* ctx = static_cast<DxrPrePostBridgeCtx*>(rawCtx);
+                if (!ctx || !ctx->bridge || !ctx->pack || !ctx->fillPack)
+                {
+                    sPrevFrameDxrShadowMaskRes.store(nullptr, std::memory_order_release);
+                    return;
+                }
+                ScopedRtxPresentFrameAllocator rtxFrameAllocGuard;
+                (*ctx->fillPack)(*ctx->pack, ctx->needRrSub ? pendingWorldSub : 0u);
+                if (ctx->bridge->dispatchRayTracing(*ctx->pack) && outReflectionTex)
+                {
+                    *outReflectionTex = reinterpret_cast<ID3D12Resource*>(ctx->bridge->mRTReflectionSharedD3D12);
+                    ID3D12Resource* const shRes =
+                        reinterpret_cast<ID3D12Resource*>(ctx->bridge->mRTShadowSharedD3D12);
+                    sLastDxrShadowHitDistRes.store(shRes, std::memory_order_release);
+                    // R90 Audit: Publish previous-frame DXR sun shadow mask ONLY when sun shadow rays were
+                    // actually traced this frame so toggling RenderDXRTraceShadowMask ON never flashes 1 frame.
+                    sPrevFrameDxrShadowMaskRes.store(
+                        ctx->traceDxrSunShadow ? shRes : nullptr, std::memory_order_release);
+                }
+                else
+                {
+                    sPrevFrameDxrShadowMaskRes.store(nullptr, std::memory_order_release);
+                }
+            };
+        }
+
+        U64 rrWorldSubmission = 0u;
+        sPreTonemapDlssRrHandledThisFrame = false;
+        sPreTonemapDlssRrSucceededThisFrame = false;
+        const auto tScene0 = std::chrono::steady_clock::now();
+        ID3D12Resource* const directNativeTarget = firedodoAcquireDirectNativeD3D12PresentTarget(
+            targetW,
+            targetH,
+            backBuf,
+            (runNativeDlssRrWorker || pkt.camera.activePilot) ? &rrWorldSubmission : nullptr,
+            runNativeDxrWorker ? &prePostDispatch : nullptr,
+            &dxrDispatchedViaPrePost);
+        const auto tScene1 = std::chrono::steady_clock::now();
+        const bool useDirectNativePresent = (directNativeTarget != nullptr);
+        if (!useDirectNativePresent || !backBuf || !queue)
+        {
+            quarantineRemovedDevice();
+            return true;
+        }
+
+        const char* presentSource = "direct-target";
+        if (worldStartedWorker && isFullCutoverActiveWorker)
+        {
+            if (!runNativeDxrWorker)
+            {
+                mDXRActive = false;
+            }
+            mDLSSRRActive = sPreTonemapDlssRrHandledThisFrame ? sPreTonemapDlssRrSucceededThisFrame : false;
+            if (!runNativeFrameGenWorker && firedodo_sl::sRuntime.dlssGActive)
+            {
+                disableStreamlineFrameGenMode();
+            }
+            if (runNativeDxrWorker || runNativeDlssRrWorker || runNativeFrameGenWorker)
+            {
+                ScopedRtxPresentFrameAllocator rtxFrameAllocGuard;
+                Firedodo3DGuidancePack nativePack{};
+                populateNativePack(nativePack, rrWorldSubmission);
+                if (runNativeDxrWorker && !dxrDispatchedViaPrePost)
+                {
+                    (void)dispatchRayTracing(nativePack);
+                }
+                if (runNativeDlssRrWorker && !sPreTonemapDlssRrHandledThisFrame)
+                {
+                    (void)evaluateDLSSRR(nativePack);
+                }
+                if (runNativeFrameGenWorker)
+                {
+                    (void)processFrameGeneration();
+                }
+            }
+        }
+        else
+        {
+            mPublicDLSSActive = false;
+            mDXRActive = false;
+            mDLSSRRActive = false;
+            sFas19Telemetry.dlssSrActiveWithoutDxrLastFrame.store(0u, std::memory_order_relaxed);
+            if (firedodo_sl::sRuntime.dlssGActive)
+            {
+                disableStreamlineFrameGenMode();
+            }
+        }
+
+        const bool vsync = pkt.settings.renderVSyncEnable;
+        const UINT syncInterval = vsync ? 1u : 0u;
+        const UINT presentFlags = vsync ? 0u : DXGI_PRESENT_ALLOW_TEARING;
+
+        // Emit RENDERSUBMIT_END strictly after all D3D12 ExecuteCommandLists complete on CPU!
+        setLatencyMarker(3); // RENDERSUBMIT_END
+        const bool activePilot = pkt.camera.activePilot;
+        bool liveFgPrepared = false;
+        if (activePilot)
+        {
+            FiredodoFrameGenInputsV2 inputs{};
+            const bool typed = worldStartedWorker && isFullCutoverActiveWorker &&
+                mReflexActive && mReflexMode == 1 &&
+                sReflexPacer.backend == ReflexBackendKind::Streamline && !runNativeFrameGenWorker &&
+                !firedodo_sl::sRuntime.dlssGActive && !runNativeDxrWorker && !mPublicDLSSActive &&
+                firedodoQueryDirectNativeFrameGenInputsV2(&inputs);
+            const auto fence = typed ? firedodoFrameGenPilotWorldFenceForTest(*queue, rrWorldSubmission) : 0u;
+            if (!firedodo_streamline::prepareFrameGenPilotPresentForTest(
+                    *sc3, *queue, *backBuf, inputs, rrWorldSubmission, fence))
+            {
+                return false;
+            }
+        }
+        else if (pkt.camera.deliveryTest && worldStartedWorker && isFullCutoverActiveWorker &&
+                 mReflexActive && sReflexPacer.backend == ReflexBackendKind::Streamline &&
+                 !runNativeFrameGenWorker && !firedodo_sl::sRuntime.dlssGActive)
+        {
+            FiredodoFrameGenInputsV2 inputs{};
+            if (firedodoQueryDirectNativeFrameGenInputsV2(&inputs))
+            {
+                firedodo_streamline::observeFrameGenDeliveryForTest(*sc3, *backBuf, inputs);
+            }
+        }
+        else if (!pkt.camera.deliveryTest)
+        {
+            const bool wantLiveFg =
+                worldStartedWorker &&
+                isFullCutoverActiveWorker &&
+                runNativeFrameGenWorker &&
+                mReflexActive &&
+                sReflexPacer.backend == ReflexBackendKind::Streamline &&
+                !pkt.camera.snapshot &&
+                !pkt.camera.cubeSnapshot;
+            if (wantLiveFg)
+            {
+                FiredodoFrameGenInputsV2 fgInputs{};
+                const bool gotInputs = firedodoQueryDirectNativeFrameGenInputsV2(&fgInputs);
+                liveFgPrepared = firedodo_streamline::prepareLiveFrameGenPresent(
+                    *sc3, *queue, *backBuf, fgInputs, gotInputs);
+            }
+            else if (firedodo_streamline::isLiveFrameGenActive())
+            {
+                firedodo_streamline::disableLiveFrameGen(false);
+            }
+        }
+        const auto beforePacing = std::chrono::steady_clock::now();
+        if (!firedodo_streamline::isLiveFrameGenActive() && !liveFgPrepared)
+        {
+            waitForSwapChainFrameLatencyTicket(
+                mD3D12SwapChainActive, mD3D12SwapChain, targetW, targetH,
+                mD3D12FrameCount, true, &pkt);
+        }
+        setLatencyMarker(4); // PRESENT_START
+        if (activePilot && !firedodo_streamline::frameGenPilotPresentStartAcceptedForTest())
+        {
+            return false;
+        }
+        const auto observer = tNativePresentObserver;
+        LARGE_INTEGER presentBegin{}, presentEnd{};
+        if (observer.callback)
+        {
+            QueryPerformanceCounter(&presentBegin);
+        }
+        const auto tPresent0 = std::chrono::steady_clock::now();
+        const HRESULT hr = sc3->Present(syncInterval, presentFlags);
+        const auto tPresent1 = std::chrono::steady_clock::now();
+        firedodo_frame_pacing::sLastPresentMs.store(
+            std::chrono::duration<double, std::milli>(tPresent1 - tPresent0).count(),
+            std::memory_order_relaxed);
+        if (observer.callback)
+        {
+            QueryPerformanceCounter(&presentEnd);
+        }
+        setLatencyMarker(5); // PRESENT_END
+        if (observer.callback)
+        {
+            observer.callback(observer.context, {
+                sc3, mD3D12PresentCount + 1u, presentBegin.QuadPart, presentEnd.QuadPart,
+                syncInterval, presentFlags, static_cast<std::int32_t>(hr)});
+        }
+        sSwapChainLatencyTicketAcquired = false;
+        sWaitedSwapChainTicketFrame = ~U64{0u};
+        if (activePilot && !firedodo_streamline::finishFrameGenPilotPresentForTest(*sc3, *queue, hr))
+        {
+            return false;
+        }
+        if (liveFgPrepared)
+        {
+            firedodo_streamline::finishLiveFrameGenPresent(*sc3, hr);
+            firedodo_streamline::LiveFrameGenTelemetry slFg{};
+            firedodo_streamline::queryLiveFrameGenTelemetry(slFg);
+            mGeneratedFramesCount = slFg.generatedFrames;
+        }
+
+        if (FAILED(hr))
+        {
+            LL_WARNS("Firedodo") << "presentD3D12 IDXGISwapChain3::Present failed: 0x"
+                                 << std::hex << hr << std::dec << LL_ENDL;
+            quarantineRemovedDevice(hr);
+            return true;
+        }
+
+        // Signal retirement fence strictly after IDXGISwapChain3::Present completes
+        if (queue && mD3D12PresentFence)
+        {
+            ++mD3D12PresentFenceValue;
+            queue->Signal(
+                reinterpret_cast<ID3D12Fence*>(mD3D12PresentFence),
+                mD3D12PresentFenceValue);
+            if (backIdx < 3)
+            {
+                sD3D12PresentAllocatorFenceValues[backIdx] = mD3D12PresentFenceValue;
+            }
+            sReflexPacer.recordPresentFenceSignal(
+                mD3D12PresentFenceValue,
+                reinterpret_cast<ID3D12Fence*>(mD3D12PresentFence));
+        }
+
+        mD3D12PresentCount++;
+        mD3D12FrameCount++;
+        const auto workerEnd = std::chrono::steady_clock::now();
+        static thread_local std::chrono::steady_clock::time_point nextWorkerReport{};
+        if (worldStartedWorker && workerEnd - workerStart >= std::chrono::milliseconds(50) && workerEnd >= nextWorkerReport)
+        {
+            nextWorkerReport = workerEnd + std::chrono::seconds(2);
+            using Ms = std::chrono::duration<double, std::milli>;
+            LL_WARNS("Firedodo") << "[D3D12PresentWorkerSlow] frame=" << pkt.camera.viewerFrame
+                << " packet=" << pkt.frameId << " recordAndPrepMs=" << Ms(beforePacing - workerStart).count()
+                // Round 27: recordAndPrepMs split into the preparation (of it the deferred-release
+                // pump), the native scene frame (record and submit, [D3D12RecordSlowPhases]) and the
+                // work after it (RTX features, frame generation inputs, latency markers).
+                << " prepMs=" << Ms(tScene0 - workerStart).count() << " pumpMs=" << Ms(tPump1 - tPump0).count()
+                << " sceneMs=" << Ms(tScene1 - tScene0).count() << " postSceneMs=" << Ms(beforePacing - tScene1).count()
+                << " pacingAndMarkersMs=" << Ms(tPresent0 - beforePacing).count()
+                << " dxgiPresentMs=" << Ms(tPresent1 - tPresent0).count()
+                << " afterPresentMs=" << Ms(workerEnd - tPresent1).count() << LL_ENDL;
+        }
+        if (mD3D12PresentCount == 1u || (mD3D12PresentCount % 300u) == 0u)
+        {
+            extern void firedodoQueryNativeD3D12UiPresentSummary(
+                U64& outDrawsTotal, U64& outSkippedPendingTex, U64& outRttCopies, U32& outActiveTex) noexcept;
+            U64 commonUiDrawsTotal = 0u;
+            U64 commonUiSkippedPending = 0u;
+            U64 commonUiRttCopies = 0u;
+            U32 commonUiActiveTex = 0u;
+            firedodoQueryNativeD3D12UiPresentSummary(
+                commonUiDrawsTotal, commonUiSkippedPending, commonUiRttCopies, commonUiActiveTex);
+            LL_INFOS("Firedodo") << "NativeD3D12SwapChainPresent frame=" << mD3D12PresentCount
+                                 << " extent=" << targetW << "x" << targetH
+                                 << " backIdx=" << backIdx
+                                 << " vsync=" << (vsync ? 1 : 0)
+                                 << " source=" << presentSource
+                                 << " worldStarted=" << (worldStartedWorker ? 1 : 0)
+                                 << " fullCutover=" << (isFullCutoverActiveWorker ? 1 : 0)
+                                 << " zeroGl=" << (pkt.settings.zeroGlModeActive ? 1 : 0)
+                                 << " sharedGlUiBound=0"
+                                 << " glOverlayBlitsTotal=0"
+                                 << " glFenceWaitAttemptsTotal=0"
+                                 << " glFenceWait=zero-gl-disabled"
+                                 << " glFlushesTotal=0"
+                                 << " commonUiDrawsTotal=" << commonUiDrawsTotal
+                                 << " commonUiSkippedPending=" << commonUiSkippedPending
+                                 << " commonUiRttCopies=" << commonUiRttCopies
+                                 << " commonUiActiveTex=" << commonUiActiveTex << LL_ENDL;
+        }
+        return true;
+    }
+
+    // Main-thread snapshot & packet dispatch
+    const auto setupStart = std::chrono::steady_clock::now();
+    if (!firedodo_streamline::frameGenPilotCanRenderForTest()) return false;
+    StreamlineFrameScope streamlineFrame{sReflexPacer.backend == ReflexBackendKind::Streamline};
+
+    if (!mInitialized || !gViewerWindow)
+    {
+        return true;
+    }
+
+    if (mMainWindowNativePresenterQuarantined)
+    {
+        // Keep legacy swapBuffers() suppressed while the native presenter owns the window.
+        firedodoPumpDirectNativeD3D12DeferredRetirements();
+        return true;
+    }
+
+    if (shouldSuppressLegacyGlSwapBuffersForF4c())
+    {
+        if (!streamlineFrame.active)
+        {
+            setLatencyMarker(3); // RENDERSUBMIT_END
+            setLatencyMarker(4); // PRESENT_START
+            setLatencyMarker(5); // PRESENT_END
+        }
+        mD3D12PresentCount++;
+        mD3D12FrameCount++;
+        return true;
+    }
+
+    if (mD3D12Initialized && mGpuBudgetScopeActive)
+    {
+        refreshGpuBudgetSnapshot();
+        sNativeRtxBudgetSuppressedFlag.store(mNativeRtxBudgetSuppressed, std::memory_order_relaxed);
+        if (!mNativeRtxBudgetSuppressed)
+        {
+            sNativePtVramSoftPressureFlag.store(false, std::memory_order_relaxed);
+        }
+        if (mGpuBudgetDeviceLost)
+        {
+            quarantineRemovedDevice();
+            if (mMainWindowNativePresenterQuarantined)
+            {
+                return true;
+            }
+        }
+    }
+
+    static thread_local U64 sMainThreadPresentPollCount = 0u;
+    const U64 mainThreadPollFrame = sMainThreadPresentPollCount++;
+    void* mainHwnd = nullptr;
+    if (void* hwnd = gViewerWindow->getPlatformWindow())
+    {
+        mainHwnd = hwnd;
+        const S32 winW = gViewerWindow->getWindowWidthRaw();
+        const S32 winH = gViewerWindow->getWindowHeightRaw();
+        if (winW > 0 && winH > 0)
+        {
+            if (!sCachedWindowMonitor ||
+                sCachedMonitorHwnd != hwnd ||
+                sCachedMonitorWinW != winW ||
+                sCachedMonitorWinH != winH ||
+                (mainThreadPollFrame % 60u) == 0u)
+            {
+                sCachedWindowMonitor = MonitorFromWindow(static_cast<HWND>(hwnd), MONITOR_DEFAULTTONEAREST);
+                sCachedMonitorHwnd = hwnd;
+                sCachedMonitorWinW = winW;
+                sCachedMonitorWinH = winH;
+            }
+            const HMONITOR curMon = sCachedWindowMonitor;
+            bool hdrToggleCheck = (curMon != sCurrentSwapChainMonitor);
+            if (!hdrToggleCheck && (mainThreadPollFrame % 60u) == 0u)
+            {
+                // R80 (C9): Re-probe DXGIOutput6 on the active monitor so live Windows HDR toggles
+                // on the same monitor trigger swapchain format reconfiguration without moving windows.
+                const Hdr10EnvMode envMode = queryHdr10EnvMode();
+                const WindowHdr10ProbeResult liveProbe = probeWindowHdr10Display(
+                    static_cast<HWND>(hwnd),
+                    reinterpret_cast<ID3D12Device*>(mD3D12Device),
+                    nullptr);
+                mHDRSupported = liveProbe.monitorIsHdr10;
+                if (liveProbe.maxLuminanceNits > 80.0f && std::isfinite(liveProbe.maxLuminanceNits))
+                {
+                    mDisplayMaxLuminance = liveProbe.maxLuminanceNits;
+                    sDisplayMaxFullFrameLuminance = liveProbe.maxFullFrameLuminanceNits;
+                    mDisplayMinLuminance = liveProbe.minLuminanceNits;
+                }
+                const bool wantHdrNow = resolveDesiredHdr10State(liveProbe, envMode);
+                const int wantFmtNow = wantHdrNow
+                    ? DXGI_FORMAT_R10G10B10A2_UNORM
+                    : DXGI_FORMAT_R8G8B8A8_UNORM;
+                hdrToggleCheck = (wantFmtNow != mSwapChainFormat);
+            }
+
+            if (!mD3D12SwapChainActive || !mD3D12SwapChain ||
+                mSwapChainWidth != static_cast<U32>(winW) ||
+                mSwapChainHeight != static_cast<U32>(winH) ||
+                hdrToggleCheck)
+            {
+                if (!initD3D12SwapChain(hwnd, static_cast<U32>(winW), static_cast<U32>(winH)))
+                {
+                    quarantineRemovedDevice();
+                    firedodoPumpDirectNativeD3D12DeferredRetirements();
+                    return true;
+                }
+            }
+        }
+    }
+
+    if (!mMainWindowNativePresenterActive || !mD3D12SwapChainActive || !mD3D12SwapChain)
+    {
+        LL_WARNS_ONCE("Firedodo") << "presentD3D12: D3D12 swapchain is not ready; suppressing legacy swapBuffers()." << LL_ENDL;
+        firedodoPumpDirectNativeD3D12DeferredRetirements();
+        return true;
+    }
+
+    if (mSwapChainWidth == 0 || mSwapChainHeight == 0 ||
+        (gViewerWindow->getWindow() && gViewerWindow->getWindow()->getMinimized()))
+    {
+        firedodoPumpDirectNativeD3D12DeferredRetirements();
+        return true;
+    }
+
+    firedodoSyncNativeD3D12ZeroGlModeFromSettings();
+    const bool zeroGlMode = firedodoIsNativeD3D12ZeroGlModeActive();
+    const bool isFullCutoverActive = firedodoIsNativeD3D12FullCutoverActive();
+    const bool worldStarted = LLStartUp::getStartupState() >= STATE_STARTED;
+    const EFiredodoDLSSMode curDlssMode = getDLSSMode();
+    if (mDLSSMode != curDlssMode)
+    {
+        mDLSSMode = curDlssMode;
+    }
+    const bool runNativeFrameGenRequested = isFrameGenEnabled();
+    const bool nativeDxrRequested = worldStarted && isFullCutoverActive && isDXREnabled();
+    auto* budgetProbe = tNativeRtxBudgetProbe;
+    const bool probeControlled = (budgetProbe != nullptr);
+    if (!isDXREnabled() || probeControlled)
+    {
+        sAllowDxrCacheRetireWhileSuppressed.store(true, std::memory_order_relaxed);
+        if (probeControlled)
+        {
+            sNativeRtxBudgetHysteresis = {};
+        }
+    }
+    if (nativeDxrRequested || (worldStarted && isFullCutoverActive && mNativeRtxBudgetSuppressed))
+    {
+        firedodo_gpu::BudgetSnapshot sample{};
+        const bool measured = getGpuBudgetSnapshot(sample);
+        bool testInput = false;
+        if (budgetProbe)
+        {
+            budgetProbe->measured = sample;
+            if (measured && sample.local.known && sample.local.result >= 0 && sample.local.budgetBytes > 0)
+            {
+                switch (budgetProbe->sampleMode)
+                {
+                case firedodo_gpu::NativeRtxBudgetSampleMode::ReplaceLocal:
+                    sample.local.budgetBytes = budgetProbe->localBudgetBytes;
+                    sample.local.usageBytes = budgetProbe->localUsageBytes;
+                    testInput = true;
+                    break;
+                case firedodo_gpu::NativeRtxBudgetSampleMode::MissingLocal:
+                    sample.local = {};
+                    testInput = true;
+                    break;
+                case firedodo_gpu::NativeRtxBudgetSampleMode::Stale:
+                    sample.ageSeconds = firedodo_gpu::TexturePressureController::maxAgeSeconds + 1.0;
+                    testInput = true;
+                    break;
+                default:
+                    break;
+                }
+            }
+        }
+        auto next = mNativeRtxBudgetPressure;
+        const auto pressure = next.update(sample);
+        const bool wasSuppressed = mNativeRtxBudgetSuppressed;
+        const char* effectiveReason = pressure.reason;
+        // A missing or stale observation cannot count as a healthy recovery sample.
+        // If no pressure was observed, retain the ordinary optional-effect behavior.
+        if (pressure.valid || !wasSuppressed)
+        {
+            mNativeRtxBudgetPressure = next;
+            if (probeControlled || !pressure.valid)
+            {
+                mNativeRtxBudgetSuppressed = pressure.active;
+            }
+            else
+            {
+                const auto now = std::chrono::steady_clock::now();
+                if (!wasSuppressed && pressure.active)
+                {
+                    if (sNativeRtxBudgetHysteresis.lastEnteredAt.time_since_epoch().count() != 0 &&
+                        (now - sNativeRtxBudgetHysteresis.lastEnteredAt) < std::chrono::seconds(90))
+                    {
+                        sNativeRtxBudgetHysteresis.recentFlapCount =
+                            std::min<U32>(sNativeRtxBudgetHysteresis.recentFlapCount + 1u, 4u);
+                    }
+                    else
+                    {
+                        sNativeRtxBudgetHysteresis.recentFlapCount = 0u;
+                    }
+                    sNativeRtxBudgetHysteresis.suppressedAt = now;
+                    sNativeRtxBudgetHysteresis.lastEnteredAt = now;
+                    sNativeRtxBudgetHysteresis.suppressedFrames = 0u;
+                    sNativeRtxBudgetHysteresis.cachesRetiredInEpisode = false;
+                    sNativeRtxBudgetHysteresis.retiredCacheBytes = std::max<UINT64>(
+                        sNativeRtxBudgetHysteresis.retiredCacheBytes,
+                        estimateLiveDxrAccelerationCacheBytes());
+                    sNativeRtxBudgetHysteresis.holdCooldownActive = true;
+                    mNativeRtxBudgetSuppressed = true;
+                }
+                else if (wasSuppressed)
+                {
+                    if (pressure.active || pressure.nearSamples > 0u || sample.local.overBudget() == 1)
+                    {
+                        if (pressure.active || sample.local.overBudget() == 1)
+                        {
+                            sNativeRtxBudgetHysteresis.suppressedAt = now;
+                        }
+                        sNativeRtxBudgetHysteresis.holdCooldownActive = true;
+                        mNativeRtxBudgetSuppressed = true;
+                    }
+                    else
+                    {
+                        const double minCooldownSec = (sNativeRtxBudgetHysteresis.recentFlapCount == 0u)
+                            ? 12.0
+                            : std::min(60.0, 15.0 * static_cast<double>(
+                                  1u << std::min<U32>(sNativeRtxBudgetHysteresis.recentFlapCount, 2u)));
+                        const double elapsedSec =
+                            std::chrono::duration<double>(now - sNativeRtxBudgetHysteresis.suppressedAt).count();
+                        const UINT64 rebuildAllowance = sNativeRtxBudgetHysteresis.cachesRetiredInEpisode
+                            ? std::clamp<UINT64>(
+                                  sNativeRtxBudgetHysteresis.retiredCacheBytes,
+                                  256ULL * 1024ULL * 1024ULL,
+                                  1024ULL * 1024ULL * 1024ULL)
+                            : 0ULL;
+                        const UINT64 requiredHeadroom = 2ULL * pressure.reserveBytes + rebuildAllowance;
+                        if (elapsedSec >= minCooldownSec && sample.local.headroom() >= requiredHeadroom)
+                        {
+                            sNativeRtxBudgetHysteresis.holdCooldownActive = false;
+                            mNativeRtxBudgetSuppressed = false;
+                        }
+                        else
+                        {
+                            sNativeRtxBudgetHysteresis.holdCooldownActive = true;
+                            mNativeRtxBudgetSuppressed = true;
+                            effectiveReason = "cooldown-hysteresis";
+                        }
+                    }
+                }
+                else
+                {
+                    sNativeRtxBudgetHysteresis.holdCooldownActive = false;
+                    mNativeRtxBudgetSuppressed = false;
+                }
+            }
+            sNativeRtxBudgetSuppressedFlag.store(mNativeRtxBudgetSuppressed, std::memory_order_relaxed);
+        if (!mNativeRtxBudgetSuppressed)
+        {
+            sNativePtVramSoftPressureFlag.store(false, std::memory_order_relaxed);
+        }
+            // Wildfire R158: Two-stage VRAM guard — shed Path Tracing (ReSTIR DI + RadCache) down to
+            // RT-only (Tier 1 Hybrid) once local VRAM approaches reserve, before hard DXR suppression fires.
+            const bool ptSoftNow =
+                !probeControlled &&
+                pressure.valid &&
+                (mNativeRtxBudgetSuppressed ||
+                 pressure.active ||
+                 pressure.nearSamples > 0u ||
+                 pressure.rawPressure > -0.04);
+            const bool ptSoftHealthyRelease =
+                !probeControlled &&
+                pressure.valid &&
+                !mNativeRtxBudgetSuppressed &&
+                !pressure.active &&
+                pressure.nearSamples == 0u &&
+                (sample.local.headroom() >= (2ULL * pressure.reserveBytes));
+            if (ptSoftNow)
+            {
+                sNativePtVramSoftPressureFlag.store(true, std::memory_order_relaxed);
+            }
+            else if (ptSoftHealthyRelease || probeControlled)
+            {
+                sNativePtVramSoftPressureFlag.store(false, std::memory_order_relaxed);
+            }
+        }
+        if (!probeControlled && mNativeRtxBudgetSuppressed && nativeDxrRequested)
+        {
+            ++sNativeRtxBudgetHysteresis.suppressedFrames;
+            const U32 retireGraceFrames =
+                (sample.local.known && sample.local.excess() >= (512ULL * 1024ULL * 1024ULL))
+                    ? 12u
+                    : 90u;
+            const bool allowRetire =
+                sNativeRtxBudgetHysteresis.cachesRetiredInEpisode ||
+                (sNativeRtxBudgetHysteresis.suppressedFrames >= retireGraceFrames);
+            sAllowDxrCacheRetireWhileSuppressed.store(allowRetire, std::memory_order_relaxed);
+        }
+        if (wasSuppressed != mNativeRtxBudgetSuppressed)
+        {
+            LL_INFOS("Firedodo") << "[D3D12NativeRtxBudget] suppressed=" << mNativeRtxBudgetSuppressed
+                << " epoch=" << sample.backendEpoch << " serial=" << sample.serial
+                << " reason=" << effectiveReason << " testInput=" << testInput << LL_ENDL;
+        }
+        if (budgetProbe)
+        {
+            budgetProbe->evaluated = true;
+            budgetProbe->testInput = testInput;
+            budgetProbe->effective = sample;
+            budgetProbe->pressure = pressure;
+        }
+    }
+    sNativeRtxBudgetSuppressedFlag.store(mNativeRtxBudgetSuppressed, std::memory_order_relaxed);
+    const bool runNativeDXR = nativeDxrRequested && !mNativeRtxBudgetSuppressed;
+    const bool runNativeDLSSRR = runNativeDXR && isDLSSRREnabled();
+    if (budgetProbe)
+    {
+        budgetProbe->nativeDxrAdmitted = runNativeDXR;
+        budgetProbe->nativeRrAdmitted = runNativeDLSSRR;
+        budgetProbe->suppressed = mNativeRtxBudgetSuppressed;
+    }
+    const FiredodoRenderSettingsSnapshot settingsSnap = firedodoCaptureRenderSettingsSnapshotMainThread();
+    FiredodoCameraAndWindowSnapshot camWinSnap{};
+    if (LLViewerCamera* const cam = LLViewerCamera::getInstance())
+    {
+        const LLVector3 pos = cam->getOrigin();
+        const LLVector3 fwd = cam->getAtAxis();
+        camWinSnap.cameraPosition = {pos.mV[0], pos.mV[1], pos.mV[2]};
+        camWinSnap.cameraForward = {fwd.mV[0], fwd.mV[1], fwd.mV[2]};
+        camWinSnap.nearClip = cam->getNear();
+        camWinSnap.farClip = cam->getFar();
+        camWinSnap.fieldOfViewRad = cam->getView();
+        const LLMatrix4& curVp = cam->getCurrentViewProjMatrix();
+        const LLMatrix4& prevVp = cam->getPrevViewProjMatrix();
+        std::memcpy(camWinSnap.currentViewProj.data(), &curVp.mMatrix[0][0], sizeof(camWinSnap.currentViewProj));
+        std::memcpy(camWinSnap.previousViewProj.data(), &prevVp.mMatrix[0][0], sizeof(camWinSnap.previousViewProj));
+        const LLVector2 jit = cam->getCurrentJitter();
+        camWinSnap.cameraJitter = {jit.mV[0], jit.mV[1]};
+        camWinSnap.zoomFactor = cam->getZoomFactor();
+        camWinSnap.hasCamera = true;
+    }
+    camWinSnap.hwnd = mainHwnd ? mainHwnd : gViewerWindow->getPlatformWindow();
+    camWinSnap.width = mSwapChainWidth;
+    camWinSnap.height = mSwapChainHeight;
+    {
+        LLWindow* const curWin = gViewerWindow->getWindow();
+        camWinSnap.minimized = (curWin != nullptr && curWin->getMinimized());
+        camWinSnap.windowVisible = (curWin != nullptr && curWin->getVisible());
+    }
+
+    camWinSnap.startupStarted = worldStarted;
+    camWinSnap.worldStarted = worldStarted;
+    camWinSnap.isFullCutoverActive = isFullCutoverActive;
+    camWinSnap.showProgress = gViewerWindow->getShowProgress();
+    camWinSnap.hasSavedFinalSnapshot =
+        (LLAppViewer::instance() != nullptr) && LLAppViewer::instance()->hasSavedFinalSnapshot();
+    camWinSnap.disconnected = gDisconnected;
+    camWinSnap.snapshot = gSnapshot;
+    camWinSnap.cubeSnapshot = gCubeSnapshot;
+    camWinSnap.reflectionRender = LLPipeline::sReflectionRender;
+    camWinSnap.shadowRender = LLPipeline::sShadowRender;
+    camWinSnap.impostorRender = LLPipeline::sImpostorRender;
+    camWinSnap.renderingHUDs = LLPipeline::sRenderingHUDs;
+    camWinSnap.headlessClient = gHeadlessClient;
+    camWinSnap.curCameraId = static_cast<std::uint32_t>(LLViewerCamera::sCurCameraID);
+
+    camWinSnap.viewerFrame = static_cast<std::uint64_t>(LLFrameTimer::getFrameCount());
+    camWinSnap.elapsedSeconds = static_cast<double>(LLFrameTimer::getElapsedSeconds());
+
+    if (worldStarted && isFullCutoverActive && runNativeFrameGenRequested && mReflexMode <= 0 &&
+        !camWinSnap.cubeSnapshot && !camWinSnap.snapshot && !camWinSnap.reflectionRender &&
+        !camWinSnap.shadowRender && !camWinSnap.impostorRender &&
+        (firedodo_streamline::isLiveFrameGenSupported() ||
+         (firedodo_sl::sRuntime.initialized &&
+          firedodo_sl::sRuntime.interposerHooksActive &&
+          firedodo_sl::sRuntime.dlssGSupported &&
+          firedodo_sl::sRuntime.slDLSSGSetOptions != nullptr)))
+    {
+        // R78 (B15): Force effective Reflex mode for Frame Generation without overwriting saved RenderNVIDIAReflex.
+        setReflexMode(1, false);
+    }
+
+    camWinSnap.reflexActive = mReflexActive;
+    camWinSnap.reflexMode = mReflexMode;
+    camWinSnap.reflexBackendStreamline = (sReflexPacer.backend == ReflexBackendKind::Streamline);
+
+    camWinSnap.nativeDxrRequested = nativeDxrRequested;
+    camWinSnap.gpuBudgetSuppressed = mNativeRtxBudgetSuppressed;
+    camWinSnap.runNativeDxr = runNativeDXR;
+    camWinSnap.runNativeDlssRr = runNativeDLSSRR;
+    camWinSnap.runNativeFrameGen = runNativeFrameGenRequested;
+    camWinSnap.activePilot = firedodo_streamline::frameGenPilotRequestedForTest();
+    camWinSnap.deliveryTest = firedodo_streamline::frameGenDeliveryRequestedForTest();
+
+    BridgeDispatchExtra& dispatchExtra =
+        sBridgeDispatchExtras[sNextBridgeDispatchSlot.fetch_add(1u, std::memory_order_relaxed) % kBridgeDispatchExtraSlots];
+    dispatchExtra.bridge = this;
+    dispatchExtra.observer = tNativePresentObserver;
+    dispatchExtra.rrGuideProof = tNativeRrGuideProof;
+    dispatchExtra.probeControlled = probeControlled;
+    dispatchExtra.workerExecuted.store(false, std::memory_order_relaxed);
+
+    // Transfer Streamline frame scope and detached token ownership to the render execution callback.
+    camWinSnap.streamlineFrameToken = camWinSnap.reflexBackendStreamline
+        ? firedodo_streamline::detachReflexFrameTokenForPresent()
+        : nullptr;
+    streamlineFrame.active = false;
+
+    const auto dispatchPresentWorker = [](FiredodoRenderFramePacket& pkt) noexcept -> bool {
+        auto* const extra = static_cast<BridgeDispatchExtra*>(pkt.bridgeContext);
+        FiredodoRenderBridge* const bridge = extra ? extra->bridge : nullptr;
+        if (!bridge)
+        {
+            return false;
+        }
+        struct ScopedWorkerPresentContext
+        {
+            const FiredodoRenderFramePacket* prevWorkerPkt = nullptr;
+            const FiredodoRenderFramePacket* prevBridgePkt = nullptr;
+            FiredodoNativePresentObserver prevObserver{};
+            firedodo_rr::NativeGuideProof* prevProof = nullptr;
+            explicit ScopedWorkerPresentContext(
+                FiredodoRenderFramePacket& activePkt,
+                const BridgeDispatchExtra& ex) noexcept
+                : prevWorkerPkt(tActiveWorkerPresentPkt)
+                , prevBridgePkt(tActiveBridgeRenderPacket)
+                , prevObserver(tNativePresentObserver)
+                , prevProof(tNativeRrGuideProof)
+            {
+                tActiveWorkerPresentPkt = &activePkt;
+                tActiveBridgeRenderPacket = &activePkt;
+                tNativePresentObserver = ex.observer;
+                tNativeRrGuideProof = ex.rrGuideProof;
+            }
+            ~ScopedWorkerPresentContext() noexcept
+            {
+                tNativeRrGuideProof = prevProof;
+                tNativePresentObserver = prevObserver;
+                tActiveBridgeRenderPacket = prevBridgePkt;
+                tActiveWorkerPresentPkt = prevWorkerPkt;
+            }
+        } const workerCtx{pkt, *extra};
+        return bridge->presentD3D12();
+    };
+
+    const auto setupEnd = std::chrono::steady_clock::now();
+    static thread_local std::chrono::steady_clock::time_point nextSetupReport{};
+    if (worldStarted && setupEnd - setupStart >= std::chrono::milliseconds(50) && setupEnd >= nextSetupReport)
+    {
+        nextSetupReport = setupEnd + std::chrono::seconds(2);
+        LL_WARNS("Firedodo") << "[D3D12PresentSetupSlow] frame=" << camWinSnap.viewerFrame
+            << " setupMs=" << std::chrono::duration<double, std::milli>(setupEnd - setupStart).count() << LL_ENDL;
+    }
+    const bool dispatched = firedodoDispatchRenderFrameViaRenderThread(
+        settingsSnap,
+        camWinSnap,
+        &dispatchExtra,
+        dispatchPresentWorker);
+    if (!dispatched &&
+        !dispatchExtra.workerExecuted.load(std::memory_order_acquire) &&
+        camWinSnap.reflexBackendStreamline &&
+        camWinSnap.streamlineFrameToken != nullptr)
+    {
+        WorkerStreamlineFrameScope cleanupScope{true, camWinSnap.streamlineFrameToken};
+    }
+    return dispatched;
+}
+
+// ============================================================================
+// <FS:Firedodo> Retired VRS Stubs (Zero-Allocation / ABI-Preserving)
+// ============================================================================
+
+bool FiredodoRenderBridge::isVRSEnabled() const
+{
+    return false;
+}
+
+void FiredodoRenderBridge::setVRSEnabled(bool enabled)
+{
+    if (gSavedSettings.controlExists("RenderVariableRateShading"))
+    {
+        gSavedSettings.setBOOL("RenderVariableRateShading", enabled);
+    }
+    mVRSActive = false;
+}
+
+bool FiredodoRenderBridge::initVRS()
+{
+    mVRSSupported = false;
+    mVRSTier = 0;
+    mVRSActive = false;
+    return false;
+}
+
+void FiredodoRenderBridge::shutdownVRS()
+{
+    releaseVRSResources();
+    mVRSActive = false;
+}
+
+bool FiredodoRenderBridge::allocateVRSResources(U32 renderWidth, U32 renderHeight)
+{
+    (void)renderWidth;
+    (void)renderHeight;
+    return false;
+}
+
+void FiredodoRenderBridge::releaseVRSResources()
+{
+    if (auto* owner = static_cast<firedodo_native::NativeContinuousWorldBridgeCoordinator*>(mNativeContinuousWorldBridge))
+    {
+        owner->setHardwareVrsState(nullptr, 0u, 0u, mVRSTileSize, false);
+    }
+    if (mVRSUploadBuffer || mVRSImageD3D12)
+    {
+        if (!waitBridgeD3D12QueueForRelease(
+                mD3D12Device, mD3D12Queue,
+                mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
+                mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
+                mD3D12PresentCount, "vrs-resource-release"))
+        {
+            return;
+        }
+    }
+    if (mVRSUploadBuffer)
+    {
+        reinterpret_cast<ID3D12Resource*>(mVRSUploadBuffer)->Release();
+        mVRSUploadBuffer = nullptr;
+    }
+    if (mVRSImageD3D12)
+    {
+        reinterpret_cast<ID3D12Resource*>(mVRSImageD3D12)->Release();
+        mVRSImageD3D12 = nullptr;
+    }
+    mVRSImageWidth = 0;
+    mVRSImageHeight = 0;
+    mVRSImageState = 0;
+}
+
+bool FiredodoRenderBridge::updateShadingRateMap(const Firedodo3DGuidancePack& pack)
+{
+    (void)pack;
+    mVRSActive = false;
+    return false;
+}
+
+// ============================================================================
+// <FS:Firedodo> Retired RTXDI / RTX VSR / Mesh Shaders Stubs (ABI-Preserving)
+// ============================================================================
+
+bool FiredodoRenderBridge::isRTXDIEnabled() const
+{
+    return false;
+}
+
+void FiredodoRenderBridge::setRTXDIEnabled(bool enabled)
+{
+    if (gSavedSettings.controlExists("RenderRTXDirectIllumination"))
+    {
+        gSavedSettings.setBOOL("RenderRTXDirectIllumination", enabled);
+    }
+    mRTXDIActive = false;
+}
+
+bool FiredodoRenderBridge::initRTXDI()
+{
+    mRTXDISupported = false;
+    mRTXDIInitialized = false;
+    mRTXDIActive = false;
+    return false;
+}
+
+void FiredodoRenderBridge::releaseRTXDIResources()
+{
+    if (mRTXDILightingSharedD3D12 ||
+        mRTXDIReservoirBuffer || mRTXDILightBuffer || mRTXDILightUploadBuffer)
+    {
+        if (!waitBridgeD3D12QueueForRelease(
+                mD3D12Device, mD3D12Queue,
+                mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
+                mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
+                mD3D12PresentCount, "rtxdi-resource-release"))
+        {
+            return;
+        }
+    }
+
+    destroySharedD3D12GLTexture(mRTXDILightingSharedD3D12, mRTXDILightingGL, mRTXDILightingGLHandle);
+
+    if (mRTXDIReservoirBuffer)
+    {
+        reinterpret_cast<ID3D12Resource*>(mRTXDIReservoirBuffer)->Release();
+        mRTXDIReservoirBuffer = nullptr;
+    }
+
+    if (mRTXDILightBuffer)
+    {
+        reinterpret_cast<ID3D12Resource*>(mRTXDILightBuffer)->Release();
+        mRTXDILightBuffer = nullptr;
+    }
+
+    if (mRTXDILightUploadBuffer)
+    {
+        reinterpret_cast<ID3D12Resource*>(mRTXDILightUploadBuffer)->Release();
+        mRTXDILightUploadBuffer = nullptr;
+    }
+
+    mRTXDILightCount = 0;
+    mRTXDIWidth = 0;
+    mRTXDIHeight = 0;
+}
+
+void FiredodoRenderBridge::shutdownRTXDI()
+{
+    releaseRTXDIResources();
+    mRTXDIInitialized = false;
+    mRTXDIActive = false;
+}
+
+bool FiredodoRenderBridge::allocateRTXDIResources(U32 w, U32 h)
+{
+    (void)w;
+    (void)h;
+    return false;
+}
+
+bool FiredodoRenderBridge::updateRTXDILights(const std::vector<FiredodoRTXDILight>& lights)
+{
+    (void)lights;
+    mRTXDILightCount = 0;
+    return false;
+}
+
+bool FiredodoRenderBridge::dispatchRTXDI(const Firedodo3DGuidancePack& pack)
+{
+    (void)pack;
+    mRTXDIActive = false;
+    return false;
+}
+
+bool FiredodoRenderBridge::isRTXVSREnabled() const
+{
+    return false;
+}
+
+void FiredodoRenderBridge::setRTXVSREnabled(bool enabled)
+{
+    if (gSavedSettings.controlExists("RenderRTXVideoSuperResolution"))
+    {
+        gSavedSettings.setBOOL("RenderRTXVideoSuperResolution", enabled);
+    }
+    mRTXVSRActive = false;
+}
+
+U32 FiredodoRenderBridge::getRTXVSRQuality() const
+{
+    if (gSavedSettings.controlExists("RenderRTXVSRQuality"))
+    {
+        U32 q = gSavedSettings.getU32("RenderRTXVSRQuality");
+        if (q < 1) q = 1;
+        if (q > 4) q = 4;
+        return q;
+    }
+    return 2;
+}
+
+void FiredodoRenderBridge::setRTXVSRQuality(U32 quality)
+{
+    if (quality < 1) quality = 1;
+    if (quality > 4) quality = 4;
+    if (gSavedSettings.controlExists("RenderRTXVSRQuality"))
+    {
+        gSavedSettings.setU32("RenderRTXVSRQuality", quality);
+    }
+}
+
+bool FiredodoRenderBridge::initRTXVSR()
+{
+    mRTXVSRSupported = false;
+    mRTXVSRInitialized = false;
+    mRTXVSRActive = false;
+    return false;
+}
+
+void FiredodoRenderBridge::shutdownRTXVSR()
+{
+    releaseVSRResources();
+    mRTXVSRInitialized = false;
+    mRTXVSRActive = false;
+}
+
+void FiredodoRenderBridge::releaseVSRResources()
+{
+    if (mVSRScratchBuffer)
+    {
+        delete[] reinterpret_cast<U8*>(mVSRScratchBuffer);
+        mVSRScratchBuffer = nullptr;
+    }
+    mVSRBufferWidth = 0;
+    mVSRBufferHeight = 0;
+}
+
+bool FiredodoRenderBridge::allocateVSRResources(U32 width, U32 height)
+{
+    (void)width;
+    (void)height;
+    return false;
+}
+
+bool FiredodoRenderBridge::processVideoSuperResolution(U8* pPixels, S32 width, S32 height, S32 components)
+{
+    (void)pPixels;
+    (void)width;
+    (void)height;
+    (void)components;
+    mRTXVSRActive = false;
+    return false;
+}
+
+bool FiredodoRenderBridge::isMeshShaderEnabled() const
+{
+    return false;
+}
+
+void FiredodoRenderBridge::setMeshShaderEnabled(bool enabled)
+{
+    if (gSavedSettings.controlExists("RenderMeshShaders"))
+    {
+        gSavedSettings.setBOOL("RenderMeshShaders", enabled);
+    }
+    mMeshShaderActive = false;
+}
+
+bool FiredodoRenderBridge::initMeshShaders()
+{
+    mMeshShaderSupported = false;
+    mMeshShaderTier = 0;
+    mMeshShaderInitialized = false;
+    mMeshShaderActive = false;
+    return false;
+}
+
+void FiredodoRenderBridge::shutdownMeshShaders()
+{
+    if (mMeshletCullOutputBuffer || mMeshletBuffer)
+    {
+        if (!waitBridgeD3D12QueueForRelease(
+                mD3D12Device, mD3D12Queue,
+                mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
+                mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
+                mD3D12PresentCount, "mesh-shader-resource-release"))
+        {
+            mMeshShaderActive = false;
+            return;
+        }
+    }
+    if (mMeshletCullOutputBuffer)
+    {
+        reinterpret_cast<ID3D12Resource*>(mMeshletCullOutputBuffer)->Release();
+        mMeshletCullOutputBuffer = nullptr;
+    }
+    if (mMeshletBuffer)
+    {
+        reinterpret_cast<ID3D12Resource*>(mMeshletBuffer)->Release();
+        mMeshletBuffer = nullptr;
+    }
+
+    mMeshShaderInitialized = false;
+    mMeshShaderActive = false;
+}
+
+bool FiredodoRenderBridge::processMeshletCulling(U32 meshletCount, U32& outVisibleMeshlets)
+{
+    outVisibleMeshlets = meshletCount;
+    mMeshShaderActive = false;
+    return false;
+}
+
+bool FiredodoRenderBridge::dispatchMeshShaders(const Firedodo3DGuidancePack& pack)
+{
+    (void)pack;
+    mMeshShaderActive = false;
+    return false;
+}
+// </FS:Firedodo>

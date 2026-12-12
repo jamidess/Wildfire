@@ -26,7 +26,14 @@
 
 #include "llviewerprecompiledheaders.h"
 
+#include <bitset>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <cstdlib>
+#include <sstream>
 #include <sys/stat.h>
+#include <thread>
 
 #include "llviewertexturelist.h"
 
@@ -39,6 +46,7 @@
 #include "llimagejpeg.h"
 #include "llimagepng.h"
 #include "llimageworker.h"
+#include "llgltfmaterial.h"
 
 #include "llsdserialize.h"
 #include "llsys.h"
@@ -51,6 +59,9 @@
 #include "lltexturefetch.h"
 #include "llviewercontrol.h"
 #include "llviewertexture.h"
+#include "llviewertextureanim.h"
+#include "llvovolume.h"
+#include "llviewercamera.h"
 #include "llviewermedia.h"
 #include "llviewernetwork.h"
 #include "llviewerregion.h"
@@ -62,6 +73,52 @@
 #include "llviewerdisplay.h"
 #include "llviewerwindow.h"
 #include "llprogressview.h"
+#include "llstartup.h"
+#include "firedodo_render_bridge.h"
+#include "firedodo_d3d12_texture_flow.h"
+#include "firedodo_eep_sky_textures.h"
+
+extern bool firedodoIsWorldTexKeyWantedByVisibleAlphaOrMaskNow(std::uint64_t texKey) noexcept;
+extern bool firedodoIsCameraZoomInspectActiveNow() noexcept;
+
+namespace
+{
+bool isWantedByVisibleAlphaOrMask(const LLViewerTexture* img, U32* hashProbes = nullptr) noexcept
+{
+    if (!img)
+    {
+        return false;
+    }
+    auto wanted = [hashProbes](U64 key) {
+        if (hashProbes) ++*hashProbes;
+        return firedodoIsWorldTexKeyWantedByVisibleAlphaOrMaskNow(key);
+    };
+    const U64 nativeCopyKey = img->getNativeCopyTextureResource();
+    if (nativeCopyKey != 0u && wanted(nativeCopyKey))
+    {
+        return true;
+    }
+    const U64 viewerPtrKey = static_cast<U64>(
+        reinterpret_cast<std::uintptr_t>(static_cast<LLViewerTexture*>(const_cast<LLViewerTexture*>(img))));
+    return viewerPtrKey != 0u && wanted(viewerPtrKey);
+}
+
+bool isD3D12TextureListWarmupWindow() noexcept
+{
+    if (LLStartUp::getStartupState() < STATE_STARTED)
+    {
+        return true;
+    }
+    static LLTimer sPostLoginWarmupTimer;
+    static bool sPostLoginWarmupAnchored = false;
+    if (!sPostLoginWarmupAnchored)
+    {
+        sPostLoginWarmupTimer.reset();
+        sPostLoginWarmupAnchored = true;
+    }
+    return sPostLoginWarmupTimer.getElapsedTimeF32() < 45.0f;
+}
+}
 
 ////////////////////////////////////////////////////////////////////////////
 
@@ -104,6 +161,7 @@ LLViewerTextureList::LLViewerTextureList()
 
 void LLViewerTextureList::init()
 {
+    LLViewerFetchedTexture::initPendingTextureCreations();
     mInitialized = true ;
     sNumImages = 0;
     doPreloadImages();
@@ -247,6 +305,14 @@ void LLViewerTextureList::doPrefetchImages()
         return;
     }
 
+    extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+    if (firedodoIsNativeD3D12FullCutoverActive())
+    {
+        // Skip last-logout raw image decode prefetching in full D3D12 cutover so login/teleport
+        // does not allocate hundreds of MB of unreferenced raw textures with zero demand.
+        return;
+    }
+
     // Pre-fetch textures from last logout
     LLSD imagelist;
     std::string filename = get_texture_list_name();
@@ -294,6 +360,7 @@ LLViewerTextureList::~LLViewerTextureList()
 
 void LLViewerTextureList::shutdown()
 {
+    LLViewerFetchedTexture::finishPendingTextureCreations(true);
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
     LL_WARNS() << "Shutdown called" << LL_ENDL;
     // clear out preloads
@@ -359,10 +426,16 @@ void LLViewerTextureList::shutdown()
     mCallbackList.clear();
 
     // Flush all of the references
+    if (this == &gTextureList) firedodoClearActiveEepSkyTextures();
     while (!mCreateTextureList.empty())
     {
         mCreateTextureList.front()->mCreatePending = false;
         mCreateTextureList.pop();
+    }
+    while (!mDownScaleQueue.empty())
+    {
+        mDownScaleQueue.front()->mDownScalePending = false;
+        mDownScaleQueue.pop();
     }
     mFastCacheList.clear();
 
@@ -431,7 +504,14 @@ LLViewerFetchedTexture* LLViewerTextureList::getImageFromFile(const std::string&
 
     std::string url = "file://" + full_path;
 
-    return getImageFromUrl(url, f_type, usemipmaps, boost_priority, texture_type, internal_format, primary_format, force_id);
+    LLViewerFetchedTexture* imagep =
+        getImageFromUrl(url, f_type, usemipmaps, boost_priority, texture_type, internal_format, primary_format, force_id);
+    if (imagep && filename == "cloud-particle.j2c")
+    {
+        extern void firedodoPinWorldTextureKey(std::uint64_t texKey) noexcept;
+        firedodoPinWorldTextureKey(imagep->getNativeCopyTextureResource());
+    }
+    return imagep;
 }
 
 LLViewerFetchedTexture* LLViewerTextureList::getImageFromUrl(const std::string& url,
@@ -836,6 +916,7 @@ void LLViewerTextureList::deleteImage(LLViewerFetchedTexture *image)
 
 void LLViewerTextureList::updateImages(F32 max_time)
 {
+    LLViewerFetchedTexture::finishPendingTextureCreations();
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
     static bool cleared = false;
     if(gTeleportDisplay)
@@ -869,6 +950,7 @@ void LLViewerTextureList::updateImages(F32 max_time)
     }
 
     // make sure each call below gets at least its "fair share" of time
+    LLTimer total_update_timer;
     F32 min_time = max_time * 0.33f;
     F32 remaining_time = max_time;
 
@@ -881,23 +963,45 @@ void LLViewerTextureList::updateImages(F32 max_time)
     remaining_time = llmax(remaining_time, min_time);
 
     //handle results from decode threads
-    updateImagesCreateTextures(remaining_time);
+    extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    const bool d3d12_cutover = firedodoIsNativeD3D12FullCutoverActive();
+    const bool zero_gl_steady =
+        d3d12_cutover && firedodoIsNativeD3D12ZeroGlModeActive() &&
+        (LLStartUp::getStartupState() >= STATE_STARTED) && !isD3D12TextureListWarmupWindow();
+    const F32 wall_left_sec = llmax(0.0004f, max_time - total_update_timer.getElapsedTimeF32().value());
+    const F32 create_budget =
+        (d3d12_cutover && !zero_gl_steady && mCreateTextureList.size() > 32u)
+        ? llmax(remaining_time, isD3D12TextureListWarmupWindow() ? 0.008f : 0.0025f)
+        : (zero_gl_steady ? llmin(llmin(remaining_time, wall_left_sec), 0.0020f) : remaining_time);
+    updateImagesCreateTextures(create_budget);
 
-    bool didone = false;
+    LLTimer callback_timer;
+    S32 remote_callbacks_fired = 0;
+    constexpr S32 MAX_REMOTE_CALLBACKS_PER_FRAME = 16;
+    constexpr F32 MAX_REMOTE_CALLBACK_TIME = 0.0005f;
     for (image_list_t::iterator iter = mCallbackList.begin();
         iter != mCallbackList.end(); )
     {
-        //trigger loaded callbacks on local textures immediately
+        //trigger loaded callbacks on local textures immediately (exclude HTTP/HTTPS server-bake URLs)
         LLViewerFetchedTexture* image = *iter++;
-        if (!image->getUrl().empty())
+        const std::string& url = image->getUrl();
+        const bool is_local_url = !url.empty() &&
+            url.compare(0, 7, "http://") != 0 &&
+            url.compare(0, 8, "https://") != 0;
+        if (is_local_url)
         {
             // Do stuff to handle callbacks, update priorities, etc.
-            didone = image->doLoadedCallbacks();
+            image->doLoadedCallbacks();
         }
-        else if (!didone)
+        else if (remote_callbacks_fired < MAX_REMOTE_CALLBACKS_PER_FRAME
+                 && (remote_callbacks_fired == 0 || callback_timer.getElapsedTimeF32() < MAX_REMOTE_CALLBACK_TIME))
         {
             // Do stuff to handle callbacks, update priorities, etc.
-            didone = image->doLoadedCallbacks();
+            if (image->doLoadedCallbacks())
+            {
+                ++remote_callbacks_fired;
+            }
         }
     }
 
@@ -924,6 +1028,53 @@ void LLViewerTextureList::clearFetchingRequests()
 
 extern bool gCubeSnapshot;
 
+namespace
+{
+F32 nativePbrBaseAtlasAreaScale(const LLFace& face, const LLViewerObject& object,
+                               const LLGLTFMaterial* material, F32 radius, F32 legacyAreaScale)
+{
+    if (!material || !face.mInFrustum || !face.isState(LLFace::TEXTURE_ANIM) ||
+        !face.mTextureMatrix || face.isState(LLFace::RIGGED) || object.isHUDAttachment())
+    {
+        return legacyAreaScale;
+    }
+
+    const auto* volume = dynamic_cast<const LLVOVolume*>(&object);
+    const LLViewerTextureAnim* anim = volume && volume->mTexAnimMode ? volume->mTextureAnimp : nullptr;
+    if (!anim || (anim->mMode & LLTextureAnim::ON) == 0 ||
+        (anim->mMode & (LLTextureAnim::ROTATE | LLTextureAnim::SCALE)) != 0 ||
+        anim->mSizeX == 0 || anim->mSizeY == 0 || (anim->mSizeX == 1 && anim->mSizeY == 1) ||
+        (anim->mFace >= 0 && anim->mFace != face.getTEOffset()))
+    {
+        return legacyAreaScale;
+    }
+
+    // SL animation is applied before KHR scale and rotation. Rotation and translation do not change edge lengths.
+    const auto& matrix = face.mTextureMatrix->mMatrix;
+    const LLVector2& scale = material->mTextureTransform[LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR].mScale;
+    const F32 ux = matrix[0][0] * scale.mV[0];
+    const F32 uy = matrix[0][1] * scale.mV[1];
+    const F32 vx = matrix[1][0] * scale.mV[0];
+    const F32 vy = matrix[1][1] * scale.mV[1];
+    const F32 uScaleSq = ux * ux + uy * uy;
+    const F32 vScaleSq = vx * vx + vy * vy;
+    const F32 atlasAreaScale = llmin(uScaleSq, vScaleSq);
+    if (!llfinite(uScaleSq) || !llfinite(vScaleSq) || atlasAreaScale <= 0.f || atlasAreaScale >= legacyAreaScale)
+    {
+        return legacyAreaScale;
+    }
+
+    const LLDrawable* drawable = face.getDrawable();
+    if (!drawable || drawable->isDead() || radius <= 0.f || !llfinite(radius))
+    {
+        return legacyAreaScale;
+    }
+    const LLVector3 center = face.getPositionAgent();
+    return center.isFinite() && LLViewerCamera::getInstance()->sphereInFrustum(center, radius) != 0
+        ? atlasAreaScale : legacyAreaScale;
+}
+}
+
 void LLViewerTextureList::updateImageDecodePriority(LLViewerFetchedTexture* imagep, bool flush_images)
 {
     llassert(!gCubeSnapshot);
@@ -936,27 +1087,58 @@ void LLViewerTextureList::updateImageDecodePriority(LLViewerFetchedTexture* imag
         static LLCachedControl<F32> texture_scale_min(gSavedSettings, "TextureScaleMinAreaFactor", 0.0095f);
         static LLCachedControl<F32> texture_scale_max(gSavedSettings, "TextureScaleMaxAreaFactor", 25.f);
 
+        extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+        const bool isD3D12Cutover = firedodoIsNativeD3D12FullCutoverActive();
+        const bool wantedByVisibleAlphaOrMask = isD3D12Cutover && isWantedByVisibleAlphaOrMask(imagep);
+        const F32 alphaMaskVsizeFloor = wantedByVisibleAlphaOrMask
+            ? (firedodoIsCameraZoomInspectActiveNow() ? (256.0f * 256.0f) : (128.0f * 128.0f))
+            : 0.0f;
+        const bool useNativeWorldCap = isD3D12Cutover &&
+            imagep->getType() == LLViewerTexture::LOD_TEXTURE &&
+            imagep->getBoostLevel() == LLViewerTexture::BOOST_NONE &&
+            imagep->getNumVolumes(LLRender::SCULPT_TEX) == 0;
+        constexpr F32 kNativeWorldLowVsize = 1024.f * 1024.f;
         F32 max_vsize = 0.f;
         bool on_screen = false;
+        bool visiblePbrNeedsHighCap = false;
 
         U32 face_count = 0;
-        U32 max_faces_to_check = 1024;
+        U32 max_faces_to_check = isD3D12Cutover ? 128 : 1024;
+        U32 total_faces_all_channels = 0;
+        if (isD3D12Cutover)
+        {
+            for (U32 ci = 0; ci < LLRender::NUM_TEXTURE_CHANNELS; ++ci)
+            {
+                total_faces_all_channels += static_cast<U32>(imagep->getNumFaces(ci));
+            }
+        }
+        const S32 d3d12FaceSampleStride =
+            (isD3D12Cutover && total_faces_all_channels > max_faces_to_check)
+                ? static_cast<S32>((total_faces_all_channels + max_faces_to_check - 1u) / max_faces_to_check)
+                : 1;
 
         // get adjusted bias based on image resolution
         LLImageGL* img = imagep->getGLTexture();
         F32 max_discard = F32(img ? img->getMaxDiscardLevel() : MAX_DISCARD_LEVEL);
-        F32 bias = llclamp(max_discard - 2.f, 1.f, LLViewerTexture::sDesiredDiscardBias);
+        F32 clamped_bias = llclamp(max_discard - 2.f, 1.f, LLViewerTexture::sDesiredDiscardBias);
 
-        // convert bias into a vsize scaler
-        bias = (F32) llroundf(powf(4, bias - 1.f));
+        // convert bias into a continuous vsize scaler for offscreen faces
+        F32 bias = powf(4.f, clamped_bias - 1.f);
 
         LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
         for (U32 i = 0; i < LLRender::NUM_TEXTURE_CHANNELS; ++i)
         {
-            face_count += imagep->getNumFaces(i);
-            S32 faces_to_check = (face_count > max_faces_to_check) ? 0 : imagep->getNumFaces(i);
+            const bool checkPbrDemand = useNativeWorldCap && i >= LLRender::BASECOLOR_MAP && i <= LLRender::EMISSIVE_MAP;
+            const S32 channel_faces = imagep->getNumFaces(i);
+            face_count += static_cast<U32>(channel_faces);
+            // R115 (Punkt 5): Under D3D12 cutover, stride-sample up to 128 faces instead of
+            // skipping all faces and blindly forcing MAX_IMAGE_AREA on distant repeated textures.
+            const S32 faces_to_check = isD3D12Cutover
+                ? channel_faces
+                : ((face_count > max_faces_to_check) ? 0 : channel_faces);
+            const S32 face_step = isD3D12Cutover ? d3d12FaceSampleStride : 1;
 
-            for (S32 fi = 0; fi < faces_to_check; ++fi)
+            for (S32 fi = 0; fi < faces_to_check; fi += face_step)
             {
                 LLFace* face = (*(imagep->getFaceList(i)))[fi];
 
@@ -989,14 +1171,57 @@ void LLViewerTextureList::updateImageDecodePriority(LLViewerFetchedTexture* imag
                     LLViewerObject* objp = face->getViewerObject();
                     const LLTextureEntry* te = (te_offset < 0 || te_offset >= objp->getNumTEs()) ? nullptr : objp->getTE(te_offset);
                     F32 min_scale = te ? llmin(fabsf(te->getScaleS()), fabsf(te->getScaleT())) : 1.f;
-                    min_scale = llclamp(min_scale * min_scale, texture_scale_min(), texture_scale_max());
-                    vsize /= min_scale;
+                    if (te && i >= LLRender::BASECOLOR_MAP && i <= LLRender::EMISSIVE_MAP)
+                    {
+                        if (const LLGLTFMaterial* gltf_mat = te->getGLTFRenderMaterial())
+                        {
+                            U32 gltf_ti = LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR;
+                            if (i == LLRender::GLTF_NORMAL_MAP) gltf_ti = LLGLTFMaterial::GLTF_TEXTURE_INFO_NORMAL;
+                            else if (i == LLRender::METALLIC_ROUGHNESS_MAP) gltf_ti = LLGLTFMaterial::GLTF_TEXTURE_INFO_METALLIC_ROUGHNESS;
+                            else if (i == LLRender::EMISSIVE_MAP) gltf_ti = LLGLTFMaterial::GLTF_TEXTURE_INFO_EMISSIVE;
+                            const LLVector2& gltf_scale = gltf_mat->mTextureTransform[gltf_ti].mScale;
+                            const F32 min_gltf_scale = llmin(fabsf(gltf_scale.mV[0]), fabsf(gltf_scale.mV[1]));
+                            if (llfinite(min_gltf_scale) && min_gltf_scale > 0.f)
+                            {
+                                min_scale = min_gltf_scale;
+                            }
+                        }
+                    }
+                    F32 scale_area = min_scale * min_scale;
+                    if (checkPbrDemand && i == LLRender::BASECOLOR_MAP && te)
+                    {
+                        scale_area = nativePbrBaseAtlasAreaScale(*face, *objp, te->getGLTFRenderMaterial(),
+                                                               face->mBoundingSphereRadius, scale_area);
+                    }
+                    vsize /= llclamp(scale_area, texture_scale_min(), texture_scale_max());
 
                     // apply bias to offscreen faces all the time, but only to onscreen faces when bias is large
                     // use mImportanceToCamera to make bias switch a bit more gradual
-                    if (!face->mInFrustum || LLViewerTexture::sDesiredDiscardBias > 1.9f + face->mImportanceToCamera / 2.f)
+                    if (!face->mInFrustum)
                     {
                         vsize /= bias;
+                        if (wantedByVisibleAlphaOrMask)
+                        {
+                            vsize = llmax(vsize, alphaMaskVsizeFloor);
+                        }
+                    }
+                    else
+                    {
+                        const F32 onscreen_bias_threshold = 1.9f + face->mImportanceToCamera * 0.5f;
+                        if (clamped_bias > onscreen_bias_threshold)
+                        {
+                            const F32 pre_bias_vsize = vsize;
+                            // Continuous ramp above the onscreen threshold instead of a 4x-8x step cliff
+                            vsize /= powf(4.f, clamped_bias - onscreen_bias_threshold);
+                            if (wantedByVisibleAlphaOrMask)
+                            {
+                                vsize = llmax(vsize, llmin(pre_bias_vsize, alphaMaskVsizeFloor));
+                            }
+                        }
+                        if (wantedByVisibleAlphaOrMask)
+                        {
+                            vsize = llmax(vsize, alphaMaskVsizeFloor);
+                        }
                     }
 
                     // boost resolution of textures that are important to the camera
@@ -1004,6 +1229,11 @@ void LLViewerTextureList::updateImageDecodePriority(LLViewerFetchedTexture* imag
                     {
                         static LLCachedControl<F32> texture_camera_boost(gSavedSettings, "TextureCameraBoost", 8.f);
                         vsize *= llmax(face->mImportanceToCamera*texture_camera_boost, 1.f);
+                        if (useNativeWorldCap && !visiblePbrNeedsHighCap && vsize > kNativeWorldLowVsize + 1.f &&
+                            !objp->isHUDAttachment())
+                        {
+                            visiblePbrNeedsHighCap = true;
+                        }
                     }
 
                     max_vsize = llmax(max_vsize, vsize);
@@ -1024,10 +1254,17 @@ void LLViewerTextureList::updateImageDecodePriority(LLViewerFetchedTexture* imag
             }
         }
 
-        if (face_count > max_faces_to_check)
+        if (!isD3D12Cutover && face_count > max_faces_to_check)
         { // this texture is used in so many places we should just boost it and not bother checking its vsize
             // this is especially important because the above is not time sliced and can hit multiple ms for a single texture
             max_vsize = MAX_IMAGE_AREA;
+        }
+
+        if (wantedByVisibleAlphaOrMask)
+        {
+            on_screen = true;
+            max_vsize = llmax(max_vsize, alphaMaskVsizeFloor);
+            imagep->mMaxVirtualSize = llmax(imagep->mMaxVirtualSize, alphaMaskVsizeFloor);
         }
 
         if (imagep->getType() == LLViewerTexture::LOD_TEXTURE && imagep->getBoostLevel() == LLViewerTexture::BOOST_NONE)
@@ -1035,14 +1272,67 @@ void LLViewerTextureList::updateImageDecodePriority(LLViewerFetchedTexture* imag
           // this is an alternative to decaying mMaxVirtualSize over time
           // that keeps textures from continously downrezzing and uprezzing in the background
 
-            if (LLViewerTexture::sDesiredDiscardBias > BIAS_TRS_OUT_OF_SCREEN ||
-                (!on_screen && LLViewerTexture::sDesiredDiscardBias > BIAS_TRS_ON_SCREEN))
+            if (!on_screen && LLViewerTexture::sDesiredDiscardBias > BIAS_TRS_ON_SCREEN && !isD3D12Cutover)
             {
                 imagep->mMaxVirtualSize = 0.f;
             }
+            else if (!on_screen && isD3D12Cutover)
+            {
+                // Decay offscreen virtual size in D3D12 cutover so behind-camera textures yield
+                // fetch/decode priority to onscreen textures without thrashing resident mips.
+                imagep->mMaxVirtualSize = llmax(max_vsize, imagep->mMaxVirtualSize * 0.5f);
+            }
+            else if (on_screen && LLViewerTexture::sDesiredDiscardBias > BIAS_TRS_OUT_OF_SCREEN)
+            {
+                // Require at least a 2x virtual-area drop before reducing an onscreen texture's
+                // tracked max virtual size, preventing frame-to-frame mip boundary oscillation.
+                if (max_vsize < imagep->mMaxVirtualSize * 0.5f)
+                {
+                    imagep->mMaxVirtualSize = max_vsize;
+                }
+            }
+        }
+
+        if (useNativeWorldCap)
+        {
+            // Visible PBR demand can raise the cap even when the previous area was capped at 1024 squared.
+            const F32 max_world_vsize = (imagep->mMaxVirtualSize > kNativeWorldLowVsize + 1.f || visiblePbrNeedsHighCap)
+                ? (2048.0f * 2048.0f)
+                : kNativeWorldLowVsize;
+            max_vsize = llmin(max_vsize, max_world_vsize);
+            imagep->mMaxVirtualSize = llmin(imagep->mMaxVirtualSize, max_world_vsize);
         }
 
         imagep->addTextureStats(max_vsize);
+
+        // Bisect Batch 25 A using the actual CPU face visibility and post-addTextureStats area.
+        // These are priority-update samples, not unique textures or GL bind observations.
+        if (isD3D12Cutover && imagep->getType() == LLViewerTexture::LOD_TEXTURE &&
+            imagep->getBoostLevel() == LLViewerTexture::BOOST_NONE)
+        {
+            static LLTimer report_timer;
+            static U64 samples = 0, on_screen_samples = 0, no_face_samples = 0;
+            static U64 reset_bypassed_samples = 0, retained_area_samples = 0, low_area_samples = 0;
+            ++samples;
+            on_screen_samples += on_screen;
+            no_face_samples += (face_count == 0);
+            reset_bypassed_samples += (!on_screen && LLViewerTexture::sDesiredDiscardBias > BIAS_TRS_ON_SCREEN);
+            retained_area_samples += (imagep->mMaxVirtualSize > max_vsize);
+            low_area_samples += (imagep->mMaxVirtualSize <= 10.f);
+            if (report_timer.getElapsedTimeF32() >= 10.f)
+            {
+                LL_INFOS("Firedodo") << "D3D12DecodePriorityA intervalSec=" << report_timer.getElapsedTimeF32()
+                    << " samples=" << samples << " onScreen=" << on_screen_samples
+                    << " noFaces=" << no_face_samples << " offscreenResetBypassed=" << reset_bypassed_samples
+                    << " retainedAboveFaceArea=" << retained_area_samples << " lowAfterStats=" << low_area_samples
+                    << " discardBias=" << LLViewerTexture::sDesiredDiscardBias
+                    << " createPending=" << mCreateTextureList.size()
+                    << " rawImgCount=" << LLImageRaw::sRawImageCount << LL_ENDL;
+                report_timer.reset();
+                samples = on_screen_samples = no_face_samples = 0;
+                reset_bypassed_samples = retained_area_samples = low_area_samples = 0;
+            }
+        }
     }
 
 #if 0
@@ -1062,7 +1352,17 @@ void LLViewerTextureList::updateImageDecodePriority(LLViewerFetchedTexture* imag
         volume->updateSpotLightPriority();
     }
 
-    F32 max_inactive_time = 20.f; // inactive time before deleting saved raw image
+    extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    const bool sys_mem_low = LLViewerTexture::isSystemMemoryLow() || LLViewerTexture::isSystemMemoryCritical();
+    const bool retain_sculpt_raw_zero_gl =
+        firedodoIsNativeD3D12ZeroGlModeActive() &&
+        (imagep->forSculpt() ||
+         imagep->getBoostLevel() == LLGLTexture::BOOST_SCULPTED ||
+         imagep->getNumVolumes(LLRender::SCULPT_TEX) > 0);
+    F32 max_inactive_time = (firedodoIsNativeD3D12FullCutoverActive() && !imagep->hasCallbacks())
+        ? (sys_mem_low ? 1.f : 5.f)
+        : (sys_mem_low ? 5.f : 20.f); // inactive time before deleting saved raw image
     S32 min_refs = 3; // 1 for mImageList, 1 for mUUIDMap, and 1 for "entries" in updateImagesFetchTextures
 
     F32 lazy_flush_timeout = 30.f; // delete unused images after 30 seconds
@@ -1073,6 +1373,12 @@ void LLViewerTextureList::updateImageDecodePriority(LLViewerFetchedTexture* imag
     S32 num_refs = imagep->getNumRefs();
     if (num_refs <= min_refs && flush_images)
     {
+        if (!retain_sculpt_raw_zero_gl &&
+            imagep->hasSavedRawImage() &&
+            imagep->getElapsedLastReferencedSavedRawImageTime() > max_inactive_time)
+        {
+            imagep->destroySavedRawImage();
+        }
         if (imagep->getLastReferencedTimer()->getElapsedTimeF32() > lazy_flush_timeout)
         {
             // Remove the unused image from the image list
@@ -1085,7 +1391,7 @@ void LLViewerTextureList::updateImageDecodePriority(LLViewerFetchedTexture* imag
         // still referenced outside of image list, reset timer
         imagep->getLastReferencedTimer()->reset();
 
-        if (imagep->hasSavedRawImage())
+        if (!retain_sculpt_raw_zero_gl && imagep->hasSavedRawImage())
         {
             if (imagep->getElapsedLastReferencedSavedRawImageTime() > max_inactive_time)
             {
@@ -1121,7 +1427,44 @@ F32 LLViewerTextureList::updateImagesCreateTextures(F32 max_time)
     // decoded, but haven't been pushed into GL).
     //
 
+    // Keep total CPU time separate from the per-phase budget timer below.
+    LLTimer total_timer;
     LLTimer create_timer;
+    U32 create_calls = 0;
+    U32 downscale_calls = 0;
+    U32 popped_creates = 0;
+    extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+    const bool d3d12_full_cutover = firedodoIsNativeD3D12FullCutoverActive();
+    extern void firedodoSetD3D12TextureFetchProgressEnabled(bool enabled) noexcept;
+    firedodoSetD3D12TextureFetchProgressEnabled(d3d12_full_cutover);
+    const bool d3d12_swapchain_active = FiredodoRenderBridge::getExistingInstance()
+        && FiredodoRenderBridge::getExistingInstance()->isD3D12SwapChainActive();
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    const bool zero_gl_started =
+        firedodoIsNativeD3D12ZeroGlModeActive() && (LLStartUp::getStartupState() >= STATE_STARTED);
+    const bool d3d12_warmup_drain = d3d12_full_cutover && !zero_gl_started &&
+        (mCreateTextureList.size() > 32u || isD3D12TextureListWarmupWindow());
+    const U32 d3d12_max_creates = firedodoIsD3D12WorldTextureUnderPressure()
+        ? firedodo_d3d12_texture_flow::kMaxUploadsPerFrame
+        : (d3d12_warmup_drain
+            ? 512u
+            : llmax<U32>(firedodo_d3d12_texture_flow::kMaxUploadsPerFrame, 128u));
+    const U32 max_creates = d3d12_full_cutover ? d3d12_max_creates : (d3d12_swapchain_active ? 48 : (mDownScaleQueue.empty() ? 16 : 4));
+    const U32 max_popped_creates = d3d12_full_cutover ? (d3d12_warmup_drain ? 4096 : 2048) : (d3d12_swapchain_active ? 128 : 64);
+    if (zero_gl_started)
+    {
+        max_time = llmin(max_time, isD3D12TextureListWarmupWindow() ? 0.0025f : 0.0015f);
+    }
+    else if (d3d12_full_cutover)
+    {
+        max_time = d3d12_warmup_drain
+            ? llclamp(max_time, 0.008f, 0.012f)
+            : llmin(max_time, 0.008f);
+    }
+    else if (d3d12_swapchain_active)
+    {
+        max_time = llmin(max_time, 0.0025f);
+    }
 
     while (!mCreateTextureList.empty())
     {
@@ -1137,22 +1480,29 @@ F32 LLViewerTextureList::updateImagesCreateTextures(F32 max_time)
         }
 
         llassert(imagep->mCreatePending);
+        ++popped_creates;
 
         // desired discard may change while an image is being decoded. If the texture in VRAM is sufficient
         // for the current desired discard level, skip the texture creation.  This happens more often than it probably
         // should
-        bool redundant_load = imagep->hasGLTexture() && imagep->getDiscardLevel() <= imagep->getDesiredDiscardLevel();
+        bool redundant_load = (imagep->hasGLTexture() ||
+            (d3d12_full_cutover && imagep->getDiscardLevel() >= 0)) &&
+            (imagep->getDiscardLevel() <= imagep->getDesiredDiscardLevel() ||
+             imagep->getDesiredDiscardLevel() > MAX_DISCARD_LEVEL) &&
+            !imagep->needsToSaveRawImage();
 
         if (!redundant_load)
         {
            imagep->createTexture();
+           ++create_calls;
         }
 
         imagep->postCreateTexture();
         imagep->mCreatePending = false;
 
-        if (imagep->hasGLTexture() && imagep->getDiscardLevel() < imagep->getDesiredDiscardLevel() &&
-           (imagep->getDesiredDiscardLevel() <= MAX_DISCARD_LEVEL))
+        if (!redundant_load && imagep->hasGLTexture() &&
+            imagep->getDiscardLevel() < imagep->getDesiredDiscardLevel() &&
+            (imagep->getDesiredDiscardLevel() <= MAX_DISCARD_LEVEL))
         {
             // NOTE: this may happen if the desired discard reduces while a decode is in progress and does not
             // necessarily indicate a problem, but if log occurrences excede that of dsiplay_stats: FPS,
@@ -1161,13 +1511,140 @@ F32 LLViewerTextureList::updateImagesCreateTextures(F32 max_time)
             imagep->scaleDown();
         }
 
-        if (create_timer.getElapsedTimeF32() > max_time)
+        const bool time_budget_exceeded =
+            (!zero_gl_started || create_calls >= 1u) &&
+            (create_timer.getElapsedTimeF32() > max_time);
+        const bool popped_budget_exceeded =
+            zero_gl_started && popped_creates >= 1u &&
+            (create_timer.getElapsedTimeF32() > max_time);
+        const U32 eff_max_popped = zero_gl_started ? llmin<U32>(max_popped_creates, 64u) : max_popped_creates;
+        if (create_calls >= max_creates || popped_creates >= eff_max_popped || time_budget_exceeded || popped_budget_exceeded)
         {
             break;
         }
     }
 
-    if (!mDownScaleQueue.empty() && gPipeline.mDownResMap.isComplete())
+    // Never let worn HUDs, UI icons, or visible alpha/mask/foliage base mips sit behind deferred world creates.
+    if (zero_gl_started && !mCreateTextureList.empty())
+    {
+        static const bool profile_sweep = [] {
+            const char* value = std::getenv("FIREDODO_D3D12_PROFILE_URGENT_TEXTURE_SWEEP");
+            return value && value[0] == '1' && value[1] == '\0';
+        }();
+        static const bool force_legacy_sweep = profile_sweep && [] {
+            const char* value = std::getenv("FIREDODO_D3D12_TEST_LEGACY_URGENT_TEXTURE_SWEEP");
+            return value && value[0] == '1' && value[1] == '\0';
+        }();
+        const bool reordered = !force_legacy_sweep;
+        const size_t remaining_count = mCreateTextureList.size();
+        const U32 primary_creates = create_calls;
+        const F32 urgent_max_time = max_time + 0.0020f;
+        const F32 urgent_hud_hard_time = urgent_max_time + 0.0020f;
+        U32 urgent_creates_done = 0u;
+        U32 urgent_hud_creates = 0u;
+        U32 urgent_alpha_creates = 0u;
+        U32 hash_probes = 0u;
+        U32 skipped_base_checks = 0u;
+        std::vector<LLUUID> accepted_order;
+        if (profile_sweep) accepted_order.reserve(remaining_count);
+        const auto sweep_begin = profile_sweep ? std::chrono::steady_clock::now()
+                                             : std::chrono::steady_clock::time_point{};
+        for (size_t idx = 0; idx < remaining_count; ++idx)
+        {
+            LLPointer<LLViewerFetchedTexture> imagep = mCreateTextureList.front();
+            mCreateTextureList.pop();
+            if (!imagep)
+            {
+                continue;
+            }
+            const S32 boost = imagep->getBoostLevel();
+            const bool is_hud_or_ui = (boost >= LLGLTexture::BOOST_HUD && boost < LLGLTexture::BOOST_MAX_LEVEL);
+            const F32 urgent_elapsed = !profile_sweep ? create_timer.getElapsedTimeF32().value() : 0.0f;
+            const bool over_urgent_budget = !profile_sweep && (urgent_elapsed > urgent_max_time);
+            const bool over_hud_budget = !profile_sweep && (urgent_hud_creates >= 4u || urgent_elapsed > urgent_hud_hard_time);
+            if ((!is_hud_or_ui && over_urgent_budget) || (is_hud_or_ui && over_hud_budget))
+            {
+                mCreateTextureList.push(imagep);
+                continue;
+            }
+            const bool can_consider_alpha = !is_hud_or_ui && !over_urgent_budget && urgent_alpha_creates < 32u;
+            const auto needs_base = [&] {
+                return imagep->getDiscardLevel() < 0 || imagep->getWidth() < 256 || imagep->getHeight() < 256;
+            };
+            const bool skip_base_lookup = reordered && can_consider_alpha && !needs_base();
+            if (profile_sweep && skip_base_lookup) ++skipped_base_checks;
+            const bool is_urgent_alpha_base =
+                can_consider_alpha && !skip_base_lookup &&
+                isWantedByVisibleAlphaOrMask(imagep, profile_sweep ? &hash_probes : nullptr) &&
+                (reordered || needs_base());
+            if (is_hud_or_ui || is_urgent_alpha_base)
+            {
+                if (profile_sweep) accepted_order.push_back(imagep->getID());
+                llassert(imagep->mCreatePending);
+                const bool redundant_load = (imagep->hasGLTexture() ||
+                    (d3d12_full_cutover && imagep->getDiscardLevel() >= 0)) &&
+                    (imagep->getDiscardLevel() <= imagep->getDesiredDiscardLevel() ||
+                     imagep->getDesiredDiscardLevel() > MAX_DISCARD_LEVEL) &&
+                    !imagep->needsToSaveRawImage();
+                if (!redundant_load)
+                {
+                    imagep->createTexture();
+                    ++create_calls;
+                    ++urgent_creates_done;
+                    if (is_hud_or_ui)
+                    {
+                        ++urgent_hud_creates;
+                    }
+                    if (is_urgent_alpha_base)
+                    {
+                        ++urgent_alpha_creates;
+                    }
+                }
+                imagep->postCreateTexture();
+                imagep->mCreatePending = false;
+            }
+            else
+            {
+                mCreateTextureList.push(imagep);
+            }
+        }
+        if (profile_sweep)
+        {
+            using Nanoseconds = std::chrono::nanoseconds;
+            const auto sweep_ns = std::chrono::duration_cast<Nanoseconds>(
+                std::chrono::steady_clock::now() - sweep_begin).count();
+            std::ostringstream ids;
+            const char* separator = "";
+            for (const auto& id : accepted_order)
+            {
+                ids << separator << id;
+                separator = ",";
+            }
+            LL_INFOS("Firedodo") << "D3D12UrgentTextureSweep v=1 frame=" << LLFrameTimer::getFrameCount()
+                << " route=" << (reordered ? "reordered" : "legacy") << " entries=" << remaining_count
+                << " skippedBase=" << skipped_base_checks << " hashProbes=" << hash_probes
+                << " primaryCreates=" << primary_creates << " alphaCreates=" << urgent_alpha_creates
+                << " urgentCreates=" << create_calls - primary_creates
+                << " deferred=" << mCreateTextureList.size() << " scopeNs=" << sweep_ns
+                << " accepted=" << ids.str() << LL_ENDL;
+        }
+    }
+
+    const F32 upload_time = total_timer.getElapsedTimeF32().value();
+    F32 downscale_time = 0.f;
+    if (d3d12_swapchain_active)
+    {
+        while (!mDownScaleQueue.empty())
+        {
+            LLViewerFetchedTexture* image = mDownScaleQueue.front();
+            if (image)
+            {
+                image->mDownScalePending = false;
+            }
+            mDownScaleQueue.pop();
+        }
+    }
+    else if (!mDownScaleQueue.empty() && gPipeline.mDownResMap.isComplete())
     {
         LLGLDisable blend(GL_BLEND);
         gGL.setColorMask(true, true);
@@ -1177,30 +1654,35 @@ F32 LLViewerTextureList::updateImagesCreateTextures(F32 max_time)
         gCopyProgram.bind();
         gPipeline.mScreenTriangleVB->setBuffer();
 
-        // give time to downscaling first -- if mDownScaleQueue is not empty, we're running out of memory and need
-        // to free up memory by discarding off screen textures quickly
-
-        // do at least 5 and make sure we don't get too far behind even if it violates
-        // the time limit.  If we don't downscale quickly the viewer will hit swap and may
-        // freeze.
-        S32 min_count = (S32)mCreateTextureList.size() / 20 + 5;
+        // Cap per-frame in-place GL texture reallocations (glTexImage2D + glGenerateMipmap)
+        // to avoid flooding the WDDM paging queue and stalling GL/D3D12 interop handoff.
+        S32 min_count = 2;
+        const U32 max_downscales = 4;
+        U32 popped_downscales = 0;
+        const U32 max_popped_downscales = 64;
 
         create_timer.reset();
         while (!mDownScaleQueue.empty())
         {
             LLViewerFetchedTexture* image = mDownScaleQueue.front();
             llassert(image->mDownScalePending);
+            ++popped_downscales;
 
             LLImageGL* img = image->getGLTexture();
             if (img && img->getHasGLTexture())
             {
-                img->scaleDown(image->getDesiredDiscardLevel());
+                if (img->scaleDown(image->getDesiredDiscardLevel()))
+                {
+                    ++downscale_calls;
+                }
             }
 
             image->mDownScalePending = false;
             mDownScaleQueue.pop();
 
-            if (create_timer.getElapsedTimeF32() > max_time && --min_count <= 0)
+            if (downscale_calls >= max_downscales ||
+                popped_downscales >= max_popped_downscales ||
+                (create_timer.getElapsedTimeF32() > max_time && --min_count <= 0))
             {
                 break;
             }
@@ -1208,9 +1690,60 @@ F32 LLViewerTextureList::updateImagesCreateTextures(F32 max_time)
 
         gCopyProgram.unbind();
         gPipeline.mDownResMap.flush();
+        downscale_time = total_timer.getElapsedTimeF32().value() - upload_time;
     }
 
-    return create_timer.getElapsedTimeF32();
+    const F32 total_time = total_timer.getElapsedTimeF32().value();
+    const F32 slow_threshold = d3d12_warmup_drain ? 0.014f : 0.008f;
+    if (total_time > slow_threshold)
+    {
+        static LLTimer report_timer;
+        static bool reported = false;
+        if (!reported || report_timer.getElapsedTimeF32() >= 2.f)
+        {
+            report_timer.reset();
+            reported = true;
+            LL_WARNS("Firedodo") << "TextureCreateSlow totalMs=" << total_time * 1000.f
+                << " uploadMs=" << upload_time * 1000.f
+                << " downscaleMs=" << downscale_time * 1000.f
+                << " createCalls=" << create_calls
+                << " downscaleCalls=" << downscale_calls
+                << " createPending=" << mCreateTextureList.size()
+                << " downscalePending=" << mDownScaleQueue.size()
+                << " cpuWallTime=1 gpuWaitAdded=0" << LL_ENDL;
+        }
+    }
+    if (d3d12_full_cutover)
+    {
+        static LLTimer flow_timer;
+        if (flow_timer.getElapsedTimeF32() >= 10.f)
+        {
+            const auto backlog = firedodoGetD3D12TextureBacklog();
+            const bool residencyPressure = firedodoIsD3D12WorldTextureUnderPressure();
+            LL_INFOS("Firedodo") << "D3D12TextureFlowC intervalSec=" << flow_timer.getElapsedTimeF32()
+                << " activeRequests=" << LLAppViewer::getTextureFetch()->getNumRequests()
+                << " retiringRequests=" << LLAppViewer::getTextureFetch()->getNumDeletesLocked()
+                << " requestLimit=" << firedodo_d3d12_texture_flow::requestLimit(true, residencyPressure)
+                << " normalRequestLimit=" << firedodo_d3d12_texture_flow::requestLimit(false, residencyPressure)
+                << " worldGpuPressure=" << residencyPressure
+                << " createPending=" << mCreateTextureList.size()
+                << " createJobs=" << firedodoGetD3D12TextureCreateJobCount()
+                << " pendingUpload=" << backlog.pendingUploadCount
+                << " pendingUploadBytes=" << backlog.pendingUploadBytes
+                << " asyncCount=" << backlog.asyncCount << " asyncBytes=" << backlog.asyncBytes
+                << " asyncDropped=" << backlog.asyncDropped
+                << " asyncFullFallbacks=" << backlog.asyncFullFallbacks
+                << " admissionDeferred=" << firedodoGetD3D12TextureAdmissionDeferred()
+                << " activeFetchVisitsTotal=" << mActiveFetchVisitsTotal
+                << " regularFetchVisitsTotal=" << mRegularFetchVisitsTotal
+                << " activeFetchBudgetStopsTotal=" << mActiveFetchBudgetStopsTotal << LL_ENDL;
+            extern void firedodoLogD3D12TextureFetchProgress();
+            firedodoLogD3D12TextureFetchProgress();
+            LLAppViewer::getTextureFetch()->logD3D12FetchCensus();
+            flow_timer.reset();
+        }
+    }
+    return total_time;
 }
 
 F32 LLViewerTextureList::updateImagesLoadingFastCache(F32 max_time)
@@ -1229,21 +1762,84 @@ F32 LLViewerTextureList::updateImagesLoadingFastCache(F32 max_time)
     LLTimer timer;
     image_list_t::iterator enditer = mFastCacheList.begin();
     {
-        // Prelock fast cache mutex to avoid waiting multiple times.
-        LLMutexTrylock fast_cache_lock(LLAppViewer::getTextureCache()->getFastCacheMutex());
-        if (!fast_cache_lock.isLocked())
+        struct BoundedFastCacheTryLock
         {
-            // Cache is busy, skip this update cycle to avoid blocking the main thread.
-            //
-            // Generally fast cache operations are brief and rare in comparison to writing
-            // main texture body, but if disk is busy, it can get stuck for multiple
-            // seconds, waiting for that long is not practical.
-            // But some variant of a timed try lock for 0.1ms or less might be optimal.
+            LLMutex* mMutex = nullptr;
+            bool mLocked = false;
+            explicit BoundedFastCacheTryLock(LLMutex* mutex, F32 maxWaitSeconds) noexcept
+                : mMutex(mutex)
+            {
+                if (!mMutex)
+                {
+                    mLocked = true;
+                    return;
+                }
+                if (mMutex->trylock())
+                {
+                    mLocked = true;
+                    return;
+                }
+                LLTimer wait_timer;
+                while (wait_timer.getElapsedTimeF32() < maxWaitSeconds)
+                {
+                    std::this_thread::yield();
+                    if (mMutex->trylock())
+                    {
+                        mLocked = true;
+                        return;
+                    }
+                }
+            }
+            ~BoundedFastCacheTryLock()
+            {
+                if (mMutex && mLocked)
+                {
+                    mMutex->unlock();
+                }
+            }
+        };
+
+        // Prelock fast cache mutex with a bounded <=0.15ms retry so a brief cache-thread
+        // touch does not drop all FastCache loads for an entire frame.
+        BoundedFastCacheTryLock fast_cache_lock(LLAppViewer::getTextureCache()->getFastCacheMutex(), 0.00015f);
+        if (!fast_cache_lock.mLocked)
+        {
             return 0.0f;
         }
+        extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+        const bool d3d12_cutover = firedodoIsNativeD3D12FullCutoverActive();
+        const bool warmup_window = isD3D12TextureListWarmupWindow();
+        const U32 fastCacheCap = firedodoIsD3D12WorldTextureUnderPressure()
+            ? firedodo_d3d12_texture_flow::kMaxUploadsPerFrame
+            : llmax<U32>(firedodo_d3d12_texture_flow::kMaxUploadsPerFrame, warmup_window ? 512u : 128u);
         for (image_list_t::iterator iter = mFastCacheList.begin();
             iter != mFastCacheList.end();)
         {
+            if (d3d12_cutover &&
+                mCreateTextureList.size() + firedodoGetD3D12TextureCreateJobCount() >= fastCacheCap)
+            {
+                mFastCacheList.erase(mFastCacheList.begin(), enditer);
+                U32 urgent_alpha_fastcache = 0u;
+                for (image_list_t::iterator piter = mFastCacheList.begin();
+                     piter != mFastCacheList.end() && urgent_alpha_fastcache < 16u &&
+                     timer.getElapsedTimeF32() <= max_time; )
+                {
+                    LLPointer<LLViewerFetchedTexture> pimg = *piter;
+                    if (pimg && isWantedByVisibleAlphaOrMask(pimg))
+                    {
+                        pimg->loadFromFastCache();
+                        sNumFastCacheReads++;
+                        ++urgent_alpha_fastcache;
+                        piter = mFastCacheList.erase(piter);
+                    }
+                    else
+                    {
+                        ++piter;
+                    }
+                }
+                enditer = mFastCacheList.begin();
+                break;
+            }
             image_list_t::iterator curiter = iter++;
             enditer = iter;
             LLViewerFetchedTexture* imagep = *curiter;
@@ -1278,6 +1874,60 @@ F32 LLViewerTextureList::updateImagesFetchTextures(F32 max_time)
 
     typedef std::vector<LLPointer<LLViewerFetchedTexture> > entries_list_t;
     entries_list_t entries;
+    LLTimer timer;
+    extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+    const bool nativeFetchService = firedodoIsNativeD3D12FullCutoverActive();
+    constexpr std::size_t maxServiceKeys = 2u * firedodo_d3d12_texture_flow::kMaxOutstandingRequests;
+    std::vector<LLTextureKey> serviceKeys;
+    std::bitset<maxServiceKeys> activeFetchServiced;
+    if (nativeFetchService && max_time > 0.f)
+    {
+        // Service bounded existing requests before walking unrelated UUIDs.
+        // The queue snapshot contains values, never borrowed worker pointers.
+        auto* fetcher = LLAppViewer::getTextureFetch();
+        std::vector<LLUUID> requestIDs;
+        fetcher->getRequestIDs(requestIDs, mLastFetchServiceKey.textureId,
+            firedodo_d3d12_texture_flow::kMaxOutstandingRequests);
+        serviceKeys.reserve(2u * requestIDs.size());
+        for (const auto& id : requestIDs)
+        {
+            auto iter = mUUIDMap.lower_bound(LLTextureKey(id, TEX_LIST_STANDARD));
+            while (iter != mUUIDMap.end() && iter->first.textureId == id && serviceKeys.size() < maxServiceKeys)
+            {
+                serviceKeys.push_back(iter->first);
+                ++iter;
+            }
+        }
+        std::sort(serviceKeys.begin(), serviceKeys.end());
+        std::size_t next = static_cast<std::size_t>(std::upper_bound(
+            serviceKeys.begin(), serviceKeys.end(), mLastFetchServiceKey) - serviceKeys.begin());
+        const F32 serviceBudget = llmin(max_time * 0.45f, 0.0025f);
+        for (std::size_t visited = 0u; visited < serviceKeys.size(); ++visited)
+        {
+            if (next == serviceKeys.size()) next = 0u;
+            const std::size_t serviceIndex = next++;
+            const LLTextureKey key = serviceKeys[serviceIndex];
+            mLastFetchServiceKey = key;
+            {
+                // One short-lived owner; no map iterator survives updateFetch.
+                LLPointer<LLViewerFetchedTexture> imagep = findImage(key);
+                if (imagep.notNull() && imagep->hasFetcher() && fetcher->getWorker(key.textureId) != nullptr)
+                {
+                    imagep->updateFetch();
+                    activeFetchServiced.set(serviceIndex);
+                    ++mActiveFetchVisitsTotal;
+                }
+            }
+            if (visited + 1u < serviceKeys.size() && timer.getElapsedTimeF32() >= serviceBudget)
+            {
+                ++mActiveFetchBudgetStopsTotal;
+                break;
+            }
+        }
+    }
+
+    // Keep the sorted snapshot indices for the regular pass without allocating a second key container.
+    const bool hadActiveFetchService = activeFetchServiced.any();
 
     // update N textures at beginning of mImageList
     U32 update_count = 0;
@@ -1286,21 +1936,38 @@ F32 LLViewerTextureList::updateImagesFetchTextures(F32 max_time)
     // NOTE:  a texture may be deleted as a side effect of some of these updates
     // Deletion rules check ref count, so be careful not to hold any LLPointer references to the textures here other than the one in entries.
 
-    //update MIN_UPDATE_COUNT or 5% of other textures, whichever is greater
-    update_count = llmax((U32) MIN_UPDATE_COUNT, (U32) mUUIDMap.size()/20);
-    if (LLViewerTexture::sDesiredDiscardBias > 1.f
-        && LLViewerTexture::sBiasTexturesUpdated < (U32)mUUIDMap.size())
+    //update MIN_UPDATE_COUNT or 25% of textures during the first 45s warmup (5% steady-state)
+    const bool warmupFetchSweep = nativeFetchService && isD3D12TextureListWarmupWindow();
+    const bool calmSteadyFetchSweep =
+        nativeFetchService && !warmupFetchSweep && (LLViewerTexture::sDesiredDiscardBias <= 1.0f);
+    const U32 mapSweepDivisor = warmupFetchSweep
+        ? 4u
+        : ((calmSteadyFetchSweep && serviceKeys.empty()) ? 64u : 20u);
+    update_count = llmax((U32) MIN_UPDATE_COUNT, (U32) mUUIDMap.size() / mapSweepDivisor);
+    const bool applyBiasMultiplier =
+        (LLViewerTexture::sDesiredDiscardBias > 1.f) &&
+        (LLViewerTexture::sBiasTexturesUpdated < (U32)mUUIDMap.size());
+    if (applyBiasMultiplier)
     {
         // We are over memory target. Bias affects discard rates, so update
         // existing textures agresively to free memory faster.
-        update_count = (S32)(update_count * LLViewerTexture::sDesiredDiscardBias);
-
+        update_count = (U32)(update_count * LLViewerTexture::sDesiredDiscardBias);
+    }
+    if (nativeFetchService)
+    {
+        const U32 maxRegularUpdateCount = (max_time <= 0.f)
+            ? 1u
+            : (warmupFetchSweep ? 2048u : 512u);
+        update_count = llmin(update_count, maxRegularUpdateCount);
+    }
+    update_count = llmin(update_count, (U32) mUUIDMap.size());
+    if (applyBiasMultiplier)
+    {
         // This isn't particularly precise and can overshoot, but it doesn't need
         // to be, just making sure it did a full circle and doesn't get stuck updating
         // at bias = 4 with 4 times the rate permanently.
         LLViewerTexture::sBiasTexturesUpdated += update_count;
     }
-    update_count = llmin(update_count, (U32) mUUIDMap.size());
 
     { // copy entries out of UUID map to avoid iterator invalidation from deletion inside updateImageDecodeProiroty or updateFetch below
         LL_PROFILE_ZONE_NAMED_CATEGORY_TEXTURE("vtluift - copy");
@@ -1308,6 +1975,8 @@ F32 LLViewerTextureList::updateImagesFetchTextures(F32 max_time)
         // copy entries out of UUID map for updating
         entries.reserve(update_count);
         uuid_map_t::iterator iter = mUUIDMap.upper_bound(mLastUpdateKey);
+        const F32 copyCeiling = warmupFetchSweep ? llmax(max_time, 0.008f) : llmax(max_time, 0.0020f);
+        U32 copiedCount = 0u;
         while (update_count-- > 0)
         {
             if (iter == mUUIDMap.end())
@@ -1320,10 +1989,32 @@ F32 LLViewerTextureList::updateImagesFetchTextures(F32 max_time)
                 entries.push_back(iter->second);
             }
             ++iter;
+            if (nativeFetchService && ((++copiedCount & 63u) == 0u) &&
+                timer.getElapsedTimeF32().value() > copyCeiling)
+            {
+                break;
+            }
         }
     }
 
-    LLTimer timer;
+    // Reset timer after activeFetchService so the regular mUUIDMap sweep gets its own
+    // fair time budget and sweeps 10,000+ region textures within ~4 frames during warmup,
+    // while obeying the main-thread budget in steady state.
+    const F32 activeServiceSpent = timer.getElapsedTimeF32().value();
+    timer.reset();
+    const F32 regularTimeBudget = nativeFetchService
+        ? (warmupFetchSweep ? max_time : llmax(0.0004f, max_time - activeServiceSpent))
+        : max_time;
+    const U32 minRegularVisits = nativeFetchService
+        ? (warmupFetchSweep ? 2048u : ((calmSteadyFetchSweep && serviceKeys.empty()) ? 24u : 48u))
+        : 0u;
+    const F32 baseRegularCeiling = nativeFetchService
+        ? (warmupFetchSweep ? llmax(max_time, 0.008f) : llmin(max_time, 0.0020f))
+        : max_time;
+    const F32 hardRegularCeiling = (calmSteadyFetchSweep && serviceKeys.empty())
+        ? llmin(baseRegularCeiling, 0.0006f)
+        : baseRegularCeiling;
+    U32 regularVisitedThisFrame = 0u;
 
     for (auto& imagep : entries)
     {
@@ -1332,16 +2023,25 @@ F32 LLViewerTextureList::updateImagesFetchTextures(F32 max_time)
         if (imagep->getNumRefs() > 1) // make sure this image hasn't been deleted before attempting to update (may happen as a side effect of some other image updating)
         {
             updateImageDecodePriority(imagep);
-            imagep->updateFetch();
+            const auto serviced = hadActiveFetchService ?
+                std::lower_bound(serviceKeys.begin(), serviceKeys.end(), mLastUpdateKey) : serviceKeys.end();
+            if (serviced == serviceKeys.end() || mLastUpdateKey < *serviced ||
+                !activeFetchServiced[static_cast<std::size_t>(serviced - serviceKeys.begin())])
+            {
+                imagep->updateFetch();
+                if (nativeFetchService) ++mRegularFetchVisitsTotal;
+            }
         }
+        ++regularVisitedThisFrame;
 
-        if (timer.getElapsedTimeF32() > max_time)
+        const F32 elapsed = timer.getElapsedTimeF32();
+        if ((regularVisitedThisFrame >= minRegularVisits && elapsed > regularTimeBudget) || elapsed > hardRegularCeiling)
         {
             break;
         }
     }
 
-    return timer.getElapsedTimeF32();
+    return activeServiceSpent + timer.getElapsedTimeF32().value();
 }
 
 void LLViewerTextureList::updateImagesUpdateStats()
@@ -1396,21 +2096,28 @@ void LLViewerTextureList::decodeAllImages(F32 max_time)
         imagep->updateFetch();
     }
     std::shared_ptr<LL::WorkQueue> main_queue = LLImageGLThread::sEnabledTextures ? LL::WorkQueue::getInstance("mainloop") : NULL;
+    const F32 create_reserve = llclamp(max_time * 0.25f, 0.05f, 0.25f);
+    const F32 wait_deadline = llmax(0.01f, max_time - create_reserve);
     // Run threads
     size_t fetch_pending = 0;
     while (1)
     {
-        LLAppViewer::instance()->getTextureCache()->update(1); // unpauses the texture cache thread
-        LLAppViewer::instance()->getImageDecodeThread()->update(1); // unpauses the image thread
+        size_t cache_pending = LLAppViewer::instance()->getTextureCache()->update(1); // unpauses the texture cache thread
+        size_t decode_pending = LLAppViewer::instance()->getImageDecodeThread()->update(1); // unpauses the image thread
         fetch_pending = LLAppViewer::instance()->getTextureFetch()->update(1); // unpauses the texture fetch thread
+        fetch_pending += cache_pending + decode_pending;
 
         if (LLImageGLThread::sEnabledTextures)
         {
             main_queue->runFor(std::chrono::milliseconds(1));
             fetch_pending += main_queue->size();
         }
+        else if (fetch_pending > 0 && timer.getElapsedTimeF32() < wait_deadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
 
-        if (fetch_pending == 0 || timer.getElapsedTimeF32() > max_time)
+        if (fetch_pending == 0 || timer.getElapsedTimeF32() >= wait_deadline)
         {
             break;
         }
@@ -1423,8 +2130,15 @@ void LLViewerTextureList::decodeAllImages(F32 max_time)
         imagep->updateFetch();
     }
     max_time -= timer.getElapsedTimeF32();
-    max_time = llmax(max_time, .001f);
+    max_time = llmax(max_time, create_reserve);
     F32 create_time = updateImagesCreateTextures(max_time);
+
+    for (image_list_t::iterator iter = mCallbackList.begin();
+         iter != mCallbackList.end(); )
+    {
+        LLViewerFetchedTexture* image = *iter++;
+        image->doLoadedCallbacks();
+    }
 
     LL_DEBUGS("ViewerImages") << "decodeAllImages() took " << timer.getElapsedTimeF32() << " seconds. "
     << " fetch_pending " << fetch_pending
@@ -1958,6 +2672,36 @@ void LLUIImageList::onUIImageLoaded( bool success, LLViewerFetchedTexture *src_v
                         llclamp((F32)scale_rect.mTop / (F32)imagep->getHeight(), 0.f, 1.f),
                         llclamp((F32)scale_rect.mRight / (F32)imagep->getWidth(), 0.f, 1.f),
                         llclamp((F32)scale_rect.mBottom / (F32)imagep->getHeight(), 0.f, 1.f)));
+            }
+
+            static const bool ui_mapping_diagnostics = []() noexcept {
+                const char* value = std::getenv("FIREDODO_FAS20_UI_DIAGNOSTICS");
+                return value && value[0] == '1' && value[1] == '\0';
+            }();
+            static U32 ui_mapping_diagnostic_count = 0u; // Loaded callbacks run on the viewer thread.
+            if (ui_mapping_diagnostics && ui_mapping_diagnostic_count < 64u &&
+                (ui_image_name.rfind("Cam_", 0u) == 0u ||
+                 ui_image_name.rfind("Movement_", 0u) == 0u ||
+                 ui_image_name.rfind("Move_", 0u) == 0u))
+            {
+                ++ui_mapping_diagnostic_count;
+                const LLRectf applied_clip = (clip_rect == LLRect::null)
+                    ? LLRectf(0.f, clip_y, clip_x, 0.f)
+                    : LLRectf(llclamp((F32)clip_rect.mLeft / full_width, 0.f, 1.f),
+                              llclamp((F32)clip_rect.mTop / full_height, 0.f, 1.f),
+                              llclamp((F32)clip_rect.mRight / full_width, 0.f, 1.f),
+                              llclamp((F32)clip_rect.mBottom / full_height, 0.f, 1.f));
+                LL_INFOS("Firedodo") << "[Fas20UiImageMapping] name=" << ui_image_name
+                    << " url=" << src_vi->getUrl()
+                    << " original=" << src_vi->getOriginalWidth() << "x" << src_vi->getOriginalHeight()
+                    << " full=" << src_vi->getFullWidth() << "x" << src_vi->getFullHeight()
+                    << " gl=" << src_vi->getWidth(0) << "x" << src_vi->getHeight(0)
+                    << " image=" << imagep->getWidth() << "x" << imagep->getHeight()
+                    << " clipLTRB=" << applied_clip.mLeft << "," << applied_clip.mTop
+                    << "," << applied_clip.mRight << "," << applied_clip.mBottom
+                    << " scalePixelsLTRB=" << scale_rect.mLeft << "," << scale_rect.mTop
+                    << "," << scale_rect.mRight << "," << scale_rect.mBottom
+                    << " discard=" << discard_level << " final=" << final << LL_ENDL;
             }
 
             imagep->onImageLoaded();

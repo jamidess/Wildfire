@@ -30,6 +30,9 @@
 #include "linden_common.h"
 // associated header
 #include "llviewmodel.h"
+#include "llview.h"
+
+extern void firedodoBumpLluiTreeMutationEpoch() noexcept;
 // STL headers
 // std headers
 // external library headers
@@ -53,6 +56,10 @@ void LLViewModel::setValue(const LLSD& value)
 {
     mValue = value;
     mDirty = true;
+    if (!LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
 }
 
 LLSD LLViewModel::getValue() const
@@ -86,6 +93,10 @@ void LLTextViewModel::setValue(const LLSD& value)
 
     // mDisplay and mValue agree
     mUpdateFromDisplay = false;
+    if (!LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
 }
 
 LLWString& LLTextViewModel::getEditableDisplay()
@@ -93,6 +104,10 @@ LLWString& LLTextViewModel::getEditableDisplay()
     mDirty = true;
     mDisplayGeneration++;
     mUpdateFromDisplay = true;
+    if (!LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
     return mDisplay;
 }
 
@@ -109,6 +124,10 @@ void LLTextViewModel::setDisplay(const LLWString& value)
     // more setDisplay() calls than getValue() calls. Just flag that it needs
     // doing.
     mUpdateFromDisplay = true;
+    if (!LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
 }
 
 inline void updateFromDisplayIfNeeded(const LLTextViewModel* model)

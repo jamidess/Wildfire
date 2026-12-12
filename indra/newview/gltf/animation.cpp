@@ -393,16 +393,35 @@ const Animation& Animation::operator=(const Value& src)
 
 Skin::~Skin()
 {
-    if (mUBO)
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    constexpr U32 kFiredodoSyntheticUboBase = 0x60000000u;
+    if (mUBO && mUBO < kFiredodoSyntheticUboBase && !firedodoIsNativeD3D12ZeroGlModeActive())
     {
         glDeleteBuffers(1, &mUBO);
     }
+    mUBO = 0;
 }
 
 void Skin::uploadMatrixPalette(Asset& asset)
 {
     // prepare matrix palette
     LL_PROFILE_ZONE_SCOPED_CATEGORY_GLTF;
+
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    constexpr U32 kFiredodoSyntheticUboBase = 0x60000000u;
+    if (firedodoIsNativeD3D12ZeroGlModeActive())
+    {
+        if (mUBO == 0)
+        {
+            mUBO = kFiredodoSyntheticUboBase + 3u;
+        }
+        return;
+    }
+
+    if (mUBO >= kFiredodoSyntheticUboBase)
+    {
+        mUBO = 0;
+    }
 
     U32 max_joints = LLSkinningUtil::getMaxGLTFJointCount();
 

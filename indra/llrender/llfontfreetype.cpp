@@ -700,20 +700,22 @@ LLFontGlyphInfo* LLFontFreetype::addGlyphFromFont(const LLFontFreetype *fontp, l
 
 LLFontGlyphInfo* LLFontFreetype::getGlyphInfo(llwchar wch, EFontGlyphType glyph_type) const
 {
+    if (LLFontGlyphInfo* cached = findCachedGlyphInfo(wch, glyph_type))
+    {
+        return cached;
+    }
+    // This glyph doesn't yet exist, so render it and return the result.
+    return addGlyph(wch, (EFontGlyphType::Unspecified != glyph_type) ? glyph_type : EFontGlyphType::Grayscale);
+}
+
+LLFontGlyphInfo* LLFontFreetype::findCachedGlyphInfo(llwchar wch, EFontGlyphType glyph_type) const
+{
     std::pair<char_glyph_info_map_t::iterator, char_glyph_info_map_t::iterator> range_it = mCharGlyphInfoMap.equal_range(wch);
 
     char_glyph_info_map_t::iterator iter = (EFontGlyphType::Unspecified != glyph_type)
         ? std::find_if(range_it.first, range_it.second, [&glyph_type](const char_glyph_info_map_t::value_type& entry) { return entry.second->mGlyphType == glyph_type; })
         : range_it.first;
-    if (iter != range_it.second)
-    {
-        return iter->second;
-    }
-    else
-    {
-        // this glyph doesn't yet exist, so render it and return the result
-        return addGlyph(wch, (EFontGlyphType::Unspecified != glyph_type) ? glyph_type : EFontGlyphType::Grayscale);
-    }
+    return iter != range_it.second ? iter->second : nullptr;
 }
 
 void LLFontFreetype::insertGlyphInfo(llwchar wch, LLFontGlyphInfo* gi) const

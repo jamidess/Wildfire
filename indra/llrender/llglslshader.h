@@ -30,6 +30,7 @@
 #include "llgl.h"
 #include "llrender.h"
 #include "llstaticstringtable.h"
+#include "llsamplerrevision.h"
 #include <boost/json.hpp>
 #include <unordered_map>
 
@@ -280,6 +281,11 @@ public:
 
     bool isComplete() const { return mProgramObject != 0; }
 
+    // Sampler or unknown integer writes advance the revision. Proven standalone
+    // int/bool controls do not. Reloads also discard the reflected type metadata.
+    U64 getUniform1iRevision() const { return mSamplerRevision.value(); }
+    void invalidateUniform1iState() { mSamplerRevision.reset(); }
+
     LLUUID hash();
 
     // Unbinds any previously bound shader by explicitly binding no shader.
@@ -367,6 +373,7 @@ public:
 #endif
 
 private:
+    LLSamplerRevision mSamplerRevision;
     void unloadInternal();
     // This must be static because finishProfile() is called at least once
     // within a __try block. If we default its stats parameter to a temporary

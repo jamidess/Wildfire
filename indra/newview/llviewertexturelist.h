@@ -239,6 +239,10 @@ private:
     typedef std::map< LLTextureKey, LLPointer<LLViewerFetchedTexture> > uuid_map_t;
     uuid_map_t mUUIDMap;
     LLTextureKey mLastUpdateKey;
+    LLTextureKey mLastFetchServiceKey;
+    U64 mActiveFetchVisitsTotal = 0u;
+    U64 mRegularFetchVisitsTotal = 0u;
+    U64 mActiveFetchBudgetStopsTotal = 0u;
 
     image_list_t mImageList;
 

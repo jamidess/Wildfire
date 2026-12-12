@@ -28,12 +28,16 @@
 #ifndef LL_LLFONTGL_H
 #define LL_LLFONTGL_H
 
+#include <cstddef>
+#include <vector>
+
 #include "llcoord.h"
 #include "llfontregistry.h"
 #include "llimagegl.h"
 #include "llpointer.h"
 #include "llrect.h"
 #include "v2math.h"
+#include "v4coloru.h"
 
 class LLColor4;
 // Key used to request a font.
@@ -130,6 +134,39 @@ public:
     S32 renderUTF8(const std::string &text, S32 begin_offset, F32 x, F32 y, const LLColor4 &color, HAlign halign,  VAlign valign, U8 style, ShadowType shadow, S32 max_chars = S32_MAX, S32 max_pixels = S32_MAX,  F32* right_x = NULL, bool use_ellipses = false, bool use_color = true) const;
     S32 renderUTF8(const std::string &text, S32 begin_offset, S32 x, S32 y, const LLColor4 &color) const;
     S32 renderUTF8(const std::string &text, S32 begin_offset, S32 x, S32 y, const LLColor4 &color, HAlign halign, VAlign valign, U8 style = NORMAL, ShadowType shadow = NO_SHADOW) const;
+
+    struct CachedGlyphVertex
+    {
+        LLVector2 position;
+        LLVector2 uv;
+        LLColor4U color;
+    };
+
+    struct CachedGlyphBatch
+    {
+        // Borrowed on the UI thread until the next font cache change.
+        const LLImageRaw* atlas;
+        std::size_t firstVertex;
+        std::size_t vertexCount;
+    };
+
+    struct CachedGlyphGeometry
+    {
+        std::vector<CachedGlyphVertex> vertices;
+        std::vector<CachedGlyphBatch> batches;
+    };
+
+    // Appends the normal 2D layout from cached glyphs without rendering or warming the cache.
+    // The result counts source characters (as render does). A failure returns -1 and leaves
+    // both geometry and right_x intact. Atlas pointers are borrowed on the UI thread.
+    S32 appendCachedGlyphs(const LLWString& text, S32 begin_offset, F32 x, F32 y, const LLColor4& color,
+                           HAlign halign, VAlign valign, U8 style, ShadowType shadow, S32 max_chars,
+                           S32 max_pixels, F32* right_x, bool use_ellipses, bool use_color,
+                           CachedGlyphGeometry& geometry) const;
+
+    // Uses the debug text style and cached glyphs only. A failure appends nothing.
+    bool appendCachedDebugText(const std::string& text, F32 x, F32 y, const LLColor4& color,
+                               CachedGlyphGeometry& geometry) const;
 
     // font metrics - override for LLFontFreetype that returns units of virtual pixels
     F32 getAscenderHeight() const;
@@ -255,6 +292,12 @@ private:
     LLFontDescriptor mFontDescriptor;
     LLPointer<LLFontFreetype> mFontFreetype;
 
+    S32 renderInternal(const LLWString& text, S32 begin_offset, F32 x, F32 y, const LLColor4& color,
+                       HAlign halign, VAlign valign, U8 style, ShadowType shadow, S32 max_chars,
+                       S32 max_pixels, F32* right_x, bool use_ellipses, bool use_color,
+                       CachedGlyphGeometry* capture) const;
+    bool measureWidth(const llwchar* wchars, S32 begin_offset, S32 max_chars, bool no_padding,
+                      bool cachedOnly, F32& width) const;
     void renderTriangle(LLVector4a* vertex_out, LLVector2* uv_out, LLColor4U* colors_out, const LLRectf& screen_rect, const LLRectf& uv_rect, const LLColor4U& color, F32 slant_amt) const;
     void drawGlyph(S32& glyph_count, LLVector4a* vertex_out, LLVector2* uv_out, LLColor4U* colors_out, const LLRectf& screen_rect, const LLRectf& uv_rect, const LLColor4U& color, U8 style, ShadowType shadow, F32 drop_shadow_fade) const;
 

@@ -52,7 +52,20 @@
 #include "llglslshader.h"
 #include "llglcommonfunc.h"
 #include "llvoavatar.h"
+#include "firedodo_d3d12_cutover_internal.h"
+#include "firedodo_morph_rigged_mask_palette_probe.h"
+#include "firedodo_opaque_glow_capture.h"
+#include "firedodo_fullbright_shiny_capture.h"
+#include "firedodo_fullbright_capture.h"
+#include "firedodo_directional_shadow_capture.h"
+#include "firedodo_water_exclusion_capture.h"
+#include "firedodo_water_haze_capture.h"
+#include "firedodo_impostor_viewer_capture.h"
 #include "llviewershadermgr.h"
+#include "firedodo_probe_environment_geometry_capture.h"
+#include "firedodo_viewer_texture_inbox.h"
+#include "llviewertexture.h"
+#include "llframetimer.h"
 
 S32 LLDrawPool::sNumDrawPools = 0;
 
@@ -329,6 +342,9 @@ void LLFacePool::pushFaceGeometry()
     for (LLFace* const& face : mDrawFace)
     {
         face->renderIndexed();
+#if !LL_WINDOWS
+        firedodo_water_haze_capture::afterFace(*face);
+#endif
     }
 }
 
@@ -369,7 +385,11 @@ void LLFacePool::LLOverrideFaceColor::setColor(const LLColor4& color)
 
 void LLFacePool::LLOverrideFaceColor::setColor(const LLColor4U& color)
 {
+#if !LL_WINDOWS
     glColor4ubv(color.mV);
+#else
+    (void)color;
+#endif
 }
 
 void LLFacePool::LLOverrideFaceColor::setColor(F32 r, F32 g, F32 b, F32 a)
@@ -395,7 +415,7 @@ LLRenderPass::~LLRenderPass()
 void LLRenderPass::renderGroup(LLSpatialGroup* group, U32 type, bool texture)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL;
-    LLSpatialGroup::drawmap_elem_t& draw_info = group->mDrawMap[type];
+    LLSpatialGroup::drawmap_elem_t& draw_info = group->getOrCreateDrawMapEntry(type);
 
     for (LLSpatialGroup::drawmap_elem_t::iterator k = draw_info.begin(); k != draw_info.end(); ++k)
     {
@@ -410,7 +430,7 @@ void LLRenderPass::renderGroup(LLSpatialGroup* group, U32 type, bool texture)
 void LLRenderPass::renderRiggedGroup(LLSpatialGroup* group, U32 type, bool texture)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL;
-    LLSpatialGroup::drawmap_elem_t& draw_info = group->mDrawMap[type];
+    LLSpatialGroup::drawmap_elem_t& draw_info = group->getOrCreateDrawMapEntry(type);
     const LLVOAvatar* lastAvatar = nullptr;
     U64 lastMeshId = 0;
     bool skipLastSkin = false;
@@ -520,12 +540,23 @@ void LLRenderPass::pushMaskBatches(U32 type, bool texture, bool batch_textures)
     {
         LLDrawInfo* pparams = *i;
         LLCullResult::increment_iterator(i, end);
-        LLGLSLShader::sCurBoundShaderPtr->setMinimumAlpha(pparams->mAlphaMaskCutoff);
-        pushBatch(*pparams, texture, batch_textures);
+        pushMaskBatch(*pparams, texture, batch_textures);
     }
 }
 
+void LLRenderPass::pushMaskBatch(LLDrawInfo& params, bool texture, bool batch_textures)
+{
+    LLGLSLShader::sCurBoundShaderPtr->setMinimumAlpha(params.mAlphaMaskCutoff);
+    pushBatch(params, texture, batch_textures);
+}
+
 void LLRenderPass::pushRiggedMaskBatches(U32 type, bool texture, bool batch_textures)
+{
+    pushRiggedMaskBatches(type, texture, batch_textures, nullptr);
+}
+
+void LLRenderPass::pushRiggedMaskBatches(U32 type, bool texture, bool batch_textures,
+    FiredodoMorphFullbrightRiggedMaskPreviewProof* proof)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL;
     const LLVOAvatar* lastAvatar = nullptr;
@@ -535,18 +566,52 @@ void LLRenderPass::pushRiggedMaskBatches(U32 type, bool texture, bool batch_text
     auto* end = gPipeline.endRenderMap(type);
     for (LLCullResult::drawinfo_iterator i = begin; i != end; )
     {
-        LLDrawInfo* pparams = *i;
-
+        LLDrawInfo* draw = *i;
         LLCullResult::increment_iterator(i, end);
+        llassert(draw);
+        const bool ready = pushRiggedMaskBatch(*draw, texture, batch_textures, lastAvatar, lastMeshId, skipLastSkin);
+        if (proof) proof->notePalette(*draw, ready, false);
+    }
+}
 
-        llassert(pparams);
+bool LLRenderPass::pushRiggedMaskBatch(LLDrawInfo& draw, bool texture, bool batch_textures,
+    const LLVOAvatar*& lastAvatar, U64& lastMeshId, bool& skipLastSkin)
+{
+    LLGLSLShader::sCurBoundShaderPtr->setMinimumAlpha(draw.mAlphaMaskCutoff);
+    if (!uploadMatrixPalette(draw.mAvatar, draw.mSkinInfo, lastAvatar, lastMeshId, skipLastSkin))
+    {
+        return false;
+    }
+    pushBatch(draw, texture, batch_textures);
+    return true;
+}
 
-        LLGLSLShader::sCurBoundShaderPtr->setMinimumAlpha(pparams->mAlphaMaskCutoff);
+bool FiredodoMorphFullbrightRiggedMaskPreviewProof::watches(const LLDrawInfo& draw) const noexcept
+{
+    if (!watchedTexture || (watchedAvatar && draw.mAvatar.get() != watchedAvatar))
+    {
+        return false;
+    }
+    if (draw.mTexture.get() == watchedTexture)
+    {
+        return true;
+    }
+    for (const auto& texture : draw.mTextureList)
+    {
+        if (texture.get() == watchedTexture) return true;
+    }
+    return false;
+}
 
-        if (uploadMatrixPalette(pparams->mAvatar, pparams->mSkinInfo, lastAvatar, lastMeshId, skipLastSkin))
-        {
-            pushBatch(*pparams, texture, batch_textures);
-        }
+void FiredodoMorphFullbrightRiggedMaskPreviewProof::notePalette(const LLDrawInfo& draw, bool ready, bool owned) noexcept
+{
+    ++paletteVisits;
+    ++(ready ? paletteReady : paletteSkipped);
+    if (ready) ++(owned ? route.ownedBatchCalls : legacyBatchCalls);
+    if (watches(draw))
+    {
+        ++watchedPaletteVisits;
+        if (ready) ++watchedBatchCalls;
     }
 }
 
@@ -570,6 +635,50 @@ void LLRenderPass::applyModelMatrix(const LLMatrix4* model_matrix)
     }
 }
 
+// Main-render draw interest only. This observes existing CPU backing; it does
+// not bind textures, inspect pixels or prove GPU execution/pixel visibility.
+namespace
+{
+void noteNativeTextureDrawUse(const LLDrawInfo& params,bool texture,bool batch_textures)
+{
+    if(!texture || !params.mCount || params.mVertexBuffer==nullptr || !on_main_thread() ||
+        LLPipeline::sReflectionRender || LLPipeline::sShadowRender || LLPipeline::sRenderingHUDs ||
+        LLPipeline::sImpostorRender || gCubeSnapshot)return;
+    auto& inbox=firedodo_native::ViewerTextureInbox::instance();
+    if(!inbox.enabled())return;
+    const auto frame=LLFrameTimer::getFrameCount();
+    const auto note=[&](LLViewerTexture* source)
+    {
+        // hasGLTexture is null-safe metadata (unlike getTexName on a missing
+        // LLImageGL) and reports the same nonzero texture-name prerequisite.
+        if(!source || !source->hasGLTexture())return;
+        const auto resource=source->getNativeCopyTextureResource();
+        if(resource)(void)inbox.touchVisible(resource,frame);
+    };
+    if(batch_textures && params.mTextureList.size()>1)
+    {
+        // Match the real binding branch, but bound this extra metadata work.
+        // An unexpected larger list is skipped whole; GL behavior is unchanged.
+        if(params.mTextureList.size()>256)return;
+        for(const auto& source:params.mTextureList)note(source.get());
+    }
+    else note(params.mTexture.get());
+}
+}
+
+namespace
+{
+thread_local FiredodoMorphRiggedMaskPaletteProof* sMorphRiggedMaskPaletteProof = nullptr;
+}
+
+FiredodoMorphRiggedMaskPaletteProof* firedodoExchangeMorphRiggedMaskPaletteProofForTest(
+    FiredodoMorphRiggedMaskPaletteProof* proof) noexcept
+{
+    auto* previous = sMorphRiggedMaskPaletteProof;
+    sMorphRiggedMaskPaletteProof = proof;
+    return previous;
+}
+
 void LLRenderPass::pushBatch(LLDrawInfo& params, bool texture, bool batch_textures)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL;
@@ -580,6 +689,7 @@ void LLRenderPass::pushBatch(LLDrawInfo& params, bool texture, bool batch_textur
         return;
     }
 
+    noteNativeTextureDrawUse(params,texture,batch_textures);
     applyModelMatrix(params);
 
     bool tex_setup = false;
@@ -623,7 +733,44 @@ void LLRenderPass::pushBatch(LLDrawInfo& params, bool texture, bool batch_textur
     }
     // </FS:Beq>
     params.mVertexBuffer->setBuffer();
-    params.mVertexBuffer->drawRange(LLRender::TRIANGLES, params.mStart, params.mEnd, params.mCount, params.mOffset);
+    {
+#if LL_WINDOWS
+        // The classic shader's uniform does not publish a palette to the native RTT recorder.
+        const LLMeshSkinInfo::matrix_list_t* rttPalette = nullptr;
+        const auto* boundShader = LLGLSLShader::sCurBoundShaderPtr;
+        if (boundShader && boundShader == gDeferredFullbrightAlphaMaskProgram.mRiggedVariant &&
+            firedodoIsNativeRtt3DPreviewActive() && firedodoIsNativeD3D12UiPassScopeActive() &&
+            firedodoIsNativeD3D12ZeroGlModeActive() && LLPipeline::sImpostorRender && !LLPipeline::sRenderingHUDs &&
+            LLRenderTarget::getCurrentBoundTarget() == &gPipeline.mPreviewScreen && params.mAvatar && params.mSkinInfo)
+        {
+            const auto& palette = params.mAvatar->updateSkinInfoCanonicalMatrixPalette(params.mSkinInfo.get());
+            const bool weight4 = params.mVertexBuffer->hasDataType(LLVertexBuffer::TYPE_WEIGHT4);
+            auto* proof = sMorphRiggedMaskPaletteProof;
+            const bool scoped = weight4 && !palette.empty() && (!proof || !proof->suppress);
+            if (proof && proof->observe)
+            {
+                proof->observe(proof->context, params, palette.data(), static_cast<U32>(palette.size()), weight4, scoped);
+            }
+            if (scoped)
+            {
+                rttPalette = &palette;
+            }
+        }
+        static_assert(sizeof(LLMatrix4a) == 16u * sizeof(F32));
+        const FiredodoNativeRttSkinPaletteScope nativePalette(rttPalette != nullptr,
+            rttPalette ? rttPalette->front().mMatrix[0].getF32ptr() : nullptr,
+            rttPalette ? static_cast<U32>(rttPalette->size()) : 0u, 16u, /*useWeight4=*/true);
+#endif
+        params.mVertexBuffer->drawRange(LLRender::TRIANGLES, params.mStart, params.mEnd, params.mCount, params.mOffset);
+    }
+#if !LL_WINDOWS
+    firedodo_probe_environment_capture::afterGrass(params);
+    firedodoCaptureImpostorSimpleAfterDraw(params);
+    firedodoCaptureOpaqueGlowAfterDraw(params,false);
+    firedodoCaptureFullbrightShinyAfterDraw(params);
+    firedodoCaptureFullbrightAfterDraw(params);
+    firedodo_directional_shadow_capture::afterDraw(params);
+#endif
     if (tex_setup)
     {
         gGL.matrixMode(LLRender::MM_TEXTURE0);
@@ -645,6 +792,92 @@ void LLRenderPass::pushUntexturedBatch(LLDrawInfo& params)
 
     params.mVertexBuffer->setBuffer();
     params.mVertexBuffer->drawRange(LLRender::TRIANGLES, params.mStart, params.mEnd, params.mCount, params.mOffset);
+#if !LL_WINDOWS
+    firedodo_directional_shadow_capture::afterDraw(params);
+    firedodo_water_exclusion_capture::afterDraw(params);
+#endif
+}
+
+namespace
+{
+struct FiredodoShaderMatrixPaletteCacheSlot
+{
+    U32 programObject = 0;
+    const LLGLSLShader* shaderPtr = nullptr;
+    U32 frameCount = 0;
+    const LLVOAvatar* avatar = nullptr;
+    U64 skinHash = 0;
+    U32 jointCount = 0;
+    const F32* glMpData = nullptr;
+    F32 sampleRx = 0.f;
+    F32 sampleRy = 0.f;
+    F32 sampleRz = 0.f;
+    F32 sampleTx = 0.f;
+    F32 sampleTy = 0.f;
+    F32 sampleTz = 0.f;
+};
+
+std::array<FiredodoShaderMatrixPaletteCacheSlot, 64> gFiredodoShaderMatrixPaletteCache{};
+
+void uploadAvatarMatrixPaletteToBoundShader(
+    const LLVOAvatar* avatar,
+    const LLMeshSkinInfo* skinInfo,
+    const LLVOAvatar::MatrixPaletteCache& mpc,
+    U32 count)
+{
+    LLGLSLShader* shader = LLGLSLShader::sCurBoundShaderPtr;
+    if (!shader || count == 0 || mpc.mGLMp.size() < 12)
+    {
+        return;
+    }
+    const U32 prog = shader->mProgramObject;
+    const F32* data = mpc.mGLMp.data();
+    const U64 hash = skinInfo ? skinInfo->mHash : 0;
+    if (prog != 0
+        && shader != &gAvatarProgram
+        && shader != &gDeferredAvatarProgram
+        && shader != &gDeferredAvatarAlphaProgram
+        && shader != &gDeferredAvatarShadowProgram
+        && shader != &gDeferredAvatarAlphaShadowProgram
+        && shader != &gDeferredAvatarAlphaMaskShadowProgram)
+    {
+        auto& slot = gFiredodoShaderMatrixPaletteCache[prog & 63u];
+        if (slot.programObject == prog
+            && slot.shaderPtr == shader
+            && slot.frameCount == gFrameCount
+            && slot.avatar == avatar
+            && slot.skinHash == hash
+            && slot.jointCount == count
+            && slot.glMpData == data
+            && slot.sampleRx == data[0]
+            && slot.sampleRy == data[5]
+            && slot.sampleRz == data[10]
+            && slot.sampleTx == data[3]
+            && slot.sampleTy == data[7]
+            && slot.sampleTz == data[11])
+        {
+            return;
+        }
+        slot.programObject = prog;
+        slot.shaderPtr = shader;
+        slot.frameCount = gFrameCount;
+        slot.avatar = avatar;
+        slot.skinHash = hash;
+        slot.jointCount = count;
+        slot.glMpData = data;
+        slot.sampleRx = data[0];
+        slot.sampleRy = data[5];
+        slot.sampleRz = data[10];
+        slot.sampleTx = data[3];
+        slot.sampleTy = data[7];
+        slot.sampleTz = data[11];
+    }
+    shader->uniformMatrix3x4fv(
+        LLViewerShaderMgr::AVATAR_MATRIX,
+        count,
+        false,
+        const_cast<GLfloat*>(data));
+}
 }
 
 // static
@@ -659,7 +892,7 @@ bool LLRenderPass::uploadMatrixPalette(LLVOAvatar* avatar, const LLMeshSkinInfo*
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_AVATAR;
 
-    if (!avatar)
+    if (!avatar || !skinInfo)
     {
         return false;
     }
@@ -672,10 +905,7 @@ bool LLRenderPass::uploadMatrixPalette(LLVOAvatar* avatar, const LLMeshSkinInfo*
         return false;
     }
 
-    LLGLSLShader::sCurBoundShaderPtr->uniformMatrix3x4fv(LLViewerShaderMgr::AVATAR_MATRIX,
-        count,
-        false,
-        (GLfloat*)&(mpc.mGLMp[0]));
+    uploadAvatarMatrixPaletteToBoundShader(avatar, skinInfo, mpc, count);
 
     return true;
 }
@@ -708,10 +938,7 @@ bool LLRenderPass::uploadMatrixPalette(LLVOAvatar* avatar, const LLMeshSkinInfo*
 
     if (!skipLastSkin)
     {
-        LLGLSLShader::sCurBoundShaderPtr->uniformMatrix3x4fv(LLViewerShaderMgr::AVATAR_MATRIX,
-            count,
-            false,
-            (GLfloat*)&(mpc.mGLMp[0]));
+        uploadAvatarMatrixPaletteToBoundShader(avatar, skinInfo, mpc, count);
     }
 
     return !skipLastSkin;
@@ -746,10 +973,7 @@ bool LLRenderPass::uploadMatrixPalette(LLVOAvatar* avatar, const LLMeshSkinInfo*
 
     if (!skipLastSkin)
     {
-        LLGLSLShader::sCurBoundShaderPtr->uniformMatrix3x4fv(LLViewerShaderMgr::AVATAR_MATRIX,
-            count,
-            false,
-            (GLfloat*)&(mpc.mGLMp[0]));
+        uploadAvatarMatrixPaletteToBoundShader(avatar, skinInfo, mpc, count);
     }
 
     return !skipLastSkin;
@@ -837,6 +1061,11 @@ void LLRenderPass::pushGLTFBatch(LLDrawInfo& params)
     params.mVertexBuffer->setBuffer();
     params.mVertexBuffer->drawRange(LLRender::TRIANGLES, params.mStart, params.mEnd, params.mCount, params.mOffset);
 
+#if !LL_WINDOWS
+    firedodoCaptureImpostorPbrAfterDraw(params);
+    firedodoCaptureOpaqueGlowAfterDraw(params,true);
+    firedodo_directional_shadow_capture::afterDraw(params);
+#endif
     teardown_texture_matrix(params);
 }
 
@@ -851,6 +1080,9 @@ void LLRenderPass::pushUntexturedGLTFBatch(LLDrawInfo& params)
 
     params.mVertexBuffer->setBuffer();
     params.mVertexBuffer->drawRange(LLRender::TRIANGLES, params.mStart, params.mEnd, params.mCount, params.mOffset);
+#if !LL_WINDOWS
+    firedodo_directional_shadow_capture::afterDraw(params);
+#endif
 }
 
 void LLRenderPass::pushRiggedGLTFBatches(U32 type, bool textured)

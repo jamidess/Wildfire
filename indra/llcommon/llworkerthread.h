@@ -93,6 +93,7 @@ public:
     handle_t addWorkRequest(LLWorkerClass* workerclass, S32 param);
 
     S32 getNumDeletes() { return (S32)mDeleteList.size(); } // debug
+    S32 getNumDeletesLocked();
 
 private:
     void deleteWorker(LLWorkerClass* workerclass); // schedule for deletion

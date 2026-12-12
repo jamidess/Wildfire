@@ -621,9 +621,31 @@ void LLViewerTexLayerSetBuffer::doUpload(LLRenderTarget* bound_target)
     // until this image is sent to the server and the Avatar Appearance message is received.)
     layer_set->deleteCaches();
 
-    // Get the COLOR information from our texture
-    U8* baked_color_data = new U8[ mFullWidth * mFullHeight * 4 ];
-    glReadPixels(mOrigin.mX, mOrigin.mY, mFullWidth, mFullHeight, GL_RGBA, GL_UNSIGNED_BYTE, baked_color_data );
+    // Get the COLOR information from our staged native UI texture without raw glReadPixels
+    const std::size_t baked_color_bytes =
+        static_cast<std::size_t>(mFullWidth) * static_cast<std::size_t>(mFullHeight) * 4u;
+    U8* baked_color_data = new U8[baked_color_bytes];
+    std::memset(baked_color_data, 0, baked_color_bytes);
+    if (mGLTexturep.notNull())
+    {
+        (void)mGLTexturep->setSubImageFromFrameBuffer(0, 0, mOrigin.mX, mOrigin.mY, mFullWidth, mFullHeight);
+        const U32 tex_name = mGLTexturep->getTexName();
+        if (tex_name != 0u)
+        {
+            extern bool firedodoCopyNativeUiStagedTextureRGBA8(
+                U32 texName, U32& outWidth, U32& outHeight, std::vector<std::uint8_t>& outRgba) noexcept;
+            U32 staged_w = 0u;
+            U32 staged_h = 0u;
+            std::vector<std::uint8_t> staged_rgba;
+            if (firedodoCopyNativeUiStagedTextureRGBA8(tex_name, staged_w, staged_h, staged_rgba) &&
+                staged_w == static_cast<U32>(mFullWidth) &&
+                staged_h == static_cast<U32>(mFullHeight) &&
+                staged_rgba.size() >= baked_color_bytes)
+            {
+                std::memcpy(baked_color_data, staged_rgba.data(), baked_color_bytes);
+            }
+        }
+    }
     stop_glerror();
 
     // Get the MASK information from our texture

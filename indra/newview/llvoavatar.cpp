@@ -27,10 +27,18 @@
 #include "llviewerprecompiledheaders.h"
 
 #include "llvoavatar.h"
+#include "firedodo_display_geometry_profile.h"
 
 #include <stdio.h>
 #include <ctype.h>
 #include <sstream>
+#include <array>
+#include <cmath>
+#include <chrono>
+#include <cstdlib>
+#include <mutex>
+#include <unordered_map>
+#include <xmmintrin.h>
 
 #include "llaudioengine.h"
 #include "noise.h"
@@ -52,6 +60,11 @@
 #include "llviewercontrol.h"
 #include "llcallingcard.h"      // IDEVO for LLAvatarTracker
 #include "lldrawpoolavatar.h"
+#include "firedodo_gl_impostor_avatar_targets.h"
+#include "firedodo_render_bridge.h"
+#include "firedodo_impostor_main_viewer_capture.h"
+#include "firedodo_avatar_cloth_inputs.h"
+#include "firedodo_skin_palette_profile.h"
 #include "lldriverparam.h"
 #include "llpolyskeletaldistortion.h"
 #include "lleditingmotion.h"
@@ -83,6 +96,7 @@
 #include "lltoolmgr.h"
 #include "lltoolmorph.h"
 #include "llviewercamera.h"
+#include "llviewerjointmesh.h"
 #include "llviewertexlayer.h"
 #include "llviewertexturelist.h"
 #include "llviewermenu.h"
@@ -136,8 +150,11 @@
 #include "llsidepanelappearance.h"
 #include "llviewermenufile.h"
 #include "llviewernetwork.h"    // [FS:CR] isInSecondlife()
+#include "firedodo_d3d12_avatar_impostor_policy_internal.h"
+#include "firedodo_d3d12_avatar_body_diag_internal.h" // Firedodo Round 39: attachment arrivals
 
 
+extern bool gHeadlessClient;
 extern F32 SPEED_ADJUST_MAX;
 extern F32 SPEED_ADJUST_MAX_SEC;
 extern F32 ANIM_SPEED_MAX;
@@ -158,6 +175,464 @@ const F32 FIRST_APPEARANCE_CLOUD_MAX_DELAY = 15.f;
 const F32 FIRST_APPEARANCE_CLOUD_IMPOSTOR_MODIFIER = 1.25f;
 
 using namespace LLAvatarAppearanceDefines;
+
+extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+extern bool firedodoIsAvatarD3D12Suppressed3D(const LLUUID& avatarId) noexcept;
+extern bool firedodoIsAvatarD3D12SettledAnimatedProxy(const LLUUID& avatarId) noexcept;
+extern S32 firedodoGetAvatarD3D12AnimatedProxyUpdatePeriod(const LLUUID& avatarId) noexcept;
+extern bool firedodoIsInParallelAnimWorkerScope() noexcept;
+extern void firedodoDeferCharacterVisualParamUpdate(LLCharacter* character);
+extern void firedodoSetMotionPrePassOnly(bool prepass_only) noexcept;
+
+namespace firedodo_d3d12_scene
+{
+    // Round 26: firedodo_d3d12_scene_avatar_harvest.cpp.
+    bool isAttachmentFaceIntentionallyHidden(const LLViewerObject* obj, const LLFace* face, S32 faceIndex) noexcept;
+}
+
+namespace
+{
+enum class FiredodoAvatarIdlePhase : U8
+{
+    FullSerial = 0,
+    PrePass = 1,
+    WorkerPass = 2,
+    PostPass = 3
+};
+
+constexpr U32 kAnimFlagRunMotions = 1u << 0;
+constexpr U32 kAnimFlagUpdateModeHidden = 1u << 1;
+constexpr U32 kAnimFlagUpdateModeForce = 1u << 2;
+constexpr U32 kAnimFlagUpdateSkeletonAndHead = 1u << 3;
+constexpr U32 kAnimFlagVisible = 1u << 4;
+constexpr U32 kAnimFlagNeedsFootstepSounds = 1u << 5;
+constexpr U32 kAnimFlagDetailedUpdate = 1u << 6;
+constexpr U32 kAnimFlagSitGroundHover = 1u << 7;
+constexpr U32 kAnimFlagPrewarmSkinPalettes = 1u << 8;
+
+struct FiredodoAvatarPhaseContext
+{
+    FiredodoAvatarIdlePhase phase = FiredodoAvatarIdlePhase::FullSerial;
+    U32 workFlags = 0u;
+    F32 cachedMinDistSq = -1.0f;
+    S32 cachedAttCount = -1;
+    bool queuedForWorker = false;
+};
+
+thread_local FiredodoAvatarPhaseContext tFiredodoAvatarPhaseCtx;
+
+struct FiredodoAvatarPhaseResetGuard
+{
+    FiredodoAvatarPhaseContext previous;
+    explicit FiredodoAvatarPhaseResetGuard(const FiredodoAvatarPhaseContext& next) noexcept
+        : previous(tFiredodoAvatarPhaseCtx)
+    {
+        tFiredodoAvatarPhaseCtx = next;
+    }
+    ~FiredodoAvatarPhaseResetGuard() noexcept
+    {
+        tFiredodoAvatarPhaseCtx = previous;
+    }
+};
+
+struct FiredodoMotionPrePassGuard
+{
+    FiredodoMotionPrePassGuard() noexcept
+    {
+        firedodoSetMotionPrePassOnly(true);
+    }
+    ~FiredodoMotionPrePassGuard() noexcept
+    {
+        firedodoSetMotionPrePassOnly(false);
+    }
+};
+
+std::mutex sFiredodoSkeletonCacheMutex;
+std::mutex sFiredodoGetGroundMutex;
+
+bool isFiredodoImpostorIdleThrottleEnabled() noexcept
+{
+    static const bool sEnabled = []() noexcept -> bool {
+#ifdef _WIN32
+        char* buf = nullptr;
+        std::size_t len = 0u;
+        if (_dupenv_s(&buf, &len, "FIREDODO_D3D12_IMPOSTOR_IDLE_THROTTLE") == 0 && buf != nullptr)
+        {
+            const bool parsed = firedodo_d3d12_avatar_impostor::parseImpostorIdleThrottleEnv(buf);
+            std::free(buf);
+            return parsed;
+        }
+        return true;
+#else
+        return firedodo_d3d12_avatar_impostor::parseImpostorIdleThrottleEnv(
+            std::getenv("FIREDODO_D3D12_IMPOSTOR_IDLE_THROTTLE"));
+#endif
+    }();
+    return sEnabled;
+}
+
+struct FiredodoAvatarSkeletonCacheState
+{
+    U32 lastSkeletonUpdateFrame = 0;
+    bool hasValidSkeletonFrame = false;
+    bool wasVisibleLastUpdateCheck = false;
+    LLVector3 lastPartitionRootPos;
+    bool hasLastPartitionRootPos = false;
+    bool arcDeferredByBudget = false;
+    bool hasUnloadedMeshHeaderCost = false;
+    F64 unloadedHeaderWaitStartSec = 0.0;
+    bool rootWorldMatrixInitialized = false;
+    LLVector3 lastRootWorldPos;
+    LLQuaternion lastRootWorldRot;
+    S32 lastOverallAppearance = -1;
+    bool bakedBoostedOnFirstTE = false;
+    U32 lastCharacterUpdateFrame = 0u;
+    S32 lastComplexityAttachmentCount = -1;
+    U32 lastRenderComplexityFrame = 0u;
+    F64 lastRenderComplexitySec = 0.0;
+    bool complexityExplicitDirty = false;
+    F64 lastUnloadedHeaderProbeSec = -1.0;
+    bool lastUnloadedHeaderProbeResult = false;
+    F32 lastJointLodPixelArea = -1.0f;
+};
+
+constexpr F64 kFiredodoPendingMeshExemptionMaxAgeSec = 12.0;
+constexpr U32 kFiredodoPendingMeshMaxRearms = 2u;
+constexpr F64 kFiredodoSettledComplexityMinIntervalSec = 1.0;
+constexpr F64 kFiredodoSettledAuxMinIntervalSec = 0.1;
+
+struct FiredodoAvatarArrivalEntry
+{
+    LLUUID avatarId;
+    F64 windowStartSec = 0.0;
+    U32 rearmCount = 0u;
+};
+
+struct FiredodoAvatarAuxThrottleState
+{
+    LLUUID avatarId;
+    F64 lastNameTagUpdateSec = 0.0;
+    F64 lastAuxUpdateSec = 0.0;
+    LLVector3 lastNameTagRootPos = LLVector3::zero;
+    bool hasLastNameTagRootPos = false;
+    LLVector3 lastAuxRootPos = LLVector3::zero;
+    bool hasLastAuxRootPos = false;
+};
+
+F32 firedodoAvatarMinCamOrSelfDistSq(const LLVOAvatar& av) noexcept
+{
+    const LLVector3 avPos = av.getRenderPosition();
+    const F32 camDistSq =
+        (avPos - LLViewerCamera::getInstance()->getOrigin()).lengthSquared();
+    const LLVector3 selfPos = isAgentAvatarValid()
+        ? gAgentAvatarp->getRenderPosition()
+        : gAgent.getPositionAgent();
+    const F32 selfDistSq = (avPos - selfPos).lengthSquared();
+    return (camDistSq < selfDistSq) ? camDistSq : selfDistSq;
+}
+
+std::unordered_map<const LLVOAvatar*, FiredodoAvatarSkeletonCacheState> gFiredodoAvatarSkeletonCacheState;
+std::unordered_map<const LLVOAvatar*, FiredodoAvatarArrivalEntry> sAvatarArrivalTimeSec;
+std::unordered_map<const LLVOAvatar*, FiredodoAvatarAuxThrottleState> sAvatarAuxThrottleState;
+U32 gFiredodoArcBudgetFrame = 0xFFFFFFFFu;
+U32 gFiredodoArcNonSelfCountThisFrame = 0;
+F32 gFiredodoArcNonSelfTimeSecThisFrame = 0.0f;
+
+bool firedodoVolumeHasUnloadedMeshHeader(const LLVOVolume* vol)
+{
+    if (!vol || !vol->isMesh() || !vol->getVolume() || vol->getVolume()->isMeshAssetUnavaliable())
+    {
+        return false;
+    }
+    const LLUUID& sculpt_id = vol->getVolume()->getParams().getSculptID();
+    if (sculpt_id.isNull())
+    {
+        return false;
+    }
+    if (!gMeshRepo.hasHeader(sculpt_id))
+    {
+        return true;
+    }
+    return false;
+}
+
+bool firedodoAttachmentHasUnloadedMeshHeader(const LLViewerObject* attached_object)
+{
+    if (!attached_object || attached_object->isDead() || attached_object->isHUDAttachment())
+    {
+        return false;
+    }
+    const LLDrawable* drawable = attached_object->mDrawable;
+    const LLVOVolume* volume = drawable
+        ? drawable->getVOVolume()
+        : dynamic_cast<const LLVOVolume*>(attached_object);
+    if (!volume)
+    {
+        return false;
+    }
+    if (firedodoVolumeHasUnloadedMeshHeader(volume))
+    {
+        return true;
+    }
+    const LLViewerObject::const_child_list_t& children = volume->getChildren();
+    for (LLViewerObject* child_obj : children)
+    {
+        const LLVOVolume* child = dynamic_cast<const LLVOVolume*>(child_obj);
+        if (child && firedodoVolumeHasUnloadedMeshHeader(child))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline void syncFiredodoArcBudgetFrame() noexcept
+{
+    const U32 cur_frame = LLFrameTimer::getFrameCount();
+    if (gFiredodoArcBudgetFrame != cur_frame)
+    {
+        gFiredodoArcBudgetFrame = cur_frame;
+        gFiredodoArcNonSelfCountThisFrame = 0;
+        gFiredodoArcNonSelfTimeSecThisFrame = 0.0f;
+    }
+}
+
+void noteAvatarSkeletonUpdated(const LLVOAvatar* avatar)
+{
+    if (!avatar)
+    {
+        return;
+    }
+    const bool hasRoot = (avatar->mRoot != nullptr);
+    const LLVector3 rootPos = hasRoot ? avatar->getRenderPosition() : LLVector3::zero;
+    const LLQuaternion rootRot = hasRoot ? avatar->getRenderRotation() : LLQuaternion::DEFAULT;
+    const S32 curOverallApp = hasRoot ? static_cast<S32>(avatar->getOverallAppearance()) : 0;
+    std::unique_lock<std::mutex> lock(sFiredodoSkeletonCacheMutex, std::defer_lock);
+    if (firedodoIsInParallelAnimWorkerScope())
+    {
+        lock.lock();
+    }
+    auto& state = gFiredodoAvatarSkeletonCacheState[avatar];
+    state.lastSkeletonUpdateFrame = gFrameCount;
+    state.lastCharacterUpdateFrame = static_cast<U32>(LLFrameTimer::getFrameCount());
+    state.hasValidSkeletonFrame = true;
+    if (hasRoot)
+    {
+        state.rootWorldMatrixInitialized = true;
+        state.lastRootWorldPos = rootPos;
+        state.lastRootWorldRot = rootRot;
+        state.lastOverallAppearance = curOverallApp;
+    }
+}
+
+void invalidateAvatarMatrixPaletteCache(LLVOAvatar* avatar, LLVOAvatar::matrix_palette_cache_t& cache)
+{
+    if (!avatar)
+    {
+        return;
+    }
+    {
+        std::unique_lock<std::mutex> lock(sFiredodoSkeletonCacheMutex, std::defer_lock);
+        if (firedodoIsInParallelAnimWorkerScope())
+        {
+            lock.lock();
+        }
+        auto& state = gFiredodoAvatarSkeletonCacheState[avatar];
+        state.lastSkeletonUpdateFrame = gFrameCount;
+        state.lastCharacterUpdateFrame = static_cast<U32>(LLFrameTimer::getFrameCount());
+        state.hasValidSkeletonFrame = true;
+    }
+    for (auto& kv : cache)
+    {
+        kv.second.mFrame = 0;
+    }
+}
+
+void forgetAvatarSkeletonState(const LLVOAvatar* avatar)
+{
+    if (!avatar)
+    {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(sFiredodoSkeletonCacheMutex);
+    gFiredodoAvatarSkeletonCacheState.erase(avatar);
+    sAvatarArrivalTimeSec.erase(avatar);
+    sAvatarAuxThrottleState.erase(avatar);
+}
+
+void noteFiredodoAvatarArrival(const LLVOAvatar* avatar, const LLUUID& id)
+{
+    if (!avatar || avatar->isDead())
+    {
+        return;
+    }
+    sAvatarArrivalTimeSec[avatar] =
+        FiredodoAvatarArrivalEntry{id, LLFrameTimer::getElapsedSeconds(), 0u};
+}
+
+void noteFiredodoAvatarAttachmentChanged(
+    const LLVOAvatar* avatar,
+    const LLUUID& id,
+    bool is_self,
+    bool is_dead,
+    bool is_hud)
+{
+    if (!avatar || is_self || is_dead || is_hud)
+    {
+        return;
+    }
+    const F64 now_sec = LLFrameTimer::getElapsedSeconds();
+    auto it = sAvatarArrivalTimeSec.find(avatar);
+    if (it == sAvatarArrivalTimeSec.end() ||
+        it->second.avatarId != id ||
+        now_sec < it->second.windowStartSec)
+    {
+        sAvatarArrivalTimeSec[avatar] = FiredodoAvatarArrivalEntry{id, now_sec, 0u};
+        return;
+    }
+    if (((now_sec - it->second.windowStartSec) > kFiredodoPendingMeshExemptionMaxAgeSec) &&
+        (it->second.rearmCount < kFiredodoPendingMeshMaxRearms))
+    {
+        it->second.windowStartSec = now_sec;
+        ++it->second.rearmCount;
+    }
+}
+
+bool isFiredodoPendingAttachedMeshesWindowActive(const LLVOAvatar* avatar, const LLUUID& id)
+{
+    if (!avatar || avatar->isDead())
+    {
+        return false;
+    }
+    const F64 now_sec = LLFrameTimer::getElapsedSeconds();
+    auto it = sAvatarArrivalTimeSec.find(avatar);
+    if (it == sAvatarArrivalTimeSec.end() ||
+        it->second.avatarId != id ||
+        now_sec < it->second.windowStartSec)
+    {
+        sAvatarArrivalTimeSec[avatar] = FiredodoAvatarArrivalEntry{id, now_sec, 0u};
+        return true;
+    }
+    return (now_sec - it->second.windowStartSec) <= kFiredodoPendingMeshExemptionMaxAgeSec;
+}
+
+bool shouldThrottleFiredodoAvatar10HzSlot(
+    const LLVOAvatar* avatar,
+    const LLUUID& id,
+    bool settled,
+    const LLVector3& root_pos,
+    bool is_nametag_slot)
+{
+    if (!settled || !avatar || avatar->isDead())
+    {
+        return false;
+    }
+    const F64 now_sec = LLFrameTimer::getElapsedSeconds();
+    auto& state = sAvatarAuxThrottleState[avatar];
+    if (state.avatarId != id)
+    {
+        state = FiredodoAvatarAuxThrottleState{};
+        state.avatarId = id;
+    }
+    F64& last_sec = is_nametag_slot ? state.lastNameTagUpdateSec : state.lastAuxUpdateSec;
+    LLVector3& last_pos = is_nametag_slot ? state.lastNameTagRootPos : state.lastAuxRootPos;
+    bool& has_last_pos = is_nametag_slot ? state.hasLastNameTagRootPos : state.hasLastAuxRootPos;
+    const bool moved_significantly =
+        !has_last_pos || ((root_pos - last_pos).lengthSquared() > (0.05f * 0.05f));
+    if (last_sec <= 0.0 ||
+        now_sec < last_sec ||
+        moved_significantly ||
+        ((now_sec - last_sec) >= kFiredodoSettledAuxMinIntervalSec))
+    {
+        last_sec = now_sec;
+        last_pos = root_pos;
+        has_last_pos = true;
+        return false;
+    }
+    return true;
+}
+
+bool canReuseCachedSkinMatrixPalette(
+    const LLVOAvatar* avatar,
+    const LLMeshSkinInfo* skin,
+    U32 count,
+    const LLVOAvatar::MatrixPaletteCache& entry)
+{
+    if (!avatar || avatar->isSelf() || !skin || !skin->mJointNumsInitialized || count == 0)
+    {
+        return false;
+    }
+    if (tFiredodoAvatarPhaseCtx.phase == FiredodoAvatarIdlePhase::WorkerPass)
+    {
+        // WorkerPass just ran noteAvatarSkeletonUpdated(this) for the current frame,
+        // so mFrame < last_update_frame is guaranteed; skip the global skeleton mutex.
+        return false;
+    }
+    if (entry.mMatrixPalette.size() != count)
+    {
+        return false;
+    }
+    bool has_valid_frame = false;
+    U32 last_update_frame = 0u;
+    {
+        std::unique_lock<std::mutex> lock(sFiredodoSkeletonCacheMutex, std::defer_lock);
+        if (firedodoIsInParallelAnimWorkerScope())
+        {
+            lock.lock();
+        }
+        const auto it = gFiredodoAvatarSkeletonCacheState.find(avatar);
+        if (it != gFiredodoAvatarSkeletonCacheState.end() && it->second.hasValidSkeletonFrame)
+        {
+            has_valid_frame = true;
+            last_update_frame = it->second.lastSkeletonUpdateFrame;
+        }
+    }
+    if (!has_valid_frame)
+    {
+        return false;
+    }
+    if (entry.mFrame == 0 || entry.mFrame < last_update_frame || entry.mFrame > gFrameCount)
+    {
+        return false;
+    }
+    if (!avatar->mRoot || (avatar->mRoot->mDirtyFlags & LLJoint::MATRIX_DIRTY) != 0)
+    {
+        noteAvatarSkeletonUpdated(avatar);
+        return false;
+    }
+    auto* mutable_avatar = const_cast<LLVOAvatar*>(avatar);
+    const auto& skeleton = mutable_avatar->getSkeleton();
+    const S32 num_bones = llmin(avatar->mNumBones, static_cast<S32>(skeleton.size()));
+    const S32 num_col_end = avatar->mCollisionVolumes ? (avatar->mNumBones + avatar->mNumCollisionVolumes) : avatar->mNumBones;
+    const S32* joint_nums = skin->mJointNums.data();
+    for (U32 j = 0; j < count; ++j)
+    {
+        const S32 joint_num = joint_nums[j];
+        const LLJoint* joint = nullptr;
+        if (LL_LIKELY(joint_num >= 0))
+        {
+            if (LL_LIKELY(joint_num < num_bones))
+            {
+                joint = skeleton[joint_num];
+            }
+            else if (joint_num < num_col_end)
+            {
+                joint = &avatar->mCollisionVolumes[joint_num - avatar->mNumBones];
+            }
+            else
+            {
+                joint = mutable_avatar->getJoint(joint_num);
+            }
+        }
+        if (!joint || (joint->mDirtyFlags & LLJoint::MATRIX_DIRTY) != 0)
+        {
+            noteAvatarSkeletonUpdated(avatar);
+            return false;
+        }
+    }
+    return true;
+}
+}
 
 //-----------------------------------------------------------------------------
 // Global constants
@@ -824,6 +1299,8 @@ LLVOAvatar::LLVOAvatar(const LLUUID& id,
     //mVisuallyMuteSetting = LLVOAvatar::VisualMuteSettings(LLRenderMuteList::getInstance()->getSavedVisualMuteSetting(getID()));
     mVisuallyMuteSetting = FSAvatarRenderPersistence::instance().getAvatarRenderSettings(id);
 
+    noteFiredodoAvatarArrival(this, id);
+
     sInstances.push_back(this);
 }
 
@@ -911,6 +1388,9 @@ void LLVOAvatar::debugAvatarRezTime(std::string notification_name, std::string c
 //------------------------------------------------------------------------
 LLVOAvatar::~LLVOAvatar()
 {
+    forgetAvatarSkeletonState(this);
+    if(auto* bridge=FiredodoRenderBridge::getExistingInstance())
+        bridge->forgetNativeImpostor(getID(),this);
     sInstances.remove(this);
 
     if (!mFullyLoaded)
@@ -951,6 +1431,9 @@ LLVOAvatar::~LLVOAvatar()
 
 void LLVOAvatar::markDead()
 {
+    forgetAvatarSkeletonState(this);
+    if(auto* bridge=FiredodoRenderBridge::getExistingInstance())
+        bridge->forgetNativeImpostor(getID(),this);
     if (mNameText)
     {
         mNameText->markDead();
@@ -1010,6 +1493,33 @@ bool LLVOAvatar::isFullyTextured() const
             {
                 continue; // Mesh exists and has a composite texture.
             }
+            bool is_baked_invisible = false;
+            for (U32 bi = 0; bi < mBakedTextureDatas.size(); ++bi)
+            {
+                const BakedTextureData& btd = mBakedTextureDatas[bi];
+                bool owns_mesh = false;
+                for (LLAvatarJointMesh* jm : btd.mJointMeshes)
+                {
+                    if (jm == mesh)
+                    {
+                        owns_mesh = true;
+                        break;
+                    }
+                }
+                if (owns_mesh)
+                {
+                    LLViewerTexture* btex = getImage(btd.mTextureIndex, 0);
+                    if (btex && btex->getID() == IMG_INVISIBLE)
+                    {
+                        is_baked_invisible = true;
+                    }
+                    break;
+                }
+            }
+            if (is_baked_invisible)
+            {
+                continue;
+            }
             // Fail
             return false;
         }
@@ -1020,6 +1530,43 @@ bool LLVOAvatar::isFullyTextured() const
 bool LLVOAvatar::hasGray() const
 {
     return !getHasMissingParts() && !isFullyTextured();
+}
+
+namespace
+{
+template<typename ReadImage, typename Visit>
+void forEachFetchedBakedTexture(const LLVOAvatar& avatar, ReadImage read_image, Visit visit)
+{
+    for (U32 index = 0; index < avatar.getNumTEs(); ++index)
+    {
+        if (LLVOAvatar::isIndexBakedTexture(static_cast<ETextureIndex>(index)))
+        {
+            auto* image = LLViewerTextureManager::staticCastToFetchedTexture(read_image(index), true);
+            if (image)
+            {
+                visit(*image);
+            }
+        }
+    }
+}
+}
+
+bool LLVOAvatar::hasRezzedAppearance(bool require_textures) const
+{
+    if (getHasMissingParts())
+    {
+        return false;
+    }
+    const bool textured = isFullyTextured();
+    // Keep the original baked texture type validation. Discard levels and
+    // attachment counts distinguish status 2, 3 and 4 within this gate.
+    forEachFetchedBakedTexture(*this, [this](U32 index) { return getImage(index, 0); },
+                              [](const LLViewerFetchedTexture&) {});
+    if (!textured)
+    {
+        llassert(hasGray());
+    }
+    return !require_textures || textured;
 }
 
 S32 LLVOAvatar::getRezzedStatus() const
@@ -1243,6 +1790,9 @@ void LLVOAvatar::destroyGL()
 //static
 void LLVOAvatar::resetImpostors()
 {
+    if(auto* bridge=FiredodoRenderBridge::getExistingInstance())
+        bridge->resetNativeImpostors();
+    firedodo_native::discardImpostorAvatarTargetScope();
     for (LLCharacter* character : LLCharacter::sInstances)
     {
         LLVOAvatar* avatar = (LLVOAvatar*)character;
@@ -2301,6 +2851,77 @@ bool LLVOAvatar::lineSegmentIntersect(const LLVector4a& start, const LLVector4a&
 
     if (lineSegmentBoundingBox(start, end))
     {
+        // Settled D3D12 2D GPU impostor & Animated Proxy avatars do not need 26x collision-volume glm::inverse() transforms on hover/pick.
+        if (firedodoIsNativeD3D12ZeroGlModeActive() &&
+            !isSelf() &&
+            isFullyLoaded() &&
+            mDrawable.notNull() &&
+            (firedodoIsAvatarD3D12Suppressed3D(mID) ||
+             (firedodoGetAvatarD3D12AnimatedProxyUpdatePeriod(mID) > 0)))
+        {
+            const LLVector4a* ext = mDrawable->getSpatialExtents();
+            const F32 s[3] = { start[0], start[1], start[2] };
+            const F32 d[3] = { end[0] - start[0], end[1] - start[1], end[2] - start[2] };
+            const F32 bmin[3] = { ext[0][0], ext[0][1], ext[0][2] };
+            const F32 bmax[3] = { ext[1][0], ext[1][1], ext[1][2] };
+            F32 tmin = 0.0f;
+            F32 tmax = 1.0f;
+            int hitAxis = 2;
+            F32 hitSign = 1.0f;
+            bool slabHit = true;
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                if (fabsf(d[axis]) < 1.0e-8f)
+                {
+                    if (s[axis] < bmin[axis] || s[axis] > bmax[axis])
+                    {
+                        slabHit = false;
+                        break;
+                    }
+                }
+                else
+                {
+                    const F32 invD = 1.0f / d[axis];
+                    F32 t1 = (bmin[axis] - s[axis]) * invD;
+                    F32 t2 = (bmax[axis] - s[axis]) * invD;
+                    F32 nSign = -1.0f;
+                    if (t1 > t2)
+                    {
+                        std::swap(t1, t2);
+                        nSign = 1.0f;
+                    }
+                    if (t1 > tmin)
+                    {
+                        tmin = t1;
+                        hitAxis = axis;
+                        hitSign = nSign;
+                    }
+                    if (t2 < tmax)
+                    {
+                        tmax = t2;
+                    }
+                    if (tmin > tmax)
+                    {
+                        slabHit = false;
+                        break;
+                    }
+                }
+            }
+            if (slabHit)
+            {
+                if (intersection)
+                {
+                    intersection->set(s[0] + d[0] * tmin, s[1] + d[1] * tmin, s[2] + d[2] * tmin, 0.0f);
+                }
+                if (normal)
+                {
+                    F32 n[3] = { 0.0f, 0.0f, 0.0f };
+                    n[hitAxis] = hitSign;
+                    normal->set(n[0], n[1], n[2], 0.0f);
+                }
+                return true;
+            }
+        }
         for (S32 i = 0; i < mNumCollisionVolumes; ++i)
         {
             mCollisionVolumes[i].updateWorldMatrix();
@@ -2528,6 +3149,7 @@ void LLVOAvatar::buildCharacter()
     processAnimationStateChanges();
 
     mIsBuilt = true;
+    invalidateAvatarMatrixPaletteCache(this, mMatrixPaletteCache);
     stop_glerror();
 
     mMeshValid = true;
@@ -2718,6 +3340,7 @@ void LLVOAvatar::resetSkeleton(bool reset_animations)
         // </FS:Ansariel>
     }
 
+    invalidateAvatarMatrixPaletteCache(this, mMatrixPaletteCache);
     LL_DEBUGS("Avatar") << avString() << " reset ends" << LL_ENDL;
 }
 
@@ -2729,6 +3352,24 @@ void LLVOAvatar::releaseMeshData()
     if (sInstances.size() < AVATAR_RELEASE_THRESHOLD || isUIAvatar())
     {
         return;
+    }
+
+    if (firedodoIsNativeD3D12ZeroGlModeActive() && !isControlAvatar())
+    {
+        if (!mFirstAppearanceMessageReceived || isVisible())
+        {
+            return;
+        }
+        const F32 keep_radius = llmax(sRenderDistance, 128.0f) * 1.25f;
+        const F64 keep_radius_sq = static_cast<F64>(keep_radius) * static_cast<F64>(keep_radius);
+        const LLVector3d av_pos_global = getPositionGlobal();
+        const bool within_draw_range =
+            (dist_vec_squared(av_pos_global, gAgentCamera.getCameraPositionGlobal()) <= keep_radius_sq) ||
+            (dist_vec_squared(av_pos_global, gAgent.getPositionGlobal()) <= keep_radius_sq);
+        if (within_draw_range || mMeshInvisibleTime.getElapsedTimeF32() < 60.0f)
+        {
+            return;
+        }
     }
 
     // cleanup mesh data
@@ -3086,158 +3727,415 @@ void LLVOAvatar::idleUpdate(LLAgent &agent, const F64 &time)
         return;
     }
 
-    static LLCachedControl<bool> friends_only(gSavedSettings, "RenderAvatarFriendsOnly", false);
-    if (friends_only()
-        && !isUIAvatar()
-        && !isControlAvatar()
-        && !isSelf()
-        && !isBuddy())
+    const bool zero_gl_idle = firedodoIsNativeD3D12ZeroGlModeActive();
+    const U32 idle_frame_num = static_cast<U32>(LLFrameTimer::getFrameCount());
+    const U32 local_id = static_cast<U32>(getLocalID());
+    F32 cached_min_dist_sq = -1.0f;
+    S32 cached_att_count = -1;
+    bool detailed_update = false;
+
+    if (tFiredodoAvatarPhaseCtx.phase == FiredodoAvatarIdlePhase::PostPass)
     {
-        if (mNameText)
+        const U32 work_flags = tFiredodoAvatarPhaseCtx.workFlags;
+        if (work_flags & kAnimFlagNeedsFootstepSounds)
         {
-            mNameIsSet = false;
-            mNameText->markDead();
-            mNameText = NULL;
-            sNumVisibleChatBubbles--;
+            updateFootstepSounds();
         }
-        deleteParticleSource();
-        mVoiceVisualizer->setVoiceEnabled(false);
-
-        return;
-    }
-
-    // record time and refresh "tooSlow" status
-    updateTooSlow();
-
-    static LLCachedControl<bool> disable_all_render_types(gSavedSettings, "DisableAllRenderTypes");
-    if (!(gPipeline.hasRenderType(mIsControlAvatar ? LLPipeline::RENDER_TYPE_CONTROL_AV : LLPipeline::RENDER_TYPE_AVATAR))
-        && !disable_all_render_types && !isSelf())
-    {
-        if (!mIsControlAvatar)
-        {
-            idleUpdateNameTag(idleCalcNameTagPosition(mLastRootPos));
-        }
-        return;
-    }
-
-    // Update should be happening max once per frame.
-    static LLCachedControl<S32> refreshPeriod(gSavedSettings, "AvatarExtentRefreshPeriodBatch");
-    static LLCachedControl<S32> refreshMaxPerPeriod(gSavedSettings, "AvatarExtentRefreshMaxPerBatch");
-    static S32 upd_freq = refreshPeriod; // initialise to a reasonable default of 1 batch
-    static S32 lastRecalibrationFrame{ 0 };
-
-    const S32 thisFrame = LLDrawable::getCurrentFrame();
-    if (thisFrame - lastRecalibrationFrame >= upd_freq)
-    {
-        // Only update at the start of a cycle. .
-        // update frequency = ((Num_Avatars -1 / NumberPerPeriod) + 1 ) * Periodicity
-        // Given NumberPerPeriod = 5 and Periodicity = 4
-        // | NumAvatars  | frequency |
-        // +-------------+-----------+
-        // |      1      |     4     |
-        // |      2      |     4     |
-        // |      5      |     4     |
-        // |     10      |     8     |
-        // |     25      |     20    |
-
-        upd_freq = (((gObjectList.getAvatarCount() - 1) / refreshMaxPerPeriod) + 1)*refreshPeriod;
-        lastRecalibrationFrame = thisFrame;
-    }
-
-    if ((mLastAnimExtents[0]==LLVector3())||
-        (mLastAnimExtents[1])==LLVector3())
-    {
-        mNeedsExtentUpdate = true;
+        detailed_update = (work_flags & kAnimFlagDetailedUpdate) != 0u;
+        cached_min_dist_sq = tFiredodoAvatarPhaseCtx.cachedMinDistSq;
+        cached_att_count = tFiredodoAvatarPhaseCtx.cachedAttCount;
     }
     else
     {
-        // Update extent if necessary.
-        // if the frame counnter + the first byte of the UUID % upd_freq = 0 then update the extent.
-        mNeedsExtentUpdate = ((thisFrame + mID.mData[0]) % upd_freq == 0);
-    }
-
-    checkTextureLoading() ;
-
-    // force immediate pixel area update on avatars using last frames data (before drawable or camera updates)
-    setPixelAreaAndAngle(gAgent);
-
-    // force asynchronous drawable update
-    if(mDrawable.notNull())
-    {
-        if (isSitting() && getParent())
+        static LLCachedControl<bool> friends_only(gSavedSettings, "RenderAvatarFriendsOnly", false);
+        if (friends_only()
+            && !isUIAvatar()
+            && !isControlAvatar()
+            && !isSelf()
+            && !isBuddy())
         {
-            LLViewerObject *root_object = (LLViewerObject*)getRoot();
-            LLDrawable* drawablep = root_object->mDrawable;
-            // if this object hasn't already been updated by another avatar...
-            if (drawablep) // && !drawablep->isState(LLDrawable::EARLY_MOVE))
+            if (mNameText)
             {
-                if (root_object->isSelected())
+                mNameIsSet = false;
+                mNameText->markDead();
+                mNameText = NULL;
+                sNumVisibleChatBubbles--;
+            }
+            deleteParticleSource();
+            mVoiceVisualizer->setVoiceEnabled(false);
+
+            return;
+        }
+
+        // record time and refresh "tooSlow" status
+        updateTooSlow();
+
+        static LLCachedControl<bool> disable_all_render_types(gSavedSettings, "DisableAllRenderTypes");
+        if (!(gPipeline.hasRenderType(mIsControlAvatar ? LLPipeline::RENDER_TYPE_CONTROL_AV : LLPipeline::RENDER_TYPE_AVATAR))
+            && !disable_all_render_types && !isSelf())
+        {
+            if (!mIsControlAvatar)
+            {
+                idleUpdateNameTag(idleCalcNameTagPosition(mLastRootPos));
+            }
+            return;
+        }
+
+        const bool allow_remote_idle_throttle =
+            zero_gl_idle &&
+            !gHeadlessClient &&
+            isFiredodoImpostorIdleThrottleEnabled() &&
+            !isSelf() &&
+            !isUIAvatar() &&
+            mIsBuilt &&
+            isFullyLoaded() &&
+            mPendingAttachment.empty() &&
+            mSpecialRenderMode != 1 &&
+            !mNeedsAnimUpdate &&
+            ((gFrameCount - mD3D12NearPromotionFrame) > 12u) &&
+            mChats.empty() &&
+            !mTyping &&
+            !mAppearanceAnimating &&
+            (!mVoiceVisualizer || !mVoiceVisualizer->getCurrentlySpeaking());
+        bool cached_suppressed_3d = false;
+        bool cached_av_visible = false;
+        if (allow_remote_idle_throttle)
+        {
+            const auto skel_it = gFiredodoAvatarSkeletonCacheState.find(this);
+            const bool skel_ready =
+                (skel_it != gFiredodoAvatarSkeletonCacheState.end()) &&
+                skel_it->second.rootWorldMatrixInitialized;
+            if (skel_ready && (getOverallAppearance() == mOverallAppearance))
+            {
+                cached_suppressed_3d = firedodoIsAvatarD3D12Suppressed3D(mID);
+                const bool settled_proxy_idle =
+                    !cached_suppressed_3d && !isControlAvatar() &&
+                    firedodoIsAvatarD3D12SettledAnimatedProxy(mID);
+                // Round 138: attachObject()/detachObject() immediately reset lastComplexityAttachmentCount=-1
+                // and set complexityExplicitDirty=true, so settled suppressed/proxy avatars can verify
+                // unchanged attachment count in O(1) without walking the 56-node mAttachmentPoints std::map.
+                bool att_count_unchanged = false;
+                if ((cached_suppressed_3d || settled_proxy_idle) &&
+                    skel_it->second.lastComplexityAttachmentCount >= 0 &&
+                    !skel_it->second.complexityExplicitDirty)
                 {
-                    gPipeline.updateMoveNormalAsync(drawablep);
+                    cached_att_count = skel_it->second.lastComplexityAttachmentCount;
+                    att_count_unchanged = true;
                 }
                 else
                 {
-                    gPipeline.updateMoveDampedAsync(drawablep);
+                    cached_att_count = getAttachmentCount();
+                    att_count_unchanged =
+                        (skel_it->second.lastComplexityAttachmentCount == cached_att_count);
                 }
+                if (att_count_unchanged)
+                {
+                    const S32 cached_proxy_period =
+                        (!cached_suppressed_3d && !isControlAvatar())
+                            ? firedodoGetAvatarD3D12AnimatedProxyUpdatePeriod(mID)
+                            : 0;
+                    const F32 vel_sq = getVelocity().lengthSquared();
+                    // Round 134/138/148: Settled stationary/dancing Animated Proxies only need idleUpdate on their
+                    // proxy skin cadence (2..6 frames); sSettledAnimatedProxySnapshot already verified
+                    // !hasPendingAttachedMeshes() and unchanged attachmentDirtyEpoch on the previous frame.
+                    // R148: Also allow O(1) early-return for ready visible Animated Proxies outside the
+                    // 12s arrival window even while builtWithIncompleteVbos retries a permanently broken prim.
+                    const bool stationary_proxy_throttle =
+                        (cached_proxy_period >= 2) &&
+                        (vel_sq <= 1.0e-4f) &&
+                        (((idle_frame_num + local_id) % static_cast<U32>(cached_proxy_period)) != 0u);
+                    if (stationary_proxy_throttle && settled_proxy_idle)
+                    {
+                        return;
+                    }
+                    if (stationary_proxy_throttle &&
+                        skel_it->second.lastComplexityAttachmentCount >= 0 &&
+                        !skel_it->second.complexityExplicitDirty &&
+                        !isFiredodoPendingAttachedMeshesWindowActive(this, mID))
+                    {
+                        return;
+                    }
+                    // Round 144/146: Settled stationary off-frustum/suppressed remote avatars whose
+                    // attachment count is unchanged and clean return in O(1) on 7/8 frames without
+                    // walking all 56 attachment points in hasPendingAttachedMeshes() every frame.
+                    // Guard isFullyLoaded() so arriving/cloud avatars are never throttled prematurely.
+                    const bool settled_suppressed_o1_throttle =
+                        cached_suppressed_3d &&
+                        !isControlAvatar() &&
+                        isFullyLoaded() &&
+                        (vel_sq <= 1.0e-4f) &&
+                        (skel_it->second.lastComplexityAttachmentCount >= 0) &&
+                        !skel_it->second.complexityExplicitDirty &&
+                        (((idle_frame_num + local_id) & 7u) != 0u);
+                    if (settled_suppressed_o1_throttle)
+                    {
+                        return;
+                    }
+                    cached_min_dist_sq = firedodoAvatarMinCamOrSelfDistSq(*this);
+                    cached_av_visible = isVisible();
+                    const bool stationary_suppressed_3d =
+                        cached_suppressed_3d && (vel_sq <= 1.0e-4f);
+                    const bool distant_or_suppressed_gate =
+                        stationary_suppressed_3d ||
+                        (!isControlAvatar() &&
+                         (cached_min_dist_sq > (20.0f * 20.0f)) &&
+                         (cached_suppressed_3d || !cached_av_visible ||
+                          (cached_min_dist_sq > (24.0f * 24.0f))));
+                    if ((stationary_proxy_throttle ||
+                         (distant_or_suppressed_gate && (((idle_frame_num + local_id) & 7u) != 0u))) &&
+                        !hasPendingAttachedMeshes())
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Update should be happening max once per frame.
+        static LLCachedControl<S32> refreshPeriod(gSavedSettings, "AvatarExtentRefreshPeriodBatch");
+        static LLCachedControl<S32> refreshMaxPerPeriod(gSavedSettings, "AvatarExtentRefreshMaxPerBatch");
+        static S32 upd_freq = refreshPeriod; // initialise to a reasonable default of 1 batch
+        static S32 lastRecalibrationFrame{ 0 };
+
+        const S32 thisFrame = LLDrawable::getCurrentFrame();
+        if (thisFrame - lastRecalibrationFrame >= upd_freq)
+        {
+            upd_freq = (((gObjectList.getAvatarCount() - 1) / refreshMaxPerPeriod) + 1)*refreshPeriod;
+            lastRecalibrationFrame = thisFrame;
+        }
+
+        if ((mLastAnimExtents[0]==LLVector3())||
+            (mLastAnimExtents[1])==LLVector3())
+        {
+            mNeedsExtentUpdate = true;
+        }
+        else
+        {
+            mNeedsExtentUpdate = ((thisFrame + mID.mData[0]) % upd_freq == 0);
+        }
+
+        const bool skip_suppressed_tex_check =
+            firedodoIsNativeD3D12ZeroGlModeActive() &&
+            !gHeadlessClient &&
+            isFiredodoImpostorIdleThrottleEnabled() &&
+            !isSelf() &&
+            !isUIAvatar() &&
+            !isControlAvatar() &&
+            isFullyLoaded() &&
+            !mLoadedCallbacksPaused &&
+            (firedodoIsAvatarD3D12Suppressed3D(mID) ||
+             (firedodoGetAvatarD3D12AnimatedProxyUpdatePeriod(mID) > 0)) &&
+            (((LLFrameTimer::getFrameCount() + mID.mData[0]) & 7u) != 0u);
+        if (!skip_suppressed_tex_check)
+        {
+            checkTextureLoading() ;
+        }
+
+        // force immediate pixel area update on avatars using last frames data (before drawable or camera updates)
+        if (!skip_suppressed_tex_check || (((LLFrameTimer::getFrameCount() + mID.mData[0]) & 3u) == 0u))
+        {
+            setPixelAreaAndAngle(gAgent);
+        }
+
+        // force asynchronous drawable update
+        if(mDrawable.notNull())
+        {
+            if (isSitting() && getParent())
+            {
+                LLViewerObject *root_object = (LLViewerObject*)getRoot();
+                LLDrawable* drawablep = root_object->mDrawable;
+                if (drawablep)
+                {
+                    if (root_object->isSelected())
+                    {
+                        gPipeline.updateMoveNormalAsync(drawablep);
+                    }
+                    else
+                    {
+                        gPipeline.updateMoveDampedAsync(drawablep);
+                    }
+                }
+            }
+            else
+            {
+                if (!skip_suppressed_tex_check)
+                {
+                    gPipeline.updateMoveDampedAsync(mDrawable);
+                }
+            }
+        }
+
+        //--------------------------------------------------------------------
+        // set alpha flag depending on state
+        //--------------------------------------------------------------------
+
+        if (isSelf())
+        {
+            LLViewerObject::idleUpdate(agent, time);
+
+            // trigger fidget anims
+            if (isAnyAnimationSignaled(AGENT_STAND_ANIMS, NUM_AGENT_STAND_ANIMS))
+            {
+                agent.fidget();
             }
         }
         else
         {
-            gPipeline.updateMoveDampedAsync(mDrawable);
+            // Should override the idleUpdate stuff and leave out the angular update part.
+            LLQuaternion rotation = getRotation();
+            LLViewerObject::idleUpdate(agent, time);
+            setRotation(rotation);
+        }
+
+        // attach objects that were waiting for a drawable
+        if (!mPendingAttachment.empty())
+        {
+            lazyAttach();
+        }
+
+        // animate the character
+        // store off last frame's root position to be consistent with camera position
+        mLastRootPos = mRoot->getWorldPosition();
+        detailed_update = updateCharacter(agent);
+        if (tFiredodoAvatarPhaseCtx.phase == FiredodoAvatarIdlePhase::PrePass &&
+            tFiredodoAvatarPhaseCtx.queuedForWorker)
+        {
+            tFiredodoAvatarPhaseCtx.cachedMinDistSq = cached_min_dist_sq;
+            tFiredodoAvatarPhaseCtx.cachedAttCount = cached_att_count;
+            return;
         }
     }
+    const bool zero_gl_arc = firedodoIsNativeD3D12ZeroGlModeActive();
+    const F32 idle_min_dist_sq =
+        (cached_min_dist_sq >= 0.0f) ? cached_min_dist_sq : firedodoAvatarMinCamOrSelfDistSq(*this);
+    const bool idle_suppressed_3d =
+        zero_gl_arc && !gHeadlessClient && !isSelf() && !isUIAvatar() &&
+        (firedodoIsAvatarD3D12Suppressed3D(mID) ||
+         (firedodoGetAvatarD3D12AnimatedProxyUpdatePeriod(mID) >= 2));
+    const bool idle_distant_or_suppressed =
+        zero_gl_arc &&
+        !gHeadlessClient &&
+        !isSelf() &&
+        !isUIAvatar() &&
+        (idle_suppressed_3d ||
+         ((idle_min_dist_sq > (20.0f * 20.0f)) &&
+          (!isVisible() ||
+           (idle_min_dist_sq > (24.0f * 24.0f)))));
+    const bool skip_settled_suppressed_idle_aux =
+        zero_gl_arc &&
+        !gHeadlessClient &&
+        isFiredodoImpostorIdleThrottleEnabled() &&
+        !detailed_update &&
+        !isSelf() &&
+        !isUIAvatar() &&
+        !isControlAvatar() &&
+        isFullyLoaded() &&
+        mPendingAttachment.empty() &&
+        mChats.empty() &&
+        !mTyping &&
+        !mAppearanceAnimating &&
+        ((gFrameCount - mD3D12NearPromotionFrame) > 12u) &&
+        (!mVoiceVisualizer || !mVoiceVisualizer->getCurrentlySpeaking()) &&
+        (((idle_frame_num + local_id) & 7u) != 0u) &&
+        idle_distant_or_suppressed &&
+        (firedodoIsAvatarD3D12SettledAnimatedProxy(mID) || !hasPendingAttachedMeshes());
 
-    //--------------------------------------------------------------------
-    // set alpha flag depending on state
-    //--------------------------------------------------------------------
+    const LLSelectNode* hover_node = (zero_gl_arc && !gHeadlessClient && !isSelf())
+        ? LLSelectMgr::getInstance()->getHoverNode()
+        : nullptr;
+    const bool aux_settled_base =
+        zero_gl_arc &&
+        !gHeadlessClient &&
+        !isSelf() &&
+        !isUIAvatar() &&
+        !isDead() &&
+        mIsBuilt &&
+        isFullyLoaded() &&
+        mPendingAttachment.empty() &&
+        mChats.empty() &&
+        !mTyping &&
+        !mVisibleChat &&
+        !mVisibleTyping &&
+        !mAppearanceAnimating &&
+        !mNeedsAnimUpdate &&
+        ((gFrameCount - mD3D12NearPromotionFrame) > 12u) &&
+        (!mVoiceVisualizer || !mVoiceVisualizer->getCurrentlySpeaking()) &&
+        !isSelected() &&
+        (gAgentCamera.getFocusObject().get() != this) &&
+        (!hover_node || hover_node->getObject() != this) &&
+        (getVelocity().lengthSquared() <= (0.5f * 0.5f));
+    const bool aux_settled = !detailed_update && aux_settled_base;
+    const bool throttle_settled_aux_10hz =
+        shouldThrottleFiredodoAvatar10HzSlot(this, mID, aux_settled, mLastRootPos, false);
+    const bool throttle_noncritical_aux_10hz =
+        detailed_update &&
+        shouldThrottleFiredodoAvatar10HzSlot(this, mID, aux_settled_base, mLastRootPos, false);
+    const bool skip_idle_aux_this_frame =
+        skip_settled_suppressed_idle_aux || throttle_settled_aux_10hz;
 
-    if (isSelf())
+    if (!skip_idle_aux_this_frame)
     {
-        LLViewerObject::idleUpdate(agent, time);
-
-        // trigger fidget anims
-        if (isAnyAnimationSignaled(AGENT_STAND_ANIMS, NUM_AGENT_STAND_ANIMS))
+        const bool run_noncritical_aux = !throttle_noncritical_aux_10hz;
+        bool voice_enabled = false;
+        LLVector3 hud_name_pos;
+        if (run_noncritical_aux)
         {
-            agent.fidget();
+            static LLUICachedControl<bool> visualizers_in_calls("ShowVoiceVisualizersInCalls", false);
+            voice_enabled = (visualizers_in_calls || LLVoiceClient::getInstance()->inProximalChannel()) &&
+                            LLVoiceClient::getInstance()->getVoiceEnabled(mID);
+
+            hud_name_pos = idleCalcNameTagPosition(mLastRootPos);
+
+            idleUpdateVoiceVisualizer(voice_enabled, hud_name_pos);
+        }
+        idleUpdateMisc( detailed_update );
+        idleUpdateAppearanceAnimation();
+        if (detailed_update)
+        {
+            if (run_noncritical_aux)
+            {
+                idleUpdateLipSync( voice_enabled );
+                idleUpdateBelowWater(); // wind effect uses this
+                idleUpdateWindEffect();
+            }
+            idleUpdateLoadingEffect();
+        }
+        else if (!mFullyLoaded && firedodoIsNativeD3D12ZeroGlModeActive() &&
+                 ((((LLFrameTimer::getFrameCount() + mID.mData[0]) & 3u) == 0u) ||
+                  (((idle_frame_num + local_id) & 7u) == 0u)))
+        {
+            idleUpdateLoadingEffect();
+        }
+
+        if (run_noncritical_aux)
+        {
+            idleUpdateNameTag(hud_name_pos);
         }
     }
     else
     {
-        // Should override the idleUpdate stuff and leave out the angular update part.
-        LLQuaternion rotation = getRotation();
-        LLViewerObject::idleUpdate(agent, time);
-        setRotation(rotation);
+        bool need_misc_partition_sync = false;
+        if (LLViewerObject* parent_obj = static_cast<LLViewerObject*>(getParent()))
+        {
+            const bool parent_static_seat =
+                idle_suppressed_3d &&
+                (!parent_obj->mDrawable || !parent_obj->mDrawable->isActive()) &&
+                (parent_obj->getVelocity().lengthSquared() <= 1.0e-6f);
+            need_misc_partition_sync = !parent_static_seat;
+        }
+        if (!need_misc_partition_sync)
+        {
+            const auto skel_it = gFiredodoAvatarSkeletonCacheState.find(this);
+            need_misc_partition_sync =
+                (skel_it == gFiredodoAvatarSkeletonCacheState.end()) ||
+                !skel_it->second.hasLastPartitionRootPos ||
+                ((mLastRootPos - skel_it->second.lastPartitionRootPos).lengthSquared() > 1.0e-4f);
+        }
+        if (need_misc_partition_sync)
+        {
+            idleUpdateMisc(false);
+        }
     }
-
-    // attach objects that were waiting for a drawable
-    if (!mPendingAttachment.empty())
-    {
-        lazyAttach();
-    }
-
-    // animate the character
-    // store off last frame's root position to be consistent with camera position
-    mLastRootPos = mRoot->getWorldPosition();
-    bool detailed_update = updateCharacter(agent);
-
-    static LLUICachedControl<bool> visualizers_in_calls("ShowVoiceVisualizersInCalls", false);
-    bool voice_enabled = (visualizers_in_calls || LLVoiceClient::getInstance()->inProximalChannel()) &&
-                         LLVoiceClient::getInstance()->getVoiceEnabled(mID);
-
-    LLVector3 hud_name_pos = idleCalcNameTagPosition(mLastRootPos);
-
-    idleUpdateVoiceVisualizer(voice_enabled, hud_name_pos);
-    idleUpdateMisc( detailed_update );
-    idleUpdateAppearanceAnimation();
-    if (detailed_update)
-    {
-        idleUpdateLipSync( voice_enabled );
-        idleUpdateLoadingEffect();
-        idleUpdateBelowWater(); // wind effect uses this
-        idleUpdateWindEffect();
-    }
-
-    idleUpdateNameTag(hud_name_pos);
 
     // Complexity has stale mechanics, but updates still can be very rapid
     // so spread avatar complexity calculations over frames to lesen load from
@@ -3265,8 +4163,129 @@ void LLVOAvatar::idleUpdate(LLAgent &agent, const F64 &time)
     {
         compl_upd_freq = 100;
     }
+    if (zero_gl_arc && !mMeshValid && mFirstAppearanceMessageReceived && !isUIAvatar())
+    {
+        const F32 restore_radius = llmax(sRenderDistance, 128.0f) * 1.25f;
+        const F64 restore_radius_sq = static_cast<F64>(restore_radius) * static_cast<F64>(restore_radius);
+        const LLVector3d av_pos_global = getPositionGlobal();
+        if ((dist_vec_squared(av_pos_global, gAgentCamera.getCameraPositionGlobal()) <= restore_radius_sq) ||
+            (dist_vec_squared(av_pos_global, gAgent.getPositionGlobal()) <= restore_radius_sq))
+        {
+            restoreMeshData();
+        }
+    }
 
-    if ((LLFrameTimer::getFrameCount() + mID.mData[0]) % compl_upd_freq == 0)
+    bool has_unloaded_mesh_header_cost = false;
+    bool retry_deferred_arc = false;
+    if (zero_gl_arc && !isSelf() && isFullyLoaded())
+    {
+        const auto arc_state_it = gFiredodoAvatarSkeletonCacheState.find(this);
+        if (arc_state_it != gFiredodoAvatarSkeletonCacheState.end())
+        {
+            const bool header_wait_expired =
+                (arc_state_it->second.unloadedHeaderWaitStartSec > 0.0) &&
+                ((LLFrameTimer::getTotalSeconds() - arc_state_it->second.unloadedHeaderWaitStartSec) >
+                 kFiredodoPendingMeshExemptionMaxAgeSec);
+            has_unloaded_mesh_header_cost =
+                arc_state_it->second.hasUnloadedMeshHeaderCost && !header_wait_expired;
+            retry_deferred_arc = mVisualComplexityStale && arc_state_it->second.arcDeferredByBudget;
+        }
+    }
+    static LLCachedControl<U32> sArcMaxComplexity(gSavedSettings, "RenderAvatarMaxComplexity", 0u);
+    static LLCachedControl<S32> sArcComplexityMode(gSavedSettings, "RenderAvatarComplexityMode", 0);
+    static U32 sLastArcMaxComplexity = 0u;
+    static S32 sLastArcComplexityMode = 0;
+    static bool sArcControlsInit = false;
+    static U32 sArcComplexityRefreshUntilFrame = 0u;
+    const U32 curArcFrame = static_cast<U32>(LLFrameTimer::getFrameCount());
+    const U32 curArcMax = sArcMaxComplexity();
+    const S32 curArcMode = sArcComplexityMode();
+    if (!sArcControlsInit || curArcMax != sLastArcMaxComplexity || curArcMode != sLastArcComplexityMode)
+    {
+        if (sArcControlsInit)
+        {
+            sArcComplexityRefreshUntilFrame = curArcFrame + 120u;
+        }
+        sLastArcMaxComplexity = curArcMax;
+        sLastArcComplexityMode = curArcMode;
+        sArcControlsInit = true;
+    }
+    const bool inComplexityRefreshWindow =
+        (sArcComplexityRefreshUntilFrame != 0u) &&
+        (curArcFrame <= sArcComplexityRefreshUntilFrame);
+    if (inComplexityRefreshWindow)
+    {
+        compl_upd_freq = llmin(compl_upd_freq, 4);
+    }
+    else if (has_unloaded_mesh_header_cost && isFullyLoaded())
+    {
+        compl_upd_freq = llmin(compl_upd_freq, 10);
+    }
+    else if (zero_gl_arc &&
+             !gHeadlessClient &&
+             isFiredodoImpostorIdleThrottleEnabled() &&
+             !isSelf() &&
+             !isUIAvatar() &&
+             !isControlAvatar() &&
+             isFullyLoaded() &&
+             !retry_deferred_arc &&
+             mVisualComplexity > 0u &&
+             (firedodoIsAvatarD3D12Suppressed3D(mID) ||
+              firedodoIsAvatarD3D12SettledAnimatedProxy(mID)))
+    {
+        // Steg 2C: Cadence-throttle render-complexity scans on settled D3D12 impostors
+        // (not self, not 3D, not due for bake, not headless) to cut main-thread club idle CPU.
+        compl_upd_freq *= static_cast<S32>(firedodo_d3d12_avatar_impostor::kSettledImpostorIdleThrottleCadence);
+    }
+
+    bool run_render_complexity =
+        (((LLFrameTimer::getFrameCount() + mID.mData[0]) % compl_upd_freq == 0) || retry_deferred_arc);
+    if (zero_gl_arc && !gHeadlessClient && !isSelf() && !isUIAvatar() && !inComplexityRefreshWindow &&
+        isFullyLoaded() && mPendingAttachment.empty() && !retry_deferred_arc && !has_unloaded_mesh_header_cost)
+    {
+        auto& arc_skel_state = gFiredodoAvatarSkeletonCacheState[this];
+        const S32 cur_att_count = (cached_att_count >= 0) ? cached_att_count : getAttachmentCount();
+        const bool att_count_changed = (arc_skel_state.lastComplexityAttachmentCount != cur_att_count);
+        if (att_count_changed ||
+            arc_skel_state.complexityExplicitDirty ||
+            mVisualComplexity == 0u ||
+            arc_skel_state.lastRenderComplexitySec <= 0.0)
+        {
+            run_render_complexity = true;
+        }
+        else
+        {
+            const F64 now_sec = LLFrameTimer::getElapsedSeconds();
+            const F32 min_dist_sq = (cached_min_dist_sq >= 0.0f)
+                ? cached_min_dist_sq
+                : firedodoAvatarMinCamOrSelfDistSq(*this);
+            const bool is_suppressed_nonvis_or_distant =
+                idle_suppressed_3d ||
+                ((min_dist_sq > (20.0f * 20.0f)) &&
+                 (!isVisible() ||
+                  (min_dist_sq > (24.0f * 24.0f))));
+            const F64 settled_arc_min_sec = is_suppressed_nonvis_or_distant
+                ? (kFiredodoSettledComplexityMinIntervalSec * 6.0)
+                : (kFiredodoSettledComplexityMinIntervalSec * 4.0);
+            const bool complexity_interval_elapsed =
+                (now_sec - arc_skel_state.lastRenderComplexitySec) >= settled_arc_min_sec;
+            if (is_suppressed_nonvis_or_distant &&
+                (firedodoIsAvatarD3D12SettledAnimatedProxy(mID) || !hasPendingAttachedMeshes()))
+            {
+                // Wave S/V: Rate-limit steady-state render complexity across ~3,000 club attachments
+                // when attachment count is unchanged (staggered every 64 frames by localId).
+                run_render_complexity =
+                    (((curArcFrame + local_id) & 63u) == 0u) &&
+                    complexity_interval_elapsed;
+            }
+            else
+            {
+                run_render_complexity = run_render_complexity && complexity_interval_elapsed;
+            }
+        }
+    }
+
+    if (run_render_complexity)
     {
         // DEPRECATED
         // replace with LLPipeline::profileAvatar?
@@ -3274,7 +4293,15 @@ void LLVOAvatar::idleUpdate(LLAgent &agent, const F64 &time)
         // (both are unacceptably costly)
         idleUpdateRenderComplexity();
     }
-    idleUpdateDebugInfo();
+    if (zero_gl_arc && !isSelf() && mIsBuilt && getOverallAppearance() != mOverallAppearance)
+    {
+        calcMutedAVColor();
+        updateOverallAppearance();
+    }
+    if (!skip_idle_aux_this_frame)
+    {
+        idleUpdateDebugInfo();
+    }
 }
 
 void LLVOAvatar::idleUpdateVoiceVisualizer(bool voice_enabled, const LLVector3 &position)
@@ -3383,17 +4410,190 @@ void LLVOAvatar::idleUpdateVoiceVisualizer(bool voice_enabled, const LLVector3 &
     }//if ( voiceEnabled )
 }
 
-static void override_bbox(LLDrawable* drawable, LLVector4a* extents)
+struct FiredodoSelfIdleRefreshState
+{
+    LLUUID avatarId;
+    const LLViewerRegion* lastRegion = nullptr;
+    LLVector3 lastPosAgent;
+    bool hasLastPos = false;
+    size_t lastAttachCount = 0;
+    bool hadPendingAttachments = false;
+    U32 lastCheckedFrame = 0u;
+    U32 refreshFramesRemaining = 0u;
+    bool forceAllThisFrame = false;
+    std::unordered_map<LLUUID, S32> attachLodById;
+};
+
+static std::unordered_map<const LLVOAvatar*, FiredodoSelfIdleRefreshState>& firedodoGetSelfIdleRefreshStates() noexcept
+{
+    static std::unordered_map<const LLVOAvatar*, FiredodoSelfIdleRefreshState> sStates;
+    return sStates;
+}
+
+void firedodoMarkSelfRiggedRefreshNeeded(const LLVOAvatar* avatar, U32 frames) noexcept
+{
+    if (!avatar)
+    {
+        return;
+    }
+    auto& states = firedodoGetSelfIdleRefreshStates();
+    if (states.size() > 8u)
+    {
+        for (auto it = states.begin(); it != states.end();)
+        {
+            if (it->first != avatar && it->first && it->first->isDead())
+            {
+                it = states.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+    }
+    auto& st = states[avatar];
+    if (st.avatarId != avatar->getID())
+    {
+        st = FiredodoSelfIdleRefreshState{};
+        st.avatarId = avatar->getID();
+    }
+    st.refreshFramesRemaining = std::max(st.refreshFramesRemaining, frames);
+}
+
+static bool firedodoPrepareSelfRiggedRefresh(
+    const LLVOAvatar* avatar,
+    const std::vector<LLPointer<LLViewerObject>>& pendingAttachments,
+    const LLVOAvatar::attachment_map_t& attachmentPoints) noexcept
+{
+    if (!avatar || !avatar->isSelf())
+    {
+        return false;
+    }
+
+    auto& states = firedodoGetSelfIdleRefreshStates();
+    auto& st = states[avatar];
+    if (st.avatarId != avatar->getID())
+    {
+        st = FiredodoSelfIdleRefreshState{};
+        st.avatarId = avatar->getID();
+    }
+
+    bool needLodRefresh = false;
+    const LLViewerRegion* curRegion = avatar->getRegion();
+    const LLVector3 curPos = avatar->getPositionAgent();
+    const bool hasPending = !pendingAttachments.empty();
+    size_t attachCount = 0;
+    for (const auto& kv : attachmentPoints)
+    {
+        if (kv.second && !kv.second->getIsHUDAttachment())
+        {
+            attachCount += kv.second->mAttachedObjects.size();
+        }
+    }
+
+    if (curRegion != st.lastRegion ||
+        !st.hasLastPos ||
+        (curPos - st.lastPosAgent).lengthSquared() > 0.25f ||
+        attachCount != st.lastAttachCount ||
+        hasPending != st.hadPendingAttachments)
+    {
+        st.lastRegion = curRegion;
+        st.lastPosAgent = curPos;
+        st.hasLastPos = true;
+        st.lastAttachCount = attachCount;
+        st.hadPendingAttachments = hasPending;
+        st.refreshFramesRemaining = std::max(st.refreshFramesRemaining, 8u);
+        needLodRefresh = true;
+    }
+
+    if (st.refreshFramesRemaining > 0u)
+    {
+        --st.refreshFramesRemaining;
+        st.forceAllThisFrame = true;
+    }
+    else
+    {
+        st.forceAllThisFrame = false;
+    }
+    st.lastCheckedFrame = gFrameCount;
+    return needLodRefresh;
+}
+
+static bool firedodoShouldForceSelfRiggedRefresh(
+    const LLVOAvatar* avatar,
+    const LLViewerObject* attachedObj) noexcept
+{
+    if (!avatar || !avatar->isSelf() || !attachedObj || !attachedObj->mDrawable)
+    {
+        return false;
+    }
+
+    auto& states = firedodoGetSelfIdleRefreshStates();
+    auto& st = states[avatar];
+    if (st.avatarId != avatar->getID())
+    {
+        return true;
+    }
+
+    bool forceThis = st.forceAllThisFrame;
+    if (attachedObj->mDrawable->isState(
+            LLDrawable::IN_REBUILD_Q |
+            LLDrawable::REBUILD_ALL |
+            LLDrawable::REBUILD_GEOMETRY |
+            LLDrawable::MOVE_UNDAMPED) ||
+        attachedObj->mDrawable->getSpatialGroup() == nullptr)
+    {
+        forceThis = true;
+    }
+
+    if (const LLVOVolume* vol = attachedObj->mDrawable->getVOVolume())
+    {
+        const S32 curLod = vol->getLOD();
+        auto lodIt = st.attachLodById.find(attachedObj->getID());
+        if (lodIt == st.attachLodById.end() || lodIt->second != curLod)
+        {
+            st.attachLodById[attachedObj->getID()] = curLod;
+            st.refreshFramesRemaining = std::max(st.refreshFramesRemaining, 2u);
+            forceThis = true;
+        }
+    }
+    return forceThis;
+}
+
+static bool override_bbox(LLDrawable* drawable, LLVector4a* extents, bool force_update = false, bool is_self_avatar = true)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_SPATIAL;
+    const LLVector4a* cur_extents = drawable->getSpatialExtents();
+    if (!force_update && cur_extents != nullptr && drawable->getSpatialGroup() != nullptr)
+    {
+        LLVector4a min_diff;
+        LLVector4a max_diff;
+        min_diff.setSub(cur_extents[0], extents[0]);
+        max_diff.setSub(cur_extents[1], extents[1]);
+        min_diff.setAbs(min_diff);
+        max_diff.setAbs(max_diff);
+        static const LLVector4a sSelfBBoxEpsilon(1e-4f);
+        static const LLVector4a sRemoteBBoxEpsilon(0.05f);
+        const LLVector4a& bbox_epsilon = is_self_avatar ? sSelfBBoxEpsilon : sRemoteBBoxEpsilon;
+        if (min_diff.lessEqual(bbox_epsilon).areAllSet(LLVector4Logical::MASK_XYZ) &&
+            max_diff.lessEqual(bbox_epsilon).areAllSet(LLVector4Logical::MASK_XYZ))
+        {
+            return false;
+        }
+    }
     drawable->setSpatialExtents(extents[0], extents[1]);
     drawable->setPositionGroup(LLVector4a(0.f, 0.f, 0.f));
     drawable->movePartition();
+    return true;
 }
 
 void LLVOAvatar::idleUpdateMisc(bool detailed_update)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_AVATAR;
+    if (isSelf() && firedodoPrepareSelfRiggedRefresh(this, mPendingAttachment, mAttachmentPoints))
+    {
+        updateLODRiggedAttachments();
+    }
     if (LLVOAvatar::sJointDebug)
     {
         LL_INFOS() << getDebugName() << ": joint touches: " << LLJoint::sNumTouches << " updates: " << LLJoint::sNumUpdates << LL_ENDL;
@@ -3405,18 +4605,40 @@ void LLVOAvatar::idleUpdateMisc(bool detailed_update)
     bool visible = isVisible() || mNeedsAnimUpdate;
 
     // update attachments positions
-    if (detailed_update)
+    // Round 138: Settled suppressed impostors and Animated Proxies do not render 3D attachment
+    // drawables/spatial bridges; skipping override_bbox/updateMoveDampedAsync/bridge->updateMove
+    // here cuts both objUpd.av and downstream pipeline stateSort bridge/group churn.
+    const bool skip_suppressed_attachment_misc =
+        firedodoIsNativeD3D12ZeroGlModeActive() &&
+        !gHeadlessClient &&
+        !isSelf() &&
+        !isUIAvatar() &&
+        !isControlAvatar() &&
+        !isSelected() &&
+        isFullyLoaded() &&
+        mPendingAttachment.empty() &&
+        ((gFrameCount - mD3D12NearPromotionFrame) > 12u) &&
+        (firedodoIsAvatarD3D12Suppressed3D(mID) ||
+         firedodoIsAvatarD3D12SettledAnimatedProxy(mID));
+    if (detailed_update && !skip_suppressed_attachment_misc)
     {
         U32 draw_order = 0;
         bool attachment_selected = LLSelectMgr::getInstance()->getSelection()->getObjectCount() > 0 && LLSelectMgr::getInstance()->getSelection()->isAttachment();
         for (const auto& [attachment_point_id, attachment] : mAttachmentPoints)
         {
             // <FS:Ansariel> Possible crash fix
-            if (!attachment)
+            if (!attachment || (!isSelf() && attachment->getIsHUDAttachment()))
             {
                 continue;
             }
             // </FS:Ansariel>
+            // Firedodo Round 73: ensure active attachment points cannot stay stuck with mValid=false
+            // when updateJointLODs() early-outs on stable pixel area or during impostor suppression.
+            if (!attachment->mAttachedObjects.empty() && !attachment->getValid() &&
+                firedodoIsNativeD3D12ZeroGlModeActive())
+            {
+                attachment->setValid(true, true);
+            }
 
             for (auto& attached_object : attachment->mAttachedObjects)
             {
@@ -3434,16 +4656,36 @@ void LLVOAvatar::idleUpdateMisc(bool detailed_update)
                 {
                     //override rigged attachments' octree spatial extents with this avatar's bounding box
                     bool rigged = false;
-                    if (bridge)
+                    bool bbox_changed = true;
+                    bool has_unrigged_prim = false;
+                    if (bridge && attached_object->mDrawable->isState(LLDrawable::RIGGED | LLDrawable::RIGGED_CHILD))
                     {
                         //transform avatar bounding box into attachment's coordinate frame
                         LLVector4a extents[2];
                         bridge->transformExtents(mDrawable->getSpatialExtents(), extents);
 
-                        if (attached_object->mDrawable->isState(LLDrawable::RIGGED | LLDrawable::RIGGED_CHILD))
+                        rigged = true;
+                        const bool force_rigged_refresh =
+                            isSelf() && firedodoShouldForceSelfRiggedRefresh(this, attached_object);
+                        bbox_changed = override_bbox(attached_object->mDrawable, extents, force_rigged_refresh, isSelf());
+
+                        // Firedodo Round 73: mixed rigged+unrigged linksets (e.g. unrigged hair
+                        // linked to a rigged scalp/hairbase) still render unrigged prims via the
+                        // root drawable's world matrix, so skipping updateMoveDampedAsync when
+                        // bbox_changed==false freezes unrigged hair off the moving head.
+                        has_unrigged_prim =
+                            (attached_object->getPCode() == LL_PCODE_VOLUME && !attached_object->isRiggedMesh());
+                        if (!has_unrigged_prim)
                         {
-                            rigged = true;
-                            override_bbox(attached_object->mDrawable, extents);
+                            for (const auto& child : attached_object->getChildren())
+                            {
+                                if (child.notNull() && !child->isDead() &&
+                                    child->getPCode() == LL_PCODE_VOLUME && !child->isRiggedMesh())
+                                {
+                                    has_unrigged_prim = true;
+                                    break;
+                                }
+                            }
                         }
                     }
 
@@ -3452,7 +4694,8 @@ void LLVOAvatar::idleUpdateMisc(bool detailed_update)
                     {
                         gPipeline.updateMoveNormalAsync(attached_object->mDrawable);
                     }
-                    else
+                    else if (firedodo_d3d12_avatar_body_diag::shouldUpdateAttachmentDrawableMove(
+                                 false, rigged, bbox_changed, has_unrigged_prim))
                     {
                         // Note: SL-17415; While most objects follow joints,
                         // some objects get position updates from server
@@ -3471,10 +4714,15 @@ void LLVOAvatar::idleUpdateMisc(bool detailed_update)
                         }
                         else
                         {
-                            //specialized impl of updateMoveNormalAsync just for rigged attachment SpatialBridge
-                            bridge->setState(LLDrawable::MOVE_UNDAMPED);
-                            bridge->updateMove();
-                            bridge->setState(LLDrawable::EARLY_MOVE);
+                            if (attachment_selected || bbox_changed || has_unrigged_prim ||
+                                bridge->getSpatialGroup() == nullptr ||
+                                (isSelf() && bridge->isState(LLDrawable::MOVE_UNDAMPED | LLDrawable::IN_REBUILD_Q)))
+                            {
+                                //specialized impl of updateMoveNormalAsync just for rigged attachment SpatialBridge
+                                bridge->setState(LLDrawable::MOVE_UNDAMPED);
+                                bridge->updateMove();
+                                bridge->setState(LLDrawable::EARLY_MOVE);
+                            }
 
                             LLSpatialGroup* group = attached_object->mDrawable->getSpatialGroup();
                             if (group)
@@ -3485,7 +4733,10 @@ void LLVOAvatar::idleUpdateMisc(bool detailed_update)
                         }
                     }
 
-                    attached_object->updateText();
+                    if (attached_object->mText.notNull())
+                    {
+                        attached_object->updateText();
+                    }
                 }
             }
         }
@@ -3552,7 +4803,25 @@ void LLVOAvatar::idleUpdateMisc(bool detailed_update)
 
     if (mDrawable.notNull())
     {
-        mDrawable->movePartition();
+        extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+        bool should_move_partition = true;
+        if (firedodoIsNativeD3D12ZeroGlModeActive())
+        {
+            auto& skel_state = gFiredodoAvatarSkeletonCacheState[this];
+            const LLVector3 cur_root_pos = mRoot ? mRoot->getWorldPosition() : getRenderPosition();
+            const bool root_moved = !skel_state.hasLastPartitionRootPos ||
+                ((cur_root_pos - skel_state.lastPartitionRootPos).lengthSquared() > 1.0e-4f);
+            should_move_partition = root_moved;
+            if (should_move_partition)
+            {
+                skel_state.lastPartitionRootPos = cur_root_pos;
+                skel_state.hasLastPartitionRootPos = true;
+            }
+        }
+        if (should_move_partition)
+        {
+            mDrawable->movePartition();
+        }
 
         //force a move if sitting on an active object
         if (getParent() && ((LLViewerObject*) getParent())->mDrawable->isActive())
@@ -3676,6 +4945,10 @@ void LLVOAvatar::idleUpdateLoadingEffect()
     {
         if (isFullyLoaded())
         {
+            if (!isDead())
+            {
+                gFiredodoAvatarSkeletonCacheState[this].bakedBoostedOnFirstTE = false;
+            }
             if (mFirstFullyVisible)
             {
                 mFirstFullyVisible = false;
@@ -3738,9 +5011,75 @@ void LLVOAvatar::idleUpdateLoadingEffect()
 
             // Firestorm Clouds
             // do not generate particles for dummy or overly-complex avatars
+            extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+            if (firedodoIsNativeD3D12ZeroGlModeActive() && mFirstTEMessageReceived && !isDead())
+            {
+                auto& skelState = gFiredodoAvatarSkeletonCacheState[this];
+                const bool firstBoost = !skelState.bakedBoostedOnFirstTE;
+                skelState.bakedBoostedOnFirstTE = true;
+                if (mMeshTexturesDirty)
+                {
+                    updateMeshTextures();
+                    mMeshTexturesDirty = false;
+                }
+                const bool allowCloudBoostWork =
+                    isSelf() || firstBoost ||
+                    (((LLFrameTimer::getFrameCount() + mID.mData[0]) & 7u) == 0u) ||
+                    (((LLFrameTimer::getFrameCount() + static_cast<U32>(getLocalID())) & 7u) == 0u);
+                if (allowCloudBoostWork)
+                {
+                    if (!isSelf() && !isFullyLoaded() && mLoadedCallbacksPaused && isVisible())
+                    {
+                        checkTextureLoading();
+                    }
+                    if (!isFullyLoaded() && !isUsingLocalAppearance())
+                    {
+                        const S32 baked_boost = getAvatarBakedBoostLevel();
+                        const F32 min_cloud_area = llmax(mPixelArea, 256.f * 256.f);
+                        for (S32 i = 0; i < getNumBakes(); ++i)
+                        {
+                            if (!isTextureDefined(mBakedTextureDatas[i].mTextureIndex))
+                            {
+                                continue;
+                            }
+                            LLViewerFetchedTexture* baked_img = LLViewerTextureManager::staticCastToFetchedTexture(
+                                getImage(mBakedTextureDatas[i].mTextureIndex, 0), false);
+                            if (baked_img &&
+                                baked_img->getID() != IMG_DEFAULT &&
+                                baked_img->getID() != IMG_DEFAULT_AVATAR &&
+                                (!baked_img->hasGLTexture() ||
+                                 baked_img->getDiscardLevel() < 0 ||
+                                 baked_img->getDiscardLevel() > 2))
+                            {
+                                baked_img->addTextureStats(min_cloud_area);
+                                if (baked_img->getBoostLevel() < baked_boost)
+                                {
+                                    baked_img->setBoostLevel(baked_boost);
+                                }
+                            }
+                        }
+                        if (LLViewerFetchedTexture* hair_img = LLViewerTextureManager::staticCastToFetchedTexture(
+                                getImage(TEX_HAIR, 0), false);
+                            hair_img &&
+                            hair_img->getID() != IMG_DEFAULT &&
+                            hair_img->getID() != IMG_DEFAULT_AVATAR &&
+                            (!hair_img->hasGLTexture() || hair_img->getDiscardLevel() < 0))
+                        {
+                            hair_img->addTextureStats(min_cloud_area);
+                            if (hair_img->getBoostLevel() < baked_boost)
+                            {
+                                hair_img->setBoostLevel(baked_boost);
+                            }
+                        }
+                    }
+                }
+            }
             if (!mIsDummy && !isTooComplex() && !isTooSlow())
             {
-                setParticleSource(sCloud, getID());
+                if (!getPartSourceScript() || getPartSourceScript()->isDead())
+                {
+                    setParticleSource(sCloud, getID());
+                }
             }
         }
 // </FS>
@@ -3818,6 +5157,37 @@ void LLVOAvatar::idleUpdateNameTag(const LLVector3& root_pos_last)
         mChats.clear();
     }
 
+    const bool zero_gl_nametag = firedodoIsNativeD3D12ZeroGlModeActive();
+    const LLSelectNode* hover_node = (zero_gl_nametag && !gHeadlessClient && !isSelf())
+        ? LLSelectMgr::getInstance()->getHoverNode()
+        : nullptr;
+    const bool nametag_settled =
+        zero_gl_nametag &&
+        !gHeadlessClient &&
+        !isSelf() &&
+        !isUIAvatar() &&
+        !isDead() &&
+        mIsBuilt &&
+        isFullyLoaded() &&
+        mPendingAttachment.empty() &&
+        mChats.empty() &&
+        !mTyping &&
+        !mVisibleChat &&
+        !mVisibleTyping &&
+        !mAppearanceAnimating &&
+        !mNeedsAnimUpdate &&
+        ((gFrameCount - mD3D12NearPromotionFrame) > 12u) &&
+        (!mVoiceVisualizer || !mVoiceVisualizer->getCurrentlySpeaking()) &&
+        !(mNameText != nullptr && !mNameIsSet) &&
+        !isSelected() &&
+        (gAgentCamera.getFocusObject().get() != this) &&
+        (!hover_node || hover_node->getObject() != this) &&
+        (getVelocity().lengthSquared() <= (0.5f * 0.5f));
+    if (shouldThrottleFiredodoAvatar10HzSlot(this, mID, nametag_settled, root_pos_last, true))
+    {
+        return;
+    }
+
     const F32 time_visible = mTimeVisible.getElapsedTimeF32();
     static LLCachedControl<F32> NAME_SHOW_TIME(gSavedSettings, "RenderNameShowTime"); // seconds
     static LLCachedControl<F32> FADE_DURATION(gSavedSettings, "RenderNameFadeDuration"); // seconds
@@ -3850,6 +5220,19 @@ void LLVOAvatar::idleUpdateNameTag(const LLVector3& root_pos_last)
         render_name = render_name
             && !gAgentCamera.cameraMouselook()
             && (visible_chat || (render_name_show_self && name_tag_mode));
+    }
+    else if (render_name && !visible_chat && !visible_typing &&
+             LLCharacter::sInstances.size() > 20)
+    {
+        extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+        if (firedodoIsNativeD3D12ZeroGlModeActive())
+        {
+            const F32 cam_dist_sq = dist_vec_squared(root_pos_last, LLViewerCamera::getInstance()->getOrigin());
+            if (cam_dist_sq > 32.0f * 32.0f || mVisibilityRank > 25u)
+            {
+                render_name = false;
+            }
+        }
     }
 
     if ( !render_name )
@@ -3942,7 +5325,15 @@ void LLVOAvatar::idleUpdateNameTag(const LLVector3& root_pos_last)
 
     mNameText->setPositionAgent(root_pos_last);
 
-    idleUpdateNameTagText(new_name);
+    if (new_name
+        || !mNameIsSet
+        || mVisibleChat
+        || mVisibleTyping
+        || !FiredodoRenderBridge::getInstance().isD3D12SwapChainActive()
+        || ((LLFrameTimer::getFrameCount() + mID.mData[0]) & 7u) == 0u)
+    {
+        idleUpdateNameTagText(new_name);
+    }
     // Wolfspirit: Following thing is already handled in LLHUDNameTag::lineSegmentIntersect
     // Fixing bubblechat alpha flashing with commenting this out.
     // idleUpdateNameTagAlpha(new_name, alpha);
@@ -4670,6 +6061,7 @@ void LLVOAvatar::slamPosition()
         gPipeline.updateMoveNormalAsync(mDrawable);
     }
     mRoot->updateWorldMatrixChildren();
+    invalidateAvatarMatrixPaletteCache(this, mMatrixPaletteCache);
 }
 
 bool LLVOAvatar::isVisuallyMuted()
@@ -5085,6 +6477,17 @@ void LLVOAvatar::updateFootstepSounds()
         return;
     }
 
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    if (firedodoIsNativeD3D12ZeroGlModeActive() && !isSelf())
+    {
+        const F32 cam_dist_sq =
+            (getRenderPosition() - LLViewerCamera::getInstance()->getOrigin()).lengthSquared();
+        if (cam_dist_sq > (16.0f * 16.0f))
+        {
+            return;
+        }
+    }
+
     //-------------------------------------------------------------------------
     // Find the ground under each foot, these are used for a variety
     // of things that follow
@@ -5180,61 +6583,167 @@ void LLVOAvatar::updateFootstepSounds()
 // ------------------------------------------------------------------------
 void LLVOAvatar::computeUpdatePeriod()
 {
-    bool visually_muted = isVisuallyMuted();
-    bool slow = isTooSlowWithoutShadows();// <FS:Beq/> the geometry alone is forcing this to be slow so we must imposter
+    const bool visually_muted = isVisuallyMuted();
+    const bool slow = isTooSlowWithoutShadows();// <FS:Beq/> the geometry alone is forcing this to be slow so we must imposter
+    const bool d3d12_active = FiredodoRenderBridge::getInstance().isD3D12SwapChainActive();
+    const bool zero_gl_active = firedodoIsNativeD3D12ZeroGlModeActive();
+    const bool d3d12_suppressed_3d =
+        zero_gl_active && !isSelf() && !isUIAvatar() && firedodoIsAvatarD3D12Suppressed3D(mID);
+    if (zero_gl_active && !d3d12_suppressed_3d && !visually_muted && isD3D12Near3D())
+    {
+        mUpdatePeriod = 1;
+        return;
+    }
+    // Round 128 (Step 2B): Keep visible Animated Merged 3D Avatar Proxies animating smoothly
+    // at their skin cadence (1..4 frames) instead of SL's 1-2 Hz still-impostor throttle.
+    if (zero_gl_active && !d3d12_suppressed_3d && !visually_muted && !isSelf() && !isUIAvatar())
+    {
+        if (const S32 proxyPeriod = firedodoGetAvatarD3D12AnimatedProxyUpdatePeriod(mID); proxyPeriod > 0)
+        {
+            mUpdatePeriod = proxyPeriod;
+            return;
+        }
+    }
+    // R117 (BUG-02): Unsuppressed Animesh (LLControlAvatar) are rendered in 3D every frame
+    // and never receive baked avatar textures (mLastRezzedStatus stays -1). Keep their
+    // skeleton/motion update period at 1 instead of falling into club impostor/rez throttling.
+    if (zero_gl_active && !d3d12_suppressed_3d && !visually_muted && isControlAvatar())
+    {
+        const F32 cam_dist_sq = firedodoAvatarMinCamOrSelfDistSq(*this);
+        if ((isVisible() && !isCulled()) || !std::isfinite(cam_dist_sq) || cam_dist_sq <= (64.0f * 64.0f))
+        {
+            mUpdatePeriod = 1;
+            mMotionController.setUpdateFactor(1.f);
+            return;
+        }
+    }
+    const S32 UPDATE_RATE_SLOW = 64;
+    const S32 UPDATE_RATE_MED = 48;
+    const S32 UPDATE_RATE_FAST = 32;
+    const S32 UPDATE_RATE_OFFSCREEN = 16;
+
     if (mDrawable.notNull()
-        && isVisible()
         && (!isSelf() || visually_muted)
         && !isUIAvatar()
-        && (sLimitNonImpostors || visually_muted || slow) // <FS:Beq/> imposter slow avatars irrespective of nonimposter setting.
         && !mNeedsAnimUpdate)
     {
-        const LLVector4a* ext = mDrawable->getSpatialExtents();
-        LLVector4a size;
-        size.setSub(ext[1], ext[0]);
-        F32 mag = size.getLength3().getF32() * 0.5f;
+        if (!isVisible() || isCulled())
+        {
+            if (d3d12_active)
+            {
+                mUpdatePeriod = (visually_muted || mLastRezzedStatus <= 0 || d3d12_suppressed_3d)
+                    ? UPDATE_RATE_SLOW
+                    : (slow ? UPDATE_RATE_FAST : UPDATE_RATE_OFFSCREEN);
+            }
+            else
+            {
+                mUpdatePeriod = 1;
+            }
+        }
+        else if (sLimitNonImpostors || visually_muted || slow || d3d12_active) // <FS:Beq/> imposter slow avatars irrespective of nonimposter setting.
+        {
+            const LLVector4a* ext = mDrawable->getSpatialExtents();
+            LLVector4a size;
+            size.setSub(ext[1], ext[0]);
+            F32 mag = size.getLength3().getF32() * 0.5f;
 
-        const S32 UPDATE_RATE_SLOW = 64;
-        const S32 UPDATE_RATE_MED = 48;
-        const S32 UPDATE_RATE_FAST = 32;
-        if(slow)
-        {
-            mUpdatePeriod = UPDATE_RATE_FAST;
-        }
-        else if (visually_muted)
-        {   // visually muted avatars update at lowest rate
-            mUpdatePeriod = UPDATE_RATE_SLOW;
-        }
-        else if (!shouldImpostor()
-            || mDrawable->mDistanceWRTCamera < 1.f + mag)
-        {   // first 25% of max visible avatars are not impostored
-            // also, don't impostor avatars whose bounding box may be penetrating the
-            // impostor camera near clip plane
-            mUpdatePeriod = 1;
-        }
-        else if (shouldImpostor(4.0))
-        { //background avatars are REALLY slow updating impostors
-            mUpdatePeriod = UPDATE_RATE_SLOW;
-        }
-        else if (mLastRezzedStatus <= 0)
-        {
-            // Don't update cloud avatars too often
-            mUpdatePeriod = UPDATE_RATE_SLOW;
-        }
-        else if (shouldImpostor(3.0))
-        { //back 25% of max visible avatars are slow updating impostors
-            mUpdatePeriod = UPDATE_RATE_MED;
+            if (visually_muted)
+            {   // visually muted avatars update at lowest rate
+                mUpdatePeriod = UPDATE_RATE_SLOW;
+            }
+            else if (d3d12_suppressed_3d)
+            {
+                if (mLastRezzedStatus <= 0 ||
+                    getOverallAppearance() == AOA_JELLYDOLL ||
+                    getOverallAppearance() == AOA_INVISIBLE ||
+                    mDrawable->mDistanceWRTCamera > 32.f)
+                {
+                    mUpdatePeriod = UPDATE_RATE_SLOW;
+                }
+                else if (mDrawable->mDistanceWRTCamera > 16.f)
+                {
+                    mUpdatePeriod = UPDATE_RATE_MED;
+                }
+                else
+                {
+                    mUpdatePeriod = UPDATE_RATE_FAST;
+                }
+            }
+            else if (slow)
+            {
+                mUpdatePeriod = UPDATE_RATE_FAST;
+            }
+            else if (!shouldImpostor()
+                || mDrawable->mDistanceWRTCamera < 1.f + mag)
+            {   // first 25% of max visible avatars are not impostored
+                // also, don't impostor avatars whose bounding box may be penetrating the
+                // impostor camera near clip plane
+                if (d3d12_active && !shouldImpostor() && mDrawable->mDistanceWRTCamera >= 1.f + mag)
+                {
+                    const bool moving = getVelocity().lengthSquared() > 0.01f;
+                    if (mDrawable->mDistanceWRTCamera <= 16.f
+                        && (moving || mVisibilityRank < 12 || sNumVisibleAvatars <= 12))
+                    {
+                        mUpdatePeriod = 1;
+                    }
+                    else if (mDrawable->mDistanceWRTCamera <= 32.f
+                        && (moving || mVisibilityRank < 24))
+                    {
+                        mUpdatePeriod = moving ? 1 : 2;
+                    }
+                    else
+                    {
+                        mUpdatePeriod = moving ? 2 : 4;
+                    }
+                }
+                else
+                {
+                    mUpdatePeriod = 1;
+                }
+            }
+            else if (shouldImpostor(4.0))
+            { //background avatars are REALLY slow updating impostors
+                mUpdatePeriod = UPDATE_RATE_SLOW;
+            }
+            else if (mLastRezzedStatus <= 0)
+            {
+                // Don't update cloud avatars too often
+                mUpdatePeriod = UPDATE_RATE_SLOW;
+            }
+            else if (shouldImpostor(3.0))
+            { //back 25% of max visible avatars are slow updating impostors
+                mUpdatePeriod = UPDATE_RATE_MED;
+            }
+            else
+            {
+                //nearby avatars, update the impostors more frequently.
+                mUpdatePeriod = UPDATE_RATE_FAST;
+            }
         }
         else
         {
-            //nearby avatars, update the impostors more frequently.
-            mUpdatePeriod = UPDATE_RATE_FAST;
+            mUpdatePeriod = 1;
         }
     }
     else
     {
         mUpdatePeriod = 1;
     }
+
+    if (zero_gl_active && !visually_muted && !isUIAvatar() && !d3d12_suppressed_3d &&
+        (!isFullyLoaded() || mLastRezzedStatus <= 0 || !isFullyTextured()))
+    {
+        const F32 cam_dist_sq =
+            (getRenderPosition() - LLViewerCamera::getInstance()->getOrigin()).lengthSquared();
+        if (isSelf() ||
+            (!isFullyLoaded() && !isControlAvatar()) ||
+            (!isImpostor() && cam_dist_sq <= (16.0f * 16.0f)))
+        {
+            mUpdatePeriod = llmin(mUpdatePeriod, 8);
+        }
+    }
+
+    mMotionController.setUpdateFactor(1.f);
 }
 
 //------------------------------------------------------------------------
@@ -5511,10 +7020,28 @@ void LLVOAvatar::updateRootPositionAndRotation(LLAgent& agent, F32 speed, bool w
         root_pos.mdV[VZ] += getVisualParamWeight(AVATAR_HOVER);
 
         LLVector3 normal;
-        resolveHeightGlobal(root_pos, ground_under_pelvis, normal);
-        F32 foot_to_ground = (F32) (root_pos.mdV[VZ] - mPelvisToFoot - ground_under_pelvis.mdV[VZ]);
-        bool in_air = ((!LLWorld::getInstance()->getRegionFromPosGlobal(ground_under_pelvis)) ||
-                        foot_to_ground > FOOT_GROUND_COLLISION_TOLERANCE);
+        const bool skip_suppressed_raycast =
+            !isSelf() && !isControlAvatar() && !isUIAvatar() &&
+            firedodoIsNativeD3D12ZeroGlModeActive() &&
+            (firedodoIsAvatarD3D12Suppressed3D(mID) ||
+             firedodoIsAvatarD3D12SettledAnimatedProxy(mID) ||
+             !isFullyLoaded() || !isVisible());
+        bool in_air = false;
+        if (skip_suppressed_raycast && getRegion())
+        {
+            ground_under_pelvis = root_pos;
+            ground_under_pelvis.mdV[VZ] = static_cast<F64>(getRegion()->getLandHeightRegion(getRenderPosition()));
+            const F32 foot_to_ground = static_cast<F32>(root_pos.mdV[VZ] - mPelvisToFoot - ground_under_pelvis.mdV[VZ]);
+            in_air = (foot_to_ground > FOOT_GROUND_COLLISION_TOLERANCE) &&
+                     (fabsf(getVelocity().mV[VZ]) > 0.25f || mInAir);
+        }
+        else
+        {
+            resolveHeightGlobal(root_pos, ground_under_pelvis, normal);
+            F32 foot_to_ground = (F32) (root_pos.mdV[VZ] - mPelvisToFoot - ground_under_pelvis.mdV[VZ]);
+            in_air = ((!LLWorld::getInstance()->getRegionFromPosGlobal(ground_under_pelvis)) ||
+                      foot_to_ground > FOOT_GROUND_COLLISION_TOLERANCE);
+        }
 
         if (in_air && !mInAir)
         {
@@ -5620,10 +7147,112 @@ bool LLVOAvatar::computeNeedsUpdate()
     const F32 MAX_IMPOSTOR_INTERVAL = 4.0f;
     computeUpdatePeriod();
 
-    bool needs_update_by_frame_count = ((LLDrawable::getCurrentFrame()+mID.mData[0])%mUpdatePeriod == 0);
+    const bool visible_and_unculled = isVisible() && !isCulled();
+    bool just_became_visible = false;
+    bool force_muted_or_init_skeleton_update = false;
+    if (!isSelf())
+    {
+        auto& state = gFiredodoAvatarSkeletonCacheState[this];
+        if (visible_and_unculled && !state.wasVisibleLastUpdateCheck)
+        {
+            if (!(firedodoIsNativeD3D12ZeroGlModeActive() &&
+                  isFullyLoaded() &&
+                  (firedodoIsAvatarD3D12Suppressed3D(mID) ||
+                   firedodoIsAvatarD3D12SettledAnimatedProxy(mID))))
+            {
+                just_became_visible = true;
+            }
+        }
+        state.wasVisibleLastUpdateCheck = visible_and_unculled;
 
-    bool needs_update_by_max_time = ((gFrameTimeSeconds-mLastImpostorUpdateFrameTime)> MAX_IMPOSTOR_INTERVAL);
-    bool needs_update = needs_update_by_frame_count || needs_update_by_max_time;
+        if (firedodoIsNativeD3D12ZeroGlModeActive())
+        {
+            const AvatarOverallAppearance cur_oa = getOverallAppearance();
+            const bool appearance_changed =
+                (cur_oa != mOverallAppearance) ||
+                (state.lastOverallAppearance != static_cast<S32>(cur_oa));
+            const LLVector3 cur_render_pos = getRenderPosition();
+            const LLQuaternion cur_render_rot = getRenderRotation();
+            const bool root_uninitialized =
+                !state.rootWorldMatrixInitialized ||
+                (mRoot && mRoot->getWorldPosition().isExactlyZero() && !cur_render_pos.isExactlyZero());
+            const bool muted_pose_moved =
+                (cur_oa == AOA_JELLYDOLL || isVisuallyMuted()) &&
+                (!state.rootWorldMatrixInitialized ||
+                 (cur_render_pos - state.lastRootWorldPos).lengthSquared() > 1.0e-4f ||
+                 fabsf(dot(cur_render_rot, state.lastRootWorldRot)) < 0.9995f);
+            const bool cloud_first_te_boost_due =
+                !isSelf() && !isControlAvatar() && !isUIAvatar() &&
+                !mFullyLoaded && mFirstTEMessageReceived && !isDead() &&
+                !state.bakedBoostedOnFirstTE;
+            const bool cloud_source_uninitialized =
+                !isSelf() && !isControlAvatar() && !isUIAvatar() &&
+                !mFullyLoaded && !mIsDummy && visible_and_unculled &&
+                !isTooComplex() && !isTooSlow() && !isVisuallyMuted() &&
+                (!getPartSourceScript() || getPartSourceScript()->isDead());
+            if (appearance_changed || root_uninitialized || muted_pose_moved ||
+                cloud_first_te_boost_due || cloud_source_uninitialized)
+            {
+                force_muted_or_init_skeleton_update = true;
+            }
+        }
+    }
+
+    const S32 period = llmax(1, mUpdatePeriod);
+    const U32 cur_char_frame = static_cast<U32>(LLFrameTimer::getFrameCount());
+    bool needs_update_by_frame_count =
+        (period <= 1) ||
+        ((LLDrawable::getCurrentFrame() + mID.mData[0]) % period == 0);
+    if (!needs_update_by_frame_count && !isSelf() && firedodoIsNativeD3D12ZeroGlModeActive())
+    {
+        const auto state_it = gFiredodoAvatarSkeletonCacheState.find(this);
+        if (state_it != gFiredodoAvatarSkeletonCacheState.end())
+        {
+            const U32 last_char_frame = state_it->second.lastCharacterUpdateFrame;
+            if (last_char_frame == 0u ||
+                cur_char_frame < last_char_frame ||
+                (cur_char_frame - last_char_frame) >= static_cast<U32>(period))
+            {
+                needs_update_by_frame_count = true;
+            }
+        }
+    }
+
+    bool needs_update_by_max_time =
+        visible_and_unculled &&
+        isImpostor() &&
+        !mNeedsImpostorUpdate &&
+        ((gFrameTimeSeconds - mLastImpostorUpdateFrameTime) > MAX_IMPOSTOR_INTERVAL);
+    bool needs_pending_or_near_update = false;
+    if (!needs_update_by_frame_count &&
+        !needs_update_by_max_time &&
+        !just_became_visible &&
+        !force_muted_or_init_skeleton_update &&
+        !isSelf() &&
+        !isUIAvatar() &&
+        firedodoIsNativeD3D12ZeroGlModeActive())
+    {
+        if (!isFullyLoaded() ||
+            !mPendingAttachment.empty() ||
+            hasPendingAttachedMeshes() ||
+            (isControlAvatar() &&
+             !isVisuallyMuted() &&
+             !firedodoIsAvatarD3D12Suppressed3D(mID) &&
+             (firedodoAvatarMinCamOrSelfDistSq(*this) <= (64.0f * 64.0f))) ||
+            (visible_and_unculled &&
+             !firedodoIsAvatarD3D12Suppressed3D(mID) &&
+             (firedodoGetAvatarD3D12AnimatedProxyUpdatePeriod(mID) <= 0) &&
+             (firedodoAvatarMinCamOrSelfDistSq(*this) <= (20.0f * 20.0f))))
+        {
+            needs_pending_or_near_update = true;
+        }
+    }
+    bool needs_update =
+        needs_update_by_frame_count ||
+        needs_update_by_max_time ||
+        just_became_visible ||
+        force_muted_or_init_skeleton_update ||
+        needs_pending_or_near_update;
 
     if (needs_update && !isSelf())
     {
@@ -5665,6 +7294,94 @@ bool LLVOAvatar::computeNeedsUpdate()
 //------------------------------------------------------------------------
 bool LLVOAvatar::updateCharacter(LLAgent &agent)
 {
+    if (tFiredodoAvatarPhaseCtx.phase == FiredodoAvatarIdlePhase::WorkerPass)
+    {
+        const U32 work_flags = tFiredodoAvatarPhaseCtx.workFlags;
+        if (work_flags & kAnimFlagRunMotions)
+        {
+            if (work_flags & kAnimFlagUpdateModeHidden)
+            {
+                updateMotions(LLCharacter::HIDDEN_UPDATE);
+            }
+            else if (work_flags & kAnimFlagUpdateModeForce)
+            {
+                updateMotions(LLCharacter::FORCE_UPDATE);
+            }
+            else
+            {
+                updateMotions(LLCharacter::NORMAL_UPDATE);
+            }
+        }
+        if (work_flags & kAnimFlagSitGroundHover)
+        {
+            F32 off_z = (F32)LLVector3d(getHoverOffset()).mdV[VZ];
+            if (off_z != 0.0f)
+            {
+                LLVector3 pos = mRoot->getWorldPosition();
+                pos.mV[VZ] += off_z;
+                mRoot->touch();
+                mRoot->setWorldPosition(pos);
+            }
+        }
+        if (work_flags & kAnimFlagUpdateSkeletonAndHead)
+        {
+            updateHeadOffset();
+            mRoot->updateWorldMatrixChildren();
+            noteAvatarSkeletonUpdated(this);
+            if (work_flags & kAnimFlagVisible)
+            {
+                mNeedsSkin = true;
+            }
+        }
+        if (work_flags & kAnimFlagPrewarmSkinPalettes)
+        {
+            for (const auto& [attachment_point_id, attachment] : mAttachmentPoints)
+            {
+                if (!attachment || attachment->getIsHUDAttachment())
+                {
+                    continue;
+                }
+                for (const auto& attached_obj : attachment->mAttachedObjects)
+                {
+                    if (attached_obj.isNull() || attached_obj->isDead() || attached_obj->isHUDAttachment())
+                    {
+                        continue;
+                    }
+                    const LLDrawable* drawable = attached_obj->mDrawable;
+                    const LLVOVolume* vol = drawable
+                        ? drawable->getVOVolume()
+                        : dynamic_cast<const LLVOVolume*>(attached_obj.get());
+                    if (vol)
+                    {
+                        if (const LLMeshSkinInfo* skin = vol->getSkinInfo())
+                        {
+                            refreshSkinInfoMatrixPalette(skin, nullptr);
+                        }
+                    }
+                    for (const auto& child_obj : attached_obj->getChildren())
+                    {
+                        if (child_obj.isNull() || child_obj->isDead())
+                        {
+                            continue;
+                        }
+                        const LLDrawable* child_drawable = child_obj->mDrawable;
+                        const LLVOVolume* child_vol = child_drawable
+                            ? child_drawable->getVOVolume()
+                            : dynamic_cast<const LLVOVolume*>(child_obj.get());
+                        if (child_vol)
+                        {
+                            if (const LLMeshSkinInfo* child_skin = child_vol->getSkinInfo())
+                            {
+                                refreshSkinInfoMatrixPalette(child_skin, nullptr);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return (work_flags & kAnimFlagDetailedUpdate) != 0u;
+    }
+
     updateDebugText();
 
     if (!mIsBuilt)
@@ -5688,6 +7405,40 @@ bool LLVOAvatar::updateCharacter(LLAgent &agent)
     //--------------------------------------------------------------------
     bool needs_update = computeNeedsUpdate();
 
+    const bool zero_gl_char = firedodoIsNativeD3D12ZeroGlModeActive();
+    const bool settled_impostor_suppressed =
+        zero_gl_char && !gHeadlessClient && !isSelf() && !isUIAvatar() && !isControlAvatar() &&
+        isFullyLoaded() &&
+        (mSpecialRenderMode != 1) && firedodoIsAvatarD3D12Suppressed3D(mID);
+    const bool suppressed_animesh_idle =
+        zero_gl_char && !gHeadlessClient && isControlAvatar() &&
+        isFullyLoaded() &&
+        (mSpecialRenderMode != 1) && firedodoIsAvatarD3D12Suppressed3D(mID);
+    const F32 char_min_dist_sq =
+        (zero_gl_char && !gHeadlessClient && !isSelf() && !isUIAvatar() && (mSpecialRenderMode != 1))
+            ? firedodoAvatarMinCamOrSelfDistSq(*this)
+            : 0.0f;
+    const bool distant_remote_char =
+        zero_gl_char && !gHeadlessClient && !isSelf() && !isUIAvatar() && !isControlAvatar() &&
+        (mSpecialRenderMode != 1) &&
+        isFullyLoaded() && !mNeedsAnimUpdate && ((gFrameCount - mD3D12NearPromotionFrame) > 2u) &&
+        (char_min_dist_sq > (24.0f * 24.0f));
+    const bool can_throttle_remote_char =
+        (settled_impostor_suppressed || suppressed_animesh_idle ||
+         (distant_remote_char && (char_min_dist_sq > (20.0f * 20.0f)))) &&
+        mPendingAttachment.empty() &&
+        (firedodoIsAvatarD3D12SettledAnimatedProxy(mID) || !hasPendingAttachedMeshes());
+    const bool throttle_settled_impostor_frame =
+        firedodo_d3d12_avatar_impostor::shouldThrottleSettledImpostorIdle(
+            zero_gl_char,
+            gHeadlessClient,
+            isFiredodoImpostorIdleThrottleEnabled(),
+            isSelf(),
+            isUIAvatar(),
+            can_throttle_remote_char,
+            static_cast<uint32_t>(LLFrameTimer::getFrameCount()),
+            static_cast<uint32_t>(getLocalID()));
+
     //--------------------------------------------------------------------
     // Early out if does not need update and not self
     // don't early out for your own avatar, as we rely on your animations playing reliably
@@ -5696,7 +7447,17 @@ bool LLVOAvatar::updateCharacter(LLAgent &agent)
     //--------------------------------------------------------------------
     if (!needs_update && !isSelf())
     {
-        updateMotions(LLCharacter::HIDDEN_UPDATE);
+        if (!visible && !throttle_settled_impostor_frame)
+        {
+            const bool stagger_hidden_motion =
+                zero_gl_char && !gHeadlessClient && !isUIAvatar() && isFullyLoaded() &&
+                !mNeedsAnimUpdate && mPendingAttachment.empty() &&
+                (((static_cast<U32>(LLFrameTimer::getFrameCount()) + static_cast<U32>(getLocalID())) & 7u) != 0u);
+            if (!stagger_hidden_motion)
+            {
+                updateMotions(LLCharacter::HIDDEN_UPDATE);
+            }
+        }
         return false;
     }
 
@@ -5704,6 +7465,7 @@ bool LLVOAvatar::updateCharacter(LLAgent &agent)
     // Handle transitions between regular rendering, jellydoll, or invisible.
     // Can trigger skeleton reset or animation changes
     //--------------------------------------------------------------------
+    const bool overall_appearance_changed = (getOverallAppearance() != mOverallAppearance);
     updateOverallAppearance();
 
     //--------------------------------------------------------------------
@@ -5745,6 +7507,21 @@ bool LLVOAvatar::updateCharacter(LLAgent &agent)
     // In some cases, calls updateOrientation() for a lot of the
     // work
     // --------------------------------------------------------------------
+    if (throttle_settled_impostor_frame &&
+        !overall_appearance_changed &&
+        !was_sit_ground_constrained &&
+        !mInAir &&
+        speed < 0.01f)
+    {
+        const auto skel_it = gFiredodoAvatarSkeletonCacheState.find(this);
+        if (skel_it != gFiredodoAvatarSkeletonCacheState.end() &&
+            skel_it->second.rootWorldMatrixInitialized &&
+            skel_it->second.hasLastPartitionRootPos &&
+            ((getRenderPosition() - skel_it->second.lastPartitionRootPos).lengthSquared() <= 1.0e-4f))
+        {
+            return false;
+        }
+    }
     updateRootPositionAndRotation(agent, speed, was_sit_ground_constrained);
 
     //-------------------------------------------------------------------------
@@ -5753,19 +7530,90 @@ bool LLVOAvatar::updateCharacter(LLAgent &agent)
     // store data relevant to motions
     mSpeed = speed;
 
+    bool skip_settled_impostor_motion_and_children = false;
+    if (throttle_settled_impostor_frame && !overall_appearance_changed)
+    {
+        const auto skel_it = gFiredodoAvatarSkeletonCacheState.find(this);
+        skip_settled_impostor_motion_and_children =
+            (skel_it != gFiredodoAvatarSkeletonCacheState.end()) &&
+            skel_it->second.rootWorldMatrixInitialized;
+    }
+
+    if (tFiredodoAvatarPhaseCtx.phase == FiredodoAvatarIdlePhase::PrePass &&
+        !skip_settled_impostor_motion_and_children)
+    {
+        U32 flags = kAnimFlagRunMotions | kAnimFlagUpdateSkeletonAndHead;
+        if (!visible && !isSelf())
+        {
+            flags |= kAnimFlagUpdateModeHidden;
+        }
+        else if (mSpecialRenderMode == 1)
+        {
+            flags |= kAnimFlagUpdateModeForce;
+        }
+        else if (zero_gl_char && !isSelf() && !isControlAvatar() && !isFullyLoaded())
+        {
+            flags |= kAnimFlagUpdateModeHidden;
+        }
+        if (!getParent() && (isSitting() || was_sit_ground_constrained))
+        {
+            flags |= kAnimFlagSitGroundHover;
+        }
+        if (visible)
+        {
+            flags |= (kAnimFlagVisible | kAnimFlagDetailedUpdate);
+            const bool active_animated_proxy =
+                firedodoIsAvatarD3D12SettledAnimatedProxy(mID) ||
+                (firedodoGetAvatarD3D12AnimatedProxyUpdatePeriod(mID) > 0);
+            if (!zero_gl_char ||
+                isSelf() ||
+                (mUpdatePeriod <= 1 &&
+                 !firedodoIsAvatarD3D12Suppressed3D(mID) &&
+                 !active_animated_proxy &&
+                 firedodoAvatarMinCamOrSelfDistSq(*this) <= (12.0f * 12.0f)))
+            {
+                flags |= kAnimFlagPrewarmSkinPalettes;
+            }
+        }
+        if (isSelf() ||
+            !firedodoIsNativeD3D12ZeroGlModeActive() ||
+            (!firedodoIsAvatarD3D12Suppressed3D(mID) &&
+             !firedodoIsAvatarD3D12SettledAnimatedProxy(mID) &&
+             (firedodoGetAvatarD3D12AnimatedProxyUpdatePeriod(mID) <= 0) &&
+             (getRenderPosition() - LLViewerCamera::getInstance()->getOrigin()).lengthSquared() <= (16.0f * 16.0f)))
+        {
+            flags |= kAnimFlagNeedsFootstepSounds;
+        }
+
+        {
+            FiredodoMotionPrePassGuard prepass_guard;
+            mMotionController.updateMotions(false);
+        }
+
+        tFiredodoAvatarPhaseCtx.workFlags = flags;
+        tFiredodoAvatarPhaseCtx.queuedForWorker = true;
+        return (flags & kAnimFlagDetailedUpdate) != 0u;
+    }
+
     // update animations
-    if (!visible && !isSelf()) // NOTE: never do a "hidden update" for self avatar as it interrupts controller processing
+    if (!skip_settled_impostor_motion_and_children)
     {
-        updateMotions(LLCharacter::HIDDEN_UPDATE);
-    }
-    else if (mSpecialRenderMode == 1) // Animation Preview
-    {
-        updateMotions(LLCharacter::FORCE_UPDATE);
-    }
-    else
-    {
-        // Might be better to do HIDDEN_UPDATE if cloud
-        updateMotions(LLCharacter::NORMAL_UPDATE);
+        if (!visible && !isSelf()) // NOTE: never do a "hidden update" for self avatar as it interrupts controller processing
+        {
+            updateMotions(LLCharacter::HIDDEN_UPDATE);
+        }
+        else if (mSpecialRenderMode == 1) // Animation Preview
+        {
+            updateMotions(LLCharacter::FORCE_UPDATE);
+        }
+        else if (zero_gl_char && !isSelf() && !isControlAvatar() && !isFullyLoaded())
+        {
+            updateMotions(LLCharacter::HIDDEN_UPDATE);
+        }
+        else
+        {
+            updateMotions(LLCharacter::NORMAL_UPDATE);
+        }
     }
 
     // Special handling for sitting on ground.
@@ -5783,22 +7631,36 @@ bool LLVOAvatar::updateCharacter(LLAgent &agent)
         }
     }
 
-    // update head position
-    updateHeadOffset();
+    if (!skip_settled_impostor_motion_and_children)
+    {
+        // update head position
+        updateHeadOffset();
+    }
 
     // Generate footstep sounds when feet hit the ground
-    updateFootstepSounds();
+    if (isSelf() ||
+        !firedodoIsNativeD3D12ZeroGlModeActive() ||
+        (!firedodoIsAvatarD3D12Suppressed3D(mID) &&
+         !firedodoIsAvatarD3D12SettledAnimatedProxy(mID) &&
+         (getRenderPosition() - LLViewerCamera::getInstance()->getOrigin()).lengthSquared() <= (16.0f * 16.0f)))
+    {
+        updateFootstepSounds();
+    }
 
     // Update child joints as needed.
-    mRoot->updateWorldMatrixChildren();
+    if (!skip_settled_impostor_motion_and_children)
+    {
+        mRoot->updateWorldMatrixChildren();
+        noteAvatarSkeletonUpdated(this);
+    }
 
-    if (visible)
+    if (visible && !skip_settled_impostor_motion_and_children)
     {
         // System avatar mesh vertices need to be reskinned.
         mNeedsSkin = true;
     }
 
-    return visible;
+    return visible && !skip_settled_impostor_motion_and_children;
 }
 
 //-----------------------------------------------------------------------------
@@ -5899,6 +7761,7 @@ void LLVOAvatar::debugBodySize() const
 void LLVOAvatar::postPelvisSetRecalc()
 {
     mRoot->updateWorldMatrixChildren();
+    invalidateAvatarMatrixPaletteCache(this, mMatrixPaletteCache);
     computeBodySize();
     dirtyMesh(2);
 }
@@ -6235,8 +8098,20 @@ U32 LLVOAvatar::renderSkinned()
 
         if (!LLDrawPoolAvatar::sSkipTransparent || LLPipeline::sImpostorRender)
         {
-            LLGLState blend(GL_BLEND, !mIsDummy);
+            // Deferred impostor generation stores unlit material RGB and
+            // normals. avatarF writes diffuse alpha zero, so ordinary alpha
+            // blending would discard the hair/skirt RGB while still writing
+            // its depth and producing an opaque black final atlas mask.
+            // The shader's existing alpha cutoff supplies coverage here.
+            // sShadowRender is intentionally also set by generateImpostor;
+            // sSkipTransparent distinguishes this deferred source invocation
+            // from the later postdeferred alpha passes.
+            const bool impostor_gbuffer = LLPipeline::sImpostorRender &&
+                LLPipeline::sRenderDeferred && LLDrawPoolAvatar::sSkipTransparent;
+            if (impostor_gbuffer) gGL.flush();
+            LLGLState blend(GL_BLEND, !mIsDummy && !impostor_gbuffer);
             num_indices += renderTransparent(first_pass);
+            if (impostor_gbuffer) gGL.flush();
         }
 
     return num_indices;
@@ -6370,24 +8245,26 @@ U32 LLVOAvatar::renderImpostor(LLColor4U color, S32 diffuse_channel)
 
     gGL.color4ubv(color.mV);
     gGL.getTexUnit(diffuse_channel)->bind(&mImpostor);
+    // Preserve the exact six emitted vertices for the optional native cache
+    // observer. The two cross-product axes above remain unnormalized.
+    const std::array<LLVector3,6> positions{{pos + left - up, pos - left - up,
+        pos - left + up, pos + left - up, pos - left + up, pos + left + up}};
+    constexpr std::array<std::array<F32,2>,6> uvs{{{{0.f,0.f}},{{1.f,0.f}},{{1.f,1.f}},
+        {{0.f,0.f}},{{1.f,1.f}},{{0.f,1.f}}}};
+    std::array<firedodo_native::ImpostorBillboardVertex,6> emitted{};
     gGL.begin(LLRender::TRIANGLES);
+    for(std::size_t vertex=0;vertex<positions.size();++vertex)
     {
-        gGL.texCoord2f(0.f, 0.f);
-        gGL.vertex3fv((pos + left - up).mV);
-        gGL.texCoord2f(1.f, 0.f);
-        gGL.vertex3fv((pos - left - up).mV);
-        gGL.texCoord2f(1.f, 1.f);
-        gGL.vertex3fv((pos - left + up).mV);
-
-        gGL.texCoord2f(0.f, 0.f);
-        gGL.vertex3fv((pos + left - up).mV);
-        gGL.texCoord2f(1.f, 1.f);
-        gGL.vertex3fv((pos - left + up).mV);
-        gGL.texCoord2f(0.f, 1.f);
-        gGL.vertex3fv((pos + left + up).mV);
+        std::copy_n(positions[vertex].mV,3,emitted[vertex].position.begin());
+        emitted[vertex].uv=uvs[vertex];
+        gGL.texCoord2f(emitted[vertex].uv[0],emitted[vertex].uv[1]);
+        gGL.vertex3fv(emitted[vertex].position.data());
     }
     gGL.end();
     gGL.flush();
+#if !LL_WINDOWS
+    firedodoCaptureMainImpostorAfterDraw(this,emitted);
+#endif
     }
 
     return 6;
@@ -6506,18 +8383,8 @@ void LLVOAvatar::collectLocalTextureUUIDs(std::set<LLUUID>& ids) const
 
 void LLVOAvatar::collectBakedTextureUUIDs(std::set<LLUUID>& ids) const
 {
-    for (U32 texture_index = 0; texture_index < getNumTEs(); texture_index++)
-    {
-        LLViewerFetchedTexture *imagep = NULL;
-        if (isIndexBakedTexture((ETextureIndex) texture_index))
-        {
-            imagep = LLViewerTextureManager::staticCastToFetchedTexture(getImage(texture_index,0), true);
-            if (imagep)
-            {
-                ids.insert(imagep->getID());
-            }
-        }
-    }
+    forEachFetchedBakedTexture(*this, [this](U32 index) { return getImage(index, 0); },
+                              [&ids](const LLViewerFetchedTexture& image) { ids.insert(image.getID()); });
     ids.erase(IMG_DEFAULT);
     ids.erase(IMG_DEFAULT_AVATAR);
     ids.erase(IMG_INVISIBLE);
@@ -6789,7 +8656,10 @@ void LLVOAvatar::addBakedTextureStats( LLViewerFetchedTexture* imagep, F32 pixel
     mMaxPixelArea = llmax(pixel_area, mMaxPixelArea);
     mMinPixelArea = llmin(pixel_area, mMinPixelArea);
     imagep->addTextureStats(pixel_area / texel_area_ratio);
-    imagep->setBoostLevel(boost_level);
+    if (imagep->getID() != IMG_DEFAULT && imagep->getBoostLevel() < boost_level)
+    {
+        imagep->setBoostLevel(boost_level);
+    }
 }
 
 //virtual
@@ -7666,6 +9536,12 @@ void LLVOAvatar::notifyAttachmentMeshLoaded()
         // Reset timer to wait for more potential meshes or changes
         mFullyLoadedTimer.reset();
     }
+    // Round 11: Refresh BOM baked-texture mesh visibility immediately when a mesh attachment
+    // finishes loading so the classic Linden body is hidden as soon as the mesh body arrives.
+    if (getOverallAppearance() == AOA_NORMAL)
+    {
+        updateMeshVisibility();
+    }
 }
 
 //-----------------------------------------------------------------------------
@@ -8039,7 +9915,15 @@ void LLVOAvatar::getGround(const LLVector3 &in_pos_agent, LLVector3 &out_pos_age
     p1_global = gAgent.getPosGlobalFromAgent(in_pos_agent) - z_vec;
     LLViewerObject *obj;
     LLVector3d out_pos_global;
-    LLWorld::getInstance()->resolveStepHeightGlobal(this, p0_global, p1_global, out_pos_global, outNorm, &obj);
+    if (firedodoIsInParallelAnimWorkerScope())
+    {
+        std::lock_guard<std::mutex> lock(sFiredodoGetGroundMutex);
+        LLWorld::getInstance()->resolveStepHeightGlobal(this, p0_global, p1_global, out_pos_global, outNorm, &obj);
+    }
+    else
+    {
+        LLWorld::getInstance()->resolveStepHeightGlobal(this, p0_global, p1_global, out_pos_global, outNorm, &obj);
+    }
     out_pos_agent = gAgent.getPosAgentFromGlobal(out_pos_global);
 }
 
@@ -8201,6 +10085,12 @@ void LLVOAvatar::initAttachmentPoints(bool ignore_hud_joints)
 //-----------------------------------------------------------------------------
 void LLVOAvatar::updateVisualParams()
 {
+    if (firedodoIsInParallelAnimWorkerScope())
+    {
+        firedodoDeferCharacterVisualParamUpdate(this);
+        return;
+    }
+
     ESex avatar_sex = (getVisualParamWeight("male") > 0.5f) ? SEX_MALE : SEX_FEMALE;
     if (getSex() != avatar_sex)
     {
@@ -8229,6 +10119,7 @@ void LLVOAvatar::updateVisualParams()
         computeBodySize();
         mLastSkeletonSerialNum = mSkeletonSerialNum;
         mRoot->updateWorldMatrixChildren();
+        invalidateAvatarMatrixPaletteCache(this, mMatrixPaletteCache);
     }
 
     dirtyMesh();
@@ -8237,10 +10128,14 @@ void LLVOAvatar::updateVisualParams()
 
 void LLVOAvatar::setCorrectedPixelArea(F32 area)
 {
-    // We always want to look good to ourselves
+    // We always want to look good to ourselves.
+    // R152: Keep self above MIN_REQUIRED_PIXEL_AREA_KEYFRAME (40) and
+    // MIN_REQUIRED_PIXEL_AREA_HEAD_ROT (500) so far camera zoom, minimized
+    // windows, or transient degenerate spatial extents never fade out self
+    // animations (stock getTexImageSize()/16 is only 512/16 = 32 < 40).
     if (isSelf())
     {
-        area = llmax(area, F32(getTexImageSize() / 16));
+        area = llmax(area, llmax(F32(getTexImageSize() / 16), 512.0f));
     }
 
     setPixelArea(area);
@@ -8318,6 +10213,19 @@ bool LLVOAvatar::updateJointLODs()
         {
             // reported avatar pixel area is dependent on avatar render load, based on number of visible avatars
             mAdjustedPixelArea = (F32)mPixelArea * area_scale * lod_factor * lod_factor * avatar_num_factor * avatar_num_factor;
+            if (!isUIAvatar() && mDirtyMesh < 2 && mMeshValid && firedodoIsNativeD3D12ZeroGlModeActive())
+            {
+                auto& skel_state = gFiredodoAvatarSkeletonCacheState[this];
+                if (skel_state.lastJointLodPixelArea >= 0.0f)
+                {
+                    const F32 prev_area = skel_state.lastJointLodPixelArea;
+                    if (fabsf(mAdjustedPixelArea - prev_area) <= (prev_area * 0.10f + 1.0f))
+                    {
+                        return false;
+                    }
+                }
+                skel_state.lastJointLodPixelArea = mAdjustedPixelArea;
+            }
         }
 
         // now select meshes to render based on adjusted pixel area
@@ -8364,6 +10272,7 @@ void LLVOAvatar::updateGL()
 {
     if (mMeshTexturesDirty)
     {
+        if (auto* profile = firedodo_display_geometry::currentQueue) ++profile->avatarDirtyUpdates;
         LL_PROFILE_ZONE_SCOPED_CATEGORY_AVATAR;
         updateMeshTextures();
         mMeshTexturesDirty = false;
@@ -8430,6 +10339,209 @@ void LLVOAvatar::dirtyMesh(S32 priority)
 LLViewerJoint*  LLVOAvatar::getViewerJoint(S32 idx)
 {
     return dynamic_cast<LLViewerJoint*>(mMeshLOD[idx]);
+}
+
+bool LLVOAvatar::getNativeImpostorHairBounds(const LLMatrix4& sourceModelView, LLVector3& minimum,
+    LLVector3& maximum, U32& vertices, const char** diagnostic)
+{
+    if (diagnostic) *diagnostic = nullptr;
+    const auto reject = [diagnostic](const char* reason)
+    {
+        if (diagnostic) *diagnostic = reason;
+        return false;
+    };
+    // Match the executed source's eye-space palette and cloth deformation.
+    // The CPU coordinates are the morph output copied by updateFaceData.
+    try
+    {
+        if (!isBuilt() || mDrawable.isNull() || mMeshLOD.size() <= static_cast<std::size_t>(MESH_ID_HAIR))
+        {
+            return reject("hair-avatar-not-built-or-drawable-missing");
+        }
+        auto* hair = getViewerJoint(MESH_ID_HAIR);
+        if (!hair)
+        {
+            return reject("hair-joint-missing");
+        }
+        const auto finiteVector = [](const LLVector3& value)
+        {
+            return std::isfinite(value.mV[0]) && std::isfinite(value.mV[1]) && std::isfinite(value.mV[2]);
+        };
+        const auto finiteMatrix = [](const LLMatrix4& value)
+        {
+            for (unsigned row = 0; row < 4; ++row)
+                for (unsigned column = 0; column < 4; ++column)
+                    if (!std::isfinite(value.mMatrix[row][column])) return false;
+            return true;
+        };
+        if (!finiteMatrix(sourceModelView)) return reject("hair-source-modelview-invalid");
+        std::array<float,16> nativeView{}, nativeInverse{};
+        for (unsigned row = 0; row < 4; ++row)
+            for (unsigned column = 0; column < 4; ++column)
+                nativeView[row * 4 + column] = sourceModelView.mMatrix[column][row];
+        if (!firedodo_native::impostorDepthInverse(nativeView,nativeInverse)) return reject("hair-source-modelview-singular");
+        LLMatrix4 inverseView;
+        for (unsigned row = 0; row < 4; ++row)
+            for (unsigned column = 0; column < 4; ++column)
+                inverseView.mMatrix[row][column] = nativeInverse[column * 4 + row];
+        if (!finiteMatrix(inverseView)) return reject("hair-source-modelview-inverse-invalid");
+        if (!std::isfinite(mAdjustedPixelArea)) return reject("hair-lod-pixel-area-nonfinite");
+        const auto clothInputs = firedodoBuildAvatarClothInputs(mWindVec,mRipplePhase,
+            LLPipeline::RenderAvatarCloth,CLOTHING_GRAVITY_EFFECT);
+        for (const auto& values : {clothInputs.wind,clothInputs.sine,clothInputs.gravity})
+            for (F32 value : values) if (!std::isfinite(value)) return reject("hair-cloth-inputs-nonfinite");
+        LLVector3 localMinimum, localMaximum;
+        bool haveBounds = false;
+        const auto include = [&](const LLVector3& point)
+        {
+            if (!haveBounds) { localMinimum = localMaximum = point; haveBounds = true; }
+            else for (unsigned lane = 0; lane < 3; ++lane)
+            {
+                localMinimum.mV[lane] = llmin(localMinimum.mV[lane],point.mV[lane]);
+                localMaximum.mV[lane] = llmax(localMaximum.mV[lane],point.mV[lane]);
+            }
+        };
+        U32 localVertices = 0;
+        for (auto* part : hair->mMeshParts)
+        {
+            if (!part) return reject("hair-lod-part-missing");
+            const F32 jointLOD = part->getLOD();
+            if (!std::isfinite(jointLOD)) return reject("hair-lod-threshold-nonfinite");
+            // getValid also includes fallback LODs. Mirror the actual render
+            // threshold and sibling break, rather than scanning alternatives.
+            if (mAdjustedPixelArea < jointLOD && !LLAvatarJoint::sDisableLOD) continue;
+            if (!part->getValid()) return reject("hair-selected-lod-invalid");
+            auto* mesh = part->getMesh();
+            if (!mesh || mesh->getNumFaces() <= 0) return reject("hair-selected-lod-mesh-or-faces-missing");
+            const U32 count = mesh->getNumVertices();
+            if (!count || count > firedodo_native::AvatarSnapshot::maxVertices) return reject("hair-vertex-count-invalid");
+            const auto* coordinates = mesh->getCoords();
+            const auto* normals = mesh->getNormals();
+            const auto* faces = mesh->getFaces();
+            if (!coordinates || !normals || !faces) return reject("hair-cpu-geometry-missing");
+            const bool weighted = mesh->hasWeights();
+            const auto* weights = weighted ? mesh->getWeights() : nullptr;
+            // AVATAR_CLOTH is tested with #ifdef in the source shader, so a
+            // runtime flag alone cannot prove that position cloth is inactive.
+            const auto* clothing = weighted ? mesh->getClothingWeights() : nullptr;
+            if (weighted && (!weights || !clothing)) return reject("hair-weight-or-cloth-stream-missing");
+            std::array<LLMatrix4, LL_CHARACTER_MAX_JOINTS_PER_MESH> matrices;
+            std::array<LLMatrix3, LL_CHARACTER_MAX_JOINTS_PER_MESH> rotations;
+            std::array<LLVector3, LL_CHARACTER_MAX_JOINTS_PER_MESH> pivots;
+            std::array<std::array<F32, 4>, 45> palette{};
+            firedodo_native::AvatarDrawMatrices pose;
+            pose.body = true; pose.cloth = true;
+            pose.modelViewProjection = {{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}};
+            pose.wind = clothInputs.wind; pose.sine = clothInputs.sine; pose.gravity = clothInputs.gravity;
+            LLMatrix4 rigid;
+            if (weighted)
+            {
+                auto* reference = mesh->getReferenceMesh();
+                if (!reference || reference->mJointRenderData.empty() ||
+                    reference->mJointRenderData.size() > LL_CHARACTER_MAX_JOINTS_PER_MESH) return reject("hair-reference-palette-count-invalid");
+                const auto& joints = reference->mJointRenderData;
+                for (std::size_t joint = 0; joint < joints.size(); ++joint)
+                {
+                    if (!joints[joint] || !joints[joint]->mWorldMatrix || !finiteMatrix(*joints[joint]->mWorldMatrix)) return reject("hair-world-joint-matrix-invalid");
+                    matrices[joint] = *joints[joint]->mWorldMatrix;
+                    matrices[joint] *= sourceModelView;
+                    rotations[joint] = matrices[joint].getMat3();
+                }
+                bool lastPivotUploaded = false;
+                std::size_t pivotCount = 0;
+                for (const auto* joint : joints)
+                {
+                    const auto* skin = joint->mSkinJoint;
+                    if (skin)
+                    {
+                        if (!lastPivotUploaded)
+                        {
+                            if (pivotCount >= pivots.size() || !finiteVector(skin->mRootToParentJointSkinOffset)) return reject("hair-parent-pivot-invalid");
+                            pivots[pivotCount++] = skin->mRootToParentJointSkinOffset;
+                        }
+                        if (pivotCount >= pivots.size() || !finiteVector(skin->mRootToJointSkinOffset)) return reject("hair-child-pivot-invalid");
+                        pivots[pivotCount++] = skin->mRootToJointSkinOffset;
+                        lastPivotUploaded = true;
+                    }
+                    else
+                    {
+                        lastPivotUploaded = false;
+                    }
+                }
+                if (pivotCount != joints.size()) return reject("hair-pivot-and-joint-count-mismatch");
+                for (std::size_t joint = 0; joint < pivotCount; ++joint)
+                {
+                    const LLVector3 pivot = pivots[joint] * rotations[joint];
+                    matrices[joint].translate(pivot);
+                    if (!finiteMatrix(matrices[joint])) return reject("hair-eye-palette-matrix-nonfinite");
+                    matrices[joint].transpose();
+                    for (std::size_t axis = 0; axis < 3; ++axis)
+                        for (std::size_t lane = 0; lane < 4; ++lane)
+                            palette[axis * LL_CHARACTER_MAX_JOINTS_PER_MESH + joint][lane] = matrices[joint].mMatrix[axis][lane];
+                }
+                pose.palette = palette;
+            }
+            else
+            {
+                rigid = part->getWorldMatrix();
+                if (!finiteMatrix(rigid)) return reject("hair-rigid-world-matrix-invalid");
+            }
+            std::vector<U8> visited(count, 0);
+            for (S32 face = 0; face < mesh->getNumFaces(); ++face)
+            {
+                for (unsigned corner = 0; corner < 3; ++corner)
+                {
+                    const S32 index = faces[face][corner];
+                    if (index < 0 || static_cast<U32>(index) >= count) return reject("hair-face-index-out-of-range");
+                    if (visited[index]) continue;
+                    visited[index] = 1;
+                    const F32* raw = coordinates[index].getF32ptr();
+                    const LLVector3 position(raw);
+                    if (!finiteVector(position)) return reject("hair-morphed-position-nonfinite");
+                    LLVector3 transformed;
+                    if (weighted)
+                    {
+                        const F32 packedWeight = weights[index];
+                        if (!std::isfinite(packedWeight) || packedWeight < 0.f || packedWeight > 14.f) return reject("hair-packed-weight-invalid");
+                        const U32 joint = static_cast<U32>(std::floor(packedWeight));
+                        if (joint >= mesh->getReferenceMesh()->mJointRenderData.size()) return reject("hair-weight-joint-out-of-range");
+                        firedodo_native::AvatarVertex vertex;
+                        std::copy_n(raw,3,vertex.position.begin());
+                        std::copy_n(normals[index].getF32ptr(),3,vertex.normal.begin());
+                        std::copy_n(clothing[index].getF32ptr(),4,vertex.clothing.begin());
+                        vertex.weight = packedWeight;
+                        for (F32 value : vertex.normal) if (!std::isfinite(value)) return reject("hair-normal-nonfinite");
+                        for (F32 value : vertex.clothing) if (!std::isfinite(value)) return reject("hair-cloth-vertex-nonfinite");
+                        std::array<float,3> eye{};
+                        if (!firedodo_native::validAvatarTransformedVertex(vertex,pose,&eye)) return reject("hair-deformed-position-invalid");
+                        transformed = LLVector3(eye.data()) * inverseView;
+                        if (!finiteVector(transformed)) return reject("hair-deformed-agent-position-nonfinite");
+                        include(transformed);
+                        auto undeformed = pose; undeformed.cloth = false;
+                        if (!firedodo_native::validAvatarTransformedVertex(vertex,undeformed,&eye)) return reject("hair-undeformed-position-invalid");
+                        transformed = LLVector3(eye.data()) * inverseView;
+                    }
+                    else
+                    {
+                        transformed = position * rigid;
+                    }
+                    if (!finiteVector(transformed)) return reject("hair-agent-position-nonfinite");
+                    include(transformed);
+                    ++localVertices;
+                }
+            }
+            if (jointLOD != DEFAULT_AVATAR_JOINT_LOD) break;
+        }
+        if (!localVertices) return reject("hair-selected-lod-has-no-referenced-vertices");
+        minimum = localMinimum;
+        maximum = localMaximum;
+        vertices = localVertices;
+        return true;
+    }
+    catch (...)
+    {
+        return reject("hair-bounds-exception");
+    }
 }
 
 //-----------------------------------------------------------------------------
@@ -8577,6 +10689,14 @@ const LLViewerJointAttachment *LLVOAvatar::attachObject(LLViewerObject *viewer_o
         return 0;
     }
 
+    // Firedodo Round 73: LLViewerJointAttachment::updateLOD() unconditionally sets mValid=true;
+    // activate immediately on attach so early-outs in updateJointLODs() cannot leave unrigged
+    // head/hair attachments stuck unmoved in idleUpdateMisc().
+    if (!attachment->getValid())
+    {
+        attachment->setValid(true, true);
+    }
+
     if (!viewer_object->isAnimatedObject())
     {
         updateAttachmentOverrides();
@@ -8584,6 +10704,18 @@ const LLViewerJointAttachment *LLVOAvatar::attachObject(LLViewerObject *viewer_o
 
     // Inform complexity logic to do partial update.
     markAttachmentComplexityDirty(viewer_object->getID());
+    if (!isSelf() && !isDead())
+    {
+        auto& skel_state = gFiredodoAvatarSkeletonCacheState[this];
+        skel_state.lastComplexityAttachmentCount = -1;
+        skel_state.complexityExplicitDirty = true;
+        skel_state.lastUnloadedHeaderProbeSec = -1.0;
+        skel_state.lastJointLodPixelArea = -1.0f;
+        noteFiredodoAvatarAttachmentChanged(
+            this, mID, isSelf(), isDead(), viewer_object->isHUDAttachment());
+        // Firedodo Round 39: attachment arrivals in [D3D12AvatarBody].
+        firedodo_d3d12_avatar_body_diag::noteAttachmentArrived(mID, debugGetExistenceTimeElapsedF32());
+    }
 
     if (viewer_object->isSelected())
     {
@@ -8775,7 +10907,7 @@ void LLVOAvatar::rebuildRiggedAttachments( void )
              attachmentIter != attachmentIterEnd; ++attachmentIter)
         {
             const LLViewerObject* pAttachedObject =  *attachmentIter;
-            if ( pAttachment && pAttachedObject->mDrawable.notNull() )
+            if (pAttachedObject && !pAttachedObject->isDead() && pAttachedObject->mDrawable.notNull())
             {
                 gPipeline.markRebuild(pAttachedObject->mDrawable);
             }
@@ -8820,12 +10952,14 @@ bool check_object_for_mesh_loading(LLViewerObject* objectp)
         return false;
     }
 
-    if (!objectp->mDrawable)
+    if (objectp->isHUDAttachment())
     {
         return false;
     }
 
-    LLVOVolume* pvobj = objectp->mDrawable->getVOVolume();
+    LLVOVolume* pvobj = objectp->mDrawable
+        ? objectp->mDrawable->getVOVolume()
+        : dynamic_cast<LLVOVolume*>(objectp);
     if (pvobj)
     {
         if (!pvobj->isMesh())
@@ -8836,8 +10970,13 @@ bool check_object_for_mesh_loading(LLViewerObject* objectp)
 
         if (!volp->isMeshAssetLoaded())
         {
-            // Waiting for mesh
+            // Waiting for mesh (.llm asset must load even before mDrawable is created)
             return true;
+        }
+
+        if (!objectp->mDrawable)
+        {
+            return false;
         }
 
         const LLMeshSkinInfo* skin_data = pvobj->getSkinInfo();
@@ -8853,6 +10992,10 @@ bool check_object_for_mesh_loading(LLViewerObject* objectp)
             return false;
         }
     }
+    else if (!objectp->mDrawable)
+    {
+        return false;
+    }
 
     // object is not ready
     return true;
@@ -8860,6 +11003,14 @@ bool check_object_for_mesh_loading(LLViewerObject* objectp)
 
 bool LLVOAvatar::hasPendingAttachedMeshes()
 {
+    if (isDead())
+    {
+        return false;
+    }
+    if (!isSelf() && !isUIAvatar() && !isFiredodoPendingAttachedMeshesWindowActive(this, mID))
+    {
+        return false;
+    }
     for (attachment_map_t::iterator iter = mAttachmentPoints.begin();
          iter != mAttachmentPoints.end();
          ++iter)
@@ -8911,33 +11062,46 @@ bool LLVOAvatar::detachObject(LLViewerObject *viewer_object)
         if (attachment && attachment->isObjectAttached(viewer_object))
         // </FS:Ansariel>
         {
+            const bool avatar_tearing_down = isDead() || (!isSelf() && mRegionp && mRegionp->isDead());
             markAttachmentComplexityDirty(viewer_object->getID(), true);
+            if (!isSelf() && !avatar_tearing_down)
+            {
+                auto& skel_state = gFiredodoAvatarSkeletonCacheState[this];
+                skel_state.lastComplexityAttachmentCount = -1;
+                skel_state.complexityExplicitDirty = true;
+                skel_state.lastUnloadedHeaderProbeSec = -1.0;
+                noteFiredodoAvatarAttachmentChanged(
+                    this, mID, isSelf(), isDead(), viewer_object->isHUDAttachment());
+            }
             bool is_animated_object = viewer_object->isAnimatedObject();
             cleanupAttachedMesh(viewer_object);
 
             attachment->removeObject(viewer_object);
-            if (!is_animated_object)
+            if (!avatar_tearing_down)
             {
-                updateAttachmentOverrides();
-            }
-            viewer_object->refreshBakeTexture();
-
-            LLViewerObject::const_child_list_t& child_list = viewer_object->getChildren();
-            for (LLViewerObject::child_list_t::const_iterator iter1 = child_list.begin();
-                iter1 != child_list.end(); ++iter1)
-            {
-                LLViewerObject* objectp = *iter1;
-                if (objectp)
-            {
-                    objectp->refreshBakeTexture();
+                if (!is_animated_object)
+                {
+                    updateAttachmentOverrides();
                 }
-            }
+                viewer_object->refreshBakeTexture();
 
-            updateMeshVisibility();
-            // <FS:minerjr> [FIRE-35735] Imposter/Impostor Avatar Exclusions
-            // If either the main body of the avatar is animated, or there are any animated attachedments, then flag it as an Animesh.
-            mIsAnimesh = getNumAnimatedObjectAttachments() > 0 || isAnimatedObject();
-            // </FS:minerjr> [FIRE-35735]
+                LLViewerObject::const_child_list_t& child_list = viewer_object->getChildren();
+                for (LLViewerObject::child_list_t::const_iterator iter1 = child_list.begin();
+                    iter1 != child_list.end(); ++iter1)
+                {
+                    LLViewerObject* objectp = *iter1;
+                    if (objectp)
+                    {
+                        objectp->refreshBakeTexture();
+                    }
+                }
+
+                updateMeshVisibility();
+                // <FS:minerjr> [FIRE-35735] Imposter/Impostor Avatar Exclusions
+                // If either the main body of the avatar is animated, or there are any animated attachedments, then flag it as an Animesh.
+                mIsAnimesh = getNumAnimatedObjectAttachments() > 0 || isAnimatedObject();
+                // </FS:minerjr> [FIRE-35735]
+            }
 
             LL_DEBUGS() << "Detaching object " << viewer_object->mID << " from " << attachment->getName() << LL_ENDL;
             return true;
@@ -8948,10 +11112,14 @@ bool LLVOAvatar::detachObject(LLViewerObject *viewer_object)
     if (iter != mPendingAttachment.end())
     {
         mPendingAttachment.erase(iter);
-        // <FS:minerjr> [FIRE-35735] Imposter/Impostor Avatar Exclusions
-        // If either the main body of the avatar is animated, or there are any animated attachedments, then flag it as an Animesh.
-        mIsAnimesh = getNumAnimatedObjectAttachments() > 0 || isAnimatedObject();
-        // </FS:minerjr> [FIRE-35735]
+        const bool avatar_tearing_down = isDead() || (!isSelf() && mRegionp && mRegionp->isDead());
+        if (!avatar_tearing_down)
+        {
+            // <FS:minerjr> [FIRE-35735] Imposter/Impostor Avatar Exclusions
+            // If either the main body of the avatar is animated, or there are any animated attachedments, then flag it as an Animesh.
+            mIsAnimesh = getNumAnimatedObjectAttachments() > 0 || isAnimatedObject();
+            // </FS:minerjr> [FIRE-35735]
+        }
         return true;
     }
 
@@ -9050,6 +11218,7 @@ void LLVOAvatar::sitOnObject(LLViewerObject *sit_object)
     // SL-315
     mRoot->setPosition(getPosition());
     mRoot->updateWorldMatrixChildren();
+    invalidateAvatarMatrixPaletteCache(this, mMatrixPaletteCache);
 
     stopMotion(ANIM_AGENT_BODY_NOISE);
 
@@ -9572,10 +11741,66 @@ void LLVOAvatar::logMetricsTimerRecord(const std::string& phase_name, F32 elapse
 
 // call periodically to keep isFullyLoaded up to date.
 // returns true if the value has changed.
+namespace
+{
+struct FiredodoRemoteRez2Entry
+{
+    LLUUID avatarId;
+    F64 firstRez2Seconds = 0.0;
+};
+
+bool shouldProgressivelyReleaseRemoteClubCloud(
+    const LLVOAvatar& av,
+    bool firstFullyVisible,
+    S32 rezStatus,
+    bool isFullyBakedFlag,
+    bool hasPendingAttachments)
+{
+    if (av.isSelf() || av.isControlAvatar())
+    {
+        return false;
+    }
+    static thread_local std::unordered_map<const LLVOAvatar*, FiredodoRemoteRez2Entry> sRez2Tracker;
+    if (sRez2Tracker.size() > 1024u)
+    {
+        sRez2Tracker.clear();
+    }
+    const LLUUID& id = av.getID();
+    if (!firstFullyVisible || rezStatus < 2 || !(rezStatus >= 3 || isFullyBakedFlag))
+    {
+        sRez2Tracker.erase(&av);
+        return false;
+    }
+    const F64 nowSec = LLFrameTimer::getElapsedSeconds();
+    auto it = sRez2Tracker.find(&av);
+    if (it == sRez2Tracker.end() || it->second.avatarId != id || nowSec < it->second.firstRez2Seconds)
+    {
+        sRez2Tracker[&av] = FiredodoRemoteRez2Entry{id, nowSec};
+        return false;
+    }
+    const U32 crc = id.getCRC32();
+    const F64 jitterSec = static_cast<F64>(crc & 0xFFu) * (1.8 / 255.0);
+    // Wave S: Never release a remote cloud at 5.0-6.8s while attachments or rigged .llm
+    // meshes are still pending (prevents bare Linden system bodies in clubs). Wait up to
+    // an extended fallback timeout (10s+) so broken/403 assets do not linger as clouds,
+    // while releasing promptly as soon as pending attachments/meshes clear.
+    const F64 releaseDelaySec = hasPendingAttachments
+        ? (10.0 + jitterSec)
+        : ((LLCharacter::sInstances.size() <= 16u && rezStatus >= 3)
+            ? (1.5 + jitterSec * 0.25)
+            : (5.0 + jitterSec));
+    return (nowSec - it->second.firstRez2Seconds) >= releaseDelaySec;
+}
+} // namespace
+
 bool LLVOAvatar::updateIsFullyLoaded()
 {
     S32 rez_status = getRezzedStatus();
     bool loading = rez_status == 0;
+    const bool has_pending_attachments =
+        !mPendingAttachment.empty() || hasPendingAttachedMeshes();
+    const bool progressive_release = shouldProgressivelyReleaseRemoteClubCloud(
+        *this, mFirstFullyVisible, rez_status, isFullyBaked(), has_pending_attachments);
     if (mFirstFullyVisible && !mIsControlAvatar)
     {
         loading = ((rez_status < 2)
@@ -9583,39 +11808,50 @@ bool LLVOAvatar::updateIsFullyLoaded()
                    // don't wait forever, it might fail. Even if it will eventually load by
                    // itself and update mLoadedCallbackTextures (or fail and clean the list),
                    // avatars are more time-sensitive than textures and can't wait that long.
-                   || (mLoadedCallbackTextures < mCallbackTextureList.size() && mLastTexCallbackAddedTime.getElapsedTimeF32() < MAX_TEXTURE_WAIT_TIME_SEC)
-                   || !mPendingAttachment.empty()
+                   || (!progressive_release && mLoadedCallbackTextures < mCallbackTextureList.size() && mLastTexCallbackAddedTime.getElapsedTimeF32() < MAX_TEXTURE_WAIT_TIME_SEC)
+                   || (!progressive_release && !mPendingAttachment.empty())
                    || (rez_status < 3 && !isFullyBaked())
                   );
-        if (!loading)
+        if (!loading && !progressive_release)
         {
             mWaitingForMeshes = hasPendingAttachedMeshes();
             loading = mWaitingForMeshes;
+        }
+        else if (!loading)
+        {
+            mWaitingForMeshes = false;
         }
 
         // compare amount of attachments to one reported by simulator
         if (!isSelf() && mLastCloudAttachmentCount < mSimAttachments.size() && mSimAttachments.size() > 0)
         {
-            S32 attachment_count = getAttachmentCount();
-            if (mLastCloudAttachmentCount != attachment_count)
+            if (progressive_release)
             {
-                mLastCloudAttachmentCount = attachment_count;
-                if (attachment_count != mSimAttachments.size())
+                mLastCloudAttachmentCount = (S32)mSimAttachments.size();
+            }
+            else
+            {
+                S32 attachment_count = getAttachmentCount();
+                if (mLastCloudAttachmentCount != attachment_count)
                 {
-                    // attachment count changed, but still below desired, wait for more updates
-                    mLastCloudAttachmentChangeTime.reset();
+                    mLastCloudAttachmentCount = attachment_count;
+                    if (attachment_count != mSimAttachments.size())
+                    {
+                        // attachment count changed, but still below desired, wait for more updates
+                        mLastCloudAttachmentChangeTime.reset();
+                        loading = true;
+                    }
+                }
+                else if (mLastCloudAttachmentChangeTime.getElapsedTimeF32() < MAX_ATTACHMENT_WAIT_TIME_SEC)
+                {
+                    // waiting
                     loading = true;
                 }
-            }
-            else if (mLastCloudAttachmentChangeTime.getElapsedTimeF32() < MAX_ATTACHMENT_WAIT_TIME_SEC)
-            {
-                // waiting
-                loading = true;
-            }
-            else if (!loading)
-            {
-                // for hasFirstFullAttachmentData
-                mLastCloudAttachmentCount = (S32)mSimAttachments.size();
+                else if (!loading)
+                {
+                    // for hasFirstFullAttachmentData
+                    mLastCloudAttachmentCount = (S32)mSimAttachments.size();
+                }
             }
         }
     }
@@ -9677,7 +11913,12 @@ bool LLVOAvatar::processFullyLoadedChange(bool loading)
                 FIRST_APPEARANCE_CLOUD_MIN_DELAY,
                 FIRST_APPEARANCE_CLOUD_MAX_DELAY);
 
-            if (shouldImpostor())
+            const bool near_cloud_priority =
+                !isFullyLoaded() &&
+                ((getRenderPosition() - LLViewerCamera::getInstance()->getOrigin()).lengthSquared() <= (16.0f * 16.0f));
+            if (!near_cloud_priority &&
+                (shouldImpostor() ||
+                 (firedodoIsNativeD3D12ZeroGlModeActive() && firedodoIsAvatarD3D12Suppressed3D(mID))))
             {
                 // Impostors are less of a priority,
                 // let them stay cloud longer
@@ -9701,9 +11942,16 @@ bool LLVOAvatar::processFullyLoadedChange(bool loading)
     // This causes updateLOD() to run every 30 frames, among other things.
     bool fully_loaded_changed = (mFullyLoaded != mPreviousFullyLoaded);
     const S32 UPDATE_RATE = 30;
+    const bool first_te_boost_due =
+        firedodoIsNativeD3D12ZeroGlModeActive() &&
+        !mFullyLoaded &&
+        mFirstTEMessageReceived &&
+        !isDead() &&
+        !gFiredodoAvatarSkeletonCacheState[this].bakedBoostedOnFirstTE;
     bool changed =
         ((mFullyLoaded != mPreviousFullyLoaded) ||         // if the value is different from the previous call
             (!mFullyLoadedInitialized) ||                     // if we've never been called before
+            first_te_boost_due ||                             // immediate boost on mFirstTEMessageReceived edge
             (mFullyLoadedFrameCounter % UPDATE_RATE == 0));   // every now and then issue a change
 
     mPreviousFullyLoaded = mFullyLoaded;
@@ -9772,9 +12020,111 @@ bool LLVOAvatar::isTooComplex() const
         // If the user has chosen unlimited max complexity, we also disregard max attachment area
         // so that unlimited will completely disable the overly complex impostor rendering
         // yes, this leaves them vulnerable to griefing objects... their choice
+        const bool area_too_complex =
+            (max_render_cost > 0 && max_attachment_area > 0.0f && mAttachmentSurfaceArea > max_attachment_area);
+        U32 effective_complexity = mVisualComplexity;
+        // Only probe unloaded attachment mesh headers when the result can actually flip
+        // effective_complexity across max_render_cost (avoids 150k+ gMeshRepo mHeaderMutex locks/frame).
+        if (max_render_cost > 0 &&
+            !area_too_complex &&
+            mVisualComplexity <= max_render_cost &&
+            mReportedVisualComplexity > max_render_cost &&
+            !isSelf() && !mIsControlAvatar)
+        {
+            bool use_reported_complexity =
+                (mVisualComplexity == 0) || mVisualComplexityStale || !isFullyLoaded();
+            if (!use_reported_complexity)
+            {
+                const F64 now_sec = LLFrameTimer::getTotalSeconds();
+                bool probe_needed = true;
+                bool has_prior_probe = false;
+                bool prior_probe_result = false;
+                {
+                    std::unique_lock<std::mutex> lock(sFiredodoSkeletonCacheMutex, std::defer_lock);
+                    if (firedodoIsInParallelAnimWorkerScope())
+                    {
+                        lock.lock();
+                    }
+                    const auto state_it = gFiredodoAvatarSkeletonCacheState.find(this);
+                    if (state_it != gFiredodoAvatarSkeletonCacheState.end())
+                    {
+                        if (state_it->second.hasUnloadedMeshHeaderCost)
+                        {
+                            use_reported_complexity = true;
+                            probe_needed = false;
+                        }
+                        else if (state_it->second.lastUnloadedHeaderProbeSec >= 0.0)
+                        {
+                            has_prior_probe = true;
+                            prior_probe_result = state_it->second.lastUnloadedHeaderProbeResult;
+                            if ((now_sec - state_it->second.lastUnloadedHeaderProbeSec) < 1.5)
+                            {
+                                use_reported_complexity = prior_probe_result;
+                                probe_needed = false;
+                            }
+                        }
+                    }
+                }
+                if (probe_needed && has_prior_probe && !firedodoIsInParallelAnimWorkerScope())
+                {
+                    static U32 sUnloadedHeaderProbeFrame = 0xFFFFFFFFu;
+                    static U32 sUnloadedHeaderProbesThisFrame = 0u;
+                    const U32 cur_frame = LLFrameTimer::getFrameCount();
+                    if (sUnloadedHeaderProbeFrame != cur_frame)
+                    {
+                        sUnloadedHeaderProbeFrame = cur_frame;
+                        sUnloadedHeaderProbesThisFrame = 0u;
+                    }
+                    if (sUnloadedHeaderProbesThisFrame >= 4u)
+                    {
+                        use_reported_complexity = prior_probe_result;
+                        probe_needed = false;
+                    }
+                    else
+                    {
+                        ++sUnloadedHeaderProbesThisFrame;
+                    }
+                }
+                if (probe_needed)
+                {
+                    for (const auto& attach_pair : mAttachmentPoints)
+                    {
+                        const LLViewerJointAttachment* attachment = attach_pair.second;
+                        if (!attachment)
+                        {
+                            continue;
+                        }
+                        for (LLViewerObject* attached_obj : attachment->mAttachedObjects)
+                        {
+                            if (firedodoAttachmentHasUnloadedMeshHeader(attached_obj))
+                            {
+                                use_reported_complexity = true;
+                                break;
+                            }
+                        }
+                        if (use_reported_complexity)
+                        {
+                            break;
+                        }
+                    }
+                    std::unique_lock<std::mutex> lock(sFiredodoSkeletonCacheMutex, std::defer_lock);
+                    if (firedodoIsInParallelAnimWorkerScope())
+                    {
+                        lock.lock();
+                    }
+                    auto& state = gFiredodoAvatarSkeletonCacheState[this];
+                    state.lastUnloadedHeaderProbeSec = now_sec;
+                    state.lastUnloadedHeaderProbeResult = use_reported_complexity;
+                }
+            }
+            if (use_reported_complexity)
+            {
+                effective_complexity = llmax(mVisualComplexity, mReportedVisualComplexity);
+            }
+        }
         too_complex = (   max_render_cost > 0
-                          && (mVisualComplexity > max_render_cost
-                           || (max_attachment_area > 0.0f && mAttachmentSurfaceArea > max_attachment_area)
+                          && (effective_complexity > max_render_cost
+                           || area_too_complex
                            ));
     }
 
@@ -9938,6 +12288,33 @@ void LLVOAvatar::updateMeshVisibility()
 
     if (getOverallAppearance() == AOA_NORMAL)
     {
+        auto markBakeFlagsForTexId = [&bake_flag](const LLUUID& tex_id) noexcept {
+            bake_flag[BAKED_HEAD] |= (tex_id == IMG_USE_BAKED_HEAD);
+            bake_flag[BAKED_EYES] |= (tex_id == IMG_USE_BAKED_EYES);
+            bake_flag[BAKED_HAIR] |= (tex_id == IMG_USE_BAKED_HAIR);
+            bake_flag[BAKED_LOWER] |= (tex_id == IMG_USE_BAKED_LOWER);
+            bake_flag[BAKED_UPPER] |= (tex_id == IMG_USE_BAKED_UPPER);
+            bake_flag[BAKED_SKIRT] |= (tex_id == IMG_USE_BAKED_SKIRT);
+            bake_flag[BAKED_LEFT_ARM] |= (tex_id == IMG_USE_BAKED_LEFTARM);
+            bake_flag[BAKED_LEFT_LEG] |= (tex_id == IMG_USE_BAKED_LEFTLEG);
+            bake_flag[BAKED_AUX1] |= (tex_id == IMG_USE_BAKED_AUX1);
+            bake_flag[BAKED_AUX2] |= (tex_id == IMG_USE_BAKED_AUX2);
+            bake_flag[BAKED_AUX3] |= (tex_id == IMG_USE_BAKED_AUX3);
+        };
+        auto scanAttachmentTeBakes = [&markBakeFlagsForTexId](LLViewerObject* objp) noexcept {
+            for (int face_index = 0; face_index < objp->getNumTEs(); face_index++)
+            {
+                LLTextureEntry* tex_entry = objp->getTE(face_index);
+                if (tex_entry)
+                {
+                    markBakeFlagsForTexId(tex_entry->getID());
+                    if (const LLGLTFMaterial* gltf_mat = tex_entry->getGLTFRenderMaterial())
+                    {
+                        markBakeFlagsForTexId(gltf_mat->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR]);
+                    }
+                }
+            }
+        };
         for (const auto& [attachment_point_id, attachment] : mAttachmentPoints)
         {
             if (!attachment)
@@ -9948,50 +12325,14 @@ void LLVOAvatar::updateMeshVisibility()
                 if (objectp.isNull())
                     continue;
 
-                for (int face_index = 0; face_index < objectp->getNumTEs(); face_index++)
-                {
-                    LLTextureEntry* tex_entry = objectp->getTE(face_index);
-                    if (tex_entry)
-                    {
-                        const auto& tex_id = tex_entry->getID();
-                        bake_flag[BAKED_HEAD] |= (tex_id == IMG_USE_BAKED_HEAD);
-                        bake_flag[BAKED_EYES] |= (tex_id == IMG_USE_BAKED_EYES);
-                        bake_flag[BAKED_HAIR] |= (tex_id == IMG_USE_BAKED_HAIR);
-                        bake_flag[BAKED_LOWER] |= (tex_id == IMG_USE_BAKED_LOWER);
-                        bake_flag[BAKED_UPPER] |= (tex_id == IMG_USE_BAKED_UPPER);
-                        bake_flag[BAKED_SKIRT] |= (tex_id == IMG_USE_BAKED_SKIRT);
-                        bake_flag[BAKED_LEFT_ARM] |= (tex_id == IMG_USE_BAKED_LEFTARM);
-                        bake_flag[BAKED_LEFT_LEG] |= (tex_id == IMG_USE_BAKED_LEFTLEG);
-                        bake_flag[BAKED_AUX1] |= (tex_id == IMG_USE_BAKED_AUX1);
-                        bake_flag[BAKED_AUX2] |= (tex_id == IMG_USE_BAKED_AUX2);
-                        bake_flag[BAKED_AUX3] |= (tex_id == IMG_USE_BAKED_AUX3);
-                    }
-                }
+                scanAttachmentTeBakes(objectp.get());
 
                 for (const auto& objectchild : objectp->getChildren())
                 {
                     if (objectchild.isNull())
                         continue;
 
-                    for (int face_index = 0; face_index < objectchild->getNumTEs(); face_index++)
-                    {
-                        LLTextureEntry* tex_entry = objectchild->getTE(face_index);
-                        if (tex_entry)
-                        {
-                            const auto& tex_id = tex_entry->getID();
-                            bake_flag[BAKED_HEAD] |= (tex_id == IMG_USE_BAKED_HEAD);
-                            bake_flag[BAKED_EYES] |= (tex_id == IMG_USE_BAKED_EYES);
-                            bake_flag[BAKED_HAIR] |= (tex_id == IMG_USE_BAKED_HAIR);
-                            bake_flag[BAKED_LOWER] |= (tex_id == IMG_USE_BAKED_LOWER);
-                            bake_flag[BAKED_UPPER] |= (tex_id == IMG_USE_BAKED_UPPER);
-                            bake_flag[BAKED_SKIRT] |= (tex_id == IMG_USE_BAKED_SKIRT);
-                            bake_flag[BAKED_LEFT_ARM] |= (tex_id == IMG_USE_BAKED_LEFTARM);
-                            bake_flag[BAKED_LEFT_LEG] |= (tex_id == IMG_USE_BAKED_LEFTLEG);
-                            bake_flag[BAKED_AUX1] |= (tex_id == IMG_USE_BAKED_AUX1);
-                            bake_flag[BAKED_AUX2] |= (tex_id == IMG_USE_BAKED_AUX2);
-                            bake_flag[BAKED_AUX3] |= (tex_id == IMG_USE_BAKED_AUX3);
-                        }
-                    }
+                    scanAttachmentTeBakes(objectchild.get());
                 }
             }
         }
@@ -10163,7 +12504,11 @@ void LLVOAvatar::updateMeshTextures()
             // use new layer
             LLViewerFetchedTexture* baked_img =
                 LLViewerTextureManager::staticCastToFetchedTexture(
-                    getImage( mBakedTextureDatas[i].mTextureIndex, 0 ), true) ;
+                    getImage( mBakedTextureDatas[i].mTextureIndex, 0 ), false) ;
+            if (!baked_img)
+            {
+                continue;
+            }
             if( baked_img->getID() == mBakedTextureDatas[i].mLastTextureID )
             {
                 // Even though the file may not be finished loading,
@@ -10627,24 +12972,25 @@ bool LLVOAvatar::visualParamWeightsAreDefault()
          param;
          param = getNextVisualParam())
     {
-        if (param->isTweakable())
+        if (param->isTweakable() &&
+            param->getWeight() != param->getDefaultWeight())
         {
+            if (is_wearing_skirt)
+            {
+                rtn = false;
+                break;
+            }
             LLViewerVisualParam* vparam = dynamic_cast<LLViewerVisualParam*>(param);
             llassert(vparam);
             bool is_skirt_param = vparam &&
                 LLWearableType::WT_SKIRT == vparam->getWearableType();
-            if (param->getWeight() != param->getDefaultWeight() &&
-                // we have to not care whether skirt weights are default, if we're not actually wearing a skirt
-                (is_wearing_skirt || !is_skirt_param))
+            if (!is_skirt_param)
             {
-                //LL_INFOS() << "param '" << param->getName() << "'=" << param->getWeight() << " which differs from default=" << param->getDefaultWeight() << LL_ENDL;
                 rtn = false;
                 break;
             }
         }
     }
-
-    //LL_INFOS() << "params are default ? " << int(rtn) << LL_ENDL;
 
     return rtn;
 }
@@ -11205,7 +13551,10 @@ void LLVOAvatar::applyParsedAppearanceMessage(LLAppearanceMessageContents& conte
     setCompositeUpdatesEnabled( true );
 
     // If all of the avatars are completely baked, release the global image caches to conserve memory.
-    cullAvatarsByPixelArea();
+    if (!FiredodoRenderBridge::getInstance().isD3D12SwapChainActive())
+    {
+        cullAvatarsByPixelArea();
+    }
 
     if (isSelf())
     {
@@ -11251,52 +13600,119 @@ LLViewerTexture* LLVOAvatar::getBakedTexture(const U8 te)
 
 }
 
-const LLVOAvatar::MatrixPaletteCache& LLVOAvatar::updateSkinInfoMatrixPalette(const LLMeshSkinInfo* skin)
+namespace
 {
-    U64 hash = skin->mHash;
-    MatrixPaletteCache& entry = mMatrixPaletteCache[hash];
+thread_local FiredodoSkinPaletteProfile* sSkinPaletteProfile = nullptr;
+}
 
-    if (entry.mFrame != gFrameCount)
+FiredodoSkinPaletteProfile* firedodoExchangeSkinPaletteProfileForTest(FiredodoSkinPaletteProfile* profile) noexcept
+{
+    auto* previous = sSkinPaletteProfile;
+    sSkinPaletteProfile = profile;
+    return previous;
+}
+
+LLVOAvatar::MatrixPaletteCache& LLVOAvatar::refreshSkinInfoMatrixPalette(
+    const LLMeshSkinInfo* skin, FiredodoSkinPaletteRequests* requests)
+{
+    MatrixPaletteCache& entry = mMatrixPaletteCache[skin->mHash];
+
+    if (requests) ++requests->calls;
+    if (entry.mFrame == gFrameCount)
     {
-        LL_PROFILE_ZONE_SCOPED_CATEGORY_AVATAR;
-
-        entry.mFrame = gFrameCount;
-
-        //build matrix palette
-        U32 count = LLSkinningUtil::getMeshJointCount(skin);
-        entry.mMatrixPalette.resize(count);
-        LLSkinningUtil::initSkinningMatrixPalette(&(entry.mMatrixPalette[0]), count, skin, this);
-
-        const LLMatrix4a* mat = &(entry.mMatrixPalette[0]);
-
-        entry.mGLMp.resize(count * 12);
-
-        F32* mp = &(entry.mGLMp[0]);
-
-        for (U32 i = 0; i < count; ++i)
-        {
-            F32* m = (F32*)mat[i].mMatrix[0].getF32ptr();
-
-            U32 idx = i * 12;
-
-            mp[idx + 0] = m[0];
-            mp[idx + 1] = m[1];
-            mp[idx + 2] = m[2];
-            mp[idx + 3] = m[12];
-
-            mp[idx + 4] = m[4];
-            mp[idx + 5] = m[5];
-            mp[idx + 6] = m[6];
-            mp[idx + 7] = m[13];
-
-            mp[idx + 8] = m[8];
-            mp[idx + 9] = m[9];
-            mp[idx + 10] = m[10];
-            mp[idx + 11] = m[14];
-        }
+        if (requests) ++requests->sameFrameHits;
+        return entry;
     }
 
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_AVATAR;
+
+    const U32 count = LLSkinningUtil::getMeshJointCount(skin);
+    if (canReuseCachedSkinMatrixPalette(this, skin, count, entry))
+    {
+        entry.mFrame = gFrameCount;
+        if (requests) ++requests->poseReuses;
+        return entry;
+    }
+
+    entry.mFrame = gFrameCount;
+    entry.mGLMpReady = false;
+    entry.mMatrixPalette.resize(count);
+    if (requests)
+    {
+        ++requests->rebuilds;
+        requests->rebuiltJoints += count;
+    }
+    if (count != 0)
+    {
+        LLSkinningUtil::initSkinningMatrixPalette(entry.mMatrixPalette.data(), count, skin, this);
+    }
     return entry;
+}
+
+void LLVOAvatar::packSkinInfoMatrixPalette(MatrixPaletteCache& entry, FiredodoSkinPalettePacks* packs)
+{
+    if (entry.mGLMpReady)
+    {
+        return;
+    }
+
+    using Clock = std::chrono::steady_clock;
+    const U32 count = static_cast<U32>(entry.mMatrixPalette.size());
+    const auto began = packs && count != 0 ? Clock::now() : Clock::time_point{};
+    entry.mGLMp.resize(count * 12);
+    const LLMatrix4a* mat = entry.mMatrixPalette.data();
+    F32* mp = entry.mGLMp.data();
+
+    for (U32 i = 0; i < count; ++i)
+    {
+        const __m128 r0 = static_cast<__m128>(mat[i].mMatrix[0]);
+        const __m128 r1 = static_cast<__m128>(mat[i].mMatrix[1]);
+        const __m128 r2 = static_cast<__m128>(mat[i].mMatrix[2]);
+        const __m128 r3 = static_cast<__m128>(mat[i].mMatrix[3]);
+
+        const __m128 row0 = _mm_shuffle_ps(r0, _mm_shuffle_ps(r0, r3, _MM_SHUFFLE(0, 0, 2, 2)), _MM_SHUFFLE(2, 0, 1, 0));
+        const __m128 row1 = _mm_shuffle_ps(r1, _mm_shuffle_ps(r1, r3, _MM_SHUFFLE(1, 1, 2, 2)), _MM_SHUFFLE(2, 0, 1, 0));
+        const __m128 row2 = _mm_shuffle_ps(r2, _mm_shuffle_ps(r2, r3, _MM_SHUFFLE(2, 2, 2, 2)), _MM_SHUFFLE(2, 0, 1, 0));
+
+        F32* out = mp + i * 12;
+        _mm_storeu_ps(out + 0, row0);
+        _mm_storeu_ps(out + 4, row1);
+        _mm_storeu_ps(out + 8, row2);
+    }
+
+    entry.mGLMpReady = true;
+    if (packs && count != 0)
+    {
+        ++packs->palettes;
+        packs->joints += count;
+        packs->elapsedNs += static_cast<U64>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - began).count());
+    }
+}
+
+const LLVOAvatar::MatrixPaletteCache& LLVOAvatar::updateSkinInfoMatrixPalette(const LLMeshSkinInfo* skin)
+{
+    auto* profile = sSkinPaletteProfile;
+    auto& entry = refreshSkinInfoMatrixPalette(skin, profile ? &profile->packedRequests : nullptr);
+    packSkinInfoMatrixPalette(entry, profile ? &profile->requestedPacks : nullptr);
+    return entry;
+}
+
+const LLMeshSkinInfo::matrix_list_t& LLVOAvatar::updateSkinInfoCanonicalMatrixPalette(const LLMeshSkinInfo* skin)
+{
+    auto* profile = sSkinPaletteProfile;
+    auto& entry = refreshSkinInfoMatrixPalette(skin, profile ? &profile->canonicalRequests : nullptr);
+#if LL_WINDOWS
+    static const bool testEagerPack = [] {
+        const char* value = std::getenv("FIREDODO_D3D12_TEST_EAGER_SKIN_PALETTE_PACK");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    if (testEagerPack)
+    {
+        packSkinInfoMatrixPalette(entry, profile ? &profile->eagerPacks : nullptr);
+    }
+#endif
+    return entry.mMatrixPalette;
 }
 
 // static
@@ -11998,9 +14414,33 @@ bool LLVOAvatar::updateLOD()
         return false;
     }
 
-    if (!LLPipeline::sImpostorRender && isImpostor() && 0 != mDrawable->getNumFaces() && mDrawable->getFace(0)->hasGeometry())
+    const bool zero_gl_mode = firedodoIsNativeD3D12ZeroGlModeActive();
+    const bool settled_d3d12_impostor =
+        zero_gl_mode &&
+        !LLPipeline::sImpostorRender &&
+        !isSelf() &&
+        !isUIAvatar() &&
+        isFullyLoaded() &&
+        mMeshValid &&
+        (firedodoIsAvatarD3D12Suppressed3D(mID) ||
+         firedodoIsAvatarD3D12SettledAnimatedProxy(mID));
+    if (!LLPipeline::sImpostorRender &&
+        (settled_d3d12_impostor || isImpostor()) &&
+        0 != mDrawable->getNumFaces() &&
+        mDrawable->getFace(0)->hasGeometry())
     {
-        return true;
+        if (zero_gl_mode)
+        {
+            if (mMeshValid)
+            {
+                updateVisibility();
+                return true;
+            }
+        }
+        else
+        {
+            return true;
+        }
     }
 
     bool res = updateJointLODs();
@@ -12022,8 +14462,125 @@ bool LLVOAvatar::updateLOD()
 
 void LLVOAvatar::updateLODRiggedAttachments()
 {
+    if (!isSelf() && !isUIAvatar() && !gHeadlessClient &&
+        firedodoIsNativeD3D12ZeroGlModeActive() &&
+        isFullyLoaded() &&
+        mPendingAttachment.empty() &&
+        !mNeedsAnimUpdate &&
+        (gFrameCount - mD3D12NearPromotionFrame) > 2u)
+    {
+        const F32 min_dist_sq = firedodoAvatarMinCamOrSelfDistSq(*this);
+        const bool is_suppressed_or_distant =
+            firedodoIsAvatarD3D12Suppressed3D(mID) ||
+            firedodoIsAvatarD3D12SettledAnimatedProxy(mID) ||
+            ((min_dist_sq > (20.0f * 20.0f)) && (min_dist_sq > (24.0f * 24.0f)));
+        if (is_suppressed_or_distant &&
+            (((static_cast<U32>(LLFrameTimer::getFrameCount()) + static_cast<U32>(getLocalID())) & 7u) != 0u) &&
+            !hasPendingAttachedMeshes())
+        {
+            return;
+        }
+    }
     updateLOD();
     rebuildRiggedAttachments();
+}
+
+U32 LLVOAvatar::sD3D12NearPromotionFrame = gFrameCount - 2u;
+
+void LLVOAvatar::resumeD3D12Avatar3D(F32 cameraDistance, bool prioritizeRebuild)
+{
+    mUpdatePeriod = 1;
+    mNeedsAnimUpdate = true;
+    if (mDrawable.isNull() || mDrawable->isDead())
+    {
+        return;
+    }
+    mDrawable->mDistanceWRTCamera = llmax(0.01f, cameraDistance);
+    if (prioritizeRebuild)
+    {
+        mD3D12NearPromotionFrame = sD3D12NearPromotionFrame = gFrameCount;
+    }
+    updateLOD();
+    if (getOverallAppearance() == AOA_NORMAL)
+    {
+        updateMeshVisibility();
+    }
+    std::vector<LLVOVolume*> volumes;
+    getAssociatedVolumes(volumes);
+    for (LLVOVolume* volume : volumes)
+    {
+        if (!volume || volume->isDead() || volume->isHUDAttachment() ||
+            volume->mDrawable.isNull() || volume->mDrawable->isDead())
+        {
+            continue;
+        }
+        LLDrawable* volDraw = volume->mDrawable.get();
+        if (volDraw->mDistanceWRTCamera <= 0.0f || volDraw->mDistanceWRTCamera > cameraDistance)
+        {
+            volDraw->mDistanceWRTCamera = llmax(0.01f, cameraDistance);
+        }
+        bool needsInitialGeom = (volDraw->getNumFaces() <= 0) || volDraw->isNew();
+        bool missingFaceVb = false;
+        if (!needsInitialGeom)
+        {
+            const S32 numFaces = volDraw->getNumFaces();
+            bool anyReadyFace = false;
+            bool anyHiddenFace = false;
+            for (S32 fi = 0; fi < numFaces; ++fi)
+            {
+                LLFace* face = volDraw->getFace(fi);
+                if (face && face->hasGeometry())
+                {
+                    if (face->getVertexBuffer() == nullptr)
+                    {
+                        // Round 26: rebuildGeom gives a hidden face (fully transparent without
+                        // glow) no vertex buffer, so it is not missing geometry. R25 rebuilt the
+                        // whole linkset of such an owner at every near repair wake and promotion.
+                        if (firedodo_d3d12_scene::isAttachmentFaceIntentionallyHidden(volume, face, fi))
+                        {
+                            anyHiddenFace = true;
+                            continue;
+                        }
+                        needsInitialGeom = true;
+                        missingFaceVb = true;
+                        break;
+                    }
+                    anyReadyFace = true;
+                }
+            }
+            // Round 11: If rebuildGeom() previously skipped an unloaded/missing-skin mesh, its
+            // drawable can have numFaces > 0 with ZERO faces having geometry/VBOs; force rebuild!
+            // (Round 26: not when its faces are all hidden, those get no vertex buffer.)
+            if (!needsInitialGeom && !anyReadyFace && !anyHiddenFace && volume->isMesh() &&
+                volume->getVolume() != nullptr && volume->getVolume()->isMeshAssetLoaded())
+            {
+                needsInitialGeom = true;
+            }
+        }
+        const bool isLoadedMeshAtLod0 =
+            volume->isMesh() &&
+            volume->getVolume() != nullptr &&
+            volume->getVolume()->isMeshAssetLoaded() &&
+            volume->getLOD() == 0 &&
+            cameraDistance <= 18.0f;
+        if (volume->getVolume() && (prioritizeRebuild || cameraDistance <= 18.0f || needsInitialGeom))
+        {
+            volume->updateLOD();
+        }
+        if (needsInitialGeom || missingFaceVb || isLoadedMeshAtLod0)
+        {
+            gPipeline.markRebuild(volDraw, LLDrawable::REBUILD_ALL);
+            // Round 10: Also dirty & enqueue the spatial group onto mGroupQ1 so
+            // LLVolumeGeometryManager::rebuildGeom() actually creates face VBOs on the next
+            // frame even when LLVOVolume::updateGeometry() sees mVolumeChanged == false.
+            volume->dirtySpatialGroup();
+            if (LLSpatialGroup* sg = volDraw->getSpatialGroup(); sg && !sg->isDead())
+            {
+                sg->setState(LLSpatialGroup::GEOM_DIRTY);
+                gPipeline.markRebuild(sg);
+            }
+        }
+    }
 }
 
 void showRigInfoTabExtents(LLVOAvatar *avatar, LLJointRiggingInfoTab& tab, S32& count_rigged, S32& count_box)
@@ -12054,11 +14611,15 @@ void LLVOAvatar::getAssociatedVolumes(std::vector<LLVOVolume*>& volumes)
     for (const auto& iter : mAttachmentPoints)
     {
         LLViewerJointAttachment* attachment = iter.second;
+        if (!attachment)
+        {
+            continue;
+        }
         // LLViewerJointAttachment::attachedobjs_vec_t::iterator attach_end = attachment->mAttachedObjects.end(); // <FS:Beq/> set but not used
 
         for (LLViewerObject* attached_object : attachment->mAttachedObjects)
         {
-            if (attached_object->isDead())
+            if (!attached_object || attached_object->isDead())
                 continue;
 
             if (attached_object->getPCode() == LL_PCODE_VOLUME)
@@ -12076,7 +14637,7 @@ void LLVOAvatar::getAssociatedVolumes(std::vector<LLVOVolume*>& volumes)
 
             for (LLViewerObject* childp : attached_object->getChildren())
             {
-                if (!childp->isDead() &&  childp->getPCode() == LL_PCODE_VOLUME)
+                if (childp && !childp->isDead() && childp->getPCode() == LL_PCODE_VOLUME)
                 {
                     volumes.push_back((LLVOVolume*)childp);
                 }
@@ -12178,16 +14739,50 @@ void LLVOAvatar::updateImpostors()
 {
     LLViewerCamera::sCurCameraID = LLViewerCamera::CAMERA_WORLD;
 
+    auto& d3d12_bridge = FiredodoRenderBridge::getInstance();
+    const bool throttle_d3d12_gl_impostors = d3d12_bridge.isD3D12SwapChainActive();
+    U32 updated_complete_impostors = 0;
+    U32 updated_incomplete_impostors = 0;
+
     for (LLCharacter* character : LLCharacter::sInstances)
     {
         LLVOAvatar* avatar = (LLVOAvatar*)character;
         if (!avatar->isDead()
             && avatar->isVisible()
-            && avatar->isImpostor()
-            && avatar->needsImpostorUpdate())
+            && avatar->isImpostor())
         {
-            avatar->calcMutedAVColor();
-            gPipeline.generateImpostor(avatar);
+            const bool continuous_native_update =
+                d3d12_bridge.nativeImpostorContinuousWantsUpdate(avatar->getID(), avatar);
+            if ((avatar->needsImpostorUpdate() || continuous_native_update)
+                // Retain exactly one diagnostic source until its native producer
+                // retires and the complete retry consumes it. Keep dirty state.
+                && !d3d12_bridge.holdNativeImpostorWorldPreparationGeneration(avatar->getID(), avatar)
+                && !d3d12_bridge.holdNativeImpostorGeometryCachedGeneration(avatar->getID(), avatar))
+            {
+                const bool impostor_already_complete = avatar->mImpostor.isComplete();
+                if (throttle_d3d12_gl_impostors && !continuous_native_update)
+                {
+                    if (impostor_already_complete &&
+                        (updated_complete_impostors >= 1 || updated_incomplete_impostors >= 1))
+                    {
+                        continue;
+                    }
+                    if (!impostor_already_complete && updated_incomplete_impostors >= 2)
+                    {
+                        continue;
+                    }
+                }
+                avatar->calcMutedAVColor();
+                gPipeline.generateImpostor(avatar);
+                if (impostor_already_complete)
+                {
+                    ++updated_complete_impostors;
+                }
+                else
+                {
+                    ++updated_incomplete_impostors;
+                }
+            }
         }
     }
 
@@ -12211,17 +14806,19 @@ bool LLVOAvatar::isImpostor()
         return false;
     }
     // </FS:minerjr> [FIRE-35735]
-    return (
-            // <FS:minerjr> [FIRE-35735] Imposter/Impostor Avatar Exclusions
-            // isVisuallyMuted() ||
-            is_visual_muted || // Save from calling isVisuallyMuted a second time
-            // </FS:minerjr> [FIRE-35735]
-            // <FS> FIRE-34340-2 RLV silhouettes must be impostored
-            isRlvSilhouette() ||
-            // </FS>
-            isTooSlowWithoutShadows() ||
-            (sLimitNonImpostors && (mUpdatePeriod > 1) )
-    );
+    // Muting, RLV and rendering-time limits are never bypassed by the native
+    // scene geometry route. Only the ordinary rank/period choice is overlaid.
+    if(is_visual_muted || isRlvSilhouette() || isTooSlowWithoutShadows()) return true;
+    extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+    if (firedodoIsNativeD3D12FullCutoverActive() &&
+        (isSelf() || !isFullyLoaded() || !firedodoIsAvatarD3D12Suppressed3D(getID())))
+    {
+        return false;
+    }
+    const bool rankImpostor = sLimitNonImpostors && isVisible() && !isCulled() && shouldImpostor() && mUpdatePeriod >= 32;
+    if(rankImpostor) if(auto* bridge=FiredodoRenderBridge::getExistingInstance())
+        if(bridge->nativeImpostorGeometryOverride(getID(),this)) return false;
+    return rankImpostor;
 // </FS:Beq>
 }
 
@@ -12339,8 +14936,64 @@ void LLVOAvatar::idleUpdateRenderComplexity()
         }
     }
 
+    const bool zero_gl_arc = firedodoIsNativeD3D12ZeroGlModeActive();
+    S32 arc_cur_att_count = -1;
+    F64 arc_now_sec = 0.0;
+    if (zero_gl_arc && !gHeadlessClient && !isSelf() && !isUIAvatar() && !isDead())
+    {
+        arc_cur_att_count = getAttachmentCount();
+        arc_now_sec = LLFrameTimer::getElapsedSeconds();
+        const auto skel_it = gFiredodoAvatarSkeletonCacheState.find(this);
+        if (skel_it != gFiredodoAvatarSkeletonCacheState.end())
+        {
+            const auto& skel_state = skel_it->second;
+            const bool att_count_unchanged = (skel_state.lastComplexityAttachmentCount == arc_cur_att_count);
+            if (att_count_unchanged &&
+                !skel_state.complexityExplicitDirty &&
+                mVisualComplexity > 0u &&
+                skel_state.lastRenderComplexitySec > 0.0 &&
+                (arc_now_sec - skel_state.lastRenderComplexitySec) < kFiredodoSettledComplexityMinIntervalSec)
+            {
+                return;
+            }
+        }
+    }
+
+    const bool budget_non_self_arc =
+        zero_gl_arc && !isSelf() && mVisualComplexityStale;
+    LLTimer arc_budget_timer;
+    if (budget_non_self_arc && !isDead())
+    {
+        syncFiredodoArcBudgetFrame();
+        const U32 maxArcCount = gHeadlessClient ? 32u : 12u;
+        const F32 maxArcSec = gHeadlessClient ? 0.0040f : 0.0012f;
+        if (gFiredodoArcNonSelfCountThisFrame >= maxArcCount ||
+            gFiredodoArcNonSelfTimeSecThisFrame >= maxArcSec)
+        {
+            gFiredodoAvatarSkeletonCacheState[this].arcDeferredByBudget = true;
+            return;
+        }
+        gFiredodoAvatarSkeletonCacheState[this].arcDeferredByBudget = false;
+    }
+
     // Render Complexity
     calculateUpdateRenderComplexity(); // Update mVisualComplexity if needed
+    if (!isSelf() && !isUIAvatar() && !isDead())
+    {
+        auto& skel_state = gFiredodoAvatarSkeletonCacheState[this];
+        skel_state.lastComplexityAttachmentCount =
+            (arc_cur_att_count >= 0) ? arc_cur_att_count : getAttachmentCount();
+        skel_state.lastRenderComplexityFrame = static_cast<U32>(LLFrameTimer::getFrameCount());
+        skel_state.lastRenderComplexitySec =
+            (arc_now_sec > 0.0) ? arc_now_sec : static_cast<F64>(LLFrameTimer::getElapsedSeconds());
+        skel_state.complexityExplicitDirty = false;
+    }
+
+    if (budget_non_self_arc)
+    {
+        ++gFiredodoArcNonSelfCountThisFrame;
+        gFiredodoArcNonSelfTimeSecThisFrame += arc_budget_timer.getElapsedTimeF32().value();
+    }
 
     bool autotune = LLPerfStats::tunables.userAutoTuneEnabled && !mIsControlAvatar && !isSelf();
     if (autotune && !isDead())
@@ -12482,6 +15135,36 @@ void LLVOAvatar::updateVisualComplexity()
     // Trigger cache recalculation on next idle update.
     // Will recalculate stale, missing data and control avatar.
     mVisualComplexityStale = true;
+    if (!isSelf() && firedodoIsNativeD3D12ZeroGlModeActive() && mIsBuilt)
+    {
+        if (!gHeadlessClient && !isUIAvatar() && mVisualComplexity > 0u)
+        {
+            const auto skel_it = gFiredodoAvatarSkeletonCacheState.find(this);
+            const S32 cur_att_count = getAttachmentCount();
+            const bool att_count_unchanged =
+                (skel_it != gFiredodoAvatarSkeletonCacheState.end()) &&
+                (skel_it->second.lastComplexityAttachmentCount == cur_att_count);
+            if (att_count_unchanged)
+            {
+                const bool is_suppressed_nonvis_or_distant =
+                    !isVisible() ||
+                    firedodoIsAvatarD3D12Suppressed3D(mID) ||
+                    firedodoIsAvatarD3D12SettledAnimatedProxy(mID) ||
+                    (firedodoAvatarMinCamOrSelfDistSq(*this) > (16.0f * 16.0f));
+                if (is_suppressed_nonvis_or_distant &&
+                    (LLFrameTimer::getElapsedSeconds() - skel_it->second.lastRenderComplexitySec) <
+                        kFiredodoSettledComplexityMinIntervalSec)
+                {
+                    return;
+                }
+            }
+        }
+        calcMutedAVColor();
+        if (getOverallAppearance() != mOverallAppearance)
+        {
+            updateOverallAppearance();
+        }
+    }
 }
 
 void LLVOAvatar::calculateAttachmentComplexity(LLViewerObject* attached_object,
@@ -12511,7 +15194,7 @@ void LLVOAvatar::calculateAttachmentComplexity(LLViewerObject* attached_object,
     );
 
     cache.last_update_time = LLFrameTimer::getTotalSeconds();
-    cache.needs_update = false;
+    cache.needs_update = firedodoAttachmentHasUnloadedMeshHeader(attached_object);
 }
 
 void LLVOAvatar::calculateBodyPartsComplexity(ComplexityComponent& cache)
@@ -12632,6 +15315,10 @@ void LLVOAvatar::markBodyPartsComplexityDirty()
 
     // Launch update process if not already scheduled
     mVisualComplexityStale = true;
+    if (!isSelf() && !isDead())
+    {
+        gFiredodoAvatarSkeletonCacheState[this].complexityExplicitDirty = true;
+    }
 }
 
 void LLVOAvatar::performPartialComplexityUpdate(const F32 max_attachment_complexity)
@@ -12812,8 +15499,47 @@ void LLVOAvatar::calculateUpdateRenderComplexity()
     processComplexityCostChange(hud_complexity_list, object_complexity_list, item_complexity, temp_item_complexity, body_parts_complexity);
     // </FS:Ansariel>
 
-    // Stop processing until something changes
-    mVisualComplexityStale = false;
+    bool any_pending_mesh_header = false;
+    for (const auto& kv : mComplexityCache)
+    {
+        if (kv.second.needs_update)
+        {
+            any_pending_mesh_header = true;
+            break;
+        }
+    }
+    if (!isSelf())
+    {
+        auto& state = gFiredodoAvatarSkeletonCacheState[this];
+        if (any_pending_mesh_header)
+        {
+            if (state.unloadedHeaderWaitStartSec <= 0.0)
+            {
+                state.unloadedHeaderWaitStartSec = LLFrameTimer::getTotalSeconds();
+            }
+            state.hasUnloadedMeshHeaderCost = true;
+            mVisualComplexityStale = true;
+        }
+        else
+        {
+            state.hasUnloadedMeshHeaderCost = false;
+            state.unloadedHeaderWaitStartSec = 0.0;
+            mVisualComplexityStale = false;
+        }
+    }
+    else
+    {
+        mVisualComplexityStale = any_pending_mesh_header;
+    }
+
+    if (!isSelf() && firedodoIsNativeD3D12ZeroGlModeActive())
+    {
+        calcMutedAVColor();
+        if (mIsBuilt && getOverallAppearance() != mOverallAppearance)
+        {
+            updateOverallAppearance();
+        }
+    }
 }
 
 U32 LLVOAvatar::calculateBodyPartsComplexity()
@@ -13055,6 +15781,11 @@ void LLVOAvatar::setVisualMuteSettings(VisualMuteSettings set)
     mVisuallyMuteSetting = set;
     mNeedsImpostorUpdate = true;
     mLastImpostorUpdateReason = 7;
+    calcMutedAVColor();
+    if (mIsBuilt && firedodoIsNativeD3D12ZeroGlModeActive() && getOverallAppearance() != mOverallAppearance)
+    {
+        updateOverallAppearance();
+    }
 
     // <FS:Ansariel> [FS Persisted Avatar Render Settings]
     //LLRenderMuteList::getInstance()->saveVisualMuteSetting(getID(), S32(set));
@@ -13087,6 +15818,16 @@ void LLVOAvatar::setOverallAppearanceNormal()
     mJellyAnims.clear();
 
     processAnimationStateChanges();
+
+    if (mIsBuilt && mRoot && firedodoIsNativeD3D12ZeroGlModeActive())
+    {
+        const bool was_sit_ground = isMotionActive(ANIM_AGENT_SIT_GROUND_CONSTRAINED);
+        LLVector3 xy_vel = getVelocity();
+        xy_vel.mV[VZ] = 0.0f;
+        updateRootPositionAndRotation(gAgent, xy_vel.length(), was_sit_ground);
+        mRoot->updateWorldMatrixChildren();
+        noteAvatarSkeletonUpdated(this);
+    }
 }
 
 void LLVOAvatar::setOverallAppearanceJellyDoll()
@@ -13114,6 +15855,15 @@ void LLVOAvatar::setOverallAppearanceJellyDoll()
     resetSkeleton(false);
     getJoint("mPelvis")->setPosition(pelvis_pos);
 
+    if (mIsBuilt && mRoot && firedodoIsNativeD3D12ZeroGlModeActive())
+    {
+        const bool was_sit_ground = isMotionActive(ANIM_AGENT_SIT_GROUND_CONSTRAINED);
+        LLVector3 xy_vel = getVelocity();
+        xy_vel.mV[VZ] = 0.0f;
+        updateRootPositionAndRotation(gAgent, xy_vel.length(), was_sit_ground);
+        mRoot->updateWorldMatrixChildren();
+        noteAvatarSkeletonUpdated(this);
+    }
 }
 
 void LLVOAvatar::setOverallAppearanceInvisible()
@@ -13125,6 +15875,7 @@ void LLVOAvatar::updateOverallAppearance()
     AvatarOverallAppearance new_overall = getOverallAppearance();
     if (new_overall != mOverallAppearance)
     {
+        mOverallAppearance = new_overall;
         switch (new_overall)
         {
             case AOA_NORMAL:
@@ -13137,13 +15888,18 @@ void LLVOAvatar::updateOverallAppearance()
                 setOverallAppearanceInvisible();
                 break;
         }
-        mOverallAppearance = new_overall;
         if (!isSelf())
         {
             mNeedsImpostorUpdate = true;
             mLastImpostorUpdateReason = 8;
+            calcMutedAVColor();
         }
         updateMeshVisibility();
+    }
+    else if (!isSelf() && firedodoIsNativeD3D12ZeroGlModeActive() &&
+             (mOverallAppearance != AOA_NORMAL || mMutedAVColor != LLColor4::white))
+    {
+        calcMutedAVColor();
     }
 
     // This needs to be done even if overall appearance has not
@@ -13398,16 +16154,30 @@ bool LLVOAvatar::isTextureVisible(LLAvatarAppearanceDefines::ETextureIndex type,
 
 void LLVOAvatar::placeProfileQuery()
 {
+#if !LL_WINDOWS
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    if (firedodoIsNativeD3D12ZeroGlModeActive())
+    {
+        return;
+    }
     if (mGPUTimerQuery == 0)
     {
         glGenQueries(1, &mGPUTimerQuery);
     }
 
     glBeginQuery(GL_TIME_ELAPSED, mGPUTimerQuery);
+#endif
 }
 
 void LLVOAvatar::readProfileQuery(S32 retries)
 {
+#if !LL_WINDOWS
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    if (firedodoIsNativeD3D12ZeroGlModeActive())
+    {
+        mGPUProfilePending = false;
+        return;
+    }
     if (!mGPUProfilePending)
     {
         glEndQuery(GL_TIME_ELAPSED);
@@ -13447,6 +16217,10 @@ void LLVOAvatar::readProfileQuery(S32 retries)
             }
         });
     }
+#else
+    (void)retries;
+    mGPUProfilePending = false;
+#endif
 }
 
 
@@ -13597,3 +16371,68 @@ void LLVOAvatar::setIsUsingServerBakes(bool newval)
     appearance_version_param->setWeight(newval ? 1.0f : 0.0f, false);
 }
 // </FS:Ansariel> [Legacy Bake]
+
+bool firedodoAvatarIdlePrePass(
+    LLVOAvatar* avatar,
+    LLAgent& agent,
+    F64 time,
+    U32& outWorkFlags,
+    F32& outCachedMinDistSq,
+    S32& outCachedAttCount)
+{
+    outWorkFlags = 0u;
+    outCachedMinDistSq = -1.0f;
+    outCachedAttCount = -1;
+    if (!avatar || avatar->isSelf() || avatar->isDead())
+    {
+        return false;
+    }
+
+    FiredodoAvatarPhaseContext ctx{};
+    ctx.phase = FiredodoAvatarIdlePhase::PrePass;
+    FiredodoAvatarPhaseResetGuard guard(ctx);
+    avatar->idleUpdate(agent, time);
+    if (!tFiredodoAvatarPhaseCtx.queuedForWorker)
+    {
+        return false;
+    }
+    outWorkFlags = tFiredodoAvatarPhaseCtx.workFlags;
+    outCachedMinDistSq = tFiredodoAvatarPhaseCtx.cachedMinDistSq;
+    outCachedAttCount = tFiredodoAvatarPhaseCtx.cachedAttCount;
+    return true;
+}
+
+void firedodoAvatarAnimWorkerPass(LLVOAvatar* avatar, LLAgent& agent, U32 workFlags)
+{
+    if (!avatar || avatar->isSelf() || avatar->isDead())
+    {
+        return;
+    }
+
+    FiredodoAvatarPhaseContext ctx{};
+    ctx.phase = FiredodoAvatarIdlePhase::WorkerPass;
+    ctx.workFlags = workFlags;
+    FiredodoAvatarPhaseResetGuard guard(ctx);
+    (void)avatar->updateCharacter(agent);
+}
+
+void firedodoAvatarIdlePostPass(
+    LLVOAvatar* avatar,
+    LLAgent& agent,
+    U32 workFlags,
+    F32 cachedMinDistSq,
+    S32 cachedAttCount)
+{
+    if (!avatar || avatar->isSelf() || avatar->isDead())
+    {
+        return;
+    }
+
+    FiredodoAvatarPhaseContext ctx{};
+    ctx.phase = FiredodoAvatarIdlePhase::PostPass;
+    ctx.workFlags = workFlags;
+    ctx.cachedMinDistSq = cachedMinDistSq;
+    ctx.cachedAttCount = cachedAttCount;
+    FiredodoAvatarPhaseResetGuard guard(ctx);
+    avatar->idleUpdate(agent, 0.0);
+}

@@ -46,6 +46,7 @@
 #include "llmaterial.h"
 #include "lluicolor.h"
 
+#include <cstdint>
 #include <deque>
 #include <boost/iterator/filter_iterator.hpp>
 #include <boost/signals2.hpp>
@@ -55,6 +56,7 @@ class LLViewerTexture;
 class LLColor4;
 class LLVector3;
 class LLSelectNode;
+struct FiredodoD3D12SelectionVertex;
 
 const U8 UPD_NONE           = 0x00;
 const U8 UPD_POSITION       = 0x01;
@@ -696,6 +698,8 @@ public:
 
     void updateSilhouettes();
     void renderSilhouettes(bool for_hud);
+    std::uint64_t collectNativeD3D12WorldSelection(const LLVector3& cameraOrigin,
+        std::vector<FiredodoD3D12SelectionVertex>& vertices) const;
     void enableSilhouette(bool enable) { mRenderSilhouettes = enable; }
 
     // <FS:KC> show/hide build highlight
@@ -924,6 +928,7 @@ private:
     void convertTransient(); // converts temporarily selected objects to full-fledged selections
     ESelectType getSelectTypeForObject(LLViewerObject* object);
     void addAsFamily(std::vector<LLViewerObject*>& objects, bool add_to_end = false);
+    bool shouldRenderSelectionSilhouettes() const;
     void generateSilhouette(LLSelectNode *nodep, const LLVector3& view_point);
     void updateSelectionSilhouette(LLObjectSelectionHandle object_handle, S32& num_sils_genned, std::vector<LLViewerObject*>& changed_objects);
     // Send one message to each region containing an object on selection list.

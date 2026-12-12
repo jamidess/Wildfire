@@ -27,6 +27,7 @@
 #include "llviewerprecompiledheaders.h"
 
 #include "llviewermedia.h"
+#include "llthread.h"
 
 #include "llagent.h"
 #include "llagentcamera.h"
@@ -51,6 +52,7 @@
 #include "llavataractions.h"
 #include "llparcel.h"
 #include "llpluginclassmedia.h"
+#include "llrender.h"
 #include "llurldispatcher.h"
 #include "lluuid.h"
 #include "llversioninfo.h"
@@ -73,6 +75,18 @@
 #include "llwindow.h"
 #include "llvieweraudio.h"
 #include "llcorehttputil.h"
+#include "firedodo_render_bridge.h"
+#include "firedodo_d3d12_login_media.h"
+
+#if LL_WINDOWS
+#include "firedodo_cef_frame_publication.h"
+#include "firedodo_native_media_paint.h"
+#include "llglheaders.h"
+#include <cstdlib>
+extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+extern void firedodoInvalidateD3D12WorldMedia(U64 owner, U32 epoch) noexcept;
+#endif
 
 #include "llfloaterwebcontent.h"    // for handling window close requests and geometry change requests in media browser windows.
 
@@ -80,6 +94,24 @@
 #include <boost/signals2.hpp>
 
 extern bool gCubeSnapshot;
+
+#if LL_WINDOWS
+namespace
+{
+    LLViewerMediaImpl* sFiredodoWorldMediaOwner = nullptr;
+    thread_local firedodo_native_media::PaintProbe* sNativeMediaPaintProbe = nullptr;
+
+    bool matchesFiredodoWorldMediaUrl(const std::string& mediaEntryUrl)
+    {
+        if (!firedodo_cef_frame_publication::enabled()) return false;
+        static const std::string url = [] {
+            const char* value = std::getenv("FIREDODO_D3D12_WORLD_MEDIA_URL");
+            return value ? std::string(value) : std::string();
+        }();
+        return !url.empty() && mediaEntryUrl == url;
+    }
+}
+#endif
 
 // *TODO: Consider enabling mipmaps (they have been disabled for a long time). Likely has a significant performance impact for tiled/high texture repeat media. Mip generation in a shader may also be an option if necessary.
 constexpr bool USE_MIPMAPS = false;
@@ -680,11 +712,43 @@ void LLViewerMedia::updateMedia(void *dummy_arg)
     // removing it for now.
     //createSpareBrowserMediaSource();
 
-    mAnyMediaShowing = false;
-    mAnyMediaPlaying = false;
+    static F64 sLastFullMediaPrioritySec = -1.0;
+    static std::size_t sLastMediaImplCount = 0u;
+    const F64 nowMediaSec = LLFrameTimer::getElapsedSeconds();
+    const std::size_t curMediaImplCount = sViewerMediaImplList.size();
+    const bool runFullMediaInterestAndSort =
+        (sLastFullMediaPrioritySec < 0.0) ||
+        (curMediaImplCount != sLastMediaImplCount) ||
+        (nowMediaSec < sLastFullMediaPrioritySec) ||
+        ((nowMediaSec - sLastFullMediaPrioritySec) >= 0.066);
 
     impl_list::iterator iter = sViewerMediaImplList.begin();
     impl_list::iterator end = sViewerMediaImplList.end();
+
+    if (!runFullMediaInterestAndSort)
+    {
+        LL_PROFILE_ZONE_NAMED_CATEGORY_MEDIA("media update active");
+        for (; iter != end;)
+        {
+            LLViewerMediaImpl* pimpl = *iter++;
+            if (pimpl->hasFocus() || pimpl->getUsedInUI() || pimpl->hasMedia())
+            {
+                pimpl->update();
+            }
+        }
+        if (mSpareBrowserMediaSource)
+        {
+            LL_PROFILE_ZONE_NAMED_CATEGORY_MEDIA("media spare idle");
+            mSpareBrowserMediaSource->idle();
+        }
+        return;
+    }
+
+    sLastFullMediaPrioritySec = nowMediaSec;
+    sLastMediaImplCount = curMediaImplCount;
+
+    mAnyMediaShowing = false;
+    mAnyMediaPlaying = false;
 
     {
         LL_PROFILE_ZONE_NAMED_CATEGORY_MEDIA("media update interest"); //LL_RECORD_BLOCK_TIME(FTM_MEDIA_UPDATE_INTEREST);
@@ -1765,6 +1829,14 @@ void LLViewerMediaImpl::createMediaSource()
 void LLViewerMediaImpl::destroyMediaSource()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_MEDIA;
+#if LL_WINDOWS
+    if (sFiredodoWorldMediaOwner == this) sFiredodoWorldMediaOwner = nullptr;
+    if (mMediaSource)
+    {
+        mMediaSource->updateNativeWorldFrameBinding(false);
+    }
+    resetNativeWorldFrame();
+#endif
     mNeedsNewTexture = true;
 
     // Tell the viewer media texture it's no longer active
@@ -1991,6 +2063,15 @@ bool LLViewerMediaImpl::initializePlugin(const std::string& media_type)
 
         mMediaSource.reset(media_source);
         mMediaSource->setDeleteOK(false) ;
+#if LL_WINDOWS
+        if (!sFiredodoWorldMediaOwner && mTextureId.notNull() && !getUsedInUI() && !isParcelMedia() &&
+            !isAttachedToHUD() && matchesFiredodoWorldMediaUrl(mMediaEntryURL) &&
+            LLMIMETypes::implType(mMimeType) == "media_plugin_cef")
+        {
+            sFiredodoWorldMediaOwner = this;
+            mMediaSource->prepareNativeWorldFrameSeed();
+        }
+#endif
         updateVolume();
 
         return true;
@@ -2951,6 +3032,85 @@ static LLTrace::BlockTimerStatHandle FTM_MEDIA_GET_DATA("Get Data");
 static LLTrace::BlockTimerStatHandle FTM_MEDIA_SET_SUBIMAGE("Set Subimage");
 
 
+#if LL_WINDOWS
+bool LLViewerMediaImpl::hasNativeWorldFrameDemand() const
+{
+    return mVisible && !mSuspendUpdates && !mLoginMediaGlOnDemand &&
+        !getUsedInUI() && !isParcelMedia() && !mObjectList.empty() && !isAttachedToHUD() &&
+        mPriority >= LLPluginClassMedia::PRIORITY_LOW && mInterest > 0.0 &&
+        firedodoIsNativeD3D12FullCutoverActive();
+}
+
+void LLViewerMediaImpl::resetNativeWorldFrame()
+{
+    if (mNativeWorldFrame)
+    {
+        firedodoInvalidateD3D12WorldMedia(mNativeWorldFrameResource, mNativeWorldFrame->epoch);
+        std::vector<U8>().swap(mNativeWorldFrame->bgra);
+    }
+    mNativeWorldFrame.reset();
+    mNativeWorldFrameResource = 0u;
+}
+
+LLUUID firedodoSelectedD3D12WorldMedia() noexcept
+{
+    return sFiredodoWorldMediaOwner ? sFiredodoWorldMediaOwner->getMediaTextureID() : LLUUID::null;
+}
+
+void LLViewerMediaImpl::updateNativeWorldFrame()
+{
+    if (sFiredodoWorldMediaOwner != this)
+    {
+        if (mNativeWorldFrame || mNativeWorldFrameResource)
+        {
+            if (mMediaSource) mMediaSource->updateNativeWorldFrameBinding(false);
+            resetNativeWorldFrame();
+        }
+        return;
+    }
+
+    auto& source = *mMediaSource;
+    U64 resource = 0u;
+    if (hasNativeWorldFrameDemand() && source.textureValid() &&
+        source.getTextureDepth() == 4 && source.getTextureFormatInternal() == GL_RGB &&
+        source.getTextureFormatPrimary() == GL_BGRA && source.getTextureFormatType() == GL_UNSIGNED_BYTE &&
+        !source.getTextureFormatSwapBytes() && source.getTextureCoordsOpenGL() &&
+        source.getWidth() == source.getBitsWidth() && source.getWidth() == source.getTextureWidth() &&
+        source.getHeight() == source.getBitsHeight() && source.getHeight() == source.getTextureHeight())
+    {
+        if (auto* texture = LLViewerTextureManager::findMediaTexture(mTextureId); texture && texture->isPlaying())
+            resource = texture->getNativeCopyTextureResource();
+    }
+
+    if (mNativeWorldFrameResource && resource != mNativeWorldFrameResource)
+        source.updateNativeWorldFrameBinding(false);
+    source.updateNativeWorldFrameBinding(resource != 0u);
+    const U32 epoch = source.nativeWorldFrameEpoch();
+    if (mNativeWorldFrame && (mNativeWorldFrame->epoch != epoch || resource != mNativeWorldFrameResource))
+        resetNativeWorldFrame();
+    if (!resource || !epoch)
+    {
+        if (mNativeWorldFrame || mNativeWorldFrameResource)
+            resetNativeWorldFrame();
+        return;
+    }
+
+    if (auto frame = source.takeNativeWorldFrame(); frame && frame->epoch == epoch)
+    {
+        mNativeWorldFrameResource = resource;
+        mNativeWorldFrame = std::move(frame);
+    }
+}
+
+const LLPluginClassMedia::NativeWorldFrame* LLViewerMediaImpl::getNativeWorldFrame(U64 resource) const
+{
+    // The scene must copy this view on the main thread before staging a GPU upload.
+    return mNativeWorldFrame && resource && resource == mNativeWorldFrameResource && mMediaSource &&
+        hasNativeWorldFrameDemand() && mMediaSource->nativeWorldFrameEpoch() == mNativeWorldFrame->epoch
+        ? &*mNativeWorldFrame : nullptr;
+}
+#endif
+
 void LLViewerMediaImpl::update()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_MEDIA; //LL_RECORD_BLOCK_TIME(FTM_MEDIA_DO_UPDATE);
@@ -3019,6 +3179,10 @@ void LLViewerMediaImpl::update()
         return;
     }
 
+#if LL_WINDOWS
+    updateNativeWorldFrame();
+#endif
+
     if(!mMediaSource->textureValid())
     {
         return;
@@ -3029,6 +3193,9 @@ void LLViewerMediaImpl::update()
         return;
     }
 
+    // The login control decides whether GL needs this paint at its draw point.
+    // Leave the dirty rectangle intact until a GL draw actually needs it.
+    if (mLoginMediaGlOnDemand) return;
 
     LLViewerMediaTexture* media_tex;
     U8* data;
@@ -3074,7 +3241,8 @@ void LLViewerMediaImpl::update()
     }
 }
 
-bool LLViewerMediaImpl::preMediaTexUpdate(LLViewerMediaTexture*& media_tex, U8*& data, S32& data_width, S32& data_height, S32& x_pos, S32& y_pos, S32& width, S32& height)
+bool LLViewerMediaImpl::preMediaTexUpdate(LLViewerMediaTexture*& media_tex, U8*& data, S32& data_width, S32& data_height,
+    S32& x_pos, S32& y_pos, S32& width, S32& height, bool restoreCurrentFrame)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_MEDIA;
 
@@ -3094,8 +3262,10 @@ bool LLViewerMediaImpl::preMediaTexUpdate(LLViewerMediaTexture*& media_tex, U8*&
             // Since we're updating this texture, we know it's playing.  Tell the texture to do its replacement magic so it gets rendered.
             media_tex->setPlaying(true);
 
-            if (mMediaSource->getDirty(&dirty_rect))
+            if (mMediaSource->getDirty(&dirty_rect) || restoreCurrentFrame)
             {
+                if (restoreCurrentFrame)
+                    dirty_rect.set(0, mMediaSource->getHeight(), mMediaSource->getWidth(), 0);
                 // Constrain the dirty rect to be inside the texture
                 x_pos = llmax(dirty_rect.mLeft, 0);
                 y_pos = llmax(dirty_rect.mBottom, 0);
@@ -3115,7 +3285,7 @@ bool LLViewerMediaImpl::preMediaTexUpdate(LLViewerMediaTexture*& media_tex, U8*&
                     }
                 }
 
-                mMediaSource->resetDirty();
+                if (!mLoginMediaGlOnDemand) mMediaSource->resetDirty();
             }
         }
     }
@@ -3123,14 +3293,87 @@ bool LLViewerMediaImpl::preMediaTexUpdate(LLViewerMediaTexture*& media_tex, U8*&
     return retval;
 }
 
+#if LL_WINDOWS
+firedodo_native_media::PaintProbe* firedodo_native_media::exchangePaintProbeForTest(PaintProbe* probe) noexcept
+{
+    auto* previous = sNativeMediaPaintProbe;
+    sNativeMediaPaintProbe = probe;
+    return previous;
+}
+#endif
+
 //////////////////////////////////////////////////////////////////////////////////////////
-void LLViewerMediaImpl::doMediaTexUpdate(LLViewerMediaTexture* media_tex, U8* data, S32 data_width, S32 data_height, S32 x_pos, S32 y_pos, S32 width, S32 height, bool sync)
+bool LLViewerMediaImpl::doMediaTexUpdate(LLViewerMediaTexture* media_tex, U8* data, S32 data_width, S32 data_height, S32 x_pos, S32 y_pos, S32 width, S32 height, bool sync)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_MEDIA;
     LLCoros::LockType lock(mLock); // don't allow media source tear-down during update
 
+#if LL_WINDOWS
+    const bool nativeSyncPaint = firedodoIsNativeD3D12ZeroGlModeActive() && !sync && media_tex;
+    LLImageGL* gl_tex = nativeSyncPaint ? media_tex->getGLTexture() : nullptr;
+    const LLGLuint existing_tex = gl_tex ? gl_tex->getTexName() : 0;
+    const bool inPlace = existing_tex != 0 &&
+        gl_tex->getWidth() == media_tex->getWidth() && gl_tex->getHeight() == media_tex->getHeight();
+    auto* probe = sNativeMediaPaintProbe && sNativeMediaPaintProbe->target == media_tex
+        ? sNativeMediaPaintProbe : nullptr;
+    const U64 worldKey = inPlace && on_main_thread() ? media_tex->getNativeCopyTextureResource() : 0u;
+    const auto previousWorldPaint = worldKey ? firedodo_native_media::readResidentWorldPaint(*gl_tex, worldKey)
+                                             : firedodo_native_media::ResidentWorldPaintRead{};
+    if (inPlace && (!probe || !probe->forceLegacy))
+    {
+        using namespace firedodo_native_media;
+        const auto staged = stagePaint(*gl_tex, {data, data_width, data_height, x_pos, y_pos, width, height});
+        if (staged != StagedPaint::Unsupported)
+        {
+            if (probe)
+            {
+                if (staged == StagedPaint::FullImage) ++probe->nativeFullImages;
+                else ++probe->nativeSubImages;
+            }
+            if (previousWorldPaint.revision)
+                queueResidentWorldPaint(*gl_tex, worldKey, previousWorldPaint);
+            return true;
+        }
+    }
+#endif
+
     // wrap "data" in an LLImageRaw but do NOT make a copy
     LLPointer<LLImageRaw> raw = new LLImageRaw(data, media_tex->getWidth(), media_tex->getHeight(), media_tex->getComponents(), true);
+
+#if LL_WINDOWS
+    if (probe) ++probe->rawWrappers;
+    if (nativeSyncPaint)
+    {
+        if (inPlace)
+        {
+            if (probe) ++probe->legacyInPlace;
+            const bool uploaded_in_place =
+                media_tex->setSubImage(data, data_width, data_height, x_pos, y_pos, width, height, existing_tex);
+            raw->releaseData();
+            if (uploaded_in_place && previousWorldPaint.revision)
+                firedodo_native_media::queueResidentWorldPaint(*gl_tex, worldKey, previousWorldPaint);
+            return uploaded_in_place;
+        }
+
+        if (probe) ++probe->legacyCreates;
+        LLGLuint tex_name = 0;
+        if (!media_tex->createGLTexture(0, raw, 0, true, LLGLTexture::OTHER, true, &tex_name))
+        {
+            LL_WARNS("Media") << "Failed to create media texture" << LL_ENDL;
+        }
+        const S32 tex_w = media_tex->getWidth();
+        const S32 tex_h = media_tex->getHeight();
+        const bool can_upload_full = (data_width >= tex_w && data_height >= tex_h && tex_w > 0 && tex_h > 0);
+        const S32 up_x = can_upload_full ? 0 : x_pos;
+        const S32 up_y = can_upload_full ? 0 : y_pos;
+        const S32 up_w = can_upload_full ? tex_w : width;
+        const S32 up_h = can_upload_full ? tex_h : height;
+        const bool uploaded_fresh = media_tex->setSubImage(data, data_width, data_height, up_x, up_y, up_w, up_h, tex_name);
+        media_tex->getGLTexture()->syncTexName(tex_name);
+        raw->releaseData();
+        return uploaded_fresh;
+    }
+#endif
 
     // *NOTE: Recreating the GL texture each media update may seem wasteful
     // (note the texture creation in preMediaTexUpdate), however, it apparently
@@ -3145,7 +3388,7 @@ void LLViewerMediaImpl::doMediaTexUpdate(LLViewerMediaTexture* media_tex, U8* da
     }
 
     // copy just the subimage covered by the image raw to GL
-    media_tex->setSubImage(data, data_width, data_height, x_pos, y_pos, width, height, tex_name);
+    const bool uploaded = media_tex->setSubImage(data, data_width, data_height, x_pos, y_pos, width, height, tex_name);
 
     if (sync)
     {
@@ -3159,6 +3402,54 @@ void LLViewerMediaImpl::doMediaTexUpdate(LLViewerMediaTexture* media_tex, U8* da
     // release the data pointer before freeing raw so LLImageRaw destructor doesn't
     // free memory at data pointer
     raw->releaseData();
+    return uploaded;
+}
+
+LLViewerMediaTexture* LLViewerMediaImpl::prepareLoginMediaGlTexture(LLViewerMediaTexture* existing)
+{
+    if (!mLoginMediaGlOnDemand || !mMediaSource || !mMediaSource->textureValid() ||
+        mSuspendUpdates || !mVisible || mTextureUpdatePending) return existing;
+
+    const bool missingTexture = !existing || !existing->isGLTextureCreated();
+    const bool sameSize = mTextureUsedWidth == mMediaSource->getWidth() && mTextureUsedHeight == mMediaSource->getHeight();
+    if (!missingTexture && !mNeedsNewTexture && sameSize && !mMediaSource->getDirty(nullptr)) return existing;
+
+    // A previously displayed frame can outlive the GL texture, for example when
+    // the control was hidden and the cached texture expired.
+    const bool restoreCurrentFrame = missingTexture && !mNeedsNewTexture && sameSize &&
+        (mLoginMediaGlUploads != 0u || mLoginMediaNativeDraws != 0u);
+    LLViewerMediaTexture* texture = nullptr;
+    U8* data = nullptr;
+    S32 dataWidth, dataHeight, x, y, width, height;
+    gGL.flush();
+    if (preMediaTexUpdate(texture, data, dataWidth, dataHeight, x, y, width, height, restoreCurrentFrame))
+    {
+        if (doMediaTexUpdate(texture, data, dataWidth, dataHeight, x, y, width, height, false))
+        {
+            mMediaSource->resetDirty();
+            ++mLoginMediaGlUploads;
+        }
+        else if (restoreCurrentFrame)
+        {
+            // The placeholder would otherwise hide the missing static frame.
+            texture->destroyGLTexture();
+        }
+    }
+    return texture && texture->isGLTextureCreated() ? texture : nullptr;
+}
+
+void LLViewerMediaImpl::recordLoginMediaDraw(bool native)
+{
+    const U64 draws = native ? ++mLoginMediaNativeDraws : ++mLoginMediaLegacyDraws;
+    const bool changed = mLoginMediaLastDrawNative != native;
+    mLoginMediaLastDrawNative = native;
+    if (draws == 1u || (draws % 300u) == 0u || (changed && firedodo_d3d12_login_media::captureEnabled()))
+    {
+        LL_INFOS("Firedodo") << "D3D12LoginMediaGlRoute mode=" << (native ? "native" : "legacy")
+            << " frame=" << LLFrameTimer::getFrameCount()
+            << " nativeDraws=" << mLoginMediaNativeDraws << " legacyDraws=" << mLoginMediaLegacyDraws
+            << " glUploads=" << mLoginMediaGlUploads << LL_ENDL;
+    }
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -3188,6 +3479,7 @@ LLViewerMediaTexture* LLViewerMediaImpl::updateMediaImage()
     LLViewerMediaTexture* media_tex = LLViewerTextureManager::getMediaTexture( mTextureId, USE_MIPMAPS );
 
     if ( mNeedsNewTexture
+        || (mLoginMediaGlOnDemand && !media_tex->isGLTextureCreated())
         || (media_tex->getWidth() != mMediaSource->getTextureWidth())
         || (media_tex->getHeight() != mMediaSource->getTextureHeight())
         || (mTextureUsedWidth != mMediaSource->getWidth())
@@ -4094,6 +4386,14 @@ void LLViewerMediaImpl::setTextureID(LLUUID id)
 {
     if(id != mTextureId)
     {
+#if LL_WINDOWS
+        if (sFiredodoWorldMediaOwner == this)
+        {
+            sFiredodoWorldMediaOwner = nullptr;
+            if (mMediaSource) mMediaSource->updateNativeWorldFrameBinding(false);
+        }
+        resetNativeWorldFrame();
+#endif
         if(mTextureId.notNull())
         {
             // Remove this item's entry from the map

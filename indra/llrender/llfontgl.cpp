@@ -27,6 +27,7 @@
 #include "linden_common.h"
 
 #include "llfontgl.h"
+#include "llrendertargettelemetry.h"
 
 // Linden library includes
 #include "llfasttimer.h"
@@ -44,6 +45,9 @@
 
 // Third party library includes
 #include <boost/tokenizer.hpp>
+#include <cmath>
+#include <cstdint>
+#include <new>
 
 #if LL_WINDOWS
 #include <Shlobj.h>
@@ -156,6 +160,60 @@ S32 LLFontGL::render(const LLWString &wstr, S32 begin_offset, const LLRectf& rec
 S32 LLFontGL::render(const LLWString &wstr, S32 begin_offset, F32 x, F32 y, const LLColor4 &color, HAlign halign, VAlign valign, U8 style,
                      ShadowType shadow, S32 max_chars, S32 max_pixels, F32* right_x, bool use_ellipses, bool use_color) const
 {
+    return renderInternal(wstr, begin_offset, x, y, color, halign, valign, style, shadow,
+                          max_chars, max_pixels, right_x, use_ellipses, use_color, nullptr);
+}
+
+S32 LLFontGL::appendCachedGlyphs(const LLWString& text, S32 begin_offset, F32 x, F32 y,
+                                 const LLColor4& color, HAlign halign, VAlign valign, U8 style,
+                                 ShadowType shadow, S32 max_chars, S32 max_pixels, F32* right_x,
+                                 bool use_ellipses, bool use_color, CachedGlyphGeometry& geometry) const
+{
+    if (begin_offset < 0 || static_cast<std::size_t>(begin_offset) > text.size() ||
+        text.size() > static_cast<std::size_t>(S32_MAX) || max_chars < -1 || max_pixels < 0 ||
+        !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(sScaleX) || !std::isfinite(sScaleY) ||
+        sScaleX <= 0.f || sScaleY <= 0.f ||
+        (max_pixels != S32_MAX && static_cast<F32>(max_pixels) * sScaleX >= static_cast<F32>(S32_MAX)))
+    {
+        return -1;
+    }
+
+    const auto firstVertex = geometry.vertices.size();
+    const auto firstBatch = geometry.batches.size();
+    F32 right = 0.f;
+    S32 chars = -1;
+    try
+    {
+        chars = renderInternal(text, begin_offset, x, y, color, halign, valign, style, shadow,
+            max_chars, max_pixels, right_x ? &right : nullptr, use_ellipses, use_color, &geometry);
+    }
+    catch (const std::bad_alloc&)
+    {
+        // An incomplete run must never be handed to a painter.
+    }
+    if (chars < 0)
+    {
+        geometry.vertices.resize(firstVertex);
+        geometry.batches.resize(firstBatch);
+        return -1;
+    }
+    if (right_x && sDisplayFont && !text.empty()) *right_x = right;
+    return chars;
+}
+
+bool LLFontGL::appendCachedDebugText(const std::string& text, F32 x, F32 y, const LLColor4& color,
+                                    CachedGlyphGeometry& geometry) const
+{
+    return appendCachedGlyphs(utf8str_to_wstring(text), 0, x, y, color, LEFT, TOP, NORMAL, NO_SHADOW,
+        S32_MAX, S32_MAX, nullptr, false, true, geometry) >= 0;
+}
+
+S32 LLFontGL::renderInternal(const LLWString& wstr, S32 begin_offset, F32 x, F32 y, const LLColor4& color,
+                             HAlign halign, VAlign valign, U8 style, ShadowType shadow, S32 max_chars,
+                             S32 max_pixels, F32* right_x, bool use_ellipses, bool use_color,
+                             CachedGlyphGeometry* capture) const
+{
+    llrt_telemetry::Scope fontCPU(llrt_telemetry::Stage::FontCore);
     LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
 
     if(!sDisplayFont) //do not display texts
@@ -168,13 +226,22 @@ S32 LLFontGL::render(const LLWString &wstr, S32 begin_offset, F32 x, F32 y, cons
         return 0;
     }
 
-    gGL.getTexUnit(0)->enable(LLTexUnit::TT_TEXTURE);
+    if (!capture)
+    {
+        gGL.getTexUnit(0)->enable(LLTexUnit::TT_TEXTURE);
+    }
 
     S32 scaled_max_pixels = max_pixels == S32_MAX ? S32_MAX : llceil((F32)max_pixels * sScaleX);
 
     // determine which style flags need to be added programmatically by stripping off the
     // style bits that are drawn by the underlying Freetype font
     U8 style_to_add = (style | mFontDescriptor.getStyle()) & ~mFontFreetype->getStyle();
+
+    // Underlines are separate untextured lines and are outside the glyph packet.
+    if (capture && (style_to_add & UNDERLINE))
+    {
+        return -1;
+    }
 
     F32 drop_shadow_strength = 0.f;
     if (shadow != NO_SHADOW)
@@ -188,15 +255,20 @@ S32 LLFontGL::render(const LLWString &wstr, S32 begin_offset, F32 x, F32 y, cons
         }
     }
 
-    gGL.pushUIMatrix();
-
-    gGL.loadUIIdentity();
+    if (!capture)
+    {
+        gGL.pushUIMatrix();
+        gGL.loadUIIdentity();
+    }
 
     LLVector2 origin(floorf(sCurOrigin.mX*sScaleX), floorf(sCurOrigin.mY*sScaleY));
 
     // Depth translation, so that floating text appears 'in-world'
     // and is correctly occluded.
-    gGL.translatef(0.f,0.f,sCurDepth);
+    if (!capture)
+    {
+        gGL.translatef(0.f,0.f,sCurDepth);
+    }
 
     S32 chars_drawn = 0;
     S32 i;
@@ -214,7 +286,10 @@ S32 LLFontGL::render(const LLWString &wstr, S32 begin_offset, F32 x, F32 y, cons
     F32 cur_x, cur_y, cur_render_x, cur_render_y;
 
     // Not guaranteed to be set correctly
-    gGL.setSceneBlendType(LLRender::BT_ALPHA);
+    if (!capture)
+    {
+        gGL.setSceneBlendType(LLRender::BT_ALPHA);
+    }
 
     cur_x = ((F32)x * sScaleX) + origin.mV[VX];
     cur_y = ((F32)y * sScaleY) + origin.mV[VY];
@@ -239,26 +314,30 @@ S32 LLFontGL::render(const LLWString &wstr, S32 begin_offset, F32 x, F32 y, cons
         break;
     }
 
-    switch (halign)
+    if (halign == RIGHT || halign == HCENTER)
     {
-    case LEFT:
-        break;
-    case RIGHT:
-        cur_x -= llmin(scaled_max_pixels, ll_round(getWidthF32(wstr.c_str(), begin_offset, length) * sScaleX));
-        break;
-    case HCENTER:
-        cur_x -= llmin(scaled_max_pixels, ll_round(getWidthF32(wstr.c_str(), begin_offset, length) * sScaleX)) / 2;
-        break;
-    default:
-        break;
+        F32 width = 0.f;
+        if (!measureWidth(wstr.c_str(), begin_offset, length, false, capture != nullptr, width) && capture)
+            return -1;
+        const S32 alignedWidth = llmin(scaled_max_pixels, ll_round(width * sScaleX));
+        cur_x -= halign == HCENTER ? alignedWidth / 2 : alignedWidth;
     }
 
+    if (capture && (!(std::fabs(cur_x) < static_cast<F32>(S32_MAX)) ||
+                    !(std::fabs(cur_y) < static_cast<F32>(S32_MAX))))
+    {
+        return -1;
+    }
     cur_render_y = cur_y;
     cur_render_x = cur_x;
 
     F32 start_x = (F32)ll_round(cur_x);
 
     const LLFontBitmapCache* font_bitmap_cache = mFontFreetype->getFontBitmapCache();
+    if (capture && (font_bitmap_cache->getBitmapWidth() <= 0 || font_bitmap_cache->getBitmapHeight() <= 0))
+    {
+        return -1;
+    }
 
     // This looks wrong, value is dynamic.
     // LLFontBitmapCache::nextOpenPos can alter these values when
@@ -273,12 +352,18 @@ S32 LLFontGL::render(const LLWString &wstr, S32 begin_offset, F32 x, F32 y, cons
     if (use_ellipses)
     {
         // check for too long of a string
-        S32 string_width = ll_round(getWidthF32(wstr.c_str(), begin_offset, max_chars) * sScaleX);
+        F32 width = 0.f;
+        if (!measureWidth(wstr.c_str(), begin_offset, max_chars, false, capture != nullptr, width) && capture)
+            return -1;
+        S32 string_width = ll_round(width * sScaleX);
         if (string_width > scaled_max_pixels)
         {
             // use four dots for ellipsis width to generate padding
             const LLWString dots(utf8str_to_wstring(std::string("....")));
-            scaled_max_pixels = llmax(0, scaled_max_pixels - ll_round(getWidthF32(dots.c_str())));
+            F32 dotWidth = 0.f;
+            if (!measureWidth(dots.c_str(), 0, S32_MAX, false, capture != nullptr, dotWidth) && capture)
+                return -1;
+            scaled_max_pixels = llmax(0, scaled_max_pixels - ll_round(dotWidth));
             draw_ellipses = true;
         }
     }
@@ -301,6 +386,35 @@ S32 LLFontGL::render(const LLWString &wstr, S32 begin_offset, F32 x, F32 y, cons
 
     std::pair<EFontGlyphType, S32> bitmap_entry = std::make_pair(EFontGlyphType::Grayscale, -1);
     S32 glyph_count = 0;
+    const EFontGlyphType requestedGlyphType = use_color ? EFontGlyphType::Color : EFontGlyphType::Grayscale;
+    auto lookupGlyph = [&](llwchar ch) -> const LLFontGlyphInfo* {
+        return capture ? mFontFreetype->findCachedGlyphInfo(ch, requestedGlyphType)
+                       : mFontFreetype->getGlyphInfo(ch, requestedGlyphType);
+    };
+    auto emitGlyphs = [&]() -> bool {
+        const S32 count = glyph_count * 6;
+        if (!capture)
+        {
+            gGL.begin(LLRender::TRIANGLES);
+            gGL.vertexBatchPreTransformed(vertices, uvs, colors, count);
+            gGL.end();
+            return true;
+        }
+        if (count == 0) return true;
+        if (bitmap_entry.second < 0) return false;
+        const LLImageRaw* atlas = font_bitmap_cache->getImageRaw(bitmap_entry.first, bitmap_entry.second);
+        if (!atlas || !atlas->getData() || atlas->getWidth() <= 0 || atlas->getHeight() <= 0)
+        {
+            return false;
+        }
+        capture->batches.push_back({atlas, capture->vertices.size(), static_cast<std::size_t>(count)});
+        for (S32 vi = 0; vi < count; ++vi)
+        {
+            const F32* pos = vertices[vi].getF32ptr();
+            capture->vertices.push_back({LLVector2(pos[VX], pos[VY]), uvs[vi], colors[vi]});
+        }
+        return true;
+    };
     llwchar last_char = wstr[begin_offset];
     for (i = begin_offset; i < begin_offset + length; i++)
     {
@@ -310,10 +424,11 @@ S32 LLFontGL::render(const LLWString &wstr, S32 begin_offset, F32 x, F32 y, cons
         next_glyph = NULL;
         if(!fgi)
         {
-            fgi = mFontFreetype->getGlyphInfo(wch, (!use_color) ? EFontGlyphType::Grayscale : EFontGlyphType::Color);
+            fgi = lookupGlyph(wch);
         }
         if (!fgi)
         {
+            if (capture) return -1;
             LL_ERRS() << "Missing Glyph Info" << LL_ENDL;
             break;
         }
@@ -325,18 +440,17 @@ S32 LLFontGL::render(const LLWString &wstr, S32 begin_offset, F32 x, F32 y, cons
             // otherwise the queued glyphs will be taken from wrong textures.
             if (glyph_count > 0)
             {
-                gGL.begin(LLRender::TRIANGLES);
-                {
-                    gGL.vertexBatchPreTransformed(vertices, uvs, colors, glyph_count * 6);
-                }
-                gGL.end();
+                if (!emitGlyphs()) return -1;
                 // </FS:Ansariel>
                 glyph_count = 0;
             }
 
             bitmap_entry = next_bitmap_entry;
-            LLImageGL* font_image = font_bitmap_cache->getImageGL(bitmap_entry.first, bitmap_entry.second);
-            gGL.getTexUnit(0)->bind(font_image);
+            if (!capture)
+            {
+                LLImageGL* font_image = font_bitmap_cache->getImageGL(bitmap_entry.first, bitmap_entry.second);
+                gGL.getTexUnit(0)->bind(font_image);
+            }
 
             // For some reason it's not enough to compare by bitmap_entry.
             // Issue hits emojis, japenese and chinese glyphs, only on first run.
@@ -375,11 +489,7 @@ S32 LLFontGL::render(const LLWString &wstr, S32 begin_offset, F32 x, F32 y, cons
 
         if (glyph_count >= GLYPH_BATCH_SIZE)
         {
-            gGL.begin(LLRender::TRIANGLES);
-            {
-                gGL.vertexBatchPreTransformed(vertices, uvs, colors, glyph_count * 6);
-            }
-            gGL.end();
+            if (!emitGlyphs()) return -1;
 
             glyph_count = 0;
         }
@@ -398,7 +508,8 @@ S32 LLFontGL::render(const LLWString &wstr, S32 begin_offset, F32 x, F32 y, cons
         if (next_char && (next_char < LAST_CHARACTER))
         {
             // Kern this puppy.
-            next_glyph = mFontFreetype->getGlyphInfo(next_char, (!use_color) ? EFontGlyphType::Grayscale : EFontGlyphType::Color);
+            next_glyph = lookupGlyph(next_char);
+            if (capture && !next_glyph) return -1;
             cur_x += mFontFreetype->getXKerning(fgi, next_glyph);
         }
 
@@ -413,11 +524,7 @@ S32 LLFontGL::render(const LLWString &wstr, S32 begin_offset, F32 x, F32 y, cons
         cur_render_y = cur_y;
     }
 
-    gGL.begin(LLRender::TRIANGLES);
-    {
-        gGL.vertexBatchPreTransformed(vertices, uvs, colors, glyph_count * 6);
-    }
-    gGL.end();
+    if (!emitGlyphs()) return -1;
 
 
     if (right_x)
@@ -442,7 +549,7 @@ S32 LLFontGL::render(const LLWString &wstr, S32 begin_offset, F32 x, F32 y, cons
         // recursively render ellipses at end of string
         // we've already reserved enough room
         static LLWString elipses_wstr(utf8string_to_wstring(std::string("...")));
-        render(elipses_wstr,
+        if (renderInternal(elipses_wstr,
                 0,
                 (cur_x - origin.mV[VX]) / sScaleX, (F32)y,
                 color,
@@ -452,10 +559,17 @@ S32 LLFontGL::render(const LLWString &wstr, S32 begin_offset, F32 x, F32 y, cons
                 S32_MAX, max_pixels,
                 right_x,
                 false,
-                use_color);
+                use_color,
+                capture) < 0 && capture)
+        {
+            return -1;
+        }
     }
 
-    gGL.popUIMatrix();
+    if (!capture)
+    {
+        gGL.popUIMatrix();
+    }
 
     return chars_drawn;
 }
@@ -538,16 +652,29 @@ F32 LLFontGL::getWidthF32(const std::string& utf8text, S32 begin_offset, S32 max
 
 F32 LLFontGL::getWidthF32(const llwchar* wchars, S32 begin_offset, S32 max_chars, bool no_padding) const
 {
+    F32 width = 0.f;
+    measureWidth(wchars, begin_offset, max_chars, no_padding, false, width);
+    return width;
+}
+
+bool LLFontGL::measureWidth(const llwchar* wchars, S32 begin_offset, S32 max_chars, bool no_padding,
+                            bool cachedOnly, F32& width) const
+{
     LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
     const S32 LAST_CHARACTER = LLFontFreetype::LAST_CHAR_FULL;
 
+    const auto lookupGlyph = [&](llwchar ch) -> const LLFontGlyphInfo* {
+        return cachedOnly ? mFontFreetype->findCachedGlyphInfo(ch, EFontGlyphType::Unspecified)
+                          : mFontFreetype->getGlyphInfo(ch, EFontGlyphType::Unspecified);
+    };
+
     F32 cur_x = 0;
-    const S32 max_index = begin_offset + max_chars;
+    const std::int64_t max_index = static_cast<std::int64_t>(begin_offset) + max_chars;
 
     const LLFontGlyphInfo* next_glyph = NULL;
 
     F32 width_padding = 0.f;
-    for (S32 i = begin_offset; i < max_index && wchars[i] != 0; i++)
+    for (std::int64_t i = begin_offset; i < max_index && wchars[i] != 0; i++)
     {
         llwchar wch = wchars[i];
 
@@ -555,8 +682,9 @@ F32 LLFontGL::getWidthF32(const llwchar* wchars, S32 begin_offset, S32 max_chars
         next_glyph = NULL;
         if(!fgi)
         {
-            fgi = mFontFreetype->getGlyphInfo(wch, EFontGlyphType::Unspecified);
+            fgi = lookupGlyph(wch);
         }
+        if (!fgi) return false;
 
         F32 advance = mFontFreetype->getXAdvance(fgi);
 
@@ -573,12 +701,11 @@ F32 LLFontGL::getWidthF32(const llwchar* wchars, S32 begin_offset, S32 max_chars
         cur_x += advance;
         llwchar next_char = wchars[i+1];
 
-        if (((i + 1) < begin_offset + max_chars)
-            && next_char
-            && (next_char < LAST_CHARACTER))
+        if ((i + 1) < max_index && next_char && next_char < LAST_CHARACTER)
         {
             // Kern this puppy.
-            next_glyph = mFontFreetype->getGlyphInfo(next_char, EFontGlyphType::Unspecified);
+            next_glyph = lookupGlyph(next_char);
+            if (cachedOnly && !next_glyph) return false;
             cur_x += mFontFreetype->getXKerning(fgi, next_glyph);
         }
         // Round after kerning.
@@ -591,7 +718,8 @@ F32 LLFontGL::getWidthF32(const llwchar* wchars, S32 begin_offset, S32 max_chars
         cur_x += width_padding;
     }
 
-    return cur_x / sScaleX;
+    width = cur_x / sScaleX;
+    return true;
 }
 
 void LLFontGL::generateASCIIglyphs()
@@ -1176,10 +1304,18 @@ LLFontGL* LLFontGL::getFontEmojiHuge( bool useBW ) // <FS:Beq/> Add B&W emoji fo
 LLFontGL* LLFontGL::getFontEmojiDefault(bool useBW)
 {
     static LLFontGL* fontp = getFont(LLFontDescriptor("Emoji", "Default", 0));
+    if (!fontp)
+    {
+        fontp = getFont(LLFontDescriptor("Emoji", "Small", 0));
+    }
     static LLFontGL* fontp_bw = getFont(LLFontDescriptor("EmojiBW", "Default", 0));
+    if (!fontp_bw)
+    {
+        fontp_bw = getFont(LLFontDescriptor("EmojiBW", "Small", 0));
+    }
     if (useBW)
     {
-        return fontp_bw;
+        return fontp_bw ? fontp_bw : fontp;
     }
     return fontp;
 }
@@ -1219,6 +1355,10 @@ LLFontGL* LLFontGL::getFontSansSerif()
     // <FS:Ansariel> Add default font size to fix discrepancy between Inter and legacy fonts
     //static LLFontGL* fontp = getFont(LLFontDescriptor("SansSerif", "Small", 0));
     static LLFontGL* fontp = getFont(LLFontDescriptor("SansSerif", "Default", 0));
+    if (!fontp)
+    {
+        fontp = getFont(LLFontDescriptor("SansSerif", "Small", 0));
+    }
     // </FS:Ansariel>
     return fontp;
 }
@@ -1308,7 +1448,12 @@ LLFontGL* LLFontGL::getFontByName(const std::string& name)
     // <FS:Ansariel> Optional tabular numeric font rendering
     else if (name == "Tabnum")
     {
-        return getFont(LLFontDescriptor("SansSerif", "Default", 0, true));
+        LLFontGL* fontp = getFont(LLFontDescriptor("SansSerif", "Default", 0, true));
+        if (!fontp)
+        {
+            fontp = getFont(LLFontDescriptor("SansSerif", "Small", 0, true));
+        }
+        return fontp;
     }
     // </FS:Ansariel>
     // <FS:CR> Advanced script editor

@@ -94,8 +94,8 @@ def get_default_platform(dummy):
             }[sys.platform]
 
 DEFAULT_SRCTREE = os.path.dirname(sys.argv[0])
-CHANNEL_VENDOR_BASE = 'Firestorm'
-RELEASE_CHANNEL = CHANNEL_VENDOR_BASE + ' Development'
+CHANNEL_VENDOR_BASE = 'Wildfire'
+RELEASE_CHANNEL = CHANNEL_VENDOR_BASE + ' Release'
 
 BASE_ARGUMENTS=[
     dict(name='actions',

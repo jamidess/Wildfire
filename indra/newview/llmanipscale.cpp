@@ -62,6 +62,8 @@
 #include "llmeshrepository.h"
 #include "lltrans.h"
 
+extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+
 const F32 MAX_MANIP_SELECT_DISTANCE_SQUARED = 11.f * 11.f;
 const F32 SNAP_GUIDE_SCREEN_OFFSET = 0.05f;
 const F32 SNAP_GUIDE_SCREEN_LENGTH = 0.7f;
@@ -308,8 +310,21 @@ void LLManipScale::render()
 
 
             {
+                extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+                extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+#if !LL_WINDOWS
+                const bool skip_gl_poly_offset = firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive();
+#else
+                (void)firedodoIsNativeD3D12ZeroGlModeActive();
+                (void)firedodoIsNativeD3D12UiPassScopeActive();
+#endif
                 LLGLEnable poly_offset(GL_POLYGON_OFFSET_FILL);
-                glPolygonOffset( -2.f, -2.f);
+#if !LL_WINDOWS
+                if (!skip_gl_poly_offset)
+                {
+                    glPolygonOffset( -2.f, -2.f);
+                }
+#endif
 
                 renderCorners( bbox );
                 renderFaces( bbox );
@@ -319,7 +334,12 @@ void LLManipScale::render()
                     renderGuidelinesPart( bbox );
                 }
 
-                glPolygonOffset( 0.f, 0.f);
+#if !LL_WINDOWS
+                if (!skip_gl_poly_offset)
+                {
+                    glPolygonOffset( 0.f, 0.f);
+                }
+#endif
             }
         }
         gGL.popMatrix();
@@ -332,6 +352,96 @@ void LLManipScale::render()
 
         renderXYZ(bbox.getExtentLocal());
     }
+}
+
+LLManipScale::NativeScaleProjection LLManipScale::projectNativeScaleHandles(const LLBBox& bbox, const LLRect& viewport)
+{
+    NativeScaleProjection result;
+    if (!mObjectSelection || mObjectSelection->getSelectType() == SELECT_TYPE_HUD ||
+        viewport.getWidth() <= 0 || viewport.getHeight() <= 0 || !canAffectSelection()) return result;
+
+    const auto* camera = LLViewerCamera::getInstance();
+    LLMatrix4 transform = camera->getModelview();
+    transform *= camera->getProjection();
+    const S32 count = mObjectSelection->getObjectCount() == 1 ? NUM_MANIPULATORS : 8;
+    const bool limitDistance = gSavedSettings.getBOOL("LimitSelectDistance");
+    const F32 maxDistance = limitDistance ? gSavedSettings.getF32("MaxSelectDistance") : 0.f;
+    for (S32 i = 0; i < count; ++i)
+    {
+        const LLVector3 point = bbox.localToAgent(unitVectorToLocalBBoxExtent(partToUnitVector(MANIPULATOR_IDS[i]), bbox));
+        if (limitDistance && dist_vec_squared(gAgent.getPositionAgent(), point) > maxDistance * maxDistance) return {};
+
+        LLVector2 screen;
+        if (!firedodoProjectEditPoint(transform, viewport, point, screen) ||
+            screen.mV[VX] < viewport.mLeft || screen.mV[VX] > viewport.mRight ||
+            screen.mV[VY] < viewport.mBottom || screen.mV[VY] > viewport.mTop) continue;
+
+        const F32 depth = (point - camera->getOrigin()) * camera->getAtAxis();
+        if (std::isfinite(depth)) result.handles[result.count++] = {screen, depth, i};
+    }
+
+    // Picking favors corners, then the closest handle in each group. Paint in reverse order.
+    std::sort(result.handles.begin(), result.handles.begin() + result.count, [](const auto& a, const auto& b) {
+        if ((a.index < 8) != (b.index < 8)) return a.index < 8;
+        if (a.depth != b.depth) return a.depth < b.depth;
+        return a.index < b.index;
+    });
+    result.centerVisible = firedodoProjectEditPoint(transform, viewport, bbox.getCenterAgent(), result.center);
+    return result;
+}
+
+LLManipScale::NativeScaleHandleVertices LLManipScale::collectNativeScaleHandles(const LLRect& viewport)
+{
+    NativeScaleHandleVertices vertices;
+    const auto projected = projectNativeScaleHandles(LLSelectMgr::getInstance()->getBBoxOfSelection(), viewport);
+    if (projected.count == 0u) return vertices;
+
+    const F32 scale = LLUI::getScaleFactor().mV[VX] * getUserEditHandleScaling();
+    if (!std::isfinite(scale) || scale <= 0.f) return vertices;
+
+    if (mManipPart == LL_NO_PART && mObjectSelection->getObjectCount() == 1)
+    {
+        std::array<const LLVector2*, 8> corners{};
+        for (U32 i = 0u; i < projected.count; ++i)
+        {
+            const auto& handle = projected.handles[i];
+            if (handle.index < 8) corners[handle.index] = &handle.screen;
+        }
+        for (U32 i = 0u; i < corners.size(); ++i)
+        {
+            for (U32 bit : {1u, 2u, 4u})
+            {
+                if ((i & bit) == 0u && corners[i] && corners[i | bit])
+                    vertices.stroke(*corners[i], *corners[i | bit], .6f * scale, LLColor4(.7f, .7f, .7f, .45f));
+            }
+        }
+    }
+
+    constexpr U32 faceAxes[] = {VZ, VX, VY, VX, VY, VZ};
+    const bool drawAxes = getShowAxes() && projected.centerVisible;
+    for (U32 i = projected.count; i > 0u; --i)
+    {
+        const auto& handle = projected.handles[i - 1u];
+        const auto part = MANIPULATOR_IDS[handle.index];
+        if (mManipPart != LL_NO_PART && mManipPart != part) continue;
+
+        const bool highlighted = mHighlightedPart == part;
+        const bool face = handle.index >= 8;
+        const LLColor4 color = face ? getUserEditColor(faceAxes[handle.index - 8], highlighted ? 1.f : .4f)
+            : (highlighted ? LLColor4::white : LLColor4(.7f, .7f, .7f, .6f));
+        if (face && drawAxes)
+            vertices.stroke(projected.center, handle.screen, (highlighted ? 2.f : 1.3f) * scale, color);
+
+        const F32 radius = 5.f * scale * mManipulatorScales[handle.index];
+        const auto& p = handle.screen;
+        const LLVector2 a(p.mV[VX] - radius, p.mV[VY] - radius);
+        const LLVector2 b(p.mV[VX] + radius, p.mV[VY] - radius);
+        const LLVector2 c(p.mV[VX] + radius, p.mV[VY] + radius);
+        const LLVector2 d(p.mV[VX] - radius, p.mV[VY] + radius);
+        vertices.triangle(a, b, c, color);
+        vertices.triangle(a, c, d, color);
+    }
+    return vertices;
 }
 
 bool LLManipScale::handleMouseDown(S32 x, S32 y, MASK mask)
@@ -468,7 +578,22 @@ void LLManipScale::highlightManipulators(S32 x, S32 y)
     // Don't do this with nothing selected, as it kills the framerate.
     LLBBox bbox = LLSelectMgr::getInstance()->getBBoxOfSelection();
 
-    if( canAffectSelection() )
+    if (mObjectSelection && mObjectSelection->getSelectType() != SELECT_TYPE_HUD &&
+        firedodoIsNativeD3D12FullCutoverActive())
+    {
+        const auto projected = projectNativeScaleHandles(bbox, gViewerWindow->getWorldViewRectScaled());
+        const LLVector2 mouse(static_cast<F32>(x), static_cast<F32>(y));
+        for (U32 i = 0u; i < projected.count; ++i)
+        {
+            const auto& handle = projected.handles[i];
+            if ((handle.screen - mouse).lengthSquared() < MAX_MANIP_SELECT_DISTANCE_SQUARED)
+            {
+                mHighlightedPart = MANIPULATOR_IDS[handle.index];
+                break;
+            }
+        }
+    }
+    else if( canAffectSelection() )
     {
         LLMatrix4 transform;
         if (mObjectSelection->getSelectType() == SELECT_TYPE_HUD)
@@ -801,6 +926,11 @@ void LLManipScale::renderAxisHandle( U32 handle_index, const LLVector3& start, c
 // General scale call
 void LLManipScale::drag( S32 x, S32 y )
 {
+    if (mObjectSelection->getSelectType() != SELECT_TYPE_HUD &&
+        firedodoIsNativeD3D12FullCutoverActive() && gSavedSettings.getBOOL("SnapEnabled"))
+    {
+        updateGridSettings();
+    }
     if( (LL_FACE_MIN <= (S32)mManipPart)
         && ((S32)mManipPart <= LL_FACE_MAX) )
     {

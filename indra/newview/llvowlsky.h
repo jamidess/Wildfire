@@ -28,6 +28,7 @@
 #define LL_VOWLSKY_H
 
 #include "llviewerobject.h"
+#include "firedodo_native_sky_source.h"
 
 class LLVOWLSky : public LLStaticViewerObject {
 private:
@@ -53,6 +54,11 @@ public:
 
     void cleanupGL();
     void restoreGL();
+    // Render-thread CPU mirror. No lazy rebuild, GL readback or native activation.
+    void reportNativeSkyGeometry() const;
+    const std::vector<firedodo_native::SkyGeometrySource>& nativeDomeSources() const { return mNativeDome; }
+    const firedodo_native::SkyGeometrySource& nativeStarSource() const { return mNativeStars; }
+    U64 nativeSkyRevision() const { return mNativeSkyRevision == std::numeric_limits<U64>::max() ? 0 : mNativeSkyRevision; }
 
 private:
 
@@ -79,6 +85,11 @@ private:
 
 private:
     LLPointer<LLVertexBuffer>                   mFsSkyVerts;
+    void invalidateNativeSkyGeometry();
+    std::vector<firedodo_native::SkyGeometrySource> mNativeDome;
+    firedodo_native::SkyGeometrySource mNativeStars;
+    U64 mNativeSkyRevision=0;
+    bool mNativeDomeComplete=false;
     std::vector< LLPointer<LLVertexBuffer> >    mStripsVerts;
     LLPointer<LLVertexBuffer>                   mStarsVerts;
 

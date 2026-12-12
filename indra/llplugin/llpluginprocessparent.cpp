@@ -792,6 +792,23 @@ void LLPluginProcessParent::sendMessage(const LLPluginMessage &message)
     }
 }
 
+bool LLPluginProcessParent::queueMessageRaw(const std::string &message)
+{
+    if (!mMessagePipe || message.empty() || message.find('\0') != std::string::npos)
+    {
+        return false;
+    }
+    return mMessagePipe->addMessage(message);
+}
+
+void LLPluginProcessParent::pumpQueuedMessages()
+{
+    if (mMessagePipe)
+    {
+        mMessagePipe->pumpOutput();
+    }
+}
+
 //virtual
 void LLPluginProcessParent::setMessagePipe(LLPluginMessagePipe *message_pipe)
 {

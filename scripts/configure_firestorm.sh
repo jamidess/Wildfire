@@ -69,9 +69,9 @@ showUsage()
     echo
     echo "  --clean                  : Remove past builds & configuration"
     echo "  --config                 : Generate a new architecture-specific config"
-    echo "  --build                  : Build Firestorm"
+    echo "  --build                  : Build Wildfire"
     echo "  --version                : Update version number"
-    echo "  --chan  [Release|Beta|Private]   : Private is the default, sets channel"
+    echo "  --chan  [Test|Release|Beta|Project-name] : Test is the default Wildfire channel"
     echo "  --btype [Release|RelWithDebInfo] : Release is default, whether to use symbols"
     echo "  --kdu                    : Build with KDU"
     echo "  --package                : Build installer"
@@ -388,17 +388,12 @@ else
 fi
 
 
-CHANNEL_SIMPLE="$CHANNEL"
-if [ -z $CHANNEL ] ; then
-    if [ $TARGET_PLATFORM == "darwin" ] ; then
-        CHANNEL="private-`hostname -s` "
-    else
-        CHANNEL="private-`hostname`"
-    fi
-else
-    CHANNEL=`echo $CHANNEL | sed -e "s/[^a-zA-Z0-9\-]*//g"` # strip out difficult characters from channel
+CHANNEL_SIMPLE="${CHANNEL:-Test}"
+if [[ ! "$CHANNEL_SIMPLE" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    echo "Invalid Wildfire channel variant: $CHANNEL_SIMPLE"
+    exit 1
 fi
-CHANNEL="Firestorm-$CHANNEL"
+CHANNEL="Wildfire $CHANNEL_SIMPLE"
 
 if [ \( $WANTS_CLEAN -eq $TRUE \) -a \( $WANTS_BUILD -eq $FALSE \) ] ; then
     echo "Cleaning $TARGET_PLATFORM...."
@@ -436,20 +431,12 @@ fi
 if [ \( $WANTS_VERSION -eq $TRUE \) -o \( $WANTS_CONFIG -eq $TRUE \) ] ; then
     echo "Versioning..."
     pushd ..
-    if [ -d .git ]
-    then
-        buildVer=`git rev-list --count HEAD`
-    else
-        buildVer=`hg summary | head -1 | cut -d " "  -f 2 | cut -d : -f 1 | grep "[0-9]*"`
-    fi
-    export revision=${buildVer}
-
     majorVer=`cat indra/newview/VIEWER_VERSION_FS.txt | cut -d "." -f 1`
     minorVer=`cat indra/newview/VIEWER_VERSION_FS.txt | cut -d "." -f 2`
     patchVer=`cat indra/newview/VIEWER_VERSION_FS.txt | cut -d "." -f 3`
     gitHash=`git describe --always --exclude '*'`
     echo "Channel: ${CHANNEL}"
-    echo "Version: ${majorVer}.${minorVer}.${patchVer}.${buildVer} [${gitHash}]"
+    echo "Version base: ${majorVer}.${minorVer}.${patchVer} [${gitHash}] (CMake derives the build number from source contents)"
     GITHASH=-DVIEWER_VERSION_GITHASH=\"${gitHash}\"
     popd
 fi
@@ -606,7 +593,7 @@ if [ $WANTS_CONFIG -eq $TRUE ] ; then
         fi
     fi
 
-    cmake -G "$TARGET" $CMAKE_ARCH ../indra $CHANNEL ${GITHASH} $FMODSTUDIO $OPENAL $KDU $OPENSIM $SINGLEGRID $HAVOK $AVX_OPTIMIZATION $AVX2_OPTIMIZATION $TRACY_PROFILER $LTO $TESTBUILD $PACKAGE $VELOPACK \
+    cmake -G "$TARGET" $CMAKE_ARCH ../indra "$CHANNEL" ${GITHASH} $FMODSTUDIO $OPENAL $KDU $OPENSIM $SINGLEGRID $HAVOK $AVX_OPTIMIZATION $AVX2_OPTIMIZATION $TRACY_PROFILER $LTO $TESTBUILD $PACKAGE $VELOPACK \
           $UNATTENDED -DLL_TESTS:BOOL=OFF -DADDRESS_SIZE:STRING=$AUTOBUILD_ADDRSIZE -DCMAKE_BUILD_TYPE:STRING=$BTYPE $CACHE_OPT \
           $CRASH_REPORTING -DVIEWER_SYMBOL_FILE:STRING="${VIEWER_SYMBOL_FILE:-}" $LL_ARGS_PASSTHRU ${VSCODE_FLAGS:-} | tee "$LOG"
     configure_status=${PIPESTATUS[0]}

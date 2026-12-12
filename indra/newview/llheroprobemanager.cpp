@@ -25,6 +25,9 @@
  */
 
 #include "llviewerprecompiledheaders.h"
+#include "firedodo_scene_performance.h"
+#include "llgl.h"
+#include "llglviewport.h"
 
 #include "llheroprobemanager.h"
 #include "llreflectionmapmanager.h"
@@ -41,9 +44,12 @@
 #include "llviewerwindow.h"
 #include "llviewerjoystick.h"
 #include "llviewermediafocus.h"
+#include "llvoavatarself.h"
 
 extern bool gCubeSnapshot;
 extern bool gTeleportDisplay;
+extern bool gDisplaySwapBuffers;
+void display_cube_face();
 
 // get the next highest power of two of v (or v if v is already a power of two)
 //defined in llvertexbuffer.cpp
@@ -134,47 +140,82 @@ void LLHeroProbeManager::update()
 
     if (mHeroVOList.size() > 0)
     {
-        // Find our nearest hero candidate.
-        float last_distance = 99999.f;
-        float camera_center_distance = 99999.f;
-        mNearestHero = nullptr;
+        // Find our nearest hero candidate with stable continuous distance scoring.
+        float best_score = 99999.f;
+        LLPointer<LLVOVolume> best_hero = nullptr;
+        LLVector3 best_normal = LLVector3(0, 0, 1);
+        LLVector3 cam_fwd = LLViewerCamera::instance().getAtAxis();
+
         for (auto vo : mHeroVOList)
         {
             if (vo && !vo->isDead() && vo->mDrawable.notNull() && vo->isReflectionProbe() && vo->getReflectionProbeIsBox())
             {
-                float distance = (LLViewerCamera::instance().getOrigin() - vo->getPositionAgent()).magVec();
-                float center_distance = cameraDirection * (vo->getPositionAgent() - camera_pos);
+                LLVector3 offset = camera_pos - vo->getPositionAgent();
+                float distance = offset.magVec();
 
-                if (distance > LLViewerCamera::instance().getFar())
+                if (distance > LLViewerCamera::instance().getFar() || distance <= 0.01f)
                     continue;
 
+                // Check if the reflection normal (Z-Up axis) is facing towards the camera
+                auto reflection_normal = LLVector3(0, 0, 1);
+                reflection_normal *= vo->mDrawable->getWorldRotation();
+                reflection_normal.normalize();
+
+                if (reflection_normal * offset < 0.0f)
+                {
+                    // Camera is behind the mirror plane
+                    continue;
+                }
+
+                // Generous bounding sphere so adjacent panels or close grazing angles don't get prematurely culled
+                F32 probe_radius = vo->getScale().magVec() * 0.5f;
                 LLVector4a center;
                 center.load3(vo->getPositionAgent().mV);
-                LLVector4a size;
+                LLVector4a extents;
+                extents.splat(probe_radius * 2.5f + 1.0f);
 
-                size.load3(vo->getScale().mV);
-
-                bool visible = LLViewerCamera::instance().AABBInFrustum(center, size);
-
-                // <FS:Beq> Check if the reflection normal (Z-Up axis) is facing towards the camera
-                auto reflection_normal = LLVector3(0, 0, 1);
-                if(visible)
+                bool visible = (LLViewerCamera::instance().AABBInFrustumNoFarClip(center, extents) > 0);
+                if (!visible)
                 {
-                    vo->mDrawable->getWorldRotation();
-                    reflection_normal *= vo->mDrawable->getWorldRotation();
-                    reflection_normal.normalize();
-                    LLVector3 offset = camera_pos - vo->getPositionAgent();
-                    visible  = (reflection_normal * offset >= 0.0);
+                    continue;
                 }
-                // </FS:Beq>
 
-                if (distance < last_distance && center_distance < camera_center_distance && visible)
+                // Calculate physical mirror face area (product of two largest dimensions of prim)
+                LLVector3 scale = vo->getScale();
+                float s1 = scale.mV[VX];
+                float s2 = scale.mV[VY];
+                float s3 = scale.mV[VZ];
+                float mirror_area = llmax(s1 * s2, llmax(s1 * s3, s2 * s3));
+                mirror_area = llclamp(mirror_area, 0.25f, 50.0f);
+
+                // Angular alignment: how directly is the camera looking towards this mirror?
+                float fwd_dot = ((-offset) / distance) * cam_fwd;
+                if (fwd_dot <= 0.05f)
+                {
+                    // Mirror is behind camera or beyond 87 degrees to the side
+                    continue;
+                }
+
+                // Apparent visual prominence:
+                // Solid angle on screen ~ Area / (distance^2)
+                // Center-screen focus bonus ~ pow(fwd_dot, 4.0)
+                // Lower score wins: score = distance^2 / (Area * fwd_dot^4)
+                float fwd_sq = fwd_dot * fwd_dot;
+                float fwd_factor = fwd_sq * fwd_sq; // pow(fwd_dot, 4.0)
+                float score = (distance * distance) / (mirror_area * fwd_factor);
+
+                // Hysteresis: 35% stability bonus for currently active mirror to prevent switching or jitter
+                if (vo == mNearestHero)
+                {
+                    score *= 0.65f;
+                }
+
+                if (score < best_score)
                 {
                     probe_present = true;
-                    mNearestHero = vo;
-                    mMirrorNormal = reflection_normal;
-                    last_distance = distance;
-                    camera_center_distance = center_distance;
+                    best_hero = vo;
+                    best_normal = reflection_normal;
+                    best_score = score;
                 }
             }
             else
@@ -184,8 +225,15 @@ void LLHeroProbeManager::update()
         }
 
         // Don't even try to do anything if we didn't find a single mirror present.
-        if (!probe_present)
+        if (!probe_present || best_hero.isNull())
+        {
+            mNearestHero = nullptr;
+            mHasPlanarMirror = false;
             return;
+        }
+
+        mNearestHero = best_hero;
+        mMirrorNormal = best_normal;
 
         if (mNearestHero != nullptr && !mNearestHero->isDead() && mNearestHero->mDrawable.notNull())
         {
@@ -198,13 +246,16 @@ void LLHeroProbeManager::update()
             const LLVector3 face_normal = mMirrorNormal; // this is redundant could use mMirrorNormal but as the code following is likely to change this might make merges simpler.
             // </FS:Beq>
 
-            LLVector3 offset = camera_pos - hero_pos;
+            LLVector3 scale = mNearestHero->getScale();
+            LLVector3 mirror_pos = hero_pos + (0.5f * scale.mV[VZ]) * face_normal;
+
+            LLVector3 offset = camera_pos - mirror_pos;
             LLVector3 project = face_normal * (offset * face_normal);
             LLVector3 reject  = offset - project;
-            LLVector3 point   = (reject - project) + hero_pos;
+            LLVector3 point   = (reject - project) + mirror_pos;
 
-            mCurrentClipPlane.setVec(hero_pos, face_normal);
-            mMirrorPosition = hero_pos;
+            mCurrentClipPlane.setVec(mirror_pos - face_normal * 0.05f, -face_normal);
+            mMirrorPosition = mirror_pos;
             // mMirrorNormal   = face_normal; // <FS:Beq/> no need to assign back
 
             probe_pos.load3(point.mV);
@@ -223,11 +274,14 @@ void LLHeroProbeManager::update()
 
             mProbes[0]->mOrigin = probe_pos;
             mProbes[0]->mRadius = mNearestHero->getScale().magVec() * 0.5f;
+            mProbes[0]->mViewerObject = mNearestHero;
+            mDefaultProbe->mViewerObject = mNearestHero;
         }
         else
         {
             mNearestHero = nullptr;
             mDefaultProbe->mViewerObject = nullptr;
+            mHasPlanarMirror = false;
         }
 
         mHeroProbeStrength = 1;
@@ -236,6 +290,7 @@ void LLHeroProbeManager::update()
     {
         mNearestHero = nullptr;
         mDefaultProbe->mViewerObject = nullptr;
+        mHasPlanarMirror = false;
     }
 }
 
@@ -244,9 +299,12 @@ void LLHeroProbeManager::renderProbes()
     if (!LLPipeline::RenderMirrors || !LLPipeline::sReflectionProbesEnabled || gTeleportDisplay ||
         LLStartUp::getStartupState() < STATE_STARTED)
     {
+        mHasPlanarMirror = false;
+        mHeroData.heroProbeCount = 0;
         return;
     }
 
+    static LLCachedControl<bool> sUsePlanar(gSavedSettings, "RenderPlanarMirrors", true);
     static LLCachedControl<S32> sDetail(gSavedSettings, "RenderHeroReflectionProbeDetail", -1);
     static LLCachedControl<S32> sLevel(gSavedSettings, "RenderHeroReflectionProbeLevel", 3);
     static LLCachedControl<S32> sUpdateRate(gSavedSettings, "RenderHeroProbeUpdateRate", 0);
@@ -255,6 +313,21 @@ void LLHeroProbeManager::renderProbes()
     if (mNearestHero != nullptr && !mNearestHero->isDead() &&
         !gTeleportDisplay && !gDisconnected && !LLAppViewer::instance()->logoutRequestSent())
     {
+        if (sUsePlanar && mNearestHero->getReflectionProbeIsBox())
+        {
+            if (mNearestHero != mLastHeroObject)
+            {
+                mLastHeroObject = mNearestHero;
+                mHasPlanarMirror = false;
+            }
+            mProbes[0]->mViewerObject = mNearestHero;
+            mDefaultProbe->mViewerObject = mNearestHero;
+            renderPlanarMirror();
+            return;
+        }
+
+        mHasPlanarMirror = false;
+
         LL_PROFILE_ZONE_NAMED_CATEGORY_DISPLAY("hpmu - realtime");
 
         bool radiance_pass = gPipeline.mReflectionMapManager.isRadiancePass();
@@ -299,6 +372,191 @@ void LLHeroProbeManager::renderProbes()
 
         mProbes[0]->mViewerObject = mNearestHero;
         mProbes[0]->autoAdjustOrigin();
+    }
+    else
+    {
+        mHasPlanarMirror = false;
+    }
+}
+
+void LLHeroProbeManager::renderPlanarMirror()
+{
+    LL_PROFILE_ZONE_NAMED_CATEGORY_DISPLAY("Planar Mirror Pass");
+    LL_PROFILE_GPU_ZONE("planar mirror pass");
+
+    if (mNearestHero == nullptr || mNearestHero->isDead() || mNearestHero->mDrawable.isNull())
+    {
+        mHasPlanarMirror = false;
+        return;
+    }
+
+    LLVector3 camera_pos = LLViewerCamera::instance().getOrigin();
+    LLVector3 mirror_pos = mMirrorPosition;
+    LLVector3 mirror_norm = mMirrorNormal;
+    mirror_norm.normalize();
+
+    // 1. Signed distance from camera to mirror plane
+    LLVector3 to_cam = camera_pos - mirror_pos;
+    F32 cam_dist = to_cam * mirror_norm;
+    if (cam_dist <= 0.05f)
+    {
+        // Camera is behind mirror or touching it
+        return;
+    }
+
+    // 2. Facing check: Is camera viewing the front face of the mirror?
+    to_cam.normalize();
+    if (to_cam * mirror_norm <= 0.02f)
+    {
+        // Camera is at a glancing angle or looking at mirror back
+        return;
+    }
+
+    // Reflected origin: C_refl = C - 2 * cam_dist * N
+    LLVector3 refl_origin = camera_pos - (2.0f * cam_dist) * mirror_norm;
+
+    // Reflected axes: v_refl = v - 2 * (v * N) * N
+    LLVector3 main_at = LLViewerCamera::instance().getAtAxis();
+    LLVector3 main_up = LLViewerCamera::instance().getUpAxis();
+
+    LLVector3 refl_at = main_at - (2.0f * (main_at * mirror_norm)) * mirror_norm;
+    refl_at.normalize();
+
+    LLVector3 refl_up = main_up - (2.0f * (main_up * mirror_norm)) * mirror_norm;
+    refl_up.normalize();
+
+    // Save camera and GL state
+    S32 old_occlusion = LLPipeline::sUseOcclusion;
+    LLPipeline::sUseOcclusion = 0;
+
+    LLViewerCamera* camera = LLViewerCamera::getInstance();
+    LLViewerCamera saved_camera = LLViewerCamera::instance();
+    glm::mat4 saved_proj = get_current_projection();
+    glm::mat4 saved_mod = get_current_modelview();
+
+    LLRect window_rect = gViewerWindow->getWorldViewRectRaw();
+    // Use existing probe RT resolution (do NOT reallocate pipeline screen buffers!)
+    U32 res_w = gPipeline.mHeroProbeRT.screen.getWidth();
+    U32 res_h = gPipeline.mHeroProbeRT.screen.getHeight();
+    if (res_w == 0)
+    {
+        res_w = mProbeResolution;
+    }
+    if (res_h == 0)
+    {
+        res_h = res_w;
+    }
+
+    gViewerWindow->setWorldViewRectRaw(LLRect(0, res_h, res_w, 0));
+
+    F32 near_clip = 0.01f;
+    camera->setAspect(saved_camera.getAspect());
+    camera->setViewNoBroadcast(saved_camera.getView());
+    camera->setOrigin(refl_origin);
+    camera->lookDir(refl_at, refl_up);
+    camera->setNear(near_clip);
+    camera->setFar(saved_camera.getFar());
+
+    LLPlane clipPlane;
+    clipPlane.setVec(mirror_pos - mirror_norm * 0.05f, -mirror_norm);
+    camera->setUserClipPlane(clipPlane);
+
+    gPipeline.pushRenderTypeMask();
+
+    bool prev_avatar = gPipeline.hasRenderType(LLPipeline::RENDER_TYPE_AVATAR);
+    if (!prev_avatar)
+    {
+        gPipeline.toggleRenderType(LLPipeline::RENDER_TYPE_AVATAR);
+    }
+    bool prev_control_av = gPipeline.hasRenderType(LLPipeline::RENDER_TYPE_CONTROL_AV);
+    if (!prev_control_av)
+    {
+        gPipeline.toggleRenderType(LLPipeline::RENDER_TYPE_CONTROL_AV);
+    }
+
+    bool prev_draw_ui = gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI);
+    if (prev_draw_ui)
+    {
+        LLPipeline::toggleRenderDebugFeature(LLPipeline::RENDER_DEBUG_FEATURE_UI);
+    }
+
+    bool hide_hud = LLPipeline::sShowHUDAttachments;
+    if (hide_hud)
+    {
+        LLPipeline::sShowHUDAttachments = false;
+    }
+
+    bool radiance_pass = gPipeline.mReflectionMapManager.isRadiancePass();
+    gPipeline.mReflectionMapManager.mRadiancePass = true;
+    mRenderingMirror = true;
+    mRenderingPlanarMirror = true;
+
+    // Ensure avatar attachments (mesh head, body, hair, clothing) are visible in mirror during mouselook
+    bool in_mouselook = isAgentAvatarValid() && (gAgentCamera.getCameraMode() == CAMERA_MODE_MOUSELOOK);
+    if (in_mouselook)
+    {
+        gAgentAvatarp->updateAttachmentVisibility(CAMERA_MODE_THIRD_PERSON);
+    }
+
+    gDisplaySwapBuffers = false;
+    gCubeSnapshot = true;
+
+    gPipeline.mRT = &gPipeline.mHeroProbeRT;
+
+    display_cube_face();
+
+    gPipeline.mRT = &gPipeline.mMainRT;
+
+    gCubeSnapshot = false;
+    gDisplaySwapBuffers = true;
+
+    if (in_mouselook && isAgentAvatarValid())
+    {
+        gAgentAvatarp->updateAttachmentVisibility(CAMERA_MODE_MOUSELOOK);
+    }
+
+    mRenderingPlanarMirror = false;
+    mRenderingMirror = false;
+    gPipeline.mReflectionMapManager.mRadiancePass = radiance_pass;
+
+    if (!gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI))
+    {
+        if (prev_draw_ui)
+        {
+            LLPipeline::toggleRenderDebugFeature(LLPipeline::RENDER_DEBUG_FEATURE_UI);
+        }
+    }
+
+    if (hide_hud)
+    {
+        LLPipeline::sShowHUDAttachments = true;
+    }
+
+    gPipeline.popRenderTypeMask();
+    gPipeline.resetDrawOrders();
+    gViewerWindow->setWorldViewRectRaw(window_rect);
+
+    *camera = saved_camera;
+    camera->disableUserClipPlane();
+    set_current_modelview(saved_mod);
+    set_current_projection(saved_proj);
+    gViewerWindow->setup3DRender();
+    gViewerWindow->setup3DViewport();
+    LLPipeline::sUseOcclusion = old_occlusion;
+
+    mHasPlanarMirror = true;
+}
+
+void LLHeroProbeManager::bindPlanarMirror(S32 channel)
+{
+    if (mHasPlanarMirror && gPipeline.mHeroProbeRT.screen.isComplete())
+    {
+        gPipeline.mHeroProbeRT.screen.bindTexture(0, channel, LLTexUnit::TFO_BILINEAR);
+        gGL.getTexUnit(channel)->setTextureAddressMode(LLTexUnit::TAM_CLAMP);
+    }
+    else
+    {
+        gGL.getTexUnit(channel)->bindFast(LLViewerFetchedTexture::sWhiteImagep);
     }
 }
 
@@ -488,7 +746,9 @@ void LLHeroProbeManager::generateRadiance(LLReflectionMap* probe)
                 if (i != mMipChain.size() - 1)
                 {
                     res /= 2;
-                    glViewport(0, 0, res, res);
+#if !LL_WINDOWS
+                    llSetGLViewport(0, 0, res, res);
+#endif
                 }
             }
 
@@ -501,8 +761,11 @@ void LLHeroProbeManager::generateRadiance(LLReflectionMap* probe)
 
 void LLHeroProbeManager::updateUniforms()
 {
-    if (!gPipeline.RenderMirrors)
+    if (!gPipeline.RenderMirrors || !LLPipeline::sReflectionProbesEnabled)
     {
+        mHeroData.heroProbeCount = 0;
+        mHeroData.heroShape = 0;
+        mHeroData.heroSphere.set(0.f, 0.f, 0.f, 0.f);
         return;
     }
 
@@ -513,10 +776,10 @@ void LLHeroProbeManager::updateUniforms()
     modelview.loadu(gGLModelView);
     LLVector4a oa; // scratch space for transformed origin
     oa.set(0, 0, 0, 0);
-    mHeroData.heroProbeCount = 1;
-
     if (mNearestHero != nullptr && !mNearestHero->isDead())
     {
+        mHeroData.heroProbeCount = 1;
+
         if (mNearestHero->getReflectionProbeIsBox())
         {
             LLVector3 s = mNearestHero->getScale().scaledVec(LLVector3(0.5f, 0.5f, 0.5f));
@@ -536,6 +799,12 @@ void LLHeroProbeManager::updateUniforms()
 
         mHeroData.heroSphere.set(oa.getF32ptr());
         mHeroData.heroSphere.mV[3] = mProbes[0]->mRadius;
+    }
+    else
+    {
+        mHeroData.heroProbeCount = 0;
+        mHeroData.heroShape = 0;
+        mHeroData.heroSphere.set(0.f, 0.f, 0.f, 0.f);
     }
 
     llassert(mMipChain.size() <= size_t(S32_MAX));
@@ -645,10 +914,13 @@ void LLHeroProbeManager::cleanup()
     mProbes.clear();
 
     mDefaultProbe = nullptr;
+    mLastHeroObject = nullptr;
+    mHasPlanarMirror = false;
 }
 
 void LLHeroProbeManager::doOcclusion()
 {
+    firedodo_perf::Scope timer(firedodo_perf::state().probeOcclusion[1].cpu);
     LLVector4a eye;
     eye.load3(LLViewerCamera::instance().getOrigin().mV);
 
@@ -656,7 +928,7 @@ void LLHeroProbeManager::doOcclusion()
     {
         if (probe != nullptr)
         {
-            probe->doOcclusion(eye);
+            probe->doOcclusion(eye, true);
         }
     }
 }
@@ -664,11 +936,18 @@ void LLHeroProbeManager::doOcclusion()
 void LLHeroProbeManager::reset()
 {
     mReset = true;
+    mLastHeroObject = nullptr;
+    mHasPlanarMirror = false;
 }
 
 bool LLHeroProbeManager::registerViewerObject(LLVOVolume* drawablep)
 {
     llassert(drawablep != nullptr);
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    if (firedodoIsNativeD3D12ZeroGlModeActive())
+    {
+        return true;
+    }
 
     if (std::find(mHeroVOList.begin(), mHeroVOList.end(), drawablep) == mHeroVOList.end())
     {
@@ -682,6 +961,10 @@ bool LLHeroProbeManager::registerViewerObject(LLVOVolume* drawablep)
 
 void LLHeroProbeManager::unregisterViewerObject(LLVOVolume* drawablep)
 {
+    if (mHeroVOList.empty() && mNearestHero == nullptr)
+    {
+        return;
+    }
     std::vector<LLPointer<LLVOVolume>>::iterator found_itr = std::find(mHeroVOList.begin(), mHeroVOList.end(), drawablep);
     if (found_itr != mHeroVOList.end())
     {

@@ -88,6 +88,9 @@ public:
     // returns discard on success, fail code otherwise
     S32 createRequest(FTType f_type, const std::string& url, const LLUUID& id, const LLHost& host, F32 priority,
                        S32 w, S32 h, S32 c, S32 discard, bool needs_aux, bool can_use_http);
+    // The viewer texture can opt into publishing its diagnostic acceptance before work becomes runnable.
+    S32 createRequest(FTType f_type, const std::string& url, const LLUUID& id, const LLHost& host, F32 priority,
+                       S32 w, S32 h, S32 c, S32 discard, bool needs_aux, bool can_use_http, bool trace_world_acceptance);
 
     // Requests that a fetch operation be deleted from the queue.
     // If @cancel is true, also stops any I/O operations pending.
@@ -104,9 +107,10 @@ public:
 
     // Threads:  T*
     // keep in mind that if fetcher isn't done, it still might need original raw image
+    // An absent or aborted worker can finish without supplying a result.
     bool getRequestFinished(const LLUUID& id, S32& discard_level, S32& worker_state,
                             LLPointer<LLImageRaw>& raw, LLPointer<LLImageRaw>& aux,
-                            LLCore::HttpStatus& last_http_get_status);
+                            LLCore::HttpStatus& last_http_get_status, bool& completed_with_result);
 
     // Threads:  T*
     bool updateRequestPriority(const LLUUID& id, F32 priority);
@@ -150,6 +154,11 @@ public:
 
     // Threads:  T*
     S32 getNumRequests();
+
+    // Copy at most max_count request UUIDs, cyclically from start_id (inclusive).
+    // Values only: no worker lifetime or work lock escapes the queue mutex.
+    void getRequestIDs(std::vector<LLUUID>& ids, const LLUUID& start_id, U32 max_count);
+    void logD3D12FetchCensus();
 
     // Threads:  T*
     S32 getNumHTTPRequests();

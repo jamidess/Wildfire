@@ -249,7 +249,9 @@ public:
     void contractToPowerOfTwo(S32 max_dim = MAX_IMAGE_SIZE, bool scale_image = true);
     void biasedScaleToPowerOfTwo(S32 max_dim = MAX_IMAGE_SIZE);
     bool scale(S32 new_width, S32 new_height, bool scale_image = true);
+    enum class ScaleAllocation { Default, AllowFailure };
     LLPointer<LLImageRaw> scaled(S32 new_width, S32 new_height);
+    LLPointer<LLImageRaw> scaled(S32 new_width, S32 new_height, ScaleAllocation allocation);
 
     // Fill the buffer with a constant color
     void fill( const LLColor4U& color );
@@ -319,11 +321,17 @@ protected:
 
 public:
     static S32 sRawImageCount;
+    // Per-object attached payload, including no-copy buffers; not unique heap size,
+    // allocator overhead, codec scratch or transient reallocation overlap.
+    static U64 getAttachedDataBytes() noexcept;
+    static U64 getPeakAttachedDataBytes() noexcept;
     // <FS:Techwolf Lupindo> texture comment metadata reader
     std::string mComment;
     // </FS:Techwolf Lupindo>
 
 private:
+    void updateAttachedDataBytes(const U8* attachedData, S32 declaredSize) noexcept;
+    U64 mAccountedAttachedBytes = 0u;
     static bool validateSrcAndDst(std::string func, const LLImageRaw* src, const LLImageRaw* dst);
 };
 

@@ -49,7 +49,21 @@ vec3 linear_to_srgb(vec3 cs);
 uniform mat4 modelview_matrix;
 uniform mat3 normal_matrix;
 
+#ifdef FIREDODO_NORMAL_ALPHA
+uniform sampler2D firedodoAlbedo;
+uniform sampler2D firedodoNormal;
+uniform sampler2D firedodoMaterial;
+uniform sampler2D firedodoDepth;
+uniform sampler2D firedodoSceneDepth;
+uniform sampler2D firedodoSourceUV;
+uniform vec2 firedodoUVScale;
+uniform mat4 firedodoInvProjection;
+uniform int firedodoSpecularAlpha;
+uniform float firedodoVertexAlpha;
+vec3 vary_position;
+#else
 in vec3 vary_position;
+#endif
 
 void mirrorClip(vec3 pos);
 vec4 encodeNormal(vec3 n, float env, float gbuffer_flag);
@@ -216,13 +230,21 @@ in vec2 vary_texcoord1;
 in vec3 vary_normal;
 #endif
 
+#ifdef FIREDODO_NORMAL_ALPHA
+vec4 vertex_color = vec4(1.0);
+#else
 in vec4 vertex_color;
+#endif
 in vec2 vary_texcoord0;
 
 // get the transformed normal and apply glossiness component from normal map
 vec3 getNormal(inout float glossiness)
 {
-#ifdef HAS_NORMAL_MAP
+#ifdef FIREDODO_NORMAL_ALPHA
+    if (firedodoSpecularAlpha != 0)
+        glossiness = texture(firedodoNormal, vary_texcoord0).a;
+    return normalize(texture(firedodoNormal, vary_texcoord0).xyz * 2.0 - 1.0);
+#elif defined(HAS_NORMAL_MAP)
     vec4 vNt = texture(bumpMap, vary_texcoord1.xy);
     glossiness *= vNt.a;
     vNt.xyz = vNt.xyz * 2 - 1;
@@ -241,6 +263,10 @@ vec3 getNormal(inout float glossiness)
 
 vec4 getSpecular()
 {
+#ifdef FIREDODO_NORMAL_ALPHA
+    if (firedodoSpecularAlpha != 0)
+        return texture(firedodoMaterial, vary_texcoord0);
+#endif
 #ifdef HAS_SPECULAR_MAP
     vec4 spec = texture(specularMap, vary_texcoord2.xy);
     spec.rgb *= specular_color.rgb;
@@ -282,7 +308,13 @@ float getShadow(vec3 pos, vec3 norm)
 {
 #ifdef HAS_SUN_SHADOW
     #if (DIFFUSE_ALPHA_MODE == DIFFUSE_ALPHA_MODE_BLEND)
+        #ifdef FIREDODO_NORMAL_ALPHA
+        // Preserve materialF's original diffuse-UV shadow jitter, not the
+        // fullscreen resolve UV. The isolated raster exports it in RG32F.
+        return sampleDirectionalShadow(pos, norm, texture(firedodoSourceUV, vary_texcoord0).xy);
+        #else
         return sampleDirectionalShadow(pos, norm, vary_texcoord0.xy);
+        #endif
     #else
         return 1;
     #endif
@@ -293,17 +325,43 @@ float getShadow(vec3 pos, vec3 norm)
 
 void main()
 {
+#ifdef FIREDODO_NORMAL_ALPHA
+    vec4 privateColor = texture(firedodoAlbedo, vary_texcoord0);
+    float privateDepth = texture(firedodoDepth, vary_texcoord0).r;
+    float flags = floor(texture(firedodoMaterial, vary_texcoord0).b * 255.0 + 0.5);
+    if ((firedodoSpecularAlpha == 0 && (mod(flags, 4.0) != 1.0 || flags >= 128.0 || privateColor.a < 0.004)) || privateDepth >= 0.999999)
+        discard;
+    vec2 sceneUV = vec2(vary_texcoord0.x / firedodoUVScale.x, 1.0 - vary_texcoord0.y / firedodoUVScale.y);
+    ivec2 sceneSize = textureSize(firedodoSceneDepth, 0);
+    ivec2 scenePixel = ivec2(clamp(sceneUV, vec2(0), vec2(1)) * vec2(sceneSize));
+    // Test this pixel, without expanding foreground silhouettes into neighbours.
+    float sceneDepth = texelFetch(firedodoSceneDepth,
+        clamp(scenePixel, ivec2(0), sceneSize - ivec2(1)), 0).r;
+    if (privateDepth > sceneDepth + 0.00001) discard;
+    vec4 reconstructed = firedodoInvProjection * vec4(sceneUV * 2.0 - 1.0, privateDepth * 2.0 - 1.0, 1.0);
+    vary_position = reconstructed.xyz / reconstructed.w;
+#endif
     mirrorClip(vary_position);
     waterClip();
 
     // diffcol == diffuse map combined with vertex color
+#ifdef FIREDODO_NORMAL_ALPHA
+    vec4 diffcol = vec4(linear_to_srgb(privateColor.rgb / max(privateColor.a, 1.0/255.0)), privateColor.a);
+    if (firedodoSpecularAlpha != 0)
+        diffcol.rgb = linear_to_srgb(privateColor.rgb); // straight, including at alpha zero
+#else
     vec4 diffcol = texture(diffuseMap, vary_texcoord0.xy);
+#endif
     diffcol.rgb *= vertex_color.rgb;
     alphaMask(diffcol.a);
 
     // spec == specular map combined with specular color
     vec4 spec = getSpecular();
     float env = env_intensity * spec.a;
+#ifdef FIREDODO_NORMAL_ALPHA
+    // Mode 4 exports tinted sRGB specular RGB and already-scaled environment.
+    if (firedodoSpecularAlpha != 0) env = spec.a;
+#endif
     float glossiness = specular_color.a;
     vec3 norm = getNormal(glossiness);
 
@@ -421,6 +479,10 @@ void main()
     glare *= 1.0-emissive;
     glare = min(glare, 1.0);
     float al = max(diffcol.a, glare) * vertex_color.a;
+#ifdef FIREDODO_NORMAL_ALPHA
+    // The private albedo already includes vertex alpha; glare does not.
+    if (firedodoSpecularAlpha != 0) al = max(diffcol.a, glare * firedodoVertexAlpha);
+#endif
     float final_scale = 1;
     if (classic_mode > 0)
         final_scale = 1.1;
@@ -441,5 +503,3 @@ void main()
 
 #endif
 }
-
-

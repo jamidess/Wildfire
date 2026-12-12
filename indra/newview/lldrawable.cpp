@@ -39,11 +39,13 @@
 #include "lllightconstants.h"
 #include "llmatrix4a.h"
 #include "llsky.h"
+#include "llsurface.h"
 #include "llsurfacepatch.h"
 #include "llviewercamera.h"
 #include "llviewerregion.h"
 #include "llvolume.h"
 #include "llvoavatar.h"
+#include "llvoavatarself.h"
 #include "llvovolume.h"
 #include "llvosurfacepatch.h" // for debugging
 #include "llworld.h"
@@ -54,6 +56,12 @@
 #include "llvocache.h"
 #include "llcontrolavatar.h"
 #include "lldrawpoolavatar.h"
+#include "firedodo_render_bridge.h"
+#if LL_WINDOWS
+#include "firedodo_d3d12_step2a_cache_internal.h"
+#endif
+#include <atomic>
+#include <cstdlib>
 
 // <FS:ND> Tentatively ignoring mismatched new/delete from the MemTrackableNonVirtual. I think according to the docs
 // they are properly matched
@@ -67,6 +75,106 @@ const F32 MAX_INTERPOLATE_DISTANCE_SQUARED = 10.f * 10.f;
 const F32 OBJECT_DAMPING_TIME_CONSTANT = 0.06f;
 
 extern bool gShiftFrame;
+extern bool gCubeSnapshot;
+extern bool gHeadlessClient;
+extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+extern bool firedodoIsAvatarD3D12Suppressed3D(const LLUUID& avatarId) noexcept;
+extern bool firedodoIsAvatarD3D12SettledAnimatedProxy(const LLUUID& avatarId) noexcept;
+extern void firedodoNoteP23UpdateLodCall(bool stationaryUnchangedGroup) noexcept;
+
+namespace
+{
+struct DrawableAvatarBridgeMemoSlot
+{
+    const LLVOAvatar* av = nullptr;
+    U32 frameNum = 0u;
+    U8 flags = 0u; // bit0=suppressedValid, bit1=suppressedVal, bit2=cloudValid, bit3=cloudVal
+};
+
+constexpr std::size_t kDrawableAvBridgeMemoSlots = 128u;
+thread_local DrawableAvatarBridgeMemoSlot sDrawableAvBridgeMemo[kDrawableAvBridgeMemoSlots]{};
+thread_local U32 sDrawableBridgePosFrame = 0xFFFFFFFFu;
+thread_local LLVector3 sDrawableBridgeCamOrigin;
+thread_local LLVector3 sDrawableBridgeSelfOrigin;
+
+inline DrawableAvatarBridgeMemoSlot& getDrawableAvBridgeMemoSlot(const LLVOAvatar* av, U32 frameNum) noexcept
+{
+    const std::size_t idx =
+        (reinterpret_cast<std::uintptr_t>(av) >> 5u) & (kDrawableAvBridgeMemoSlots - 1u);
+    DrawableAvatarBridgeMemoSlot& slot = sDrawableAvBridgeMemo[idx];
+    if (slot.av != av || slot.frameNum != frameNum)
+    {
+        slot.av = av;
+        slot.frameNum = frameNum;
+        slot.flags = 0u;
+    }
+    return slot;
+}
+
+bool isBridgeAvatarSuppressedImpostor(LLVOAvatar* av) noexcept
+{
+    if (!av)
+    {
+        return false;
+    }
+    if (!firedodoIsNativeD3D12FullCutoverActive())
+    {
+        return av->isImpostor();
+    }
+    const U32 frameNum = static_cast<U32>(LLFrameTimer::getFrameCount());
+    DrawableAvatarBridgeMemoSlot& memo = getDrawableAvBridgeMemoSlot(av, frameNum);
+    if ((memo.flags & 1u) != 0u)
+    {
+        return (memo.flags & 2u) != 0u;
+    }
+    const bool suppressed = !av->isSelf() &&
+        av->isFullyLoaded() &&
+        (firedodoIsAvatarD3D12Suppressed3D(av->getID()) ||
+         firedodoIsAvatarD3D12SettledAnimatedProxy(av->getID()) ||
+         av->isVisuallyMuted() ||
+         av->isRlvSilhouette() ||
+         av->isTooSlowWithoutShadows());
+    memo.flags = static_cast<U8>((memo.flags & ~2u) | 1u | (suppressed ? 2u : 0u));
+    return suppressed;
+}
+
+bool isRemoteCloudBridgeGated(LLVOAvatar* av) noexcept
+{
+    if (!av || gHeadlessClient || !firedodoIsNativeD3D12FullCutoverActive() ||
+        av->isSelf() || av->isControlAvatar() || av->isUIAvatar() ||
+        av->isFullyLoaded() || av->isDead())
+    {
+        return false;
+    }
+    const U32 frameNum = static_cast<U32>(LLFrameTimer::getFrameCount());
+    DrawableAvatarBridgeMemoSlot& memo = getDrawableAvBridgeMemoSlot(av, frameNum);
+    if ((memo.flags & 4u) != 0u)
+    {
+        return (memo.flags & 8u) != 0u;
+    }
+    if (sDrawableBridgePosFrame != frameNum)
+    {
+        sDrawableBridgePosFrame = frameNum;
+        sDrawableBridgeCamOrigin = LLViewerCamera::getInstance()->getOrigin();
+        sDrawableBridgeSelfOrigin = isAgentAvatarValid()
+            ? gAgentAvatarp->getRenderPosition()
+            : gAgent.getPositionAgent();
+    }
+    constexpr F32 kNearCloudRadiusSq = 20.0f * 20.0f;
+    const LLVector3 avPos = av->getRenderPosition();
+    const F32 camDistSq = (avPos - sDrawableBridgeCamOrigin).lengthSquared();
+    bool gated = false;
+    if (camDistSq > kNearCloudRadiusSq &&
+        (avPos - sDrawableBridgeSelfOrigin).lengthSquared() > kNearCloudRadiusSq)
+    {
+        const U32 localId = static_cast<U32>(av->getLocalID());
+        gated = ((frameNum + localId) & 7u) != 0u;
+    }
+    memo.flags = static_cast<U8>((memo.flags & ~8u) | 4u | (gated ? 8u : 0u));
+    return gated;
+}
+}
 
 
 ////////////////////////
@@ -104,10 +212,83 @@ LLDrawable::LLDrawable(LLViewerObject *vobj, bool new_entry)
     init(new_entry);
 }
 
+bool LLDrawable::ownerFaceBindingStampEnabled() noexcept
+{
+#if LL_WINDOWS
+    static const bool enabled = [] {
+        const char* value = std::getenv("FIREDODO_D3D12_ATTACHMENT_OWNER_FACE_STAMP");
+        return !(value && value[0] == '0' && value[1] == '\0');
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+void LLDrawable::noteOwnerFaceBindingChanged() noexcept
+{
+    if (ownerFaceBindingStampEnabled())
+    {
+        // A recycled drawable address must not validate an earlier drawable's face bindings.
+        static std::atomic<U64> nextStamp{1u};
+        mOwnerFaceBindingStamp = nextStamp.fetch_add(1u, std::memory_order_relaxed);
+    }
+#if LL_WINDOWS
+    if (LLViewerObject* vobj = mVObjp.get())
+    {
+        if (vobj->isHUDAttachment())
+        {
+            return;
+        }
+        bool involvesAtt = vobj->isAttachment() || vobj->isAvatar();
+        LLVOAvatar* ownerAv = vobj->isAvatar() ? static_cast<LLVOAvatar*>(vobj) : nullptr;
+        if (!involvesAtt)
+        {
+            if (LLViewerObject* parentObj = static_cast<LLViewerObject*>(vobj->getParent()))
+            {
+                if (parentObj->isHUDAttachment())
+                {
+                    return;
+                }
+                if (parentObj->isAttachment() || parentObj->isAvatar())
+                {
+                    involvesAtt = true;
+                    if (parentObj->isAvatar())
+                    {
+                        ownerAv = static_cast<LLVOAvatar*>(parentObj);
+                    }
+                }
+            }
+        }
+        if (involvesAtt)
+        {
+            if (!ownerAv)
+            {
+                ownerAv = vobj->getAvatar();
+                if (!ownerAv)
+                {
+                    if (LLViewerObject* rootEdit = vobj->getRootEdit())
+                    {
+                        if (rootEdit->isHUDAttachment())
+                        {
+                            return;
+                        }
+                        ownerAv = rootEdit->getAvatar();
+                    }
+                }
+            }
+            const std::uint32_t ownerAvId = ownerAv ? static_cast<std::uint32_t>(ownerAv->getLocalID()) : 0u;
+            firedodo_step2a_cache::noteOwnerFaceBindingMutation(vobj, ownerAvId);
+        }
+    }
+#endif
+}
+
 void LLDrawable::init(bool new_entry)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWABLE;
 
+    noteOwnerFaceBindingChanged();
     // mXform
     mParent = NULL;
     mRenderType = 0;
@@ -189,6 +370,7 @@ void LLDrawable::destroy()
         LL_ERRS() << "Illegal deletion of LLDrawable!" << LL_ENDL;
     }*/
 
+    if (!mFaces.empty()) noteOwnerFaceBindingChanged();
     std::for_each(mFaces.begin(), mFaces.end(), DeletePointer());
     mFaces.clear();
 
@@ -257,6 +439,7 @@ void LLDrawable::cleanupReferences()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWABLE;
 
+    if (!mFaces.empty()) noteOwnerFaceBindingChanged();
     std::for_each(mFaces.begin(), mFaces.end(), DeletePointer());
     mFaces.clear();
 
@@ -333,6 +516,7 @@ LLFace* LLDrawable::addFace(LLFacePool *poolp, LLViewerTexture *texturep)
     if (face)
     {
         mFaces.push_back(face);
+        noteOwnerFaceBindingChanged();
 
         if (poolp)
         {
@@ -360,6 +544,7 @@ LLFace* LLDrawable::addFace(const LLTextureEntry *te, LLViewerTexture *texturep)
     face->setPoolType(gPipeline.getPoolTypeFromTE(te, texturep));
 
     mFaces.push_back(face);
+    noteOwnerFaceBindingChanged();
 
     if (isState(UNLIT))
     {
@@ -383,6 +568,7 @@ LLFace* LLDrawable::addFace(const LLTextureEntry *te, LLViewerTexture *texturep,
     face->setPoolType(gPipeline.getPoolTypeFromTE(te, texturep));
 
     mFaces.push_back(face);
+    noteOwnerFaceBindingChanged();
 
     if (isState(UNLIT))
     {
@@ -407,6 +593,7 @@ LLFace* LLDrawable::addFace(const LLTextureEntry *te, LLViewerTexture *texturep,
     face->setPoolType(gPipeline.getPoolTypeFromTE(te, texturep));
 
     mFaces.push_back(face);
+    noteOwnerFaceBindingChanged();
 
     if (isState(UNLIT))
     {
@@ -427,6 +614,7 @@ void LLDrawable::setNumFaces(const S32 newFaces, LLFacePool *poolp, LLViewerText
     }
     else if (newFaces < (S32)mFaces.size())
     {
+        noteOwnerFaceBindingChanged();
         std::for_each(mFaces.begin() + newFaces, mFaces.end(), DeletePointer());
         mFaces.erase(mFaces.begin() + newFaces, mFaces.end());
     }
@@ -452,6 +640,7 @@ void LLDrawable::setNumFacesFast(const S32 newFaces, LLFacePool *poolp, LLViewer
     }
     else if (newFaces < (S32)mFaces.size())
     {
+        noteOwnerFaceBindingChanged();
         std::for_each(mFaces.begin() + newFaces, mFaces.end(), DeletePointer());
         mFaces.erase(mFaces.begin() + newFaces, mFaces.end());
     }
@@ -474,6 +663,11 @@ void LLDrawable::mergeFaces(LLDrawable* src)
     auto face_count = mFaces.size() + src->mFaces.size();
 
     mFaces.reserve(face_count);
+    if (!src->mFaces.empty())
+    {
+        noteOwnerFaceBindingChanged();
+        src->noteOwnerFaceBindingChanged();
+    }
     for (size_t i = 0; i < src->mFaces.size(); i++)
     {
         LLFace* facep = src->mFaces[i];
@@ -488,6 +682,7 @@ void LLDrawable::deleteFaces(S32 offset, S32 count)
     face_list_t::iterator face_begin = mFaces.begin() + offset;
     face_list_t::iterator face_end = face_begin + count;
 
+    if (face_begin != face_end) noteOwnerFaceBindingChanged();
     std::for_each(face_begin, face_end, DeletePointer());
     mFaces.erase(face_begin, face_end);
 }
@@ -885,14 +1080,28 @@ void LLDrawable::updateDistance(LLCamera& camera, bool force_update)
         return;
     }
 
-    //switch LOD with the spatial group to avoid artifacts
-    //LLSpatialGroup* sg = getSpatialGroup();
+    const bool d3d12ZeroGlWorld =
+        firedodoIsNativeD3D12ZeroGlModeActive() && !gCubeSnapshot && !LLPipeline::sRenderingHUDs;
+    LLSpatialGroup* sg = d3d12ZeroGlWorld ? getSpatialGroup() : nullptr;
 
     LLVector3 pos;
 
-    //if (!sg || sg->changeLOD())
     {
         LLVOVolume* volume = getVOVolume();
+        LLVOAvatar* avatarp = volume ? volume->getAvatar() : nullptr;
+        const bool isNonAvatarDrawable = !isAvatar() && (avatarp == nullptr);
+        const bool stationaryUnchangedGroup =
+            d3d12ZeroGlWorld &&
+            isNonAvatarDrawable &&
+            !force_update &&
+            !isActive() &&
+            (mDistanceWRTCamera > 0.0f) &&
+            (sg != nullptr && !sg->isDead() && !sg->changeLOD());
+        if (stationaryUnchangedGroup)
+        {
+            return;
+        }
+
         if (volume)
         {
             if (getGroup())
@@ -904,7 +1113,7 @@ void LLDrawable::updateDistance(LLCamera& camera, bool force_update)
                 pos = getPositionAgent();
             }
 
-            if (isState(LLDrawable::HAS_ALPHA))
+            if (!d3d12ZeroGlWorld && isState(LLDrawable::HAS_ALPHA))
             {
                 for (S32 i = 0; i < getNumFaces(); i++)
                 {
@@ -929,16 +1138,9 @@ void LLDrawable::updateDistance(LLCamera& camera, bool force_update)
 
             // MAINT-7926 Handle volumes in an animated object as a special case
             // SL-937: add dynamic box handling for rigged mesh on regular avatars.
-            //if (volume->getAvatar() && volume->getAvatar()->isControlAvatar())
-            // <FS:Beq pp Rye> reduce recursive calls.
-            // if (volume->getAvatar())
-            // {
-            //     const LLVector3* av_box = volume->getAvatar()->getLastAnimExtents();
-            LLVOAvatar* avatarp = volume->getAvatar();
             if (avatarp)
             {
                 const LLVector3* av_box = avatarp->getLastAnimExtents();
-            // </FS:Beq pp Rye>
                 LLVector3 cam_pos_from_agent = LLViewerCamera::getInstance()->getOrigin();
                 LLVector3 cam_to_box_offset = point_to_box_offset(cam_pos_from_agent, av_box);
                 mDistanceWRTCamera = llmax(0.01f, ll_round(cam_to_box_offset.magVec(), 0.01f));
@@ -958,6 +1160,10 @@ void LLDrawable::updateDistance(LLCamera& camera, bool force_update)
         mDistanceWRTCamera = ll_round(pos.magVec(), 0.01f);
         if (mVObjp)
         {
+            if (d3d12ZeroGlWorld && isNonAvatarDrawable)
+            {
+                firedodoNoteP23UpdateLodCall(false);
+            }
             mVObjp->updateLOD();
         }
     }
@@ -1055,6 +1261,22 @@ void LLDrawable::shiftPos(const LLVector4a &shift_vector)
     {
         shift(shift_vector);
     }
+    else if (getRenderType() == LLPipeline::RENDER_TYPE_GRASS)
+    {
+        gPipeline.markRebuild(this, LLDrawable::REBUILD_ALL);
+        for (S32 i = 0; i < getNumFaces(); i++)
+        {
+            LLFace *facep = getFace(i);
+            if (facep)
+            {
+                facep->mCenterLocal += LLVector3(shift_vector.getF32ptr());
+                facep->mCenterAgent += LLVector3(shift_vector.getF32ptr());
+                facep->mExtents[0].add(shift_vector);
+                facep->mExtents[1].add(shift_vector);
+            }
+        }
+        shift(shift_vector);
+    }
 
     mVObjp->onShift(shift_vector);
 }
@@ -1075,6 +1297,44 @@ void LLDrawable::updateSpatialExtents()
         LLVector4a extents[2] = { exts[0], exts[1] };
 
         mVObjp->updateSpatialExtents(extents[0], extents[1]);
+        if (mVObjp->getPCode() == LL_PCODE_LEGACY_GRASS)
+        {
+            if (LLViewerRegion* regp = mVObjp->getRegion())
+            {
+                LLSurface& land = regp->getLand();
+                const LLVector3 posReg = mVObjp->getPositionRegion();
+                const LLVector3 scale = mVObjp->getScale();
+                const F32 originAgentZ = regp->getOriginAgent().mV[VZ];
+                const F32 hx = scale.mV[VX] * 0.5f;
+                const F32 hy = scale.mV[VY] * 0.5f;
+                const F32 sampleXY[5][2] = {
+                    {posReg.mV[VX], posReg.mV[VY]},
+                    {posReg.mV[VX] - hx, posReg.mV[VY] - hy},
+                    {posReg.mV[VX] + hx, posReg.mV[VY] - hy},
+                    {posReg.mV[VX] - hx, posReg.mV[VY] + hy},
+                    {posReg.mV[VX] + hx, posReg.mV[VY] + hy}};
+                F32 minTerrainZ = F32_MAX;
+                F32 maxTerrainZ = -F32_MAX;
+                for (int si = 0; si < 5; ++si)
+                {
+                    const F32 hz = land.resolveHeightRegion(sampleXY[si][0], sampleXY[si][1]) + originAgentZ;
+                    if (llfinite(hz))
+                    {
+                        minTerrainZ = llmin(minTerrainZ, hz);
+                        maxTerrainZ = llmax(maxTerrainZ, hz);
+                    }
+                }
+                if (minTerrainZ <= maxTerrainZ)
+                {
+                    LLVector3 mn3(extents[0].getF32ptr());
+                    LLVector3 mx3(extents[1].getF32ptr());
+                    mn3.mV[VZ] = llmin(mn3.mV[VZ], minTerrainZ - 0.5f);
+                    mx3.mV[VZ] = llmax(mx3.mV[VZ], maxTerrainZ + llmax(2.0f, scale.mV[VZ]));
+                    extents[0].load3(mn3.mV);
+                    extents[1].load3(mx3.mV);
+                }
+            }
+        }
         setSpatialExtents(extents[0], extents[1]);
     }
 
@@ -1495,7 +1755,8 @@ class LLOctreeMarkNotCulled: public OctreeTraveler
 public:
     LLCamera* mCamera;
 
-    LLOctreeMarkNotCulled(LLCamera* camera_in) : mCamera(camera_in) { }
+    LLOctreeMarkNotCulled(LLCamera* camera_in, LLCullResult* result)
+        : mCamera(camera_in), mResult(result) { }
 
     virtual void traverse(const OctreeNode* node)
     {
@@ -1506,11 +1767,33 @@ public:
 
     void visit(const OctreeNode* branch)
     {
-        gPipeline.markNotCulled((LLSpatialGroup*) branch->getListener(0), *mCamera);
+        auto* group = static_cast<LLSpatialGroup*>(branch->getListener(0));
+        if (mResult)
+        {
+            gPipeline.markNotCulled(group, *mCamera, *mResult);
+        }
+        else
+        {
+            gPipeline.markNotCulled(group, *mCamera);
+        }
     }
+
+private:
+    LLCullResult* const mResult;
 };
 
 void LLSpatialBridge::setVisible(LLCamera& camera_in, std::vector<LLDrawable*>* results, bool for_select)
+{
+    setVisibleInResult(camera_in, results, for_select, nullptr);
+}
+
+void LLSpatialBridge::setVisible(LLCamera& camera, LLCullResult& result)
+{
+    setVisibleInResult(camera, nullptr, false, &result);
+}
+
+void LLSpatialBridge::setVisibleInResult(LLCamera& camera_in, std::vector<LLDrawable*>* results,
+                                         bool for_select, LLCullResult* cullResult)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWABLE;
 
@@ -1540,8 +1823,11 @@ void LLSpatialBridge::setVisible(LLCamera& camera_in, std::vector<LLDrawable*>* 
                 LLVOAvatar* avatarp = (LLVOAvatar*) objparent;
                 if (avatarp->isVisible())
                 {
-                    impostor = objparent->isAvatar() && !LLPipeline::sImpostorRender && ((LLVOAvatar*) objparent)->isImpostor();
-                    loaded   = objparent->isAvatar() && ((LLVOAvatar*) objparent)->isFullyLoaded();
+                    const bool full_cutover = firedodoIsNativeD3D12FullCutoverActive();
+                    impostor = !LLPipeline::sImpostorRender && isBridgeAvatarSuppressedImpostor(avatarp);
+                    loaded = full_cutover
+                        ? (avatarp->isFullyLoaded() || LLPipeline::sImpostorRender || !isRemoteCloudBridgeGated(avatarp))
+                        : avatarp->isFullyLoaded();
                 }
                 else
                 {
@@ -1554,6 +1840,9 @@ void LLSpatialBridge::setVisible(LLCamera& camera_in, std::vector<LLDrawable*>* 
                 impostor ||
                 !loaded)
             {
+                if(impostor) if(auto* nativeBridge=FiredodoRenderBridge::getExistingInstance())
+                    nativeBridge->observeNativeImpostorWorldAttachmentCull(objparent->getID(),static_cast<LLVOAvatar*>(objparent),
+                        vobj,this,true);
                 return;
             }
         }
@@ -1603,7 +1892,7 @@ void LLSpatialBridge::setVisible(LLCamera& camera_in, std::vector<LLDrawable*>* 
         else
         {
             LLCamera trans_camera = transformCamera(camera_in);
-            LLOctreeMarkNotCulled culler(&trans_camera);
+            LLOctreeMarkNotCulled culler(&trans_camera, cullResult);
             culler.traverse(mOctree);
         }
     }
@@ -1633,7 +1922,7 @@ void LLSpatialBridge::updateDistance(LLCamera& camera_in, bool force_update)
             if (parent && parent->getVObj())
             {
                 LLVOAvatar* av = parent->getVObj()->asAvatar();
-                if (av && av->isImpostor())
+                if (isBridgeAvatarSuppressedImpostor(av) || isRemoteCloudBridgeGated(av))
                 {
                     return;
                 }

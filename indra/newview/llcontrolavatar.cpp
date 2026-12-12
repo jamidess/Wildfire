@@ -395,11 +395,17 @@ bool LLControlAvatar::computeNeedsUpdate()
         // consistent except for the corner case of exceeding
         // MAX_IMPOSTOR_INTERVAL in one call but not another,
         // which should be rare.
-        attached_av->computeNeedsUpdate();
+        const bool owner_needs_update = attached_av->computeNeedsUpdate();
         mNeedsImpostorUpdate = attached_av->mNeedsImpostorUpdate;
         if (mNeedsImpostorUpdate)
         {
             mLastImpostorUpdateReason = 12;
+        }
+        // R117 (BUG-02): Attached animesh on self or on an active 3D (non-impostor) avatar must
+        // follow the owner's actual update decision even when mNeedsImpostorUpdate is false.
+        if (attached_av->isSelf() || (owner_needs_update && !attached_av->isImpostor()))
+        {
+            return true;
         }
         return mNeedsImpostorUpdate;
     }

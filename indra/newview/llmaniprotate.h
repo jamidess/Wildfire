@@ -34,6 +34,7 @@
 #include "llregionposition.h"
 #include "llmanip.h"
 #include "llviewerobject.h"
+#include "firedodo_edit_overlay.h"
 
 class LLToolComposite;
 class LLColor4;
@@ -64,6 +65,9 @@ public:
     virtual bool    handleMouseDownOnPart(S32 x, S32 y, MASK mask);
     virtual void    highlightManipulators(S32 x, S32 y);
     virtual bool    canAffectSelection();
+
+    using NativeRotateHandleVertices = FiredodoEditOverlayVertices<2712u>;
+    NativeRotateHandleVertices collectNativeRotateHandles(const LLRect& viewport);
 
 private:
     void            updateHoverView();

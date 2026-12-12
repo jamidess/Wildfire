@@ -1,0 +1,2262 @@
+/**
+ * @file firedodo_d3d12_scene_avatar_proxy_harvest.cpp
+ * @brief Round 128 (Step 2B): Live runtime harvest, snapshot capture, GPU arena upload,
+ *        batched GPU skinning dispatch, and 1-3 bucket draw emission for
+ *        Animated Merged 3D Avatar Proxies (opt-in FIREDODO_D3D12_ANIMATED_AVATAR_PROXY=1).
+ */
+
+#include "llviewerprecompiledheaders.h"
+#include "firedodo_d3d12_scene_gbuffer_recorder_internal.h"
+#include "firedodo_d3d12_animated_avatar_proxy_manager.h"
+#include "firedodo_d3d12_split_crowd_regulator_internal.h"
+#include "firedodo_d3d12_compact_rigged_vb_internal.h"
+#include "firedodo_d3d12_avatar_skin_cadence_internal.h"
+#include "llavatarappearancedefines.h"
+#include "llfetchedgltfmaterial.h"
+#include "llmaterial.h"
+#include "llskinningutil.h"
+#include "llviewertexturelist.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <span>
+#include <unordered_map>
+#include <vector>
+
+namespace firedodo_d3d12_scene
+{
+    namespace
+    {
+        using namespace firedodo_d3d12_avatar_proxy;
+        using namespace firedodo_d3d12_cutover;
+
+        struct ProxyAvatarJointVisAccessor : public LLAvatarJoint
+        {
+            bool isJointVisible() const noexcept { return mVisible != FALSE; }
+        };
+
+        inline bool isProxyJointVisible(const LLAvatarJoint* j) noexcept
+        {
+            return j != nullptr && static_cast<const ProxyAvatarJointVisAccessor*>(j)->isJointVisible();
+        }
+
+        // Convert SL row-vector 4x4 matrix (translation in m[12..14]) to column-vector 3x4 affine matrix.
+        inline Mat3x4 mat3x4FromSlRowMajor16(const F32* m) noexcept
+        {
+            Mat3x4 out = Mat3x4::identity();
+            if (!m)
+            {
+                return out;
+            }
+            const bool finiteOk =
+                std::isfinite(m[0]) && std::isfinite(m[1]) && std::isfinite(m[2]) &&
+                std::isfinite(m[4]) && std::isfinite(m[5]) && std::isfinite(m[6]) &&
+                std::isfinite(m[8]) && std::isfinite(m[9]) && std::isfinite(m[10]) &&
+                std::isfinite(m[12]) && std::isfinite(m[13]) && std::isfinite(m[14]);
+            if (!finiteOk)
+            {
+                return out;
+            }
+            out.m[0] = m[0];  out.m[1] = m[4];  out.m[2] = m[8];   out.m[3] = m[12];
+            out.m[4] = m[1];  out.m[5] = m[5];  out.m[6] = m[9];   out.m[7] = m[13];
+            out.m[8] = m[2];  out.m[9] = m[6];  out.m[10] = m[10]; out.m[11] = m[14];
+            return out;
+        }
+
+        inline Mat3x4 mat3x4FromLLMatrix4a(const LLMatrix4a& mat) noexcept
+        {
+            return mat3x4FromSlRowMajor16(mat.getF32ptr());
+        }
+
+        inline Mat3x4 mat3x4FromLLMatrix4(const LLMatrix4& mat) noexcept
+        {
+            return mat3x4FromSlRowMajor16(&mat.mMatrix[0][0]);
+        }
+
+        // Exact general affine 3x4 inverse: [A | t]^-1 = [A^-1 | -A^-1 * t].
+        inline bool invertAffineMat3x4(const Mat3x4& a, Mat3x4& out) noexcept
+        {
+            const double a00 = a.m[0], a01 = a.m[1], a02 = a.m[2],  tx = a.m[3];
+            const double a10 = a.m[4], a11 = a.m[5], a12 = a.m[6],  ty = a.m[7];
+            const double a20 = a.m[8], a21 = a.m[9], a22 = a.m[10], tz = a.m[11];
+
+            const double c00 = a11 * a22 - a12 * a21;
+            const double c01 = a12 * a20 - a10 * a22;
+            const double c02 = a10 * a21 - a11 * a20;
+
+            const double det = a00 * c00 + a01 * c01 + a02 * c02;
+            if (!std::isfinite(det) || std::fabs(det) < 1.0e-8)
+            {
+                out = Mat3x4::identity();
+                return false;
+            }
+            const double invDet = 1.0 / det;
+
+            const double i00 = c00 * invDet;
+            const double i01 = (a02 * a21 - a01 * a22) * invDet;
+            const double i02 = (a01 * a12 - a02 * a11) * invDet;
+
+            const double i10 = c01 * invDet;
+            const double i11 = (a00 * a22 - a02 * a20) * invDet;
+            const double i12 = (a02 * a10 - a00 * a12) * invDet;
+
+            const double i20 = c02 * invDet;
+            const double i21 = (a01 * a20 - a00 * a21) * invDet;
+            const double i22 = (a00 * a11 - a01 * a10) * invDet;
+
+            const double itx = -(i00 * tx + i01 * ty + i02 * tz);
+            const double ity = -(i10 * tx + i11 * ty + i12 * tz);
+            const double itz = -(i20 * tx + i21 * ty + i22 * tz);
+
+            out.m[0] = static_cast<float>(i00);  out.m[1] = static_cast<float>(i01);
+            out.m[2] = static_cast<float>(i02);  out.m[3] = static_cast<float>(itx);
+            out.m[4] = static_cast<float>(i10);  out.m[5] = static_cast<float>(i11);
+            out.m[6] = static_cast<float>(i12);  out.m[7] = static_cast<float>(ity);
+            out.m[8] = static_cast<float>(i20);  out.m[9] = static_cast<float>(i21);
+            out.m[10] = static_cast<float>(i22); out.m[11] = static_cast<float>(itz);
+            return true;
+        }
+
+        inline std::uint64_t hashUuid64(const LLUUID& id) noexcept
+        {
+            if (id.isNull())
+            {
+                return 0u;
+            }
+            std::uint64_t lo = 0u;
+            std::uint64_t hi = 0u;
+            std::memcpy(&lo, id.mData, 8u);
+            std::memcpy(&hi, id.mData + 8u, 8u);
+            const std::uint64_t h = (lo ^ (hi * 0x9E3779B97F4A7C15ULL)) * 0xBF58476D1CE4E5B9ULL;
+            return (h != 0u) ? h : 1u;
+        }
+
+        void gatherAvatarCanonicalJointWorlds(
+            LLVOAvatar* av,
+            std::vector<Mat3x4>& outJointWorlds,
+            std::unordered_map<const LLMatrix4*, std::uint16_t>* outMatPtrToJoint = nullptr)
+        {
+            outJointWorlds.clear();
+            if (outMatPtrToJoint)
+            {
+                outMatPtrToJoint->clear();
+            }
+            if (!av || av->isDead())
+            {
+                outJointWorlds.push_back(Mat3x4::identity());
+                return;
+            }
+            if (av->mRoot && (av->mRoot->mDirtyFlags & LLJoint::MATRIX_DIRTY) != 0)
+            {
+                av->mRoot->updateWorldMatrixChildren();
+            }
+            const auto& skeleton = av->getSkeleton();
+            const S32 numBones = std::min<S32>(av->mNumBones, static_cast<S32>(skeleton.size()));
+            const S32 numColEnd = av->mCollisionVolumes
+                ? (av->mNumBones + av->mNumCollisionVolumes)
+                : av->mNumBones;
+            const std::size_t totalJoints = static_cast<std::size_t>(std::max<S32>(1, numColEnd));
+            outJointWorlds.assign(totalJoints, Mat3x4::identity());
+
+            for (S32 j = 0; j < numBones; ++j)
+            {
+                if (LLJoint* jt = skeleton[static_cast<std::size_t>(j)])
+                {
+                    outJointWorlds[static_cast<std::size_t>(j)] = mat3x4FromLLMatrix4a(jt->getWorldMatrix4a());
+                    if (outMatPtrToJoint)
+                    {
+                        (*outMatPtrToJoint)[&jt->getWorldMatrix()] = static_cast<std::uint16_t>(j);
+                    }
+                }
+            }
+            if (av->mCollisionVolumes)
+            {
+                for (S32 j = av->mNumBones; j < numColEnd; ++j)
+                {
+                    LLJoint* jt = &av->mCollisionVolumes[j - av->mNumBones];
+                    outJointWorlds[static_cast<std::size_t>(j)] = mat3x4FromLLMatrix4a(jt->getWorldMatrix4a());
+                    if (outMatPtrToJoint)
+                    {
+                        (*outMatPtrToJoint)[&jt->getWorldMatrix()] = static_cast<std::uint16_t>(j);
+                    }
+                }
+            }
+        }
+
+        inline std::uint16_t resolveAttachmentCanonicalJointIdx(
+            const LLViewerJointAttachment* attPt,
+            std::size_t maxJointCount) noexcept
+        {
+            if (!attPt)
+            {
+                return 0u;
+            }
+            LLJoint* cur = const_cast<LLViewerJointAttachment*>(attPt)->getParent();
+            while (cur != nullptr)
+            {
+                const S32 jn = cur->getJointNum();
+                if (jn >= 0 && static_cast<std::size_t>(jn) < maxJointCount)
+                {
+                    return static_cast<std::uint16_t>(jn);
+                }
+                cur = cur->getParent();
+            }
+            return 0u;
+        }
+
+        // R133: Sparse joint gather — only fetches/converts the ~35-55 canonical joints
+        // actually referenced by proxy.bonePalette instead of all ~160 skeleton + collision joints!
+        void gatherAvatarSparseJointWorlds(
+            LLVOAvatar* av,
+            const std::vector<std::uint16_t>& usedJoints,
+            std::vector<Mat3x4>& outJointWorlds)
+        {
+            if (!av || av->isDead() || usedJoints.empty())
+            {
+                outJointWorlds.assign(1u, Mat3x4::identity());
+                return;
+            }
+            if (av->mRoot && (av->mRoot->mDirtyFlags & LLJoint::MATRIX_DIRTY) != 0)
+            {
+                av->mRoot->updateWorldMatrixChildren();
+            }
+            const auto& skeleton = av->getSkeleton();
+            const S32 numBones = std::min<S32>(av->mNumBones, static_cast<S32>(skeleton.size()));
+            const S32 numColEnd = av->mCollisionVolumes
+                ? (av->mNumBones + av->mNumCollisionVolumes)
+                : av->mNumBones;
+            const std::size_t needSize = static_cast<std::size_t>(usedJoints.back()) + 1u;
+            if (outJointWorlds.size() < needSize)
+            {
+                outJointWorlds.resize(needSize, Mat3x4::identity());
+            }
+            for (const std::uint16_t uj : usedJoints)
+            {
+                const S32 j = static_cast<S32>(uj);
+                if (j < numBones)
+                {
+                    if (LLJoint* jt = skeleton[static_cast<std::size_t>(j)])
+                    {
+                        outJointWorlds[static_cast<std::size_t>(j)] = mat3x4FromLLMatrix4a(jt->getWorldMatrix4a());
+                    }
+                    else
+                    {
+                        outJointWorlds[static_cast<std::size_t>(j)] = Mat3x4::identity();
+                    }
+                }
+                else if (av->mCollisionVolumes && j >= av->mNumBones && j < numColEnd)
+                {
+                    LLJoint* jt = &av->mCollisionVolumes[j - av->mNumBones];
+                    outJointWorlds[static_cast<std::size_t>(j)] = mat3x4FromLLMatrix4a(jt->getWorldMatrix4a());
+                }
+                else
+                {
+                    outJointWorlds[static_cast<std::size_t>(j)] = Mat3x4::identity();
+                }
+            }
+        }
+
+        inline std::uint64_t computeProxySparsePoseHash(
+            const std::vector<std::uint16_t>& usedJoints,
+            const std::vector<Mat3x4>& jointWorlds) noexcept
+        {
+            Fnv1a64 h{};
+            h.mixU32(static_cast<std::uint32_t>(usedJoints.size()));
+            for (const std::uint16_t uj : usedJoints)
+            {
+                if (uj < jointWorlds.size())
+                {
+                    const auto& jm = jointWorlds[uj].m;
+                    for (int k = 0; k < 12; ++k)
+                    {
+                        h.mixQuantizedFloat(jm[static_cast<std::size_t>(k)], 1000.0f);
+                    }
+                }
+            }
+            return h.finish();
+        }
+
+        inline std::uint64_t computeProxyPoseHash(
+            const BuiltAvatarProxy& proxy,
+            const std::vector<Mat3x4>& jointWorlds) noexcept
+        {
+            Fnv1a64 h{};
+            h.mixU32(static_cast<std::uint32_t>(proxy.bonePalette.size()));
+            for (const auto& entry : proxy.bonePalette)
+            {
+                if (entry.canonicalJointIdx < jointWorlds.size())
+                {
+                    const auto& jm = jointWorlds[entry.canonicalJointIdx].m;
+                    // Quantize rotation to 1e-3 and translation to 1mm to match Firedodo's pose cache stability
+                    for (int k = 0; k < 12; ++k)
+                    {
+                        const float scale = ((k & 3) == 3) ? 1000.0f : 1000.0f;
+                        h.mixQuantizedFloat(jm[static_cast<std::size_t>(k)], scale);
+                    }
+                }
+            }
+            return h.finish();
+        }
+
+        inline void unpackBindVert40To64(
+            const firedodo_d3d12_compact_rigged_vb::GpuRiggedBindVertex40& src,
+            GpuRiggedBindVertex64& dst) noexcept
+        {
+            dst.pos[0] = src.pos[0];
+            dst.pos[1] = src.pos[1];
+            dst.pos[2] = src.pos[2];
+            dst.colorPacked = src.colorPacked; // Exact per-vertex proxyMatOffset in RG!
+            firedodo_d3d12_compact_rigged_vb::decodeOctNormalSnorm16x2(src.normOctSnorm16x2, dst.norm);
+            dst.jointsPacked = src.jointsPacked;
+            dst.uv[0] = src.uv[0];
+            dst.uv[1] = src.uv[1];
+            dst.pad[0] = 0u;
+            dst.pad[1] = 0u;
+            firedodo_d3d12_compact_rigged_vb::decodeWeightsUnorm16x4(
+                src.weightsUnorm16Lo, src.weightsUnorm16Hi, dst.weights);
+        }
+
+        inline bool computeLegacyTexMatrix2x3(
+            const LLTextureEntry* te,
+            std::array<float, 6>& outMat) noexcept
+        {
+            if (!te)
+            {
+                outMat = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+                return false;
+            }
+            const float su = te->getScaleS();
+            const float sv = te->getScaleT();
+            const float ou = te->getOffsetS();
+            const float ov = te->getOffsetT();
+            const float rot = te->getRotation();
+            const bool isIdentity =
+                std::fabs(su - 1.0f) < 1e-4f &&
+                std::fabs(sv - 1.0f) < 1e-4f &&
+                std::fabs(ou) < 1e-4f &&
+                std::fabs(ov) < 1e-4f &&
+                std::fabs(rot) < 1e-4f;
+            if (isIdentity)
+            {
+                outMat = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+                return false;
+            }
+            const float c = std::cos(rot);
+            const float s = std::sin(rot);
+            // SL UV transform pivots around (0.5, 0.5):
+            //   u' = (u - 0.5)*su*c - (v - 0.5)*sv*s + 0.5 + ou
+            //   v' = (u - 0.5)*su*s + (v - 0.5)*sv*c + 0.5 + ov
+            const float m00 = su * c;
+            const float m01 = -sv * s;
+            const float m02 = 0.5f + ou - 0.5f * (m00 + m01);
+            const float m10 = su * s;
+            const float m11 = sv * c;
+            const float m12 = 0.5f + ov - 0.5f * (m10 + m11);
+            outMat = {m00, m01, m02, m10, m11, m12};
+            return true;
+        }
+    } // anonymous namespace
+
+    void SceneGBufferRecorder::maintainAnimatedAvatarProxyManagerBeginFrame()
+    {
+        if (!firedodo_d3d12_avatar_proxy::animatedAvatarProxyEnvEnabled())
+        {
+            return;
+        }
+        auto& mgr = firedodo_d3d12_avatar_proxy::AnimatedAvatarProxyManager::instance();
+        mgr.invalidateGpuArenaUploadsMainThread(sRiggedBindArenaGeneration);
+
+        auto retireLodFn = [&](const firedodo_d3d12_avatar_proxy::ProxyLodGpuUploadState& lg) noexcept {
+            if (!lg.uploaded || lg.arenaGeneration != sRiggedBindArenaGeneration)
+            {
+                return;
+            }
+            if (lg.arenaVertCount > 0u)
+            {
+                sRiggedBindFreeVertSpans.push_back(RetiredRiggedArenaSpan{lg.arenaBaseVert, lg.arenaVertCount, frameNum});
+                sRiggedBindArenaDeadVerts += lg.arenaVertCount;
+            }
+            if (lg.arenaIdxCount > 0u)
+            {
+                sRiggedBindFreeIdxSpans.push_back(RetiredRiggedArenaSpan{lg.arenaFirstIdx, lg.arenaIdxCount, frameNum});
+                sRiggedBindArenaDeadIndices += lg.arenaIdxCount;
+            }
+            if (lg.persistentSkinnedBaseVert != 0xFFFFFFFFu && lg.persistentSkinnedVertCap > 0u)
+            {
+                sSkinnedOutputFreeSpans.push_back(
+                    RetiredRiggedArenaSpan{lg.persistentSkinnedBaseVert, lg.persistentSkinnedVertCap, frameNum});
+                sSkinnedOutputArenaDeadVerts += lg.persistentSkinnedVertCap;
+            }
+        };
+        mgr.pollCompletedBuildsMainThread(frameNum, retireLodFn);
+    }
+
+    void SceneGBufferRecorder::maintainAnimatedAvatarProxyManagerEndFrame(
+        U32 frameProxyDraws,
+        U32 frameProxyVerts,
+        U32 frameProxyTris)
+    {
+        if (!firedodo_d3d12_avatar_proxy::animatedAvatarProxyEnvEnabled())
+        {
+            return;
+        }
+        auto& mgr = firedodo_d3d12_avatar_proxy::AnimatedAvatarProxyManager::instance();
+        auto retireLodFn = [&](const firedodo_d3d12_avatar_proxy::ProxyLodGpuUploadState& lg) noexcept {
+            if (!lg.uploaded || lg.arenaGeneration != sRiggedBindArenaGeneration)
+            {
+                return;
+            }
+            if (lg.arenaVertCount > 0u)
+            {
+                sRiggedBindFreeVertSpans.push_back(RetiredRiggedArenaSpan{lg.arenaBaseVert, lg.arenaVertCount, frameNum});
+                sRiggedBindArenaDeadVerts += lg.arenaVertCount;
+            }
+            if (lg.arenaIdxCount > 0u)
+            {
+                sRiggedBindFreeIdxSpans.push_back(RetiredRiggedArenaSpan{lg.arenaFirstIdx, lg.arenaIdxCount, frameNum});
+                sRiggedBindArenaDeadIndices += lg.arenaIdxCount;
+            }
+            if (lg.persistentSkinnedBaseVert != 0xFFFFFFFFu && lg.persistentSkinnedVertCap > 0u)
+            {
+                sSkinnedOutputFreeSpans.push_back(
+                    RetiredRiggedArenaSpan{lg.persistentSkinnedBaseVert, lg.persistentSkinnedVertCap, frameNum});
+                sSkinnedOutputArenaDeadVerts += lg.persistentSkinnedVertCap;
+            }
+        };
+        mgr.pruneStaleEntriesMainThread(frameNum, 900u, retireLodFn);
+        auto& tel = firedodo_d3d12_avatar_proxy::avatarProxyTelemetry();
+        tel.proxyDrawsLastFrame.store(frameProxyDraws, std::memory_order_relaxed);
+        tel.proxyVertsLastFrame.store(frameProxyVerts, std::memory_order_relaxed);
+        tel.proxyTrisLastFrame.store(frameProxyTris, std::memory_order_relaxed);
+    }
+
+    bool SceneGBufferRecorder::tryHarvestOrScheduleAnimatedAvatarProxy(
+        FrameAvatarDecisionEntry& dec,
+        const AvatarAttachmentRange& attachments,
+        U32& proxyCapturesThisFrame,
+        U32& frameProxyDraws,
+        U32& frameProxyVerts,
+        U32& frameProxyTris)
+    {
+        if (!dec.useAnimatedProxy || dec.avatarp == nullptr || dec.avatarp->isDead() || dec.avLocalId == 0u)
+        {
+            return false;
+        }
+
+        using namespace firedodo_d3d12_avatar_proxy;
+        using namespace firedodo_d3d12_cutover;
+
+        LLVOAvatar* avatarp = dec.avatarp;
+        auto& mgr = AnimatedAvatarProxyManager::instance();
+        AvatarProxyRuntimeEntry* entry = mgr.lookupOrCreateEntryMainThread(dec.avLocalId, frameNum, true);
+        if (!entry)
+        {
+            return false;
+        }
+
+        const U32 proxyTexGoalDim = firedodoComputeFastReplayAvatarGoalDim(false, false, dec.distSq);
+        const float proxyMinVsize = static_cast<float>(proxyTexGoalDim) * static_cast<float>(proxyTexGoalDim);
+        const auto& allAttPoints = sceneCrowdPrepassTlsState().frameActiveAvatarAttachmentPoints;
+        const std::span<LLViewerJointAttachment* const> avAttPoints =
+            (attachments.firstPoint + attachments.pointCount <= allAttPoints.size())
+                ? std::span<LLViewerJointAttachment* const>(
+                      allAttPoints.data() + attachments.firstPoint, attachments.pointCount)
+                : std::span<LLViewerJointAttachment* const>{};
+
+        // R133: O(1) outfitSig fast-path — only walk attachment roots when attachmentDirtyEpoch
+        // or rootCount actually changed (zero pointer chases on steady proxy frames!).
+        std::uint64_t outfitSig = entry->cachedOutfitSig;
+        if (outfitSig == 0u ||
+            dec.attachmentDirtyEpoch != entry->lastCheckedDirtyEpoch ||
+            static_cast<U32>(attachments.rootCount) != entry->lastCheckedRootCount)
+        {
+            Fnv1a64 oh{};
+            oh.mixU32(static_cast<U32>(attachments.rootCount));
+            oh.mixU32(static_cast<U32>(avAttPoints.size()));
+            for (const LLViewerJointAttachment* attPt : avAttPoints)
+            {
+                if (!attPt) continue;
+                for (const LLPointer<LLViewerObject>& attRoot : attPt->mAttachedObjects)
+                {
+                    if (attRoot.isNull() || attRoot->isDead() || attRoot->isHUDAttachment()) continue;
+                    oh.mixU32(static_cast<U32>(attRoot->getLocalID()));
+                    oh.mixU32(static_cast<U32>(attRoot->getChildren().size()));
+                }
+            }
+            outfitSig = oh.finish();
+            if (outfitSig == 0u) outfitSig = 1u;
+            entry->cachedOutfitSig = outfitSig;
+            entry->lastCheckedDirtyEpoch = dec.attachmentDirtyEpoch;
+            entry->lastCheckedRootCount = static_cast<U32>(attachments.rootCount);
+        }
+
+        // Determine if we should capture/refresh source geometry & materials this frame.
+        // R133: Exponential backoff (15->30->60->120->300f) on persistent unready/broken textures
+        // + per-frame cap (<= 2 steady periodic refreshes/frame) eliminates 2ms/frame wasted
+        // 400-attachment walks while HUD dirty-epoch edits still trigger immediate refresh!
+        const bool needInitialBuild =
+            (entry->readyProxy == nullptr) &&
+            !entry->buildInFlight &&
+            (entry->lastCaptureAttemptFrame == 0u || frameNum >= entry->lastCaptureAttemptFrame + 15u);
+        // R146/R147: Automatically upgrade proxies built from partial/cold VBOs once remaining
+        // mesh attachments finish loading/building instead of locking them incomplete forever.
+        const bool needIncompleteUpgrade =
+            (entry->readyProxy != nullptr) &&
+            entry->builtWithIncompleteVbos &&
+            !entry->buildInFlight &&
+            (frameNum >= entry->lastCaptureAttemptFrame + 25u);
+        const bool outfitChanged =
+            (entry->readyProxy != nullptr) &&
+            !entry->buildInFlight &&
+            (entry->lastCapturedOutfitSig != 0u) &&
+            (outfitSig != entry->lastCapturedOutfitSig) &&
+            (frameNum >= entry->lastCaptureAttemptFrame + 180u);
+        U32 matRefreshInterval = 300u;
+        if (entry->hasUnreadyOrStaleTex)
+        {
+            static constexpr std::array<U32, 5> kUnreadyBackoffIntervals{15u, 30u, 60u, 120u, 300u};
+            const std::size_t bi = std::min<std::size_t>(
+                static_cast<std::size_t>(entry->consecutiveUnreadyMatRefreshes),
+                kUnreadyBackoffIntervals.size() - 1u);
+            matRefreshInterval = kUnreadyBackoffIntervals[bi];
+        }
+        static thread_local U32 sProxyMatRefreshBudgetFrame = 0xFFFFFFFFu;
+        static thread_local U32 sProxyMatRefreshesThisFrame = 0u;
+        if (sProxyMatRefreshBudgetFrame != frameNum)
+        {
+            sProxyMatRefreshBudgetFrame = frameNum;
+            sProxyMatRefreshesThisFrame = 0u;
+        }
+        const bool matCountMismatch =
+            (entry->readyProxy != nullptr) &&
+            (entry->cachedMatDraws.size() != entry->readyProxy->materialCount);
+        const bool matDirtyEpochChanged =
+            (entry->readyProxy != nullptr) &&
+            (entry->lastMatRefreshFrame != 0u) &&
+            (dec.attachmentDirtyEpoch != entry->lastMatRefreshDirtyEpoch) &&
+            (frameNum >= entry->lastMatRefreshFrame + 15u);
+        const bool matPeriodicDue =
+            (entry->readyProxy != nullptr) &&
+            (frameNum > entry->lastMatRefreshFrame) &&
+            ((frameNum - entry->lastMatRefreshFrame) >= matRefreshInterval);
+        const bool needMatRefresh =
+            matCountMismatch ||
+            ((matDirtyEpochChanged || matPeriodicDue) && sProxyMatRefreshesThisFrame < 2u);
+        if (needMatRefresh && !matCountMismatch)
+        {
+            ++sProxyMatRefreshesThisFrame;
+        }
+
+        static thread_local std::vector<Mat3x4> sJointWorlds;
+        static thread_local std::unordered_map<const LLMatrix4*, std::uint16_t> sJointMatPtrMap;
+        bool gatheredJoints = false;
+
+        auto ensureJointsGathered = [&](bool needPtrMap) {
+            if (!gatheredJoints || (needPtrMap && sJointMatPtrMap.empty()))
+            {
+                gatherAvatarCanonicalJointWorlds(avatarp, sJointWorlds, needPtrMap ? &sJointMatPtrMap : nullptr);
+                gatheredJoints = true;
+            }
+        };
+
+        auto extractAttachmentFaceMaterial = [&](
+            const LLViewerObject* obj,
+            const LLFace* face,
+            S32 faceIdx,
+            std::uint64_t sourceFaceId,
+            ProxyFaceMaterialDesc& outDesc,
+            ProxyCachedMatSlot& outSlot) -> bool
+        {
+            const LLTextureEntry* te = face ? face->getTextureEntry() : nullptr;
+            if (!te && obj != nullptr)
+            {
+                const S32 rawTe = face ? face->getTEOffset() : faceIdx;
+                const U8 teIdx = (rawTe >= 0 && rawTe < static_cast<S32>(obj->getNumTEs()))
+                    ? static_cast<U8>(rawTe)
+                    : static_cast<U8>(faceIdx);
+                te = obj->getTE(teIdx);
+            }
+
+            const LLGLTFMaterial* rawGm = te
+                ? sanitizeLiveGltfMat(te->getGLTFRenderMaterial() ? te->getGLTFRenderMaterial() : te->getGLTFMaterial())
+                : nullptr;
+            const LLFetchedGLTFMaterial* fetchedGm = (te && te->getGLTFRenderMaterial())
+                ? dynamic_cast<const LLFetchedGLTFMaterial*>(sanitizeLiveGltfMat(te->getGLTFRenderMaterial()))
+                : nullptr;
+
+            // Strip alpha-hidden faces (BOM alpha cuts / hidden body zones / IMG_INVISIBLE)
+            if (rawGm != nullptr)
+            {
+                if (rawGm->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_BLEND && rawGm->mBaseColor.mV[3] < 0.004f)
+                {
+                    return false;
+                }
+            }
+            else
+            {
+                const float alphaVal = te
+                    ? te->getColor().mV[3]
+                    : (face ? face->getFaceColor().mV[3] : 1.0f);
+                if (alphaVal < 0.004f)
+                {
+                    return false;
+                }
+                if (const LLViewerTexture* pt = face ? face->getTexture() : nullptr;
+                    pt && pt->getID() == IMG_INVISIBLE)
+                {
+                    return false;
+                }
+                if (te && te->getID() == IMG_INVISIBLE)
+                {
+                    return false;
+                }
+            }
+
+            outDesc = ProxyFaceMaterialDesc{};
+            outDesc.sourceFaceId = sourceFaceId;
+            outSlot = ProxyCachedMatSlot{};
+            D3D12NativeMeshDrawItem& outDraw = outSlot.draw;
+            outDraw = D3D12NativeMeshDrawItem{};
+            outDraw.drawId = dec.avLocalId;
+            outDraw.useStaticArena = false;
+            outDraw.materialFlags = kFiredodoGpuSkinnedArenaFlag | 128u;
+
+            const U32 savedGoal = texResolverPtr->activeDrawScreenGoalDim;
+            const std::uint8_t savedOwner = texResolverPtr->activeDrawOwnerBit;
+            texResolverPtr->activeDrawScreenGoalDim = proxyTexGoalDim;
+            texResolverPtr->activeDrawOwnerBit = kWorldTexOwnerBitOtherAvatar;
+
+            auto resolveGltfTexByRole = [&](
+                const LLPointer<LLViewerFetchedTexture>* fetchedPtr,
+                LLGLTFMaterial::TextureInfo roleIdx,
+                bool isNormal,
+                bool needAlpha,
+                U32 fallbackSlot,
+                U64& outKey) -> U32
+            {
+                LLViewerTexture* tex = (fetchedPtr && fetchedPtr->notNull()) ? fetchedPtr->get() : nullptr;
+                LLPointer<LLViewerFetchedTexture> fetchedHold;
+                const LLUUID& id = rawGm->mTextureId[roleIdx];
+                if (!tex && id.notNull())
+                {
+                    if (LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::isBakedImageId(id))
+                    {
+                        tex = avatarp->getBakedTexture(
+                            LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::assetIdToBakedTextureIndex(id));
+                    }
+                    if (!tex)
+                    {
+                        fetchedHold = LLViewerTextureManager::getFetchedTexture(
+                            id, FTT_DEFAULT, true, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE);
+                        tex = fetchedHold.get();
+                    }
+                }
+                if (!tex)
+                {
+                    outKey = hashUuid64(id);
+                    return fallbackSlot;
+                }
+                const U32 slot = resolveWorldTextureSrvSlot(tex, fallbackSlot, false, proxyTexGoalDim, isNormal, needAlpha);
+                outKey = worldTextureKeyForTex(tex);
+                refreshWorldTextureStats(tex, proxyMinVsize, slot, isNormal);
+                if (firedodoIsWorldTexSrvSlot(slot) && outKey != 0u)
+                {
+                    harvestedTextureKeys.note(slot, outKey);
+                    noteWorldTexSrvSlotDemand(nativeCutoverState(), slot, kWorldTexOwnerBitOtherAvatar, proxyTexGoalDim);
+                }
+                return slot;
+            };
+
+            if (rawGm != nullptr)
+            {
+                outDraw.materialFlags |= 32u; // PBR glTF flag
+                if (rawGm->mDoubleSided)
+                {
+                    outDraw.materialFlags |= 256u;
+                }
+                if (rawGm->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_OCCLUSION].notNull())
+                {
+                    outDraw.materialFlags |= 64u;
+                }
+                const bool isMask = (rawGm->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_MASK);
+                const bool isBlend = (rawGm->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_BLEND);
+
+                outSlot.wantsBaseColorTex = rawGm->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR].notNull();
+                outDesc.baseColorSlot = resolveGltfTexByRole(
+                    fetchedGm ? &fetchedGm->mBaseColorTexture : nullptr,
+                    LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR,
+                    false, isMask || isBlend, 2u, outDesc.baseColorTexKey);
+                outDesc.normalSlot = resolveGltfTexByRole(
+                    fetchedGm ? &fetchedGm->mNormalTexture : nullptr,
+                    LLGLTFMaterial::GLTF_TEXTURE_INFO_NORMAL,
+                    true, false, 0u, outDesc.normalTexKey);
+                outDesc.ormSlot = resolveGltfTexByRole(
+                    fetchedGm ? &fetchedGm->mMetallicRoughnessTexture : nullptr,
+                    LLGLTFMaterial::GLTF_TEXTURE_INFO_METALLIC_ROUGHNESS,
+                    false, false, 0u, outDesc.ormTexKey);
+                outDesc.emissiveSlot = resolveGltfTexByRole(
+                    fetchedGm ? &fetchedGm->mEmissiveTexture : nullptr,
+                    LLGLTFMaterial::GLTF_TEXTURE_INFO_EMISSIVE,
+                    false, false, 0u, outDesc.emissiveTexKey);
+
+                if (outDesc.normalSlot != 0u) outDraw.materialFlags |= 1u;
+                if (outDesc.ormSlot != 0u) outDraw.materialFlags |= (2u | 4096u);
+                if (outDesc.emissiveSlot != 0u) outDraw.materialFlags |= 4u;
+
+                outDesc.baseColorFactor = {
+                    rawGm->mBaseColor.mV[0], rawGm->mBaseColor.mV[1],
+                    rawGm->mBaseColor.mV[2], rawGm->mBaseColor.mV[3]};
+                outDesc.materialParams = {
+                    std::clamp(rawGm->mRoughnessFactor, 0.04f, 1.0f),
+                    std::clamp(rawGm->mMetallicFactor, 0.0f, 1.0f),
+                    0.0f, 0.0f};
+                const float emMax = std::max({rawGm->mEmissiveColor.mV[0], rawGm->mEmissiveColor.mV[1], rawGm->mEmissiveColor.mV[2]});
+                outDesc.pbrEmissiveRgb = {
+                    rawGm->mEmissiveColor.mV[0], rawGm->mEmissiveColor.mV[1],
+                    rawGm->mEmissiveColor.mV[2], (emMax > 1e-4f) ? 1.0f : 0.0f};
+                if (isMask)
+                {
+                    outDesc.bucket = ProxyDrawBucket::AlphaMaskOrHashedHair;
+                    outDesc.alphaCutoff = std::clamp(rawGm->mAlphaCutoff, 0.01f, 0.99f);
+                    outDraw.pipelineKind = 1u;
+                    outDraw.materialFlags |= kPbrAuthoredMask;
+                }
+                else if (isBlend)
+                {
+                    outDesc.bucket = ProxyDrawBucket::AlphaBlend;
+                    outDesc.alphaCutoff = 0.01f;
+                    outDesc.useHashedAlpha = true;
+                    outDraw.pipelineKind = 2u;
+                    outDraw.blendMode = kFiredodoBlendAlphaInvSrcAlpha;
+                }
+                else
+                {
+                    outDesc.bucket = ProxyDrawBucket::Opaque;
+                    outDesc.alphaCutoff = 0.0f;
+                    outDraw.pipelineKind = 0u;
+                }
+            }
+            else
+            {
+                // R131: Resolve BOM baked textures FIRST on legacy mesh bodies/heads (Maitreya, Legacy, Lelutka),
+                // then fall back to face->getTexture() and LLViewerTextureManager::getFetchedTexture() so SL
+                // actively downloads/streams distant avatar textures instead of leaving them null/grey.
+                LLViewerTexture* diffTex = nullptr;
+                LLPointer<LLViewerFetchedTexture> diffFetchedHold;
+                const bool teHasBakedId = (te && te->getID().notNull() &&
+                    LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::isBakedImageId(te->getID()));
+                if (teHasBakedId)
+                {
+                    diffTex = avatarp->getBakedTexture(
+                        LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::assetIdToBakedTextureIndex(te->getID()));
+                }
+                if (!diffTex && face != nullptr)
+                {
+                    diffTex = face->getTexture();
+                }
+                if (!diffTex && te && te->getID().notNull() &&
+                    !teHasBakedId &&
+                    te->getID() != IMG_DEFAULT && te->getID() != IMG_INVISIBLE && te->getID() != IMG_WHITE)
+                {
+                    diffFetchedHold = LLViewerTextureManager::getFetchedTexture(
+                        te->getID(), FTT_DEFAULT, true, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE);
+                    diffTex = diffFetchedHold.get();
+                }
+                const LLColor4 c = te ? te->getColor() : (face ? face->getFaceColor() : LLColor4::white);
+                const LLMaterial* legacyMat = te ? te->getMaterialParams().get() : nullptr;
+                const U8 diffAlphaMode = legacyMat ? legacyMat->getDiffuseAlphaMode() : LLMaterial::DIFFUSE_ALPHA_MODE_DEFAULT;
+                const bool fullbright = (te && te->getFullbright());
+                if (fullbright)
+                {
+                    outDraw.materialFlags |= kMatFlagUnlitFullbright;
+                }
+
+                bool isMask = (diffAlphaMode == LLMaterial::DIFFUSE_ALPHA_MODE_MASK);
+                bool isBlend = (c.mV[3] < 0.99f) || (diffAlphaMode == LLMaterial::DIFFUSE_ALPHA_MODE_BLEND);
+                if (diffAlphaMode == LLMaterial::DIFFUSE_ALPHA_MODE_NONE)
+                {
+                    isMask = false;
+                    isBlend = (c.mV[3] < 0.99f);
+                }
+
+                outSlot.wantsBaseColorTex =
+                    teHasBakedId ||
+                    (diffTex != nullptr && diffTex->getID() != IMG_WHITE && diffTex->getID() != IMG_DEFAULT) ||
+                    (te && te->getID().notNull() && te->getID() != IMG_WHITE && te->getID() != IMG_DEFAULT && te->getID() != IMG_INVISIBLE);
+
+                U32 diffSlot = 2u;
+                U64 diffKey = 0u;
+                if (diffTex != nullptr)
+                {
+                    diffSlot = resolveWorldTextureSrvSlot(
+                        diffTex, 2u, false, proxyTexGoalDim, false, isMask || isBlend || diffAlphaMode == LLMaterial::DIFFUSE_ALPHA_MODE_DEFAULT);
+                    diffKey = worldTextureKeyForTex(diffTex);
+                    refreshWorldTextureStats(diffTex, proxyMinVsize, diffSlot, false);
+                    if (firedodoIsWorldTexSrvSlot(diffSlot) && diffKey != 0u)
+                    {
+                        harvestedTextureKeys.note(diffSlot, diffKey);
+                        noteWorldTexSrvSlotDemand(nativeCutoverState(), diffSlot, kWorldTexOwnerBitOtherAvatar, proxyTexGoalDim);
+                        if (diffAlphaMode == LLMaterial::DIFFUSE_ALPHA_MODE_DEFAULT && !isBlend && !isMask)
+                        {
+                            if (texSlotIsMaskedByKey(diffSlot, diffKey))
+                            {
+                                isMask = true;
+                            }
+                            else if (texSlotHasAlphaChannelByKey(diffSlot, diffKey, diffTex))
+                            {
+                                isBlend = true;
+                            }
+                        }
+                    }
+                }
+                outDesc.baseColorSlot = diffSlot;
+                outDesc.baseColorTexKey = diffKey;
+
+                if (legacyMat && legacyMat->getNormalID().notNull())
+                {
+                    LLPointer<LLViewerFetchedTexture> normFetchedHold = LLViewerTextureManager::getFetchedTexture(
+                        legacyMat->getNormalID(), FTT_DEFAULT, true, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE);
+                    if (LLViewerTexture* nTex = normFetchedHold.get())
+                    {
+                        outDesc.normalSlot = resolveWorldTextureSrvSlot(nTex, 0u, false, proxyTexGoalDim, true, false);
+                        outDesc.normalTexKey = worldTextureKeyForTex(nTex);
+                        refreshWorldTextureStats(nTex, proxyMinVsize, outDesc.normalSlot, true);
+                        if (firedodoIsWorldTexSrvSlot(outDesc.normalSlot) && outDesc.normalTexKey != 0u)
+                        {
+                            outDraw.materialFlags |= 1u;
+                            harvestedTextureKeys.note(outDesc.normalSlot, outDesc.normalTexKey);
+                            noteWorldTexSrvSlotDemand(nativeCutoverState(), outDesc.normalSlot, kWorldTexOwnerBitOtherAvatar, proxyTexGoalDim);
+                        }
+                        else
+                        {
+                            outDesc.normalSlot = 0u;
+                        }
+                    }
+                }
+
+                outDesc.baseColorFactor = {c.mV[0], c.mV[1], c.mV[2], c.mV[3]};
+                outDesc.materialParams = {0.55f, 0.04f, 0.0f, 0.0f};
+                if (computeLegacyTexMatrix2x3(te, outDesc.texMatrix2x3))
+                {
+                    outDesc.hasTexMatrix2x3 = true;
+                    outDraw.materialFlags |= kMatFlagHasTexMatrix2x3;
+                }
+
+                if (isMask)
+                {
+                    const float cut = legacyMat
+                        ? std::clamp(static_cast<float>(legacyMat->getAlphaMaskCutoff()) / 255.0f, 0.05f, 0.95f)
+                        : 0.45f;
+                    outDesc.bucket = ProxyDrawBucket::AlphaMaskOrHashedHair;
+                    outDesc.alphaCutoff = cut;
+                    outDraw.pipelineKind = 1u;
+                }
+                else if (isBlend)
+                {
+                    outDesc.bucket = ProxyDrawBucket::AlphaBlend;
+                    outDesc.alphaCutoff = 0.01f;
+                    outDesc.useHashedAlpha = true;
+                    outDraw.pipelineKind = 2u;
+                    outDraw.blendMode = kFiredodoBlendAlphaInvSrcAlpha;
+                }
+                else
+                {
+                    outDesc.bucket = ProxyDrawBucket::Opaque;
+                    outDesc.alphaCutoff = 0.0f;
+                    outDraw.pipelineKind = 0u;
+                }
+            }
+
+            texResolverPtr->activeDrawOwnerBit = savedOwner;
+            texResolverPtr->activeDrawScreenGoalDim = savedGoal;
+
+            outDesc.texCoordScaleBias = {1.0f, 1.0f, outDesc.alphaCutoff, (outDesc.bucket == ProxyDrawBucket::AlphaBlend) ? 1.0f : 0.0f};
+            outDesc.materialFlags = outDraw.materialFlags;
+
+            outDraw.textureSlot = outDesc.baseColorSlot;
+            outDraw.normalTextureSlot = outDesc.normalSlot;
+            outDraw.ormTextureSlot = outDesc.ormSlot;
+            outDraw.emissiveTextureSlot = outDesc.emissiveSlot;
+            outDraw.baseColor = outDesc.baseColorFactor;
+            outDraw.materialParams = outDesc.materialParams;
+            outDraw.texCoordScaleBias = outDesc.texCoordScaleBias;
+            outDraw.pbrEmissiveRgb = outDesc.pbrEmissiveRgb;
+            if (outDesc.hasTexMatrix2x3)
+            {
+                outDraw.texMatrix2x3 = outDesc.texMatrix2x3;
+                outDraw.hasTexMatrix2x3 = true;
+            }
+            outSlot.texKeys = {
+                outDesc.baseColorTexKey,
+                outDesc.normalTexKey,
+                outDesc.ormTexKey,
+                outDesc.emissiveTexKey};
+            return true;
+        };
+
+        // Capture geometry + materials if needed (R147: allow up to 8 initial arrival builds/frame,
+        // keep <= 4/frame for steady outfit changes / incomplete upgrades).
+        const U32 proxyCaptureBudgetThisFrame = needInitialBuild ? 8u : 4u;
+        const bool wantGeometryFaces =
+            (needInitialBuild || outfitChanged || needIncompleteUpgrade) &&
+            proxyCapturesThisFrame < proxyCaptureBudgetThisFrame;
+        const bool doCaptureThisFrame = wantGeometryFaces || needMatRefresh;
+        if (doCaptureThisFrame)
+        {
+            ensureJointsGathered(wantGeometryFaces);
+
+            std::vector<ProxySourceFace> capturedFaces;
+            std::vector<ProxyFaceMaterialDesc> capturedMats;
+            std::vector<ProxyCachedMatSlot> capturedMatDraws;
+            capturedMats.reserve(64u);
+            capturedMatDraws.reserve(64u);
+            if (wantGeometryFaces)
+            {
+                capturedFaces.reserve(64u);
+            }
+
+            bool anyMissingVbo = wantGeometryFaces && avatarp->hasPendingAttachedMeshes();
+            U32 capturedAttachmentFaceCount = 0u;
+            std::uint16_t nextMatIdx = 0u;
+
+            // 1. Walk all avatar attachments (rigged mesh + rigid unrigged attachments; skip flexi/particles/lights).
+            static thread_local std::vector<LLViewerObject*> sAttWalkStack;
+            for (const LLViewerJointAttachment* attPt : avAttPoints)
+            {
+                if (!attPt) continue;
+                const std::uint16_t attachJointIdx = resolveAttachmentCanonicalJointIdx(attPt, sJointWorlds.size());
+                Mat3x4 invAttachJointWorld = Mat3x4::identity();
+                bool invAttachValid = false;
+
+                for (const LLPointer<LLViewerObject>& attRoot : attPt->mAttachedObjects)
+                {
+                    if (attRoot.isNull() || attRoot->isDead() || attRoot->isHUDAttachment()) continue;
+                    sAttWalkStack.clear();
+                    sAttWalkStack.push_back(attRoot.get());
+                    while (!sAttWalkStack.empty())
+                    {
+                        LLViewerObject* curObj = sAttWalkStack.back();
+                        sAttWalkStack.pop_back();
+                        if (!curObj || curObj->isDead() || curObj->isHUDAttachment()) continue;
+
+                        for (const LLPointer<LLViewerObject>& childObj : curObj->getChildren())
+                        {
+                            if (childObj.notNull() && !childObj->isDead() && !childObj->isHUDAttachment())
+                            {
+                                sAttWalkStack.push_back(childObj.get());
+                            }
+                        }
+
+                        LLVOVolume* vol = fastAsVolume(curObj);
+                        if (!vol || vol->isFlexibleFast() || curObj->isParticleSource() || vol->getIsLightFast())
+                        {
+                            continue;
+                        }
+                        LLDrawable* dr = curObj->mDrawable.get();
+                        if (dr && !dr->isDead() && dr->isState(LLDrawable::FORCE_INVISIBLE))
+                        {
+                            continue;
+                        }
+                        const LLVolume* volMesh = vol->getVolume();
+                        if (vol->isMesh() && (!volMesh || !volMesh->isMeshAssetLoaded()))
+                        {
+                            if (wantGeometryFaces) anyMissingVbo = true;
+                            continue;
+                        }
+                        if (!dr || dr->isDead())
+                        {
+                            if (wantGeometryFaces && (vol->isMesh() || vol->getNumTEs() > 0))
+                            {
+                                anyMissingVbo = true;
+                            }
+                            continue;
+                        }
+                        const S32 numFaces = dr->getNumFaces();
+                        if (numFaces <= 0)
+                        {
+                            if (wantGeometryFaces && vol->isMesh() && volMesh && volMesh->getNumVolumeFaces() > 0)
+                            {
+                                anyMissingVbo = true;
+                            }
+                            continue;
+                        }
+
+                        const LLMeshSkinInfo* skinInfo = vol->getSkinInfo();
+                        if (skinInfo != nullptr && !skinInfo->mJointNumsInitialized)
+                        {
+                            LLSkinningUtil::initJointNums(const_cast<LLMeshSkinInfo*>(skinInfo), avatarp);
+                        }
+                        const bool isRiggedObj =
+                            (skinInfo != nullptr) &&
+                            skinInfo->mJointNumsInitialized &&
+                            !skinInfo->mJointNums.empty() &&
+                            (skinInfo->mJointNums.size() == skinInfo->mInvBindMatrix.size());
+
+                        Mat3x4 rigidLocalMat = Mat3x4::identity();
+                        if (!isRiggedObj && wantGeometryFaces)
+                        {
+                            if (!invAttachValid)
+                            {
+                                const Mat3x4& pjWorld = (attachJointIdx < sJointWorlds.size())
+                                    ? sJointWorlds[attachJointIdx]
+                                    : Mat3x4::identity();
+                                invAttachValid = invertAffineMat3x4(pjWorld, invAttachJointWorld);
+                            }
+                            const Mat3x4 objWorld = mat3x4FromLLMatrix4(curObj->getRenderMatrix());
+                            rigidLocalMat = mulMat3x4(invAttachJointWorld, objWorld);
+                        }
+
+                        const U32 objLocalId = static_cast<U32>(curObj->getLocalID());
+                        for (S32 fi = 0; fi < numFaces; ++fi)
+                        {
+                            if (nextMatIdx >= kProxyMaxMaterialsPerAvatar) break;
+                            LLFace* face = dr->getFace(fi);
+                            if (!face) continue;
+
+                            const std::uint64_t srcFaceId =
+                                (static_cast<std::uint64_t>(objLocalId) << 16u) | static_cast<std::uint64_t>(fi & 0xFFFF);
+
+                            ProxyFaceMaterialDesc matDesc{};
+                            ProxyCachedMatSlot matSlot{};
+                            if (!extractAttachmentFaceMaterial(curObj, face, fi, srcFaceId, matDesc, matSlot))
+                            {
+                                continue; // Hidden face stripped cleanly
+                            }
+
+                            const std::uint16_t assignedMatIdx = nextMatIdx++;
+                            capturedMats.push_back(matDesc);
+                            capturedMatDraws.push_back(matSlot);
+
+                            if (!wantGeometryFaces)
+                            {
+                                continue;
+                            }
+
+                            LLVertexBuffer* vb = face->getVertexBuffer();
+                            const U32 vStart = face->getGeomStart();
+                            const U32 vCount = face->getGeomCount();
+                            const S32 rawIStart = face->getIndicesStart();
+                            const U32 iCount = (face->getIndicesCount() / 3u) * 3u;
+                            if (!vb || vCount < 3u || rawIStart < 0 || iCount < 3u)
+                            {
+                                // R146: Cold unbuilt mesh faces often have !face->hasGeometry() before
+                                // updateGeom() runs; check the loaded LLVolume face vertex count too so
+                                // proxy capture does not mistake cold outfits for complete 1-prim outfits!
+                                const bool meshExpectsVerts =
+                                    face->hasGeometry() ||
+                                    (vol->isMesh() && volMesh != nullptr &&
+                                     fi < volMesh->getNumVolumeFaces() &&
+                                     volMesh->getVolumeFace(fi).mNumVertices >= 3);
+                                if (meshExpectsVerts) anyMissingVbo = true;
+                                continue;
+                            }
+                            const U8* baseByte = vb->getMappedData();
+                            const U8* rawIdxByte = vb->getMappedIndices();
+                            if (!baseByte || !rawIdxByte || !vb->hasDataType(LLVertexBuffer::TYPE_VERTEX))
+                            {
+                                anyMissingVbo = true;
+                                continue;
+                            }
+                            const U32 idxType = vb->getIndicesType();
+                            const S32 idxStride = vb->getIndicesStride();
+                            const bool isIdx16 = (idxType == GL_UNSIGNED_SHORT && idxStride == 2);
+                            const bool isIdx32 = (idxType == GL_UNSIGNED_INT && idxStride == 4);
+                            if ((!isIdx16 && !isIdx32) ||
+                                vStart + vCount > vb->getNumVerts() ||
+                                static_cast<std::size_t>(rawIStart) + static_cast<std::size_t>(iCount) > vb->getNumIndices())
+                            {
+                                continue;
+                            }
+
+                            const LLVector4a* posBase = reinterpret_cast<const LLVector4a*>(
+                                baseByte + vb->getOffset(LLVertexBuffer::TYPE_VERTEX));
+                            const LLVector4a* normBase = vb->hasDataType(LLVertexBuffer::TYPE_NORMAL)
+                                ? reinterpret_cast<const LLVector4a*>(baseByte + vb->getOffset(LLVertexBuffer::TYPE_NORMAL))
+                                : nullptr;
+                            const LLVector2* uvBase = vb->hasDataType(LLVertexBuffer::TYPE_TEXCOORD0)
+                                ? reinterpret_cast<const LLVector2*>(baseByte + vb->getOffset(LLVertexBuffer::TYPE_TEXCOORD0))
+                                : nullptr;
+                            const bool hasWeight4 = isRiggedObj && vb->hasDataType(LLVertexBuffer::TYPE_WEIGHT4);
+                            const LLVector4a* weightBase = hasWeight4
+                                ? reinterpret_cast<const LLVector4a*>(baseByte + vb->getOffset(LLVertexBuffer::TYPE_WEIGHT4))
+                                : nullptr;
+                            const U16* idx16 = isIdx16 ? reinterpret_cast<const U16*>(rawIdxByte) : nullptr;
+                            const U32* idx32 = isIdx32 ? reinterpret_cast<const U32*>(rawIdxByte) : nullptr;
+
+                            ProxySourceFace sf{};
+                            sf.sourceFaceId = srcFaceId;
+                            sf.materialIndex = assignedMatIdx;
+                            sf.bucket = matDesc.bucket;
+                            sf.isHairOrFineAlpha = (matDesc.bucket != ProxyDrawBucket::Opaque);
+                            sf.isRigidAttachment = !hasWeight4;
+                            sf.rigidAttachJointIdx = attachJointIdx;
+                            sf.bindShapeMatrix = hasWeight4 ? Mat3x4::identity() : rigidLocalMat;
+
+                            if (hasWeight4)
+                            {
+                                const std::size_t jCnt = skinInfo->mJointNums.size();
+                                sf.localJointMap.resize(jCnt);
+                                for (std::size_t ji = 0u; ji < jCnt; ++ji)
+                                {
+                                    const S32 cj = skinInfo->mJointNums[ji];
+                                    sf.localJointMap[ji].canonicalJointIdx =
+                                        (cj >= 0 && static_cast<std::size_t>(cj) < sJointWorlds.size())
+                                            ? static_cast<std::uint16_t>(cj)
+                                            : 0u;
+                                    sf.localJointMap[ji].invBind = mat3x4FromLLMatrix4a(skinInfo->mInvBindMatrix[ji]);
+                                }
+                            }
+
+                            sf.vertices.resize(vCount);
+                            const std::uint32_t maxLocalJ = hasWeight4
+                                ? static_cast<std::uint32_t>(std::max<std::size_t>(1u, sf.localJointMap.size()) - 1u)
+                                : 0u;
+                            for (U32 vi = 0u; vi < vCount; ++vi)
+                            {
+                                const U32 srcVi = vStart + vi;
+                                ProxySourceVertex& pv = sf.vertices[vi];
+                                const F32* p = posBase[srcVi].getF32ptr();
+                                pv.pos[0] = std::isfinite(p[0]) ? p[0] : 0.0f;
+                                pv.pos[1] = std::isfinite(p[1]) ? p[1] : 0.0f;
+                                pv.pos[2] = std::isfinite(p[2]) ? p[2] : 0.0f;
+                                if (normBase)
+                                {
+                                    const F32* n = normBase[srcVi].getF32ptr();
+                                    pv.norm[0] = std::isfinite(n[0]) ? n[0] : 0.0f;
+                                    pv.norm[1] = std::isfinite(n[1]) ? n[1] : 0.0f;
+                                    pv.norm[2] = std::isfinite(n[2]) ? n[2] : 1.0f;
+                                }
+                                if (uvBase)
+                                {
+                                    pv.uv[0] = std::isfinite(uvBase[srcVi].mV[0]) ? uvBase[srcVi].mV[0] : 0.0f;
+                                    pv.uv[1] = std::isfinite(uvBase[srcVi].mV[1]) ? uvBase[srcVi].mV[1] : 0.0f;
+                                }
+                                if (weightBase)
+                                {
+                                    // R130: Match scene_drawinfo_batch.cpp:5907-5926 bit-for-bit!
+                                    // SL encodes 100% single-bone weights as integer joint index (frac == 0);
+                                    // falling back to fallbackIdx0 instead of joint 0 prevents pelvis spikes.
+                                    const F32* w4 = weightBase[srcVi].getF32ptr();
+                                    std::uint16_t activeIdx[4]{0u, 0u, 0u, 0u};
+                                    float activeW[4]{1.0f, 0.0f, 0.0f, 0.0f};
+                                    U32 activeCnt = 0u;
+                                    float wSum = 0.0f;
+                                    std::uint16_t fallbackIdx0 = 0u;
+                                    for (int k = 0; k < 4; ++k)
+                                    {
+                                        const float raw = std::isfinite(w4[k]) ? std::max(0.0f, w4[k]) : 0.0f;
+                                        const float fl = std::floor(raw);
+                                        const std::uint16_t ji = static_cast<std::uint16_t>(
+                                            std::min<U32>(static_cast<U32>(fl), maxLocalJ));
+                                        if (k == 0) fallbackIdx0 = ji;
+                                        const float wf = std::clamp(raw - fl, 0.0f, 1.0f);
+                                        if (wf > 1e-4f)
+                                        {
+                                            activeIdx[activeCnt] = ji;
+                                            activeW[activeCnt] = wf;
+                                            wSum += wf;
+                                            ++activeCnt;
+                                        }
+                                    }
+                                    if (activeCnt == 0u || wSum <= 1e-5f)
+                                    {
+                                        pv.localJoints[0] = fallbackIdx0;
+                                        pv.localJoints[1] = 0u;
+                                        pv.localJoints[2] = 0u;
+                                        pv.localJoints[3] = 0u;
+                                        pv.weights[0] = 1.0f;
+                                        pv.weights[1] = 0.0f;
+                                        pv.weights[2] = 0.0f;
+                                        pv.weights[3] = 0.0f;
+                                    }
+                                    else
+                                    {
+                                        const float invSum = 1.0f / wSum;
+                                        for (U32 k = 0u; k < 4u; ++k)
+                                        {
+                                            pv.localJoints[k] = (k < activeCnt) ? activeIdx[k] : 0u;
+                                            pv.weights[k] = (k < activeCnt) ? (activeW[k] * invSum) : 0.0f;
+                                        }
+                                    }
+                                }
+                            }
+
+                            sf.indices.reserve(iCount);
+                            const U32 iStart = static_cast<U32>(rawIStart);
+                            for (U32 ti = 0u; ti + 2u < iCount; ti += 3u)
+                            {
+                                const U32 i0 = isIdx16 ? static_cast<U32>(idx16[iStart + ti + 0u]) : idx32[iStart + ti + 0u];
+                                const U32 i1 = isIdx16 ? static_cast<U32>(idx16[iStart + ti + 1u]) : idx32[iStart + ti + 1u];
+                                const U32 i2 = isIdx16 ? static_cast<U32>(idx16[iStart + ti + 2u]) : idx32[iStart + ti + 2u];
+                                if (i0 >= vStart && i0 < vStart + vCount &&
+                                    i1 >= vStart && i1 < vStart + vCount &&
+                                    i2 >= vStart && i2 < vStart + vCount)
+                                {
+                                    sf.indices.push_back(i0 - vStart);
+                                    sf.indices.push_back(i1 - vStart);
+                                    sf.indices.push_back(i2 - vStart);
+                                }
+                            }
+                            if (sf.indices.size() >= 3u)
+                            {
+                                capturedFaces.push_back(std::move(sf));
+                                ++capturedAttachmentFaceCount;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Walk visible classic system avatar meshes (only when not alpha-masked out).
+            auto walkClassicJoints = [&](auto& self, LLJoint* jt) -> void {
+                if (!jt || nextMatIdx >= kProxyMaxMaterialsPerAvatar) return;
+                LLAvatarJoint* avJ = static_cast<LLAvatarJoint*>(jt);
+                if (!isProxyJointVisible(avJ)) return;
+                for (LLAvatarJointMesh* part : avJ->mMeshParts)
+                {
+                    if (!part || !isProxyJointVisible(part) || nextMatIdx >= kProxyMaxMaterialsPerAvatar) continue;
+                    F32 pR = 1.0f, pG = 1.0f, pB = 1.0f, pA = 1.0f;
+                    part->getColor(&pR, &pG, &pB, &pA);
+                    if (pA < 0.01f) continue;
+
+                    LLPolyMesh* mesh = part->getMesh();
+                    if (!mesh) continue;
+                    const U32 numVerts = mesh->getNumVertices();
+                    const U32 numFaces = mesh->getNumFaces();
+                    if (numVerts < 3u || numVerts > 16384u || numFaces < 1u) continue;
+
+                    const S32 meshId = static_cast<S32>(part->getMeshID());
+                    LLViewerTexture* bakedTex = nullptr;
+                    if (meshId >= 0 && meshId < static_cast<S32>(LLAvatarAppearanceDefines::TEX_NUM_INDICES))
+                    {
+                        LLAvatarAppearanceDefines::EBakedTextureIndex bakedIdx = LLAvatarAppearanceDefines::BAKED_NUM_INDICES;
+                        switch (meshId)
+                        {
+                        case 0: bakedIdx = LLAvatarAppearanceDefines::BAKED_HAIR; break;
+                        case 1: bakedIdx = LLAvatarAppearanceDefines::BAKED_HEAD; break;
+                        case 2: bakedIdx = LLAvatarAppearanceDefines::BAKED_EYES; break;
+                        case 3: bakedIdx = LLAvatarAppearanceDefines::BAKED_UPPER; break;
+                        case 4: bakedIdx = LLAvatarAppearanceDefines::BAKED_LOWER; break;
+                        case 5: bakedIdx = LLAvatarAppearanceDefines::BAKED_SKIRT; break;
+                        default: break;
+                        }
+                        if (bakedIdx != LLAvatarAppearanceDefines::BAKED_NUM_INDICES)
+                        {
+                            bakedTex = avatarp->getBakedTexture(bakedIdx);
+                        }
+                    }
+                    if (!bakedTex || bakedTex->getID() == IMG_INVISIBLE) continue;
+
+                    const U32 partTexSlot = resolveWorldTextureSrvSlot(bakedTex, 0u, false, proxyTexGoalDim, false, true);
+                    const U64 partTexKey = worldTextureKeyForTex(bakedTex);
+                    refreshWorldTextureStats(bakedTex, proxyMinVsize, partTexSlot, false);
+                    if (!firedodoIsWorldTexSrvSlot(partTexSlot) ||
+                        (partTexKey != 0u && texSlotIsFullyTransparentByKey(partTexSlot, partTexKey)))
+                    {
+                        continue; // Hidden by BOM alpha mask (e.g., classic body underneath mesh body)
+                    }
+                    if (partTexKey != 0u)
+                    {
+                        harvestedTextureKeys.note(partTexSlot, partTexKey);
+                        noteWorldTexSrvSlotDemand(nativeCutoverState(), partTexSlot, kWorldTexOwnerBitOtherAvatar, proxyTexGoalDim);
+                    }
+
+                    const bool isTrans = (meshId == 0 || meshId == 2 || part->isTransparent() || pA < 0.99f);
+                    const std::uint64_t srcFaceId =
+                        0x8000000000000000ULL | (static_cast<std::uint64_t>(dec.avLocalId) << 16u) |
+                        static_cast<std::uint64_t>(meshId & 0xFFFF);
+
+                    ProxyFaceMaterialDesc matDesc{};
+                    matDesc.sourceFaceId = srcFaceId;
+                    matDesc.baseColorSlot = partTexSlot;
+                    matDesc.baseColorTexKey = partTexKey;
+                    matDesc.baseColorFactor = {pR, pG, pB, pA};
+                    matDesc.materialParams = {0.55f, 0.04f, 0.0f, 0.0f};
+                    matDesc.alphaCutoff = isTrans ? 0.01f : 0.35f;
+                    matDesc.bucket = isTrans ? ProxyDrawBucket::AlphaBlend : ProxyDrawBucket::AlphaMaskOrHashedHair;
+                    matDesc.useHashedAlpha = isTrans;
+                    matDesc.texCoordScaleBias = {1.0f, 1.0f, matDesc.alphaCutoff, isTrans ? 1.0f : 0.0f};
+                    matDesc.materialFlags = kFiredodoGpuSkinnedArenaFlag | 128u;
+
+                    ProxyCachedMatSlot matSlot{};
+                    matSlot.draw.drawId = dec.avLocalId;
+                    matSlot.draw.textureSlot = partTexSlot;
+                    matSlot.draw.pipelineKind = isTrans ? 2u : 1u;
+                    matSlot.draw.blendMode = isTrans ? kFiredodoBlendAlphaInvSrcAlpha : 0u;
+                    matSlot.draw.baseColor = matDesc.baseColorFactor;
+                    matSlot.draw.materialParams = matDesc.materialParams;
+                    matSlot.draw.texCoordScaleBias = matDesc.texCoordScaleBias;
+                    matSlot.draw.materialFlags = matDesc.materialFlags;
+                    matSlot.texKeys = {partTexKey, 0u, 0u, 0u};
+                    matSlot.wantsBaseColorTex = true;
+
+                    const std::uint16_t assignedMatIdx = nextMatIdx++;
+                    capturedMats.push_back(matDesc);
+                    capturedMatDraws.push_back(matSlot);
+
+                    if (wantGeometryFaces)
+                    {
+                        const LLVector4a* coords = mesh->getCoords();
+                        const LLVector4a* norms = mesh->getNormals();
+                        const LLVector2* uvs = mesh->getTexCoords();
+                        const LLPolyFace* faces = mesh->getFaces();
+                        const F32* weights = mesh->hasWeights() ? mesh->getWeights() : nullptr;
+                        LLPolyMesh* refMesh = mesh->getReferenceMesh();
+                        if (coords && faces)
+                        {
+                            ProxySourceFace sf{};
+                            sf.sourceFaceId = srcFaceId;
+                            sf.materialIndex = assignedMatIdx;
+                            sf.bucket = matDesc.bucket;
+                            sf.isHairOrFineAlpha = isTrans;
+
+                            const U32 numJ = (refMesh && weights)
+                                ? std::min<U32>(static_cast<U32>(refMesh->mJointRenderData.size()), 64u)
+                                : 0u;
+                            if (numJ > 0u)
+                            {
+                                sf.isRigidAttachment = false;
+                                std::array<LLVector3, 64> pivots{};
+                                bool lastPivotUp = false;
+                                U32 pivotCnt = 0u;
+                                for (U32 ji = 0u; ji < numJ; ++ji)
+                                {
+                                    const LLJointRenderData* jrd = refMesh->mJointRenderData[ji];
+                                    const LLSkinJoint* sj = jrd ? jrd->mSkinJoint : nullptr;
+                                    if (sj)
+                                    {
+                                        if (!lastPivotUp && pivotCnt < numJ) pivots[pivotCnt++] = sj->mRootToParentJointSkinOffset;
+                                        if (pivotCnt < numJ) pivots[pivotCnt++] = sj->mRootToJointSkinOffset;
+                                        lastPivotUp = true;
+                                    }
+                                    else
+                                    {
+                                        lastPivotUp = false;
+                                    }
+                                }
+                                sf.localJointMap.resize(numJ);
+                                for (U32 ji = 0u; ji < numJ; ++ji)
+                                {
+                                    const LLJointRenderData* jrd = refMesh->mJointRenderData[ji];
+                                    std::uint16_t cj = 0u;
+                                    if (jrd && jrd->mWorldMatrix)
+                                    {
+                                        const auto itJ = sJointMatPtrMap.find(jrd->mWorldMatrix);
+                                        if (itJ != sJointMatPtrMap.end()) cj = itJ->second;
+                                    }
+                                    Mat3x4 invB = Mat3x4::identity();
+                                    if (ji < pivotCnt)
+                                    {
+                                        invB.m[3] = pivots[ji].mV[0];
+                                        invB.m[7] = pivots[ji].mV[1];
+                                        invB.m[11] = pivots[ji].mV[2];
+                                    }
+                                    sf.localJointMap[ji].canonicalJointIdx = cj;
+                                    sf.localJointMap[ji].invBind = invB;
+                                }
+                            }
+                            else
+                            {
+                                sf.isRigidAttachment = true;
+                                sf.rigidAttachJointIdx = 0u;
+                                Mat3x4 invRoot = Mat3x4::identity();
+                                invertAffineMat3x4(sJointWorlds[0], invRoot);
+                                sf.bindShapeMatrix = mulMat3x4(invRoot, mat3x4FromLLMatrix4(part->getWorldMatrix()));
+                            }
+
+                            sf.vertices.resize(numVerts);
+                            for (U32 vi = 0u; vi < numVerts; ++vi)
+                            {
+                                ProxySourceVertex& pv = sf.vertices[vi];
+                                const F32* p = coords[vi].getF32ptr();
+                                pv.pos[0] = std::isfinite(p[0]) ? p[0] : 0.0f;
+                                pv.pos[1] = std::isfinite(p[1]) ? p[1] : 0.0f;
+                                pv.pos[2] = std::isfinite(p[2]) ? p[2] : 0.0f;
+                                if (norms)
+                                {
+                                    const F32* n = norms[vi].getF32ptr();
+                                    pv.norm[0] = std::isfinite(n[0]) ? n[0] : 0.0f;
+                                    pv.norm[1] = std::isfinite(n[1]) ? n[1] : 0.0f;
+                                    pv.norm[2] = std::isfinite(n[2]) ? n[2] : 1.0f;
+                                }
+                                if (uvs)
+                                {
+                                    pv.uv[0] = uvs[vi].mV[0];
+                                    pv.uv[1] = uvs[vi].mV[1];
+                                }
+                                if (numJ > 0u && weights)
+                                {
+                                    const float rawW = std::isfinite(weights[vi]) ? weights[vi] : 0.0f;
+                                    const float wc = std::clamp(rawW, 0.0f, static_cast<float>(numJ - 1u));
+                                    const U32 jf = static_cast<U32>(std::floor(wc));
+                                    const U32 jn = std::min<U32>(jf + 1u, numJ - 1u);
+                                    const float frac = std::clamp(wc - static_cast<float>(jf), 0.0f, 1.0f);
+                                    pv.localJoints[0] = static_cast<std::uint16_t>(jf);
+                                    pv.localJoints[1] = static_cast<std::uint16_t>(jn);
+                                    pv.weights[0] = 1.0f - frac;
+                                    pv.weights[1] = frac;
+                                    pv.weights[2] = 0.0f;
+                                    pv.weights[3] = 0.0f;
+                                }
+                            }
+                            sf.indices.reserve(numFaces * 3u);
+                            for (U32 fi = 0u; fi < numFaces; ++fi)
+                            {
+                                const S32 i0 = faces[fi][0];
+                                const S32 i1 = faces[fi][1];
+                                const S32 i2 = faces[fi][2];
+                                if (i0 >= 0 && i1 >= 0 && i2 >= 0 &&
+                                    static_cast<U32>(i0) < numVerts &&
+                                    static_cast<U32>(i1) < numVerts &&
+                                    static_cast<U32>(i2) < numVerts)
+                                {
+                                    sf.indices.push_back(static_cast<U32>(i0));
+                                    sf.indices.push_back(static_cast<U32>(i1));
+                                    sf.indices.push_back(static_cast<U32>(i2));
+                                }
+                            }
+                            if (sf.indices.size() >= 3u)
+                            {
+                                capturedFaces.push_back(std::move(sf));
+                                ++capturedAttachmentFaceCount;
+                            }
+                        }
+                    }
+                    break; // Highest active LOD per joint
+                }
+                for (LLJoint* ch : jt->mChildren)
+                {
+                    self(self, ch);
+                }
+            };
+            if (avatarp->mRoot != nullptr)
+            {
+                walkClassicJoints(walkClassicJoints, avatarp->mRoot);
+            }
+
+            // R130: Update liveMatByFaceId map independently of geometry; NEVER shrink or shift
+            // cachedMatDraws relative to readyProxy->materialFaceIds (eliminates OOB gDrawPackets TDR!).
+            if (!capturedMatDraws.empty())
+            {
+                for (std::size_t mi = 0u; mi < capturedMatDraws.size(); ++mi)
+                {
+                    entry->liveMatByFaceId[capturedMats[mi].sourceFaceId] = capturedMatDraws[mi];
+                }
+                const std::uint64_t newMatHash = computeProxyMaterialHash(capturedMats);
+                const bool matChanged = (newMatHash != entry->cachedMatHash);
+                const bool alreadyHadMats = !entry->cachedMatDraws.empty();
+                if (entry->readyProxy == nullptr)
+                {
+                    entry->cachedMatDraws = std::move(capturedMatDraws);
+                }
+                else if (matChanged || entry->hasUnreadyOrStaleTex || entry->cachedMatDraws.size() != entry->readyProxy->materialCount)
+                {
+                    entry->cachedMatDraws.clear(); // Rebuilt strictly 1:1 from readyProxy->materialFaceIds below
+                }
+                if (alreadyHadMats && matChanged && entry->readyProxy != nullptr)
+                {
+                    avatarProxyTelemetry().proxyMatOnlyUpdatesTotal.fetch_add(1u, std::memory_order_relaxed);
+                }
+                if (matChanged || !entry->hasUnreadyOrStaleTex)
+                {
+                    entry->consecutiveUnreadyMatRefreshes = 0u;
+                }
+                else if (entry->consecutiveUnreadyMatRefreshes < 16u)
+                {
+                    ++entry->consecutiveUnreadyMatRefreshes;
+                }
+                entry->cachedMatHash = newMatHash;
+                entry->lastMatRefreshFrame = frameNum;
+                entry->lastMatRefreshDirtyEpoch = dec.attachmentDirtyEpoch;
+            }
+
+            if (wantGeometryFaces)
+            {
+                entry->lastCaptureAttemptFrame = frameNum;
+                ++proxyCapturesThisFrame;
+                // R132/R146/R147: If an avatar has 1 permanently missing/broken attachment VBO (common on SL
+                // club outfits), allow building a temporary proxy from ready faces after 3 post-mesh-load
+                // attempts (~1 s) once pending mesh downloads clear, AND mark builtWithIncompleteVbos=true
+                // so needIncompleteUpgrade automatically upgrades it if cold VBOs finish building later.
+                const bool canAcceptPartialVboFallback =
+                    anyMissingVbo &&
+                    entry->readyProxy == nullptr &&
+                    entry->incompleteVboCaptureAttempts >= 3u &&
+                    !avatarp->hasPendingAttachedMeshes() &&
+                    (capturedAttachmentFaceCount > 0u || attachments.rootCount == 0u);
+                if (anyMissingVbo && entry->readyProxy == nullptr && entry->incompleteVboCaptureAttempts < 255u)
+                {
+                    ++entry->incompleteVboCaptureAttempts;
+                }
+                const bool incompleteUpgradeImproved =
+                    needIncompleteUpgrade &&
+                    !capturedFaces.empty() &&
+                    (!anyMissingVbo || capturedAttachmentFaceCount > entry->lastCapturedAttachmentFaceCount);
+                const bool shouldEnqueueBuild =
+                    !capturedFaces.empty() &&
+                    (needIncompleteUpgrade
+                         ? incompleteUpgradeImproved
+                         : (!anyMissingVbo || outfitChanged || canAcceptPartialVboFallback));
+                if (shouldEnqueueBuild)
+                {
+                    if (!anyMissingVbo)
+                    {
+                        entry->incompleteVboCaptureAttempts = 0u;
+                        entry->incompleteRebuildRetries = 0u;
+                    }
+                    else if (needIncompleteUpgrade)
+                    {
+                        entry->incompleteRebuildRetries = 0u;
+                    }
+                    entry->builtWithIncompleteVbos = anyMissingVbo;
+                    entry->lastCapturedAttachmentFaceCount = capturedAttachmentFaceCount;
+                    entry->lastCapturedOutfitSig = outfitSig;
+                    const std::uint64_t geomHash = computeProxyGeometryHash(capturedFaces);
+                    mgr.enqueueBuildMainThread(dec.avLocalId, geomHash, std::move(capturedFaces), frameNum);
+                }
+                else if (needIncompleteUpgrade)
+                {
+                    if (entry->incompleteRebuildRetries < 255u)
+                    {
+                        ++entry->incompleteRebuildRetries;
+                    }
+                    if (!anyMissingVbo ||
+                        (entry->incompleteRebuildRetries >= 8u && !avatarp->hasPendingAttachedMeshes()))
+                    {
+                        entry->builtWithIncompleteVbos = false;
+                    }
+                }
+            }
+        }
+
+        // If proxy isn't ready yet (worker still building first proxy), let normal 3D path draw this frame.
+        if (!entry->readyProxy || entry->readyProxy->materialCount == 0u)
+        {
+            return false;
+        }
+
+        const BuiltAvatarProxy& proxy = *entry->readyProxy;
+
+        // R130 HARD INVARIANT: cachedMatDraws.size() MUST EQUAL proxy.materialCount verbatim,
+        // matched 1:1 by proxy.materialFaceIds[mi], with a guaranteed safe white fallback on
+        // every slot so VSDepthVelocityBindlessMain / VSLitMeshMain can NEVER read OOB gDrawPackets!
+        if (entry->cachedMatDraws.size() != proxy.materialCount)
+        {
+            ProxyCachedMatSlot safeDefault{};
+            safeDefault.draw.drawId = dec.avLocalId;
+            safeDefault.draw.textureSlot = 2u;
+            safeDefault.draw.pipelineKind = 0u;
+            safeDefault.draw.useStaticArena = false;
+            safeDefault.draw.materialFlags = kFiredodoGpuSkinnedArenaFlag | 128u;
+            safeDefault.draw.baseColor = {1.0f, 1.0f, 1.0f, 1.0f};
+            safeDefault.draw.materialParams = {0.55f, 0.04f, 0.0f, 0.0f};
+            safeDefault.draw.texCoordScaleBias = {1.0f, 1.0f, 0.0f, 0.0f};
+
+            entry->cachedMatDraws.assign(proxy.materialCount, safeDefault);
+            for (U32 mi = 0u; mi < proxy.materialCount; ++mi)
+            {
+                if (mi < proxy.materialFaceIds.size())
+                {
+                    const auto itM = entry->liveMatByFaceId.find(proxy.materialFaceIds[mi]);
+                    if (itM != entry->liveMatByFaceId.end())
+                    {
+                        entry->cachedMatDraws[mi] = itM->second;
+                    }
+                }
+            }
+            // R133: Precompute deduplicated unique world-texture list for O(unique_tex) per-frame validation!
+            entry->uniqueTexRefs.clear();
+            entry->cachedAnyMissingPrimaryTex = false;
+            auto addUniqueTexRef = [&](U32 slot, U64 key, bool isNorm) {
+                if (!firedodoIsWorldTexSrvSlot(slot)) return;
+                for (const auto& existing : entry->uniqueTexRefs)
+                {
+                    if (existing.slot == slot && existing.key == key && existing.isNormal == isNorm)
+                    {
+                        return;
+                    }
+                }
+                entry->uniqueTexRefs.push_back(ProxyUniqueTexRef{slot, key, isNorm});
+            };
+            for (const auto& cs : entry->cachedMatDraws)
+            {
+                if (cs.wantsBaseColorTex && !firedodoIsWorldTexSrvSlot(cs.draw.textureSlot))
+                {
+                    entry->cachedAnyMissingPrimaryTex = true;
+                }
+                addUniqueTexRef(cs.draw.textureSlot, cs.texKeys[0], false);
+                addUniqueTexRef(cs.draw.normalTextureSlot, cs.texKeys[1], true);
+                addUniqueTexRef(cs.draw.ormTextureSlot, cs.texKeys[2], false);
+                addUniqueTexRef(cs.draw.emissiveTextureSlot, cs.texKeys[3], false);
+            }
+        }
+        if (entry->usedCanonicalJoints.empty() && !proxy.bonePalette.empty())
+        {
+            entry->usedCanonicalJoints.reserve(proxy.bonePalette.size());
+            for (const auto& bp : proxy.bonePalette)
+            {
+                entry->usedCanonicalJoints.push_back(bp.canonicalJointIdx);
+            }
+            std::sort(entry->usedCanonicalJoints.begin(), entry->usedCanonicalJoints.end());
+            entry->usedCanonicalJoints.erase(
+                std::unique(entry->usedCanonicalJoints.begin(), entry->usedCanonicalJoints.end()),
+                entry->usedCanonicalJoints.end());
+        }
+        float screenHeightPx =
+            (2.0f * std::max(0.5f, dec.halfHeight) / std::max(0.5f, dec.distMeters)) *
+            static_cast<float>(std::max<U32>(height, 480u)) /
+            std::max(0.25f, 2.0f * std::tan(0.5f * std::max(0.1f, fovY)));
+        if (firedodo_d3d12_split_crowd_regulator::splitCrowdRegulatorEnvEnabled())
+        {
+            const std::uint8_t lodBias = static_cast<std::uint8_t>(
+                firedodo_d3d12_split_crowd_regulator::splitCrowdRegulatorTelemetry()
+                    .gpuProxyLodBias.load(std::memory_order_relaxed));
+            screenHeightPx = firedodo_d3d12_split_crowd_regulator::applyProxyLodBiasToScreenHeight(
+                screenHeightPx, lodBias);
+        }
+        const ProxyLodTier desiredLodTier = selectProxyLodTierByScreenHeight(screenHeightPx, entry->activeLodTier);
+        std::size_t tierIdx = std::min<std::size_t>(
+            static_cast<std::size_t>(desiredLodTier), kProxyLodTierCount - 1u);
+
+        auto isTierUploadedAndReady = [&](std::size_t ti) noexcept -> bool {
+            if (ti >= kProxyLodTierCount) return false;
+            const auto& lm = proxy.lods[ti];
+            const auto& g = entry->lodGpu[ti];
+            return !lm.vertices.empty() && lm.indices.size() >= 3u && !lm.skinChunks.empty() &&
+                   g.uploaded && g.arenaGeneration == sRiggedBindArenaGeneration &&
+                   static_cast<U64>(g.arenaBaseVert) + static_cast<U64>(g.arenaVertCount) <=
+                       static_cast<U64>(sRiggedBindArenaTotalVerts) &&
+                   static_cast<U64>(g.arenaFirstIdx) + static_cast<U64>(g.arenaIdxCount) <=
+                       static_cast<U64>(sRiggedBindArenaTotalIndices);
+        };
+
+        auto findUploadedFallbackTier = [&](std::size_t skipTi) noexcept -> std::size_t {
+            // Prefer nearest tier (e.g. Medium when switching High<->Low) so camera movement never blinks!
+            std::size_t bestTi = kProxyLodTierCount;
+            std::size_t bestDist = kProxyLodTierCount + 1u;
+            for (std::size_t alt = 0u; alt < kProxyLodTierCount; ++alt)
+            {
+                if (alt == skipTi || !isTierUploadedAndReady(alt)) continue;
+                const std::size_t d = (alt > skipTi) ? (alt - skipTi) : (skipTi - alt);
+                if (d < bestDist)
+                {
+                    bestDist = d;
+                    bestTi = alt;
+                }
+            }
+            return bestTi;
+        };
+
+        // R132/R140/R142: Give compact Animated Proxies dedicated upload headroom (+128K verts),
+        // evict idle 3D rigged slices when RiggedBindArena / SkinnedOutputArena is tight (instead
+        // of silently returning false and leaving avatars invisible!), fall back to any already-uploaded
+        // tier OR to uploading the compact Low tier (~3K verts) using a dedicated emergency Low-tier
+        // per-frame budget (independent of saturated 3D post-compaction upload frames!), and NEVER
+        // overwrite entry->activeLodTier until the chosen tier is verified uploaded!
+        constexpr U32 kProxyUploadBudgetBonusVerts = 131072u;
+        constexpr U32 kProxyLowEmergencyVerts = 32768u;
+        constexpr U32 kProxyDedicatedLowEmergencyPerFrameVerts = 131072u;
+        constexpr U32 kProxyDedicatedLowMaxSingleVerts = 16384u;
+        constexpr std::size_t kLowLodTierIdx = kProxyLodTierCount - 1u;
+        const U32 proxyUploadVertCap = kMaxRiggedBindUploadVertsPerFrame + kProxyUploadBudgetBonusVerts;
+        static thread_local U32 sProxyEmergencyLowUploadFrame = 0xFFFFFFFFu;
+        static thread_local U32 sProxyEmergencyLowUploadVerts = 0u;
+        if (sProxyEmergencyLowUploadFrame != frameNum)
+        {
+            sProxyEmergencyLowUploadFrame = frameNum;
+            sProxyEmergencyLowUploadVerts = 0u;
+        }
+
+        auto tryUploadProxyLodTier = [&](std::size_t candTi, bool allowEmergencyBudget) noexcept -> bool {
+            if (candTi >= kProxyLodTierCount) return false;
+            const auto& candMesh = proxy.lods[candTi];
+            if (candMesh.vertices.empty() || candMesh.indices.size() < 3u || candMesh.skinChunks.empty())
+            {
+                return false;
+            }
+            auto& candLg = entry->lodGpu[candTi];
+            if (candLg.uploaded && candLg.arenaGeneration == sRiggedBindArenaGeneration &&
+                isTierUploadedAndReady(candTi))
+            {
+                return true;
+            }
+            const U32 candV = static_cast<U32>(candMesh.vertices.size());
+            const U32 candI = static_cast<U32>(candMesh.indices.size());
+            const U32 effUploadCap = allowEmergencyBudget
+                ? (proxyUploadVertCap + kProxyLowEmergencyVerts)
+                : proxyUploadVertCap;
+            const bool usedDedicatedLowEmergency =
+                allowEmergencyBudget &&
+                candTi == kLowLodTierIdx &&
+                candV <= kProxyDedicatedLowMaxSingleVerts &&
+                (sFrameRiggedBindUploadVerts + candV > effUploadCap) &&
+                (sProxyEmergencyLowUploadVerts + candV <= kProxyDedicatedLowEmergencyPerFrameVerts);
+            if (!usedDedicatedLowEmergency && (sFrameRiggedBindUploadVerts + candV > effUploadCap))
+            {
+                return false;
+            }
+            const U32 othersVertCap = (kMaxRiggedBindArenaVerts > kSelfRiggedBindReserveVerts)
+                ? (kMaxRiggedBindArenaVerts - kSelfRiggedBindReserveVerts)
+                : kMaxRiggedBindArenaVerts;
+            const U32 othersIdxCap = (kMaxRiggedBindArenaIndices > kSelfRiggedBindReserveIndices)
+                ? (kMaxRiggedBindArenaIndices - kSelfRiggedBindReserveIndices)
+                : kMaxRiggedBindArenaIndices;
+
+            U32 bindBaseVert = 0u;
+            U32 bindFirstIdx = 0u;
+            bool okV = allocRetiredRiggedArenaSpanOrBumpImpl(
+                sRiggedBindFreeVertSpans, sRiggedBindArenaTotalVerts, othersVertCap,
+                candV, bindBaseVert, sRiggedBindArenaDeadVerts, frameNum);
+            if (!okV)
+            {
+                evictIdleRiggedSlicesForArenaSpace(
+                    nullptr, RiggedBindPressure::BindVertexArena, candV, candI, 0u);
+                okV = allocRetiredRiggedArenaSpanOrBumpImpl(
+                    sRiggedBindFreeVertSpans, sRiggedBindArenaTotalVerts, othersVertCap,
+                    candV, bindBaseVert, sRiggedBindArenaDeadVerts, frameNum);
+            }
+            bool okI = okV && allocRetiredRiggedArenaSpanOrBumpImpl(
+                sRiggedBindFreeIdxSpans, sRiggedBindArenaTotalIndices, othersIdxCap,
+                candI, bindFirstIdx, sRiggedBindArenaDeadIndices, frameNum);
+            if (okV && !okI)
+            {
+                evictIdleRiggedSlicesForArenaSpace(
+                    nullptr, RiggedBindPressure::BindIndexArena, 0u, candI, 0u);
+                okI = allocRetiredRiggedArenaSpanOrBumpImpl(
+                    sRiggedBindFreeIdxSpans, sRiggedBindArenaTotalIndices, othersIdxCap,
+                    candI, bindFirstIdx, sRiggedBindArenaDeadIndices, frameNum);
+            }
+            if (!okI)
+            {
+                if (okV)
+                {
+                    sRiggedBindFreeVertSpans.push_back(RetiredRiggedArenaSpan{bindBaseVert, candV, frameNum});
+                    sRiggedBindArenaDeadVerts += candV;
+                }
+                return false;
+            }
+            const U32 deltaVertStart = static_cast<U32>(sRiggedBindArenaDeltaVerts.size());
+            sRiggedBindArenaDeltaVerts.resize(static_cast<std::size_t>(deltaVertStart) + candV);
+            for (U32 vi = 0u; vi < candV; ++vi)
+            {
+                unpackBindVert40To64(
+                    candMesh.vertices[vi],
+                    sRiggedBindArenaDeltaVerts[static_cast<std::size_t>(deltaVertStart) + vi]);
+            }
+            appendCoalescedRiggedCopySpanImpl(sRiggedBindCopyVertSpans, bindBaseVert, deltaVertStart, candV);
+
+            const U32 deltaIdxStart = static_cast<U32>(sRiggedBindArenaDeltaIndices.size());
+            sRiggedBindArenaDeltaIndices.insert(
+                sRiggedBindArenaDeltaIndices.end(), candMesh.indices.begin(), candMesh.indices.end());
+            appendCoalescedRiggedCopySpanImpl(sRiggedBindCopyIdxSpans, bindFirstIdx, deltaIdxStart, candI);
+
+            if (usedDedicatedLowEmergency)
+            {
+                sProxyEmergencyLowUploadVerts += candV;
+            }
+            sFrameRiggedBindUploadVerts += candV;
+            sFrameRiggedBindUploadBytes +=
+                static_cast<U64>(candV) * firedodo_d3d12_compact_rigged_vb::activeRiggedBindStrideBytes() +
+                static_cast<U64>(candI) * sizeof(U32);
+
+            candLg.arenaGeneration = sRiggedBindArenaGeneration;
+            candLg.arenaBaseVert = bindBaseVert;
+            candLg.arenaFirstIdx = bindFirstIdx;
+            candLg.arenaVertCount = candV;
+            candLg.arenaIdxCount = candI;
+            candLg.persistentSkinnedBaseVert = 0xFFFFFFFFu;
+            candLg.persistentSkinnedVertCap = 0u;
+            candLg.lastGpuSkinnedFrame = 0u;
+            candLg.lastPoseHash = 0u;
+            candLg.prevChunkPalettes.assign(candMesh.skinChunks.size(), {});
+            candLg.uploaded = true;
+            return true;
+        };
+
+        if (!isTierUploadedAndReady(tierIdx))
+        {
+            const std::size_t preFallbackTi = findUploadedFallbackTier(tierIdx);
+            const bool allowEmergencyDesired = (preFallbackTi >= kProxyLodTierCount) && (tierIdx == kLowLodTierIdx);
+            if (!tryUploadProxyLodTier(tierIdx, allowEmergencyDesired))
+            {
+                if (preFallbackTi < kProxyLodTierCount)
+                {
+                    tierIdx = preFallbackTi;
+                }
+                else if (tierIdx != kLowLodTierIdx && tryUploadProxyLodTier(kLowLodTierIdx, true))
+                {
+                    tierIdx = kLowLodTierIdx;
+                }
+                else
+                {
+                    return false;
+                }
+            }
+        }
+        const BuiltProxyLodLevel* lodMeshPtr = &proxy.lods[tierIdx];
+        if (lodMeshPtr->vertices.empty() || lodMeshPtr->indices.size() < 3u || lodMeshPtr->skinChunks.empty())
+        {
+            return false;
+        }
+        ProxyLodGpuUploadState* lgPtr = &entry->lodGpu[tierIdx];
+        U32 vCount = static_cast<U32>(lodMeshPtr->vertices.size());
+
+        auto ensureSkinnedSlotForTier = [&](ProxyLodGpuUploadState& tierLg, const BuiltProxyLodLevel& tierMesh, U32 tierVerts) noexcept -> bool {
+            if (tierLg.persistentSkinnedBaseVert != 0xFFFFFFFFu &&
+                tierLg.persistentSkinnedVertCap >= tierVerts &&
+                static_cast<U64>(tierLg.persistentSkinnedBaseVert) + static_cast<U64>(tierVerts) <=
+                    static_cast<U64>(sSkinnedOutputArenaTotalVerts))
+            {
+                return true;
+            }
+            U32 skinnedBaseVert = 0u;
+            bool okSk = allocRetiredRiggedArenaSpanOrBumpImpl(
+                sSkinnedOutputFreeSpans, sSkinnedOutputArenaTotalVerts, kMaxGpuSkinnedOutputVerts,
+                tierVerts, skinnedBaseVert, sSkinnedOutputArenaDeadVerts, frameNum);
+            if (!okSk)
+            {
+                evictIdleRiggedSlicesForArenaSpace(
+                    nullptr, RiggedBindPressure::SkinnedOutputArena, 0u, 0u, tierVerts);
+                okSk = allocRetiredRiggedArenaSpanOrBumpImpl(
+                    sSkinnedOutputFreeSpans, sSkinnedOutputArenaTotalVerts, kMaxGpuSkinnedOutputVerts,
+                    tierVerts, skinnedBaseVert, sSkinnedOutputArenaDeadVerts, frameNum);
+            }
+            if (!okSk)
+            {
+                return false;
+            }
+            tierLg.persistentSkinnedBaseVert = skinnedBaseVert;
+            tierLg.persistentSkinnedVertCap = tierVerts;
+            tierLg.lastGpuSkinnedFrame = 0u;
+            tierLg.lastPoseHash = 0u;
+            tierLg.prevChunkPalettes.assign(tierMesh.skinChunks.size(), {});
+            return true;
+        };
+
+        if (!ensureSkinnedSlotForTier(*lgPtr, *lodMeshPtr, vCount))
+        {
+            const std::size_t altTi = findUploadedFallbackTier(tierIdx);
+            if (altTi >= kProxyLodTierCount)
+            {
+                return false;
+            }
+            const auto& altMesh = proxy.lods[altTi];
+            auto& altLg = entry->lodGpu[altTi];
+            const U32 altV = static_cast<U32>(altMesh.vertices.size());
+            if (!ensureSkinnedSlotForTier(altLg, altMesh, altV))
+            {
+                return false;
+            }
+            tierIdx = altTi;
+            lodMeshPtr = &altMesh;
+            lgPtr = &altLg;
+            vCount = altV;
+        }
+        const BuiltProxyLodLevel& lodMesh = *lodMeshPtr;
+        ProxyLodGpuUploadState& lg = *lgPtr;
+
+        // Hard GPU bounds safety guard: never submit an out-of-range skin job or draw!
+        if (static_cast<U64>(lg.arenaBaseVert) + static_cast<U64>(lg.arenaVertCount) >
+                static_cast<U64>(sRiggedBindArenaTotalVerts) ||
+            static_cast<U64>(lg.arenaFirstIdx) + static_cast<U64>(lg.arenaIdxCount) >
+                static_cast<U64>(sRiggedBindArenaTotalIndices) ||
+            static_cast<U64>(lg.persistentSkinnedBaseVert) + static_cast<U64>(lg.arenaVertCount) >
+                static_cast<U64>(sSkinnedOutputArenaTotalVerts))
+        {
+            lg.uploaded = false;
+            lg.persistentSkinnedBaseVert = 0xFFFFFFFFu;
+            lg.persistentSkinnedVertCap = 0u;
+            return false;
+        }
+        entry->activeLodTier = static_cast<ProxyLodTier>(tierIdx);
+
+        // Dispatch batched GPU skinning for each <=256-bone chunk (respecting dec.skinCadence).
+        const bool firstSkin = (lg.lastGpuSkinnedFrame == 0u);
+        const bool cadenceHit = firstSkin ||
+            firedodo_d3d12_avatar_skin_cadence::refreshesThisFrame(dec.skinCadence, frameNum, dec.skinStagger);
+        bool usePrevSkinnedPos = false;
+        if (cadenceHit)
+        {
+            if (!gatheredJoints && !entry->usedCanonicalJoints.empty())
+            {
+                gatherAvatarSparseJointWorlds(avatarp, entry->usedCanonicalJoints, sJointWorlds);
+                gatheredJoints = true;
+            }
+            else
+            {
+                ensureJointsGathered(false);
+            }
+            const std::uint64_t poseHash = !entry->usedCanonicalJoints.empty()
+                ? computeProxySparsePoseHash(entry->usedCanonicalJoints, sJointWorlds)
+                : computeProxyPoseHash(proxy, sJointWorlds);
+            if (firstSkin || poseHash != lg.lastPoseHash)
+            {
+                if (lg.prevChunkPalettes.size() != lodMesh.skinChunks.size())
+                {
+                    lg.prevChunkPalettes.assign(lodMesh.skinChunks.size(), {});
+                }
+                const bool canUsePrevHistory =
+                    !firstSkin &&
+                    !frameCameraTeleportCut32m &&
+                    (frameNum >= lg.lastGpuSkinnedFrame) &&
+                    ((frameNum - lg.lastGpuSkinnedFrame) <= std::max<U32>(2u, dec.skinCadence + 1u));
+
+                for (std::size_t ci = 0u; ci < lodMesh.skinChunks.size(); ++ci)
+                {
+                    const ProxySkinChunk& ch = lodMesh.skinChunks[ci];
+                    if (ch.vertexCount == 0u || ch.paletteIndices.empty()) continue;
+
+                    const U32 boneCount = static_cast<U32>(ch.paletteIndices.size());
+                    const std::size_t floatCount = static_cast<std::size_t>(boneCount) * 12u;
+                    const U32 rowOffsetFloat4 = static_cast<U32>(sCurrBonePaletteFloat4.size() / 4u);
+                    const std::size_t currStart = sCurrBonePaletteFloat4.size();
+                    sCurrBonePaletteFloat4.resize(currStart + floatCount);
+                    float* dstCurr = sCurrBonePaletteFloat4.data() + currStart;
+
+                    evaluateProxyChunkBonePalette(
+                        proxy.bonePalette,
+                        ch.paletteIndices,
+                        sJointWorlds.data(),
+                        sJointWorlds.size(),
+                        dstCurr);
+
+                    auto& prevRows = lg.prevChunkPalettes[ci];
+                    const bool chunkHasPrev = canUsePrevHistory && (prevRows.size() == floatCount);
+                    if (chunkHasPrev)
+                    {
+                        // Preserve sPrevBonePaletteFloat4 lazy lock-step invariant with sCurrBonePaletteFloat4
+                        if (!sFrameHasAnyValidPrevBonePalette)
+                        {
+                            if (currStart > 0u)
+                            {
+                                sPrevBonePaletteFloat4.assign(
+                                    sCurrBonePaletteFloat4.begin(),
+                                    sCurrBonePaletteFloat4.begin() + static_cast<std::ptrdiff_t>(currStart));
+                            }
+                            sFrameHasAnyValidPrevBonePalette = true;
+                        }
+                        sPrevBonePaletteFloat4.insert(
+                            sPrevBonePaletteFloat4.end(), prevRows.begin(), prevRows.end());
+                        usePrevSkinnedPos = true;
+                    }
+                    else if (sFrameHasAnyValidPrevBonePalette)
+                    {
+                        sPrevBonePaletteFloat4.insert(
+                            sPrevBonePaletteFloat4.end(),
+                            sCurrBonePaletteFloat4.begin() + static_cast<std::ptrdiff_t>(currStart),
+                            sCurrBonePaletteFloat4.end());
+                    }
+
+                    prevRows.assign(
+                        sCurrBonePaletteFloat4.begin() + static_cast<std::ptrdiff_t>(currStart),
+                        sCurrBonePaletteFloat4.end());
+
+                    GpuSkinJob32 job{};
+                    job.bindBaseVert = lg.arenaBaseVert + ch.firstVertex;
+                    job.vertexCount = ch.vertexCount;
+                    job.outSkinnedBaseVert = lg.persistentSkinnedBaseVert + ch.firstVertex;
+                    job.currPaletteRowOffset = rowOffsetFloat4;
+                    job.prevPaletteRowOffset = rowOffsetFloat4;
+                    job.maxPaletteJoints = boneCount;
+                    job.flags = chunkHasPrev ? kFiredodoSkinJobFlagUsePrevPalette : 0u;
+                    job.pad1 = 0u;
+                    sFrameGpuSkinJobs.push_back(job);
+                    sFrameGpuSkinVertsDispatched += ch.vertexCount;
+                }
+                lg.lastPoseHash = poseHash;
+                lg.lastGpuSkinnedFrame = frameNum;
+            }
+            else
+            {
+                ++sFrameGpuSkinPoseCacheHits;
+            }
+        }
+        else
+        {
+            ++sFrameGpuSkinPoseCacheHits;
+        }
+
+        // Emit contiguous material slice into proxyMaterialDraws and 1-3 merged bucket draws into mergedDraws.
+        const U32 matCount = static_cast<U32>(entry->cachedMatDraws.size());
+        if (matCount == 0u || matCount != proxy.materialCount || matCount > kProxyMaxMaterialsPerAvatar)
+        {
+            return false;
+        }
+        const U32 firstMatSlot = static_cast<U32>(proxyMaterialDraws.size());
+        proxyMaterialDraws.reserve(proxyMaterialDraws.size() + matCount);
+        const std::array<float, 16> camRelIdentity = {
+            1.0f, 0.0f, 0.0f, -camOriginArr[0],
+            0.0f, 1.0f, 0.0f, -camOriginArr[1],
+            0.0f, 0.0f, 1.0f, -camOriginArr[2],
+            0.0f, 0.0f, 0.0f,  1.0f};
+        // Round 138/145: Cache each proxy's packed 128-byte FiredodoProxyMaterialDrawEntry slice
+        // AND its verified world-texture epoch so steady-state frames skip ~2K/frame cross-TU
+        // cachedWorldTextureSlotMatchesKey atomic checks when neither worldTexCommitSerialAtomic
+        // nor worldGpuBudgetEvictionsTotal changed (with 1-in-16f periodic re-verify + 1-in-8f
+        // demand tracking, while harvestedTextureKeys.note() still runs every frame for VRAM safety).
+        struct CompactProxyMatSliceCache
+        {
+            const void* readyProxyPtr = nullptr;
+            const void* cachedMatDrawsData = nullptr;
+            std::uint64_t cachedMatHash = 0u;
+            U32 lastMatRefreshFrame = 0u;
+            U32 matCount = 0u;
+            S32 lastBaseVertex = -1;
+            bool lastUsePrevSkinnedPos = false;
+            bool anyTexMatrix = false;
+            U32 lastSeenFrame = 0u;
+            U64 verifiedTexCommitEpoch = 0u;
+            U64 verifiedEvictEpoch = 0u;
+            bool verifiedAllUniqueSlotsValid = false;
+            std::vector<FiredodoProxyMaterialDrawEntry> entries;
+        };
+        static thread_local std::unordered_map<U32, CompactProxyMatSliceCache> sCompactProxyMatCache;
+        static thread_local U32 sCompactProxyMatLastPruneFrame = 0u;
+        if (sCompactProxyMatCache.size() > 160u &&
+            (frameNum < sCompactProxyMatLastPruneFrame || (frameNum - sCompactProxyMatLastPruneFrame) >= 256u))
+        {
+            sCompactProxyMatLastPruneFrame = frameNum;
+            const U32 curPruneFrameNum = frameNum;
+            std::erase_if(sCompactProxyMatCache, [curPruneFrameNum](const auto& kv) noexcept {
+                return curPruneFrameNum < kv.second.lastSeenFrame ||
+                       (curPruneFrameNum - kv.second.lastSeenFrame) > 600u;
+            });
+        }
+        auto& cutStateProxyTex = nativeCutoverState();
+        const U64 curProxyTexCommitEpoch =
+            cutStateProxyTex.worldTexCommitSerialAtomic.load(std::memory_order_acquire);
+        const U64 curProxyTexEvictEpoch = cutStateProxyTex.worldGpuBudgetEvictionsTotal;
+        auto& cache = sCompactProxyMatCache[dec.avLocalId];
+        cache.lastSeenFrame = frameNum;
+        const bool cacheMetaMatches =
+            cache.readyProxyPtr == entry->readyProxy.get() &&
+            cache.cachedMatDrawsData == entry->cachedMatDraws.data() &&
+            cache.cachedMatHash == entry->cachedMatHash &&
+            cache.lastMatRefreshFrame == entry->lastMatRefreshFrame &&
+            cache.matCount == matCount &&
+            cache.entries.size() == matCount;
+        const bool fastVerifyUniqueSlots =
+            cacheMetaMatches &&
+            cache.verifiedAllUniqueSlotsValid &&
+            cache.verifiedTexCommitEpoch == curProxyTexCommitEpoch &&
+            cache.verifiedEvictEpoch == curProxyTexEvictEpoch &&
+            (((frameNum + dec.avLocalId) & 15u) != 0u);
+        const bool noteProxyDemandThisFrame =
+            !fastVerifyUniqueSlots || (((frameNum + dec.avLocalId) & 7u) == 0u);
+
+        // R131/R133/R145: Validate & note every unique active world-texture slot ONCE per avatar.
+        // On epoch-unchanged steady frames, reuse the verified slot status while still noting every
+        // active key in harvestedTextureKeys each frame so VRAM sweep protection stays exact.
+        bool anyUnreadyOrStaleTex = entry->cachedAnyMissingPrimaryTex;
+        bool allUniqueSlotsValid = true;
+        if (fastVerifyUniqueSlots)
+        {
+            for (const ProxyUniqueTexRef& uref : entry->uniqueTexRefs)
+            {
+                if (uref.key != 0u)
+                {
+                    harvestedTextureKeys.note(uref.slot, uref.key);
+                    if (noteProxyDemandThisFrame)
+                    {
+                        noteWorldTexSrvSlotDemand(cutStateProxyTex, uref.slot, kWorldTexOwnerBitOtherAvatar, proxyTexGoalDim);
+                    }
+                }
+            }
+        }
+        else
+        {
+            for (const ProxyUniqueTexRef& uref : entry->uniqueTexRefs)
+            {
+                if (uref.key != 0u && cachedWorldTextureSlotMatchesKey(uref.slot, uref.key, uref.isNormal))
+                {
+                    harvestedTextureKeys.note(uref.slot, uref.key);
+                    touchWorldTexSlotFrame(uref.slot);
+                    if (noteProxyDemandThisFrame)
+                    {
+                        noteWorldTexSrvSlotDemand(cutStateProxyTex, uref.slot, kWorldTexOwnerBitOtherAvatar, proxyTexGoalDim);
+                    }
+                }
+                else
+                {
+                    allUniqueSlotsValid = false;
+                    anyUnreadyOrStaleTex = true;
+                }
+            }
+        }
+        auto packCompactProxyMat = [](
+            const D3D12NativeMeshDrawItem& src,
+            U32 avId,
+            S32 baseVert,
+            bool usePrevPos) noexcept -> FiredodoProxyMaterialDrawEntry
+        {
+            FiredodoProxyMaterialDrawEntry e{};
+            e.drawId = avId;
+            e.baseVertex = baseVert;
+            e.textureSlot = src.textureSlot;
+            e.normalTextureSlot = src.normalTextureSlot;
+            e.ormTextureSlot = src.ormTextureSlot;
+            e.emissiveTextureSlot = src.emissiveTextureSlot;
+            e.materialFlags = src.materialFlags;
+            e.pipelineKind = src.pipelineKind;
+            e.pbrRoleUvIndex = src.pbrRoleUvIndex;
+            e.baseColor = src.baseColor;
+            e.materialParams = src.materialParams;
+            e.pbrEmissiveRgb = src.pbrEmissiveRgb;
+            e.texCoordScaleBias = src.texCoordScaleBias;
+            e.texMatrix2x3 = src.texMatrix2x3;
+            e.ditherCoverage255 = src.ditherCoverage255;
+            e.invertBayerDither = src.invertBayerDither;
+            e.blendMode = src.blendMode;
+            e.flags =
+                (usePrevPos ? kProxyMatFlagUsePrevSkinnedPos : 0u) |
+                (src.hasTexMatrix2x3 ? kProxyMatFlagHasTexMatrix2x3 : 0u);
+            return e;
+        };
+        const S32 curProxyBaseVert = static_cast<S32>(lg.persistentSkinnedBaseVert);
+        if (allUniqueSlotsValid)
+        {
+            const bool cacheHit = cacheMetaMatches;
+            if (!cacheHit)
+            {
+                cache.entries.resize(matCount);
+                bool anyTm = false;
+                for (U32 mi = 0u; mi < matCount; ++mi)
+                {
+                    const auto& srcDraw = entry->cachedMatDraws[mi].draw;
+                    if (srcDraw.hasTexMatrix2x3)
+                    {
+                        anyTm = true;
+                    }
+                    cache.entries[mi] = packCompactProxyMat(
+                        srcDraw, dec.avLocalId, curProxyBaseVert, usePrevSkinnedPos);
+                }
+                cache.readyProxyPtr = entry->readyProxy.get();
+                cache.cachedMatDrawsData = entry->cachedMatDraws.data();
+                cache.cachedMatHash = entry->cachedMatHash;
+                cache.lastMatRefreshFrame = entry->lastMatRefreshFrame;
+                cache.matCount = matCount;
+                cache.lastBaseVertex = curProxyBaseVert;
+                cache.lastUsePrevSkinnedPos = usePrevSkinnedPos;
+                cache.anyTexMatrix = anyTm;
+            }
+            else if (cache.lastBaseVertex != curProxyBaseVert ||
+                     cache.lastUsePrevSkinnedPos != usePrevSkinnedPos)
+            {
+                const std::uint8_t prevBit = usePrevSkinnedPos ? kProxyMatFlagUsePrevSkinnedPos : 0u;
+                for (auto& ce : cache.entries)
+                {
+                    ce.baseVertex = curProxyBaseVert;
+                    ce.flags = static_cast<std::uint8_t>((ce.flags & ~kProxyMatFlagUsePrevSkinnedPos) | prevBit);
+                }
+                cache.lastBaseVertex = curProxyBaseVert;
+                cache.lastUsePrevSkinnedPos = usePrevSkinnedPos;
+            }
+            cache.verifiedTexCommitEpoch = curProxyTexCommitEpoch;
+            cache.verifiedEvictEpoch = curProxyTexEvictEpoch;
+            cache.verifiedAllUniqueSlotsValid = true;
+            if (cache.anyTexMatrix)
+            {
+                proxyMaterialDrawsAnyTexMatrix = true;
+            }
+            const std::size_t dstOffset = proxyMaterialDraws.size();
+            proxyMaterialDraws.resize(dstOffset + matCount);
+            std::memcpy(
+                proxyMaterialDraws.data() + dstOffset,
+                cache.entries.data(),
+                static_cast<std::size_t>(matCount) * sizeof(FiredodoProxyMaterialDrawEntry));
+        }
+        else
+        {
+            cache.readyProxyPtr = nullptr;
+            cache.verifiedAllUniqueSlotsValid = false;
+            auto clampEvictedProxyTex = [&](U32& slot, U64 key, bool isNormal, bool isPrimaryWanted) noexcept {
+                if (firedodoIsWorldTexSrvSlot(slot))
+                {
+                    if (key == 0u || !cachedWorldTextureSlotMatchesKey(slot, key, isNormal))
+                    {
+                        slot = isPrimaryWanted ? 2u : 0u;
+                        anyUnreadyOrStaleTex = true;
+                    }
+                }
+                else if (isPrimaryWanted)
+                {
+                    anyUnreadyOrStaleTex = true;
+                }
+            };
+            for (U32 mi = 0u; mi < matCount; ++mi)
+            {
+                const ProxyCachedMatSlot& cachedSlot = entry->cachedMatDraws[mi];
+                FiredodoProxyMaterialDrawEntry mItem = packCompactProxyMat(
+                    cachedSlot.draw, dec.avLocalId, curProxyBaseVert, usePrevSkinnedPos);
+                clampEvictedProxyTex(mItem.textureSlot, cachedSlot.texKeys[0], false, cachedSlot.wantsBaseColorTex);
+                clampEvictedProxyTex(mItem.normalTextureSlot, cachedSlot.texKeys[1], true, false);
+                clampEvictedProxyTex(mItem.ormTextureSlot, cachedSlot.texKeys[2], false, false);
+                clampEvictedProxyTex(mItem.emissiveTextureSlot, cachedSlot.texKeys[3], false, false);
+                if ((mItem.flags & kProxyMatFlagHasTexMatrix2x3) != 0u)
+                {
+                    proxyMaterialDrawsAnyTexMatrix = true;
+                }
+                proxyMaterialDraws.push_back(mItem);
+            }
+        }
+        entry->hasUnreadyOrStaleTex = anyUnreadyOrStaleTex;
+        if (!anyUnreadyOrStaleTex)
+        {
+            entry->consecutiveUnreadyMatRefreshes = 0u;
+        }
+
+        U32 emittedBuckets = 0u;
+        U32 emittedTris = 0u;
+        const U32 emitted3DDrawsBeforeProxy = dec.emitted3DDrawCount;
+        for (std::size_t b = 0u; b < 3u; ++b)
+        {
+            const ProxyBucketSpan& span = lodMesh.bucketSpans[b];
+            if (span.indexCount < 3u) continue;
+
+            D3D12NativeMeshDrawItem draw{};
+            draw.drawId = dec.avLocalId;
+            draw.firstIndex = lg.arenaFirstIdx + span.firstIndex;
+            draw.indexCount = span.indexCount;
+            draw.baseVertex = static_cast<S32>(lg.persistentSkinnedBaseVert);
+            draw.pipelineKind = static_cast<U32>(b);
+            draw.blendMode = (b == 2u) ? kFiredodoBlendAlphaInvSrcAlpha : 0u;
+            draw.textureSlot = 2u;
+            draw.useStaticArena = false;
+            draw.usePreviousSkinnedPosition = usePrevSkinnedPos;
+            draw.isProxyPerVertexMaterial = true;
+            draw.proxyMaterialFirstSlot = firstMatSlot;
+            draw.proxyMaterialCount = static_cast<std::uint16_t>(matCount);
+            draw.materialFlags = kFiredodoGpuSkinnedArenaFlag | 128u;
+            draw.baseColor = {1.0f, 1.0f, 1.0f, 1.0f};
+            draw.materialParams = {0.55f, 0.04f, 0.0f, 0.0f};
+            draw.texCoordScaleBias = {1.0f, 1.0f, (b == 1u ? 0.35f : 0.0f), (b == 2u ? 1.0f : 0.0f)};
+            draw.worldMatrixCamRel = camRelIdentity;
+            draw.hasLocalCenter = true;
+            draw.localCenter = dec.renderCenterWorld;
+            draw.worldHalfExtents = {
+                std::max(0.65f, dec.halfWidth + 0.35f),
+                std::max(0.65f, dec.halfWidth + 0.35f),
+                std::max(1.05f, dec.halfHeight + 0.25f)};
+            populateRiggedDrawMetadata(draw, avatarp, dec.avLocalId, true);
+            pushMergedDraw(draw, 0u);
+            ++emittedBuckets;
+            emittedTris += (span.indexCount / 3u);
+        }
+
+        if (emittedBuckets > 0u)
+        {
+            frameProxyDraws += emittedBuckets;
+            frameProxyVerts += lg.arenaVertCount;
+            frameProxyTris += emittedTris;
+            if (dec.emitted3DDrawCount < emitted3DDrawsBeforeProxy + emittedBuckets)
+            {
+                dec.emitted3DDrawCount = emitted3DDrawsBeforeProxy + emittedBuckets;
+            }
+            return true;
+        }
+        return false;
+    }
+} // namespace firedodo_d3d12_scene

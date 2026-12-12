@@ -63,6 +63,8 @@
 #include "llfloaterimnearbychat.h"
 #include "llnotifications.h"
 #include "llnotificationsutil.h"
+#include "firedodo_render_bridge.h"
+#include "firedodo_rtx_preferences_internal.h"
 #include "llnotificationtemplate.h"
 // <FS:Ansariel> [FS Login Panel]
 //#include "llpanellogin.h"
@@ -503,6 +505,8 @@ LLFloaterPreference::LLFloaterPreference(const LLSD& key)
     mCommitCallbackRegistrar.add("Pref.UpdateIndirectMaxNonImpostors", boost::bind(&LLFloaterPreference::updateMaxNonImpostors, this));
     mCommitCallbackRegistrar.add("Pref.UpdateIndirectMaxComplexity",    boost::bind(&LLFloaterPreference::updateMaxComplexity, this));
     mCommitCallbackRegistrar.add("Pref.RenderOptionUpdate",     boost::bind(&LLFloaterPreference::onRenderOptionEnable, this));
+    mCommitCallbackRegistrar.add("Pref.FiredodoRtxPresetApply", boost::bind(&LLFloaterPreference::onFiredodoRtxPresetApply, this));
+    mCommitCallbackRegistrar.add("Pref.FSAATypeUpdate",         boost::bind(&LLFloaterPreference::onFSAATypeChange, this));
     mCommitCallbackRegistrar.add("Pref.LocalLightsEnable",      boost::bind(&LLFloaterPreference::onLocalLightsEnable, this));
     mCommitCallbackRegistrar.add("Pref.WindowedMod",            boost::bind(&LLFloaterPreference::onCommitWindowedMode, this));
     mCommitCallbackRegistrar.add("Pref.UpdateSliderText",       boost::bind(&LLFloaterPreference::refreshUI,this));
@@ -1355,6 +1359,413 @@ void LLFloaterPreference::onOpen(const LLSD& key)
 
 void LLFloaterPreference::onRenderOptionEnable()
 {
+    // <FS:Firedodo> Synchronize DLSS Mode with RenderFSAAType & live D3D12 controls
+    if (gSavedSettings.controlExists("RenderDLSSMode") && gSavedSettings.controlExists("RenderFSAAType"))
+    {
+        U32 dlssMode = gSavedSettings.getU32("RenderDLSSMode");
+        U32 fsaaType = gSavedSettings.getU32("RenderFSAAType");
+        if (dlssMode > 0 && fsaaType != 3)
+        {
+            gSavedSettings.setU32("RenderFSAAType", 3);
+        }
+        else if (dlssMode == 0 && fsaaType == 3)
+        {
+            gSavedSettings.setU32("RenderFSAAType", 0);
+        }
+    }
+    if (gSavedSettings.controlExists("RenderNVIDIAReflex"))
+    {
+        FiredodoRenderBridge::getInstance().setReflexMode(
+            static_cast<int>(gSavedSettings.getU32("RenderNVIDIAReflex")));
+    }
+    if (LLComboBox* presetCombo = findChild<LLComboBox>("firedodo_rtx_preset", true))
+    {
+        presetCombo->setValue(0);
+    }
+    // </FS:Firedodo>
+    refreshEnabledGraphics();
+}
+
+void LLFloaterPreference::onFiredodoRtxPresetApply()
+{
+    LLComboBox* presetCombo = findChild<LLComboBox>("firedodo_rtx_preset", true);
+    if (!presetCombo)
+    {
+        return;
+    }
+    const S32 preset = presetCombo->getValue().asInteger();
+    if (preset <= 0)
+    {
+        updateFiredodoRtxLiveStatus();
+        return;
+    }
+
+    auto setBool = [](const char* key, bool val) {
+        if (gSavedSettings.controlExists(key))
+        {
+            gSavedSettings.setBOOL(key, val);
+        }
+    };
+    auto setF32 = [](const char* key, F32 val) {
+        if (gSavedSettings.controlExists(key))
+        {
+            gSavedSettings.setF32(key, val);
+        }
+    };
+    auto setS32 = [](const char* key, S32 val) {
+        if (gSavedSettings.controlExists(key))
+        {
+            gSavedSettings.setS32(key, val);
+        }
+    };
+    auto setU32 = [](const char* key, U32 val) {
+        if (gSavedSettings.controlExists(key))
+        {
+            gSavedSettings.setU32(key, val);
+        }
+    };
+
+    auto& bridge = FiredodoRenderBridge::getInstance();
+    const bool nativeSwapChain = bridge.isD3D12SwapChainActive() && !bridge.isMainWindowNativePresenterQuarantined();
+    const bool isNvidia = bridge.getPresentationGpuVendor() == EFiredodoGPUVendor::NVIDIA;
+    const bool canDlss = firedodo_rtx::superResolutionPreference(nativeSwapChain, isNvidia, bridge.isDLSSSupported()).canSelect;
+    const bool canDxr = bridge.isDXRSupported();
+
+    if (preset == 1) // Stock Parity (Clean SL)
+    {
+        setU32("RenderDLSSMode", 0u);
+        setU32("RenderFSAAType", 0u);
+        setBool("RenderDLSSFrameGen", false);
+        setBool("RenderDirectXRaytracing", false);
+        setBool("RenderDLSSRayReconstruction", false);
+        setBool("RenderRTXReflections", false);
+        setBool("RenderRTXIndirectLighting", false);
+        setBool("RenderRTXReplaceShadows", false);
+        setBool("RenderDXRTraceShadowMask", false);
+        setBool("RenderNativeTAA", false);
+        setF32("RenderNativeRenderScale", 1.0f);
+        setBool("RenderNativeVRS", false);
+        setF32("RenderCASSharpness", 0.0f);
+        setBool("RenderUseSSGI", false);
+        setBool("RenderScreenSpaceReflections", false);
+        setBool("RenderVolumetricRays", false);
+        setBool("RenderVolumetricFog", false);
+        setBool("RenderContactShadows", false);
+        setBool("RenderWaterCaustics", false);
+        setBool("RenderWaterPBRFresnel", false);
+        setBool("RenderCloudShadows", false);
+        setBool("RenderCinematicEyeAdaptation", false);
+        setBool("RenderClusteredForwardLights", false);
+        setBool("RenderUseSSS", false);
+        setF32("RenderSSSSkinIntensity", 0.0f);
+        setF32("RenderSSSFoliageIntensity", 0.0f);
+        setF32("RenderShadowResolutionScale", 1.0f);
+    }
+    else if (preset == 2) // Club / High FPS
+    {
+        setU32("RenderDLSSMode", 0u);
+        setU32("RenderFSAAType", 0u);
+        setBool("RenderDLSSFrameGen", false);
+        setBool("RenderDirectXRaytracing", false);
+        setBool("RenderDLSSRayReconstruction", false);
+        setBool("RenderRTXReflections", false);
+        setBool("RenderRTXIndirectLighting", false);
+        setBool("RenderRTXReplaceShadows", false);
+        setBool("RenderDXRTraceShadowMask", false);
+        setBool("RenderNativeTAA", true);
+        setF32("RenderNativeRenderScale", 0.80f);
+        setBool("RenderNativeVRS", true);
+        setF32("RenderCASSharpness", 0.35f);
+        setBool("RenderUseSSGI", false);
+        setBool("RenderScreenSpaceReflections", false);
+        setBool("RenderVolumetricRays", false);
+        setBool("RenderVolumetricFog", false);
+        setBool("RenderContactShadows", false);
+        setBool("RenderWaterCaustics", false);
+        setBool("RenderWaterPBRFresnel", true);
+        setBool("RenderCloudShadows", false);
+        setBool("RenderCinematicEyeAdaptation", false);
+        // R88: Enable 3D clustered forward light culling in Club / High FPS for dense local lights.
+        setBool("RenderClusteredForwardLights", true);
+        setBool("RenderUseSSS", false);
+        setF32("RenderSSSSkinIntensity", 0.0f);
+        setF32("RenderSSSFoliageIntensity", 0.0f);
+        setF32("RenderShadowResolutionScale", 1.0f);
+    }
+    else if (preset == 3) // Balanced D3D12
+    {
+        setU32("RenderDLSSMode", 0u);
+        setU32("RenderFSAAType", 0u);
+        setBool("RenderDLSSFrameGen", false);
+        setBool("RenderDirectXRaytracing", false);
+        setBool("RenderDLSSRayReconstruction", false);
+        setBool("RenderRTXReflections", false);
+        setBool("RenderRTXIndirectLighting", false);
+        setBool("RenderNativeTAA", true);
+        setF32("RenderNativeRenderScale", 1.0f);
+        setBool("RenderNativeVRS", true);
+        setF32("RenderCASSharpness", 0.25f);
+        setBool("RenderUseSSGI", false);
+        setBool("RenderScreenSpaceReflections", true);
+        setBool("RenderVolumetricRays", false);
+        setBool("RenderVolumetricFog", false);
+        if (gSavedSettings.controlExists("RenderShadowDetail") && gSavedSettings.getS32("RenderShadowDetail") < 1)
+        {
+            setS32("RenderShadowDetail", 1);
+        }
+        setBool("RenderRTXReplaceShadows", true);
+        setBool("RenderDXRTraceShadowMask", false);
+        setBool("RenderContactShadows", true);
+        setBool("RenderWaterCaustics", true);
+        setBool("RenderWaterPBRFresnel", true);
+        setBool("RenderCloudShadows", true);
+        setBool("RenderCinematicEyeAdaptation", false);
+        setBool("RenderClusteredForwardLights", true);
+        setBool("RenderUseSSS", true);
+        setF32("RenderSSSSkinIntensity", 1.0f);
+        setF32("RenderSSSFoliageIntensity", 1.0f);
+        setF32("RenderShadowResolutionScale", 1.0f);
+    }
+    else if (preset == 4 || preset == 5) // Cinematic or RTX Ultra
+    {
+        setBool("RenderNativeVRS", false);
+        setF32("RenderNativeRenderScale", 1.0f);
+        setF32("RenderCASSharpness", 0.25f);
+        setS32("RenderShadowDetail", 2);
+        setF32("RenderShadowResolutionScale", 2.0f);
+        setBool("RenderRTXReplaceShadows", true);
+        setBool("RenderDXRTraceShadowMask", false);
+        setBool("RenderContactShadows", true);
+        setBool("RenderVolumetricRays", true);
+        setBool("RenderVolumetricFog", true);
+        setBool("RenderWaterCaustics", true);
+        setBool("RenderWaterPBRFresnel", true);
+        setBool("RenderCloudShadows", true);
+        setBool("RenderCinematicEyeAdaptation", true);
+        setBool("RenderClusteredForwardLights", true);
+        setBool("RenderUseSSS", true);
+        setF32("RenderSSSSkinIntensity", 1.0f);
+        setF32("RenderSSSFoliageIntensity", 1.0f);
+        if (preset == 4)
+        {
+            setBool("RenderDLSSFrameGen", false);
+            setBool("RenderDLSSRayReconstruction", false);
+        }
+        if (preset == 5 && canDlss)
+        {
+            setU32("RenderDLSSMode", 1u); // DLSS Quality
+            setU32("RenderFSAAType", 3u);
+            setBool("RenderNativeTAA", false);
+        }
+        else
+        {
+            setU32("RenderDLSSMode", 0u);
+            setU32("RenderFSAAType", 0u);
+            setBool("RenderNativeTAA", true);
+        }
+        if (preset == 5 && canDxr)
+        {
+            setBool("RenderDirectXRaytracing", true);
+            setBool("RenderRTXReflections", true);
+            setBool("RenderRTXIndirectLighting", true);
+            // R87: Enable R85 DXR 6.2 sun shadows in RTX Ultra when DXR hardware is supported.
+            setBool("RenderDXRTraceShadowMask", true);
+            // R79 (D9): Keep SSGI and SSR enabled in RTX Ultra so VRAM suppression or DXR fallback
+            // seamlessly falls back to screen-space GI & reflections (suppressed automatically while DXR runs).
+            setBool("RenderUseSSGI", true);
+            setBool("RenderScreenSpaceReflections", true);
+        }
+        else
+        {
+            setBool("RenderDirectXRaytracing", false);
+            setBool("RenderDLSSRayReconstruction", false);
+            setBool("RenderRTXReflections", false);
+            setBool("RenderRTXIndirectLighting", false);
+            setBool("RenderDXRTraceShadowMask", false);
+            setBool("RenderUseSSGI", true);
+            setBool("RenderScreenSpaceReflections", true);
+        }
+    }
+
+    refresh();
+    refreshEnabledGraphics();
+    presetCombo->setValue(preset);
+    updateFiredodoRtxLiveStatus();
+}
+
+void LLFloaterPreference::updateFiredodoRtxLiveStatus()
+{
+    LLTextBox* statusTb = findChild<LLTextBox>("firedodo_rtx_live_status", true);
+    if (!statusTb)
+    {
+        return;
+    }
+
+    extern void firedodoQueryDirectNativeFeatureRuntimeMasks(U32& outReqMask, U32& outExecMask, U32& outFailMask) noexcept;
+    extern bool firedodoIsNativeRtxBudgetSuppressed() noexcept;
+    extern bool firedodoIsNativeD3D12StreamlineFrameGenActive() noexcept;
+    extern bool firedodoIsDirectNativeHdr10Active() noexcept;
+
+    U32 featReqMask = 0u, featExecMask = 0u, featFailMask = 0u;
+    firedodoQueryDirectNativeFeatureRuntimeMasks(featReqMask, featExecMask, featFailMask);
+
+    auto& bridge = FiredodoRenderBridge::getInstance();
+    const bool nativeSwapChain = bridge.isD3D12SwapChainActive() && !bridge.isMainWindowNativePresenterQuarantined();
+    const U32 fsaa = gSavedSettings.controlExists("RenderFSAAType") ? gSavedSettings.getU32("RenderFSAAType") : 0u;
+    const U32 dlssMode = gSavedSettings.controlExists("RenderDLSSMode") ? gSavedSettings.getU32("RenderDLSSMode") : 0u;
+    const bool taa = gSavedSettings.controlExists("RenderNativeTAA") && gSavedSettings.getBOOL("RenderNativeTAA");
+    const F32 taaScale = gSavedSettings.controlExists("RenderNativeRenderScale")
+        ? std::clamp(gSavedSettings.getF32("RenderNativeRenderScale"), 0.50f, 1.00f)
+        : 1.0f;
+
+    // R79 (C1 / D9): Reflect actual runtime execution state instead of just saved settings.
+    std::string aaLabel = "Off";
+    if (fsaa == 3u && dlssMode > 0u)
+    {
+        static constexpr const char* kDlssNames[] = {"Off", "DLSS Quality", "DLSS Balanced", "DLSS Perf", "DLSS UltraPerf", "DLAA"};
+        const char* modeName = (dlssMode < 6u) ? kDlssNames[dlssMode] : "DLSS";
+        const bool dlssRunning = ((featExecMask & ((1u << 0u) | (1u << 1u))) != 0u);
+        if (dlssRunning)
+        {
+            aaLabel = ((featExecMask & (1u << 1u)) != 0u) ? (std::string(modeName) + "+RR") : std::string(modeName);
+        }
+        else if (!bridge.isDLSSSupported())
+        {
+            aaLabel = "SMAA (DLSS N/A)";
+        }
+        else if ((featReqMask & (1u << 0u)) != 0u)
+        {
+            aaLabel = "SMAA (DLSS Fallback)";
+        }
+        else
+        {
+            aaLabel = std::string(modeName) + " (Pending)";
+        }
+    }
+    else if (taa)
+    {
+        if ((featFailMask & (1u << 2u)) != 0u)
+        {
+            aaLabel = "TAA Init Failed";
+        }
+        else if (taaScale < 0.995f)
+        {
+            const int pct = static_cast<int>(ll_round(taaScale * 100.0f));
+            aaLabel = llformat("TAAU %d%%", pct);
+        }
+        else
+        {
+            aaLabel = "Native TAA";
+        }
+    }
+    else if (fsaa == 1u)
+    {
+        aaLabel = "FXAA";
+    }
+    else if (fsaa == 2u)
+    {
+        aaLabel = "SMAA";
+    }
+
+    const bool dxrWanted = gSavedSettings.controlExists("RenderDirectXRaytracing") &&
+                           gSavedSettings.getBOOL("RenderDirectXRaytracing");
+    const bool dxrRunning = bridge.isDXRActive() || ((featExecMask & (1u << 4u)) != 0u);
+    const char* dxrLabel = "Off";
+    if (dxrRunning)
+    {
+        dxrLabel = (bridge.isDLSSRRActive() || ((featExecMask & (1u << 1u)) != 0u)) ? "On+RR" : "On";
+    }
+    else if (dxrWanted)
+    {
+        if (!bridge.isDXRSupported())
+        {
+            dxrLabel = "Unsupported";
+        }
+        else if (firedodoIsNativeRtxBudgetSuppressed() || ((featFailMask & (1u << 4u)) != 0u))
+        {
+            dxrLabel = "Paused (VRAM)";
+        }
+        else
+        {
+            dxrLabel = "Pending";
+        }
+    }
+
+    const bool fgWanted = gSavedSettings.controlExists("RenderDLSSFrameGen") &&
+                          gSavedSettings.getBOOL("RenderDLSSFrameGen");
+    const char* fgLabel = "Off";
+    if (firedodoIsNativeD3D12StreamlineFrameGenActive())
+    {
+        fgLabel = "Active";
+    }
+    else if (fgWanted)
+    {
+        fgLabel = bridge.isFrameGenSupported() ? "Ready" : "Unavailable";
+    }
+    else if (bridge.isFrameGenSupported())
+    {
+        fgLabel = "Ready";
+    }
+
+    const U32 hdrModeVal = gSavedSettings.controlExists("RenderDirectXHDRMode")
+        ? gSavedSettings.getU32("RenderDirectXHDRMode")
+        : 0u;
+    const bool hdr10Wanted = (hdrModeVal == 2u) || (hdrModeVal == 1u) ||
+        (hdrModeVal == 0u && gSavedSettings.controlExists("RenderDirectXHDR") && gSavedSettings.getBOOL("RenderDirectXHDR"));
+    const char* hdrLabel = firedodoIsDirectNativeHdr10Active()
+        ? "HDR10 On"
+        : (hdrModeVal == 3u ? "SDR (Forced)" : (hdr10Wanted ? "HDR10 Pending" : "SDR"));
+
+    const bool vrsWanted = gSavedSettings.controlExists("RenderNativeVRS") && gSavedSettings.getBOOL("RenderNativeVRS");
+    const char* vrsLabel = "Off";
+    if ((featExecMask & (1u << 3u)) != 0u)
+    {
+        vrsLabel = "On";
+    }
+    else if (vrsWanted)
+    {
+        if (!bridge.isVRSSupported())
+        {
+            vrsLabel = "Unsupported";
+        }
+        else if ((featFailMask & (1u << 3u)) != 0u)
+        {
+            vrsLabel = "Init Failed";
+        }
+        else
+        {
+            vrsLabel = "Ready";
+        }
+    }
+
+    const std::string line = llformat(
+        "%s | AA: %s | DXR: %s | %s | FG: %s | VRS: %s",
+        nativeSwapChain ? "D3D12 Native" : "Legacy",
+        aaLabel.c_str(),
+        dxrLabel,
+        hdrLabel,
+        fgLabel,
+        vrsLabel);
+    statusTb->setText(line);
+}
+
+void LLFloaterPreference::onFSAATypeChange()
+{
+    // <FS:Firedodo> Two-way sync from RenderFSAAType -> RenderDLSSMode
+    if (gSavedSettings.controlExists("RenderDLSSMode") && gSavedSettings.controlExists("RenderFSAAType"))
+    {
+        const U32 fsaaType = gSavedSettings.getU32("RenderFSAAType");
+        const U32 dlssMode = gSavedSettings.getU32("RenderDLSSMode");
+        if (fsaaType == 3u && dlssMode == 0u)
+        {
+            gSavedSettings.setU32("RenderDLSSMode", 1u);
+        }
+        else if (fsaaType != 3u && dlssMode != 0u)
+        {
+            gSavedSettings.setU32("RenderDLSSMode", 0u);
+        }
+    }
+    // </FS:Firedodo>
     refreshEnabledGraphics();
 }
 
@@ -1443,6 +1854,21 @@ void LLFloaterPreference::setRecommendedSettings()
 {
     resetAutotuneSettings();
     gSavedSettings.getControl("RenderVSyncEnable")->resetToDefault(true);
+    for (const char* key : {
+             "RenderDirectXRaytracing",
+             "RenderRTXIndirectLighting",
+             "RenderRTXReflections",
+             "RenderDXRTraceShadowMask",
+             "RenderSpecularAA",
+             "RenderClusteredForwardLights",
+             "RenderNativeVRS",
+             "RenderNativeTAA"})
+    {
+        if (LLControlVariable* ctrl = gSavedSettings.getControl(key))
+        {
+            ctrl->resetToDefault(true);
+        }
+    }
 
     LLFeatureManager::getInstance()->applyRecommendedSettings();
 
@@ -2197,20 +2623,32 @@ void LLFloaterPreference::refreshEnabledState()
 
     // Enable or disable the control, the "Antialiasing:" label and the restart warning
     // based on code support for the feature on the current hardware.
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    const auto& bridge = FiredodoRenderBridge::getInstance();
+    const bool native_d3d12_aa =
+        firedodoIsNativeD3D12ZeroGlModeActive() ||
+        (bridge.isD3D12SwapChainActive() && !bridge.isMainWindowNativePresenterQuarantined());
 
-    if (gPipeline.canUseAntiAliasing())
+    if (native_d3d12_aa)
     {
         fsaa_ctrl->setEnabled(true);
     }
     else
     {
-        fsaa_ctrl->setEnabled(false);
-        fsaa_ctrl->setValue((LLSD::Integer) 0);
-    }
+        if (gPipeline.canUseAntiAliasing())
+        {
+            fsaa_ctrl->setEnabled(true);
+        }
+        else
+        {
+            fsaa_ctrl->setEnabled(false);
+            fsaa_ctrl->setValue((LLSD::Integer) 0);
+        }
 
-    if (!LLFeatureManager::instance().isFeatureAvailable("RenderFSAASamples"))
-    {
-        fsaa_ctrl->setEnabled(false);
+        if (!LLFeatureManager::instance().isFeatureAvailable("RenderFSAASamples"))
+        {
+            fsaa_ctrl->setEnabled(false);
+        }
     }
 
     // WindLight
@@ -2357,6 +2795,408 @@ void LLFloaterPreference::disableUnavailableSettings()
     exposureSlider->setEnabled(is_not_vintage);
     cas_slider->setEnabled(is_not_vintage);
 
+    // <FS:Firedodo> Dynamic Super Resolution & Frame Generation UI for AMD / Intel / NVIDIA
+    LLTextBox* dlssHeader = findChild<LLTextBox>("dlss_section_header", true);
+    LLTextBox* dlssLabel = findChild<LLTextBox>("dlss_mode_label", true);
+    LLCheckBoxCtrl* frameGenCb = findChild<LLCheckBoxCtrl>("RenderDLSSFrameGen", true);
+    LLCheckBoxCtrl* d3d12SwapChainCb = findChild<LLCheckBoxCtrl>("RenderD3D12SwapChain", true);
+    LLComboBox* reflexCombo = findChild<LLComboBox>("nvidia_reflex_mode", true);
+
+    auto& bridge = FiredodoRenderBridge::getInstance();
+    const auto presentationVendor = bridge.getPresentationGpuVendor();
+    const bool isNvidia = presentationVendor == EFiredodoGPUVendor::NVIDIA;
+    const bool fgSupported = bridge.isFrameGenSupported();
+    const bool nativeSwapChain = bridge.isD3D12SwapChainActive() && !bridge.isMainWindowNativePresenterQuarantined();
+    const auto superResolution = firedodo_rtx::superResolutionPreference(nativeSwapChain, isNvidia, bridge.isDLSSSupported());
+    const bool dlssRequested = gSavedSettings.getU32("RenderFSAAType") == 3u && bridge.getDLSSMode() != EFiredodoDLSSMode::Disabled;
+    const auto upscaling = bridge.getNativeUpscalerStatus(dlssRequested);
+    const auto* superResolutionHelp = nativeSwapChain ? firedodo_rtx::nativeUpscalerTooltip(upscaling) : superResolution.tooltip;
+
+    if (dlssHeader)
+    {
+        dlssHeader->setText(std::string(isNvidia ? "NVIDIA DLSS & Frame Pacing:" : "Super Resolution & Frame Pacing:"));
+    }
+
+    if (dlssLabel)
+    {
+        dlssLabel->setText(std::string(superResolution.label));
+        dlssLabel->setToolTip(LLStringExplicit(superResolutionHelp));
+    }
+
+    if (frameGenCb)
+    {
+        frameGenCb->setEnabled(fgSupported);
+        if (!fgSupported)
+        {
+            frameGenCb->setValue(false);
+            frameGenCb->setToolTip(LLStringExplicit(
+                "DLSS Frame Generation requires a supported NVIDIA adapter and a loaded Streamline runtime."));
+        }
+    }
+
+    LLCheckBoxCtrl* dxrCb = findChild<LLCheckBoxCtrl>("RenderDirectXRaytracing", true);
+    LLCheckBoxCtrl* dlssRRCb = findChild<LLCheckBoxCtrl>("RenderDLSSRayReconstruction", true);
+
+    const bool d3d12SwapChainEnabled = true;
+    const bool d3d12FeaturesAvailable = true;
+
+    if (d3d12SwapChainCb)
+    {
+        d3d12SwapChainCb->setValue(nativeSwapChain);
+        d3d12SwapChainCb->setEnabled(false);
+        std::string status = "Native D3D12 swapchain is unavailable.";
+        if (nativeSwapChain)
+        {
+            status = std::string(firedodo_rtx::nativeSwapChainModel) + " | " +
+                firedodo_rtx::swapChainFormatLabel(bridge.getNativeSwapChainFormat()) + " | Present: " +
+                firedodo_rtx::presentationModeLabel(firedodo_rtx::nativePresentationMode);
+        }
+        d3d12SwapChainCb->setToolTip(LLStringExplicit(status));
+    }
+
+    if (reflexCombo)
+    {
+        const bool reflexEnabledUi = isNvidia && d3d12SwapChainEnabled;
+        reflexCombo->setEnabled(reflexEnabledUi);
+        if (gSavedSettings.controlExists("RenderNVIDIAReflex"))
+        {
+            U32 curReflex = gSavedSettings.getU32("RenderNVIDIAReflex");
+            reflexCombo->setValue((LLSD::Integer)curReflex);
+        }
+    }
+
+    const bool dxrSupported = d3d12FeaturesAvailable && bridge.isDXRSupported();
+    const bool dlssRRSupported = d3d12FeaturesAvailable && bridge.isDLSSRRSupported();
+
+    if (dxrCb)
+    {
+        dxrCb->setEnabled(dxrSupported);
+        if (!dxrSupported)
+        {
+            dxrCb->setValue(false);
+            dxrCb->setToolTip(LLStringExplicit("Inline DirectX Raytracing requires DXR Tier 1.1 and Shader Model 6.6 bindless support."));
+        }
+    }
+
+    const bool dxrActiveUi = dxrSupported &&
+        gSavedSettings.controlExists("RenderDirectXRaytracing") &&
+        gSavedSettings.getBOOL("RenderDirectXRaytracing");
+    if (dlssRRCb)
+    {
+        dlssRRCb->setEnabled(dlssRRSupported && dxrActiveUi && dlssRequested);
+        if (!dlssRRSupported)
+        {
+            dlssRRCb->setValue(false);
+            dlssRRCb->setToolTip(LLStringExplicit("DLSS 3.5 Ray Reconstruction requires an NVIDIA RTX GPU and DirectX Raytracing."));
+        }
+        else if (!dxrActiveUi)
+        {
+            dlssRRCb->setValue(false);
+            dlssRRCb->setToolTip(LLStringExplicit("Experimental AI denoiser replacing traditional hand-tuned denoisers for ray-traced reflections and shadows. Requires DirectX Raytracing (DXR) and an active DLSS mode."));
+        }
+        else if (!dlssRequested)
+        {
+            dlssRRCb->setToolTip(LLStringExplicit("Enable an active DLSS mode (Super Resolution / DLAA) alongside DXR to use DLSS Ray Reconstruction."));
+        }
+        else
+        {
+            dlssRRCb->setToolTip(LLStringExplicit("Experimental AI denoiser replacing traditional hand-tuned denoisers for ray-traced reflections and shadows. Requires DirectX Raytracing (DXR) and an active DLSS mode."));
+        }
+    }
+    if (LLCheckBoxCtrl* dxrIndirectCb = findChild<LLCheckBoxCtrl>("RenderRTXIndirectLighting", true))
+    {
+        dxrIndirectCb->setEnabled(dxrActiveUi);
+        if (!dxrSupported)
+        {
+            dxrIndirectCb->setValue(false);
+            dxrIndirectCb->setToolTip(LLStringExplicit("DXR Indirect Diffuse Bounce Lighting requires DirectX Raytracing (DXR)."));
+        }
+        else if (!dxrActiveUi)
+        {
+            dxrIndirectCb->setToolTip(LLStringExplicit("Enable DirectX Raytracing (DXR) first to use 1-bounce indirect diffuse lighting."));
+        }
+        else
+        {
+            dxrIndirectCb->setToolTip(LLStringExplicit("Experimental 1-bounce ray-traced indirect diffuse color bleeding from sunlit surfaces into shadowed areas. Requires DirectX Raytracing (DXR)."));
+        }
+    }
+    if (LLCheckBoxCtrl* dxrSunShadowCb = findChild<LLCheckBoxCtrl>("RenderDXRTraceShadowMask", true))
+    {
+        const bool shadowsEnabled =
+            gSavedSettings.controlExists("RenderShadowDetail") &&
+            (gSavedSettings.getS32("RenderShadowDetail") > 0);
+        dxrSunShadowCb->setEnabled(dxrActiveUi && shadowsEnabled);
+        if (!dxrSupported)
+        {
+            dxrSunShadowCb->setValue(false);
+            dxrSunShadowCb->setToolTip(LLStringExplicit("DXR Ray-Traced Sun Shadows require DirectX Raytracing (DXR)."));
+        }
+        else if (!dxrActiveUi)
+        {
+            dxrSunShadowCb->setToolTip(LLStringExplicit("Enable DirectX Raytracing (DXR) first to trace hardware DXR sun shadows (0-48 m)."));
+        }
+        else if (!shadowsEnabled)
+        {
+            dxrSunShadowCb->setToolTip(LLStringExplicit("Enable Shadows (Sun/Moon or Sun/Moon + Projectors) to fuse DXR ray-traced sun shadows."));
+        }
+        else
+        {
+            dxrSunShadowCb->setToolTip(LLStringExplicit("Traces hardware DXR sun shadow rays (0-48 m) fused into the unified screen-space sun shadow mask with 16-tap PCSS."));
+        }
+    }
+
+    LLComboBox* dlssCombo = findChild<LLComboBox>("dlss_mode", true);
+    if (dlssCombo)
+    {
+        dlssCombo->setValue(static_cast<LLSD::Integer>(bridge.getDLSSMode()));
+        dlssCombo->setEnabled(superResolution.canSelect);
+        dlssCombo->setToolTip(LLStringExplicit(superResolutionHelp));
+    }
+    if (nativeSwapChain)
+    {
+        static constexpr const char* kParkedLegacyControls[] = {
+            "Render3DGuidedNeuralRendering",
+            "RenderNeuralUpscaleTextures",
+            "RenderNRAutoMask",
+            "nr_style",
+            "RenderNRIntensity",
+            "RenderNRLocalTone",
+            "RenderNRLocalStructure",
+            "RenderNRSkinStructure",
+            "RenderNRWorkScale",
+        };
+        const std::string parkedHelp =
+            "Parked on the active Native D3D12 renderer (legacy OpenGL/GLSL pass).";
+        for (const char* ctrlName : kParkedLegacyControls)
+        {
+            if (LLView* parkedCtrl = findChild<LLView>(ctrlName, true))
+            {
+                parkedCtrl->setEnabled(false);
+                parkedCtrl->setToolTip(LLStringExplicit(parkedHelp));
+            }
+        }
+
+        const bool dxrIndirectSelected =
+            dxrActiveUi &&
+            gSavedSettings.controlExists("RenderRTXIndirectLighting") &&
+            gSavedSettings.getBOOL("RenderRTXIndirectLighting");
+        const bool ssgiSelected =
+            !dxrIndirectSelected &&
+            gSavedSettings.controlExists("RenderUseSSGI") &&
+            gSavedSettings.getBOOL("RenderUseSSGI");
+        if (LLView* ssgiCb = findChild<LLView>("RenderUseSSGI", true))
+        {
+            ssgiCb->setEnabled(!dxrIndirectSelected);
+            ssgiCb->setToolTip(LLStringExplicit(
+                dxrIndirectSelected
+                    ? "Disabled while DXR 1-Bounce Indirect Lighting is active (DXR replaces SSGI)."
+                    : "Simulates real-time screen-space indirect diffuse light bouncing and emissive color bleeding into shadowed corners."));
+        }
+        static constexpr const char* kSsgiSliders[] = {
+            "RenderSSGIBounceIntensity",
+            "RenderSSGIRadius",
+            "RenderSSGIEmissiveBounce",
+        };
+        for (const char* sliderName : kSsgiSliders)
+        {
+            if (LLView* slider = findChild<LLView>(sliderName, true))
+            {
+                slider->setEnabled(ssgiSelected);
+                if (dxrIndirectSelected)
+                {
+                    slider->setToolTip(LLStringExplicit("Disabled while DXR 1-Bounce Indirect Lighting is active."));
+                }
+            }
+        }
+    }
+    if (LLView* vrsCtrl = findChild<LLView>("RenderNativeVRS", true))
+    {
+        vrsCtrl->setEnabled(nativeSwapChain);
+    }
+    const bool nativeTaaRequested =
+        nativeSwapChain &&
+        !dlssRequested &&
+        gSavedSettings.controlExists("RenderNativeTAA") &&
+        gSavedSettings.getBOOL("RenderNativeTAA");
+    if (LLView* taaCtrl = findChild<LLView>("RenderNativeTAA", true))
+    {
+        taaCtrl->setEnabled(nativeSwapChain && !dlssRequested);
+        taaCtrl->setToolTip(LLStringExplicit(
+            dlssRequested
+                ? "Disabled while DLSS / Super Resolution is active (DLSS replaces TAA)."
+                : "Enables native D3D12 Temporal Anti-Aliasing with Halton sub-pixel jitter and YCoCg variance clamping when DLSS is disabled."));
+    }
+    if (LLView* taaScaleCtrl = findChild<LLView>("RenderNativeRenderScale", true))
+    {
+        taaScaleCtrl->setEnabled(nativeTaaRequested);
+        taaScaleCtrl->setToolTip(LLStringExplicit(
+            dlssRequested
+                ? "Disabled while DLSS / Super Resolution controls render scaling."
+                : (nativeTaaRequested
+                    ? "Vendor-agnostic internal render scale (0.50-1.00) upscaled via Native D3D12 TAAU."
+                    : "Enable Native D3D12 Temporal AA (TAA) to use vendor-agnostic render scaling.")));
+    }
+    if (LLView* fsaaCtrl = findChild<LLView>("fsaa", true))
+    {
+        if (nativeTaaRequested)
+        {
+            fsaaCtrl->setToolTip(LLStringExplicit(
+                "FXAA/SMAA is bypassed while Native D3D12 Temporal AA (TAA) is enabled."));
+        }
+        else if (nativeSwapChain)
+        {
+            fsaaCtrl->setToolTip(LLStringExplicit(
+                "Selects Native D3D12 Anti-Aliasing / Upscaling (Disabled, FXAA, SMAA, or NVIDIA DLSS)."));
+        }
+    }
+    if (nativeSwapChain)
+    {
+        const bool ssaoEnabled =
+            LLFeatureManager::getInstance()->isFeatureAvailable("RenderDeferredSSAO") &&
+            gSavedSettings.controlExists("RenderDeferredSSAO") &&
+            gSavedSettings.getBOOL("RenderDeferredSSAO");
+        if (LLView* gtaoCtrl = findChild<LLView>("RenderUseGTAO", true))
+        {
+            gtaoCtrl->setEnabled(ssaoEnabled);
+            gtaoCtrl->setToolTip(LLStringExplicit(
+                ssaoEnabled
+                    ? "Use horizon-based Ground-Truth Ambient Occlusion (requires Ambient Occlusion enabled)."
+                    : "Enable Ambient Occlusion (General tab) first; Native D3D12 requires both Ambient Occlusion and GTAO."));
+        }
+        if (LLView* gtaoRadiusCtrl = findChild<LLView>("RenderGTAORadius", true))
+        {
+            const bool gtaoEnabled =
+                ssaoEnabled &&
+                gSavedSettings.controlExists("RenderUseGTAO") &&
+                gSavedSettings.getBOOL("RenderUseGTAO");
+            gtaoRadiusCtrl->setEnabled(gtaoEnabled);
+        }
+
+        const bool reflectionsEnabled =
+            LLFeatureManager::instance().isFeatureAvailable("RenderReflectionsEnabled") &&
+            gSavedSettings.getBOOL("RenderReflectionsEnabled");
+        const bool rtxReflectionsSelected =
+            dxrActiveUi &&
+            reflectionsEnabled &&
+            gSavedSettings.controlExists("RenderRTXReflections") &&
+            gSavedSettings.getBOOL("RenderRTXReflections");
+        if (LLCheckBoxCtrl* dxrReflCb = findChild<LLCheckBoxCtrl>("RenderRTXReflections", true))
+        {
+            dxrReflCb->setEnabled(dxrActiveUi && reflectionsEnabled);
+            if (!dxrSupported)
+            {
+                dxrReflCb->setValue(false);
+                dxrReflCb->setToolTip(LLStringExplicit("DXR Ray-Traced Reflections require DirectX Raytracing (DXR)."));
+            }
+            else if (!dxrActiveUi)
+            {
+                dxrReflCb->setToolTip(LLStringExplicit("Enable DirectX Raytracing (DXR) first to use ray-traced glossy PBR reflections."));
+            }
+            else if (!reflectionsEnabled)
+            {
+                dxrReflCb->setToolTip(LLStringExplicit("Enable Reflections (Water & Reflections / Mirror detail) to use DXR Ray-Traced Reflections."));
+            }
+            else
+            {
+                dxrReflCb->setToolTip(LLStringExplicit("Hardware DXR ray-traced glossy PBR reflections (replaces Screen-Space Reflections when active)."));
+            }
+        }
+        if (LLView* ssrCtrl = findChild<LLView>("ScreenSpaceReflections", true))
+        {
+            ssrCtrl->setEnabled(reflectionsEnabled && !rtxReflectionsSelected);
+            ssrCtrl->setToolTip(LLStringExplicit(
+                rtxReflectionsSelected
+                    ? "Disabled while DXR Ray-Traced Reflections are active (DXR replaces SSR)."
+                    : "Enables Native D3D12 half-resolution Reverse-Z Screen-Space Reflections on smooth glossy surfaces."));
+        }
+        const bool shadowsActiveUi =
+            gSavedSettings.controlExists("RenderShadowDetail") &&
+            gSavedSettings.getS32("RenderShadowDetail") >= 1;
+        if (LLView* shadowResCtrl = findChild<LLView>("ShadowResolution", true))
+        {
+            shadowResCtrl->setEnabled(shadowsActiveUi);
+            shadowResCtrl->setToolTip(LLStringExplicit(
+                "Selects Native D3D12 CSM shadow map resolution tier (<0.75 = 1024px, 0.75-1.5 = 2048px, >1.5 = 4096px)."));
+        }
+        const bool pcssShadowsSelected =
+            shadowsActiveUi &&
+            gSavedSettings.controlExists("RenderRTXReplaceShadows") &&
+            gSavedSettings.getBOOL("RenderRTXReplaceShadows");
+        if (LLView* pcssCb = findChild<LLView>("RenderRTXReplaceShadows", true))
+        {
+            pcssCb->setEnabled(shadowsActiveUi);
+            pcssCb->setToolTip(LLStringExplicit(
+                shadowsActiveUi
+                    ? "Enables 16-tap Vogel-disk filmic soft shadow filtering on Native D3D12."
+                    : "Enable Sun / Moon shadows in Shadow Sources first."));
+        }
+        for (const char* pcssSliderName : {"RenderRTXShadowPenumbra", "RenderRTXShadowClarity"})
+        {
+            if (LLView* slider = findChild<LLView>(pcssSliderName, true))
+            {
+                slider->setEnabled(pcssShadowsSelected);
+            }
+        }
+        if (LLView* contactShadowCb = findChild<LLView>("RenderContactShadows", true))
+        {
+            contactShadowCb->setEnabled(shadowsActiveUi);
+            contactShadowCb->setToolTip(LLStringExplicit(
+                shadowsActiveUi
+                    ? "Adds crisp near-field depth-buffer micro-contact shadows on Native D3D12."
+                    : "Enable Sun / Moon shadows in Shadow Sources first."));
+        }
+        extern bool firedodoIsDirectNativeHdr10Active() noexcept;
+        const U32 hdrModeUi = gSavedSettings.controlExists("RenderDirectXHDRMode")
+            ? gSavedSettings.getU32("RenderDirectXHDRMode")
+            : 0u;
+        const bool hdr10WantedUi = (hdrModeUi == 2u) || (hdrModeUi == 1u) ||
+            (hdrModeUi == 0u && gSavedSettings.controlExists("RenderDirectXHDR") && gSavedSettings.getBOOL("RenderDirectXHDR"));
+        const bool hdrControlsEnabled = hdr10WantedUi || firedodoIsDirectNativeHdr10Active();
+        if (LLView* paperWhiteSlider = findChild<LLView>("RenderHDR10PaperWhiteNits", true))
+        {
+            paperWhiteSlider->setEnabled(hdrControlsEnabled);
+        }
+        if (LLView* peakNitsSlider = findChild<LLView>("RenderHDR10PeakNitsOverride", true))
+        {
+            peakNitsSlider->setEnabled(hdrControlsEnabled);
+        }
+        if (LLView* dlssPresetCombo = findChild<LLView>("dlss_render_preset", true))
+        {
+            const U32 dlssModeUi = gSavedSettings.controlExists("RenderDLSSMode")
+                ? gSavedSettings.getU32("RenderDLSSMode")
+                : 0u;
+            dlssPresetCombo->setEnabled(dlssModeUi > 0u && FiredodoRenderBridge::getInstance().isDLSSSupported());
+        }
+
+        struct LegacyD3D12ControlNotice
+        {
+            const char* name;
+            const char* tooltip;
+        };
+        static constexpr LegacyD3D12ControlNotice kLegacyNoOpControls[] = {
+            {"fsaa quality", "Not used on Native D3D12 (FXAA/SMAA uses fixed native shader quality)."},
+            {"ani", "Anisotropic filtering is always enabled on Native D3D12 samplers."},
+            {"texture compression", "Legacy OpenGL setting; Native D3D12 manages GPU BCn texture compression automatically."},
+            {"LocalLightsDetail", "Legacy OpenGL shader setting (not used on Native D3D12)."},
+            {"RenderPostProcess", "Legacy OpenGL glow resolution setting (not used on Native D3D12)."},
+            {"CameraDoFResScale", "Not used on Native D3D12 Depth of Field."},
+        };
+        for (const auto& entry : kLegacyNoOpControls)
+        {
+            if (LLView* ctrl = findChild<LLView>(entry.name, true))
+            {
+                ctrl->setEnabled(false);
+                ctrl->setToolTip(LLStringExplicit(entry.tooltip));
+            }
+        }
+        if (LLView* sharpnessCtrl = findChild<LLView>("RenderSharpness", true))
+        {
+            sharpnessCtrl->setToolTip(LLStringExplicit(
+                "Controls AMD FidelityFX Contrast Adaptive Sharpening (CAS) post-tonemap sharpening (works consistently with Native TAAU, DLSS Super Resolution, and DLSS-RR)."));
+        }
+    }
+    updateFiredodoRtxLiveStatus();
+    // </FS:Firedodo>
 }
 
 void LLFloaterPreference::refresh()
@@ -3978,20 +4818,34 @@ bool LLPanelPreferenceGraphics::postBuild()
     // </FS:Ansariel>
 
     // <FS:Ansariel> Advanced graphics preferences
-    // Disable FSAA combo when shaders are not loaded
+    // Disable FSAA combo when shaders are not loaded (legacy OpenGL only)
     //
     {
         LLComboBox* combo = getChild<LLComboBox>("fsaa");
-        if (!gFXAAProgram[0].isComplete())
-            combo->remove("FXAA");
-
-        if (!gSMAAEdgeDetectProgram[0].isComplete())
-            combo->remove("SMAA");
-
-        if (!gFXAAProgram[0].isComplete() && !gSMAAEdgeDetectProgram[0].isComplete())
+        extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+        const auto& bridge = FiredodoRenderBridge::getInstance();
+        const bool nativeD3D12 =
+            firedodoIsNativeD3D12ZeroGlModeActive() ||
+            (bridge.isD3D12SwapChainActive() && !bridge.isMainWindowNativePresenterQuarantined());
+        if (nativeD3D12)
         {
-            combo->setEnabled(false);
-            getChild<LLComboBox>("fsaa quality")->setEnabled(false);
+            LLComboBox* qualityCombo = getChild<LLComboBox>("fsaa quality");
+            qualityCombo->setEnabled(false);
+            qualityCombo->setToolTip(LLStringExplicit("Not used on Native D3D12 (FXAA/SMAA uses fixed native shader quality)."));
+        }
+        else
+        {
+            if (!gFXAAProgram[0].isComplete())
+                combo->remove("FXAA");
+
+            if (!gSMAAEdgeDetectProgram[0].isComplete())
+                combo->remove("SMAA");
+
+            if (!gFXAAProgram[0].isComplete() && !gSMAAEdgeDetectProgram[0].isComplete())
+            {
+                combo->setEnabled(false);
+                getChild<LLComboBox>("fsaa quality")->setEnabled(false);
+            }
         }
     }
 
@@ -5812,7 +6666,7 @@ void FSPanelPreferenceBackup:: doRestoreSettings(const LLSD& notification, const
         // start clean
         LL_INFOS("SettingsBackup") << "clearing global settings" << LL_ENDL;
         gSavedSettings.resetToDefaults();
-        LLFeatureManager::getInstance()->applyRecommendedSettings();  
+        LLFeatureManager::getInstance()->applyRecommendedSettings();
 
         // run restore on global controls
         LL_INFOS("SettingsBackup") << "restoring global settings from backup" << LL_ENDL;

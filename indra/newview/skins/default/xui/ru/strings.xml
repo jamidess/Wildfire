@@ -7,12 +7,8 @@
 	<string name="SECOND_LIFE">
 		[CURRENT_GRID]
 	</string>
-	<string name="APP_NAME">
-		Firestorm
-	</string>
-	<string name="CAPITALIZED_APP_NAME">
-		FIRESTORM
-	</string>
+	<string name="APP_NAME">Firedodo</string>
+	<string name="CAPITALIZED_APP_NAME">FIREDODO</string>
 	<string name="SECOND_LIFE_GRID">
 		Сеть Second Life
 	</string>
@@ -2073,8 +2069,8 @@ https://www.firestormviewer.org/support за помощь в решении эт
 	<string name="InvFolder All">
 		Все
 	</string>
-	<string name="InvFolder #Firestorm">
-		#Firestorm
+	<string name="InvFolder #Wildfire">
+		#Wildfire
 	</string>
 	<string name="InvFolder #Phoenix">
 		#Phoenix

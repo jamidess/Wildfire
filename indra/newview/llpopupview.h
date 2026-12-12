@@ -53,6 +53,7 @@ public:
 
     typedef std::list<LLHandle<LLView> > popup_list_t;
     popup_list_t getCurrentPopups() { return mPopups; }
+    bool hasVisiblePaintPopup() const;
 
 private:
     bool handleMouseEvent(std::function<bool(LLView*, S32, S32)>, std::function<bool(LLView*)>, S32 x, S32 y, bool close_popups);

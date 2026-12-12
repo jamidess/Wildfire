@@ -29,6 +29,9 @@
 
 #include "llatomic.h"
 #include "llgltexture.h"
+#include "llhandle.h"
+#include "firedodo_native_texture_demand.h"
+#include "firedodo_world_pick_coverage.h"
 #include "lltimer.h"
 #include "llframetimer.h"
 #include "llhost.h"
@@ -41,6 +44,7 @@
 
 #include <map>
 #include <list>
+#include <optional>
 
 // <FS:Ansariel> Max texture resolution
 constexpr F32 MIN_VRAM_BUDGET = 768.f; // <FS:Ansariel> Expose max texture VRAM setting
@@ -126,6 +130,12 @@ public:
     LLViewerTexture(const U32 width, const U32 height, const U8 components, bool usemipmaps) ;
 
     virtual S8 getType() const;
+    U64 getNativeCopyTextureResource() const { return mNativeCopyTextureResource; }
+    // Main-thread scene replay must not keep textures alive past list eviction.
+    LLHandle<LLViewerTexture> getD3D12SceneHandle();
+    // Main-only CPU replay; a new COPY publication is not a resident-GL revision.
+    virtual firedodo_native::TextureReofferResult reofferNativeCopyTexture(
+        std::uint64_t expectedEpoch, std::uint64_t maximumBytes);
     virtual bool isMissingAsset() const ;
     virtual void dump();    // debug info to LL_INFOS()
 
@@ -200,6 +210,11 @@ private:
 protected:
     friend class LLViewerTextureList;
     LLUUID mID;
+    U64 mNativeCopyTextureResource = 0; // Object lifetime, never a UUID hash or GL name.
+    std::optional<LLRootHandle<LLViewerTexture>> mD3D12SceneHandle;
+    // Fixed metadata only; tracks this object's observed fetched-create route,
+    // not all direct GL mutations or the current contents of its GL texture.
+    firedodo_native::TextureProducerDiagnostic mNativeProducerDiagnostic;
     S32 mTextureListType; // along with mID identifies where to search for this texture in TextureList
 
     mutable F32 mMaxVirtualSize = 0.f;  // The largest virtual size of the image, in pixels - how much data to we need?
@@ -324,14 +339,19 @@ public:
     void deleteCallbackEntry(const LLLoadedCallbackEntry::source_callback_list_t* callback_list);
     void clearCallbackEntryList() ;
 
-    void addToCreateTexture();
+    void addToCreateTexture(bool* nativeRawAccepted = nullptr);
 
     //call to determine if createTexture is necessary
     bool preCreateTexture(S32 usename = 0);
      // ONLY call from LLViewerTextureList or ImageGL background thread
     bool createTexture(S32 usename = 0);
+    std::optional<bool> sampleWorldPickCoverage(const LLVector2& uv) const;
+    firedodo_native::TextureReofferResult reofferNativeCopyTexture(
+        std::uint64_t expectedEpoch, std::uint64_t maximumBytes) override;
     void postCreateTexture();
     void scheduleCreateTexture();
+    static void initPendingTextureCreations();
+    static void finishPendingTextureCreations(bool shutting_down = false);
 
     void destroyTexture() ;
 
@@ -378,7 +398,7 @@ public:
     U32 getFetchPriority() const { return mFetchPriority ;}
     F32 getDownloadProgress() const {return mDownloadProgress ;}
 
-    void destroyRawImage();
+    void destroyRawImage(bool* nativeRawAccepted = nullptr);
     bool needsToSaveRawImage();
 
     const std::string& getUrl() const {return mUrl;}
@@ -439,7 +459,8 @@ private:
     void init(bool firstinit) ;
     void cleanup() ;
 
-    bool processFetchResults(S32& desired_discard, S32 current_discard, S32 fetch_discard, F32 decode_priority);
+    bool processFetchResults(S32& desired_discard, S32 current_discard, S32 fetch_discard, F32 decode_priority,
+                             bool* nativeRawAccepted = nullptr);
 
     void saveRawImage() ;
 
@@ -461,6 +482,7 @@ protected:
 
     S32 mLastWorkerDiscardLevel;
     S32 mRequestedDiscardLevel;
+    S32 mD3D12RejectedRawDiscard = -1;
     F32 mRequestedDownloadPriority;
     S32 mFetchState;
     S32 mLastFetchState = -1; // DEBUG
@@ -517,6 +539,7 @@ protected:
     // This needs to be atomic, since it is written both in the main thread
     // and in the GL image worker thread... HB
     LLAtomicBool  mNeedsCreateTexture;
+    firedodo_native::WorldPickCoverage mWorldPickCoverage;
 
     bool   mForSculpt ; //a flag if the texture is used as sculpt data.
     bool   mIsFetched ; //is loaded from remote or from cache, not generated locally.

@@ -25,6 +25,8 @@
  */
 
 #include "llviewerprecompiledheaders.h"
+#include "llgl.h"
+#include "llglviewport.h"
 
 #include "lldynamictexture.h"
 
@@ -132,11 +134,31 @@ void LLViewerDynamicTexture::preRender(bool clear_depth)
     mCamera.setView(camera->getView());
     mCamera.setNear(camera->getNear());
 
-    glViewport(mOrigin.mX, mOrigin.mY, mFullWidth, mFullHeight);
-    if (clear_depth)
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+    extern void firedodoSetNativeUiCustomViewport(bool active, S32 x, S32 y, S32 width, S32 height) noexcept;
+    extern void firedodoRecordNativeD3D12BoundTargetOrMainClear(
+        bool clearColor, const float (&rgba)[4], bool clearDepth, float depth) noexcept;
+
+    if (firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive())
     {
-        glClear(GL_DEPTH_BUFFER_BIT);
+        firedodoSetNativeUiCustomViewport(true, mOrigin.mX, mOrigin.mY, mFullWidth, mFullHeight);
+        if (clear_depth)
+        {
+            const float kZero[4] = {};
+            firedodoRecordNativeD3D12BoundTargetOrMainClear(false, kZero, true, 1.0f);
+        }
     }
+#if !LL_WINDOWS
+    else
+    {
+        llSetGLViewport(mOrigin.mX, mOrigin.mY, mFullWidth, mFullHeight);
+        if (clear_depth)
+        {
+            glClear(GL_DEPTH_BUFFER_BIT);
+        }
+    }
+#endif
 }
 
 //-----------------------------------------------------------------------------
@@ -205,11 +227,55 @@ bool LLViewerDynamicTexture::updateAllInstances()
     llassert(bake_target.getWidth() >= (U32) LLAvatarAppearanceDefines::SCRATCH_TEX_WIDTH);
     llassert(bake_target.getHeight() >= (U32) LLAvatarAppearanceDefines::SCRATCH_TEX_HEIGHT);
 
-    preview_target.bindTarget();
-    preview_target.clear();
+    bool any_preview_needs_render = false;
+    for (S32 order = 0; order < ORDER_LAST && !any_preview_needs_render; ++order)
+    {
+        for (LLViewerDynamicTexture* dynamicTexture : LLViewerDynamicTexture::sInstances[order])
+        {
+            if (dynamicTexture && dynamicTexture->needsRender())
+            {
+                any_preview_needs_render = true;
+                break;
+            }
+        }
+    }
 
-    LLGLSLShader::unbind();
-    LLVertexBuffer::unbind();
+    bool any_bake_needs_render = false;
+    for (S32 order = ORDER_LAST; order < ORDER_COUNT && !any_bake_needs_render; ++order)
+    {
+        for (LLViewerDynamicTexture* dynamicTexture : LLViewerDynamicTexture::sInstances[order])
+        {
+            if (dynamicTexture && dynamicTexture->needsRender())
+            {
+                any_bake_needs_render = true;
+                break;
+            }
+        }
+    }
+
+    if (!any_preview_needs_render && !any_bake_needs_render)
+    {
+        return false;
+    }
+
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+    extern void firedodoPushNativeD3D12UiPassScope() noexcept;
+    extern void firedodoPopNativeD3D12UiPassScope() noexcept;
+    extern void firedodoRecordNativeD3D12BoundTargetOrMainClear(
+        bool clearColor, const float (&rgba)[4], bool clearDepth, float depth) noexcept;
+    struct LocalNativeUiScope
+    {
+        bool active = false;
+        explicit LocalNativeUiScope(bool on) noexcept : active(on)
+        {
+            if (active) { gGL.flush(); firedodoPushNativeD3D12UiPassScope(); }
+        }
+        ~LocalNativeUiScope() noexcept
+        {
+            if (active) { gGL.flush(); firedodoPopNativeD3D12UiPassScope(); }
+        }
+    } localNativeUiScope(firedodoIsNativeD3D12ZeroGlModeActive());
 
     bool result = false;
     bool ret = false ;
@@ -222,8 +288,19 @@ bool LLViewerDynamicTexture::updateAllInstances()
                 llassert(dynamicTexture->getFullWidth() <= width);
                 llassert(dynamicTexture->getFullHeight() <= height);
 
-                glClear(GL_DEPTH_BUFFER_BIT);
+                if (firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive())
+                {
+                    const float kZero[4] = {};
+                    firedodoRecordNativeD3D12BoundTargetOrMainClear(false, kZero, true, 1.0f);
+                }
+#if !LL_WINDOWS
+                else
+                {
+                    glClear(GL_DEPTH_BUFFER_BIT);
+                }
+#endif
 
+                gGL.setColorMask(true, true);
                 gGL.color4f(1.f, 1.f, 1.f, 1.f);
                 dynamicTexture->setBoundTarget(&renderTarget);
                 dynamicTexture->preRender();    // Must be called outside of startRender()
@@ -248,29 +325,42 @@ bool LLViewerDynamicTexture::updateAllInstances()
         };
 
     // ORDER_FIRST is unused, ORDER_MIDDLE is various ui preview
-    for(S32 order = 0; order < ORDER_LAST; ++order)
+    if (any_preview_needs_render)
     {
-        for (LLViewerDynamicTexture* dynamicTexture : LLViewerDynamicTexture::sInstances[order])
+        preview_target.bindTarget();
+        gGL.setColorMask(true, true);
+        preview_target.clear();
+
+        LLGLSLShader::unbind();
+        LLVertexBuffer::unbind();
+
+        for(S32 order = 0; order < ORDER_LAST; ++order)
         {
-            update_func(dynamicTexture, preview_target, LLPipeline::MAX_PREVIEW_WIDTH, LLPipeline::MAX_PREVIEW_WIDTH);
+            for (LLViewerDynamicTexture* dynamicTexture : LLViewerDynamicTexture::sInstances[order])
+            {
+                update_func(dynamicTexture, preview_target, LLPipeline::MAX_PREVIEW_WIDTH, LLPipeline::MAX_PREVIEW_WIDTH);
+            }
         }
+        preview_target.flush();
     }
-    preview_target.flush();
 
     // ORDER_LAST is baked skin preview, ORDER_RESET resets appearance parameters and does not render.
-    bake_target.bindTarget();
-    bake_target.clear();
-
-    result = false;
-    ret = false;
-    for (S32 order = ORDER_LAST; order < ORDER_COUNT; ++order)
+    if (any_bake_needs_render)
     {
-        for (LLViewerDynamicTexture* dynamicTexture : LLViewerDynamicTexture::sInstances[order])
+        bake_target.bindTarget();
+        gGL.setColorMask(true, true);
+        bake_target.clear();
+
+        result = false;
+        for (S32 order = ORDER_LAST; order < ORDER_COUNT; ++order)
         {
-            update_func(dynamicTexture, bake_target, LLAvatarAppearanceDefines::SCRATCH_TEX_WIDTH, LLAvatarAppearanceDefines::SCRATCH_TEX_HEIGHT);
+            for (LLViewerDynamicTexture* dynamicTexture : LLViewerDynamicTexture::sInstances[order])
+            {
+                update_func(dynamicTexture, bake_target, LLAvatarAppearanceDefines::SCRATCH_TEX_WIDTH, LLAvatarAppearanceDefines::SCRATCH_TEX_HEIGHT);
+            }
         }
+        bake_target.flush();
     }
-    bake_target.flush();
 
     gGL.flush();
 

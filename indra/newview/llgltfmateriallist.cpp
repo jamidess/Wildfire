@@ -27,6 +27,7 @@
 
 #include "llgltfmateriallist.h"
 
+#include "firedodo_mirror_asset_trace.h"
 #include "llagent.h"
 #include "llassetstorage.h"
 #include "lldispatcher.h"
@@ -49,7 +50,87 @@
 #include <boost/iostreams/device/array.hpp>
 #include <boost/iostreams/stream.hpp>
 
+#include "pipeline.h"
+
+#include <chrono>
+#include <mutex>
+#include <unordered_map>
 #include <unordered_set>
+
+extern bool firedodoIsFailedFetchedGltfMaterial(const LLGLTFMaterial* mat) noexcept;
+extern bool firedodoGetFailedFetchedGltfMaterialElapsedMs(const LLGLTFMaterial* mat, U64& outElapsedMs) noexcept;
+extern void firedodoNoteFetchedGltfMaterialHttpForbidden(const LLGLTFMaterial* mat) noexcept;
+
+namespace
+{
+    struct FailedGltfAssetRetryEntry
+    {
+        std::chrono::steady_clock::time_point failTime{};
+        U32 retryCount = 0u;
+    };
+
+    std::mutex gFailedGltfRetryMutex;
+    std::unordered_map<LLUUID, FailedGltfAssetRetryEntry> gFailedGltfRetryMap;
+
+    void noteFailedGltfAssetId(const LLUUID& id, std::chrono::steady_clock::time_point failTime)
+    {
+        if (id.isNull())
+        {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(gFailedGltfRetryMutex);
+        auto it = gFailedGltfRetryMap.find(id);
+        if (it == gFailedGltfRetryMap.end())
+        {
+            gFailedGltfRetryMap.emplace(id, FailedGltfAssetRetryEntry{failTime, 0u});
+        }
+        else
+        {
+            it->second.failTime = failTime;
+        }
+    }
+
+    void clearFailedGltfAssetId(const LLUUID& id)
+    {
+        if (id.isNull())
+        {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(gFailedGltfRetryMutex);
+        gFailedGltfRetryMap.erase(id);
+    }
+
+    void refreshObjectsUsingRecoveredGltfMaterial(const LLUUID& matId)
+    {
+        if (matId.isNull())
+        {
+            return;
+        }
+        const S32 numObjs = gObjectList.getNumObjects();
+        for (S32 oi = 0; oi < numObjs; ++oi)
+        {
+            LLViewerObject* obj = gObjectList.getObject(oi);
+            if (!obj || obj->isDead())
+            {
+                continue;
+            }
+            bool anyUpdated = false;
+            const U8 numTes = obj->getNumTEs();
+            for (U8 te = 0u; te < numTes; ++te)
+            {
+                if (obj->getRenderMaterialID(te) == matId)
+                {
+                    obj->updateTEMaterialTextures(te);
+                    anyUpdated = true;
+                }
+            }
+            if (anyUpdated && obj->mDrawable.notNull() && !obj->mDrawable->isDead())
+            {
+                gPipeline.markRebuild(obj->mDrawable, LLDrawable::REBUILD_ALL);
+            }
+        }
+    }
+}
 
 LLGLTFMaterialList gGLTFMaterialList;
 
@@ -526,7 +607,17 @@ void LLGLTFMaterialList::onAssetLoadComplete(const LLUUID& id, LLAssetType::ETyp
     if (status != LL_ERR_NOERR)
     {
         LL_WARNS("GLTF") << "Error getting material asset data: " << LLAssetStorage::getErrorString(status) << " (" << status << ")" << LL_ENDL;
+        noteFailedGltfAssetId(id, std::chrono::steady_clock::now());
         asset_data->mMaterial->materialComplete(false);
+        if (ext_status == firedodoViewerAssetHttpForbidden)
+        {
+            firedodoNoteFetchedGltfMaterialHttpForbidden(asset_data->mMaterial.get());
+        }
+        else if (firedodoMirrorAssetTraceEnabled())
+        {
+            LL_INFOS("FiredodoMirrorAsset") << "kind=material assetId=" << id
+                << " assetResult=" << status << " extStatus=" << static_cast<U32>(ext_status) << LL_ENDL;
+        }
         delete asset_data;
     }
     else
@@ -600,17 +691,35 @@ void LLGLTFMaterialList::onAssetLoadComplete(const LLUUID& id, LLAssetType::ETyp
         },
             [id, asset_data](bool result) // Callback to main thread
             {
-
+            bool wasRetriedFailure = false;
             if (result)
             {
+                {
+                    std::lock_guard<std::mutex> lock(gFailedGltfRetryMutex);
+                    const auto itRetry = gFailedGltfRetryMap.find(id);
+                    if (itRetry != gFailedGltfRetryMap.end())
+                    {
+                        wasRetriedFailure = (itRetry->second.retryCount > 0u);
+                        gFailedGltfRetryMap.erase(itRetry);
+                    }
+                }
                 asset_data->mMaterial->setFromModel(asset_data->mModelIn, 0/*only one index*/);
             }
             else
             {
                 LL_DEBUGS("GLTF") << "Failed to get material " << id << LL_ENDL;
+                if (firedodoMirrorAssetTraceEnabled())
+                {
+                    LL_INFOS("FiredodoMirrorAsset") << "kind=material assetId=" << id
+                        << " decodeFailed=1" << LL_ENDL;
+                }
             }
 
             asset_data->mMaterial->materialComplete(true);
+            if (result && wasRetriedFailure)
+            {
+                refreshObjectsUsingRecoveredGltfMaterial(id);
+            }
 
             delete asset_data;
         });
@@ -646,10 +755,21 @@ LLFetchedGLTFMaterial* LLGLTFMaterialList::getMaterial(const LLUUID& id)
 void LLGLTFMaterialList::addMaterial(const LLUUID& id, LLFetchedGLTFMaterial* material)
 {
     mList[id] = material;
+    if (material && firedodoIsFailedFetchedGltfMaterial(material))
+    {
+        U64 elapsedMs = 0u;
+        (void)firedodoGetFailedFetchedGltfMaterialElapsedMs(material, elapsedMs);
+        noteFailedGltfAssetId(id, std::chrono::steady_clock::now() - std::chrono::milliseconds(elapsedMs));
+    }
+    else
+    {
+        clearFailedGltfAssetId(id);
+    }
 }
 
 void LLGLTFMaterialList::removeMaterial(const LLUUID& id)
 {
+    clearFailedGltfAssetId(id);
     mList.erase(id);
 }
 
@@ -663,6 +783,12 @@ void LLGLTFMaterialList::flushMaterials()
 
     const F64 MAX_INACTIVE_TIME = 30.f;
     F64 cur_time = LLTimer::getTotalSeconds();
+    const auto steadyNow = std::chrono::steady_clock::now();
+    const bool canRetryAssetFetch =
+        (gAssetStorage != nullptr) &&
+        (gAgent.getRegion() != nullptr) &&
+        gAgent.getRegion()->capabilitiesReceived() &&
+        !gAgent.getRegion()->getViewerAssetUrl().empty();
 
     // advance iter one past the last key we updated
     uuid_mat_map_t::iterator iter = mList.find(mLastUpdateKey);
@@ -670,7 +796,7 @@ void LLGLTFMaterialList::flushMaterials()
         ++iter;
     }
 
-    while (update_count-- > 0)
+    while (update_count-- > 0 && !mList.empty())
     {
         if (iter == mList.end())
         {
@@ -678,6 +804,62 @@ void LLGLTFMaterialList::flushMaterials()
         }
 
         LLPointer<LLFetchedGLTFMaterial> material = iter->second;
+        if (material.notNull() && !material->mFetching && firedodoIsFailedFetchedGltfMaterial(material.get()))
+        {
+            const LLUUID matId = iter->first;
+            U64 regElapsedMs = 0u;
+            (void)firedodoGetFailedFetchedGltfMaterialElapsedMs(material.get(), regElapsedMs);
+            bool readyForAction = false;
+            bool shouldRetryFetch = false;
+            {
+                std::lock_guard<std::mutex> lock(gFailedGltfRetryMutex);
+                auto& state = gFailedGltfRetryMap[matId];
+                if (state.failTime.time_since_epoch().count() == 0)
+                {
+                    state.failTime = steadyNow - std::chrono::milliseconds(regElapsedMs);
+                }
+                const auto elapsedSinceFail = (steadyNow >= state.failTime)
+                    ? std::chrono::duration_cast<std::chrono::milliseconds>(steadyNow - state.failTime).count()
+                    : 0LL;
+                const long long effectiveElapsedMs = std::max<long long>(
+                    elapsedSinceFail,
+                    (state.retryCount == 0u) ? static_cast<long long>(regElapsedMs) : 0LL);
+                const long long requiredCooldownMs =
+                    (state.retryCount == 0u) ? 1000LL : ((state.retryCount == 1u) ? 2500LL : 6000LL);
+                if (effectiveElapsedMs >= requiredCooldownMs)
+                {
+                    readyForAction = true;
+                    if (canRetryAssetFetch && state.retryCount < 3u)
+                    {
+                        ++state.retryCount;
+                        state.failTime = steadyNow;
+                        shouldRetryFetch = true;
+                    }
+                    else
+                    {
+                        gFailedGltfRetryMap.erase(matId);
+                    }
+                }
+            }
+            if (readyForAction)
+            {
+                if (shouldRetryFetch)
+                {
+                    material->materialBegin();
+                    AssetLoadUserData* user_data = new AssetLoadUserData();
+                    user_data->mMaterial = material;
+                    gAssetStorage->getAssetData(matId, LLAssetType::AT_MATERIAL, onAssetLoadComplete, (void*)user_data);
+                    ++iter;
+                }
+                else
+                {
+                    iter = mList.erase(iter);
+                }
+                continue;
+            }
+            ++iter;
+            continue;
+        }
         if (material->getNumRefs() == 2) // this one plus one from the list
         {
 

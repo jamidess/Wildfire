@@ -66,6 +66,7 @@ void main()
 
     vec4 fcol = texture(diffuseMap, tc);
 
+    float gloss = 1.0;
     if (GET_GBUFFER_FLAG(norm.w, GBUFFER_FLAG_HAS_PBR))
     {
         vec3 orm = specCol.rgb;
@@ -77,11 +78,16 @@ void main()
         vec3 diffuseColor = baseColor.rgb*(vec3(1.0)-f0);
 
         specCol = mix(f0, baseColor.rgb, metallic);
+        gloss = clamp(1.0 - perceptualRoughness, 0.05, 0.98);
+    }
+    else
+    {
+        gloss = clamp(spec.a, 0.05, 0.98);
     }
 
     vec4 collectedColor = vec4(0);
 
-    float w = tapScreenSpaceReflection(4, tc, pos, norm.xyz, collectedColor, diffuseMap, 0.f);
+    float w = tapScreenSpaceReflection(4, tc, pos, norm.xyz, collectedColor, diffuseMap, gloss);
 
     collectedColor.rgb *= specCol.rgb;
 

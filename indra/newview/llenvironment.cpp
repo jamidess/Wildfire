@@ -27,8 +27,15 @@
 #include "llviewerprecompiledheaders.h"
 
 #include "llenvironment.h"
+#include "firedodo_display_environment_profile.h"
+#include "firedodo_eep_sky_textures.h"
+#include "firedodo_world_eep_lighting_writer.h"
+#if LL_WINDOWS
+#include "firedodo_hud_eep_uniforms.h"
+#endif
 
 #include <algorithm>
+#include <optional>
 
 #include "llagent.h"
 #include "llviewercontrol.h" // for gSavedSettings
@@ -39,6 +46,7 @@
 #include "lltrace.h"
 #include "llfasttimer.h"
 #include "llviewercamera.h"
+#include "llviewertexturelist.h"
 #include "pipeline.h"
 #include "llsky.h"
 
@@ -68,6 +76,132 @@
 // [/RLVa:KB]
 #include "fscommon.h"
 #include "llviewernetwork.h"
+
+namespace
+{
+using EepSkyTextureIds = std::array<LLUUID, 8>;
+
+EepSkyTextureIds getEepSkyTextureIds(const LLSettingsSky& sky)
+{
+    LLUUID bloom = sky.getBloomTextureId();
+    LLUUID nextBloom = sky.getNextBloomTextureId();
+    if (bloom.isNull()) bloom = LLSettingsSky::GetDefaultBloomTextureId();
+    if (nextBloom.isNull()) nextBloom = bloom;
+    return {sky.getSunTextureId(), sky.getNextSunTextureId(), sky.getMoonTextureId(), sky.getNextMoonTextureId(),
+            sky.getCloudNoiseTextureId(), sky.getNextCloudNoiseTextureId(), bloom, nextBloom};
+}
+
+struct ActiveEepSkyTextures
+{
+    EepSkyTextureIds ids;
+    std::array<LLPointer<LLViewerFetchedTexture>, 8> textures;
+
+    void update(const EepSkyTextureIds& requested, FiredodoEepSkyTextureWriteProof* proof)
+    {
+        bool changed = false;
+        for (std::size_t i = 0; i < requested.size(); ++i)
+        {
+            if (ids[i] == requested[i] && (textures[i] || requested[i].isNull())) continue;
+            ids[i] = requested[i];
+            textures[i] = nullptr;
+            if (ids[i].notNull())
+            {
+                textures[i] = LLViewerTextureManager::getFetchedTexture(
+                    ids[i], FTT_DEFAULT, true, LLGLTexture::BOOST_UI, LLViewerTexture::FETCHED_TEXTURE);
+                if (proof && textures[i]) ++proof->nativeAcquisitions;
+            }
+            changed = true;
+        }
+        if (proof && changed)
+        {
+            ++proof->nativePublications;
+            proof->ids = ids;
+            for (std::size_t i = 0; i < textures.size(); ++i) proof->textures[i] = textures[i].get();
+        }
+    }
+
+    void addTextureStats() const
+    {
+        // The old object-bin update requested the full virtual size for bodies and bloom.
+        for (const std::size_t i : {0u, 1u, 2u, 3u, 6u, 7u})
+            if (textures[i]) textures[i]->addTextureStats(static_cast<F32>(MAX_IMAGE_AREA));
+    }
+};
+
+ActiveEepSkyTextures sActiveEepSkyTextures;
+thread_local FiredodoEepSkyTextureWriteProof* sEepSkyTextureWriteProof = nullptr;
+
+struct PublishedWorldEepLighting
+{
+    const LLEnvironment* owner = nullptr;
+    FiredodoWorldEepLighting values;
+};
+
+PublishedWorldEepLighting sPublishedWorldEepLighting;
+}
+
+bool firedodoOwnActiveEepSkyTextures() noexcept
+{
+#if LL_WINDOWS
+    extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    return firedodoIsNativeD3D12FullCutoverActive() && firedodoIsNativeD3D12ZeroGlModeActive();
+#else
+    return false;
+#endif
+}
+
+FiredodoEepSkyTextureWriteProof* firedodoExchangeEepSkyTextureWriteProofForTest(
+    FiredodoEepSkyTextureWriteProof* proof) noexcept
+{
+    auto* previous = sEepSkyTextureWriteProof;
+    sEepSkyTextureWriteProof = proof;
+    return previous;
+}
+
+void firedodoPublishLegacyEepSkyTextures(const LLSettingsSky& sky)
+{
+    auto* legacySky = gSky.mVOSkyp.get();
+    if (!legacySky) return;
+
+    gSky.setSunTextures(sky.getSunTextureId(), sky.getNextSunTextureId());
+    gSky.setMoonTextures(sky.getMoonTextureId(), sky.getNextMoonTextureId());
+    gSky.setCloudNoiseTextures(sky.getCloudNoiseTextureId(), sky.getNextCloudNoiseTextureId());
+    gSky.setBloomTextures(sky.getBloomTextureId(), sky.getNextBloomTextureId());
+
+    if (auto* proof = sEepSkyTextureWriteProof)
+    {
+        ++proof->legacyPublications;
+        proof->ids = getEepSkyTextureIds(sky);
+        const std::array<LLViewerTexture*, 8> sources{legacySky->getSunTex(), legacySky->getSunTexNext(),
+            legacySky->getMoonTex(), legacySky->getMoonTexNext(), legacySky->getCloudNoiseTex(), legacySky->getCloudNoiseTexNext(),
+            legacySky->getBloomTex(), legacySky->getBloomTexNext()};
+        for (std::size_t i = 0; i < sources.size(); ++i)
+            proof->textures[i] = static_cast<LLViewerFetchedTexture*>(sources[i]);
+    }
+}
+
+void firedodoRefreshActiveEepSkyTextures(const LLSettingsSky* sky)
+{
+    if (!firedodoOwnActiveEepSkyTextures() || !gTextureList.isInitialized()) return;
+    auto* const proof = sEepSkyTextureWriteProof;
+    if (proof && proof->forceLegacy)
+    {
+        if (sky) firedodoPublishLegacyEepSkyTextures(*sky);
+        return;
+    }
+    sActiveEepSkyTextures.update(sky ? getEepSkyTextureIds(*sky) : EepSkyTextureIds{}, proof);
+}
+
+void firedodoClearActiveEepSkyTextures() noexcept
+{
+    sActiveEepSkyTextures = {};
+}
+
+void firedodoAddActiveEepSkyTextureStats()
+{
+    if (firedodoOwnActiveEepSkyTextures()) sActiveEepSkyTextures.addTextureStats();
+}
 
 //=========================================================================
 namespace
@@ -944,6 +1078,7 @@ void LLEnvironment::initSingleton()
     mCurrentEnvironment->setWater(p_default_water);
 
     mEnvironments[ENV_DEFAULT] = mCurrentEnvironment;
+    firedodoRefreshActiveEepSkyTextures(p_default_sky.get());
 
     // <FS:Beq> OpenSim legacy Windlight setting support
 #ifdef OPENSIM
@@ -1001,6 +1136,7 @@ void LLEnvironment::cleanupSingleton()
 
 LLEnvironment::~LLEnvironment()
 {
+    if (sPublishedWorldEepLighting.owner == this) sPublishedWorldEepLighting.owner = nullptr;
     cleanupSingleton();
 }
 
@@ -1017,9 +1153,9 @@ LLSettingsSky::ptr_t LLEnvironment::getCurrentSky() const
     {
         for (int idx = 0; idx < ENV_END; ++idx)
         {
-            if (mEnvironments[idx]->getSky())
+            const auto& environment = mEnvironments[idx];
+            if (environment && (psky = environment->getSky()))
             {
-                psky = mEnvironments[idx]->getSky();
                 break;
             }
         }
@@ -1755,10 +1891,37 @@ LLVector4 LLEnvironment::getRotatedLightNorm() const
 
 extern bool gCubeSnapshot;
 
+namespace
+{
+LLUUID sUnverifiedRegionEnvId;
+U64 sUnverifiedRegionHandle = 0;
+}
+
 //-------------------------------------------------------------------------
 void LLEnvironment::update(const LLViewerCamera * cam)
 {
+    update(cam, nullptr);
+}
+
+void LLEnvironment::update(const LLViewerCamera * cam, FiredodoWorldEepLighting* eep_lighting)
+{
     LL_PROFILE_ZONE_SCOPED_CATEGORY_ENVIRONMENT; //LL_RECORD_BLOCK_TIME(FTM_ENVIRONMENT_UPDATE);
+    if (sUnverifiedRegionEnvId.notNull() && gAgent.getRegion())
+    {
+        const LLUUID actual_region_id = gAgent.getRegion()->getRegionID();
+        if (actual_region_id.notNull())
+        {
+            const bool mismatched =
+                (gAgent.getRegion()->getHandle() == sUnverifiedRegionHandle) &&
+                (actual_region_id != sUnverifiedRegionEnvId);
+            sUnverifiedRegionEnvId.setNull();
+            sUnverifiedRegionHandle = 0;
+            if (mismatched)
+            {
+                requestRegion();
+            }
+        }
+    }
     //F32Seconds now(LLDate::now().secondsSinceEpoch());
     if (!gCubeSnapshot)
     {
@@ -1779,8 +1942,17 @@ void LLEnvironment::update(const LLViewerCamera * cam)
         mLastCamYaw = cam->getYaw() + SUN_DELTA_YAW;
     }
 
-    updateSettingsUniforms();
+    auto* const profile = !gCubeSnapshot ? firedodo_display_environment::current : nullptr;
+    if (profile)
+    {
+        ++profile->updates;
+        profile->updating = true;
+    }
+    updateSettingsUniforms(eep_lighting);
+    if (profile) profile->updating = false;
 
+    using namespace firedodo_display_environment;
+    const auto invalidationStart = profile ? Clock::now() : Clock::time_point{};
     LLViewerShaderMgr::shader_iter shaders_iter, end_shaders;
     end_shaders = LLViewerShaderMgr::instance()->endShaders();
     for (shaders_iter = LLViewerShaderMgr::instance()->beginShaders(); shaders_iter != end_shaders; ++shaders_iter)
@@ -1794,6 +1966,17 @@ void LLEnvironment::update(const LLViewerCamera * cam)
         for (auto& variant : shaders_iter->mGLTFVariants)
         {
             variant.mUniformsDirty = true;
+        }
+    }
+    if (profile)
+    {
+        profile->invalidationNs += elapsedNs(invalidationStart);
+        // The unconditional stores above cannot change shader registration. Count
+        // their fan-out outside the measured interval and out of the default loop.
+        for (auto shader = LLViewerShaderMgr::instance()->beginShaders(); shader != end_shaders; ++shader)
+        {
+            profile->dirtyWrites += 1u + static_cast<U32>(shader->mRiggedVariant != nullptr) +
+                static_cast<U32>(shader->mGLTFVariants.size());
         }
     }
 }
@@ -1841,6 +2024,46 @@ void LLEnvironment::updateShaderUniforms(LLGLSLShader* shader)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
 
+    if (auto* profile = !gCubeSnapshot ? firedodo_display_environment::current : nullptr)
+    {
+        ++profile->shaderRefreshes;
+        if (LLPipeline::sRenderingHUDs)
+        {
+            ++profile->hudRefreshes;
+            if (shader == &gHUDPBRAlphaProgram) ++profile->hudBlendRefreshes;
+        }
+    }
+
+#if LL_WINDOWS
+    const bool hud = LLPipeline::sRenderingHUDs;
+    const bool hudBlend = hud && shader == &gHUDPBRAlphaProgram;
+    const bool classicBlend = hud && shader == &gHUDFullbrightAlphaMaskAlphaProgram;
+    const bool fullbrightOpaque = hud && shader == &gHUDFullbrightProgram;
+    const bool fullbrightShiny = hud && shader == &gHUDFullbrightShinyProgram;
+    const bool fullbrightMasked = hud && shader == &gHUDFullbrightAlphaMaskProgram;
+    auto* const proof = hudBlend ? firedodo_hud_eep_uniforms::proof :
+        classicBlend ? firedodo_hud_eep_uniforms::classicProof :
+        fullbrightOpaque ? firedodo_hud_eep_uniforms::fullbrightOpaqueProof :
+        fullbrightMasked ? firedodo_hud_eep_uniforms::fullbrightMaskedProof :
+        fullbrightShiny ? firedodo_hud_eep_uniforms::fullbrightShinyProof : nullptr;
+    const bool ordinaryHudDraw = ((hudBlend || classicBlend) && firedodo_hud_eep_uniforms::ordinary) ||
+        ((fullbrightOpaque || fullbrightShiny) && firedodo_hud_eep_uniforms::ordinaryFullbrightOpaque) ||
+        (fullbrightMasked && firedodo_hud_eep_uniforms::ordinaryFullbrightMasked);
+    if (ordinaryHudDraw)
+    {
+        if (proof) ++proof->ordinaryBinds;
+        if (!proof || !proof->forceLegacy)
+        {
+            // These native HUD draws record their draw inputs without these
+            // EEP lists. Keep the refresh pending for a compatibility bind,
+            // including another bind in this frame.
+            shader->mUniformsDirty = true;
+            if (proof) ++proof->bypassedBinds;
+            return;
+        }
+    }
+#endif
+
     // apply uniforms that should be applied to all shaders
     mSkyUniforms[LLGLSLShader::SG_ANY].apply(shader);
     mWaterUniforms[LLGLSLShader::SG_ANY].apply(shader);
@@ -1849,21 +2072,87 @@ void LLEnvironment::updateShaderUniforms(LLGLSLShader* shader)
     auto group = shader->mShaderGroup;
     mSkyUniforms[group].apply(shader);
     mWaterUniforms[group].apply(shader);
+
+#if LL_WINDOWS
+    if (proof)
+    {
+        const auto entries = [](const LLShaderUniforms& uniforms) {
+            return uniforms.mIntegers.size() + uniforms.mFloats.size() + uniforms.mVectors.size() + uniforms.mVector3s.size();
+        };
+        ++proof->compatibilityBinds;
+        proof->listApplications += 4u;
+        proof->entriesApplied += entries(mSkyUniforms[LLGLSLShader::SG_ANY]) + entries(mWaterUniforms[LLGLSLShader::SG_ANY]) +
+            entries(mSkyUniforms[group]) + entries(mWaterUniforms[group]);
+    }
+#endif
 }
 
 void LLEnvironment::updateSettingsUniforms()
 {
+    updateSettingsUniforms(nullptr);
+}
+
+const FiredodoWorldEepLighting* LLEnvironment::getPublishedSkyLighting() const noexcept
+{
+    if (sPublishedWorldEepLighting.owner != this) return nullptr;
+    const auto& values = sPublishedWorldEepLighting.values;
+    return values.isCurrent(values.revision) ? &values : nullptr;
+}
+
+void LLEnvironment::updateSettingsUniforms(FiredodoWorldEepLighting* eep_lighting)
+{
+    const U64 revision = ++mSkyLightingUniformRevision;
+    if (eep_lighting) *eep_lighting = {};
+    const bool publishNativeLighting = firedodoOwnActiveEepSkyTextures();
+    if (publishNativeLighting) firedodoRefreshActiveEepSkyTextures(getCurrentSky().get());
+    using namespace firedodo_display_environment;
+    auto* profile = current;
+    if (profile && !profile->updating) profile = nullptr;
     if (mCurrentEnvironment->getWater())
     {
+        const auto start = profile ? Clock::now() : Clock::time_point{};
         updateGLVariablesForSettings(mWaterUniforms, mCurrentEnvironment->getWater());
+        if (profile)
+        {
+            ++profile->waterBuilds;
+            profile->waterNs += elapsedNs(start);
+        }
     }
     else
     {
         LL_WARNS("ENVIRONMENT") << "Failed to update GL variable for water settings, environment is not properly set" << LL_ENDL;
     }
-    if (mCurrentEnvironment->getSky())
+    if (const auto sky = mCurrentEnvironment->getSky())
     {
-        updateGLVariablesForSettings(mSkyUniforms, mCurrentEnvironment->getSky());
+        const auto start = profile ? Clock::now() : Clock::time_point{};
+        // Replacing the vectors invalidates their old contents. A missing
+        // selected sky takes the other branch and deliberately retains both.
+        sPublishedWorldEepLighting.owner = nullptr;
+        std::optional<FiredodoWorldEepLighting> publication;
+        if (publishNativeLighting && !eep_lighting) publication.emplace();
+        auto* const capture = eep_lighting ? eep_lighting : publication ? &*publication : nullptr;
+        if (capture)
+        {
+            firedodo_world_eep_lighting::SkyWriter writer(sky.get(), mSkyUniforms, *capture);
+            updateGLVariablesForSettings(mSkyUniforms, sky);
+            if (writer.wroteBase && writer.wroteSpecial && revision == mSkyLightingUniformRevision)
+            {
+                capture->skyTextureIds = {
+                    sky->getCloudNoiseTextureId(), sky->getSunTextureId(), sky->getMoonTextureId(),
+                };
+                capture->revision = revision;
+                if (publishNativeLighting) sPublishedWorldEepLighting = {this, *capture};
+            }
+        }
+        else
+        {
+            updateGLVariablesForSettings(mSkyUniforms, sky);
+        }
+        if (profile)
+        {
+            ++profile->skyBuilds;
+            profile->skyNs += elapsedNs(start);
+        }
     }
     else
     {
@@ -1877,11 +2166,28 @@ void LLEnvironment::recordEnvironment(S32 parcel_id, LLEnvironment::EnvironmentI
     {
         return;
     }
-    // mRegionId id can be null, no specification as to why and if it's valid so check valid ids only
-    if (gAgent.getRegion()->getRegionID() != envinfo->mRegionId && envinfo->mRegionId.notNull())
+    const LLUUID agent_region_id = gAgent.getRegion()->getRegionID();
+    // mRegionId id can be null, no specification as to why and if it's valid so check valid ids only.
+    // During fast zeroGl startup, ExtEnvironment HTTP response can arrive ~1s before UDP RegionHandshake
+    // populates gAgent.getRegion()->mRegionID (still null); accept it provisionally and verify once
+    // RegionHandshake arrives.
+    if (agent_region_id.notNull() && envinfo->mRegionId.notNull() && agent_region_id != envinfo->mRegionId)
     {
-        LL_INFOS("ENVIRONMENT") << "Requested environmend region id: " << envinfo->mRegionId << " agent is on: " << gAgent.getRegion()->getRegionID() << LL_ENDL;
+        LL_INFOS("ENVIRONMENT") << "Requested environmend region id: " << envinfo->mRegionId << " agent is on: " << agent_region_id << LL_ENDL;
         return;
+    }
+    if (envinfo->mParcelId == INVALID_PARCEL_ID)
+    {
+        if (agent_region_id.isNull() && envinfo->mRegionId.notNull())
+        {
+            sUnverifiedRegionEnvId = envinfo->mRegionId;
+            sUnverifiedRegionHandle = gAgent.getRegion()->getHandle();
+        }
+        else
+        {
+            sUnverifiedRegionEnvId.setNull();
+            sUnverifiedRegionHandle = 0;
+        }
     }
 
     if (envinfo->mParcelId == INVALID_PARCEL_ID)
@@ -2120,6 +2426,7 @@ void LLEnvironment::coroRequestEnvironment(S32 parcel_id, LLEnvironment::environ
         httpAdapter = std::make_shared<LLCoreHttpUtil::HttpCoroutineAdapter>("ResetEnvironment", httpPolicy);
     LLCore::HttpRequest::ptr_t httpRequest = std::make_shared<LLCore::HttpRequest>();
 
+    const U64 req_region_handle = gAgent.getRegion() ? gAgent.getRegion()->getHandle() : 0;
     std::string url = gAgent.getRegionCapability("ExtEnvironment");
     if (url.empty())
         return;
@@ -2154,6 +2461,11 @@ void LLEnvironment::coroRequestEnvironment(S32 parcel_id, LLEnvironment::environ
         {
             LLAppViewer::instance()->postToMainCoro([=]()
                 {
+                    if (!gAgent.getRegion() ||
+                        (req_region_handle != 0 && gAgent.getRegion()->getHandle() != req_region_handle))
+                    {
+                        return;
+                    }
                     EnvironmentInfo::ptr_t envinfo = LLEnvironment::EnvironmentInfo::extract(environment);
                     apply(parcel_id, envinfo);
                 });

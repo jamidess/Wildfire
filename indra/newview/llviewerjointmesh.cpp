@@ -55,6 +55,11 @@
 #include "m4math.h"
 #include "llmatrix4a.h"
 #include "llperfstats.h"
+#include "firedodo_avatar_capture.h"
+#include "firedodo_avatar_alpha_capture.h"
+#include "firedodo_impostor_viewer_capture.h"
+#include "firedodo_directional_shadow_capture.h"
+#include "firedodo_viewer_d3d12_scopes_internal.h"
 
 #if !LL_DARWIN && !LL_LINUX
 extern PFNGLWEIGHTPOINTERARBPROC glWeightPointerARB;
@@ -211,11 +216,12 @@ int compare_int(const void *a, const void *b)
 U32 LLViewerJointMesh::drawShape( F32 pixelArea, bool first_pass, bool is_dummy)
 {
     LL_PROFILE_ZONE_SCOPED;
+    const bool nativeRtt3dPreview = firedodoIsNativeRtt3DPreviewActive();
     if (!mValid || !mMesh || !mFace || !mVisible ||
         !mFace->getVertexBuffer() ||
         mMesh->getNumFaces() == 0 ||
         mMesh->mFaceVertexCount == 0 ||
-        LLGLSLShader::sCurBoundShaderPtr == NULL)
+        (LLGLSLShader::sCurBoundShaderPtr == NULL && !nativeRtt3dPreview))
     {
         return 0;
     }
@@ -229,14 +235,15 @@ U32 LLViewerJointMesh::drawShape( F32 pixelArea, bool first_pass, bool is_dummy)
     //----------------------------------------------------------------
     // setup current color
     //----------------------------------------------------------------
-    if (is_dummy)
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    const bool zero_gl_dummy_preview_tex =
+        is_dummy && firedodoIsNativeD3D12ZeroGlModeActive() && mTexture.notNull() && mLayerSet == nullptr;
+    if (is_dummy && !zero_gl_dummy_preview_tex)
         gGL.diffuseColor4fv(LLVOAvatar::getDummyColor().mV);
     else
         gGL.diffuseColor4fv(mColor.mV);
 
     stop_glerror();
-
-    LLGLSSpecular specular(LLColor4(1.f,1.f,1.f,1.f), 0.f);
 
     //----------------------------------------------------------------
     // setup current texture
@@ -268,7 +275,7 @@ U32 LLViewerJointMesh::drawShape( F32 pixelArea, bool first_pass, bool is_dummy)
             gGL.getTexUnit(diffuse_channel)->bind(LLViewerTextureManager::getFetchedTexture(IMG_DEFAULT));
         }
     }
-    else if ( !is_dummy && mTexture.notNull() )
+    else if ( (!is_dummy || zero_gl_dummy_preview_tex) && mTexture.notNull() )
     {
         gGL.getTexUnit(diffuse_channel)->bind(mTexture);
     }
@@ -286,13 +293,94 @@ U32 LLViewerJointMesh::drawShape( F32 pixelArea, bool first_pass, bool is_dummy)
 
     if (mMesh->hasWeights())
     {
-        if (first_pass)
+        if (first_pass && LLGLSLShader::sCurBoundShaderPtr != NULL)
         {
             uploadJointMatrices();
         }
 
+        LLMatrix4 nativeWorldJointMats[LL_CHARACTER_MAX_JOINTS_PER_MESH + 1];
+        uint32_t nativePaletteCount = 0u;
+        if (nativeRtt3dPreview)
+        {
+            LLPolyMesh* reference_mesh = mMesh->getReferenceMesh();
+            if (reference_mesh)
+            {
+                const size_t num_joints = llmin(
+                    reference_mesh->mJointRenderData.size(),
+                    static_cast<size_t>(LL_CHARACTER_MAX_JOINTS_PER_MESH));
+                LLMatrix3 worldJointRots[LL_CHARACTER_MAX_JOINTS_PER_MESH];
+                LLVector3 worldJointPivots[LL_CHARACTER_MAX_JOINTS_PER_MESH];
+                for (size_t joint_num = 0; joint_num < num_joints; ++joint_num)
+                {
+                    const LLJointRenderData* jrd = reference_mesh->mJointRenderData[joint_num];
+                    nativeWorldJointMats[joint_num] =
+                        (jrd && jrd->mWorldMatrix) ? *jrd->mWorldMatrix : LLMatrix4();
+                    worldJointRots[joint_num] = nativeWorldJointMats[joint_num].getMat3();
+                }
+
+                bool last_pivot_uploaded = false;
+                size_t pivot_count = 0;
+                for (size_t joint_num = 0;
+                     joint_num < reference_mesh->mJointRenderData.size() && pivot_count < num_joints;
+                     ++joint_num)
+                {
+                    const LLJointRenderData* jrd = reference_mesh->mJointRenderData[joint_num];
+                    LLSkinJoint* sj = jrd ? jrd->mSkinJoint : nullptr;
+                    if (sj)
+                    {
+                        if (!last_pivot_uploaded)
+                        {
+                            worldJointPivots[pivot_count++] = sj->mRootToParentJointSkinOffset;
+                            if (pivot_count >= num_joints)
+                            {
+                                break;
+                            }
+                        }
+                        worldJointPivots[pivot_count++] = sj->mRootToJointSkinOffset;
+                        if (pivot_count >= num_joints)
+                        {
+                            break;
+                        }
+                        last_pivot_uploaded = true;
+                    }
+                    else
+                    {
+                        last_pivot_uploaded = false;
+                    }
+                }
+
+                for (size_t i = 0; i < pivot_count; ++i)
+                {
+                    const LLVector3 pivot = worldJointPivots[i] * worldJointRots[i];
+                    nativeWorldJointMats[i].translate(pivot);
+                }
+
+                if (num_joints > 0)
+                {
+                    nativeWorldJointMats[num_joints] = nativeWorldJointMats[num_joints - 1];
+                    nativePaletteCount = static_cast<uint32_t>(num_joints + 1);
+                }
+            }
+        }
+
+        FiredodoNativeRttSkinPaletteScope nativeSkinScope(
+            nativePaletteCount > 0u,
+            nativePaletteCount > 0u
+                ? reinterpret_cast<const float*>(&nativeWorldJointMats[0].mMatrix[0][0])
+                : nullptr,
+            nativePaletteCount,
+            16u,
+            /*useWeight4=*/false,
+            /*showSkinWeightHeatmap=*/false);
+
         buff->setBuffer();
         buff->drawRange(LLRender::TRIANGLES, start, end, count, offset);
+#if !LL_WINDOWS
+        firedodoCaptureImpostorViewerAfterDraw(*this,*mFace,is_dummy,start,end,count,offset);
+        firedodoCaptureAvatarAfterDraw(*this,*mFace,is_dummy,start,end,count,offset);
+        firedodoCaptureAvatarAlphaAfterDraw(*this,*mFace,is_dummy,start,end,count,offset);
+        firedodo_directional_shadow_capture::afterAvatar(*this,*mFace,is_dummy,start,end,count,offset);
+#endif
     }
     else
     {
@@ -301,6 +389,12 @@ U32 LLViewerJointMesh::drawShape( F32 pixelArea, bool first_pass, bool is_dummy)
         gGL.multMatrix((GLfloat*)jointToWorld.mMatrix);
         buff->setBuffer();
         buff->drawRange(LLRender::TRIANGLES, start, end, count, offset);
+#if !LL_WINDOWS
+        firedodoCaptureImpostorViewerAfterDraw(*this,*mFace,is_dummy,start,end,count,offset);
+        firedodoCaptureAvatarAfterDraw(*this,*mFace,is_dummy,start,end,count,offset);
+        firedodoCaptureAvatarAlphaAfterDraw(*this,*mFace,is_dummy,start,end,count,offset);
+        firedodo_directional_shadow_capture::afterAvatar(*this,*mFace,is_dummy,start,end,count,offset);
+#endif
         gGL.popMatrix();
     }
     gPipeline.addTrianglesDrawn(count);

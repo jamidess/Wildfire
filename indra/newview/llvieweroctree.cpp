@@ -798,6 +798,11 @@ static std::queue<GLuint> sFreeQueries;
 
 U32 LLOcclusionCullingGroup::getNewOcclusionQueryObjectName()
 {
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    if (firedodoIsNativeD3D12ZeroGlModeActive())
+    {
+        return 0;
+    }
     LL_PROFILE_ZONE_SCOPED_CATEGORY_OCTREE;
 
     if (sFreeQueries.empty())
@@ -1106,7 +1111,8 @@ U32 LLOcclusionCullingGroup::getLastOcclusionIssuedTime()
 
 void LLOcclusionCullingGroup::checkOcclusion()
 {
-    if (LLPipeline::sUseOcclusion < 2) return;  // 0 - NoOcclusion, 1 = ReadOnly, 2 = ModifyOcclusionState  TODO: DJH 11-2021 ENUM this
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    if (LLPipeline::sUseOcclusion < 2 || firedodoIsNativeD3D12ZeroGlModeActive()) return;  // 0 - NoOcclusion, 1 = ReadOnly, 2 = ModifyOcclusionState  TODO: DJH 11-2021 ENUM this
 
     LL_PROFILE_ZONE_SCOPED_CATEGORY_OCTREE;
     LLOcclusionCullingGroup* parent = (LLOcclusionCullingGroup*)getParent();
@@ -1173,6 +1179,11 @@ void LLOcclusionCullingGroup::checkOcclusion()
 
 void LLOcclusionCullingGroup::doOcclusion(LLCamera* camera, const LLVector4a* shift)
 {
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    if (firedodoIsNativeD3D12ZeroGlModeActive())
+    {
+        return;
+    }
     LL_PROFILE_ZONE_SCOPED_CATEGORY_OCTREE;
     if (mSpatialPartition->isOcclusionEnabled() && LLPipeline::sUseOcclusion > 1)
     {

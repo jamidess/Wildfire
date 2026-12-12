@@ -159,7 +159,14 @@ public:
     LLAPRFile(const LLAPRFile&) = delete;
     LLAPRFile& operator=(const LLAPRFile&) = delete;
 
+    struct OpenTiming
+    {
+        U64 poolUs = 0;
+        U64 fileOpenUs = 0;
+    };
+
     apr_status_t open(const std::string& filename, apr_int32_t flags, LLVolatileAPRPool* pool = NULL, S32* sizep = NULL);
+    apr_status_t open(const std::string& filename, apr_int32_t flags, LLVolatileAPRPool* pool, S32* sizep, OpenTiming* timing);
     apr_status_t open(const std::string& filename, apr_int32_t flags, bool use_global_pool); //use gAPRPoolp.
     apr_status_t close() ;
 

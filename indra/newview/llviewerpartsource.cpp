@@ -234,7 +234,13 @@ void LLViewerPartSourceScript::update(const F32 dt)
             mRotation.setQuat(0, 0, 0);
         }
 
-        if (LLViewerPartSim::getInstance()->aboveParticleLimit())
+        const bool is_avatar_cloud =
+            mSourceObjectp.notNull() &&
+            !mSourceObjectp->isDead() &&
+            mSourceObjectp->isAvatar() &&
+            !static_cast<LLVOAvatar*>(mSourceObjectp.get())->isFullyLoaded();
+        if (is_avatar_cloud ? !LLViewerPartSim::shouldAddPart()
+                            : LLViewerPartSim::getInstance()->aboveParticleLimit())
         {
             // Don't bother doing any more updates if we're above the particle limit,
             // just give up.

@@ -89,6 +89,7 @@ public:
     void addPanel(LLLayoutPanel* panel, EAnimate animate = NO_ANIMATE);
     void collapsePanel(LLPanel* panel, bool collapsed = true);
     S32 getNumPanels() const { return static_cast<S32>(mPanels.size()); }
+    bool hasStableClippedPair(const LLLayoutPanel& first, const LLLayoutPanel& second) const;
 
     void updateLayout();
 

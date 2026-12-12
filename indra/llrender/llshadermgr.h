@@ -359,6 +359,10 @@ public:
         SNAPSHOT_BORDER_THICKNESS,          // "border_thickness"
         SNAPSHOT_FRAME_RECT,                // "frame_rect"
         // </FS:Beq>
+        // <FS:Firedodo> True 2D Planar Mirror
+        PLANAR_MIRROR,                      // "planarMirror"
+        HAS_PLANAR_MIRROR,                  // "has_planar_mirror"
+        // </FS:Firedodo>
         END_RESERVED_UNIFORMS
     } eGLSLReservedUniforms;
     // clang-format on

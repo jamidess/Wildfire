@@ -26,6 +26,7 @@
 
 #include "llviewerprecompiledheaders.h"
 #include "llviewermessage.h"
+#include "firedodo_network_arrival_policy_internal.h"
 
 // Linden libraries
 #include "llanimationstates.h"
@@ -158,6 +159,7 @@
 #include "tea.h" // <FS:AW opensim currency support>
 #include "NACLantispam.h"
 #include "chatbar_as_cmdline.h"
+#include "firedodo_d3d12_avatar_body_diag_internal.h" // Firedodo Round 38: attachment kills
 
 extern void on_new_message(const LLSD& msg);
 
@@ -4378,6 +4380,7 @@ void send_agent_update(bool force_send, bool send_reliable)
     msg->addVector3Fast(_PREHASH_CameraUpAxis, LLViewerCamera::getInstance()->getUpAxis());
 
     static F32 last_draw_disatance_step = 1024;
+    static F64 last_step_sec = -1.0;
     F32 memory_limited_draw_distance = gAgentCamera.mDrawDistance;
     const F32 mem_factor = LLMemory::getSystemMemoryBudgetFactor();
     // <FS:TJ> [FIRE-35748] Only enable the LL Draw Distance VRAM optimization when the setting is enabled
@@ -4391,33 +4394,42 @@ void send_agent_update(bool force_send, bool send_reliable)
         memory_limited_draw_distance = llmax(gAgentCamera.mDrawDistance / mem_factor, gAgentCamera.mDrawDistance / 2.f);
     }
 
-    if (tp_state == LLAgent::TELEPORT_ARRIVING || LLStartUp::getStartupState() < STATE_MISC)
+    // Firedodo Round 41: trace sent AgentUpdate Far during teleport arrival/ramp and expose
+    // opt-in FIREDODO_ARRIVAL_FULL_FAR=1 (off by default) for A/B without rebuild.
+    const bool is_arriving = (tp_state == LLAgent::TELEPORT_ARRIVING || LLStartUp::getStartupState() < STATE_MISC);
+    const bool full_far_override = firedodo_network_arrival::arrivalFullFarEnabled();
+    const F64 far_now_sec = LLFrameTimer::getElapsedSeconds();
+    const F32 sent_far = firedodo_network_arrival::computeArrivalAgentUpdateFar(
+        gAgentCamera.mDrawDistance,
+        memory_limited_draw_distance,
+        is_arriving,
+        last_draw_disatance_step,
+        far_now_sec,
+        last_step_sec,
+        full_far_override);
+    msg->addF32Fast(_PREHASH_Far, sent_far);
+    firedodo_network_arrival::noteAgentUpdateFarSent(sent_far);
     {
-        // Inform interest list, prioritize closer area.
-        // Reason: currently server doesn't distance sort attachments, by restricting range
-        // we reduce the number of attachments sent to the viewer, thus prioritizing
-        // closer ones.
-        // Todo: revise and remove once server gets distance sorting.
-        last_draw_disatance_step = llmax((F32)(gAgentCamera.mDrawDistance / 2.f), 50.f);
-        last_draw_disatance_step = llmin(last_draw_disatance_step, memory_limited_draw_distance);
-        msg->addF32Fast(_PREHASH_Far, last_draw_disatance_step);
-    }
-    else if (last_draw_disatance_step < memory_limited_draw_distance)
-    {
-        static LLFrameTimer last_step_time;
-        if (last_step_time.getElapsedTimeF32() > 1.f)
+        static F32 s_last_logged_far = -1.0f;
+        static S32 s_last_logged_tp = -1;
+        static F64 s_last_far_log_sec = -10.0;
+        const bool far_changed = (s_last_logged_far < 0.0f) || (fabsf(sent_far - s_last_logged_far) >= 1.0f);
+        const bool tp_arriving_edge = (is_arriving != (s_last_logged_tp == 1));
+        if ((far_changed || tp_arriving_edge) && (far_now_sec - s_last_far_log_sec >= 0.5 || tp_arriving_edge))
         {
-            // gradually increase draw distance
-            last_step_time.reset();
-            F32 step = memory_limited_draw_distance * 0.1f;
-            last_draw_disatance_step = llmin(last_draw_disatance_step + step, memory_limited_draw_distance);
+            s_last_logged_far = sent_far;
+            s_last_logged_tp = is_arriving ? 1 : 0;
+            s_last_far_log_sec = far_now_sec;
+            static LLCachedControl<F32> render_far_clip(gSavedSettings, "RenderFarClip", 128.f);
+            LL_INFOS("Firedodo") << "[FiredodoArrivalFar] sec=" << llformat("%.1f", far_now_sec)
+                                 << " far=" << llformat("%.1f", sent_far)
+                                 << " dd=" << llformat("%.1f", gAgentCamera.mDrawDistance)
+                                 << " memDD=" << llformat("%.1f", memory_limited_draw_distance)
+                                 << " renderFarClip=" << llformat("%.1f", static_cast<F32>(render_far_clip()))
+                                 << " tpState=" << static_cast<S32>(tp_state)
+                                 << " arriving=" << (is_arriving ? 1 : 0)
+                                 << " fullFarOverride=" << (full_far_override ? 1 : 0) << LL_ENDL;
         }
-        msg->addF32Fast(_PREHASH_Far, last_draw_disatance_step);
-    }
-    else
-    {
-        last_draw_disatance_step = memory_limited_draw_distance;
-        msg->addF32Fast(_PREHASH_Far, memory_limited_draw_distance);
     }
 
     msg->addU32Fast(_PREHASH_ControlFlags, control_flags);
@@ -4579,6 +4591,7 @@ void process_object_update(LLMessageSystem *mesgsys, void **user_data)
     }
 
     // Update the object...
+    firedodo_network_arrival::objectMessageCounters().objectUpdateFull.fetch_add(1u, std::memory_order_relaxed);
     S32 old_num_objects = gObjectList.mNumNewObjects;
     gObjectList.processObjectUpdate(mesgsys, user_data, OUT_FULL);
     if (old_num_objects != gObjectList.mNumNewObjects)
@@ -4601,6 +4614,7 @@ void process_compressed_object_update(LLMessageSystem *mesgsys, void **user_data
     }
 
     // Update the object...
+    firedodo_network_arrival::objectMessageCounters().objectUpdateCompressed.fetch_add(1u, std::memory_order_relaxed);
     S32 old_num_objects = gObjectList.mNumNewObjects;
     gObjectList.processCompressedObjectUpdate(mesgsys, user_data, OUT_FULL_COMPRESSED);
     if (old_num_objects != gObjectList.mNumNewObjects)
@@ -4623,6 +4637,7 @@ void process_cached_object_update(LLMessageSystem *mesgsys, void **user_data)
     }
 
     // Update the object...
+    firedodo_network_arrival::objectMessageCounters().objectUpdateCached.fetch_add(1u, std::memory_order_relaxed);
     gObjectList.processCachedObjectUpdate(mesgsys, user_data, OUT_FULL_CACHED);
 }
 
@@ -4639,6 +4654,7 @@ void process_terse_object_update_improved(LLMessageSystem *mesgsys, void **user_
         gObjectData += (U32Bytes)mesgsys->getReceiveSize();
     }
 
+    firedodo_network_arrival::objectMessageCounters().objectUpdateTerse.fetch_add(1u, std::memory_order_relaxed);
     S32 old_num_objects = gObjectList.mNumNewObjects;
     gObjectList.processCompressedObjectUpdate(mesgsys, user_data, OUT_TERSE_IMPROVED);
     if (old_num_objects != gObjectList.mNumNewObjects)
@@ -4663,6 +4679,11 @@ void process_kill_object(LLMessageSystem *mesgsys, void **user_data)
 
     bool delete_object = LLViewerRegion::sVOCacheCullingEnabled;
     S32 num_objects = mesgsys->getNumberOfBlocksFast(_PREHASH_ObjectData);
+    if (num_objects > 0)
+    {
+        firedodo_network_arrival::objectMessageCounters().killObject.fetch_add(
+            static_cast<std::uint64_t>(num_objects), std::memory_order_relaxed);
+    }
     for (S32 i = 0; i < num_objects; ++i)
     {
         U32 local_id;
@@ -4734,6 +4755,7 @@ void process_kill_object(LLMessageSystem *mesgsys, void **user_data)
             }
 
             // Do the kill
+            firedodo_d3d12_avatar_body_diag::noteKillObject(*objectp); // Firedodo Round 38
             gObjectList.killObject(objectp);
         }
 

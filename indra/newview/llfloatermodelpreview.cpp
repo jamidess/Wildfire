@@ -899,7 +899,10 @@ void LLFloaterModelPreview::draw3dPreview()
 //-----------------------------------------------------------------------------
 void LLFloaterModelPreview::draw()
 {
+    LLGLSUIDefault gls_ui;
+    gUIProgram.bind();
     LLFloater::draw();
+    gUIProgram.bind();
 
     if (!mModelPreview)
     {

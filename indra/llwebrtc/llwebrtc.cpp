@@ -36,6 +36,27 @@
 #include <chrono>
 // </FS:minerjr> [FIRE-36022]
 
+// <FS:Firedodo> MSVC 17.10/17.13 STL ABI compatibility for prebuilt webrtc.lib
+#if defined(_MSC_VER)
+extern "C" size_t __cdecl __std_find_first_of_trivial_pos_1(
+    const char* _First1, size_t _Count1,
+    const char* _First2, size_t _Count2) noexcept
+{
+    for (size_t i = 0; i < _Count1; ++i)
+    {
+        for (size_t j = 0; j < _Count2; ++j)
+        {
+            if (_First1[i] == _First2[j])
+            {
+                return i;
+            }
+        }
+    }
+    return _Count1;
+}
+#endif
+// </FS:Firedodo>
+
 #include "api/audio/create_audio_device_module.h"
 #include "api/audio_codecs/audio_decoder_factory.h"
 #include "api/audio_codecs/audio_encoder_factory.h"

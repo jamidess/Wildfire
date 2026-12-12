@@ -33,6 +33,12 @@ uniform float minimum_alpha;
 uniform sampler2D diffuseMap;
 uniform sampler2D normalMap;
 uniform sampler2D specularMap;
+#if defined(FIREDODO_IMPOSTOR_PBR)
+uniform sampler2D emissiveMap;
+// A complete four-plane atlas opts in per draw. GL uniform default zero keeps
+// old three-plane atlases on the established legacy consumer contract.
+uniform float impostor_pbr_materials;
+#endif
 
 in vec2 vary_texcoord0;
 
@@ -55,8 +61,27 @@ void main()
     frag_data[0] = vec4(col.rgb, 0.0);
     frag_data[1] = spec;
     frag_data[2] = vec4(norm.xyz, GBUFFER_FLAG_HAS_ATMOS);
+#if defined(FIREDODO_IMPOSTOR_PBR)
+    // Material tags are discrete, including where a filtered normal footprint
+    // spans legacy and PBR faces. Match the established mirrored addressing.
+    ivec2 size = textureSize(normalMap, 0);
+    vec2 mirrored_uv = 1.0 - abs(mod(vary_texcoord0.xy, 2.0) - 1.0);
+    ivec2 material_point = clamp(ivec2(floor(mirrored_uv * vec2(size))), ivec2(0), size - 1);
+    float material_flag = texelFetch(normalMap, material_point, 0).w;
+    bool pbr_material = impostor_pbr_materials > 0.5 && abs(material_flag - GBUFFER_FLAG_HAS_PBR) < 0.1;
+    if (pbr_material)
+    {
+        frag_data[2].w = material_flag;
+    }
+#endif
 
 #if defined(HAS_EMISSIVE)
     frag_data[3] = vec4(0);
+#if defined(FIREDODO_IMPOSTOR_PBR)
+    if (pbr_material)
+    {
+        frag_data[3] = texture(emissiveMap, vary_texcoord0.xy);
+    }
+#endif
 #endif
 }

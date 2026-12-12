@@ -45,6 +45,7 @@
 //-------------------------------------------------------------------------
 class LLViewerCamera;
 class LLParcel;
+struct FiredodoWorldEepLighting;
 
 //-------------------------------------------------------------------------
 class LLEnvironment : public LLSimpleton<LLEnvironment>
@@ -130,6 +131,10 @@ public:
     LLSettingsWater::ptr_t      getCurrentWater() const;
 
     void                        update(const LLViewerCamera * cam);
+    void                        update(const LLViewerCamera * cam, FiredodoWorldEepLighting* eep_lighting);
+    U64                         getSkyLightingUniformRevision() const noexcept { return mSkyLightingUniformRevision; }
+    // Borrowed for the synchronous world recorder until the next settings update.
+    const FiredodoWorldEepLighting* getPublishedSkyLighting() const noexcept;
 
     static void                 updateGLVariablesForSettings(LLShaderUniforms* uniforms, const LLSettingsBase::ptr_t &psetting);
     
@@ -381,6 +386,8 @@ private:
     InstanceArray_t             mEnvironments;
 
     EnvSelection_t              mSelectedEnvironment;
+    void                        updateSettingsUniforms(FiredodoWorldEepLighting* eep_lighting);
+    U64                         mSkyLightingUniformRevision = 0;
     DayInstance::ptr_t          mCurrentEnvironment;
 
     LLSettingsSky::ptr_t        mSelectedSky;

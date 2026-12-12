@@ -694,9 +694,54 @@ vec3 sampleProbeAmbient(vec3 pos, vec3 dir, vec3 amblit)
 
 uniform vec4 clipPlane;
 uniform samplerCubeArray   heroProbes;
+uniform sampler2D          planarMirror;
+uniform int                has_planar_mirror;
 
-void tapHeroProbe(inout vec3 glossenv, vec3 pos, vec3 norm, float glossiness)
+void tapHeroProbe(inout vec3 glossenv, vec2 tc, vec3 pos, vec3 norm, float glossiness)
 {
+    if (has_planar_mirror == 1)
+    {
+        // 1. Precise plane distance: fragment must lie on the mirror wall plane (within 40 cm)
+        float plane_dist = abs(dot(pos.xyz, clipPlane.xyz) + clipPlane.w);
+
+        // 2. Normal orientation: fragment normal must face outward into the room along the mirror normal
+        float norm_facing = dot(norm.xyz, clipPlane.xyz);
+
+        // 3. Physical distance in meters from active mirror probe (covers wide multi-panel walls up to 8m)
+        float dist_to_probe = length(pos.xyz - heroSphere.xyz);
+
+        bool on_mirror_plane = (plane_dist <= 0.40) &&
+                               (norm_facing > 0.65) &&
+                               (dist_to_probe <= 8.0) &&
+                               (glossiness >= 0.70);
+
+        if (on_mirror_plane)
+        {
+            vec2 mirror_uv = vec2(1.0 - tc.x, tc.y);
+
+            // Subtle normal variation for surface ripples / rough glass
+            vec2 perturb = norm.xy * 0.02 * (1.0 - glossiness);
+            mirror_uv = clamp(mirror_uv + perturb, 0.001, 0.999);
+
+            vec3 mirror_col = texture(planarMirror, mirror_uv).rgb;
+
+            // Pure planar mirror reflection for glossy/smooth surfaces
+            float mirror_weight = clamp((glossiness - 0.70) * 3.333, 0.0, 1.0);
+            glossenv = mix(glossenv, mirror_col, mirror_weight);
+        }
+
+        // CRITICAL: When planar mirror is active, we NEVER sample heroProbes
+        // because the 6-pass cubemap update was skipped. Surfaces outside the mirror
+        // (such as floors, furniture, other shiny prims) keep their clean environment
+        // probe and screen-space reflections without corruption.
+        return;
+    }
+
+    if (heroProbeCount == 0)
+    {
+        return;
+    }
+
     float clipDist = dot(pos.xyz, clipPlane.xyz) + clipPlane.w;
     float w = 0;
     float dw = 0;
@@ -725,7 +770,7 @@ void tapHeroProbe(inout vec3 glossenv, vec3 pos, vec3 norm, float glossiness)
 
 #else
 
-void tapHeroProbe(inout vec3 glossenv, vec3 pos, vec3 norm, float glossiness)
+void tapHeroProbe(inout vec3 glossenv, vec2 tc, vec3 pos, vec3 norm, float glossiness)
 {
 }
 
@@ -750,7 +795,8 @@ void doProbeSample(inout vec3 ambenv, inout vec3 glossenv,
     glossenv = sampleProbes(pos, normalize(refnormpersp), lod);
 
 #if defined(SSR)
-    if (cube_snapshot != 1 && glossiness >= 0.9)
+    // <FS:Firedodo> Lower SSR gate from 0.90 to 0.45 to support glossy and semi-glossy PBR surfaces
+    if (cube_snapshot != 1 && glossiness >= 0.45)
     {
         vec4 ssr = vec4(0);
         if (transparent)
@@ -763,12 +809,13 @@ void doProbeSample(inout vec3 ambenv, inout vec3 glossenv,
             tapScreenSpaceReflection(1, tc, pos, norm, ssr, sceneMap, glossiness);
         }
 
-
-        glossenv = mix(glossenv, ssr.rgb, ssr.a);
+        float ssr_weight = clamp((glossiness - 0.45) * 2.5, 0.0, 1.0);
+        glossenv = mix(glossenv, ssr.rgb, ssr.a * ssr_weight);
     }
+    // </FS:Firedodo>
 #endif
 
-    tapHeroProbe(glossenv, pos, norm, glossiness);
+    tapHeroProbe(glossenv, tc, pos, norm, glossiness);
 }
 
 void sampleReflectionProbes(inout vec3 ambenv, inout vec3 glossenv,
@@ -781,10 +828,19 @@ void sampleReflectionProbes(inout vec3 ambenv, inout vec3 glossenv,
 void sampleReflectionProbesWater(inout vec3 ambenv, inout vec3 glossenv,
         vec2 tc, vec3 pos, vec3 norm, float glossiness, vec3 amblit)
 {
-    // don't sample automatic probes for water
+    // First try manual probes (or both if enclosed)
     sample_automatic = false;
     preProbeSample(pos);
+
+    // <FS:Firedodo> Indoor Water Optics: If water is inside an indoor/automatic probe and has no manual probe, allow automatic probe sampling so indoor pools reflect the room instead of open sky
+    if (probeInfluences == 0)
+    {
+        sample_automatic = true;
+        preProbeSample(pos);
+    }
     sample_automatic = true;
+    // </FS:Firedodo>
+
     // always include void probe on water
     probeIndex[probeInfluences++] = 0;
 
@@ -884,8 +940,8 @@ void sampleReflectionProbesLegacy(inout vec3 ambenv, inout vec3 glossenv, inout 
     }
 #endif
 
-    tapHeroProbe(glossenv, pos, norm, glossiness);
-    tapHeroProbe(legacyenv, pos, norm, 1.0);
+    tapHeroProbe(glossenv, tc, pos, norm, glossiness);
+    tapHeroProbe(legacyenv, tc, pos, norm, 1.0);
 
     glossenv = clamp(glossenv, vec3(0), vec3(10));
 }

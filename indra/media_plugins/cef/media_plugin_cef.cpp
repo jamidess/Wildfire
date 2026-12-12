@@ -40,6 +40,11 @@
 #endif
 #include "media_plugin_base.h"
 
+#if LL_WINDOWS
+#include "firedodo_cef_frame_publication.h"
+#include <vector>
+#endif
+
 // _getpid()/getpid()
 #if LL_WINDOWS
 #include <process.h>
@@ -49,6 +54,27 @@
 
 #include "dullahan.h"
 #include "dullahan_version.h"
+
+// <FS:Firedodo> MSVC 17.10/17.13 STL ABI compatibility for prebuilt dullahan.lib
+#if defined(_MSC_VER)
+extern "C" size_t __cdecl __std_find_first_of_trivial_pos_1(
+    const char* _First1, size_t _Count1,
+    const char* _First2, size_t _Count2) noexcept
+{
+    for (size_t i = 0; i < _Count1; ++i)
+    {
+        for (size_t j = 0; j < _Count2; ++j)
+        {
+            if (_First1[i] == _First2[j])
+            {
+                return i;
+            }
+        }
+    }
+    return _Count1;
+}
+#endif
+// </FS:Firedodo>
 
 ////////////////////////////////////////////////////////////////////////////////
 //
@@ -91,6 +117,20 @@ private:
 
     void checkEditState();
     void setVolume();
+
+#if LL_WINDOWS
+    bool ownsNativeWorldFrameThread() const;
+    void offerNativeWorldFrame(std::optional<firedodo_cef_frame_publication::Ticket> ticket);
+    void invalidateNativeWorldFrame(bool notify = true, bool invalidateSeed = true);
+    bool handleNativeWorldFrame(const LLPluginMessage& message, const std::string& name);
+
+    const std::thread::id mNativeWorldFrameThread = std::this_thread::get_id();
+    firedodo_cef_frame_publication::Producer mNativeWorldFrame;
+    std::string mNativeWorldFrameMap;
+    U32 mNativeWorldFrameEpoch = 0;
+    bool mNativeWorldFrameSeedArmed = false;
+    std::vector<std::uint8_t> mNativeWorldFrameSeed;
+#endif
 
     bool mEnableMediaPluginDebugging;
     std::string mHostLanguage;
@@ -195,6 +235,107 @@ void MediaPluginCEF::postDebugMessage(const std::string& msg)
 
 ////////////////////////////////////////////////////////////////////////////////
 //
+#if LL_WINDOWS
+bool MediaPluginCEF::ownsNativeWorldFrameThread() const
+{
+    return firedodo_cef_frame_publication::enabled() &&
+        std::this_thread::get_id() == mNativeWorldFrameThread;
+}
+
+void MediaPluginCEF::offerNativeWorldFrame(std::optional<firedodo_cef_frame_publication::Ticket> ticket)
+{
+    if (ticket) sendMessage(firedodo_cef_frame_publication::encode("native_world_frame_ready", *ticket));
+}
+
+void MediaPluginCEF::invalidateNativeWorldFrame(bool notify, bool invalidateSeed)
+{
+    if (!ownsNativeWorldFrameThread()) return;
+    if (invalidateSeed) mNativeWorldFrameSeed.clear();
+    if (!mNativeWorldFrameEpoch) return;
+    const U32 epoch = mNativeWorldFrameEpoch;
+    if (!invalidateSeed && mNativeWorldFrameSeedArmed)
+    {
+        const auto latest = mNativeWorldFrame.latest();
+        if (!latest.empty())
+        {
+            try { mNativeWorldFrameSeed.assign(latest.begin(), latest.end()); }
+            catch (const std::bad_alloc&) { mNativeWorldFrameSeed.clear(); }
+        }
+    }
+    mNativeWorldFrame.unbind();
+    mNativeWorldFrameMap.clear();
+    mNativeWorldFrameEpoch = 0;
+    if (notify)
+    {
+        LLPluginMessage message(LLPLUGIN_MESSAGE_CLASS_MEDIA, "native_world_frame_invalidated");
+        message.setValueU32("epoch", epoch);
+        sendMessage(message);
+    }
+}
+
+bool MediaPluginCEF::handleNativeWorldFrame(const LLPluginMessage& message, const std::string& name)
+{
+    using namespace firedodo_cef_frame_publication;
+    if (!ownsNativeWorldFrameThread()) return false;
+    if (name == "native_world_frame_prepare")
+    {
+        mNativeWorldFrameSeedArmed = true;
+        return true;
+    }
+    if (name == "native_world_frame_bind")
+    {
+        const U32 epoch = strictU32(message, "epoch").value_or(0);
+        auto mapName = message.getValue("name");
+        const auto segment = mSharedSegments.find(mapName);
+        bool accepted = false;
+        if (!mNativeWorldFrameEpoch && segment != mSharedSegments.end() && segment->second.mAddress &&
+            mPixels && mDepth == 4 && mWidth > 0 && mHeight > 0 &&
+            message.getValueS32("width") == mWidth && message.getValueS32("height") == mHeight &&
+            segment->second.mAddress != mPixels)
+        {
+            auto* data = static_cast<std::uint8_t*>(segment->second.mAddress);
+            auto mapping = Mapping::attach({data, segment->second.mSize}, static_cast<U32>(mWidth),
+                static_cast<U32>(mHeight), epoch);
+            if (mapping && mNativeWorldFrame.bind(*mapping))
+            {
+                mNativeWorldFrameMap = std::move(mapName);
+                mNativeWorldFrameEpoch = epoch;
+                accepted = true;
+            }
+        }
+        LLPluginMessage reply(LLPLUGIN_MESSAGE_CLASS_MEDIA, "native_world_frame_bound");
+        reply.setValueU32("epoch", epoch);
+        reply.setValueBoolean("accepted", accepted);
+        sendMessage(reply);
+        if (accepted && !mNativeWorldFrameSeed.empty())
+        {
+            offerNativeWorldFrame(mNativeWorldFrame.paint(mNativeWorldFrameSeed));
+            std::vector<std::uint8_t>().swap(mNativeWorldFrameSeed);
+        }
+        return true;
+    }
+    if (name == "native_world_frame_consumed")
+    {
+        if (auto ticket = decode(message, "native_world_frame_consumed"))
+            offerNativeWorldFrame(mNativeWorldFrame.acknowledge(*ticket));
+        return true;
+    }
+    if (name == "native_world_frame_unbind")
+    {
+        const U32 epoch = strictU32(message, "epoch").value_or(0);
+        const bool accepted = epoch != 0 && epoch == mNativeWorldFrameEpoch;
+        if (accepted) invalidateNativeWorldFrame(false, false);
+        LLPluginMessage reply(LLPLUGIN_MESSAGE_CLASS_MEDIA, "native_world_frame_unbound");
+        reply.setValueU32("epoch", epoch);
+        reply.setValueBoolean("accepted", accepted);
+        sendMessage(reply);
+        return true;
+    }
+    return false;
+}
+#endif
+
+
 void MediaPluginCEF::onPageChangedCallback(const unsigned char* pixels, int x, int y, const int width, const int height)
 {
     if( mPixels && pixels )
@@ -202,6 +343,22 @@ void MediaPluginCEF::onPageChangedCallback(const unsigned char* pixels, int x, i
         if (mWidth == width && mHeight == height)
         {
             memcpy(mPixels, pixels, mWidth * mHeight * mDepth);
+#if LL_WINDOWS
+            if (ownsNativeWorldFrameThread() && mDepth == 4 && mWidth > 0 && mHeight > 0 &&
+                mWidth <= static_cast<S32>(firedodo_cef_frame_publication::kMaxDimension) &&
+                mHeight <= static_cast<S32>(firedodo_cef_frame_publication::kMaxDimension))
+            {
+                const auto bytes = static_cast<std::size_t>(mWidth) * mHeight * mDepth;
+                if (mNativeWorldFrameEpoch)
+                    offerNativeWorldFrame(mNativeWorldFrame.paint({pixels, bytes}));
+                else if (mNativeWorldFrameSeedArmed)
+                {
+                    // The legacy shared image is mutable in the viewer. Seed from CEF-owned pixels.
+                    try { mNativeWorldFrameSeed.assign(pixels, pixels + bytes); }
+                    catch (const std::bad_alloc&) { mNativeWorldFrameSeed.clear(); }
+                }
+            }
+#endif
         }
         else
         {
@@ -250,6 +407,9 @@ void MediaPluginCEF::onTooltipCallback(std::string text)
 //
 void MediaPluginCEF::onLoadStartCallback()
 {
+#if LL_WINDOWS
+    invalidateNativeWorldFrame();
+#endif
     LLPluginMessage message(LLPLUGIN_MESSAGE_CLASS_MEDIA_BROWSER, "navigate_begin");
     //message.setValue("uri", event.getEventUri());  // not easily available here in CEF - needed?
     message.setValueBoolean("history_back_available", mCEFLib->canGoBack());
@@ -278,6 +438,9 @@ void MediaPluginCEF::onLoadError(int status, const std::string error_text, const
 //
 void MediaPluginCEF::onRequestExitCallback()
 {
+#if LL_WINDOWS
+    invalidateNativeWorldFrame();
+#endif
     LLPluginMessage message("base", "goodbye");
     sendMessage(message);
 
@@ -552,6 +715,9 @@ void MediaPluginCEF::receiveMessage(const char* message_string)
                 versions[LLPLUGIN_MESSAGE_CLASS_BASE] = LLPLUGIN_MESSAGE_CLASS_BASE_VERSION;
                 versions[LLPLUGIN_MESSAGE_CLASS_MEDIA] = LLPLUGIN_MESSAGE_CLASS_MEDIA_VERSION;
                 versions[LLPLUGIN_MESSAGE_CLASS_MEDIA_BROWSER] = LLPLUGIN_MESSAGE_CLASS_MEDIA_BROWSER_VERSION;
+#if LL_WINDOWS
+                if (ownsNativeWorldFrameThread()) versions["native_world_frame"] = "1.0";
+#endif
                 message.setValueLLSD("versions", versions);
 
                 std::string plugin_version = "CEF plugin 1.1.412";
@@ -573,10 +739,16 @@ void MediaPluginCEF::receiveMessage(const char* message_string)
             }
             else if (message_name == "cleanup")
             {
+#if LL_WINDOWS
+                invalidateNativeWorldFrame();
+#endif
                 mCEFLib->requestExit();
             }
             else if (message_name == "force_exit")
             {
+#if LL_WINDOWS
+                invalidateNativeWorldFrame();
+#endif
                 mDeleteMe = true;
             }
             else if (message_name == "shm_added")
@@ -596,6 +768,13 @@ void MediaPluginCEF::receiveMessage(const char* message_string)
                 SharedSegmentMap::iterator iter = mSharedSegments.find(name);
                 if (iter != mSharedSegments.end())
                 {
+#if LL_WINDOWS
+                    if (ownsNativeWorldFrameThread())
+                    {
+                        if (mPixels == iter->second.mAddress) invalidateNativeWorldFrame();
+                        else if (name == mNativeWorldFrameMap) invalidateNativeWorldFrame(true, false);
+                    }
+#endif
                     if (mPixels == iter->second.mAddress)
                     {
                         mPixels = NULL;
@@ -617,6 +796,9 @@ void MediaPluginCEF::receiveMessage(const char* message_string)
         }
         else if (message_class == LLPLUGIN_MESSAGE_CLASS_MEDIA)
         {
+#if LL_WINDOWS
+            if (handleNativeWorldFrame(message_in, message_name)) return;
+#endif
             if (message_name == "init")
             {
                 // event callbacks from Dullahan
@@ -785,6 +967,9 @@ void MediaPluginCEF::receiveMessage(const char* message_string)
             }
             else if (message_name == "size_change")
             {
+#if LL_WINDOWS
+                invalidateNativeWorldFrame();
+#endif
                 std::string name = message_in.getValue("name");
                 S32 width = message_in.getValueS32("width");
                 S32 height = message_in.getValueS32("height");
@@ -823,6 +1008,9 @@ void MediaPluginCEF::receiveMessage(const char* message_string)
             }
             else if (message_name == "load_uri")
             {
+#if LL_WINDOWS
+                invalidateNativeWorldFrame();
+#endif
                 std::string uri = message_in.getValue("uri");
                 mCEFLib->navigate(uri);
             }

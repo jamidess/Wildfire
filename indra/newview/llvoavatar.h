@@ -84,6 +84,9 @@ extern U32 gFrameCount;
 // LLVOAvatar
 //
 //~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+struct FiredodoSkinPaletteRequests;
+struct FiredodoSkinPalettePacks;
+
 class LLVOAvatar :
     public LLAvatarAppearance,
     public LLViewerObject,
@@ -138,6 +141,22 @@ public:
     /*virtual*/ bool            updateLOD();
     bool                        updateJointLODs();
     void                        updateLODRiggedAttachments(void);
+    void                        resumeD3D12Avatar3D(F32 cameraDistance, bool prioritizeRebuild);
+    void                        noteD3D12Near3D() { mD3D12Near3DFrame = gFrameCount; mWasD3D12Near3D = true; }
+    bool                        isD3D12Near3D() const { return gFrameCount - mD3D12Near3DFrame <= 1u; }
+    // <FS:Firedodo> Round 29: viewer frames since the avatar was last near 3D (the generator source
+    // LOD dwell), and since an attachment of it changed its creator LOD in calcLOD (a reason of a
+    // 3D part dropout); 0xffffffff when that never happened.
+    U32                         framesSinceD3D12Near3D() const
+    {
+        return mWasD3D12Near3D ? gFrameCount - mD3D12Near3DFrame : 0xffffffffu;
+    }
+    void                        noteD3D12AttachmentLodChange() { mD3D12AttachmentLodChangeFrame = gFrameCount; mHasD3D12AttachmentLodChange = true; }
+    U32                         framesSinceD3D12AttachmentLodChange() const
+    {
+        return mHasD3D12AttachmentLodChange ? gFrameCount - mD3D12AttachmentLodChangeFrame : 0xffffffffu;
+    }
+    // </FS:Firedodo>
     void                        setCorrectedPixelArea(F32 area);
     /*virtual*/ bool            isActive() const; // Whether this object needs to do an idleUpdate.
     S32Bytes                    totalTextureMemForUUIDS(std::set<LLUUID>& ids);
@@ -422,6 +441,7 @@ public:
     bool            isFullyTextured() const;
     bool            hasGray() const;
     S32             getRezzedStatus() const; // 0 = cloud, 1 = gray, 2 = textured, 3 = waiting for attachments, 4 = full.
+    bool            hasRezzedAppearance(bool require_textures) const;
     void            updateRezzedStatusTimers(S32 status);
     S32             getNumBakes() const;//<FS:Beq/> BOM bake limits
     // U8               getNumTEs() const override;//<FS:Beq/> BOM bake limits
@@ -591,6 +611,12 @@ private:
     F32         mLastSkinTime; //value of gFrameTimeSeconds at last skin update
 
     S32         mUpdatePeriod;
+    U32         mD3D12Near3DFrame = gFrameCount - 2u;
+    bool        mWasD3D12Near3D = false; // <FS:Firedodo> Round 29
+    U32         mD3D12AttachmentLodChangeFrame = 0u; // <FS:Firedodo> Round 29
+    bool        mHasD3D12AttachmentLodChange = false; // <FS:Firedodo> Round 29
+    U32         mD3D12NearPromotionFrame = gFrameCount - 2u;
+    static U32  sD3D12NearPromotionFrame;
     S32         mNumInitFaces; //number of faces generated when creating the avatar drawable, does not inculde splitted faces due to long vertex buffer.
 
     // profile handle
@@ -748,6 +774,10 @@ public:
     bool        needsImpostorUpdate() const;
     const LLVector3& getImpostorOffset() const;
     const LLVector2& getImpostorDim() const;
+    // CPU-only agent-space bound of the drawn morphed system-hair LOD, using
+    // the actual source view and shared cloth inputs. Does not change pose.
+    bool getNativeImpostorHairBounds(const LLMatrix4& sourceModelView, LLVector3& minimum,
+        LLVector3& maximum, U32& vertices, const char** diagnostic=nullptr);
     void        getImpostorValues(LLVector4a* extents, LLVector3& angle, F32& distance) const;
     void        cacheImpostorValues();
     void        setImpostorDim(const LLVector2& dim);
@@ -947,12 +977,16 @@ public:
             mFrame(gFrameCount - 1)
         {
         }
+
+    private:
+        friend class LLVOAvatar;
+        bool mGLMpReady = false;
     };
 
-    // Accessor for Matrix Palette Cache
-    // Will do a map lookup for the entry associated with the given MeshSkinInfo
-    // Will update said entry if it hasn't been updated yet this frame
+    // Both accessors share the same pose history and canonical matrix cache.
+    // Legacy shaders and captures also need the packed 3-by-4 layout.
     const MatrixPaletteCache& updateSkinInfoMatrixPalette(const LLMeshSkinInfo* skinInfo);
+    const LLMeshSkinInfo::matrix_list_t& updateSkinInfoCanonicalMatrixPalette(const LLMeshSkinInfo* skinInfo);
 
     // Map of LLMeshSkinInfo::mHash to MatrixPaletteCache
     typedef std::unordered_map<U64, MatrixPaletteCache> matrix_palette_cache_t;
@@ -962,6 +996,10 @@ protected:
     void            releaseMeshData();
     virtual void restoreMeshData();
 private:
+    MatrixPaletteCache& refreshSkinInfoMatrixPalette(const LLMeshSkinInfo* skinInfo,
+        FiredodoSkinPaletteRequests* requests);
+    static void packSkinInfoMatrixPalette(MatrixPaletteCache& entry, FiredodoSkinPalettePacks* packs);
+
     virtual void    dirtyMesh(S32 priority); // Dirty the avatar mesh, with priority
     LLViewerJoint*  getViewerJoint(S32 idx);
     S32             mDirtyMesh; // 0 -- not dirty, 1 -- morphed, 2 -- LOD

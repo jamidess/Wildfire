@@ -34,6 +34,9 @@
 class LLFace;
 class LLColor4;
 class LLGLSLShader;
+struct FiredodoHudGltfInputs;
+struct FiredodoHudAlphaInput;
+struct FiredodoHudGltfHighlightProof;
 
 class LLDrawPoolAlpha final: public LLRenderPass
 {
@@ -56,21 +59,28 @@ public:
 
     /*virtual*/ S32 getNumPostDeferredPasses();
     /*virtual*/ void renderPostDeferred(S32 pass);
+    void renderPostDeferred(S32 pass, const FiredodoHudGltfInputs* hudGltfGeometry,
+                            FiredodoHudGltfHighlightProof* highlightProof,
+                            const FiredodoHudAlphaInput* hudAlpha);
     /*virtual*/ S32  getNumPasses() { return 1; }
 
-    void forwardRender(bool write_depth = false);
     /*virtual*/ void prerender();
 
-    void renderDebugAlpha();
-
     void renderGroupAlpha(LLSpatialGroup* group, U32 type, U32 mask, bool texture = true);
-    void renderAlpha(U32 mask, bool depth_only = false, bool rigged = false);
+    void renderAlpha(U32 mask, bool depth_only = false, bool rigged = false,
+                     const FiredodoHudAlphaInput* hudAlpha = nullptr);
     void renderAlphaHighlight();
 
     static bool sShowDebugAlpha;
     static bool sShowDebugAlphaRigged;
 
 private:
+    void forwardRender(bool rigged, const FiredodoHudGltfInputs* hudGltfGeometry = nullptr,
+                       FiredodoHudGltfHighlightProof* highlightProof = nullptr,
+                       const FiredodoHudAlphaInput* hudAlpha = nullptr);
+    void renderDebugAlpha(const FiredodoHudGltfInputs* hudGltfGeometry,
+                          FiredodoHudGltfHighlightProof* highlightProof);
+
     LLGLSLShader* target_shader;
 
     // setup by beginFooPass, [0] is static variant, [1] is rigged variant

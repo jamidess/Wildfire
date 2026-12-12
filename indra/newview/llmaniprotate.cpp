@@ -81,6 +81,7 @@ const F32 SELECTED_MANIPULATOR_SCALE = 1.05f;
 const F32 MANIPULATOR_SCALE_HALF_LIFE = 0.07f;
 
 extern void handle_reset_rotation(void*);  // in LLViewerWindow
+extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
 
 LLManipRotate::LLManipRotate( LLToolComposite* composite )
 :   LLManip( std::string("Rotate"), composite ),
@@ -110,6 +111,112 @@ void LLManipRotate::handleSelect()
         gFloaterTools->setStatusText("rotate");
     }
     LLManip::handleSelect();
+}
+
+LLManipRotate::NativeRotateHandleVertices LLManipRotate::collectNativeRotateHandles(const LLRect& viewport)
+{
+    NativeRotateHandleVertices vertices;
+    if (!mObjectSelection || mObjectSelection->getSelectType() == SELECT_TYPE_HUD ||
+        !mObjectSelection->getFirstMoveableObject(true) ||
+        viewport.getWidth() <= 0 || viewport.getHeight() <= 0 ||
+        !updateVisiblity() || !std::isfinite(mRadiusMeters) || mRadiusMeters <= 0.f)
+    {
+        return vertices;
+    }
+
+    const auto* camera = LLViewerCamera::getInstance();
+    LLMatrix4 transform = camera->getModelview();
+    transform *= camera->getProjection();
+    const LLVector3 center = gAgent.getPosAgentFromGlobal(mRotationCenter);
+    LLVector3 grid_origin;
+    LLVector3 grid_scale;
+    LLQuaternion grid_rotation;
+    LLSelectMgr::getInstance()->getGrid(grid_origin, grid_rotation, grid_scale);
+    const std::array<LLVector3, 3> axes{LLVector3::x_axis * grid_rotation,
+        LLVector3::y_axis * grid_rotation, LLVector3::z_axis * grid_rotation};
+
+    static const auto circle = [] {
+        std::array<LLVector2, CIRCLE_STEPS> samples;
+        for (S32 i = 0; i < CIRCLE_STEPS; ++i)
+        {
+            const F32 angle = F_TWO_PI * static_cast<F32>(i) / static_cast<F32>(CIRCLE_STEPS);
+            samples[i].setVec(std::cos(angle), std::sin(angle));
+        }
+        return samples;
+    }();
+
+    const F32 scale = LLUI::getScaleFactor().mV[VX];
+    const auto ring = [&](const LLVector3& u, const LLVector3& v, F32 radius, F32 halfWidth,
+                          const LLColor4& frontColor, const LLColor4& backColor, const LLColor4* fill) {
+        std::array<LLVector2, CIRCLE_STEPS> screen;
+        std::array<bool, CIRCLE_STEPS> projected;
+        std::array<F32, CIRCLE_STEPS> facing;
+        LLVector2 screenCenter;
+        const bool drawFill = fill && firedodoProjectEditPoint(transform, viewport, center, screenCenter);
+        for (S32 i = 0; i < CIRCLE_STEPS; ++i)
+        {
+            const LLVector3 direction = u * circle[i].mV[VX] + v * circle[i].mV[VY];
+            facing[i] = direction * mCenterToCamNorm;
+            projected[i] = firedodoProjectEditPoint(transform, viewport, center + direction * radius, screen[i]);
+        }
+        for (S32 i = 0; i < CIRCLE_STEPS; ++i)
+        {
+            const S32 next = (i + 1) % CIRCLE_STEPS;
+            if (!projected[i] || !projected[next]) continue;
+            if (drawFill)
+            {
+                vertices.triangle(screenCenter, screen[i], screen[next], *fill);
+            }
+            else
+            {
+                const auto& color = facing[i] + facing[next] >= 0.f ? frontColor : backColor;
+                vertices.stroke(screen[i], screen[next], halfWidth, color);
+            }
+        }
+    };
+
+    if (mManipPart == LL_NO_PART || mManipPart == LL_ROT_ROLL || mManipPart == LL_ROT_GENERAL)
+    {
+        LLVector3 view_u = camera->getUpAxis() % mCenterToCamNorm;
+        if (view_u.normVec() <= .001f) view_u = camera->getLeftAxis();
+        const LLVector3 view_v = mCenterToCamNorm % view_u;
+        const bool rollActive = mHighlightedPart == LL_ROT_ROLL || mManipPart == LL_ROT_ROLL;
+        const LLColor4 roll(.7f, .7f, .7f, rollActive ? .95f : .6f);
+        const LLColor4 fill(.7f, .7f, .7f, mHighlightedPart == LL_ROT_GENERAL ? .27f : .15f);
+        if (mManipPart != LL_ROT_ROLL)
+        {
+            ring(view_u, view_v, mRadiusMeters, 0.f, fill, fill, &fill);
+        }
+        // The outer ring lies on the plane and radius used by the roll hit test.
+        const F32 rollRadius = mRadiusMeters * (1.f + 2.f * WIDTH_PIXELS / RADIUS_PIXELS);
+        ring(view_u, view_v, rollRadius, (rollActive ? 2.f : 1.2f) * scale, roll, roll, nullptr);
+    }
+
+    for (S32 axis = 0; axis < 3; ++axis)
+    {
+        const auto part = static_cast<EManipPart>(LL_ROT_X + axis);
+        if (mManipPart != LL_NO_PART && mManipPart != part) continue;
+        const bool active = mManipPart == part || mHighlightedPart == part;
+        ring(axes[(axis + 1) % 3], axes[(axis + 2) % 3], mRadiusMeters, (active ? 2.f : 1.25f) * scale,
+             getUserEditColor(axis, active ? 1.f : .8f), getUserEditColor(axis, active ? .5f : .35f), nullptr);
+
+        if (mManipPart == part)
+        {
+            LLVector2 pivot;
+            if (!firedodoProjectEditPoint(transform, viewport, center, pivot)) continue;
+            for (const auto& mouse : {mMouseDown, mMouseCur})
+            {
+                LLVector3 direction = mouse - (mouse * axes[axis]) * axes[axis];
+                if (!direction.isFinite() || direction.normVec() <= .001f) continue;
+                LLVector2 end;
+                if (firedodoProjectEditPoint(transform, viewport, center + direction * mRadiusMeters, end))
+                {
+                    vertices.stroke(pivot, end, scale, getUserEditColor(axis));
+                }
+            }
+        }
+    }
+    return vertices;
 }
 
 void LLManipRotate::render()
@@ -416,6 +523,7 @@ bool LLManipRotate::handleMouseDownOnPart( S32 x, S32 y, MASK mask )
 
     highlightManipulators(x, y);
     S32 hit_part = mHighlightedPart;
+    if (hit_part == LL_NO_PART) return false;
     // we just started a drag, so save initial object positions
     LLSelectMgr::getInstance()->saveSelectedObjectTransform(SELECT_ACTION_TYPE_ROTATE);
 
@@ -1249,7 +1357,24 @@ bool LLManipRotate::updateVisiblity()
     }
     else
     {
-        visible = LLViewerCamera::getInstance()->projectPosAgentToScreen(center, mCenterScreen );
+        const auto* camera = LLViewerCamera::getInstance();
+        const bool nativeCutover = firedodoIsNativeD3D12FullCutoverActive();
+        if (nativeCutover)
+        {
+            const LLRect viewport = gViewerWindow->getWorldViewRectScaled();
+            LLVector2 screen;
+            LLMatrix4 transform = camera->getModelview();
+            transform *= camera->getProjection();
+            visible = viewport.getWidth() > 0 && viewport.getHeight() > 0 &&
+                firedodoProjectEditPoint(transform, viewport, center, screen) &&
+                screen.mV[VX] >= viewport.mLeft && screen.mV[VX] <= viewport.mRight &&
+                screen.mV[VY] >= viewport.mBottom && screen.mV[VY] <= viewport.mTop;
+            if (visible) mCenterScreen.set(lltrunc(screen.mV[VX]), lltrunc(screen.mV[VY]));
+        }
+        else
+        {
+            visible = camera->projectPosAgentToScreen(center, mCenterScreen);
+        }
         if( visible )
         {
             mCenterToCam = gAgentCamera.getCameraPositionAgent() - center;
@@ -1280,6 +1405,7 @@ bool LLManipRotate::updateVisiblity()
                 mRadiusMeters *= getUserEditHandleScaling();
                 // </FS:AR> [FIRE-36909]
 
+                if (nativeCutover && (!std::isfinite(mRadiusMeters) || mRadiusMeters <= 0.f)) return false;
                 mCenterToProfilePlaneMag = mRadiusMeters * mRadiusMeters / mCenterToCamMag;
                 mCenterToProfilePlane = -mCenterToProfilePlaneMag * mCenterToCamNorm;
             }
@@ -1798,6 +1924,8 @@ void LLManipRotate::highlightManipulators( S32 x, S32 y )
 {
     mHighlightedPart = LL_NO_PART;
 
+    if (!mObjectSelection) return;
+
     //LLBBox bbox = LLSelectMgr::getInstance()->getBBoxOfSelection();
     LLViewerObject *first_object = mObjectSelection->getFirstMoveableObject(true);
 
@@ -1805,6 +1933,9 @@ void LLManipRotate::highlightManipulators( S32 x, S32 y )
     {
         return;
     }
+
+    if (mObjectSelection->getSelectType() != SELECT_TYPE_HUD && firedodoIsNativeD3D12FullCutoverActive() &&
+        !updateVisiblity()) return;
 
     LLVector3 rotation_center = gAgent.getPosAgentFromGlobal(mRotationCenter);
     LLVector3 mouse_dir_x;

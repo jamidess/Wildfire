@@ -216,6 +216,9 @@ public:
                     mErrorPageURL,
                     mTarget;
         viewer_media_t mMediaSource;
+#if LL_WINDOWS
+        LLPluginClassMedia* mLoginMediaRefreshPending = nullptr;
+#endif
         S32 mTextureWidth,
             mTextureHeight;
 

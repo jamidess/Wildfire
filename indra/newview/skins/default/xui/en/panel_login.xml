@@ -24,9 +24,9 @@
    name="main_stack"
    border_size="0"
    animate="false"
-   top="0"
+   top="18"
    left="0"
-   height="768"
+   height="750"
    width="1024">
     <layout_panel
      auto_resize="true"
@@ -393,4 +393,13 @@
      width="1">
     </layout_panel>
   </layout_stack>
+  <text
+   follows="left|right|top"
+   font="SansSerifSmall"
+   height="18"
+   layout="topleft"
+   left="12"
+   name="firedodo_identity"
+   top="0"
+   width="1000" />
 </panel>

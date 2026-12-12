@@ -1,0 +1,62 @@
+#include "../firedodo_startup_render_gate.h"
+
+#include <chrono>
+#include <cstdint>
+#include <iostream>
+#include <stdexcept>
+
+struct FakeClock
+{
+    using duration = std::chrono::nanoseconds;
+    using time_point = std::chrono::time_point<FakeClock, duration>;
+};
+
+static void require(bool condition, const char* message)
+{
+    if (!condition) throw std::runtime_error(message);
+}
+
+int main()
+{
+    try
+    {
+        using Gate = firedodo_startup::RenderGate<FakeClock>;
+        using Time = FakeClock::time_point;
+        using Nanoseconds = FakeClock::duration;
+        Gate gate;
+        require(gate.shouldRender(Time{}), "First visible startup frame must render immediately.");
+        require(!gate.shouldRender(Time{}), "Repeated progress updates cannot present again at the same time.");
+        require(!gate.shouldRender(Time(Nanoseconds(16666666))), "Fractional frame period cannot round below 60 Hz.");
+        require(gate.shouldRender(Time(Nanoseconds(16666667))), "A frame is due at the first safe boundary.");
+
+        gate.reset();
+        unsigned rendered = 0;
+        std::int64_t previous = -1;
+        for (std::int64_t nanoseconds = 0; nanoseconds < 1000000000; nanoseconds += 10000)
+        {
+            if (gate.shouldRender(Time(Nanoseconds(nanoseconds))))
+            {
+                require(previous < 0 || nanoseconds - previous >= 16666667,
+                    "Dense startup requests must never shorten the minimum presentation interval.");
+                previous = nanoseconds;
+                ++rendered;
+            }
+        }
+        require(rendered == 60, "100,000 startup requests in one second must produce exactly 60 images.");
+
+        const Time resumed(Nanoseconds(60000000000));
+        require(gate.shouldRender(resumed), "A long graphics stall must not defer the first resumed frame.");
+        for (unsigned i = 0; i < 100; ++i)
+            require(!gate.shouldRender(resumed), "Resuming after a stall must not enqueue a catch-up burst.");
+        gate.reset();
+        require(gate.shouldRender(resumed), "Restoring a hidden window or starting a new login presents immediately.");
+
+        std::cout << "StartupRenderGate PASS: immediate first frame, safe 60 Hz boundary, dense progress requests, stall recovery, reset.\n";
+        return 0;
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << "StartupRenderGate FAIL: " << error.what() << "\n";
+        return 1;
+    }
+}

@@ -94,11 +94,34 @@ void LLVolumeImplFlexible::updateClass()
 {
     LL_PROFILE_ZONE_SCOPED;
 
+    extern bool gHeadlessClient;
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    extern bool firedodoIsAvatarD3D12Suppressed3D(const LLUUID& avatarId) noexcept;
+    extern bool firedodoIsAvatarD3D12SettledAnimatedProxy(const LLUUID& avatarId) noexcept;
+    const bool throttleSuppressedFlex = !gHeadlessClient && firedodoIsNativeD3D12ZeroGlModeActive();
+    const U32 flexFrameNum = LLFrameTimer::getFrameCount();
+
     U64 virtual_frame_num = (U64)(LLTimer::getElapsedSeconds() / SEC_PER_FLEXI_FRAME);
     for (std::vector<LLVolumeImplFlexible*>::iterator iter = sInstanceList.begin();
             iter != sInstanceList.end();
             ++iter)
     {
+        if (throttleSuppressedFlex && (*iter)->mVO != nullptr)
+        {
+            LLViewerObject* vo = (*iter)->mVO;
+            if (vo->isAttachment() && !vo->isHUDAttachment() &&
+                (((flexFrameNum + static_cast<U32>(vo->getLocalID())) & 15u) != 0u))
+            {
+                LLVOAvatar* attAv = vo->getAvatar();
+                if (attAv && !attAv->isSelf() &&
+                    (firedodoIsAvatarD3D12Suppressed3D(attAv->getID()) ||
+                     firedodoIsAvatarD3D12SettledAnimatedProxy(attAv->getID()) ||
+                     (!attAv->isControlAvatar() && !attAv->isFullyLoaded())))
+                {
+                    continue;
+                }
+            }
+        }
         // Note: by now update period might have changed
         if ((*iter)->mRenderRes == -1
             || (*iter)->mLastFrameNum + (*iter)->mLastUpdatePeriod <= virtual_frame_num

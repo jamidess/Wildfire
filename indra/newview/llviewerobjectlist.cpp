@@ -28,6 +28,8 @@
 
 #include "llviewerobjectlist.h"
 
+#include <chrono>
+
 #include "message.h"
 #include "llfasttimer.h"
 #include "llrender.h"
@@ -87,8 +89,11 @@
 #include "llstartup.h"
 
 #include <algorithm>
+#include <atomic>
 #include <iterator>
 #include <tuple> // <FS:Beq/> FIRE-30694 DeadObject Spamming cleanup
+#include <unordered_map>
+#include <utility>
 #include "fsassetblacklist.h"
 #include "fsfloaterimport.h"
 #include "fscommon.h"
@@ -96,6 +101,108 @@
 
 #include "fsareasearch.h" // <FS:Cron> Added to provide the ability to update the impact costs in area search. </FS:Cron>
 #include "llavataractions.h"
+#include "firedodo_render_bridge.h"
+#include "firedodo_d3d12_cutover_internal.h"
+#include "firedodo_d3d12_avatar_body_diag_internal.h"
+#include "firedodo_eep_sky_textures.h"
+#include "firedodo_manual_probe_index.h"
+
+#include <cstdlib>
+#include <cstring>
+#include <tuple>
+#include <vector>
+
+extern bool firedodoIsInParallelAnimWorkerScope() noexcept;
+extern void firedodoSetParallelAnimWorkerScope(bool active) noexcept;
+extern void firedodoTakeDeferredVisualParamWeights(
+    std::vector<std::tuple<LLCharacter*, const char*, F32>>& outWeights);
+extern void firedodoTakeDeferredVisualParamCharacters(
+    std::vector<LLCharacter*>& outCharacters);
+
+extern bool firedodoAvatarIdlePrePass(
+    LLVOAvatar* avatar,
+    LLAgent& agent,
+    F64 time,
+    U32& outWorkFlags,
+    F32& outCachedMinDistSq,
+    S32& outCachedAttCount);
+extern void firedodoAvatarAnimWorkerPass(LLVOAvatar* avatar, LLAgent& agent, U32 workFlags);
+extern void firedodoAvatarIdlePostPass(
+    LLVOAvatar* avatar,
+    LLAgent& agent,
+    U32 workFlags,
+    F32 cachedMinDistSq,
+    S32 cachedAttCount);
+
+namespace
+{
+bool isFiredodoParallelAvatarAnimEnabled() noexcept
+{
+    static const S32 sEnvOverride = []() noexcept -> S32 {
+#ifdef _WIN32
+        char* buf = nullptr;
+        std::size_t len = 0u;
+        if (_dupenv_s(&buf, &len, "FIREDODO_D3D12_PARALLEL_AVATAR_ANIM") == 0 && buf != nullptr)
+        {
+            const bool off = (buf[0] == '0' && buf[1] == '\0') ||
+                             (_stricmp(buf, "false") == 0) ||
+                             (_stricmp(buf, "off") == 0);
+            const bool on = (buf[0] == '1' && buf[1] == '\0') ||
+                            (_stricmp(buf, "true") == 0) ||
+                            (_stricmp(buf, "on") == 0);
+            std::free(buf);
+            if (off) return 0;
+            if (on) return 1;
+        }
+        return -1;
+#else
+        if (const char* env = std::getenv("FIREDODO_D3D12_PARALLEL_AVATAR_ANIM"))
+        {
+            if (std::strcmp(env, "0") == 0) return 0;
+            if (std::strcmp(env, "1") == 0) return 1;
+        }
+        return -1;
+#endif
+    }();
+    if (sEnvOverride >= 0)
+    {
+        return sEnvOverride != 0;
+    }
+    return !gSavedSettings.controlExists("RenderD3D12ParallelAvatarAnim") ||
+           gSavedSettings.getBOOL("RenderD3D12ParallelAvatarAnim");
+}
+
+struct FiredodoParallelAnimTask
+{
+    LLVOAvatar* avatar = nullptr;
+    U32 workFlags = 0u;
+    F32 cachedMinDistSq = -1.0f;
+    S32 cachedAttCount = -1;
+};
+
+struct FiredodoParallelAnimWorkerScopeGuard
+{
+    explicit FiredodoParallelAnimWorkerScopeGuard(bool active) noexcept
+        : mActive(active)
+    {
+        if (mActive)
+        {
+            firedodoSetParallelAnimWorkerScope(true);
+        }
+    }
+    ~FiredodoParallelAnimWorkerScopeGuard() noexcept
+    {
+        if (mActive)
+        {
+            firedodoSetParallelAnimWorkerScope(false);
+        }
+    }
+    FiredodoParallelAnimWorkerScopeGuard(const FiredodoParallelAnimWorkerScopeGuard&) = delete;
+    FiredodoParallelAnimWorkerScopeGuard& operator=(const FiredodoParallelAnimWorkerScopeGuard&) = delete;
+
+    bool mActive = false;
+};
+} // namespace
 
 extern F32 gMinObjectDistance;
 extern bool gAnimateTextures;
@@ -103,6 +210,81 @@ extern bool gAnimateTextures;
 #define MAX_CONCURRENT_PHYSICS_REQUESTS 256
 
 void dialog_refresh_all();
+
+namespace
+{
+bool isManualReflectionProbeCandidate(const LLViewerObject* objectp)
+{
+    return objectp && !objectp->isDead() &&
+        (objectp->mReflectionProbe.notNull() || objectp->isReflectionProbe());
+}
+
+class ManualProbeIndex
+{
+public:
+    firedodo_manual_probe::SlotMap slots;
+
+    bool contains(const LLViewerObject* objectp) const
+    {
+        return mByObject.find(objectp) != mByObject.end();
+    }
+
+    void add(S32 slot, LLViewerObject* objectp)
+    {
+        const auto entry = slots.emplace(slot, objectp);
+        llassert_always(entry.second);
+        try
+        {
+            const auto reverse = mByObject.emplace(objectp, entry.first);
+            llassert_always(reverse.second);
+        }
+        catch (...)
+        {
+            slots.erase(entry.first);
+            throw;
+        }
+    }
+
+    void remove(const LLViewerObject* objectp)
+    {
+        const auto found = mByObject.find(objectp);
+        if (found != mByObject.end())
+        {
+            slots.erase(found->second);
+            mByObject.erase(found);
+        }
+    }
+
+    void move(S32 slot, LLViewerObject* objectp)
+    {
+        const auto found = mByObject.find(objectp);
+        if (found != mByObject.end() && found->second->first != slot)
+        {
+            auto entry = slots.extract(found->second);
+            entry.key() = slot;
+            const auto result = slots.insert(std::move(entry));
+            llassert_always(result.inserted);
+            found->second = result.position;
+        }
+    }
+
+    void clear()
+    {
+        mByObject.clear();
+        slots.clear();
+    }
+
+private:
+    std::unordered_map<const LLViewerObject*, firedodo_manual_probe::SlotMap::iterator> mByObject;
+};
+
+ManualProbeIndex sManualProbeIndex;
+}
+
+const firedodo_manual_probe::SlotMap& firedodo_manual_probe::currentSlots() noexcept
+{
+    return sManualProbeIndex.slots;
+}
 
 // Global lists of objects - should go away soon.
 LLViewerObjectList gObjectList;
@@ -137,6 +319,7 @@ void LLViewerObjectList::destroy()
     resetObjectBeacons();
     mActiveObjects.clear();
     mDeadObjects.clear();
+    mDeadCleanupQueue.clear();
     mMapObjects.clear();
     mUUIDObjectMap.clear();
 }
@@ -438,7 +621,10 @@ LLViewerObject* LLViewerObjectList::processObjectUpdateFromCache(LLVOCacheEntry*
         objectp->setLastUpdateType(OUT_FULL_COMPRESSED); //newly cached
         objectp->setLastUpdateCached(true);
     }
-    LLVOAvatar::cullAvatarsByPixelArea();
+    if (!FiredodoRenderBridge::getInstance().isD3D12SwapChainActive())
+    {
+        LLVOAvatar::cullAvatarsByPixelArea();
+    }
 
     return objectp;
 }
@@ -753,7 +939,10 @@ void LLViewerObjectList::processObjectUpdate(LLMessageSystem *mesgsys,
         objectp->setLastUpdateType(update_type);
     }
 
-    LLVOAvatar::cullAvatarsByPixelArea();
+    if (!FiredodoRenderBridge::getInstance().isD3D12SwapChainActive())
+    {
+        LLVOAvatar::cullAvatarsByPixelArea();
+    }
 }
 
 void LLViewerObjectList::processCompressedObjectUpdate(LLMessageSystem *mesgsys,
@@ -931,6 +1120,9 @@ void LLViewerObjectList::setAllObjectPBRDefaultTextures(const LLUUID& override_i
 
 void LLViewerObjectList::updateApparentAngles(LLAgent &agent)
 {
+    // The environment does not need an LLVOSky object to take part in the priority cycle.
+    if (mCurBin == 0) firedodoAddActiveEepSkyTextureStats();
+
     S32 i;
     LLViewerObject *objectp;
 
@@ -948,11 +1140,46 @@ void LLViewerObjectList::updateApparentAngles(LLAgent &agent)
     }
 
     // Iterate through some of the objects and lazy update their texture priorities
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    extern bool firedodoIsAvatarD3D12Suppressed3D(const LLUUID& avatarId) noexcept;
+    extern bool firedodoIsAvatarD3D12SettledAnimatedProxy(const LLUUID& avatarId) noexcept;
+    const bool skipSuppressedAttAngles = !gHeadlessClient && firedodoIsNativeD3D12ZeroGlModeActive();
+    const U32 angleFrameNum = skipSuppressedAttAngles ? static_cast<U32>(LLFrameTimer::getFrameCount()) : 0u;
+    const LLVector3 angleCamOrigin = skipSuppressedAttAngles ? LLViewerCamera::getInstance()->getOrigin() : LLVector3::zero;
+    const LLVector3 angleSelfPos = skipSuppressedAttAngles
+        ? (isAgentAvatarValid() ? gAgentAvatarp->getRenderPosition() : gAgent.getPositionAgent())
+        : LLVector3::zero;
     for (i = mCurLazyUpdateIndex; i < max_value; i++)
     {
         objectp = mObjects[i];
         if (!objectp->isDead())
         {
+            if (skipSuppressedAttAngles &&
+                objectp->isAttachment() &&
+                !objectp->isHUDAttachment())
+            {
+                LLVOAvatar* attAv = objectp->getAvatar();
+                if (attAv && !attAv->isSelf())
+                {
+                    if ((attAv->isFullyLoaded() || attAv->isControlAvatar()) &&
+                        (firedodoIsAvatarD3D12Suppressed3D(attAv->getID()) ||
+                         firedodoIsAvatarD3D12SettledAnimatedProxy(attAv->getID())))
+                    {
+                        continue;
+                    }
+                    if (!attAv->isFullyLoaded() && !attAv->isControlAvatar() && !attAv->isUIAvatar())
+                    {
+                        constexpr F32 kNearCloudRadiusSq = 20.0f * 20.0f;
+                        const LLVector3 avPos = attAv->getRenderPosition();
+                        if ((avPos - angleCamOrigin).lengthSquared() > kNearCloudRadiusSq &&
+                            (avPos - angleSelfPos).lengthSquared() > kNearCloudRadiusSq &&
+                            (((angleFrameNum + static_cast<U32>(attAv->getLocalID())) & 7u) != 0u))
+                        {
+                            continue;
+                        }
+                    }
+                }
+            }
             //  Update distance & gpw
             objectp->setPixelAreaAndAngle(agent); // Also sets the approx. pixel area
             objectp->updateTextures();  // Update the image levels of textures for this object.
@@ -1007,7 +1234,10 @@ void LLViewerObjectList::updateApparentAngles(LLAgent &agent)
     } func;
     LLSelectMgr::getInstance()->getSelection()->applyToRootObjects(&func);
 
-    LLVOAvatar::cullAvatarsByPixelArea();
+    if (!skipSuppressedAttAngles || ((angleFrameNum & 15u) == 0u))
+    {
+        LLVOAvatar::cullAvatarsByPixelArea();
+    }
 }
 
 void LLViewerObjectList::update(LLAgent &agent)
@@ -1134,22 +1364,332 @@ void LLViewerObjectList::update(LLAgent &agent)
     }
     else
     {
+        extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+        extern bool firedodoIsAvatarD3D12Suppressed3D(const LLUUID& avatarId) noexcept;
+        extern bool firedodoIsAvatarD3D12SettledAnimatedProxy(const LLUUID& avatarId) noexcept;
+        const bool throttleSuppressedAttIdle = !gHeadlessClient && firedodoIsNativeD3D12ZeroGlModeActive();
+        const U32 idleFrameNum = LLFrameTimer::getFrameCount();
+        const LLVector3 idleCamOrigin = throttleSuppressedAttIdle ? LLViewerCamera::getInstance()->getOrigin() : LLVector3::zero;
+        const LLVector3 idleSelfPos = throttleSuppressedAttIdle
+            ? (isAgentAvatarValid() ? gAgentAvatarp->getRenderPosition() : gAgent.getPositionAgent())
+            : LLVector3::zero;
+        const bool sampleObjUpd =
+            throttleSuppressedAttIdle &&
+            mNumAvatars > 0 &&
+            idleFrameNum > 300u &&
+            ((idleFrameNum & 3u) == 0u);
+        using ObjClock = std::chrono::steady_clock;
+        const ObjClock::time_point tObjUpd0 = sampleObjUpd ? ObjClock::now() : ObjClock::time_point{};
+        double frameAvMs = 0.0;
+        double frameAvPreMs = 0.0;
+        double frameAvParMs = 0.0;
+        double frameAvPostMs = 0.0;
+        double frameAvDirMs = 0.0;
+        U64 frameAvParTasks = 0u;
+        double frameVolMs = 0.0;
+        double frameOthMs = 0.0;
+        U64 frameAvCount = 0u;
+        U64 frameVolCount = 0u;
+        U64 frameVolSkipCount = 0u;
+        U64 frameOthCount = 0u;
+        const bool parallelAnimEnabled = isFiredodoParallelAvatarAnimEnabled();
+        static std::vector<FiredodoParallelAnimTask> sParallelAnimTasks;
+        sParallelAnimTasks.clear();
+        if (parallelAnimEnabled)
+        {
+            static constexpr F32 kPrewarmTimeConstants[] = {0.1f, 0.15f, 0.2f, 0.25f, 0.27f, 0.3f};
+            for (const F32 tc : kPrewarmTimeConstants)
+            {
+                (void)LLSmoothInterpolation::getInterpolant(tc, true);
+            }
+        }
         for (std::vector<LLViewerObject*>::iterator idle_iter = idle_list.begin();
             idle_iter != idle_end; idle_iter++)
         {
             objectp = *idle_iter;
             llassert(objectp->isActive());
+            const U8 objPCode = objectp->getPCode();
+            if (throttleSuppressedAttIdle &&
+                objPCode == LL_PCODE_VOLUME &&
+                objectp->isAttachment() &&
+                !objectp->isHUDAttachment())
+            {
+                LLVOAvatar* attAv = objectp->getAvatar();
+                if (attAv && !attAv->isSelf())
+                {
+                    if ((attAv->isFullyLoaded() || attAv->isControlAvatar()) &&
+                        (firedodoIsAvatarD3D12Suppressed3D(attAv->getID()) ||
+                         firedodoIsAvatarD3D12SettledAnimatedProxy(attAv->getID())))
+                    {
+                        const bool settledSuppressedAtt =
+                            !attAv->isSelected() &&
+                            !objectp->isSelected() &&
+                            !attAv->hasPendingAttachedMeshes();
+                        const U32 staggerMask = settledSuppressedAtt ? 15u : 7u;
+                        if (((idleFrameNum + static_cast<U32>(objectp->getLocalID())) & staggerMask) != 0u)
+                        {
+                            if (sampleObjUpd) ++frameVolSkipCount;
+                            continue;
+                        }
+                    }
+                    else if (!attAv->isUIAvatar() && !attAv->isDead() &&
+                             (((idleFrameNum + static_cast<U32>(objectp->getLocalID())) & 7u) != 0u))
+                    {
+                        const LLVector3 avPos = attAv->getRenderPosition();
+                        const F32 camDistSq = (avPos - idleCamOrigin).lengthSquared();
+                        const F32 selfDistSq = (avPos - idleSelfPos).lengthSquared();
+                        const F32 minDistSq = (camDistSq < selfDistSq) ? camDistSq : selfDistSq;
+                        const F32 gateRadiusSq = (!attAv->isFullyLoaded() && !attAv->isControlAvatar())
+                            ? (20.0f * 20.0f)
+                            : (24.0f * 24.0f);
+                        if (minDistSq > gateRadiusSq)
+                        {
+                            if (sampleObjUpd) ++frameVolSkipCount;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if (parallelAnimEnabled && objectp->isAvatar())
+            {
+                LLVOAvatar* av = dynamic_cast<LLVOAvatar*>(objectp);
+                if (av && !av->isSelf() && !av->isUIAvatar() && !av->isControlAvatar() && !av->isDead() && av->isBuilt())
+                {
+                    const ObjClock::time_point t0 = sampleObjUpd ? ObjClock::now() : ObjClock::time_point{};
+                    FiredodoParallelAnimTask task;
+                    task.avatar = av;
+                    if (firedodoAvatarIdlePrePass(
+                            av,
+                            agent,
+                            frame_time,
+                            task.workFlags,
+                            task.cachedMinDistSq,
+                            task.cachedAttCount))
+                    {
+                        sParallelAnimTasks.push_back(task);
+                    }
+                    if (sampleObjUpd)
+                    {
+                        const double preMs = std::chrono::duration<double, std::milli>(ObjClock::now() - t0).count();
+                        frameAvMs += preMs;
+                        frameAvPreMs += preMs;
+                        ++frameAvCount;
+                    }
+                    continue;
+                }
+            }
+            if (sampleObjUpd)
+            {
+                const ObjClock::time_point t0 = ObjClock::now();
                 objectp->idleUpdate(agent, frame_time);
+                const double dtMs = std::chrono::duration<double, std::milli>(ObjClock::now() - t0).count();
+                if (objectp->isAvatar())
+                {
+                    frameAvMs += dtMs;
+                    frameAvDirMs += dtMs;
+                    ++frameAvCount;
+                }
+                else if (objPCode == LL_PCODE_VOLUME)
+                {
+                    frameVolMs += dtMs;
+                    ++frameVolCount;
+                }
+                else
+                {
+                    frameOthMs += dtMs;
+                    ++frameOthCount;
+                }
+            }
+            else
+            {
+                objectp->idleUpdate(agent, frame_time);
+            }
+        }
+
+        if (!sParallelAnimTasks.empty())
+        {
+            const ObjClock::time_point tAnimParallel0 = sampleObjUpd ? ObjClock::now() : ObjClock::time_point{};
+            if (sampleObjUpd)
+            {
+                frameAvParTasks += static_cast<U64>(sParallelAnimTasks.size());
+            }
+            if (sParallelAnimTasks.size() >= 4u)
+            {
+                firedodo_d3d12_cutover::FiredodoD3D12MultiCorePool::instance().parallelFor(
+                    sParallelAnimTasks.size(),
+                    [&](std::size_t idx) {
+                        FiredodoParallelAnimWorkerScopeGuard workerGuard(true);
+                        const FiredodoParallelAnimTask& task = sParallelAnimTasks[idx];
+                        if (task.avatar && !task.avatar->isDead())
+                        {
+                            firedodoAvatarAnimWorkerPass(task.avatar, agent, task.workFlags);
+                        }
+                    });
+            }
+            else
+            {
+                for (const FiredodoParallelAnimTask& task : sParallelAnimTasks)
+                {
+                    if (task.avatar && !task.avatar->isDead())
+                    {
+                        firedodoAvatarAnimWorkerPass(task.avatar, agent, task.workFlags);
+                    }
+                }
+            }
+            const ObjClock::time_point tAnimPost0 = sampleObjUpd ? ObjClock::now() : ObjClock::time_point{};
+            if (sampleObjUpd)
+            {
+                frameAvParMs += std::chrono::duration<double, std::milli>(tAnimPost0 - tAnimParallel0).count();
+            }
+
+            static std::vector<std::tuple<LLCharacter*, const char*, F32>> sDeferredVisualParamWeights;
+            static std::vector<LLCharacter*> sDeferredVisualParamCharacters;
+            firedodoTakeDeferredVisualParamWeights(sDeferredVisualParamWeights);
+            for (const auto& entry : sDeferredVisualParamWeights)
+            {
+                if (LLCharacter* ch = std::get<0>(entry))
+                {
+                    ch->setVisualParamWeight(std::get<1>(entry), std::get<2>(entry));
+                }
+            }
+            sDeferredVisualParamWeights.clear();
+
+            firedodoTakeDeferredVisualParamCharacters(sDeferredVisualParamCharacters);
+            for (LLCharacter* ch : sDeferredVisualParamCharacters)
+            {
+                if (ch)
+                {
+                    ch->updateVisualParams();
+                }
+            }
+            sDeferredVisualParamCharacters.clear();
+
+            for (const FiredodoParallelAnimTask& task : sParallelAnimTasks)
+            {
+                if (task.avatar && !task.avatar->isDead())
+                {
+                    firedodoAvatarIdlePostPass(
+                        task.avatar,
+                        agent,
+                        task.workFlags,
+                        task.cachedMinDistSq,
+                        task.cachedAttCount);
+                }
+            }
+            sParallelAnimTasks.clear();
+            if (sampleObjUpd)
+            {
+                const ObjClock::time_point tAnimEnd = ObjClock::now();
+                frameAvPostMs += std::chrono::duration<double, std::milli>(tAnimEnd - tAnimPost0).count();
+                frameAvMs += std::chrono::duration<double, std::milli>(tAnimEnd - tAnimParallel0).count();
+            }
         }
 
         //update flexible objects
+        const ObjClock::time_point tFlex0 = sampleObjUpd ? ObjClock::now() : ObjClock::time_point{};
         LLVolumeImplFlexible::updateClass();
+        const ObjClock::time_point tAnim0 = sampleObjUpd ? ObjClock::now() : ObjClock::time_point{};
 
         //update animated textures
         if (gAnimateTextures)
         {
             LLViewerTextureAnim::updateClass();
         }
+        const ObjClock::time_point tTail0 = sampleObjUpd ? ObjClock::now() : ObjClock::time_point{};
+
+        fetchObjectCosts();
+        fetchPhysicsFlags();
+
+        // update max computed render cost
+        LLVOVolume::updateRenderComplexity();
+
+        // compute all sorts of time-based stats
+        // don't factor frames that were paused into the stats
+        if (! mWasPaused)
+        {
+            LLViewerStats::getInstance()->updateFrameStats(time_diff);
+        }
+
+        if (sampleObjUpd)
+        {
+            const ObjClock::time_point tObjUpdEnd = ObjClock::now();
+            static U32 sObjUpdSamples = 0u;
+            static double sObjTotMs = 0.0;
+            static double sObjAvMs = 0.0;
+            static double sObjAvPreMs = 0.0;
+            static double sObjAvParMs = 0.0;
+            static double sObjAvPostMs = 0.0;
+            static double sObjAvDirMs = 0.0;
+            static U64 sObjAvParTasks = 0u;
+            static double sObjVolMs = 0.0;
+            static double sObjOthMs = 0.0;
+            static double sObjFlexMs = 0.0;
+            static double sObjAnimMs = 0.0;
+            static double sObjTailMs = 0.0;
+            static U64 sObjAvCount = 0u;
+            static U64 sObjVolCount = 0u;
+            static U64 sObjVolSkipCount = 0u;
+            static U64 sObjOthCount = 0u;
+
+            ++sObjUpdSamples;
+            sObjTotMs += std::chrono::duration<double, std::milli>(tObjUpdEnd - tObjUpd0).count();
+            sObjAvMs += frameAvMs;
+            sObjAvPreMs += frameAvPreMs;
+            sObjAvParMs += frameAvParMs;
+            sObjAvPostMs += frameAvPostMs;
+            sObjAvDirMs += frameAvDirMs;
+            sObjAvParTasks += frameAvParTasks;
+            sObjVolMs += frameVolMs;
+            sObjOthMs += frameOthMs;
+            sObjFlexMs += std::chrono::duration<double, std::milli>(tAnim0 - tFlex0).count();
+            sObjAnimMs += std::chrono::duration<double, std::milli>(tTail0 - tAnim0).count();
+            sObjTailMs += std::chrono::duration<double, std::milli>(tObjUpdEnd - tTail0).count();
+            sObjAvCount += frameAvCount;
+            sObjVolCount += frameVolCount;
+            sObjVolSkipCount += frameVolSkipCount;
+            sObjOthCount += frameOthCount;
+
+            if (sObjUpdSamples >= 75u)
+            {
+                const double inv = 1.0 / static_cast<double>(sObjUpdSamples);
+                LL_INFOS("Firedodo")
+                    << "[D3D12ObjUpdPhases] samples=" << sObjUpdSamples
+                    << " tot=" << (sObjTotMs * inv)
+                    << " av=" << (sObjAvMs * inv) << " (n=" << (static_cast<double>(sObjAvCount) * inv)
+                    << " pre=" << (sObjAvPreMs * inv)
+                    << " par=" << (sObjAvParMs * inv)
+                    << " post=" << (sObjAvPostMs * inv)
+                    << " dir=" << (sObjAvDirMs * inv)
+                    << " parN=" << (static_cast<double>(sObjAvParTasks) * inv) << ")"
+                    << " vol=" << (sObjVolMs * inv) << " (n=" << (static_cast<double>(sObjVolCount) * inv)
+                    << " skip=" << (static_cast<double>(sObjVolSkipCount) * inv) << ")"
+                    << " oth=" << (sObjOthMs * inv) << " (n=" << (static_cast<double>(sObjOthCount) * inv) << ")"
+                    << " flex=" << (sObjFlexMs * inv)
+                    << " anim=" << (sObjAnimMs * inv)
+                    << " tail=" << (sObjTailMs * inv)
+                    << LL_ENDL;
+                sObjUpdSamples = 0u;
+                sObjTotMs = 0.0;
+                sObjAvMs = 0.0;
+                sObjAvPreMs = 0.0;
+                sObjAvParMs = 0.0;
+                sObjAvPostMs = 0.0;
+                sObjAvDirMs = 0.0;
+                sObjAvParTasks = 0u;
+                sObjVolMs = 0.0;
+                sObjOthMs = 0.0;
+                sObjFlexMs = 0.0;
+                sObjAnimMs = 0.0;
+                sObjTailMs = 0.0;
+                sObjAvCount = 0u;
+                sObjVolCount = 0u;
+                sObjVolSkipCount = 0u;
+                sObjOthCount = 0u;
+            }
+        }
+        sample(LLStatViewer::NUM_OBJECTS, mObjects.size());
+        sample(LLStatViewer::NUM_ACTIVE_OBJECTS, idle_count);
+        return;
     }
 
 
@@ -1542,25 +2082,28 @@ void LLViewerObjectList::clearDebugText()
 void LLViewerObjectList::cleanupReferences(LLViewerObject *objectp)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_NETWORK;
-    // <FS:Beq> FIRE-30694 DeadObject Spam - handle new_dead_object properly and closer to source
-    // bool new_dead_object = true;
-    if (mDeadObjects.find(objectp->mID) != mDeadObjects.end())
+    if (this == &gObjectList)
     {
-    // <FS:Beq> FIRE-30694 DeadObject Spam
-    // LL_INFOS() << "Object " << objectp->mID << " already on dead list!" << LL_ENDL;
-    //  new_dead_object = false;
-        LL_DEBUGS() << "Object " << objectp->mID << " already on dead list!" << LL_ENDL;
-    // </FS:Beq>
+        sManualProbeIndex.remove(objectp);
     }
-    // <FS:Beq> detect but still delete dupes
-    // else
+
+    if (!objectp->mQueuedForDeadCleanup)
     {
-    // <FS:Beq> FIRE-30694 DeadObject Spam
-    //  mDeadObjects.insert(objectp->mID);
-        mDeadObjects.insert( objectp->mID );
-        mNumDeadObjects++;
-        llassert( mNumDeadObjects == mDeadObjects.size() );
-    // </FS:Beq>
+        // <FS:Beq> FIRE-30694 DeadObject Spam - handle new_dead_object properly and closer to source
+        if (mDeadObjects.find(objectp->mID) != mDeadObjects.end())
+        {
+            LL_DEBUGS() << "Object " << objectp->mID << " already on dead list!" << LL_ENDL;
+        }
+        if (objectp->mObjectListIndex >= 0 &&
+            static_cast<std::size_t>(objectp->mObjectListIndex) < mObjects.size() &&
+            mObjects[static_cast<std::size_t>(objectp->mObjectListIndex)].get() == objectp)
+        {
+            objectp->mQueuedForDeadCleanup = true;
+            mDeadObjects.insert(objectp->mID);
+            mNumDeadObjects++;
+            mDeadCleanupQueue.push_back(objectp);
+            llassert(mNumDeadObjects == mDeadObjects.size());
+        }
     }
 
     // Cleanup any references we have to this object
@@ -1653,8 +2196,9 @@ void LLViewerObjectList::killAnimatedObjects()
 void LLViewerObjectList::killObjects(LLViewerRegion *regionp)
 {
     LL_PROFILE_ZONE_SCOPED;
+    const auto tStart = std::chrono::steady_clock::now();
+    S32 killed_count = 0;
     LLViewerObject *objectp;
-
 
     for (vobj_list_t::iterator iter = mObjects.begin(); iter != mObjects.end(); ++iter)
     {
@@ -1662,12 +2206,34 @@ void LLViewerObjectList::killObjects(LLViewerRegion *regionp)
 
         if (objectp->mRegionp == regionp)
         {
-            killObject(objectp);
+            if (killObject(objectp))
+            {
+                ++killed_count;
+            }
         }
     }
 
-    // Have to clean right away because the region is becoming invalid.
-    cleanDeadObjects(false);
+    const auto tAfterMark = std::chrono::steady_clock::now();
+    // markDead() already unlinked drawables/patches/region pointers (mRegionp = nullptr).
+    // Drain dead object destructors incrementally during live play so leaving a crowded
+    // region never stalls the main loop for multiple seconds; drain synchronously on exit.
+    cleanDeadObjects(!LLApp::isExiting());
+
+    const auto tEnd = std::chrono::steady_clock::now();
+    const double totalMs = std::chrono::duration<double, std::milli>(tEnd - tStart).count();
+    if (totalMs >= 250.0)
+    {
+        const double markMs = std::chrono::duration<double, std::milli>(tAfterMark - tStart).count();
+        const double cleanMs = std::chrono::duration<double, std::milli>(tEnd - tAfterMark).count();
+        LL_WARNS() << "[D3D12RegionTeardownSlow]"
+                   << " totalMs=" << totalMs
+                   << " markDeadMs=" << markMs
+                   << " cleanMs=" << cleanMs
+                   << " killed=" << killed_count
+                   << " deadRemaining=" << mNumDeadObjects
+                   << " totalObjects=" << mObjects.size()
+                   << LL_ENDL;
+    }
 }
 
 void LLViewerObjectList::killAllObjects()
@@ -1695,10 +2261,23 @@ void LLViewerObjectList::killAllObjects()
     gMeshRepo.unregisterAllMeshes();
 
     cleanDeadObjects(false);
+    mDeadCleanupQueue.clear();
 
+    if (this == &gObjectList)
+    {
+        sManualProbeIndex.clear();
+    }
     if(!mObjects.empty())
     {
         LL_WARNS() << "LLViewerObjectList::killAllObjects still has entries in mObjects: " << mObjects.size() << LL_ENDL;
+        for (auto& obj : mObjects)
+        {
+            if (obj)
+            {
+                obj->mObjectListIndex = -1;
+                obj->mQueuedForDeadCleanup = false;
+            }
+        }
         mObjects.clear();
     }
 }
@@ -1708,7 +2287,7 @@ void LLViewerObjectList::cleanDeadObjects(bool use_timer)
     // <FS:Beq/> FIRE-30694 DeadObject Spam
     llassert( mNumDeadObjects == mDeadObjects.size() );
 
-    if (!mNumDeadObjects)
+    if (!mNumDeadObjects && mDeadCleanupQueue.empty())
     {
         // No dead objects, don't need to scan object list.
         return;
@@ -1719,72 +2298,183 @@ void LLViewerObjectList::cleanDeadObjects(bool use_timer)
     // <FS:Beq/> FIRE-30694 DeadObject Spam
     S32 num_divergent = 0;
     S32 num_removed = 0;
-    LLViewerObject *objectp;
 
     // <FS:Ansariel> Use timer for cleaning up dead objects
-    static const F64 max_time = 0.01; // Let's try 10ms per frame
+    // Drain dead objects in O(1) per object via mDeadCleanupQueue + mObjectListIndex
+    // instead of re-scanning all live objects from mObjects.begin() every frame.
+    // Use 12 ms/frame during teleport UI, 2.0 ms/frame when backlog > 256 so LLVolume
+    // CPU memory is reclaimed promptly after leaving crowded regions without hitching,
+    // and 0.8 ms/frame in steady state.
+    const F64 max_time =
+        (gAgent.getTeleportState() != LLAgent::TELEPORT_NONE) ? 0.012 :
+        (mNumDeadObjects > 256 ? 0.0020 : 0.0008);
     LLTimer timer;
     // </FS:Ansariel>
 
-    vobj_list_t::reverse_iterator target = mObjects.rbegin();
+    const bool globalList = (this == &gObjectList);
 
-    vobj_list_t::iterator iter = mObjects.begin();
-    for ( ; iter != mObjects.end(); )
+    while (!mDeadCleanupQueue.empty())
     {
-        // Scan for all of the dead objects and put them all on the end of the list with no ref count ops
-        objectp = *iter;
-        if (objectp == NULL)
-        { //we caught up to the dead tail
-            break;
+        LLViewerObject* objectp = mDeadCleanupQueue.back();
+        mDeadCleanupQueue.pop_back();
+
+        if (!objectp || !objectp->isDead())
+        {
+            continue;
         }
 
-        if (objectp->isDead())
+        const S32 idx = objectp->mObjectListIndex;
+        if (idx < 0 ||
+            static_cast<std::size_t>(idx) >= mObjects.size() ||
+            mObjects[static_cast<std::size_t>(idx)].get() != objectp)
         {
-            // <FS:Beq> FIRE-30694 DeadObject Spam
-            // mDeadObjects.erase(objectp->mID); // <FS:Ansariel> Use timer for cleaning up dead objects
-            auto delete_me = mDeadObjects.find(objectp->mID);
-            if( delete_me !=mDeadObjects.end() )
-            {
-                mDeadObjects.erase( delete_me );
-            }
-            else
-            {
-                LL_WARNS() << "Attempt to delete object " << objectp->mID << " but object not in dead list" << LL_ENDL;
-                num_divergent++; // this is the number we are adrift in the count
-            }
+            objectp->mQueuedForDeadCleanup = false;
+            continue;
+        }
 
-            LLPointer<LLViewerObject>::swap(*iter, *target);
-            *target = NULL;
-            ++target;
-            num_removed++;
+        auto delete_me = mDeadObjects.find(objectp->mID);
+        if (delete_me != mDeadObjects.end())
+        {
+            mDeadObjects.erase(delete_me);
+        }
+        else
+        {
+            LL_WARNS() << "Attempt to delete object " << objectp->mID << " but object not in dead list" << LL_ENDL;
+            num_divergent++;
+        }
 
-            // <FS:Ansariel> Use timer for cleaning up dead objects
-            //if (num_removed == mNumDeadObjects || iter->isNull())
-            if (num_removed == mNumDeadObjects || iter->isNull() || (use_timer && timer.getElapsedTimeF64() > max_time))
-            // </FS:Ansariel>
+        if (globalList)
+        {
+            sManualProbeIndex.remove(objectp);
+        }
+
+        // Keep a stack ref until mObjects/indices/counters are consistent so any
+        // destructor side effects observe a valid mObjects vector without NULL holes.
+        LLPointer<LLViewerObject> victim;
+        const std::size_t lastIdx = mObjects.size() - 1u;
+        const std::size_t uIdx = static_cast<std::size_t>(idx);
+        if (uIdx != lastIdx)
+        {
+            LLPointer<LLViewerObject>::swap(victim, mObjects[uIdx]);
+            LLPointer<LLViewerObject>::swap(mObjects[uIdx], mObjects[lastIdx]);
+            LLViewerObject* movedObj = mObjects[uIdx].get();
+            if (movedObj)
             {
-                // We've cleaned up all of the dead objects or caught up to the dead tail
-                break;
+                movedObj->mObjectListIndex = idx;
+                if (globalList)
+                {
+                    sManualProbeIndex.move(idx, movedObj);
+                }
             }
         }
         else
         {
-            ++iter;
+            LLPointer<LLViewerObject>::swap(victim, mObjects[lastIdx]);
+        }
+        mObjects.pop_back();
+
+        objectp->mObjectListIndex = -1;
+        objectp->mQueuedForDeadCleanup = false;
+        if (mNumDeadObjects > 0)
+        {
+            --mNumDeadObjects;
+        }
+        ++num_removed;
+
+        victim = NULL;
+
+        if (use_timer && timer.getElapsedTimeF64() > max_time)
+        {
+            break;
         }
     }
 
-    // <FS:Ansariel> Use timer for cleaning up dead objects
-    //llassert(num_removed == mNumDeadObjects);
+    // Defensive fallback: only scan mObjects if the queue is empty yet mNumDeadObjects > 0.
+    if (mDeadCleanupQueue.empty() && mNumDeadObjects > 0 &&
+        (!use_timer || timer.getElapsedTimeF64() <= max_time))
+    {
+        for (std::size_t i = 0; i < mObjects.size(); )
+        {
+            LLViewerObject* objectp = mObjects[i].get();
+            if (!objectp || objectp->isDead())
+            {
+                if (objectp)
+                {
+                    auto delete_me = mDeadObjects.find(objectp->mID);
+                    if (delete_me != mDeadObjects.end())
+                    {
+                        mDeadObjects.erase(delete_me);
+                    }
+                    else
+                    {
+                        LL_WARNS() << "Attempt to delete object " << objectp->mID << " but object not in dead list" << LL_ENDL;
+                        num_divergent++;
+                    }
+                    if (globalList)
+                    {
+                        sManualProbeIndex.remove(objectp);
+                    }
+                }
 
-    ////erase as a block
-    //mObjects.erase(mObjects.begin()+(mObjects.size()-mNumDeadObjects), mObjects.end());
+                LLPointer<LLViewerObject> victim;
+                const std::size_t lastIdx = mObjects.size() - 1u;
+                if (i != lastIdx)
+                {
+                    LLPointer<LLViewerObject>::swap(victim, mObjects[i]);
+                    LLPointer<LLViewerObject>::swap(mObjects[i], mObjects[lastIdx]);
+                    LLViewerObject* movedObj = mObjects[i].get();
+                    if (movedObj)
+                    {
+                        movedObj->mObjectListIndex = static_cast<S32>(i);
+                        if (globalList)
+                        {
+                            sManualProbeIndex.move(static_cast<S32>(i), movedObj);
+                        }
+                    }
+                }
+                else
+                {
+                    LLPointer<LLViewerObject>::swap(victim, mObjects[lastIdx]);
+                }
+                mObjects.pop_back();
 
-    //// We've cleaned the global object list, now let's do some paranoia testing on objects
-    //// before blowing away the dead list.
-    //mDeadObjects.clear();
-    //mNumDeadObjects = 0;
-    mObjects.erase(mObjects.begin()+(mObjects.size()-num_removed), mObjects.end());
-    mNumDeadObjects -= num_removed;
+                if (objectp)
+                {
+                    objectp->mObjectListIndex = -1;
+                    objectp->mQueuedForDeadCleanup = false;
+                }
+                if (mNumDeadObjects > 0)
+                {
+                    --mNumDeadObjects;
+                }
+                ++num_removed;
+
+                victim = NULL;
+
+                if (mNumDeadObjects == 0 || (use_timer && timer.getElapsedTimeF64() > max_time))
+                {
+                    break;
+                }
+            }
+            else
+            {
+                ++i;
+            }
+        }
+    }
+
+    if (mDeadCleanupQueue.empty() && mDeadCleanupQueue.capacity() > 4096u)
+    {
+        mDeadCleanupQueue.shrink_to_fit();
+    }
+
+    if (mCurLazyUpdateIndex >= (S32)mObjects.size())
+    {
+        mCurLazyUpdateIndex = 0;
+        mCurBin = 0;
+    }
+
+    (void)num_removed;
 
     // TODO(Beq) If this still happens, we ought to realign at this point. Do a full sweep and reset.
     if ( mNumDeadObjects != mDeadObjects.size() )
@@ -2224,6 +2914,57 @@ void LLViewerObjectList::resetObjectBeacons()
     mDebugBeacons.clear();
 }
 
+void LLViewerObjectList::appendObjectToList(LLViewerObject* objectp)
+{
+    if (!objectp)
+    {
+        return;
+    }
+    if (objectp->mObjectListIndex >= 0 &&
+        static_cast<std::size_t>(objectp->mObjectListIndex) < mObjects.size() &&
+        mObjects[static_cast<std::size_t>(objectp->mObjectListIndex)].get() == objectp)
+    {
+        return;
+    }
+    const S32 slot = static_cast<S32>(mObjects.size());
+    mObjects.push_back(objectp);
+    objectp->mObjectListIndex = slot;
+    if (this == &gObjectList && isManualReflectionProbeCandidate(objectp))
+    {
+        sManualProbeIndex.add(slot, objectp);
+    }
+}
+
+void LLViewerObjectList::refreshManualReflectionProbe(LLViewerObject* objectp)
+{
+    if (this != &gObjectList) return;
+
+    if (!isManualReflectionProbeCandidate(objectp))
+    {
+        sManualProbeIndex.remove(objectp);
+        return;
+    }
+    if (sManualProbeIndex.contains(objectp)) return;
+
+    if (objectp->mObjectListIndex >= 0 &&
+        static_cast<std::size_t>(objectp->mObjectListIndex) < mObjects.size() &&
+        mObjects[static_cast<std::size_t>(objectp->mObjectListIndex)].get() == objectp)
+    {
+        sManualProbeIndex.add(objectp->mObjectListIndex, objectp);
+        return;
+    }
+
+    // Parameters can become active after insertion or on an unlisted object.
+    const auto found = std::find_if(mObjects.begin(), mObjects.end(),
+        [objectp](const LLPointer<LLViewerObject>& candidate) { return candidate.get() == objectp; });
+    if (found != mObjects.end())
+    {
+        const S32 slot = static_cast<S32>(found - mObjects.begin());
+        objectp->mObjectListIndex = slot;
+        sManualProbeIndex.add(slot, objectp);
+    }
+}
+
 LLViewerObject *LLViewerObjectList::createObjectViewer(const LLPCode pcode, LLViewerRegion *regionp, S32 flags)
 {
     LLUUID fullid;
@@ -2236,9 +2977,24 @@ LLViewerObject *LLViewerObjectList::createObjectViewer(const LLPCode pcode, LLVi
         return NULL;
     }
 
+    if (objectp->mLocalID == 0u &&
+        (pcode == LL_PCODE_VOLUME ||
+         pcode == LL_PCODE_LEGACY_TREE ||
+         pcode == LL_PCODE_LEGACY_GRASS))
+    {
+        static std::atomic<U32> sNextViewerLocalId{0x80000001u};
+        U32 synthId = sNextViewerLocalId.fetch_add(1u, std::memory_order_relaxed);
+        if (synthId < 0x80000001u || synthId == 0xFFFFFFFFu)
+        {
+            synthId = 0x80000001u;
+            sNextViewerLocalId.store(0x80000002u, std::memory_order_relaxed);
+        }
+        objectp->mLocalID = synthId;
+    }
+
     mUUIDObjectMap[fullid] = objectp;
 
-    mObjects.push_back(objectp);
+    appendObjectToList(objectp);
 
     updateActive(objectp);
 
@@ -2265,7 +3021,7 @@ LLViewerObject *LLViewerObjectList::createObjectFromCache(const LLPCode pcode, L
                     regionp->getHost().getAddress(),
                     regionp->getHost().getPort(),
                     objectp);
-    mObjects.push_back(objectp);
+    appendObjectToList(objectp);
 
     updateActive(objectp);
 
@@ -2319,7 +3075,7 @@ LLViewerObject *LLViewerObjectList::createObject(const LLPCode pcode, LLViewerRe
                     gMessageSystem->getSenderPort(),
                     objectp);
 
-    mObjects.push_back(objectp);
+    appendObjectToList(objectp);
 
     updateActive(objectp);
 
@@ -2455,6 +3211,7 @@ void LLViewerObjectList::findOrphans(LLViewerObject* objectp, U32 ip, U32 port)
 
     U64 parent_info = getIndex(objectp->mLocalID, ip, port);
     bool orphans_found = false;
+    bool firedodo_adopted_baked_face = false; // <FS:Firedodo/> Round 37
     // Iterate through the orphan list, and set parents of matching children.
 
     for (std::vector<OrphanInfo>::iterator iter = mOrphanChildren.begin(); iter != mOrphanChildren.end(); )
@@ -2500,6 +3257,10 @@ void LLViewerObjectList::findOrphans(LLViewerObject* objectp, U32 ip, U32 port)
 
             objectp->addChild(childp);
             orphans_found = true;
+            // <FS:Firedodo> Round 37: see the refresh after this loop.
+            firedodo_adopted_baked_face =
+                firedodo_adopted_baked_face || firedodo_d3d12_avatar_body_diag::hasBakedTextureFace(*childp);
+            // </FS:Firedodo>
             ++iter;
         }
         else
@@ -2533,6 +3294,20 @@ void LLViewerObjectList::findOrphans(LLViewerObject* objectp, U32 ip, U32 port)
             ++iter;
         }
     }
+
+    // <FS:Firedodo> Round 37: a linkset child that arrived before its root gets its avatar only
+    // here, so the face-texture refresh of the body hide flags (updateAvatarMeshVisibility) found no
+    // avatar when its faces were set, and attachObject had scanned the root without it. A
+    // bakes-on-mesh body built that way kept the classic body visible under it.
+    if (firedodo_adopted_baked_face)
+    {
+        LLVOAvatar* firedodo_avatar = objectp->getAvatar();
+        if (firedodo_avatar && !firedodo_avatar->isDead())
+        {
+            firedodo_d3d12_avatar_body_diag::refreshBodyAfterOrphanAdoption(*firedodo_avatar);
+        }
+    }
+    // </FS:Firedodo>
 
     if (orphans_found && objectp->isSelected())
     {

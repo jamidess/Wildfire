@@ -286,6 +286,16 @@ LLLayoutStack::~LLLayoutStack()
     // </FS:Zi>
 }
 
+bool LLLayoutStack::hasStableClippedPair(const LLLayoutPanel& first, const LLLayoutPanel& second) const
+{
+    if (mOrientation != VERTICAL || !mClip || mNeedsLayout || mPanels.size() != 2u ||
+        mPanels[0] != &first || mPanels[1] != &second) return false;
+    for (const auto* panel : mPanels)
+        if (!panel->getVisible() || panel->mCollapsed || panel->getVisibleDim() != panel->getRect().getHeight() ||
+            (panel->mResizeBar && panel->mResizeBar->getVisible())) return false;
+    return true;
+}
+
 // virtual
 void LLLayoutStack::draw()
 {

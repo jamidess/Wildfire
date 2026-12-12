@@ -25,6 +25,7 @@
  */
 #include "linden_common.h"
 #include "llgltexture.h"
+#include "llvertexbuffer.h"
 
 
 LLGLTexture::LLGLTexture(bool usemipmaps)
@@ -109,13 +110,24 @@ void LLGLTexture::setBoostLevel(S32 level)
             setNoDelete() ;
         }
     }
+    if (mGLTexturep.notNull())
+    {
+        mGLTexturep->setCategory(mBoostLevel);
+    }
 }
 
 // <FS:minerjr> [FIRE-36016] - Re-added Store/Restore boost levels of selected objects
 // Changes the current boost level back to the previous value
 void LLGLTexture::restoreBoostLevel()
 {
-    mBoostLevel = mPrevBoostLevel;
+    if (mBoostLevel != mPrevBoostLevel)
+    {
+        setBoostLevel(mPrevBoostLevel);
+    }
+    else if (mGLTexturep.notNull())
+    {
+        mGLTexturep->setCategory(mBoostLevel);
+    }
 }
 
 // Stores the current boost level in the previous boost
@@ -245,7 +257,10 @@ bool LLGLTexture::hasGLTexture() const
 {
     if(mGLTexturep.notNull())
     {
-        return mGLTexturep->getHasGLTexture() ;
+        return mGLTexturep->getHasGLTexture() ||
+               (LLVertexBuffer::sLazyGLBufferMode &&
+                mGLTexturep->isGLTextureCreated() &&
+                mGLTexturep->getDiscardLevel() >= 0) ;
     }
     return false ;
 }
@@ -381,10 +396,18 @@ bool LLGLTexture::isGLTextureCreated() const
 
 void LLGLTexture::destroyGLTexture()
 {
-    if(mGLTexturep.notNull() && mGLTexturep->getHasGLTexture())
+    if(mGLTexturep.notNull())
     {
-        mGLTexturep->destroyGLTexture() ;
-        mTextureState = DELETED ;
+        if (mGLTexturep->getHasGLTexture())
+        {
+            mGLTexturep->destroyGLTexture() ;
+            mTextureState = DELETED ;
+        }
+        else if (mGLTexturep->isGLTextureCreated() || mGLTexturep->getDiscardLevel() >= 0)
+        {
+            mGLTexturep->forceToInvalidateGLTexture() ;
+            mTextureState = DELETED ;
+        }
     }
 }
 

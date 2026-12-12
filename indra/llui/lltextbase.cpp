@@ -28,6 +28,8 @@
 #include "linden_common.h"
 
 #include "lltextbase.h"
+#include "llspellcheckline.h"
+#include "llrendertargettelemetry.h"
 
 #include "llemojidictionary.h"
 #include "llemojihelper.h"
@@ -45,6 +47,7 @@
 #include "llurlregistry.h"
 #include "llview.h"
 #include "llwindow.h"
+#include <cstdint>
 #include <boost/bind.hpp>
 // [SL:KB] - Patch: Control-TextHighlight | Checked: 2013-12-30 (Catznip-3.6)
 #include <boost/algorithm/string.hpp>
@@ -607,6 +610,8 @@ std::vector<LLRect> LLTextBase::getSelectionRects()
 
 std::vector<std::pair<LLRect, LLUIColor>> LLTextBase::getHighlightedBgRects()
 {
+    llrt_telemetry::Scope highlightCPU(llrt_telemetry::Stage::UIHighlightRects);
+    llrt_telemetry::HighlightObservation highlightCounts;
     std::vector<std::pair<LLRect, LLUIColor>> highlight_rects;
 
     LLRect content_display_rect = getVisibleDocumentRect();
@@ -619,6 +624,7 @@ std::vector<std::pair<LLRect, LLUIColor>> LLTextBase::getHighlightedBgRects()
 
     for (; line_iter != end_iter; ++line_iter)
     {
+            highlightCounts.line();
             segment_set_t::iterator segment_iter;
             S32 segment_offset;
             getSegmentAndOffset(line_iter->mDocIndexStart, &segment_iter, &segment_offset);
@@ -642,6 +648,7 @@ std::vector<std::pair<LLRect, LLUIColor>> LLTextBase::getHighlightedBgRects()
                 S32 segment_height = 0;
 
                 S32 num_chars = segment_line_end - segment_line_start;
+                highlightCounts.dimension();
                 segmentp->getDimensionsF32(segment_offset, num_chars, segment_width, segment_height);
                 right_precise += segment_width;
 
@@ -658,6 +665,7 @@ std::vector<std::pair<LLRect, LLUIColor>> LLTextBase::getHighlightedBgRects()
                 left_precise += segment_width;
             }
     }
+    highlightCounts.finish(highlight_rects.size());
     return highlight_rects;
 }
 
@@ -795,6 +803,30 @@ void LLTextBase::drawHighlightedBackground()
     }
 }
 
+extern uint8_t firedodoLluiEnterDynamicSubpass() noexcept;
+extern void firedodoLluiLeaveDynamicSubpass(uint8_t prevSubpass) noexcept;
+
+namespace
+{
+    struct FiredodoTextBaseDynamicSubpassScope
+    {
+        uint8_t prevSubpass = 0xFFu;
+
+        FiredodoTextBaseDynamicSubpassScope() noexcept
+            : prevSubpass(firedodoLluiEnterDynamicSubpass())
+        {
+        }
+
+        ~FiredodoTextBaseDynamicSubpassScope() noexcept
+        {
+            if (prevSubpass != 0xFFu)
+            {
+                firedodoLluiLeaveDynamicSubpass(prevSubpass);
+            }
+        }
+    };
+}
+
 void LLTextBase::drawCursor()
 {
     F32 alpha = getDrawContext().mAlpha;
@@ -827,38 +859,41 @@ void LLTextBase::drawCursor()
         F32 elapsed = mCursorBlinkTimer.getElapsedTimeF32();
         if( (elapsed < CURSOR_FLASH_DELAY ) || (S32(elapsed * 2) & 1) )
         {
-
-            if (LL_KIM_OVERWRITE == gKeyboard->getInsertMode() && !hasSelection())
             {
-                S32 segment_width = 0;
-                S32 segment_height = 0;
-                segmentp->getDimensions(mCursorPos - segmentp->getStart(), 1, segment_width, segment_height);
-                S32 width = llmax(CURSOR_THICKNESS, segment_width);
-                cursor_rect.mRight = cursor_rect.mLeft + width;
-            }
-            else
-            {
-                cursor_rect.mRight = cursor_rect.mLeft + CURSOR_THICKNESS;
-            }
+                FiredodoTextBaseDynamicSubpassScope dynamicCursorSubpass;
 
-            gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+                if (LL_KIM_OVERWRITE == gKeyboard->getInsertMode() && !hasSelection())
+                {
+                    S32 segment_width = 0;
+                    S32 segment_height = 0;
+                    segmentp->getDimensions(mCursorPos - segmentp->getStart(), 1, segment_width, segment_height);
+                    S32 width = llmax(CURSOR_THICKNESS, segment_width);
+                    cursor_rect.mRight = cursor_rect.mLeft + width;
+                }
+                else
+                {
+                    cursor_rect.mRight = cursor_rect.mLeft + CURSOR_THICKNESS;
+                }
 
-            LLColor4 cursor_color = mCursorColor.get() % alpha;
-            gGL.color4fv( cursor_color.mV );
+                gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
 
-            gl_rect_2d(cursor_rect);
+                LLColor4 cursor_color = mCursorColor.get() % alpha;
+                gGL.color4fv( cursor_color.mV );
 
-            if (LL_KIM_OVERWRITE == gKeyboard->getInsertMode() && !hasSelection() && text[mCursorPos] != '\n')
-            {
-                const LLFontGL* fontp;
-                const LLColor4& text_color = segmentp->getColor();
-                fontp = segmentp->getStyle()->getFont();
-                fontp->render(text, mCursorPos, cursor_rect,
-                    LLColor4(1.f - text_color.mV[VRED], 1.f - text_color.mV[VGREEN], 1.f - text_color.mV[VBLUE], alpha),
-                    LLFontGL::LEFT, mTextVAlign,
-                    LLFontGL::NORMAL,
-                    LLFontGL::NO_SHADOW,
-                    1);
+                gl_rect_2d(cursor_rect);
+
+                if (LL_KIM_OVERWRITE == gKeyboard->getInsertMode() && !hasSelection() && text[mCursorPos] != '\n')
+                {
+                    const LLFontGL* fontp;
+                    const LLColor4& text_color = segmentp->getColor();
+                    fontp = segmentp->getStyle()->getFont();
+                    fontp->render(text, mCursorPos, cursor_rect,
+                        LLColor4(1.f - text_color.mV[VRED], 1.f - text_color.mV[VGREEN], 1.f - text_color.mV[VBLUE], alpha),
+                        LLFontGL::LEFT, mTextVAlign,
+                        LLFontGL::NORMAL,
+                        LLFontGL::NO_SHADOW,
+                        1);
+                }
             }
 
             // Make sure the IME is in the right place
@@ -880,6 +915,8 @@ void LLTextBase::drawCursor()
 
 void LLTextBase::drawText()
 {
+    llrt_telemetry::Scope textCPU(llrt_telemetry::Stage::UITextDraw);
+    static LLUICachedControl<bool> batch_spellcheck("RenderBatchSpellcheckLines", true);
     S32 text_len = getLength();
 
     if (text_len <= 0 && mLabel.empty())
@@ -1081,8 +1118,16 @@ void LLTextBase::drawText()
 
                 S32 squiggle_bottom = (S32)text_rect.mBottom + (S32)cur_segment->getStyle()->getFont()->getDescenderHeight();
 
+                llrt_telemetry::Scope squiggleCPU(llrt_telemetry::Stage::UISpellcheck);
                 gGL.color4ub(255, 0, 0, 200);
-                while (squiggle_start + 1 < squiggle_end)
+                if (batch_spellcheck)
+                {
+                    ll_spellcheck::drawLine(squiggle_start, squiggle_end, squiggle_bottom,
+                        []() { gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE); gGL.begin(LLRender::LINES); },
+                        [](int x, int y) { gGL.vertex2i(x,y); },
+                        []() { gGL.end(); });
+                }
+                else while (squiggle_start + 1 < squiggle_end)
                 {
                     gl_line_2d(squiggle_start, squiggle_bottom, squiggle_start + 2, squiggle_bottom - 2);
                     if (squiggle_start + 3 < squiggle_end)
@@ -1091,6 +1136,7 @@ void LLTextBase::drawText()
                     }
                     squiggle_start += 4;
                 }
+                squiggleCPU.finish();
 
                 if (misspell_it->second > (U32)seg_end)
                 {
@@ -1653,6 +1699,7 @@ void LLTextBase::reshape(S32 width, S32 height, bool called_from_parent)
 //virtual
 void LLTextBase::draw()
 {
+    llrt_telemetry::Scope widgetCPU(llrt_telemetry::Stage::UITextWidget);
     LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
     // reflow if needed, on demand
     reflow();

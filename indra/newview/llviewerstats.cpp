@@ -59,12 +59,15 @@
 #include "llviewernetwork.h"
 #include "llmeshrepository.h" //for LLMeshRepository::sBytesReceived
 #include "llperfstats.h"
+#include "firedodo_render_bridge.h"
 #include "llsdserialize.h"
 #include "llsdutil.h"
 #include "llcorehttputil.h"
 #include "llinventorymodel.h"
 #include "lluiusage.h"
 #include "lltranslate.h"
+
+#include <cstdlib>
 
 // "Minimal Vulkan" to get max API Version
 
@@ -377,6 +380,21 @@ void LLViewerStats::updateFrameStats(const F64Seconds time_diff)
             sample(LLStatViewer::FRAMETIME_99TH, ninety_ninth_percentile);
             sample(LLStatViewer::FRAMETIME_95TH, ninety_fifth_percentile);
 
+            // Reuse the existing sorted window without timing or sorting frames twice.
+            static const bool logD3D12FramePacing = [] {
+                const char* value = std::getenv("FIREDODO_D3D12_FRAME_PACING");
+                return value && value[0] == '1' && value[1] == '\0';
+            }();
+            if (logD3D12FramePacing && FiredodoRenderBridge::getInstance().isD3D12SwapChainActive())
+            {
+                LL_INFOS("Firedodo") << "D3D12FramePacing frame=" << gFrameCount
+                    << " samples=" << mFrameTimes.size()
+                    << " windowSeconds=" << mLastFrameTimeSample.value()
+                    << " p95Ms=" << ninety_fifth_percentile.value() * 1000.0
+                    << " p99Ms=" << ninety_ninth_percentile.value() * 1000.0
+                    << " maxMs=" << mFrameTimes.back().value() * 1000.0 << LL_ENDL;
+            }
+
             frame_time_stddev = calcStddev(mFrameTimesJitter);
             sample(LLStatViewer::FRAMETIME_JITTER_STDDEV, frame_time_stddev);
 
@@ -528,6 +546,12 @@ void update_statistics()
         sample(LLStatViewer::FPS_SAMPLE, LLTrace::get_frame_recording().getPeriodMeanPerSec(LLStatViewer::FPS));
     }
     add(LLStatViewer::FPS, 1);
+    // <FS:Firedodo> Account for generated frames in viewer statistics
+    if (FiredodoRenderBridge::getInstance().isFrameGenEnabled())
+    {
+        add(LLStatViewer::FPS, 1);
+    }
+    // </FS:Firedodo>
 
     F64Bits layer_bits = gVLManager.getLandBits() + gVLManager.getWindBits() + gVLManager.getCloudBits();
     add(LLStatViewer::LAYERS_NETWORK_DATA_RECEIVED, layer_bits);

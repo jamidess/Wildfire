@@ -68,6 +68,8 @@ public:
     // Clear any objects, regions
     // Prepares class to be reused or destroyed
     void resetClass();
+    // Changes when the world is created or cleared, including a clear and reload of the same region.
+    static U64 getSpatialSceneGeneration() noexcept;
 
     void refreshLimits();// <AW: opensim-limits>
 // <FS:CR> Aurora Sim

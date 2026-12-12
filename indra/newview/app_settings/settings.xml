@@ -162,7 +162,7 @@
     <key>Type</key>
     <string>String</string>
     <key>Value</key>
-    <string>http://phoenixviewer.com/app/fsdata/grids.xml</string>
+    <string />
   </map>
   <key>FSPrimfeedViewerApiKey</key>
   <map>
@@ -184,7 +184,7 @@
     <key>Type</key>
     <string>String</string>
     <key>Value</key>
-    <string>https://phoenixviewer.com/app/fsdata/fs_grid_builder.html</string>
+    <string />
   </map>
   <key>LastConnectedGrid</key>
   <map>
@@ -5047,6 +5047,17 @@
       <key>Backup</key>
       <integer>0</integer>
     </map>
+    <key>RenderGLFrameQueueDiagnostic</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only ordinary OpenGL frame-completion and SwapBuffers CPU timing diagnostic. Bounded zero-timeout fence polling; no wait, flush, frame limit or rendering change. Logs pending markers and their age without claiming global GPU queue depth.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
     <key>RenderVSyncEnable</key>
     <map>
       <key>Comment</key>
@@ -6098,7 +6109,7 @@
       <key>Type</key>
       <string>String</string>
       <key>Value</key>
-      <string>https://wiki.firestormviewer.org/[TOPIC]</string>
+      <string>https://community.secondlife.com/knowledgebase/</string>
       <key>Backup</key>
       <integer>0</integer>
     </map>
@@ -6111,7 +6122,7 @@
       <key>Type</key>
       <string>String</string>
       <key>Value</key>
-      <string>https://wiki.firestormviewer.org/start#basic_functions</string>
+      <string>https://community.secondlife.com/knowledgebase/</string>
       <key>Backup</key>
       <integer>0</integer>
     </map>    
@@ -11098,8 +11109,8 @@ Change of this parameter will affect the layout of buttons in notification toast
     <string>Vector3</string>
     <key>Value</key>
     <array>
-      <real>3.0</real>
-      <real>3.0</real>
+      <real>1.5</real>
+      <real>1.5</real>
       <real>2.0</real>
     </array>
     <key>Backup</key>
@@ -11243,6 +11254,28 @@ Change of this parameter will affect the layout of buttons in notification toast
     <string>Boolean</string>
     <key>Value</key>
     <integer>0</integer>
+  </map>
+  <key>RenderPlanarMirrors</key>
+  <map>
+    <key>Comment</key>
+    <string>Use True 2D Planar Mirror rendering pipeline instead of 6-pass cubemap hero probes for massive performance and optical accuracy.</string>
+    <key>Persist</key>
+    <integer>1</integer>
+    <key>Type</key>
+    <string>Boolean</string>
+    <key>Value</key>
+    <integer>1</integer>
+  </map>
+  <key>RenderPlanarMirrorDrawDistance</key>
+  <map>
+    <key>Comment</key>
+    <string>Maximum draw distance in meters for planar mirror reflections to protect rendering performance.</string>
+    <key>Persist</key>
+    <integer>1</integer>
+    <key>Type</key>
+    <string>F32</string>
+    <key>Value</key>
+    <real>64.0</real>
   </map>
   <key>RenderScreenSpaceReflections</key>
   <map>
@@ -12312,7 +12345,1430 @@ Change of this parameter will affect the layout of buttons in notification toast
     <key>RenderFSAAType</key>
     <map>
       <key>Comment</key>
-      <string>Type of Antialiasing to use: 0 = None, 1 = FXAA, 2 = SMAA</string>
+      <string>Type of Antialiasing to use: 0 = None, 1 = FXAA, 2 = SMAA, 3 = DLSS</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>U32</string>
+      <key>Value</key>
+      <integer>3</integer>
+    </map>
+    <!-- <FS:Firedodo> 3D-Guided Neural Rendering & DLSS settings -->
+    <key>RenderDLSSMode</key>
+    <map>
+      <key>Comment</key>
+      <string>NVIDIA DLSS Quality Mode: 0 = Disabled, 1 = Quality, 2 = Balanced, 3 = Performance, 4 = Ultra Performance, 5 = DLAA (100% Native)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>U32</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
+    <key>RenderCameraJitter</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable subpixel camera jitter for temporal anti-aliasing reconstruction</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderDLSSFrameGen</key>
+    <map>
+      <key>Comment</key>
+      <string>NVIDIA DLSS Frame Generation (Requires RTX 40+ series GPU)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>Render3DGuidedNeuralRendering</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable 3D-Guided Neural Rendering using Depth, Normals and Motion Vectors</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderNeuralMaterialDetail</key>
+    <map>
+      <key>Comment</key>
+      <string>Detail multiplier for 3D-guided neural material synthesis (0.0 - 2.0)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>RenderNeuralMaterialSharpness</key>
+    <map>
+      <key>Comment</key>
+      <string>Sharpness multiplier for 3D-guided neural reconstruction (0.0 - 2.0)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>RenderNRStyle</key>
+    <map>
+      <key>Comment</key>
+      <string>Neural Rendering Style Preset (0 = Balanced Realistic, 1 = Ultra Detail PBR, 2 = Cinematic Clarity)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>U32</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
+    <key>RenderNRIntensity</key>
+    <map>
+      <key>Comment</key>
+      <string>Master blend intensity for Neural Rendering reconstruction (0.0 - 2.0)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>RenderNRLocalTone</key>
+    <map>
+      <key>Comment</key>
+      <string>Local dynamic tone and contrast strength for Neural Rendering (0.0 - 2.0)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>RenderNRLocalStructure</key>
+    <map>
+      <key>Comment</key>
+      <string>Local structural edge crispening and microgeometry strength (0.0 - 2.0)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>RenderNRSkinStructure</key>
+    <map>
+      <key>Comment</key>
+      <string>Dedicated epidermal skin pore and subsurface detail strength for avatars (0.0 - 2.0)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>RenderNRWorkScale</key>
+    <map>
+      <key>Comment</key>
+      <string>Internal resolution scale fed to the neural network for DLSS-NR (0.35 - 1.0)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>0.75</real>
+    </map>
+    <key>RenderNRAutoMask</key>
+    <map>
+      <key>Comment</key>
+      <string>Automatically mask sky and non-geometry areas in Neural Rendering</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderNeuralUpscaleTextures</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable 2x neural microdetail synthesis for world textures</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderFiredodoDebugOverlay</key>
+    <map>
+      <key>Comment</key>
+      <string>Show real-time Firedodo DLSS and Neural Rendering debug HUD overlay</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>FiredodoD3D12TraceSelectedPbrFace</key>
+    <map>
+      <key>Comment</key>
+      <string>Log native D3D12 animation and scene packets for one selected PBR face during this session.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>FiredodoDebugForceAvatarLod</key>
+    <map>
+      <key>Comment</key>
+      <string>Round 27 measurement probe: 0-3 draws every attachment of other avatars at that creator mesh LOD (0 = lowest, 3 = high) to judge how the lower LODs look; -1 leaves the LOD alone. Not saved between sessions.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>S32</string>
+      <key>Value</key>
+      <integer>-1</integer>
+    </map>
+    <key>FiredodoAvatarGeneratedLods</key>
+    <map>
+      <key>Comment</key>
+      <string>Round 28: draw other avatars from simplified copies of their rigged meshes instead of crowd and distance impostors. Each avatar uses the coarsest level whose error stays within about 2 pixels on screen. The environment variable FIREDODO_AVATAR_GENERATED_LODS=1 turns it on at start. Not saved between sessions.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>FiredodoAvatarFullRateSkinning</key>
+    <map>
+      <key>Comment</key>
+      <string>Round 28c, diagnostic: re-skin every other avatar every frame instead of every 2 to 8 frames at a distance or in a crowd. Costs frame time in crowds. The environment variable FIREDODO_AVATAR_FULL_RATE_SKINNING=1 turns it on at start. Not saved between sessions.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>FiredodoAvatarHoldAttachmentPoses</key>
+    <map>
+      <key>Comment</key>
+      <string>Round 29: unrigged attachments (hair, hats and other prims fixed to a joint) of avatars that re-skin every 2 to 8 frames keep the pose of the last refresh between refreshes, like the avatar's rigged parts, instead of moving on ahead of the body. Turn off to compare. The environment variable FIREDODO_AVATAR_HOLD_ATTACHMENT_POSES=0 turns it off at start. Not saved between sessions.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
+    <key>FiredodoRiggedBindCopyUnderPressure</key>
+    <map>
+      <key>Comment</key>
+      <string>Round 37: the copy that compacts the rigged avatar arena may run while video memory is tight, when its new buffers fit in the free video memory. Each copy holds the frame for 20 to 80 ms and makes every avatar re-skin. Turn off to compare with the rule before Round 37 (no copy while video memory is tight). The environment variable FIREDODO_D3D12_RIGGED_BIND_COPY_UNDER_PRESSURE=0 turns it off at start. Not saved between sessions.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
+    <key>RenderD3D12SwapChain</key>
+    <map>
+      <key>Comment</key>
+      <string>Native DirectX 12 Flip Discard swapchain (permanently enabled in pure D3D12 mode).</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderD3D12NativeFullCutover</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable 100% Native DirectX 12 render and swapchain presentation cutover (Etapp 1 and Etapp 2), bypassing legacy OpenGL scene, lighting, post-FX, UI, and interop blits when RenderD3D12SwapChain is active.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderD3D12FullCutover</key>
+    <map>
+      <key>Comment</key>
+      <string>Alias for RenderD3D12NativeFullCutover enabling 100% Native DirectX 12 render and swapchain presentation cutover.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderExperimentalD3D12Interop</key>
+    <map>
+      <key>Comment</key>
+      <string>Compatibility setting for older saved profiles and comparison presets. Native D3D12 uses the individual feature settings.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalD3D12PresentationPreflight</key>
+    <map>
+      <key>Comment</key>
+      <string>One-shot D3D12 presentation preflight. Creates and validates an isolated D3D12 device, queue and fences without a swapchain, resource sharing or Present; always returns to OpenGL presentation.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalD3D12PresentationCopyPreflight</key>
+    <map>
+      <key>Comment</key>
+      <string>One-shot D3D12 shared-copy diagnostic. Opens an unwritten, isolated D3D11 shared texture in D3D12 and completes one fenced D3D12 copy without GL registration, swapchain or Present. It does not validate production GL/D3D fence ownership; OpenGL remains the presenter.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalD3D12PresentationFencePreflight</key>
+    <map>
+      <key>Comment</key>
+      <string>One-shot GL/D3D11/D3D12 shared-fence diagnostic. Clears an isolated GL-registered shared texture, uses a shared fence to hand it to D3D12 for a copy, returns it to GL and validates the copied pixel. No viewer render target, swapchain or Present; OpenGL remains the presenter.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalD3D12DirectInteropCapabilityPreflight</key>
+    <map>
+      <key>Comment</key>
+      <string>One-shot direct OpenGL/D3D12 hybrid capability diagnostic. Verifies that the WGL D3D11 and D3D12 devices use the same adapter and that the required GL Win32 external-memory and semaphore extensions are available. It creates no shared viewer resource, swapchain or Present.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalD3D12DirectInteropSharedTexturePreflight</key>
+    <map>
+      <key>Comment</key>
+      <string>One-shot direct OpenGL/D3D12 shared-texture diagnostic. Imports two isolated 64x64 D3D12 textures and a shared D3D12 fence directly into OpenGL, clears in GL, copies in D3D12, waits in GL and verifies the result. No WGL registration, viewer render target, swapchain or Present.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalD3D12DirectInteropGBufferPreflight</key>
+    <map>
+      <key>Comment</key>
+      <string>One-shot direct OpenGL/D3D12 opaque G-buffer diagnostic. D3D12 rasterizes a static triangle into isolated shared albedo, normal and material textures, then OpenGL waits on the shared D3D12 fence and verifies their pixels. It never binds a viewer render target, creates a swapchain or calls Present.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalD3D12DirectInteropSelectedObjectGBufferPreflight</key>
+    <map>
+      <key>Comment</key>
+      <string>One-shot runtime direct OpenGL/D3D12 selected-object G-buffer diagnostic. After a loaded volume object is selected, copies one CPU-side volume triangle into an isolated D3D12 shader, produces albedo, normal and material targets, and verifies them through the direct GL fence path. The selected object's OpenGL buffers and draw calls are not changed.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalD3D12DirectInteropSelectedObjectTextureGBufferPreflight</key>
+    <map>
+      <key>Comment</key>
+      <string>One-shot runtime direct OpenGL/D3D12 selected-object multi-material G-buffer diagnostic. Groups compatible opaque, alpha-masked and alpha-blended faces by texture entry and legacy material values, creates private diffuse, normal and specular textures/SRVs per group, applies mask cutoff or source-over albedo blending in the private pixel shader, draws each group into its own diagnostic tile and verifies every tile plus the composite through the direct GL fence path. Limited to 16 groups, 8192 vertices and 49152 indices. It never modifies the viewer texture, render target, swapchain or presentation.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalD3D12LiveSelectedObject</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only offscreen D3D12 selected-object batch diagnostic. Retains verified geometry/material resources for up to eight selected opaque, alpha-masked or alpha-blended legacy volumes, including per-group fullbright state, five-bit legacy glow, legacy shininess fallback and the five-bit legacy bump code, uses current and previous viewer camera/per-object transforms to produce private G-buffer motion vectors, shares identical private diffuse resources, and rebuilds on asset/selection changes. Alpha-blended groups render after opaque and masked groups with source-over albedo blending, depth testing without depth writes and live back-to-front sorting. Never presents or replaces viewer rendering. Mutually exclusive with RenderExperimentalD3D12LiveSceneBatch; selected-object mode has priority if both controls are true. Requires general Experimental D3D12 Interop disabled.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalD3D12LiveSceneBatch</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only offscreen D3D12 automatic scene-snapshot diagnostic. Arming this source waits for replacement, a visible composite consumer, or RenderExperimentalD3D12LiveSceneBatchForceRebuild before allocating its first private generation, so replacement can select scene-target resolution without an immediate resize. It captures up to eight currently visible compatible opaque, alpha-masked or alpha-blended legacy volumes within 32 meters and the 8192-vertex, 49152-index and 16-material-group budgets. Compatible selected volumes are considered first so material acceptance tests are deterministic; remaining slots use nearest distance. It verifies alpha-mask cutoff, alpha-blend coverage, fullbright state, five-bit legacy glow, legacy shininess fallback, the five-bit legacy bump code, materials and discarded clear pixels through a deterministic 64x64-per-group atlas, then retains three world-view-shaped private G-buffer raster slots with a configurable longest side and shared per-object motion history. Alpha-blended groups render after opaque and masked groups with source-over albedo blending, depth testing without depth writes and live back-to-front sorting. Each slot has six targets, an independent command scheduler, GL imports and an imported D3D12 fence; the producer alternates free slots and visible consumers select the newest completed slot. A stable world-view aspect or resolution change transactionally replaces all raster packages while retaining geometry, material SRVs, pipelines, object history and the per-slot fences. A same-object asset, texture-residency or LOD signature change immediately returns visible alpha to ordinary OpenGL, stops stale private submissions, waits two seconds for a stable signature and idle slots, then automatically refreshes only geometry/material assets while reusing all full-resolution D3D12/GL raster packages. RenderExperimentalD3D12LiveSceneBatchForceRebuild remains an explicit candidate rescan; an object-set change still invalidates immediately. Mutually exclusive with RenderExperimentalD3D12LiveSelectedObject; selected-object mode has priority if both controls are true. Requires general Experimental D3D12 interop disabled.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalD3D12LiveSceneBatchForceRebuild</key>
+    <map>
+      <key>Comment</key>
+      <string>One-shot session-only rebuild for the automatic scene snapshot. While RenderExperimentalD3D12LiveSceneBatch is active, releases the retained generation, rescans visible candidates with the current selection priority, resets alpha-candidate failover, and then resets itself to false.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalD3D12LiveRasterLongestSide</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only longest-side resolution for both private D3D12 live G-buffer raster slots outside replacement mode. Defaults to 1024 and values are clamped to 128-1024 pixels. Live scene replacement instead matches Firestorm's scene target up to 4096 pixels per axis. A stable change transactionally replaces both six-target packages, schedulers, views, readbacks and GL memory imports while retaining the current geometry, material SRVs, pipelines, object history, counters and per-slot fences; the deterministic material preflight remains 64x64 per group.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>U32</string>
+      <key>Value</key>
+      <integer>1024</integer>
+    </map>
+    <key>RenderExperimentalD3D12LiveSceneComposite</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only visible diagnostic for RenderExperimentalD3D12LiveSceneBatch. Displays five inputs plus the HYBRID compute result from the newest completed one of two world-view-shaped private D3D12 raster slots. OpenGL waits on that slot's imported D3D12 fence and signals only that slot's release before it can be reused. It never replaces the viewer render target, swapchain or presentation.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalD3D12LiveSceneScreenComposite</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only independent screen-space consumer for RenderExperimentalD3D12LiveSceneBatch. Alpha-blends the newest completed private D3D12 HYBRID slot over the viewer and rejects private pixels behind Firestorm's current scene depth without waiting for the newest submitted slot. Both live raster slots follow stable world-view aspect and RenderExperimentalD3D12LiveRasterLongestSide changes through a transactional in-place resize, and remain separate from the deterministic 64x64-per-group verification atlas. The six-panel RenderExperimentalD3D12LiveSceneComposite diagnostic may be toggled independently. It never replaces the viewer render target, depth buffer, swapchain or presentation.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalD3D12LiveSceneStrictErrorBoundary</key>
+    <map>
+      <key>Comment</key><string>Session-only fail-closed experiment: skip the pre-wait GL error drain, but retain mandatory wait and release checks. Any pending GL error, including unrelated earlier errors, disables replacement. No synchronization is removed.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12LiveSceneReleasedOnly</key>
+    <map>
+      <key>Comment</key><string>Session-only experiment: single replacement jobs use only producer-complete slots whose previous GL consumer release is complete. Otherwise retain OpenGL without queuing new D3D12 work. Pair admission and mandatory synchronization are unchanged.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12LiveScenePairSplitReady</key>
+    <map>
+      <key>Comment</key><string>Session-only experiment requiring LiveScenePairBatch. Submit each admitted pair member separately, with its ready signal before the next submission. Retains independent outputs, consumer waits and original GL composition order. Extra queue calls may outweigh any overlap benefit.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12LiveScenePairBatch</key>
+    <map>
+      <key>Comment</key><string>Experimental session-only batching of two adjacent replacement alpha faces of one object. Keeps separate raster outputs and GL composition order. Falls back when two released slots or compatible inputs are unavailable.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12LiveScenePairCombinedInterop</key>
+    <map>
+      <key>Comment</key><string>Session-only opt-in allowing PairAcquire and PairReturn together for admitted adjacent pairs. Requires both flags and PairBatch; incompatible with PairSplitReady. Keeps two ordered composites. Default off; no established performance benefit.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12LiveScenePairReturn</key>
+    <map>
+      <key>Comment</key><string>Session-only experimental common GL return for an admitted adjacent pair. Requires PairBatch and grouped presentation; inactive with PairSplitReady, or PairAcquire unless PairCombinedInterop is enabled. Uses a dedicated return fence and ordered separate composites. Default off; no established performance benefit.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12LiveScenePairAcquire</key>
+    <map>
+      <key>Comment</key><string>Session-only experiment requiring PairBatch and incompatible with PairSplitReady. Acquire both outputs of an admitted adjacent pair with one GL semaphore wait and twelve texture barriers. Keeps ordered separate composites and independent release signals, including cancelled outputs. Implies grouped pair presentation. No established performance benefit.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12LiveSceneBoundedComposite</key>
+    <map>
+      <key>Comment</key><string>Session-only diagnostic: conservatively scissor each replacement GL composite to its submitted geometry bounds. Keeps viewport, UVs, alpha order and synchronization unchanged; invalid or near/far-plane-crossing bounds use the full viewport. No established performance benefit.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12LiveScenePairPresentation</key>
+    <map>
+      <key>Comment</key><string>Session-only experiment requiring LiveScenePairBatch. Present an admitted adjacent pair consecutively before restoring the alpha-loop baseline once. Retains separate per-draw matrices, material setup, GL waits, composites and release signals. No established performance benefit.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeNGXSessionOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only one-shot diagnostic requiring RenderDLSSMode 0. Opens the CRT-isolated native D3D12 NGX Project-ID session without creating or evaluating a DLSS feature, then resets automatically. A successful native session remains owned until normal viewer shutdown so bounded close and lease release can be certified in the log. The one-way handoff leaves legacy D3D11 DLSS unavailable until viewer restart.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeDLSSOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only one-shot diagnostic requiring RenderDLSSMode 0. Through the CRT-isolated native D3D12 NGX session, creates a public SuperSampling feature, evaluates one deterministic private 320x180-to-640x360 frame, waits for bounded retirement and releases the feature. It imports no OpenGL resource, touches no viewer target and never presents. Resets automatically; the one-way ownership handoff leaves legacy D3D11 DLSS unavailable until viewer restart.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeDLSSBurstOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only one-shot diagnostic requiring RenderDLSSMode 0. Through one public native D3D12 SuperSampling history, records, submits and retires three deterministic private 320x180-to-640x360 frames with a first-frame reset and distinct jitter. It imports no OpenGL resource, touches no viewer target and never presents. Resets automatically; the one-way ownership handoff leaves legacy D3D11 DLSS unavailable until viewer restart.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeSkyDLSSOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only one-shot requiring RenderDLSSMode 0. Captures the same-frame native haze, optional sun/moon/star and cloud scene, resolves it once through public D3D12 DLSS Quality into a private 1.5x output, reads that output back (bounded to 8192 per dimension for large 4K viewports) and verifies finite nonzero HDR pixels. It never imports an OpenGL resource, touches a viewer target or presents. Resets automatically; legacy D3D11 DLSS remains unavailable until viewer restart.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeSkyDLSSBurstOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only three-frame diagnostic requiring RenderDLSSMode 0. Captures three successive native full-sky frames and resolves them through one public D3D12 DLSS Quality history into private 1.5x outputs, with exact per-frame retirement and readback validation. It never imports an OpenGL resource, touches a viewer target or presents. Resets automatically; legacy D3D11 DLSS remains unavailable until viewer restart.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeSkyDLSSPresentOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only one-shot requiring RenderDLSSMode 0. Captures and resolves one native full-sky frame through public D3D12 DLSS Quality, converts the retired HDR result through the native SDR presentation consumer, validates the actual RGBA8 backbuffer against the independent CPU oracle, and Presents it in a separate visible DXGI flip-model window. The isolated window owns neither Firestorm's HWND nor any OpenGL resource and may be closed independently. Resets automatically; legacy D3D11 DLSS remains unavailable until viewer restart.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeSkyReferencePresentOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only one-shot requiring RenderDLSSMode 0. Captures the same native full-sky scene as the DLSS presentation diagnostic but resolves it at 1:1 with an exact D3D12 copy, then applies the same captured-legacy SDR presentation in a separate visible DXGI window. This isolates composition and presentation from DLSS reconstruction. It owns neither Firestorm's HWND nor any OpenGL resource and resets automatically.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12SkyGLOracleCaptureOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only coordinated one-shot requiring RenderDLSSMode 0. Runs the native D3D12 1:1 sky reference and saves its raw scene, prepared HDR and presented SDR together with the same-frame live OpenGL deferred emissive attachment, linear scene and final SDR pre-DLSS buffer as float32 RGBA files in the log directory, then resets automatically. It does not replace OpenGL or enable DLSS and may pause while the synchronous readbacks are written.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeSkyDLSSPresentBurstOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only three-frame presentation diagnostic requiring RenderDLSSMode 0. Captures three successive native full-sky frames, resolves them through one public D3D12 DLSS Quality history, converts and independently validates each retired result in the two buffers of one isolated visible DXGI flip-model window, and performs three ordered Presents. The isolated window owns neither Firestorm's HWND nor any OpenGL resource and may be closed independently after the sequence. Resets automatically; legacy D3D11 DLSS remains unavailable until viewer restart.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeSkyDLSSPresentSequenceOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only 60-frame native ownership and presentation-pipeline reuse diagnostic requiring RenderDLSSMode 0. Retired haze, optional sun/moon/star and cloud snapshots are moved without a texture copy into one frame owner shared by the D3D12 DLSS and compatibility consumers. Successive frames use one public D3D12 DLSS Quality history and one isolated visible DXGI flip-model window. After exact retirement it rebinds each current swapchain backbuffer while retaining the immutable SDR root signature, PSO, descriptor heaps, allocator and command list. The first and final frames retain full HDR/SDR CPU-oracle validation; intermediate frames use GPU retirement only. The window is shown without taking focus and ignores close requests until the bounded sequence completes. It owns neither Firestorm's HWND nor any OpenGL resource. Resets automatically; legacy D3D11 DLSS remains unavailable until viewer restart.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeInventoryOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only: log one conservative main-view native coverage inventory and export one local sky geometry/matrix replay file when the sky draws, then reset. Does not enable native rendering or DLSS.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeTerrainInventoryOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only one-shot diagnostic: inventory the next eligible deferred terrain pool at its real draw boundary, including legacy/PBR mode, paint/detail tier, face/VBO ranges, required attributes and effective texture/fallback roles. Resets automatically. It maps or copies no geometry, captures no texture pixels, submits no D3D12 work, does not replace OpenGL and cannot affect presentation or DLSS history.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeTerrainCaptureOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only one-shot diagnostic: synchronously map the next eligible deferred terrain pool, copy each face's position, normal, tangent and two UV streams, normalize its 16-bit VBO indices and publish one bounded CPU-owned geometry snapshot. Logs counts and a content hash, then resets automatically. Material and texture pixels are not captured. Submits no D3D12 work, does not replace OpenGL and cannot affect presentation or DLSS history; mapping may cause a brief pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeTerrainLegacyCaptureOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only one-shot diagnostic for classic texture terrain: capture one bounded CPU-owned geometry snapshot plus the four effective detail texture mip chains, alpha-ramp mip chain, exact sampler interpretations and object-plane material parameters from the same deferred draw. Logs ownership and content hashes, then resets automatically. Submits no D3D12 work, does not replace OpenGL and cannot affect presentation or DLSS history; synchronous VBO mapping and texture readback may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeTerrainLegacyMatricesOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only one-shot diagnostic for classic texture terrain: perform the complete owned legacy capture and additionally snapshot the exact synchronized model-view-projection, model-view and inverse-transpose normal matrix for every real OpenGL draw. Validates same-frame draw ordering and logs a matrix hash, then resets automatically. Submits no D3D12 work, does not replace OpenGL and cannot affect presentation or DLSS history; synchronous geometry/texture capture may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeTerrainOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only one-shot diagnostic for classic texture terrain: capture the complete owned geometry, five texture mip chains, material state and exact synchronized matrices, then rasterize the real packet into three private viewer-format D3D12 MRTs plus typed D32 depth and validate bounded readbacks. Logs hashes and resets automatically. It does not compose, replace OpenGL, present, or alter DLSS history; synchronous capture, upload and GPU retirement may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeTerrainParityOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only legacy-terrain parity diagnostic: capture the complete live terrain packet and exact matrices, bracket Firestorm's real terrain draw with snapshots of its three deferred MRTs and attached depth texture, render the same packet into private viewer-format D3D12 MRTs plus typed D32 depth, and compare color plus depth only on pixels changed by the OpenGL terrain pass. Logs per-plane parity and resets automatically. It does not compose, replace OpenGL, present, or alter DLSS history; synchronous GL/D3D12 readback can pause for several seconds.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeTerrainSceneOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only native-terrain scene-boundary diagnostic: capture and rasterize the complete live classic-terrain packet, deep-copy its three viewer-format deferred MRTs plus D32 depth, bind the retired generation to its exact frame and extent, then copy it into private scene-owned shader-readable D3D12 G-buffer resources. Validates ownership, formats, identity and bounded GPU retirement, logs the result, and resets automatically. It performs no lighting, composition, OpenGL replacement, presentation or DLSS history mutation; synchronous capture and GPU retirement may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeTerrainLightingOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only native-terrain lighting diagnostic: capture and rasterize the complete live classic-terrain packet, transfer its deferred planes into an exact frame-bound scene-owned D3D12 G-buffer, then run a private pass using the decoded terrain normal, linearized diffuse color, depth coverage and that frame's selected sun/moon plus the classic soften-light atmospheric sun/ambient attenuation subset into R16G16B16A16_FLOAT. Validates the live lighting packet, bounded GPU retirement and readback, logs the result, and resets automatically. This is not full Firestorm lighting parity: it deliberately omits shadows, probes, SSAO, local lights, composition, OpenGL replacement, presentation and DLSS history mutation; synchronous capture and GPU retirement may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeTerrainShadowOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only native-terrain sun-shadow diagnostic: capture the complete live classic-terrain packet and frame-local atmospheric lighting state, retain its exact scene-owned D3D12 G-buffer until Firestorm finishes the same frame's deferred light map, deep-copy the red sun-shadow plane with explicit OpenGL-to-D3D row orientation, and run the private atmospheric terrain lighting pass with that owned R32 mask. Validates same-frame identity, extent, finite mask data, bounded GPU retirement and readback, logs the result, and resets automatically. Requires Firestorm shadows or SSAO to produce the light map. It still omits SSAO consumption, probes, local lights, composition, OpenGL replacement, presentation and DLSS history mutation; synchronous readback and GPU retirement may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeTerrainSSAOOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only native-terrain SSAO diagnostic: capture the complete live classic-terrain packet and frame-local atmospheric/SSAO lighting state, retain its exact scene-owned D3D12 G-buffer until Firestorm finishes the same frame's blurred deferred light map, deep-copy the red sun-shadow and green ambient-occlusion planes with explicit OpenGL-to-D3D row orientation, and apply Firestorm's irradiance scale, cap and effect-matrix blend in the private atmospheric terrain lighting pass. Validates same-frame identity, exact R32 ownership for both inputs, finite ranges, bounded GPU retirement and readback, logs the result, and resets automatically. Requires RenderDeferredSSAO. It still omits probes, local lights, composition, OpenGL replacement, presentation and DLSS history mutation; synchronous readback and GPU retirement may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeTerrainPointLightsOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only native-terrain point-light diagnostic: retain the exact classic-terrain D3D12 G-buffer through Firestorm's blurred sun-shadow/SSAO light map, capture the current inverse D3D projection and bounded nearby non-spot point lights in eye space, and add Firestorm's linear-color diffuse point-light response using its creator radius/falloff curve. Validates same-frame ownership, finite resources, light count, GPU retirement and readback, logs the result, and resets automatically. Requires RenderDeferredSSAO and at least one nearby non-spot point light. It deliberately omits reflection probes, spotlights, local-light specular and contact shadows, composition, replacement, presentation and DLSS history mutation; synchronous readback and GPU retirement may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeTerrainSpotLightsOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only native-terrain spotlight diagnostic: retain the certified classic-terrain D3D12 G-buffer, sun-shadow, SSAO and optional non-spot point-light inputs, then deep-capture one nearby projector with its resident texture mip chain, represented sampler state and exact eye-space transform, radius, falloff, color, focus, range and ambiance. If Firestorm assigns that projector one of its two live shadow slots, also deep-captures the exact light-map B/A channel and fade into a private R32 texture. Uploads all owned inputs as private D3D12 SRVs and applies Firestorm-compatible diffuse, ambiance and direct-light shadow sampling with explicit LOD, edge attenuation, alpha and color conversion; validates same-frame ownership and GPU retirement, logs the result, and resets automatically. Requires RenderDeferredSSAO and a nearby spotlight with a supported resident projection texture; RenderShadowDetail 2 is required to exercise the projector-shadow path. Local-light specular, probes, composition, replacement, presentation and DLSS history remain excluded; synchronous capture, readback and GPU retirement may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeTerrainComposeOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only native-terrain scene-composition diagnostic: capture the complete live classic-terrain packet, exact sun-shadow and SSAO planes, run the owned atmospheric D3D12 lighting pass, then compose its sparse R16G16B16A16_FLOAT color and exact D32 depth over a known private diagnostic sky. It validates every retired pixel: covered terrain must equal the lighting output and Viewer depth, while uncovered pixels must preserve the sky color and far depth. Resets automatically. Requires RenderDeferredSSAO. It performs no OpenGL replacement, presentation or DLSS history mutation; synchronous capture, readback and GPU retirement may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeTerrainResolveOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only native-terrain whole-scene resolve diagnostic: run the certified live terrain lighting and sparse color/depth composition over a private diagnostic sky, pass the completed native scene through the production 1:1 reference resolver and FinalColor compose boundary, then require a bit-exact retired output. Resets automatically. Requires RenderDeferredSSAO. It performs no OpenGL replacement, presentation or DLSS history mutation; synchronous capture, readback and GPU retirement may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeTerrainDLSSOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only native-terrain D3D12 DLSS diagnostic: run the certified live terrain lighting, composition and reference resolve, then admit the same owned lit terrain as a standalone native Scene source and resolve it through public D3D12 DLSS Quality into a private FinalColor target. Resets automatically. Requires RenderDLSSMode 0 and RenderDeferredSSAO. It performs no OpenGL replacement or presentation; synchronous capture, NGX evaluation, readback and retirement may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeTerrainDLSSSdrOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only native-terrain D3D12 DLSS-to-SDR diagnostic: run the certified terrain-only public D3D12 DLSS Quality path, hand its private FinalColor output to the native RGBA8 SDR presentation consumer on the same ordered queue, and validate the retired target against an independent CPU tone-map oracle. Resets automatically. Requires RenderDLSSMode 0 and RenderDeferredSSAO. It performs no OpenGL replacement, swapchain Present or visible presentation; synchronous capture, NGX evaluation, readback and retirement may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeTerrainDLSSPresentOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only native-terrain D3D12 presentation diagnostic: run the certified terrain-only public D3D12 DLSS Quality and SDR paths, render the retired output into an isolated RGBA8 DXGI flip-model backbuffer, validate that actual backbuffer against the independent CPU tone-map oracle, and Present it in a separate visible window. Resets automatically. Requires RenderDLSSMode 0 and RenderDeferredSSAO. The isolated window owns neither Firestorm's HWND nor any OpenGL resource and may be closed independently after completion; synchronous capture, NGX evaluation, readback and retirement may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeSkyTerrainDLSSPresentOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only native Sky|Terrain D3D12 presentation diagnostic: capture the same main-view WindLight sky and legacy terrain frame, decode only the typed sky G-buffer into linear space, overlay the certified lit terrain with exact Viewer depth, resolve the combined owned scene through public D3D12 DLSS Quality and present the independently validated SDR result in an isolated DXGI window. Resets automatically. Requires RenderDLSSMode 0, RenderDeferred, RenderDeferredSSAO and RenderShadowDetail 2. The isolated window owns neither Firestorm's HWND nor any OpenGL resource; synchronous capture, NGX evaluation, readback and retirement may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeSkyTerrainTreeDLSSPresentOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only native Sky + Terrain + classic Linden-tree D3D12 presentation diagnostic: capture the same main-view WindLight sky, aggregated legacy terrain and up to three eligible independently textured classic-tree pools; decode only the typed sky G-buffer into linear space; relight terrain and every Opaque|Alpha tree pool in the late same-frame deferred step with the owned sun-shadow and SSAO planes plus any represented nearby point light and projector; compose the ordered geometry layers with exact Viewer depth; resolve the combined owned scene through public D3D12 DLSS Quality; and present the independently validated SDR result in an isolated DXGI window. Resets automatically. Requires RenderDLSSMode 0, RenderDeferred, RenderDeferredSSAO and RenderShadowDetail 2. Reflection probes, local-light specular and contact shadows remain outside this bounded gate. The isolated window owns neither Firestorm's HWND nor any OpenGL resource and performs no OpenGL replacement; synchronous capture, NGX evaluation, readback and retirement may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeSkyTerrainTreeGrassDLSSPresentOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only native Sky + Terrain + classic Linden-tree + Linden-grass D3D12 presentation diagnostic: capture one same-frame WindLight sky, aggregated legacy terrain, up to two independently textured classic-tree pools and the eligible classic-grass pass; relight every geometry layer in the late deferred step with the identical owned sun-shadow and SSAO planes plus represented nearby diffuse point/projector lights; compose in stable Terrain, Tree, Grass order with exact Viewer depth; resolve through public D3D12 DLSS Quality; and present the independently validated SDR result in an isolated DXGI window. Resets automatically. Requires RenderDLSSMode 0, RenderDeferred, RenderDeferredSSAO and RenderShadowDetail 2. Mesh vegetation, reflection probes, local-light specular and contact shadows remain outside this bounded gate. It performs no OpenGL replacement; synchronous capture, evaluation, readback and retirement may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeRegressionSuiteOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Run the prepared own classic avatar through serial native planar and depth impostor full-scene tests. Keep camera/environment fixed and only supported static opaque attachments. Saves technical results, independent source comparisons and native SDR images to firedodo-native-regression-* in logs; test previews stay hidden. Does not certify final-scene visual parity or change persistent preferences. Requires a manually started logged-in viewer.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalD3D12NativeImpostorWorldDepthScenePresentOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Present one native scene using retained native depth for the first actually drawn natural impostor of another classic system avatar. Always generates one fresh native source, including for a warm cache. Requires the target to remain naturally classified as an impostor, the same camera origin, coordinate origin and avatar anchor, and at most two supported static opaque unlinked SIMPLE prim or loaded unrigged mesh attachments, with one shared diffuse texture per root and no PBR, fullbright or glow. Keep camera/avatar position and environment stable; use RenderAvatarMaxNonImpostors 1 with the other avatar visible. Camera rotation at the same origin is supported. A target with exactly one supported static mesh root also saves an automatic all-pixel GL/native source comparison to firedodo-world-source-observation-* in logs; this measures the source atlas only, not final-scene parity. No rendered OpenGL image import, classification override or planar fallback. Session only and resets automatically.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeImpostorSelfDepthScenePresentOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Generate one native system-avatar impostor and present one native scene using its retained native depth and source-camera rays. Depth is reconstructed and normals rotated into the main view. This bounded enhancement requires the same camera origin, coordinate origin and avatar anchor, settled supported lighting, and at most two static opaque unlinked SIMPLE prim or loaded unrigged mesh attachments, with one shared diffuse texture per root and no PBR, fullbright or glow. Use third person and keep camera and avatar position stable; enable sun shadows and RTX contact shadows to inspect head-to-torso shading. Imports no rendered OpenGL image. Session only and resets automatically.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeImpostorSelfScenePresentOnce</key>
+  <map>
+    <key>Comment</key>
+    <string>Generate one complete native self-avatar cache under classic lighting without attachments, poll retirement without waiting, then use the stock billboard route for one full native scene preview. Native source sun shadows support maps up to 2048 per dimension and optional RTX contact shadows using a separate avatar-source depth copy before each post invocation. Use third person and keep camera/environment stable. This diagnostic resets automatically.</string>
+    <key>Persist</key>
+    <integer>0</integer>
+    <key>Type</key>
+    <string>Boolean</string>
+    <key>Value</key>
+    <integer>0</integer>
+  </map>
+  <key>RenderExperimentalD3D12NativeDefaultProbeCaptureOnce</key>
+    <map>
+      <key>Comment</key><string>Capture the next settled actual default-probe cycle and render its twelve sky/terrain/water source views on the native D3D12 queue. Filters and publishes native default irradiance/radiance asynchronously. Requires class3 REFMAP_LEVEL=0, supported non-HDRI sky and no unsupported extra lighting; keeps current settings unchanged. Original assets and analytic LUTs only, no rendered GL scene/probe image import. Bounded one source submission at a time. Session only; resets at capture start. Opens no window and does not switch ordinary consumers; inspect NativeDefaultProbeSource log records.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+  <key>RenderExperimentalD3D12NativeLocalPbrCaptureOnce</key>
+    <map>
+      <key>Comment</key><string>Session-only CPU capture of PBR, ordinary SIMPLE opaque/mask, non-blended legacy MATERIAL normal/specular, ordinary fullbright base/mask, fullbright-shiny, deferred BUMP, POST_BUMP emboss, sky, terrain and classic grass/tree contributions from one settled actual local probe camera, with owned original assets, analytic lighting lookups and stable source/selection identities. No GL rendered scene/probe image import, native publication, window or consumer switch. Other scene families and GLTF scene-manager geometry are explicitly outside this contribution. Resets when capture starts; inspect NativeLocalPbrSource logs. Default off.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+  <key>RenderExperimentalD3D12NativeLocalProbeUpdates</key>
+    <map>
+      <key>Comment</key><string>Session-only bounded native reflection probe updates from actual source cameras. Retains a genuine same-level default-environment source and up to eight local environment/object source coordinators in complete-cycle round robin, using original assets, at most one pending CPU face (64 MiB logical payload) and one native clear/source/filter GPU job globally. Exact selected rows start from one real same-profile GPU-cleared neutral RAD/IR pair; completed genuine default/local captures replace their own bootstrap rows. Unrendered rows remain explicitly bootstrap, not completed scenes. Does not import rendered GL images, relax dependency profiles, open a window or switch ordinary consumers by itself. Unsupported source families remain outside the bounded contribution. Explicit CaptureOnce has priority. Default off; no saved preferences change.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+  <key>RenderExperimentalD3D12NativeSceneProbes</key>
+    <map>
+      <key>Comment</key><string>Session-only completed native reflection probe provider for the combined D3D12 scene preview. Also runs bounded native default/local source updates without changing either saved preference. The preview requires every exact main-camera selected row to have a settled complete native publication within the default-plus-eight-local source scope; missing, bootstrap, stale or incompatible rows fail clearly without importing rendered OpenGL probe images. Retains original default/local publication domains and native image leases across material consumers, with a 256 MiB logical packed-bank limit. Cached avatar and legacy/PBR material alpha lighting uses one sealed completed default/local selection from its actual offscreen source camera across both physical sweeps. Observed empty or G-buffer-only source passes need no baked probe bank. Transient packed probe arrays are limited to 32 MiB per atlas and 128 MiB across pending atlases, with release after authoritative fence retirement. Default off; opens no window by itself.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+  <key>RenderExperimentalD3D12NativeImpostors</key>
+    <map>
+      <key>Comment</key><string>Session-only experimental automatic native D3D12 impostor cache for visible, naturally classified classic system avatars other than yourself. Supports the ordinary static SIMPLE or alpha-mask attachment scope (up to two roots in the same family). At most one source attempt per frame, two frames and 100 ms between attempts, with asynchronous retirement and bounded pending work. Explicit diagnostics take priority. Opens no preview: the native scene Once command consumes ready cache images. Default off; no rendered OpenGL impostor atlas is imported.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+  <key>RenderExperimentalD3D12NativeImpostorCaptureOnce</key>
+    <map>
+      <key>Comment</key><string>Capture one real, fully loaded system avatar into the native D3D12 impostor cache. Explicitly regenerates your own avatar once, then observes ordinary impostor updates in the same frame. Requires no attached objects, classic lighting and a class3 deferred avatar shader. Native source sun shadows support maps up to 2048 per dimension, including RTX contact shadows from per-invocation native avatar-source depth. Unsupported variants fail closed with a NativeImpostorCapture log reason. Imports no rendered OpenGL impostor image and opens no preview window. Resets automatically; bounded material readback and native pipeline creation may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeSkyTerrainTreeGrassWaterDLSSPresentOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only native D3D12 scene presentation: Sky, Terrain, Linden trees and grass, static and rigged Simple/PBR/legacy material mesh, masked and blended alpha, particles, Water and glow/bloom. Captures the four actual directional light-cull geometry passes and renders native sun/moon shadow maps; terrain and opaque/masked mesh use per-layer native depth and normals for shadow visibility without importing OpenGL sun-visibility pixels. System-avatar body and custom GLTF scene-manager shadow casters are counted but not captured. Transparent and water shadow receivers, contact shadows, SSAO and projector shadow inputs remain separate migration stages. Resolves through NVIDIA DLSS Super Resolution and presents one frozen SDR frame in an isolated DXGI window. Resets automatically. Native layers are the default background; the existing optional hybrid setting selects the pre-water OpenGL background.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalD3D12NativeSimpleOnce</key>
+    <map>
+      <key>Comment</key><string>Capture the next main-view PASS_SIMPLE and PASS_SIMPLE_RIGGED opaque prim/mesh pool into owned geometry, textures, weights and CPU skeleton palettes. Render static objects and GPU-skinned meshes into the D3D12 diffuse/specular/normal G-buffer and depth, validate readbacks, and reset. Supports indexed texture batches and up to 110 joints per rigged draw; excludes system-avatar, material, PBR and transparent passes. No captured OpenGL scene background. May pause during synchronous capture.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeSimpleLightingOnce</key>
+    <map>
+      <key>Comment</key><string>Render the next static and rigged simple pool with native GPU skinning, opaque G-buffer, depth and atmospheric deferred lighting, validate owned outputs, and reset. The full native sky/terrain/vegetation/water presentation includes this pool automatically and applies late same-frame lighting before composition and DLSS.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeWaterHybridBackground</key>
+    <map>
+      <key>Comment</key>
+      <string>Use the captured pre-water OpenGL HDR scene as the complete background for the isolated multi-layer water DLSS presentation. Flips captured color and depth to D3D12 orientation and composes native water before DLSS. Native sky, terrain and vegetation are still rendered for diagnostics, but their background is replaced in this mode. Preserves only objects captured before water; later transparent objects remain outside this diagnostic. Set false for the original native-only composition. Has no effect on the standalone water presenter or presentations without water.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeSkyTerrainVegetationWaterDLSSPresentOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Alias for RenderExperimentalD3D12NativeSkyTerrainTreeGrassWaterDLSSPresentOnce.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalD3D12NativeTreeCaptureOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only read-only classic Linden-tree capture: at the next eligible main-view deferred tree pool, deep-copy the exact full vertex/index buffers, region transforms, effective sampled texture, sampler interpretation, texture matrix and alpha cutoff into one bounded owned snapshot, log its identities/counts/hashes, then reset automatically. It performs no native submission, replacement or presentation and may briefly pause while mapping buffers and synchronously reading the requested texture.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeOnceMipGeneration</key>
+    <map>
+      <key>Comment</key><string>Session-only opt-in for retained native Simple/Grass Once diagnostics with RenderD3D12TextureStreaming enabled. Freeze captured CPU texture revisions and samplers, then perform an additional bounded COPY and full linear RGBA32F mip generation in a private per-job session before raster. The job owns its DIRECT completion fence. Latched at admission; does not change normal world rendering or the public inbox consumer.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeOnceMipSampling</key>
+    <map>
+      <key>Comment</key><string>Session-only opt-in for GeneratedTrilinear sampling in native Simple/Grass Once diagnostics. Requires RenderExperimentalD3D12NativeOnceMipGeneration=true and captured Linear filters on every texture. Latches an immutable packet-local draw sampler with the complete generated mip range. Source pixels, revision and cache sampler remain exact captured metadata. Does not enable normal scene rendering or qualify OpenGL sampler parity.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeOnceReuseCopySource</key>
+    <map>
+      <key>Comment</key><string>Session-only native Once source opt-in. Requires NativeOnceMipGeneration. Pin exact already-published COPY textures, then grant an exclusive ordered COMPUTE read to the persistent cache-owned mip producer. Generates output without private source upload or COPY. Captured CPU metadata and the public inbox consumer stay unchanged. Latched at admission; normal scene rendering is not enabled.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeOnceReuseMipOutput</key>
+    <map>
+      <key>Comment</key><string>Session-only Once completed-mip memo opt-in. Requires NativeOnceMipGeneration and NativeOnceReuseCopySource. Reuse one exact complete previous source packet of opaque completed outputs; every job imports into its own DIRECT fence domain. A miss evicts the old packet before new output admission. Latched at admission; normal scene rendering is not enabled.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderD3D12TextureStreaming</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable the F1 CPU-owned COPY texture cache for native simple/alpha-mask/grass consumers. Pilot supports default RGB/RGBA8 selected base mip only; native misses retain the regular viewer rendering.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeGrassCaptureOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only read-only classic Linden-grass capture: at the next eligible main-view deferred grass pass, deep-copy every bounded indexed draw with exact position, normal, UV and per-vertex color, model and texture matrices, alpha cutoff, and every distinct resident texture/mip/sampler interpretation into one owned snapshot; validate and log its counts and hashes, then reset automatically. It performs no native submission, lighting, replacement or presentation and may briefly pause while synchronously reading the requested textures.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeWaterCaptureOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only read-only water capture: at the next eligible main-view post-deferred water pass, deep-copy every bounded region and void-water indexed plane, both distinct resident water-normal texture mip chains, and the effective wave, Fresnel, refraction, exposure, tonemap, lighting and camera parameters into one owned snapshot; validate and log its counts and hashes, then reset automatically. This first water boundary does not yet own the scene-color/depth copy, exclusion mask or reflection probes, and performs no native submission, replacement or presentation. It may briefly pause while synchronously reading the requested normal textures.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeWaterOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>One-shot isolated native D3D12 water plane and animated normal-map MRT/depth diagnostic. No scene color, reflection, refraction, replacement, or presentation.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeWaterSceneCaptureOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only read-only water scene-input capture: deep-copy the exact pre-water HDR scene color, depth and R8 exclusion planes associated with the next eligible main-view water pass, validate and hash them with the owned water geometry packet, then reset automatically. It performs no D3D12 submission, reflection/refraction replacement or presentation and may briefly pause during synchronous readback.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeWaterSceneOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only isolated D3D12 water scene-input diagnostic: own and upload the exact full-resolution pre-water HDR scene color, normalized depth and exclusion mask together with the certified indexed water planes and normal maps; sample all inputs in an offscreen MRT pass, validate retired output, then reset automatically. It performs no reflection, refraction, OpenGL replacement, DLSS history change or presentation. Full-resolution synchronous readback and GPU upload may cause a noticeable one-time pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeWaterOpticsOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only isolated D3D12 water-optics diagnostic: use the owned water planes, normal maps, full-resolution scene color/depth/exclusion and live refraction/Fresnel parameters to execute production wave distortion, chromatic refraction and legacy-or-Schlick Fresnel arithmetic into offscreen MRTs; validate retired output, then reset automatically. Reflection probes, atmospheric/punctual lighting, OpenGL replacement, DLSS history and presentation remain excluded. Full-resolution synchronous readback and upload may cause a noticeable one-time pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeWaterLightingCaptureOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only read-only water-lighting inventory: capture the exact bounded live atmospheric sun/ambient packet and the effective reflection-probe policy, runtime map count, resolution, ambiance and texture availability for the next eligible main-view water pass; validate and hash the owned scalar packet, then reset automatically. It does not read or own probe cube-array texels or influence-volume uniforms and performs no D3D12 submission, replacement or presentation.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeWaterLightingOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only isolated D3D12 water direct-light diagnostic: own the certified water planes, normal maps, scene color/depth/exclusion, optical parameters and live atmospheric packet in an aligned b1 constant buffer; execute production wave distortion, chromatic refraction, Fresnel and bounded atmospheric sunlight into offscreen MRTs; validate retired output, then reset automatically. Reflection-probe cube arrays and volume uniforms, local lights, shadows, OpenGL replacement, DLSS history and presentation remain excluded. Full-resolution synchronous readback and upload may cause a noticeable one-time pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeWaterProbeCaptureOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only read-only water default-probe boundary: copy the exact six faces and complete resident mip chain of cube-array element zero from the live radiance probe texture at the next eligible main-view water pass; validate and hash the owned linear RGBA32F packet, then reset automatically. Local probe elements, irradiance, influence-volume uniforms, D3D12 submission, replacement and presentation remain excluded. Synchronous readback may cause a brief one-time pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeWaterProbeOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only isolated D3D12 water default-probe diagnostic: own and upload the certified six-face radiance cube and mip chain together with water geometry, normal maps, scene inputs, optics and atmospheric direct light; sample the default/global probe in the offscreen water MRT pass, validate retired output, then reset automatically. Local probe elements, influence-volume uniforms, irradiance, local lights, shadows, OpenGL replacement, DLSS history and presentation remain excluded. Full-resolution scene readback and upload may cause a noticeable one-time pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeWaterProbeVolumeCaptureOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only read-only water local-probe selection boundary: own the active camera-space sphere/box influence records, radiance cube indices, priorities, fade/radiance parameters, neighbor lists and depth buckets associated with the next eligible main-view water pass; validate and hash the bounded packet, then reset automatically. It does not copy local cube-array elements or irradiance and performs no D3D12 submission, replacement or presentation.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeWaterLocalProbeCaptureOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only read-only water local-radiance boundary: capture the active probe-volume packet and copy the exact six faces and complete resident mip chain for every distinct referenced local radiance cube other than the already-certified default cube zero; validate and hash the bounded owned packet, then reset automatically. Irradiance, D3D12 submission, replacement and presentation remain excluded. Synchronous readback can cause a noticeable one-time pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeWaterLocalProbeOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only isolated D3D12 water local-radiance upload diagnostic: capture the certified default probe, active probe-volume packet and every referenced local radiance cube, compact the local elements into an owned D3D12 TextureCubeArray, sample its first active cube in the offscreen water MRT pass, validate retired output, then reset automatically. Spatial probe-volume selection, irradiance, local lights, shadows, OpenGL replacement, DLSS history and presentation remain excluded. Full-resolution scene and probe readback/upload can cause a substantial one-time pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeWaterProbeSelectionOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only isolated D3D12 water probe-selection diagnostic: own the certified default and active local radiance cubes plus the bounded influence-volume packet; reproduce per-pixel depth-bucket, sphere/box containment, neighbor, automatic/manual priority and fade-weight selection in the offscreen water reflection pass; validate retired output, then reset automatically. Probe parallax correction, irradiance, local lights, shadows, OpenGL replacement, DLSS history and presentation remain excluded. Full-resolution scene and probe readback/upload can cause a substantial one-time pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeWaterProbeParallaxOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only isolated D3D12 water probe-parallax diagnostic: extend the certified spatial probe-selection path with the production camera-space sphere/box ray intersection, recenter the hit at each selected probe and apply the captured environment rotation before cube-array sampling; validate retired offscreen water MRT output, then reset automatically. Irradiance, local lights, shadows, OpenGL replacement, DLSS history and presentation remain excluded. Full-resolution scene and probe readback/upload can cause a substantial one-time pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeWaterIrradianceCaptureOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only read-only water probe-irradiance boundary: capture the active probe-volume packet and copy LOD zero for every distinct referenced 16x16 irradiance cube, including the default cube zero, from the next eligible main-view water pass; validate, canonicalize and hash the bounded owned packet, then reset automatically. It performs no D3D12 upload or sampling, OpenGL replacement, DLSS history change or presentation.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeWaterIrradianceOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only isolated D3D12 water irradiance upload and sampling diagnostic: own the certified default and active local radiance cubes, probe-volume packet, and corresponding default-plus-local LOD-zero irradiance cubes; reproduce the production per-probe ambient mix, sphere/box selection and irradiance parallax in the offscreen water pass; validate a bounded diagnostic evidence channel, then reset automatically. Current production metallic water does not consume diffuse irradiance, so this test intentionally does not alter the water color. Local lights, shadows, OpenGL replacement, DLSS history and presentation remain excluded. Full-resolution scene and probe readback/upload can cause a substantial one-time pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeWaterShadowCaptureOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only read-only water directional-shadow boundary: capture the exact four production sun-shadow depth cascades, cascade transforms and split planes, effective bias and offset, sun/moon directions, resolution, RTX PCF/contact-shadow controls, current projection, and the already-owned same-frame scene depth from the next eligible main-view water pass; validate and hash the bounded owned packet, then reset automatically. It performs no D3D12 upload or sampling, OpenGL replacement, DLSS history change or presentation. Four synchronous depth readbacks can cause a noticeable one-time pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeWaterShadowOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only isolated D3D12 water directional-shadow diagnostic: own and upload the certified four R32 sun-shadow cascades and exact matrices, split planes, bias, offset, sun/moon selection and legacy/RTX comparison-PCF controls; apply production cascade selection and PCF attenuation to the native offscreen water directional light; validate retired output, then reset automatically. Screen-space contact-shadow sampling, local lights, OpenGL replacement, DLSS history and presentation remain excluded. Full-resolution scene, probe and four shadow readback/upload paths can cause a substantial one-time pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeWaterCompareOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only same-frame water color measurement: capture the actual production color target immediately before and after the above-water transparent water pass, run the owned native shadow/probe diagnostic with current RTX controls, and compare RGB only at changed production pixels. Report missing native coverage, raw and clamped-native color errors and one-pixel-eroded interior errors; unchanged pixels are not claimed as covered. MEASURED is not a parity certificate: native color is still diagnostic. No replacement, DLSS history change or presentation. Full-resolution synchronous capture and upload cause a substantial one-time pause; resets automatically.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeWaterNormalFrameOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only private split full-image water normal counterfactual. Above-water transparent main-view water, RenderDLSSMode=0, other water Once flags false. First arm after viewer start waits for odd render height; second arm waits for even height. Resize a nonmaximized window slightly vertically and hold still until both dimensions are stable for one second. Maximum 4194304 pixels, dimensions 4096, 32 native draws. Twenty-one passes separate fine-only color from original-implicit anchored transport-minus-fine row correction. Read-only optics witnesses retain the existing five original/candidate color term planes from color phase19, anchored to the same selected pixels; no additional GPU passes for these term reads. Three additional private passes observe ORIGINAL/ROW refraction UV, sampled depth, reconstructed Z, guard branch and dispersion at the same bounded points, then restore all nine original planes. Whole-image main RT0/1/2 and D32 must exactly anchor to the retired original and row color19; even-height refraction stages must be bit identical. Five supplemental passes collect at most seven same-capture owner/UV/normal witnesses including three newly crossing mismatches, then restore all nine original planes. Strict nine-plane negatives/restorations, independent fine and row invariants, exact even row packet and all-nine-plane identity required. No GL normals/UV/LOD injected. No replacement, production activation, extra window, cache or DLSS-history change. The initial owned snapshot and native baseline are captured on the viewer thread; the long comparison then runs on a single background worker with frozen inputs and no GL callbacks. Start and finish messages distinguish capture from completion. After the start message you may continue using the viewer or move the camera. Wait for the finish message before rearming; overlapping private water jobs are denied. Final application shutdown cancels at phase boundaries and joins the owned worker. Resets at actual capture start, not completion. Missing or rejected controls are unavailable, never agreement.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeWaterNormalSurveyOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only private original-color water normal survey. Each arm captures at most three distinct admitted points: two large-error/LOD points and a reserved low-error control when available. The first capture after viewer start waits for odd render height; the next waits for even height, alternating only at actual capture start. Both viewport dimensions must remain stable for one second, at most 4096. Above-water transparent main-view water and RenderDLSSMode=0 required. Leave NormalQuadOnce, CompareOnce and WaveUvOnce false. Re-arm after the first completed pause and slightly resize the nonmaximized window vertically until the second capture starts; exact pixel entry is unnecessary. Native-only paired sampling/literal-color controls, original negatives and exact restorations remain mandatory per point. Missing controls are unavailable, never agreement. No extra window, production rendering, replacement, cache or DLSS-history change. Synchronous capture can pause. Resets at capture start, not completion.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeWaterNormalQuadOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only bounded original-color water normal-quad measurement. Remains armed until above-water transparent main-view production water has an odd render height, both viewport dimensions stable for one second, extent at most 4096, and RenderDLSSMode=0. Resize the nonmaximized window vertically and leave it still; exact pixel entry is unnecessary. Captures actual scene/light/probe/shadow inputs and runs the existing detailed original/literal/native-gradient/quad controls, preserving all negative and restoration gates. Skips the later legacy factor/primitive matrix. A rejected or unavailable control is not agreement. No window, replacement, cache or DLSS-history change. Synchronous capture may pause; resets at capture start, not test completion. Leave CompareOnce and WaveUvOnce false.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeWaterWaveUvOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only private compact wave-UV v3 measurement for above-water transparent production water. Add an anchored small UV displacement to original hardware varyings, preserving them when GL-origin/native-origin snapped triangles are exactly identical. Own same-frame scene, lighting, probes and shadows; compare immutable original nine image planes against original replay, retained-pixel-shader negative, SAME compiled candidate pixel shader with correction inactive, active anchored-delta correction, and original restoration. Report whole-image RGB, new errors, coverage, actual D32, alpha and fade at unchanged .002 RGB tolerance, plus original/candidate color terms at bounded error locations. Then privately observe refraction reference/warped/chromatic UVs, sampled depth, reconstructed Z, fade and guard decision at those SAME locations. One observer PS requires export-off nine-plane negatives against original and retained phase-3 candidate, export-on exact main MRTs/D32, and both nine-plane restorations before publishing observer data. No literal GL UV/depth injection, replacement, presentation or DLSS history change. Skips older observer matrix. Synchronous capture may pause; resets automatically.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeWaterContactShadowOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only isolated D3D12 water contact-shadow diagnostic: extend the certified four-cascade directional-shadow path with the production ten-step dithered screen-space ray march against the owned same-frame scene depth and exact projection/inverse-projection matrices; validate retired offscreen output, then reset automatically. Requires RenderRTXContactShadows. Local lights, OpenGL replacement, DLSS history and presentation remain excluded. Full-resolution scene, probe and four shadow readback/upload paths can cause a substantial one-time pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeWaterPresentOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only live native D3D12 water presentation: render the complete native water scene (mesh, normal maps, refractions, reflections, spatial probes, shadows) and present it in an isolated DXGI window with tone mapping. No readback loops or disconnects. Press Esc or close window to dismiss. Resets automatically.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeGrassOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only classic Linden-grass D3D12 diagnostic: capture the next eligible main-view grass pass as owned indexed geometry, exact per-vertex color, draw transforms, texture matrices, alpha cutoff and deduplicated resident textures; rasterize it into isolated offscreen D3D12 diffuse/specular/normal/depth targets; validate retired readbacks; then reset automatically. It performs no lighting, OpenGL replacement, DLSS history change, window creation or presentation. Synchronous capture and bounded GPU retirement may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeGrassLightingOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only classic Linden-grass native-lighting diagnostic: capture and rasterize the next eligible main-view grass pass in D3D12, deep-copy its diffuse/specular/normal/depth planes into a scene-owned G-buffer, apply the same bounded live atmospheric sun/ambient packet used by the certified terrain and classic-tree paths, validate the retired finite HDR output, then reset automatically. No shadows, probes, SSAO, local lights, composition, OpenGL replacement or presentation are implied. Synchronous capture and bounded GPU retirement may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeTreeOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only classic Linden-tree D3D12 diagnostic: capture one eligible main-view deferred tree pool as owned geometry, exact per-draw transforms, effective texture/sampler, texture matrix and alpha cutoff; execute it into isolated offscreen D3D12 diffuse/specular/normal/depth targets; validate retired readbacks; then reset automatically. It does not compose, replace OpenGL, alter DLSS history, open a window or present. Synchronous texture capture and bounded GPU retirement may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeTreeLightingOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only classic Linden-tree native-lighting diagnostic: capture and rasterize one eligible main-view deferred tree pool in D3D12, deep-copy its diffuse/specular/normal/depth planes into a scene-owned G-buffer, apply the same bounded live atmospheric sun/ambient lighting packet used by the certified terrain path, validate the retired HDR output, then reset automatically. No shadows, probes, SSAO, local lights, composition, replacement or presentation are implied. Synchronous capture and bounded GPU retirement may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeTreeParityOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only classic Linden-tree pixel-parity diagnostic: capture the active OpenGL deferred diffuse/specular/normal/depth attachments immediately before and after one eligible tree pool, derive its exact visible-pixel mask, rasterize the same owned tree snapshot in isolated D3D12, and compare the retired MRT/depth values with strict format and sparse raster-edge budgets. Resets automatically. It performs no lighting, composition, replacement or presentation; synchronous capture and bounded GPU retirement may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeTreeSceneOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only classic Linden-tree scene-composition diagnostic: capture and rasterize one eligible main-view deferred tree pool in private D3D12 resources, preserve its Opaque|Alpha admission coverage through a scene-owned G-buffer and bounded atmospheric lighting pass, sparsely compose the lit tree color with exact Viewer depth into private scene targets, verify retired color/depth equality, then reset automatically. It performs no OpenGL replacement, DLSS evaluation, window creation or presentation.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeTerrainTreeSceneOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only same-frame native Terrain + classic Linden-tree ownership diagnostic: arm the existing private terrain and tree lighting captures together, admit their two independently owned lit color/depth generations as ordered Terrain and Opaque|Alpha layers, execute the combined offscreen Scene/Resolve/Compose path, and verify every retired pixel against the exact nearest source depth and color. Resets automatically. It uses one eligible terrain pool and one eligible tree pool and performs no OpenGL replacement, DLSS evaluation, window creation or presentation.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeCloudOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only one-shot diagnostic: capture one eligible main-view cloud draw into an owned snapshot and execute it through an isolated offscreen D3D12 cloud renderer on the bridge queue. Logs completion and resets automatically. It does not compose, present, replace OpenGL, alter DLSS history or claim visual parity; synchronous capture/upload/wait may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeCloudBurstOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only diagnostic: capture six eligible consecutive main-view cloud draws and submit owned snapshots asynchronously through the three-slot ordered D3D12 cloud scheduler. Completed outputs are retired without presentation. Resets automatically and does not compose, replace OpenGL, alter DLSS history or claim visual parity.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeCloudDeferredOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only one-shot diagnostic: capture one eligible main-view cloud draw and render the HDR deferred four-color-plane permutation into owned offscreen D3D12 snapshots. A later D3D12 command list reads all four planes and composes emissive through the native Scene/Resolve/Compose owner after the producer slot is released. Resets automatically; does not present, replace OpenGL or alter DLSS history, and the synchronous wait may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeCloudSceneBurstOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only diagnostic: capture six eligible consecutive main-view cloud draws as HDR deferred owned snapshots, then compose them asynchronously through the reusable three-slot native D3D12 Scene/Resolve/Compose queue with one monotonic fence. Exact source/final hashes are logged and the setting resets automatically. Offscreen only: does not present, replace OpenGL or alter DLSS history.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeSkyHazeOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only one-shot diagnostic: capture one eligible main-view non-HDRI WindLight haze draw, render it through the isolated persistent D3D12 haze owner and validate a private float-color readback. Resets automatically. It does not present, replace OpenGL, alter DLSS history or require any other experimental setting; synchronous capture/upload/wait may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeSkyStarOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only one-shot diagnostic: capture one eligible visible main-view non-HDRI WindLight star draw, copy its exact geometry, matrices, parameters and StarBloom mip chain into an owned snapshot, then render and validate a private float-color D3D12 readback. Resets automatically. It does not present, replace OpenGL, alter DLSS history or require any other experimental setting; synchronous texture capture/upload/wait may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeSkyStarDeferredOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only one-shot diagnostic: capture one eligible visible main-view non-HDRI WindLight star draw, render its exact owned input with production alpha-add blending into the four HDR deferred D3D12 targets, retain an owned MRT snapshot, then compose the typed SkyStar emissive layer through native Scene/Resolve/Compose and require an exact source/final readback match. Resets automatically. Offscreen only: does not present, replace OpenGL or alter DLSS history; synchronous capture/upload/wait may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeSkyFullOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only one-shot diagnostic: capture eligible main-view non-HDRI WindLight haze, optional textured sun, optional moon, optional stars and clouds from the same frame; render present sources through their production four-plane D3D12 paths; retain owned snapshots; and compose their emissive planes in exact haze-to-sun-to-moon-to-stars-to-clouds order through one typed native HDR Scene/Resolve/Compose slot. A normal textureless sun and daylight without a star draw are intentionally omitted. Resets automatically. Offscreen only: does not present, replace OpenGL or alter DLSS history; synchronous capture/upload/wait may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeSkyBodyCaptureOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only one-shot diagnostic: capture the exact eligible main-view non-HDRI WindLight sun and/or moon draw state, indexed quad geometry and selected texture content after the viewer has resolved its fallback bindings. Logs owned CPU snapshots only; does not submit native work, present, replace OpenGL or alter DLSS history. Resets automatically.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeSkyBodyDeferredOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only one-shot diagnostic: capture each eligible textured main-view non-HDRI WindLight sun/moon body, render its exact owned input through the production four-plane D3D12 path, retain an owned MRT snapshot, then compose its typed emissive layer through native HDR Scene/Resolve/Compose and require an exact source/final readback match. A normal textureless sun is intentionally omitted while an eligible moon still runs. Resets automatically. Offscreen only: does not present, replace OpenGL or alter DLSS history; synchronous texture capture/upload/wait may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeSkyCloudPairOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only one-shot diagnostic: capture eligible main-view non-HDRI WindLight haze and cloud draws from the same frame, render both through their production four-plane D3D12 paths, retain owned snapshots and compose both emissive planes in order through one native HDR Scene/Resolve/Compose slot. Resets automatically. Offscreen only: does not present, replace OpenGL or alter DLSS history; synchronous capture/upload/wait may pause.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12NativeSkyCloudPairBurstOnce</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only diagnostic: run six consecutive same-frame non-HDRI WindLight haze/cloud pairs through persistent production D3D12 producers and the reusable three-slot HDR Scene/Resolve/Compose queue. Logs resource reuse, scene slot/generation rotation and readback bounds, then resets automatically. Offscreen only: does not present, replace OpenGL or alter DLSS history; synchronous waits may pause each sampled frame.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12LiveSceneCaptureOnce</key>
+    <map>
+      <key>Comment</key><string>One-shot local alpha diagnostic. Capture ordinary non-rigged, non-particle sorted-alpha batches and D3D12 replacements in one frame, with before/after scene RGBA and private replacement RGBA. Automatically resets to false when consumed. Unique firedodo-alpha directory under logs; no upload. Synchronous readback and disk writes cause a pause; not for FPS tests. Safety limits: 64 batches and 2 GiB of raw images, with truncation logged.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalD3D12LiveSceneLegacyPreparation</key>
+    <map>
+      <key>Comment</key><string>Session-only visual regression diagnostic: restore all-group CPU constant preparation and temporary ordering lists for isolated replacement draws. False uses selected-group preparation. Does not change shaders, ownership, draw order, or synchronization. Keep Replacement enabled while comparing.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalD3D12LiveSceneSkipReplacementHybrid</key>
+    <map>
+      <key>Comment</key><string>Session-only experiment: skip the unused HYBRID compute output for isolated live replacement draws, including pairs. Retains combined diagnostic resolves, startup verification and all interop synchronization. Diagnostic consumers reject slots without a current HYBRID output. No established performance benefit.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><integer>0</integer>
+    </map>
+    <key>RenderExperimentalD3D12LiveSceneReleaseFlushProbe</key>
+    <map>
+      <key>Comment</key><string>Session-only diagnostic A/B probe. Requires LiveScenePerformance. Adds a timed glFlush immediately after the GL release signal, before its existing error check. Keeps all fence synchronization. Not an established optimization; leave PreSubmitProbe off when testing.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalD3D12LiveScenePreSubmitProbe</key>
+    <map>
+      <key>Comment</key><string>Session-only diagnostic A/B probe. Requires LiveScenePerformance. Adds a separately timed GL error drain before replacement preparation; retains all existing interop error checks and fence synchronization. Not an optimization.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalD3D12LiveSceneAutoCompare</key>
+    <map>
+      <key>Comment</key><string>Session-only full live-scene comparison: OFF/ON/OFF then ON/OFF/ON. Batch and Replacement toggle together. Each phase has 10 seconds warmup and 30 seconds frame-wall measurement (about 4 minutes total). Temporarily configures the pair preset and disables Performance telemetry; restores settings on completion/cancel. Keep scene and camera still, foreground, no Nsight. Focus loss, camera motion, resize, preset changes or wrong resource state abort. Requires at least 95% replacement frame coverage in each ON phase. Set false to cancel. Results in Firestorm.log; automatically returns to false.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalD3D12LiveScenePerformance</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only CPU, frame-wall and asynchronous GPU timestamp telemetry for live-scene A/B tests. Logs aggregates after two seconds warmup and ten seconds measurement; resets on replacement, batch or render-size changes. No added CPU waits for GPU completion. GPU times are per-draw intervals, with sample counts; OpenGL includes dependency waits and resolve work.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalD3D12LiveSceneGLTimestamps</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only diagnostic control for GL timestamp queries within live-scene performance telemetry. True preserves existing measurement. False suppresses only these GL query operations, retaining CPU timing, D3D timestamps and all synchronization. Mode changes reset the measurement window. No effect when LiveScenePerformance is false.</string>
+      <key>Persist</key><integer>0</integer>
+      <key>Type</key><string>Boolean</string>
+      <key>Value</key><boolean>1</boolean>
+    </map>
+    <key>RenderExperimentalD3D12LiveSceneReplacement</key>
+    <map>
+      <key>Comment</key>
+      <string>Session-only presentation-ownership gate for RenderExperimentalD3D12LiveSceneBatch. Scene collection admits alpha blending from up to two compatible static objects, prioritizing selected blend objects and otherwise choosing the nearest compatible blend objects; all other alpha objects remain in Firestorm's normal sorted alpha pass. Attachments, rigging, flexible volumes and animated objects are excluded. Firestorm inserts each newest completed depth-tested D3D12 material result at its owner's sorted ordinary alpha draw-info boundary and suppresses only the corresponding legacy color draw. A completed asynchronous slot is presented only when its camera, captured-object transform and exact render-VBO face slice still match the current frame; otherwise ordinary OpenGL alpha renders that draw. A generation without an admitted compatible owner keeps the requested setting enabled while retaining OpenGL. Depth-only, HUD, reflection and impostor passes remain Firestorm-owned. Opaque and alpha-mask pixels remain owned by Firestorm and provide OpenGL depth for occlusion. Any interop or ownership failure immediately retains or restores ordinary OpenGL alpha rendering. The diagnostic panel and partial-opacity screen composite are disabled while this gate is active.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalPrivateNGXFeature18</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable the unsupported private NGX Feature 18 forwarder. Disabled by default; public DLSS Super Resolution and CAS remain the supported paths.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalPrivateNGXFeature18Preflight</key>
+    <map>
+      <key>Comment</key>
+      <string>One-shot private NGX Feature 18 initialization diagnostic. Initializes the private forwarder, D3D12 device and shared fence only; never creates or evaluates a feature, allocates scene resources, creates a swapchain, or calls Present.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalPrivateNGXFeature18CreatePreflight</key>
+    <map>
+      <key>Comment</key>
+      <string>One-shot private NGX Feature 18 creation diagnostic. Creates and immediately releases a 64x64 parameter-only feature after a GPU fence. No evaluation, scene resources, GL texture registration, swapchain or Present.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderExperimentalPrivateNGXFeature18EvaluatePreflight</key>
+    <map>
+      <key>Comment</key>
+      <string>One-shot private NGX Feature 18 evaluation diagnostic. Creates four private 64x64 D3D12 textures, evaluates once, GPU-fences and releases them. No OpenGL or viewer render resource, swapchain or Present is used.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderNVIDIAReflex</key>
+    <map>
+      <key>Comment</key>
+      <string>NVIDIA Reflex Low Latency Mode: 0 = Disabled, 1 = Enabled, 2 = Enabled + Boost</string>
       <key>Persist</key>
       <integer>1</integer>
       <key>Type</key>
@@ -12320,6 +13776,733 @@ Change of this parameter will affect the layout of buttons in notification toast
       <key>Value</key>
       <integer>0</integer>
     </map>
+    <key>RenderDirectXHDR</key>
+    <map>
+      <key>Comment</key>
+      <string>Experimental 10-bit HDR presentation through the DirectX 12 swapchain. Disabled by default.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderDirectXHDRMode</key>
+    <map>
+      <key>Comment</key>
+      <string>HDR10 presentation mode: 0 = Follow RenderDirectXHDR checkbox, 1 = Auto (follow Windows HDR), 2 = Force On, 3 = Force Off.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>U32</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>RenderHDR10PaperWhiteNits</key>
+    <map>
+      <key>Comment</key>
+      <string>HDR10 display reference SDR/UI paper white luminance in nits (80 to 400).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>203.0</real>
+    </map>
+    <key>RenderHDR10PeakNitsOverride</key>
+    <map>
+      <key>Comment</key>
+      <string>Optional HDR10 peak luminance override in nits (0 = use monitor EDID/DXGI reported peak; 200 to 4000 = explicit override).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>0.0</real>
+    </map>
+    <key>RenderDLSSRenderPreset</key>
+    <map>
+      <key>Comment</key>
+      <string>NVIDIA DLSS render preset hint (0 = Auto: Preset K for DLAA/Quality/Balanced, M for Performance, L for UltraPerformance; 10=J, 11=K, 12=L, 13=M).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>U32</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>RenderDirectXRaytracing</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable Hardware-Accelerated DirectX Raytracing (DXR) via RTX RT Cores for Reflections and Shadows</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderVariableRateShading</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable Variable Rate Shading (VRS Tier 2) via Direct3D 12 for 15-25% higher framerates in heavy scenes</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderVRSSensitivity</key>
+    <map>
+      <key>Comment</key>
+      <string>Sensitivity multiplier for Variable Rate Shading (0.5 = subtle, 1.0 = balanced, 2.0 = aggressive shading reduction)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>RenderDLSSRayReconstruction</key>
+    <map>
+      <key>Comment</key>
+      <string>NVIDIA DLSS 3.5 Ray Reconstruction (DLSS-RR). Replaces traditional hand-tuned denoisers with an AI neural network trained on supercomputers for ray-traced reflections and shadows.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderRTXIndirectLighting</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable 1-bounce DXR indirect diffuse bounce lighting (color bleeding from sunlit surfaces into shadowed areas). Requires DirectX Raytracing (DXR).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderRTXReflections</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable hardware DXR ray-traced glossy PBR reflections on near-mirror surfaces. Defaults to 0 to match stock OpenGL Second Life (baked reflection probes + explicit planar mirrors only). Requires DirectX Raytracing (DXR) and RenderReflectionsEnabled.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderRTXDirectIllumination</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable NVIDIA RTXDI (RTX Direct Illumination / ReSTIR) for massive dynamic lights with hardware ray-traced shadows</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderRTXDIMaxLights</key>
+    <map>
+      <key>Comment</key>
+      <string>Maximum number of local lights handled by RTXDI ReSTIR acceleration (up to 1024)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>U32</string>
+      <key>Value</key>
+      <integer>512</integer>
+    </map>
+    <key>RenderRTXVideoSuperResolution</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable NVIDIA RTX Video Super Resolution (VSR) for AI-upscaled in-world video (YouTube, Twitch, media prims)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderRTXVSRQuality</key>
+    <map>
+      <key>Comment</key>
+      <string>RTX Video Super Resolution quality level: 1 = Auto/Low, 2 = Balanced, 3 = High, 4 = Ultra</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>U32</string>
+      <key>Value</key>
+      <integer>2</integer>
+    </map>
+    <key>RenderMeshShaders</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable DirectX 12 Ultimate Mesh Shaders and Amplification Shaders pipeline for high-performance geometry processing</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderMeshShaderCulling</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable GPU-driven meshlet frustum and cone normal culling for dense avatar crowds</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderRTXContactShadows</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable RTX Ray-Traced Screen-Space Contact Shadows (SSCS) to eliminate shadow detachment and Peter Panning</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderRTXReplaceShadows</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable RTX 16-tap Poisson disk filtering for smooth filmic soft shadows (replaces blocky 5-tap PCF)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderDXRTraceShadowMask</key>
+    <map>
+      <key>Comment</key>
+      <string>Diagnostic/experimental: trace a DXR sun shadow mask into the DXR shadow UAV (decoupled from raster PCSS RenderRTXReplaceShadows)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderDXRRestirDi</key>
+    <map>
+      <key>Comment</key>
+      <string>Wildfire R154 (Path Tracing Steg 2): Spatiotemporal ReSTIR DI for hardware ray-traced local point lights, spotlights, and projectors (up to 128 lights) with wall/floor occlusion shadows. Active when RenderDirectXRaytracing is enabled.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderDXRMultiBounceGi</key>
+    <map>
+      <key>Comment</key>
+      <string>Wildfire R155 (Path Tracing Steg 4): 2-bounce hardware DXR global illumination terminated in a world-space multi-resolution hash radiance cache (infinite-bounce color bleeding + reflection indirect fill) plus DLSS-RR specular hit distance. Active when RenderDirectXRaytracing and RenderRTXIndirectLighting are enabled.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderDXRPathTracingQuality</key>
+    <map>
+      <key>Comment</key>
+      <string>Wildfire R156 (Path Tracing Steg 6): Path tracing quality tier control. 0 = Auto (adaptive hysteresis scaling between Tier 3 PT Full, Tier 2 PT Direct, and Tier 1 Hybrid based on DXR GPU time and avatar crowd), 1 = Hybrid, 2 = PT Direct (ReSTIR DI), 3 = PT Full (Multi-Bounce GI + Radiance Cache).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>S32</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>RenderDXROpacityMicromaps</key>
+    <map>
+      <key>Comment</key>
+      <string>Wildfire R157 (Path Tracing Steg 3A): Enable DXR Tier 1.2 Hardware Opacity Micromaps (OMM) via Agility SDK 1.621.0 + SM 6.9 for alpha-cutout foliage, trees, and fences. Automatically falls back to SM 6.6 software alpha-test on pre-DXR 1.2 GPUs.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderRTXShadowPenumbra</key>
+    <map>
+      <key>Comment</key>
+      <string>RTX PCSS Variable Penumbra softness scale (0.0 = sharp, 1.0 = realistic sun disk penumbra, 2.0 = extra soft)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>RenderRTXShadowClarity</key>
+    <map>
+      <key>Comment</key>
+      <string>RTX Shadow Cascade Distribution and Distance Quality (lower values push high-resolution cascades further away from camera, 1.2 = maximum distance sharpness, 1.5 = balanced, 3.0 = legacy close-up only)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.5</real>
+    </map>
+    <key>RenderVolumetricRays</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable Volumetric Light Shafts (God Rays) streaming through foliage, windows, and architecture</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderVolumetricDensity</key>
+    <map>
+      <key>Comment</key>
+      <string>Atmospheric aerosol density and intensity for volumetric light shafts (0.0 = off, 1.0 = normal, 2.0 = dense morning haze)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>RenderUseGTAO</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable Ground-Truth Ambient Occlusion (GTAO) with horizon-based integration and multi-bounce approximation</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderGTAORadius</key>
+    <map>
+      <key>Comment</key>
+      <string>XeGTAO horizon search radius in world meters (0.25 to 3.5; physical default 0.85m).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>0.85</real>
+    </map>
+    <key>RenderUseSSGI</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable Screen-Space Global Illumination (SSGI) for physical diffuse bounce light and color bleeding</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderSSGIBounceIntensity</key>
+    <map>
+      <key>Comment</key>
+      <string>SSGI diffuse indirect bounce light intensity multiplier (0.0 = disabled, 1.0 = standard physical radiosity, 2.0 = pronounced color bleed)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>RenderSSGIRadius</key>
+    <map>
+      <key>Comment</key>
+      <string>SSGI diffuse bounce search radius in world meters (0.5m = tight local proximity, 3.5m = natural room radiosity, 8.0m = broad architectural bleed)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>3.5</real>
+    </map>
+    <key>RenderUseSSS</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable Subsurface Scattering (SSS) for skin and foliage translucency and shadow terminator softening</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderSSSSkinIntensity</key>
+    <map>
+      <key>Comment</key>
+      <string>Subsurface Scattering intensity for human skin (hemoglobin dermal scatter and ear/cheek translucency)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>RenderSSSFoliageIntensity</key>
+    <map>
+      <key>Comment</key>
+      <string>Subsurface Scattering transmission intensity for vegetation, tree foliage, and grass (chlorophyll forward scatter)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>RenderSSGIEmissiveBounce</key>
+    <map>
+      <key>Comment</key>
+      <string>SSGI indirect bounce multiplier for glowing emissive and neon surfaces (0.0 = disabled, 1.0 = physical glow radiosity, 2.5 = intense neon bleeding)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>RenderRTXLocalContactShadows</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable RTX Ray-Traced Screen-Space Contact Shadows (SSCS) for local point lights to ground interior furniture and feet</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderSpecularOcclusion</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable physically-based specular occlusion to eliminate unnatural plastic reflection sheen inside occluded cracks, creases, and shadows</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderSpecularAA</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable geometry-normal-variance Specular Anti-Aliasing (Toksvig / Kaplanyan roughness broadening) to suppress specular shimmering on curved surfaces and sharp edges.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderNativeVRS</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable Hardware Variable Rate Shading Tier 2 (VRS) on native D3D12 opaque world geometry passes.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderNativeTAA</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable native D3D12 Temporal Anti-Aliasing (TAA) with Halton sub-pixel jitter and YCoCg variance clamping.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderNativeRenderScale</key>
+    <map>
+      <key>Comment</key>
+      <string>Vendor-agnostic internal render scale (0.50 to 1.00) used with Native D3D12 TAAU when NVIDIA DLSS is disabled.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>RenderClusteredForwardLights</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable D3D12 clustered forward lighting evaluation (3D froxel light culling) for point and spot local lights.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderD3D12AsyncCompute</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable dedicated D3D12 async compute queue scheduling for pre-graphics skinning/clustering/culling, early copy/BCn overlap, and pure-compute epilogue passes.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderD3D12AlphaIndirect</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable D3D12 ExecuteIndirect contiguous painter's-order batching for sorted alpha/water draws with distant VRS and two-pass hair trim.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderD3D12HashedHairAlpha</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable Wyman-McGuire stochastic hashed alpha testing for rigged hair and foliage when TAA or DLSS is active, avoiding alpha sorting and two-pass submission.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderD3D12Wboit</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable Weighted Blended Order-Independent Transparency (WBOIT) for eligible non-water/non-mirror straight-alpha geometry.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderD3D12PersistentGpuScene</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable persistent world-space GPU scene buffers with dirty-only compute scatter and GPU-driven 4-LOD selection.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderD3D12EnhancedBarriers</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable D3D12 Enhanced Barriers (ID3D12GraphicsCommandList7::Barrier) and RenderGraph DAG barrier batching when supported by the adapter.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderD3D12TransientAliasing</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable RenderGraph interval-coloring placed-heap aliasing for strictly within-frame transient D3D12 RT and UAV textures.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderD3D12RenderThread</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable pipelined D3D12 Render Thread execution using double-buffered immutable FiredodoRenderFramePacket snapshots.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderD3D12ParallelAvatarAnim</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable multi-core 3-phase parallel CPU animation, skeleton transform, and skinning matrix palette preparation for remote 3D avatars.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderD3D12GpuBc7</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable SM 6.6 GPU compute BC7 (Mode 1 opaque RGB and Mode 6 4-channel RGBA) encoding for world textures.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderD3D12GpuMipFeedback</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable periodic GPU per-slot mip-usage feedback to guide texture streaming priority and screen-coverage goals.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderCinematicEyeAdaptation</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable cinematic asymmetric eye adaptation (smooth dynamic iris pupil transition between bright outdoor and dark indoor environments)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderWaterCaustics</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable animated refractive sunlight caustics on underwater terrain, pool floors, rocks, and avatars</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderWaterCausticsIntensity</key>
+    <map>
+      <key>Comment</key>
+      <string>Underwater and shoreline sunlight caustic brightness intensity</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>0.45</real>
+    </map>
+    <key>RenderWaterPBRFresnel</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable physically based dielectric Schlick-Fresnel water surface optics (IOR 1.333)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderCloudShadows</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable dynamic cloud shadows cast on terrain, objects, and water based on EEP sky cloud coverage and wind drift</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderCloudShadowStrength</key>
+    <map>
+      <key>Comment</key>
+      <string>Sunlight attenuation intensity for dynamic cloud shadows (0.0 = off, 0.65 = natural, 1.0 = deep overcast)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>0.65</real>
+    </map>
+    <key>RenderContactShadows</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable screen-space micro-contact shadows from depth buffer in HDR world space (D3D12)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderVolumetricFog</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable half-resolution local volumetric fog and spotlight light-cone scattering (D3D12)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderVolumetricFogDensity</key>
+    <map>
+      <key>Comment</key>
+      <string>Density multiplier for local volumetric fog and spotlight light cones (D3D12)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>0.75</real>
+    </map>
+    <key>RenderLitParticles</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable physically lit smoke, mist, and dust particles with volumetric wrapping, directional shadow reception, and local light attenuation</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>FiredodoNetworkMaxFrameMs</key>
+    <map>
+      <key>Comment</key>
+      <string>Baseline per-frame UDP message processing budget in milliseconds during active 3D world rendering (clamped 1.0 to 50.0, burst capped at 12.0 ms).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>4.0</real>
+    </map>
+    <!-- </FS:Firedodo> -->
     <key>RenderFarClip</key>
     <map>
       <key>Comment</key>
@@ -12953,7 +15136,7 @@ Change of this parameter will affect the layout of buttons in notification toast
     <key>Type</key>
     <string>S32</string>
     <key>Value</key>
-    <integer>1</integer>
+    <integer>0</integer>
   </map>
     <key>RenderReflectionProbeDynamicAllocation</key>
     <map>
@@ -13042,7 +15225,7 @@ Change of this parameter will affect the layout of buttons in notification toast
     <key>Type</key>
     <string>S32</string>
     <key>Value</key>
-    <integer>3</integer>
+    <integer>1</integer>
   </map>
   <key>RenderReflectionRes</key>
   <map>
@@ -13611,6 +15794,17 @@ Change of this parameter will affect the layout of buttons in notification toast
     <key>Value</key>
     <real>1</real>
   </map>
+  <key>RenderBatchSpellcheckLines</key>
+  <map>
+    <key>Comment</key>
+    <string>Share texture setup for each spelling underline while preserving every stroke. Default on; disable for a session to compare the legacy path.</string>
+    <key>Persist</key>
+    <integer>0</integer>
+    <key>Type</key>
+    <string>Boolean</string>
+    <key>Value</key>
+    <integer>1</integer>
+  </map>
   <key>ShowMyComplexityChanges</key>
   <map>
     <key>Comment</key>
@@ -13890,7 +16084,7 @@ Change of this parameter will affect the layout of buttons in notification toast
       <key>Type</key>
       <string>Boolean</string>
       <key>Value</key>
-      <integer>1</integer>
+      <boolean>1</boolean>
     </map>
     <key>RenderShaderCacheVersion</key>
     <map>
@@ -13936,6 +16130,39 @@ Change of this parameter will affect the layout of buttons in notification toast
         <key>Value</key>
         <integer>1</integer>
     </map>
+    <key>RenderLookProfile</key>
+    <map>
+        <key>Comment</key>
+        <string>Wildfire camera look grading profile: 0 = SL-Faithful (stock tonemap), 1 = AgX Filmic, 2 = Cinematic Club, 3 = Vivid Daylight</string>
+        <key>Persist</key>
+        <integer>1</integer>
+        <key>Type</key>
+        <string>U32</string>
+        <key>Value</key>
+        <integer>0</integer>
+    </map>
+    <key>RenderLookVignette</key>
+    <map>
+        <key>Comment</key>
+        <string>Subtle optical corner vignette intensity for Wildfire camera post-processing (0.0 = off, 0.25 = natural lens, 1.0 = strong).</string>
+        <key>Persist</key>
+        <integer>1</integer>
+        <key>Type</key>
+        <string>F32</string>
+        <key>Value</key>
+        <real>0.0</real>
+    </map>
+    <key>RenderLookFilmGrain</key>
+    <map>
+        <key>Comment</key>
+        <string>Perceptually-weighted subtle film grain / anti-banding dither in post-processing (0.0 = off, 0.20 = crisp subtle grain, 1.0 = heavy).</string>
+        <key>Persist</key>
+        <integer>1</integer>
+        <key>Type</key>
+        <string>F32</string>
+        <key>Value</key>
+        <real>0.0</real>
+    </map>
     <key>ReplaySession</key>
     <map>
       <key>Comment</key>
@@ -13956,7 +16183,7 @@ Change of this parameter will affect the layout of buttons in notification toast
 			<key>Type</key>
 			<string>String</string>
 			<key>Value</key>
-			<string>https://phoenixviewer.com/app/file-a-jira/?environment=[ENVIRONMENT]</string>
+			<string>https://github.com/jamidess/Wildfire/issues</string>
 		</map>
 	<key>RevokePermsOnStopAnimation</key>
     <map>
@@ -23993,6 +26220,17 @@ Change of this parameter will affect the layout of buttons in notification toast
     <key>Value</key>
     <integer>1</integer>
   </map>
+  <key>RenderDynamicExposureEnabled</key>
+  <map>
+    <key>Comment</key>
+    <string>Enable dynamic HDR exposure adaptation</string>
+    <key>Persist</key>
+    <integer>1</integer>
+    <key>Type</key>
+    <string>Boolean</string>
+    <key>Value</key>
+    <boolean>1</boolean>
+  </map>
     <key>RenderDisableVintageMode</key>
     <map>
         <key>Comment</key>
@@ -25068,7 +27306,7 @@ Change of this parameter will affect the layout of buttons in notification toast
       <key>Type</key>
       <string>Boolean</string>
       <key>Value</key>
-      <integer>1</integer>
+      <integer>0</integer>
     </map>
     <key>FSSoundCacheLocation</key>
     <map>
@@ -25175,7 +27413,7 @@ Change of this parameter will affect the layout of buttons in notification toast
       <key>Type</key>
       <string>String</string>
       <key>Value</key>
-      <string>https://phoenixviewer.com/app/loginV3/secondlifegrid.xml</string>
+      <string />
     </map>
     <key>FSIgnoreAdHocSessions</key>
     <map>

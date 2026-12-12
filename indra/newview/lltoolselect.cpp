@@ -124,6 +124,41 @@ LLObjectSelectionHandle LLToolSelect::handleObjectSelection(const LLPickInfo& pi
     }
 // [/RLVa:KB]
 
+    if (object && !object->isHUDAttachment() && !object->isAttachment() && !object->isAvatar())
+    {
+        const bool extend_sel_mask = (pick.mKeyMask == MASK_SHIFT) || (pick.mKeyMask == MASK_CONTROL);
+        LLViewerObject* root_edit = object->getRootEdit();
+        if ((LLToolMgr::instance().inBuildMode() || LLFloaterReg::instanceVisible("build")) &&
+            gAgent.getRegion() != nullptr &&
+            root_edit &&
+            root_edit->getRegion() != gAgent.getRegion())
+        {
+            if (!temp_select && !extend_sel_mask)
+            {
+                LLSelectMgr::getInstance()->deselectAll();
+            }
+            return LLSelectMgr::getInstance()->getSelection();
+        }
+
+        static LLCachedControl<bool> sLimitSelectDistance(gSavedSettings, "LimitSelectDistance");
+        static LLCachedControl<F32> sMaxSelectDistance(gSavedSettings, "MaxSelectDistance");
+        if (sLimitSelectDistance() &&
+            object != LLViewerMediaFocus::getInstance()->getFocusedObject())
+        {
+            const F64 max_dist = static_cast<F64>(llmax(0.0f, sMaxSelectDistance()));
+            const F64 max_dist_sq = max_dist * max_dist;
+            const F64 select_dist_sq = (object->getPositionGlobal() - gAgent.getPositionGlobal()).magVecSquared();
+            if (select_dist_sq > max_dist_sq)
+            {
+                if (!temp_select && !extend_sel_mask)
+                {
+                    LLSelectMgr::getInstance()->deselectAll();
+                }
+                return LLSelectMgr::getInstance()->getSelection();
+            }
+        }
+    }
+
     bool select_owned = gSavedSettings.getBOOL("SelectOwnedOnly");
     bool select_movable = gSavedSettings.getBOOL("SelectMovableOnly");
     // <FS:Ansariel> FIRE-14593: Option to select only copyable objects

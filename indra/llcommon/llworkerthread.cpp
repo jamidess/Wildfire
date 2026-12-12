@@ -149,6 +149,12 @@ LLWorkerThread::handle_t LLWorkerThread::addWorkRequest(LLWorkerClass* workercla
     return handle;
 }
 
+S32 LLWorkerThread::getNumDeletesLocked()
+{
+    LLMutexLock lock(mDeleteMutex);
+    return static_cast<S32>(mDeleteList.size());
+}
+
 void LLWorkerThread::deleteWorker(LLWorkerClass* workerclass)
 {
     mDeleteMutex->lock();

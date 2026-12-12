@@ -186,7 +186,9 @@ void main()
     float gloss      = 1.0 - perceptualRoughness;
     vec3  irradiance = amblit;
     vec3  radiance  = vec3(0);
-    sampleReflectionProbes(irradiance, radiance, vary_position.xy*0.5+0.5, pos.xyz, norm.xyz, gloss, true, amblit);
+    // <FS:Firedodo> Fix projection: use screen-space UV (frag) instead of 3D eye coordinates (vary_position.xy)
+    sampleReflectionProbes(irradiance, radiance, frag, pos.xyz, norm.xyz, gloss, true, amblit);
+    // </FS:Firedodo>
 
     vec3 diffuseColor;
     vec3 specularColor;

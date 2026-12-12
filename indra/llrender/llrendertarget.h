@@ -146,8 +146,12 @@ public:
 
     U32 getTexture(U32 attachment = 0) const;
     U32 getNumTextures() const;
+    // Allocation metadata; no GL state change or pixel read.
+    U32 getInternalFormat(U32 attachment = 0) const
+    { return attachment < mInternalFormat.size() ? mInternalFormat[attachment] : 0; }
 
     U32 getDepth(void) const { return mDepth; }
+    U32 getFBO() const { return mFBO; }
 
     void bindTexture(U32 index, S32 channel, LLTexUnit::eTextureFilterOptions filter_options = LLTexUnit::TFO_BILINEAR);
 

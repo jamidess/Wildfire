@@ -47,6 +47,18 @@ const U32 MAX_MOTION_INSTANCES = 32;
 F32 LLMotionController::sCurrentTimeFactor = 1.f;
 LLMotionRegistry LLMotionController::sRegistry;
 
+extern bool firedodoIsInParallelAnimWorkerScope() noexcept;
+
+namespace
+{
+thread_local bool tFiredodoMotionPrePassOnly = false;
+} // namespace
+
+void firedodoSetMotionPrePassOnly(bool prepass_only) noexcept
+{
+    tFiredodoMotionPrePassOnly = prepass_only;
+}
+
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
 // LLMotionRegistry class
@@ -821,6 +833,15 @@ void LLMotionController::updateLoadingMotions()
 void LLMotionController::updateMotions(bool force_update)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_AVATAR;
+    if (tFiredodoMotionPrePassOnly)
+    {
+        purgeExcessMotions();
+        updateLoadingMotions();
+        return;
+    }
+
+    const bool in_parallel_worker = firedodoIsInParallelAnimWorkerScope();
+
     // SL-763: "Distant animated objects run at super fast speed"
     // The use_quantum optimization or possibly the associated code in setTimeStamp()
     // does not work as implemented.
@@ -834,7 +855,10 @@ void LLMotionController::updateMotions(bool force_update)
     mLastTime = mAnimTime;
 
     // Always cap the number of loaded motions
-    purgeExcessMotions();
+    if (!in_parallel_worker)
+    {
+        purgeExcessMotions();
+    }
 
     // Update timing info for this time step.
     if (!mPaused)
@@ -859,7 +883,10 @@ void LLMotionController::updateMotions(bool force_update)
                     mLastInterp = interp;
                 }
 
-                updateLoadingMotions();
+                if (!in_parallel_worker)
+                {
+                    updateLoadingMotions();
+                }
 
                 return;
             }
@@ -878,7 +905,10 @@ void LLMotionController::updateMotions(bool force_update)
         }
     }
 
-    updateLoadingMotions();
+    if (!in_parallel_worker)
+    {
+        updateLoadingMotions();
+    }
 
     resetJointSignatures();
 
@@ -920,8 +950,11 @@ void LLMotionController::updateMotionsMinimal()
     // Always update mPrevTimerElapsed
     mPrevTimerElapsed = mTimer.getElapsedTimeF32();
 
-    purgeExcessMotions();
-    updateLoadingMotions();
+    if (!firedodoIsInParallelAnimWorkerScope())
+    {
+        purgeExcessMotions();
+        updateLoadingMotions();
+    }
     resetJointSignatures();
 
     deactivateStoppedMotions();

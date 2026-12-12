@@ -30,6 +30,7 @@
 #define LLVIEW_CPP
 #include "llview.h"
 
+#include <atomic>
 #include <sstream>
 #include <boost/tokenizer.hpp>
 #include <boost/bind.hpp>
@@ -82,6 +83,21 @@ LLView::DrilldownFunc LLView::sDrilldown =
 //#if LL_DEBUG
 bool LLView::sIsDrawing = false;
 //#endif
+
+namespace
+{
+    std::atomic<std::uint64_t> gFiredodoLluiTreeMutationEpoch{1u};
+}
+
+std::uint64_t firedodoQueryLluiTreeMutationEpoch() noexcept
+{
+    return gFiredodoLluiTreeMutationEpoch.load(std::memory_order_acquire);
+}
+
+void firedodoBumpLluiTreeMutationEpoch() noexcept
+{
+    gFiredodoLluiTreeMutationEpoch.fetch_add(1u, std::memory_order_acq_rel);
+}
 
 // Compiler optimization, generate extern template
 template class LLView* LLView::getChild<class LLView>(
@@ -173,6 +189,7 @@ LLView::LLView(const LLView::Params& p)
 
 LLView::~LLView()
 {
+    firedodoBumpLluiTreeMutationEpoch();
     dirtyRect();
     //LL_INFOS() << "Deleting view " << mName << ":" << (void*) this << LL_ENDL;
     if (LLView::sIsDrawing)
@@ -272,6 +289,10 @@ void LLView::setToolTipArgs( const LLStringUtil::format_map_t& args )
 // virtual
 void LLView::setRect(const LLRect& rect)
 {
+    if (rect != mRect)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
     mRect = rect;
     updateBoundingRect();
 }
@@ -303,6 +324,7 @@ void LLView::sendChildToFront(LLView* child)
 //  llassert_always(sDepth == 0); // Avoid re-ordering while drawing; it can cause subtle iterator bugs
     if (child && child->getParent() == this)
     {
+        firedodoBumpLluiTreeMutationEpoch();
         // minor optimization, but more importantly,
         //  won't temporarily create an empty list
         if (child != mChildList.front())
@@ -318,6 +340,7 @@ void LLView::sendChildToBack(LLView* child)
 //  llassert_always(sDepth == 0); // Avoid re-ordering while drawing; it can cause subtle iterator bugs
     if (child && child->getParent() == this)
     {
+        firedodoBumpLluiTreeMutationEpoch();
         // minor optimization, but more importantly,
         //  won't temporarily create an empty list
         if (child != mChildList.back())
@@ -335,6 +358,7 @@ bool LLView::addChild(LLView* child, S32 tab_group)
     {
         return false;
     }
+    firedodoBumpLluiTreeMutationEpoch();
 
     if (this == child)
     {
@@ -386,6 +410,7 @@ void LLView::removeChild(LLView* child)
     //llassert_always(sDepth == 0); // Avoid re-ordering while drawing; it can cause subtle iterator bugs
     if (child->mParentView == this)
     {
+        firedodoBumpLluiTreeMutationEpoch();
         // if we are removing an item we are currently iterating over, that would be bad
         llassert(!child->mInDraw);
         mChildList.remove( child );
@@ -498,6 +523,10 @@ bool LLView::canFocusChildren() const
 //virtual
 void LLView::setEnabled(bool enabled)
 {
+    if (mEnabled != enabled)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
     mEnabled = enabled;
 }
 
@@ -623,6 +652,10 @@ bool LLView::focusPrev(LLView::child_list_t & result)
 // children, etc.
 void LLView::deleteAllChildren()
 {
+    if (!mChildList.empty())
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
     // clear out the control ordering
     mTabOrder.clear();
 
@@ -657,6 +690,7 @@ void LLView::setVisible(bool visible)
 {
     if ( mVisible != visible )
     {
+        firedodoBumpLluiTreeMutationEpoch();
         mVisible = visible;
 
         // notify children of visibility change if root, or part of visible hierarchy
@@ -722,6 +756,10 @@ void LLView::onUpdateScrollToChild(const LLUICtrl * cntrl)
 // virtual
 void LLView::translate(S32 x, S32 y)
 {
+    if (x != 0 || y != 0)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
     mRect.translate(x, y);
     updateBoundingRect();
 }
@@ -1223,71 +1261,165 @@ bool LLView::handleMiddleMouseUp(S32 x, S32 y, MASK mask)
 
 LLView* LLView::childrenHandleScrollWheel(S32 x, S32 y, S32 clicks)
 {
-    return childrenHandleMouseEvent(&LLView::handleScrollWheel, x, y, clicks, false);
+    LLView* handled = childrenHandleMouseEvent(&LLView::handleScrollWheel, x, y, clicks, false);
+    if (handled != nullptr && !LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
+    return handled;
 }
 
 LLView* LLView::childrenHandleScrollHWheel(S32 x, S32 y, S32 clicks)
 {
-    return childrenHandleMouseEvent(&LLView::handleScrollHWheel, x, y, clicks, false);
+    LLView* handled = childrenHandleMouseEvent(&LLView::handleScrollHWheel, x, y, clicks, false);
+    if (handled != nullptr && !LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
+    return handled;
 }
 
 // Called during downward traversal
 LLView* LLView::childrenHandleKey(KEY key, MASK mask)
 {
-    return childrenHandleCharEvent("Key", &LLView::handleKey, key, mask);
+    LLView* handled = childrenHandleCharEvent("Key", &LLView::handleKey, key, mask);
+    if (handled != nullptr && !LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
+    return handled;
 }
 
 // Called during downward traversal
 LLView* LLView::childrenHandleKeyUp(KEY key, MASK mask)
 {
-    return childrenHandleCharEvent("Key Up", &LLView::handleKeyUp, key, mask);
+    LLView* handled = childrenHandleCharEvent("Key Up", &LLView::handleKeyUp, key, mask);
+    if (handled != nullptr && !LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
+    return handled;
 }
 
 // Called during downward traversal
 LLView* LLView::childrenHandleUnicodeChar(llwchar uni_char)
 {
-    return childrenHandleCharEvent("Unicode character", &LLView::handleUnicodeCharWithDummyMask,
-                                   uni_char, MASK_NONE);
+    LLView* handled = childrenHandleCharEvent("Unicode character", &LLView::handleUnicodeCharWithDummyMask,
+                                              uni_char, MASK_NONE);
+    if (handled != nullptr && !LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
+    return handled;
 }
 
 LLView* LLView::childrenHandleMouseDown(S32 x, S32 y, MASK mask)
 {
-    return childrenHandleMouseEvent(&LLView::handleMouseDown, x, y, mask);
+    LLView* handled = childrenHandleMouseEvent(&LLView::handleMouseDown, x, y, mask);
+    if (handled != nullptr && !LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
+    return handled;
 }
 
 LLView* LLView::childrenHandleRightMouseDown(S32 x, S32 y, MASK mask)
 {
-    return childrenHandleMouseEvent(&LLView::handleRightMouseDown, x, y, mask);
+    LLView* handled = childrenHandleMouseEvent(&LLView::handleRightMouseDown, x, y, mask);
+    if (handled != nullptr && !LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
+    return handled;
 }
 
 LLView* LLView::childrenHandleMiddleMouseDown(S32 x, S32 y, MASK mask)
 {
-    return childrenHandleMouseEvent(&LLView::handleMiddleMouseDown, x, y, mask);
+    LLView* handled = childrenHandleMouseEvent(&LLView::handleMiddleMouseDown, x, y, mask);
+    if (handled != nullptr && !LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
+    return handled;
 }
 
 LLView* LLView::childrenHandleDoubleClick(S32 x, S32 y, MASK mask)
 {
-    return childrenHandleMouseEvent(&LLView::handleDoubleClick, x, y, mask);
+    LLView* handled = childrenHandleMouseEvent(&LLView::handleDoubleClick, x, y, mask);
+    if (handled != nullptr && !LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
+    return handled;
 }
 
 LLView* LLView::childrenHandleMouseUp(S32 x, S32 y, MASK mask)
 {
-    return  childrenHandleMouseEvent(&LLView::handleMouseUp, x, y, mask);
+    LLView* handled = childrenHandleMouseEvent(&LLView::handleMouseUp, x, y, mask);
+    if (handled != nullptr && !LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
+    return handled;
 }
 
 LLView* LLView::childrenHandleRightMouseUp(S32 x, S32 y, MASK mask)
 {
-    return childrenHandleMouseEvent(&LLView::handleRightMouseUp, x, y, mask);
+    LLView* handled = childrenHandleMouseEvent(&LLView::handleRightMouseUp, x, y, mask);
+    if (handled != nullptr && !LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
+    return handled;
 }
 
 LLView* LLView::childrenHandleMiddleMouseUp(S32 x, S32 y, MASK mask)
 {
-    return childrenHandleMouseEvent(&LLView::handleMiddleMouseUp, x, y, mask);
+    LLView* handled = childrenHandleMouseEvent(&LLView::handleMiddleMouseUp, x, y, mask);
+    if (handled != nullptr && !LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
+    return handled;
 }
 
 void LLView::draw()
 {
     drawChildren();
+}
+
+thread_local const LLView::ScopedDrawObservation* LLView::sDrawObservation = nullptr;
+
+LLView::ScopedDrawObservation::ScopedDrawObservation(void* context, Visit visit) noexcept
+: mContext(context), mVisit(visit), mPrevious(sDrawObservation)
+{
+    sDrawObservation = this;
+}
+
+LLView::ScopedDrawObservation::~ScopedDrawObservation()
+{
+    sDrawObservation = mPrevious;
+}
+
+namespace
+{
+    using FiredodoLluiAfterChildDrawFn = void (*)(const LLView* child) noexcept;
+    std::atomic<FiredodoLluiAfterChildDrawFn> gFiredodoLluiAfterChildDrawFn{nullptr};
+
+    inline void firedodoNotifyAfterChildDraw(const LLView* child) noexcept
+    {
+        const auto fn = gFiredodoLluiAfterChildDrawFn.load(std::memory_order_acquire);
+        if (fn)
+        {
+            fn(child);
+        }
+    }
+}
+
+void firedodoRegisterLluiAfterChildDrawHook(
+    void (*afterChildDrawFn)(const LLView* child) noexcept) noexcept
+{
+    gFiredodoLluiAfterChildDrawFn.store(afterChildDrawFn, std::memory_order_release);
 }
 
 void LLView::drawChildren()
@@ -1317,7 +1449,9 @@ void LLView::drawChildren()
                         LLUI::translate((F32)viewp->getRect().mLeft, (F32)viewp->getRect().mBottom);
                         // flag the fact we are in draw here, in case overridden draw() method attempts to remove this widget
                         viewp->mInDraw = true;
+                        noteActualDraw(this, *viewp);
                         viewp->draw();
+                        firedodoNotifyAfterChildDraw(viewp);
                         viewp->mInDraw = false;
 
                         if (sDebugRects)
@@ -1342,6 +1476,10 @@ void LLView::drawChildren()
 
 void LLView::dirtyRect()
 {
+    if (!LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
     LLView* child = getParent();
     LLView* parent = child ? child->getParent() : NULL;
     LLView* cur = this;
@@ -1460,7 +1598,9 @@ void LLView::drawChild(LLView* childp, S32 x_offset, S32 y_offset, bool force_dr
             LLUI::pushMatrix();
             {
                 LLUI::translate((F32)childp->getRect().mLeft + x_offset, (F32)childp->getRect().mBottom + y_offset);
+                noteActualDraw(this, *childp);
                 childp->draw();
+                firedodoNotifyAfterChildDraw(childp);
             }
             LLUI::popMatrix();
         }
@@ -1478,6 +1618,7 @@ void LLView::reshape(S32 width, S32 height, bool called_from_parent)
 
     if (delta_width || delta_height || sForceReshape)
     {
+        firedodoBumpLluiTreeMutationEpoch();
         // adjust our rectangle
         mRect.mRight = getRect().mLeft + width;
         mRect.mTop = getRect().mBottom + height;

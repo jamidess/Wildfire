@@ -28,6 +28,7 @@
 #include "llviewerprecompiledheaders.h"
 
 #include <boost/lexical_cast.hpp>
+#include <ctime>
 
 #include "llfeaturemanager.h"
 #include "llviewershadermgr.h"
@@ -48,6 +49,9 @@
 
 #include "lljoint.h"
 #include "llskinningutil.h"
+
+extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+extern void firedodoClearZeroGlShaderObjects() noexcept;
 
 static LLStaticHashedString sTexture0("texture0");
 static LLStaticHashedString sTexture1("texture1");
@@ -99,6 +103,8 @@ LLGLSLShader    gBenchmarkProgram;
 LLGLSLShader    gReflectionProbeDisplayProgram;
 LLGLSLShader    gCopyProgram;
 LLGLSLShader    gCopyDepthProgram;
+LLGLSLShader    gNRResidualProgram;
+LLGLSLShader    gFiredodoGBufferPreviewProgram;
 LLGLSLShader    gPBRTerrainBakeProgram;
 LLGLSLShader    gDrawColorProgram;
 
@@ -178,6 +184,8 @@ LLGLSLShader            gDeferredAvatarShadowProgram;
 LLGLSLShader            gDeferredAvatarAlphaShadowProgram;
 LLGLSLShader            gDeferredAvatarAlphaMaskShadowProgram;
 LLGLSLShader            gDeferredAlphaProgram;
+LLGLSLShader            gFiredodoLitAlphaProgram;
+LLGLSLShader            gFiredodoNormalAlphaProgram;
 LLGLSLShader            gHUDAlphaProgram;
 LLGLSLShader            gDeferredSkinnedAlphaProgram;
 LLGLSLShader            gDeferredAlphaImpostorProgram;
@@ -211,6 +219,10 @@ LLGLSLShader            gSMAABlendWeightsProgram[4];
 LLGLSLShader            gSMAANeighborhoodBlendProgram[4];
 LLGLSLShader            gCASProgram;
 LLGLSLShader            gCASLegacyGammaProgram;
+// <FS:Firedodo> Motion vector generation and Neural Material shaders for DLSS
+LLGLSLShader            gDeferredVelocityProgram;
+LLGLSLShader            gNeuralMaterialProgram;
+// </FS:Firedodo>
 LLGLSLShader            gDeferredPostNoDoFProgram;
 LLGLSLShader            gDeferredPostNoDoFNoiseProgram;
 LLGLSLShader            gDeferredWLSkyProgram;
@@ -428,6 +440,8 @@ void LLViewerShaderMgr::finalizeShaderList()
     mShaderList.push_back(&gHazeWaterProgram);
     mShaderList.push_back(&gDeferredSoftenProgram);
     mShaderList.push_back(&gDeferredAlphaProgram);
+    mShaderList.push_back(&gFiredodoLitAlphaProgram);
+    mShaderList.push_back(&gFiredodoNormalAlphaProgram);
     mShaderList.push_back(&gHUDAlphaProgram);
     mShaderList.push_back(&gDeferredAlphaImpostorProgram);
     mShaderList.push_back(&gDeferredFullbrightProgram);
@@ -461,7 +475,7 @@ void LLViewerShaderMgr::finalizeShaderList()
     mShaderList.push_back(&gDeferredBumpProgram);
     mShaderList.push_back(&gDeferredPBROpaqueProgram);
 
-    if (gSavedSettings.getBOOL("GLTFEnabled"))
+    if (gSavedSettings.getBOOL("GLTFEnabled") || !gGLTFPBRMetallicRoughnessProgram.mGLTFVariants.empty())
     {
         mShaderList.push_back(&gGLTFPBRMetallicRoughnessProgram);
     }
@@ -523,6 +537,69 @@ S32 LLViewerShaderMgr::getShaderLevel(S32 type)
 //============================================================================
 // Shader Management
 
+namespace
+{
+    std::string sLastLoadedShaderConfigSignature;
+    bool sGLTFShadersRequested = false;
+
+    bool ensure_gltf_metallic_roughness_shader(S32 deferred_level)
+    {
+        const bool use_sun_shadow = deferred_level > 1 && gSavedSettings.getS32("RenderShadowDetail") > 0;
+        gGLTFPBRMetallicRoughnessProgram.mName = "GLTF PBR Metallic Roughness Shader";
+        gGLTFPBRMetallicRoughnessProgram.mFeatures.hasSrgb = true;
+
+        gGLTFPBRMetallicRoughnessProgram.mShaderFiles.clear();
+        gGLTFPBRMetallicRoughnessProgram.mShaderFiles.push_back(make_pair("gltf/pbrmetallicroughnessV.glsl", GL_VERTEX_SHADER));
+        gGLTFPBRMetallicRoughnessProgram.mShaderFiles.push_back(make_pair("gltf/pbrmetallicroughnessF.glsl", GL_FRAGMENT_SHADER));
+        gGLTFPBRMetallicRoughnessProgram.mShaderLevel = deferred_level;
+        gGLTFPBRMetallicRoughnessProgram.clearPermutations();
+
+        add_common_permutations(&gGLTFPBRMetallicRoughnessProgram);
+
+        if (!make_gltf_variants(gGLTFPBRMetallicRoughnessProgram, use_sun_shadow))
+        {
+            LL_WARNS() << "Failed to create GLTF PBR Metallic Roughness Shader, disabling!" << LL_ENDL;
+            gSavedSettings.setBOOL("RenderCanUseGLTFPBROpaqueShaders", false);
+            return false;
+        }
+        return true;
+    }
+
+    std::string compute_shader_config_signature()
+    {
+        const bool has_reflection_probes = gSavedSettings.getBOOL("RenderReflectionsEnabled") &&
+            (firedodoIsNativeD3D12ZeroGlModeActive() || gGLManager.mGLVersion > 3.99f);
+        const bool local_terrain_paint = gSavedSettings.getBOOL("LocalTerrainPaintEnabled");
+        return llformat(
+            "glsl=%d.%d;gl=%.2f;joints=%u;lightmax=%d;emissive=%d;ssr=%d;mirrors=%d;refl=%d;probelvl=%d;"
+            "shadow=%d;tpbr_samples=%d;tpbr_blend=%.2f;tpbr_detail=%d;water=%d;glow=%d;glownoise=%d;"
+            "ssao=%d;cloth=%d;tpaint=%d;tpaintbits=%u;shadercache=%d;zerogl=%d",
+            gGLManager.mGLSLVersionMajor,
+            gGLManager.mGLSLVersionMinor,
+            gGLManager.mGLVersion,
+            (U32)LLSkinningUtil::getMaxJointCount(),
+            gSavedSettings.getS32("RenderShaderLightingMaxLevel"),
+            (int)gSavedSettings.getBOOL("RenderEnableEmissiveBuffer"),
+            (int)gSavedSettings.getBOOL("RenderScreenSpaceReflections"),
+            (int)gSavedSettings.getBOOL("RenderMirrors"),
+            (int)has_reflection_probes,
+            has_reflection_probes ? llclamp(gSavedSettings.getS32("RenderReflectionProbeLevel"), 0, 3) : -1,
+            llclamp(gSavedSettings.getS32("RenderShadowDetail"), 0, 2),
+            clamp_terrain_mapping(gSavedSettings.getS32("RenderTerrainPBRPlanarSampleCount")),
+            gSavedSettings.getF32("RenderTerrainPBRTriplanarBlendFactor"),
+            llclamp(gSavedSettings.getS32("RenderTerrainPBRDetail"), TERRAIN_PBR_DETAIL_MIN, TERRAIN_PBR_DETAIL_MAX),
+            (int)LLPipeline::sRenderTransparentWater,
+            (int)gSavedSettings.getBOOL("RenderGlow"),
+            (int)gSavedSettings.getBOOL("RenderGlowNoise"),
+            (int)gSavedSettings.getBOOL("RenderDeferredSSAO"),
+            (int)gSavedSettings.getBOOL("RenderAvatarCloth"),
+            (int)local_terrain_paint,
+            local_terrain_paint ? llclamp(gSavedSettings.getU32("TerrainPaintBitDepth"), 1U, 8U) : 0U,
+            (int)gSavedSettings.getBOOL("RenderShaderCacheEnabled"),
+            (int)firedodoIsNativeD3D12ZeroGlModeActive());
+    }
+}
+
 void LLViewerShaderMgr::setShaders()
 {
     LL_PROFILE_ZONE_SCOPED;
@@ -534,14 +611,49 @@ void LLViewerShaderMgr::setShaders()
         return;
     }
 
-    mShaderList.clear();
-
     if (!gGLManager.mHasRequirements)
     {
+        mShaderList.clear();
         // Viewer will show 'hardware requirements' warning later
         LL_INFOS("ShaderLoading") << "Not supported hardware/software" << LL_ENDL;
         return;
     }
+
+    gPipeline.updateRenderTransparentWater();
+    if (gSavedSettings.getBOOL("GLTFEnabled"))
+    {
+        sGLTFShadersRequested = true;
+    }
+
+    const std::string desired_signature = compute_shader_config_signature();
+    if (gPipeline.mShadersLoaded
+        && !LLGLSLShader::sInstances.empty()
+        && !mShaderList.empty()
+        && !mVertexShaderObjects.empty()
+        && !mFragmentShaderObjects.empty()
+        && !sLastLoadedShaderConfigSignature.empty()
+        && desired_signature == sLastLoadedShaderConfigSignature
+        && (!mShaderCacheEnabled || !mShaderBinaryCache.empty()))
+    {
+        LLPipeline::sRenderGlow = gSavedSettings.getBOOL("RenderGlow");
+        LLPipeline::RenderAvatarCloth = gSavedSettings.getBOOL("RenderAvatarCloth");
+        if (sGLTFShadersRequested && gGLTFPBRMetallicRoughnessProgram.mGLTFVariants.empty())
+        {
+            reentrance = true;
+            if (ensure_gltf_metallic_roughness_shader(mShaderLevel[SHADER_DEFERRED]))
+            {
+                finalizeShaderList();
+                if (!LLAppViewer::instance()->isSecondInstance())
+                {
+                    persistShaderCacheMetadata();
+                }
+            }
+            reentrance = false;
+        }
+        return;
+    }
+
+    mShaderList.clear();
 
     {
         static LLCachedControl<bool> shader_cache_enabled(gSavedSettings, "RenderShaderCacheEnabled", true);
@@ -577,6 +689,7 @@ void LLViewerShaderMgr::setShaders()
     // Make sure the compiled shader map is cleared before we recompile shaders.
     mVertexShaderObjects.clear();
     mFragmentShaderObjects.clear();
+    firedodoClearZeroGlShaderObjects();
 
     initAttribsAndUniforms();
     gPipeline.releaseGLBuffers();
@@ -594,6 +707,10 @@ void LLViewerShaderMgr::setShaders()
     // Shaders
     LL_INFOS("ShaderLoading") << "\n~~~~~~~~~~~~~~~~~~\n Loading Shaders:\n~~~~~~~~~~~~~~~~~~" << LL_ENDL;
     LL_INFOS("ShaderLoading") << llformat("Using GLSL %d.%d", gGLManager.mGLSLVersionMajor, gGLManager.mGLSLVersionMinor) << LL_ENDL;
+    if (firedodoIsNativeD3D12ZeroGlModeActive())
+    {
+        LL_INFOS("ShaderLoading") << "Zero-GL shader synthesis active (skipping OpenGL driver compilation/linking)." << LL_ENDL;
+    }
 
     for (S32 i = 0; i < SHADER_COUNT; i++)
     {
@@ -603,7 +720,7 @@ void LLViewerShaderMgr::setShaders()
 
     LLVertexBuffer::unbind();
 
-    llassert((gGLManager.mGLSLVersionMajor > 1 || gGLManager.mGLSLVersionMinor >= 10));
+    llassert(firedodoIsNativeD3D12ZeroGlModeActive() || (gGLManager.mGLSLVersionMajor > 1 || gGLManager.mGLSLVersionMinor >= 10));
 
 
     S32 light_class = 3;
@@ -736,11 +853,21 @@ void LLViewerShaderMgr::setShaders()
 
     finalizeShaderList();
 
+    if (loaded)
+    {
+        sLastLoadedShaderConfigSignature = desired_signature;
+    }
+
     reentrance = false;
 }
 
 void LLViewerShaderMgr::unloadShaders()
 {
+    sLastLoadedShaderConfigSignature.clear();
+    mVertexShaderObjects.clear();
+    mFragmentShaderObjects.clear();
+    firedodoClearZeroGlShaderObjects();
+
     while (!LLGLSLShader::sInstances.empty())
     {
         LLGLSLShader* shader = *(LLGLSLShader::sInstances.begin());
@@ -796,7 +923,7 @@ std::string LLViewerShaderMgr::loadBasicShaders()
     shaders.push_back( make_pair( "avatar/avatarSkinV.glsl",                1 ) );
     shaders.push_back( make_pair( "avatar/objectSkinV.glsl",                1 ) );
     shaders.push_back( make_pair( "deferred/textureUtilV.glsl",             1 ) );
-    if (gGLManager.mGLSLVersionMajor >= 2 || gGLManager.mGLSLVersionMinor >= 30)
+    if (firedodoIsNativeD3D12ZeroGlModeActive() || gGLManager.mGLSLVersionMajor >= 2 || gGLManager.mGLSLVersionMinor >= 30)
     {
         shaders.push_back( make_pair( "objects/indexedTextureV.glsl",           1 ) );
     }
@@ -817,7 +944,8 @@ std::string LLViewerShaderMgr::loadBasicShaders()
 
     bool mirrors = gSavedSettings.getBOOL("RenderMirrors");
 
-    bool has_reflection_probes = gSavedSettings.getBOOL("RenderReflectionsEnabled") && gGLManager.mGLVersion > 3.99f;
+    bool has_reflection_probes = gSavedSettings.getBOOL("RenderReflectionsEnabled") &&
+        (firedodoIsNativeD3D12ZeroGlModeActive() || gGLManager.mGLVersion > 3.99f);
 
     S32 probe_level = llclamp(gSavedSettings.getS32("RenderReflectionProbeLevel"), 0, 3);
 
@@ -878,7 +1006,7 @@ std::string LLViewerShaderMgr::loadBasicShaders()
     shaders.clear();
     S32 ch = 1;
 
-    if (gGLManager.mGLSLVersionMajor > 1 || gGLManager.mGLSLVersionMinor >= 30)
+    if (firedodoIsNativeD3D12ZeroGlModeActive() || gGLManager.mGLSLVersionMajor > 1 || gGLManager.mGLSLVersionMinor >= 30)
     { //use indexed texture rendering for GLSL >= 1.30
         ch = llmax(LLGLSLShader::sIndexedTextureChannels, 1);
     }
@@ -1136,6 +1264,8 @@ bool LLViewerShaderMgr::loadShadersDeferred()
         gDeferredAvatarProgram.unload();
         gDeferredAvatarAlphaProgram.unload();
         gDeferredAlphaProgram.unload();
+        gFiredodoLitAlphaProgram.unload();
+        gFiredodoNormalAlphaProgram.unload();
         gHUDAlphaProgram.unload();
         gDeferredSkinnedAlphaProgram.unload();
         gDeferredFullbrightProgram.unload();
@@ -1171,6 +1301,10 @@ bool LLViewerShaderMgr::loadShadersDeferred()
         }
         gCASProgram.unload();
         gCASLegacyGammaProgram.unload();
+        // <FS:Firedodo>
+        gDeferredVelocityProgram.unload();
+        gNeuralMaterialProgram.unload();
+        // </FS:Firedodo>
         gEnvironmentMapProgram.unload();
         gDeferredWLSkyProgram.unload();
         gDeferredWLCloudProgram.unload();
@@ -1404,31 +1538,11 @@ bool LLViewerShaderMgr::loadShadersDeferred()
         llassert(success);
     }
 
-    if (gSavedSettings.getBOOL("GLTFEnabled"))
+    if (gSavedSettings.getBOOL("GLTFEnabled") || sGLTFShadersRequested)
     {
         if (success)
         {
-            gGLTFPBRMetallicRoughnessProgram.mName = "GLTF PBR Metallic Roughness Shader";
-            gGLTFPBRMetallicRoughnessProgram.mFeatures.hasSrgb = true;
-
-            gGLTFPBRMetallicRoughnessProgram.mShaderFiles.clear();
-            gGLTFPBRMetallicRoughnessProgram.mShaderFiles.push_back(make_pair("gltf/pbrmetallicroughnessV.glsl", GL_VERTEX_SHADER));
-            gGLTFPBRMetallicRoughnessProgram.mShaderFiles.push_back(make_pair("gltf/pbrmetallicroughnessF.glsl", GL_FRAGMENT_SHADER));
-            gGLTFPBRMetallicRoughnessProgram.mShaderLevel = mShaderLevel[SHADER_DEFERRED];
-            gGLTFPBRMetallicRoughnessProgram.clearPermutations();
-
-            add_common_permutations(&gGLTFPBRMetallicRoughnessProgram);
-
-            success = make_gltf_variants(gGLTFPBRMetallicRoughnessProgram, use_sun_shadow);
-
-            //llassert(success);
-            if (!success)
-            {
-                LL_WARNS() << "Failed to create GLTF PBR Metallic Roughness Shader, disabling!" << LL_ENDL;
-                gSavedSettings.setBOOL("RenderCanUseGLTFPBROpaqueShaders", false);
-                // continue as if this shader never happened
-                success = true;
-            }
+            ensure_gltf_metallic_roughness_shader(mShaderLevel[SHADER_DEFERRED]);
         }
     }
 
@@ -1626,6 +1740,7 @@ bool LLViewerShaderMgr::loadShadersDeferred()
         gDeferredImpostorProgram.mShaderLevel = mShaderLevel[SHADER_DEFERRED];
 
         add_common_permutations(&gDeferredImpostorProgram);
+        gDeferredImpostorProgram.addPermutation("FIREDODO_IMPOSTOR_PBR","1");
 
         success = gDeferredImpostorProgram.createShader();
         llassert(success);
@@ -1781,13 +1896,20 @@ bool LLViewerShaderMgr::loadShadersDeferred()
 
     if (success)
     {
-        for (int i = 0; i < 3 && success; ++i)
+        for (int i = 0; i < 5 && success; ++i)
         {
             LLGLSLShader* shader = nullptr;
             bool rigged = (i == 1);
             bool hud = (i == 2);
+            bool firedodo_normal = (i == 4);
+            bool firedodo_lit = (i >= 3);
 
-            if (hud)
+            if (firedodo_lit)
+            {
+                shader = firedodo_normal ? &gFiredodoNormalAlphaProgram : &gFiredodoLitAlphaProgram;
+                shader->mName = firedodo_normal ? "Firedodo D3D12 Normal Alpha Resolve" : "Firedodo D3D12 Lit Alpha Resolve";
+            }
+            else if (hud)
             {
                 shader = &gHUDAlphaProgram;
                 shader->mName = "HUD Alpha Shader";
@@ -1814,16 +1936,22 @@ bool LLViewerShaderMgr::loadShadersDeferred()
             shader->mFeatures.hasGamma = true;
             shader->mFeatures.hasShadows = use_sun_shadow;
             shader->mFeatures.hasReflectionProbes = true;
-            shader->mFeatures.mIndexedTextureChannels = LLGLSLShader::sIndexedTextureChannels;
+            shader->mFeatures.mIndexedTextureChannels = firedodo_lit ? 0 : LLGLSLShader::sIndexedTextureChannels;
 
             shader->mShaderFiles.clear();
-            shader->mShaderFiles.push_back(make_pair("deferred/alphaV.glsl", GL_VERTEX_SHADER));
-            shader->mShaderFiles.push_back(make_pair("deferred/alphaF.glsl", GL_FRAGMENT_SHADER));
+            shader->mShaderFiles.push_back(make_pair(firedodo_lit ? "interface/uiV.glsl" : "deferred/alphaV.glsl", GL_VERTEX_SHADER));
+            shader->mShaderFiles.push_back(make_pair(firedodo_normal ? "deferred/materialF.glsl" : "deferred/alphaF.glsl", GL_FRAGMENT_SHADER));
 
             shader->clearPermutations();
-            shader->addPermutation("USE_VERTEX_COLOR", "1");
+            if (firedodo_normal)
+            {
+                shader->addPermutation("FIREDODO_NORMAL_ALPHA", "1");
+                shader->addPermutation("DIFFUSE_ALPHA_MODE", "1");
+            }
+            else if (firedodo_lit) shader->addPermutation("FIREDODO_LIT_ALPHA", "1");
+            else shader->addPermutation("USE_VERTEX_COLOR", "1");
             shader->addPermutation("HAS_ALPHA_MASK", "1");
-            shader->addPermutation("USE_INDEXED_TEX", "1");
+            if (!firedodo_lit) shader->addPermutation("USE_INDEXED_TEX", "1");
             if (use_sun_shadow)
             {
                 shader->addPermutation("HAS_SUN_SHADOW", "1");
@@ -1844,9 +1972,49 @@ bool LLViewerShaderMgr::loadShadersDeferred()
             shader->mShaderLevel = mShaderLevel[SHADER_DEFERRED];
 
             success = shader->createShader();
-            llassert(success);
+            if (!firedodo_lit)
+            {
+                llassert(success);
+            }
 
-            // Hack
+            // Keep optional hybrid support from disabling ordinary rendering
+            // on drivers with insufficient sampler capacity.
+            if (firedodo_lit && success)
+            {
+                // These private samplers are not reserved LLShaderMgr uniforms.
+                // Allocate them after the lighting/shadow/probe sampler channels.
+                shader->bind();
+                const char* names[] = { "firedodoAlbedo", "firedodoNormal", "firedodoMaterial",
+                                        "firedodoDepth", "firedodoSceneDepth", "firedodoSourceUV" };
+                for (const char* name : names)
+                {
+                    if (!firedodo_normal && std::string(name) == "firedodoSourceUV") continue;
+                    const GLint location = shader->getUniformLocation(LLStaticHashedString(name));
+                    if (location < 0 && std::string(name) == "firedodoSourceUV") continue;
+                    if (location < 0) { success = false; break; }
+                    shader->mapUniformTextureChannel(location, GL_SAMPLER_2D, 1);
+                }
+                GLint maxTextures = 32;
+#if !LL_WINDOWS
+                if (!firedodoIsNativeD3D12ZeroGlModeActive())
+                {
+                    maxTextures = 0;
+                    glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &maxTextures);
+                }
+#endif
+                success = success && shader->mActiveTextureChannels <= maxTextures;
+                shader->unbind();
+                if (success)
+                    LL_INFOS("Firedodo") << (firedodo_normal ? "Normal alpha resolve ready: " : "Lit alpha resolve ready: ") << "Firestorm environment/shadow/probe lighting, "
+                        << shader->mActiveTextureChannels << " sampler units, D3D12 normal/color inputs." << LL_ENDL;
+            }
+            if (firedodo_lit && !success)
+            {
+                LL_WARNS("Firedodo") << "Lit alpha resolve unavailable; ordinary OpenGL alpha remains active." << LL_ENDL;
+                shader->unload();
+                success = true;
+            }
+            // Match ordinary alpha's dynamic light-uniform synchronization.
             shader->mFeatures.calculatesLighting = true;
             shader->mFeatures.hasLighting = true;
         }
@@ -2810,6 +2978,39 @@ bool LLViewerShaderMgr::loadShadersDeferred()
         }
     }
 
+    // <FS:Firedodo> Motion vector generation shader for DLSS
+    if (success && gGLManager.mGLVersion > 4.05f)
+    {
+        gDeferredVelocityProgram.mName = "Deferred Velocity Shader";
+        gDeferredVelocityProgram.mFeatures.hasSrgb = false;
+        gDeferredVelocityProgram.mDefines["FIREDODO_BUILD"] = __DATE__ " " __TIME__;
+        gDeferredVelocityProgram.mShaderFiles.clear();
+        gDeferredVelocityProgram.mShaderFiles.push_back(make_pair("deferred/postDeferredNoTCV.glsl", GL_VERTEX_SHADER));
+        gDeferredVelocityProgram.mShaderFiles.push_back(make_pair("deferred/velocityF.glsl", GL_FRAGMENT_SHADER));
+        gDeferredVelocityProgram.mShaderLevel = mShaderLevel[SHADER_DEFERRED];
+        success = gDeferredVelocityProgram.createShader();
+        if (!success)
+        {
+            LL_WARNS() << "Failed to create shader '" << gDeferredVelocityProgram.mName << "', disabling!" << LL_ENDL;
+            success = true;
+        }
+
+        gNeuralMaterialProgram.mName = "3D-Guided Neural Material Shader";
+        gNeuralMaterialProgram.mFeatures.hasSrgb = false;
+        gNeuralMaterialProgram.mDefines["FIREDODO_BUILD"] = std::to_string(time(nullptr));
+        gNeuralMaterialProgram.mShaderFiles.clear();
+        gNeuralMaterialProgram.mShaderFiles.push_back(make_pair("deferred/postDeferredNoTCV.glsl", GL_VERTEX_SHADER));
+        gNeuralMaterialProgram.mShaderFiles.push_back(make_pair("deferred/neuralMaterialF.glsl", GL_FRAGMENT_SHADER));
+        gNeuralMaterialProgram.mShaderLevel = mShaderLevel[SHADER_DEFERRED];
+        success = gNeuralMaterialProgram.createShader();
+        if (!success)
+        {
+            LL_WARNS() << "Failed to create shader '" << gNeuralMaterialProgram.mName << "', disabling!" << LL_ENDL;
+            success = true;
+        }
+    }
+    // </FS:Firedodo>
+
     if (success)
     {
         gDeferredPostProgram.mName = "Deferred Post Shader";
@@ -3466,6 +3667,26 @@ bool LLViewerShaderMgr::loadShadersInterface()
 
     if (success)
     {
+        gNRResidualProgram.mName = "DLSS-NR Residual Composite Shader";
+        gNRResidualProgram.mShaderFiles.clear();
+        gNRResidualProgram.mShaderFiles.push_back(make_pair("interface/copyV.glsl", GL_VERTEX_SHADER));
+        gNRResidualProgram.mShaderFiles.push_back(make_pair("interface/nr_residualF.glsl", GL_FRAGMENT_SHADER));
+        gNRResidualProgram.mShaderLevel = mShaderLevel[SHADER_INTERFACE];
+        gNRResidualProgram.createShader();
+    }
+
+    if (success)
+    {
+        gFiredodoGBufferPreviewProgram.mName = "Firedodo G-buffer Preview Shader";
+        gFiredodoGBufferPreviewProgram.mShaderFiles.clear();
+        gFiredodoGBufferPreviewProgram.mShaderFiles.push_back(make_pair("interface/uiV.glsl", GL_VERTEX_SHADER));
+        gFiredodoGBufferPreviewProgram.mShaderFiles.push_back(make_pair("interface/firedodo_gbuffer_previewF.glsl", GL_FRAGMENT_SHADER));
+        gFiredodoGBufferPreviewProgram.mShaderLevel = mShaderLevel[SHADER_INTERFACE];
+        success = gFiredodoGBufferPreviewProgram.createShader();
+    }
+
+    if (success)
+    {
         gDrawColorProgram.mName = "Draw Color Shader";
         gDrawColorProgram.mShaderFiles.clear();
         gDrawColorProgram.mShaderFiles.push_back(make_pair("objects/simpleNoAtmosV.glsl", GL_VERTEX_SHADER));
@@ -3604,4 +3825,3 @@ LLViewerShaderMgr::shader_iter LLViewerShaderMgr::endShaders() const
 {
     return mShaderList.end();
 }
-

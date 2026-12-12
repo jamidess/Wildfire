@@ -29,6 +29,7 @@
 // file include
 #define LLSELECTMGR_CPP
 #include "llselectmgr.h"
+#include "firedodo_d3d12_selection.h"
 #include "llmaterialmgr.h"
 
 // library includes
@@ -113,6 +114,8 @@
 #include "llglheaders.h"
 #include "llinventoryobserver.h"
 #include "fscommon.h"
+
+#include <algorithm>
 
 LLViewerObject* getSelectedParentObject(LLViewerObject *object) ;
 //
@@ -6800,12 +6803,319 @@ void LLSelectMgr::updateSelectionSilhouette(LLObjectSelectionHandle object_handl
         }
     }
 }
-void LLSelectMgr::renderSilhouettes(bool for_hud)
+bool LLSelectMgr::shouldRenderSelectionSilhouettes() const
 {
     // <FS:KC> show/hide build highlight
     // if (!mRenderSilhouettes || !mRenderHighlightSelections)
-    if (((mFSShowHideHighlight == FS_SHOW_HIDE_HIGHLIGHT_NORMAL) && (!mRenderSilhouettes || !mRenderHighlightSelections)) || (mFSShowHideHighlight == FS_SHOW_HIDE_HIGHLIGHT_HIDE))
+    return mFSShowHideHighlight != FS_SHOW_HIDE_HIGHLIGHT_HIDE &&
+        (mFSShowHideHighlight != FS_SHOW_HIDE_HIGHLIGHT_NORMAL ||
+            (mRenderSilhouettes && mRenderHighlightSelections));
     // </FS:KC>
+}
+
+std::uint64_t LLSelectMgr::collectNativeD3D12WorldSelection(const LLVector3& cameraOrigin,
+    std::vector<FiredodoD3D12SelectionVertex>& vertices) const
+{
+    vertices.clear();
+    if (!shouldRenderSelectionSilhouettes() || !cameraOrigin.isFinite())
+    {
+        return 0;
+    }
+
+    struct SelectedFace
+    {
+        const LLVolumeFace* geometry;
+        LLMatrix4 toCameraRelative;
+        LLColor4U color;
+        std::uint64_t triangles;
+    };
+    constexpr std::size_t maxNodes = 256;
+    constexpr std::uint64_t maxTriangles = 32768;
+    constexpr std::size_t maxPrimVertices = 16384;
+    constexpr std::uint64_t maxPrimSourceIndices = 65536;
+    static_assert(maxNodes * SELECT_MAX_TES <= maxTriangles - (maxPrimVertices + 5u) / 6u);
+    constexpr U32 edges[] = {0u, 1u, 1u, 2u, 2u, 0u};
+    std::vector<SelectedFace> selectedFaces;
+    std::size_t nodesExamined = 0;
+    std::uint64_t sourceTriangles = 0;
+    std::uint64_t remainingPrimSourceIndices = maxPrimSourceIndices;
+    S32 primSilhouettesGenerated = 0;
+    bool hudTransformBuilt = false;
+    LLMatrix4 hudSpaceToCamRel;
+
+    auto ensureHudSpaceTransform = [&]() -> const LLMatrix4& {
+        if (!hudTransformBuilt)
+        {
+            hudTransformBuilt = true;
+            LLViewerCamera* cam = LLViewerCamera::getInstance();
+            const F32 curZoom = gAgentCamera.mHUDCurZoom;
+            const F32 planeDist = llmax(0.25f, cam->getNear() * 2.0f);
+            const F32 halfH = planeDist * tanf(cam->getView() * 0.5f);
+            const F32 hudScale = 2.0f * halfH * curZoom;
+            const LLVector3 depthAxis = cam->getAtAxis() * (0.001f * curZoom);
+            const LLVector3& leftAxis = cam->getLeftAxis();
+            const LLVector3& upAxis = cam->getUpAxis();
+            const LLVector3 planeOrigin = cam->getAtAxis() * planeDist;
+            hudSpaceToCamRel.setZero();
+            hudSpaceToCamRel.mMatrix[0][0] = depthAxis.mV[VX];
+            hudSpaceToCamRel.mMatrix[0][1] = depthAxis.mV[VY];
+            hudSpaceToCamRel.mMatrix[0][2] = depthAxis.mV[VZ];
+            hudSpaceToCamRel.mMatrix[1][0] = leftAxis.mV[VX] * hudScale;
+            hudSpaceToCamRel.mMatrix[1][1] = leftAxis.mV[VY] * hudScale;
+            hudSpaceToCamRel.mMatrix[1][2] = leftAxis.mV[VZ] * hudScale;
+            hudSpaceToCamRel.mMatrix[2][0] = upAxis.mV[VX] * hudScale;
+            hudSpaceToCamRel.mMatrix[2][1] = upAxis.mV[VY] * hudScale;
+            hudSpaceToCamRel.mMatrix[2][2] = upAxis.mV[VZ] * hudScale;
+            hudSpaceToCamRel.mMatrix[3][0] = planeOrigin.mV[VX];
+            hudSpaceToCamRel.mMatrix[3][1] = planeOrigin.mV[VY];
+            hudSpaceToCamRel.mMatrix[3][2] = planeOrigin.mV[VZ];
+            hudSpaceToCamRel.mMatrix[3][3] = 1.0f;
+        }
+        return hudSpaceToCamRel;
+    };
+
+    for (LLSelectNode* node : mSelectedObjects->mList)
+    {
+        if (nodesExamined++ == maxNodes)
+        {
+            break;
+        }
+        const LLViewerObject* object = node ? node->getObject() : nullptr;
+        if (!object || object->isDead() ||
+            (getTEMode() && !node->hasSelectedTE()))
+        {
+            continue;
+        }
+        const LLDrawable* drawable = object->mDrawable.get();
+        if (!drawable || drawable->isDead())
+        {
+            continue;
+        }
+        LLVOVolume* volumeObject = drawable->getVOVolume();
+        if (!volumeObject)
+        {
+            continue;
+        }
+        const bool isHud = object->isHUDAttachment();
+        const bool isRigged =
+            drawable->isState(LLDrawable::RIGGED) || volumeObject->isRiggedMesh();
+        const LLVolume* volume = volumeObject->getVolume();
+        const LLViewerRegion* region = object->getRegion();
+        if (!volume || (!isHud && !isRigged && !drawable->isActive() && !region))
+        {
+            continue;
+        }
+
+        LLColor4 color = (object->isRootEdit() ? sSilhouetteParentColor : sSilhouetteChildColor).get();
+        color.mV[VALPHA] = sHighlightAlpha;
+        if (node->isTransient())
+        {
+            color = sContextSilhouetteColor.get();
+        }
+        color.mV[VRED] *= 2.f;
+        color.mV[VGREEN] *= 2.f;
+        color.mV[VBLUE] *= 2.f;
+
+        if (!volumeObject->isMesh())
+        {
+            const S32 volumeFaceCount = volume->getNumVolumeFaces();
+            if (volumeFaceCount > SELECT_MAX_TES || primSilhouettesGenerated >= MAX_SILS_PER_FRAME ||
+                vertices.size() >= maxPrimVertices)
+            {
+                continue;
+            }
+
+            // Bound the CPU silhouette work before generating any edges.
+            const U32 faceMask = static_cast<U32>(node->getTESelectMask());
+            std::uint64_t selectedIndices = 0;
+            for (S32 te = 0; te < volumeFaceCount; ++te)
+            {
+                if ((faceMask & (1u << te)) != 0u)
+                {
+                    selectedIndices += static_cast<std::uint64_t>(
+                        std::max(0, volume->getVolumeFace(te).mNumIndices));
+                }
+            }
+            if (selectedIndices == 0 || selectedIndices > remainingPrimSourceIndices)
+            {
+                continue;
+            }
+            remainingPrimSourceIndices -= selectedIndices;
+            ++primSilhouettesGenerated;
+            volumeObject->generateSilhouette(
+                node, isHud ? LLVector3(-10000.f, 0.f, 0.f) : cameraOrigin);
+
+            // Static silhouette points already include the region origin.
+            LLMatrix4 primToCameraRelative;
+            if (isHud)
+            {
+                if (drawable->isActive())
+                {
+                    primToCameraRelative = object->getRenderMatrix();
+                }
+                primToCameraRelative *= ensureHudSpaceTransform();
+            }
+            else
+            {
+                if (drawable->isActive())
+                {
+                    primToCameraRelative = object->getRenderMatrix();
+                }
+                primToCameraRelative.translate(-cameraOrigin);
+            }
+            color.mV[VALPHA] = sHighlightAlpha;
+            const LLColor4U packedColor = color;
+            const auto& points = node->mSilhouetteVertices;
+            const std::size_t sourceLines = points.size() / 2u;
+            const std::size_t lineBudget = std::min(sourceLines, (maxPrimVertices - vertices.size()) / 2u);
+            for (std::size_t sample = 0; sample < lineBudget; ++sample)
+            {
+                const std::size_t sourceLine = (2u * sample + 1u) * sourceLines / (2u * lineBudget);
+                const std::size_t index = 2u * sourceLine;
+                const LLVector3 a = points[index] * primToCameraRelative;
+                const LLVector3 b = points[index + 1u] * primToCameraRelative;
+                if (a.isFinite() && b.isFinite())
+                {
+                    for (const LLVector3& position : {a, b})
+                    {
+                        vertices.push_back({{position.mV[VX], position.mV[VY], position.mV[VZ]},
+                            {packedColor.mV[VRED], packedColor.mV[VGREEN],
+                             packedColor.mV[VBLUE], packedColor.mV[VALPHA]}});
+                    }
+                }
+            }
+            continue;
+        }
+
+        const LLVolume* geomVolume = volume;
+        LLMatrix4 toCameraRelative;
+        if (isRigged)
+        {
+            volumeObject->updateRiggedVolume(true, LLRiggedVolume::UPDATE_ALL_FACES, false);
+            geomVolume = volumeObject->getRiggedVolume();
+            if (!geomVolume)
+            {
+                continue;
+            }
+            if (isHud)
+            {
+                toCameraRelative = ensureHudSpaceTransform();
+            }
+            else
+            {
+                toCameraRelative.setIdentity();
+                toCameraRelative.translate(-cameraOrigin);
+            }
+        }
+        else if (isHud)
+        {
+            toCameraRelative = volumeObject->getRelativeXform();
+            if (drawable->isActive())
+            {
+                toCameraRelative *= object->getRenderMatrix();
+            }
+            toCameraRelative *= ensureHudSpaceTransform();
+        }
+        else
+        {
+            // Match the transforms of the stock selected mesh wireframe.
+            toCameraRelative = volumeObject->getRelativeXform();
+            if (drawable->isActive())
+            {
+                toCameraRelative *= object->getRenderMatrix();
+            }
+            else
+            {
+                toCameraRelative.translate(region->getOriginAgent());
+            }
+            toCameraRelative.translate(-cameraOrigin);
+        }
+
+        const LLColor4U packedColor = color;
+        const S32 faceCount = std::min({static_cast<S32>(object->getNumTEs()),
+            drawable->getNumFaces(), SELECT_MAX_TES});
+        for (S32 te = 0; te < faceCount; ++te)
+        {
+            if (!node->isTESelected(te))
+            {
+                continue;
+            }
+            const LLFace* face = drawable->getFace(te);
+            const S32 volumeFace = face ? face->getTEOffset() : -1;
+            if (volumeFace < 0 || volumeFace >= geomVolume->getNumVolumeFaces())
+            {
+                continue;
+            }
+            const LLVolumeFace& geometry = geomVolume->getVolumeFace(volumeFace);
+            if (!geometry.mPositions || !geometry.mIndices || geometry.mNumVertices < 3 ||
+                geometry.mNumIndices < 3)
+            {
+                continue;
+            }
+            const auto triangles = static_cast<std::uint64_t>(geometry.mNumIndices / 3);
+            selectedFaces.push_back({&geometry, toCameraRelative, packedColor, triangles});
+            sourceTriangles += triangles;
+        }
+    }
+
+    const std::uint64_t primTriangleSlots = (vertices.size() + 5u) / 6u;
+    const std::uint64_t triangleBudget = std::min(sourceTriangles, maxTriangles - primTriangleSlots);
+    vertices.reserve(vertices.size() + static_cast<std::size_t>(triangleBudget) * 6u);
+    const auto faceCount = static_cast<std::uint64_t>(selectedFaces.size());
+    const std::uint64_t sourceSurplus = sourceTriangles - faceCount;
+    const std::uint64_t budgetSurplus = triangleBudget - faceCount;
+    std::uint64_t sourcePrefix = 0;
+    std::uint64_t budgetPrefix = 0;
+    for (const SelectedFace& face : selectedFaces)
+    {
+        // Reserve one triangle per face and distribute the remaining budget proportionally.
+        sourcePrefix += face.triangles - 1u;
+        const std::uint64_t nextPrefix = sourceSurplus ? sourcePrefix * budgetSurplus / sourceSurplus : 0u;
+        const std::uint64_t allotted = 1u + nextPrefix - budgetPrefix;
+        budgetPrefix = nextPrefix;
+        const LLVolumeFace& geometry = *face.geometry;
+        for (std::uint64_t sample = 0; sample < allotted; ++sample)
+        {
+            // Use the midpoint of each interval across the whole face when sampling.
+            const std::uint64_t triangleIndex = (2u * sample + 1u) * face.triangles / (2u * allotted);
+            const U16* index = geometry.mIndices + static_cast<std::size_t>(triangleIndex) * 3u;
+            if (index[0] >= geometry.mNumVertices || index[1] >= geometry.mNumVertices ||
+                index[2] >= geometry.mNumVertices ||
+                index[0] == index[1] || index[1] == index[2] || index[2] == index[0])
+            {
+                continue;
+            }
+
+            FiredodoD3D12SelectionVertex triangle[3];
+            bool finite = true;
+            for (U32 corner = 0; corner < 3u; ++corner)
+            {
+                const LLVector4a& p = geometry.mPositions[index[corner]];
+                const LLVector3 position = LLVector3(p[0], p[1], p[2]) * face.toCameraRelative;
+                finite &= position.isFinite();
+                triangle[corner] = {{position.mV[VX], position.mV[VY], position.mV[VZ]},
+                    {face.color.mV[VRED], face.color.mV[VGREEN],
+                     face.color.mV[VBLUE], face.color.mV[VALPHA]}};
+            }
+            if (finite)
+            {
+                for (U32 corner : edges)
+                {
+                    vertices.push_back(triangle[corner]);
+                }
+            }
+        }
+    }
+    return sourceTriangles;
+}
+
+void LLSelectMgr::renderSilhouettes(bool for_hud)
+{
+    if (!shouldRenderSelectionSilhouettes())
+    {
+        return;
+    }
+    if (mSelectedObjects->getNumNodes() == 0 && mHighlightedObjects->getNumNodes() == 0)
     {
         return;
     }
@@ -6896,7 +7206,19 @@ void LLSelectMgr::renderSilhouettes(bool for_hud)
             }
         }
 
-        glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+        extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+        extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+        extern void firedodoSetNativeUiTrackedPolygonWireframe(bool wireframe) noexcept;
+        if (firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive())
+        {
+            firedodoSetNativeUiTrackedPolygonWireframe(true);
+        }
+#if !LL_WINDOWS
+        else
+        {
+            glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+        }
+#endif
 
         S32 num_tes = llmin((S32)objectp->getNumTEs(), (S32)objectp->getNumFaces()); // avatars have TEs but no faces
         for (S32 te = 0; te < num_tes; ++te)
@@ -6911,7 +7233,16 @@ void LLSelectMgr::renderSilhouettes(bool for_hud)
         gGL.popMatrix();
 
         gGL.setLineWidth(1.f); // <FS> Line width OGL core profile fix by Rye Mutt
-        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+        if (firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive())
+        {
+            firedodoSetNativeUiTrackedPolygonWireframe(false);
+        }
+#if !LL_WINDOWS
+        else
+        {
+            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+        }
+#endif
 
         if (shader)
         {
@@ -6949,7 +7280,7 @@ void LLSelectMgr::renderSilhouettes(bool for_hud)
                     continue;
 
                 LLViewerObject* objectp = node->getObject();
-                if (!objectp)
+                if (!objectp || objectp->isHUDAttachment() != for_hud)
                     continue;
 
                 if (objectp->mDrawable

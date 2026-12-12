@@ -27,6 +27,7 @@
 #include "llviewerprecompiledheaders.h"
 
 #include "llviewerassetstorage.h"
+#include "firedodo_mirror_asset_trace.h"
 
 #include "llfilesystem.h"
 #include "message.h"
@@ -544,14 +545,16 @@ void LLViewerAssetStorage::assetRequestCoro(
         }
 
         LL_WARNS_ONCE("ViewerAsset") << "capsRecv got event" << LL_ENDL;
-        LL_WARNS_ONCE("ViewerAsset") << "region " << gAgent.getRegion() << " mViewerAssetUrl " << mViewerAssetUrl << LL_ENDL;
+        LL_WARNS_ONCE("ViewerAsset") << "region " << gAgent.getRegion()
+                                     << " hasViewerAsset=" << !mViewerAssetUrl.empty() << LL_ENDL;
     }
     // <FS:Beq> FIRE-23657 [OPENSIM] Update the Viewer Asset Url irrespective of previous setting (Fix provided by Liru Færs)
     // if (mViewerAssetUrl.empty() && gAgent.getRegion())
-    if (gAgent.getRegion())
+    const LLViewerRegion* requestRegion = gAgent.getRegion();
+    if (requestRegion)
     // </FS:Beq>
     {
-        mViewerAssetUrl = gAgent.getRegion()->getViewerAssetUrl();
+        mViewerAssetUrl = requestRegion->getViewerAssetUrl();
     }
     if (mViewerAssetUrl.empty())
     {
@@ -608,6 +611,23 @@ void LLViewerAssetStorage::assetRequestCoro(
     LLCore::HttpRequest::ptr_t httpRequest = std::make_shared<LLCore::HttpRequest>();
     LLCore::HttpOptions::ptr_t httpOpts  = std::make_shared<LLCore::HttpOptions>();
 
+    const bool traceMaterial = atype == LLAssetType::AT_MATERIAL && firedodoMirrorAssetTraceEnabled();
+    LLUUID requestRegionId;
+    bool receivedCaps = false;
+    bool renderMaterialsAvailable = false;
+    bool viewerAssetOverride = false;
+    if (traceMaterial)
+    {
+        httpOpts->setWantHeaders(true);
+        if (requestRegion)
+        {
+            requestRegionId = requestRegion->getRegionID();
+            receivedCaps = requestRegion->capabilitiesReceived();
+            renderMaterialsAvailable = receivedCaps && requestRegion->isCapabilityAvailable("RenderMaterials");
+        }
+        const char* overrideUrl = std::getenv("VIEWERASSET");
+        viewerAssetOverride = overrideUrl && mViewerAssetUrl == overrideUrl;
+    }
     LLSD result = httpAdapter->getRawAndSuspend(httpRequest, url, httpOpts);
 
     if (LLApp::isExiting() || !gAssetStorage)
@@ -625,7 +645,21 @@ void LLViewerAssetStorage::assetRequestCoro(
     {
         LL_DEBUGS("ViewerAsset") << "request failed, status " << status.toTerseString() << LL_ENDL;
         result_code = LL_ERR_ASSET_REQUEST_FAILED;
-        ext_status = LLExtStat::NONE;
+        if (traceMaterial && status.isHttpStatus() && status.getType() == HTTP_FORBIDDEN)
+        {
+            ext_status = firedodoViewerAssetHttpForbidden;
+            const auto headers = httpResults[LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS_HEADERS];
+            LL_INFOS("FiredodoMirrorAsset") << "kind=material assetId=" << uuid << " status=403"
+                << " route=ViewerAsset regionId=" << requestRegionId
+                << " scheme=" << firedodoMirrorAssetRequestScheme(url)
+                << " lindenCDN=" << firedodoMirrorAssetUsesLindenCdn(url)
+                << " capsReceived=" << receivedCaps << " renderMaterials=" << renderMaterialsAvailable
+                << " viewerAssetOverride=" << viewerAssetOverride
+                << " viaHeader=" << headers.has("via")
+                << " proxyAuthHeader=" << headers.has("proxy-authenticate")
+                << " httpsOnlyBlock=" << (headers["x-mitmproxy-blocked-reason"].asString() == "HTTPS-ONLY")
+                << LL_ENDL;
+        }
     }
     else if (!result.has(LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS_RAW))
     {

@@ -39,6 +39,7 @@
 #include "linden_common.h"
 
 #include "llmenugl.h"
+#include "llmenubar_cached_paint.h"
 
 #include "llgl.h"
 #include "llmath.h"
@@ -1391,6 +1392,8 @@ public:
     virtual void setHighlight( bool highlight );
 
     virtual bool isActive( void ) const;
+    LLColor4 textTintForDraw() const;
+    bool appendCachedMenuPaint(LLMenuBarCachedPaint& paint) const;
 
     // LLView functionality
     virtual bool handleMouseDown( S32 x, S32 y, MASK mask );
@@ -1652,19 +1655,7 @@ void LLMenuItemBranchDownGL::draw( void )
         gl_rect_2d( 0, getRect().getHeight(), getRect().getWidth(), 0 );
     }
 
-    LLColor4 color;
-    if (getHighlight())
-    {
-        color = mHighlightForeground.get();
-    }
-    else if( getEnabled() )
-    {
-        color = mEnabledColor.get();
-    }
-    else
-    {
-        color = mDisabledColor.get();
-    }
+    const LLColor4 color = textTintForDraw();
     // Munus are all of the same size, so fixed offset works here,
     // but it won't work if somebody decides to use different font
     // todo: adjust logic to work of rect and font height
@@ -3263,6 +3254,18 @@ bool LLMenuGL::handleScrollWheel( S32 x, S32 y, S32 clicks )
 }
 
 
+bool LLMenuGL::menuBackgroundTintForDraw(LLColor4& tint) const
+{
+    if (!mBgVisible) return false;
+    // <FS:PP> Semi-transparent menu backgrounds
+    // gl_rect_2d( 0, getRect().getHeight(), getRect().getWidth(), 0, mBackgroundColor.get() );
+    static LLUICachedControl<F32> menu_bg_alpha("FSMenuBackgroundAlpha");
+    tint = mBackgroundColor.get();
+    tint.mV[VALPHA] *= menu_bg_alpha;
+    // </FS:PP>
+    return true;
+}
+
 void LLMenuGL::draw( void )
 {
     if (mNeedsArrange)
@@ -3270,23 +3273,16 @@ void LLMenuGL::draw( void )
         arrange();
         mNeedsArrange = false;
     }
-    if (mDropShadowed && !mTornOff)
+    if (drawsMenuShadow())
     {
         static LLUIColor color_drop_shadow = LLUIColorTable::instance().getColor("ColorDropShadow");
         gl_drop_shadow(0, getRect().getHeight(), getRect().getWidth(), 0,
             color_drop_shadow, DROP_SHADOW_FLOATER);
     }
 
-    if( mBgVisible )
-    {
-        // <FS:PP> Semi-transparent menu backgrounds
-        // gl_rect_2d( 0, getRect().getHeight(), getRect().getWidth(), 0, mBackgroundColor.get() );
-        static LLUICachedControl<F32> menu_bg_alpha("FSMenuBackgroundAlpha");
-        LLColor4 bg_color = mBackgroundColor.get();
-        bg_color.mV[VALPHA] *= menu_bg_alpha;
-        gl_rect_2d(0, getRect().getHeight(), getRect().getWidth(), 0, bg_color);
-        // </FS:PP>
-    }
+    LLColor4 background;
+    if (menuBackgroundTintForDraw(background))
+        gl_rect_2d(0, getRect().getHeight(), getRect().getWidth(), 0, background);
     LLView::draw();
 }
 
@@ -3574,6 +3570,107 @@ bool LLMenuBarGL::handleDoubleClick(S32 x, S32 y, MASK mask)
     return LLMenuGL::handleMouseDown(x, y, mask);
 }
 
+LLColor4 LLMenuItemBranchDownGL::textTintForDraw() const
+{
+    if (getHighlight()) return mHighlightForeground.get();
+    return getEnabled() ? mEnabledColor.get() : mDisabledColor.get();
+}
+
+namespace
+{
+thread_local const char* sCachedMenuPaintFailure = "none";
+
+bool rejectCachedMenuPaint(const char* stage) noexcept
+{
+    sCachedMenuPaintFailure = stage;
+    return false;
+}
+}
+
+bool LLMenuItemBranchDownGL::appendCachedMenuPaint(LLMenuBarCachedPaint& paint) const
+{
+    const auto* branch = getBranch();
+    const auto* font = getFont();
+    const auto& label = mLabel.getWString();
+    if (!branch || branch->getVisible() || !font || label.size() > LLMenuBarCachedPaint::MAX_LABEL_CHARS ||
+        LLMenuGL::getKeyboardMode() || (paint.font && paint.font != font)) return rejectCachedMenuPaint("label-setup");
+    paint.font = font;
+
+    const LLRect& rect = getRect();
+    if (getHighlight()) paint.runs.push_back({rect, mHighlightBackground.get()});
+    const auto first = paint.glyphs.batches.size();
+    struct RestoreFontOrigin
+    {
+        const LLCoordGL origin = LLFontGL::sCurOrigin;
+        ~RestoreFontOrigin() { LLFontGL::sCurOrigin = origin; }
+    } restore;
+    // Match LLView::drawChildren / LLRender2D::translate, without altering the GL transform.
+    LLFontGL::sCurOrigin.mX += rect.mLeft;
+    LLFontGL::sCurOrigin.mY += rect.mBottom;
+    const S32 characters = font->appendCachedGlyphs(label, 0, static_cast<F32>(rect.getWidth()) / 2.f,
+        static_cast<F32>(LABEL_BOTTOM_PAD_PIXELS), textTintForDraw(), LLFontGL::HCENTER, LLFontGL::BOTTOM,
+        LLFontGL::NORMAL, LLFontGL::NO_SHADOW, S32_MAX, S32_MAX, nullptr, false, true, paint.glyphs);
+    if (characters < 0) return rejectCachedMenuPaint("glyph-cache");
+    if (static_cast<std::size_t>(characters) != label.size()) return rejectCachedMenuPaint("glyph-count");
+    if (paint.glyphs.batches.size() > first)
+        paint.runs.push_back({{}, {}, first, paint.glyphs.batches.size() - first});
+    return true;
+}
+
+bool LLMenuBarGL::captureCachedMenuPaint(LLMenuBarCachedPaint& output) const noexcept
+{
+    try
+    {
+        LLColor4 background;
+        if (mNeedsArrange) return rejectCachedMenuPaint("arrange");
+        if (drawsMenuShadow()) return rejectCachedMenuPaint("shadow");
+        if (!menuBackgroundTintForDraw(background)) return rejectCachedMenuPaint("background-missing");
+        if (background.mV[VALPHA] != 1.f) return rejectCachedMenuPaint("background-alpha");
+        if (getDrawContext().mAlpha != 1.f || LLView::sDebugRects || getKeyboardMode())
+            return rejectCachedMenuPaint("draw-context");
+        if (LLFontGL::sCurDepth != 0.f) return rejectCachedMenuPaint("font-depth");
+        const LLView* root = LLUI::getInstance()->getRootView();
+        if (!root) return rejectCachedMenuPaint("root");
+        LLMenuBarCachedPaint paint;
+        paint.bounds = getLocalRect();
+        if (paint.bounds.isEmpty()) return rejectCachedMenuPaint("bounds");
+        paint.runs.push_back({paint.bounds, background});
+        const auto& children = *getChildList();
+        std::size_t items = 0u;
+        for (auto it = children.rbegin(); it != children.rend(); ++it)
+        {
+            const auto* view = *it;
+            if (!view || !view->getVisible() || !view->getRect().isValid()) continue;
+            const LLRect screen = view->calcScreenRect();
+            if (!root->getLocalRect().overlaps(screen) || !LLView::sDirtyRect.overlaps(screen)) continue;
+            const auto* item = dynamic_cast<const LLMenuItemBranchDownGL*>(view);
+            if (!item || typeid(*item) != typeid(LLMenuItemBranchDownGL)) return rejectCachedMenuPaint("item-type");
+            if (++items > LLMenuBarCachedPaint::MAX_ITEMS) return rejectCachedMenuPaint("item-cap");
+            if (!item->appendCachedMenuPaint(paint)) return false;
+        }
+        if (!items) return rejectCachedMenuPaint("no-visible-items");
+        output = std::move(paint);
+        return true;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return rejectCachedMenuPaint("allocation");
+    }
+}
+
+thread_local const LLMenuBarGL::ScopedCachedPaintOffer* LLMenuBarGL::sCachedPaintOffer = nullptr;
+
+LLMenuBarGL::ScopedCachedPaintOffer::ScopedCachedPaintOffer(const LLMenuBarGL* menu, void* context, Offer offer) noexcept
+: mMenu(menu), mContext(context), mOffer(offer), mPrevious(sCachedPaintOffer)
+{
+    sCachedPaintOffer = this;
+}
+
+LLMenuBarGL::ScopedCachedPaintOffer::~ScopedCachedPaintOffer()
+{
+    sCachedPaintOffer = mPrevious;
+}
+
 void LLMenuBarGL::draw()
 {
     LLMenuItemGL* itemp = getHighlightedItem();
@@ -3588,6 +3685,21 @@ void LLMenuBarGL::draw()
 
     checkMenuTrigger();
 
+    if (sCachedPaintOffer && sCachedPaintOffer->mMenu == this)
+    {
+        LLMenuBarCachedPaint paint;
+        sCachedMenuPaintFailure = "none";
+        const bool captured = captureCachedMenuPaint(paint);
+        const bool offered = captured && sCachedPaintOffer->mOffer(sCachedPaintOffer->mContext, paint);
+        static U64 attempts = 0u, capturedFrames = 0u, acceptedOffers = 0u;
+        ++attempts;
+        capturedFrames += captured;
+        acceptedOffers += offered;
+        if (attempts == 1u || attempts % 300u == 0u)
+            LL_INFOS("Firedodo") << "D3D12StartupMenuPaint attempts=" << attempts << " captured=" << capturedFrames
+                << " accepted=" << acceptedOffers << " lastCaptureFailure=" << sCachedMenuPaintFailure << LL_ENDL;
+        if (offered) return;
+    }
     LLMenuGL::draw();
 }
 
@@ -3789,12 +3901,18 @@ LLMenuHolderGL::LLMenuHolderGL(const LLMenuHolderGL::Params& p)
     mCanHide = true;
 }
 
+LLMenuItemGL* LLMenuHolderGL::getActivationFadeItemForDraw() const
+{
+    auto* selecteditem = static_cast<LLMenuItemGL*>(sItemLastSelectedHandle.get());
+    return selecteditem && selecteditem->getVisible() && sItemActivationTimer.getStarted() &&
+        sItemActivationTimer.getElapsedTimeF32() < ACTIVATE_HIGHLIGHT_TIME ? selecteditem : nullptr;
+}
+
 void LLMenuHolderGL::draw()
 {
     LLView::draw();
     // now draw last selected item as overlay
-    LLMenuItemGL* selecteditem = (LLMenuItemGL*)sItemLastSelectedHandle.get();
-    if (selecteditem && selecteditem->getVisible() && sItemActivationTimer.getStarted() && sItemActivationTimer.getElapsedTimeF32() < ACTIVATE_HIGHLIGHT_TIME)
+    if (auto* selecteditem = getActivationFadeItemForDraw())
     {
         // make sure toggle items, for example, show the proper state when fading out
         selecteditem->buildDrawLabel();
@@ -3808,6 +3926,7 @@ void LLMenuHolderGL::draw()
         {
             LLUI::translate((F32)item_rect.mLeft, (F32)item_rect.mBottom);
             selecteditem->getMenu()->drawBackground(selecteditem, interpolant);
+            noteActualDraw(this, *selecteditem);
             selecteditem->draw();
         }
         LLUI::popMatrix();

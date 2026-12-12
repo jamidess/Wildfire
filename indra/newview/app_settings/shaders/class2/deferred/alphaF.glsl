@@ -42,10 +42,24 @@ uniform int classic_mode;
 uniform sampler2D diffuseMap;
 #endif
 
+in vec2 vary_texcoord0;
+#ifdef FIREDODO_LIT_ALPHA
+// Geometry/material inputs come from the isolated D3D12 draw. All lighting
+// below remains the same code as ordinary legacy alpha, including EEP,
+// shadows, reflection-probe irradiance, local lights and water/sky fog.
+uniform sampler2D firedodoAlbedo;
+uniform sampler2D firedodoNormal;
+uniform sampler2D firedodoMaterial;
+uniform sampler2D firedodoDepth;
+uniform sampler2D firedodoSceneDepth;
+uniform vec2 firedodoUVScale;
+uniform mat4 firedodoInvProjection;
+uniform float near_clip;
+#else
 in vec3 vary_fragcoord;
 in vec3 vary_position;
-in vec2 vary_texcoord0;
 in vec3 vary_norm;
+#endif
 
 #ifdef USE_VERTEX_COLOR
 in vec4 vertex_color; //vertex color should be treated as sRGB
@@ -61,6 +75,11 @@ uniform vec4 light_position[8];
 uniform vec3 light_direction[8];
 uniform vec4 light_attenuation[8];
 uniform vec3 light_diffuse[8];
+
+// <FS:Firedodo> Lit Particles
+uniform int use_lit_particles;
+uniform int is_particle;
+// </FS:Firedodo>
 
 void waterClip(vec3 pos);
 
@@ -140,8 +159,12 @@ vec3 calcPointLightOrSpotLight(vec3 light_col, vec3 diffuse, vec3 v, vec3 n, vec
         da *= spot*spot; // GL_SPOT_EXPONENT=2
 
         //angular attenuation
-        da *= dot(n, lv);
-        da = max(0.0, da);
+        float n_dot_l = dot(n, lv);
+        if (is_particle != 0 && use_lit_particles != 0)
+        {
+            n_dot_l = (n_dot_l + 0.35) / 1.35;
+        }
+        da *= max(0.0, n_dot_l);
 
         float lit = 0.0f;
 
@@ -170,6 +193,32 @@ vec3 calcPointLightOrSpotLight(vec3 light_col, vec3 diffuse, vec3 v, vec3 n, vec
 
 void main()
 {
+#ifdef FIREDODO_LIT_ALPHA
+    vec2 privateUV = vary_texcoord0;
+    vec4 privateColor = texture(firedodoAlbedo, privateUV);
+    float privateDepth = texture(firedodoDepth, privateUV).r;
+    float flags = floor(texture(firedodoMaterial, privateUV).b * 255.0 + 0.5);
+    if (mod(flags, 4.0) != 1.0 || flags >= 128.0 ||
+        privateColor.a < minimum_alpha || privateDepth >= 0.999999)
+        discard;
+    vec2 sceneUV = vec2(privateUV.x / firedodoUVScale.x,
+                        1.0 - privateUV.y / firedodoUVScale.y);
+    ivec2 sceneSize = textureSize(firedodoSceneDepth, 0);
+    ivec2 scenePixel = ivec2(clamp(sceneUV, vec2(0), vec2(1)) * vec2(sceneSize));
+    // Test this pixel, without expanding foreground silhouettes into neighbours.
+    float sceneDepth = texelFetch(firedodoSceneDepth,
+        clamp(scenePixel, ivec2(0), sceneSize - ivec2(1)), 0).r;
+    if (privateDepth > sceneDepth + 0.00001) discard;
+    vec4 reconstructed = firedodoInvProjection * vec4(sceneUV * 2.0 - 1.0, privateDepth * 2.0 - 1.0, 1.0);
+    vec3 vary_position = reconstructed.xyz / reconstructed.w;
+    // Already inverse-transpose transformed and normalized at each vertex,
+    // then interpolated, just like alphaV.glsl. Do not normalize again here.
+    vec3 vary_norm = texture(firedodoNormal, privateUV).xyz * 2.0 - 1.0;
+    // Recover the original clip coordinates from the same (possibly jittered)
+    // projection used by D3D12, not the separate deferred-lighting proj_mat.
+    vec3 vary_fragcoord = vec3(sceneUV * 2.0 - 1.0, privateDepth * 2.0 - 1.0) /
+                         reconstructed.w + vec3(0, 0, near_clip);
+#endif
     mirrorClip(vary_position);
 
     vec2 frag = vary_fragcoord.xy/vary_fragcoord.z*0.5+0.5;
@@ -193,6 +242,13 @@ void main()
 
 #ifdef USE_INDEXED_TEX
     vec4 diffuse_tap = diffuseLookup(vary_texcoord0.xy);
+#endif
+
+#ifdef FIREDODO_LIT_ALPHA
+    // Private albedo is premultiplied linear color with the authored vertex
+    // tint already applied in sRGB before decoding. Recover the shader's
+    // ordinary input convention; the output uses straight-alpha GL blending.
+    vec4 diffuse_tap = vec4(linear_to_srgb(privateColor.rgb / max(privateColor.a, 1.0/255.0)), privateColor.a);
 #endif
 
     vec4 diffuse_srgb = diffuse_tap;
@@ -260,30 +316,58 @@ void main()
     sampleReflectionProbesLegacy(irradiance, glossenv, legacyenv, frag, pos.xyz, norm.xyz, 0.0, 0.0, true, amblit_linear);
 
 
-    float da = dot(norm.xyz, light_dir.xyz);
-          da = clamp(da, -1.0, 1.0);
-
-    float final_da = da;
-          final_da = clamp(final_da, 0.0f, 1.0f);
-
     vec4 color = vec4(0.0);
-
-    color.a   = final_alpha;
-
+    color.a = final_alpha;
     color.rgb = irradiance;
-    if (classic_mode > 0)
-    {
-        final_da = pow(final_da,1.2);
-        vec3 sun_contrib = vec3(min(final_da, shadow));
 
-        color.rgb = srgb_to_linear(color.rgb * 0.9 + linear_to_srgb(sun_contrib) * sunlit_linear * 0.7);
-        sunlit_linear = srgb_to_linear(sunlit_linear);
+    // <FS:Firedodo> Lit Smoke, Mist & Dust Particles
+    if (is_particle != 0 && use_lit_particles != 0)
+    {
+        // 1. Perturb the flat billboard normal into a smooth spherical 3D volume normal
+        vec2 p_uv = vary_texcoord0.xy - vec2(0.5);
+        float p_dist2 = dot(p_uv, p_uv);
+        if (p_dist2 < 0.25)
+        {
+            float p_z = sqrt(max(0.0, 0.25 - p_dist2)) * 2.0;
+            norm = normalize(vec3(p_uv * 2.0, p_z));
+        }
+
+        // 2. Half-Lambert wrap diffuse for volumetric translucency
+        float NdotL = dot(norm.xyz, light_dir.xyz);
+        float final_da = clamp((NdotL + 0.35) / 1.35, 0.0, 1.0);
+
+        // 3. Mie forward scattering (halo / silver lining when looking towards the sun)
+        vec3 v_dir = normalize(-pos.xyz);
+        float forward_dot = clamp(dot(v_dir, light_dir.xyz), 0.0, 1.0);
+        float forward_scatter = pow(forward_dot, 3.5) * 0.40;
+
+        // 4. Modulate direct sunlight and forward scatter by directional sun shadow
+        vec3 sun_contrib = (final_da * shadow + forward_scatter * shadow) * sunlit_linear;
+        color.rgb += sun_contrib;
     }
     else
     {
-        vec3 sun_contrib = min(final_da, shadow) * sunlit_linear;
-        color.rgb += sun_contrib;
+        float da = dot(norm.xyz, light_dir.xyz);
+              da = clamp(da, -1.0, 1.0);
+
+        float final_da = da;
+              final_da = clamp(final_da, 0.0f, 1.0f);
+
+        if (classic_mode > 0)
+        {
+            final_da = pow(final_da,1.2);
+            vec3 sun_contrib = vec3(min(final_da, shadow));
+
+            color.rgb = srgb_to_linear(color.rgb * 0.9 + linear_to_srgb(sun_contrib) * sunlit_linear * 0.7);
+            sunlit_linear = srgb_to_linear(sunlit_linear);
+        }
+        else
+        {
+            vec3 sun_contrib = min(final_da, shadow) * sunlit_linear;
+            color.rgb += sun_contrib;
+        }
     }
+    // </FS:Firedodo>
 
     color.rgb *= diffuse_linear.rgb;
 
@@ -316,4 +400,3 @@ void main()
     color.rgb *= final_scale;
     frag_color = max(color, vec4(0));
 }
-

@@ -34,6 +34,7 @@ class LLFace;
 class LLHeavenBody;
 class LLWaterSurface;
 class LLGLSLShader;
+namespace firedodo_native { struct WaterParameters; struct WaterFrameView; }
 
 class LLDrawPoolWater final: public LLFacePool
 {
@@ -74,10 +75,25 @@ public:
     void setOpaqueTexture(const LLUUID& opaqueTextureId);
     void setNormalMaps(const LLUUID& normalMapId, const LLUUID& nextNormalMapId);
 
-    void pushWaterPlanes(int pass);
+    void pushWaterPlanes(int pass, bool sourceWaterDraw = false);
 
 protected:
     void renderOpaqueLegacyWater();
+    void captureNativeReflectionProbeWater(const firedodo_native::WaterParameters& parameters,
+        std::uint32_t shaderProgram);
+    void captureNativeWaterSnapshot(const firedodo_native::WaterParameters& parameters,
+        const firedodo_native::WaterFrameView* view,std::uint32_t shaderProgram,
+        bool nativeRequested,
+        bool sceneCaptureRequested,bool sceneNativeRequested,bool opticsRequested,
+        bool lightingCaptureRequested,bool lightingNativeRequested,
+        bool probeCaptureRequested,bool probeNativeRequested,
+        bool probeVolumeCaptureRequested,bool localProbeCaptureRequested,
+        bool localProbeNativeRequested,bool probeSelectionNativeRequested,
+        bool probeParallaxNativeRequested,bool irradianceCaptureRequested,
+        bool irradianceNativeRequested,bool shadowCaptureRequested,
+        bool shadowNativeRequested,bool contactShadowNativeRequested,
+        bool presentRequested = false,
+        bool multiLayerWaterRequested = false);
 
     // <FS:Zi> Render speedup for water parameters
     void onRenderWaterMipNormalChanged();

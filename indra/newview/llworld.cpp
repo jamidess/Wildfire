@@ -67,6 +67,7 @@
 #include <queue>
 #include <map>
 #include <cstring>
+#include <atomic>
 
 #include "fscommon.h"
 #include "llselectmgr.h"
@@ -101,6 +102,16 @@ F32 LLWorld::mWidthInMeters = mWidth * mScale;
 // Functions
 //
 
+namespace
+{
+    std::atomic<U64> sSpatialSceneGeneration{0u};
+}
+
+U64 LLWorld::getSpatialSceneGeneration() noexcept
+{
+    return sSpatialSceneGeneration.load(std::memory_order_relaxed);
+}
+
 // allocate the stack
 LLWorld::LLWorld() :
     mLandFarClip(DEFAULT_FAR_PLANE),
@@ -110,6 +121,7 @@ LLWorld::LLWorld() :
     mSpaceTimeUSec(0),
     mLimitsNeedRefresh(true)// <AW: opensim-limits>
 {
+    sSpatialSceneGeneration.fetch_add(1u, std::memory_order_relaxed);
     for (S32 i = 0; i < EDGE_WATER_OBJECTS_COUNT; i++)
     {
         mEdgeWaterObjects[i] = NULL;
@@ -131,6 +143,7 @@ LLWorld::LLWorld() :
 
 void LLWorld::resetClass()
 {
+    sSpatialSceneGeneration.fetch_add(1u, std::memory_order_relaxed);
     mHoleWaterObjects.clear();
     gObjectList.destroy();
     gSky.cleanup(); // references an object

@@ -581,7 +581,6 @@ void Primitive::upload(LLVertexBuffer* buffer)
     {
         vertical_flip(mTexCoords1);
         mVertexBuffer->setTexCoord1Data(mTexCoords1.data(), offset, count);
-        vertical_flip(mTexCoords1);
     }
 
     if (!mIndexArray.empty())
@@ -594,6 +593,13 @@ void Primitive::upload(LLVertexBuffer* buffer)
         }
         mVertexBuffer->setIndexData(index_array.data(), mIndexOffset, getIndexCount());
     }
+
+    // Release CPU attribute vectors that are never read again after GPU upload
+    // (keep mPositions, mNormals, mTangents, mTexCoords0, mIndexArray, mOctree, mOctreeTriangles for raycast/bounds).
+    std::vector<LLColor4U>().swap(mColors);
+    std::vector<LLVector4a>().swap(mWeights);
+    std::vector<U64>().swap(mJoints);
+    std::vector<LLVector2>().swap(mTexCoords1);
 }
 
 void initOctreeTriangle(LLVolumeTriangle* tri, F32 scaler, S32 i0, S32 i1, S32 i2, const LLVector4a& v0, const LLVector4a& v1, const LLVector4a& v2)

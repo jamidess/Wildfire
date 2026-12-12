@@ -94,13 +94,17 @@ vec3 clampHDRRange(vec3 color)
 
 float calcLegacyDistanceAttenuation(float distance, float falloff)
 {
-    float dist_atten = 1.0 - clamp((distance + falloff)/(1.0 + falloff), 0.0, 1.0);
-    dist_atten *= dist_atten;
+    // <FS:Firedodo> Smooth C1-continuous windowed attenuation harmonized with creator falloff
+    // Eliminates hard circular boundary clipping while precisely preserving creator-authored light balance
+    float d = clamp(distance, 0.0, 1.0);
+    float window = clamp(1.0 - d * d * d * d, 0.0, 1.0);
+    window = window * window;
 
-    // Tweak falloff slightly to match pre-EEP attenuation
-    // NOTE: this magic number also shows up in a great many other places, search for dist_atten *= to audit
-    dist_atten *= 2.0;
-    return dist_atten;
+    float base_atten = 1.0 - clamp((d + falloff) / (1.0 + falloff), 0.0, 1.0);
+    base_atten *= base_atten;
+
+    return base_atten * window * 2.0;
+    // </FS:Firedodo>
 }
 
 // In:

@@ -31,6 +31,10 @@
 #include "lltimer.h"
 #include "v4math.h"
 #include "llquaternion.h"
+#include "llrect.h"
+#include <array>
+
+class LLSelectNode;
 
 class LLManipTranslate : public LLManip
 {
@@ -63,6 +67,17 @@ public:
     virtual bool    handleMouseDownOnPart(S32 x, S32 y, MASK mask);
     virtual bool    canAffectSelection();
 
+    struct NativeMoveHandleVertices
+    {
+        // Six arrows (three triangles each) and three plane handles (two each).
+        static constexpr U32 maxVertices = 72;
+        std::array<F32, 4u * maxVertices> positions{};
+        std::array<U8, 4u * maxVertices> colors{};
+        U32 count = 0u;
+    };
+
+    NativeMoveHandleVertices collectNativeMoveHandles(const LLRect& viewport);
+
 protected:
     enum EHandleType {
         HANDLE_CONE,
@@ -72,6 +87,8 @@ protected:
 
     void        renderArrow(S32 which_arrow, S32 selected_arrow, F32 box_size, F32 arrow_size, F32 handle_size, bool reverse_direction);
     void        renderTranslationHandles();
+    LLViewerObject* prepareTranslationHandles(LLVector3& selection_center, LLQuaternion& grid_rotation);
+    void        updateTranslationSnapOffset(const LLSelectNode& first_node, const LLQuaternion& grid_rotation);
     void        renderText();
     void        renderSnapGuides();
     void        renderGrid(F32 x, F32 y, F32 size, F32 r, F32 g, F32 b, F32 a);

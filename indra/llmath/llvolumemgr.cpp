@@ -155,21 +155,22 @@ void LLVolumeMgr::unrefVolume(LLVolume *volumep)
         }
         return;
     }
-    else
+    LLVolumeLODGroup* group_to_delete = nullptr;
     {
         LLVolumeLODGroup* volgroupp = iter->second;
 
         volgroupp->derefLOD(volumep);
         if (volgroupp->getNumRefs() == 0)
         {
-            mVolumeLODGroups.erase(params);
-            delete volgroupp;
+            mVolumeLODGroups.erase(iter);
+            group_to_delete = volgroupp;
         }
     }
     if (mDataMutex)
     {
         mDataMutex->unlock();
     }
+    delete group_to_delete;
 
 }
 

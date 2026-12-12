@@ -29,6 +29,10 @@
 
 #include "lldrawpool.h"
 
+#include <cstddef>
+
+struct FiredodoHudGltfInputs;
+
 class LLDrawPoolGLTFPBR final : public LLRenderPass
 {
 public:
@@ -41,6 +45,7 @@ public:
 
     S32 getNumPostDeferredPasses() override;
     void renderPostDeferred(S32 pass) override;
+    std::size_t renderOwnedHudGltfGeometry(const FiredodoHudGltfInputs& inputs);
 };
 
 #endif // LL_LLDRAWPOOLPBROPAQUE_H

@@ -2,6 +2,10 @@
 # Construct the viewer version number based on the indra/VIEWER_VERSION file
 
 if (NOT DEFINED VIEWER_SHORT_VERSION) # will be true in indra/, false in indra/newview/
+    set(VIEWER_CHANNEL "Wildfire Test" CACHE STRING "Viewer Channel Name")
+    if(NOT VIEWER_CHANNEL MATCHES "^Wildfire( [A-Za-z0-9_-]+)*$")
+        message(FATAL_ERROR "Use a Wildfire channel, for example 'Wildfire Test'.")
+    endif()
     # <FS:Ansariel> Use own version file to avoid LL's year-as-major-version thing
     # set(VIEWER_VERSION_BASE_FILE "${CMAKE_CURRENT_SOURCE_DIR}/newview/VIEWER_VERSION.txt")
     set(VIEWER_VERSION_BASE_FILE "${CMAKE_CURRENT_SOURCE_DIR}/newview/VIEWER_VERSION_FS.txt")
@@ -11,42 +15,16 @@ if (NOT DEFINED VIEWER_SHORT_VERSION) # will be true in indra/, false in indra/n
         string(REGEX REPLACE "^([0-9]+)\\.[0-9]+\\.[0-9]+" "\\1" VIEWER_VERSION_MAJOR ${VIEWER_SHORT_VERSION})
         string(REGEX REPLACE "^[0-9]+\\.([0-9]+)\\.[0-9]+" "\\1" VIEWER_VERSION_MINOR ${VIEWER_SHORT_VERSION})
         string(REGEX REPLACE "^[0-9]+\\.[0-9]+\\.([0-9]+)" "\\1" VIEWER_VERSION_PATCH ${VIEWER_SHORT_VERSION})
-        if (DEFINED ENV{revision})
-           set(VIEWER_VERSION_REVISION $ENV{revision})
-           message(STATUS "Revision (from environment): ${VIEWER_VERSION_REVISION}")
-
-        elseif (DEFINED ENV{AUTOBUILD_BUILD_ID})
-           set(VIEWER_VERSION_REVISION $ENV{AUTOBUILD_BUILD_ID})
-           message(STATUS "Revision (from autobuild environment): ${VIEWER_VERSION_REVISION}")
-
-        else (DEFINED ENV{revision})
-            find_program(GIT git)
-            if (DEFINED GIT )
-                execute_process(
-                        COMMAND ${GIT} rev-list --count HEAD
-                        OUTPUT_VARIABLE VIEWER_VERSION_REVISION
-                        OUTPUT_STRIP_TRAILING_WHITESPACE
-                )
-                if ("${VIEWER_VERSION_REVISION}" MATCHES "^[0-9]+$")
-                    message(STATUS "Revision (from git) ${VIEWER_VERSION_REVISION}")
-                else ("${VIEWER_VERSION_REVISION}" MATCHES "^[0-9]+$")
-                    message(STATUS "Revision not set (repository not found?); using 0")
-                    set(VIEWER_VERSION_REVISION 0 )
-                endif ("${VIEWER_VERSION_REVISION}" MATCHES "^[0-9]+$")
-            else (DEFINED GIT )
-                message(STATUS "Revision not set: 'git' found; using 0")
-                set(VIEWER_VERSION_REVISION 0)
-            endif (DEFINED GIT)
-        endif (DEFINED ENV{revision})
+        include(FiredodoIdentity)
+        firedodo_build_id(VIEWER_VERSION_REVISION "${CMAKE_CURRENT_SOURCE_DIR}/.."
+            "${VIEWER_CHANNEL}|${CMAKE_BUILD_TYPE}|${ADDRESS_SIZE}|${OPENSIM}|${HAVOK_TPV}|${USE_AVX_OPTIMIZATION}|${USE_AVX2_OPTIMIZATION}|${TESTBUILD}|${TESTBUILDPERIOD}")
+        # Windows' fixed VERSIONINFO fields are 16-bit. The string fields,
+        # login protocol and About window retain the complete build number.
+        math(EXPR VIEWER_VERSION_RESOURCE_BUILD "${VIEWER_VERSION_REVISION} % 65536")
         message(STATUS "Building '${VIEWER_CHANNEL}' Version ${VIEWER_SHORT_VERSION}.${VIEWER_VERSION_REVISION}")
     else ( EXISTS ${VIEWER_VERSION_BASE_FILE} )
         message(SEND_ERROR "Cannot get viewer version from '${VIEWER_VERSION_BASE_FILE}'") 
     endif ( EXISTS ${VIEWER_VERSION_BASE_FILE} )
-
-    if ("${VIEWER_VERSION_REVISION}" STREQUAL "")
-      message(STATUS "Ultimate fallback, revision was blank or not set: will use 0")
-      set(VIEWER_VERSION_REVISION 0)
-    endif ("${VIEWER_VERSION_REVISION}" STREQUAL "")
 
     # <FS:PP>
     set(VIEWER_VERSION_LL_FILE "${CMAKE_CURRENT_SOURCE_DIR}/newview/VIEWER_VERSION.txt")

@@ -32,6 +32,15 @@
 #endif
 #include "llwin32headers.h"
 
+// Wildfire R157 (Path Tracing Steg 3A): Export DirectX 12 Agility SDK symbols from wildfire-bin.exe
+// so Windows loads .\D3D12\D3D12Core.dll (retail 1.621.0) and unlocks DXR Tier 1.2 + SM 6.9 (OMM/SER).
+#ifdef FIREDODO_D3D12_AGILITY_SDK_VERSION
+extern "C" {
+__declspec(dllexport) extern const UINT D3D12SDKVersion = FIREDODO_D3D12_AGILITY_SDK_VERSION;
+__declspec(dllexport) extern const char* D3D12SDKPath = ".\\D3D12\\";
+}
+#endif
+
 #include "llwindowwin32.h" // *FIX: for setting gIconResource.
 
 #include "llappviewerwin32.h"
@@ -345,7 +354,8 @@ void nvapi_error(NvAPI_Status status)
 bool create_app_mutex()
 {
     bool result = true;
-    LPCWSTR unique_mutex_name = L"SecondLifeAppMutex";
+    // Wildfire TPV isolation: unique mutex so Wildfire never blocks or collides with Second Life / Firestorm.
+    LPCWSTR unique_mutex_name = L"WildfireAppMutex";
     HANDLE hMutex;
     hMutex = CreateMutex(NULL, TRUE, unique_mutex_name);
     if (GetLastError() == ERROR_ALREADY_EXISTS)
@@ -968,9 +978,9 @@ bool LLAppViewerWin32::init()
         checkTemp(); // Always do and log this, no matter if using Bugsplat or not
 
         // Save those early so we don't have to deal with the dynamic memory during in process crash handling.
-        FS::LogfileIn = ll_convert_string_to_wide(gDirUtilp->getExpandedFilename(LL_PATH_LOGS, "Firestorm.log"));
-        FS::LogfileOut = ll_convert_string_to_wide(gDirUtilp->getExpandedFilename(LL_PATH_DUMP, "Firestorm.log"));
-        FS::DumpFile = ll_convert_string_to_wide(gDirUtilp->getExpandedFilename(LL_PATH_DUMP, "Firestorm.dmp"));
+        FS::LogfileIn = ll_convert_string_to_wide(gDirUtilp->getExpandedFilename(LL_PATH_LOGS, APP_NAME + ".log"));
+        FS::LogfileOut = ll_convert_string_to_wide(gDirUtilp->getExpandedFilename(LL_PATH_DUMP, APP_NAME + ".log"));
+        FS::DumpFile = ll_convert_string_to_wide(gDirUtilp->getExpandedFilename(LL_PATH_DUMP, APP_NAME + ".dmp"));
 
         S32 nCrashSubmitBehavior = gCrashSettings.getS32("CrashSubmitBehavior");
         // Don't ever send? bail out!

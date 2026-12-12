@@ -93,6 +93,9 @@
 #include "llstartup.h"
 
 #include "llviewernetwork.h" // <FS/> Access to GridManager
+#include "llfloater.h"
+#include "llmenugl.h"
+#include "firedodo_viewer_d3d12_scopes_internal.h"
 
 static LLDefaultChildRegistry::Register<LLNetMap> r1("net_map");
 
@@ -314,6 +317,9 @@ void LLNetMap::draw()
         return;
     }
     LL_PROFILE_ZONE_SCOPED;
+
+    FiredodoDynamicUiSubpassScope dynamicNetMapSubpass;
+
     static LLFrameTimer map_timer;
 
     // <FS:Ansariel>: Synchronize netmap scale throughout instances

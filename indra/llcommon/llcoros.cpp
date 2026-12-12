@@ -35,6 +35,7 @@
 // STL headers
 // std headers
 #include <atomic>
+#include <chrono>
 #include <stdexcept>
 // external library headers
 #include <boost/bind.hpp>
@@ -123,10 +124,68 @@ bool LLCoros::get_consuming()
     return get_CoroData("get_consuming()").mConsuming;
 }
 
+namespace
+{
+    struct FiredodoCoroSliceTracker
+    {
+        std::string activeName;
+        std::chrono::steady_clock::time_point sliceStart{};
+        bool active = false;
+
+        void finish(const char* reason) noexcept
+        {
+            if (!active)
+            {
+                return;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            const double elapsedMs = (now > sliceStart)
+                ? std::chrono::duration<double, std::milli>(now - sliceStart).count()
+                : 0.0;
+            if (elapsedMs >= 250.0)
+            {
+                LL_WARNS("Firedodo")
+                    << "[D3D12CoroSliceSlow] coro=" << activeName
+                    << " reason=" << (reason ? reason : "unknown")
+                    << " ms=" << elapsedMs << LL_ENDL;
+            }
+            active = false;
+        }
+
+        void start(const std::string& name)
+        {
+            if (name.empty())
+            {
+                active = false;
+                return;
+            }
+            activeName = name;
+            sliceStart = std::chrono::steady_clock::now();
+            active = true;
+        }
+    };
+
+    thread_local FiredodoCoroSliceTracker sFiredodoCoroSlice{};
+}
+
 // static
 void LLCoros::setStatus(const std::string& status)
 {
-    get_CoroData("setStatus()").mStatus = status;
+    CoroData& data = get_CoroData("setStatus()");
+    if (data.mName.empty())
+    {
+        sFiredodoCoroSlice.finish("yield-to-main");
+    }
+    else if (status.empty())
+    {
+        sFiredodoCoroSlice.finish("switch");
+        sFiredodoCoroSlice.start(data.mName);
+    }
+    else
+    {
+        sFiredodoCoroSlice.finish(status.c_str());
+    }
+    data.mStatus = status;
 }
 
 // static
@@ -381,6 +440,16 @@ void LLCoros::toplevel(std::string name, callable_t callable)
     CoroData corodata(name);
     // set it as current
     mCurrent.reset(&corodata);
+
+    sFiredodoCoroSlice.finish("launch-switch");
+    sFiredodoCoroSlice.start(name);
+    struct ScopedCoroSliceExit
+    {
+        ~ScopedCoroSliceExit() noexcept
+        {
+            sFiredodoCoroSlice.finish("coro-exit");
+        }
+    } sliceExitGuard;
 
 #ifdef LL_WINDOWS
     // can not use __try directly, toplevel requires unwinding, thus use of a wrapper

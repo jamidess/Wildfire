@@ -14,6 +14,7 @@
 *.tif binary
 
 # Viewer resources
+indra/newview/res/firedodo_pbr_brdf_lut.bin binary
 *.db2 binary
 *.llm binary
 *.nib binary

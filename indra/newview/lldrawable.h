@@ -124,8 +124,9 @@ public:
 
     inline LLFace*      getFace(const S32 i) const;
     inline S32          getNumFaces()        const;
-    face_list_t& getFaces() { return mFaces; }
     const face_list_t& getFaces() const { return mFaces; }
+    static bool ownerFaceBindingStampEnabled() noexcept;
+    U64 getOwnerFaceBindingStamp() const noexcept { return mOwnerFaceBindingStamp; }
 
     //void                removeFace(const S32 i); // SJB: Avoid using this, it's slow
     LLFace*             addFace(LLFacePool *poolp, LLViewerTexture *texturep);
@@ -291,10 +292,14 @@ public:
     static F32 sCurPixelAngle; //current pixels per radian
 
 private:
+    friend class LLFace;
+    void noteOwnerFaceBindingChanged() noexcept;
+
     U32             mState;
     S32             mRenderType;
     LLPointer<LLViewerObject> mVObjp;
     face_list_t     mFaces;
+    U64             mOwnerFaceBindingStamp = 0u;
     LLPointer<LLDrawable> mSpatialBridge;
 
     F32             mRadius;

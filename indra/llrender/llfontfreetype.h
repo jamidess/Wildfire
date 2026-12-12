@@ -160,6 +160,7 @@ public:
     // </FS:Ansariel>
 
     LLFontGlyphInfo* getGlyphInfo(llwchar wch, EFontGlyphType glyph_type) const;
+    LLFontGlyphInfo* findCachedGlyphInfo(llwchar wch, EFontGlyphType glyph_type) const;
 
     void reset(F32 vert_dpi, F32 horz_dpi);
 

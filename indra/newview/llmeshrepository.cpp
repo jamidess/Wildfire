@@ -94,6 +94,8 @@
 
 #include "llviewernetwork.h"
 
+extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+
 // Purpose
 //
 //   The purpose of this module is to provide access between the viewer
@@ -561,7 +563,7 @@ bool RequestStats::isDelayed() const
     return mTimer.getStarted() && !mTimer.hasExpired();
 }
 
-F32 calculate_score(LLVOVolume* object)
+static F32 calculate_score_internal(LLVOVolume* object, bool is_header_fetch)
 {
     if (!object)
     {
@@ -578,6 +580,28 @@ F32 calculate_score(LLVOVolume* object)
         LLDrawable* av_drawable = avatar ? avatar->mDrawable : nullptr;
         if (avatar && av_drawable)
         {
+            if (firedodoIsNativeD3D12ZeroGlModeActive() && !avatar->isSelf())
+            {
+                if (!is_header_fetch &&
+                    (avatar->getOverallAppearance() == LLVOAvatar::AOA_JELLYDOLL ||
+                     avatar->isTooComplex() ||
+                     avatar->isVisuallyMuted() ||
+                     avatar->isInMuteList() ||
+                     avatar->isRlvSilhouette()))
+                {
+                    return 0.f;
+                }
+                const F32 obj_radius = object->getVolume()
+                    ? object->getVolume()->mLODScaleBias.scaledVec(object->getScale()).length()
+                    : object->getScale().length();
+                F32 capped_radius = llclamp(obj_radius, 0.15f, 0.85f);
+                if (!avatar->isControlAvatar() && !avatar->hasFirstFullAttachmentData())
+                {
+                    capped_radius *= 0.9f;
+                }
+                return capped_radius / llmax(av_drawable->mDistanceWRTCamera, 1.f);
+            }
+
             // See LLVOVolume::calcLOD()
             F32 radius;
             if (avatar->isControlAvatar())
@@ -605,14 +629,29 @@ F32 calculate_score(LLVOVolume* object)
     return drawable->getRadius() / llmax(drawable->mDistanceWRTCamera, 1.f);
 }
 
+F32 calculate_score(LLVOVolume* object)
+{
+    bool is_header_fetch = false;
+    if (object && object->isMesh() && object->getVolume())
+    {
+        const LLUUID& sculpt_id = object->getVolume()->getParams().getSculptID();
+        is_header_fetch = sculpt_id.notNull() && !gMeshRepo.hasHeader(sculpt_id);
+    }
+    return calculate_score_internal(object, is_header_fetch);
+}
+
 void PendingRequestBase::updateScore()
 {
     mScore = 0;
     if (mTrackedData)
     {
+        const bool is_header_fetch =
+            (getRequestType() == MESH_REQUEST_LOD) &&
+            mId.notNull() &&
+            !gMeshRepo.hasHeader(mId);
         for (LLVOVolume* volume : mTrackedData->mVolumes)
         {
-            F32 cur_score = calculate_score(volume);
+            F32 cur_score = calculate_score_internal(volume, is_header_fetch);
             if (cur_score > 0)
             {
                 mScore = llmax(mScore, cur_score);
@@ -1079,11 +1118,64 @@ void LLMeshRepoThread::run()
         // in relatively similar manners, remake code to simplify/unify the process,
         // like processRequests(&requestQ, fetchFunction); which does same thing for each element
 
+        // Round 10: Service mesh headers FIRST because both mSkinRequests and mLODReqQ depend on
+        // mMeshHeader. Servicing mSkinRequests before mHeaderReqQ under heavy club backlog burned
+        // all 8 retries while headers were still queued and permanently set mSkinInfoUnavaliable.
+        if (!mHeaderReqQ.empty() && mHttpRequestSet.size() < sRequestHighWater)
+        {
+            std::list<HeaderRequest> incomplete;
+            while (!mHeaderReqQ.empty() && mHttpRequestSet.size() < sRequestHighWater)
+            {
+                if (!mMutex)
+                {
+                    break;
+                }
+
+                mMutex->lock();
+                HeaderRequest req = mHeaderReqQ.front();
+                mHeaderReqQ.pop();
+                mMutex->unlock();
+                if (req.isDelayed())
+                {
+                    // failed to load before, wait a bit
+                    incomplete.push_front(req);
+                }
+                else if (!fetchMeshHeader(req.mMeshParams))
+                {
+                    if (req.canRetry())
+                    {
+                        //failed, resubmit
+                        req.updateTime();
+                        incomplete.push_front(req);
+                    }
+                    else
+                    {
+                        LL_DEBUGS() << "mHeaderReqQ failed: " << req.mMeshParams << LL_ENDL;
+                    }
+                }
+            }
+
+            if (!incomplete.empty())
+            {
+                LLMutexLock locker(mMutex);
+                for (std::list<HeaderRequest>::iterator iter = incomplete.begin(); iter != incomplete.end(); iter++)
+                {
+                    mHeaderReqQ.push(*iter);
+                }
+            }
+        }
+
         if (mHttpRequestSet.size() < sRequestHighWater
             && !mSkinRequests.empty())
         {
             if (!mSkinRequests.empty())
             {
+                static std::unordered_map<LLUUID, F64> sSkinWaitHeaderStartSec;
+                const F64 nowSkinSec = LLFrameTimer::getTotalSeconds();
+                if (sSkinWaitHeaderStartSec.size() > 4096u)
+                {
+                    sSkinWaitHeaderStartSec.clear();
+                }
                 std::list<UUIDBasedRequest> incomplete;
                 while (!mSkinRequests.empty() && mHttpRequestSet.size() < sRequestHighWater)
                 {
@@ -1098,6 +1190,35 @@ void LLMeshRepoThread::run()
                     }
                     else if (!fetchMeshSkinInfo(req.mId))
                     {
+                        bool headerMissing = false;
+                        if (mHeaderMutex)
+                        {
+                            mHeaderMutex->lock();
+                            headerMissing = (mMeshHeader.find(req.mId) == mMeshHeader.end());
+                            mHeaderMutex->unlock();
+                        }
+                        if (headerMissing)
+                        {
+                            auto itWait = sSkinWaitHeaderStartSec.find(req.mId);
+                            if (itWait == sSkinWaitHeaderStartSec.end())
+                            {
+                                itWait = sSkinWaitHeaderStartSec.emplace(req.mId, nowSkinSec).first;
+                            }
+                            if ((nowSkinSec - itWait->second) < 120.0)
+                            {
+                                // Header has not arrived yet under club queue pressure; wait cleanly
+                                // without burning DOWNLOAD_RETRY_LIMIT into mSkinUnavailableQ.
+                                UUIDBasedRequest deferredReq(req.mId);
+                                deferredReq.updateTime();
+                                incomplete.emplace_back(deferredReq);
+                                continue;
+                            }
+                            sSkinWaitHeaderStartSec.erase(itWait);
+                        }
+                        else
+                        {
+                            sSkinWaitHeaderStartSec.erase(req.mId);
+                        }
                         if (req.canRetry())
                         {
                             req.updateTime();
@@ -1109,6 +1230,10 @@ void LLMeshRepoThread::run()
                             mSkinUnavailableQ.push_back(req);
                             LL_DEBUGS() << "mSkinReqQ failed: " << req.mId << LL_ENDL;
                         }
+                    }
+                    else
+                    {
+                        sSkinWaitHeaderStartSec.erase(req.mId);
                     }
                 }
 
@@ -1168,50 +1293,6 @@ void LLMeshRepoThread::run()
                 {
                     mLODReqQ.push(*iter);
                     ++LLMeshRepository::sLODProcessing;
-                }
-            }
-        }
-
-        if (!mHeaderReqQ.empty() && mHttpRequestSet.size() < sRequestHighWater)
-        {
-            std::list<HeaderRequest> incomplete;
-            while (!mHeaderReqQ.empty() && mHttpRequestSet.size() < sRequestHighWater)
-            {
-                if (!mMutex)
-                {
-                    break;
-                }
-
-                mMutex->lock();
-                HeaderRequest req = mHeaderReqQ.front();
-                mHeaderReqQ.pop();
-                mMutex->unlock();
-                if (req.isDelayed())
-                {
-                    // failed to load before, wait a bit
-                    incomplete.push_front(req);
-                }
-                else if (!fetchMeshHeader(req.mMeshParams))
-                {
-                    if (req.canRetry())
-                    {
-                        //failed, resubmit
-                        req.updateTime();
-                        incomplete.push_front(req);
-                    }
-                    else
-                    {
-                        LL_DEBUGS() << "mHeaderReqQ failed: " << req.mMeshParams << LL_ENDL;
-                    }
-                }
-            }
-
-            if (!incomplete.empty())
-            {
-                LLMutexLock locker(mMutex);
-                for (std::list<HeaderRequest>::iterator iter = incomplete.begin(); iter != incomplete.end(); iter++)
-                {
-                    mHeaderReqQ.push(*iter);
                 }
             }
         }
@@ -3464,6 +3545,22 @@ void LLMeshRepoThread::notifyLoadedMeshes()
 
     LL_PROFILE_ZONE_SCOPED;
 
+    const bool budget_notifications = firedodoIsNativeD3D12ZeroGlModeActive();
+    const size_t active_mesh_backlog =
+        static_cast<size_t>(llmax<S32>(0, sActiveHeaderRequests.load(std::memory_order_relaxed))) +
+        static_cast<size_t>(llmax<S32>(0, sActiveLODRequests.load(std::memory_order_relaxed))) +
+        static_cast<size_t>(llmax<S32>(0, sActiveSkinRequests.load(std::memory_order_relaxed))) +
+        gMeshRepo.mPendingRequests.size();
+    F32 max_zero_gl_notify_sec = (active_mesh_backlog > 64u) ? 0.0018f : 0.0012f;
+    LLTimer notify_timer;
+    size_t notified_count = 0;
+    const auto is_budget_exhausted = [&]() noexcept -> bool
+    {
+        return budget_notifications &&
+               (notified_count > 0) &&
+               (notify_timer.getElapsedTimeF32().value() >= max_zero_gl_notify_sec);
+    };
+
     if (!mLoadedQ.empty())
     {
         std::deque<LoadedMesh> loaded_queue;
@@ -3474,13 +3571,24 @@ void LLMeshRepoThread::notifyLoadedMeshes()
             loaded_queue.swap(mLoadedQ);
             mLoadedMutex->unlock();
 
+            if (loaded_queue.size() + active_mesh_backlog > 64u)
+            {
+                max_zero_gl_notify_sec = 0.0040f;
+            }
+
             LL_PROFILE_ZONE_NAMED("notify loaded meshes");
 
             update_metrics = true;
 
-            // Process the elements free of the lock
-            for (const auto& mesh : loaded_queue)
+            // Process the elements free of the lock within per-frame wall-time budget
+            size_t idx = 0;
+            for (; idx < loaded_queue.size(); ++idx)
             {
+                if (is_budget_exhausted())
+                {
+                    break;
+                }
+                const auto& mesh = loaded_queue[idx];
                 if (mesh.mVolume->getNumVolumeFaces() > 0)
                 {
                     gMeshRepo.notifyMeshLoaded(mesh.mMeshParams, mesh.mVolume, mesh.mLOD);
@@ -3489,6 +3597,15 @@ void LLMeshRepoThread::notifyLoadedMeshes()
                 {
                     gMeshRepo.notifyMeshUnavailable(mesh.mMeshParams, mesh.mLOD, LLVolumeLODGroup::getVolumeDetailFromScale(mesh.mVolume->getDetail()));
                 }
+                ++notified_count;
+            }
+            if (idx < loaded_queue.size())
+            {
+                mLoadedMutex->lock();
+                mLoadedQ.insert(mLoadedQ.begin(),
+                    loaded_queue.begin() + static_cast<std::ptrdiff_t>(idx),
+                    loaded_queue.end());
+                mLoadedMutex->unlock();
             }
         }
         else
@@ -3497,7 +3614,7 @@ void LLMeshRepoThread::notifyLoadedMeshes()
         }
     }
 
-    if (!mUnavailableQ.empty())
+    if (!is_budget_exhausted() && !mUnavailableQ.empty())
     {
         std::deque<LODRequest> unavil_queue;
 
@@ -3511,10 +3628,25 @@ void LLMeshRepoThread::notifyLoadedMeshes()
 
             update_metrics = true;
 
-            // Process the elements free of the lock
-            for (const auto& req : unavil_queue)
+            // Process the elements free of the lock within per-frame wall-time budget
+            size_t idx = 0;
+            for (; idx < unavil_queue.size(); ++idx)
             {
+                if (is_budget_exhausted())
+                {
+                    break;
+                }
+                const auto& req = unavil_queue[idx];
                 gMeshRepo.notifyMeshUnavailable(req.mMeshParams, req.mLOD, req.mLOD);
+                ++notified_count;
+            }
+            if (idx < unavil_queue.size())
+            {
+                mLoadedMutex->lock();
+                mUnavailableQ.insert(mUnavailableQ.begin(),
+                    unavil_queue.begin() + static_cast<std::ptrdiff_t>(idx),
+                    unavil_queue.end());
+                mLoadedMutex->unlock();
             }
         }
         else
@@ -3523,7 +3655,8 @@ void LLMeshRepoThread::notifyLoadedMeshes()
         }
     }
 
-    if (!mSkinInfoQ.empty() || !mSkinUnavailableQ.empty() || !mDecompositionQ.empty() || !mPhysicsQ.empty())
+    if (!is_budget_exhausted() &&
+        (!mSkinInfoQ.empty() || !mSkinUnavailableQ.empty() || !mDecompositionQ.empty() || !mPhysicsQ.empty()))
     {
         if (mLoadedMutex->trylock())
         {
@@ -3555,28 +3688,54 @@ void LLMeshRepoThread::notifyLoadedMeshes()
 
             mLoadedMutex->unlock();
 
-            // Process the elements free of the lock
-            while (! skin_info_q.empty())
+            // Process the elements free of the lock within per-frame wall-time budget
+            while (! skin_info_q.empty() && !is_budget_exhausted())
             {
                 gMeshRepo.notifySkinInfoReceived(skin_info_q.front());
                 skin_info_q.pop_front();
+                ++notified_count;
             }
-            while (! skin_info_unavail_q.empty())
+            while (! skin_info_unavail_q.empty() && !is_budget_exhausted())
             {
                 gMeshRepo.notifySkinInfoUnavailable(skin_info_unavail_q.front().mId);
                 skin_info_unavail_q.pop_front();
+                ++notified_count;
             }
 
-            while (! decomp_q.empty())
+            while (! decomp_q.empty() && !is_budget_exhausted())
             {
                 gMeshRepo.notifyDecompositionReceived(decomp_q.front(), false);
                 decomp_q.pop_front();
+                ++notified_count;
             }
 
-            while (!physics_q.empty())
+            while (!physics_q.empty() && !is_budget_exhausted())
             {
                 gMeshRepo.notifyDecompositionReceived(physics_q.front(), true);
                 physics_q.pop_front();
+                ++notified_count;
+            }
+
+            if (!skin_info_q.empty() || !skin_info_unavail_q.empty() || !decomp_q.empty() || !physics_q.empty())
+            {
+                mLoadedMutex->lock();
+                if (!skin_info_q.empty())
+                {
+                    mSkinInfoQ.insert(mSkinInfoQ.begin(), skin_info_q.begin(), skin_info_q.end());
+                }
+                if (!skin_info_unavail_q.empty())
+                {
+                    mSkinUnavailableQ.insert(mSkinUnavailableQ.begin(), skin_info_unavail_q.begin(), skin_info_unavail_q.end());
+                }
+                if (!decomp_q.empty())
+                {
+                    mDecompositionQ.splice(mDecompositionQ.begin(), decomp_q);
+                }
+                if (!physics_q.empty())
+                {
+                    mPhysicsQ.splice(mPhysicsQ.begin(), physics_q);
+                }
+                mLoadedMutex->unlock();
             }
         }
     }
@@ -4847,9 +5006,10 @@ void LLMeshRepository::notifyLoadedMeshes()
                 std::partial_sort(mPendingRequests.begin(), mPendingRequests.begin() + push_count,
                                   mPendingRequests.end(), PendingRequestBase::CompareScoreGreater());
             }
-            while (!mPendingRequests.empty() && push_count > 0)
+            size_t dispatched_req_count = 0u;
+            while (dispatched_req_count < mPendingRequests.size() && push_count > 0)
             {
-                std::shared_ptr<PendingRequestBase>& req_p = mPendingRequests.front();
+                std::shared_ptr<PendingRequestBase>& req_p = mPendingRequests[dispatched_req_count];
                 // todo: check hasTrackedData here and erase request if none
                 // since this is supposed to mean that request was removed
                 switch (req_p->getRequestType())
@@ -4872,8 +5032,14 @@ void LLMeshRepository::notifyLoadedMeshes()
                     LL_ERRS() << "Unknown request type in LLMeshRepository::notifyLoadedMeshes" << LL_ENDL;
                     break;
                 }
-                mPendingRequests.erase(mPendingRequests.begin());
+                ++dispatched_req_count;
                 push_count--;
+            }
+            if (dispatched_req_count > 0u)
+            {
+                mPendingRequests.erase(
+                    mPendingRequests.begin(),
+                    mPendingRequests.begin() + static_cast<std::ptrdiff_t>(dispatched_req_count));
             }
         }
 

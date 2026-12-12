@@ -1,36 +1,60 @@
-<img align="left" width="100" height="100" src="doc/firestorm_256.png" alt="Logo of Firestorm viewer"/>
+# Wildfire (Beta)
 
-**[Firestorm](https://www.firestormviewer.org) is a free client for 3D virtual worlds such as Second Life and various OpenSim worlds where users can create, connect and chat with others from around the world.**
+**Wildfire** is an experimental, non-commercial, independent Third-Party Viewer forked from [Firestorm Viewer](https://www.firestormviewer.org), featuring a native Direct3D 12 rendering backend and optional NVIDIA DLSS / Streamline extensions for Windows x64.
 
-This repository contains the official source code for the Firestorm viewer.
+> [!IMPORTANT]
+> **Third-Party Viewer Notice:** This software is not provided or supported by Linden Lab, the makers of Second Life, nor by the Phoenix Firestorm Project. Wildfire is provided free of charge as an experimental beta. Firestorm and Linden Lab credits and license notices are retained for all upstream code.
 
-## Open Source
+## Download & Installation (Beta)
 
-Firestorm is a third party viewer derived from the official [Second Life](https://github.com/secondlife/viewer) client. The client codebase has been open source since 2007 and is available under the LGPL license.
+Pre-built Windows x64 beta packages are published under **GitHub Releases** (marked as *Pre-release*).
 
-## Download
+1. Download the latest `Wildfire-*-win64.zip` from the Releases page.
+2. Extract the archive to a folder of your choice (e.g., `C:\Wildfire`).
+3. Run `wildfire-bin.exe` from the extracted folder.
 
-Pre-built versions of the viewer releases for Windows, Mac and Linux can be downloaded from the [official website](https://www.firestormviewer.org/choose-your-platform/).
+### Uninstallation & Profile Isolation
+Wildfire uses completely isolated application directories, mutexes, logs, and LSL Bridge folders (`#Wildfire`), and never modifies Firestorm or official Second Life Viewer settings or installations.
 
-## Build Instructions
+Because beta builds are distributed as a portable archive without touching the Windows Registry or Program Files:
+- Delete the extracted Wildfire folder to remove the application binaries.
+- To remove all user settings, logs, and caches as well, delete Wildfire's isolated folders under `%APPDATA%\Wildfire_x64` / `%LOCALAPPDATA%\Wildfire_x64` (or `WildfireOS_x64` for OpenSim builds).
 
-Build instructions for each operating system can be found using the links below and in the official [wiki](https://wiki.firestormviewer.org).
+## Build from Source (Windows x64)
 
+### Prerequisites
+- Windows 10/11 (64-bit)
+- Visual Studio 2022 (Desktop development with C++)
+- CMake, Git, Python 3, and Linden Lab / Firestorm `autobuild` + `fs-build-variables`
+
+### Configure & Build
+```powershell
+$env:AUTOBUILD_VARIABLES_FILE = "C:\path\to\fs-build-variables\variables"
+.\build_firedodo.ps1 configure
+.\build_firedodo.ps1 fastbuild
+```
+
+The viewer builds cleanly **without** proprietary NVIDIA SDKs (falling back to non-DLSS upscaling/CAS).
+
+### Optional NVIDIA DLSS / Streamline SDKs
+Proprietary NVIDIA SDK files (headers, static libraries, and runtime DLLs) are intentionally excluded from this source repository in compliance with NVIDIA's RTX SDK license. If you want to build with native DLSS / Streamline support, download the official SDKs directly from NVIDIA and place them in:
+- `third_party\NVIDIA-DLSS\v310.9.16\include\` (`nvsdk_ngx.h`, `nvsdk_ngx_defs.h`, `nvsdk_ngx_helpers.h`, `nvsdk_ngx_params.h`)
+- `third_party\NVIDIA-DLSS\v310.9.16\` (`nvsdk_ngx_s.lib`, `nvngx_dlss.dll`, `nvngx_dlssd.dll`, `NVIDIA_DLSS_LICENSE.txt`)
+- `third_party\NVIDIA-Streamline\v2.14.16\` (`include\`, `bin\x64\`)
+
+Then re-run `.\build_firedodo.ps1 configure` and `.\build_firedodo.ps1 fastbuild`.
+
+Additional upstream Firestorm build notes are available in:
 - [Windows](doc/building_windows.md)
-- [Mac](doc/building_macos.md)
+- [macOS](doc/building_macos.md)
 - [Linux](doc/building_linux.md)
 
-> [!NOTE]
-> We do not provide support for compiling the viewer or issues resulting from using a self-compiled viewer. However, there is a self-compilers group within Second Life that can be joined to ask questions related to compiling the viewer: [Firestorm Self Compilers](https://tinyurl.com/firestorm-self-compilers)
+## Licensing
 
-## Contribute
+- **Wildfire / Firestorm / Second Life Viewer source code:** Licensed under the **GNU Lesser General Public License v2.1 (LGPL-2.1)**. See [LICENSE](LICENSE) and [FIRESTORM-SOURCE_LICENSE_HEADER.txt](FIRESTORM-SOURCE_LICENSE_HEADER.txt).
+- **Optional NVIDIA DLSS / NGX runtime binaries (in binary releases only):** Subject to the **NVIDIA RTX SDKs License** (`NVIDIA_DLSS_LICENSE.txt` included in binary releases). Not licensed under LGPL; isolated dynamically via `firedodo_ngx_d3d12_shim.dll`.
+- **Optional NVIDIA Streamline runtime binaries (in binary releases only):** Subject to the NVIDIA Streamline **MIT License** (`NVIDIA_STREAMLINE_LICENSE.txt` included in binary releases).
 
-Help make Firestorm better! You can get involved with improvements by filing bugs and suggesting enhancements via [JIRA](https://jira.firestormviewer.org) or [creating pull requests](CONTRIBUTING.md).
+## Channel & Policy Compliance
 
-## Community respect
-
-This section is guided by the [TPV Policy](https://secondlife.com/corporate/third-party-viewers) and the [Second Life Code of Conduct](https://github.com/secondlife/viewer?tab=coc-ov-file).
-
-Firestorm code is made available during ongoing development, with the **master** branch representing the current nightly build. Developers and self-compilers are encouraged to work on their own forks and contribute back via pull requests, as detailed in the [contributing guide](CONTRIBUTING.md).
-
-If you intend to use our code for your own viewer beyond personal use, please only use code from official release branches (for example, `Firestorm_7.1.13`), rather than from pre-release/preview or nightly builds.
+Wildfire follows Linden Lab's [Third-Party Viewer Policy](https://secondlife.com/corporate/third-party-viewers) and [Channel and Version Requirements](https://wiki.secondlife.com/wiki/Channel_and_Version_Requirements). Builds use a dedicated `Wildfire` channel and derive their build number automatically from source contents via `scripts/firedodo_source_id.py`.

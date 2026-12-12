@@ -30,6 +30,7 @@
 #include "llgl.h"
 
 #include <vector>
+#include <array>
 
 class LLVector3;
 
@@ -74,6 +75,11 @@ public:
 
     GLuint getGLName();
 
+    // Original, already-oriented CPU sky faces whose level zero was uploaded
+    // by initRawData/initGLData. Rendered and mip-generated maps are excluded.
+    bool firedodoRawSkyFaces(std::array<LLPointer<LLImageRaw>,6>& faces,
+        U32& texture,U64& revision) const;
+
     void destroyGL();
 
 public:
@@ -87,6 +93,8 @@ protected:
     LLPointer<LLImageRaw> mRawImages[6];
     S32 mTextureStage;
     S32 mMatrixStage;
+    bool mFiredodoRawSkyKnown=false,mFiredodoRawSkyUploaded=false;
+    U64 mFiredodoRawSkyRevision=0;
 };
 
 #endif

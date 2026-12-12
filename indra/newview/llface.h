@@ -231,6 +231,7 @@ public:
     void setVertexBuffer(LLVertexBuffer* buffer);
     void clearVertexBuffer(); //sets mVertexBuffer to NULL
     LLVertexBuffer* getVertexBuffer()   const   { return mVertexBuffer; }
+    LLVertexBuffer* getSelectionVertexBuffer() const;
     S32 getRiggedIndex(U32 type) const;
 
     // used to preserve draw order of faces that are batched together.
@@ -284,6 +285,7 @@ public:
     U32 mLastTextureUpdate = 0;
 
 private:
+    void assignOwnerVertexBuffer(LLVertexBuffer* buffer);
     LLPointer<LLVertexBuffer> mVertexBuffer;
     LLPointer<LLVertexBuffer> mVertexBufferGLTF;
 

@@ -35,6 +35,8 @@
 #include "llstrider.h"
 #include "llrender.h"
 #include "lltrace.h"
+#include <atomic>
+#include <cstdint>
 #include <set>
 #include <vector>
 #include <list>
@@ -258,9 +260,54 @@ public:
     bool hasDataType(AttributeType type) const { return ((1 << type) & getTypeMask()); }
     U32 getSize() const                     { return mSize; }
     U32 getIndicesSize() const              { return mIndicesSize; }
+    U32 getIndicesType() const              { return mIndicesType; }
+    U32 getIndicesStride() const            { return mIndicesStride; }
     U8* getMappedData() const               { return mMappedData; }
     U8* getMappedIndices() const            { return mMappedIndexData; }
     U32 getOffset(AttributeType type) const { return mOffsets[type]; }
+
+    enum class ColdEvictState : std::uint8_t
+    {
+        Unclassified = 0u,
+        Pinned       = 1u,
+        Eligible     = 2u,
+        ColdEvicted  = 3u,
+    };
+
+    enum ColdEvictPinReason : std::uint32_t
+    {
+        COLD_PIN_NONE            = 0u,
+        COLD_PIN_GENERIC         = 1u << 0u,
+        COLD_PIN_UI_PASS         = 1u << 1u,
+        COLD_PIN_RIGGED          = 1u << 2u,
+        COLD_PIN_DYNAMIC         = 1u << 3u,
+        COLD_PIN_BRIDGE          = 1u << 4u,
+        COLD_PIN_SELECTED        = 1u << 5u,
+        COLD_PIN_WATER_EXCLUSION = 1u << 6u,
+        COLD_PIN_TEXMAT          = 1u << 7u,
+        COLD_PIN_HIDDEN_VERTS    = 1u << 8u,
+        COLD_PIN_PARTIAL_COVER   = 1u << 9u,
+        COLD_PIN_MUTATED         = 1u << 10u,
+        COLD_PIN_DEVICE_LOSS     = 1u << 11u,
+        COLD_PIN_MISS_REBUILD    = 1u << 12u,
+    };
+
+    ColdEvictState getColdEvictState() const noexcept
+    {
+        return static_cast<ColdEvictState>(mColdEvictState.load(std::memory_order_acquire));
+    }
+    bool isColdCpuEvicted() const noexcept
+    {
+        return getColdEvictState() == ColdEvictState::ColdEvicted;
+    }
+    std::uint32_t getColdEvictPinReasonMask() const noexcept
+    {
+        return mPinnedReasonMask.load(std::memory_order_acquire);
+    }
+    std::uint64_t getLastArenaResidentFrame() const noexcept
+    {
+        return mLastArenaResidentFrame.load(std::memory_order_acquire);
+    }
 
     // these functions assume (and assert on) the current VBO being bound
     // Detailed error checking can be enabled by setting gDebugGL to true
@@ -301,6 +348,10 @@ protected:
     std::vector<MappedRegion> mMappedVertexRegions;  // list of mMappedData byte ranges that must be sent to GL
     std::vector<MappedRegion> mMappedIndexRegions;   // list of mMappedIndexData byte ranges that must be sent to GL
 
+    mutable std::atomic<std::uint8_t>  mColdEvictState{0u};
+    mutable std::atomic<std::uint32_t> mPinnedReasonMask{0u};
+    mutable std::atomic<std::uint64_t> mLastArenaResidentFrame{0u};
+
 private:
     // DEPRECATED
     // These function signatures are deprecated, but for some reason
@@ -326,6 +377,9 @@ private:
     bool mMapped = false;
 
 public:
+    void ensureGLBufferReady();
+    static bool sLazyGLBufferMode;
+    static void setLazyGLBufferMode(bool enabled) { sLazyGLBufferMode = enabled; }
 
     static U64 getBytesAllocated();
     static const U32 sTypeSize[TYPE_MAX];

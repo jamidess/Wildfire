@@ -393,6 +393,32 @@ public:
 
     virtual void    draw();
 
+    // A short-lived observation of actual dispatches, including transient UI.
+    class ScopedDrawObservation
+    {
+    public:
+        using Visit = void (*)(void*, const LLView*, const LLView&) noexcept;
+        ScopedDrawObservation(void* context, Visit visit) noexcept;
+        ~ScopedDrawObservation();
+        ScopedDrawObservation(const ScopedDrawObservation&) = delete;
+        ScopedDrawObservation& operator=(const ScopedDrawObservation&) = delete;
+
+    private:
+        friend class LLView;
+        void* mContext;
+        Visit mVisit;
+        const ScopedDrawObservation* mPrevious;
+    };
+
+    static void noteActualDraw(const LLView* parent, const LLView& child) noexcept
+    {
+        if (sDrawObservation) sDrawObservation->mVisit(sDrawObservation->mContext, parent, child);
+    }
+
+private:
+    static thread_local const ScopedDrawObservation* sDrawObservation;
+public:
+
     void parseFollowsFlags(const LLView::Params& params);
 
     // Some widgets, like close box buttons, don't need to be saved

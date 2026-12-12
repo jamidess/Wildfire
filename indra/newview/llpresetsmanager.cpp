@@ -41,6 +41,8 @@
 #include "llfile.h"
 #include "quickprefs.h"
 #include "llperfstats.h"
+#include "llviewershadermgr.h"
+#include "pipeline.h"
 
 LLPresetsManager::LLPresetsManager()
     // <FS:Ansariel> Graphic preset controls independent from XUI
@@ -527,9 +529,18 @@ void LLPresetsManager::loadPreset(const std::string& subdirectory, std::string n
     bool appearance_camera_movement = gSavedSettings.getBOOL("AppearanceCameraMovement");
     bool edit_camera_movement = gSavedSettings.getBOOL("EditCameraMovement");
 
+    const bool is_graphic_preset = (PRESETS_GRAPHIC == subdirectory);
+    const bool prev_skip_reload = LLViewerShaderMgr::sSkipReload;
+    if (is_graphic_preset)
+    {
+        LLViewerShaderMgr::sSkipReload = true;
+    }
+
     mIsLoadingPreset = true; // <FS:Ansariel> Graphic preset controls independent from XUI
     mIgnoreChangedSignal = true;
-    if(gSavedSettings.loadFromFile(full_path, false, true) > 0)
+    const S32 loaded_controls = gSavedSettings.loadFromFile(full_path, false, true);
+
+    if (loaded_controls > 0)
     {
         mIgnoreChangedSignal = false;
         if(PRESETS_GRAPHIC == subdirectory)
@@ -545,6 +556,13 @@ void LLPresetsManager::loadPreset(const std::string& subdirectory, std::string n
 
             // <FS:Ansariel> Update indirect controls
             LLAvatarComplexityControls::setIndirectControls();
+
+            LLViewerShaderMgr::sSkipReload = prev_skip_reload;
+            if (!LLViewerShaderMgr::sSkipReload && gPipeline.isInit())
+            {
+                gPipeline.refreshCachedSettings();
+                LLViewerShaderMgr::instance()->setShaders();
+            }
 
             if (LLFloaterPreference* instance = LLFloaterReg::findTypedInstance<LLFloaterPreference>("preferences"))
             {
@@ -576,6 +594,10 @@ void LLPresetsManager::loadPreset(const std::string& subdirectory, std::string n
     }
     else
     {
+        if (is_graphic_preset)
+        {
+            LLViewerShaderMgr::sSkipReload = prev_skip_reload;
+        }
         mIgnoreChangedSignal = false;
         LL_WARNS("Presets") << "failed to load preset '"<<name<<"' from '"<<full_path<<"'" << LL_ENDL;
     }

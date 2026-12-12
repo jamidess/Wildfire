@@ -29,6 +29,7 @@
 #include "llfontvertexbuffer.h"
 
 #include "llvertexbuffer.h"
+#include "llrendertargettelemetry.h"
 
 
 bool LLFontVertexBuffer::sEnableBufferCollection = true;
@@ -178,6 +179,7 @@ void LLFontVertexBuffer::genBuffers(
     bool use_ellipses,
     bool use_color)
 {
+    llrt_telemetry::Scope fontCPU(llrt_telemetry::Stage::FontGenerate);
     // todo: add a debug build assert if this triggers too often for to long?
     mBufferList.clear();
     // Save before rendreing, it can change mid-render,
@@ -216,6 +218,7 @@ void LLFontVertexBuffer::genBuffers(
 
 void LLFontVertexBuffer::renderBuffers()
 {
+    llrt_telemetry::Scope fontCPU(llrt_telemetry::Stage::FontReplay);
     gGL.flush(); // deliberately empty pending verts
     gGL.getTexUnit(0)->enable(LLTexUnit::TT_TEXTURE);
     gGL.pushUIMatrix();

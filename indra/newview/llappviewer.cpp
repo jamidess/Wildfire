@@ -27,6 +27,9 @@
 #include "llviewerprecompiledheaders.h"
 
 #include "llappviewer.h"
+#include "firedodo_app_probe_gate_proof.h"
+#include "llrendertargettelemetry.h"
+#include "llglframequeueprobe.h"
 
 // Viewer includes
 #include "llversioninfo.h"
@@ -72,6 +75,7 @@
 #include "lltracethreadrecorder.h"
 #include "llviewerwindow.h"
 #include "llviewerdisplay.h"
+#include "firedodo_render_bridge.h"
 #include "llviewermedia.h"
 #include "llviewerparcelaskplay.h"
 #include "llviewerparcelmedia.h"
@@ -224,6 +228,117 @@
 // Included so that constants/settings might be initialized
 // in save_settings_to_globals()
 #include "llbutton.h"
+
+extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+
+namespace
+{
+    struct FiredodoIdlePhaseProbe
+    {
+        U32 frames = 0u;
+        double frameWallMs = 0.0;
+        double preInMs = 0.0;
+        double gatherInMs = 0.0;
+        double mainloopMs = 0.0;
+        double coroMs = 0.0;
+        double scanInMs = 0.0;
+        double idleTotMs = 0.0;
+        double dispTotMs = 0.0;
+        double afterDispMs = 0.0;
+        double maintMs = 0.0;
+        double texThrMs = 0.0;
+        double objUpdMs = 0.0;
+        double cleanMs = 0.0;
+        double regionsMs = 0.0;
+        double moveMs = 0.0;
+        double partMs = 0.0;
+        double anglesMs = 0.0;
+        double audioMs = 0.0;
+        double netMs = 0.0;
+        double cbMs = 0.0;
+        double uiMs = 0.0;
+        double agPosMs = 0.0;
+        double workMs = 0.0;
+        double miscMs = 0.0;
+
+        static double elapsedMs(
+            std::chrono::steady_clock::time_point a,
+            std::chrono::steady_clock::time_point b) noexcept
+        {
+            return (b > a) ? std::chrono::duration<double, std::milli>(b - a).count() : 0.0;
+        }
+
+        bool enabled() const noexcept
+        {
+            return !gHeadlessClient &&
+                (LLStartUp::getStartupState() == STATE_STARTED) &&
+                firedodoIsNativeD3D12ZeroGlModeActive();
+        }
+
+        void flushIfDue() noexcept
+        {
+            if (++frames < 300u)
+            {
+                return;
+            }
+            const double inv = 1.0 / static_cast<double>(frames);
+            LL_INFOS("Firedodo")
+                << "[D3D12IdlePhases] frames=" << frames
+                << " frameWall=" << (frameWallMs * inv)
+                << " preIn=" << (preInMs * inv)
+                << " gatherIn=" << (gatherInMs * inv)
+                << " mainloop=" << (mainloopMs * inv)
+                << " coro=" << (coroMs * inv)
+                << " scanIn=" << (scanInMs * inv)
+                << " idleTot=" << (idleTotMs * inv)
+                << " dispTot=" << (dispTotMs * inv)
+                << " afterDisp=" << (afterDispMs * inv)
+                << " maint=" << (maintMs * inv)
+                << " texThr=" << (texThrMs * inv)
+                << " objUpd=" << (objUpdMs * inv)
+                << " clean=" << (cleanMs * inv)
+                << " regions=" << (regionsMs * inv)
+                << " move=" << (moveMs * inv)
+                << " part=" << (partMs * inv)
+                << " angles=" << (anglesMs * inv)
+                << " audio=" << (audioMs * inv)
+                << " net=" << (netMs * inv)
+                << " cb=" << (cbMs * inv)
+                << " ui=" << (uiMs * inv)
+                << " agPos=" << (agPosMs * inv)
+                << " work=" << (workMs * inv)
+                << " misc=" << (miscMs * inv)
+                << LL_ENDL;
+            frames = 0u;
+            frameWallMs = 0.0;
+            preInMs = 0.0;
+            gatherInMs = 0.0;
+            mainloopMs = 0.0;
+            coroMs = 0.0;
+            scanInMs = 0.0;
+            idleTotMs = 0.0;
+            dispTotMs = 0.0;
+            afterDispMs = 0.0;
+            maintMs = 0.0;
+            texThrMs = 0.0;
+            objUpdMs = 0.0;
+            cleanMs = 0.0;
+            regionsMs = 0.0;
+            moveMs = 0.0;
+            partMs = 0.0;
+            anglesMs = 0.0;
+            audioMs = 0.0;
+            netMs = 0.0;
+            cbMs = 0.0;
+            uiMs = 0.0;
+            agPosMs = 0.0;
+            workMs = 0.0;
+            miscMs = 0.0;
+        }
+    };
+
+    static thread_local FiredodoIdlePhaseProbe sFiredodoIdleProbe{};
+}
 #include "llstatusbar.h"
 #include "llsurface.h"
 #include "llvosky.h"
@@ -259,6 +374,7 @@
 #include "llvieweraudio.h"
 #include "llimview.h"
 #include "llviewerthrottle.h"
+#include "firedodo_network_arrival_policy_internal.h"
 #include "llparcel.h"
 #include "llavatariconctrl.h"
 #include "llgroupiconctrl.h"
@@ -439,7 +555,7 @@ const std::string MARKER_FILE_NAME(SAFE_FILE_NAME_PREFIX + ".exec_marker"); //FS
 const std::string START_MARKER_FILE_NAME(SAFE_FILE_NAME_PREFIX + ".start_marker"); //FS new modified LL new
 const std::string ERROR_MARKER_FILE_NAME(SAFE_FILE_NAME_PREFIX + ".error_marker"); //FS orig modified LL
 const std::string LOGOUT_MARKER_FILE_NAME(SAFE_FILE_NAME_PREFIX + ".logout_marker"); //FS orig modified LL
-const std::string WATCHDOG_MARKER_FILE_NAME("SecondLife.watchdog_marker");
+const std::string WATCHDOG_MARKER_FILE_NAME(SAFE_FILE_NAME_PREFIX + ".watchdog_marker");
 static std::string gLaunchFileOnQuit;
 
 //----------------------------------------------------------------------------
@@ -1569,6 +1685,26 @@ bool LLAppViewer::frame()
 
 bool LLAppViewer::doFrame()
 {
+    auto* const appProbeGate = firedodo_app_probe_gate::active;
+    if (appProbeGate)
+    {
+        ++appProbeGate->doFrameCalls;
+        appProbeGate->entryViewerFrame = LLFrameTimer::getFrameCount();
+        appProbeGate->headlessAtEntry = gHeadlessClient;
+        appProbeGate->disconnectedAtEntry = gDisconnected;
+        appProbeGate->startedAtEntry = LLStartUp::getStartupState() == STATE_STARTED;
+        appProbeGate->viewerWindowAtEntry = gViewerWindow != nullptr;
+        appProbeGate->platformWindowAtEntry = gViewerWindow && gViewerWindow->getPlatformWindow();
+    }
+#if !LL_WINDOWS
+    static LLCachedControl<bool> frameQueueDiagnostic(gSavedSettings, "RenderGLFrameQueueDiagnostic", false);
+    const bool frameQueueEnabled = frameQueueDiagnostic && !gHeadlessClient && gViewerWindow &&
+        gGLManager.mInited && LLStartUp::getStartupState() == STATE_STARTED && !LLApp::isExiting();
+    llgl_frame_queue::setEnabled(frameQueueEnabled, frameQueueEnabled ? gViewerWindow->getPlatformWindow() : nullptr);
+    bool frameQueueRendered = false;
+#endif
+    llrt_telemetry::Scope frameCPU(llrt_telemetry::Stage::FrameMain);
+    llrt_telemetry::Scope inputCPU(llrt_telemetry::Stage::FrameInput);
     resumeMainloopTimeout("Main:doFrameStart");
 #ifdef LL_DISCORD
     {
@@ -1579,6 +1715,17 @@ bool LLAppViewer::doFrame()
 
     LL_RECORD_BLOCK_TIME(FTM_FRAME);
     LL_PROFILE_GPU_ZONE("Frame");
+    const bool trackIdlePhases = sFiredodoIdleProbe.enabled();
+    const auto tProbeFrameStart = trackIdlePhases ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    double fPreInMs = 0.0;
+    double fGatherInMs = 0.0;
+    double fMainloopMs = 0.0;
+    double fCoroMs = 0.0;
+    double fScanInMs = 0.0;
+    double fIdleMs = 0.0;
+    double fDispMs = 0.0;
+    double fAfterDispMs = 0.0;
+    double fTexThrMs = 0.0;
     {
     // and now adjust the visuals from previous frame.
     if(LLPerfStats::tunables.userAutoTuneEnabled && LLPerfStats::tunables.tuningFlag != LLPerfStats::Tunables::Nothing)
@@ -1672,7 +1819,38 @@ bool LLAppViewer::doFrame()
                     LL_WARNS() << " Someone took over my signal/exception handler (post messagehandling)!" << LL_ENDL;
                 }
 
+                // <FS:Firedodo> R80/R88 (B14): Execute NVIDIA Reflex sleep + SIMULATION_START right before input sampling
+                bool firedodoReflexBegunForInput = false;
+                {
+                    extern bool firedodoBeginFrameReflexIfPending(U64 frameNumber) noexcept;
+                    if (firedodoBeginFrameReflexIfPending(static_cast<U64>(gFrameCount)))
+                    {
+                        auto& rtxBridge = FiredodoRenderBridge::getInstance();
+                        {
+                            llrt_telemetry::Scope reflexCPU(llrt_telemetry::Stage::FrameReflex);
+                            rtxBridge.sleepReflex();
+                        }
+                        rtxBridge.setLatencyMarker(0); // SIMULATION_START
+                        firedodoReflexBegunForInput = true;
+                    }
+                }
+                // </FS:Firedodo>
+                const auto tProbeGatherStart = trackIdlePhases ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                if (trackIdlePhases)
+                {
+                    fPreInMs = FiredodoIdlePhaseProbe::elapsedMs(tProbeFrameStart, tProbeGatherStart);
+                }
                 gViewerWindow->getWindow()->gatherInput();
+                // <FS:Firedodo> R88 (B14): Mark input sampling completion right after gatherInput()
+                if (firedodoReflexBegunForInput)
+                {
+                    FiredodoRenderBridge::getInstance().setLatencyMarker(6); // INPUT_SAMPLE / PCL eControllerInputSample
+                }
+                if (trackIdlePhases)
+                {
+                    fGatherInMs = FiredodoIdlePhaseProbe::elapsedMs(tProbeGatherStart, std::chrono::steady_clock::now());
+                }
+                // </FS:Firedodo>
             }
 
             //memory leaking simulation
@@ -1689,21 +1867,32 @@ bool LLAppViewer::doFrame()
             {
                 LL_PROFILE_ZONE_NAMED_CATEGORY_APP("df mainloop");
                 pingMainloopTimeout("df mainloop");
+                const auto tProbeMainloopStart = trackIdlePhases ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 // canonical per-frame event
                 mainloop.post(newFrame);
+                if (trackIdlePhases)
+                {
+                    fMainloopMs = FiredodoIdlePhaseProbe::elapsedMs(tProbeMainloopStart, std::chrono::steady_clock::now());
+                }
             }
             {
                 LL_PROFILE_ZONE_NAMED_CATEGORY_APP("df suspend");
                 pingMainloopTimeout("df suspend");
+                const auto tProbeCoroStart = trackIdlePhases ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 // give listeners a chance to run
                 llcoro::suspend();
                 // if one of our coroutines threw an uncaught exception, rethrow it now
                 LLCoros::instance().rethrow();
+                if (trackIdlePhases)
+                {
+                    fCoroMs = FiredodoIdlePhaseProbe::elapsedMs(tProbeCoroStart, std::chrono::steady_clock::now());
+                }
             }
         }
 
         if (!LLApp::isExiting())
         {
+            const auto tProbeScanStart = trackIdlePhases ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             {
                 LL_PROFILE_ZONE_NAMED_CATEGORY_APP("df MainLoop"); // <FS:Beq/> More appropriate name
                 pingMainloopTimeout("Main:JoystickKeyboard");
@@ -1747,7 +1936,19 @@ bool LLAppViewer::doFrame()
                 {
                     LLPerfStats::RecordSceneTime T (LLPerfStats::StatType_t::RENDER_IDLE);
                     LL_PROFILE_ZONE_NAMED_CATEGORY_APP("df idle");
+                    inputCPU.finish();
+                    llrt_telemetry::Scope idleCPU(llrt_telemetry::Stage::FrameIdle);
+                    const auto tProbeIdleStart = trackIdlePhases ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    if (trackIdlePhases)
+                    {
+                        fScanInMs = FiredodoIdlePhaseProbe::elapsedMs(tProbeScanStart, tProbeIdleStart);
+                    }
                     idle();
+                    if (trackIdlePhases)
+                    {
+                        fIdleMs = FiredodoIdlePhaseProbe::elapsedMs(tProbeIdleStart, std::chrono::steady_clock::now());
+                        sFiredodoIdleProbe.idleTotMs += fIdleMs;
+                    }
                 }
 
                 {
@@ -1775,23 +1976,58 @@ bool LLAppViewer::doFrame()
             // *TODO: Should we run display() even during gHeadlessClient?  DK 2011-02-18
             if (!LLApp::isExiting() && !gHeadlessClient && gViewerWindow)
             {
+                if (appProbeGate) ++appProbeGate->nonHeadlessDisplayCalls;
                 LL_PROFILE_ZONE_NAMED_CATEGORY_APP("df Display");
                 pingMainloopTimeout("Main:Display");
                 gGLActive = true;
 
-                display();
+                {
+                    llrt_telemetry::Scope displayCPU(llrt_telemetry::Stage::FrameDisplay);
+                    const auto tProbeDispStart = trackIdlePhases ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    display();
+                    if (trackIdlePhases)
+                    {
+                        fDispMs = FiredodoIdlePhaseProbe::elapsedMs(tProbeDispStart, std::chrono::steady_clock::now());
+                        sFiredodoIdleProbe.dispTotMs += fDispMs;
+                    }
+#if !LL_WINDOWS
+                    frameQueueRendered = true;
+#endif
+                }
 
                 if (LLStartUp::getStartupState() == STATE_STARTED) // <FS:Beq/> FIRE-34590 - Bugsplat caused by updating maps before world is loaded.
                 {
                     LLPerfStats::RecordSceneTime T(LLPerfStats::StatType_t::RENDER_IDLE);
                     LL_PROFILE_ZONE_NAMED_CATEGORY_APP("df Snapshot");
+                    llrt_telemetry::Scope afterDisplayCPU(llrt_telemetry::Stage::FrameAfterDisplay);
+                    const auto tProbeAfterDispStart = trackIdlePhases ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     pingMainloopTimeout("Main:Snapshot");
-                    gPipeline.mReflectionMapManager.update();
+                    extern bool firedodoIsNativeProbeCaptureActiveOrRequested() noexcept;
+                    if (appProbeGate)
+                    {
+                        ++appProbeGate->startedProbeGateCalls;
+                        appProbeGate->gateViewerFrame = LLFrameTimer::getFrameCount();
+                        appProbeGate->legacyCaptureRequestedAtGate =
+                            gSavedSettings.getBOOL("RenderExperimentalD3D12NativeLocalProbeUpdates");
+                    }
+                    if (firedodoIsNativeProbeCaptureActiveOrRequested())
+                    {
+                        gPipeline.mReflectionMapManager.update();
+                    }
+                    else if (appProbeGate)
+                    {
+                        ++appProbeGate->legacyProbeRejections;
+                    }
                     LLFloaterSnapshot::update(); // take snapshots
                     LLFloaterSimpleSnapshot::update();
                     LLFloaterFlickr::update(); // <FS:Beq/> FIRE-35002 - Flickr preview not updating whne opened directly from tool tray icon
                     FSFloaterPrimfeed::update(); // <FS:Beq/> Primfeed support
                     gGLActive = false;
+                    if (trackIdlePhases)
+                    {
+                        fAfterDispMs = FiredodoIdlePhaseProbe::elapsedMs(tProbeAfterDispStart, std::chrono::steady_clock::now());
+                        sFiredodoIdleProbe.afterDispMs += fAfterDispMs;
+                    }
                 }
 
                 if (LLViewerStatsRecorder::instanceExists())
@@ -1810,6 +2046,7 @@ bool LLAppViewer::doFrame()
 
         // Sleep and run background threads
         {
+            llrt_telemetry::Scope maintenanceCPU(llrt_telemetry::Stage::FrameMaintenance);
             //LL_RECORD_BLOCK_TIME(SLEEP2);
             LL_PROFILE_ZONE_WARN("Sleep2");
 
@@ -1819,6 +2056,7 @@ bool LLAppViewer::doFrame()
             {
                 LL_PROFILE_ZONE_NAMED_CATEGORY_APP("Yield");
                 LL_PROFILE_ZONE_NUM(yield_time);
+                llrt_telemetry::Scope yieldCPU(llrt_telemetry::Stage::FrameYield);
                 ms_sleep(yield_time);
             }
 
@@ -1831,22 +2069,45 @@ bool LLAppViewer::doFrame()
 
             // yield cooperatively when not running as foreground window
             // and when not quiting (causes trouble at mac's cleanup stage)
+            extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
             if (!LLApp::isExiting()
                 && ((gViewerWindow && !gViewerWindow->getWindow()->getVisible())
                     || !gFocusMgr.getAppHasFocus()))
             {
                 // Sleep if we're not rendering, or the window is minimized.
                 static LLCachedControl<S32> s_background_yield_time(gSavedSettings, "BackgroundYieldTime", 40);
+                const bool window_minimized_or_hidden =
+                    gViewerWindow && (!gViewerWindow->getWindow()->getVisible() || gViewerWindow->getWindow()->getMinimized());
                 // <FS:Ansariel> FIRE-32722: Make sure to idle if actually minimized
                 //S32 milliseconds_to_sleep = llclamp((S32)s_background_yield_time, 0, 1000);
                 S32 milliseconds_to_sleep = llclamp((S32)s_background_yield_time, (gViewerWindow && gViewerWindow->getWindow()->getMinimized()) ? 1 : 0, 1000);
                 // </FS:Ansariel>
+                if (!window_minimized_or_hidden && !gFocusMgr.getAppHasFocus() && firedodoIsNativeD3D12FullCutoverActive())
+                {
+                    LLControlVariable* bg_yield_ctrl = gSavedSettings.getControl("BackgroundYieldTime").get();
+                    const S32 configured_bg_yield = (S32)s_background_yield_time;
+                    if (!bg_yield_ctrl || bg_yield_ctrl->isDefault() || configured_bg_yield == 40)
+                    {
+                        if (gFrameIntervalSeconds.value() >= 0.0166f)
+                        {
+                            milliseconds_to_sleep = 0;
+                        }
+                        else
+                        {
+                            const S32 headroom_ms = (S32)((0.0166f - gFrameIntervalSeconds.value()) * 1000.f);
+                            milliseconds_to_sleep = llclamp(headroom_ms, 0, 4);
+                        }
+                    }
+                }
                 // don't sleep when BackgroundYieldTime set to 0, since this will still yield to other threads
                 // of equal priority on Windows
                 if (milliseconds_to_sleep > 0)
                 {
                     LLPerfStats::RecordSceneTime T ( LLPerfStats::StatType_t::RENDER_SLEEP );
-                    ms_sleep(milliseconds_to_sleep);
+                    {
+                        llrt_telemetry::Scope sleepCPU(llrt_telemetry::Stage::FrameBackgroundSleep);
+                        ms_sleep(milliseconds_to_sleep);
+                    }
                     // also pause worker threads during this wait period
                     LLAppViewer::getTextureCache()->pause();
                 }
@@ -1867,9 +2128,12 @@ bool LLAppViewer::doFrame()
             S32 total_work_pending = 0;
             S32 total_io_pending = 0;
             {
+                const auto tProbeTexThrStart = trackIdlePhases ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 S32 work_pending = 0;
                 S32 io_pending = 0;
-                F32 max_time = llmin(gFrameIntervalSeconds.value() *10.f, 1.f);
+                F32 max_time = firedodoIsNativeD3D12FullCutoverActive()
+                    ? llmax(0.f, llmin(gFrameIntervalSeconds.value() * 0.15f, 0.002f))
+                    : llmin(gFrameIntervalSeconds.value() * 10.f, 1.f);
                 // <FS:Beq> instrument image decodes
                 {
                     LL_PROFILE_ZONE_NAMED_CATEGORY_APP("updateTextureThreads");
@@ -1881,7 +2145,8 @@ bool LLAppViewer::doFrame()
                     io_pending += LLLFSThread::updateClass(1);
                 }
 
-                if (io_pending > 1000)
+                if (io_pending > 1000 &&
+                    (gHeadlessClient || !firedodoIsNativeD3D12ZeroGlModeActive()))
                 {
                     ms_sleep(llmin(io_pending/100,100)); // give the lfs some time to catch up
                 }
@@ -1889,6 +2154,10 @@ bool LLAppViewer::doFrame()
                 total_work_pending += work_pending ;
                 total_io_pending += io_pending ;
 
+                if (trackIdlePhases)
+                {
+                    fTexThrMs = FiredodoIdlePhaseProbe::elapsedMs(tProbeTexThrStart, std::chrono::steady_clock::now());
+                }
             }
 
             {
@@ -1908,10 +2177,19 @@ bool LLAppViewer::doFrame()
                 LLLFSThread::sLocal->pause();
             }
 
+            // Capture a completion marker after main-context reflection/maintenance
+            // submissions, before the foreground FPS limiter yields. The optional probe
+            // never waits, flushes or changes the render submission rate.
+#if !LL_WINDOWS
+            if (frameQueueRendered) llgl_frame_queue::markSubmitted();
+#endif
+
             // <FS:Ansariel> FIRE-22297: FPS limiter not working properly on Mac/Linux
             static LLCachedControl<U32> max_fps(gSavedSettings, "FramePerSecondLimit");
             static LLCachedControl<bool> fsLimitFramerate(gSavedSettings, "FSLimitFramerate");
-            if (fsLimitFramerate && LLStartUp::getStartupState() == STATE_STARTED && !gTeleportDisplay && !logoutRequestSent() && max_fps > F_APPROXIMATELY_ZERO)
+            extern bool firedodoIsReflexHardwareFrameLimitingActive() noexcept;
+            if (fsLimitFramerate && !firedodoIsReflexHardwareFrameLimitingActive() &&
+                LLStartUp::getStartupState() == STATE_STARTED && !gTeleportDisplay && !logoutRequestSent() && max_fps > F_APPROXIMATELY_ZERO)
             {
                 // Sleep a while to limit frame rate.
                 LLPerfStats::RecordSceneTime T ( LLPerfStats::StatType_t::RENDER_FPSLIMIT );
@@ -1920,6 +2198,7 @@ bool LLAppViewer::doFrame()
                 if (milliseconds_to_sleep > 0)
                 {
                     LL_PROFILE_ZONE_NAMED_CATEGORY_APP("sleep2");
+                    llrt_telemetry::Scope limitCPU(llrt_telemetry::Stage::FrameLimitSleep);
                     ms_sleep(milliseconds_to_sleep);
                 }
             }
@@ -1957,6 +2236,44 @@ bool LLAppViewer::doFrame()
         LL_INFOS() << "Exiting main_loop" << LL_ENDL;
     }
     }LLPerfStats::StatsRecorder::endFrame();
+    if (trackIdlePhases)
+    {
+        const double fTotalMs = FiredodoIdlePhaseProbe::elapsedMs(tProbeFrameStart, std::chrono::steady_clock::now());
+        const double fAccountedMs = fPreInMs + fGatherInMs + fMainloopMs + fCoroMs + fScanInMs + fIdleMs + fDispMs + fAfterDispMs;
+        const double fMaintMs = llmax(0.0, fTotalMs - fAccountedMs);
+        sFiredodoIdleProbe.frameWallMs += fTotalMs;
+        sFiredodoIdleProbe.preInMs += fPreInMs;
+        sFiredodoIdleProbe.gatherInMs += fGatherInMs;
+        sFiredodoIdleProbe.mainloopMs += fMainloopMs;
+        sFiredodoIdleProbe.coroMs += fCoroMs;
+        sFiredodoIdleProbe.scanInMs += fScanInMs;
+        sFiredodoIdleProbe.maintMs += fMaintMs;
+        sFiredodoIdleProbe.texThrMs += fTexThrMs;
+        const double fNonRenderMs = fTotalMs - (fIdleMs + fDispMs + fAfterDispMs);
+        if (fNonRenderMs >= 250.0 || fTotalMs >= 500.0)
+        {
+            LL_WARNS("Firedodo")
+                << "[D3D12MainLoopStall] frame=" << gFrameCount
+                << " totalMs=" << fTotalMs
+                << " nonRenderMs=" << fNonRenderMs
+                << " preIn=" << fPreInMs
+                << " gatherIn=" << fGatherInMs
+                << " mainloop=" << fMainloopMs
+                << " coro=" << fCoroMs
+                << " scanIn=" << fScanInMs
+                << " idle=" << fIdleMs
+                << " disp=" << fDispMs
+                << " afterDisp=" << fAfterDispMs
+                << " maint=" << fMaintMs
+                << " texThr=" << fTexThrMs
+                << LL_ENDL;
+            if (fCoroMs >= 250.0 && LLCoros::instanceExists())
+            {
+                LLCoros::instance().printActiveCoroutines("after mainloop coro stall");
+            }
+        }
+        sFiredodoIdleProbe.flushIfDue();
+    }
 
     // Not viewer's fault if something outside frame
     // pauses viewer (ex: macOS doesn't call oneFrame),
@@ -1969,18 +2286,26 @@ bool LLAppViewer::doFrame()
 
 S32 LLAppViewer::updateTextureThreads(F32 max_time)
 {
+    extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+    const bool share_budget = firedodoIsNativeD3D12FullCutoverActive();
+    LLTimer thread_pump_timer;
+    auto step_budget = [&]() -> F32
+    {
+        if (!share_budget) return max_time;
+        return llmax(0.f, max_time - thread_pump_timer.getElapsedTimeF32().value());
+    };
     size_t work_pending = 0;
     {
         LL_PROFILE_ZONE_NAMED_CATEGORY_APP("Texture Cache");
-        work_pending += LLAppViewer::getTextureCache()->update(max_time); // unpauses the texture cache thread
+        work_pending += LLAppViewer::getTextureCache()->update(step_budget()); // unpauses the texture cache thread
     }
     {
         LL_PROFILE_ZONE_NAMED_CATEGORY_APP("Image Decode");
-        work_pending += LLAppViewer::getImageDecodeThread()->update(max_time); // unpauses the image thread
+        work_pending += LLAppViewer::getImageDecodeThread()->update(step_budget()); // unpauses the image thread
     }
     {
         LL_PROFILE_ZONE_NAMED_CATEGORY_APP("Image Fetch");
-        work_pending += LLAppViewer::getTextureFetch()->update(max_time); // unpauses the texture fetch thread
+        work_pending += LLAppViewer::getTextureFetch()->update(step_budget()); // unpauses the texture fetch thread
     }
     return static_cast<S32>(work_pending);
 }
@@ -2072,6 +2397,14 @@ bool LLAppViewer::cleanup()
     {
         gKeyboard->resetKeys();
     }
+
+#if !LL_WINDOWS
+    llgl_frame_queue::shutdown();
+#endif
+
+    // Shutdown native D3D12 render bridge while the window is still alive.
+    // Relying on the bridge singleton destructor is too late.
+    FiredodoRenderBridge::getInstance().shutdown();
 
     display_cleanup();
 
@@ -3045,15 +3378,13 @@ bool LLAppViewer::initConfiguration()
         if (gDirUtilp->fileExists(settings_file_list))
         {
             LL_ERRS() << "Cannot load default configuration file settings_files.xml. "
-                << "Please reinstall viewer from https://www.firestormviewer.org/choose-your-platform/ "
-                << "and contact https://www.firestormviewer.org/support if issue persists after reinstall."
+                << "Please reinstall Wildfire and report the issue at https://github.com/jamidess/Wildfire/issues if it persists."
                 << LL_ENDL;
         }
         else
         {
             LL_ERRS() << "Default configuration file settings_files.xml not found. "
-                << "Please reinstall viewer from https://www.firestormviewer.org/choose-your-platform/ "
-                << "and contact https://www.firestormviewer.org/support if issue persists after reinstall."
+                << "Please reinstall Wildfire and report the issue at https://github.com/jamidess/Wildfire/issues if it persists."
                 << LL_ENDL;
         }
     }
@@ -3107,6 +3438,14 @@ bool LLAppViewer::initConfiguration()
         //gSavedSettings.setString("ClientSettingsFile", gDirUtilp->getExpandedFilename(LL_PATH_USER_SETTINGS, getSettingsFilename("Default", "Global")));
         gSavedSettings.setString("ClientSettingsFile", gDirUtilp->getExpandedFilename(LL_PATH_USER_SETTINGS, getSettingsFilename("User", "Global")));
         gSavedSettings.setString("CrashSettingsFile", gDirUtilp->getExpandedFilename(LL_PATH_USER_SETTINGS, getSettingsFilename("User", "CrashSettings")));
+        if (!gSavedSettings.controlExists("RenderDynamicExposureEnabled"))
+        {
+            gSavedSettings.declareBOOL(
+                "RenderDynamicExposureEnabled",
+                true,
+                "Enable dynamic HDR exposure adaptation",
+                LLControlVariable::PERSIST_NONDFT);
+        }
 
 #ifndef LL_RELEASE_FOR_DOWNLOAD
     // provide developer build only overrides for these control variables that are not
@@ -3328,9 +3667,10 @@ bool LLAppViewer::initConfiguration()
     }
 
     std::string CmdLineChannel(gSavedSettings.getString("CmdLineChannel"));
-    if (!CmdLineChannel.empty())
+    if (!CmdLineChannel.empty() && CmdLineChannel != LLVersionInfo::instance().getChannel())
     {
-        LLVersionInfo::instance().resetChannel(CmdLineChannel);
+        LL_WARNS("AppInit") << "Ignoring channel override '" << CmdLineChannel
+            << "'; this build identifies as " << LLVersionInfo::instance().getChannel() << LL_ENDL;
     }
 
     // If we have specified crash on startup, set the global so we'll trigger the crash at the right time
@@ -3774,6 +4114,9 @@ bool LLAppViewer::initWindow()
         .ignore_pixel_depth(ignorePixelDepth)
         .first_run(mIsFirstRun);
 
+    void firedodoSyncNativeD3D12ZeroGlModeFromSettings() noexcept;
+    firedodoSyncNativeD3D12ZeroGlModeFromSettings();
+
     gViewerWindow = new LLViewerWindow(window_params);
 
     LL_INFOS("AppInit") << "gViewerwindow created." << LL_ENDL;
@@ -4104,8 +4447,8 @@ LLSD LLAppViewer::getViewerInfo() const
     info["CONCURRENCY"] = LLSD::Integer(std::thread::hardware_concurrency());    // <FS:Beq> Add hardware concurrency to info
     // Moved hack adjustment to Windows memory size into llsys.cpp
     info["OS_VERSION"] = LLOSInfo::instance().getOSString();
-    info["GRAPHICS_CARD_VENDOR"] = ll_safe_string((const char*)(glGetString(GL_VENDOR)));
-    info["GRAPHICS_CARD"] = ll_safe_string((const char*)(glGetString(GL_RENDERER)));
+    info["GRAPHICS_CARD_VENDOR"] = gGLManager.mGLVendor;
+    info["GRAPHICS_CARD"] = gGLManager.mGLRenderer;
     info["GRAPHICS_CARD_MEMORY"] = LLSD::Integer(gGLManager.mVRAM);
     info["GRAPHICS_CARD_MEMORY_DETECTED"] = gGLManager.mVRAMDetected; // <FS:Beq/> allow detected hardware to be overridden.
 
@@ -4150,7 +4493,7 @@ LLSD LLAppViewer::getViewerInfo() const
 // [RLVa:KB] - Checked: 2010-04-18 (RLVa-1.2.0)
     info["RLV_VERSION"] = (rlv_handler_t::isEnabled()) ? RlvStrings::getVersionAbout() : LLTrans::getString("RLVaStatusDisabled");
 // [/RLVa:KB]
-    info["OPENGL_VERSION"] = ll_safe_string((const char*)(glGetString(GL_VERSION)));
+    info["OPENGL_VERSION"] = gGLManager.mGLVersionString;
     info["LIBCURL_VERSION"] = LLCore::LLHttp::getCURLVersion();
     // Settings
     // <FS:Beq> gViewerWindow can be null on shutdown. Crashes if bugsplatt uses the info
@@ -5708,8 +6051,8 @@ void LLAppViewer::badNetworkHandler()
         "Try uninstalling and reinstalling to see if this resolves \n"
         "the issue. \n"
         " \n"
-        "If the problem continues, see the Tech Support FAQ at: \n"
-        "www.firestormviewer.org/support";
+        "If the problem continues, please report it at: \n"
+        "https://github.com/jamidess/Wildfire/issues";
     forceDisconnect(message.str());
 
     LLApp::instance()->writeMiniDump();
@@ -5733,18 +6076,29 @@ void LLAppViewer::saveFinalSnapshot()
         snap_filename += gDirUtilp->getDirDelimiter();
         snap_filename += LLStartUp::getScreenLastFilename();
         // use full pixel dimensions of viewer window (not post-scale dimensions)
-        gViewerWindow->saveSnapshot(snap_filename,
-                                    gViewerWindow->getWindowWidthRaw(),
-                                    gViewerWindow->getWindowHeightRaw(),
+        const bool show_hud = gSavedSettings.getBOOL("RenderHUDInSnapshot");
+        const bool fresh_native_world = !show_hud &&
+            !FiredodoRenderBridge::getInstance().isHDRActive();
+        const S32 width = gViewerWindow->getWindowWidthRaw();
+        const S32 height = gViewerWindow->getWindowHeightRaw();
+        const bool saved = gViewerWindow->saveSnapshot(snap_filename,
+                                    width,
+                                    height,
                                     false,
-                                    gSavedSettings.getBOOL("RenderHUDInSnapshot"),
+                                    show_hud,
                                     true,
                                     false,
                                     LLSnapshotModel::SNAPSHOT_TYPE_COLOR,
-                                    LLSnapshotModel::SNAPSHOT_FORMAT_PNG);
+                                    LLSnapshotModel::SNAPSHOT_FORMAT_PNG,
+                                    fresh_native_world);
+        if (fresh_native_world)
+        {
+            LL_INFOS("Firedodo") << "D3D12LogoutSnapshot status=" << (saved ? "saved" : "failed")
+                                 << " width=" << width << " height=" << height << LL_ENDL;
+        }
         mSavedFinalSnapshot = true;
 
-        if (gAgent.isInHomeRegion())
+        if ((!fresh_native_world || saved) && gAgent.isInHomeRegion())
         {
             LLVector3d home;
             if (gAgent.getHomePosGlobal(&home) && dist_vec(home, gAgent.getPositionGlobal()) < 10)
@@ -5921,7 +6275,15 @@ void LLAppViewer::idle()
     // std::chrono::nanoseconds.
     static std::chrono::nanoseconds MainWorkTimeNanoSec{
         std::chrono::nanoseconds::rep(MainWorkTimeMs.value() * 1000000)};
-    gMainloopWork.runFor(MainWorkTimeNanoSec);
+    const bool trackIdleDetail = sFiredodoIdleProbe.enabled();
+    {
+        const auto tWorkStart = trackIdleDetail ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        gMainloopWork.runFor(MainWorkTimeNanoSec);
+        if (trackIdleDetail)
+        {
+            sFiredodoIdleProbe.workMs += FiredodoIdlePhaseProbe::elapsedMs(tWorkStart, std::chrono::steady_clock::now());
+        }
+    }
 
     // Cap out-of-control frame times
     // Too low because in menus, swapping, debugger, etc.
@@ -6069,16 +6431,27 @@ void LLAppViewer::idle()
         // NOTE: Starting at this point, we may still have pointers to "dead" objects
         // floating throughout the various object lists.
         //
-        idleNameCache();
-        idleNetwork();
+        {
+            const auto tNetStart = trackIdleDetail ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            idleNameCache();
+            idleNetwork();
+            if (trackIdleDetail)
+            {
+                sFiredodoIdleProbe.netMs += FiredodoIdlePhaseProbe::elapsedMs(tNetStart, std::chrono::steady_clock::now());
+            }
+        }
 
-
+        const auto tMiscNetStart = trackIdleDetail ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         // Check for away from keyboard, kick idle agents.
         // be sane and only check for afk 1nce
         idle_afk_check();
 
         //  Update statistics for this frame
         update_statistics();
+        if (trackIdleDetail)
+        {
+            sFiredodoIdleProbe.miscMs += FiredodoIdlePhaseProbe::elapsedMs(tMiscNetStart, std::chrono::steady_clock::now());
+        }
     }
 
     ////////////////////////////////////////
@@ -6092,6 +6465,7 @@ void LLAppViewer::idle()
 #endif
     {
 //      LL_RECORD_BLOCK_TIME(FTM_IDLE_CB);
+        const auto tCbStart = trackIdleDetail ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
         // Do event notifications if necessary.  Yes, we may want to move this elsewhere.
         gEventNotifier.update();
@@ -6099,6 +6473,10 @@ void LLAppViewer::idle()
         gIdleCallbacks.callFunctions();
         gInventory.idleNotifyObservers();
         LLAvatarTracker::instance().idleNotifyObservers();
+        if (trackIdleDetail)
+        {
+            sFiredodoIdleProbe.cbMs += FiredodoIdlePhaseProbe::elapsedMs(tCbStart, std::chrono::steady_clock::now());
+        }
     }
 
     // Metrics logging (LLViewerAssetStats, etc.)
@@ -6125,7 +6503,14 @@ void LLAppViewer::idle()
     // updateUI() needs to be called even in case viewer disconected
     // since related notification still needs handling and allows
     // opening chat.
-    gViewerWindow->updateUI();
+    {
+        const auto tUiStart = trackIdleDetail ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        gViewerWindow->updateUI();
+        if (trackIdleDetail)
+        {
+            sFiredodoIdleProbe.uiMs += FiredodoIdlePhaseProbe::elapsedMs(tUiStart, std::chrono::steady_clock::now());
+        }
+    }
 
     if (gDisconnected)
     {
@@ -6173,9 +6558,14 @@ void LLAppViewer::idle()
     {
         // Handle pending gesture processing
         LL_RECORD_BLOCK_TIME(FTM_AGENT_POSITION);
+        const auto tAgPosStart = trackIdleDetail ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         LLGestureMgr::instance().update();
 
         gAgent.updateAgentPosition(gFrameDTClamped, yaw, current_mouse.mX, current_mouse.mY);
+        if (trackIdleDetail)
+        {
+            sFiredodoIdleProbe.agPosMs += FiredodoIdlePhaseProbe::elapsedMs(tAgPosStart, std::chrono::steady_clock::now());
+        }
     }
 
     {
@@ -6183,9 +6573,14 @@ void LLAppViewer::idle()
 
         if (!(logoutRequestSent() && hasSavedFinalSnapshot()))
         {
+            const auto tObjUpdStart = trackIdleDetail ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             LLPerfStats::tunedAvatars=0; // <FS:Beq> reset the number of avatars that have been tweaked.
             gObjectList.update(gAgent);
             LL::GLTFSceneManager::instance().update();
+            if (trackIdleDetail)
+            {
+                sFiredodoIdleProbe.objUpdMs += FiredodoIdlePhaseProbe::elapsedMs(tObjUpdStart, std::chrono::steady_clock::now());
+            }
         }
     }
 
@@ -6197,12 +6592,17 @@ void LLAppViewer::idle()
 
     {
         LL_RECORD_BLOCK_TIME(FTM_CLEANUP);
+        const auto tCleanStart = trackIdleDetail ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         {
             gObjectList.cleanDeadObjects();
         }
         {
             LL_RECORD_BLOCK_TIME(FTM_CLEANUP_DRAWABLES);
             LLDrawable::cleanupDeadDrawables();
+        }
+        if (trackIdleDetail)
+        {
+            sFiredodoIdleProbe.cleanMs += FiredodoIdlePhaseProbe::elapsedMs(tCleanStart, std::chrono::steady_clock::now());
         }
     }
 
@@ -6221,9 +6621,14 @@ void LLAppViewer::idle()
 
     {
         LL_RECORD_BLOCK_TIME(FTM_HUD_EFFECTS);
+        const auto tMiscHudStart = trackIdleDetail ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         LLSelectMgr::getInstance()->updateEffects();
         LLHUDManager::getInstance()->cleanupEffects();
         LLHUDManager::getInstance()->sendEffects();
+        if (trackIdleDetail)
+        {
+            sFiredodoIdleProbe.miscMs += FiredodoIdlePhaseProbe::elapsedMs(tMiscHudStart, std::chrono::steady_clock::now());
+        }
     }
 
     ////////////////////////////////////////
@@ -6241,11 +6646,18 @@ void LLAppViewer::idle()
     // Update surfaces, and surface textures as well.
     //
 
-    LLWorld::getInstance()->updateVisibilities();
     {
-        const F32 max_region_update_time = .001f; // 1ms
-        LL_RECORD_BLOCK_TIME(FTM_REGION_UPDATE);
-        LLWorld::getInstance()->updateRegions(max_region_update_time);
+        const auto tRegStart = trackIdleDetail ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        LLWorld::getInstance()->updateVisibilities();
+        {
+            const F32 max_region_update_time = .001f; // 1ms
+            LL_RECORD_BLOCK_TIME(FTM_REGION_UPDATE);
+            LLWorld::getInstance()->updateRegions(max_region_update_time);
+        }
+        if (trackIdleDetail)
+        {
+            sFiredodoIdleProbe.regionsMs += FiredodoIdlePhaseProbe::elapsedMs(tRegStart, std::chrono::steady_clock::now());
+        }
     }
 
     /////////////////////////
@@ -6282,10 +6694,22 @@ void LLAppViewer::idle()
 
     {
         LL_PROFILE_ZONE_NAMED_CATEGORY_APP("world update"); //LL_RECORD_BLOCK_TIME(FTM_WORLD_UPDATE);
+        const auto tMoveStart = trackIdleDetail ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         gPipeline.updateMove();
+        if (trackIdleDetail)
+        {
+            sFiredodoIdleProbe.moveMs += FiredodoIdlePhaseProbe::elapsedMs(tMoveStart, std::chrono::steady_clock::now());
+        }
     }
 
-    LLWorld::getInstance()->updateParticles();
+    {
+        const auto tPartStart = trackIdleDetail ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        LLWorld::getInstance()->updateParticles();
+        if (trackIdleDetail)
+        {
+            sFiredodoIdleProbe.partMs += FiredodoIdlePhaseProbe::elapsedMs(tPartStart, std::chrono::steady_clock::now());
+        }
+    }
 
     if (gAgentPilot.isPlaying() && gAgentPilot.getOverrideCamera())
     {
@@ -6315,23 +6739,40 @@ void LLAppViewer::idle()
     // objects and camera should be in sync, do LOD calculations now
     {
         LL_RECORD_BLOCK_TIME(FTM_LOD_UPDATE);
+        const auto tAngStart = trackIdleDetail ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         gObjectList.updateApparentAngles(gAgent);
+        if (trackIdleDetail)
+        {
+            sFiredodoIdleProbe.anglesMs += FiredodoIdlePhaseProbe::elapsedMs(tAngStart, std::chrono::steady_clock::now());
+        }
     }
 
     // Update AV render info
-    LLAvatarRenderInfoAccountant::getInstance()->idle();
+    {
+        const auto tMiscAvStart = trackIdleDetail ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        LLAvatarRenderInfoAccountant::getInstance()->idle();
+        if (trackIdleDetail)
+        {
+            sFiredodoIdleProbe.miscMs += FiredodoIdlePhaseProbe::elapsedMs(tMiscAvStart, std::chrono::steady_clock::now());
+        }
+    }
 
     {
         LL_PROFILE_ZONE_NAMED_CATEGORY_APP("audio update"); //LL_RECORD_BLOCK_TIME(FTM_AUDIO_UPDATE);
 
         if (gAudiop)
         {
+            const auto tAudStart = trackIdleDetail ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             audio_update_volume(false);
             audio_update_listener();
             audio_update_wind(false);
 
             // this line actually commits the changes we've made to source positions, etc.
             gAudiop->idle();
+            if (trackIdleDetail)
+            {
+                sFiredodoIdleProbe.audioMs += FiredodoIdlePhaseProbe::elapsedMs(tAudStart, std::chrono::steady_clock::now());
+            }
         }
     }
 
@@ -6671,6 +7112,145 @@ static LLTrace::BlockTimerStatHandle FTM_TIMEOUT_CHECK("Timeout Check");
 static LLTrace::BlockTimerStatHandle FTM_DYNAMIC_THROTTLE("Dynamic Throttle");
 static LLTrace::BlockTimerStatHandle FTM_CHECK_REGION_CIRCUIT("Check Region Circuit");
 
+// Firedodo Round 39: [FiredodoNetwork] every 10 s while logged in. In the R38 club 15 avatars
+// stayed in the classic body because attachments the sim announced never arrived, and the viewer
+// counted 35-65 lost packets per club visit, mostly near the arrival. The line tells packets lost
+// on the way (gaps in the sim's packet ids, mDroppedPackets) from a sim that never sent: the
+// packets lost and when (LLFrameTimer seconds since start, the clock of [D3D12AvatarBody] sec=,
+// with the count), the longest gap between two network reads (a long frame lets the socket buffer
+// fill), how often the per-frame message budget ran out, and the largest socket drain, packet ring
+// backlog, frame decode count and budget.
+extern void firedodoReadCircuitLargeGaps(U64& outEvents, U64& outPackets) noexcept;
+
+namespace
+{
+    struct FiredodoNetworkDiag
+    {
+        F64 windowStartSec = -1.0;
+        F64 lastReadSec = -1.0;
+        F64 maxGapMs = 0.0;
+        U32 budgetHits = 0;
+        U32 arrivalBoostFrames = 0; // Firedodo Round 40
+        S32 maxDrained = 0;
+        S32 maxBuffered = 0;
+        S32 maxDecoded = 0;
+        F32 maxBudgetMs = 0.f;
+        U32 lastDropped = 0;
+        U32 lastPacketsIn = 0;
+        S32 lastRingDropped = 0;
+        U64 lastBigGapEvents = 0;  // Firedodo Round 40
+        U64 lastBigGapPackets = 0; // Firedodo Round 40
+        firedodo_network_arrival::ObjectMessageSnapshot lastObjMsgs{}; // Firedodo Round 41
+        U32 windowLost = 0;
+        std::string lostAt; // "sec x count" of up to 8 increments
+        U32 lostAtEntries = 0;
+    };
+
+    FiredodoNetworkDiag& firedodoNetworkDiag()
+    {
+        static FiredodoNetworkDiag sDiag;
+        return sDiag;
+    }
+
+    firedodo_network_arrival::ArrivalNetworkWindowTracker& firedodoArrivalNetworkTracker()
+    {
+        static firedodo_network_arrival::ArrivalNetworkWindowTracker sTracker;
+        return sTracker;
+    }
+
+    // Before the frame's message checks: the gap since the last network read.
+    void firedodoNetworkDiagFrameBegin(F64 nowSec)
+    {
+        FiredodoNetworkDiag& d = firedodoNetworkDiag();
+        if (d.lastReadSec >= 0.0)
+        {
+            d.maxGapMs = llmax(d.maxGapMs, (nowSec - d.lastReadSec) * 1000.0);
+        }
+        d.lastReadSec = nowSec;
+        if (d.windowStartSec < 0.0)
+        {
+            d.windowStartSec = nowSec;
+            d.lastDropped = gMessageSystem->mDroppedPackets;
+            d.lastPacketsIn = gMessageSystem->mPacketsIn;
+            d.lastRingDropped = gMessageSystem->mPacketRing.getNumDroppedPackets();
+            firedodoReadCircuitLargeGaps(d.lastBigGapEvents, d.lastBigGapPackets);
+            d.lastObjMsgs = firedodo_network_arrival::readObjectMessageSnapshot();
+        }
+    }
+
+    // After the frame's message checks.
+    void firedodoNetworkDiagFrameEnd(F64 nowSec, S32 decoded, bool budgetHit, S32 drained, bool loggedIn)
+    {
+        FiredodoNetworkDiag& d = firedodoNetworkDiag();
+        d.maxDecoded = llmax(d.maxDecoded, decoded);
+        d.maxDrained = llmax(d.maxDrained, drained);
+        d.maxBuffered = llmax(d.maxBuffered, gMessageSystem->mPacketRing.getNumBufferedPackets());
+        d.maxBudgetMs = llmax(d.maxBudgetMs, CheckMessagesMaxTime * 1000.f);
+        if (budgetHit) ++d.budgetHits;
+        const U32 dropped = gMessageSystem->mDroppedPackets;
+        if (dropped > d.lastDropped)
+        {
+            const U32 lost = dropped - d.lastDropped;
+            d.windowLost += lost;
+            if (d.lostAtEntries < 8)
+            {
+                if (!d.lostAt.empty()) d.lostAt += ',';
+                d.lostAt += llformat("%.1fx%u", nowSec, lost);
+                ++d.lostAtEntries;
+            }
+            d.lastDropped = dropped;
+        }
+        if (nowSec - d.windowStartSec < 10.0)
+        {
+            return;
+        }
+        U64 bigGapEvents = 0u;
+        U64 bigGapPackets = 0u;
+        firedodoReadCircuitLargeGaps(bigGapEvents, bigGapPackets);
+        const auto curObjMsgs = firedodo_network_arrival::readObjectMessageSnapshot();
+        if (loggedIn)
+        {
+            const S32 ringDropped = gMessageSystem->mPacketRing.getNumDroppedPackets();
+            const F32 throttleKbps = gViewerThrottle.getCurrentBandwidth() / 1024.f;
+            LL_INFOS("Firedodo") << "[FiredodoNetwork] sec=" << llformat("%.1f", nowSec)
+                                 << " windowSec=" << llformat("%.1f", nowSec - d.windowStartSec)
+                                 << " packetsIn=" << (gMessageSystem->mPacketsIn - d.lastPacketsIn)
+                                 << " lost=" << d.windowLost
+                                 << " lostTotal=" << dropped
+                                 << " lostAt=" << (d.lostAt.empty() ? std::string("-") : d.lostAt)
+                                 << " ringDropped=" << (ringDropped - d.lastRingDropped)
+                                 << " maxGapMs=" << llformat("%.1f", d.maxGapMs)
+                                 << " budgetHits=" << d.budgetHits
+                                 << " maxDrained=" << d.maxDrained
+                                 << " maxBuffered=" << d.maxBuffered
+                                 << " maxDecoded=" << d.maxDecoded
+                                 << " maxBudgetMs=" << llformat("%.1f", d.maxBudgetMs)
+                                 << " bigGaps=" << (bigGapEvents - d.lastBigGapEvents)
+                                 << " bigGapPkts=" << (bigGapPackets - d.lastBigGapPackets)
+                                 << " arrivalBoost=" << d.arrivalBoostFrames
+                                 << " throttleKbps=" << llformat("%.0f", throttleKbps)
+                                 << " objFull=" << (curObjMsgs.full - d.lastObjMsgs.full)
+                                 << " objComp=" << (curObjMsgs.compressed - d.lastObjMsgs.compressed)
+                                 << " objCache=" << (curObjMsgs.cached - d.lastObjMsgs.cached)
+                                 << " objTerse=" << (curObjMsgs.terse - d.lastObjMsgs.terse)
+                                 << " objKill=" << (curObjMsgs.kill - d.lastObjMsgs.kill)
+                                 << " cacheMissReq=" << (curObjMsgs.cacheMissReqs - d.lastObjMsgs.cacheMissReqs)
+                                 << " far=" << llformat("%.1f", curObjMsgs.lastSentFar)
+                                 << " dd=" << llformat("%.1f", gAgentCamera.mDrawDistance) << LL_ENDL;
+        }
+        const F64 lastRead = d.lastReadSec;
+        d = FiredodoNetworkDiag{};
+        d.lastReadSec = lastRead;
+        d.windowStartSec = nowSec;
+        d.lastDropped = dropped;
+        d.lastPacketsIn = gMessageSystem->mPacketsIn;
+        d.lastRingDropped = gMessageSystem->mPacketRing.getNumDroppedPackets();
+        d.lastBigGapEvents = bigGapEvents;
+        d.lastBigGapPackets = bigGapPackets;
+        d.lastObjMsgs = curObjMsgs;
+    }
+}
+
 void LLAppViewer::idleNetwork()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_NETWORK;
@@ -6684,10 +7264,53 @@ void LLAppViewer::idleNetwork()
     {
         LL_PROFILE_ZONE_NAMED_CATEGORY_NETWORK("idle network"); //LL_RECORD_BLOCK_TIME(FTM_IDLE_NETWORK); // decode
 
+        static LLCachedControl<F32> network_max_frame_ms(gSavedSettings, "FiredodoNetworkMaxFrameMs", 4.0f);
+        const F32 check_max_ms = llclamp(static_cast<F32>(network_max_frame_ms()), 1.0f, 50.0f);
+        const bool active_world_render =
+            !gHeadlessClient &&
+            !LLApp::isExiting() &&
+            (LLStartUp::getStartupState() >= STATE_STARTED);
+        const F64 networkNowSec = LLFrameTimer::getElapsedSeconds();
+        const LLViewerRegion* cur_region = gAgent.getRegion();
+        const U64 cur_region_handle = cur_region ? cur_region->getHandle() : 0ull;
+        const bool in_teleport_or_arrival = active_world_render &&
+            firedodoArrivalNetworkTracker().isArrivalBoostActive(
+                cur_region_handle,
+                gAgent.getTeleportState() != LLAgent::TELEPORT_NONE,
+                networkNowSec);
+        const auto firedodo_net_budget = firedodo_network_arrival::computeNetworkFrameBudget(
+            check_max_ms,
+            active_world_render,
+            in_teleport_or_arrival,
+            gMessageSystem->mPacketRing.getNumBufferedPackets(),
+            CHECK_MESSAGES_DEFAULT_MAX_TIME,
+            CHECK_MESSAGES_MAX_TIME_LIMIT);
+        if (firedodo_net_budget.boosted)
+        {
+            ++firedodoNetworkDiag().arrivalBoostFrames;
+        }
+        const F32 max_time_ceiling = firedodo_net_budget.maxTimeCeilingSec;
+        const F32 default_max_time = firedodo_net_budget.defaultMaxTimeSec;
+        static bool was_active_world_render = false;
+        if (active_world_render)
+        {
+            if (!was_active_world_render)
+            {
+                CheckMessagesMaxTime = default_max_time;
+            }
+            else
+            {
+                CheckMessagesMaxTime = llclamp(CheckMessagesMaxTime, default_max_time, max_time_ceiling);
+            }
+        }
+        was_active_world_render = active_world_render;
+
         LLTimer check_message_timer;
         //  Read all available packets from network
         const S64 frame_count = gFrameCount;  // U32->S64
         F32 total_time = 0.0f;
+        firedodoNetworkDiagFrameBegin(LLFrameTimer::getElapsedSeconds()); // Firedodo Round 39
+        S32 firedodo_drained = 0;
 
         {
             bool needs_drain = false;
@@ -6726,22 +7349,30 @@ void LLAppViewer::idleNetwork()
                 // Rather than allow packets to silently backup on the socket
                 // we drain them into our own buffer so we know how many exist.
                 S32 num_buffered_packets = gMessageSystem->drainUdpSocket();
+                firedodo_drained = num_buffered_packets; // Firedodo Round 39
                 if (num_buffered_packets > 0)
                 {
                     // Increase CheckMessagesMaxTime so that we will eventually catch up
                     CheckMessagesMaxTime *= 1.035f; // 3.5% ~= 2x in 20 frames, ~8x in 60 frames
+                    if (active_world_render)
+                    {
+                        CheckMessagesMaxTime = llmin(CheckMessagesMaxTime, max_time_ceiling);
+                    }
                 }
             }
             else
             {
                 // Reset CheckMessagesMaxTime to default value
-                CheckMessagesMaxTime = CHECK_MESSAGES_DEFAULT_MAX_TIME;
+                CheckMessagesMaxTime = default_max_time;
             }
 
             // Handle per-frame message system processing.
 
             static LLCachedControl<F32> ack_collection_time(gSavedSettings, "AckCollectTime", 0.1f);
             lmc.processAcks(ack_collection_time());
+            // Firedodo Round 39: [FiredodoNetwork].
+            firedodoNetworkDiagFrameEnd(LLFrameTimer::getElapsedSeconds(), total_decoded, needs_drain, firedodo_drained,
+                                        LLStartUp::getStartupState() >= STATE_STARTED);
         }
     }
     add(LLStatViewer::NUM_NEW_OBJECTS, gObjectList.mNumNewObjects);
@@ -6939,7 +7570,12 @@ void LLAppViewer::forceErrorOSSpecificException()
 void LLAppViewer::forceErrorDriverCrash()
 {
     LL_WARNS() << "Forcing a deliberate driver crash" << LL_ENDL;
+#if !LL_WINDOWS
     glDeleteTextures(1, NULL);
+#else
+    S32* crash = nullptr;
+    *crash = 0xDEADBEEF;
+#endif
 }
 
 // <FS:Ansariel> Wrongly merged back in by LL

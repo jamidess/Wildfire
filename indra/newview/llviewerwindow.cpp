@@ -25,7 +25,16 @@
  */
 
 #include "llviewerprecompiledheaders.h"
+#include "llgl.h"
+#include "llglviewport.h"
+#include "llrendertargettelemetry.h"
 #include "llviewerwindow.h"
+#include "firedodo_d3d12_debug_text_atlas.h"
+#include "firedodo_d3d12_startup_ui_scope.h"
+#include "firedodo_d3d12_startup_menu_packet.h"
+#include "firedodo_d3d12_startup_menu_view.h"
+#include "firedodo_render_bridge.h"
+#include "llglstates.h"
 
 
 // system library includes
@@ -33,6 +42,9 @@
 #include <iostream>
 #include <fstream>
 #include <algorithm>
+#include <cstdlib>
+#include <new>
+#include <set>
 #include <boost/filesystem.hpp>
 #include <boost/regex.hpp>
 
@@ -125,6 +137,8 @@
 #include "llhudmanager.h"
 #include "llhudobject.h"
 #include "llhudview.h"
+#include "llapr.h"
+#include "llfile.h"
 #include "llimage.h"
 #include "llimagej2c.h"
 #include "llimageworker.h"
@@ -132,6 +146,9 @@
 #include "lllineeditor.h"
 #include "lllogininstance.h"
 #include "llmenugl.h"
+#include "llmenubar_cached_paint.h"
+#include "lllayoutstack.h"
+#include "lllocalcliprect.h"
 #include "llmenuoptionpathfindingrebakenavmesh.h"
 #include "llmodaldialog.h"
 #include "llmorphview.h"
@@ -237,6 +254,9 @@
 #include "fspanellogin.h"
 
 #include "lltracerecording.h"
+#include "firedodo_viewer_d3d12_scopes_internal.h"
+#include "firedodo_native_sky_texture.h"
+#include "firedodo_sky_cull_probe.h"
 
 //
 // Globals
@@ -249,7 +269,13 @@ extern bool gDisplaySwapBuffers;
 extern bool gDepthDirty;
 extern bool gResizeScreenTexture;
 extern bool gCubeSnapshot;
+extern bool gSnapshot;
 extern bool gSnapshotNoPost;
+extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+extern U64 firedodoNativeD3D12WorldSnapshotGeneration() noexcept;
+extern bool firedodoRenderFreshNativeD3D12WorldSnapshotRGB8(
+    U64 previousGeneration, U32 width, U32 height, U32 xOffset, U32 yOffset,
+    U32 cropWidth, U32 cropHeight, std::uint8_t* dstRgbPixels) noexcept;
 
 LLViewerWindow  *gViewerWindow = NULL;
 
@@ -436,6 +462,43 @@ void normalized_float_to_string(const float x, char *out_str)
 
 static LLTrace::BlockTimerStatHandle FTM_DISPLAY_DEBUG_TEXT("Display Debug Text");
 
+static std::optional<firedodo_d3d12_debug_text::AtlasPages> snapshotAtlasPages(
+    const LLFontGL::CachedGlyphGeometry& geometry, std::uint64_t revision) noexcept
+{
+    using namespace firedodo_d3d12_debug_text;
+    AtlasPages pages;
+    std::array<const LLImageRaw*, kMaxAtlasPages> seen{};
+    try
+    {
+        // The font cache is accessed synchronously on the UI thread.
+        for (const auto& batch : geometry.batches)
+        {
+            const auto* atlas = batch.atlas;
+            const auto end = seen.begin() + pages.size();
+            if (std::find(seen.begin(), end, atlas) != end) continue;
+            if (!atlas || pages.size() == seen.size()) return std::nullopt;
+
+            const LLImageDataSharedLock lock(atlas);
+            const auto* pixels = atlas->getData();
+            const S32 dataSize = atlas->getDataSize();
+            if (!pixels || dataSize <= 0) return std::nullopt;
+
+            auto page = copyAtlasPage(atlas->getWidth(), atlas->getHeight(),
+                static_cast<U32>(atlas->getComponents()), {pixels, static_cast<std::size_t>(dataSize)},
+                pages.size(), revision);
+            if (!page) return std::nullopt;
+            seen[pages.size()] = atlas;
+            pages.push_back(std::move(*page));
+        }
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::nullopt;
+    }
+    if (pages.empty()) return std::nullopt;
+    return pages;
+}
+
 class LLDebugText
 {
 private:
@@ -455,6 +518,88 @@ private:
     LLColor4 mBackColor;
     LLRect mBackRectCamera1;
     LLRect mBackRectCamera2;
+
+    LLPointer<LLImageRaw> mTerminalAtlas;
+    std::optional<firedodo_native::SkyTextureSnapshot> mTerminalPage;
+    S32 mTerminalGeneration = -1;
+    std::optional<Line> mDeferredTerminalLine;
+    U32 mDeferredTerminalFrame = 0u;
+
+    struct DeferredOverlay
+    {
+        line_list_t lines;
+        LLColor4 textColor, backdrop;
+        LLRect rect1, rect2;
+        U32 viewerFrame;
+    };
+    std::optional<DeferredOverlay> mDeferredFullOverlay;
+    std::array<LLPointer<LLImageRaw>, firedodo_d3d12_debug_text::kMaxAtlasPages> mFullAtlas;
+    firedodo_d3d12_debug_text::AtlasPages mFullAtlasPages;
+    S32 mFullAtlasGeneration = -1;
+
+    bool deferTerminalLine(const LLFontGL& font, const Line& line) noexcept
+    {
+#if LL_WINDOWS
+        using namespace firedodo_d3d12_debug_text;
+        try
+        {
+            if (line.text.empty() || line.text.size() > kMaxTerminalLineVertices / 6u) return false;
+            LLFontGL::CachedGlyphGeometry geometry;
+            if (!font.appendCachedDebugText(line.text, static_cast<F32>(line.x),
+                    static_cast<F32>(line.y), mTextColor, geometry) ||
+                geometry.batches.empty() || geometry.vertices.empty() ||
+                geometry.vertices.size() > kMaxTerminalLineVertices) return false;
+            const auto* atlas = geometry.batches.front().atlas;
+            if (!atlas || atlas->getComponents() != 2 ||
+                std::any_of(geometry.batches.begin(), geometry.batches.end(),
+                    [atlas](const auto& batch) { return batch.atlas != atlas; })) return false;
+
+            const S32 generation = font.getCacheGeneration();
+            if (!mTerminalPage || mTerminalAtlas.get() != atlas || mTerminalGeneration != generation)
+            {
+                // Keep the source page alive while using its address as the cache identity.
+                static U64 nextRevision = 0u;
+                if (nextRevision == UINT64_MAX) return false;
+                auto pages = snapshotAtlasPages(geometry, ++nextRevision);
+                if (!pages || pages->size() != 1u) return false;
+                mTerminalPage = std::move(pages->front());
+                // The cache owns a mutable LLImageRaw; the cast only acquires a refcount lease.
+                mTerminalAtlas = const_cast<LLImageRaw*>(atlas);
+                mTerminalGeneration = generation;
+            }
+
+            std::array<TerminalVertex, kMaxTerminalLineVertices> vertices;
+            for (std::size_t i = 0u; i < geometry.vertices.size(); ++i)
+            {
+                const auto& glyph = geometry.vertices[i];
+                vertices[i] = {{glyph.position.mV[VX], glyph.position.mV[VY]},
+                    {glyph.uv.mV[VX], glyph.uv.mV[VY]},
+                    {glyph.color.mV[0], glyph.color.mV[1], glyph.color.mV[2], glyph.color.mV[3]}};
+            }
+            Line fallback = line;
+            if (!claimTerminalLine(*mTerminalPage, {vertices.data(), geometry.vertices.size()},
+                    static_cast<U32>(mWindow->getWindowWidthRaw()),
+                    static_cast<U32>(mWindow->getWindowHeightRaw()))) return false;
+            mDeferredTerminalLine = std::move(fallback);
+            mDeferredTerminalFrame = LLFrameTimer::getFrameCount();
+            return true;
+        }
+        catch (const std::bad_alloc&)
+        {
+            return false;
+        }
+#else
+        (void)font;
+        (void)line;
+        return false;
+#endif
+    }
+
+    static void drawLine(const Line& line, const LLColor4& color)
+    {
+        LLFontGL::getFontMonospace()->renderUTF8(line.text, 0, (F32)line.x, (F32)line.y, color,
+                LLFontGL::LEFT, LLFontGL::TOP, LLFontGL::NORMAL, LLFontGL::NO_SHADOW);
+    }
 
     void addText(S32 x, S32 y, const std::string &text)
     {
@@ -863,14 +1008,41 @@ public:
         if (debug_show_color == 1 && !LLRender::sNsightDebugSupport) // <FS:minerjr> Which causes an exception when in RelWithDebug
         // </FS:minerjr>
         {
-            U8 color[4];
+            U8 color[4] = { 0, 0, 0, 0 };
             LLCoordGL coord = gViewerWindow->getCurrentMouse();
 
             // Convert x,y to raw pixel coords
             S32 x_raw = (S32)llround(coord.mX * gViewerWindow->getWindowWidthRaw() / (F32) gViewerWindow->getWindowWidthScaled());
             S32 y_raw = (S32)llround(coord.mY * gViewerWindow->getWindowHeightRaw() / (F32) gViewerWindow->getWindowHeightScaled());
 
-            glReadPixels(x_raw, y_raw, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, color);
+            extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+            extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+            extern bool firedodoReadbackNativeD3D12PresentTargetRGB8(
+                U32 xOffset,
+                U32 yOffset,
+                U32 width,
+                U32 height,
+                std::uint8_t* dstRgbPixels,
+                U32 dstRowStridePixels) noexcept;
+            {
+                std::uint8_t rgb[3] = { 0, 0, 0 };
+                if (x_raw >= 0 && y_raw >= 0 &&
+                    x_raw < gViewerWindow->getWindowWidthRaw() &&
+                    y_raw < gViewerWindow->getWindowHeightRaw() &&
+                    firedodoReadbackNativeD3D12PresentTargetRGB8(
+                        static_cast<U32>(x_raw),
+                        static_cast<U32>(y_raw),
+                        1u,
+                        1u,
+                        rgb,
+                        1u))
+                {
+                    color[0] = rgb[0];
+                    color[1] = rgb[1];
+                    color[2] = rgb[2];
+                    color[3] = 255;
+                }
+            }
             addText(xpos, ypos, llformat("Pixel <%1d, %1d> R:%1d G:%1d B:%1d A:%1d", x_raw, y_raw, color[0], color[1], color[2], color[3]));
             ypos += y_inc;
         }
@@ -1040,8 +1212,110 @@ public:
         // </FS:ND>
     }
 
-    void draw()
+    bool deferFullOverlay(const LLVector2& scale) noexcept
     {
+#if LL_WINDOWS
+        using namespace firedodo_d3d12_debug_text;
+        try
+        {
+            const auto* font = LLFontGL::getFontMonospace();
+            if (!font || !std::isfinite(scale.mV[VX]) || !std::isfinite(scale.mV[VY]) ||
+                scale.mV[VX] <= 0.f || scale.mV[VY] <= 0.f || mLineList.size() > kMaxFullOverlayLines ||
+                (mLineList.empty() && mBackRectCamera1.mTop < 0)) return false;
+
+            LLFontGL::CachedGlyphGeometry geometry;
+            std::size_t textBytes = 0u;
+            for (const auto& line : mLineList)
+            {
+                if (line.text.size() > kMaxFullOverlayVertices / 6u - textBytes) return false;
+                textBytes += line.text.size();
+                if (!font->appendCachedDebugText(line.text, static_cast<F32>(line.x), static_cast<F32>(line.y),
+                        mTextColor, geometry)) return false;
+            }
+            if (geometry.vertices.size() > kMaxFullOverlayVertices - 12u ||
+                geometry.batches.size() > kMaxFullOverlayRuns - 2u) return false;
+
+            std::array<const LLImageRaw*, kMaxAtlasPages> atlas{};
+            std::size_t pageCount = 0u;
+            std::vector<TerminalVertex> vertices;
+            std::vector<FullOverlayRun> runs;
+            vertices.reserve(geometry.vertices.size() + 12u);
+            runs.reserve(geometry.batches.size() + 2u);
+            if (mBackRectCamera1.mTop >= 0)
+            {
+                if (!std::isfinite(mBackColor.mV[0]) || !std::isfinite(mBackColor.mV[1]) ||
+                    !std::isfinite(mBackColor.mV[2])) return false;
+                const auto add = [&](const LLRect& rect, F32 alpha) {
+                    appendFullBackdrop(vertices, runs, static_cast<F32>(rect.mLeft) * scale.mV[VX],
+                        static_cast<F32>(rect.mTop) * scale.mV[VY], static_cast<F32>(rect.mRight) * scale.mV[VX],
+                        static_cast<F32>(rect.mBottom) * scale.mV[VY],
+                        {mBackColor.mV[0], mBackColor.mV[1], mBackColor.mV[2], alpha});
+                };
+                add(mBackRectCamera1, .75f);
+                add(mBackRectCamera2, .66f);
+            }
+            const auto glyphBase = static_cast<U32>(vertices.size());
+            for (const auto& batch : geometry.batches)
+            {
+                if (!batch.atlas) return false;
+                const auto end = atlas.begin() + pageCount;
+                const auto found = std::find(atlas.begin(), end, batch.atlas);
+                const auto page = static_cast<U32>(found - atlas.begin());
+                if (found == end)
+                {
+                    if (pageCount == atlas.size()) return false;
+                    atlas[pageCount++] = batch.atlas;
+                }
+                if (!runs.empty() && runs.back().page == page &&
+                    runs.back().first + runs.back().count == glyphBase + batch.firstVertex)
+                    runs.back().count += static_cast<U32>(batch.vertexCount);
+                else
+                    runs.push_back({glyphBase + static_cast<U32>(batch.firstVertex), static_cast<U32>(batch.vertexCount), page});
+            }
+            for (const auto& glyph : geometry.vertices)
+                vertices.push_back({{glyph.position.mV[VX], glyph.position.mV[VY]}, {glyph.uv.mV[VX], glyph.uv.mV[VY]},
+                    {glyph.color.mV[0], glyph.color.mV[1], glyph.color.mV[2], glyph.color.mV[3]}});
+
+            const S32 generation = font->getCacheGeneration();
+            if (pageCount != mFullAtlasPages.size() || generation != mFullAtlasGeneration ||
+                !std::equal(atlas.begin(), atlas.end(), mFullAtlas.begin(),
+                    [](const auto* page, const auto& cached) { return page == cached.get(); }))
+            {
+                if (pageCount)
+                {
+                    static U64 nextRevision = 0u;
+                    if (nextRevision == UINT64_MAX) return false;
+                    auto pages = snapshotAtlasPages(geometry, ++nextRevision);
+                    if (!pages || pages->size() != pageCount) return false;
+                    mFullAtlasPages = std::move(*pages);
+                }
+                else mFullAtlasPages.clear();
+                for (std::size_t i = 0u; i < atlas.size(); ++i) mFullAtlas[i] = const_cast<LLImageRaw*>(atlas[i]);
+                mFullAtlasGeneration = generation;
+            }
+
+            DeferredOverlay fallback{mLineList, mTextColor, mBackColor, mBackRectCamera1, mBackRectCamera2,
+                LLFrameTimer::getFrameCount()};
+            if (!claimFullOverlay(mFullAtlasPages, vertices, runs, static_cast<U32>(mWindow->getWindowWidthRaw()),
+                    static_cast<U32>(mWindow->getWindowHeightRaw()), static_cast<U32>(mLineList.size()))) return false;
+            mDeferredFullOverlay = std::move(fallback);
+            mDeferredTerminalLine.reset();
+            return true;
+        }
+        catch (const std::bad_alloc&)
+        {
+            return false;
+        }
+#else
+        (void)scale;
+        return false;
+#endif
+    }
+
+    void draw(bool allowTerminalNative)
+    {
+        mDeferredTerminalLine.reset();
+        mDeferredFullOverlay.reset();
         LL_RECORD_BLOCK_TIME(FTM_DISPLAY_DEBUG_TEXT);
 
         // Camera matrix text is hard to see again a white background
@@ -1059,9 +1333,81 @@ public:
              iter != mLineList.end(); ++iter)
         {
             const Line& line = *iter;
-            LLFontGL::getFontMonospace()->renderUTF8(line.text, 0, (F32)line.x, (F32)line.y, mTextColor,
-                    LLFontGL::LEFT, LLFontGL::TOP, LLFontGL::NORMAL, LLFontGL::NO_SHADOW);
+            if (allowTerminalNative && &line == &mLineList.back() &&
+                deferTerminalLine(*LLFontGL::getFontMonospace(), line)) continue;
+            drawLine(line, mTextColor);
         }
+    }
+
+    bool hasDeferredDebugText() const
+    {
+        const U32 frame = LLFrameTimer::getFrameCount();
+        return (mDeferredFullOverlay && mDeferredFullOverlay->viewerFrame == frame) ||
+            (mDeferredTerminalLine && mDeferredTerminalFrame == frame);
+    }
+
+    void finishDeferredDebugText(bool nativeSubmitted)
+    {
+        const U32 frame = LLFrameTimer::getFrameCount();
+        if (!nativeSubmitted && mDeferredFullOverlay && mDeferredFullOverlay->viewerFrame == frame)
+        {
+            const auto& fallback = *mDeferredFullOverlay;
+            if (fallback.rect1.mTop >= 0)
+            {
+                auto backdrop = fallback.backdrop;
+                backdrop.setAlpha(.75f);
+                gl_rect_2d(fallback.rect1, backdrop, true);
+                backdrop.setAlpha(.66f);
+                gl_rect_2d(fallback.rect2, backdrop, true);
+            }
+            for (const auto& line : fallback.lines) drawLine(line, fallback.textColor);
+        }
+        else if (!nativeSubmitted && mDeferredTerminalLine && mDeferredTerminalFrame == frame)
+            drawLine(*mDeferredTerminalLine, mTextColor);
+        mDeferredFullOverlay.reset();
+        mDeferredTerminalLine.reset();
+    }
+
+    void probeCachedGlyphs() const
+    {
+        if (mLineList.empty()) return;
+
+        static F64 nextSampleTime = 0.0;
+        const F64 now = LLTimer::getElapsedSeconds();
+        if (now < nextSampleTime) return;
+        nextSampleTime = now + 10.0;
+
+        const LLFontGL* font = LLFontGL::getFontMonospace();
+        LLFontGL::CachedGlyphGeometry geometry;
+        for (const Line& line : mLineList)
+        {
+            if (!font->appendCachedDebugText(line.text, static_cast<F32>(line.x),
+                                             static_cast<F32>(line.y), mTextColor, geometry))
+            {
+                LL_INFOS("Firedodo") << "D3D12DebugTextGlyphCapture accepted=0 lines=" << mLineList.size()
+                                     << " generation=" << font->getCacheGeneration() << LL_ENDL;
+                return;
+            }
+        }
+
+        const S32 generation = font->getCacheGeneration();
+        auto pages = snapshotAtlasPages(geometry, static_cast<U64>(static_cast<U32>(generation)) + 1u);
+        if (!pages)
+        {
+            LL_INFOS("Firedodo") << "D3D12DebugTextGlyphCapture accepted=0 lines=" << mLineList.size()
+                                 << " generation=" << generation << " reason=atlas-snapshot" << LL_ENDL;
+            return;
+        }
+        const auto pageCount = pages->size();
+        bool queued = false;
+#if LL_WINDOWS
+        queued = firedodo_d3d12_debug_text::stageAtlasPages(std::move(*pages));
+#endif
+        LL_INFOS("Firedodo") << "D3D12DebugTextGlyphCapture accepted=1 lines=" << mLineList.size()
+                             << " vertices=" << geometry.vertices.size()
+                             << " batches=" << geometry.batches.size()
+                             << " pages=" << pageCount << " uploadQueued=" << (queued ? 1 : 0)
+                             << " generation=" << generation << LL_ENDL;
     }
 
 };
@@ -2060,6 +2406,9 @@ LLViewerWindow::LLViewerWindow(const Params& p)
         LLViewerShaderMgr::sInitialized = true;
         LLViewerShaderMgr::instance()->setShaders();
     }
+    extern void firedodoSyncNativeD3D12ZeroGlModeFromSettings() noexcept;
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    firedodoSyncNativeD3D12ZeroGlModeFromSettings();
 
     if (!LLAppViewer::instance()->restoreErrorTrap())
     {
@@ -2148,9 +2497,16 @@ LLViewerWindow::LLViewerWindow(const Params& p)
         gSavedSettings.setU32("RenderQualityPerformance", 0);
     }
 
-    // Init the image list.  Must happen after GL is initialized and before the images that
+    firedodoSyncNativeD3D12ZeroGlModeFromSettings();
+
+    // Init the image list.  Must happen after renderer init and before the images that
     // LLViewerWindow needs are requested, as well as before LLViewerMedia starts updating images.
-    LLImageGL::initClass(mWindow, LLViewerTexture::MAX_GL_IMAGE_CATEGORY, false, gSavedSettings.getBOOL("RenderGLMultiThreadedTextures"), gSavedSettings.getBOOL("RenderGLMultiThreadedMedia"));
+    LLImageGL::initClass(
+        mWindow,
+        LLViewerTexture::MAX_GL_IMAGE_CATEGORY,
+        false,
+        false,
+        false);
     gTextureList.init();
     LLViewerTextureManager::init() ;
     gBumpImageList.init();
@@ -2646,6 +3002,13 @@ void LLViewerWindow::shutdownViews()
 
 void LLViewerWindow::shutdownGL()
 {
+    // Stop producers and join their existing worker before deleting the main
+    // pipeline, callbacks and texture-manager dependencies used by final owners.
+    LLViewerFetchedTexture::finishPendingTextureCreations(true);
+    LLImageGLThread::sEnabledTextures = false;
+    LLImageGLThread::sEnabledMedia = false;
+    LLImageGLThread::deleteSingleton();
+    LLViewerFetchedTexture::finishPendingTextureCreations(true);
     //--------------------------------------------------------
     // Shutdown GL cleanly.  Order is very important here.
     //--------------------------------------------------------
@@ -2674,6 +3037,9 @@ void LLViewerWindow::shutdownGL()
 
     LLViewerTextureManager::cleanup() ;
     SUBSYSTEM_CLEANUP(LLImageGL) ;
+    // The image worker is joined; release its remaining fetched-texture owners
+    // on main while the window/context and texture cleanup dependencies survive.
+    LLViewerFetchedTexture::finishPendingTextureCreations(true);
 
     LL_INFOS() << "All textures and llimagegl images are destroyed!" << LL_ENDL ;
 
@@ -2943,6 +3309,30 @@ void LLViewerWindow::setMenuBackgroundColor(bool god_mode, bool dev_grid)
 
 void LLViewerWindow::drawDebugText()
 {
+    if (!mDebugText) return;
+    bool allowTerminalNative = false;
+#if LL_WINDOWS
+        extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+        using namespace firedodo_d3d12_debug_text;
+        if (!firedodoIsNativeD3D12ZeroGlModeActive() && deferredOverlayEnabled() && mDebugText->hasDeferredDebugText())
+            (void)finishTerminalLineSubmission();
+        const bool allowNative = !firedodoIsNativeD3D12ZeroGlModeActive() && deferredOverlayEnabled() && gDisplaySwapBuffers && !gSnapshot && !gCubeSnapshot &&
+            !gDisconnected && LLStartUp::getStartupState() == STATE_STARTED &&
+            firedodoIsNativeD3D12FullCutoverActive() && canRestoreTerminalLineInterop() &&
+            LLRenderTarget::sCurFBO == 0u && LLGLState::getAppliedScissor().mode == LLAppliedScissor::Mode::Disabled &&
+            gGLViewport[0] == 0 && gGLViewport[1] == 0 && gGLViewport[2] == getWindowWidthRaw() &&
+            gGLViewport[3] == getWindowHeightRaw() && LLFontGL::sCurOrigin.mX == 0 &&
+            LLFontGL::sCurOrigin.mY == 0 && LLFontGL::sCurDepth == 0.f;
+        if (allowNative && fullOverlayEnabled())
+        {
+            const auto translation = gGL.getUITranslation();
+            const auto scale = gGL.getUIScale();
+            if (translation.mV[VX] == 0.f && translation.mV[VY] == 0.f &&
+                scale.mV[VX] == 1.f && scale.mV[VY] == 1.f &&
+                mDebugText->deferFullOverlay(mDisplayScale)) return;
+        }
+        allowTerminalNative = allowNative && terminalLineEnabled() && !fullOverlayEnabled();
+#endif
     gUIProgram.bind();
     gGL.color4f(1,1,1,1);
     gGL.pushMatrix();
@@ -2950,17 +3340,383 @@ void LLViewerWindow::drawDebugText()
     {
         // scale view by UI global scale factor and aspect ratio correction factor
         gGL.scaleUI(mDisplayScale.mV[VX], mDisplayScale.mV[VY], 1.f);
-        mDebugText->draw();
+        mDebugText->draw(allowTerminalNative);
     }
     gGL.popUIMatrix();
     gGL.popMatrix();
 
     gGL.flush();
     gUIProgram.unbind();
+
+    static const bool probeCachedGlyphs = [] {
+        const char* value = std::getenv("FIREDODO_D3D12_DEBUG_TEXT_CAPTURE");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    if (!firedodoIsNativeD3D12ZeroGlModeActive() && probeCachedGlyphs && gDisplaySwapBuffers && !gCubeSnapshot && !gDisconnected &&
+        LLStartUp::getStartupState() == STATE_STARTED && firedodoIsNativeD3D12FullCutoverActive())
+    {
+        // The legacy pass has already drawn and warmed its exact glyph variants.
+        mDebugText->probeCachedGlyphs();
+    }
 }
+
+bool LLViewerWindow::finishD3D12DebugText(bool nativeSubmitted)
+{
+    if (!mDebugText || !mDebugText->hasDeferredDebugText()) return false;
+    if (nativeSubmitted)
+    {
+        mDebugText->finishDeferredDebugText(true);
+        return false;
+    }
+
+    // Reproduce the terminal UI state before the fallback overlay is copied.
+    LLGLSDefault glsDefault;
+    LLGLSUIDefault glsUi;
+    LLGLDisable scissor(GL_SCISSOR_TEST);
+    setup2DRender();
+    gUIProgram.bind();
+    gGL.setColorMask(true, true);
+    gGL.pushUIMatrix();
+    gGL.scaleUI(mDisplayScale.mV[VX], mDisplayScale.mV[VY], 1.f);
+    mDebugText->finishDeferredDebugText(false);
+    gGL.popUIMatrix();
+    gGL.flush();
+    gUIProgram.unbind();
+    return true;
+}
+
+#if LL_WINDOWS
+namespace
+{
+struct LoginMenuPaintGraph
+{
+    const LLView* root;
+    const LLPanel* main;
+    const LLView* console;
+    const LLLayoutStack* stack;
+    const LLLayoutPanel* status;
+    const LLLayoutPanel* world;
+    const LLView* holder;
+    LLMenuBarGL* menu;
+    const LLPanel* loginHolder;
+    const LLView* loginPanel;
+    const LLView* worldPlaceholder;
+    const LLView* debugView;
+    const LLView* floaters;
+    const LLPanel* toolbar;
+    const LLPopupView* popups;
+    const LLView* hints;
+    const LLPanel* snapshots;
+    const LLMenuHolderGL* menus;
+    const LLView* tooltips;
+    const LLView* progress;
+    const LLView* progressMini;
+    const LLView* navigation;
+    const LLMenuBarGL* worldMenu;
+
+    bool operator==(const LoginMenuPaintGraph&) const = default;
+};
+
+bool hasOnlyLoginMenuChildren(const LLView& parent, std::initializer_list<const LLView*> known)
+{
+    for (const auto* child : *parent.getChildList())
+        if (child && child->getVisible() && std::find(known.begin(), known.end(), child) == known.end()) return false;
+    return true;
+}
+
+bool loginMenuGraphQuiet(const LoginMenuPaintGraph& g, const LLView* top, bool tooltip, bool decorations)
+{
+    if (!g.root || !g.main || !g.console || !g.stack || !g.status || !g.world || !g.holder || !g.menu ||
+        !g.loginHolder || !g.loginPanel || !g.worldPlaceholder || !g.debugView || !g.floaters || !g.toolbar ||
+        !g.popups || !g.hints || !g.snapshots || !g.menus || !g.tooltips ||
+        !g.progress || !g.progressMini || !g.navigation || !g.worldMenu || decorations || tooltip ||
+        (top && top->getVisible()) || g.progress->getVisible() || g.progressMini->getVisible() ||
+        g.navigation->getVisible() || g.worldMenu->getVisible() || g.main->isBackgroundVisible() ||
+        g.status->isBackgroundVisible() || g.snapshots->isBackgroundVisible() || g.popups->isBackgroundVisible() ||
+        g.toolbar->isBackgroundVisible() ||
+        g.popups->hasVisiblePaintPopup() || g.menus->hasVisibleMenu() || g.menus->hasActivationFadeForDraw() ||
+        LLMenuGL::getKeyboardMode() || g.menu->getHighlightedItem() || !g.menu->isInVisibleChain() ||
+        !g.loginPanel->isInVisibleChain()) return false;
+
+    if (g.main->getParent() != g.root || g.console->getParent() != g.root || g.stack->getParent() != g.main ||
+        g.status->getParent() != g.stack || g.world->getParent() != g.stack || g.holder->getParent() != g.status ||
+        g.menu->getParent() != g.holder || g.worldMenu->getParent() != g.holder || g.loginHolder->getParent() != g.world ||
+        g.loginPanel->getParent() != g.loginHolder || g.worldPlaceholder->getParent() != g.world ||
+        g.debugView->getParent() != g.world || g.floaters->getParent() != g.world || g.toolbar->getParent() != g.world ||
+        g.popups->getParent() != g.main || g.hints->getParent() != g.main || g.snapshots->getParent() != g.main ||
+        g.menus->getParent() != g.main || g.tooltips->getParent() != g.main || g.navigation->getParent() != g.main ||
+        g.progress->getParent() != g.main || g.progressMini->getParent() != g.main ||
+        !g.stack->hasStableClippedPair(*g.status, *g.world)) return false;
+
+    return hasOnlyLoginMenuChildren(*g.root, {g.main, g.console}) &&
+        hasOnlyLoginMenuChildren(*g.main, {g.stack, g.popups, g.hints, g.snapshots, g.menus, g.tooltips}) &&
+        hasOnlyLoginMenuChildren(*g.status, {g.holder}) && hasOnlyLoginMenuChildren(*g.holder, {g.menu}) &&
+        hasOnlyLoginMenuChildren(*g.world, {g.loginHolder, g.worldPlaceholder, g.debugView, g.floaters, g.toolbar}) &&
+        hasOnlyLoginMenuChildren(*g.loginHolder, {g.loginPanel}) && hasOnlyLoginMenuChildren(*g.worldPlaceholder, {}) &&
+        hasOnlyLoginMenuChildren(*g.debugView, {}) && hasOnlyLoginMenuChildren(*g.floaters, {}) &&
+        hasOnlyLoginMenuChildren(*g.toolbar, {}) &&
+        hasOnlyLoginMenuChildren(*g.popups, {}) && hasOnlyLoginMenuChildren(*g.hints, {}) &&
+        hasOnlyLoginMenuChildren(*g.snapshots, {}) && hasOnlyLoginMenuChildren(*g.menus, {}) &&
+        hasOnlyLoginMenuChildren(*g.tooltips, {});
+}
+
+bool disjointKnownLoginClips(const LLAppliedScissor& a, const LLAppliedScissor& b)
+{
+    if (a.mode != LLAppliedScissor::Mode::Enabled || b.mode != LLAppliedScissor::Mode::Enabled ||
+        a.box[2] <= 0 || a.box[3] <= 0 || b.box[2] <= 0 || b.box[3] <= 0) return false;
+    const auto end = [](const LLAppliedScissor& clip, std::size_t dim) {
+        return static_cast<S64>(clip.box[dim]) + clip.box[dim + 2u];
+    };
+    return end(a, 0u) <= b.box[0] || end(b, 0u) <= a.box[0] || end(a, 1u) <= b.box[1] || end(b, 1u) <= a.box[1];
+}
+
+LLAppliedScissor loginMenuPaintClip(const LLRect& bounds, const LLAppliedScissor& clip,
+    float originX, float originY, float scaleX, float scaleY)
+{
+    if (clip.mode != LLAppliedScissor::Mode::Enabled || clip.box[2] <= 0 || clip.box[3] <= 0 ||
+        scaleX <= 0.f || scaleY <= 0.f) return {};
+    const float left = (static_cast<F32>(bounds.mLeft) + originX) * scaleX;
+    const float right = (static_cast<F32>(bounds.mRight) + originX) * scaleX;
+    const float bottom = (static_cast<F32>(bounds.mBottom) + originY) * scaleY;
+    const float top = (static_cast<F32>(bounds.mTop) + originY) * scaleY;
+    if (!(left >= -.5f && right > left && right <= 32768.f &&
+          bottom >= -.5f && top > bottom && top <= 32768.f)) return {};
+    const auto edge = [](F32 v) { return static_cast<S64>(std::ceil(v - .5f)); };
+    const S64 x0 = std::max<S64>(edge(left), clip.box[0]);
+    const S64 y0 = std::max<S64>(edge(bottom), clip.box[1]);
+    const S64 x1 = std::min<S64>(edge(right), static_cast<S64>(clip.box[0]) + clip.box[2]);
+    const S64 y1 = std::min<S64>(edge(top), static_cast<S64>(clip.box[1]) + clip.box[3]);
+    if (x0 >= x1 || y0 >= y1) return {};
+    return {LLAppliedScissor::Mode::Enabled, {static_cast<S32>(x0), static_cast<S32>(y0),
+        static_cast<S32>(x1 - x0), static_cast<S32>(y1 - y0)}};
+}
+
+struct LoginMenuPaintObservation
+{
+    const LoginMenuPaintGraph& graph;
+    LLAppliedScissor menuClip, worldClip;
+    LLRect menuRect;
+    bool sawMenu = false, sawWorld = false, blocked = false;
+
+    static void visit(void* opaque, const LLView* parent, const LLView& child) noexcept
+    {
+        auto& state = *static_cast<LoginMenuPaintObservation*>(opaque);
+        const auto& g = state.graph;
+        if (parent == g.holder && &child == g.menu)
+        {
+            state.blocked |= state.sawMenu;
+            state.sawMenu = true;
+            const auto origin = gGL.getUITranslation();
+            const auto scale = gGL.getUIScale();
+            state.menuRect = child.calcScreenRect();
+            state.menuClip = loginMenuPaintClip(child.getLocalRect(), LLGLState::getAppliedScissor(),
+                origin.mV[VX], origin.mV[VY], scale.mV[VX], scale.mV[VY]);
+        }
+        else if (parent == g.stack && &child == g.world)
+        {
+            state.blocked |= state.sawWorld;
+            state.sawWorld = true;
+            state.worldClip = LLGLState::getAppliedScissor();
+        }
+        else if (parent == g.root)
+        {
+            state.blocked |= &child != g.main && (&child != g.console || state.sawMenu);
+        }
+        else if (parent == g.main)
+        {
+            state.blocked |= &child != g.stack && &child != g.popups && &child != g.hints &&
+                &child != g.snapshots && &child != g.menus && &child != g.tooltips;
+        }
+        else if (parent == g.stack || parent == g.status)
+        {
+            state.blocked |= (parent == g.stack ? &child != g.status : &child != g.holder);
+        }
+        else if (parent == g.world)
+        {
+            state.blocked |= &child != g.loginHolder && &child != g.worldPlaceholder &&
+                &child != g.debugView && &child != g.floaters && &child != g.toolbar;
+        }
+        else if (parent == g.loginHolder)
+        {
+            state.blocked |= &child != g.loginPanel;
+        }
+        else if (!parent || parent == g.holder || parent == g.popups || parent == g.hints ||
+                 parent == g.snapshots || parent == g.menus || parent == g.tooltips || parent == g.worldPlaceholder ||
+                 parent == g.debugView || parent == g.floaters || parent == g.toolbar)
+        {
+            state.blocked = true;
+        }
+    }
+
+    bool canPaintLate(const LoginMenuPaintGraph& current, const LLView* top, bool tooltip, bool decorations) const
+    {
+        return sawMenu && sawWorld && !blocked && graph == current && current.menu && menuRect == current.menu->calcScreenRect() &&
+            disjointKnownLoginClips(menuClip, worldClip) && loginMenuGraphQuiet(current, top, tooltip, decorations);
+    }
+};
+
+struct StartupMenuAtlasCache
+{
+    const LLFontGL* font = nullptr;
+    S32 generation = -1;
+    std::array<LLPointer<LLImageRaw>, firedodo_d3d12_debug_text::kMaxAtlasPages> sources;
+    std::shared_ptr<const firedodo_d3d12_debug_text::AtlasPages> pages;
+
+    auto get(const LLMenuBarCachedPaint& paint)
+    {
+        using namespace firedodo_d3d12_debug_text;
+        using Pages = std::shared_ptr<const AtlasPages>;
+        if (!paint.font) return Pages{};
+        std::array<const LLImageRaw*, kMaxAtlasPages> raw{};
+        std::size_t count = 0u;
+        for (const auto& batch : paint.glyphs.batches)
+        {
+            const auto end = raw.begin() + count;
+            if (std::find(raw.begin(), end, batch.atlas) != end) continue;
+            if (!batch.atlas || count == raw.size()) return Pages{};
+            raw[count++] = batch.atlas;
+        }
+        const S32 currentGeneration = paint.font->getCacheGeneration();
+        if (pages && font == paint.font && generation == currentGeneration &&
+            std::equal(raw.begin(), raw.end(), sources.begin(),
+                [](const auto* a, const auto& b) { return a == b.get(); })) return pages;
+
+        AtlasPages fresh;
+        if (count)
+        {
+            static U64 revision = 0u;
+            if (revision == UINT64_MAX) return Pages{};
+            auto copied = snapshotAtlasPages(paint.glyphs, ++revision);
+            if (!copied || copied->size() != count) return Pages{};
+            fresh = std::move(*copied);
+        }
+        auto newPages = std::make_shared<const AtlasPages>(std::move(fresh));
+        for (std::size_t i = 0u; i < raw.size(); ++i) sources[i] = const_cast<LLImageRaw*>(raw[i]);
+        font = paint.font;
+        generation = currentGeneration;
+        pages = std::move(newPages);
+        return pages;
+    }
+};
+
+struct StartupMenuPresentation
+{
+    const void* owner = nullptr;
+    bool hold = false;
+    bool legacyNext = false;
+};
+
+static StartupMenuPresentation sStartupMenuPresentation;
+static StartupMenuAtlasCache sStartupMenuAtlas;
+
+struct StartupMenuOffer
+{
+    const LoginMenuPaintGraph& graph;
+    const LoginMenuPaintObservation& observed;
+    U32 width, height;
+    std::optional<firedodo_login_menu_trial::MenuPacket> packet;
+    LLVector3 origin, scale;
+    LLCoordGL fontOrigin;
+    const char* offerStage = "not-called";
+    F32 paintRight = 0.f, paintTop = 0.f;
+
+    static bool offer(void* opaque, const LLMenuBarCachedPaint& paint) noexcept
+    {
+        using namespace firedodo_login_menu_trial;
+        auto& state = *static_cast<StartupMenuOffer*>(opaque);
+        const auto& box = state.observed.menuClip.box;
+        const auto origin = gGL.getUITranslation();
+        const auto scale = gGL.getUIScale();
+        state.paintRight = (static_cast<F32>(paint.bounds.mRight) + origin.mV[VX]) * scale.mV[VX];
+        state.paintTop = (static_cast<F32>(paint.bounds.mTop) + origin.mV[VY]) * scale.mV[VY];
+        state.offerStage = "view-or-clip";
+        if (state.packet || !state.observed.sawMenu || state.observed.blocked ||
+            state.observed.menuClip.mode != LLAppliedScissor::Mode::Enabled ||
+            box[2] <= 0 || box[3] <= 0 ||
+            !loginMenuGraphQuiet(state.graph, gFocusMgr.getTopCtrl(), LLToolTipMgr::instance().toolTipVisible(), LLView::sDebugRects))
+            return false;
+
+        // GL implicitly clips the scissor to the framebuffer. The scaled UI can
+        // round one logical edge outside it, especially at odd physical heights.
+        const S64 left = std::max<S64>(0, box[0]);
+        const S64 bottom = std::max<S64>(0, box[1]);
+        const S64 right = std::min<S64>(state.width, static_cast<S64>(box[0]) + box[2]);
+        const S64 top = std::min<S64>(state.height, static_cast<S64>(box[1]) + box[3]);
+        if (left >= right || bottom >= top) return false;
+        const PixelRect clip{static_cast<S32>(left), static_cast<S32>(state.height - top),
+            static_cast<S32>(right), static_cast<S32>(state.height - bottom)};
+        try
+        {
+            state.offerStage = "atlas";
+            auto pages = sStartupMenuAtlas.get(paint);
+            if (!pages) return false;
+            state.offerStage = "packet";
+            state.origin = gGL.getUITranslation();
+            state.scale = gGL.getUIScale();
+            state.fontOrigin = LLFontGL::sCurOrigin;
+            // Target identity is validated by the renderer's COM resource lease.
+            const MenuFrameKey key{state.graph.menu, static_cast<U64>(LLFrameTimer::getFrameCount()) + 1u,
+                state.width, state.height};
+            state.packet = makeMenuPacket(paint, key, clip,
+                {state.origin.mV[VX], state.origin.mV[VY], state.scale.mV[VX], state.scale.mV[VY]}, std::move(pages));
+            if (state.packet) state.offerStage = "ready";
+            return state.packet.has_value();
+        }
+        catch (const std::bad_alloc&)
+        {
+            state.offerStage = "allocation";
+            return false;
+        }
+    }
+
+    bool restoreLegacy() const
+    {
+        if (!graph.menu || graph.menu->hasPendingPaintLayout() || LLRenderTarget::sCurFBO != 0u ||
+            LLGLState::getAppliedScissor().mode != LLAppliedScissor::Mode::Disabled || LLFontGL::sCurDepth != 0.f)
+            return false;
+        const auto at = gGL.getUITranslation();
+        const auto currentScale = gGL.getUIScale();
+        const F32 x = origin.mV[VX] - at.mV[VX];
+        const F32 y = origin.mV[VY] - at.mV[VY];
+        if (currentScale.mV[VX] != scale.mV[VX] || currentScale.mV[VY] != scale.mV[VY] ||
+            std::floor(x) != x || std::floor(y) != y ||
+            static_cast<F32>(LLFontGL::sCurOrigin.mX) + x != static_cast<F32>(fontOrigin.mX) ||
+            static_cast<F32>(LLFontGL::sCurOrigin.mY) + y != static_cast<F32>(fontOrigin.mY)) return false;
+
+        LLScreenClipRect menuClip(observed.menuRect);
+        const auto& box = observed.menuClip.box;
+        llSetTrackedGLScissor(box[0], box[1], box[2], box[3]);
+        LLUI::pushMatrix();
+        LLUI::translate(x, y);
+        graph.menu->LLMenuGL::draw(); // Paint only. The original call already handled interaction.
+        gGL.flush();
+        LLUI::popMatrix();
+        return true;
+    }
+};
+}
+
+bool firedodo_d3d12_startup_menu_view::holdBeforePresent() noexcept
+{
+    return std::exchange(sStartupMenuPresentation.hold, false);
+}
+
+bool firedodo_d3d12_startup_menu_view::holdAfterPresentAttempt(bool directTargetRecorded) noexcept
+{
+    const void* owner = std::exchange(sStartupMenuPresentation.owner, nullptr);
+    if (!owner) return false;
+    const bool submitted = firedodo_d3d12_startup_menu::finishSubmission(owner);
+    if (directTargetRecorded && submitted) return false;
+    sStartupMenuPresentation.legacyNext = true;
+    return true;
+}
+#endif
 
 void LLViewerWindow::draw()
 {
+    llrt_telemetry::Scope viewerCPU(llrt_telemetry::Stage::UIViewerDraw);
+    llrt_telemetry::Scope beforeRootCPU(llrt_telemetry::Stage::UIViewerBeforeRoot);
 
 //#if LL_DEBUG
     LLView::sIsDrawing = true;
@@ -3141,7 +3897,63 @@ void LLViewerWindow::draw()
 
         // Draw all nested UI views.
         // No translation needed, this view is glued to 0,0
-        mRootView->draw();
+#if LL_WINDOWS
+        static const bool observeLoginMenu = [] {
+            const char* value = std::getenv("FIREDODO_D3D12_LOGIN_MENU_COLLECT");
+            return value && value[0] == '1' && value[1] == '\0';
+        }();
+        const auto collectLoginMenuGraph = [&]() -> LoginMenuPaintGraph {
+            if (!mRootView || !mMainView) return {};
+            const auto exact = []<class T>(LLView* view) -> T* {
+                return view && typeid(*view) == typeid(T) ? static_cast<T*>(view) : nullptr;
+            };
+            auto* stack = exact.template operator()<LLLayoutStack>(mMainView->findChildView("menu_stack", false));
+            auto* status = exact.template operator()<LLLayoutPanel>(mStatusBarContainer);
+            auto* world = stack ? exact.template operator()<LLLayoutPanel>(stack->findChildView("world_panel", false)) : nullptr;
+            auto* holder = status ? exact.template operator()<LLView>(status->findChildView("menu_bar_holder", false)) : nullptr;
+            auto* loginHolder = exact.template operator()<LLPanel>(mLoginPanelHolder.get());
+            auto* loginPanel = loginHolder ? exact.template operator()<FSPanelLogin>(loginHolder->findChildView("panel_login", false)) : nullptr;
+            return {mRootView, mMainView, gConsole, stack, status, world, holder, gLoginMenuBarView,
+                loginHolder, loginPanel, exact.template operator()<LLView>(mWorldViewPlaceholder.get()), gDebugView, gFloaterView,
+                world ? exact.template operator()<LLPanel>(world->findChildView("toolbar_view_holder", false)) : nullptr, mPopupView,
+                exact.template operator()<LLView>(mHintHolder.get()),
+                exact.template operator()<LLPanel>(mMainView->findChildView("snapshot_floater_view_holder", false)),
+                gMenuHolder, gToolTipView, mProgressView, mProgressViewMini,
+                mMainView->findChildView("navigation_bar", false), gMenuBarView};
+        };
+        extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+        const bool zeroGlUi = firedodoIsNativeD3D12ZeroGlModeActive();
+        const bool startupDraw = !zeroGlUi && firedodo_d3d12_startup_ui::isPresentDraw();
+        if (startupDraw && sStartupMenuPresentation.owner)
+            (void)firedodo_d3d12_startup_menu_view::holdAfterPresentAttempt(false);
+        const bool forceLegacyMenu = startupDraw && std::exchange(sStartupMenuPresentation.legacyNext, false);
+        const bool nativeMenu = !zeroGlUi && startupDraw && !forceLegacyMenu && firedodo_d3d12_startup_menu::enabled();
+        if (!startupDraw && sStartupMenuAtlas.pages) sStartupMenuAtlas = {};
+        const bool observe = !zeroGlUi && (observeLoginMenu || nativeMenu) && startupDraw && !gSnapshot && !gCubeSnapshot &&
+            !gDisconnected && LLStartUp::getStartupState() == STATE_LOGIN_WAIT &&
+            firedodoIsNativeD3D12FullCutoverActive() && LLRenderTarget::sCurFBO == 0u && zoom_factor == 1.f;
+        const auto loginMenuGraph = observe ? collectLoginMenuGraph() : LoginMenuPaintGraph{};
+        LoginMenuPaintObservation loginMenuObservation{loginMenuGraph, {}, {}, {}};
+        std::optional<LLView::ScopedDrawObservation> loginMenuObserver;
+        if (observe && loginMenuGraph.root && loginMenuGraph.menu)
+            loginMenuObserver.emplace(&loginMenuObservation, &LoginMenuPaintObservation::visit);
+        std::optional<StartupMenuOffer> menuOffer;
+        std::optional<LLMenuBarGL::ScopedCachedPaintOffer> menuCapture;
+        const bool menuViewportMatch = nativeMenu && loginMenuObserver && gGLViewport[0] == 0 && gGLViewport[1] == 0 &&
+            gGLViewport[2] == getWindowWidthRaw() && gGLViewport[3] == getWindowHeightRaw();
+        if (menuViewportMatch && !(gShowOverlayTitle && !mOverlayTitle.empty()))
+        {
+            menuOffer.emplace(StartupMenuOffer{loginMenuGraph, loginMenuObservation, static_cast<U32>(getWindowWidthRaw()),
+                static_cast<U32>(getWindowHeightRaw()), {}, {}, {}, {}});
+            menuCapture.emplace(loginMenuGraph.menu, &*menuOffer, &StartupMenuOffer::offer);
+        }
+#endif
+        beforeRootCPU.finish();
+        {
+            llrt_telemetry::Scope rootCPU(llrt_telemetry::Stage::UIRootDraw);
+            mRootView->draw();
+        }
+        llrt_telemetry::Scope afterRootCPU(llrt_telemetry::Stage::UIViewerAfterRoot);
 
         if (LLView::sDebugRects)
         {
@@ -3158,6 +3970,7 @@ void LLViewerWindow::draw()
             gGL.matrixMode(LLRender::MM_MODELVIEW);
             LLUI::pushMatrix();
             LLUI::translate( (F32) screen_x, (F32) screen_y);
+            LLView::noteActualDraw(nullptr, *top_ctrl);
             top_ctrl->draw();
             LLUI::popMatrix();
         }
@@ -3175,6 +3988,67 @@ void LLViewerWindow::draw()
                 LLFontGL::HCENTER, LLFontGL::TOP);
         }
 
+#if LL_WINDOWS
+        if (loginMenuObserver)
+        {
+            const bool eligible = loginMenuObservation.canPaintLate(collectLoginMenuGraph(), gFocusMgr.getTopCtrl(),
+                LLToolTipMgr::instance().toolTipVisible(), LLView::sDebugRects || (gShowOverlayTitle && !mOverlayTitle.empty()));
+            loginMenuObserver.reset();
+            menuCapture.reset();
+            const char* claimStage = "no-packet";
+            if (menuOffer && menuOffer->packet)
+            {
+                const auto& packet = *menuOffer->packet;
+                const bool sameFrame = eligible && packet.key.frame == static_cast<U64>(LLFrameTimer::getFrameCount()) + 1u &&
+                    packet.key.width == static_cast<U32>(getWindowWidthRaw()) && packet.key.height == static_cast<U32>(getWindowHeightRaw());
+                if (sameFrame && firedodo_d3d12_startup_menu::claimLateDraw(loginMenuGraph.menu, packet.clip,
+                        packet.key.width, packet.key.height, *packet.pages, packet.vertices, packet.runs))
+                {
+                    claimStage = "claimed";
+                    sStartupMenuPresentation.owner = loginMenuGraph.menu;
+                }
+                else if (sameFrame && menuOffer->restoreLegacy())
+                {
+                    claimStage = "restored";
+                    LL_INFOS_ONCE("Firedodo") << "D3D12StartupMenu earlyLegacyRestore=1" << LL_ENDL;
+                }
+                else
+                {
+                    claimStage = sameFrame ? "claim-hold" : "stale-hold";
+                    sStartupMenuPresentation.hold = true;
+                    sStartupMenuPresentation.legacyNext = true;
+                }
+            }
+            if (nativeMenu)
+            {
+                static U64 trialFrames = 0u, matchingViewport = 0u, armed = 0u, packets = 0u, claims = 0u;
+                ++trialFrames;
+                matchingViewport += menuViewportMatch;
+                armed += menuOffer.has_value();
+                packets += menuOffer && menuOffer->packet.has_value();
+                claims += sStartupMenuPresentation.owner != nullptr;
+                if (trialFrames == 1u || trialFrames % 300u == 0u)
+                {
+                    const auto& box = loginMenuObservation.menuClip.box;
+                    LL_INFOS("Firedodo") << "D3D12StartupMenuOffer attempts=" << trialFrames << " viewport=" << matchingViewport
+                        << " armed=" << armed << " packets=" << packets << " claims=" << claims
+                        << " lastOffer=" << (menuOffer ? menuOffer->offerStage : "not-armed")
+                        << " lastClaim=" << claimStage << " window=" << getWindowWidthRaw() << ',' << getWindowHeightRaw()
+                        << " viewportBox=" << gGLViewport[0] << ',' << gGLViewport[1] << ',' << gGLViewport[2] << ',' << gGLViewport[3]
+                        << " clip=" << box[0] << ',' << box[1] << ',' << box[2] << ',' << box[3]
+                        << " paintEnd=" << (menuOffer ? menuOffer->paintRight : 0.f) << ','
+                        << (menuOffer ? menuOffer->paintTop : 0.f) << LL_ENDL;
+                }
+            }
+            static U64 observedFrames = 0u, eligibleFrames = 0u;
+            ++observedFrames;
+            if (eligible) ++eligibleFrames;
+            if (observedFrames == 1u || observedFrames % 300u == 0u)
+                LL_INFOS("Firedodo") << "D3D12LoginMenuCollector observed=" << observedFrames << " eligible=" << eligibleFrames
+                    << " dispatchBlocked=" << loginMenuObservation.blocked << " menuSeen=" << loginMenuObservation.sawMenu
+                    << " worldSeen=" << loginMenuObservation.sawWorld << LL_ENDL;
+        }
+#endif
         LLUI::setScaleFactor(old_scale_factor);
     }
     LLUI::popMatrix();
@@ -4506,6 +5380,15 @@ void LLViewerWindow::updateWorldViewRect(bool use_full_window)
         new_world_rect.mRight = ll_round((F32)new_world_rect.mRight * mDisplayScale.mV[VX]);
         new_world_rect.mBottom = ll_round((F32)new_world_rect.mBottom * mDisplayScale.mV[VY]);
         new_world_rect.mTop = ll_round((F32)new_world_rect.mTop * mDisplayScale.mV[VY]);
+        if (mWindowRectRaw.getWidth() > 0 && mWindowRectRaw.getHeight() > 0)
+        {
+            new_world_rect.mLeft = llmax(new_world_rect.mLeft, mWindowRectRaw.mLeft);
+            new_world_rect.mBottom = llmax(new_world_rect.mBottom, mWindowRectRaw.mBottom);
+            new_world_rect.mRight = llmin(new_world_rect.mRight, mWindowRectRaw.mRight);
+            new_world_rect.mTop = llmin(new_world_rect.mTop, mWindowRectRaw.mTop);
+            new_world_rect.mRight = llmax(new_world_rect.mRight, new_world_rect.mLeft + 1);
+            new_world_rect.mTop = llmax(new_world_rect.mTop, new_world_rect.mBottom + 1);
+        }
     }
 
     if (mWorldViewRectRaw != new_world_rect)
@@ -4561,12 +5444,36 @@ void LLViewerWindow::saveLastMouse(const LLCoordGL &point)
 const float offset_units = 3.0;
 const float offset_factor = -3.0;
 
+extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+extern void firedodoSetNativeUiTrackedPolygonWireframe(bool wireframe) noexcept;
+extern void firedodoSetNativeUiTrackedCullFace(U32 glCullFaceEnum) noexcept;
+
+namespace
+{
+inline void set_physics_wireframe(bool wireframe) noexcept
+{
+    firedodoSetNativeUiTrackedPolygonWireframe(wireframe);
+}
+
+inline void set_physics_polygon_offset(F32 factor, F32 units) noexcept
+{
+    (void)factor;
+    (void)units;
+}
+
+inline void set_selection_cull_face(U32 gl_cull_face_enum) noexcept
+{
+    firedodoSetNativeUiTrackedCullFace(gl_cull_face_enum);
+}
+} // namespace
+
 // decorator for renderMeshBaseHull from llspatialpartition. but with our own offsets to avoid glitching.
 void renderMeshBaseHullPhysics(LLVOVolume* volume, U32 data_mask, LLColor4& color, LLColor4& line_color)
 {
             LLGLEnable offset(GL_POLYGON_OFFSET_FILL);
-            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
-            glPolygonOffset(offset_factor, offset_units);
+            set_physics_wireframe(false);
+            set_physics_polygon_offset(offset_factor, offset_units);
             gGL.diffuseColor4fv(color.mV);
             renderMeshBaseHullWithOutline(volume, data_mask, color, line_color);
 }
@@ -4575,8 +5482,8 @@ void renderMeshBaseHullPhysics(LLVOVolume* volume, U32 data_mask, LLColor4& colo
 void renderHullPhysics(LLModel::PhysicsMesh& mesh, const LLColor4& color, const LLColor4& line_color)
 {
     LLGLEnable offset(GL_POLYGON_OFFSET_FILL);
-    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
-    glPolygonOffset(offset_factor, offset_units);
+    set_physics_wireframe(false);
+    set_physics_polygon_offset(offset_factor, offset_units);
     render_hull_with_outline(mesh, color, line_color);
 }
 
@@ -4605,16 +5512,16 @@ void renderMeshPhysicsTriangles(const LLColor4& color, const LLColor4& line_colo
         {
             {
                 LLGLEnable offset(GL_POLYGON_OFFSET_FILL);
-                glPolygonOffset(offset_factor, offset_units);
+                set_physics_polygon_offset(offset_factor, offset_units);
                 gGL.diffuseColor4fv(color.mV);
                 //decomp has physics mesh, render that mesh
-                glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+                set_physics_wireframe(false);
                 LLVertexBuffer::drawArrays(LLRender::TRIANGLES, decomp->mPhysicsShapeMesh.mPositions);
             }
             {
                 LLGLEnable offset(GL_POLYGON_OFFSET_LINE);
-                glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
-                glPolygonOffset(offset_factor, offset_units);
+                set_physics_wireframe(true);
+                set_physics_polygon_offset(offset_factor, offset_units);
                 gGL.diffuseColor4fv(line_color.mV);
                 LLVertexBuffer::drawArrays(LLRender::TRIANGLES, decomp->mPhysicsShapeMesh.mPositions);
             }
@@ -4623,11 +5530,11 @@ void renderMeshPhysicsTriangles(const LLColor4& color, const LLColor4& line_colo
         {
             gGL.flush();
             {
-                glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+                set_physics_wireframe(false);
                 gGL.diffuseColor4fv(color.mV);
                 //decomp has physics mesh, render that mesh
                 LLVertexBuffer::drawArrays(LLRender::TRIANGLES, decomp->mPhysicsShapeMesh.mPositions);
-                glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+                set_physics_wireframe(true);
                 gGL.diffuseColor4fv(line_color.mV);
                 LLVertexBuffer::drawArrays(LLRender::TRIANGLES, decomp->mPhysicsShapeMesh.mPositions);
             }
@@ -4641,16 +5548,16 @@ void renderMeshPhysicsTriangles(const LLColor4& color, const LLColor4& line_colo
         {
             gGL.diffuseColor4fv(color.mV);
             LLGLEnable offset(GL_POLYGON_OFFSET_FILL);
-            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
-            glPolygonOffset(offset_factor, offset_units);
+            set_physics_wireframe(false);
+            set_physics_polygon_offset(offset_factor, offset_units);
             gGL.setLineWidth(1.f); // <FS> Line width OGL core profile fix by Rye Mutt
             LLVertexBuffer::drawArrays(LLRender::TRIANGLES, decomp->mPhysicsShapeMesh.mPositions);
         }
         {
             gGL.diffuseColor4fv(line_color.mV);
             LLGLEnable offset(GL_POLYGON_OFFSET_LINE);
-            glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
-            glPolygonOffset(offset_factor, offset_units);
+            set_physics_wireframe(true);
+            set_physics_polygon_offset(offset_factor, offset_units);
             gGL.setLineWidth(3.f); // <FS> Line width OGL core profile fix by Rye Mutt
             LLVertexBuffer::drawArrays(LLRender::TRIANGLES, decomp->mPhysicsShapeMesh.mPositions);
         }
@@ -4659,11 +5566,11 @@ void renderMeshPhysicsTriangles(const LLColor4& color, const LLColor4& line_colo
     {
         gGL.flush();
         {
-            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+            set_physics_wireframe(false);
             gGL.diffuseColor4fv(color.mV);
             //decomp has physics mesh, render that mesh
             LLVertexBuffer::drawArrays(LLRender::TRIANGLES, decomp->mPhysicsShapeMesh.mPositions);
-            glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+            set_physics_wireframe(true);
             gGL.diffuseColor4fv(line_color.mV);
             gGL.setLineWidth(3.f); // <FS> Line width OGL core profile fix by Rye Mutt
             LLVertexBuffer::drawArrays(LLRender::TRIANGLES, decomp->mPhysicsShapeMesh.mPositions);
@@ -4671,7 +5578,7 @@ void renderMeshPhysicsTriangles(const LLColor4& color, const LLColor4& line_colo
     }
 
     gGL.setLineWidth(1.f); // <FS> Line width OGL core profile fix by Rye Mutt
-    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    set_physics_wireframe(false);
     gGL.popMatrix();
 
     //restore the previous shader
@@ -4787,7 +5694,7 @@ void renderNonMeshHullPhysics(LLVOVolume* vovolume, LLVolume* volume, LLColor4 c
         //render hull
         // TODO: (BEQ) Find out why is this not a call to render_hull? it probably could be if the data is in the right form
 
-        glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+        set_physics_wireframe(true);
 
         gGL.diffuseColor4fv(line_color.mV);
         LLVertexBuffer::unbind();
@@ -4797,7 +5704,7 @@ void renderNonMeshHullPhysics(LLVOVolume* vovolume, LLVolume* volume, LLColor4 c
         LLVertexBuffer::drawElements(LLRender::TRIANGLES, phys_volume->mHullPoints, NULL, phys_volume->mNumHullIndices, phys_volume->mHullIndices);
 
         gGL.diffuseColor4fv(color.mV);
-        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+        set_physics_wireframe(false);
         LLVertexBuffer::drawElements(LLRender::TRIANGLES, phys_volume->mHullPoints, NULL, phys_volume->mNumHullIndices, phys_volume->mHullIndices);
     }
     else
@@ -4981,8 +5888,8 @@ void renderOnePhysicsShape(LLViewerObject* objectp)
     else if (physicsShapeType == LLPhysicsShapeBuilderUtil::PhysicsShapeSpecification::BOX)
     {
         LLGLEnable offset(GL_POLYGON_OFFSET_FILL);
-        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
-        glPolygonOffset(offset_factor, offset_units);
+        set_physics_wireframe(false);
+        set_physics_polygon_offset(offset_factor, offset_units);
         LLVector3 center = physics_spec.getCenter();
         LLVector3 scale = physics_spec.getScale();
         LLVector3 vscale = vovolume->getScale()*2.f;
@@ -4994,8 +5901,8 @@ void renderOnePhysicsShape(LLViewerObject* objectp)
     else if (physicsShapeType == LLPhysicsShapeBuilderUtil::PhysicsShapeSpecification::SPHERE)
     {
         LLGLEnable offset(GL_POLYGON_OFFSET_FILL);
-        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
-        glPolygonOffset(offset_factor, offset_units);
+        set_physics_wireframe(false);
+        set_physics_polygon_offset(offset_factor, offset_units);
 
         LLVolumeParams volume_params;
         volume_params.setType(LL_PCODE_PROFILE_CIRCLE_HALF, LL_PCODE_PATH_CIRCLE);
@@ -5012,8 +5919,8 @@ void renderOnePhysicsShape(LLViewerObject* objectp)
     else if (physicsShapeType == LLPhysicsShapeBuilderUtil::PhysicsShapeSpecification::CYLINDER)
     {
         LLGLEnable offset(GL_POLYGON_OFFSET_FILL);
-        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
-        glPolygonOffset(offset_factor, offset_units);
+        set_physics_wireframe(false);
+        set_physics_polygon_offset(offset_factor, offset_units);
 
         LLVolumeParams volume_params;
         volume_params.setType(LL_PCODE_PROFILE_CIRCLE, LL_PCODE_PATH_LINE);
@@ -5036,11 +5943,11 @@ void renderOnePhysicsShape(LLViewerObject* objectp)
         LLVolume* phys_volume = LLPrimitive::sVolumeManager->refVolume(volume_params, detail);
 
         // TODO: (BEQ) We ought to be able to use a common draw call here too?
-        glPolygonOffset(offset_factor, offset_units);
+        set_physics_polygon_offset(offset_factor, offset_units);
 
         {
             LLGLEnable offset(GL_POLYGON_OFFSET_LINE);
-            glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+            set_physics_wireframe(true);
 
             gGL.diffuseColor4fv(line_color.mV);
             pushVerts(phys_volume); // draw the outlines
@@ -5048,7 +5955,7 @@ void renderOnePhysicsShape(LLViewerObject* objectp)
         {
             LLGLEnable offset(GL_POLYGON_OFFSET_FILL);
             gGL.diffuseColor4fv(color.mV);
-            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+            set_physics_wireframe(false);
             pushVerts(phys_volume); // draw the filled boxes
         }
         LLPrimitive::sVolumeManager->unrefVolume(phys_volume);
@@ -5078,11 +5985,11 @@ void renderOnePhysicsShape(LLViewerObject* objectp)
             //glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
             //glDrawElements(GL_TRIANGLES, phys_volume->mNumHullIndices, GL_UNSIGNED_SHORT, phys_volume->mHullIndices);
             gGL.diffuseColor4fv(line_color.mV);
-            glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+            set_physics_wireframe(true);
             LLVertexBuffer::drawElements(LLRender::TRIANGLES, phys_volume->mHullPoints, NULL, phys_volume->mNumHullIndices, phys_volume->mHullIndices);
 
             gGL.diffuseColor4fv(color.mV);
-            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+            set_physics_wireframe(false);
             LLVertexBuffer::drawElements(LLRender::TRIANGLES, phys_volume->mHullPoints, NULL, phys_volume->mNumHullIndices, phys_volume->mHullIndices);
             // </FS:Ansariel>
         }
@@ -5189,7 +6096,6 @@ void LLViewerWindow::renderSelections( bool for_gl_pick, bool pick_parcel_walls,
                     gDebugProgram.bind();
                 }
                 gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE); // no textures needed
-                glClearColor(0, 0, 0, 0); // bg black
                 gGL.setColorMask(true, true); // write color and alpha info
                 gGL.color4f(1.f, 1.f, 1.f, 0.5);
                 gGL.matrixMode(LLRender::MM_MODELVIEW);
@@ -5274,9 +6180,9 @@ void LLViewerWindow::renderSelections( bool for_gl_pick, bool pick_parcel_walls,
                         gSphere.render();
 
                         // Render Inside
-                        glCullFace(GL_FRONT);
+                        set_selection_cull_face(GL_FRONT);
                         gSphere.render();
-                        glCullFace(GL_BACK);
+                        set_selection_cull_face(GL_BACK);
 
                         gGL.popMatrix();
                     }
@@ -5506,6 +6412,12 @@ LLHUDIcon* LLViewerWindow::cursorIntersectIcon(S32 mouse_x, S32 mouse_y, F32 dep
     return LLHUDIcon::lineSegmentIntersectAll(start, end, intersection);
 }
 
+extern bool firedodoTryNativeD3D12PickObjectUuid(
+    S32 screenX,
+    S32 screenY,
+    LLUUID& outObjectUuid,
+    float& outNormalizedDepth) noexcept;
+
 LLViewerObject* LLViewerWindow::cursorIntersect(S32 mouse_x, S32 mouse_y, F32 depth,
                                                 LLViewerObject *this_object,
                                                 S32 this_face,
@@ -5617,7 +6529,48 @@ LLViewerObject* LLViewerWindow::cursorIntersect(S32 mouse_x, S32 mouse_y, F32 de
         {
             found = gPipeline.lineSegmentIntersectInWorld(mw_start, mw_end, pick_transparent, pick_rigged, pick_unselectable, pick_reflection_probe,
                                                           face_hit, gltf_node_hit, gltf_primitive_hit, intersection, uv, normal, tangent);
-            if (found && !pick_transparent)
+            if (!found && firedodoIsNativeD3D12FullCutoverActive())
+            {
+                LLUUID pickedUuid;
+                float pickedNormDepth = 1.0f;
+                if (firedodoTryNativeD3D12PickObjectUuid(x, y, pickedUuid, pickedNormDepth) && pickedUuid.notNull())
+                {
+                    LLViewerObject* cand = gObjectList.findObject(pickedUuid);
+                    if (cand &&
+                        !cand->isDead() &&
+                        !cand->isHUDAttachment() &&
+                        cand->mbCanSelect &&
+                        (pick_unselectable ||
+                         (cand->getClickAction() != CLICK_ACTION_IGNORE &&
+                          LLSelectMgr::getInstance()->canSelectObject(cand))) &&
+                        (pick_reflection_probe || !cand->isReflectionProbe()) &&
+                        (pick_rigged || !cand->isAvatar()) &&
+                        gAgent.getRegion() != nullptr &&
+                        cand->getRegion() == gAgent.getRegion())
+                    {
+                        static LLCachedControl<bool> sLimitSelectDistance(gSavedSettings, "LimitSelectDistance");
+                        static LLCachedControl<F32> sMaxSelectDistance(gSavedSettings, "MaxSelectDistance");
+                        bool withinSelectDist = true;
+                        if (sLimitSelectDistance() && !cand->isAvatar() && !cand->isAttachment())
+                        {
+                            const F64 maxDist = static_cast<F64>(llmax(0.0f, sMaxSelectDistance()));
+                            withinSelectDist =
+                                ((cand->getPositionGlobal() - gAgent.getPositionGlobal()).length() <= maxDist);
+                        }
+                        if (withinSelectDist)
+                        {
+                            found = cand;
+                            if (face_hit) *face_hit = 0;
+                            if (intersection)
+                            {
+                                const LLVector3 hitPos = mouse_world_start + mouse_direction_global * (depth * pickedNormDepth);
+                                intersection->load3(hitPos.mV);
+                            }
+                        }
+                    }
+                }
+            }
+            if (found && !pick_transparent && intersection)
             {
                 gDebugRaycastIntersection = *intersection;
             }
@@ -6077,12 +7030,47 @@ void LLViewerWindow::movieSize(S32 new_width, S32 new_height)
 
 }
 
-bool LLViewerWindow::saveSnapshot(const std::string& filepath, S32 image_width, S32 image_height, bool show_ui, bool show_hud, bool do_rebuild, bool show_balance, LLSnapshotModel::ESnapshotLayerType type, LLSnapshotModel::ESnapshotFormat format)
+// Only replace the cached login background after the complete fresh PNG is closed.
+static bool saveFreshNativeLogoutPng(const LLImageFormatted& image, const std::string& filepath)
+{
+    const std::string tempPath = filepath + "." + LLUUID::generateNewID().asString() + ".tmp";
+    LLAPRFile file;
+    if (file.open(tempPath, APR_FOPEN_CREATE | APR_FOPEN_EXCL | APR_FOPEN_WRITE | APR_FOPEN_BINARY) != APR_SUCCESS)
+    {
+        return false;
+    }
+
+    S32 expected = 0;
+    S32 written = 0;
+    {
+        const LLImageDataSharedLock lock(&image);
+        expected = image.getDataSize();
+        if (expected > 0)
+        {
+            written = file.write(image.getData(), expected);
+        }
+    }
+    const apr_status_t closeStatus = file.close();
+    if (expected > 0 && written == expected && closeStatus == APR_SUCCESS && LLFile::rename(tempPath, filepath) == 0)
+    {
+        return true;
+    }
+    LLAPRFile::remove(tempPath);
+    return false;
+}
+
+bool LLViewerWindow::saveSnapshot(const std::string& filepath, S32 image_width, S32 image_height, bool show_ui, bool show_hud, bool do_rebuild, bool show_balance, LLSnapshotModel::ESnapshotLayerType type, LLSnapshotModel::ESnapshotFormat format, bool fresh_native_world)
 {
     LL_INFOS() << "Saving snapshot to: " << filepath << LL_ENDL;
+    FiredodoSuppressSwapChainPresentScope suppressPresentScope(true);
 
     LLPointer<LLImageRaw> raw = new LLImageRaw;
-    bool success = rawSnapshot(raw, image_width, image_height, true, false, show_ui, show_hud, do_rebuild, show_balance);
+    bool success = fresh_native_world
+        ? (!show_ui && !show_hud && type == LLSnapshotModel::SNAPSHOT_TYPE_COLOR &&
+           format == LLSnapshotModel::SNAPSHOT_FORMAT_PNG &&
+           image_width == getWindowWidthRaw() && image_height == getWindowHeightRaw() &&
+           rawFreshNativeWorldSnapshot(raw, image_width, image_height, do_rebuild))
+        : rawSnapshot(raw, image_width, image_height, true, false, show_ui, show_hud, do_rebuild, false, show_balance, type);
 
     if (success)
     {
@@ -6104,7 +7092,9 @@ bool LLViewerWindow::saveSnapshot(const std::string& filepath, S32 image_width, 
         success = formated_image->encode(raw, 0.0f);
         if (success)
         {
-            success = formated_image->save(filepath);
+            success = fresh_native_world
+                ? saveFreshNativeLogoutPng(*formated_image, filepath)
+                : formated_image->save(filepath);
         }
         else
         {
@@ -6146,7 +7136,86 @@ void LLViewerWindow::resetSnapshotLoc() const
 
 bool LLViewerWindow::thumbnailSnapshot(LLImageRaw *raw, S32 preview_width, S32 preview_height, bool show_ui, bool show_hud, bool do_rebuild, bool no_post, LLSnapshotModel::ESnapshotLayerType type)
 {
+    FiredodoSuppressSwapChainPresentScope suppressPresentScope(true);
     return rawSnapshot(raw, preview_width, preview_height, false, false, show_ui, show_hud, do_rebuild, no_post, gSavedSettings.getBOOL("RenderBalanceInSnapshot"), type);
+}
+
+bool LLViewerWindow::rawFreshNativeWorldSnapshot(LLImageRaw* raw, S32 crop_width, S32 crop_height, bool rebuild)
+{
+#if LL_WINDOWS
+    FiredodoSuppressSwapChainPresentScope suppressPresentScope(true);
+    const S32 width = getWindowWidthRaw();
+    const S32 height = getWindowHeightRaw();
+    // Leave pending settings changes to the normal display path.
+    if (!raw || mResDirty || mStatesDirty || crop_width <= 0 || crop_height <= 0 || crop_width > width || crop_height > height ||
+        width > static_cast<S32>(MAX_SNAPSHOT_IMAGE_SIZE) || height > static_cast<S32>(MAX_SNAPSHOT_IMAGE_SIZE)) return false;
+
+    const U64 previousGeneration = firedodoNativeD3D12WorldSnapshotGeneration();
+    if (previousGeneration == 0u) return false;
+
+    LLImageDataLock lock(raw);
+    if (!raw->resize(static_cast<U16>(crop_width), static_cast<U16>(crop_height), 3) ||
+        raw->isBufferInvalid()) return false;
+
+    const LLRect savedRaw = mWorldViewRectRaw;
+    const LLRect savedScaled = mWorldViewRectScaled;
+    const bool savedResize = gResizeScreenTexture;
+    const bool savedSwap = gDisplaySwapBuffers;
+    const bool savedSnapshot = gSnapshot;
+    const bool savedNoPost = gSnapshotNoPost;
+    const bool savedHud = LLPipeline::sShowHUDAttachments;
+    const bool savedUi = gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI);
+    auto& camera = LLViewerCamera::instance();
+    const auto savedCameraId = LLViewerCamera::sCurCameraID;
+    const S32 savedHeight = camera.getViewHeightInPixels();
+    const F32 savedAspect = camera.getAspect();
+    const F32 savedNear = camera.getNear();
+    const F32 savedZoom = camera.getZoomFactor();
+    const S16 savedSubregion = camera.getZoomSubRegion();
+
+    mWorldViewRectRaw = getWindowRectRaw();
+    mWorldViewRectScaled = calcScaledRect(mWorldViewRectRaw, mDisplayScale);
+    const bool viewportChanged = savedRaw != mWorldViewRectRaw;
+    gResizeScreenTexture = savedResize || viewportChanged;
+    camera.setViewHeightInPixels(height);
+    camera.setAspect(static_cast<F32>(width) / static_cast<F32>(height));
+    gDisplaySwapBuffers = false;
+    gSnapshotNoPost = false;
+    gDepthDirty = true;
+    LLPipeline::sShowHUDAttachments = false;
+    if (savedUi) LLPipeline::toggleRenderDebugFeature(LLPipeline::RENDER_DEBUG_FEATURE_UI);
+
+    display(rebuild, 1.f, 0, true, true, true);
+    const bool captured = firedodoRenderFreshNativeD3D12WorldSnapshotRGB8(
+        previousGeneration, static_cast<U32>(width), static_cast<U32>(height),
+        static_cast<U32>((width - crop_width) / 2), static_cast<U32>((height - crop_height) / 2),
+        static_cast<U32>(crop_width), static_cast<U32>(crop_height), raw->getData());
+
+    mWorldViewRectRaw = savedRaw;
+    mWorldViewRectScaled = savedScaled;
+    gResizeScreenTexture = savedResize || viewportChanged;
+    gDisplaySwapBuffers = savedSwap;
+    gSnapshot = savedSnapshot;
+    gSnapshotNoPost = savedNoPost;
+    // The scene cull consumes the dirty flag during display.
+    gDepthDirty = true;
+    LLPipeline::sShowHUDAttachments = savedHud;
+    if (savedUi != gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI))
+        LLPipeline::toggleRenderDebugFeature(LLPipeline::RENDER_DEBUG_FEATURE_UI);
+    LLViewerCamera::sCurCameraID = savedCameraId;
+    camera.setViewHeightInPixels(savedHeight);
+    camera.setAspect(savedAspect);
+    camera.setNear(savedNear);
+    camera.setZoomParameters(savedZoom, savedSubregion);
+    if (rebuild) gPipeline.resetDrawOrders();
+    return captured;
+#else
+    (void)raw;
+    (void)crop_width;
+    (void)crop_height;
+    (void)rebuild;
+    return false;
+#endif
 }
 
 // Saves the image from the screen to a raw image
@@ -6160,6 +7229,8 @@ bool LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
         return false;
     }
 
+    FiredodoSuppressSwapChainPresentScope suppressPresentScope(true);
+
     //check if there is enough memory for the snapshot image
     if(image_width * image_height > (1 << 22)) //if snapshot image is larger than 2K by 2K
     {
@@ -6170,11 +7241,59 @@ bool LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
         }
     }
 
+#if LL_WINDOWS
+    const S32 native_window_width = getWindowWidthRaw();
+    const S32 native_window_height = getWindowHeightRaw();
+    if (!is_texture && !show_ui && !show_hud && !no_post &&
+        type == LLSnapshotModel::SNAPSHOT_TYPE_COLOR && image_width > 0 && image_height > 0 &&
+        image_width <= native_window_width && image_height <= native_window_height &&
+        image_width <= max_size && image_height <= max_size &&
+        native_window_width <= static_cast<S32>(MAX_SNAPSHOT_IMAGE_SIZE) &&
+        native_window_height <= static_cast<S32>(MAX_SNAPSHOT_IMAGE_SIZE) &&
+        firedodoIsNativeD3D12FullCutoverActive() && !FiredodoRenderBridge::getInstance().isHDRActive())
+    {
+        if (keep_window_aspect && image_width == native_window_width && image_height == native_window_height)
+        {
+            return rawFreshNativeWorldSnapshot(raw, image_width, image_height, do_rebuild);
+        }
+        if (!mResDirty && !mStatesDirty && !gWindowResized && !gDisconnected &&
+            !gCubeSnapshot && LLPipeline::sRenderDeferred)
+        {
+            S32 crop_width = native_window_width;
+            S32 crop_height = native_window_height;
+            if (!keep_window_aspect)
+            {
+                // Match the single-tile crop in the existing snapshot path.
+                const F32 ratio = llmin(static_cast<F32>(native_window_width) / image_width,
+                                        static_cast<F32>(native_window_height) / image_height);
+                crop_width = static_cast<S32>(ratio * image_width);
+                crop_height = static_cast<S32>(ratio * image_height);
+            }
+            if (crop_width > 0 && crop_height > 0 && crop_width <= max_size && crop_height <= max_size &&
+                crop_width <= native_window_width && crop_height <= native_window_height)
+            {
+                // Read only the newly harvested world and do not fall back to GL pixels on failure.
+                if (!rawFreshNativeWorldSnapshot(raw, crop_width, crop_height, do_rebuild)) return false;
+
+                // Match the existing RGB row padding and scaling threshold for BMP callers.
+                const S32 padded_width = image_width + (image_width * 3) % 4;
+                const bool resample = llabs(padded_width - crop_width) > 4 || llabs(image_height - crop_height) > 4;
+                return (padded_width == crop_width && image_height == crop_height) ||
+                    raw->scale(padded_width, image_height, resample);
+            }
+        }
+    }
+#endif
+
     // PRE SNAPSHOT
+    const bool saved_swap_buffers = gDisplaySwapBuffers;
+    const bool saved_snapshot = gSnapshot;
+    const F32 saved_zoom_factor = LLViewerCamera::instanceExists() ? LLViewerCamera::instance().getZoomFactor() : 1.f;
+    const S16 saved_zoom_subregion = LLViewerCamera::instanceExists() ? LLViewerCamera::instance().getZoomSubRegion() : 0;
     gSnapshotNoPost = no_post;
     gDisplaySwapBuffers = false;
+    gSnapshot = true;
 
-    glClear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT); // stencil buffer is deprecated | GL_STENCIL_BUFFER_BIT);
     setCursor(UI_CURSOR_WAIT);
 
     // Hide all the UI widgets first and draw a frame
@@ -6215,55 +7334,14 @@ bool LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
         setBalanceVisible(show_balance);
     }
 
-    S32 original_width = 0;
-    S32 original_height = 0;
-    bool reset_deferred = false;
-
-    LLRenderTarget scratch_space;
-
     F32 scale_factor = 1.0f ;
     if (!keep_window_aspect || (image_width > window_width) || (image_height > window_height))
     {
-        if ((image_width <= gGLManager.mGLMaxTextureSize && image_height <= gGLManager.mGLMaxTextureSize) &&
-            (image_width > window_width || image_height > window_height) && LLPipeline::sRenderDeferred && !show_ui)
-        {
-            // <FS:Ansariel> FIRE-15667: 24bit depth maps
-            //U32 color_fmt = type == LLSnapshotModel::SNAPSHOT_TYPE_DEPTH ? GL_DEPTH_COMPONENT : GL_RGBA;
-            U32 color_fmt = (type == LLSnapshotModel::SNAPSHOT_TYPE_DEPTH || type == LLSnapshotModel::SNAPSHOT_TYPE_DEPTH24) ? GL_DEPTH_COMPONENT : GL_RGBA;
-            // </FS:Ansariel>
-            if (scratch_space.allocate(image_width, image_height, color_fmt, true))
-            {
-                original_width = gPipeline.mRT->deferredScreen.getWidth();
-                original_height = gPipeline.mRT->deferredScreen.getHeight();
-
-                if (gPipeline.allocateScreenBuffer(image_width, image_height))
-                {
-                    window_width = image_width;
-                    window_height = image_height;
-                    snapshot_width = image_width;
-                    snapshot_height = image_height;
-                    reset_deferred = true;
-                    mWorldViewRectRaw.set(0, image_height, image_width, 0);
-                    LLViewerCamera::getInstance()->setViewHeightInPixels( mWorldViewRectRaw.getHeight() );
-                    LLViewerCamera::getInstance()->setAspect( getWorldViewAspectRatio() );
-                    scratch_space.bindTarget();
-                }
-                else
-                {
-                    scratch_space.release();
-                    gPipeline.allocateScreenBuffer(original_width, original_height);
-                }
-            }
-        }
-
-        if (!reset_deferred)
-        {
-            // if image cropping or need to enlarge the scene, compute a scale_factor
-            F32 ratio = llmin( (F32)window_width / image_width , (F32)window_height / image_height) ;
-            snapshot_width  = (S32)(ratio * image_width) ;
-            snapshot_height = (S32)(ratio * image_height) ;
-            scale_factor = llmax(1.0f, 1.0f / ratio) ;
-        }
+        // if image cropping or need to enlarge the scene, compute a scale_factor
+        F32 ratio = llmin( (F32)window_width / image_width , (F32)window_height / image_height) ;
+        snapshot_width  = (S32)(ratio * image_width) ;
+        snapshot_height = (S32)(ratio * image_height) ;
+        scale_factor = llmax(1.0f, 1.0f / ratio) ;
     }
 
     if (show_ui && scale_factor > 1.f)
@@ -6287,19 +7365,42 @@ bool LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
 
     LLImageDataLock lock(raw);
 
+    auto restorePreSnapshotState = [&]() noexcept
+    {
+        gSnapshotNoPost = false;
+        gDisplaySwapBuffers = saved_swap_buffers;
+        gSnapshot = saved_snapshot;
+        gDepthDirty = true;
+        if (prev_draw_ui != gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI))
+        {
+            LLPipeline::toggleRenderDebugFeature(LLPipeline::RENDER_DEBUG_FEATURE_UI);
+        }
+        if (hide_hud)
+        {
+            LLPipeline::sShowHUDAttachments = true;
+        }
+        updateWorldViewRect(false);
+        if (LLViewerCamera::instanceExists())
+        {
+            LLViewerCamera::instance().setZoomParameters(saved_zoom_factor, saved_zoom_subregion);
+        }
+        setBalanceVisible(true);
+        setCursor(UI_CURSOR_ARROW);
+    };
+
     if ((image_buffer_x > 0) && (image_buffer_y > 0))
     {
         raw->resize(image_buffer_x, image_buffer_y, 3);
     }
     else
     {
-        setBalanceVisible(true);
+        restorePreSnapshotState();
         return false;
     }
 
     if (raw->isBufferInvalid())
     {
-        setBalanceVisible(true);
+        restorePreSnapshotState();
         return false;
     }
 
@@ -6316,12 +7417,10 @@ bool LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
 
     S32 output_buffer_offset_y = 0;
 
-    F32 depth_conversion_factor_1 = (LLViewerCamera::getInstance()->getFar() + LLViewerCamera::getInstance()->getNear()) / (2.f * LLViewerCamera::getInstance()->getFar() * LLViewerCamera::getInstance()->getNear());
-    F32 depth_conversion_factor_2 = (LLViewerCamera::getInstance()->getFar() - LLViewerCamera::getInstance()->getNear()) / (2.f * LLViewerCamera::getInstance()->getFar() * LLViewerCamera::getInstance()->getNear());
-
+    bool zeroGlSnapshotFailed = false;
     // Subimages are in fact partial rendering of the final view. This happens when the final view is bigger than the screen.
     // In most common cases, scale_factor is 1 and there's no more than 1 iteration on x and y
-    for (int subimage_y = 0; subimage_y < scale_factor; ++subimage_y)
+    for (int subimage_y = 0; subimage_y < scale_factor && !zeroGlSnapshotFailed; ++subimage_y)
     {
         S32 subimage_y_offset = llclamp(buffer_y_offset - (subimage_y * window_height), 0, window_height);;
         // handle fractional columns
@@ -6329,7 +7428,7 @@ bool LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
             llmax(0, (window_height * (subimage_y + 1)) - (buffer_y_offset + raw->getHeight())));
 
         S32 output_buffer_offset_x = 0;
-        for (int subimage_x = 0; subimage_x < scale_factor; ++subimage_x)
+        for (int subimage_x = 0; subimage_x < scale_factor && !zeroGlSnapshotFailed; ++subimage_x)
         {
             gDisplaySwapBuffers = false;
             gDepthDirty = true;
@@ -6343,116 +7442,134 @@ bool LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
             if (read_width && read_height)
             {
                 const U32 subfield = subimage_x+(subimage_y*llceil(scale_factor));
-                display(do_rebuild, scale_factor, subfield, true);
+                display(do_rebuild, scale_factor, subfield, true, false, true);
 
                 if (!LLPipeline::sRenderDeferred)
                 {
                     // Required for showing the GUI in snapshots and performing bloom composite overlay
                     // Call even if show_ui is false
                     render_ui(scale_factor, subfield);
-                    swap();
+                    extern bool firedodoRenderOffscreenNativeD3D12SnapshotFrame(U32 width, U32 height) noexcept;
+                    if (!gDisplaySwapBuffers)
+                    {
+                        (void)firedodoRenderOffscreenNativeD3D12SnapshotFrame(
+                            static_cast<U32>(window_width),
+                            static_cast<U32>(window_height));
+                    }
+                    gDisplaySwapBuffers = false;
                 }
 
-                for (U32 out_y = 0; out_y < read_height ; out_y++)
+                extern bool firedodoReadbackNativeD3D12PresentTargetRGB8(
+                    U32 xOffset,
+                    U32 yOffset,
+                    U32 width,
+                    U32 height,
+                    std::uint8_t* dstRgbPixels,
+                    U32 dstRowStridePixels) noexcept;
+                if (raw->getComponents() == 3)
                 {
-                    S32 output_buffer_offset = (
-                                                (out_y * (raw->getWidth())) // ...plus iterated y...
-                                                + (window_width * subimage_x) // ...plus subimage start in x...
-                                                + (raw->getWidth() * window_height * subimage_y) // ...plus subimage start in y...
-                                                - output_buffer_offset_x // ...minus buffer padding x...
-                                                - (output_buffer_offset_y * (raw->getWidth()))  // ...minus buffer padding y...
-                                                ) * raw->getComponents();
-
-                    // Ping the watchdog thread every 100 lines to keep us alive (arbitrary number, feel free to change)
-                    if (out_y % 100 == 0)
-                    {
-                        LLAppViewer::instance()->pingMainloopTimeout("LLViewerWindow::rawSnapshot");
-                    }
-                    // disable use of glReadPixels when doing nVidia nSight graphics debugging
-                    if (!LLRender::sNsightDebugSupport)
+                    const S32 base_offset = (
+                        (window_width * subimage_x)
+                        + (raw->getWidth() * window_height * subimage_y)
+                        - output_buffer_offset_x
+                        - (output_buffer_offset_y * raw->getWidth())
+                        ) * raw->getComponents();
+                    if (base_offset >= 0)
                     {
                         if (type == LLSnapshotModel::SNAPSHOT_TYPE_COLOR)
                         {
-                            glReadPixels(
-                                     subimage_x_offset, out_y + subimage_y_offset,
-                                     read_width, 1,
-                                     GL_RGB, GL_UNSIGNED_BYTE,
-                                     raw->getData() + output_buffer_offset
-                                     );
-                        }
-                        // <FS:Ansariel> FIRE-15667: 24bit depth maps
-                        else if (type == LLSnapshotModel::SNAPSHOT_TYPE_DEPTH24)
-                        {
-                            LLPointer<LLImageRaw> depth_line_buffer = new LLImageRaw(read_width, 1, sizeof(GLfloat)); // need to store floating point values
-                            glReadPixels(
-                                         subimage_x_offset, out_y + subimage_y_offset,
-                                         read_width, 1,
-                                         GL_DEPTH_COMPONENT, GL_FLOAT,
-                                         depth_line_buffer->getData()// current output pixel is beginning of buffer...
-                                         );
-
-                            for (S32 i = 0; i < (S32)read_width; i++)
+                            if (firedodoReadbackNativeD3D12PresentTargetRGB8(
+                                    static_cast<U32>(subimage_x_offset),
+                                    static_cast<U32>(subimage_y_offset),
+                                    static_cast<U32>(read_width),
+                                    static_cast<U32>(read_height),
+                                    raw->getData() + base_offset,
+                                    static_cast<U32>(raw->getWidth())))
                             {
-                                F32 depth_float = *(F32*)(depth_line_buffer->getData() + (i * sizeof(F32)));
-
-                                F32 linear_depth_float = 1.f / (depth_conversion_factor_1 - (depth_float * depth_conversion_factor_2));
-                                U32 RGB24 = F32_to_U32(linear_depth_float, LLViewerCamera::getInstance()->getNear(), LLViewerCamera::getInstance()->getFar());
-                                //A max value of 16777215 for RGB24 evaluates to black when it shold be white.  The clamp assures that the divisions do not somehow become >=256.
-                                U8 depth_byteR = (U8)(llclamp(llfloor(RGB24 / 65536.f), 0, 255));
-                                U8 depth_byteG = (U8)(llclamp(llfloor((RGB24 - depth_byteR * 65536) / 256.f), 0, 255));
-                                U8 depth_byteB = (U8)(llclamp((RGB24 - depth_byteR * 65536 - depth_byteG * 256), 0u, 255u));
-                                // write converted scanline out to result image
-                                *(raw->getData() + output_buffer_offset + (i * raw->getComponents())) = depth_byteR;
-                                *(raw->getData() + output_buffer_offset + (i * raw->getComponents()) + 1) = depth_byteG;
-                                *(raw->getData() + output_buffer_offset + (i * raw->getComponents()) + 2) = depth_byteB;
-                                for (S32 j = 3; j < raw->getComponents(); j++)
-                                {
-                                    *(raw->getData() + output_buffer_offset + (i * raw->getComponents()) + j) = depth_byteR;
-                                }
+                                LLAppViewer::instance()->pingMainloopTimeout("LLViewerWindow::rawSnapshot");
+#if LL_WINDOWS
+                                firedodoNotifySkyCullSnapshotTileForTest(subfield);
+#endif
+                                output_buffer_offset_x += subimage_x_offset;
+                                continue;
                             }
                         }
-                        // </FS:Ansariel>
-                        else // LLSnapshotModel::SNAPSHOT_TYPE_DEPTH
+                        else if (type == LLSnapshotModel::SNAPSHOT_TYPE_DEPTH ||
+                                 type == LLSnapshotModel::SNAPSHOT_TYPE_DEPTH24)
                         {
-                            // <FS> Fix buffer creation using the wrong type
-                            //LLPointer<LLImageRaw> depth_line_buffer = new LLImageRaw(read_width, 1, sizeof(GL_FLOAT)); // need to store floating point values
-                            LLPointer<LLImageRaw> depth_line_buffer = new LLImageRaw(read_width, 1, sizeof(GLfloat)); // need to store floating point values
-                            // </FS>
-                            glReadPixels(
-                                         subimage_x_offset, out_y + subimage_y_offset,
-                                         read_width, 1,
-                                         GL_DEPTH_COMPONENT, GL_FLOAT,
-                                         depth_line_buffer->getData()// current output pixel is beginning of buffer...
-                                         );
-
-                            for (S32 i = 0; i < (S32)read_width; i++)
+                            const S32 full_target_width = llmax(window_width, getWindowWidthRaw());
+                            const S32 full_target_height = llmax(window_height, getWindowHeightRaw());
+                            bool depthReadbackOk = false;
+                            if (full_target_width > 0 && full_target_height > 0 &&
+                                subimage_x_offset >= 0 && subimage_y_offset >= 0 &&
+                                subimage_x_offset + static_cast<S32>(read_width) <= full_target_width &&
+                                subimage_y_offset + static_cast<S32>(read_height) <= full_target_height)
                             {
-                                F32 depth_float = *(F32*)(depth_line_buffer->getData() + (i * sizeof(F32)));
-
-                                F32 linear_depth_float = 1.f / (depth_conversion_factor_1 - (depth_float * depth_conversion_factor_2));
-                                U8 depth_byte = F32_to_U8(linear_depth_float, LLViewerCamera::getInstance()->getNear(), LLViewerCamera::getInstance()->getFar());
-                                // write converted scanline out to result image
-                                for (S32 j = 0; j < raw->getComponents(); j++)
+                                if (subimage_x_offset == 0 && subimage_y_offset == 0 &&
+                                    static_cast<S32>(read_width) == full_target_width &&
+                                    static_cast<S32>(read_height) == full_target_height &&
+                                    raw->getWidth() == full_target_width &&
+                                    raw->getHeight() == full_target_height &&
+                                    base_offset == 0)
                                 {
-                                    *(raw->getData() + output_buffer_offset + (i * raw->getComponents()) + j) = depth_byte;
+                                    depthReadbackOk = firedodoReadbackNativeD3D12DepthTargetRGB8(
+                                        raw->getData(),
+                                        static_cast<std::uint32_t>(full_target_width),
+                                        static_cast<std::uint32_t>(full_target_height),
+                                        3);
                                 }
+                                else
+                                {
+                                    std::vector<std::uint8_t> fullDepthRgb(
+                                        static_cast<std::size_t>(full_target_width) *
+                                        static_cast<std::size_t>(full_target_height) * 3u);
+                                    if (firedodoReadbackNativeD3D12DepthTargetRGB8(
+                                            fullDepthRgb.data(),
+                                            static_cast<std::uint32_t>(full_target_width),
+                                            static_cast<std::uint32_t>(full_target_height),
+                                            3))
+                                    {
+                                        std::uint8_t* const dstBase = raw->getData() + base_offset;
+                                        const std::size_t dstRowBytes = static_cast<std::size_t>(raw->getWidth()) * 3u;
+                                        const std::size_t srcRowBytes = static_cast<std::size_t>(full_target_width) * 3u;
+                                        const std::size_t copyBytes = static_cast<std::size_t>(read_width) * 3u;
+                                        for (U32 row = 0u; row < read_height; ++row)
+                                        {
+                                            const std::size_t srcRowIdx =
+                                                static_cast<std::size_t>(subimage_y_offset) + static_cast<std::size_t>(row);
+                                            const std::uint8_t* const srcRow =
+                                                fullDepthRgb.data() + srcRowIdx * srcRowBytes +
+                                                static_cast<std::size_t>(subimage_x_offset) * 3u;
+                                            std::memcpy(dstBase + static_cast<std::size_t>(row) * dstRowBytes, srcRow, copyBytes);
+                                        }
+                                        depthReadbackOk = true;
+                                    }
+                                }
+                            }
+                            if (depthReadbackOk)
+                            {
+                                LLAppViewer::instance()->pingMainloopTimeout("LLViewerWindow::rawSnapshot");
+                                output_buffer_offset_x += subimage_x_offset;
+                                continue;
                             }
                         }
                     }
                 }
+                zeroGlSnapshotFailed = true;
+                break;
             }
             output_buffer_offset_x += subimage_x_offset;
-            stop_glerror();
         }
         output_buffer_offset_y += subimage_y_offset;
     }
 
-    gDisplaySwapBuffers = false;
+    // POST SNAPSHOT
+    gDisplaySwapBuffers = saved_swap_buffers;
+    gSnapshot = saved_snapshot;
     gSnapshotNoPost = false;
     gDepthDirty = true;
 
-    // POST SNAPSHOT
-    if (!gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI))
+    if (prev_draw_ui != gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI))
     {
         LLPipeline::toggleRenderDebugFeature(LLPipeline::RENDER_DEBUG_FEATURE_UI);
     }
@@ -6462,23 +7579,23 @@ bool LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
         LLPipeline::sShowHUDAttachments = true;
     }
 
-    /*if (high_res)
+    updateWorldViewRect(false);
+    if (LLViewerCamera::instanceExists())
     {
-        initFonts(1.f);
-        LLHUDObject::reshapeAll();
-    }*/
+        LLViewerCamera::instance().setZoomParameters(saved_zoom_factor, saved_zoom_subregion);
+    }
 
     // Pre-pad image to number of pixels such that the line length is a multiple of 4 bytes (for BMP encoding)
     // Note: this formula depends on the number of components being 3.  Not obvious, but it's correct.
     image_width += (image_width * 3) % 4;
 
-    bool ret = true ;
+    bool ret = !zeroGlSnapshotFailed;
     // Resize image
-    if(llabs(image_width - image_buffer_x) > 4 || llabs(image_height - image_buffer_y) > 4)
+    if (ret && (llabs(image_width - image_buffer_x) > 4 || llabs(image_height - image_buffer_y) > 4))
     {
         ret = raw->scale( image_width, image_height );
     }
-    else if(image_width != image_buffer_x || image_height != image_buffer_y)
+    else if (ret && (image_width != image_buffer_x || image_height != image_buffer_y))
     {
         ret = raw->scale( image_width, image_height, false );
     }
@@ -6495,17 +7612,6 @@ bool LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
         gPipeline.resetDrawOrders();
     }
 
-    if (reset_deferred)
-    {
-        mWorldViewRectRaw = window_rect;
-        LLViewerCamera::getInstance()->setViewHeightInPixels( mWorldViewRectRaw.getHeight() );
-        LLViewerCamera::getInstance()->setAspect( getWorldViewAspectRatio() );
-        scratch_space.flush();
-        scratch_space.release();
-        gPipeline.allocateScreenBuffer(original_width, original_height);
-
-    }
-
     if (high_res)
     {
         send_agent_resume();
@@ -6518,265 +7624,32 @@ bool LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
 bool LLViewerWindow::simpleSnapshot(LLImageRaw* raw, S32 image_width, S32 image_height, const int num_render_passes)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_APP;
-    gDisplaySwapBuffers = false;
-
-    glClear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT); // stencil buffer is deprecated | GL_STENCIL_BUFFER_BIT);
-    setCursor(UI_CURSOR_WAIT);
-
-    bool prev_draw_ui = gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI);
-    if (prev_draw_ui)
+    FiredodoSuppressSwapChainPresentScope suppressPresentScope(true);
+    const bool saved_swap_buffers = gDisplaySwapBuffers;
+    const bool saved_snapshot = gSnapshot;
+    for (int i = 1; i < num_render_passes; ++i)
     {
-        LLPipeline::toggleRenderDebugFeature(LLPipeline::RENDER_DEBUG_FEATURE_UI);
-    }
-
-    bool hide_hud = LLPipeline::sShowHUDAttachments;
-    if (hide_hud)
-    {
-        LLPipeline::sShowHUDAttachments = false;
-    }
-
-    LLRect window_rect = getWorldViewRectRaw();
-
-    S32 original_width = LLPipeline::sRenderDeferred ? gPipeline.mRT->deferredScreen.getWidth() : gViewerWindow->getWorldViewWidthRaw();
-    S32 original_height = LLPipeline::sRenderDeferred ? gPipeline.mRT->deferredScreen.getHeight() : gViewerWindow->getWorldViewHeightRaw();
-
-    LLRenderTarget scratch_space;
-    U32 color_fmt = GL_RGBA;
-    if (scratch_space.allocate(image_width, image_height, color_fmt, true))
-    {
-        if (gPipeline.allocateScreenBuffer(image_width, image_height))
-        {
-            mWorldViewRectRaw.set(0, image_height, image_width, 0);
-
-            scratch_space.bindTarget();
-        }
-        else
-        {
-            scratch_space.release();
-            gPipeline.allocateScreenBuffer(original_width, original_height);
-        }
-    }
-
-    // we render the scene more than once since this helps
-    // greatly with the objects not being drawn in the
-    // snapshot when they are drawn in the scene. This is
-    // evident when you set this value via the debug setting
-    // called 360CaptureNumRenderPasses to 1. The theory is
-    // that the missing objects are caused by the sUseOcclusion
-    // property in pipeline but that the use in pipeline.cpp
-    // lags by a frame or two so rendering more than once
-    // appears to help a lot.
-    for (int i = 0; i < num_render_passes; ++i)
-    {
-        // turning this flag off here prohibits the screen swap
-        // to present the new page to the viewer - this stops
-        // the black flash in between captures when the number
-        // of render passes is more than 1. We need to also
-        // set it here because code in LLViewerDisplay resets
-        // it to true each time.
         gDisplaySwapBuffers = false;
-
-        // actually render the scene
-        const U32 subfield = 0;
-        const bool do_rebuild = true;
-        const F32 zoom = 1.0;
-        const bool for_snapshot = true;
-        display(do_rebuild, zoom, subfield, for_snapshot);
+        display(true, 1.0f, 0, true, true);
     }
-
-    LLImageDataSharedLock lock(raw);
-
-    glReadPixels(
-        0, 0,
-        image_width,
-        image_height,
-        GL_RGB, GL_UNSIGNED_BYTE,
-        raw->getData()
-    );
-    stop_glerror();
-
-    gDisplaySwapBuffers = false;
-    gDepthDirty = true;
-
-    if (!gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI))
-    {
-        if (prev_draw_ui)
-        {
-            LLPipeline::toggleRenderDebugFeature(LLPipeline::RENDER_DEBUG_FEATURE_UI);
-        }
-    }
-
-    if (hide_hud)
-    {
-        LLPipeline::sShowHUDAttachments = true;
-    }
-
-    setCursor(UI_CURSOR_ARROW);
-
-    gPipeline.resetDrawOrders();
-    mWorldViewRectRaw = window_rect;
-    scratch_space.flush();
-    scratch_space.release();
-    gPipeline.allocateScreenBuffer(original_width, original_height);
-
-    return true;
+    gDisplaySwapBuffers = saved_swap_buffers;
+    gSnapshot = saved_snapshot;
+    return rawSnapshot(raw, image_width, image_height, false, false, false, false, true, false, false, LLSnapshotModel::SNAPSHOT_TYPE_COLOR);
 }
-
-void display_cube_face();
 
 bool LLViewerWindow::cubeSnapshot(const LLVector3& origin, LLCubeMapArray* cubearray, S32 cubeIndex, S32 face, F32 near_clip, bool dynamic_render, bool useCustomClipPlane, LLPlane clipPlane)
 {
-    // NOTE: implementation derived from LLFloater360Capture::capture360Images() and simpleSnapshot
     LL_PROFILE_ZONE_SCOPED_CATEGORY_APP;
-    LL_PROFILE_GPU_ZONE("cubeSnapshot");
-    llassert(LLPipeline::sRenderDeferred);
-    llassert(!gCubeSnapshot); //assert a snapshot isn't already in progress
-
-    U32 res = gPipeline.mRT->deferredScreen.getWidth();
-
-    //llassert(res <= gPipeline.mRT->deferredScreen.getWidth());
-    //llassert(res <= gPipeline.mRT->deferredScreen.getHeight());
-
-    // save current view/camera settings so we can restore them afterwards
-    S32 old_occlusion = LLPipeline::sUseOcclusion;
-
-    // set new parameters specific to the 360 requirements
-    LLPipeline::sUseOcclusion = 0;
-    LLViewerCamera* camera = LLViewerCamera::getInstance();
-
-    LLViewerCamera saved_camera = LLViewerCamera::instance();
-    glm::mat4 saved_proj = get_current_projection();
-    glm::mat4 saved_mod = get_current_modelview();
-
-    // camera constants for the square, cube map capture image
-    camera->setAspect(1.0); // must set aspect ratio first to avoid undesirable clamping of vertical FoV
-    camera->setViewNoBroadcast(F_PI_BY_TWO);
-    camera->yaw(0.0);
-    camera->setOrigin(origin);
-    camera->setNear(near_clip);
-
-    LLPlane previousClipPlane;
-
-    if (useCustomClipPlane)
-    {
-        previousClipPlane = camera->getUserClipPlane();
-        camera->setUserClipPlane(clipPlane);
-    }
-
-    gPipeline.pushRenderTypeMask();
-
-    glClear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT); // stencil buffer is deprecated | GL_STENCIL_BUFFER_BIT);
-
-    U32 dynamic_render_types[] = {
-        LLPipeline::RENDER_TYPE_AVATAR,
-        LLPipeline::RENDER_TYPE_CONTROL_AV,
-        LLPipeline::RENDER_TYPE_PARTICLES
-    };
-    constexpr U32 dynamic_render_type_count = sizeof(dynamic_render_types) / sizeof(U32);
-    bool prev_dynamic_render_type[dynamic_render_type_count];
-
-
-    if (!dynamic_render)
-    {
-        for (int i = 0; i < dynamic_render_type_count; ++i)
-        {
-            prev_dynamic_render_type[i] = gPipeline.hasRenderType(dynamic_render_types[i]);
-            if (prev_dynamic_render_type[i])
-            {
-                gPipeline.toggleRenderType(dynamic_render_types[i]);
-            }
-        }
-    }
-
-    bool prev_draw_ui = gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI);
-    if (prev_draw_ui)
-    {
-        LLPipeline::toggleRenderDebugFeature(LLPipeline::RENDER_DEBUG_FEATURE_UI);
-    }
-
-    bool hide_hud = LLPipeline::sShowHUDAttachments;
-    if (hide_hud)
-    {
-        LLPipeline::sShowHUDAttachments = false;
-    }
-    LLRect window_rect = getWorldViewRectRaw();
-
-    mWorldViewRectRaw.set(0, res, res, 0);
-
-    // these are the 6 directions we will point the camera, see LLCubeMapArray::sTargets
-    LLVector3 look_dirs[6] = {
-        LLVector3(1, 0, 0),
-        LLVector3(-1, 0, 0),
-        LLVector3(0, 1, 0),
-        LLVector3(0, -1, 0),
-        LLVector3(0, 0, 1),
-        LLVector3(0, 0, -1)
-    };
-
-    LLVector3 look_upvecs[6] = {
-        LLVector3(0, -1, 0),
-        LLVector3(0, -1, 0),
-        LLVector3(0, 0, 1),
-        LLVector3(0, 0, -1),
-        LLVector3(0, -1, 0),
-        LLVector3(0, -1, 0)
-    };
-
-    // for each of six sides of cubemap
-    //for (int i = 0; i < 6; ++i)
-    int i = face;
-    {
-        // set up camera to look in each direction
-        camera->lookDir(look_dirs[i], look_upvecs[i]);
-
-        // turning this flag off here prohibits the screen swap
-        // to present the new page to the viewer - this stops
-        // the black flash in between captures when the number
-        // of render passes is more than 1. We need to also
-        // set it here because code in LLViewerDisplay resets
-        // it to true each time.
-        gDisplaySwapBuffers = false;
-
-        // actually render the scene
-        gCubeSnapshot = true;
-        display_cube_face();
-        gCubeSnapshot = false;
-    }
-
-    gDisplaySwapBuffers = true;
-
-    if (!gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI))
-    {
-        if (prev_draw_ui)
-        {
-            LLPipeline::toggleRenderDebugFeature(LLPipeline::RENDER_DEBUG_FEATURE_UI);
-        }
-    }
-
-    gPipeline.popRenderTypeMask();
-
-    if (hide_hud)
-    {
-        LLPipeline::sShowHUDAttachments = true;
-    }
-
-    gPipeline.resetDrawOrders();
-    mWorldViewRectRaw = window_rect;
-
-    if (useCustomClipPlane)
-    {
-        camera->setUserClipPlane(previousClipPlane);
-    }
-
-    // restore original view/camera/avatar settings settings
-    *camera = saved_camera;
-    set_current_modelview(saved_mod);
-    set_current_projection(saved_proj);
-    setup3DViewport();
-    LLPipeline::sUseOcclusion = old_occlusion;
-
-    // ====================================================
-    return true;
+    (void)origin;
+    (void)cubearray;
+    (void)cubeIndex;
+    (void)face;
+    (void)near_clip;
+    (void)dynamic_render;
+    (void)useCustomClipPlane;
+    (void)clipPlane;
+    LL_WARNS_ONCE("Snapshot") << "LLViewerWindow::cubeSnapshot is retired in pure native DirectX 12 mode." << LL_ENDL;
+    return false;
 }
 
 void LLViewerWindow::destroyWindow()
@@ -6882,29 +7755,55 @@ void LLViewerWindow::setup2DRender()
 
 void LLViewerWindow::setup2DViewport(S32 x_offset, S32 y_offset)
 {
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+    extern void firedodoSetNativeUiCustomViewport(bool active, S32 x, S32 y, S32 width, S32 height) noexcept;
     gGLViewport[0] = mWindowRectRaw.mLeft + x_offset;
     gGLViewport[1] = mWindowRectRaw.mBottom + y_offset;
     gGLViewport[2] = mWindowRectRaw.getWidth();
     gGLViewport[3] = mWindowRectRaw.getHeight();
-    glViewport(gGLViewport[0], gGLViewport[1], gGLViewport[2], gGLViewport[3]);
+    if (firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive())
+    {
+        firedodoSetNativeUiCustomViewport(true, gGLViewport[0], gGLViewport[1], gGLViewport[2], gGLViewport[3]);
+    }
+#if !LL_WINDOWS
+    else
+    {
+        llSetGLViewport(gGLViewport[0], gGLViewport[1], gGLViewport[2], gGLViewport[3]);
+    }
+#endif
 }
 
 
-void LLViewerWindow::setup3DRender()
+void LLViewerWindow::setup3DRender(FiredodoCameraLateralProjection* camera_projection)
 {
-    // setup perspective camera
-    LLViewerCamera::getInstance()->setPerspective(NOT_FOR_SELECTION, mWorldViewRectRaw.mLeft, mWorldViewRectRaw.mBottom,  mWorldViewRectRaw.getWidth(), mWorldViewRectRaw.getHeight(), false, LLViewerCamera::getInstance()->getNear(), MAX_FAR_CLIP*2.f);
+    auto& camera = LLViewerCamera::instance();
+    camera.setPerspective(NOT_FOR_SELECTION, mWorldViewRectRaw.mLeft, mWorldViewRectRaw.mBottom,
+                          mWorldViewRectRaw.getWidth(), mWorldViewRectRaw.getHeight(),
+                          false, camera.getNear(), MAX_FAR_CLIP * 2.f, camera_projection);
     setup3DViewport();
 }
 
 void LLViewerWindow::setup3DViewport(S32 x_offset, S32 y_offset)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+    extern void firedodoSetNativeUiCustomViewport(bool active, S32 x, S32 y, S32 width, S32 height) noexcept;
     gGLViewport[0] = mWorldViewRectRaw.mLeft + x_offset;
     gGLViewport[1] = mWorldViewRectRaw.mBottom + y_offset;
     gGLViewport[2] = mWorldViewRectRaw.getWidth();
     gGLViewport[3] = mWorldViewRectRaw.getHeight();
-    glViewport(gGLViewport[0], gGLViewport[1], gGLViewport[2], gGLViewport[3]);
+    if (firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive())
+    {
+        firedodoSetNativeUiCustomViewport(true, gGLViewport[0], gGLViewport[1], gGLViewport[2], gGLViewport[3]);
+    }
+#if !LL_WINDOWS
+    else
+    {
+        llSetGLViewport(gGLViewport[0], gGLViewport[1], gGLViewport[2], gGLViewport[3]);
+    }
+#endif
 }
 
 void LLViewerWindow::revealIntroPanel()
@@ -7040,37 +7939,21 @@ void LLViewerWindow::dumpState()
 
 void LLViewerWindow::stopGL()
 {
-    //Note: --bao
-    //if not necessary, do not change the order of the function calls in this function.
-    //if change something, make sure it will not break anything.
-    //especially be careful to put anything behind gTextureList.destroyGL(save_state);
     if (!gGLManager.mIsDisabled)
     {
-        LL_INFOS() << "Shutting down GL..." << LL_ENDL;
+        LL_INFOS() << "Shutting down renderer subsystems..." << LL_ENDL;
 
-        // Pause texture decode threads (will get unpaused during main loop)
+        // Pause texture decode threads (will get unpaused during main loop if still running)
         LLAppViewer::getTextureCache()->pause();
         LLAppViewer::getTextureFetch()->pause();
 
         gSky.destroyGL();
-        stop_glerror();
-
-        LLManipTranslate::destroyGL() ;
-        stop_glerror();
-
+        LLManipTranslate::destroyGL();
         gBumpImageList.destroyGL();
-        stop_glerror();
-
         LLFontGL::destroyAllGL();
-        stop_glerror();
-
         LLVOAvatar::destroyGL();
-        stop_glerror();
-
         LLVOPartGroup::destroyGL();
-
         LLViewerDynamicTexture::destroyGL();
-        stop_glerror();
 
         if (gPipeline.isInit())
         {
@@ -7079,18 +7962,14 @@ void LLViewerWindow::stopGL()
 
         gBox.cleanupGL();
 
-        if(gPostProcess)
+        if (gPostProcess)
         {
             gPostProcess->invalidate();
         }
 
         gTextureList.destroyGL();
-        stop_glerror();
-
         gGLManager.mIsDisabled = true;
-        stop_glerror();
 
-        //unload shader's
         while (LLGLSLShader::sInstances.size())
         {
             LLGLSLShader* shader = *(LLGLSLShader::sInstances.begin());
@@ -7101,61 +7980,9 @@ void LLViewerWindow::stopGL()
 
 void LLViewerWindow::restoreGL(const std::string& progress_message)
 {
-    llassert(false);
-    // DEPRECATED -- this is left over from when we would completely destroy and restore a GL context
-    // when switching from windowed to fullscreen.  None of this machinery has been exercised in years
-    // and is unreliable.  If we ever *do* have another use case where completely unloading and reloading
-    // everthing is necessary, requiring a viewer restart for that operation is a fine thing to do.
-    // -- davep
-
-
-    //Note: --bao
-    //if not necessary, do not change the order of the function calls in this function.
-    //if change something, make sure it will not break anything.
-    //especially, be careful to put something before gTextureList.restoreGL();
-    if (gGLManager.mIsDisabled)
-    {
-        LL_INFOS() << "Restoring GL..." << LL_ENDL;
-        gGLManager.mIsDisabled = false;
-
-        initGLDefaults();
-        LLGLState::restoreGL();
-
-        // for future support of non-square pixels, and fonts that are properly stretched
-        //LLFontGL::destroyDefaultFonts();
-        initFonts();
-
-        gSky.restoreGL();
-        gPipeline.restoreGL();
-        LLManipTranslate::restoreGL();
-
-        gBumpImageList.restoreGL();
-        LLViewerDynamicTexture::restoreGL();
-        LLVOAvatar::restoreGL();
-        LLVOPartGroup::restoreGL();
-
-        gResizeScreenTexture = true;
-        gWindowResized = true;
-
-        if (isAgentAvatarValid() && gAgentAvatarp->isEditingAppearance())
-        {
-            LLVisualParamHint::requestHintUpdates();
-        }
-
-        if (!progress_message.empty())
-        {
-            gRestoreGLTimer.reset();
-            gRestoreGL = true;
-            setShowProgress(true,true);
-            setProgressString(progress_message);
-        }
-        LL_INFOS() << "...Restoring GL done" << LL_ENDL;
-        if(!LLAppViewer::instance()->restoreErrorTrap())
-        {
-            LL_WARNS() << " Someone took over my signal/exception handler (post restoreGL)!" << LL_ENDL;
-        }
-
-    }
+    (void)progress_message;
+    // Legacy OpenGL context teardown/restore is retired in pure native DirectX 12 mode.
+    gGLManager.mIsDisabled = false;
 }
 
 void LLViewerWindow::initFonts(F32 zoom_factor)

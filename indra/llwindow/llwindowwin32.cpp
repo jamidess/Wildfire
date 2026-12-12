@@ -41,6 +41,9 @@
 #include "llexception.h"
 #include "llfasttimer.h"
 #include "llgl.h"
+#include "llglviewport.h"
+#include "llglcontextrevision.h"
+#include "llglframequeueprobe.h"
 #include "llstring.h"
 #include "lldir.h"
 #include "llsdutil.h"
@@ -65,9 +68,7 @@
 #include <sstream>
 #include <utility>                  // std::pair
 
-#include <d3d9.h>
-#include <d3d11.h>
-#include <dxgi1_4.h>
+#include <dxgi1_6.h>
 #include <timeapi.h>
 
 // Require DirectInput version 8
@@ -121,10 +122,6 @@ LPWSTR gIconSmallResource = IDI_APPLICATION;
 namespace
 {
     LPDIRECTINPUT8 gDirectInput8;
-    ID3D11Device* gD3D11Device = nullptr;
-    ID3D11DeviceContext* gD3D11Context = nullptr;
-    LUID gExpectedAdapterLUID;
-    HMODULE gD3D11Library;
 }
 
 LLW32MsgCallback gAsyncMsgCallback = NULL;
@@ -176,34 +173,6 @@ typedef PREFERRED_APP_MODE(WINAPI* fnSetPreferredAppMode)(PREFERRED_APP_MODE mod
 void show_window_creation_error(const std::string& title)
 {
     LL_WARNS("Window") << title << LL_ENDL;
-}
-
-HGLRC SafeCreateContext(HDC &hdc)
-{
-    __try
-    {
-        return wglCreateContext(hdc);
-    }
-    __except(EXCEPTION_EXECUTE_HANDLER)
-    {
-        return NULL;
-    }
-}
-
-GLuint SafeChoosePixelFormat(HDC &hdc, const PIXELFORMATDESCRIPTOR *ppfd)
-{
-    __try
-    {
-        return ChoosePixelFormat(hdc, ppfd);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        // convert to C++ styled exception
-        // C exception don't allow classes, so it's a regular char array
-        char integer_string[32];
-        sprintf(integer_string, "SEH, code: %lu\n", GetExceptionCode());
-        throw std::exception(integer_string);
-    }
 }
 
 //static
@@ -525,14 +494,6 @@ LLWindowWin32::LLWindowWin32(LLWindowCallbacks* callbacks,
 {
     sMainThreadId = LLThread::currentID();
     mWindowThread = new LLWindowWin32Thread();
-
-    //MAINT-516 -- force a load of opengl32.dll just in case windows went sideways
-    LoadLibrary(L"opengl32.dll");
-
-    // Request high-performance GPU before creating OpenGL context
-    // This increases probability of discrete GPU being used when
-    // the context is created.
-    requestHighPerformanceGPU();
 
     if (mMaxCores != 0)
     {
@@ -1032,21 +993,7 @@ void LLWindowWin32::close()
         gGLManager.shutdownGL();
     }
 
-    LL_DEBUGS("Window") << "Releasing Context" << LL_ENDL;
-    if (mhRC)
-    {
-        if (!wglMakeCurrent(NULL, NULL))
-        {
-            LL_WARNS("Window") << "Release of DC and RC failed" << LL_ENDL;
-        }
-
-        if (!wglDeleteContext(mhRC))
-        {
-            LL_WARNS("Window") << "Release of rendering context failed" << LL_ENDL;
-        }
-
-        mhRC = NULL;
-    }
+    mhRC = NULL;
 
     // Restore gamma to the system values.
     restoreGamma();
@@ -1234,7 +1181,7 @@ bool LLWindowWin32::setSizeImpl(const LLCoordWindow size)
 bool LLWindowWin32::switchContext(bool fullscreen, const LLCoordScreen& size, bool enable_vsync, const LLCoordScreen* const posp)
 {
     //called from main thread
-    GLuint  pixel_format;
+    (void)enable_vsync;
     DEVMODE dev_mode;
     ::ZeroMemory(&dev_mode, sizeof(DEVMODE));
     dev_mode.dmSize = sizeof(DEVMODE);
@@ -1246,7 +1193,7 @@ bool LLWindowWin32::switchContext(bool fullscreen, const LLCoordScreen& size, bo
     S32 height = size.mY;
     bool auto_show = false;
 
-    if (mhRC)
+    if (mWindowHandle != NULL)
     {
         auto_show = true;
         resetDisplayResolution();
@@ -1263,21 +1210,7 @@ bool LLWindowWin32::switchContext(bool fullscreen, const LLCoordScreen& size, bo
     mRefreshRate = current_refresh;
 
     gGLManager.shutdownGL();
-    //destroy gl context
-    if (mhRC)
-    {
-        if (!wglMakeCurrent(NULL, NULL))
-        {
-            LL_WARNS("Window") << "Release of DC and RC failed" << LL_ENDL;
-        }
-
-        if (!wglDeleteContext(mhRC))
-        {
-            LL_WARNS("Window") << "Release of rendering context failed" << LL_ENDL;
-        }
-
-        mhRC = NULL;
-    }
+    mhRC = NULL;
 
     if (fullscreen)
     {
@@ -1384,38 +1317,31 @@ bool LLWindowWin32::switchContext(bool fullscreen, const LLCoordScreen& size, bo
 
     recreateWindow(window_rect, dw_ex_style, dw_style);
 
+    RECT rect;
+    RECT client_rect;
+    // Initialize immediately on main thread so DXGI swapchain/UI rect queries see valid bounds
+    if (mWindowHandle &&
+        GetWindowRect(mWindowHandle, &rect) &&
+        GetClientRect(mWindowHandle, &client_rect))
+    {
+        mRect = rect;
+        mClientRect = client_rect;
+    }
+
     if (mWindowHandle)
     {
-        LL_INFOS("Window") << "window is created." << LL_ENDL ;
+        LL_INFOS("Window") << "Pure Win32 window created (zero WGL/SetPixelFormat; ready for DXGI flip swapchain)." << LL_ENDL;
     }
     else
     {
         LL_WARNS("Window") << "Window creation failed, code: " << GetLastError() << LL_ENDL;
+        close();
+        return false;
     }
 
-    //-----------------------------------------------------------------------
-    // Create GL drawing context
-    //-----------------------------------------------------------------------
-    static PIXELFORMATDESCRIPTOR pfd =
-    {
-        sizeof(PIXELFORMATDESCRIPTOR),
-            1,
-            PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER,
-            PFD_TYPE_RGBA,
-            BITS_PER_PIXEL,
-            0, 0, 0, 0, 0, 0,   // RGB bits and shift, unused
-            8,                  // alpha bits
-            0,                  // alpha shift
-            0,                  // accum bits
-            0, 0, 0, 0,         // accum RGBA
-            24,                 // depth bits
-            8,                  // stencil bits, avi added for stencil test
-            0,
-            PFD_MAIN_PLANE,
-            0,
-            0, 0, 0
-    };
-
+    // Keep mhDC = GetDC(mWindowHandle) non-null so LLWindowWin32Thread::run() blocks
+    // cleanly on GetMessage() instead of spinning on PeekMessage(), without touching
+    // ChoosePixelFormat, SetPixelFormat, or WGL.
     if (!mhDC)
     {
         close();
@@ -1424,367 +1350,7 @@ bool LLWindowWin32::switchContext(bool fullscreen, const LLCoordScreen& size, bo
         return false;
     }
 
-    LL_INFOS("Window") << "Device context retrieved." << LL_ENDL ;
-
-    try
-    {
-        // Looks like ChoosePixelFormat can crash in case of faulty driver
-        if (!(pixel_format = SafeChoosePixelFormat(mhDC, &pfd)))
-        {
-            LL_WARNS("Window") << "ChoosePixelFormat failed, code: " << GetLastError() << LL_ENDL;
-            OSMessageBox(mCallbacks->translateString("MBPixelFmtErr"),
-                mCallbacks->translateString("MBError"), OSMB_OK);
-            close();
-            return false;
-        }
-    }
-    catch (...)
-    {
-        LOG_UNHANDLED_EXCEPTION("ChoosePixelFormat");
-        LLError::LLUserWarningMsg::show(mCallbacks->translateString("MBPixelFmtErr"), 8/*LAST_EXEC_GRAPHICS_INIT*/);
-        close();
-        return false;
-    }
-
-    LL_INFOS("Window") << "Pixel format chosen." << LL_ENDL ;
-
-    // Verify what pixel format we actually received.
-    if (!DescribePixelFormat(mhDC, pixel_format, sizeof(PIXELFORMATDESCRIPTOR),
-        &pfd))
-    {
-        LLError::LLUserWarningMsg::show(mCallbacks->translateString("MBPixelFmtDescErr"), 8/*LAST_EXEC_GRAPHICS_INIT*/);
-        close();
-        return false;
-    }
-
-    // (EXP-1765) dump pixel data to see if there is a pattern that leads to unreproducible crash
-    LL_INFOS("Window") << "--- begin pixel format dump ---" << LL_ENDL ;
-    LL_INFOS("Window") << "pixel_format is " << pixel_format << LL_ENDL ;
-    LL_INFOS("Window") << "pfd.nSize:            " << pfd.nSize << LL_ENDL ;
-    LL_INFOS("Window") << "pfd.nVersion:         " << pfd.nVersion << LL_ENDL ;
-    LL_INFOS("Window") << "pfd.dwFlags:          0x" << std::hex << pfd.dwFlags << std::dec << LL_ENDL ;
-    LL_INFOS("Window") << "pfd.iPixelType:       " << (int)pfd.iPixelType << LL_ENDL ;
-    LL_INFOS("Window") << "pfd.cColorBits:       " << (int)pfd.cColorBits << LL_ENDL ;
-    LL_INFOS("Window") << "pfd.cRedBits:         " << (int)pfd.cRedBits << LL_ENDL ;
-    LL_INFOS("Window") << "pfd.cRedShift:        " << (int)pfd.cRedShift << LL_ENDL ;
-    LL_INFOS("Window") << "pfd.cGreenBits:       " << (int)pfd.cGreenBits << LL_ENDL ;
-    LL_INFOS("Window") << "pfd.cGreenShift:      " << (int)pfd.cGreenShift << LL_ENDL ;
-    LL_INFOS("Window") << "pfd.cBlueBits:        " << (int)pfd.cBlueBits << LL_ENDL ;
-    LL_INFOS("Window") << "pfd.cBlueShift:       " << (int)pfd.cBlueShift << LL_ENDL ;
-    LL_INFOS("Window") << "pfd.cAlphaBits:       " << (int)pfd.cAlphaBits << LL_ENDL ;
-    LL_INFOS("Window") << "pfd.cAlphaShift:      " << (int)pfd.cAlphaShift << LL_ENDL ;
-    LL_INFOS("Window") << "pfd.cAccumBits:       " << (int)pfd.cAccumBits << LL_ENDL ;
-    LL_INFOS("Window") << "pfd.cAccumRedBits:    " << (int)pfd.cAccumRedBits << LL_ENDL ;
-    LL_INFOS("Window") << "pfd.cAccumGreenBits:  " << (int)pfd.cAccumGreenBits << LL_ENDL ;
-    LL_INFOS("Window") << "pfd.cAccumBlueBits:   " << (int)pfd.cAccumBlueBits << LL_ENDL ;
-    LL_INFOS("Window") << "pfd.cAccumAlphaBits:  " << (int)pfd.cAccumAlphaBits << LL_ENDL ;
-    LL_INFOS("Window") << "pfd.cDepthBits:       " << (int)pfd.cDepthBits << LL_ENDL ;
-    LL_INFOS("Window") << "pfd.cStencilBits:     " << (int)pfd.cStencilBits << LL_ENDL ;
-    LL_INFOS("Window") << "pfd.cAuxBuffers:      " << (int)pfd.cAuxBuffers << LL_ENDL ;
-    LL_INFOS("Window") << "pfd.iLayerType:       " << (int)pfd.iLayerType << LL_ENDL ;
-    LL_INFOS("Window") << "pfd.bReserved:        " << (int)pfd.bReserved << LL_ENDL ;
-    LL_INFOS("Window") << "pfd.dwLayerMask:      " << pfd.dwLayerMask << LL_ENDL ;
-    LL_INFOS("Window") << "pfd.dwVisibleMask:    " << pfd.dwVisibleMask << LL_ENDL ;
-    LL_INFOS("Window") << "pfd.dwDamageMask:     " << pfd.dwDamageMask << LL_ENDL ;
-    LL_INFOS("Window") << "--- end pixel format dump ---" << LL_ENDL ;
-
-    if (!SetPixelFormat(mhDC, pixel_format, &pfd))
-    {
-        LLError::LLUserWarningMsg::show(mCallbacks->translateString("MBPixelFmtSetErr"), 8/*LAST_EXEC_GRAPHICS_INIT*/);
-        close();
-        return false;
-    }
-
-
-    if (!(mhRC = SafeCreateContext(mhDC)))
-    {
-        LLError::LLUserWarningMsg::show(mCallbacks->translateString("MBGLContextErr"), 8/*LAST_EXEC_GRAPHICS_INIT*/);
-        close();
-        return false;
-    }
-
-    if (!wglMakeCurrent(mhDC, mhRC))
-    {
-        LLError::LLUserWarningMsg::show(mCallbacks->translateString("MBGLContextActErr"), 8/*LAST_EXEC_GRAPHICS_INIT*/);
-        close();
-        return false;
-    }
-
-    LL_INFOS("Window") << "Drawing context is created." << LL_ENDL ;
-
-    gGLManager.initWGL();
-
-    if (wglChoosePixelFormatARB && wglGetPixelFormatAttribivARB)
-    {
-        // OK, at this point, use the ARB wglChoosePixelFormatsARB function to see if we
-        // can get exactly what we want.
-        GLint attrib_list[256];
-        S32 cur_attrib = 0;
-
-        attrib_list[cur_attrib++] = WGL_DEPTH_BITS_ARB;
-        attrib_list[cur_attrib++] = 24;
-
-        //attrib_list[cur_attrib++] = WGL_STENCIL_BITS_ARB; //stencil buffer is deprecated (performance penalty)
-        //attrib_list[cur_attrib++] = 8;
-
-        attrib_list[cur_attrib++] = WGL_DRAW_TO_WINDOW_ARB;
-        attrib_list[cur_attrib++] = GL_TRUE;
-
-        attrib_list[cur_attrib++] = WGL_ACCELERATION_ARB;
-        attrib_list[cur_attrib++] = WGL_FULL_ACCELERATION_ARB;
-
-        attrib_list[cur_attrib++] = WGL_SUPPORT_OPENGL_ARB;
-        attrib_list[cur_attrib++] = GL_TRUE;
-
-        attrib_list[cur_attrib++] = WGL_DOUBLE_BUFFER_ARB;
-        attrib_list[cur_attrib++] = GL_TRUE;
-
-        attrib_list[cur_attrib++] = WGL_COLOR_BITS_ARB;
-        attrib_list[cur_attrib++] = 24;
-
-        attrib_list[cur_attrib++] = WGL_ALPHA_BITS_ARB;
-        attrib_list[cur_attrib++] = 0;
-
-        U32 end_attrib = 0;
-        if (mFSAASamples > 0)
-        {
-            end_attrib = cur_attrib;
-            attrib_list[cur_attrib++] = WGL_SAMPLE_BUFFERS_ARB;
-            attrib_list[cur_attrib++] = GL_TRUE;
-
-            attrib_list[cur_attrib++] = WGL_SAMPLES_ARB;
-            attrib_list[cur_attrib++] = mFSAASamples;
-        }
-
-        // End the list
-        attrib_list[cur_attrib++] = 0;
-
-        GLint pixel_formats[256];
-        U32 num_formats = 0;
-
-        // First we try and get a 32 bit depth pixel format
-        BOOL result = wglChoosePixelFormatARB(mhDC, attrib_list, NULL, 256, pixel_formats, &num_formats);
-
-        while(!result && mFSAASamples > 0)
-        {
-            LL_WARNS() << "FSAASamples: " << mFSAASamples << " not supported." << LL_ENDL ;
-
-            mFSAASamples /= 2 ; //try to decrease sample pixel number until to disable anti-aliasing
-            if(mFSAASamples < 2)
-            {
-                mFSAASamples = 0 ;
-            }
-
-            if (mFSAASamples > 0)
-            {
-                attrib_list[end_attrib + 3] = mFSAASamples;
-            }
-            else
-            {
-                cur_attrib = end_attrib ;
-                end_attrib = 0 ;
-                attrib_list[cur_attrib++] = 0 ; //end
-            }
-            result = wglChoosePixelFormatARB(mhDC, attrib_list, NULL, 256, pixel_formats, &num_formats);
-
-            if(result)
-            {
-                LL_WARNS() << "Only support FSAASamples: " << mFSAASamples << LL_ENDL ;
-            }
-        }
-
-        if (!result)
-        {
-            LL_WARNS() << "mFSAASamples: " << mFSAASamples << LL_ENDL ;
-
-            close();
-            show_window_creation_error("Error after wglChoosePixelFormatARB 32-bit");
-            return false;
-        }
-
-        if (!num_formats)
-        {
-            if (end_attrib > 0)
-            {
-                LL_INFOS("Window") << "No valid pixel format for " << mFSAASamples << "x anti-aliasing." << LL_ENDL;
-                attrib_list[end_attrib] = 0;
-
-                BOOL result = wglChoosePixelFormatARB(mhDC, attrib_list, NULL, 256, pixel_formats, &num_formats);
-                if (!result)
-                {
-                    close();
-                    show_window_creation_error("Error after wglChoosePixelFormatARB 32-bit no AA");
-                    return false;
-                }
-            }
-
-            if (!num_formats)
-            {
-                LL_INFOS("Window") << "No 32 bit z-buffer, trying 24 bits instead" << LL_ENDL;
-                // Try 24-bit format
-                attrib_list[1] = 24;
-                BOOL result = wglChoosePixelFormatARB(mhDC, attrib_list, NULL, 256, pixel_formats, &num_formats);
-                if (!result)
-                {
-                    close();
-                    show_window_creation_error("Error after wglChoosePixelFormatARB 24-bit");
-                    return false;
-                }
-
-                if (!num_formats)
-                {
-                    LL_WARNS("Window") << "Couldn't get 24 bit z-buffer,trying 16 bits instead!" << LL_ENDL;
-                    attrib_list[1] = 16;
-                    BOOL result = wglChoosePixelFormatARB(mhDC, attrib_list, NULL, 256, pixel_formats, &num_formats);
-                    if (!result || !num_formats)
-                    {
-                        close();
-                        show_window_creation_error("Error after wglChoosePixelFormatARB 16-bit");
-                        return false;
-                    }
-                }
-            }
-
-            LL_INFOS("Window") << "Choosing pixel formats: " << num_formats << " pixel formats returned" << LL_ENDL;
-        }
-
-        LL_INFOS("Window") << "pixel formats done." << LL_ENDL ;
-
-        S32 swap_method = 0;
-        S32   cur_format  = 0;
-const   S32   max_format  = (S32)num_formats - 1;
-        GLint swap_query = WGL_SWAP_METHOD_ARB;
-
-        // SL-14705 Fix name tags showing in front of objects with AMD GPUs.
-        // On AMD hardware we need to iterate from the first pixel format to the end.
-        // Spec:
-        //     https://www.khronos.org/registry/OpenGL/extensions/ARB/WGL_ARB_pixel_format.txt
-        while (wglGetPixelFormatAttribivARB(mhDC, pixel_formats[cur_format], 0, 1, &swap_query, &swap_method))
-        {
-            if (swap_method == WGL_SWAP_UNDEFINED_ARB)
-            {
-                break;
-            }
-            else if (cur_format >= max_format)
-            {
-                cur_format = 0;
-                break;
-            }
-
-            ++cur_format;
-        }
-
-        pixel_format = pixel_formats[cur_format];
-
-        if (mhDC != 0)                                          // Does The Window Have A Device Context?
-        {
-            wglMakeCurrent(mhDC, 0);                            // Set The Current Active Rendering Context To Zero
-            if (mhRC != 0)                                      // Does The Window Have A Rendering Context?
-            {
-                wglDeleteContext (mhRC);                            // Release The Rendering Context
-                mhRC = 0;                                       // Zero The Rendering Context
-            }
-        }
-
-        // will release and recreate mhDC, mWindowHandle
-        recreateWindow(window_rect, dw_ex_style, dw_style);
-
-        RECT rect;
-        RECT client_rect;
-        //initialize immediately on main thread
-        if (GetWindowRect(mWindowHandle, &rect) &&
-            GetClientRect(mWindowHandle, &client_rect))
-        {
-            mRect = rect;
-            mClientRect = client_rect;
-        };
-
-        if (mWindowHandle)
-        {
-            LL_INFOS("Window") << "recreate window done." << LL_ENDL ;
-        }
-        else
-        {
-            // Note: if value is NULL GetDC retrieves the DC for the entire screen.
-            LL_WARNS("Window") << "Window recreation failed, code: " << GetLastError() << LL_ENDL;
-        }
-
-        if (!mhDC)
-        {
-            LLError::LLUserWarningMsg::show(mCallbacks->translateString("MBDevContextErr"), 8/*LAST_EXEC_GRAPHICS_INIT*/);
-            close();
-            return false;
-        }
-
-        if (!SetPixelFormat(mhDC, pixel_format, &pfd))
-        {
-            LLError::LLUserWarningMsg::show(mCallbacks->translateString("MBPixelFmtSetErr"), 8/*LAST_EXEC_GRAPHICS_INIT*/);
-            close();
-            return false;
-        }
-
-        if (wglGetPixelFormatAttribivARB(mhDC, pixel_format, 0, 1, &swap_query, &swap_method))
-        {
-            switch (swap_method)
-            {
-            case WGL_SWAP_EXCHANGE_ARB:
-                mSwapMethod = SWAP_METHOD_EXCHANGE;
-                LL_DEBUGS("Window") << "Swap Method: Exchange" << LL_ENDL;
-                break;
-            case WGL_SWAP_COPY_ARB:
-                mSwapMethod = SWAP_METHOD_COPY;
-                LL_DEBUGS("Window") << "Swap Method: Copy" << LL_ENDL;
-                break;
-            case WGL_SWAP_UNDEFINED_ARB:
-                mSwapMethod = SWAP_METHOD_UNDEFINED;
-                LL_DEBUGS("Window") << "Swap Method: Undefined" << LL_ENDL;
-                break;
-            default:
-                mSwapMethod = SWAP_METHOD_UNDEFINED;
-                LL_DEBUGS("Window") << "Swap Method: Unknown" << LL_ENDL;
-                break;
-            }
-        }
-    }
-    else
-    {
-        LL_WARNS("Window") << "No wgl_ARB_pixel_format extension!" << LL_ENDL;
-        // cannot proceed without wgl_ARB_pixel_format extension, shutdown same as any other gGLManager.initGL() failure
-        LLError::LLUserWarningMsg::show(mCallbacks->translateString("MBVideoDrvErr"), 8/*LAST_EXEC_GRAPHICS_INIT*/);
-        close();
-        return false;
-    }
-
-    // Verify what pixel format we actually received.
-    if (!DescribePixelFormat(mhDC, pixel_format, sizeof(PIXELFORMATDESCRIPTOR),
-        &pfd))
-    {
-        LLError::LLUserWarningMsg::show(mCallbacks->translateString("MBPixelFmtDescErr"), 8/*LAST_EXEC_GRAPHICS_INIT*/);
-        close();
-        return false;
-    }
-
-    LL_INFOS("Window") << "GL buffer: Color Bits " << S32(pfd.cColorBits)
-        << " Alpha Bits " << S32(pfd.cAlphaBits)
-        << " Depth Bits " << S32(pfd.cDepthBits)
-        << LL_ENDL;
-
-    mhRC = 0;
-    if (wglCreateContextAttribsARB)
-    { //attempt to create a specific versioned context
-        mhRC = (HGLRC) createSharedContext();
-        if (!mhRC)
-        {
-            return false;
-        }
-    }
-
-    if (!wglMakeCurrent(mhDC, mhRC))
-    {
-        LLError::LLUserWarningMsg::show(mCallbacks->translateString("MBGLContextActErr"), 8/*LAST_EXEC_GRAPHICS_INIT*/);
-        close();
-        return false;
-    }
+    mhRC = NULL;
 
     if (!gGLManager.initGL())
     {
@@ -1797,9 +1363,6 @@ const   S32   max_format  = (S32)num_formats - 1;
     {
         LL_PROFILER_GPU_CONTEXT;
     }
-
-    // Disable vertical sync for swap
-    toggleVSync(enable_vsync);
 
     SetWindowLongPtr(mWindowHandle, GWLP_USERDATA, (LONG_PTR)this);
 
@@ -1824,9 +1387,6 @@ const   S32   max_format  = (S32)num_formats - 1;
     if (auto_show)
     {
         show();
-        glClearColor(0.0f, 0.0f, 0.0f, 0.f);
-        glClear(GL_COLOR_BUFFER_BIT);
-        swapBuffers();
     }
 
     return true;
@@ -1948,87 +1508,22 @@ void LLWindowWin32::recreateWindow(RECT window_rect, DWORD dw_ex_style, DWORD dw
 
 void* LLWindowWin32::createSharedContext()
 {
-    mMaxGLVersion = llclamp(mMaxGLVersion, 3.f, 4.6f);
-
-    S32 version_major = llfloor(mMaxGLVersion);
-    S32 version_minor = (S32)llround((mMaxGLVersion-version_major)*10);
-
-    S32 attribs[] =
-    {
-        WGL_CONTEXT_MAJOR_VERSION_ARB, version_major,
-        WGL_CONTEXT_MINOR_VERSION_ARB, version_minor,
-        WGL_CONTEXT_PROFILE_MASK_ARB,  LLRender::sGLCoreProfile ? WGL_CONTEXT_CORE_PROFILE_BIT_ARB : WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB,
-        WGL_CONTEXT_FLAGS_ARB, gDebugGL ? WGL_CONTEXT_DEBUG_BIT_ARB : 0,
-        0
-    };
-
-    HGLRC rc = 0;
-
-    bool done = false;
-    while (!done)
-    {
-        rc = wglCreateContextAttribsARB(mhDC, mhRC, attribs);
-
-        if (!rc)
-        {
-            if (attribs[3] > 0)
-            { //decrement minor version
-                attribs[3]--;
-            }
-            else if (attribs[1] > 3)
-            { //decrement major version and start minor version over at 3
-                attribs[1]--;
-                attribs[3] = 3;
-            }
-            else
-            { //we reached 3.0 and still failed, bail out
-                done = true;
-            }
-        }
-        else
-        {
-            LL_INFOS() << "Created OpenGL " << llformat("%d.%d", attribs[1], attribs[3]) <<
-                (LLRender::sGLCoreProfile ? " core" : " compatibility") << " context." << LL_ENDL;
-            done = true;
-        }
-    }
-
-    if (!rc && !(rc = wglCreateContext(mhDC)))
-    {
-        close();
-        LLError::LLUserWarningMsg::show(mCallbacks->translateString("MBGLContextErr"), 8/*LAST_EXEC_GRAPHICS_INIT*/);
-    }
-
-    return rc;
+    return nullptr;
 }
 
 void LLWindowWin32::makeContextCurrent(void* contextPtr)
 {
-    wglMakeCurrent(mhDC, (HGLRC) contextPtr);
-
+    (void)contextPtr;
 }
 
 void LLWindowWin32::destroySharedContext(void* contextPtr)
 {
-    wglDeleteContext((HGLRC)contextPtr);
+    (void)contextPtr;
 }
 
 void LLWindowWin32::toggleVSync(bool enable_vsync)
 {
-    if (wglSwapIntervalEXT == nullptr)
-    {
-        LL_INFOS("Window") << "VSync: wglSwapIntervalEXT not initialized" << LL_ENDL;
-    }
-    else if (!enable_vsync)
-    {
-        LL_INFOS("Window") << "Disabling vertical sync" << LL_ENDL;
-        wglSwapIntervalEXT(0);
-    }
-    else
-    {
-        LL_INFOS("Window") << "Enabling vertical sync" << LL_ENDL;
-        wglSwapIntervalEXT(1);
-    }
+    (void)enable_vsync;
 }
 
 void LLWindowWin32::moveWindow( const LLCoordScreen& position, const LLCoordScreen& size )
@@ -3960,15 +3455,8 @@ bool LLWindowWin32::resetDisplayResolution()
 
 void LLWindowWin32::swapBuffers()
 {
-    {
-        LL_PROFILE_ZONE_SCOPED_CATEGORY_WIN32;
-        SwapBuffers(mhDC);
-    }
-
-    {
-        LL_PROFILE_ZONE_NAMED_CATEGORY_WIN32("GPU Collect");
-        LL_PROFILER_GPU_COLLECT;
-    }
+    // Pure D3D12 presentation owns swapchain Present(); never call GDI SwapBuffers(mhDC).
+    return;
 }
 
 
@@ -4856,244 +4344,17 @@ void LLWindowWin32::setDPIAwareness()
 
 void LLWindowWin32::requestHighPerformanceGPU() const
 {
-    // Try to load d3d11.dll and request high performance adapter
-    gD3D11Library = LoadLibraryA("d3d11.dll");
-    if (gD3D11Library)
-    {
-        typedef HRESULT(WINAPI* PFN_D3D11_CREATE_DEVICE)(
-            IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT,
-            const D3D_FEATURE_LEVEL*, UINT, UINT, ID3D11Device**,
-            D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
-
-        PFN_D3D11_CREATE_DEVICE pD3D11CreateDevice =
-            (PFN_D3D11_CREATE_DEVICE)GetProcAddress(gD3D11Library, "D3D11CreateDevice");
-
-        if (pD3D11CreateDevice)
-        {
-            // Try to enumerate adapters and select the best one
-            IDXGIFactory1* pFactory = nullptr;
-            IDXGIAdapter1* pSelectedAdapter = nullptr;
-            std::string selected_descr;
-            HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&pFactory);
-
-            if (SUCCEEDED(hr) && pFactory)
-            {
-                IDXGIAdapter1* pAdapter = nullptr;
-                SIZE_T maxDedicatedMemory = 0;
-                UINT adapterIndex = 0;
-                S32 adapter_count = 0;
-
-                // Enumerate all adapters and find the one with the most dedicated video memory
-                while (pFactory->EnumAdapters1(adapterIndex, &pAdapter) != DXGI_ERROR_NOT_FOUND)
-                {
-                    DXGI_ADAPTER_DESC1 desc;
-                    pAdapter->GetDesc1(&desc);
-
-                    std::wstring description_w(desc.Description);
-                    std::string description = ll_convert_wide_to_string(description_w);
-
-
-                    // Skip software adapters
-                    if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
-                    {
-                        LL_DEBUGS("Window") << "Adapter " << adapterIndex << ": " << description
-                            << ", Dedicated VRAM: " << (desc.DedicatedVideoMemory / 1024 / 1024) << " MB"
-                            << ", Vendor: 0x" << std::hex << desc.VendorId << std::dec
-                            << ", Flags: " << desc.Flags << LL_ENDL;
-                    }
-                    // Skip Microsoft Basic Render Driver, it's a placeholder for missing drivers
-                    else if (description.find("Microsoft Basic Render Driver") != std::string::npos)
-                    {
-                        // User is likely missing drivers, so log a warning.
-                        // Don't consider this adapter as a valid selection.
-                        LL_WARNS("Window") << "Adapter " << adapterIndex << ": " << description
-                            << ", Dedicated VRAM: " << (desc.DedicatedVideoMemory / 1024 / 1024) << " MB"
-                            << ", Vendor: 0x" << std::hex << desc.VendorId << std::dec
-                            << ", Flags: " << desc.Flags << LL_ENDL;
-                    }
-                    else
-                    {
-                        LL_INFOS("Window") << "Adapter " << adapterIndex << ": " << description
-                            << ", Dedicated VRAM: " << (desc.DedicatedVideoMemory / 1024 / 1024) << " MB"
-                            << ", Vendor: 0x" << std::hex << desc.VendorId << std::dec
-                            << ", Flags: " << desc.Flags << LL_ENDL;
-
-                        adapter_count++;
-                        // Select adapter with most dedicated video memory (typically the discrete GPU)
-                        if (desc.DedicatedVideoMemory > maxDedicatedMemory)
-                        {
-                            if (pSelectedAdapter)
-                            {
-                                pSelectedAdapter->Release();
-                            }
-                            pSelectedAdapter = pAdapter;
-                            pSelectedAdapter->AddRef();
-                            maxDedicatedMemory = desc.DedicatedVideoMemory;
-                            gExpectedAdapterLUID = desc.AdapterLuid;
-                            selected_descr = description;
-                        }
-                    }
-
-                    pAdapter->Release();
-                    adapterIndex++;
-                }
-                pFactory->Release();
-
-                if (adapter_count < 2)
-                {
-                    // Only one adapter, no need to request high-performance GPU
-                    if (pSelectedAdapter)
-                    {
-                        pSelectedAdapter->Release();
-                    }
-                    gExpectedAdapterLUID = { 0, 0 };
-                    FreeLibrary(gD3D11Library);
-                    gD3D11Library = nullptr;
-                    return;
-                }
-
-                LL_INFOS("Window") << "Selected as preferred adapter (highest VRAM): " << selected_descr << LL_ENDL;
-            }
-
-            // Create a temporary device to ensure high-performance GPU is selected
-            // This initialization can help "wake up" the discrete GPU
-            D3D_FEATURE_LEVEL featureLevel;
-            D3D_FEATURE_LEVEL requestedLevels[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1 };
-
-            bool adapterSelected = (pSelectedAdapter != nullptr);
-            if (adapterSelected)
-            {
-                hr = pD3D11CreateDevice(
-                    pSelectedAdapter,
-                    D3D_DRIVER_TYPE_UNKNOWN,
-                    nullptr,
-                    0,
-                    requestedLevels,
-                    _countof(requestedLevels),
-                    D3D11_SDK_VERSION,
-                    &gD3D11Device,
-                    &featureLevel,
-                    &gD3D11Context
-                );
-                pSelectedAdapter->Release();
-
-                if (!SUCCEEDED(hr))
-                {
-                    LL_WARNS("Window") << "D3D11 failed to use preffered adapter " << selected_descr << LL_ENDL;
-                    gExpectedAdapterLUID = { 0, 0 };
-                    adapterSelected = false;
-                }
-            }
-
-            if (!adapterSelected)
-            {
-                // Either failed to select or didn't find an adapter.
-                hr = pD3D11CreateDevice(
-                    nullptr,
-                    D3D_DRIVER_TYPE_HARDWARE,
-                    nullptr,
-                    0,
-                    requestedLevels,
-                    _countof(requestedLevels),
-                    D3D11_SDK_VERSION,
-                    &gD3D11Device,
-                    &featureLevel,
-                    &gD3D11Context
-                );
-                if (!SUCCEEDED(hr))
-                {
-                    LL_WARNS("Window") << "D3D11 failed to use hardware adapter" << LL_ENDL;
-                    FreeLibrary(gD3D11Library);
-                    gD3D11Library = nullptr;
-                    // These shouldn't be set, but make sure they are null.
-                    gD3D11Device = nullptr;
-                    gD3D11Context = nullptr;
-                }
-            }
-        }
-        else
-        {
-            LL_WARNS("Window") << "Failed to get D3D11CreateDevice function from d3d11.dll. High-performance GPU request failed." << LL_ENDL;
-            FreeLibrary(gD3D11Library);
-            gD3D11Library = nullptr;
-        }
-    }
+    // Pure D3D12 mode selects DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE directly via IDXGIFactory6
+    // without loading d3d11.dll or holding a dummy ID3D11Device.
 }
 
 bool LLWindowWin32::detectGPUChange() const
 {
-    if (!gD3D11Device)
-    {
-        // Can't detect without D3D11 device
-        return false;
-    }
-
-    if (gExpectedAdapterLUID.LowPart == 0 && gExpectedAdapterLUID.HighPart == 0)
-    {
-        // No specific adapter was selected, can't detect changes.
-        return false;
-    }
-
-    IDXGIDevice* pDXGIDevice = nullptr;
-    HRESULT hr = gD3D11Device->QueryInterface(__uuidof(IDXGIDevice), (void**)&pDXGIDevice);
-
-    if (SUCCEEDED(hr) && pDXGIDevice)
-    {
-        IDXGIAdapter* pCurrentAdapter = nullptr;
-        hr = pDXGIDevice->GetAdapter(&pCurrentAdapter);
-
-        if (SUCCEEDED(hr) && pCurrentAdapter)
-        {
-            DXGI_ADAPTER_DESC desc;
-            pCurrentAdapter->GetDesc(&desc);
-
-            std::wstring description_w(desc.Description);
-
-            bool changed = false;
-
-            // Check if LUID has changed
-            if (desc.AdapterLuid.LowPart != gExpectedAdapterLUID.LowPart ||
-                desc.AdapterLuid.HighPart != gExpectedAdapterLUID.HighPart)
-            {
-                changed = true;
-                std::string current_gpu_name = ll_convert_wide_to_string(description_w);
-                LL_WARNS("Window") << "GPU change detected! Current adapter: " << current_gpu_name << LL_ENDL;
-            }
-
-            pCurrentAdapter->Release();
-            pDXGIDevice->Release();
-
-            return changed;
-        }
-
-        if (pDXGIDevice)
-        {
-            pDXGIDevice->Release();
-        }
-    }
-
     return false;
 }
 
 void LLWindowWin32::clearHighPerformanceGPURequest() const
 {
-    detectGPUChange();
-    gExpectedAdapterLUID = { 0, 0 };
-    if (gD3D11Context)
-    {
-        gD3D11Context->Release();
-        gD3D11Context = nullptr;
-    }
-    if (gD3D11Device)
-    {
-        gD3D11Device->Release();
-        gD3D11Device = nullptr;
-    }
-    if (gD3D11Library)
-    {
-        FreeLibrary(gD3D11Library);
-        gD3D11Library = nullptr;
-    }
 }
 
 void* LLWindowWin32::getDirectInput8()
@@ -5291,7 +4552,7 @@ void LLWindowWin32::LLWindowWin32Thread::checkDXMem()
     if (!mGLReady || mGotGLBuffer) { return; }
 
     if ((gGLManager.mHasAMDAssociations || gGLManager.mHasNVXGpuMemoryInfo) && gGLManager.mVRAM != 0)
-    { // OpenGL already told us the memory budget, don't ask DX
+    {
         mGotGLBuffer = true;
         return;
     }
@@ -5299,77 +4560,70 @@ void LLWindowWin32::LLWindowWin32Thread::checkDXMem()
     pauseTimeout();
 
     IDXGIFactory4* p_factory = nullptr;
+    IDXGIFactory6* p_factory6 = nullptr;
+    IDXGIAdapter3* p_selected_adapter = nullptr;
 
-    HRESULT res = CreateDXGIFactory1(__uuidof(IDXGIFactory4), (void**)&p_factory);
-
-    if (FAILED(res))
+    HRESULT res = CreateDXGIFactory2(0, __uuidof(IDXGIFactory6), reinterpret_cast<void**>(&p_factory6));
+    if (SUCCEEDED(res) && p_factory6)
     {
-        LL_WARNS() << "CreateDXGIFactory1 failed: 0x" << std::hex << res << LL_ENDL;
+        p_factory = p_factory6;
+        p_factory->AddRef();
+
+        UINT pref_index = 0;
+        IDXGIAdapter3* p_candidate = nullptr;
+        while (SUCCEEDED(p_factory6->EnumAdapterByGpuPreference(
+            pref_index,
+            DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+            __uuidof(IDXGIAdapter3),
+            reinterpret_cast<void**>(&p_candidate))) && p_candidate)
+        {
+            DXGI_ADAPTER_DESC1 desc1{};
+            if (SUCCEEDED(p_candidate->GetDesc1(&desc1)))
+            {
+                const std::string descr = ll_convert_wide_to_string(std::wstring(desc1.Description));
+                if ((desc1.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 &&
+                    descr.find("Microsoft Basic Render Driver") == std::string::npos)
+                {
+                    p_selected_adapter = p_candidate;
+                    p_candidate = nullptr;
+                    break;
+                }
+            }
+            p_candidate->Release();
+            p_candidate = nullptr;
+            ++pref_index;
+        }
     }
     else
     {
-        IDXGIAdapter3* p_dxgi_adapter = nullptr;
+        res = CreateDXGIFactory1(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&p_factory));
+    }
+
+    if (!p_factory)
+    {
+        LL_WARNS() << "CreateDXGIFactory failed: 0x" << std::hex << res << std::dec << LL_ENDL;
+    }
+    else
+    {
+        SIZE_T best_dedicated = 0;
         UINT graphics_adapter_index = 0;
         while (true)
         {
-            res = p_factory->EnumAdapters(graphics_adapter_index, reinterpret_cast<IDXGIAdapter**>(&p_dxgi_adapter));
-            if (FAILED(res))
+            IDXGIAdapter1* p_adapter1 = nullptr;
+            res = p_factory->EnumAdapters1(graphics_adapter_index, &p_adapter1);
+            if (FAILED(res) || !p_adapter1)
             {
-                if (graphics_adapter_index == 0)
+                if (graphics_adapter_index == 0 && FAILED(res))
                 {
-                    LL_WARNS() << "EnumAdapters failed: 0x" << std::hex << res << LL_ENDL;
+                    LL_WARNS() << "EnumAdapters1 failed: 0x" << std::hex << res << std::dec << LL_ENDL;
                 }
+                break;
             }
-            else
+
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(p_adapter1->GetDesc1(&desc)))
             {
-                if (graphics_adapter_index == 0) // Should it check largest one isntead of first?
-                {
-                    DXGI_QUERY_VIDEO_MEMORY_INFO info;
-                    p_dxgi_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info);
-
-                    // Alternatively use GetDesc from below to get adapter's memory
-                    UINT64 budget_mb = info.Budget / (1024 * 1024);
-                    if (gGLManager.mIsIntel)
-                    {
-                        U32Megabytes phys_mb = gSysMemory.getPhysicalMemoryKB();
-                        LL_WARNS() << "Physical memory: " << phys_mb << " MB" << LL_ENDL;
-
-                        if (phys_mb > 0)
-                        {
-                            if (gGLManager.mIsIntel)
-                            {
-                                // Intel uses 'shared' vram, cap it to 25% of total memory
-                                // Todo: consider a way of detecting integrated Intel and AMD
-                                budget_mb = llmin(budget_mb, (UINT64)(phys_mb * 0.25));
-                            }
-                            else
-                            {
-                                // More budget is generally better, but the way viewer
-                                // utilizes even dedicated VRAM leaves a footprint in RAM
-                                budget_mb = llmin(budget_mb, (UINT64)(phys_mb * 0.75));
-                            }
-                        }
-                        else
-                        {
-                            // if no data available, cap to 2Gb
-                            budget_mb = llmin(budget_mb, (UINT64)2048);
-                        }
-                    }
-                    if (gGLManager.mVRAM < (S32)budget_mb)
-                    {
-                        gGLManager.mVRAM = (S32)budget_mb;
-                        LL_INFOS("RenderInit") << "New VRAM Budget (DX9): " << gGLManager.mVRAM << " MB" << LL_ENDL;
-                    }
-                    else
-                    {
-                        LL_INFOS("RenderInit") << "VRAM Budget (DX9): " << budget_mb
-                            << " MB, current (WMI): " << gGLManager.mVRAM << " MB" << LL_ENDL;
-                    }
-                }
-
-                DXGI_ADAPTER_DESC desc;
-                p_dxgi_adapter->GetDesc(&desc);
-                std::wstring description_w((wchar_t*)desc.Description);
+                std::wstring description_w(desc.Description);
                 std::string description = ll_convert_wide_to_string(description_w);
                 LL_INFOS("Window") << "Graphics adapter index: " << graphics_adapter_index << ", "
                     << "Description: " << description << ", "
@@ -5379,22 +4633,70 @@ void LLWindowWin32::LLWindowWin32Thread::checkDXMem()
                     << "DedicatedVideoMemory: " << desc.DedicatedVideoMemory / 1024 / 1024 << ", "
                     << "DedicatedSystemMemory: " << desc.DedicatedSystemMemory / 1024 / 1024 << ", "
                     << "SharedSystemMemory: " << desc.SharedSystemMemory / 1024 / 1024 << LL_ENDL;
+
+                if (!p_selected_adapter &&
+                    (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 &&
+                    description.find("Microsoft Basic Render Driver") == std::string::npos)
+                {
+                    IDXGIAdapter3* p_adapter3 = nullptr;
+                    if (SUCCEEDED(p_adapter1->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&p_adapter3))) && p_adapter3)
+                    {
+                        if (!p_selected_adapter || desc.DedicatedVideoMemory > best_dedicated)
+                        {
+                            best_dedicated = desc.DedicatedVideoMemory;
+                            p_selected_adapter = p_adapter3;
+                            p_adapter3 = nullptr;
+                        }
+                        if (p_adapter3)
+                        {
+                            p_adapter3->Release();
+                        }
+                    }
+                }
             }
 
-            if (p_dxgi_adapter)
-            {
-                p_dxgi_adapter->Release();
-                p_dxgi_adapter = NULL;
-            }
-            else
-            {
-                break;
-            }
+            p_adapter1->Release();
+            ++graphics_adapter_index;
+        }
 
-            graphics_adapter_index++;
+        if (p_selected_adapter)
+        {
+            DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+            if (SUCCEEDED(p_selected_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
+            {
+                UINT64 budget_mb = info.Budget / (1024 * 1024);
+                if (gGLManager.mIsIntel)
+                {
+                    U32Megabytes phys_mb = gSysMemory.getPhysicalMemoryKB();
+                    if (phys_mb > 0)
+                    {
+                        budget_mb = llmin(budget_mb, (UINT64)(phys_mb * 0.25));
+                    }
+                    else
+                    {
+                        budget_mb = llmin(budget_mb, (UINT64)2048);
+                    }
+                }
+                if (gGLManager.mVRAM < (U32)budget_mb)
+                {
+                    gGLManager.mVRAM = (U32)budget_mb;
+                    LL_INFOS("RenderInit") << "New VRAM Budget (DXGI HighPerf): " << gGLManager.mVRAM << " MB" << LL_ENDL;
+                }
+                else
+                {
+                    LL_INFOS("RenderInit") << "VRAM Budget (DXGI HighPerf): " << budget_mb
+                        << " MB, current (DXGI Dedicated): " << gGLManager.mVRAM << " MB" << LL_ENDL;
+                }
+            }
+            p_selected_adapter->Release();
+            p_selected_adapter = nullptr;
         }
     }
 
+    if (p_factory6)
+    {
+        p_factory6->Release();
+    }
     if (p_factory)
     {
         p_factory->Release();
@@ -5454,7 +4756,14 @@ void LLWindowWin32::LLWindowWin32Thread::run()
                 TranslateMessage(&msg);
                 DispatchMessage(&msg);
 
-                mMessageQueue.pushFront(msg);
+                // gatherInput() only consumes LL_WM_HOST_RESOLVED from mMessageQueue.
+                // Pushing every WM_* message into this bounded blocking queue adds
+                // unnecessary mutex traffic and can deadlock the window thread at 1024
+                // messages whenever the main thread stalls.
+                if (LL_WM_HOST_RESOLVED == msg.message)
+                {
+                    mMessageQueue.pushFront(msg);
+                }
             }
         }
 

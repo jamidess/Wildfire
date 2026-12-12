@@ -177,6 +177,34 @@ private:
     LLStatusBar* mTopInfoBar;
 };
 
+namespace
+{
+    struct FiredodoStatusBarDynamicLeaves
+    {
+        const LLStatusBar* owner = nullptr;
+        const LLView* textTime = nullptr;
+        const LLView* fpsText = nullptr;
+        const LLView* parcelInfoText = nullptr;
+        const LLView* sgBandwidth = nullptr;
+        const LLView* sgPacketLoss = nullptr;
+    };
+
+    FiredodoStatusBarDynamicLeaves sFiredodoStatusBarDynamicLeaves{};
+}
+
+bool firedodoIsStatusBarDynamicLeaf(const LLView* v) noexcept
+{
+    if (!v || !gStatusBar || sFiredodoStatusBarDynamicLeaves.owner != gStatusBar)
+    {
+        return false;
+    }
+    return v == sFiredodoStatusBarDynamicLeaves.textTime ||
+           v == sFiredodoStatusBarDynamicLeaves.fpsText ||
+           v == sFiredodoStatusBarDynamicLeaves.parcelInfoText ||
+           v == sFiredodoStatusBarDynamicLeaves.sgBandwidth ||
+           v == sFiredodoStatusBarDynamicLeaves.sgPacketLoss;
+}
+
 LLStatusBar::LLStatusBar(const LLRect& rect)
 :   LLPanel(),
     mTextTime(NULL),
@@ -266,6 +294,11 @@ LLStatusBar::~LLStatusBar()
     }
     // </FS:Ansariel>
 
+    if (sFiredodoStatusBarDynamicLeaves.owner == this)
+    {
+        sFiredodoStatusBarDynamicLeaves = {};
+    }
+
     // LLView destructor cleans up children
 }
 
@@ -279,6 +312,12 @@ void LLStatusBar::draw()
     refresh();
     updateParcelInfoText();
     updateHealth();
+    sFiredodoStatusBarDynamicLeaves.owner = this;
+    sFiredodoStatusBarDynamicLeaves.textTime = mTextTime;
+    sFiredodoStatusBarDynamicLeaves.fpsText = mFPSText;
+    sFiredodoStatusBarDynamicLeaves.parcelInfoText = mParcelInfoText;
+    sFiredodoStatusBarDynamicLeaves.sgBandwidth = mSGBandwidth;
+    sFiredodoStatusBarDynamicLeaves.sgPacketLoss = mSGPacketLoss;
     LLPanel::draw();
 }
 
@@ -557,6 +596,13 @@ bool LLStatusBar::postBuild()
 
     mClockFormat = gSavedSettings.getString("FSStatusBarTimeFormat");
     // </FS:Zi>
+
+    sFiredodoStatusBarDynamicLeaves.owner = this;
+    sFiredodoStatusBarDynamicLeaves.textTime = mTextTime;
+    sFiredodoStatusBarDynamicLeaves.fpsText = mFPSText;
+    sFiredodoStatusBarDynamicLeaves.parcelInfoText = mParcelInfoText;
+    sFiredodoStatusBarDynamicLeaves.sgBandwidth = mSGBandwidth;
+    sFiredodoStatusBarDynamicLeaves.sgPacketLoss = mSGPacketLoss;
 
     return true;
 }

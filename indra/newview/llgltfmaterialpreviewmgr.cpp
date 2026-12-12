@@ -27,7 +27,10 @@
 
 #include "llgltfmaterialpreviewmgr.h"
 
+#include <cstdlib>
+#include <limits>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "llavatarappearancedefines.h"
@@ -41,8 +44,23 @@
 #include "llviewerwindow.h"
 #include "llvolumemgr.h"
 #include "pipeline.h"
+#include "firedodo_viewer_d3d12_scopes_internal.h"
+#include "firedodo_z2_material_geometry_probe.h"
 
 LLGLTFMaterialPreviewMgr gGLTFMaterialPreviewMgr;
+
+namespace firedodo_z2_material_geometry
+{
+static thread_local Probe* sProbe = nullptr;
+
+Probe* exchangeProbeForTest(Probe* probe) noexcept
+{
+    return std::exchange(sProbe, probe);
+}
+}
+
+extern void firedodoQueryVertexBufferSerialAndEpoch(
+    const LLVertexBuffer*, std::uint64_t&, std::uint32_t&) noexcept;
 
 namespace
 {
@@ -208,7 +226,7 @@ bool LLGLTFPreviewTexture::needsRender()
         mBestLoad = current_load;
         return true;
     }
-    return false;
+    return mShouldRender;
 }
 
 void LLGLTFPreviewTexture::preRender(bool clear_depth)
@@ -246,12 +264,36 @@ struct GLTFPreviewModel
 using PreviewSpherePart = std::unique_ptr<GLTFPreviewModel>;
 using PreviewSphere = std::vector<PreviewSpherePart>;
 
-// Like LLVolumeGeometryManager::registerFace but without batching or too-many-indices/vertices checking.
-PreviewSphere create_preview_sphere(LLPointer<LLFetchedGLTFMaterial>& material, const LLMatrix4& model_matrix)
+struct PreviewSphereRange
+{
+    U16 first;
+    U16 last;
+    U32 count;
+    U32 offset;
+};
+
+constexpr U32 kPreviewSphereMask =
+    LLVertexBuffer::MAP_VERTEX | LLVertexBuffer::MAP_NORMAL | LLVertexBuffer::MAP_TEXCOORD0 |
+    LLVertexBuffer::MAP_COLOR | LLVertexBuffer::MAP_TANGENT;
+
+struct PreviewSphereGeometry
+{
+    LLPointer<LLVertexBuffer> buffer;
+    std::vector<PreviewSphereRange> ranges;
+    U32 vertices = 0;
+    U32 indices = 0;
+
+    bool hasCpuGeometry() const
+    {
+        return buffer.notNull() && !ranges.empty() && buffer->getTypeMask() == kPreviewSphereMask &&
+            buffer->getNumVerts() == vertices && buffer->getNumIndices() == indices &&
+            buffer->getIndicesStride() == sizeof(U16) && buffer->getMappedData() && buffer->getMappedIndices();
+    }
+};
+
+PreviewSphereGeometry create_preview_sphere_geometry(const LLColor4U& vertex_color)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
-
-    const LLColor4U vertex_color(material->mBaseColor);
 
     LLPrimitive prim;
     prim.init_primitive(LL_PCODE_VOLUME);
@@ -266,21 +308,18 @@ PreviewSphere create_preview_sphere(LLPointer<LLFetchedGLTFMaterial>& material, 
 
     LLVolume* volume = prim.getVolume();
     llassert(volume);
+    if (!volume)
+    {
+        return {};
+    }
     for (LLVolumeFace& face : volume->getVolumeFaces())
     {
         face.createTangents();
     }
 
-    PreviewSphere preview_sphere;
-    preview_sphere.reserve(volume->getNumFaces());
-
-    LLPointer<LLVertexBuffer> buf = new LLVertexBuffer(
-        LLVertexBuffer::MAP_VERTEX |
-        LLVertexBuffer::MAP_NORMAL |
-        LLVertexBuffer::MAP_TEXCOORD0 |
-        LLVertexBuffer::MAP_COLOR |
-        LLVertexBuffer::MAP_TANGENT
-    );
+    PreviewSphereGeometry geometry;
+    geometry.ranges.reserve(volume->getNumFaces());
+    LLPointer<LLVertexBuffer> buf = new LLVertexBuffer(kPreviewSphereMask);
     U32 nv = 0;
     U32 ni = 0;
     for (LLVolumeFace& face : volume->getVolumeFaces())
@@ -288,7 +327,12 @@ PreviewSphere create_preview_sphere(LLPointer<LLFetchedGLTFMaterial>& material, 
         nv += face.mNumVertices;
         ni += face.mNumIndices;
     }
-    buf->allocateBuffer(nv, ni);
+    if (nv == 0 || ni == 0 || nv > static_cast<U32>((std::numeric_limits<U16>::max)()) + 1u ||
+        ni > static_cast<U32>((std::numeric_limits<S32>::max)()) || !buf->allocateBuffer(nv, ni) ||
+        buf->getIndicesStride() != sizeof(U16))
+    {
+        return {};
+    }
 
     // UV hacks
     // Higher factor helps to see more details on the preview sphere
@@ -302,12 +346,11 @@ PreviewSphere create_preview_sphere(LLPointer<LLFetchedGLTFMaterial>& material, 
     LLStrider<LLVector2> texcoords;
     LLStrider<LLColor4U> colors;
     LLStrider<LLVector4a> tangents;
-    buf->getIndexStrider(indices);
-    buf->getVertexStrider(positions);
-    buf->getNormalStrider(normals);
-    buf->getTexCoord0Strider(texcoords);
-    buf->getColorStrider(colors);
-    buf->getTangentStrider(tangents);
+    if (!buf->getIndexStrider(indices) || !buf->getVertexStrider(positions) || !buf->getNormalStrider(normals) ||
+        !buf->getTexCoord0Strider(texcoords) || !buf->getColorStrider(colors) || !buf->getTangentStrider(tangents))
+    {
+        return {};
+    }
     U32 index_offset = 0;
     U32 vertex_offset = 0;
     for (const LLVolumeFace& face : volume->getVolumeFaces())
@@ -328,25 +371,45 @@ PreviewSphere create_preview_sphere(LLPointer<LLFetchedGLTFMaterial>& material, 
             *tangents++ = face.mTangents[v];
         }
 
-        constexpr LLViewerTexture* no_media = nullptr;
-        LLPointer<LLDrawInfo> info = new LLDrawInfo(U16(vertex_offset), U16(vertex_offset + face.mNumVertices - 1), face.mNumIndices, index_offset, no_media, buf.get());
-        info->mGLTFMaterial = material;
-        preview_sphere.emplace_back(std::make_unique<GLTFPreviewModel>(info, model_matrix));
+        geometry.ranges.push_back({U16(vertex_offset), U16(vertex_offset + face.mNumVertices - 1),
+                                   static_cast<U32>(face.mNumIndices), index_offset});
         index_offset += face.mNumIndices;
         vertex_offset += face.mNumVertices;
     }
 
     buf->unmapBuffer();
+    geometry.buffer = buf;
+    geometry.vertices = nv;
+    geometry.indices = ni;
+    return geometry;
+}
 
+PreviewSphere create_preview_sphere(LLPointer<LLFetchedGLTFMaterial>& material, const LLMatrix4& model_matrix)
+{
+    const bool nativeWhite = firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive();
+    const auto geometry = create_preview_sphere_geometry(nativeWhite ? LLColor4U::white : LLColor4U(material->mBaseColor));
+    PreviewSphere preview_sphere;
+    preview_sphere.reserve(geometry.ranges.size());
+    for (const auto& range : geometry.ranges)
+    {
+        LLPointer<LLDrawInfo> info = new LLDrawInfo(
+            range.first, range.last, range.count, range.offset, nullptr, geometry.buffer.get());
+        info->mGLTFMaterial = material;
+        preview_sphere.emplace_back(std::make_unique<GLTFPreviewModel>(info, model_matrix));
+    }
     return preview_sphere;
 }
 
-void set_preview_sphere_material(PreviewSphere& preview_sphere, LLPointer<LLFetchedGLTFMaterial>& material)
+void set_preview_sphere_material(PreviewSphere& preview_sphere, LLPointer<LLFetchedGLTFMaterial>& material,
+                                 firedodo_z2_material_geometry::Probe* probe)
 {
     llassert(!preview_sphere.empty());
     if (preview_sphere.empty()) { return; }
 
-    const LLColor4U vertex_color(material->mBaseColor);
+    const bool useNativePbrPreview =
+        firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive();
+    const LLColor4U vertex_color =
+        useNativePbrPreview ? LLColor4U::white : LLColor4U(material->mBaseColor);
 
     // See comments about unmapBuffer in llvertexbuffer.h
     for (PreviewSpherePart& part : preview_sphere)
@@ -356,27 +419,71 @@ void set_preview_sphere_material(PreviewSphere& preview_sphere, LLPointer<LLFetc
         LLVertexBuffer* buf = info->mVertexBuffer.get();
         LLStrider<LLColor4U> colors;
         const S32 count = info->mEnd - info->mStart + 1;
-        buf->getColorStrider(colors, info->mStart, count);
-        for (S32 i = 0; i < count; ++i)
+        if (buf->getColorStrider(colors, info->mStart, count))
         {
-            *colors++ = vertex_color;
+            for (S32 i = 0; i < count; ++i)
+            {
+                *colors++ = vertex_color;
+            }
+            if (probe) probe->legacyColorWrites += static_cast<U32>(count);
         }
         buf->unmapBuffer();
     }
 }
 
-PreviewSphere& get_preview_sphere(LLPointer<LLFetchedGLTFMaterial>& material, const LLMatrix4& model_matrix)
+struct PreviewSphereMaterialCache
 {
-    static PreviewSphere preview_sphere;
-    if (preview_sphere.empty())
+    PreviewSphere legacy;
+    LLPointer<LLFetchedGLTFMaterial> lastOwnedMaterial;
+};
+
+PreviewSphereMaterialCache& get_preview_sphere_material_cache()
+{
+    static PreviewSphereMaterialCache cache;
+    return cache;
+}
+
+PreviewSphere& get_preview_sphere(LLPointer<LLFetchedGLTFMaterial>& material, const LLMatrix4& model_matrix,
+                                  firedodo_z2_material_geometry::Probe* probe = nullptr)
+{
+    auto& cache = get_preview_sphere_material_cache();
+    if (cache.legacy.empty())
     {
-        preview_sphere = create_preview_sphere(material, model_matrix);
+        cache.legacy = create_preview_sphere(material, model_matrix);
     }
     else
     {
-        set_preview_sphere_material(preview_sphere, material);
+        set_preview_sphere_material(cache.legacy, material, probe);
     }
-    return preview_sphere;
+    if (!cache.legacy.empty()) cache.lastOwnedMaterial = nullptr;
+    return cache.legacy;
+}
+
+const PreviewSphereGeometry* get_owned_preview_sphere(LLPointer<LLFetchedGLTFMaterial>& material)
+{
+    static PreviewSphereGeometry sphere;
+    if (!sphere.hasCpuGeometry())
+    {
+        // An unsuccessful allocation must not disable the owned preview for later swatches.
+        sphere = create_preview_sphere_geometry(LLColor4U::white);
+        if (!sphere.hasCpuGeometry())
+        {
+            return nullptr;
+        }
+    }
+
+    // Keep the most recently submitted material alive as the legacy LLDrawInfo entries did.
+    // The RTT recorder snapshots texture identifiers while the commands are queued.
+    auto& cache = get_preview_sphere_material_cache();
+    if (cache.lastOwnedMaterial.isNull())
+    {
+        for (auto& part : cache.legacy)
+        {
+            part->mDrawInfo->mGLTFMaterial = nullptr;
+        }
+    }
+    cache.lastOwnedMaterial = material;
+    return &sphere;
 }
 
 // Final, direct modifications to shader constants, just before render
@@ -423,10 +530,157 @@ bool LLGLTFPreviewTexture::render()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
 
-    if (!mShouldRender) { return false; }
+    if (!mShouldRender || mGLTFMaterial.isNull()) { return false; }
 
-    glClearColor(0, 0, 0, 0);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    if (firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive())
+    {
+        const float kClear[4] = {0.f, 0.f, 0.f, 0.f};
+        firedodoRecordNativeD3D12BoundTargetOrMainClear(true, kClear, true, 1.0f);
+
+        LLGLDisable stencil(GL_STENCIL_TEST);
+        LLGLDisable scissor(GL_SCISSOR_TEST);
+
+        LLViewerCamera camera;
+        constexpr F32 fill_ratio = 0.8f;
+        constexpr F32 object_radius = 0.5f;
+        const F32 object_distance = (object_radius / fill_ratio) * tan(camera.getDefaultFOV());
+        const LLVector3 object_position(0.0, -object_distance, 0.0);
+        LLMatrix4 object_transform;
+        object_transform.translate(object_position);
+
+        const LLVector3 origin(0.0, 0.0, 0.0);
+        camera.lookAt(origin, object_position);
+        camera.setAspect(mFullHeight > 0 ? (static_cast<F32>(mFullWidth) / static_cast<F32>(mFullHeight)) : 1.0f);
+        const LLRect texture_rect(0, mFullHeight, mFullWidth, 0);
+        camera.setPerspective(NOT_FOR_SELECTION, texture_rect.mLeft, texture_rect.mBottom, texture_rect.getWidth(), texture_rect.getHeight(), false, camera.getNear(), MAX_FAR_CLIP * 2.f);
+
+        auto* const registeredProbe = firedodo_z2_material_geometry::sProbe;
+        auto* const probe = registeredProbe && registeredProbe->target == this ? registeredProbe : nullptr;
+        static const bool forceLegacy = [] {
+            const char* value = std::getenv("FIREDODO_D3D12_TEST_LEGACY_Z2_MATERIAL_GEOMETRY");
+            return value && value[0] == '1' && value[1] == '\0';
+        }();
+        const bool wantsOwned = !forceLegacy && firedodoIsNativeD3D12ZeroGlModeActive();
+        const auto* ownedSphere = wantsOwned ? get_owned_preview_sphere(mGLTFMaterial) : nullptr;
+        const auto* legacySphere = ownedSphere ? nullptr : &get_preview_sphere(mGLTFMaterial, object_transform, probe);
+        if (probe) probe->fallback = wantsOwned && !ownedSphere;
+        if (legacySphere && legacySphere->empty())
+        {
+            return false;
+        }
+
+        const bool isMask = mGLTFMaterial->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_MASK;
+        const bool isBlend = mGLTFMaterial->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_BLEND;
+        LLGLSLShader& uiShader = isMask ? gAlphaMaskProgram : gUIProgram;
+        uiShader.bind();
+        if (isMask)
+        {
+            uiShader.setMinimumAlpha(mGLTFMaterial->mAlphaCutoff);
+        }
+
+        LLViewerTexture* baseTex = mGLTFMaterial->mBaseColorTexture.get();
+        LLViewerTexture* normalTex = mGLTFMaterial->mNormalTexture.get();
+        LLViewerTexture* mrTex = mGLTFMaterial->mMetallicRoughnessTexture.get();
+        LLViewerTexture* emissiveTex = mGLTFMaterial->mEmissiveTexture.get();
+        // Warm GLTexture/UI cache backing on auxiliary PBR maps before setting descriptor
+        if (normalTex) { gGL.getTexUnit(0)->bind(normalTex, true); }
+        if (mrTex) { gGL.getTexUnit(0)->bind(mrTex, true); }
+        if (emissiveTex) { gGL.getTexUnit(0)->bind(emissiveTex, true); }
+        if (baseTex)
+        {
+            gGL.getTexUnit(0)->bind(baseTex, true);
+        }
+        else
+        {
+            gGL.getTexUnit(0)->bind(LLViewerFetchedTexture::sWhiteImagep, true);
+        }
+
+        FiredodoNativeRtt3DPreviewParams rttParams{};
+        rttParams.clearDepthOnBegin = false; // Already cleared above with color+depth
+        rttParams.doubleSided = mGLTFMaterial->mDoubleSided;
+
+        FiredodoNativeRttGltfPreviewMaterialDesc pbrDesc{};
+        pbrDesc.baseColorFactor[0] = mGLTFMaterial->mBaseColor.mV[0];
+        pbrDesc.baseColorFactor[1] = mGLTFMaterial->mBaseColor.mV[1];
+        pbrDesc.baseColorFactor[2] = mGLTFMaterial->mBaseColor.mV[2];
+        pbrDesc.baseColorFactor[3] = mGLTFMaterial->mBaseColor.mV[3];
+        pbrDesc.emissiveFactor[0] = mGLTFMaterial->mEmissiveColor.mV[0];
+        pbrDesc.emissiveFactor[1] = mGLTFMaterial->mEmissiveColor.mV[1];
+        pbrDesc.emissiveFactor[2] = mGLTFMaterial->mEmissiveColor.mV[2];
+        pbrDesc.metallicFactor = mGLTFMaterial->mMetallicFactor;
+        pbrDesc.roughnessFactor = mGLTFMaterial->mRoughnessFactor;
+        pbrDesc.alphaCutoff = mGLTFMaterial->mAlphaCutoff;
+        pbrDesc.normalScale = 1.0f;
+        pbrDesc.occlusionStrength = 1.0f;
+        pbrDesc.alphaMode = static_cast<uint32_t>(mGLTFMaterial->mAlphaMode);
+        pbrDesc.doubleSided = mGLTFMaterial->mDoubleSided;
+        pbrDesc.baseColorTex = baseTex;
+        pbrDesc.normalTex = normalTex;
+        pbrDesc.metallicRoughnessTex = mrTex;
+        pbrDesc.emissiveTex = emissiveTex;
+
+        {
+            gGL.flush();
+            FiredodoNativeRtt3DPreviewScope rtt3dScope(true, &rttParams);
+            FiredodoNativeRttGltfPreviewMaterialScope pbrScope(true, pbrDesc);
+            LLGLDepthTest depth_test(GL_TRUE, GL_TRUE, GL_LEQUAL);
+            LLGLEnable blend(isBlend ? GL_BLEND : 0);
+            LLGLEnable cull_face(!mGLTFMaterial->mDoubleSided ? GL_CULL_FACE : 0);
+            LLGLDisable no_cull_face(mGLTFMaterial->mDoubleSided ? GL_CULL_FACE : 0);
+            gGL.color4f(1.f, 1.f, 1.f, 1.f);
+            gGL.matrixMode(LLRender::MM_MODELVIEW);
+            gGL.pushMatrix();
+            gGL.multMatrix(reinterpret_cast<const GLfloat*>(object_transform.mMatrix));
+            const auto submit = [&](LLVertexBuffer& buffer, const PreviewSphereRange& range, bool owned) {
+                buffer.setBuffer();
+                buffer.drawRange(LLRender::TRIANGLES, range.first, range.last, range.count, range.offset);
+                if (probe)
+                {
+                    ++(owned ? probe->ownedDraws : probe->legacyDraws);
+                    probe->indices += range.count;
+                    for (U32 value : {static_cast<U32>(range.first), static_cast<U32>(range.last), range.count, range.offset})
+                    {
+                        probe->rangeDigest = (probe->rangeDigest ^ value) * 1099511628211ULL;
+                    }
+                    firedodoQueryVertexBufferSerialAndEpoch(&buffer, probe->vboSerial, probe->vboEpoch);
+                }
+            };
+            if (ownedSphere)
+            {
+                for (const auto& range : ownedSphere->ranges)
+                {
+                    if (range.count > 0)
+                    {
+                        submit(*ownedSphere->buffer.get(), range, true);
+                    }
+                }
+            }
+            else
+            {
+                for (const auto& part : *legacySphere)
+                {
+                    const LLDrawInfo* info = part->mDrawInfo.get();
+                    if (info && info->mVertexBuffer.notNull() && info->mCount > 0)
+                    {
+                        submit(*info->mVertexBuffer.get(), {info->mStart, info->mEnd, info->mCount, info->mOffset}, false);
+                    }
+                }
+            }
+            gGL.popMatrix();
+            gGL.flush();
+        }
+
+        uiShader.unbind();
+        gGLLastMatrix = nullptr;
+        return true;
+    }
+#if !LL_WINDOWS
+    else
+    {
+        glClearColor(0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    }
+#endif
 
     LLGLDepthTest(GL_FALSE);
     LLGLDisable stencil(GL_STENCIL_TEST);
@@ -500,7 +754,17 @@ bool LLGLTFPreviewTexture::render()
         // Alpha blend rendering
 
         screen.bindTarget();
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        if (firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive())
+        {
+            const float kClear[4] = {0.f, 0.f, 0.f, 0.f};
+            firedodoRecordNativeD3D12BoundTargetOrMainClear(true, kClear, true, 1.0f);
+        }
+#if !LL_WINDOWS
+        else
+        {
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        }
+#endif
 
         LLGLSLShader& shader = gDeferredPBRAlphaProgram;
 

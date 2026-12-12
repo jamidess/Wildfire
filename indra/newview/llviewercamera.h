@@ -35,6 +35,19 @@
 #include "lltrace.h"
 
 class LLViewerObject;
+
+struct FiredodoCameraLateralProjection
+{
+    F32 xScale = 0.f;
+    F32 yScale = 0.f;
+    F32 xOffset = 0.f;
+    F32 yOffset = 0.f;
+    F32 perspectiveW = 0.f;
+    F32 zoomFactor = 1.f;
+    S16 zoomSubregion = 0;
+    U64 publishRevision = 0;
+    bool mainWorld = false;
+};
 const bool FOR_SELECTION = true;
 const bool NOT_FOR_SELECTION = false;
 
@@ -65,10 +78,21 @@ public:
                                 const LLVector3 &point_of_interest);
 
     static void updateFrustumPlanes(LLCamera& camera, bool ortho = false, bool zflip = false, bool no_hacks = false);
-    void setPerspective(bool for_selection, S32 x, S32 y_from_bot, S32 width, S32 height, bool limit_select_distance, F32 z_near = 0, F32 z_far = 0);
+    void setPerspective(bool for_selection, S32 x, S32 y_from_bot, S32 width, S32 height,
+                        bool limit_select_distance, F32 z_near = 0, F32 z_far = 0,
+                        FiredodoCameraLateralProjection* camera_projection = nullptr);
 
     const LLMatrix4 &getProjection() const;
     const LLMatrix4 &getModelview() const;
+    // <FS:Firedodo> Accessors for temporal guidance and DLSS
+    const LLMatrix4 &getPrevViewProj() const { return mPrevViewProjMatrix; }
+    const LLMatrix4 &getPrevViewProjMatrix() const { return mPrevViewProjMatrix; }
+    const LLMatrix4 &getCurrentViewProjMatrix() const { return mCurrentViewProjMatrix; }
+    const LLMatrix4 &getCurrentSkyViewProjMatrix() const { return mCurrentSkyViewProjMatrix; }
+    const LLMatrix4 &getPrevSkyViewProjMatrix() const { return mPrevSkyViewProjMatrix; }
+    const LLVector2 &getCurrentJitter() const { return mCurrentJitter; }
+    const LLVector2 &getPrevJitter() const { return mPrevJitter; }
+    // </FS:Firedodo>
 
     // Warning!  These assume the current global matrices are correct
     void projectScreenToPosAgent(const S32 screen_x, const S32 screen_y, LLVector3* pos_agent ) const;
@@ -123,8 +147,15 @@ protected:
     S32                 mScreenPixelArea; // Pixel area of entire window
     F32                 mZoomFactor;
     S16                 mZoomSubregion;
-
-public:
+    // <FS:Firedodo>
+    LLMatrix4           mPrevViewProjMatrix;
+    LLMatrix4           mCurrentViewProjMatrix;
+    LLMatrix4           mCurrentSkyViewProjMatrix;
+    LLMatrix4           mPrevSkyViewProjMatrix;
+    LLVector2           mCurrentJitter;
+    LLVector2           mPrevJitter;
+    U32                 mJitterFrameIndex = 0;
+    // </FS:Firedodo>
 };
 
 

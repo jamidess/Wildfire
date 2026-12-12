@@ -208,6 +208,30 @@ bool LLToolPie::handleRightMouseDown(S32 x, S32 y, MASK mask)
                                          pick_reflection_probe);
     mPick.mKeyMask = mask;
 
+    if (LLViewerObject* picked_obj = mPick.getObject())
+    {
+        if (!picked_obj->isHUDAttachment() && !picked_obj->isAttachment() && !picked_obj->isAvatar())
+        {
+            static LLCachedControl<bool> sLimitSelectDistance(gSavedSettings, "LimitSelectDistance");
+            static LLCachedControl<F32> sMaxSelectDistance(gSavedSettings, "MaxSelectDistance");
+            if (sLimitSelectDistance() &&
+                picked_obj != LLViewerMediaFocus::getInstance()->getFocusedObject())
+            {
+                const F64 max_dist = static_cast<F64>(llmax(0.0f, sMaxSelectDistance()));
+                const F64 select_dist_sq =
+                    (picked_obj->getPositionGlobal() - gAgent.getPositionGlobal()).magVecSquared();
+                if (select_dist_sq > max_dist * max_dist)
+                {
+                    mPick.mObjectID.setNull();
+                    if (mPick.mPickType == LLPickInfo::PICK_OBJECT)
+                    {
+                        mPick.mPickType = LLPickInfo::PICK_INVALID;
+                    }
+                }
+            }
+        }
+    }
+
     // claim not handled so UI focus stays same
     // <FS:Ansariel> Enable context/pie menu in mouselook
     //if(gAgentCamera.getCameraMode() != CAMERA_MODE_MOUSELOOK)
@@ -850,32 +874,63 @@ bool LLToolPie::handleHover(S32 x, S32 y, MASK mask)
 {
     bool pick_rigged = false; //gSavedSettings.getBOOL("AnimatedObjectsAllowLeftClick");
     // <FS:minerjr> [FIRE-35019] Add LLHUDNameTag background to floating text and hover highlights 
-    // We want to unhighlight the previous hover object's parent before we get the next hover pick and lose the reference
-    // (Possible optimization - check if the current object and previous ones are the same, and if so, don't set the text is highlighed flag to false)
+    // Capture previous hover parent so we only clear highlight when the hovered root object changes.
     LLViewerObject* oldObject = NULL;
     LLViewerObject* oldParent = NULL; 
-    // If the previous mHoverPick object is valid, then try to set the Text Is Highlighted flag to false to clear it.
     if (mHoverPick.isValid())
     {
         oldObject = mHoverPick.getObject();
         if (oldObject)
         {
             oldParent = oldObject->getRootEdit();
-            if (oldParent)
-            {
-                // We want to set the parent object's flag to false, and it will recursively change until it finds a valid mText object.
-                oldParent->setTextIsHighlighted(false);
-            } 
         }
     }
     // <FS:minerjr> [FIRE-35019]
-    mHoverPick = gViewerWindow->pickImmediate(x, y, false, pick_rigged);
+    static bool sHasHoverPickCache = false;
+    static F64 sLastHoverPickSec = 0.0;
+    static S32 sLastHoverX = -1;
+    static S32 sLastHoverY = -1;
+    static MASK sLastHoverMask = MASK_NONE;
+    static LLVector3 sLastHoverCamPos = LLVector3::zero;
+    static LLVector3 sLastHoverCamAt = LLVector3::zero;
+    const F64 nowHoverSec = LLFrameTimer::getTotalSeconds();
+    const LLViewerCamera* hoverCam = LLViewerCamera::getInstance();
+    const LLVector3 curHoverCamPos = hoverCam ? hoverCam->getOrigin() : LLVector3::zero;
+    const LLVector3 curHoverCamAt = hoverCam ? hoverCam->getAtAxis() : LLVector3::zero;
+    const bool prevHoverObjAlive =
+        mHoverPick.mObjectID.isNull() || (oldObject != NULL && !oldObject->isDead());
+    const bool reusedHoverPick =
+        sHasHoverPickCache &&
+        prevHoverObjAlive &&
+        !mMouseButtonDown &&
+        !inCameraSteerMode() &&
+        (x == sLastHoverX) &&
+        (y == sLastHoverY) &&
+        (mask == sLastHoverMask) &&
+        ((nowHoverSec - sLastHoverPickSec) < 0.08) &&
+        ((curHoverCamPos - sLastHoverCamPos).lengthSquared() < 1.0e-6f) &&
+        ((curHoverCamAt - sLastHoverCamAt).lengthSquared() < 1.0e-6f);
+    if (!reusedHoverPick)
+    {
+        mHoverPick = gViewerWindow->pickImmediate(x, y, false, pick_rigged);
+        sHasHoverPickCache = true;
+        sLastHoverPickSec = nowHoverSec;
+        sLastHoverX = x;
+        sLastHoverY = y;
+        sLastHoverMask = mask;
+        sLastHoverCamPos = curHoverCamPos;
+        sLastHoverCamAt = curHoverCamAt;
+    }
     LLViewerObject *parent = NULL;
     LLViewerObject *object = mHoverPick.getObject();
 // [RLVa:KB] - Checked: RLVa-1.1.0
     // Blanket block all left-click special actions on objects the user can't interact with
     if ( (RlvActions::isRlvEnabled()) && (!RlvActions::canInteract(object, mHoverPick.mObjectOffset)) )
     {
+        if (oldParent)
+        {
+            oldParent->setTextIsHighlighted(false);
+        }
         gViewerWindow->setCursor(UI_CURSOR_ARROW);
         return true;
     }
@@ -884,6 +939,10 @@ bool LLToolPie::handleHover(S32 x, S32 y, MASK mask)
     if (object)
     {
         parent = object->getRootEdit();
+    }
+    if (oldParent && oldParent != parent)
+    {
+        oldParent->setTextIsHighlighted(false);
     }
 
     if (!handleMediaHover(mHoverPick)
@@ -919,8 +978,9 @@ bool LLToolPie::handleHover(S32 x, S32 y, MASK mask)
     }
     else
     {
-        // perform a separate pick that detects transparent objects since they respond to 1-click actions
-        LLPickInfo click_action_pick = gViewerWindow->pickImmediate(x, y, false, pick_rigged);
+        // Reuse mHoverPick (identical pickImmediate(x, y, false, pick_rigged) arguments)
+        // instead of executing a redundant second full-world raycast every hover frame.
+        const LLPickInfo& click_action_pick = mHoverPick;
 
         LLViewerObject* click_action_object = click_action_pick.getObject();
 
@@ -966,7 +1026,7 @@ bool LLToolPie::handleHover(S32 x, S32 y, MASK mask)
     // This will work if the parent does not have a LLHUDText object, but a child does.
     else
     {
-        if (parent)
+        if (parent && (parent != oldParent || !reusedHoverPick))
         {
             parent->setTextIsHighlighted(true);
         }
@@ -2341,6 +2401,25 @@ bool LLToolPie::handleRightClickPick()
 
     // didn't click in any UI object, so must have clicked in the world
     LLViewerObject *object = mPick.getObject();
+    if (object && !object->isHUDAttachment() && !object->isAttachment() && !object->isAvatar())
+    {
+        static LLCachedControl<bool> sLimitSelectDistance(gSavedSettings, "LimitSelectDistance");
+        static LLCachedControl<F32> sMaxSelectDistance(gSavedSettings, "MaxSelectDistance");
+        if (sLimitSelectDistance() &&
+            object != LLViewerMediaFocus::getInstance()->getFocusedObject())
+        {
+            const F64 max_dist = static_cast<F64>(llmax(0.0f, sMaxSelectDistance()));
+            if ((object->getPositionGlobal() - gAgent.getPositionGlobal()).magVecSquared() > max_dist * max_dist)
+            {
+                mPick.mObjectID.setNull();
+                if (mPick.mPickType == LLPickInfo::PICK_OBJECT)
+                {
+                    mPick.mPickType = LLPickInfo::PICK_INVALID;
+                }
+                object = nullptr;
+            }
+        }
+    }
 
     // Can't ignore children here.
     LLToolSelect::handleObjectSelection(mPick, false, true);

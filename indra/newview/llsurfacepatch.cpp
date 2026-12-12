@@ -27,6 +27,7 @@
 #include "llviewerprecompiledheaders.h"
 
 #include "llsurfacepatch.h"
+#include "firedodo_display_geometry_profile.h"
 #include "llpatchvertexarray.h"
 #include "llviewerobjectlist.h"
 #include "llvosurfacepatch.h"
@@ -1025,6 +1026,8 @@ bool LLSurfacePatch::updateTexture()
 
 void LLSurfacePatch::updateGL()
 {
+    if (auto* profile = firedodo_display_geometry::currentQueue; profile && mSTexUpdate)
+        ++profile->terrainDirtyUpdates;
     LL_PROFILE_ZONE_SCOPED;
     F32 meters_per_grid = getSurface()->getMetersPerGrid();
     F32 grids_per_patch_edge = (F32)getSurface()->getGridsPerPatchEdge();

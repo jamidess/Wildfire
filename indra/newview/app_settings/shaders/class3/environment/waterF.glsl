@@ -100,6 +100,11 @@ uniform vec3 normScale;
 uniform float fresnelScale;
 uniform float fresnelOffset;
 
+// <FS:Firedodo> Next-Gen Water Surface Optics
+uniform int   use_pbr_water_fresnel;
+uniform float time;
+// </FS:Firedodo>
+
 //bigWave is (refCoord.w, view.w);
 in vec4 refCoord;
 in vec4 littleWave;
@@ -179,6 +184,7 @@ void calculateFresnelFactors(out vec3 df3, out vec2 df2, vec3 viewVec, vec3 wave
         dot(viewVec, wavef) * fresnelScale + fresnelOffset
     ));
 }
+
 
 void main()
 {
@@ -279,7 +285,13 @@ void main()
         distort2 = distort;
     }
 
-    vec4 fb = texture(screenTex, distort2);
+    // <FS:Firedodo> Prismatic Chromatic Dispersion Refraction
+    vec2 disp_dir = distort2 - distort;
+    float r_refr = texture(screenTex, distort2 + disp_dir * 0.08).r;
+    float g_refr = texture(screenTex, distort2).g;
+    float b_refr = texture(screenTex, distort2 - disp_dir * 0.08).b;
+    vec4 fb = vec4(r_refr, g_refr, b_refr, 1.0);
+    // </FS:Firedodo>
 
 #else
     vec4 fb = applyWaterFogViewLinear(viewVec*2048.0, vec4(1.0));
@@ -325,8 +337,19 @@ void main()
     vec3 punctual = clamp(nl * (diffPunc + specPunc), vec3(0), vec3(10)) * sunlit_linear * shadow * atten;
     radiance *= df2.y;
     //radiance = toneMapNoExposure(radiance);
+    // <FS:Firedodo> Physically-Based Dielectric Schlick-Fresnel (Water IOR = 1.333, F0 = 0.0203)
+    float fresnel_factor = min(1.0, df2.x);
+    if (use_pbr_water_fresnel != 0)
+    {
+        float cos_theta = clamp(abs(dot(wave_ibl, v)), 0.0, 1.0);
+        const float F0 = 0.0203;
+        float schlick_fresnel = F0 + (1.0 - F0) * pow(1.0 - cos_theta, 5.0);
+        fresnel_factor = clamp(schlick_fresnel, 0.0, 1.0);
+    }
+    // </FS:Firedodo>
+
     vec3 color = vec3(0);
-    color = mix(fb.rgb, radiance, min(1, df2.x)) + punctual.rgb;
+    color = mix(fb.rgb, radiance, fresnel_factor) + punctual.rgb;
 
     float water_haze_scale = 4;
 
@@ -341,6 +364,7 @@ void main()
     fade *= 60;
     fade = min(1, fade);
     color = mix(fb.rgb, color, fade);
+
 
     float spec = min(max(max(punctual.r, punctual.g), punctual.b), 0);
 

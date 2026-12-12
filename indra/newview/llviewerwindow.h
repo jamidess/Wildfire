@@ -72,6 +72,7 @@ class LLVOPartGroup;
 class LLPopupView;
 class LLCubeMap;
 class LLCubeMapArray;
+struct FiredodoCameraLateralProjection;
 
 #define PICK_HALF_WIDTH 5
 #define PICK_DIAMETER (2 * PICK_HALF_WIDTH + 1)
@@ -264,6 +265,7 @@ public:
 
     // 3D world area, in raw unscaled pixels
     LLRect          getWorldViewRectRaw() const     { return mWorldViewRectRaw; }
+    void            setWorldViewRectRaw(const LLRect& rect) { mWorldViewRectRaw = rect; }
     S32             getWorldViewHeightRaw() const;
     S32             getWorldViewWidthRaw() const;
 
@@ -300,7 +302,7 @@ public:
 
     void            setup2DViewport(S32 x_offset = 0, S32 y_offset = 0);
     void            setup3DViewport(S32 x_offset = 0, S32 y_offset = 0);
-    void            setup3DRender();
+    void            setup3DRender(FiredodoCameraLateralProjection* camera_projection = nullptr);
     void            setup2DRender();
 
     LLVector3       mouseDirectionGlobal(const S32 x, const S32 y) const;
@@ -366,6 +368,7 @@ public:
     void            draw();
     void            updateDebugText();
     void            drawDebugText();
+    bool            finishD3D12DebugText(bool nativeSubmitted);
 
     static void     loadUserImage(void **cb_data, const LLUUID &uuid);
 
@@ -375,7 +378,8 @@ public:
     // perhaps some of this should move to llfloatershapshot?  -MG
 
     bool saveSnapshot(const std::string&  filename, S32 image_width, S32 image_height, bool show_ui = true, bool show_hud = true, bool do_rebuild = false, bool show_balance = true,
-                     LLSnapshotModel::ESnapshotLayerType type = LLSnapshotModel::SNAPSHOT_TYPE_COLOR, LLSnapshotModel::ESnapshotFormat format = LLSnapshotModel::SNAPSHOT_FORMAT_BMP);
+                     LLSnapshotModel::ESnapshotLayerType type = LLSnapshotModel::SNAPSHOT_TYPE_COLOR, LLSnapshotModel::ESnapshotFormat format = LLSnapshotModel::SNAPSHOT_FORMAT_BMP,
+                     bool fresh_native_world = false);
     bool rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_height, bool keep_window_aspect = true, bool is_texture = false,
                      bool show_ui = true, bool show_hud = true, bool do_rebuild = false, bool no_post = false, bool show_balance = true,
                      LLSnapshotModel::ESnapshotLayerType type = LLSnapshotModel::SNAPSHOT_TYPE_COLOR, S32 max_size = MAX_SNAPSHOT_IMAGE_SIZE);
@@ -486,6 +490,7 @@ public:
     LLPanel* getChicletContainer() { return mChicletContainer; }
 
 private:
+    bool                    rawFreshNativeWorldSnapshot(LLImageRaw* raw, S32 width, S32 height, bool rebuild);
     bool                    shouldShowToolTipFor(LLMouseHandler *mh);
 
     void            switchToolByMask(MASK mask);

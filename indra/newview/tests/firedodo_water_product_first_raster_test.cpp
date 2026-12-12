@@ -1,0 +1,3 @@
+#define FIREDODO_WATER_GUARD_ROUNDED_FOCUSED_TEST
+#define FIREDODO_WATER_PRODUCT_FIRST_FOCUSED_TEST
+#include "firedodo_water_guard_candidate_test.cpp"

@@ -25,9 +25,17 @@
  */
 
 #include "llviewerprecompiledheaders.h"
+#include "llgl.h"
+#include "llglviewport.h"
 
 #include "llreflectionmapmanager.h"
+#include "firedodo_native_probe_ordinary.h"
+#include "firedodo_native_probe_refresh.h"
+#include "firedodo_scene_performance.h"
+#include "firedodo_render_bridge.h"
+#include "firedodo_alpha_probe_capture.h"
 
+#include <atomic>
 #include <vector>
 
 #include "llviewercamera.h"
@@ -40,6 +48,16 @@
 #include "llstartup.h"
 #include "llviewermenufile.h"
 #include "llnotificationsutil.h"
+#include "llviewertexturelist.h"
+
+extern bool gTeleportDisplay;
+extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+
+namespace
+{
+    constexpr GLuint kFiredodoSyntheticUboBase = 0x60000000u;
+}
 
 #if LL_WINDOWS
 #pragma warning (push)
@@ -69,6 +87,7 @@ void load_exr(const std::string& filename)
     int ret =  LoadEXRWithLayer(&out, &width, &height, filename.c_str(), /* layername */ nullptr, &err);
     if (ret == TINYEXR_SUCCESS)
     {
+#if !LL_WINDOWS
         U32 texName = 0;
         LLImageGL::generateTextures(1, &texName);
 
@@ -88,7 +107,11 @@ void load_exr(const std::string& filename)
         glGenerateMipmap(GL_TEXTURE_2D);
 
         gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
-
+#else
+        (void)width;
+        (void)height;
+        free(out); // release memory of image data
+#endif
     }
     else
     {
@@ -131,14 +154,19 @@ static U32 sUpdateCount = 0;
 //defined in llvertexbuffer.cpp
 extern U32 nhpo2(U32 v);
 
-static void touch_default_probe(LLReflectionMap* probe)
+static void touch_default_probe(LLReflectionMap* probe, bool force = false)
 {
-    if (LLViewerCamera::getInstance())
+    if (probe && LLViewerCamera::getInstance())
     {
         LLVector3 origin = LLViewerCamera::getInstance()->getOrigin();
         origin.mV[2] += 64.f;
-
-        probe->mOrigin.load3(origin.mV);
+        const F32* prev = probe->mOrigin.getF32ptr();
+        const bool initialized = prev && llfinite(prev[0]) && llfinite(prev[1]) && llfinite(prev[2]) &&
+            (prev[0] != 0.f || prev[1] != 0.f || prev[2] != 0.f);
+        if (force || !initialized || (origin - LLVector3(prev)).magVecSquared() > 16.f * 16.f)
+        {
+            probe->mOrigin.load3(origin.mV);
+        }
     }
 }
 
@@ -205,6 +233,8 @@ static bool check_priority(LLReflectionMap* a, LLReflectionMap* b)
 // helper class to seed octree with probes
 void LLReflectionMapManager::update()
 {
+    llrt_telemetry::ContextScope context(llrt_telemetry::Context::Reflection);
+    llrt_telemetry::Scope cpu(llrt_telemetry::Stage::ReflectionUpdate);
     if (!LLPipeline::sReflectionProbesEnabled || gTeleportDisplay || LLStartUp::getStartupState() < STATE_STARTED)
     {
         return;
@@ -268,31 +298,39 @@ void LLReflectionMapManager::update()
             mResetFade = 1.f;
     }
 
-    initReflectionMaps();
+    extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+    extern bool firedodoIsNativeProbeCaptureActiveOrRequested() noexcept;
+    const bool skip_gl_probes_for_d3d12_cutover =
+        firedodoIsNativeD3D12FullCutoverActive() && !firedodoIsNativeProbeCaptureActiveOrRequested();
 
-    static LLCachedControl<bool> render_hdr(gSavedSettings, "RenderHDREnabled", true);
-
-    if (!mRenderTarget.isComplete())
+    if (!skip_gl_probes_for_d3d12_cutover)
     {
-        U32 color_fmt = render_hdr ? GL_R11F_G11F_B10F : GL_RGB8;
-        U32 targetRes = mProbeResolution * 4; // super sample
-        mRenderTarget.allocate(targetRes, targetRes, color_fmt, true);
-    }
+        initReflectionMaps();
 
-    if (mMipChain.empty())
-    {
-        U32 res = mProbeResolution;
-        U32 count = (U32)(log2((F32)res) + 0.5f);
+        static LLCachedControl<bool> render_hdr(gSavedSettings, "RenderHDREnabled", true);
 
-        mMipChain.resize(count);
-        for (U32 i = 0; i < count; ++i)
+        if (!mRenderTarget.isComplete())
         {
-            mMipChain[i].allocate(res, res, render_hdr ? GL_R11F_G11F_B10F : GL_RGB8);
-            res /= 2;
+            U32 color_fmt = render_hdr ? GL_R11F_G11F_B10F : GL_RGB8;
+            U32 targetRes = mProbeResolution * 4; // super sample
+            mRenderTarget.allocate(targetRes, targetRes, color_fmt, true);
         }
-    }
 
-    llassert(mProbes[0] == mDefaultProbe);
+        if (mMipChain.empty())
+        {
+            U32 res = mProbeResolution;
+            U32 count = (U32)(log2((F32)res) + 0.5f);
+
+            mMipChain.resize(count);
+            for (U32 i = 0; i < count; ++i)
+            {
+                mMipChain[i].allocate(res, res, render_hdr ? GL_R11F_G11F_B10F : GL_RGB8);
+                res /= 2;
+            }
+        }
+
+        llassert(mProbes[0] == mDefaultProbe);
+    }
 
     LLVector4a camera_pos;
     camera_pos.load3(LLViewerCamera::instance().getOrigin().mV);
@@ -317,7 +355,17 @@ void LLReflectionMapManager::update()
 
     mCreateList.clear();
 
-    if (mProbes.empty())
+    for (unsigned int i = 0; i < mProbes.size(); ++i)
+    {
+        LLReflectionMap* probe = mProbes[i];
+        if (probe != mDefaultProbe && probe && probe->getNumRefs() == 1)
+        {
+            deleteProbe(i);
+            --i;
+        }
+    }
+
+    if (skip_gl_probes_for_d3d12_cutover || mProbes.empty())
     {
         return;
     }
@@ -325,7 +373,15 @@ void LLReflectionMapManager::update()
 
     bool did_update = false;
 
-    bool realtime = mRenderReflectionProbeDetail >= (S32)LLReflectionMapManager::DetailLevel::REALTIME;
+    const bool d3d12_throttle_gl_probes = FiredodoRenderBridge::getInstance().isD3D12SwapChainActive();
+    const bool realtime =
+        !d3d12_throttle_gl_probes
+        && mRenderReflectionProbeDetail >= (S32)LLReflectionMapManager::DetailLevel::REALTIME;
+    const bool allow_gl_probe_step_this_frame =
+        !d3d12_throttle_gl_probes
+        || mDefaultProbe == nullptr
+        || !mDefaultProbe->mComplete
+        || ((LLFrameTimer::getFrameCount() & 7u) == 0u);
 
     LLReflectionMap* closestDynamic = nullptr;
 
@@ -335,7 +391,10 @@ void LLReflectionMapManager::update()
     if (mUpdatingProbe != nullptr)
     {
         did_update = true;
-        doProbeUpdate();
+        if (allow_gl_probe_step_this_frame)
+        {
+            doProbeUpdate();
+        }
     }
 
     // update distance to camera for all probes
@@ -356,6 +415,7 @@ void LLReflectionMapManager::update()
         { // free this index
             mCubeFree.push_back(probe->mCubeIndex);
 
+            probe->firedodoReleaseCubeSlot();
             probe->mCubeArray = nullptr;
             probe->mCubeIndex = -1;
             probe->mComplete = false;
@@ -377,6 +437,7 @@ void LLReflectionMapManager::update()
             llassert(idx > 0); //if we're still in this loop, mCubeFree should not be empty and allocateCubeIndex should be returning good indices
             probe->mCubeArray = mTexture;
             probe->mCubeIndex = idx;
+            probe->firedodoAssignCubeSlot(idx);
         }
     }
 
@@ -437,7 +498,13 @@ void LLReflectionMapManager::update()
         }
         else
         {
+            const bool skip_completed_static_rebake =
+                d3d12_throttle_gl_probes
+                && probe != mDefaultProbe
+                && probe->mComplete
+                && !probe->getIsDynamic();
             if (!did_update &&
+                !skip_completed_static_rebake &&
                 i < mReflectionProbeCount &&
                 (oldestProbe == nullptr ||
                     check_priority(probe, oldestProbe)))
@@ -464,7 +531,7 @@ void LLReflectionMapManager::update()
         // </FS:Beq>
     }
 
-    if (realtime && closestDynamic != nullptr)
+    if (realtime && closestDynamic != nullptr && !gTeleportDisplay && gTextureList.mCreateTextureList.size() <= 16)
     {
         LL_PROFILE_ZONE_NAMED_CATEGORY_DISPLAY("rmmu - realtime");
         // update the closest dynamic probe realtime
@@ -485,8 +552,12 @@ void LLReflectionMapManager::update()
         mRadiancePass = radiance_pass;
     }
 
+    bool default_periodic_priority=false;
     static LLCachedControl<F32> sUpdatePeriod(gSavedSettings, "RenderDefaultProbeUpdatePeriod", 2.f);
-    if ((gFrameTimeSeconds - mDefaultProbe->mLastUpdateTime) < sUpdatePeriod)
+    const F32 effective_default_update_period = d3d12_throttle_gl_probes
+        ? llmax((F32)sUpdatePeriod, 30.f)
+        : (F32)sUpdatePeriod;
+    if ((gFrameTimeSeconds - mDefaultProbe->mLastUpdateTime) < effective_default_update_period)
     {
         if (LLPipeline::sReflectionProbeLevel == (S32)LLReflectionMap::ProbeLevel::NONE) // <FS:Beq/> No longer required use the pipeline cached version instead
         { // when probes are disabled don't update the default probe more often than the prescribed update period
@@ -496,10 +567,36 @@ void LLReflectionMapManager::update()
     else if (LLPipeline::sReflectionProbeLevel > (S32)LLReflectionMap::ProbeLevel::NONE) // <FS:Beq/> No longer required use the pipeline cached version instead
     { // when probes are enabled don't update the default probe less often than the prescribed update period
       oldestProbe = mDefaultProbe;
+      default_periodic_priority=true;
+    }
+
+    // A native request only prefers the next complete stock cycle. Actual
+    // GL phase/face order, the active cycle and periodic default priority
+    // remain stock-owned. No arbitrary-face capture or scratch filtering.
+    auto& native_bridge=FiredodoRenderBridge::getInstance();
+    const auto native_refresh=native_bridge.nativeLocalProbeRefreshRequest();
+    bool native_refresh_override=false;
+    if(native_refresh.valid())
+    {
+        const auto check=firedodoNativeSourceRefreshCheck(native_refresh,did_update,default_periodic_priority);
+        bool preferred=false;
+        if(check==firedodo_native::NativeProbeSourceRefreshCheck::Ready)
+        {
+            LLReflectionMap* requested=nullptr;
+            for(auto& candidate:mProbes)
+                if(candidate->firedodoSourceSerial()==native_refresh.source.sourceSerial)
+                    {requested=candidate;break;}
+            if(requested && firedodo_native::nativeProbeSourceRefreshPrefer(mFiredodoNativeRefreshPreferred,
+                oldestProbe!=nullptr,oldestProbe==requested))
+            {
+                oldestProbe=requested;preferred=true;native_refresh_override=true;
+            }
+        }
+        native_bridge.observeNativeLocalProbeRefresh(native_refresh,check,preferred);
     }
 
     // switch to updating the next oldest probe
-    if (!did_update && oldestProbe != nullptr)
+    if (!did_update && oldestProbe != nullptr && (allow_gl_probe_step_this_frame || native_refresh_override))
     {
         LLReflectionMap* probe = oldestProbe;
         llassert(probe->mCubeIndex != -1);
@@ -508,6 +605,8 @@ void LLReflectionMapManager::update()
 
         sUpdateCount++;
         mUpdatingProbe = probe;
+        if(native_refresh_override)mFiredodoNativeRefreshPreferred=true;
+        else if(probe!=mDefaultProbe)mFiredodoNativeRefreshPreferred=false;
         doProbeUpdate();
     }
 
@@ -530,6 +629,11 @@ void LLReflectionMapManager::refreshSettings()
 
 LLReflectionMap* LLReflectionMapManager::addProbe(LLSpatialGroup* group)
 {
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    if (firedodoIsNativeD3D12ZeroGlModeActive())
+    {
+        return nullptr;
+    }
     if (gGLManager.mGLVersion < 4.05f || !LLPipeline::sReflectionProbesEnabled)
     {
         return nullptr;
@@ -557,6 +661,14 @@ LLReflectionMap* LLReflectionMapManager::addProbe(LLSpatialGroup* group)
     }
     else
     {
+        for (unsigned int i = 1; i < mProbes.size(); ++i)
+        {
+            if (mProbes[i] != mDefaultProbe && mProbes[i] && mProbes[i]->getNumRefs() == 1)
+            {
+                deleteProbe(i);
+                --i;
+            }
+        }
         mProbes.push_back(probe);
     }
 
@@ -575,6 +687,11 @@ U32 LLReflectionMapManager::probeMemory()
 
 GLuint LLReflectionMapManager::allocateQuery()
 {
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    if (firedodoIsNativeD3D12ZeroGlModeActive())
+    {
+        return 0;
+    }
     if (mQueryPool.empty())
     {
         GLuint query;
@@ -589,7 +706,10 @@ GLuint LLReflectionMapManager::allocateQuery()
 
 void LLReflectionMapManager::recycleQuery(GLuint query)
 {
-    mQueryPool.push_back(query);
+    if (query != 0)
+    {
+        mQueryPool.push_back(query);
+    }
 }
 
 struct CompareProbeDepth
@@ -655,6 +775,11 @@ void LLReflectionMapManager::getReflectionMaps(std::vector<LLReflectionMap*>& ma
 
 LLReflectionMap* LLReflectionMapManager::registerSpatialGroup(LLSpatialGroup* group)
 {
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    if (firedodoIsNativeD3D12ZeroGlModeActive())
+    {
+        return nullptr;
+    }
     // <FS:Beq> [FIRE-35070] Don't register probes if we're not using them
     if( LLPipeline::sReflectionProbeLevel == (S32)LLReflectionMap::ProbeLevel::NONE)
     {
@@ -691,9 +816,25 @@ LLReflectionMap* LLReflectionMapManager::registerViewerObject(LLViewerObject* vo
 
     llassert(vobj != nullptr);
 
+    if (mDefaultProbe.isNull())
+    {
+        mDefaultProbe = new LLReflectionMap();
+        mProbes.push_back(mDefaultProbe);
+    }
+
+    llassert(mProbes[0] == mDefaultProbe);
+
     LLReflectionMap* probe = new LLReflectionMap();
     probe->mViewerObject = vobj;
     probe->mOrigin.load3(vobj->getPositionAgent().mV);
+
+    // Round 10: In Native D3D12 Zero-GL mode, LLReflectionMapManager::update() never runs;
+    // keep vobj->mReflectionProbe non-null for volume probe state checks without O(N^2) mProbes churn.
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    if (firedodoIsNativeD3D12ZeroGlModeActive())
+    {
+        return probe;
+    }
 
     if (gCubeSnapshot)
     { //snapshot is in progress, mProbes is being iterated over, defer insertion until next update
@@ -701,6 +842,14 @@ LLReflectionMap* LLReflectionMapManager::registerViewerObject(LLViewerObject* vo
     }
     else
     {
+        for (unsigned int i = 1; i < mProbes.size(); ++i)
+        {
+            if (mProbes[i] != mDefaultProbe && mProbes[i] && mProbes[i]->getNumRefs() == 1)
+            {
+                deleteProbe(i);
+                --i;
+            }
+        }
         mProbes.push_back(probe);
     }
 
@@ -730,6 +879,7 @@ void LLReflectionMapManager::deleteProbe(U32 i)
     { // mark the cube index used by this probe as being free
         mCubeFree.push_back(probe->mCubeIndex);
     }
+    probe->firedodoReleaseCubeSlot();
     if (mUpdatingProbe == probe)
     {
         mUpdatingProbe = nullptr;
@@ -793,6 +943,8 @@ void LLReflectionMapManager::doProbeUpdate()
 // In effect this simulates single-bounce lighting.
 void LLReflectionMapManager::updateProbeFace(LLReflectionMap* probe, U32 face)
 {
+    llrt_telemetry::ContextScope context(llrt_telemetry::Context::Reflection);
+    llrt_telemetry::Scope cpu(llrt_telemetry::Stage::ProbeFace);
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DISPLAY;
     LL_PROFILE_GPU_ZONE("probe update");
     // hacky hot-swap of camera specific render targets
@@ -805,24 +957,58 @@ void LLReflectionMapManager::updateProbeFace(LLReflectionMap* probe, U32 face)
         mLightScale = max_local_light_ambiance / probe->getAmbiance();
     }
 
+    if(probe==mDefaultProbe && face==0 && !isRadiancePass()) touch_default_probe(probe, false);
+    // Scope this witness to the actual manager source render. Nested source
+    // work restores its caller, and no completed context escapes as current.
+    struct SourceContextRestore
+    {
+        firedodo_native::ProbeSourceContext& current;
+        firedodo_native::ProbeSourceContext previous;
+        ~SourceContextRestore() { current=previous; }
+    } restore{mFiredodoCurrentSource,mFiredodoCurrentSource};
+    mFiredodoCurrentSource={}; mFiredodoSourceSelection={}; mFiredodoSelectionUniformBytes.clear();
+    const auto sourceSky=LLEnvironment::instance().getCurrentSky();
+    const F32 sourceMinimumAmbiance=sourceSky?sourceSky->getReflectionProbeAmbiance(
+        gSavedSettings.getBOOL("RenderSkyAutoAdjustLegacy")):0.f;
+    mFiredodoCurrentSource.identity=probe->firedodoSourceIdentity(mFiredodoSourceEpoch);
+    mFiredodoCurrentSource.frame=LLFrameTimer::getFrameCount();
+    mFiredodoCurrentSource.phase=isRadiancePass()?firedodo_native::ReflectionProbeSourcePhase::Bounce:
+        firedodo_native::ReflectionProbeSourcePhase::Direct;
+    mFiredodoCurrentSource.face=face; mFiredodoCurrentSource.resolution=mProbeResolution;
+    mFiredodoCurrentSource.sourceExtent={gPipeline.mRT->deferredScreen.getWidth(),
+        gPipeline.mRT->deferredScreen.getHeight()};
+    std::copy_n(probe->mOrigin.getF32ptr(),3,mFiredodoCurrentSource.origin.begin());
+    mFiredodoCurrentSource.nearClip=probe->getNearClip();
+    mFiredodoCurrentSource.resetFade=mResetFade;
+    mFiredodoCurrentSource.baseAmbiance=llmax(sourceMinimumAmbiance,probe->getAmbiance());
+    mFiredodoCurrentSource.defaultEnvironment=probe==mDefaultProbe;
+
     if (probe == mDefaultProbe)
     {
-        touch_default_probe(probe);
-
         gPipeline.pushRenderTypeMask();
 
         //only render sky, water, terrain, and clouds
         gPipeline.andRenderTypeMask(LLPipeline::RENDER_TYPE_SKY, LLPipeline::RENDER_TYPE_WL_SKY,
             LLPipeline::RENDER_TYPE_WATER, LLPipeline::RENDER_TYPE_VOIDWATER, LLPipeline::RENDER_TYPE_CLOUDS, LLPipeline::RENDER_TYPE_TERRAIN, LLPipeline::END_RENDER_TYPES);
 
+        const auto sky=LLEnvironment::instance().getCurrentSky();
+        const F32 minimumAmbiance=sky?sky->getReflectionProbeAmbiance(
+            gSavedSettings.getBOOL("RenderSkyAutoAdjustLegacy")):0.f;
+        auto& nativeBridge=FiredodoRenderBridge::getInstance();
+        nativeBridge.beginNativeDefaultProbeSource(reinterpret_cast<std::uintptr_t>(probe),face,
+            isRadiancePass(),mProbeResolution,mResetFade,llmax(minimumAmbiance,probe->getAmbiance()));
         probe->update(mRenderTarget.getWidth(), face);
+        nativeBridge.finishNativeDefaultProbeSourceFace(false);
 
         gPipeline.popRenderTypeMask();
     }
     else
     {
         llassert(mRenderReflectionProbeLevel > 0); // should never update a probe that's not the default probe if reflection coverage is none
+        auto& nativeBridge=FiredodoRenderBridge::getInstance();
+        nativeBridge.beginNativeLocalProbeSource();
         probe->update(mRenderTarget.getWidth(), face);
+        nativeBridge.finishNativeLocalProbeSource();
     }
 
     gPipeline.mRT = &gPipeline.mMainRT;
@@ -981,7 +1167,9 @@ void LLReflectionMapManager::updateProbeFace(LLReflectionMap* probe, U32 face)
                 if (i != mMipChain.size() - 1)
                 {
                     res /= 2;
-                    glViewport(0, 0, res, res);
+#if !LL_WINDOWS
+                    llSetGLViewport(0, 0, res, res);
+#endif
                 }
             }
 
@@ -1012,7 +1200,9 @@ void LLReflectionMapManager::updateProbeFace(LLReflectionMap* probe, U32 face)
             {
                 int i = start_mip;
                 LL_PROFILE_GPU_ZONE("probe irradiance gen");
-                glViewport(0, 0, mMipChain[i].getWidth(), mMipChain[i].getHeight());
+#if !LL_WINDOWS
+                llSetGLViewport(0, 0, mMipChain[i].getWidth(), mMipChain[i].getHeight());
+#endif
                 for (int cf = 0; cf < 6; ++cf)
                 { // for each cube face
                     LLCoordFrame frame;
@@ -1040,6 +1230,9 @@ void LLReflectionMapManager::updateProbeFace(LLReflectionMap* probe, U32 face)
 
 void LLReflectionMapManager::reset()
 {
+    ++mFiredodoSourceEpoch;
+    mFiredodoCurrentSource={}; mFiredodoSourceSelection={}; mFiredodoSelectionUniformBytes.clear();
+    mFiredodoNativeRefreshPreferred=false;
     mReset = true;
 }
 
@@ -1056,6 +1249,8 @@ void LLReflectionMapManager::resume()
 
 void LLReflectionMapManager::shift(const LLVector4a& offset)
 {
+    ++mFiredodoSourceEpoch;
+    mFiredodoCurrentSource={}; mFiredodoSourceSelection={}; mFiredodoSelectionUniformBytes.clear();
     for (auto& probe : mProbes)
     {
         probe->mOrigin.add(offset);
@@ -1100,6 +1295,159 @@ void LLReflectionMapManager::updateNeighbors(LLReflectionMap* probe)
             }
         }
     }
+}
+
+bool LLReflectionMapManager::firedodoSourceIdentityCurrent(const firedodo_native::ProbeSourceIdentity& identity)
+{
+    if(!identity.valid() || identity.managerEpoch!=mFiredodoSourceEpoch) return false;
+    for(auto& probe:mProbes)
+        if(probe->firedodoSourceSerial()==identity.sourceSerial)
+            return probe->firedodoSourceIdentity(mFiredodoSourceEpoch)==identity;
+    return false;
+}
+
+firedodo_native::NativeProbeSourceRefreshCheck LLReflectionMapManager::firedodoNativeSourceRefreshCheck(
+    const firedodo_native::NativeProbeSourceRefreshRequest& request,bool activeStockCycle,bool defaultDue)
+{
+    using namespace firedodo_native;
+    LLReflectionMap* candidate=nullptr;std::size_t at=0;
+    for(;at<mProbes.size();++at)
+        if(mProbes[at]->firedodoSourceSerial()==request.source.sourceSerial)
+            {candidate=mProbes[at];break;}
+    const auto actual=candidate?candidate->firedodoSourceIdentity(mFiredodoSourceEpoch):ProbeSourceIdentity{};
+    const bool active=candidate && at<mReflectionProbeCount && candidate->mCubeArray.notNull() &&
+        candidate->mCubeIndex==request.source.cubeIndex;
+    const Extent extent{gPipeline.mAuxillaryRT.deferredScreen.getWidth(),gPipeline.mAuxillaryRT.deferredScreen.getHeight()};
+    return nativeProbeSourceRefreshPriority(request,actual,activeStockCycle,defaultDue,active,mPaused,
+        candidate && (candidate==mDefaultProbe || candidate->isRelevant()),mProbeResolution,extent,
+        static_cast<U32>(LLPipeline::sReflectionProbeLevel));
+}
+
+bool LLReflectionMapManager::firedodoSourceSelectionCurrent(
+    const firedodo_native::ProbeSourceSelectionObservation& observation)
+{
+    if(!mFiredodoCurrentSource.valid() || !mFiredodoSourceSelection.matches(observation) ||
+        !(observation.source==mFiredodoCurrentSource) ||
+        observation.frame!=LLFrameTimer::getFrameCount() ||
+        mFiredodoSelectionUniformBytes.size()!=sizeof(mProbeData) ||
+        std::memcmp(mFiredodoSelectionUniformBytes.data(),&mProbeData,sizeof(mProbeData))!=0 ||
+        !firedodoSourceIdentityCurrent(observation.source.identity)) return false;
+    for(const auto& identity:observation.rows)
+        if(!firedodoSourceIdentityCurrent(identity)) return false;
+    return true;
+}
+
+bool LLReflectionMapManager::firedodoCaptureOrdinarySelection(U64 frame,U32 level,
+    const std::array<float,16>& view,const std::array<float,9>& environment,
+    firedodo_native::ProbeOrdinarySelectionObservation& output,std::vector<std::uint8_t>& uniformBytes) noexcept
+{
+    output={};uniformBytes.clear();
+    if(gCubeSnapshot || !frame || frame!=LLFrameTimer::getFrameCount() || level<1 || level>3 ||
+        !LLPipeline::sReflectionProbesEnabled || mProbeData.refmapCount<=0 ||
+        mProbeData.refmapCount>LL_MAX_REFLECTION_PROBE_COUNT ||
+        mReflectionMaps.size()<static_cast<std::size_t>(mProbeData.refmapCount) || mTexture.isNull() || !mUBO)return false;
+    try
+    {
+        firedodo_native::ProbeOrdinarySelectionObservation observed;
+        observed.frame=frame;observed.revision=firedodo_native::nextProbeSourceVersion();
+        observed.managerEpoch=mFiredodoSourceEpoch;observed.view=view;
+        observed.rows.reserve(static_cast<std::size_t>(mProbeData.refmapCount));
+        for(S32 row=0;row<mProbeData.refmapCount;++row)
+        {
+            auto* probe=mReflectionMaps[static_cast<std::size_t>(row)];if(!probe)return false;
+            const auto identity=probe->firedodoSourceIdentity(mFiredodoSourceEpoch);
+            if(!identity.valid() || identity.cubeIndex!=mProbeData.refIndex[row][0])return false;
+            observed.rows.push_back(identity);
+        }
+        firedodo_native::WaterProbeVolumeSnapshot volume;
+        if(firedodo_native::captureAlphaProbeVolume(mProbeData,frame,observed.revision,mUBO,mTexture->getCount(),volume)!=
+            firedodo_native::WaterProbeVolumeCheck::Ready ||
+            observed.spatial.capture(frame,observed.revision,level,std::move(volume),environment)!=
+            firedodo_native::SpatialProbeCheck::Ready || !observed.valid())return false;
+        std::vector<std::uint8_t> bytes(sizeof(mProbeData));std::memcpy(bytes.data(),&mProbeData,sizeof(mProbeData));
+        output=std::move(observed);uniformBytes=std::move(bytes);return true;
+    }
+    catch(...){output={};uniformBytes.clear();return false;}
+}
+
+bool LLReflectionMapManager::firedodoOrdinarySelectionCurrent(
+    const firedodo_native::ProbeOrdinarySelectionObservation& observation,
+    const std::vector<std::uint8_t>& uniformBytes) noexcept
+{
+    try
+    {
+        if(gCubeSnapshot || !LLPipeline::sReflectionProbesEnabled || !observation.valid() || observation.frame!=LLFrameTimer::getFrameCount() ||
+            observation.spatial.probeLevel()!=static_cast<U32>(LLPipeline::sReflectionProbeLevel) ||
+            observation.managerEpoch!=mFiredodoSourceEpoch || observation.spatial.volume().resource()!=mUBO ||
+            mTexture.isNull() || observation.spatial.volume().arrayCubes()!=mTexture->getCount() ||
+            uniformBytes.size()!=sizeof(mProbeData) || std::memcmp(uniformBytes.data(),&mProbeData,sizeof(mProbeData)) ||
+            observation.rows.size()!=static_cast<std::size_t>(mProbeData.refmapCount) ||
+            mReflectionMaps.size()<observation.rows.size())return false;
+        for(std::size_t row=0;row<observation.rows.size();++row)
+        {
+            auto* probe=mReflectionMaps[row];
+            if(!probe || probe->firedodoSourceIdentity(mFiredodoSourceEpoch)!=observation.rows[row] ||
+                observation.rows[row].cubeIndex!=mProbeData.refIndex[row][0])return false;
+        }
+        return true;
+    }
+    catch(...){return false;}
+}
+
+void LLReflectionMapManager::firedodoObserveSourceSelection()
+{
+    auto previous=std::move(mFiredodoSourceSelection);
+    auto previousBytes=std::move(mFiredodoSelectionUniformBytes);
+    mFiredodoSourceSelection={}; mFiredodoSelectionUniformBytes.clear();
+    if(!mFiredodoObserveSourceSelection || !gCubeSnapshot || !mFiredodoCurrentSource.valid() ||
+        mFiredodoCurrentSource.frame!=LLFrameTimer::getFrameCount() ||
+        mProbeData.refmapCount<=0 || mProbeData.refmapCount>LL_MAX_REFLECTION_PROBE_COUNT ||
+        mReflectionMaps.size()<static_cast<std::size_t>(mProbeData.refmapCount) ||
+        mTexture.isNull() || !mUBO) return;
+    try
+    {
+        firedodo_native::ProbeSourceSelectionObservation observation;
+        observation.frame=mFiredodoCurrentSource.frame;
+        observation.managerEpoch=mFiredodoSourceEpoch; observation.source=mFiredodoCurrentSource;
+        for(unsigned index=0;index<observation.view.size();++index)
+            observation.view[index]=static_cast<float>(gGLModelView[index]);
+        observation.rows.reserve(static_cast<std::size_t>(mProbeData.refmapCount));
+        for(S32 row=0;row<mProbeData.refmapCount;++row)
+        {
+            // These are the actual just-packed rows, not a later fresh call
+            // to getReflectionMaps and not a retained mProbeIndex lookup.
+            auto* probe=mReflectionMaps[static_cast<std::size_t>(row)];
+            if(!probe) return;
+            const auto identity=probe->firedodoSourceIdentity(mFiredodoSourceEpoch);
+            if(!identity.valid() || identity.cubeIndex!=mProbeData.refIndex[row][0]) return;
+            observation.rows.push_back(identity);
+        }
+        // Reuploading the identical UBO for another pool does not change the
+        // selected source. Preserve its revision only when every byte, source
+        // context, camera-space view and stable row association is unchanged.
+        const bool unchanged=previous.valid() && previous.frame==observation.frame &&
+            previous.managerEpoch==observation.managerEpoch && previous.source==observation.source &&
+            previous.view==observation.view && previous.rows==observation.rows &&
+            previous.volume.resource()==mUBO && previous.volume.arrayCubes()==mTexture->getCount() &&
+            previousBytes.size()==sizeof(mProbeData) &&
+            std::memcmp(previousBytes.data(),&mProbeData,sizeof(mProbeData))==0;
+        observation.revision=unchanged?previous.revision:firedodo_native::nextProbeSourceVersion();
+        if(firedodo_native::captureAlphaProbeVolume(mProbeData,observation.frame,observation.revision,
+            mUBO,mTexture->getCount(),observation.volume)!=firedodo_native::WaterProbeVolumeCheck::Ready) return;
+        if(observation.valid() && firedodoSourceIdentityCurrent(observation.source.identity))
+        {
+            std::vector<std::uint8_t> uniformBytes;
+            if(unchanged) uniformBytes=std::move(previousBytes);
+            else
+            {
+                uniformBytes.resize(sizeof(mProbeData));
+                std::memcpy(uniformBytes.data(),&mProbeData,sizeof(mProbeData));
+            }
+            mFiredodoSourceSelection=std::move(observation);
+            mFiredodoSelectionUniformBytes=std::move(uniformBytes);
+        }
+    }
+    catch(...) { mFiredodoSourceSelection={}; } // Observation failure cannot interrupt the stock draw.
 }
 
 void LLReflectionMapManager::updateUniforms()
@@ -1309,20 +1657,40 @@ void LLReflectionMapManager::updateUniforms()
     mProbeData.heroSphere = gPipeline.mHeroProbeManager.mHeroData.heroSphere;
     mProbeData.heroShape  = gPipeline.mHeroProbeManager.mHeroData.heroShape;
     mProbeData.heroMipCount   = gPipeline.mHeroProbeManager.mHeroData.heroMipCount;
-    mProbeData.heroProbeCount = gPipeline.mHeroProbeManager.mHeroData.heroProbeCount;
+    mProbeData.heroProbeCount = (LLPipeline::RenderMirrors && gPipeline.mHeroProbeManager.mHeroData.heroProbeCount > 0) ? 1 : 0;
 
     //copy mProbeData into uniform buffer object
-    if (mUBO == 0)
+    if (firedodoIsNativeD3D12ZeroGlModeActive())
     {
-        glGenBuffers(1, &mUBO);
+        if (mUBO == 0)
+        {
+            static std::atomic<GLuint> sNextSyntheticUbo{ kFiredodoSyntheticUboBase };
+            mUBO = sNextSyntheticUbo.fetch_add(1u, std::memory_order_relaxed);
+            if (mUBO < kFiredodoSyntheticUboBase)
+            {
+                mUBO = kFiredodoSyntheticUboBase;
+            }
+        }
     }
+    else
+    {
+        if (mUBO >= kFiredodoSyntheticUboBase)
+        {
+            mUBO = 0;
+        }
+        if (mUBO == 0)
+        {
+            glGenBuffers(1, &mUBO);
+        }
 
-    {
-        LL_PROFILE_ZONE_NAMED_CATEGORY_DISPLAY("rmmsu - update buffer");
-        glBindBuffer(GL_UNIFORM_BUFFER, mUBO);
-        glBufferData(GL_UNIFORM_BUFFER, sizeof(ReflectionProbeData), &mProbeData, GL_STREAM_DRAW);
-        glBindBuffer(GL_UNIFORM_BUFFER, 0);
+        {
+            LL_PROFILE_ZONE_NAMED_CATEGORY_DISPLAY("rmmsu - update buffer");
+            glBindBuffer(GL_UNIFORM_BUFFER, mUBO);
+            glBufferData(GL_UNIFORM_BUFFER, sizeof(ReflectionProbeData), &mProbeData, GL_STREAM_DRAW);
+            glBindBuffer(GL_UNIFORM_BUFFER, 0);
+        }
     }
+    firedodoObserveSourceSelection();
 
 #if 0
     if (!gCubeSnapshot)
@@ -1347,11 +1715,14 @@ void LLReflectionMapManager::setUniforms()
         return;
     }
 
-    if (mUBO == 0)
+    if (mUBO == 0 || (!firedodoIsNativeD3D12ZeroGlModeActive() && mUBO >= kFiredodoSyntheticUboBase))
     {
         updateUniforms();
     }
-    glBindBufferBase(GL_UNIFORM_BUFFER, LLGLSLShader::UB_REFLECTION_PROBES, mUBO);
+    if (!firedodoIsNativeD3D12ZeroGlModeActive() && !firedodoIsNativeD3D12UiPassScopeActive() && mUBO < kFiredodoSyntheticUboBase)
+    {
+        glBindBufferBase(GL_UNIFORM_BUFFER, LLGLSLShader::UB_REFLECTION_PROBES, mUBO);
+    }
 }
 
 
@@ -1423,7 +1794,16 @@ void renderReflectionProbe(LLReflectionMap* probe, std::map<LLSpatialGroup*, int
         float pointSize = (dupByGroup || dupByObject || dupByLoc)
                             ? bigSize
                             : normalSize;
-        glPointSize(pointSize);
+#if !LL_WINDOWS
+        extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+        extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+        if (!firedodoIsNativeD3D12ZeroGlModeActive() && !firedodoIsNativeD3D12UiPassScopeActive())
+        {
+            glPointSize(pointSize);
+        }
+#else
+        (void)pointSize;
+#endif
         gGL.begin(gGL.POINTS);
         gGL.vertex3fv(po);
         gGL.end();
@@ -1507,6 +1887,8 @@ void LLReflectionMapManager::initReflectionMaps()
     U32 probe_resolution = nhpo2(llclamp(ref_probe_res(), (U32)64, (U32)512));
     if (mTexture.isNull() || mReflectionProbeCount != mDynamicProbeCount || mProbeResolution != probe_resolution || mReset)
     {
+        ++mFiredodoSourceEpoch;
+        mFiredodoCurrentSource={}; mFiredodoSourceSelection={}; mFiredodoSelectionUniformBytes.clear();
         if(mProbeResolution != probe_resolution)
         {
             mRenderTarget.release();
@@ -1559,6 +1941,7 @@ void LLReflectionMapManager::initReflectionMaps()
             probe->mComplete = false;
             probe->mProbeIndex = -1;
             probe->mCubeArray = nullptr;
+            probe->firedodoReleaseCubeSlot();
             probe->mCubeIndex = -1;
             probe->mNeighbors.clear();
             probe->mFadeIn = 0;
@@ -1577,13 +1960,14 @@ void LLReflectionMapManager::initReflectionMaps()
         llassert(mProbes[0] == mDefaultProbe);
 
         mDefaultProbe->mCubeIndex = 0;
+        mDefaultProbe->firedodoAssignCubeSlot(0);
         mDefaultProbe->mCubeArray = mTexture;
         mDefaultProbe->mDistance = 64.f;
         mDefaultProbe->mRadius = 4096.f;
         mDefaultProbe->mProbeIndex = 0;
         mDefaultProbe->mComplete = default_complete;
 
-        touch_default_probe(mDefaultProbe);
+        touch_default_probe(mDefaultProbe, true);
     }
 
     if (mVertexBuffer.isNull())
@@ -1609,6 +1993,9 @@ void LLReflectionMapManager::initReflectionMaps()
 
 void LLReflectionMapManager::cleanup()
 {
+    ++mFiredodoSourceEpoch;
+    mFiredodoCurrentSource={}; mFiredodoSourceSelection={}; mFiredodoSelectionUniformBytes.clear();
+    mFiredodoObserveSourceSelection=false;
     mVertexBuffer = nullptr;
     mRenderTarget.release();
 
@@ -1617,6 +2004,7 @@ void LLReflectionMapManager::cleanup()
     mTexture = nullptr;
     mIrradianceMaps = nullptr;
 
+    for(auto& probe:mProbes) probe->firedodoReleaseCubeSlot();
     mProbes.clear();
     mKillList.clear();
     mCreateList.clear();
@@ -1627,7 +2015,12 @@ void LLReflectionMapManager::cleanup()
     mDefaultProbe = nullptr;
     mUpdatingProbe = nullptr;
 
-    glDeleteBuffers(1, &mUBO);
+    if (mUBO != 0 &&
+        mUBO < kFiredodoSyntheticUboBase &&
+        !firedodoIsNativeD3D12ZeroGlModeActive())
+    {
+        glDeleteBuffers(1, &mUBO);
+    }
     mUBO = 0;
 
     cleanupQueryPool();
@@ -1641,20 +2034,36 @@ void LLReflectionMapManager::cleanupQueryPool()
     if (!mQueryPool.empty())
     {
         LL_PROFILE_ZONE_NAMED_CATEGORY_DISPLAY("cleanup query pool");
-        std::vector<GLuint> queries(mQueryPool.begin(), mQueryPool.end());
-        glDeleteQueries(static_cast<GLsizei>(queries.size()), queries.data());
+        if (!firedodoIsNativeD3D12ZeroGlModeActive())
+        {
+            std::vector<GLuint> queries(mQueryPool.begin(), mQueryPool.end());
+            glDeleteQueries(static_cast<GLsizei>(queries.size()), queries.data());
+        }
         mQueryPool.clear();
     }
 }
 
 void LLReflectionMapManager::doOcclusion()
 {
+    firedodo_perf::Scope timer(firedodo_perf::state().probeOcclusion[0].cpu);
+    if (FiredodoRenderBridge::getInstance().isD3D12SwapChainActive())
+    {
+        for (auto& probe : mProbes)
+        {
+            if (probe != nullptr)
+            {
+                probe->mOccluded = false;
+            }
+        }
+        return;
+    }
+
     LLVector4a eye;
     eye.load3(LLViewerCamera::instance().getOrigin().mV);
 
     for (auto& probe : mProbes)
     {
-        if (probe != nullptr && probe != mDefaultProbe)
+        if (probe != nullptr && probe != mDefaultProbe && probe->mCubeIndex != -1)
         {
             probe->doOcclusion(eye);
         }

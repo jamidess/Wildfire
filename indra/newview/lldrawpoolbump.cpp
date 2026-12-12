@@ -27,6 +27,11 @@
 #include "llviewerprecompiledheaders.h"
 
 #include "lldrawpoolbump.h"
+#include "firedodo_fullbright_shiny_capture.h"
+#include "firedodo_bump_capture.h"
+#include "firedodo_post_bump_capture.h"
+
+extern bool gCubeSnapshot;
 
 #include "llstl.h"
 #include "llviewercontrol.h"
@@ -407,7 +412,7 @@ void LLDrawPoolBump::endFullbrightShiny()
 
 void LLDrawPoolBump::renderGroup(LLSpatialGroup* group, U32 type, bool texture = true)
 {
-    LLSpatialGroup::drawmap_elem_t& draw_info = group->mDrawMap[type];
+    LLSpatialGroup::drawmap_elem_t& draw_info = group->getOrCreateDrawMapEntry(type);
 
     for (LLSpatialGroup::drawmap_elem_t::iterator k = draw_info.begin(); k != draw_info.end(); ++k)
     {
@@ -524,7 +529,14 @@ void LLDrawPoolBump::renderBump(U32 pass)
     gGL.diffuseColor4f(1,1,1,1);
     /// Get rid of z-fighting with non-bump pass.
     LLGLEnable polyOffset(GL_POLYGON_OFFSET_FILL);
-    glPolygonOffset(-1.0f, -1.0f);
+#if !LL_WINDOWS
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+    if (!firedodoIsNativeD3D12ZeroGlModeActive() && !firedodoIsNativeD3D12UiPassScopeActive())
+    {
+        glPolygonOffset(-1.0f, -1.0f);
+    }
+#endif
     pushBumpBatches(pass);
 }
 
@@ -543,7 +555,15 @@ S32 LLDrawPoolBump::getNumDeferredPasses()
 
 void LLDrawPoolBump::renderDeferred(S32 pass)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL; //LL_RECORD_BLOCK_TIME(FTM_RENDER_BUMP);
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL;
+#if !LL_WINDOWS
+    const bool mainView=!gCubeSnapshot && !LLPipeline::sRenderingHUDs && !LLPipeline::sShadowRender &&
+        !LLPipeline::sReflectionRender && !LLPipeline::sImpostorRender;
+    const bool sourceCapture=gCubeSnapshot && !LLPipeline::sRenderingHUDs && !LLPipeline::sShadowRender &&
+        !LLPipeline::sReflectionRender && !LLPipeline::sImpostorRender &&
+        firedodo_native::probePbrViewerCapture().active() && firedodo_native::probePbrViewerCapture().capturesBump();
+    FiredodoBumpCaptureScope nativeBump(mainView,sourceCapture); //LL_RECORD_BLOCK_TIME(FTM_RENDER_BUMP);
+#endif
 
     shiny = true;
     for (int i = 0; i < 2; ++i)
@@ -563,6 +583,9 @@ void LLDrawPoolBump::renderDeferred(S32 pass)
         U64 lastMeshId = 0;
         bool skipLastSkin = false;
 
+#if !LL_WINDOWS
+        nativeBump.phaseBegin(rigged);
+#endif
         for (LLCullResult::drawinfo_iterator i = begin; i != end; )
         {
             LLDrawInfo& params = **i;
@@ -584,6 +607,9 @@ void LLDrawPoolBump::renderDeferred(S32 pass)
                 pushBumpBatch(params, true, false);
             }
         }
+#if !LL_WINDOWS
+        nativeBump.phaseEnd(rigged);
+#endif
 
         LLGLSLShader::sCurBoundShaderPtr->disableTexture(LLViewerShaderMgr::DIFFUSE_MAP);
         LLGLSLShader::sCurBoundShaderPtr->disableTexture(LLViewerShaderMgr::BUMP_MAP);
@@ -598,6 +624,21 @@ void LLDrawPoolBump::renderDeferred(S32 pass)
 void LLDrawPoolBump::renderPostDeferred(S32 pass)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL;
+#if !LL_WINDOWS
+    const bool mainView=!gCubeSnapshot && !LLPipeline::sRenderingHUDs && !LLPipeline::sShadowRender &&
+        !LLPipeline::sReflectionRender && !LLPipeline::sImpostorRender;
+    const bool sourceCapture=gCubeSnapshot && !LLPipeline::sRenderingHUDs && !LLPipeline::sShadowRender &&
+        !LLPipeline::sReflectionRender && !LLPipeline::sImpostorRender &&
+        firedodo_native::probePbrViewerCapture().active() && firedodo_native::probePbrViewerCapture().capturesShiny();
+    const bool sourcePostBump=sourceCapture && firedodo_native::probePbrViewerCapture().capturesPostBump();
+    // Both helpers start from the same already committed collector payload.
+    // Their interleaved temporary owners share the remaining face budget; the
+    // stack counter outlives both scopes, including their sealing destructors.
+    std::size_t sharedSourceReserved=0;
+    auto* sharedReservation=sourcePostBump?&sharedSourceReserved:nullptr;
+    FiredodoFullbrightShinyCaptureScope nativeShiny(mainView,sourceCapture,sharedReservation);
+    FiredodoPostBumpCaptureScope nativePostBump(mainView,sourcePostBump,sharedReservation);
+#endif
 
     S32 num_passes = LLPipeline::sRenderingHUDs ? 1 : 2; // skip rigged pass when rendering HUDs
 
@@ -607,12 +648,24 @@ void LLDrawPoolBump::renderPostDeferred(S32 pass)
 
         // render shiny
         beginFullbrightShiny();
+#if !LL_WINDOWS
+        nativeShiny.phaseBegin(mRigged);
+#endif
         renderFullbrightShiny();
+#if !LL_WINDOWS
+        nativeShiny.phaseEnd(mRigged);
+#endif
         endFullbrightShiny();
 
         //render bump
         beginBump();
+#if !LL_WINDOWS
+        nativePostBump.phaseBegin(mRigged);
+#endif
         renderBump(LLRenderPass::PASS_POST_BUMP);
+#if !LL_WINDOWS
+        nativePostBump.phaseEnd(mRigged);
+#endif
         endBump();
     }
 }
@@ -801,6 +854,33 @@ void LLBumpImageList::onSourceStandardLoaded( bool success, LLViewerFetchedTextu
         }
         src_vi->setExplicitFormat(GL_RGBA, GL_RGBA);
         {
+            extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+            extern bool firedodoNotifyWorldTextureRawCreated(
+                U64 textureKey,
+                U32 width,
+                U32 height,
+                const std::uint8_t* rawPixels,
+                U32 srcComponents,
+                bool isAlphaOnlyFormat,
+                bool allowNewSlotAllocation) noexcept;
+            if (firedodoIsNativeD3D12FullCutoverActive() && nrm_image.notNull())
+            {
+                LLImageDataSharedLock lockNrm(nrm_image);
+                if (nrm_image->getData() && nrm_image->getWidth() > 0 && nrm_image->getHeight() > 0)
+                {
+                    const U64 texKey = (src_vi->getNativeCopyTextureResource() != 0u)
+                        ? src_vi->getNativeCopyTextureResource()
+                        : static_cast<U64>(reinterpret_cast<std::uintptr_t>(static_cast<LLViewerTexture*>(src_vi)));
+                    (void)firedodoNotifyWorldTextureRawCreated(
+                        texKey,
+                        static_cast<U32>(nrm_image->getWidth()),
+                        static_cast<U32>(nrm_image->getHeight()),
+                        nrm_image->getData(),
+                        static_cast<U32>(nrm_image->getComponents()),
+                        false,
+                        true);
+                }
+            }
             if (!src_vi->createGLTexture(src_vi->getDiscardLevel(), nrm_image))
             {
                 LL_WARNS() << "Failed to create bump image texture for image " << src_vi->getID() << LL_ENDL;
@@ -974,7 +1054,16 @@ void LLBumpImageList::onSourceUpdated(LLViewerTexture* src, EBumpEffect bump_cod
 
         // generate mipmap
         gGL.getTexUnit(0)->bind(bump);
-        glGenerateMipmap(GL_TEXTURE_2D);
+#if !LL_WINDOWS
+        extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+        extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+        if (!firedodoIsNativeD3D12ZeroGlModeActive() &&
+            !firedodoIsNativeD3D12UiPassScopeActive() &&
+            static_cast<U32>(tex_name) < 0x10000000u)
+        {
+            glGenerateMipmap(GL_TEXTURE_2D);
+        }
+#endif
         gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
     }
 
@@ -1070,6 +1159,10 @@ void LLRenderPass::pushBumpBatch(LLDrawInfo& params, bool texture, bool batch_te
 
     params.mVertexBuffer->setBuffer();
     params.mVertexBuffer->drawRange(LLRender::TRIANGLES, params.mStart, params.mEnd, params.mCount, params.mOffset);
+#if !LL_WINDOWS
+    firedodoCaptureBumpAfterDraw(params);
+    firedodoCapturePostBumpAfterDraw(params);
+#endif
 
     if (tex_setup)
     {

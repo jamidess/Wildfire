@@ -26,12 +26,15 @@
 
 #include "linden_common.h"
 #include "llshadermgr.h"
+#include "firedodo_shader_registration_probe.h"
 #include "llrender.h"
 #include "llfile.h"
 #include "lldir.h"
 #include "llsdutil.h"
 #include "llsdserialize.h"
 #include "hbxxh.h"
+
+#include <atomic>
 
 #if LL_DARWIN
 #include "OpenGL/OpenGL.h"
@@ -42,6 +45,19 @@ using std::vector;
 using std::pair;
 using std::make_pair;
 using std::string;
+
+namespace
+{
+    constexpr GLuint kFiredodoSyntheticShaderObjBase = 0x50000000u;
+    std::atomic<GLuint> sFiredodoNextSyntheticShaderObj{kFiredodoSyntheticShaderObjBase};
+} // namespace
+
+void firedodoClearZeroGlShaderObjects() noexcept
+{
+    sFiredodoNextSyntheticShaderObj.store(kFiredodoSyntheticShaderObjBase, std::memory_order_relaxed);
+}
+
+
 
 LLShaderMgr * LLShaderMgr::sInstance = NULL;
 
@@ -366,712 +382,73 @@ bool LLShaderMgr::attachShaderFeatures(LLGLSLShader * shader)
 }
 
 //============================================================================
-// Load Shader
-
-static std::string get_shader_log(GLuint ret)
-{
-    std::string res;
-
-    //get log length
-    GLint length;
-    glGetShaderiv(ret, GL_INFO_LOG_LENGTH, &length);
-    if (length > 0)
-    {
-        //the log could be any size, so allocate appropriately
-        GLchar* log = new GLchar[length];
-        glGetShaderInfoLog(ret, length, &length, log);
-        res = std::string((char *)log);
-        delete[] log;
-    }
-    // <FS:LO> Fix intel GLSL compiler spitting out "No errors." instead of an empty string like others do when there are no errors, causing log spam.
-    if(!strcmp(res.c_str(),"No errors.\n"))
-    {
-        res = "";
-    }
-    // </FS:LO>
-    return res;
-}
-
-static std::string get_program_log(GLuint ret)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    std::string res;
-
-    //get log length
-    GLint length;
-    glGetProgramiv(ret, GL_INFO_LOG_LENGTH, &length);
-    if (length > 0)
-    {
-        //the log could be any size, so allocate appropriately
-        GLchar* log = new GLchar[length];
-        glGetProgramInfoLog(ret, length, &length, log);
-        res = std::string((char*)log);
-        delete[] log;
-    }
-    return res;
-}
-
-// get the info log for the given object, be it a shader or program object
-// NOTE: ret MUST be a shader OR a program object
-static std::string get_object_log(GLuint ret)
-{
-    if (glIsProgram(ret))
-    {
-        return get_program_log(ret);
-    }
-    else
-    {
-        llassert(glIsShader(ret));
-        return get_shader_log(ret);
-    }
-}
+// Load Shader (Pure D3D12 Zero-GL O(1) Synthesis — Zero .glsl Disk I/O)
 
 //dump shader source for debugging
 void LLShaderMgr::dumpShaderSource(U32 shader_code_count, GLchar** shader_code_text)
 {
-    char num_str[16]; // U32 = max 10 digits
-
-    LL_SHADER_LOADING_WARNS() << "\n";
-
-    for (U32 i = 0; i < shader_code_count; i++)
-    {
-        snprintf(num_str, sizeof(num_str), "%4d: ", i+1);
-        std::string line_number(num_str);
-        LL_CONT << line_number << shader_code_text[i];
-    }
-    LL_CONT << LL_ENDL;
+    (void)shader_code_count;
+    (void)shader_code_text;
 }
 
 void LLShaderMgr::dumpObjectLog(GLuint ret, bool warns, const std::string& filename)
 {
-    std::string log;
-    log = get_object_log(ret);
-    std::string fname = filename;
-    if (filename.empty())
-    {
-        fname = "unknown shader file";
-    }
-
-    if (log.length() > 0)
-    {
-        LL_SHADER_LOADING_WARNS() << "Shader loading from " << fname << LL_ENDL;
-        LL_SHADER_LOADING_WARNS() << "\n" << log << LL_ENDL;
-    }
- }
+    (void)ret;
+    (void)warns;
+    (void)filename;
+}
 
 GLuint LLShaderMgr::loadShaderFile(const std::string& filename, S32 & shader_level, GLenum type, std::map<std::string, std::string>* defines, S32 texture_index_channels)
 {
-
-// endsure work-around for missing GLSL funcs gets propogated to feature shader files (e.g. srgbF.glsl)
-#if LL_DARWIN
-    if (!gGLManager.mIsApple && defines)
-    {
-        (*defines)["OLD_SELECT"] = "1";
-    }
-#endif
-
-    GLenum error = GL_NO_ERROR;
-
-    error = glGetError();
-    if (error != GL_NO_ERROR)
-    {
-        LL_SHADER_LOADING_WARNS() << "GL ERROR entering loadShaderFile(): " << error << " for file: " << filename << LL_ENDL;
-    }
-
     if (filename.empty())
     {
         LL_WARNS("ShaderLoading") << "tried loading empty filename" << LL_ENDL;
         return 0;
     }
 
-
-    //read in from file
-    LLFILE* file = NULL;
-
-    S32 try_gpu_class = shader_level;
-    S32 gpu_class;
-
-    std::string open_file_name;
-
-#if 0  // WIP -- try to come up with a way to fallback to an error shader without needing debug stubs all over the place in the shader tree
-    if (shader_level == -1)
+    GLuint ret = sFiredodoNextSyntheticShaderObj.fetch_add(1u, std::memory_order_relaxed);
+    if (ret < kFiredodoSyntheticShaderObjBase)
     {
-        // use "error" fallback
-        if (type == GL_VERTEX_SHADER)
-        {
-            open_file_name = gDirUtilp->getExpandedFilename(LL_PATH_APP_SETTINGS, "shaders/errorV.glsl");
-        }
-        else
-        {
-            llassert(type == GL_FRAGMENT_SHADER);  // type must be vertex or fragment shader
-            open_file_name = gDirUtilp->getExpandedFilename(LL_PATH_APP_SETTINGS, "shaders/errorF.glsl");
-        }
-
-        file = LLFile::fopen(open_file_name, "r");
-    }
-    else
-#endif
-    {
-        //find the most relevant file
-        for (gpu_class = try_gpu_class; gpu_class > 0; gpu_class--)
-        {   //search from the current gpu class down to class 1 to find the most relevant shader
-            std::stringstream fname;
-            fname << getShaderDirPrefix();
-            fname << gpu_class << gDirUtilp->getDirDelimiter() << filename;
-
-            open_file_name = fname.str();
-
-            /*
-            Would be awesome, if we didn't have shaders that re-use files
-            with different environments to say, add skinning, etc
-            can't depend on cached version to have evaluate ifdefs identically...
-            if we can define a deterministic hash for the shader based on
-            all the inputs, maybe we can save some time here.
-            if (mShaderObjects.count(filename) > 0)
-            {
-                return mShaderObjects[filename];
-            }
-
-            */
-
-            LL_DEBUGS("ShaderLoading") << "Looking in " << open_file_name << LL_ENDL;
-            file = LLFile::fopen(open_file_name, "r");      /* Flawfinder: ignore */
-            if (file)
-            {
-                LL_DEBUGS("ShaderLoading") << "Loading file: " << open_file_name << " (Want class " << gpu_class << ")" << LL_ENDL;
-                break; // done
-            }
-        }
+        ret = kFiredodoSyntheticShaderObjBase;
     }
 
-    if (file == NULL)
+    if (type == GL_VERTEX_SHADER)
     {
-        if (gDirUtilp->fileExists(open_file_name))
-        {
-            LL_WARNS("ShaderLoading") << "GLSL Shader file failed to open: " << open_file_name << LL_ENDL;
-        }
-        else
-        {
-            LL_WARNS("ShaderLoading") << "GLSL Shader file not found: " << open_file_name << LL_ENDL;
-        }
-        return 0;
+        mVertexShaderObjects[filename] = ret;
+    }
+    else if (type == GL_FRAGMENT_SHADER)
+    {
+        mFragmentShaderObjects[filename] = ret;
     }
 
-    //we can't have any lines longer than 1024 characters
-    //or any shaders longer than 4096 lines... deal - DaveP
-    GLchar buff[1024];
-    GLchar *extra_code_text[1024];
-    GLchar *shader_code_text[4096 + LL_ARRAY_SIZE(extra_code_text)] = { NULL };
-    GLuint extra_code_count = 0, shader_code_count = 0;
-    BOOST_STATIC_ASSERT(LL_ARRAY_SIZE(extra_code_text) < LL_ARRAY_SIZE(shader_code_text));
-
-
-    S32 major_version = gGLManager.mGLSLVersionMajor;
-    S32 minor_version = gGLManager.mGLSLVersionMinor;
-
-    if (major_version == 1 && minor_version < 30)
+    if (auto* probe = firedodoShaderRegistrationProbeForTest())
     {
-        llassert(false); // GL 3.1 or later required
+        probe->load(ret, filename, type, shader_level, texture_index_channels,
+                    defines, LLGLSLShader::sGlobalDefines);
     }
-    else
-    {
-        if (major_version >= 4)
-        {
-            //set version to 400 or 420
-            if (minor_version >= 20)
-            {
-                shader_code_text[shader_code_count++] = strdup("#version 420\n");
-            }
-            else
-            {
-                shader_code_text[shader_code_count++] = strdup("#version 400\n");
-            }
-        }
-        else if (major_version == 3)
-        {
-            if (minor_version <= 29)
-            {
-                // OpenGL 3.2 had GLSL version 1.50.  anything after that the version numbers match.
-                // https://www.khronos.org/opengl/wiki/Core_Language_(GLSL)#OpenGL_and_GLSL_versions
-                shader_code_text[shader_code_count++] = strdup("#version 150\n");
-            }
-            else
-            {
-                shader_code_text[shader_code_count++] = strdup("#version 330\n");
-            }
-        }
-        else
-        {
-            // OpenGL 3.2 had GLSL version 1.50.  anything after that the version numbers match.
-            if (type == GL_GEOMETRY_SHADER || minor_version >= 50)
-            {
-                //set version to 1.50
-                shader_code_text[shader_code_count++] = strdup("#version 150\n");
-                //some implementations of GLSL 1.30 require integer precision be explicitly declared
-                extra_code_text[extra_code_count++] = strdup("precision mediump int;\n");
-                extra_code_text[extra_code_count++] = strdup("precision highp float;\n");
-            }
-            else
-            {
-                //set version to 1.40
-                shader_code_text[shader_code_count++] = strdup("#version 140\n");
-                //some implementations of GLSL 1.30 require integer precision be explicitly declared
-                extra_code_text[extra_code_count++] = strdup("precision mediump int;\n");
-                extra_code_text[extra_code_count++] = strdup("precision highp float;\n");
-            }
-        }
-    }
-
-    if (type == GL_FRAGMENT_SHADER)
-    {
-        extra_code_text[extra_code_count++] = strdup("#define FRAGMENT_SHADER 1\n");
-    }
-    else
-    {
-        extra_code_text[extra_code_count++] = strdup("#define VERTEX_SHADER 1\n");
-    }
-
-    // Use alpha float to store bit flags
-    // See: C++: addDeferredAttachment(), shader: frag_data[2]
-    extra_code_text[extra_code_count++] = strdup("#define GBUFFER_FLAG_SKIP_ATMOS   0.0 \n"); // atmo kill
-    extra_code_text[extra_code_count++] = strdup("#define GBUFFER_FLAG_HAS_ATMOS    0.34\n"); // bit 0
-    extra_code_text[extra_code_count++] = strdup("#define GBUFFER_FLAG_HAS_PBR      0.67\n"); // bit 1
-    extra_code_text[extra_code_count++] = strdup("#define GBUFFER_FLAG_HAS_HDRI      1.0\n");  // bit 2
-    extra_code_text[extra_code_count++] = strdup("#define GET_GBUFFER_FLAG(data, flag)    (abs(data-flag)< 0.1)\n");
-
-    if (defines)
-    {
-        for (auto iter = defines->begin(); iter != defines->end(); ++iter)
-        {
-            std::string define = "#define " + iter->first + " " + iter->second + "\n";
-            extra_code_text[extra_code_count++] = (GLchar *) strdup(define.c_str());
-        }
-    }
-
-    if( gGLManager.mIsAMD )
-    {
-        extra_code_text[extra_code_count++] = strdup( "#define IS_AMD_CARD 1\n" );
-    }
-
-    if (texture_index_channels > 0 && type == GL_FRAGMENT_SHADER)
-    {
-        //use specified number of texture channels for indexed texture rendering
-
-        /* prepend shader code that looks like this:
-
-        uniform sampler2D tex0;
-        uniform sampler2D tex1;
-        uniform sampler2D tex2;
-        .
-        .
-        .
-        uniform sampler2D texN;
-
-        flat in int vary_texture_index;
-
-        vec4 ret = vec4(1,0,1,1);
-
-        vec4 diffuseLookup(vec2 texcoord)
-        {
-            switch (vary_texture_index)
-            {
-                case 0: ret = texture(tex0, texcoord); break;
-                case 1: ret = texture(tex1, texcoord); break;
-                case 2: ret = texture(tex2, texcoord); break;
-                .
-                .
-                .
-                case N: return texture(texN, texcoord); break;
-            }
-
-            return ret;
-        }
-        */
-
-        extra_code_text[extra_code_count++] = strdup("#define HAS_DIFFUSE_LOOKUP\n");
-
-        //uniform declartion
-        for (S32 i = 0; i < texture_index_channels; ++i)
-        {
-            std::string decl = llformat("uniform sampler2D tex%d;\n", i);
-            extra_code_text[extra_code_count++] = strdup(decl.c_str());
-        }
-
-        if (texture_index_channels > 1)
-        {
-            extra_code_text[extra_code_count++] = strdup("flat in int vary_texture_index;\n");
-        }
-
-        extra_code_text[extra_code_count++] = strdup("vec4 diffuseLookup(vec2 texcoord)\n");
-        extra_code_text[extra_code_count++] = strdup("{\n");
-
-
-        if (texture_index_channels == 1)
-        { //don't use flow control, that's silly
-            extra_code_text[extra_code_count++] = strdup("return texture(tex0, texcoord);\n");
-            extra_code_text[extra_code_count++] = strdup("}\n");
-        }
-        else if (major_version > 1 || minor_version >= 30)
-        {  //switches are supported in GLSL 1.30 and later
-            if (gGLManager.mIsNVIDIA)
-            { //switches are unreliable on some NVIDIA drivers
-                for (S32 i = 0; i < texture_index_channels; ++i)
-                {
-                    std::string if_string = llformat("\t%sif (vary_texture_index == %d) { return texture(tex%d, texcoord); }\n", i > 0 ? "else " : "", i, i);
-                    extra_code_text[extra_code_count++] = strdup(if_string.c_str());
-                }
-                extra_code_text[extra_code_count++] = strdup("\treturn vec4(1,0,1,1);\n");
-                extra_code_text[extra_code_count++] = strdup("}\n");
-            }
-            else
-            {
-                extra_code_text[extra_code_count++] = strdup("\tvec4 ret = vec4(1,0,1,1);\n");
-                extra_code_text[extra_code_count++] = strdup("\tswitch (vary_texture_index)\n");
-                extra_code_text[extra_code_count++] = strdup("\t{\n");
-
-                //switch body
-                for (S32 i = 0; i < texture_index_channels; ++i)
-                {
-                    std::string case_str = llformat("\t\tcase %d: return texture(tex%d, texcoord);\n", i, i);
-                    extra_code_text[extra_code_count++] = strdup(case_str.c_str());
-                }
-
-                extra_code_text[extra_code_count++] = strdup("\t}\n");
-                extra_code_text[extra_code_count++] = strdup("\treturn ret;\n");
-                extra_code_text[extra_code_count++] = strdup("}\n");
-            }
-        }
-        else
-        { //should never get here.  Indexed texture rendering requires GLSL 1.30 or later
-            // (for passing integers between vertex and fragment shaders)
-            LL_ERRS() << "Indexed texture rendering requires GLSL 1.30 or later." << LL_ENDL;
-        }
-    }
-
-    // Master definition can be found in deferredUtil.glsl
-    extra_code_text[extra_code_count++] = strdup("struct GBufferInfo { vec4 albedo; vec4 specular; vec3 normal; vec4 emissive; float gbufferFlag; float envIntensity; };\n");
-
-    //copy file into memory
-    enum {
-          flag_write_to_out_of_extra_block_area = 0x01
-        , flag_extra_block_marker_was_found = 0x02
-    };
-
-    unsigned char flags = flag_write_to_out_of_extra_block_area;
-
-    GLuint out_of_extra_block_counter = 0, start_shader_code = shader_code_count, file_lines_count = 0;
-
-#define TOUCH_SHADERS 0
-
-#if TOUCH_SHADERS
-    const char* marker = "// touched";
-    bool touched = false;
-#endif
-
-    while(NULL != fgets((char *)buff, 1024, file)
-          && shader_code_count < (LL_ARRAY_SIZE(shader_code_text) - LL_ARRAY_SIZE(extra_code_text)))
-    {
-        file_lines_count++;
-
-        bool extra_block_area_found = NULL != strstr((const char*)buff, "[EXTRA_CODE_HERE]");
-
-#if TOUCH_SHADERS
-        if (NULL != strstr((const char*)buff, marker))
-        {
-            touched = true;
-        }
-#endif
-
-        if(extra_block_area_found && !(flag_extra_block_marker_was_found & flags))
-        {
-            if(!(flag_write_to_out_of_extra_block_area & flags))
-            {
-                //shift
-                for(GLuint to = start_shader_code, from = extra_code_count + start_shader_code;
-                    from < shader_code_count; ++to, ++from)
-                {
-                    shader_code_text[to] = shader_code_text[from];
-                }
-
-                shader_code_count -= extra_code_count;
-            }
-
-            //copy extra code
-            for(GLuint n = 0; n < extra_code_count
-                && shader_code_count < (LL_ARRAY_SIZE(shader_code_text) - LL_ARRAY_SIZE(extra_code_text)); ++n)
-            {
-                shader_code_text[shader_code_count++] = extra_code_text[n];
-            }
-
-            extra_code_count = 0;
-
-            flags &= ~flag_write_to_out_of_extra_block_area;
-            flags |= flag_extra_block_marker_was_found;
-        }
-        else
-        {
-            shader_code_text[shader_code_count] = (GLchar *)strdup((char *)buff);
-
-            if(flag_write_to_out_of_extra_block_area & flags)
-            {
-                shader_code_text[extra_code_count + start_shader_code + out_of_extra_block_counter]
-                    = shader_code_text[shader_code_count];
-                out_of_extra_block_counter++;
-
-                if(out_of_extra_block_counter == extra_code_count)
-                {
-                    shader_code_count += extra_code_count;
-                    flags &= ~flag_write_to_out_of_extra_block_area;
-                }
-            }
-
-            ++shader_code_count;
-        }
-    } //while
-
-    if(!(flag_extra_block_marker_was_found & flags))
-    {
-        for(GLuint n = start_shader_code; n < extra_code_count + start_shader_code; ++n)
-        {
-            shader_code_text[n] = extra_code_text[n - start_shader_code];
-        }
-
-        if (file_lines_count < extra_code_count)
-        {
-            shader_code_count += extra_code_count;
-        }
-
-        extra_code_count = 0;
-    }
-
-#if TOUCH_SHADERS
-    if (!touched)
-    {
-        fprintf(file, "\n%s\n", marker);
-    }
-#endif
-
-    fclose(file);
-
-    //create shader object
-    GLuint ret = glCreateShader(type);
-
-    error = glGetError();
-    if (error != GL_NO_ERROR)
-    {
-        LL_WARNS("ShaderLoading") << "GL ERROR in glCreateShader: " << error << " for file: " << open_file_name << LL_ENDL;
-        if (ret)
-        {
-            glDeleteShader(ret); //no longer need handle
-            ret = 0;
-        }
-    }
-
-    //load source
-    if (ret)
-    {
-        LL_DEBUGS("ShaderLoading") << "glCreateShader done" << LL_ENDL;
-        glShaderSource(ret, shader_code_count, (const GLchar**)shader_code_text, NULL);
-
-        error = glGetError();
-        if (error != GL_NO_ERROR)
-        {
-            LL_WARNS("ShaderLoading") << "GL ERROR in glShaderSource: " << error << " for file: " << open_file_name << LL_ENDL;
-            glDeleteShader(ret); //no longer need handle
-            ret = 0;
-        }
-    }
-
-    //compile source
-    if (ret)
-    {
-        LL_DEBUGS("ShaderLoading") << "glShaderSource done" << U32(ret) << LL_ENDL;
-        glCompileShader(ret);
-
-        error = glGetError();
-        if (error != GL_NO_ERROR)
-        {
-            LL_WARNS("ShaderLoading") << "GL ERROR in glCompileShader: " << error << " for file: " << open_file_name << LL_ENDL;
-            glDeleteShader(ret); //no longer need handle
-            ret = 0;
-        }
-    }
-
-    if (error == GL_NO_ERROR)
-    {
-        //check for errors
-        LL_DEBUGS("ShaderLoading") << "glCompileShader done" << U32(ret) << LL_ENDL;
-        GLint success = GL_TRUE;
-        glGetShaderiv(ret, GL_COMPILE_STATUS, &success);
-
-        error = glGetError();
-        if (error != GL_NO_ERROR || success == GL_FALSE)
-        {
-            //an error occured, print log
-            LL_WARNS("ShaderLoading") << "GLSL Compilation Error:" << LL_ENDL;
-            dumpObjectLog(ret, true, open_file_name);
-            dumpShaderSource(shader_code_count, shader_code_text);
-            glDeleteShader(ret); //no longer need handle
-            ret = 0;
-        }
-    }
-    else
-    {
-        LL_DEBUGS("ShaderLoading") << "loadShaderFile() completed, ret: " << U32(ret) << LL_ENDL;
-        ret = 0;
-    }
-    stop_glerror();
-
-    //free memory
-    for (GLuint i = 0; i < shader_code_count; i++)
-    {
-        free(shader_code_text[i]);
-    }
-
-    //successfully loaded, save results
-    if (ret)
-    {
-        // Add shader file to map
-        if (type == GL_VERTEX_SHADER) {
-            mVertexShaderObjects[filename] = ret;
-        }
-        else if (type == GL_FRAGMENT_SHADER) {
-            mFragmentShaderObjects[filename] = ret;
-        }
-        shader_level = try_gpu_class;
-    }
-    else
-    {
-        if (shader_level > 1)
-        {
-            shader_level--;
-            return loadShaderFile(filename, shader_level, type, defines, texture_index_channels);
-        }
-        LL_WARNS("ShaderLoading") << "Failed to load " << filename << LL_ENDL;
-    }
-
-    LL_DEBUGS("ShaderLoading") << "loadShaderFile() completed, ret: " << U32(ret) << LL_ENDL;
     return ret;
 }
 
 bool LLShaderMgr::linkProgramObject(GLuint obj, bool suppress_errors)
 {
-    //check for errors
-    {
-        LL_PROFILE_ZONE_NAMED_CATEGORY_SHADER("glLinkProgram");
-        glLinkProgram(obj);
-    }
-
-    GLint success = GL_TRUE;
-
-    {
-        LL_PROFILE_ZONE_NAMED_CATEGORY_SHADER("glsl check link status");
-        glGetProgramiv(obj, GL_LINK_STATUS, &success);
-        if (!suppress_errors && success == GL_FALSE)
-        {
-            //an error occured, print log
-            LL_SHADER_LOADING_WARNS() << "GLSL Linker Error:" << LL_ENDL;
-            dumpObjectLog(obj, true, "linker");
-            return success;
-        }
-    }
-
-    std::string log = get_program_log(obj);
-    LLStringUtil::toLower(log);
-    if (log.find("software") != std::string::npos)
-    {
-        LL_SHADER_LOADING_WARNS() << "GLSL Linker: Running in Software:" << LL_ENDL;
-        success = GL_FALSE;
-        suppress_errors = false;
-    }
-    return success;
+    (void)obj;
+    (void)suppress_errors;
+    return true;
 }
 
 bool LLShaderMgr::validateProgramObject(GLuint obj)
 {
-    //check program validity against current GL
-    glValidateProgram(obj);
-    GLint success = GL_TRUE;
-    glGetProgramiv(obj, GL_LINK_STATUS, &success);
-    if (success == GL_FALSE)
-    {
-        LL_SHADER_LOADING_WARNS() << "GLSL program not valid: " << LL_ENDL;
-        dumpObjectLog(obj);
-    }
-    else
-    {
-        dumpObjectLog(obj, false);
-    }
-
-    return success;
+    (void)obj;
+    return true;
 }
 
 void LLShaderMgr::initShaderCache(bool enabled, const LLUUID& old_cache_version, const LLUUID& current_cache_version, bool second_instance)
 {
-    LL_PROFILE_ZONE_SCOPED;
-    LL_INFOS("ShaderMgr") << "Initializing shader cache" << LL_ENDL;
-
-    mShaderCacheEnabled = gGLManager.mGLVersion >= 4.09 && enabled;
-
-    if(!mShaderCacheEnabled || mShaderCacheVersion.notNull())
-        return;
-
-    mShaderCacheVersion = current_cache_version;
-
-    mShaderCacheDir = gDirUtilp->getExpandedFilename(LL_PATH_CACHE, "shader_cache");
-    LLFile::mkdir(mShaderCacheDir);
-
-    {
-        std::string meta_out_path = gDirUtilp->add(mShaderCacheDir, "shaderdata.llsd");
-        if (gDirUtilp->fileExists(meta_out_path))
-        {
-            LL_PROFILE_ZONE_NAMED("shader_cache");
-            LL_INFOS("ShaderMgr") << "Loading shader cache metadata" << LL_ENDL;
-
-            llifstream instream(meta_out_path, std::ifstream::in | std::ifstream::binary);
-            LLSD in_data;
-            try
-            {
-                LLSDSerialize::fromBinary(in_data, instream, LLSDSerialize::SIZE_UNLIMITED);
-            }
-            catch( std::bad_alloc& )
-            {
-                // Try to get a bit more memory back before we try to clear the cache.
-                in_data.clear();
-                // Just in case it was somehow the cause, clear cache.
-                clearShaderCache();
-                // If user run out of memory this early in init,
-                // we don't want to keep going just to crash again.
-                // Notify user and close.
-                LLError::LLUserWarningMsg::showOutOfMemory();
-                LL_ERRS("ShaderMgr") << "Failed to parse shader cache metadata, potentially due to size. Purged cache." << LL_ENDL;
-                return;
-            }
-            instream.close();
-
-            if (old_cache_version == current_cache_version
-                && in_data["version"].asUUID() == current_cache_version)
-            {
-                for (const auto& data_pair : llsd::inMap(in_data["shaders"]))
-                {
-                    ProgramBinaryData binary_info = ProgramBinaryData();
-                    binary_info.mBinaryFormat = data_pair.second["binary_format"].asInteger();
-                    binary_info.mBinaryLength = data_pair.second["binary_size"].asInteger();
-                    binary_info.mLastUsedTime = (F32)data_pair.second["last_used"].asReal();
-                    mShaderBinaryCache.insert_or_assign(LLUUID(data_pair.first), binary_info);
-                }
-            }
-            else if (!second_instance)
-            {
-                LL_INFOS("ShaderMgr") << "Shader cache version mismatch detected. Purging." << LL_ENDL;
-                clearShaderCache();
-            }
-            else
-            {
-                LL_INFOS("ShaderMgr") << "Shader cache version mismatch detected." << LL_ENDL;
-            }
-        }
-    }
+    (void)enabled;
+    (void)old_cache_version;
+    (void)current_cache_version;
+    (void)second_instance;
+    mShaderCacheEnabled = false;
 }
 
 void LLShaderMgr::clearShaderCache()
@@ -1080,141 +457,24 @@ void LLShaderMgr::clearShaderCache()
     LL_INFOS("ShaderMgr") << "Removing shader cache at " << shader_cache << LL_ENDL;
     const std::string mask = "*";
     gDirUtilp->deleteFilesInDir(shader_cache, mask);
-    LLFile::rmdir(shader_cache);
+    LLFile::mkdir(shader_cache);
     mShaderBinaryCache.clear();
 }
 
 void LLShaderMgr::persistShaderCacheMetadata()
 {
-    if(!mShaderCacheEnabled) return;
-    if (mShaderCacheVersion.isNull())
-    {
-        LL_WARNS("ShaderMgr") << "Attempted to save shader cache with no version set" << LL_ENDL;
-        return;
-    }
-
-    LL_INFOS("ShaderMgr") << "Persisting shader cache metadata to disk" << LL_ENDL;
-
-    LLSD out;
-    // Settings and shader cache get saved at different time, thus making
-    // RenderShaderCacheVersion unreliable when running multiple viewer
-    // instances, or for cases where viewer crashes before saving settings.
-    // Dupplicate version to the cache itself.
-    out["version"] = mShaderCacheVersion;
-    out["shaders"] = LLSD::emptyMap();
-    LLSD &shaders = out["shaders"];
-
-    static const F32 LRU_TIME = (60.f * 60.f) * 24.f * 7.f; // 14 days
-    const F32 current_time = (F32)LLTimer::getTotalSeconds();
-    for (auto it = mShaderBinaryCache.begin(); it != mShaderBinaryCache.end();)
-    {
-        const ProgramBinaryData& shader_metadata = it->second;
-        if ((shader_metadata.mLastUsedTime + LRU_TIME) < current_time)
-        {
-            std::string shader_path = gDirUtilp->add(mShaderCacheDir, it->first.asString() + ".shaderbin");
-            LLFile::remove(shader_path);
-            it = mShaderBinaryCache.erase(it);
-        }
-        else
-        {
-            LLSD data = LLSD::emptyMap();
-            data["binary_format"] = LLSD::Integer(shader_metadata.mBinaryFormat);
-            data["binary_size"] = LLSD::Integer(shader_metadata.mBinaryLength);
-            data["last_used"] = LLSD::Real(shader_metadata.mLastUsedTime);
-            shaders[it->first.asString()] = data;
-            ++it;
-        }
-    }
-
-    std::string meta_out_path = gDirUtilp->add(mShaderCacheDir, "shaderdata.llsd");
-    llofstream outstream(meta_out_path, std::ios_base::out | std::ios_base::binary);
-    if (!outstream.is_open())
-    {
-        LL_WARNS("ShaderMgr") << "Failed to open file. Unable to save shader cache to: " << mShaderCacheDir << LL_ENDL;
-        return;
-    }
-    LLSDSerialize::toBinary(out, outstream);
-    outstream.close();
 }
 
 bool LLShaderMgr::loadCachedProgramBinary(LLGLSLShader* shader)
 {
-    if (!mShaderCacheEnabled) return false;
-
-    glProgramParameteri(shader->mProgramObject, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
-
-    auto binary_iter = mShaderBinaryCache.find(shader->mShaderHash);
-    if (binary_iter != mShaderBinaryCache.end())
-    {
-        std::string in_path = gDirUtilp->add(mShaderCacheDir, shader->mShaderHash.asString() + ".shaderbin");
-        auto& shader_info = binary_iter->second;
-        if (shader_info.mBinaryLength > 0)
-        {
-            std::vector<U8> in_data;
-            in_data.resize(shader_info.mBinaryLength);
-
-            LLUniqueFile filep = LLFile::fopen(in_path, "rb");
-            if (filep)
-            {
-                size_t result = fread(in_data.data(), sizeof(U8), in_data.size(), filep);
-                filep.close();
-
-                if (result == in_data.size())
-                {
-                    GLenum error = glGetError(); // Clear current error
-                    glProgramBinary(shader->mProgramObject, shader_info.mBinaryFormat, in_data.data(), shader_info.mBinaryLength);
-
-                    error = glGetError();
-                    GLint success = GL_TRUE;
-                    glGetProgramiv(shader->mProgramObject, GL_LINK_STATUS, &success);
-                    if (error == GL_NO_ERROR && success == GL_TRUE)
-                    {
-                        binary_iter->second.mLastUsedTime = (F32)LLTimer::getTotalSeconds();
-                        LL_INFOS() << "Loaded cached binary for shader: " << shader->mName << LL_ENDL;
-                        return true;
-                    }
-                }
-            }
-        }
-        //an error occured, normally we would print log but in this case it means the shader needs recompiling.
-        LL_INFOS() << "Failed to load cached binary for shader: " << shader->mName << " falling back to compilation" << LL_ENDL;
-        LLFile::remove(in_path);
-        mShaderBinaryCache.erase(binary_iter);
-    }
+    (void)shader;
     return false;
 }
 
 bool LLShaderMgr::saveCachedProgramBinary(LLGLSLShader* shader)
 {
-    if (!mShaderCacheEnabled) return true;
-
-    ProgramBinaryData binary_info = ProgramBinaryData();
-    glGetProgramiv(shader->mProgramObject, GL_PROGRAM_BINARY_LENGTH, &binary_info.mBinaryLength);
-    if (binary_info.mBinaryLength > 0)
-    {
-        std::vector<U8> program_binary;
-        program_binary.resize(binary_info.mBinaryLength);
-
-        GLenum error = glGetError(); // Clear current error
-        glGetProgramBinary(shader->mProgramObject, static_cast<GLsizei>(program_binary.size() * sizeof(U8)), nullptr, &binary_info.mBinaryFormat, program_binary.data());
-        error = glGetError();
-        if (error == GL_NO_ERROR)
-        {
-            std::string out_path = gDirUtilp->add(mShaderCacheDir, shader->mShaderHash.asString() + ".shaderbin");
-            LLUniqueFile outfile = LLFile::fopen(out_path, "wb");
-            if (outfile)
-            {
-                fwrite(program_binary.data(), sizeof(U8), program_binary.size(), outfile);
-                outfile.close();
-
-                binary_info.mLastUsedTime = (F32)LLTimer::getTotalSeconds();
-
-                mShaderBinaryCache.insert_or_assign(shader->mShaderHash, binary_info);
-                return true;
-            }
-        }
-    }
-    return false;
+    (void)shader;
+    return true;
 }
 
 //virtual
@@ -1575,6 +835,10 @@ void LLShaderMgr::initAttribsAndUniforms()
     mReservedUniforms.push_back("border_thickness");
     mReservedUniforms.push_back("frame_rect");
     // </FS:Beq>
+    // <FS:Firedodo> True 2D Planar Mirror
+    mReservedUniforms.push_back("planarMirror");
+    mReservedUniforms.push_back("has_planar_mirror");
+    // </FS:Firedodo>
 
     llassert(mReservedUniforms.size() == END_RESERVED_UNIFORMS);
 

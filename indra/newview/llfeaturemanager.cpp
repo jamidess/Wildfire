@@ -439,106 +439,46 @@ bool checkRDNA35()
 
 bool LLFeatureManager::loadGPUClass()
 {
-    // This is a hack for certain AMD GPUs in newer driver versions on certain APUs.
-    // These GPUs will show inconsistent freezes when attempting to run shader profiles against them.
-    // This is extremely problematic as it can lead to:
-    // - Login freezes
-    // - Inability to start the client
-    // - Completely random avatars triggering a freeze
-    // As a result, we filter out these GPUs for shader profiling.
-    // - Geenz 11/11/2025
+    // Pure native DirectX 12 path: derive GPU class directly from DXGI dedicated VRAM
+    // without touching OpenGL render targets, shaders, or ARB timer queries.
+    mGPUMemoryBandwidth = gpu_benchmark();
 
-    if (gGLManager.getRawGLString().find("Radeon") != std::string::npos && checkRDNA35() && gGLManager.mDriverVersionVendorString.find("25.") != std::string::npos)
+    const S32 vram_mb = gGLManager.mVRAM;
+    if (vram_mb >= 12288)
     {
-        LL_WARNS("RenderInit") << "Detected AMD RDNA3.5 GPU on a known bad driver; disabling benchmark and occlusion culling to prevent freezes." << LL_ENDL;
-        gSavedSettings.setBOOL("SkipBenchmark", true);
-        gSavedSettings.setBOOL("UseOcclusion", false);
+        mGPUClass = GPU_CLASS_5;
     }
-
-    if (!gSavedSettings.getBOOL("SkipBenchmark"))
+    else if (vram_mb >= 8192)
     {
-        F32 class1_gbps = gSavedSettings.getF32("RenderClass1MemoryBandwidth");
-        //get memory bandwidth from benchmark
-        F32 gbps;
-        try
-        {
-            // <FS:ND> Allow to skip gpu_benchmark with -noprobe.
-            // This can make sense for some Intel GPUs which can take 15+ Minutes or crash during gpu_benchmark
-            gbps = -1.0f;
-            if( !gSavedSettings.getBOOL( "NoHardwareProbe" ) )
-#if LL_WINDOWS
-                gbps = logExceptionBenchmark();
-#else
-                gbps = gpu_benchmark();
-#endif
-            // </FS:ND>
-        }
-        catch (const std::exception& e)
-        {
-            gbps = -1.f;
-            LL_WARNS("RenderInit") << "GPU benchmark failed: " << e.what() << LL_ENDL;
-        }
-
-        mGPUMemoryBandwidth = gbps;
-
-        // bias by CPU speed
-        F32 cpu_basis_mhz = gSavedSettings.getF32("RenderCPUBasis");
-        F32 cpu_mhz = (F32) gSysCPU.getMHz();
-        F32 cpu_bias = llclamp(cpu_mhz / cpu_basis_mhz, 0.5f, 1.f);
-        gbps *= cpu_bias;
-
-        if (gbps < 0.f)
-        { //couldn't bench, default to Low
-    #if LL_DARWIN
-        //GLVersion is misleading on OSX, just default to class 3 if we can't bench
-        LL_WARNS("RenderInit") << "Unable to get an accurate benchmark; defaulting to class 3" << LL_ENDL;
+        mGPUClass = GPU_CLASS_4;
+    }
+    else if (vram_mb >= 4096)
+    {
         mGPUClass = GPU_CLASS_3;
-    #else
-            mGPUClass = GPU_CLASS_0;
-    #endif
-        }
-        else if (gbps <= class1_gbps)
-        {
-            mGPUClass = GPU_CLASS_1;
-        }
-        else if (gbps <= class1_gbps *2.f)
-        {
-            mGPUClass = GPU_CLASS_2;
-        }
-        else if ((gbps <= class1_gbps*4.f)
-                 // Cap silicon's GPUs at med+ as they have high throughput, low capability
-                 || gGLManager.mIsApple)
-        {
-            mGPUClass = GPU_CLASS_3;
-        }
-        else if (gbps <= class1_gbps*8.f)
-        {
-            mGPUClass = GPU_CLASS_4;
-        }
-        else
-        {
-            mGPUClass = GPU_CLASS_5;
-        }
-
-    #if LL_WINDOWS
-        const F32Gigabytes MIN_PHYSICAL_MEMORY(8);
-
-        LLMemory::updateMemoryInfo();
-        F32Gigabytes physical_mem = LLMemory::getMaxMemKB();
-        if (MIN_PHYSICAL_MEMORY > physical_mem && mGPUClass > GPU_CLASS_1)
-        {
-            // reduce quality on systems that don't have enough memory
-            mGPUClass = (EGPUClass)(mGPUClass - 1);
-        }
-    #endif //LL_WINDOWS
-    } //end if benchmark
+    }
+    else if (vram_mb >= 2048)
+    {
+        mGPUClass = GPU_CLASS_2;
+    }
     else
     {
-        //setting says don't benchmark MAINT-7558
-        LL_WARNS("RenderInit") << "Setting 'SkipBenchmark' is true; defaulting to class 1 (may be required for some GPUs)" << LL_ENDL;
-
         mGPUClass = GPU_CLASS_1;
     }
+
+#if LL_WINDOWS
+    const F32Gigabytes MIN_PHYSICAL_MEMORY(8);
+
+    LLMemory::updateMemoryInfo();
+    F32Gigabytes physical_mem = LLMemory::getMaxMemKB();
+    if (MIN_PHYSICAL_MEMORY > physical_mem && mGPUClass > GPU_CLASS_1)
+    {
+        // reduce quality on systems that don't have enough memory
+        mGPUClass = (EGPUClass)(mGPUClass - 1);
+    }
+#endif //LL_WINDOWS
+
+    LL_INFOS("RenderInit") << "Derived native D3D12 GPU class " << mGPUClass
+                           << " from DXGI VRAM=" << vram_mb << " MB" << LL_ENDL;
 
     // defaults
     mGPUString = gGLManager.getRawGLString();
@@ -647,6 +587,7 @@ void LLFeatureManager::applyFeatures(bool skipFeatures)
 
 void LLFeatureManager::setGraphicsLevel(U32 level, bool skipFeatures)
 {
+    const bool prev_skip_reload = LLViewerShaderMgr::sSkipReload;
     LLViewerShaderMgr::sSkipReload = true;
     flush_glerror(); // Whatever may have already happened (e.g., to cause us to change), don't let confuse it with new initializations.
     applyBaseMasks();
@@ -657,10 +598,14 @@ void LLFeatureManager::setGraphicsLevel(U32 level, bool skipFeatures)
     maskFeatures(features);
 
     applyFeatures(skipFeatures);
+    gSavedSettings.setU32("DebugQualityPerformance", level);
 
-    LLViewerShaderMgr::sSkipReload = false;
-    LLViewerShaderMgr::instance()->setShaders();
+    LLViewerShaderMgr::sSkipReload = prev_skip_reload;
     gPipeline.refreshCachedSettings();
+    if (!LLViewerShaderMgr::sSkipReload)
+    {
+        LLViewerShaderMgr::instance()->setShaders();
+    }
 }
 
 void LLFeatureManager::applyBaseMasks()

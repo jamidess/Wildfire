@@ -123,6 +123,7 @@
 #include "llviewergenericmessage.h"
 #include "llviewerhelp.h"
 #include "llviewermenufile.h"   // init_menu_file()
+#include "llviewermediafocus.h"
 #include "llviewermessage.h"
 #include "llviewernetwork.h"
 #include "llviewerobjectlist.h"
@@ -4013,8 +4014,85 @@ void update_camera()
     }
 }
 
+namespace
+{
+bool is_world_selection_editable_by_agent(LLObjectSelectionHandle selection)
+{
+    if (selection.isNull() || selection->isEmpty())
+    {
+        return false;
+    }
+    if (selection->isAttachment() || selection->getSelectType() == SELECT_TYPE_HUD)
+    {
+        return true;
+    }
+    LLViewerRegion* agent_region = gAgent.getRegion();
+    if (!agent_region)
+    {
+        return false;
+    }
+    static LLCachedControl<bool> sLimitSelectDistance(gSavedSettings, "LimitSelectDistance");
+    static LLCachedControl<F32> sMaxSelectDistance(gSavedSettings, "MaxSelectDistance");
+    const bool check_dist = sLimitSelectDistance();
+    const F64 max_dist = static_cast<F64>(llmax(0.0f, sMaxSelectDistance()));
+    const F64 max_dist_sq = max_dist * max_dist;
+    const LLVector3d agent_pos_global = gAgent.getPositionGlobal();
+
+    struct FindDisallowedEditRoot : public LLSelectedNodeFunctor
+    {
+        LLViewerRegion* mAgentRegion = nullptr;
+        bool mCheckDist = false;
+        F64 mMaxDistSq = 0.0;
+        LLVector3d mAgentPosGlobal;
+
+        bool apply(LLSelectNode* node) override
+        {
+            LLViewerObject* obj = node ? node->getObject() : nullptr;
+            if (!obj || obj->isDead())
+            {
+                return true;
+            }
+            LLViewerObject* root_obj = obj->getRootEdit();
+            if (!root_obj || root_obj->isDead())
+            {
+                return true;
+            }
+            if (root_obj->isHUDAttachment() || root_obj->isAttachment())
+            {
+                return false;
+            }
+            if (root_obj->getRegion() != mAgentRegion)
+            {
+                return true;
+            }
+            if (mCheckDist &&
+                root_obj != LLViewerMediaFocus::getInstance()->getFocusedObject() &&
+                (root_obj->getPositionGlobal() - mAgentPosGlobal).magVecSquared() > mMaxDistSq)
+            {
+                return true;
+            }
+            return false;
+        }
+    };
+
+    FindDisallowedEditRoot disallow_check;
+    disallow_check.mAgentRegion = agent_region;
+    disallow_check.mCheckDist = check_dist;
+    disallow_check.mMaxDistSq = max_dist_sq;
+    disallow_check.mAgentPosGlobal = agent_pos_global;
+    return selection->getFirstRootNode(&disallow_check, true) == nullptr;
+}
+}
+
 void handle_object_edit()
 {
+    LLObjectSelectionHandle selection = LLSelectMgr::getInstance()->getSelection();
+    if (selection.notNull() && !selection->isEmpty() && !is_world_selection_editable_by_agent(selection))
+    {
+        LLSelectMgr::getInstance()->deselectAll();
+        return;
+    }
+
     update_camera();
 
     LLFloaterReg::showInstance("build");
@@ -4203,6 +4281,15 @@ bool enable_object_edit()
         }
 // [/RLVa:KB]
 //      enable = true;
+    }
+
+    if (enable)
+    {
+        LLObjectSelectionHandle hSel = LLSelectMgr::getInstance()->getSelection();
+        if (hSel.notNull() && !hSel->isEmpty() && !is_world_selection_editable_by_agent(hSel))
+        {
+            enable = false;
+        }
     }
 
     return enable;

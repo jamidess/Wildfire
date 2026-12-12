@@ -120,8 +120,53 @@
 #endif
 // </FS:Ansariel> [Legacy Bake]
 #include "llfloaterproperties.h" // <FS:Ansariel> Keep legacy properties floater
+#include "firedodo_attachment_owner_probe.h"
+#include "firedodo_d3d12_step2a_cache_internal.h"
+
+#if LL_WINDOWS
+extern void firedodoCaptureLegacyMaterial(const LLViewerObject* object, S32 teOffset, const LLFace* face,
+                                         const LLDrawInfo* info, U32 pass) noexcept;
+#endif
 
 //#define DEBUG_UPDATE_TYPE
+
+namespace
+{
+    std::uint64_t sObjectChildrenRevision = 0;
+
+    bool classifyObjectAttachmentScope(LLViewerObject* obj, std::uint32_t& outAvLocalId) noexcept
+    {
+        if (!obj)
+        {
+            return false;
+        }
+        LLViewerObject* cur = obj;
+        for (int depth = 0; cur && depth < 16; ++depth)
+        {
+            if (cur->isAvatar())
+            {
+                outAvLocalId = static_cast<std::uint32_t>(cur->getLocalID());
+                return true;
+            }
+            if (LLVOAvatar* av = cur->getAvatar())
+            {
+                outAvLocalId = static_cast<std::uint32_t>(av->getLocalID());
+                return true;
+            }
+            if (cur->isAttachment())
+            {
+                return true;
+            }
+            cur = static_cast<LLViewerObject*>(cur->getParent());
+        }
+        return false;
+    }
+}
+
+std::uint64_t firedodo_attachment_owner::objectChildrenRevision() noexcept
+{
+    return sObjectChildrenRevision;
+}
 
 bool        LLViewerObject::sVelocityInterpolate = true;
 bool        LLViewerObject::sPingInterpolate = true;
@@ -143,7 +188,7 @@ F64Seconds  LLViewerObject::sPhaseOutUpdateInterpolationTime(2.0);  // For motio
 F64Seconds  LLViewerObject::sMaxRegionCrossingInterpolationTime(1.0);// For motion interpolation: don't interpolate over this time on region crossing
 
 std::map<std::string, U32> LLViewerObject::sObjectDataMap;
-std::unordered_map<LLUUID, std::vector<LLViewerObject*>> LLViewerObject::sPendingUpdatesByOwner;
+std::unordered_map<LLUUID, std::unordered_set<LLViewerObject*>> LLViewerObject::sPendingUpdatesByOwner;
 
 // The maximum size of an object extra parameters binary (packed) block
 #define MAX_OBJECT_PARAMS_SIZE 1024
@@ -411,6 +456,7 @@ LLViewerObject::~LLViewerObject()
     }
 
     clearInventoryListeners();
+    firedodo_step2a_cache::noteObjectMarkedDead(this, false, 0u);
 }
 
 void LLViewerObject::deleteTEImages()
@@ -437,16 +483,21 @@ void LLViewerObject::markDead()
     {
         LL_PROFILE_ZONE_SCOPED;
         //LL_INFOS() << "Marking self " << mLocalID << " as dead." << LL_ENDL;
+        std::uint32_t deadAttAvId = 0u;
+        const bool deadInvolvesAtt = classifyObjectAttachmentScope(this, deadAttAvId);
 
         // Root object of this hierarchy unlinks itself.
         if (getParent())
         {
             ((LLViewerObject *)getParent())->removeChild(this);
         }
+        firedodo_step2a_cache::noteObjectMarkedDead(this, deadInvolvesAtt, deadAttAvId);
         LLUUID mesh_id;
         {
             LLVOAvatar *av = getAvatar();
-            if (av && LLVOAvatar::getRiggedMeshID(this,mesh_id))
+            const bool avatar_tearing_down =
+                av && (av->isDead() || (!av->isSelf() && av->getRegion() && av->getRegion()->isDead()));
+            if (av && !avatar_tearing_down && LLVOAvatar::getRiggedMeshID(this, mesh_id))
             {
                 // This case is needed for indirectly attached mesh objects.
                 av->updateAttachmentOverrides();
@@ -466,6 +517,10 @@ void LLViewerObject::markDead()
         gObjectList.cleanupReferences(this);
 
         LLViewerObject *childp;
+        if (!mChildList.empty())
+        {
+            ++sObjectChildrenRevision;
+        }
         while (mChildList.size() > 0)
         {
             childp = mChildList.back();
@@ -976,6 +1031,11 @@ void LLViewerObject::addChild(LLViewerObject *childp)
     if(childp->setParent(this))
     {
         mChildList.push_back(childp);
+        ++sObjectChildrenRevision;
+        std::uint32_t attAvId = 0u;
+        const bool attRel = classifyObjectAttachmentScope(this, attAvId) ||
+            classifyObjectAttachmentScope(childp, attAvId);
+        firedodo_step2a_cache::noteObjectChildrenMutation(this, childp, attRel, attAvId);
         childp->afterReparent();
 
         if (childp->isAvatar())
@@ -1007,6 +1067,11 @@ void LLViewerObject::removeChild(LLViewerObject *childp)
             }
 
             mChildList.erase(i);
+            ++sObjectChildrenRevision;
+            std::uint32_t attAvId = 0u;
+            const bool attRel = classifyObjectAttachmentScope(this, attAvId) ||
+                classifyObjectAttachmentScope(childp, attAvId);
+            firedodo_step2a_cache::noteObjectChildrenMutation(this, childp, attRel, attAvId);
 
             if(childp->getParent() == this)
             {
@@ -4328,6 +4393,22 @@ void LLViewerObject::boostTexturePriority(bool boost_children /* = true */)
         return;
     }
 
+    const auto boost_selected_tex = [](LLViewerTexture* imagep)
+    {
+        if (!imagep || imagep == LLViewerFetchedTexture::sDefaultImagep)
+        {
+            return;
+        }
+        // Never downgrade higher-priority boost levels (e.g. BOOST_HUD = 18,
+        // BOOST_UI = 21, BOOST_AVATAR_SELF = 16) or overwrite BOOST_SCULPTED / BOOST_SELECTED.
+        const S32 cur_boost = imagep->getBoostLevel();
+        if (cur_boost < LLGLTexture::BOOST_SELECTED && cur_boost != LLGLTexture::BOOST_SCULPTED)
+        {
+            imagep->storeBoostLevel();
+            imagep->setBoostLevel(LLGLTexture::BOOST_SELECTED);
+        }
+    };
+
     S32 i;
     S32 tex_count = getNumTEs();
     for (i = 0; i < tex_count; i++)
@@ -4335,12 +4416,21 @@ void LLViewerObject::boostTexturePriority(bool boost_children /* = true */)
         // <FS:minerjr> [FIRE-36016] - Re-added Store/Restore boost levels of selected objects
         // This fixes textures becoming blury (Esepecially with Bias > 1.0f) after an object is selected and unselected.
         // If this is changing the boost level for the TEImage for the first time, store the boost level before modifying it.
-        if (getTEImage(i)->getBoostLevel() != LLGLTexture::BOOST_SELECTED)
+        boost_selected_tex(getTEImage(static_cast<U8>(i)));
+        boost_selected_tex(getTENormalMap(static_cast<U8>(i)));
+        boost_selected_tex(getTESpecularMap(static_cast<U8>(i)));
+
+        if (const LLTextureEntry* te = getTE(static_cast<U8>(i)))
         {
-            getTEImage(i)->storeBoostLevel();
+            if (LLFetchedGLTFMaterial* gltf_mat = dynamic_cast<LLFetchedGLTFMaterial*>(te->getGLTFRenderMaterial()))
+            {
+                boost_selected_tex(gltf_mat->mBaseColorTexture.get());
+                boost_selected_tex(gltf_mat->mNormalTexture.get());
+                boost_selected_tex(gltf_mat->mMetallicRoughnessTexture.get());
+                boost_selected_tex(gltf_mat->mEmissiveTexture.get());
+            }
         }
         // </FS:minerjr> [FIRE-36016]
-        getTEImage(i)->setBoostLevel(LLGLTexture::BOOST_SELECTED);
     }
 
     if (isSculpted() && !isMesh())
@@ -4354,15 +4444,7 @@ void LLViewerObject::boostTexturePriority(bool boost_children /* = true */)
             // This fixes textures becoming blury (Esepecially with Bias > 1.0f) after an object is selected and unselected.
             // If this is changing the boost level for the sculpted for the first time, store the boost level before modifying it.
             LLViewerFetchedTexture* sculptedTexture = LLViewerTextureManager::getFetchedTexture(sculpt_id, FTT_DEFAULT, true, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE);
-            if (sculptedTexture)
-            {
-                // If the texture is already boost selected, don't store the boost level again. Otherwise, it will overwrite the saved boost level with itself.
-                if (sculptedTexture->getBoostLevel() != LLGLTexture::BOOST_SELECTED)
-                {
-                    sculptedTexture->storeBoostLevel();
-                }
-                sculptedTexture->setBoostLevel(LLGLTexture::BOOST_SELECTED);
-            }
+            boost_selected_tex(sculptedTexture);
             // </FS:minerjr> [FIRE-36016]
         }
     }
@@ -5263,13 +5345,33 @@ void LLViewerObject::setNumTEs(const U8 num_tes)
         setChanged(TEXTURE);
 
         // touch up GLTF materials
-        if (original_tes > 0)
+        if (getRenderMaterialParams() != nullptr)
+        {
+            for (int i = 0; i < getNumTEs(); ++i)
+            {
+                LLTextureEntry* tep = getTE(i);
+                if (i >= original_tes && tep)
+                {
+                    // Clear any GLTF material state cloned from (original_tes - 1) by LLPrimTextureList::setSize
+                    tep->setGLTFMaterial(nullptr);
+                    tep->setGLTFMaterialOverride(nullptr);
+                    tep->setGLTFRenderMaterial(nullptr);
+                }
+                const LLUUID& mat_id = getRenderMaterialID(i);
+                if (i >= original_tes || (mat_id.notNull() && tep && tep->getGLTFMaterial() == nullptr))
+                {
+                    setRenderMaterialID(i, mat_id, false, false);
+                }
+            }
+            gGLTFMaterialList.applyQueuedOverrides(this);
+        }
+        else if (original_tes > 0)
         {
             for (int i = original_tes; i < getNumTEs(); ++i)
             {
                 LLTextureEntry* src = getTE(original_tes - 1);
                 LLTextureEntry* tep = getTE(i);
-                setRenderMaterialID(i, getRenderMaterialID(original_tes - 1), false);
+                setRenderMaterialID(i, getRenderMaterialID(original_tes - 1), false, false);
 
                 if (tep)
                 {
@@ -5457,24 +5559,36 @@ void LLViewerObject::updateTEMaterialTextures(U8 te)
         llassert(mat == nullptr || dynamic_cast<LLFetchedGLTFMaterial*>(gGLTFMaterialList.getMaterial(mat_id)) != nullptr);
         if (mat->isFetching())
         { // material is not loaded yet, rebuild draw info when the object finishes loading
-            mat->onMaterialComplete([id=getID()]
+            mat->onMaterialComplete([id=getID(), te]
                 {
                     LLViewerObject* obj = gObjectList.findObject(id);
                     if (obj)
                     {
+                        gGLTFMaterialList.applyQueuedOverrides(obj);
+                        obj->initRenderMaterial(te);
                         obj->markForUpdate();
                     }
                 });
         }
         getTE(te)->setGLTFMaterial(mat);
+        gGLTFMaterialList.applyQueuedOverrides(this);
         initRenderMaterial(te);
         mat = (LLFetchedGLTFMaterial*) getTE(te)->getGLTFRenderMaterial();
         llassert(mat == nullptr || dynamic_cast<LLFetchedGLTFMaterial*>(getTE(te)->getGLTFRenderMaterial()) != nullptr);
     }
     else if (mat_id.isNull() && mat != nullptr)
     {
+        const bool hadBakedBase = LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::isBakedImageId(
+            mat->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR]);
         mat = nullptr;
         getTE(te)->setGLTFMaterial(nullptr);
+        if (hadBakedBase)
+        {
+            if (LLVOAvatar* avatar = getAvatar())
+            {
+                avatar->updateMeshVisibility();
+            }
+        }
     }
 
     auto fetch_texture = [this](const LLUUID& id)
@@ -5491,7 +5605,10 @@ void LLViewerObject::updateTEMaterialTextures(U8 te)
             else
             {
                 img = LLViewerTextureManager::getFetchedTexture(id, FTT_DEFAULT, true, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE);
-                img->addTextureStats(64.f * 64.f, true);
+                if (img)
+                {
+                    img->addTextureStats(1024.f * 1024.f, true);
+                }
             }
         }
 
@@ -5856,6 +5973,10 @@ S32 LLViewerObject::setTEMaterialParams(const U8 te, const LLMaterialPtr pMateri
     setTENormalMap(te, (pMaterialParams) ? pMaterialParams->getNormalID() : LLUUID::null);
     setTESpecularMap(te, (pMaterialParams) ? pMaterialParams->getSpecularID() : LLUUID::null);
 
+#if LL_WINDOWS
+    firedodoCaptureLegacyMaterial(this, te, nullptr, nullptr, 0xFFFFFFFFu);
+#endif
+
     return retval;
 }
 
@@ -5892,7 +6013,47 @@ S32 LLViewerObject::initRenderMaterial(U8 te)
         if (override_material) { render_material->applyOverride(*override_material); }
         render_material->clearFetchedTextures();
     }
-    return tep->setGLTFRenderMaterial(render_material);
+    S32 res = tep->setGLTFRenderMaterial(render_material);
+    if (LLFetchedGLTFMaterial* active_mat = static_cast<LLFetchedGLTFMaterial*>(tep->getGLTFRenderMaterial()))
+    {
+        auto fetch_gltf_texture = [this](const LLUUID& id) -> LLViewerFetchedTexture*
+        {
+            LLViewerFetchedTexture* img = nullptr;
+            if (id.notNull())
+            {
+                if (LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::isBakedImageId(id))
+                {
+                    LLViewerTexture* viewerTexture = getBakedTextureForMagicId(id);
+                    img = viewerTexture ? dynamic_cast<LLViewerFetchedTexture*>(viewerTexture) : nullptr;
+                }
+                else
+                {
+                    img = LLViewerTextureManager::getFetchedTexture(id, FTT_DEFAULT, true, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE);
+                    if (img)
+                    {
+                        img->addTextureStats(1024.f * 1024.f, true);
+                    }
+                }
+            }
+            return img;
+        };
+        active_mat->mBaseColorTexture = fetch_gltf_texture(active_mat->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR]);
+        active_mat->mNormalTexture = fetch_gltf_texture(active_mat->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_NORMAL]);
+        active_mat->mMetallicRoughnessTexture = fetch_gltf_texture(active_mat->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_METALLIC_ROUGHNESS]);
+        active_mat->mEmissiveTexture = fetch_gltf_texture(active_mat->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_EMISSIVE]);
+        // Round 45: GLTF/PBR Bakes-on-Mesh attachments load their material asynchronously
+        // (onMaterialComplete -> initRenderMaterial). Refresh avatar mesh visibility here so
+        // the classic Linden body is hidden underneath the PBR mesh body instead of poking through.
+        if (LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::isBakedImageId(
+                active_mat->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR]))
+        {
+            if (LLVOAvatar* avatar = getAvatar())
+            {
+                avatar->updateMeshVisibility();
+            }
+        }
+    }
+    return res;
 }
 
 S32 LLViewerObject::setTEGLTFMaterialOverride(U8 te, LLGLTFMaterial* override_mat)
@@ -6061,6 +6222,17 @@ bool LLViewerObject::isImageAlphaBlended(const U8 te) const
         case GL_ALPHA:
         {
             return true;
+        }
+        break;
+
+        case 0:
+        {
+            if (image)
+            {
+                const S8 comps = image->getComponents();
+                return (comps == 4 || comps == 2);
+            }
+            return false;
         }
         break;
 
@@ -7857,7 +8029,14 @@ void LLViewerObject::setRenderMaterialID(S32 te_in, const LLUUID& id, bool updat
                 {
                     LLViewerObject* obj = gObjectList.findObject(obj_id);
                     if (!obj) { return; }
+                    gGLTFMaterialList.applyQueuedOverrides(obj);
                     obj->initRenderMaterial(te);
+                    obj->updateTEMaterialTextures(te);
+                    obj->rebuildMaterial();
+                    if (obj->mDrawable.notNull())
+                    {
+                        gPipeline.markRebuild(obj->mDrawable, LLDrawable::REBUILD_ALL);
+                    }
                 });
                 }
 
@@ -8090,6 +8269,7 @@ bool LLViewerObject::isReachable()
 void LLViewerObject::markObjectsForUpdate(const LLUUID& owner_id)
 {
     sPendingUpdatesByOwner.erase(owner_id);
+    auto& pending = sPendingUpdatesByOwner[owner_id];
     for (S32 i = 0; i < gObjectList.getNumObjects(); ++i)
     {
         LLViewerObject* obj = gObjectList.getObject(i);
@@ -8097,15 +8277,31 @@ void LLViewerObject::markObjectsForUpdate(const LLUUID& owner_id)
         {
             continue;
         }
-        sPendingUpdatesByOwner[owner_id].push_back(obj);
+        pending.insert(obj);
+    }
+    if (pending.empty())
+    {
+        sPendingUpdatesByOwner.erase(owner_id);
     }
 }
 
 void LLViewerObject::removeObjectFromPendingUpdate(LLViewerObject* obj)
 {
-    for (auto& [owner_id, objects] : sPendingUpdatesByOwner)
+    if (!obj || sPendingUpdatesByOwner.empty())
     {
-        objects.erase(std::remove(objects.begin(), objects.end(), obj), objects.end());
+        return;
+    }
+    for (auto it = sPendingUpdatesByOwner.begin(); it != sPendingUpdatesByOwner.end(); )
+    {
+        it->second.erase(obj);
+        if (it->second.empty())
+        {
+            it = sPendingUpdatesByOwner.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
     }
 }
 
@@ -8119,7 +8315,7 @@ bool LLViewerObject::isObjectInPendingUpdate(const LLUUID& owner_id, LLViewerObj
     if (it != sPendingUpdatesByOwner.end())
     {
         const auto& objects = it->second;
-        return std::find(objects.begin(), objects.end(), obj) != objects.end();
+        return objects.find(obj) != objects.end();
     }
     return false;
 }

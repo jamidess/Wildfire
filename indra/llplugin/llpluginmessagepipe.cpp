@@ -32,6 +32,7 @@
 #include "llbufferstream.h"
 
 #include "llapr.h"
+#include <stdexcept>
 
 static const char MESSAGE_DELIMITER = '\0';
 
@@ -114,12 +115,35 @@ bool LLPluginMessagePipe::addMessage(const std::string &message)
     // queue the message for later output
     LLMutexLock lock(&mOutputMutex);
 
-    // If we're starting to use up too much memory, clear
-    if (mOutputStartIndex > 1024 * 1024)
+    if (mOutputStartIndex > mOutput.size())
     {
-        mOutput = mOutput.substr(mOutputStartIndex);
-        mOutputStartIndex = 0;
+        return false;
     }
+    const std::string::size_type consumed = mOutputStartIndex > 1024 * 1024 ? mOutputStartIndex : 0;
+    const std::string::size_type retained = mOutput.size() - consumed;
+    if (retained >= mOutput.max_size() || message.size() > mOutput.max_size() - retained - 1)
+    {
+        throw std::length_error("plugin message queue size");
+    }
+    const std::string::size_type queuedSize = retained + message.size() + 1;
+    // If we're starting to use up too much memory, clear
+    if (consumed != 0)
+    {
+        // Build the complete unsent queue before swapping. The old large
+        // backing is released, and allocation failure changes no queued bytes.
+        std::string queued;
+        queued.reserve(queuedSize);
+        queued.append(mOutput, consumed, retained);
+        queued += message;
+        queued += MESSAGE_DELIMITER;   // message separator
+        mOutput.swap(queued);
+        mOutputStartIndex = 0;
+        return true;
+    }
+
+    // Reserve the message AND its delimiter before mutating queued bytes.
+    // A failed reservation therefore leaves all unsent data unchanged.
+    mOutput.reserve(queuedSize);
 
     mOutput += message;
     mOutput += MESSAGE_DELIMITER;   // message separator

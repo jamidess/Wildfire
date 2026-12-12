@@ -35,9 +35,12 @@
 #include "llviewerprecompiledheaders.h"
 
 #include "llsky.h"
+#include "firedodo_emboss_direction.h"
+#include "firedodo_sky_beacon_probe.h"
 
 // linden library includes
 #include "llerror.h"
+#include "llframetimer.h"
 #include "llmath.h"
 #include "math.h"
 #include "v4color.h"
@@ -55,10 +58,85 @@
 #include "llvoavatarself.h"
 #include "llvowlsky.h"
 
+#include <utility>
+
 F32 azimuth_from_vector(const LLVector3 &v);
 F32 elevation_from_vector(const LLVector3 &v);
 
 LLSky gSky;
+
+namespace
+{
+thread_local FiredodoSkyBeaconProof* sSkyBeaconProof = nullptr;
+thread_local FiredodoEmbossDirectionProof* sEmbossDirectionProof = nullptr;
+FiredodoEmbossDirections sEmbossDirections;
+}
+
+LLVector3 firedodoNudgeEmbossSun(const LLVector3& sun_dir_cfr) noexcept
+{
+    // Keep the relief visible on upward faces around noon.
+    F32 sunDot = llmax(0.f, sun_dir_cfr.mV[VZ]);
+    sunDot *= sunDot;
+    const LLVector3 adjustedDir = (sun_dir_cfr + LLVector3(0.f, -0.70711f, 0.70711f)) * 0.5f;
+    LLVector3 nudged = adjustedDir * sunDot + sun_dir_cfr * (1.0f - sunDot);
+    nudged.normalize();
+    return nudged;
+}
+
+void firedodoResetEmbossDirections() noexcept
+{
+    sEmbossDirections = {};
+}
+
+void firedodoPublishEmbossSun(const LLVector3& nudged) noexcept
+{
+    sEmbossDirections.nudgedSun = nudged;
+}
+
+void firedodoPublishEmbossMoon(const LLVector3& raw) noexcept
+{
+    sEmbossDirections.rawMoon = raw;
+}
+
+LLVector3 firedodoReadEmbossLightDirection(const LLFace* face, FiredodoEmbossDirectionProof*& observed) noexcept
+{
+    auto* const proof = sEmbossDirectionProof;
+    observed = proof && (!proof->watchedFace || proof->watchedFace == face) ? proof : nullptr;
+#if LL_WINDOWS
+    extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    const bool useNative = (!proof || !proof->forceLegacy) &&
+        firedodoIsNativeD3D12FullCutoverActive() && firedodoIsNativeD3D12ZeroGlModeActive();
+#else
+    constexpr bool useNative = false;
+#endif
+    const auto& directions = useNative ? sEmbossDirections : FiredodoEmbossDirections{
+        gSky.mVOSkyp->mBumpSunDir, gSky.mVOSkyp->getMoon().getDirection()};
+    const LLVector3 primary = directions.primary();
+    if (observed)
+    {
+        if (useNative) ++observed->nativeReads;
+        else ++observed->legacyReads;
+        observed->directions = directions;
+        observed->primary = primary;
+    }
+    return primary;
+}
+
+FiredodoEmbossDirectionProof* firedodoExchangeEmbossDirectionProofForTest(FiredodoEmbossDirectionProof* proof) noexcept
+{
+    return std::exchange(sEmbossDirectionProof, proof);
+}
+
+FiredodoEmbossDirections firedodoExchangeEmbossDirectionsForTest(const FiredodoEmbossDirections& directions) noexcept
+{
+    return std::exchange(sEmbossDirections, directions);
+}
+
+FiredodoSkyBeaconProof* firedodoExchangeSkyBeaconProofForTest(FiredodoSkyBeaconProof* proof) noexcept
+{
+    return std::exchange(sSkyBeaconProof, proof);
+}
 
 // ---------------- LLSky ----------------
 //////////////////////////////////////////////////////////////////////
@@ -84,6 +162,7 @@ LLSky::~LLSky()
 void LLSky::cleanup()
 {
     mVOSkyp = NULL;
+    firedodoResetEmbossDirections();
     mVOWLSkyp = NULL;
 }
 
@@ -202,6 +281,7 @@ void LLSky::init()
     gPipeline.createObject(mVOWLSkyp.get());
 
     mVOSkyp = (LLVOSky *)gObjectList.createObjectViewer(LLViewerObject::LL_VO_SKY, NULL);
+    firedodoResetEmbossDirections();
     mVOSkyp->init();
     gPipeline.createObject(mVOSkyp.get());
 
@@ -230,19 +310,59 @@ void LLSky::setWind(const LLVector3& average_wind)
 
 void LLSky::addSunMoonBeacons()
 {
-    if (!gAgentAvatarp || !mVOSkyp) return;
+    auto* const proof = sSkyBeaconProof;
+    if (proof)
+    {
+        ++proof->calls;
+        proof->viewerFrame = LLFrameTimer::getFrameCount();
+    }
+    if (!gAgentAvatarp) return;
 
     static LLUICachedControl<bool> show_sun_beacon("sunbeacon", false);
     static LLUICachedControl<bool> show_moon_beacon("moonbeacon", false);
 
-    if (show_sun_beacon)
+    const bool showSun = show_sun_beacon;
+    const bool showMoon = show_moon_beacon;
+#if LL_WINDOWS
+    extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+    const bool nativeUi = firedodoIsNativeD3D12UiPassScopeActive();
+#else
+    constexpr bool nativeUi = false;
+#endif
+    if (proof)
     {
-        renderSunMoonBeacons(gAgentAvatarp->getPositionAgent(), mVOSkyp->getSun().getDirection(), LLColor4(1.f, 0.5f, 0.f, 0.5f));
+        proof->nativeUi = nativeUi;
+        proof->requestedMask = (showSun ? 1u : 0u) | (showMoon ? 2u : 0u);
     }
-    if (show_moon_beacon)
+    if (!showSun && !showMoon) return;
+
+    const bool useEffectiveEep = nativeUi && (!proof || !proof->forceLegacy);
+    LLSettingsSky::ptr_t sky;
+    if (useEffectiveEep)
     {
-        renderSunMoonBeacons(gAgentAvatarp->getPositionAgent(), mVOSkyp->getMoon().getDirection(), LLColor4(1.f, 0.f, 0.8f, 0.5f));
+        if (!LLEnvironment::instanceExists()) return;
+        sky = LLEnvironment::instance().getCurrentSky();
+        if (!sky) return;
     }
+    else if (!mVOSkyp) return;
+
+    const LLVector3 origin = gAgentAvatarp->getPositionAgent();
+    const auto emit = [&](std::size_t index, const LLVector3& direction, const LLColor4& color) {
+        auto* body = proof ? &proof->bodies[index] : nullptr;
+        if (body)
+        {
+            proof->source = useEffectiveEep ? FiredodoSkyBeaconSource::EffectiveEep : FiredodoSkyBeaconSource::LegacySky;
+            if (useEffectiveEep) ++proof->effectiveReads;
+            else ++proof->legacyReads;
+            body->origin = {origin.mV[VX], origin.mV[VY], origin.mV[VZ]};
+            body->direction = {direction.mV[VX], direction.mV[VY], direction.mV[VZ]};
+        }
+        renderSunMoonBeacons(origin, direction, color, body);
+    };
+    if (showSun)
+        emit(0u, useEffectiveEep ? sky->getSunDirection() : mVOSkyp->getSun().getDirection(), LLColor4(1.f, 0.5f, 0.f, 0.5f));
+    if (showMoon)
+        emit(1u, useEffectiveEep ? sky->getMoonDirection() : mVOSkyp->getMoon().getDirection(), LLColor4(1.f, 0.f, 0.8f, 0.5f));
 }
 
 //////////////////////////////////////////////////////////////////////

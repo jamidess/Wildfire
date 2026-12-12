@@ -37,6 +37,588 @@
 #include "llglslshader.h"
 #include "llmemory.h"
 #include <glm/gtc/type_ptr.hpp>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <mutex>
+#if defined(_MSC_VER)
+#include <malloc.h>
+#endif
+
+extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+
+using FiredodoNativeUiVertexDrawFn = void (*)(
+    const LLVertexBuffer* vb,
+    U32 mode,
+    bool indexed,
+    U32 firstOrStart,
+    U32 endVertex,
+    U32 count,
+    U32 indicesOffset,
+    U32 typeMask,
+    U32 numVerts,
+    U32 numIndices,
+    U32 indicesStride,
+    const U8* mappedVertexData,
+    const U8* mappedIndexData,
+    const U32* offsets) noexcept;
+
+using FiredodoVboSerialInvalidatedFn = void (*)(uint64_t vboSerial, uint32_t newEpochOrZeroIfDestroyed) noexcept;
+using FiredodoColdVboCanEvictFn = bool (*)(
+    const LLVertexBuffer* vb,
+    uint64_t vboSerial,
+    uint32_t vboEpoch,
+    uint64_t frameIndex,
+    uint64_t minColdFrames) noexcept;
+using FiredodoColdVboStateNotifyFn = void (*)(const LLVertexBuffer* vb, bool isColdEvicted) noexcept;
+using FiredodoColdVboDestroyedFn = void (*)(const LLVertexBuffer* vb) noexcept;
+using FiredodoColdVboZeroFillNotifyFn = void (*)() noexcept;
+
+class LLNavShapeVBOManager;
+
+void firedodoPinVboPreventColdCpuEvictionWithReason(const LLVertexBuffer* vb, uint32_t reasonMask) noexcept;
+
+namespace
+{
+std::atomic<FiredodoNativeUiVertexDrawFn> sFiredodoNativeUiVertexDrawFn{nullptr};
+std::atomic<FiredodoVboSerialInvalidatedFn> sFiredodoVboSerialInvalidatedFn{nullptr};
+std::atomic<FiredodoColdVboCanEvictFn> sFiredodoColdVboCanEvictFn{nullptr};
+std::atomic<FiredodoColdVboStateNotifyFn> sFiredodoColdVboStateNotifyFn{nullptr};
+std::atomic<FiredodoColdVboDestroyedFn> sFiredodoColdVboDestroyedFn{nullptr};
+std::atomic<FiredodoColdVboZeroFillNotifyFn> sFiredodoColdVboZeroFillNotifyFn{nullptr};
+
+struct FiredodoVboRegistryEntry
+{
+    uint64_t serial = 0u;
+    uint32_t epoch = 1u;
+    uint32_t evictedVertBytes = 0u;
+    uint32_t evictedIdxBytes = 0u;
+    bool usedInUiPass = false;
+    bool coldEvicted = false;
+    bool trackedForRetainedCache = false;
+    bool trackedForDrawInfoBounds = false;
+};
+
+struct alignas(64) FiredodoVboRegistryShard
+{
+    std::mutex mutex;
+    std::unordered_map<const LLVertexBuffer*, FiredodoVboRegistryEntry> map;
+};
+
+std::atomic<uint64_t> sNextFiredodoVboSerial{1u};
+std::atomic<uint64_t> sColdEvictedVboCount{0u};
+std::atomic<uint64_t> sColdCurrentlyEvictedBytes{0u};
+std::atomic<uint64_t> sColdTotalReclaimedBytes{0u};
+std::atomic<uint64_t> sColdRehydratedVboCount{0u};
+std::atomic<uint64_t> sColdZeroFillRehydrations{0u};
+std::atomic<uint64_t> sPendingEligibleVboCount{0u};
+std::atomic<uint64_t> sEarliestEligibleResidentFrame{(std::numeric_limits<uint64_t>::max)()};
+
+constexpr U32 kFiredodoRiggedTypeMask =
+    LLVertexBuffer::MAP_WEIGHT |
+    LLVertexBuffer::MAP_WEIGHT4 |
+    LLVertexBuffer::MAP_CLOTHWEIGHT |
+    LLVertexBuffer::MAP_JOINT;
+
+void firedodoNoteEligibleCandidateAdded(uint64_t residentFrame) noexcept
+{
+    sPendingEligibleVboCount.fetch_add(1u, std::memory_order_acq_rel);
+    uint64_t curMin = sEarliestEligibleResidentFrame.load(std::memory_order_acquire);
+    while (residentFrame < curMin &&
+           !sEarliestEligibleResidentFrame.compare_exchange_weak(
+               curMin, residentFrame, std::memory_order_acq_rel, std::memory_order_acquire))
+    {
+    }
+}
+
+void firedodoNoteEligibleCandidateRemoved() noexcept
+{
+    uint64_t cur = sPendingEligibleVboCount.load(std::memory_order_acquire);
+    while (cur > 0u &&
+           !sPendingEligibleVboCount.compare_exchange_weak(
+               cur, cur - 1u, std::memory_order_acq_rel, std::memory_order_acquire))
+    {
+    }
+}
+
+std::array<FiredodoVboRegistryShard, 16>& firedodoVboRegistryShards() noexcept
+{
+    static auto* const sShards = new std::array<FiredodoVboRegistryShard, 16>();
+    return *sShards;
+}
+
+inline std::size_t firedodoVboShardIndex(const LLVertexBuffer* vb) noexcept
+{
+    const auto addr = static_cast<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(vb));
+    return static_cast<std::size_t>((addr >> 6u) & 15u);
+}
+
+void firedodoInitVboColdEvictStateOnCreate(const LLVertexBuffer* vb) noexcept;
+void firedodoResetVboColdEvictStateOnMutate(const LLVertexBuffer* vb, bool uiPassActive) noexcept;
+void firedodoNoteVboColdEvictDestroyed(const LLVertexBuffer* vb) noexcept;
+
+std::atomic<uint64_t> sFiredodoGlobalVboEpoch{1u};
+std::atomic<uint64_t> sTrackedRetainedVboCount{0u};
+std::atomic<uint64_t> sFiredodoDrawInfoBoundsVboEpoch{1u};
+std::atomic<uint64_t> sTrackedDrawInfoBoundsVboCount{0u};
+
+constexpr std::size_t kFiredodoDrawInfoBoundsVboEpochShards = 64u;
+std::array<std::atomic<uint64_t>, kFiredodoDrawInfoBoundsVboEpochShards>& firedodoDrawInfoBoundsVboShardEpochs() noexcept
+{
+    static auto* const sShardEpochs = []() {
+        auto* arr = new std::array<std::atomic<uint64_t>, kFiredodoDrawInfoBoundsVboEpochShards>();
+        for (auto& e : *arr)
+        {
+            e.store(1u, std::memory_order_relaxed);
+        }
+        return arr;
+    }();
+    return *sShardEpochs;
+}
+
+inline std::size_t firedodoDrawInfoBoundsVboShardIdx(const LLVertexBuffer* vb) noexcept
+{
+    const auto addr = static_cast<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(vb));
+    return static_cast<std::size_t>(((addr >> 6u) ^ (addr >> 15u)) & (kFiredodoDrawInfoBoundsVboEpochShards - 1u));
+}
+
+inline void firedodoBumpGlobalVboEpoch() noexcept
+{
+    sFiredodoGlobalVboEpoch.fetch_add(1u, std::memory_order_release);
+}
+
+inline void firedodoBumpDrawInfoBoundsVboEpoch(const LLVertexBuffer* vb = nullptr) noexcept
+{
+    sFiredodoDrawInfoBoundsVboEpoch.fetch_add(1u, std::memory_order_release);
+    if (vb)
+    {
+        firedodoDrawInfoBoundsVboShardEpochs()[firedodoDrawInfoBoundsVboShardIdx(vb)].fetch_add(1u, std::memory_order_release);
+    }
+}
+
+void firedodoBumpGlobalVboEpochForUnmap(const LLVertexBuffer* vb) noexcept
+{
+    if (!vb || firedodoIsNativeD3D12UiPassScopeActive())
+    {
+        return;
+    }
+    const bool isArenaResident = (vb->getLastArenaResidentFrame() != 0u);
+    if (!isArenaResident &&
+        sTrackedRetainedVboCount.load(std::memory_order_acquire) == 0u &&
+        sTrackedDrawInfoBoundsVboCount.load(std::memory_order_acquire) == 0u)
+    {
+        return;
+    }
+    bool shouldBump = false;
+    bool shouldBumpBounds = false;
+    auto& shard = firedodoVboRegistryShards()[firedodoVboShardIndex(vb)];
+    {
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        const auto it = shard.map.find(vb);
+        if (it != shard.map.end() && !it->second.usedInUiPass)
+        {
+            shouldBump = isArenaResident || it->second.trackedForRetainedCache;
+            shouldBumpBounds = it->second.trackedForDrawInfoBounds;
+        }
+    }
+    if (shouldBump)
+    {
+        firedodoBumpGlobalVboEpoch();
+    }
+    if (shouldBumpBounds)
+    {
+        firedodoBumpDrawInfoBoundsVboEpoch(vb);
+    }
+}
+
+void firedodoRegisterVboCreated(const LLVertexBuffer* vb) noexcept
+{
+    if (!vb)
+    {
+        return;
+    }
+    firedodoInitVboColdEvictStateOnCreate(vb);
+    const uint64_t serial = sNextFiredodoVboSerial.fetch_add(1u, std::memory_order_relaxed);
+    const bool uiPassActive = firedodoIsNativeD3D12UiPassScopeActive();
+    auto& shard = firedodoVboRegistryShards()[firedodoVboShardIndex(vb)];
+    {
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        FiredodoVboRegistryEntry entry{};
+        entry.serial = serial;
+        entry.epoch = 1u;
+        entry.usedInUiPass = uiPassActive;
+        shard.map[vb] = entry;
+    }
+}
+
+void firedodoBumpVboEpoch(const LLVertexBuffer* vb) noexcept
+{
+    if (!vb)
+    {
+        return;
+    }
+    const bool uiPassActive = firedodoIsNativeD3D12UiPassScopeActive();
+    const bool wasArenaResident = (vb->getLastArenaResidentFrame() != 0u);
+    firedodoResetVboColdEvictStateOnMutate(vb, uiPassActive);
+    uint64_t clearedEvictedBytes = 0u;
+    bool clearedEvicted = false;
+    uint64_t notifySerial = 0u;
+    uint32_t notifyNewEpoch = 0u;
+    bool bumpGlobalEpoch = false;
+    bool bumpBoundsEpoch = false;
+    auto& shard = firedodoVboRegistryShards()[firedodoVboShardIndex(vb)];
+    {
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        auto it = shard.map.find(vb);
+        if (it != shard.map.end())
+        {
+            ++it->second.epoch;
+            if (it->second.epoch == 0u)
+            {
+                it->second.epoch = 1u;
+            }
+            if (uiPassActive)
+            {
+                it->second.usedInUiPass = true;
+                if (it->second.trackedForRetainedCache)
+                {
+                    it->second.trackedForRetainedCache = false;
+                    sTrackedRetainedVboCount.fetch_sub(1u, std::memory_order_relaxed);
+                }
+                if (it->second.trackedForDrawInfoBounds)
+                {
+                    it->second.trackedForDrawInfoBounds = false;
+                    sTrackedDrawInfoBoundsVboCount.fetch_sub(1u, std::memory_order_relaxed);
+                }
+            }
+            bumpGlobalEpoch = !it->second.usedInUiPass &&
+                              (wasArenaResident || it->second.trackedForRetainedCache);
+            bumpBoundsEpoch = !it->second.usedInUiPass && it->second.trackedForDrawInfoBounds;
+            if (!it->second.usedInUiPass && it->second.serial != 0u)
+            {
+                notifySerial = it->second.serial;
+                notifyNewEpoch = it->second.epoch;
+            }
+            if (it->second.coldEvicted)
+            {
+                clearedEvicted = true;
+                clearedEvictedBytes =
+                    static_cast<uint64_t>(it->second.evictedVertBytes) +
+                    static_cast<uint64_t>(it->second.evictedIdxBytes);
+                it->second.coldEvicted = false;
+                it->second.evictedVertBytes = 0u;
+                it->second.evictedIdxBytes = 0u;
+            }
+        }
+        else
+        {
+            const uint64_t serial = sNextFiredodoVboSerial.fetch_add(1u, std::memory_order_relaxed);
+            FiredodoVboRegistryEntry entry{};
+            entry.serial = serial;
+            entry.epoch = 1u;
+            entry.usedInUiPass = uiPassActive;
+            bumpGlobalEpoch = !uiPassActive && wasArenaResident;
+            shard.map.emplace(vb, entry);
+        }
+    }
+    if (bumpGlobalEpoch)
+    {
+        firedodoBumpGlobalVboEpoch();
+    }
+    if (bumpBoundsEpoch)
+    {
+        firedodoBumpDrawInfoBoundsVboEpoch(vb);
+    }
+    if (clearedEvicted)
+    {
+        sColdEvictedVboCount.fetch_sub(1u, std::memory_order_relaxed);
+        sColdCurrentlyEvictedBytes.fetch_sub(clearedEvictedBytes, std::memory_order_relaxed);
+        if (const FiredodoColdVboStateNotifyFn fn = sFiredodoColdVboStateNotifyFn.load(std::memory_order_acquire))
+        {
+            fn(vb, false);
+        }
+    }
+    if (notifySerial != 0u)
+    {
+        if (const FiredodoVboSerialInvalidatedFn fn = sFiredodoVboSerialInvalidatedFn.load(std::memory_order_acquire))
+        {
+            fn(notifySerial, notifyNewEpoch);
+        }
+    }
+}
+
+void firedodoNoteVboUsedInUiPass(const LLVertexBuffer* vb) noexcept
+{
+    if (!vb)
+    {
+        return;
+    }
+    firedodoPinVboPreventColdCpuEvictionWithReason(vb, LLVertexBuffer::COLD_PIN_UI_PASS);
+    auto& shard = firedodoVboRegistryShards()[firedodoVboShardIndex(vb)];
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    auto it = shard.map.find(vb);
+    if (it != shard.map.end())
+    {
+        it->second.usedInUiPass = true;
+        if (it->second.trackedForRetainedCache)
+        {
+            it->second.trackedForRetainedCache = false;
+            sTrackedRetainedVboCount.fetch_sub(1u, std::memory_order_relaxed);
+        }
+        if (it->second.trackedForDrawInfoBounds)
+        {
+            it->second.trackedForDrawInfoBounds = false;
+            sTrackedDrawInfoBoundsVboCount.fetch_sub(1u, std::memory_order_relaxed);
+        }
+    }
+}
+
+void firedodoUnregisterVboDestroyed(const LLVertexBuffer* vb) noexcept
+{
+    if (!vb)
+    {
+        return;
+    }
+    const bool wasArenaResident = (vb->getLastArenaResidentFrame() != 0u);
+    firedodoNoteVboColdEvictDestroyed(vb);
+    uint64_t clearedEvictedBytes = 0u;
+    bool clearedEvicted = false;
+    bool wasTrackedOrResident = wasArenaResident;
+    bool wasTrackedForBounds = false;
+    uint64_t destroyedSerial = 0u;
+    auto& shard = firedodoVboRegistryShards()[firedodoVboShardIndex(vb)];
+    {
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        auto it = shard.map.find(vb);
+        if (it != shard.map.end())
+        {
+            if (it->second.trackedForRetainedCache)
+            {
+                wasTrackedOrResident = true;
+                sTrackedRetainedVboCount.fetch_sub(1u, std::memory_order_relaxed);
+            }
+            if (it->second.trackedForDrawInfoBounds)
+            {
+                wasTrackedForBounds = true;
+                sTrackedDrawInfoBoundsVboCount.fetch_sub(1u, std::memory_order_relaxed);
+            }
+            if (!it->second.usedInUiPass)
+            {
+                destroyedSerial = it->second.serial;
+            }
+            if (it->second.coldEvicted)
+            {
+                clearedEvicted = true;
+                clearedEvictedBytes =
+                    static_cast<uint64_t>(it->second.evictedVertBytes) +
+                    static_cast<uint64_t>(it->second.evictedIdxBytes);
+            }
+            shard.map.erase(it);
+        }
+    }
+    if (clearedEvicted)
+    {
+        sColdEvictedVboCount.fetch_sub(1u, std::memory_order_relaxed);
+        sColdCurrentlyEvictedBytes.fetch_sub(clearedEvictedBytes, std::memory_order_relaxed);
+    }
+    if (const FiredodoColdVboDestroyedFn destroyFn = sFiredodoColdVboDestroyedFn.load(std::memory_order_acquire))
+    {
+        destroyFn(vb);
+    }
+    if (destroyedSerial != 0u)
+    {
+        if (wasTrackedOrResident)
+        {
+            firedodoBumpGlobalVboEpoch();
+        }
+        if (wasTrackedForBounds)
+        {
+            firedodoBumpDrawInfoBoundsVboEpoch(vb);
+        }
+        if (const FiredodoVboSerialInvalidatedFn fn = sFiredodoVboSerialInvalidatedFn.load(std::memory_order_acquire))
+        {
+            fn(destroyedSerial, 0u);
+        }
+    }
+}
+}
+
+void firedodoMarkVboTrackedForRetainedCache(const LLVertexBuffer* vb) noexcept
+{
+    if (!vb)
+    {
+        return;
+    }
+    auto& shard = firedodoVboRegistryShards()[firedodoVboShardIndex(vb)];
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    auto it = shard.map.find(vb);
+    if (it != shard.map.end() && !it->second.usedInUiPass && !it->second.trackedForRetainedCache)
+    {
+        it->second.trackedForRetainedCache = true;
+        sTrackedRetainedVboCount.fetch_add(1u, std::memory_order_release);
+    }
+}
+
+void firedodoMarkVboTrackedForDrawInfoBounds(const LLVertexBuffer* vb) noexcept
+{
+    if (!vb)
+    {
+        return;
+    }
+    auto& shard = firedodoVboRegistryShards()[firedodoVboShardIndex(vb)];
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    auto it = shard.map.find(vb);
+    if (it != shard.map.end() && !it->second.usedInUiPass && !it->second.trackedForDrawInfoBounds)
+    {
+        it->second.trackedForDrawInfoBounds = true;
+        sTrackedDrawInfoBoundsVboCount.fetch_add(1u, std::memory_order_release);
+    }
+}
+
+uint64_t firedodoGetGlobalVboEpoch() noexcept
+{
+    return sFiredodoGlobalVboEpoch.load(std::memory_order_acquire);
+}
+
+uint64_t firedodoGetDrawInfoBoundsVboEpoch() noexcept
+{
+    return sFiredodoDrawInfoBoundsVboEpoch.load(std::memory_order_acquire);
+}
+
+uint64_t firedodoGetDrawInfoBoundsVboShardEpoch(const LLVertexBuffer* vb) noexcept
+{
+    if (!vb)
+    {
+        return 1u;
+    }
+    return firedodoDrawInfoBoundsVboShardEpochs()[firedodoDrawInfoBoundsVboShardIdx(vb)].load(std::memory_order_acquire);
+}
+
+void firedodoRegisterVboSerialInvalidatedHook(FiredodoVboSerialInvalidatedFn fn) noexcept
+{
+    sFiredodoVboSerialInvalidatedFn.store(fn, std::memory_order_release);
+}
+
+void firedodoRegisterColdCpuVboEvictionHooks(
+    FiredodoColdVboCanEvictFn canEvictFn,
+    FiredodoColdVboStateNotifyFn stateNotifyFn,
+    FiredodoColdVboDestroyedFn destroyedFn,
+    FiredodoColdVboZeroFillNotifyFn zeroFillNotifyFn) noexcept
+{
+    sFiredodoColdVboCanEvictFn.store(canEvictFn, std::memory_order_release);
+    sFiredodoColdVboStateNotifyFn.store(stateNotifyFn, std::memory_order_release);
+    sFiredodoColdVboDestroyedFn.store(destroyedFn, std::memory_order_release);
+    sFiredodoColdVboZeroFillNotifyFn.store(zeroFillNotifyFn, std::memory_order_release);
+}
+
+void firedodoQueryVertexBufferSerialAndEpoch(
+    const LLVertexBuffer* vb,
+    uint64_t& outSerial,
+    uint32_t& outEpoch) noexcept
+{
+    if (!vb)
+    {
+        outSerial = 0u;
+        outEpoch = 0u;
+        return;
+    }
+    auto& shard = firedodoVboRegistryShards()[firedodoVboShardIndex(vb)];
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    const auto it = shard.map.find(vb);
+    if (it != shard.map.end())
+    {
+        outSerial = it->second.serial;
+        outEpoch = it->second.epoch;
+    }
+    else
+    {
+        outSerial = 0u;
+        outEpoch = 0u;
+    }
+}
+
+void firedodoRegisterNativeD3D12UiVertexDrawHook(FiredodoNativeUiVertexDrawFn drawFn) noexcept
+{
+    sFiredodoNativeUiVertexDrawFn.store(drawFn, std::memory_order_release);
+}
+
+bool firedodoTryDirectNativeUiFlush(
+    U32 mode,
+    U32 attributeMask,
+    U32 count,
+    const LLVector4a* vertices,
+    const LLVector2* texcoords,
+    const LLColor4U* colors) noexcept
+{
+    if (!firedodoIsNativeD3D12UiPassScopeActive() || count == 0u || !vertices)
+    {
+        return false;
+    }
+    constexpr U32 kAllowedMask =
+        LLVertexBuffer::MAP_VERTEX | LLVertexBuffer::MAP_TEXCOORD0 | LLVertexBuffer::MAP_COLOR;
+    if ((attributeMask & ~kAllowedMask) != 0u)
+    {
+        return false;
+    }
+    FiredodoNativeUiVertexDrawFn drawFn = sFiredodoNativeUiVertexDrawFn.load(std::memory_order_acquire);
+    if (!drawFn)
+    {
+        return false;
+    }
+    static_assert(sizeof(LLVector4a) == sizeof(LLVector4), "LLVector4a stride must match TYPE_VERTEX");
+    static_assert(sizeof(LLVector2) == 8u, "LLVector2 stride must match TYPE_TEXCOORD0");
+    static_assert(sizeof(LLColor4U) == 4u, "LLColor4U stride must match TYPE_COLOR");
+    const bool hasUv = ((attributeMask & LLVertexBuffer::MAP_TEXCOORD0) != 0u) && (texcoords != nullptr);
+    const bool hasColor = ((attributeMask & LLVertexBuffer::MAP_COLOR) != 0u) && (colors != nullptr);
+    const U32 effMask = LLVertexBuffer::MAP_VERTEX |
+        (hasUv ? LLVertexBuffer::MAP_TEXCOORD0 : 0u) |
+        (hasColor ? LLVertexBuffer::MAP_COLOR : 0u);
+    const U32 posBytes = count * static_cast<U32>(sizeof(LLVector4a));
+    const U32 uvBytes = hasUv ? (count * static_cast<U32>(sizeof(LLVector2))) : 0u;
+    const U32 colBytes = hasColor ? (count * static_cast<U32>(sizeof(LLColor4U))) : 0u;
+    const U32 uvOff = (posBytes + 15u) & ~15u;
+    const U32 colOff = (uvOff + uvBytes + 15u) & ~15u;
+    const U32 totalBytes = colOff + colBytes;
+    static thread_local std::vector<U8> sDirectUiScratch;
+    if (sDirectUiScratch.size() < totalBytes)
+    {
+        sDirectUiScratch.resize(totalBytes);
+    }
+    U8* dst = sDirectUiScratch.data();
+    std::memcpy(dst, vertices, posBytes);
+    if (hasUv)
+    {
+        std::memcpy(dst + uvOff, texcoords, uvBytes);
+    }
+    if (hasColor)
+    {
+        std::memcpy(dst + colOff, colors, colBytes);
+    }
+    U32 offsets[LLVertexBuffer::TYPE_MAX]{};
+    offsets[LLVertexBuffer::TYPE_VERTEX] = 0u;
+    offsets[LLVertexBuffer::TYPE_TEXCOORD0] = uvOff;
+    offsets[LLVertexBuffer::TYPE_COLOR] = colOff;
+    drawFn(
+        nullptr,
+        mode,
+        false,
+        0u,
+        count - 1u,
+        count,
+        0u,
+        effMask,
+        count,
+        0u,
+        0u,
+        dst,
+        nullptr,
+        offsets);
+    return true;
+}
 
 //Next Highest Power Of Two
 //helper function, returns first number > v that is a power of 2, or v if v is already a power of 2
@@ -258,64 +840,10 @@ static GLWorkQueue* sQueue = nullptr;
 //============================================================================
 // Pool of reusable VertexBuffer state
 
-// batch calls to glGenBuffers
-static GLuint gen_buffer()
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_VERTEX;
-
-    GLuint ret = 0;
-    constexpr U32 pool_size = 4096;
-
-    thread_local static GLuint sNamePool[pool_size];
-    thread_local static U32 sIndex = 0;
-
-    if (sIndex == 0)
-    {
-        LL_PROFILE_ZONE_NAMED_CATEGORY_VERTEX("gen buffer");
-        sIndex = pool_size;
-#if !LL_DARWIN
-        if (!gGLManager.mIsAMD)
-        {
-            glGenBuffers(pool_size, sNamePool);
-        }
-        else
-#endif
-        { // work around for AMD driver bug
-            for (U32 i = 0; i < pool_size; ++i)
-            {
-                glGenBuffers(1, sNamePool + i);
-            }
-        }
-    }
-
-    ret = sNamePool[--sIndex];
-    return ret;
-}
-
 static void delete_buffers(S32 count, GLuint* buffers)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_VERTEX;
-    // wait a few frames before actually deleting the buffers to avoid
-    // synchronization issues with the GPU
-    static std::vector<GLuint> sFreeList[4];
-
-    if (gGLManager.mInited)
-    {
-        U32 idx = LLImageGL::sFrameCount % 4;
-
-        for (S32 i = 0; i < count; ++i)
-        {
-            sFreeList[idx].push_back(buffers[i]);
-        }
-
-        idx = (LLImageGL::sFrameCount + 3) % 4;
-
-        if (!sFreeList[idx].empty())
-        {
-            glDeleteBuffers((GLsizei)sFreeList[idx].size(), sFreeList[idx].data());
-            sFreeList[idx].resize(0);
-        }
-    }
+    (void)count;
+    (void)buffers;
 }
 
 
@@ -326,8 +854,18 @@ class LLVBOPool
 {
     public:
     virtual ~LLVBOPool() = default;
+    virtual void adjustSize(U32& size) {}
     virtual void allocate(GLenum type, U32 size, GLuint& name, U8*& data) = 0;
     virtual void free(GLenum type, U32 size, GLuint name, U8* data) = 0;
+    virtual void freeColdEvicted(GLenum type, U32 size, GLuint name, U8* data)
+    {
+        free(type, size, name, data);
+    }
+    virtual uint64_t trimIdleFreeList(uint64_t maxReservedBytes)
+    {
+        (void)maxReservedBytes;
+        return 0u;
+    }
     virtual U64 getVramBytesUsed() = 0;
 };
 
@@ -420,8 +958,13 @@ public:
     }
 
     // increase the size to some common value (e.g. a power of two) to increase hit rate
-    void adjustSize(U32& size)
+    void adjustSize(U32& size) override
     {
+        if (firedodoIsNativeD3D12ZeroGlModeActive())
+        {
+            size = (size + 15u) & ~15u;
+            return;
+        }
         // size = nhpo2(size);  // (193/303)/580 MB (distributed/allocated)/reserved in VBO Pool. Overhead: 66 percent. Hit rate: 77 percent
 
         //(245/276)/385 MB (distributed/allocated)/reserved in VBO Pool. Overhead: 57 percent. Hit rate: 69 percent
@@ -451,18 +994,7 @@ public:
             LL_PROFILE_GPU_ZONE("vbo alloc");
 
             mMisses++;
-            name = gen_buffer();
-            glBindBuffer(type, name);
-            glBufferData(type, size, nullptr, GL_DYNAMIC_DRAW);
-            if (type == GL_ELEMENT_ARRAY_BUFFER)
-            {
-                LLVertexBuffer::sGLRenderIndices = name;
-            }
-            else
-            {
-                LLVertexBuffer::sGLRenderBuffer = name;
-            }
-
+            name = 0;
             data = (U8*)ll_aligned_malloc_16(size);
         }
         else
@@ -473,7 +1005,7 @@ public:
 
             std::list<Entry>& entries = iter->second;
             Entry& entry = entries.back();
-            name = entry.mGLName;
+            name = 0;
             data = entry.mData;
 
             entries.pop_back();
@@ -486,21 +1018,86 @@ public:
         clean();
     }
 
+    void evictEntry(U32 bucketSize, Entry& entry) noexcept
+    {
+        ll_aligned_free_16(entry.mData);
+        if (entry.mGLName != 0)
+        {
+            if (LLVertexBuffer::sGLRenderBuffer == entry.mGLName)
+            {
+                LLVertexBuffer::sGLRenderBuffer = 0;
+            }
+            if (LLVertexBuffer::sGLRenderIndices == entry.mGLName)
+            {
+                LLVertexBuffer::sGLRenderIndices = 0;
+            }
+            delete_buffers(1, &entry.mGLName);
+        }
+        llassert(mReserved >= bucketSize);
+        mReserved = (mReserved >= bucketSize) ? (mReserved - bucketSize) : 0u;
+    }
+
+    void trimIdleToCap(U64 maxReservedBytes)
+    {
+        if (mReserved <= maxReservedBytes)
+        {
+            return;
+        }
+        Pool* pools[] = { &mVBOPool, &mIBOPool };
+        bool evictedAny = true;
+        while (mReserved > maxReservedBytes && evictedAny)
+        {
+            evictedAny = false;
+            for (Pool* pool : pools)
+            {
+                for (Pool::iterator iter = pool->begin(); iter != pool->end() && mReserved > maxReservedBytes; )
+                {
+                    auto& entries = iter->second;
+                    if (!entries.empty())
+                    {
+                        evictEntry(iter->first, entries.back());
+                        entries.pop_back();
+                        evictedAny = true;
+                    }
+                    if (entries.empty())
+                    {
+                        iter = pool->erase(iter);
+                    }
+                    else
+                    {
+                        ++iter;
+                    }
+                }
+            }
+        }
+    }
+
     void free(GLenum type, U32 size, GLuint name, U8* data) override
     {
         LL_PROFILE_ZONE_SCOPED_CATEGORY_VERTEX;
         llassert(type == GL_ARRAY_BUFFER || type == GL_ELEMENT_ARRAY_BUFFER);
         llassert(size >= 2);
-        llassert(name != 0);
         llassert(data != nullptr);
+
+        if (firedodoIsNativeD3D12ZeroGlModeActive() && name != 0)
+        {
+            if (LLVertexBuffer::sGLRenderBuffer == name)
+            {
+                LLVertexBuffer::sGLRenderBuffer = 0;
+            }
+            if (LLVertexBuffer::sGLRenderIndices == name)
+            {
+                LLVertexBuffer::sGLRenderIndices = 0;
+            }
+            delete_buffers(1, &name);
+            name = 0;
+        }
 
         clean();
 
-        llassert(mDistributed >= size);
-        mDistributed -= size;
+        mDistributed = (mDistributed >= size) ? (mDistributed - size) : 0u;
         adjustSize(size);
-        llassert(mAllocated >= size);
-        mAllocated -= size;
+        mAllocated = (mAllocated >= size) ? (mAllocated - size) : 0u;
         mReserved += size;
 
         auto& pool = type == GL_ELEMENT_ARRAY_BUFFER ? mIBOPool : mVBOPool;
@@ -511,20 +1108,90 @@ public:
         {
             std::list<Entry> newlist;
             newlist.push_front({ data, name, std::chrono::steady_clock::now() });
-            pool[size] = newlist;
+            pool.emplace(size, std::move(newlist));
         }
         else
         {
-            iter->second.push_front({ data, name, std::chrono::steady_clock::now() });
+            auto& entries = iter->second;
+            entries.push_front({ data, name, std::chrono::steady_clock::now() });
+            constexpr std::size_t kMaxIdleEntriesPerBucket = 32u;
+            while (entries.size() > kMaxIdleEntriesPerBucket)
+            {
+                evictEntry(size, entries.back());
+                entries.pop_back();
+            }
         }
 
+        const bool tightPoolCap =
+            LLVertexBuffer::sLazyGLBufferMode ||
+            firedodoIsNativeD3D12ZeroGlModeActive() ||
+            firedodoIsNativeD3D12UiPassScopeActive();
+        const U64 maxReservedBytes = tightPoolCap ? (16ULL * 1024ULL * 1024ULL) : (48ULL * 1024ULL * 1024ULL);
+        if (mReserved > maxReservedBytes)
+        {
+            trimIdleToCap(maxReservedBytes);
+        }
+    }
+
+    void freeColdEvicted(GLenum type, U32 size, GLuint name, U8* data) override
+    {
+        LL_PROFILE_ZONE_SCOPED_CATEGORY_VERTEX;
+        llassert(type == GL_ARRAY_BUFFER || type == GL_ELEMENT_ARRAY_BUFFER);
+        if (size > 0u)
+        {
+            mDistributed = (mDistributed >= size) ? (mDistributed - size) : 0u;
+            U32 adjSize = size;
+            adjustSize(adjSize);
+            mAllocated = (mAllocated >= adjSize) ? (mAllocated - adjSize) : 0u;
+        }
+        if (data)
+        {
+            ll_aligned_free_16(data);
+        }
+        if (name != 0)
+        {
+            if (LLVertexBuffer::sGLRenderBuffer == name)
+            {
+                LLVertexBuffer::sGLRenderBuffer = 0;
+            }
+            if (LLVertexBuffer::sGLRenderIndices == name)
+            {
+                LLVertexBuffer::sGLRenderIndices = 0;
+            }
+            delete_buffers(1, &name);
+        }
+    }
+
+    uint64_t trimIdleFreeList(uint64_t maxReservedBytes) override
+    {
+        const U64 before = mReserved;
+        if (before == 0u)
+        {
+            return 0u;
+        }
+        if (maxReservedBytes == 0u)
+        {
+            clear();
+            return before;
+        }
+        const U64 proportionalCap = mAllocated / 8ULL;
+        const U64 effectiveCap = (maxReservedBytes < proportionalCap) ? maxReservedBytes : proportionalCap;
+        if (mReserved > effectiveCap)
+        {
+            trimIdleToCap(effectiveCap);
+        }
+        return (before >= mReserved) ? (before - mReserved) : 0u;
     }
 
     // clean periodically (clean gets called for every alloc/free)
     void clean()
     {
         mTouchCount++;
-        if (mTouchCount < 1024) // clean every 1k touches
+        const bool tightPoolMode =
+            LLVertexBuffer::sLazyGLBufferMode ||
+            firedodoIsNativeD3D12ZeroGlModeActive();
+        const U32 cleanThreshold = tightPoolMode ? 256u : 1024u;
+        if (mTouchCount < cleanThreshold && (!tightPoolMode || mReserved < 32u * 1024u * 1024u))
         {
             return;
         }
@@ -536,7 +1203,7 @@ public:
 
         using namespace std::chrono_literals;
 
-        Time cutoff = std::chrono::steady_clock::now() - 5s;
+        Time cutoff = std::chrono::steady_clock::now() - (tightPoolMode ? 2s : 5s);
 
         for (auto* pool : pools)
         {
@@ -547,13 +1214,8 @@ public:
                 while (!entries.empty() && entries.back().mAge < cutoff)
                 {
                     LL_PROFILE_ZONE_NAMED_CATEGORY_VERTEX("vbo cache timeout");
-                    auto& entry = entries.back();
-                    ll_aligned_free_16(entry.mData);
-                    delete_buffers(1, &entry.mGLName);
-                    llassert(mReserved >= iter->first);
-                    mReserved -= iter->first;
+                    evictEntry(iter->first, entries.back());
                     entries.pop_back();
-
                 }
 
                 if (entries.empty())
@@ -565,6 +1227,12 @@ public:
                     ++iter;
                 }
             }
+        }
+
+        const U64 maxReservedBytes = tightPoolMode ? (32ULL * 1024ULL * 1024ULL) : (64ULL * 1024ULL * 1024ULL);
+        if (mReserved > maxReservedBytes)
+        {
+            trimIdleToCap(maxReservedBytes);
         }
 
 #if 0
@@ -585,7 +1253,14 @@ public:
             for (auto& entry : entries.second)
             {
                 ll_aligned_free_16(entry.mData);
-                delete_buffers(1, &entry.mGLName);
+                if (entry.mGLName != 0)
+                {
+                    if (LLVertexBuffer::sGLRenderIndices == entry.mGLName)
+                    {
+                        LLVertexBuffer::sGLRenderIndices = 0;
+                    }
+                    delete_buffers(1, &entry.mGLName);
+                }
             }
         }
 
@@ -594,7 +1269,14 @@ public:
             for (auto& entry : entries.second)
             {
                 ll_aligned_free_16(entry.mData);
-                delete_buffers(1, &entry.mGLName);
+                if (entry.mGLName != 0)
+                {
+                    if (LLVertexBuffer::sGLRenderBuffer == entry.mGLName)
+                    {
+                        LLVertexBuffer::sGLRenderBuffer = 0;
+                    }
+                    delete_buffers(1, &entry.mGLName);
+                }
             }
         }
 
@@ -606,6 +1288,539 @@ public:
 };
 
 static LLVBOPool* sVBOPool = nullptr;
+
+uint64_t firedodoTrimVboPoolIdleFreeList(uint64_t maxReservedBytes) noexcept;
+
+class LLNavShapeVBOManager
+{
+public:
+    struct DetachedColdAllocation
+    {
+        U8* vertData = nullptr;
+        U8* idxData = nullptr;
+        U32 vertBytes = 0u;
+        U32 idxBytes = 0u;
+        GLuint glBuf = 0u;
+        GLuint glIdx = 0u;
+    };
+
+    static void initColdEvictStateOnCreate(const LLVertexBuffer* vb) noexcept
+    {
+        if (!vb)
+        {
+            return;
+        }
+        uint32_t pinMask = LLVertexBuffer::COLD_PIN_NONE;
+        if (firedodoIsNativeD3D12UiPassScopeActive())
+        {
+            pinMask |= LLVertexBuffer::COLD_PIN_UI_PASS;
+        }
+        if ((vb->mTypeMask & kFiredodoRiggedTypeMask) != 0u)
+        {
+            pinMask |= LLVertexBuffer::COLD_PIN_RIGGED;
+        }
+        if (pinMask != LLVertexBuffer::COLD_PIN_NONE)
+        {
+            vb->mPinnedReasonMask.fetch_or(pinMask, std::memory_order_acq_rel);
+            vb->mColdEvictState.store(
+                static_cast<uint8_t>(LLVertexBuffer::ColdEvictState::Pinned),
+                std::memory_order_release);
+        }
+    }
+
+    static void pinLockFree(const LLVertexBuffer* vb, uint32_t reasonMask) noexcept
+    {
+        if (!vb)
+        {
+            return;
+        }
+        const uint32_t effMask = (reasonMask != 0u)
+            ? reasonMask
+            : static_cast<uint32_t>(LLVertexBuffer::COLD_PIN_GENERIC);
+        vb->mPinnedReasonMask.fetch_or(effMask, std::memory_order_acq_rel);
+        uint8_t cur = vb->mColdEvictState.load(std::memory_order_acquire);
+        constexpr uint8_t kPinned = static_cast<uint8_t>(LLVertexBuffer::ColdEvictState::Pinned);
+        constexpr uint8_t kEligible = static_cast<uint8_t>(LLVertexBuffer::ColdEvictState::Eligible);
+        constexpr uint8_t kEvicted = static_cast<uint8_t>(LLVertexBuffer::ColdEvictState::ColdEvicted);
+        while (cur != kEvicted && cur != kPinned)
+        {
+            if (vb->mColdEvictState.compare_exchange_weak(
+                    cur, kPinned, std::memory_order_acq_rel, std::memory_order_acquire))
+            {
+                vb->mLastArenaResidentFrame.store(0u, std::memory_order_release);
+                if (cur == kEligible)
+                {
+                    firedodoNoteEligibleCandidateRemoved();
+                }
+                break;
+            }
+        }
+    }
+
+    static void noteResidentLockFree(const LLVertexBuffer* vb, uint64_t frameIndex) noexcept
+    {
+        if (!vb || vb->mNumVerts == 0u || vb->mMappedData == nullptr)
+        {
+            return;
+        }
+        if ((vb->mTypeMask & kFiredodoRiggedTypeMask) != 0u)
+        {
+            pinLockFree(vb, LLVertexBuffer::COLD_PIN_RIGGED);
+            return;
+        }
+        if (vb->mPinnedReasonMask.load(std::memory_order_acquire) != 0u)
+        {
+            return;
+        }
+        constexpr uint8_t kUnclassified = static_cast<uint8_t>(LLVertexBuffer::ColdEvictState::Unclassified);
+        constexpr uint8_t kEligible = static_cast<uint8_t>(LLVertexBuffer::ColdEvictState::Eligible);
+        constexpr uint8_t kPinned = static_cast<uint8_t>(LLVertexBuffer::ColdEvictState::Pinned);
+        uint8_t cur = vb->mColdEvictState.load(std::memory_order_acquire);
+        if (cur != kUnclassified)
+        {
+            // Keep original resident-since frame so untouched static VBOs age monotonically.
+            return;
+        }
+        const uint64_t normFrame = (frameIndex == 0u) ? 1u : frameIndex;
+        if (!vb->mColdEvictState.compare_exchange_strong(
+                cur, kEligible, std::memory_order_acq_rel, std::memory_order_acquire))
+        {
+            return;
+        }
+        if (vb->mPinnedReasonMask.load(std::memory_order_acquire) != 0u)
+        {
+            uint8_t expected = kEligible;
+            vb->mColdEvictState.compare_exchange_strong(
+                expected, kPinned, std::memory_order_acq_rel, std::memory_order_acquire);
+            return;
+        }
+        vb->mLastArenaResidentFrame.store(normFrame, std::memory_order_release);
+        firedodoNoteEligibleCandidateAdded(normFrame);
+    }
+
+    static void resetStateOnMutate(const LLVertexBuffer* vb, bool uiPassActive) noexcept
+    {
+        if (!vb)
+        {
+            return;
+        }
+        if (uiPassActive)
+        {
+            vb->mPinnedReasonMask.fetch_or(LLVertexBuffer::COLD_PIN_UI_PASS, std::memory_order_acq_rel);
+        }
+        vb->mLastArenaResidentFrame.store(0u, std::memory_order_release);
+        const uint8_t target = (vb->mPinnedReasonMask.load(std::memory_order_acquire) != 0u)
+            ? static_cast<uint8_t>(LLVertexBuffer::ColdEvictState::Pinned)
+            : static_cast<uint8_t>(LLVertexBuffer::ColdEvictState::Unclassified);
+        constexpr uint8_t kEligible = static_cast<uint8_t>(LLVertexBuffer::ColdEvictState::Eligible);
+        const uint8_t prev = vb->mColdEvictState.exchange(target, std::memory_order_acq_rel);
+        if (prev == kEligible)
+        {
+            firedodoNoteEligibleCandidateRemoved();
+        }
+    }
+
+    static void noteDestroyed(const LLVertexBuffer* vb) noexcept
+    {
+        if (!vb)
+        {
+            return;
+        }
+        constexpr uint8_t kEligible = static_cast<uint8_t>(LLVertexBuffer::ColdEvictState::Eligible);
+        constexpr uint8_t kUnclassified = static_cast<uint8_t>(LLVertexBuffer::ColdEvictState::Unclassified);
+        const uint8_t prev = vb->mColdEvictState.exchange(kUnclassified, std::memory_order_acq_rel);
+        if (prev == kEligible)
+        {
+            firedodoNoteEligibleCandidateRemoved();
+        }
+    }
+
+    static void ensureCpuBackingRehydrated(LLVertexBuffer* vb) noexcept
+    {
+        if (!vb)
+        {
+            return;
+        }
+        const bool needVerts = (vb->mNumVerts > 0u && vb->mMappedData == nullptr);
+        const bool needIdx = (vb->mNumIndices > 0u && vb->mMappedIndexData == nullptr);
+        if (!needVerts && !needIdx)
+        {
+            return;
+        }
+        const bool wasColdEvicted =
+            (vb->mColdEvictState.load(std::memory_order_acquire) ==
+             static_cast<uint8_t>(LLVertexBuffer::ColdEvictState::ColdEvicted));
+        if (needVerts)
+        {
+            const U32 neededVertBytes = LLVertexBuffer::calcOffsets(vb->mTypeMask, vb->mOffsets, vb->mNumVerts);
+            vb->mSize = 0u;
+            vb->mGLBuffer = 0u;
+            if (neededVertBytes > 0u)
+            {
+                vb->genBuffer(neededVertBytes);
+                if (vb->mMappedData && vb->mSize > 0u)
+                {
+                    std::memset(vb->mMappedData, 0, vb->mSize);
+                }
+            }
+        }
+        if (needIdx)
+        {
+            const U32 idxStride = (vb->mIndicesStride == 4u) ? 4u : 2u;
+            const U32 neededIdxBytes = idxStride * vb->mNumIndices;
+            vb->mIndicesSize = 0u;
+            vb->mGLIndices = 0u;
+            if (neededIdxBytes > 0u)
+            {
+                vb->genIndices(neededIdxBytes);
+                if (vb->mMappedIndexData && vb->mIndicesSize > 0u)
+                {
+                    std::memset(vb->mMappedIndexData, 0, vb->mIndicesSize);
+                }
+            }
+        }
+        if (wasColdEvicted)
+        {
+            const uint64_t zeroFillTotal = sColdZeroFillRehydrations.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            if (const FiredodoColdVboZeroFillNotifyFn zeroFn =
+                    sFiredodoColdVboZeroFillNotifyFn.load(std::memory_order_acquire))
+            {
+                zeroFn();
+            }
+            vb->mPinnedReasonMask.fetch_or(LLVertexBuffer::COLD_PIN_MISS_REBUILD, std::memory_order_acq_rel);
+            vb->mLastArenaResidentFrame.store(0u, std::memory_order_release);
+            vb->mColdEvictState.store(
+                static_cast<uint8_t>(LLVertexBuffer::ColdEvictState::Pinned),
+                std::memory_order_release);
+            uint64_t clearedBytes = 0u;
+            bool clearedShard = false;
+            {
+                auto& shard = firedodoVboRegistryShards()[firedodoVboShardIndex(vb)];
+                std::lock_guard<std::mutex> lock(shard.mutex);
+                auto it = shard.map.find(vb);
+                if (it != shard.map.end() && it->second.coldEvicted)
+                {
+                    clearedShard = true;
+                    clearedBytes =
+                        static_cast<uint64_t>(it->second.evictedVertBytes) +
+                        static_cast<uint64_t>(it->second.evictedIdxBytes);
+                    it->second.coldEvicted = false;
+                    it->second.evictedVertBytes = 0u;
+                    it->second.evictedIdxBytes = 0u;
+                }
+            }
+            if (clearedShard)
+            {
+                sColdEvictedVboCount.fetch_sub(1u, std::memory_order_relaxed);
+                sColdCurrentlyEvictedBytes.fetch_sub(clearedBytes, std::memory_order_relaxed);
+            }
+            if (const FiredodoColdVboStateNotifyFn notifyFn =
+                    sFiredodoColdVboStateNotifyFn.load(std::memory_order_acquire))
+            {
+                notifyFn(vb, false);
+            }
+            LL_WARNS("Firedodo")
+                << "Cold-evicted LLVertexBuffer hit memset(0) fallback in ensureCpuBackingRehydrated"
+                << " vb=" << vb
+                << " verts=" << vb->mNumVerts
+                << " indices=" << vb->mNumIndices
+                << " coldZeroFillRehydrations=" << zeroFillTotal
+                << LL_ENDL;
+        }
+        sColdRehydratedVboCount.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    static uint64_t flushColdEvictions(uint64_t frameIndex, uint64_t minColdFrames) noexcept
+    {
+        if (!sVBOPool || !firedodoIsNativeD3D12ZeroGlModeActive())
+        {
+            return 0u;
+        }
+        const FiredodoColdVboCanEvictFn canEvictFn =
+            sFiredodoColdVboCanEvictFn.load(std::memory_order_acquire);
+        if (!canEvictFn)
+        {
+            // Never evict without the viewer eviction coordinator confirming 100% StaticArena
+            // coverage, killswitch state, and live owning LLSpatialGroup canonical rebuild mapping.
+            return 0u;
+        }
+        if (sPendingEligibleVboCount.load(std::memory_order_acquire) == 0u)
+        {
+            return 0u;
+        }
+        constexpr uint64_t kMaxU64 = (std::numeric_limits<uint64_t>::max)();
+        const uint64_t earliest = sEarliestEligibleResidentFrame.load(std::memory_order_acquire);
+        if (earliest == kMaxU64 || frameIndex < earliest || (frameIndex - earliest) < minColdFrames)
+        {
+            return 0u;
+        }
+
+        struct CandidateRef
+        {
+            LLVertexBuffer* vb = nullptr;
+            uint64_t serial = 0u;
+            uint32_t epoch = 0u;
+            uint64_t residentFrame = 0u;
+            std::size_t shardIdx = 0u;
+        };
+
+        std::vector<CandidateRef> dueCandidates;
+        uint64_t nextEarliestResidentFrame = kMaxU64;
+        uint64_t remainingEligible = 0u;
+
+        try
+        {
+            auto& shards = firedodoVboRegistryShards();
+            constexpr uint8_t kEligible = static_cast<uint8_t>(LLVertexBuffer::ColdEvictState::Eligible);
+            for (std::size_t si = 0u; si < shards.size(); ++si)
+            {
+                std::lock_guard<std::mutex> lock(shards[si].mutex);
+                for (const auto& kv : shards[si].map)
+                {
+                    const LLVertexBuffer* vb = kv.first;
+                    const FiredodoVboRegistryEntry& entry = kv.second;
+                    if (!vb || entry.usedInUiPass || entry.coldEvicted)
+                    {
+                        continue;
+                    }
+                    if (vb->mColdEvictState.load(std::memory_order_acquire) != kEligible)
+                    {
+                        continue;
+                    }
+                    if (vb->mPinnedReasonMask.load(std::memory_order_acquire) != 0u ||
+                        vb->mMapped ||
+                        !vb->mMappedVertexRegions.empty() ||
+                        !vb->mMappedIndexRegions.empty() ||
+                        vb->mNumVerts == 0u ||
+                        (vb->mMappedData == nullptr && vb->mMappedIndexData == nullptr) ||
+                        (vb->mTypeMask & kFiredodoRiggedTypeMask) != 0u)
+                    {
+                        continue;
+                    }
+                    const uint64_t resFrame = vb->mLastArenaResidentFrame.load(std::memory_order_acquire);
+                    if (resFrame == 0u)
+                    {
+                        continue;
+                    }
+                    if (frameIndex < resFrame || (frameIndex - resFrame) < minColdFrames)
+                    {
+                        nextEarliestResidentFrame = (std::min)(nextEarliestResidentFrame, resFrame);
+                        ++remainingEligible;
+                        continue;
+                    }
+                    dueCandidates.push_back(CandidateRef{
+                        const_cast<LLVertexBuffer*>(vb),
+                        entry.serial,
+                        entry.epoch,
+                        resFrame,
+                        si});
+                }
+            }
+        }
+        catch (...)
+        {
+            return 0u;
+        }
+
+        const FiredodoColdVboStateNotifyFn stateNotifyFn =
+            sFiredodoColdVboStateNotifyFn.load(std::memory_order_acquire);
+        uint64_t totalReclaimedThisPass = 0u;
+        auto& shards = firedodoVboRegistryShards();
+        constexpr uint8_t kEligible = static_cast<uint8_t>(LLVertexBuffer::ColdEvictState::Eligible);
+        constexpr uint8_t kEvicted = static_cast<uint8_t>(LLVertexBuffer::ColdEvictState::ColdEvicted);
+        bool anyDeferredDue = false;
+
+        for (const CandidateRef& cand : dueCandidates)
+        {
+            LLVertexBuffer* vb = cand.vb;
+            if (!vb)
+            {
+                continue;
+            }
+            if (!canEvictFn(vb, cand.serial, cand.epoch, frameIndex, minColdFrames))
+            {
+                if (vb->mColdEvictState.load(std::memory_order_acquire) == kEligible &&
+                    vb->mPinnedReasonMask.load(std::memory_order_acquire) == 0u)
+                {
+                    ++remainingEligible;
+                    anyDeferredDue = true;
+                }
+                continue;
+            }
+
+            DetachedColdAllocation det{};
+            bool didEvict = false;
+            {
+                auto& shard = shards[cand.shardIdx];
+                std::lock_guard<std::mutex> lock(shard.mutex);
+                auto it = shard.map.find(vb);
+                if (it != shard.map.end() &&
+                    it->second.serial == cand.serial &&
+                    it->second.epoch == cand.epoch &&
+                    !it->second.usedInUiPass &&
+                    !it->second.coldEvicted &&
+                    vb->mPinnedReasonMask.load(std::memory_order_acquire) == 0u &&
+                    !vb->mMapped &&
+                    vb->mMappedVertexRegions.empty() &&
+                    vb->mMappedIndexRegions.empty() &&
+                    vb->mNumVerts > 0u &&
+                    (vb->mMappedData != nullptr || vb->mMappedIndexData != nullptr))
+                {
+                    uint8_t expected = kEligible;
+                    if (vb->mColdEvictState.compare_exchange_strong(
+                            expected, kEvicted, std::memory_order_acq_rel, std::memory_order_acquire))
+                    {
+                        det.vertData = vb->mMappedData;
+                        det.vertBytes = vb->mSize;
+                        det.glBuf = vb->mGLBuffer;
+                        det.idxData = vb->mMappedIndexData;
+                        det.idxBytes = vb->mIndicesSize;
+                        det.glIdx = vb->mGLIndices;
+
+                        vb->mMappedData = nullptr;
+                        vb->mSize = 0u;
+                        vb->mGLBuffer = 0u;
+                        vb->mMappedIndexData = nullptr;
+                        vb->mIndicesSize = 0u;
+                        vb->mGLIndices = 0u;
+
+                        it->second.coldEvicted = true;
+                        it->second.evictedVertBytes = det.vertBytes;
+                        it->second.evictedIdxBytes = det.idxBytes;
+                        didEvict = true;
+                    }
+                }
+            }
+
+            if (didEvict)
+            {
+                if (det.vertData != nullptr || det.glBuf != 0u)
+                {
+                    sVBOPool->freeColdEvicted(GL_ARRAY_BUFFER, det.vertBytes, det.glBuf, det.vertData);
+                }
+                if (det.idxData != nullptr || det.glIdx != 0u)
+                {
+                    sVBOPool->freeColdEvicted(GL_ELEMENT_ARRAY_BUFFER, det.idxBytes, det.glIdx, det.idxData);
+                }
+                const uint64_t reclaimed =
+                    static_cast<uint64_t>(det.vertBytes) + static_cast<uint64_t>(det.idxBytes);
+                firedodoNoteEligibleCandidateRemoved();
+                sColdEvictedVboCount.fetch_add(1u, std::memory_order_relaxed);
+                sColdCurrentlyEvictedBytes.fetch_add(reclaimed, std::memory_order_relaxed);
+                sColdTotalReclaimedBytes.fetch_add(reclaimed, std::memory_order_relaxed);
+                totalReclaimedThisPass += reclaimed;
+                if (stateNotifyFn)
+                {
+                    stateNotifyFn(vb, true);
+                }
+            }
+        }
+
+        if (anyDeferredDue)
+        {
+            const uint64_t retryAnchor =
+                (frameIndex + 16u > minColdFrames) ? (frameIndex + 16u - minColdFrames) : 1u;
+            nextEarliestResidentFrame = (std::min)(nextEarliestResidentFrame, retryAnchor);
+        }
+        sEarliestEligibleResidentFrame.store(
+            (remainingEligible > 0u) ? nextEarliestResidentFrame : kMaxU64,
+            std::memory_order_release);
+
+        if (totalReclaimedThisPass > 0u)
+        {
+            (void)firedodoTrimVboPoolIdleFreeList(32ULL * 1024ULL * 1024ULL);
+        }
+        return totalReclaimedThisPass;
+    }
+};
+
+namespace
+{
+void firedodoInitVboColdEvictStateOnCreate(const LLVertexBuffer* vb) noexcept
+{
+    LLNavShapeVBOManager::initColdEvictStateOnCreate(vb);
+}
+
+void firedodoResetVboColdEvictStateOnMutate(const LLVertexBuffer* vb, bool uiPassActive) noexcept
+{
+    LLNavShapeVBOManager::resetStateOnMutate(vb, uiPassActive);
+}
+
+void firedodoNoteVboColdEvictDestroyed(const LLVertexBuffer* vb) noexcept
+{
+    LLNavShapeVBOManager::noteDestroyed(vb);
+}
+}
+
+void firedodoNoteVboGpuArenaResident(const LLVertexBuffer* vb, uint64_t frameIndex) noexcept
+{
+    LLNavShapeVBOManager::noteResidentLockFree(vb, frameIndex);
+    firedodoMarkVboTrackedForRetainedCache(vb);
+}
+
+void firedodoMarkVboEligibleForColdCpuEviction(const LLVertexBuffer* vb, uint64_t frameIndex) noexcept
+{
+    firedodoNoteVboGpuArenaResident(vb, frameIndex);
+}
+
+void firedodoPinVboPreventColdCpuEvictionWithReason(const LLVertexBuffer* vb, uint32_t reasonMask) noexcept
+{
+    LLNavShapeVBOManager::pinLockFree(vb, reasonMask);
+}
+
+void firedodoPinVboPreventColdCpuEviction(const LLVertexBuffer* vb) noexcept
+{
+    LLNavShapeVBOManager::pinLockFree(vb, LLVertexBuffer::COLD_PIN_GENERIC);
+}
+
+bool firedodoIsVboColdCpuEvicted(const LLVertexBuffer* vb) noexcept
+{
+    return vb != nullptr && vb->isColdCpuEvicted();
+}
+
+uint64_t firedodoFlushColdCpuVboEvictions(uint64_t frameIndex, uint64_t minColdFrames) noexcept
+{
+    return LLNavShapeVBOManager::flushColdEvictions(frameIndex, minColdFrames);
+}
+
+uint64_t firedodoGetColdZeroFillRehydrations() noexcept
+{
+    return sColdZeroFillRehydrations.load(std::memory_order_relaxed);
+}
+
+uint64_t firedodoTrimVboPoolIdleFreeList(uint64_t maxReservedBytes) noexcept
+{
+    if (!sVBOPool)
+    {
+        return 0u;
+    }
+    const uint64_t trimmed = sVBOPool->trimIdleFreeList(maxReservedBytes);
+    return trimmed;
+}
+
+void firedodoQueryColdCpuVboEvictionStats(
+    uint64_t* outEvictedCount,
+    uint64_t* outCurrentlyEvictedBytes,
+    uint64_t* outTotalReclaimedBytes,
+    uint64_t* outRehydratedCount) noexcept
+{
+    if (outEvictedCount)
+    {
+        *outEvictedCount = sColdEvictedVboCount.load(std::memory_order_relaxed);
+    }
+    if (outCurrentlyEvictedBytes)
+    {
+        *outCurrentlyEvictedBytes = sColdCurrentlyEvictedBytes.load(std::memory_order_relaxed);
+    }
+    if (outTotalReclaimedBytes)
+    {
+        *outTotalReclaimedBytes = sColdTotalReclaimedBytes.load(std::memory_order_relaxed);
+    }
+    if (outRehydratedCount)
+    {
+        *outRehydratedCount = sColdRehydratedVboCount.load(std::memory_order_relaxed);
+    }
+}
 
 void LLVertexBufferData::drawWithMatrix()
 {
@@ -678,6 +1893,7 @@ U64 LLVertexBuffer::getBytesAllocated()
 //============================================================================
 //
 //static
+bool LLVertexBuffer::sLazyGLBufferMode = true;
 U32 LLVertexBuffer::sGLRenderBuffer = 0;
 U32 LLVertexBuffer::sGLRenderIndices = 0;
 U32 LLVertexBuffer::sLastMask = 0;
@@ -737,31 +1953,6 @@ const U32 LLVertexBuffer::sGLMode[LLRender::NUM_MODES] =
 //static
 void LLVertexBuffer::setupClientArrays(U32 data_mask)
 {
-    if (sLastMask != data_mask)
-    {
-        for (U32 i = 0; i < TYPE_MAX; ++i)
-        {
-            S32 loc = i;
-
-            U32 mask = 1 << i;
-
-            if (sLastMask & (1 << i))
-            { //was enabled
-                if (!(data_mask & mask))
-                { //needs to be disabled
-                    glDisableVertexAttribArray(loc);
-                }
-            }
-            else
-            {   //was disabled
-                if (data_mask & mask)
-                { //needs to be enabled
-                    glEnableVertexAttribArray(loc);
-                }
-            }
-        }
-    }
-
     sLastMask = data_mask;
 }
 
@@ -919,22 +2110,71 @@ void LLVertexBuffer::drawRange(U32 mode, U32 start, U32 end, U32 count, U32 indi
     llassert(validateRange(start, end, count, indices_offset));
     llassert(mGLBuffer == sGLRenderBuffer);
     llassert(mGLIndices == sGLRenderIndices);
-    gGL.syncMatrices();
-    STOP_GLERROR;
-    glDrawRangeElements(sGLMode[mode], start, end, count, mIndicesType,
-        (GLvoid*) (indices_offset * (size_t) mIndicesStride));
-    STOP_GLERROR;
+    if (firedodoIsNativeD3D12UiPassScopeActive())
+    {
+        if (count > 0)
+        {
+            firedodoNoteVboUsedInUiPass(this);
+            LLNavShapeVBOManager::ensureCpuBackingRehydrated(const_cast<LLVertexBuffer*>(this));
+            if (FiredodoNativeUiVertexDrawFn drawFn = sFiredodoNativeUiVertexDrawFn.load(std::memory_order_acquire))
+            {
+                drawFn(
+                    this,
+                    mode,
+                    true,
+                    start,
+                    end,
+                    count,
+                    indices_offset,
+                    mTypeMask,
+                    mNumVerts,
+                    mNumIndices,
+                    mIndicesStride,
+                    mMappedData,
+                    mMappedIndexData,
+                    mOffsets);
+            }
+        }
+    }
 }
 
 void LLVertexBuffer::drawRangeFast(U32 mode, U32 start, U32 end, U32 count, U32 indices_offset) const
 {
-    glDrawRangeElements(sGLMode[mode], start, end, count, mIndicesType,
-        (GLvoid*)(indices_offset * (size_t)mIndicesStride));
+    if (firedodoIsNativeD3D12UiPassScopeActive())
+    {
+        if (count > 0)
+        {
+            firedodoNoteVboUsedInUiPass(this);
+            LLNavShapeVBOManager::ensureCpuBackingRehydrated(const_cast<LLVertexBuffer*>(this));
+            if (FiredodoNativeUiVertexDrawFn drawFn = sFiredodoNativeUiVertexDrawFn.load(std::memory_order_acquire))
+            {
+                drawFn(
+                    this,
+                    mode,
+                    true,
+                    start,
+                    end,
+                    count,
+                    indices_offset,
+                    mTypeMask,
+                    mNumVerts,
+                    mNumIndices,
+                    mIndicesStride,
+                    mMappedData,
+                    mMappedIndexData,
+                    mOffsets);
+            }
+        }
+    }
 }
 
 
 void LLVertexBuffer::draw(U32 mode, U32 count, U32 indices_offset) const
 {
+    if (mNumVerts == 0 || count == 0)
+    {
+        return;
+    }
     drawRange(mode, 0, mNumVerts-1, count, indices_offset);
 }
 
@@ -945,10 +2185,32 @@ void LLVertexBuffer::drawArrays(U32 mode, U32 first, U32 count) const
     llassert(mGLBuffer == sGLRenderBuffer);
     llassert(mGLIndices == sGLRenderIndices);
 
-    gGL.syncMatrices();
-    STOP_GLERROR;
-    glDrawArrays(sGLMode[mode], first, count);
-    STOP_GLERROR;
+    if (firedodoIsNativeD3D12UiPassScopeActive())
+    {
+        if (count > 0)
+        {
+            firedodoNoteVboUsedInUiPass(this);
+            LLNavShapeVBOManager::ensureCpuBackingRehydrated(const_cast<LLVertexBuffer*>(this));
+            if (FiredodoNativeUiVertexDrawFn drawFn = sFiredodoNativeUiVertexDrawFn.load(std::memory_order_acquire))
+            {
+                drawFn(
+                    this,
+                    mode,
+                    false,
+                    first,
+                    first + count - 1u,
+                    count,
+                    0u,
+                    mTypeMask,
+                    mNumVerts,
+                    mNumIndices,
+                    mIndicesStride,
+                    mMappedData,
+                    mMappedIndexData,
+                    mOffsets);
+            }
+        }
+    }
 }
 
 //static
@@ -981,10 +2243,6 @@ void LLVertexBuffer::initClass(LLWindow* window)
 //static
 void LLVertexBuffer::unbind()
 {
-    STOP_GLERROR;
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
-    STOP_GLERROR;
     sGLRenderBuffer = 0;
     sGLRenderIndices = 0;
 }
@@ -1022,24 +2280,13 @@ LLVertexBuffer::LLVertexBuffer(U32 typemask)
     {
         mOffsets[i] = 0;
     }
+    firedodoRegisterVboCreated(this);
 }
-
-// list of mapped buffers
-// NOTE: must not be LLPointer<LLVertexBuffer> to avoid breaking non-ref-counted LLVertexBuffer instances
-static std::vector<LLVertexBuffer*> sMappedBuffers;
 
 //static
 void LLVertexBuffer::flushBuffers()
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_VERTEX;
-    // must only be called from main thread
-    for (auto& buffer : sMappedBuffers)
-    {
-        buffer->_unmapBuffer();
-        buffer->mMapped = false;
-    }
-
-    sMappedBuffers.resize(0);
+    // Phase 9 Zero-GL: CPU-mapped buffers need no GL dirty-region flush.
 }
 
 //static
@@ -1085,6 +2332,7 @@ U32 LLVertexBuffer::calcVertexSize(const U32& typemask)
 //virtual
 LLVertexBuffer::~LLVertexBuffer()
 {
+    firedodoUnregisterVboDestroyed(this);
     if (mMapped)
     { // is on the mapped buffer list but doesn't need to be flushed
         mMapped = false;
@@ -1139,6 +2387,7 @@ void LLVertexBuffer::genIndices(U32 size)
 
 bool LLVertexBuffer::createGLBuffer(U32 size)
 {
+    firedodoBumpVboEpoch(this);
     if (mGLBuffer || mMappedData)
     {
         destroyGLBuffer();
@@ -1162,7 +2411,8 @@ bool LLVertexBuffer::createGLBuffer(U32 size)
 
 bool LLVertexBuffer::createGLIndices(U32 size)
 {
-    if (mGLIndices)
+    firedodoBumpVboEpoch(this);
+    if (mGLIndices || mMappedIndexData)
     {
         destroyGLIndices();
     }
@@ -1198,6 +2448,7 @@ void LLVertexBuffer::destroyGLBuffer()
         mGLBuffer = 0;
         mMappedData = nullptr;
     }
+    mMappedVertexRegions.clear();
 }
 
 void LLVertexBuffer::destroyGLIndices()
@@ -1215,11 +2466,14 @@ void LLVertexBuffer::destroyGLIndices()
         mGLIndices = 0;
         mMappedIndexData = nullptr;
     }
+    mMappedIndexRegions.clear();
 }
 
 bool LLVertexBuffer::updateNumVerts(U32 nverts)
 {
     llassert(nverts >= 0);
+
+    firedodoBumpVboEpoch(this);
 
     bool success = true;
 
@@ -1238,6 +2492,8 @@ bool LLVertexBuffer::updateNumVerts(U32 nverts)
 bool LLVertexBuffer::updateNumIndices(U32 nindices)
 {
     llassert(nindices >= 0);
+
+    firedodoBumpVboEpoch(this);
 
     bool success = true;
 
@@ -1260,6 +2516,8 @@ bool LLVertexBuffer::allocateBuffer(U32 nverts, U32 nindices)
         LL_ERRS() << "Bad vertex buffer allocation: " << nverts << " : " << nindices << LL_ENDL;
     }
 
+    firedodoBumpVboEpoch(this);
+
     bool success = true;
 
     success &= updateNumVerts(nverts);
@@ -1270,283 +2528,61 @@ bool LLVertexBuffer::allocateBuffer(U32 nverts, U32 nindices)
 
 //----------------------------------------------------------------------------
 
-// if no gap between region and given range exists, expand region to cover given range and return true
-// otherwise return false
-bool expand_region(LLVertexBuffer::MappedRegion& region, U32 start, U32 end)
-{
-
-    if (end < region.mStart ||
-        start > region.mEnd)
-    { //gap exists, do not merge
-        return false;
-    }
-
-    region.mStart = llmin(region.mStart, start);
-    region.mEnd = llmax(region.mEnd, end);
-
-    return true;
-}
-
-
 // Map for data access
 U8* LLVertexBuffer::mapVertexBuffer(LLVertexBuffer::AttributeType type, U32 index, S32 count)
 {
+    (void)count;
     LL_PROFILE_ZONE_SCOPED_CATEGORY_VERTEX;
-    _mapBuffer();
-
-    if (count == -1)
-    {
-        count = mNumVerts - index;
-    }
-
-    if (!gGLManager.mIsApple)
-    {
-        U32 start = mOffsets[type] + sTypeSize[type] * index;
-        U32 end = start + sTypeSize[type] * count-1;
-
-        bool flagged = false;
-        // flag region as mapped
-        for (U32 i = 0; i < mMappedVertexRegions.size(); ++i)
-        {
-            MappedRegion& region = mMappedVertexRegions[i];
-            if (expand_region(region, start, end))
-            {
-                flagged = true;
-                break;
-            }
-        }
-
-        if (!flagged)
-        {
-            //didn't expand an existing region, make a new one
-            mMappedVertexRegions.push_back({ start, end });
-        }
-    }
-    return mMappedData+mOffsets[type]+sTypeSize[type]*index;
+    LLNavShapeVBOManager::ensureCpuBackingRehydrated(this);
+    firedodoBumpVboEpoch(this);
+    return mMappedData ? (mMappedData + mOffsets[type] + sTypeSize[type] * index) : nullptr;
 }
 
 
 U8* LLVertexBuffer::mapIndexBuffer(U32 index, S32 count)
 {
+    (void)count;
     LL_PROFILE_ZONE_SCOPED_CATEGORY_VERTEX;
-    _mapBuffer();
-
-    if (count == -1)
-    {
-        count = mNumIndices-index;
-    }
-
-    if (!gGLManager.mIsApple)
-    {
-        U32 start = sizeof(U16) * index;
-        U32 end = start + sizeof(U16) * count-1;
-
-        bool flagged = false;
-        // flag region as mapped
-        for (U32 i = 0; i < mMappedIndexRegions.size(); ++i)
-        {
-            MappedRegion& region = mMappedIndexRegions[i];
-            if (expand_region(region, start, end))
-            {
-                flagged = true;
-                break;
-            }
-        }
-
-        if (!flagged)
-        {
-            //didn't expand an existing region, make a new one
-            mMappedIndexRegions.push_back({ start, end });
-        }
-    }
-
-    return mMappedIndexData + sizeof(U16)*index;
+    LLNavShapeVBOManager::ensureCpuBackingRehydrated(this);
+    firedodoBumpVboEpoch(this);
+    const U32 stride = (mIndicesStride == 4u) ? 4u : sizeof(U16);
+    return mMappedIndexData ? (mMappedIndexData + stride * index) : nullptr;
 }
 
-// flush the given byte range
-//  target -- "target" parameter for glBufferSubData
-//  start -- first byte to copy
-//  end -- last byte to copy (NOT last byte + 1)
-//  data -- data to be flushed
-//  dst -- mMappedData or mMappedIndexData
 void LLVertexBuffer::flush_vbo(GLenum target, U32 start, U32 end, void* data, U8* dst)
 {
-    if (gGLManager.mIsApple)
+    if (dst == nullptr &&
+        ((target == GL_ARRAY_BUFFER && mNumVerts > 0u) ||
+         (target == GL_ELEMENT_ARRAY_BUFFER && mNumIndices > 0u)))
     {
-        // on OS X, flush_vbo doesn't actually write to the GL buffer, so be sure to call
-        // _mapBuffer to tag the buffer for flushing to GL
-        _mapBuffer();
-        LL_PROFILE_ZONE_NAMED_CATEGORY_VERTEX("vb memcpy");
-        STOP_GLERROR;
-        // copy into mapped buffer
-        memcpy(dst+start, data, end-start+1);
+        LLNavShapeVBOManager::ensureCpuBackingRehydrated(this);
+        dst = (target == GL_ELEMENT_ARRAY_BUFFER) ? mMappedIndexData : mMappedData;
     }
-    else
+    firedodoBumpVboEpoch(this);
+    if (dst != nullptr && data != nullptr && (U8*)data != dst + start && end >= start)
     {
-        llassert(target == GL_ARRAY_BUFFER ? sGLRenderBuffer == mGLBuffer : sGLRenderIndices == mGLIndices);
-
-        // skip mapped data and stream to GPU via glBufferSubData
-        if (end != 0)
-        {
-            LL_PROFILE_ZONE_NAMED_CATEGORY_VERTEX("glBufferSubData");
-            LL_PROFILE_ZONE_NUM(start);
-            LL_PROFILE_ZONE_NUM(end);
-            LL_PROFILE_ZONE_NUM(end-start);
-
-            constexpr U32 block_size = 65536;
-
-            for (U32 i = start; i <= end; i += block_size)
-            {
-                //LL_PROFILE_ZONE_NAMED_CATEGORY_VERTEX("glBufferSubData block");
-                //LL_PROFILE_GPU_ZONE("glBufferSubData");
-                U32 tend = llmin(i + block_size, end);
-                U32 size = tend - i + 1;
-                glBufferSubData(target, i, size, (U8*) data + (i-start));
-            }
-        }
+        memcpy(dst + start, data, end - start + 1);
     }
 }
 
 void LLVertexBuffer::unmapBuffer()
 {
-    flushBuffers();
+    mMapped = false;
+    firedodoBumpGlobalVboEpochForUnmap(this);
 }
 
 void LLVertexBuffer::_mapBuffer()
 {
-    if (!mMapped)
-    {
-        mMapped = true;
-        sMappedBuffers.push_back(this);
-    }
+}
+
+void LLVertexBuffer::ensureGLBufferReady()
+{
 }
 
 void LLVertexBuffer::_unmapBuffer()
 {
-    STOP_GLERROR;
-    if (!mMapped)
-    {
-        return;
-    }
-
-    struct SortMappedRegion
-    {
-        bool operator()(const MappedRegion& lhs, const MappedRegion& rhs)
-        {
-            return lhs.mStart < rhs.mStart;
-        }
-    };
-
-    if (gGLManager.mIsApple)
-    {
-        STOP_GLERROR;
-        if (mMappedData)
-        {
-            if (mGLBuffer)
-            {
-                delete_buffers(1, &mGLBuffer);
-            }
-            mGLBuffer = gen_buffer();
-            glBindBuffer(GL_ARRAY_BUFFER, mGLBuffer);
-            sGLRenderBuffer = mGLBuffer;
-            glBufferData(GL_ARRAY_BUFFER, mSize, mMappedData, GL_STATIC_DRAW);
-        }
-        else if (mGLBuffer != sGLRenderBuffer)
-        {
-            glBindBuffer(GL_ARRAY_BUFFER, mGLBuffer);
-            sGLRenderBuffer = mGLBuffer;
-        }
-        STOP_GLERROR;
-
-        if (mMappedIndexData)
-        {
-            if (mGLIndices)
-            {
-                delete_buffers(1, &mGLIndices);
-            }
-
-            mGLIndices = gen_buffer();
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mGLIndices);
-            sGLRenderIndices = mGLIndices;
-
-            glBufferData(GL_ELEMENT_ARRAY_BUFFER, mIndicesSize, mMappedIndexData, GL_STATIC_DRAW);
-        }
-        else if (mGLIndices != sGLRenderIndices)
-        {
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mGLIndices);
-            sGLRenderIndices = mGLIndices;
-        }
-        STOP_GLERROR;
-    }
-    else
-    {
-        if (!mMappedVertexRegions.empty())
-        {
-            LL_PROFILE_ZONE_NAMED_CATEGORY_VERTEX("unmapBuffer - vertex");
-
-            if (sGLRenderBuffer != mGLBuffer)
-            {
-                glBindBuffer(GL_ARRAY_BUFFER, mGLBuffer);
-                sGLRenderBuffer = mGLBuffer;
-            }
-
-            U32 start = 0;
-            U32 end = 0;
-
-            std::sort(mMappedVertexRegions.begin(), mMappedVertexRegions.end(), SortMappedRegion());
-
-            for (U32 i = 0; i < mMappedVertexRegions.size(); ++i)
-            {
-                const MappedRegion& region = mMappedVertexRegions[i];
-                if (region.mStart == end + 1)
-                {
-                    end = region.mEnd;
-                }
-                else
-                {
-                    flush_vbo(GL_ARRAY_BUFFER, start, end, (U8*)mMappedData + start, mMappedData);
-                    start = region.mStart;
-                    end = region.mEnd;
-                }
-            }
-
-            flush_vbo(GL_ARRAY_BUFFER, start, end, (U8*)mMappedData + start, mMappedData);
-            mMappedVertexRegions.clear();
-        }
-
-        if (!mMappedIndexRegions.empty())
-        {
-            LL_PROFILE_ZONE_NAMED_CATEGORY_VERTEX("unmapBuffer - index");
-
-            if (mGLIndices != sGLRenderIndices)
-            {
-                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mGLIndices);
-                sGLRenderIndices = mGLIndices;
-            }
-            U32 start = 0;
-            U32 end = 0;
-
-            std::sort(mMappedIndexRegions.begin(), mMappedIndexRegions.end(), SortMappedRegion());
-
-            for (U32 i = 0; i < mMappedIndexRegions.size(); ++i)
-            {
-                const MappedRegion& region = mMappedIndexRegions[i];
-                if (region.mStart == end + 1)
-                {
-                    end = region.mEnd;
-                }
-                else
-                {
-                    flush_vbo(GL_ELEMENT_ARRAY_BUFFER, start, end, (U8*)mMappedIndexData + start, mMappedIndexData);
-                    start = region.mStart;
-                    end = region.mEnd;
-                }
-            }
-
-            flush_vbo(GL_ELEMENT_ARRAY_BUFFER, start, end, (U8*)mMappedIndexData + start, mMappedIndexData);
-            mMappedIndexRegions.clear();
-        }
-    }
+    mMapped = false;
+    firedodoBumpGlobalVboEpochForUnmap(this);
 }
 
 //----------------------------------------------------------------------------
@@ -1678,151 +2714,32 @@ bool LLVertexBuffer::getClothWeightStrider(LLStrider<LLVector4a>& strider, U32 i
 // Set for rendering
 void LLVertexBuffer::setBuffer()
 {
-    STOP_GLERROR;
-
     if (mMapped)
     {
         LL_WARNS_ONCE() << "Missing call to unmapBuffer or flushBuffers" << LL_ENDL;
-        _unmapBuffer();
+        flushBuffers();
     }
-
-    // no data may be pending
+    ensureGLBufferReady();
     llassert(mMappedVertexRegions.empty());
     llassert(mMappedIndexRegions.empty());
-
-    // a shader must be bound
     llassert(LLGLSLShader::sCurBoundShaderPtr);
-
-    U32 data_mask = LLGLSLShader::sCurBoundShaderPtr->mAttributeMask;
-
-    // this Vertex Buffer must provide all necessary attributes for currently bound shader
-    llassert_msg((data_mask & mTypeMask) == data_mask,
-        "Attribute mask mismatch! mTypeMask should be a superset of data_mask.  data_mask: 0x"
-                << std::hex << data_mask << " mTypeMask: 0x" << mTypeMask << " Missing: 0x" << (data_mask & ~mTypeMask) <<  std::dec);
-
-    if (sGLRenderBuffer != mGLBuffer)
+    if (LLGLSLShader::sCurBoundShaderPtr)
     {
-        glBindBuffer(GL_ARRAY_BUFFER, mGLBuffer);
-        sGLRenderBuffer = mGLBuffer;
-
-        setupVertexBuffer();
-    }
-    else if (sLastMask != data_mask)
-    {
-        setupVertexBuffer();
+        U32 data_mask = LLGLSLShader::sCurBoundShaderPtr->mAttributeMask;
+        llassert_msg((data_mask & mTypeMask) == data_mask,
+            "Attribute mask mismatch! mTypeMask should be a superset of data_mask.  data_mask: 0x"
+                    << std::hex << data_mask << " mTypeMask: 0x" << mTypeMask << " Missing: 0x" << (data_mask & ~mTypeMask) <<  std::dec);
         sLastMask = data_mask;
     }
-
-    if (mGLIndices != sGLRenderIndices)
-    {
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mGLIndices);
-        sGLRenderIndices = mGLIndices;
-    }
-
-    STOP_GLERROR;
+    sGLRenderBuffer = mGLBuffer;
+    sGLRenderIndices = mGLIndices;
 }
 
 
 // virtual (default)
 void LLVertexBuffer::setupVertexBuffer()
 {
-    STOP_GLERROR;
-    U8* base = nullptr;
-
-    U32 data_mask = LLGLSLShader::sCurBoundShaderPtr->mAttributeMask;
-
-    if (data_mask & MAP_NORMAL)
-    {
-        AttributeType loc = TYPE_NORMAL;
-        void* ptr = (void*)(base + mOffsets[TYPE_NORMAL]);
-        glVertexAttribPointer(loc, 3, GL_FLOAT, GL_FALSE, LLVertexBuffer::sTypeSize[TYPE_NORMAL], ptr);
-    }
-    if (data_mask & MAP_TEXCOORD3)
-    {
-        AttributeType loc = TYPE_TEXCOORD3;
-        void* ptr = (void*)(base + mOffsets[TYPE_TEXCOORD3]);
-        glVertexAttribPointer(loc, 2, GL_FLOAT, GL_FALSE, LLVertexBuffer::sTypeSize[TYPE_TEXCOORD3], ptr);
-    }
-    if (data_mask & MAP_TEXCOORD2)
-    {
-        AttributeType loc = TYPE_TEXCOORD2;
-        void* ptr = (void*)(base + mOffsets[TYPE_TEXCOORD2]);
-        glVertexAttribPointer(loc, 2, GL_FLOAT, GL_FALSE, LLVertexBuffer::sTypeSize[TYPE_TEXCOORD2], ptr);
-    }
-    if (data_mask & MAP_TEXCOORD1)
-    {
-        AttributeType loc = TYPE_TEXCOORD1;
-        void* ptr = (void*)(base + mOffsets[TYPE_TEXCOORD1]);
-        glVertexAttribPointer(loc, 2, GL_FLOAT, GL_FALSE, LLVertexBuffer::sTypeSize[TYPE_TEXCOORD1], ptr);
-    }
-    if (data_mask & MAP_TANGENT)
-    {
-        AttributeType loc = TYPE_TANGENT;
-        void* ptr = (void*)(base + mOffsets[TYPE_TANGENT]);
-        glVertexAttribPointer(loc, 4, GL_FLOAT, GL_FALSE, LLVertexBuffer::sTypeSize[TYPE_TANGENT], ptr);
-    }
-    if (data_mask & MAP_TEXCOORD0)
-    {
-        AttributeType loc = TYPE_TEXCOORD0;
-        void* ptr = (void*)(base + mOffsets[TYPE_TEXCOORD0]);
-        glVertexAttribPointer(loc, 2, GL_FLOAT, GL_FALSE, LLVertexBuffer::sTypeSize[TYPE_TEXCOORD0], ptr);
-    }
-    if (data_mask & MAP_COLOR)
-    {
-        AttributeType loc = TYPE_COLOR;
-        //bind emissive instead of color pointer if emissive is present
-        void* ptr = (data_mask & MAP_EMISSIVE) ? (void*)(base + mOffsets[TYPE_EMISSIVE]) : (void*)(base + mOffsets[TYPE_COLOR]);
-        glVertexAttribPointer(loc, 4, GL_UNSIGNED_BYTE, GL_TRUE, LLVertexBuffer::sTypeSize[TYPE_COLOR], ptr);
-    }
-    if (data_mask & MAP_EMISSIVE)
-    {
-        AttributeType loc = TYPE_EMISSIVE;
-        void* ptr = (void*)(base + mOffsets[TYPE_EMISSIVE]);
-        glVertexAttribPointer(loc, 4, GL_UNSIGNED_BYTE, GL_TRUE, LLVertexBuffer::sTypeSize[TYPE_EMISSIVE], ptr);
-
-        if (!(data_mask & MAP_COLOR))
-        { //map emissive to color channel when color is not also being bound to avoid unnecessary shader swaps
-            loc = TYPE_COLOR;
-            glVertexAttribPointer(loc, 4, GL_UNSIGNED_BYTE, GL_TRUE, LLVertexBuffer::sTypeSize[TYPE_EMISSIVE], ptr);
-        }
-    }
-    if (data_mask & MAP_WEIGHT)
-    {
-        AttributeType loc = TYPE_WEIGHT;
-        void* ptr = (void*)(base + mOffsets[TYPE_WEIGHT]);
-        glVertexAttribPointer(loc, 1, GL_FLOAT, GL_FALSE, LLVertexBuffer::sTypeSize[TYPE_WEIGHT], ptr);
-    }
-    if (data_mask & MAP_WEIGHT4)
-    {
-        AttributeType loc = TYPE_WEIGHT4;
-        void* ptr = (void*)(base + mOffsets[TYPE_WEIGHT4]);
-        glVertexAttribPointer(loc, 4, GL_FLOAT, GL_FALSE, LLVertexBuffer::sTypeSize[TYPE_WEIGHT4], ptr);
-    }
-    if (data_mask & MAP_JOINT)
-    {
-        AttributeType loc = TYPE_JOINT;
-        void* ptr = (void*)(base + mOffsets[TYPE_JOINT]);
-        glVertexAttribIPointer(loc, 4, GL_UNSIGNED_SHORT, LLVertexBuffer::sTypeSize[TYPE_JOINT], ptr);
-    }
-    if (data_mask & MAP_CLOTHWEIGHT)
-    {
-        AttributeType loc = TYPE_CLOTHWEIGHT;
-        void* ptr = (void*)(base + mOffsets[TYPE_CLOTHWEIGHT]);
-        glVertexAttribPointer(loc, 4, GL_FLOAT, GL_TRUE, LLVertexBuffer::sTypeSize[TYPE_CLOTHWEIGHT], ptr);
-    }
-    if (data_mask & MAP_TEXTURE_INDEX)
-    {
-        AttributeType loc = TYPE_TEXTURE_INDEX;
-        void* ptr = (void*)(base + mOffsets[TYPE_VERTEX] + 12);
-        glVertexAttribIPointer(loc, 1, GL_UNSIGNED_INT, LLVertexBuffer::sTypeSize[TYPE_VERTEX], ptr);
-    }
-    if (data_mask & MAP_VERTEX)
-    {
-        AttributeType loc = TYPE_VERTEX;
-        void* ptr = (void*)(base + mOffsets[TYPE_VERTEX]);
-        glVertexAttribPointer(loc, 3, GL_FLOAT, GL_FALSE, LLVertexBuffer::sTypeSize[TYPE_VERTEX], ptr);
-    }
-    STOP_GLERROR;
+    // Phase 9 Zero-GL: GL vertex attribute pointer setup purged.
 }
 
 void LLVertexBuffer::setPositionData(const LLVector4a* data)

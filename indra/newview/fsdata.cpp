@@ -57,7 +57,8 @@
 #include "rlvhelper.h"
 // [/RLVa:KB]
 
-const std::string LEGACY_CLIENT_LIST_URL = "http://phoenixviewer.com/app/client_tags/client_list_v2.xml";
+// Wildfire TPV isolation: never fetch Firestorm's phoenixviewer.com endpoints.
+const std::string LEGACY_CLIENT_LIST_URL;
 const LLUUID MAGIC_ID("3c115e51-04f4-523c-9fa6-98aff1034730");
 
 FSData::FSData() :
@@ -68,8 +69,9 @@ FSData::FSData() :
     mHeaders.insert("User-Agent", LLViewerMedia::getInstance()->getCurrentUserAgent());
     mHeaders.insert("viewer-version", LLVersionInfo::getInstance()->getChannelAndVersionFS());
 
-    mBaseURL = gSavedSettings.getBOOL("FSdataQAtest") ? "http://phoenixviewer.com/app/fsdatatest" : "http://phoenixviewer.com/app/fsdata";
-    mFSDataURL = mBaseURL + "/" + "data.xml";
+    // No external Firestorm fsdata endpoint configured; use local defaults only.
+    mBaseURL.clear();
+    mFSDataURL.clear();
 }
 
 FSData::~FSData()
@@ -297,6 +299,14 @@ void FSData::startDownload()
     mFSdataDefaultsFilename = gDirUtilp->getExpandedFilename(LL_PATH_USER_SETTINGS, llformat("fsdata_defaults.%s.xml", LLVersionInfo::getInstance()->getShortVersion().c_str()));
     mClientTagsFilename = gDirUtilp->getExpandedFilename(LL_PATH_USER_SETTINGS, "client_list_v2.xml");
 
+    if (mBaseURL.empty())
+    {
+        LL_INFOS("fsdata") << "Wildfire TPV isolation: skipping external fsdata download (using local data only)" << LL_ENDL;
+        updateClientTagsLocal();
+        mFSDataDone = true;
+        return;
+    }
+
     {
         // Stat the file to see if it exists and when it was last modified.
         time_t last_modified = 0;
@@ -352,6 +362,11 @@ void FSData::startDownload()
 // call this _after_ the login screen to pick up grid data.
 void FSData::downloadAgents()
 {
+    if (mBaseURL.empty())
+    {
+        mAgentsDone = true; // Avoid +15s llstartup STATE_AGENT_WAIT delay
+        return;
+    }
 #ifdef OPENSIM
     std::string filename_prefix = LLGridManager::getInstance()->getGridId();
 #else
@@ -464,7 +479,7 @@ void FSData::processData(const LLSD& fs_data)
 
     // FSUseLegacyClienttags: 0=Off, 1=Local Clienttags, 2=Download Clienttags
     static LLCachedControl<U32> use_legacy_tags(gSavedSettings, "FSUseLegacyClienttags");
-    if (use_legacy_tags > 1)
+    if (use_legacy_tags > 1 && !LEGACY_CLIENT_LIST_URL.empty())
     {
         time_t last_modified = 0;
         llstat stat_data;
@@ -1015,7 +1030,7 @@ LLSD FSData::getSystemInfo()
     LLSD info = LLAppViewer::instance()->getViewerInfo();
 
     std::string sysinfo1("\n");
-    sysinfo1 += llformat("%s %s (%d) %s %s (%s %dbit / %s) %s\n\n", LLAppViewer::instance()->getSecondLifeTitle().c_str(),
+    sysinfo1 += llformat("%s %s (%llu) %s %s (%s %dbit / %s) %s\n\n", LLAppViewer::instance()->getSecondLifeTitle().c_str(),
                                                                     LLVersionInfo::getInstance()->getShortVersion().c_str(),
                                                                     LLVersionInfo::getInstance()->getBuild(),
                                                                     info["BUILD_DATE"].asString().c_str(), info["BUILD_TIME"].asString().c_str(),

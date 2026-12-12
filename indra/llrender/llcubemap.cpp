@@ -72,6 +72,7 @@ void LLCubeMap::initGL()
         // Not initialized, do stuff.
         if (mImages[0].isNull())
         {
+            mFiredodoRawSkyKnown=mFiredodoRawSkyUploaded=false;
             U32 texname = 0;
 
             LLImageGL::generateTextures(1, &texname);
@@ -107,6 +108,7 @@ void LLCubeMap::initGL()
 
 void LLCubeMap::initRawData(const std::vector<LLPointer<LLImageRaw> >& rawimages)
 {
+    mFiredodoRawSkyKnown=mFiredodoRawSkyUploaded=false;
     bool flip_x[6] =    { false, true,  false, false, true,  false };
     bool flip_y[6] =    { true,  true,  true,  false, true,  true  };
     bool transpose[6] = { false, false, false, false, true,  true  };
@@ -152,14 +154,20 @@ void LLCubeMap::initRawData(const std::vector<LLPointer<LLImageRaw> >& rawimages
             }
         }
     }
+    mFiredodoRawSkyKnown=true;
 }
 
 void LLCubeMap::initGLData()
 {
     LL_PROFILE_ZONE_SCOPED;
+    mFiredodoRawSkyUploaded=false;
+    bool complete=mFiredodoRawSkyKnown;
     for (int i = 0; i < 6; i++)
     {
-        mImages[i]->setSubImage(mRawImages[i], 0, 0, RESOLUTION, RESOLUTION);
+        complete=mImages[i]->setSubImage(mRawImages[i], 0, 0, RESOLUTION, RESOLUTION) && complete;
+    }
+    if(complete && mFiredodoRawSkyRevision!=U64(-1)) {
+        ++mFiredodoRawSkyRevision;mFiredodoRawSkyUploaded=true;
     }
 }
 
@@ -175,6 +183,7 @@ void LLCubeMap::init(const std::vector<LLPointer<LLImageRaw> >& rawimages)
 
 void LLCubeMap::initReflectionMap(U32 resolution, U32 components)
 {
+    mFiredodoRawSkyKnown=mFiredodoRawSkyUploaded=false;
     U32 texname = 0;
 
     LLImageGL::generateTextures(1, &texname);
@@ -188,6 +197,7 @@ void LLCubeMap::initReflectionMap(U32 resolution, U32 components)
 
 void LLCubeMap::initEnvironmentMap(const std::vector<LLPointer<LLImageRaw> >& rawimages)
 {
+    mFiredodoRawSkyKnown=mFiredodoRawSkyUploaded=false;
     llassert(rawimages.size() == 6);
 
     U32 texname = 0;
@@ -220,14 +230,21 @@ void LLCubeMap::initEnvironmentMap(const std::vector<LLPointer<LLImageRaw> >& ra
     enableTexture(0);
     bind();
     mImages[0]->setFilteringOption(LLTexUnit::TFO_ANISOTROPIC);
-    glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
-    glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
+#if !LL_WINDOWS
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    if (!firedodoIsNativeD3D12ZeroGlModeActive() && texname < 0x10000000u)
+    {
+        glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+        glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
+    }
+#endif
     gGL.getTexUnit(0)->disable();
     disable();
 }
 
 void LLCubeMap::generateMipMaps()
 {
+    mFiredodoRawSkyUploaded=false;
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
 
     mImages[0]->setUseMipMaps(true);
@@ -235,10 +252,14 @@ void LLCubeMap::generateMipMaps()
     enableTexture(0);
     bind();
     mImages[0]->setFilteringOption(LLTexUnit::TFO_BILINEAR);
+#if !LL_WINDOWS
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    if (!firedodoIsNativeD3D12ZeroGlModeActive() && static_cast<U32>(getGLName()) < 0x10000000u)
     {
         LL_PROFILE_ZONE_NAMED_CATEGORY_TEXTURE("cmgmm - glGenerateMipmap");
         glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
     }
+#endif
     gGL.getTexUnit(0)->disable();
     disable();
 }
@@ -246,6 +267,27 @@ void LLCubeMap::generateMipMaps()
 GLuint LLCubeMap::getGLName()
 {
     return mImages[0]->getTexName();
+}
+
+bool LLCubeMap::firedodoRawSkyFaces(std::array<LLPointer<LLImageRaw>,6>& faces,
+    U32& texture,U64& revision) const
+{
+    faces={};texture=0;revision=0;
+    if(!mFiredodoRawSkyKnown || !mFiredodoRawSkyUploaded || !mFiredodoRawSkyRevision || mIssRGB)
+        return false;
+    U32 name=0;
+    for(unsigned face=0;face<6;++face) {
+        if(mImages[face].isNull() || mRawImages[face].isNull() ||
+           mRawImages[face]->getWidth()!=RESOLUTION || mRawImages[face]->getHeight()!=RESOLUTION ||
+           mRawImages[face]->getComponents()!=4 || !mRawImages[face]->getData())return false;
+        const auto current=mImages[face]->getTexName();
+        if(!current || (face && current!=name))return false;
+        name=current;
+    }
+    // LLCubeMap stores negative then positive faces; consumers use GL order.
+    constexpr unsigned canonical[6]={1,0,3,2,5,4};
+    for(unsigned face=0;face<6;++face)faces[face]=mRawImages[canonical[face]];
+    texture=name;revision=mFiredodoRawSkyRevision;return true;
 }
 
 void LLCubeMap::bind()
@@ -336,6 +378,7 @@ void LLCubeMap::restoreMatrix()
 
 void LLCubeMap::destroyGL()
 {
+    mFiredodoRawSkyKnown=mFiredodoRawSkyUploaded=false;
     for (S32 i = 0; i < 6; i++)
     {
         mImages[i] = NULL;

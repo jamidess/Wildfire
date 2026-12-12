@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Wildfire Viewer</title>
+  <style>
+    :root {
+      --accent: #ff8c38;
+      --accent-soft: #ffc278;
+      --text: #f3f5fa;
+      --muted: #b6c0d2;
+      --glass: rgba(11, 13, 20, 0.68);
+      --glass-border: rgba(255, 166, 86, 0.24);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif;
+      color: var(--text);
+      background: #0b0d14;
+    }
+    .scene {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      background-image:
+        linear-gradient(90deg, rgba(8, 10, 16, 0.80) 0%, rgba(8, 10, 16, 0.44) 44%, rgba(8, 10, 16, 0.08) 76%, rgba(8, 10, 16, 0.22) 100%),
+        linear-gradient(180deg, rgba(8, 10, 16, 0.28) 0%, rgba(8, 10, 16, 0.02) 38%, rgba(8, 10, 16, 0.16) 72%, rgba(8, 10, 16, 0.74) 100%),
+        url("hero.jpg");
+      background-size: cover;
+      background-position: center 48%;
+      background-repeat: no-repeat;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 32px 42px 26px;
+    }
+    .top-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .brand-row {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    .brand-logo {
+      width: 48px;
+      height: 48px;
+      object-fit: contain;
+      filter: drop-shadow(0 4px 16px rgba(255, 122, 36, 0.45));
+    }
+    .brand-title {
+      font-size: 28px;
+      font-weight: 700;
+      letter-spacing: 0.8px;
+      line-height: 1.05;
+      text-shadow: 0 2px 18px rgba(0, 0, 0, 0.65);
+    }
+    .brand-sub {
+      font-size: 12.5px;
+      color: var(--muted);
+      margin-top: 3px;
+      letter-spacing: 0.25px;
+      text-shadow: 0 1px 10px rgba(0, 0, 0, 0.75);
+    }
+    .channel-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 14px;
+      border-radius: 999px;
+      background: rgba(12, 14, 22, 0.66);
+      border: 1px solid var(--glass-border);
+      color: var(--accent-soft);
+      font-size: 12px;
+      font-weight: 600;
+      backdrop-filter: blur(10px);
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 10px var(--accent);
+    }
+    .left-callout {
+      max-width: 430px;
+      margin: auto 0;
+      padding: 24px 26px;
+      border-radius: 16px;
+      background: var(--glass);
+      border: 1px solid var(--glass-border);
+      box-shadow: 0 20px 56px rgba(0, 0, 0, 0.48);
+      backdrop-filter: blur(10px);
+    }
+    .eyebrow {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 1.4px;
+      text-transform: uppercase;
+      color: var(--accent-soft);
+      margin-bottom: 8px;
+    }
+    .left-callout h2 {
+      font-size: 22px;
+      font-weight: 650;
+      line-height: 1.25;
+      margin-bottom: 10px;
+    }
+    .left-callout p {
+      font-size: 13px;
+      line-height: 1.55;
+      color: var(--muted);
+      margin-bottom: 16px;
+    }
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .chip {
+      font-size: 11.5px;
+      color: var(--text);
+      padding: 5px 10px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.10);
+    }
+    .bottom-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      padding: 10px 16px;
+      border-radius: 12px;
+      background: rgba(10, 12, 18, 0.62);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      backdrop-filter: blur(10px);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .meta span {
+      margin-right: 18px;
+    }
+    .meta strong {
+      color: var(--text);
+      font-weight: 600;
+    }
+    .links a {
+      color: var(--accent-soft);
+      text-decoration: none;
+      margin-left: 16px;
+      font-weight: 500;
+    }
+    .links a:hover {
+      text-decoration: underline;
+    }
+    @media (max-width: 720px) {
+      .scene { padding: 20px; }
+      .left-callout { max-width: 100%; padding: 18px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="scene">
+    <header class="top-bar">
+      <div class="brand-row">
+        <img class="brand-logo" src="logo.png" alt="Wildfire" />
+        <div>
+          <div class="brand-title">Wildfire</div>
+          <div class="brand-sub">Native Direct3D 12 Viewer for Second Life &amp; OpenSim</div>
+        </div>
+      </div>
+      <div class="channel-pill"><span class="dot"></span><span id="channel-label">Wildfire Viewer</span></div>
+    </header>
+
+    <main class="left-callout">
+      <div class="eyebrow">Direct3D 12 Architecture</div>
+      <h2>Built for fluid virtual worlds</h2>
+      <p>
+        Native zero-OpenGL Direct3D 12 rendering with bindless textures, persistent BCn disk caching,
+        animated crowd proxies, and isolated Wildfire profile storage.
+      </p>
+      <div class="chips">
+        <span class="chip">Native D3D12</span>
+        <span class="chip">Isolated Profile</span>
+        <span class="chip">Local Start Screen</span>
+      </div>
+    </main>
+
+    <footer class="bottom-bar">
+      <div class="meta">
+        <span>Version: <strong id="version-label">Local Build</strong></span>
+        <span>Grid: <strong id="grid-label">Second Life</strong></span>
+      </div>
+      <div class="links">
+        <a href="https://status.secondlifegrid.net/" target="_blank" rel="noopener">SL Grid Status</a>
+        <a href="https://github.com/jamidess/Wildfire/issues" target="_blank" rel="noopener">Report Issue</a>
+      </div>
+    </footer>
+  </div>
+  <script>
+    (function () {
+      try {
+        var q = new URLSearchParams(window.location.search);
+        var ch = q.get("channel");
+        var ver = q.get("version");
+        var grid = q.get("grid");
+        if (ch) document.getElementById("channel-label").textContent = ch;
+        if (ver) document.getElementById("version-label").textContent = ver;
+        if (grid) document.getElementById("grid-label").textContent = grid;
+      } catch (e) {}
+    })();
+  </script>
+</body>
+</html>

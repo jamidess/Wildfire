@@ -26,6 +26,11 @@
 
 #include "llviewerprecompiledheaders.h"
 
+#include <chrono>
+#include <cstdlib>
+#include <string_view>
+#include <system_error>
+
 #include "lltexturecache.h"
 
 #include "llapr.h"
@@ -34,6 +39,9 @@
 #include "llimagej2c.h" // for version control
 #include "lllfsthread.h"
 #include "llviewercontrol.h"
+#if LL_WINDOWS
+#include "llwin32headers.h"
+#endif
 
 // Included to allow LLTextureCache::purgeTextures() to pause watchdog timeout
 #include "llappviewer.h"
@@ -56,6 +64,30 @@ const S32 TEXTURE_FAST_CACHE_DATA_SIZE = 16 * 16 * 4;
 const S32 TEXTURE_FAST_CACHE_ENTRY_SIZE = TEXTURE_FAST_CACHE_DATA_SIZE + TEXTURE_FAST_CACHE_ENTRY_OVERHEAD;
 const F32 TEXTURE_LAZY_PURGE_TIME_LIMIT = .004f; // 4ms. Would be better to autoadjust, but there is a major cache rework in progress.
 const F32 TEXTURE_PRUNING_MAX_TIME = 15.f;
+
+namespace
+{
+    constexpr U64 timingStageBits = 8;
+    constexpr U64 timingStageMask = (1ull << timingStageBits) - 1;
+
+    U64 cacheTimingNowUs()
+    {
+        using namespace std::chrono;
+        return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+    }
+
+#if LL_WINDOWS
+    constexpr U64 cacheBodyOpenTimeoutUs = 5'000'000;
+    constexpr U64 cacheBodyOpenRetryUs = 250'000;
+    constexpr U64 cacheBodyOpenNotFoundLogIntervalUs = 10'000'000;
+
+    bool cacheBodyOpenWatchdogEnabled()
+    {
+        const char* value = std::getenv("FIREDODO_D3D12_CACHE_OPEN_TIMEOUT");
+        return value && std::string_view(value) == "1";
+    }
+#endif
+}
 
 class LLTextureCacheWorker : public LLWorkerClass
 {
@@ -139,8 +171,10 @@ private:
     virtual void startWork(S32 param); // called from addWork() (MAIN THREAD)
     virtual void finishWork(S32 param, bool completed); // called from finishRequest() (WORK THREAD)
     virtual void endWork(S32 param, bool aborted); // called from doWork() (MAIN THREAD)
+    U64 mTimingQueuedAtUs = 0;
 
 protected:
+    using TimingStage = LLTextureCache::TimingStage;
     LLTextureCache* mCache;
     LLUUID  mID;
 
@@ -180,6 +214,7 @@ private:
 bool LLTextureCacheLocalFileWorker::doRead()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
+    mCache->setTimingStage(TimingStage::LocalFile);
     S32 local_size = LLAPRFile::size(mFileName, mCache->getLocalAPRFilePool());
 
     if (local_size > 0 && mFileName.size() > 4)
@@ -272,6 +307,10 @@ private:
 //virtual
 void LLTextureCacheWorker::startWork(S32 param)
 {
+    if (LLTextureCache::d3d12FetchCensusEnabled())
+    {
+        mTimingQueuedAtUs = cacheTimingNowUs();
+    }
 }
 
 // This is where a texture is read from the cache system (header and body)
@@ -400,6 +439,7 @@ bool LLTextureCacheRemoteWorker::doRead()
     // Third state / stage : read data from the header cache (texture.entries) file
     if (!done && (mState == HEADER))
     {
+        mCache->setTimingStage(TimingStage::HeaderData);
         llassert_always(idx >= 0);  // we need an entry here or reading the header makes no sense
         llassert_always(mOffset < TEXTURE_CACHE_ENTRY_SIZE);
         S32 offset = idx * TEXTURE_CACHE_ENTRY_SIZE + mOffset;
@@ -445,52 +485,61 @@ bool LLTextureCacheRemoteWorker::doRead()
     // Fourth state / stage : read the rest of the data from the UUID based cached file
     if (!done && (mState == BODY))
     {
+        mCache->setTimingStage(TimingStage::BodyPrepare);
         std::string filename = mCache->getTextureFileName(mID);
-        S32 filesize = LLAPRFile::size(filename, mCache->getLocalAPRFilePool());
-
-        if (filesize && (filesize + TEXTURE_CACHE_ENTRY_SIZE) > mOffset)
+        mCache->setTimingStage(TimingStage::BodyOpen);
+        LLAPRFile bodyFile;
+        mCache->openRemoteBody(bodyFile, filename);
+        apr_off_t filesize = 0;
+        if (apr_file_t* bodyHandle = bodyFile.getFileHandle())
         {
-            S32 max_datasize = TEXTURE_CACHE_ENTRY_SIZE + filesize - mOffset;
-            mDataSize = llmin(max_datasize, mDataSize);
+            apr_finfo_t bodyInfo{};
+            mCache->setTimingStage(TimingStage::BodyHandleSize);
+            if (apr_file_info_get(&bodyInfo, APR_FINFO_SIZE, bodyHandle) == APR_SUCCESS)
+            {
+                filesize = bodyInfo.size;
+            }
+        }
+        mCache->setTimingStage(TimingStage::BodyPrepare);
 
-            S32 data_offset, file_size, file_offset;
+        // Split the requested range between the cached header prefix and the body file.
+        const S32 data_offset = llmax(TEXTURE_CACHE_ENTRY_SIZE - mOffset, 0);
+        const S32 file_offset = llmax(mOffset - TEXTURE_CACHE_ENTRY_SIZE, 0);
+        if (filesize > file_offset)
+        {
+            // Clamp to the requested range before narrowing the on-disk size.
+            const S32 file_size = static_cast<S32>(llmin<apr_off_t>(filesize - file_offset, mDataSize - data_offset));
+            mDataSize = data_offset + file_size;
 
             // Reserve the whole data buffer first
+            mCache->setTimingStage(TimingStage::BodyAllocate);
             U8* data = (U8*)ll_aligned_malloc_16(mDataSize);
+            mCache->setTimingStage(TimingStage::BodyPrepare);
             if (data)
             {
-                // Set the data file pointers taking the read offset into account. 2 cases:
-                if (mOffset < TEXTURE_CACHE_ENTRY_SIZE)
+                if (data_offset > 0)
                 {
                     // Offset within the header record. That means we read something from the header cache.
                     // Note: most common case is (mOffset = 0), so this is the "normal" code path.
-                    data_offset = TEXTURE_CACHE_ENTRY_SIZE - mOffset;   // i.e. TEXTURE_CACHE_ENTRY_SIZE if mOffset nul (common case)
-                    file_offset = 0;
-                    file_size = mDataSize - data_offset;
                     // Copy the raw data we've been holding from the header cache into the new sized buffer
                     llassert_always(mReadData);
                     memcpy(data, mReadData, data_offset);
                     ll_aligned_free_16(mReadData);
                     mReadData = NULL;
                 }
-                else
-                {
-                    // Offset bigger than the header record. That means we haven't read anything yet.
-                    data_offset = 0;
-                    file_offset = mOffset - TEXTURE_CACHE_ENTRY_SIZE;
-                    file_size = mDataSize;
-                    // No data from header cache to copy in that case, we skipped it all
-                }
 
                 // Now use that buffer as the object read buffer
                 llassert_always(mReadData == NULL);
                 mReadData = data;
 
-                // Read the data at last
-                S32 bytes_read = LLAPRFile::readEx(filename,
-                                                 mReadData + data_offset,
-                                                 file_offset, file_size,
-                                                 mCache->getLocalAPRFilePool());
+                // Read the data through the same handle used to query the size.
+                mCache->setTimingStage(TimingStage::BodyRead);
+                S32 bytes_read = 0;
+                if (file_offset == 0 || bodyFile.seek(APR_SET, file_offset) >= 0)
+                {
+                    bytes_read = bodyFile.read(mReadData + data_offset, file_size);
+                }
+                bodyFile.close();
                 if (bytes_read != file_size)
                 {
                     LL_WARNS() << "LLTextureCacheWorker: "  << mID
@@ -515,7 +564,7 @@ bool LLTextureCacheRemoteWorker::doRead()
         else
         {
             // No body, we're done.
-            mDataSize = llmax(TEXTURE_CACHE_ENTRY_SIZE - mOffset, 0);
+            mDataSize = data_offset;
             LL_DEBUGS() << "No body file for: " << filename << LL_ENDL;
         }
         // Nothing else to do at that point...
@@ -575,6 +624,7 @@ bool LLTextureCacheRemoteWorker::doWrite()
                 // mRawImage is not entirely safe here since it is a pointer to one owned by cache worker,
                 // it could have been retrieved via getRequestFinished() and then modified.
                 // If writeToFastCache crashes, something is wrong around fetch worker.
+                mCache->setTimingStage(TimingStage::FastCacheWrite);
                 if(!mCache->writeToFastCache(mID, idx, mRawImage, mRawDiscardLevel))
                 {
                     LL_WARNS() << "writeToFastCache failed" << LL_ENDL;
@@ -617,6 +667,7 @@ bool LLTextureCacheRemoteWorker::doWrite()
     // Third stage / state : write the header record in the header file (texture.cache)
     if (!done && (mState == HEADER))
     {
+        mCache->setTimingStage(TimingStage::HeaderDataWrite);
         if (idx < 0) // we need an entry here or storing the header makes no sense
         {
             LL_WARNS() << "index check failed" << LL_ENDL;
@@ -669,6 +720,7 @@ bool LLTextureCacheRemoteWorker::doWrite()
     // Fourth stage / state : write the body file, i.e. the rest of the texture in a "UUID" file name
     if (!done && (mState == BODY))
     {
+        mCache->setTimingStage(TimingStage::BodyWrite);
         if (mDataSize <= TEXTURE_CACHE_ENTRY_SIZE) // wouldn't make sense to be here otherwise...
         {
             LL_WARNS() << "mDataSize check failed" << LL_ENDL;
@@ -711,19 +763,27 @@ bool LLTextureCacheRemoteWorker::doWrite()
 bool LLTextureCacheWorker::doWork(S32 param)
 {
     LL_PROFILE_ZONE_SCOPED;
+    if (mTimingQueuedAtUs != 0)
+    {
+        mCache->recordTimingStart(mTimingQueuedAtUs);
+        mTimingQueuedAtUs = 0;
+    }
     bool res = false;
     if (param == 0) // read
     {
+        mCache->setTimingStage(TimingStage::Read);
         res = doRead();
     }
     else if (param == 1) // write
     {
+        mCache->setTimingStage(TimingStage::Write);
         res = doWrite();
     }
     else
     {
         llassert_always(0);
     }
+    mCache->setTimingStage(res ? TimingStage::FinishPending : TimingStage::Idle);
     return res;
 }
 
@@ -731,6 +791,7 @@ bool LLTextureCacheWorker::doWork(S32 param)
 void LLTextureCacheWorker::finishWork(S32 param, bool completed)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
+    mCache->setTimingStage(TimingStage::FinishResponder);
     if (mResponder.notNull())
     {
         bool success = (completed && mDataSize > 0);
@@ -759,6 +820,11 @@ void LLTextureCacheWorker::finishWork(S32 param, bool completed)
             mDataSize = 0;
         }
         mCache->addCompleted(mResponder, success);
+    }
+    mCache->setTimingStage(TimingStage::Idle);
+    if (LLTextureCache::d3d12FetchCensusEnabled())
+    {
+        mCache->mTimingFinished.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -789,8 +855,203 @@ void LLTextureCacheWorker::endWork(S32 param, bool aborted)
 
 //////////////////////////////////////////////////////////////////////////////
 
+bool LLTextureCache::d3d12FetchCensusEnabled()
+{
+    static const bool enabled = []
+    {
+        const char* value = std::getenv("FIREDODO_D3D12_FETCH_CENSUS");
+        return value && std::string_view(value) == "1";
+    }();
+    return enabled;
+}
+
+void LLTextureCache::recordTimingStart(U64 queuedAtUs)
+{
+    const U64 waitedUs = cacheTimingNowUs() - queuedAtUs;
+    if (waitedUs > mTimingLongestQueueUs.load(std::memory_order_relaxed))
+    {
+        mTimingLongestQueueUs.store(waitedUs, std::memory_order_relaxed);
+    }
+    mTimingStarted.fetch_add(1, std::memory_order_relaxed);
+}
+
+void LLTextureCache::setTimingStage(TimingStage stage)
+{
+    if (!d3d12FetchCensusEnabled())
+    {
+        return;
+    }
+
+    const U64 nowUs = cacheTimingNowUs();
+    const U64 stamp = stage == TimingStage::Idle ? 0 : (nowUs << timingStageBits) | static_cast<U64>(stage);
+    const U64 previous = mTimingStage.exchange(stamp, std::memory_order_relaxed);
+    if (previous != 0)
+    {
+        const U64 elapsedUs = nowUs - (previous >> timingStageBits);
+        if (elapsedUs > (mTimingSlowestStage.load(std::memory_order_relaxed) >> timingStageBits))
+        {
+            mTimingSlowestStage.store((elapsedUs << timingStageBits) | (previous & timingStageMask),
+                                      std::memory_order_relaxed);
+        }
+    }
+}
+
+void LLTextureCache::logD3D12CacheTiming() const
+{
+    static constexpr const char* stageNames[] = {
+        "idle", "read", "write", "localFile", "headerLock", "headerEntry", "headerRefresh",
+        "headerData", "bodyPrepare", "bodyOpen", "bodyHandleSize", "bodyAllocate", "bodyRead",
+        "fastCacheWrite", "headerDataWrite", "bodyWrite", "finishPending",
+        "finishResponder", "completionLock", "completionPublish"
+    };
+    static_assert(std::size(stageNames) == static_cast<size_t>(TimingStage::Count));
+    const U64 active = mTimingStage.load(std::memory_order_relaxed);
+    const U64 activeUs = active == 0 ? 0 : cacheTimingNowUs() - (active >> timingStageBits);
+    const U64 slowest = mTimingSlowestStage.load(std::memory_order_relaxed);
+    LL_INFOS("Firedodo") << "D3D12TextureCacheTiming startedTotal=" << mTimingStarted.load(std::memory_order_relaxed)
+        << " finishedTotal=" << mTimingFinished.load(std::memory_order_relaxed)
+        << " longestQueueMs=" << mTimingLongestQueueUs.load(std::memory_order_relaxed) / 1000.0
+        << " activeStage=" << stageNames[active & timingStageMask] << " activeMs=" << activeUs / 1000.0
+        << " slowestStage=" << stageNames[slowest & timingStageMask]
+        << " slowestStageMs=" << (slowest >> timingStageBits) / 1000.0 << LL_ENDL;
+}
+
+void LLTextureCache::openRemoteBody(LLAPRFile& bodyFile, const std::string& filename)
+{
+#if LL_WINDOWS
+    if (mBodyOpenWatchdogEnabled)
+    {
+        struct BodyOpenRegistration
+        {
+            BodyOpenRegistration(LLTextureCache& cache, U32& notFoundRetries)
+                : mCache(cache), mNotFoundRetries(notFoundRetries)
+            {
+                const std::lock_guard lock(mCache.mBodyOpenMutex);
+                mCache.mBodyOpenThreadId = GetCurrentThreadId();
+                mCache.mBodyOpenNotFoundRetries = 0;
+                mCache.mBodyOpenNextNotFoundLogUs = 0;
+                mCache.mBodyOpenDeadlineUs.store(cacheTimingNowUs() + cacheBodyOpenTimeoutUs, std::memory_order_relaxed);
+            }
+
+            ~BodyOpenRegistration()
+            {
+                // Retire the open before the worker can issue a size query or any other I/O.
+                const std::lock_guard lock(mCache.mBodyOpenMutex);
+                mCache.mBodyOpenDeadlineUs.store(0, std::memory_order_relaxed);
+                mCache.mBodyOpenThreadId = 0;
+                mNotFoundRetries = mCache.mBodyOpenNotFoundRetries;
+            }
+
+            LLTextureCache& mCache;
+            U32& mNotFoundRetries;
+        };
+
+        apr_status_t status;
+        U64 openUs;
+        U32 notFoundRetries = 0;
+        LLAPRFile::OpenTiming timing;
+        {
+            const BodyOpenRegistration registration(*this, notFoundRetries);
+            const U64 started = cacheTimingNowUs();
+            status = bodyFile.open(filename, APR_READ | APR_BINARY, getLocalAPRFilePool(), nullptr, &timing);
+            openUs = cacheTimingNowUs() - started;
+        }
+        if (openUs >= 1'000'000 || notFoundRetries != 0)
+        {
+            LL_INFOS("Firedodo") << "D3D12TextureCacheBodyOpenWatchdog event=openReturn aprStatus=" << status
+                << " aprMs=" << openUs / 1000.0 << " poolMs=" << timing.poolUs / 1000.0
+                << " fileOpenMs=" << timing.fileOpenUs / 1000.0 << " notFoundRetries=" << notFoundRetries << LL_ENDL;
+        }
+        if (status == APR_FROM_OS_ERROR(ERROR_OPERATION_ABORTED))
+        {
+            LL_INFOS("Firedodo") << "D3D12TextureCacheBodyOpenWatchdog event=openCancelled" << LL_ENDL;
+        }
+        return;
+    }
+#endif
+    bodyFile.open(filename, APR_READ | APR_BINARY, getLocalAPRFilePool());
+}
+
+#if LL_WINDOWS
+void LLTextureCache::pollRemoteBodyOpen()
+{
+    const U64 deadline = mBodyOpenDeadlineUs.load(std::memory_order_relaxed);
+    if (deadline == 0 || cacheTimingNowUs() < deadline)
+    {
+        return;
+    }
+
+    DWORD error = ERROR_SUCCESS;
+    U64 apiUs;
+    U32 notFoundToLog = 0;
+    bool openedThread;
+    {
+        // Keep the same open registered until CancelSynchronousIo returns.
+        const std::unique_lock lock(mBodyOpenMutex, std::try_to_lock);
+        if (!lock.owns_lock() || mBodyOpenDeadlineUs.load(std::memory_order_relaxed) != deadline ||
+            mBodyOpenThreadId == GetCurrentThreadId())
+        {
+            return;
+        }
+
+        const U64 started = cacheTimingNowUs();
+        HANDLE thread = OpenThread(THREAD_TERMINATE, FALSE, mBodyOpenThreadId);
+        openedThread = thread != nullptr;
+        if (thread)
+        {
+            if (!CancelSynchronousIo(thread)) error = GetLastError();
+            CloseHandle(thread);
+        }
+        else
+        {
+            error = GetLastError();
+        }
+        const U64 now = cacheTimingNowUs();
+        apiUs = now - started;
+
+        // A worker can be scheduled out between registration and the first kernel request.
+        mBodyOpenDeadlineUs.store(error == ERROR_NOT_FOUND ? now + cacheBodyOpenRetryUs : 0,
+                                  std::memory_order_relaxed);
+        if (error == ERROR_NOT_FOUND)
+        {
+            ++mBodyOpenNotFoundRetries;
+            if (now >= mBodyOpenNextNotFoundLogUs)
+            {
+                notFoundToLog = mBodyOpenNotFoundRetries;
+                mBodyOpenNextNotFoundLogUs = now + cacheBodyOpenNotFoundLogIntervalUs;
+            }
+        }
+    }
+    if (notFoundToLog != 0)
+    {
+        LL_INFOS("Firedodo") << "D3D12TextureCacheBodyOpenWatchdog event=cancelNotFound retryCount=" << notFoundToLog
+            << " source=" << (openedThread ? "cancel" : "openThread") << " apiMs=" << apiUs / 1000.0 << LL_ENDL;
+    }
+    else if (error != ERROR_NOT_FOUND)
+    {
+        LL_INFOS("Firedodo") << "D3D12TextureCacheBodyOpenWatchdog event=cancelRequest status=" << error
+            << " apiMs=" << apiUs / 1000.0 << LL_ENDL;
+    }
+}
+
+void LLTextureCache::runRemoteBodyOpenWatchdog()
+{
+    using namespace std::chrono_literals;
+    std::unique_lock lock(mBodyOpenMutex);
+    while (!mBodyOpenWatchdogWake.wait_for(lock, 100ms, [this] { return mBodyOpenWatchdogStopping; }))
+    {
+        lock.unlock();
+        pollRemoteBodyOpen();
+        lock.lock();
+    }
+}
+#endif
+
 LLTextureCache::LLTextureCache(bool threaded)
     : LLWorkerThread("TextureCache", threaded),
+#if LL_WINDOWS
+      mBodyOpenWatchdogEnabled(threaded && cacheBodyOpenWatchdogEnabled()),
+#endif
       mWorkersMutex(),
       mHeaderMutex(),
       mListMutex(),
@@ -804,10 +1065,41 @@ LLTextureCache::LLTextureCache(bool threaded)
       mFastCachePadBuffer(NULL)
 {
     mHeaderAPRFilePoolp = new LLVolatileAPRPool(); // is_local = true, because this pool is for headers, headers are under own mutex
+#if LL_WINDOWS
+    if (mBodyOpenWatchdogEnabled)
+    {
+        try
+        {
+            mBodyOpenWatchdogThread = std::thread([this] { runRemoteBodyOpenWatchdog(); });
+        }
+        catch (const std::system_error& error)
+        {
+            mBodyOpenWatchdogEnabled = false;
+            LL_WARNS("Firedodo") << "D3D12TextureCacheBodyOpenWatchdog event=startFailed error="
+                << error.code().value() << LL_ENDL;
+        }
+        if (mBodyOpenWatchdogEnabled)
+        {
+            LL_INFOS("Firedodo") << "D3D12TextureCacheBodyOpenWatchdog event=enabled deadlineMs="
+                << (cacheBodyOpenTimeoutUs / 1000) << LL_ENDL;
+        }
+    }
+#endif
 }
 
 LLTextureCache::~LLTextureCache()
 {
+#if LL_WINDOWS
+    if (mBodyOpenWatchdogThread.joinable())
+    {
+        {
+            const std::lock_guard lock(mBodyOpenMutex);
+            mBodyOpenWatchdogStopping = true;
+        }
+        mBodyOpenWatchdogWake.notify_one();
+        mBodyOpenWatchdogThread.join();
+    }
+#endif
     clearDeleteList() ;
     writeUpdatedEntries() ;
     delete mFastCachep;
@@ -1299,7 +1591,9 @@ bool LLTextureCache::updateEntry(S32& idx, Entry& entry, S32 new_image_size, S32
     {
         bool purge = false ;
 
+        setTimingStage(TimingStage::HeaderLock);
         lockHeaders() ;
+        setTimingStage(TimingStage::HeaderEntry);
 
         bool update_header = false ;
         if(entry.mImageSize < 0) //is a brand-new entry
@@ -1926,7 +2220,9 @@ LLTextureCacheWorker* LLTextureCache::getWriter(handle_t handle)
 S32 LLTextureCache::getHeaderCacheEntry(const LLUUID& id, Entry& entry)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
+    setTimingStage(TimingStage::HeaderLock);
     LLMutexLock lock(&mHeaderMutex);
+    setTimingStage(TimingStage::HeaderEntry);
     S32 idx = openAndReadEntry(id, entry, false);
     if (idx >= 0)
     {
@@ -1939,15 +2235,20 @@ S32 LLTextureCache::getHeaderCacheEntry(const LLUUID& id, Entry& entry)
 S32 LLTextureCache::setHeaderCacheEntry(const LLUUID& id, Entry& entry, S32 imagesize, S32 datasize)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
+    setTimingStage(TimingStage::HeaderLock);
     mHeaderMutex.lock();
+    setTimingStage(TimingStage::HeaderEntry);
     S32 idx = openAndReadEntry(id, entry, true); // read or create
     mHeaderMutex.unlock();
 
     if(idx < 0) // retry once
     {
+        setTimingStage(TimingStage::HeaderRefresh);
         readHeaderCache(); // We couldn't write an entry, so refresh the LRU
 
+        setTimingStage(TimingStage::HeaderLock);
         mHeaderMutex.lock();
+        setTimingStage(TimingStage::HeaderEntry);
         idx = openAndReadEntry(id, entry, true);
         mHeaderMutex.unlock();
     }
@@ -2101,6 +2402,20 @@ LLPointer<LLImageRaw> LLTextureCache::readFromFastCache(const LLUUID& id, S32& d
             return NULL;
         }
 
+        // Fast-cache headers are disk data. Validate dimensions before any
+        // multiplication or shift, including the later discard normalization.
+        // Comparing with a right-shifted maximum also rejects oversized full
+        // images without first reconstructing them in a possibly overflowing int.
+        if (head[0] <= 0 || head[1] <= 0 ||
+            head[2] <= 0 || head[2] > MAX_IMAGE_COMPONENTS ||
+            head[3] < 0 || head[3] > MAX_IMAGE_MIP ||
+            head[0] > (MAX_IMAGE_SIZE >> head[3]) ||
+            head[1] > (MAX_IMAGE_SIZE >> head[3]))
+        {
+            closeFastCache();
+            return NULL;
+        }
+
         S32 image_size = head[0] * head[1] * head[2];
         if(image_size <= 0
            || image_size > TEXTURE_FAST_CACHE_DATA_SIZE
@@ -2112,6 +2427,11 @@ LLPointer<LLImageRaw> LLTextureCache::readFromFastCache(const LLUUID& id, S32& d
         discardlevel = head[3];
 
         data = (U8*)ll_aligned_malloc_16(image_size);
+        if (!data)
+        {
+            closeFastCache();
+            return NULL;
+        }
         if(mFastCachep->read(data, image_size) != image_size)
         {
             ll_aligned_free_16(data);
@@ -2145,7 +2465,10 @@ LLPointer<LLImageRaw> LLTextureCache::readFromFastCache(const LLUUID& id, S32& d
         discardlevel = MAX_DISCARD_LEVEL;
 
         // Scale up the texture and scale the actual data, as we just created it above, it should be fine.
-        raw->scale(w, h, true);
+        if (!raw->scale(w, h, true))
+        {
+            return NULL; // Normal fetch can retry; do not publish a false discard level.
+        }
     }
     // </FS:minerjr>
 
@@ -2311,7 +2634,9 @@ void LLTextureCache::prioritizeWrite(handle_t handle)
 
 void LLTextureCache::addCompleted(Responder* responder, bool success)
 {
+    setTimingStage(TimingStage::CompletionLock);
     LLMutexLock lock(&mListMutex);
+    setTimingStage(TimingStage::CompletionPublish);
     mCompletedList.push_back(std::make_pair(responder,success));
 }
 

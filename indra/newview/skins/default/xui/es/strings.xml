@@ -3,12 +3,8 @@
 	<string name="SECOND_LIFE">
 		[CURRENT_GRID]
 	</string>
-	<string name="APP_NAME">
-		Firestorm
-	</string>
-	<string name="CAPITALIZED_APP_NAME">
-		FIRESTORM
-	</string>
+	<string name="APP_NAME">Firedodo</string>
+	<string name="CAPITALIZED_APP_NAME">FIREDODO</string>
 	<string name="SECOND_LIFE_GRID">
 		Red de Second Life
 	</string>

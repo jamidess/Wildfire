@@ -44,8 +44,34 @@
 #include "llviewerobjectlist.h"
 #include "llface.h"
 #include "llvoavatar.h"
+#if LL_WINDOWS
+#include "firedodo_d3d12_step2a_cache_internal.h"
+#endif
 
 #include "llglheaders.h"
+
+#if LL_WINDOWS
+namespace
+{
+    void notifyJointAttachmentMutation(LLViewerObject* object) noexcept
+    {
+        if (!object)
+        {
+            return;
+        }
+        LLVOAvatar* ownerAv = object->getAvatar();
+        if (!ownerAv)
+        {
+            if (LLViewerObject* rootEdit = object->getRootEdit())
+            {
+                ownerAv = rootEdit->getAvatar();
+            }
+        }
+        const std::uint32_t ownerAvId = ownerAv ? static_cast<std::uint32_t>(ownerAv->getLocalID()) : 0u;
+        firedodo_step2a_cache::noteObjectChildrenMutation(ownerAv, object, true, ownerAvId);
+    }
+}
+#endif
 
 extern LLPipeline gPipeline;
 // <FS:Ansariel> Moved to header file
@@ -214,6 +240,9 @@ bool LLViewerJointAttachment::addObject(LLViewerObject* object)
 //  }
 
     mAttachedObjects.push_back(object);
+#if LL_WINDOWS
+    notifyJointAttachmentMutation(object);
+#endif
     setupDrawable(object);
 
     if (mIsHUDAttachment)
@@ -265,6 +294,9 @@ void LLViewerJointAttachment::removeObject(LLViewerObject *object)
     setAttachmentVisibility(true);
 
     mAttachedObjects.erase(iter);
+#if LL_WINDOWS
+    notifyJointAttachmentMutation(object);
+#endif
     if (object->mDrawable.notNull())
     {
         //if object is active, make it static

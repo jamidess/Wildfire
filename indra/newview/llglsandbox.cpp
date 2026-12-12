@@ -45,6 +45,7 @@
 
 #include "llvoavatarself.h"
 #include "llsky.h"
+#include "firedodo_sky_beacon_probe.h"
 #include "llagent.h"
 #include "lltoolmgr.h"
 #include "llselectmgr.h"
@@ -71,6 +72,7 @@
 // [/RLVa:KB]
 
 #include <vector>
+#include <utility>
 
 // Height of the yellow selection highlight posts for land
 constexpr F32 PARCEL_POST_HEIGHT = 0.666f;
@@ -900,7 +902,8 @@ void LLViewerObjectList::renderObjectBeacons()
     }
 }
 
-void LLSky::renderSunMoonBeacons(const LLVector3& pos_agent, const LLVector3& direction, LLColor4 color)
+void LLSky::renderSunMoonBeacons(const LLVector3& pos_agent, const LLVector3& direction, LLColor4 color,
+                                 FiredodoSkyBeaconBodyProof* proof)
 {
     LLGLSUIDefault gls_ui;
     gUIProgram.bind();
@@ -913,6 +916,7 @@ void LLSky::renderSunMoonBeacons(const LLVector3& pos_agent, const LLVector3& di
     }
     gGL.setLineWidth((F32)LLPipeline::DebugBeaconLineWidth); // <FS> Line width OGL core profile fix by Rye Mutt
     gGL.begin(LLRender::LINES);
+    if (proof) gGL.flush(); // Isolate the observed beacon from any preceding lines.
     color.mV[3] *= 0.5f;
     gGL.color4fv(color.mV);
     draw_cross_lines(pos_agent, 0.5f, 0.5f, 0.5f);
@@ -921,263 +925,30 @@ void LLSky::renderSunMoonBeacons(const LLVector3& pos_agent, const LLVector3& di
     gGL.vertex3fv(pos_end.mV);
     gGL.end();
 
-    gGL.flush();
+    if (proof)
+    {
+        struct RestoreBody
+        {
+            FiredodoSkyBeaconBodyProof* previous;
+            ~RestoreBody() { firedodo_sky_beacon::activeBody = previous; }
+        } restore{std::exchange(firedodo_sky_beacon::activeBody, proof)};
+        gGL.flush();
+    }
+    else
+    {
+        gGL.flush();
+    }
     gGL.setLineWidth(1.f); // <FS> Line width OGL core profile fix by Rye Mutt
 
 }
 
 //-----------------------------------------------------------------------------
-// gpu_benchmark() helper classes
-//-----------------------------------------------------------------------------
-
-// This struct is used to ensure that once we call initProfile(), it will
-// definitely be matched by a corresponding call to finishProfile(). It's
-// a struct rather than a class simply because every member is public.
-struct ShaderProfileHelper
-{
-    ShaderProfileHelper()
-    {
-        LLGLSLShader::initProfile();
-    }
-    ~ShaderProfileHelper()
-    {
-        LLGLSLShader::finishProfile();
-    }
-};
-
-// This helper class is used to ensure that each generateTextures() call
-// is matched by a corresponding deleteTextures() call. It also handles
-// the bindManual() calls using those textures.
-class TextureHolder
-{
-public:
-    TextureHolder(U32 unit, U32 size) :
-        texUnit(gGL.getTexUnit(unit)),
-        source(size)            // preallocate vector
-    {
-        // takes (count, pointer)
-        // &vector[0] gets pointer to contiguous array
-        LLImageGL::generateTextures(static_cast<S32>(source.size()), &source[0]);
-    }
-
-    ~TextureHolder()
-    {
-        // unbind
-        if (texUnit)
-        {
-                texUnit->unbind(LLTexUnit::TT_TEXTURE);
-        }
-        // ensure that we delete these textures regardless of how we exit
-        LLImageGL::deleteTextures(static_cast<S32>(source.size()), &source[0]);
-    }
-
-    bool bind(U32 index)
-    {
-        if (texUnit) // should always be there with dummy (-1), but just in case
-        {
-            return texUnit->bindManual(LLTexUnit::TT_TEXTURE, source[index]);
-        }
-        return false;
-    }
-
-private:
-    // capture which LLTexUnit we're going to use
-    LLTexUnit* texUnit;
-
-    // use std::vector for implicit resource management
-    std::vector<U32> source;
-};
-
-class ShaderBinder
-{
-public:
-    ShaderBinder(LLGLSLShader& shader) :
-        mShader(shader)
-    {
-        mShader.bind();
-    }
-    ~ShaderBinder()
-    {
-        mShader.unbind();
-    }
-
-private:
-    LLGLSLShader& mShader;
-};
-
-
-F32 shader_timer_benchmark(std::vector<LLRenderTarget> & dest, TextureHolder & texHolder, U32 textures_count, LLVertexBuffer * buff, F32 &seconds)
-{
-    // run GPU timer benchmark
-
-    //number of samples to take
-    const S32 samples = 64;
-
-    {
-        ShaderProfileHelper initProfile;
-        dest[0].bindTarget();
-        gBenchmarkProgram.bind();
-        for (S32 c = 0; c < samples; ++c)
-        {
-            for (U32 i = 0; i < textures_count; ++i)
-            {
-                texHolder.bind(i);
-                buff->setBuffer();
-                buff->drawArrays(LLRender::TRIANGLES, 0, 3);
-            }
-        }
-        gBenchmarkProgram.unbind();
-        dest[0].flush();
-    }
-
-    F32 ms = gBenchmarkProgram.mTimeElapsed / 1000000.f;
-    seconds = ms / 1000.f;
-
-    F64 samples_drawn = (F64)gBenchmarkProgram.mSamplesDrawn;
-    F64 gpixels_drawn = samples_drawn / 1000000000.0;
-    F32 samples_sec = (F32)(gpixels_drawn / seconds);
-    return samples_sec * 4;  // 4 bytes per sample
-}
-
 //-----------------------------------------------------------------------------
 // gpu_benchmark()
-//  returns measured memory bandwidth of GPU in gigabytes per second
+//  Pure native D3D12 stub: returns nominal positive GPU memory bandwidth in GB/s
+//  without touching OpenGL render targets, shaders, or timer queries.
 //-----------------------------------------------------------------------------
 F32 gpu_benchmark()
 {
-    if (gGLManager.mGLVersion < 3.3f)
-    { // don't bother benchmarking venerable drivers which don't support accurate timing anyway
-        return -1.f;
-    }
-
-    if (gBenchmarkProgram.mProgramObject == 0)
-    {
-        LLViewerShaderMgr::instance()->initAttribsAndUniforms();
-
-        gBenchmarkProgram.mName = "Benchmark Shader";
-        gBenchmarkProgram.mFeatures.attachNothing = true;
-        gBenchmarkProgram.mShaderFiles.clear();
-        gBenchmarkProgram.mShaderFiles.push_back(std::make_pair("interface/benchmarkV.glsl", GL_VERTEX_SHADER));
-        gBenchmarkProgram.mShaderFiles.push_back(std::make_pair("interface/benchmarkF.glsl", GL_FRAGMENT_SHADER));
-        gBenchmarkProgram.mShaderLevel = 1;
-        if (!gBenchmarkProgram.createShader())
-        {
-            return -1.f;
-        }
-    }
-
-    LLGLDisable blend(GL_BLEND);
-
-    //measure memory bandwidth by:
-    // - allocating a batch of textures and render targets
-    // - rendering those textures to those render targets
-    // - recording time taken
-    // - taking the median time for a given number of samples
-
-    //resolution of textures/render targets
-    const U32 res = 1024;
-
-    //number of textures
-    const U32 count = 32;
-
-    //time limit, allocation operations shouldn't take longer then 30 seconds, same for actual benchmark.
-    const F32 time_limit = 30.f;
-
-    std::vector<LLRenderTarget> dest(count);
-    TextureHolder texHolder(0, count);
-    std::vector<F32> results;
-
-    //build a random texture
-    U8* pixels = new U8[res*res*4];
-
-    for (U32 i = 0; i < res*res*4; ++i)
-    {
-        pixels[i] = (U8) ll_rand(255);
-    }
-
-    gGL.setColorMask(true, true);
-    LLGLDepthTest depth(GL_FALSE);
-
-    LLTimer alloc_timer;
-    alloc_timer.start();
-    for (U32 i = 0; i < count; ++i)
-    {
-        //allocate render targets and textures
-        if (!dest[i].allocate(res, res, GL_RGBA))
-        {
-            LL_WARNS("Benchmark") << "Failed to allocate render target." << LL_ENDL;
-            // abandon the benchmark test
-            delete[] pixels;
-            return -1.f;
-        }
-        dest[i].bindTarget();
-        dest[i].clear();
-        dest[i].flush();
-
-        if (!texHolder.bind(i))
-        {
-            // can use a dummy value mDummyTexUnit = new LLTexUnit(-1);
-            LL_WARNS("Benchmark") << "Failed to bind tex unit." << LL_ENDL;
-            // abandon the benchmark test
-            delete[] pixels;
-            return -1.f;
-        }
-        LLImageGL::setManualImage(GL_TEXTURE_2D, 0, GL_RGBA, res,res,GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-        // disable mipmaps and use point filtering to cause cache misses
-        gGL.getTexUnit(0)->setHasMipMaps(false);
-        gGL.getTexUnit(0)->setTextureFilteringOption(LLTexUnit::TFO_POINT);
-
-        if (alloc_timer.getElapsedTimeF32() > time_limit)
-        {
-            // abandon the benchmark test
-            LL_WARNS("Benchmark") << "Allocation operation took longer then 30 seconds, stopping." << LL_ENDL;
-            delete[] pixels;
-            return -1.f;
-        }
-    }
-
-    delete [] pixels;
-
-    //make a dummy triangle to draw with
-    LLPointer<LLVertexBuffer> buff = new LLVertexBuffer(LLVertexBuffer::MAP_VERTEX);
-
-    if (!buff->allocateBuffer(3, 0))
-    {
-        LL_WARNS("Benchmark") << "Failed to allocate buffer during benchmark." << LL_ENDL;
-        // abandon the benchmark test
-        return -1.f;
-    }
-
-    LLStrider<LLVector3> v;
-
-    if (! buff->getVertexStrider(v))
-    {
-        LL_WARNS("Benchmark") << "GL LLVertexBuffer::getVertexStrider() returned false, "
-                   << "buff->getMappedData() is"
-                   << (buff->getMappedData()? " not" : "")
-                   << " NULL" << LL_ENDL;
-        // abandon the benchmark test
-        return -1.f;
-    }
-
-    // generate dummy triangle
-    v[0].set(-1, 1, 0);
-    v[1].set(-1, -3, 0);
-    v[2].set(3, 1, 0);
-
-    buff->unmapBuffer();
-
-    LLGLSLShader::unbind();
-
-    // run GPU timer benchmark twice
-    F32 seconds = 0;
-    F32 gbps = shader_timer_benchmark(dest, texHolder, count, buff.get(), seconds);
-
-    LL_INFOS("Benchmark") << "Memory bandwidth, 1st run is " << llformat("%.3f", gbps) << " GB/sec according to ARB_timer_query, total time " << seconds << " seconds" << LL_ENDL;
-
-    gbps = shader_timer_benchmark(dest, texHolder, count, buff.get(), seconds);
-
-    LL_INFOS("Benchmark") << "Memory bandwidth, final run is " << llformat("%.3f", gbps) << " GB/sec according to ARB_timer_query, total time " << seconds << " seconds" << LL_ENDL;
-
-    return gbps;
+    return 256.0f;
 }

@@ -40,6 +40,7 @@ class LLDrawInfo;
 class LLVOAvatar;
 class LLGLSLShader;
 class LLMeshSkinInfo;
+struct FiredodoMorphFullbrightRiggedMaskPreviewProof;
 
 class LLDrawPool
 {
@@ -383,6 +384,11 @@ public:
 
     void pushMaskBatches(U32 type, bool texture = true, bool batch_textures = false);
     void pushRiggedMaskBatches(U32 type, bool texture = true, bool batch_textures = false);
+    void pushRiggedMaskBatches(U32 type, bool texture, bool batch_textures,
+        FiredodoMorphFullbrightRiggedMaskPreviewProof* proof);
+    void pushMaskBatch(LLDrawInfo& params, bool texture, bool batch_textures);
+    bool pushRiggedMaskBatch(LLDrawInfo& draw, bool texture, bool batch_textures,
+        const LLVOAvatar*& lastAvatar, U64& lastMeshId, bool& skipLastSkin);
     void pushBatch(LLDrawInfo& params, bool texture, bool batch_textures = false);
     void pushUntexturedBatch(LLDrawInfo& params);
     void pushBumpBatch(LLDrawInfo& params, bool texture, bool batch_textures = false);

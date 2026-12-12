@@ -120,6 +120,7 @@ inline F32 calcPhi(const U32 &i, const F32 &reciprocal_num_stacks)
 
 void LLVOWLSky::resetVertexBuffers()
 {
+    invalidateNativeSkyGeometry();
     mStripsVerts.clear();
     mStarsVerts = nullptr;
     mFsSkyVerts = nullptr;
@@ -129,6 +130,7 @@ void LLVOWLSky::resetVertexBuffers()
 
 void LLVOWLSky::cleanupGL()
 {
+    invalidateNativeSkyGeometry();
     mStripsVerts.clear();
     mStarsVerts = nullptr;
     mFsSkyVerts = nullptr;
@@ -145,6 +147,7 @@ void LLVOWLSky::restoreGL()
 bool LLVOWLSky::updateGeometry(LLDrawable * drawable)
 {
     LL_PROFILE_ZONE_SCOPED;
+    invalidateNativeSkyGeometry();
     LLStrider<LLVector3>    vertices;
     LLStrider<LLVector2>    texCoords;
     LLStrider<U16>          indices;
@@ -206,6 +209,9 @@ bool LLVOWLSky::updateGeometry(LLDrawable * drawable)
         const U32 strips_segments = (total_stacks+stacks_per_seg-1) / stacks_per_seg;
 
         mStripsVerts.resize(strips_segments, NULL);
+        // Aggregate CPU mirror bounds, independent of the legacy GPU allocation.
+        bool mirror_dome = strips_segments <= 64;
+        U64 mirrored_vertices = 0, mirrored_indices = 0;
 
 #if RELEASE_SHOW_DEBUG
         LL_INFOS() << "WL Skydome strips in " << strips_segments << " batches." << LL_ENDL;
@@ -264,11 +270,37 @@ bool LLVOWLSky::updateGeometry(LLDrawable * drawable)
 #endif
 
             // fill it
+            auto source_vertices = vertices;
+            auto source_uvs = texCoords;
+            auto source_indices = indices;
             buildStripsBuffer(begin_stack, end_stack, vertices, texCoords, indices, dome_radius, verts_per_stack, total_stacks);
+
+            mirrored_vertices += num_verts_this_seg;
+            mirrored_indices += num_indices_this_seg;
+            if (mirror_dome && success && allocated && mirrored_vertices <= 262144 && mirrored_indices <= 1048576)
+            {
+                try
+                {
+                    firedodo_native::SkyGeometrySource source;
+                    const auto result = firedodo_native::copySkyDome(source, num_verts_this_seg, num_indices_this_seg,
+                        [&](unsigned v) {
+                            firedodo_native::SkyVertex value;
+                            for (unsigned c = 0; c < 3; ++c) value.position[c] = source_vertices[v].mV[c];
+                            for (unsigned c = 0; c < 2; ++c) value.uv[c] = source_uvs[v].mV[c];
+                            return value;
+                        }, [&](unsigned index) { return source_indices[index]; });
+                    if (result == firedodo_native::SkyGeometryResult::Ready) mNativeDome.push_back(std::move(source));
+                    else mirror_dome = false;
+                }
+                catch (const std::bad_alloc&) { mirror_dome = false; }
+            }
+            else mirror_dome = false;
 
             // and unlock the buffer
             segment->unmapBuffer();
         }
+        mNativeDomeComplete = mirror_dome && mNativeDome.size() == strips_segments;
+        if (!mNativeDomeComplete) mNativeDome.clear();
 
 #if RELEASE_SHOW_DEBUG
         LL_INFOS() << "completed in " << llformat("%.2f", timer.getElapsedTimeF32().value()) << "seconds" << LL_ENDL;
@@ -543,6 +575,9 @@ bool LLVOWLSky::updateStarGeometry(LLDrawable *drawable)
         LL_ERRS() << "Star reference geometry insufficient." << LL_ENDL;
     }
 
+    auto source_vertices = verticesp;
+    auto source_uvs = texcoordsp;
+    auto source_colors = colorsp;
     for (U32 vtx = 0; vtx < getStarsNumVerts(); ++vtx)
     {
         LLVector3 at = mStarVertices[vtx];
@@ -589,6 +624,39 @@ bool LLVOWLSky::updateStarGeometry(LLDrawable *drawable)
 
     }
 
+    try
+    {
+        // Keep drawStars' actual range (4000), not the allocated 6000 vertices.
+        // GL_TRIANGLES ignores its final incomplete primitive: mirror 3999.
+        firedodo_native::copySkyStars(mNativeStars, mStarsVerts->getNumVerts(), getStarsNumVerts()*4,
+            [&](unsigned v) {
+                firedodo_native::SkyVertex value;
+                for (unsigned c = 0; c < 3; ++c) value.position[c] = source_vertices[v].mV[c];
+                for (unsigned c = 0; c < 2; ++c) value.uv[c] = source_uvs[v].mV[c];
+                for (unsigned c = 0; c < 4; ++c) value.color[c] = source_colors[v].mV[c] / 255.f;
+                return value;
+            });
+    }
+    catch (const std::bad_alloc&) { mNativeStars = {}; }
     mStarsVerts->unmapBuffer();
     return true;
+}
+
+void LLVOWLSky::invalidateNativeSkyGeometry()
+{
+    mNativeDome.clear(); mNativeStars = {}; mNativeDomeComplete = false;
+    if (mNativeSkyRevision < std::numeric_limits<U64>::max()) ++mNativeSkyRevision;
+}
+
+void LLVOWLSky::reportNativeSkyGeometry() const
+{
+    U64 vertices = 0, indices = 0;
+    for (const auto& source : mNativeDome) { vertices += source.vertices.size(); indices += source.indices.size(); }
+    LL_INFOS("Firedodo") << "NativeSkySource v1 revision=" << nativeSkyRevision()
+        << " domeComplete=" << mNativeDomeComplete << " segments=" << mNativeDome.size()
+        << " vertices=" << vertices << " indices=" << indices
+        << " starAllocated=" << (mStarsVerts ? mStarsVerts->getNumVerts() : 0)
+        << " starRequested=" << getStarsNumVerts()*4 << " starCompleteVertices=" << mNativeStars.vertices.size()
+        << " starTrailingVertices=" << (getStarsNumVerts()*4)%3
+        << " scope=cpu-buffer-mirror-not-visible-draws nativeSubmission=false" << LL_ENDL;
 }

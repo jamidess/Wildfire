@@ -516,6 +516,16 @@ void LLHUDText::updateVisibility()
 
     mLastDistance = (mPositionAgent - LLViewerCamera::getInstance()->getOrigin()).magVec();
 
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    if (firedodoIsNativeD3D12ZeroGlModeActive() &&
+        sTextObjects.size() > 20 &&
+        !(mbUseHoverHighlight && mbIsHighlighted) &&
+        mLastDistance > 32.0f)
+    {
+        mVisible = false;
+        return;
+    }
+
     // <FS:minerjr> [FIRE-35019] Add LLHUDNameTag background to floating text and hover highlights
     //if (!mTextSegments.size() || (mDoFade && (mLastDistance > mFadeDistance + mFadeRange)))
     // Use local do fade check to allow highlighed objects to force text to be visible	
@@ -697,17 +707,62 @@ void LLHUDText::updateAll()
     sVisibleTextObjects.clear();
     sVisibleHUDTextObjects.clear();
 
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    const bool crowded_zero_gl = firedodoIsNativeD3D12ZeroGlModeActive() && (sTextObjects.size() > 20);
+
     TextObjectIterator text_it;
     for (text_it = sTextObjects.begin(); text_it != sTextObjects.end(); ++text_it)
     {
         LLHUDText* textp = (*text_it);
         textp->mTargetPositionOffset.clearVec();
-        textp->updateSize();
-        textp->updateVisibility();
+        if (crowded_zero_gl && !textp->mOnHUDAttachment && textp->mSourceObject.notNull() && textp->mWidth > 0.f)
+        {
+            textp->updateVisibility();
+            if (textp->mVisible)
+            {
+                textp->updateSize();
+            }
+        }
+        else
+        {
+            textp->updateSize();
+            textp->updateVisibility();
+        }
     }
 
     // sort back to front for rendering purposes
     std::sort(sVisibleTextObjects.begin(), sVisibleTextObjects.end(), lltextobject_further_away());
+    if (crowded_zero_gl && sVisibleTextObjects.size() > 24)
+    {
+        constexpr size_t kMaxWorldHoverTexts = 24;
+        size_t kept_world_texts = 0;
+        for (size_t rev_idx = sVisibleTextObjects.size(); rev_idx > 0; --rev_idx)
+        {
+            LLHUDText* textp = sVisibleTextObjects[rev_idx - 1].get();
+            if (!textp)
+            {
+                continue;
+            }
+            if (textp->mSourceObject.isNull() || textp->mbIsHighlighted)
+            {
+                continue;
+            }
+            if (kept_world_texts < kMaxWorldHoverTexts)
+            {
+                ++kept_world_texts;
+            }
+            else
+            {
+                textp->mVisible = false;
+            }
+        }
+        sVisibleTextObjects.erase(
+            std::remove_if(
+                sVisibleTextObjects.begin(),
+                sVisibleTextObjects.end(),
+                [](const LLPointer<LLHUDText>& textp) { return textp.isNull() || !textp->mVisible; }),
+            sVisibleTextObjects.end());
+    }
     std::sort(sVisibleHUDTextObjects.begin(), sVisibleHUDTextObjects.end(), lltextobject_further_away());
 }
 

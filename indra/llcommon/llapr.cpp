@@ -31,6 +31,7 @@
 #include "llapp.h"
 #include "llmutex.h"
 #include "apr_dso.h"
+#include <chrono>
 
 apr_pool_t *gAPRPoolp = NULL; // Global APR memory pool
 LLVolatileAPRPool *LLAPRFile::sAPRFilePoolp = NULL ; //global volatile APR memory pool.
@@ -353,6 +354,11 @@ apr_status_t LLAPRFile::close()
 
 apr_status_t LLAPRFile::open(const std::string& filename, apr_int32_t flags, LLVolatileAPRPool* pool, S32* sizep)
 {
+    return open(filename, flags, pool, sizep, nullptr);
+}
+
+apr_status_t LLAPRFile::open(const std::string& filename, apr_int32_t flags, LLVolatileAPRPool* pool, S32* sizep, OpenTiming* timing)
+{
     apr_status_t s ;
 
     //check if already open some file
@@ -360,8 +366,17 @@ apr_status_t LLAPRFile::open(const std::string& filename, apr_int32_t flags, LLV
     llassert_always(!mCurrentFilePoolp) ;
 
     mCurrentFilePoolp = pool ? pool : sAPRFilePoolp;
+    using Clock = std::chrono::steady_clock;
+    const auto poolStart = timing ? Clock::now() : Clock::time_point{};
     apr_pool_t* apr_pool = mCurrentFilePoolp->getVolatileAPRPool(); //paired with clear in close()
+    const auto fileOpenStart = timing ? Clock::now() : Clock::time_point{};
     s = apr_file_open(&mFile, filename.c_str(), flags, APR_OS_DEFAULT, apr_pool);
+    if (timing)
+    {
+        const auto fileOpenEnd = Clock::now();
+        timing->poolUs = std::chrono::duration_cast<std::chrono::microseconds>(fileOpenStart - poolStart).count();
+        timing->fileOpenUs = std::chrono::duration_cast<std::chrono::microseconds>(fileOpenEnd - fileOpenStart).count();
+    }
 
     if (s != APR_SUCCESS || !mFile)
     {

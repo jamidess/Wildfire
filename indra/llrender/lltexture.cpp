@@ -25,9 +25,12 @@
 #include "linden_common.h"
 #include "lltexture.h"
 
+extern void firedodoScrubNativeTexUnitOwnerTexture(const LLTexture* tex) noexcept;
+
 //virtual
 LLTexture::~LLTexture()
 {
+    firedodoScrubNativeTexUnitOwnerTexture(this);
 }
 
 S8   LLTexture::getType() const { llassert(false); return 0; }

@@ -29,6 +29,7 @@
 
 // This file contains various stuff for handling gl extensions and other gl related stuff.
 
+#include <array>
 #include <functional>
 #include <string>
 #include <unordered_map>
@@ -234,11 +235,22 @@ void clear_glerror();
 
 */
 
+struct LLAppliedScissor
+{
+    enum class Mode { Disabled, Unknown, Enabled };
+    Mode mode = Mode::Unknown;
+    std::array<S32, 4> box{};
+};
+
+void llSetTrackedGLScissor(S32 x, S32 y, S32 width, S32 height);
+
 class LLGLState
 {
 public:
     static void initClass();
     static void restoreGL();
+
+    static LLAppliedScissor getAppliedScissor() noexcept;
 
     static void resetTextureStates();
     static void dumpStates();

@@ -543,8 +543,6 @@ extern F32 gGLLastModelView[16];
 extern F32 gGLLastProjection[16];
 extern F32 gGLProjection[16];
 extern S32 gGLViewport[4];
-extern glm::mat4 gGLDeltaModelView;
-extern glm::mat4 gGLInverseDeltaModelView;
 
 extern thread_local LLRender gGL;
 
@@ -564,6 +562,7 @@ glm::mat4 get_last_projection();
 void copy_matrix(const glm::mat4& src, F32* dst);
 void set_current_modelview(const glm::mat4& mat);
 void set_current_projection(const glm::mat4& mat);
+U64 get_current_projection_revision() noexcept;
 void set_last_modelview(const glm::mat4& mat);
 void set_last_projection(const glm::mat4& mat);
 

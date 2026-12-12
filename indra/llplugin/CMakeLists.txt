@@ -20,6 +20,7 @@ set(llplugin_SOURCE_FILES
 
 set(llplugin_HEADER_FILES
     CMakeLists.txt
+    firedodo_cef_frame_publication.h
     llpluginclassmedia.h
     llpluginclassmediaowner.h
     llplugininstance.h

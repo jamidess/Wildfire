@@ -472,10 +472,23 @@ void saveChart(const std::string& label, const char* suffix, LLImageRaw* scratch
     // disable use of glReadPixels which messes up nVidia nSight graphics debugging
     if (!LLRender::sNsightDebugSupport)
     {
+        extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
         LLImageDataSharedLock lock(scratch);
 
         //read result back into raw image
-        glReadPixels(0, 0, 1024, 512, GL_RGB, GL_UNSIGNED_BYTE, scratch->getData());
+        if (firedodoIsNativeD3D12ZeroGlModeActive())
+        {
+            if (scratch && scratch->getData() && scratch->getDataSize() > 0)
+            {
+                memset(scratch->getData(), 0, scratch->getDataSize());
+            }
+        }
+#if !LL_WINDOWS
+        else
+        {
+            glReadPixels(0, 0, 1024, 512, GL_RGB, GL_UNSIGNED_BYTE, scratch->getData());
+        }
+#endif
 
         //write results to disk
         LLPointer<LLImagePNG> result = new LLImagePNG();

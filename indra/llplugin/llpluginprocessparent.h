@@ -92,6 +92,12 @@ public:
 
     void sendMessage(const LLPluginMessage &message);
 
+    // Queue already serialized XML without pumping. True means the complete
+    // message and delimiter are owned by the pipe. Allocation failure throws
+    // before any message bytes are appended; false means nothing was queued.
+    bool queueMessageRaw(const std::string &message);
+    void pumpQueuedMessages();
+
     void receiveMessage(const LLPluginMessage &message);
 
     static ptr_t create(LLPluginProcessParentOwner *owner);

@@ -28,6 +28,9 @@
 #define LL_LLDRAWPOOLTERRAIN_H
 
 #include "lldrawpool.h"
+#include <utility>
+
+namespace firedodo_native { struct TerrainMaterialState; enum class TerrainTextureRole; }
 
 class LLDrawPoolTerrain : public LLFacePool
 {
@@ -70,6 +73,10 @@ public:
     static F32 sDetailScale; // textures per meter
     static F32 sPBRDetailScale; // textures per meter
 
+    // Submit the frame-wide accumulation used only by the coordinated
+    // Sky|Terrain isolated presentation after every terrain pool has drawn.
+    static bool flushNativeSkyTerrainDiagnostic();
+
 protected:
     void boostTerrainDetailTextures();
 
@@ -84,6 +91,16 @@ protected:
     void drawLoop();
 
 private:
+    void captureNativeTerrainInventory(bool use_local_materials,
+                                       bool use_textures,
+                                       U32 paint_type);
+    void captureNativeTerrainGeometry(bool legacy_textures);
+    void captureNativeTerrainLegacySnapshot(const S32* texture_units,
+                                            const LLVector4& object_plane_s,
+                                            const LLVector4& object_plane_t);
+    void captureNativeTerrainSnapshot(const firedodo_native::TerrainMaterialState& material,
+        const std::vector<std::pair<firedodo_native::TerrainTextureRole,S32>>& texture_units,
+        const std::string& source_diagnostic = {});
     void hilightParcelOwners();
 };
 

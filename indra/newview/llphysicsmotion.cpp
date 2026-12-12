@@ -36,6 +36,7 @@
 #include "llphysicsmotion.h"
 #include "llagent.h"
 #include "llcharacter.h"
+#include "llviewercamera.h"
 #include "llviewercontrol.h"
 #include "llviewervisualparam.h"
 #include "llvoavatarself.h"
@@ -459,6 +460,23 @@ bool LLPhysicsMotionController::onUpdate(F32 time, U8* joint_mask)
     if (!av_physics)
     {
             return true;
+    }
+
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    if (firedodoIsNativeD3D12ZeroGlModeActive() && mCharacter)
+    {
+        if (LLVOAvatar* av = dynamic_cast<LLVOAvatar*>(mCharacter))
+        {
+            if (!av->isSelf())
+            {
+                const F32 cam_dist_sq =
+                    (av->getRenderPosition() - LLViewerCamera::getInstance()->getOrigin()).lengthSquared();
+                if (cam_dist_sq > (16.0f * 16.0f))
+                {
+                    return true;
+                }
+            }
+        }
     }
 
     bool update_visuals = false;

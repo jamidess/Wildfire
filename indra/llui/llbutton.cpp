@@ -26,6 +26,7 @@
  */
 
 #include "linden_common.h"
+#include "llrendertargettelemetry.h"
 
 #define LLBUTTON_CPP
 #include "llbutton.h"
@@ -55,6 +56,8 @@
 #include "llviewereventrecorder.h"
 
 #include "llcheckboxctrl.h"     // <FS:Zi> Add checkbox control toggle
+
+extern void firedodoBumpLluiTreeMutationEpoch() noexcept;
 
 static LLDefaultChildRegistry::Register<LLButton> r("button");
 
@@ -739,6 +742,8 @@ void LLButton::getOverlayImageSize(S32& overlay_width, S32& overlay_height)
 // virtual
 void LLButton::draw()
 {
+    llrt_telemetry::Scope widgetCPU(llrt_telemetry::Stage::UIButton);
+    llrt_telemetry::Scope stateCPU(llrt_telemetry::Stage::UIButtonState);
     static LLCachedControl<bool> sEnableButtonFlashing(*LLUI::getInstance()->mSettingGroups["config"], "EnableButtonFlashing", true);
     F32 alpha = mUseDrawContextAlpha ? getDrawContext().mAlpha : getCurrentTransparency();
 
@@ -915,6 +920,8 @@ void LLButton::draw()
     if( ll::ui::SearchableControl::getHighlighted() )
         label_color = ll::ui::SearchableControl::getHighlightFontColor();
 
+    stateCPU.finish();
+    llrt_telemetry::Scope imagesCPU(llrt_telemetry::Stage::UIButtonImages);
     // overlay with keyboard focus border
     if (hasFocus() && mDrawFocusBorder)
     {
@@ -1055,9 +1062,12 @@ void LLButton::draw()
         }
     }
 
+    imagesCPU.finish();
+    llrt_telemetry::Scope labelCPU(llrt_telemetry::Stage::UIButtonLabel);
     // Draw label
     if( !getCurrentLabel().empty() )    // Unselected label assignments
     {
+        llrt_telemetry::Scope labelPrepareCPU(llrt_telemetry::Stage::UIButtonLabelPrepare);
         LLWString label = getCurrentLabel();
         LLWStringUtil::trim(label);
 
@@ -1086,6 +1096,7 @@ void LLButton::draw()
         // LLFontGL::render expects S32 max_chars variable but process in a separate way -1 value.
         // Due to U32_MAX is equal to S32 -1 value I have rest this value for non-ellipses mode.
         // Not sure if it is really needed. Probably S32_MAX should be always passed as max_chars.
+        labelPrepareCPU.finish();
         mLastDrawCharsCount = mFontBuffer.render(mGLFont, label, 0,
             (F32)x,
             (F32)(getRect().getHeight() / 2 + mBottomVPad),
@@ -1097,6 +1108,8 @@ void LLButton::draw()
             NULL, mUseEllipses, mUseFontColor);
     }
 
+    labelCPU.finish();
+    llrt_telemetry::Scope childrenCPU(llrt_telemetry::Stage::UIButtonChildren);
     // <FS:Zi> Add checkbox control toggle
     if(mCheckboxControlPanel)
     {
@@ -1138,6 +1151,10 @@ void LLButton::setToggleState(bool b)
         // Unselected label assignments
         autoResize();
         mFontBuffer.reset();
+        if (!LLView::sIsDrawing)
+        {
+            firedodoBumpLluiTreeMutationEpoch();
+        }
     }
 }
 
@@ -1160,6 +1177,10 @@ void LLButton::setFlashing(bool b, bool force_flashing/* = false */, bool altern
 
     // <FS:Ansariel> [FS communication UI]
     mIsAltFlashColor = alternate_color;
+    if (!LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
 }
 
 bool LLButton::toggleState()
@@ -1174,12 +1195,20 @@ void LLButton::setLabel( const std::string& label )
 {
     mUnselectedLabel = mSelectedLabel = label;
     mFontBuffer.reset();
+    if (!LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
 }
 
 void LLButton::setLabel( const LLUIString& label )
 {
     mUnselectedLabel = mSelectedLabel = label;
     mFontBuffer.reset();
+    if (!LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
 }
 
 void LLButton::setLabel( const LLStringExplicit& label )
@@ -1194,6 +1223,10 @@ bool LLButton::setLabelArg( const std::string& key, const LLStringExplicit& text
     mUnselectedLabel.setArg(key, text);
     mSelectedLabel.setArg(key, text);
     mFontBuffer.reset();
+    if (!LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
     return true;
 }
 
@@ -1201,24 +1234,40 @@ void LLButton::setLabelUnselected( const LLStringExplicit& label )
 {
     mUnselectedLabel = label;
     mFontBuffer.reset();
+    if (!LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
 }
 
 void LLButton::setLabelSelected( const LLStringExplicit& label )
 {
     mSelectedLabel = label;
     mFontBuffer.reset();
+    if (!LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
 }
 
 void LLButton::setDisabledLabelColor(const LLUIColor& c)
 {
     mDisabledLabelColor = c;
     mFontBuffer.reset();
+    if (!LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
 }
 
 void LLButton::setFont(const LLFontGL* font)
 {
     mGLFont = (font ? font : LLFontGL::getFontSansSerif());
     mFontBuffer.reset();
+    if (!LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
 }
 
 bool LLButton::labelIsTruncated() const
@@ -1275,6 +1324,10 @@ void LLButton::setDropShadowedText(bool b)
 {
     mDropShadowedText = b;
     mFontBuffer.reset();
+    if (!LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
 }
 
 void LLButton::setImageUnselected(LLPointer<LLUIImage> image)
@@ -1283,6 +1336,10 @@ void LLButton::setImageUnselected(LLPointer<LLUIImage> image)
     if (mImageUnselected.isNull())
     {
         LL_WARNS() << "Setting default button image for: " << getName() << " to NULL" << LL_ENDL;
+    }
+    if (!LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
     }
 }
 
@@ -1336,11 +1393,19 @@ void LLButton::setImages( const std::string &image_name, const std::string &sele
 void LLButton::setImageSelected(LLPointer<LLUIImage> image)
 {
     mImageSelected = image;
+    if (!LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
 }
 
 void LLButton::setImageColor(const LLUIColor& c)
 {
     mImageColor = c;
+    if (!LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
 }
 
 void LLButton::setColor(const LLUIColor& color)
@@ -1353,6 +1418,10 @@ void LLButton::setImageDisabled(LLPointer<LLUIImage> image)
     mImageDisabled = image;
     mDisabledImageColor = mImageColor;
     mFadeWhenDisabled = true;
+    if (!LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
 }
 
 void LLButton::setImageDisabledSelected(LLPointer<LLUIImage> image)
@@ -1361,26 +1430,46 @@ void LLButton::setImageDisabledSelected(LLPointer<LLUIImage> image)
     mDisabledImageColor = mImageColor;
     mFadeWhenDisabled = true;
     mFontBuffer.reset();
+    if (!LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
 }
 
 void LLButton::setImagePressed(LLPointer<LLUIImage> image)
 {
     mImagePressed = image;
+    if (!LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
 }
 
 void LLButton::setImageHoverSelected(LLPointer<LLUIImage> image)
 {
     mImageHoverSelected = image;
+    if (!LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
 }
 
 void LLButton::setImageHoverUnselected(LLPointer<LLUIImage> image)
 {
     mImageHoverUnselected = image;
+    if (!LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
 }
 
 void LLButton::setImageFlash(LLPointer<LLUIImage> image)
 {
     mImageFlash = image;
+    if (!LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
 }
 
 void LLButton::setImageOverlay(const std::string& image_name, LLFontGL::HAlign alignment, const LLColor4& color)
@@ -1395,6 +1484,10 @@ void LLButton::setImageOverlay(const std::string& image_name, LLFontGL::HAlign a
         mImageOverlayAlignment = alignment;
         mImageOverlayColor = color;
     }
+    if (!LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
 }
 
 void LLButton::setImageOverlay(const LLUUID& image_id, LLFontGL::HAlign alignment, const LLColor4& color)
@@ -1408,6 +1501,10 @@ void LLButton::setImageOverlay(const LLUUID& image_id, LLFontGL::HAlign alignmen
         mImageOverlay = LLUI::getUIImageByID(image_id);
         mImageOverlayAlignment = alignment;
         mImageOverlayColor = color;
+    }
+    if (!LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
     }
 }
 

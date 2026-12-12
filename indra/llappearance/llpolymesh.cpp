@@ -40,6 +40,8 @@
 #include "llvolume.h"
 #include "llendianswizzle.h"
 
+#include <atomic>
+
 
 #define HEADER_ASCII "Linden Mesh 1.0"
 #define HEADER_BINARY "Linden Binary Mesh 1.0"
@@ -747,6 +749,26 @@ const LLVector2 &LLPolyMeshSharedData::getUVs(U32 index)
         return mTexCoords[index];
 }
 
+namespace
+{
+    // Firedodo Round 33: source of the LLPolyMesh vertex write epochs. It only counts up, so an
+    // epoch is never handed out twice, not even to a mesh built where a deleted one used to be.
+    std::atomic<U64> sVertexWriteEpochCounter{0};
+
+    U64 nextVertexWriteEpoch()
+    {
+        return sVertexWriteEpochCounter.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+}
+
+//-----------------------------------------------------------------------------
+// noteVertexWrite()
+//-----------------------------------------------------------------------------
+void LLPolyMesh::noteVertexWrite()
+{
+    mVertexEpochOwner->mVertexWriteEpoch = nextVertexWriteEpoch();
+}
+
 //-----------------------------------------------------------------------------
 // LLPolyMesh()
 //-----------------------------------------------------------------------------
@@ -765,6 +787,10 @@ LLPolyMesh::LLPolyMesh(LLPolyMeshSharedData *shared_data, LLPolyMesh *reference_
     mFaceVertexCount = 0;
     mFaceVertexOffset = 0;
 
+    // Firedodo Round 33: a new mesh starts with an epoch no earlier mesh had.
+    mVertexEpochOwner = this;
+    mVertexWriteEpoch = nextVertexWriteEpoch();
+
     if (shared_data->isLOD() && reference_mesh)
     {
         mCoords = reference_mesh->mCoords;
@@ -774,6 +800,8 @@ LLPolyMesh::LLPolyMesh(LLPolyMeshSharedData *shared_data, LLPolyMesh *reference_
         mScaledBinormals = reference_mesh->mScaledBinormals;
         mTexCoords = reference_mesh->mTexCoords;
         mClothingWeights = reference_mesh->mClothingWeights;
+        // Firedodo Round 33: the arrays are the reference mesh's, and so is their epoch.
+        mVertexEpochOwner = reference_mesh;
     }
     else
     {
@@ -919,6 +947,7 @@ void LLPolyMesh::dumpDiagInfo()
 //-----------------------------------------------------------------------------
 LLVector4a *LLPolyMesh::getWritableCoords()
 {
+        noteVertexWrite(); // Firedodo Round 33: the caller writes the arrays
         return mCoords;
 }
 
@@ -927,6 +956,7 @@ LLVector4a *LLPolyMesh::getWritableCoords()
 //-----------------------------------------------------------------------------
 LLVector4a *LLPolyMesh::getWritableNormals()
 {
+        noteVertexWrite(); // Firedodo Round 33: the caller writes the arrays
         return mNormals;
 }
 
@@ -935,6 +965,7 @@ LLVector4a *LLPolyMesh::getWritableNormals()
 //-----------------------------------------------------------------------------
 LLVector4a *LLPolyMesh::getWritableBinormals()
 {
+        noteVertexWrite(); // Firedodo Round 33: the caller writes the arrays
         return mBinormals;
 }
 
@@ -944,6 +975,7 @@ LLVector4a *LLPolyMesh::getWritableBinormals()
 //-----------------------------------------------------------------------------
 LLVector4a       *LLPolyMesh::getWritableClothingWeights()
 {
+        noteVertexWrite(); // Firedodo Round 33: the caller writes the arrays
         return mClothingWeights;
 }
 
@@ -952,6 +984,7 @@ LLVector4a       *LLPolyMesh::getWritableClothingWeights()
 //-----------------------------------------------------------------------------
 LLVector2       *LLPolyMesh::getWritableTexCoords()
 {
+        noteVertexWrite(); // Firedodo Round 33: the caller writes the arrays
         return mTexCoords;
 }
 
@@ -960,6 +993,7 @@ LLVector2       *LLPolyMesh::getWritableTexCoords()
 //-----------------------------------------------------------------------------
 LLVector4a *LLPolyMesh::getScaledNormals()
 {
+        noteVertexWrite(); // Firedodo Round 33: the caller writes the arrays
         return mScaledNormals;
 }
 
@@ -968,6 +1002,7 @@ LLVector4a *LLPolyMesh::getScaledNormals()
 //-----------------------------------------------------------------------------
 LLVector4a *LLPolyMesh::getScaledBinormals()
 {
+        noteVertexWrite(); // Firedodo Round 33: the caller writes the arrays
         return mScaledBinormals;
 }
 
@@ -977,6 +1012,7 @@ LLVector4a *LLPolyMesh::getScaledBinormals()
 //-----------------------------------------------------------------------------
 void LLPolyMesh::initializeForMorph()
 {
+    noteVertexWrite(); // Firedodo Round 33
     LLVector4a::memcpyNonAliased16((F32*) mCoords, (F32*) mSharedData->mBaseCoords, sizeof(LLVector4a) * mSharedData->mNumVertices);
     LLVector4a::memcpyNonAliased16((F32*) mNormals, (F32*) mSharedData->mBaseNormals, sizeof(LLVector4a) * mSharedData->mNumVertices);
     LLVector4a::memcpyNonAliased16((F32*) mScaledNormals, (F32*) mSharedData->mBaseNormals, sizeof(LLVector4a) * mSharedData->mNumVertices);

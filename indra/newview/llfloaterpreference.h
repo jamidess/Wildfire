@@ -149,6 +149,9 @@ protected:
     void setRecommended();
     // callback for when client modifies a render option
     void onRenderOptionEnable();
+    void onFiredodoRtxPresetApply();
+    void updateFiredodoRtxLiveStatus();
+    void onFSAATypeChange();
     // callback for when client turns on impostors
     void onAvatarImpostorsEnable();
     // <FS:AO> callback for local lights toggle

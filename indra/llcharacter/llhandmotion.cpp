@@ -33,6 +33,45 @@
 #include "llcharacter.h"
 #include "m3math.h"
 
+extern bool firedodoIsInParallelAnimWorkerScope() noexcept;
+extern void firedodoDeferCharacterVisualParamWeight(LLCharacter* character, const char* param_name, F32 weight);
+extern bool firedodoTryGetDeferredCharacterVisualParamWeight(LLCharacter* character, const char* param_name, F32& out_weight) noexcept;
+extern void firedodoDeferCharacterVisualParamUpdate(LLCharacter* character);
+
+namespace
+{
+void setHandVisualParamWeight(LLCharacter* character, const char* param_name, F32 weight)
+{
+    if (firedodoIsInParallelAnimWorkerScope())
+    {
+        firedodoDeferCharacterVisualParamWeight(character, param_name, weight);
+        return;
+    }
+    character->setVisualParamWeight(param_name, weight);
+}
+
+F32 getHandVisualParamWeight(LLCharacter* character, const char* param_name)
+{
+    F32 deferred_weight = 0.0f;
+    if (firedodoIsInParallelAnimWorkerScope() &&
+        firedodoTryGetDeferredCharacterVisualParamWeight(character, param_name, deferred_weight))
+    {
+        return deferred_weight;
+    }
+    return character->getVisualParamWeight(param_name);
+}
+
+void updateHandVisualParams(LLCharacter* character)
+{
+    if (firedodoIsInParallelAnimWorkerScope())
+    {
+        firedodoDeferCharacterVisualParamUpdate(character);
+        return;
+    }
+    character->updateVisualParams();
+}
+} // namespace
+
 //-----------------------------------------------------------------------------
 // Constants
 //-----------------------------------------------------------------------------
@@ -107,10 +146,10 @@ bool LLHandMotion::onActivate()
         // Note: 0 is the default
         for (S32 i = 1; i < LLHandMotion::NUM_HAND_POSES; i++)
         {
-            mCharacter->setVisualParamWeight(gHandPoseNames[i], 0.f);
+            setHandVisualParamWeight(mCharacter, gHandPoseNames[i], 0.f);
         }
-        mCharacter->setVisualParamWeight(gHandPoseNames[mCurrentPose], 1.f);
-        mCharacter->updateVisualParams();
+        setHandVisualParamWeight(mCharacter, gHandPoseNames[mCurrentPose], 1.f);
+        updateHandVisualParams(mCharacter);
     }
     return true;
 }
@@ -138,7 +177,7 @@ bool LLHandMotion::onUpdate(F32 time, U8* joint_mask)
             // is not an animatable morph!
             if (mNewPose != HAND_POSE_SPREAD)
             {
-                mCharacter->setVisualParamWeight(gHandPoseNames[mNewPose], 0.f);
+                setHandVisualParamWeight(mCharacter, gHandPoseNames[mNewPose], 0.f);
             }
 
             // Reset morph weight for current pose back to its
@@ -147,13 +186,13 @@ bool LLHandMotion::onUpdate(F32 time, U8* joint_mask)
             // after while still blending to the other pose!
             if (mCurrentPose != HAND_POSE_SPREAD)
             {
-                mCharacter->setVisualParamWeight(gHandPoseNames[mCurrentPose], 1.f);
+                setHandVisualParamWeight(mCharacter, gHandPoseNames[mCurrentPose], 1.f);
             }
 
             // Update visual params now if we won't blend
             if (mCurrentPose == HAND_POSE_RELAXED)
             {
-                mCharacter->updateVisualParams();
+                updateHandVisualParams(mCharacter);
             }
         }
         mNewPose = HAND_POSE_RELAXED;
@@ -171,7 +210,7 @@ bool LLHandMotion::onUpdate(F32 time, U8* joint_mask)
             {
                 if (mNewPose != HAND_POSE_SPREAD)
                 {
-                    mCharacter->setVisualParamWeight(gHandPoseNames[mNewPose], 0.f);
+                    setHandVisualParamWeight(mCharacter, gHandPoseNames[mNewPose], 0.f);
                 }
 
                 // Reset morph weight for current pose back to its full extend
@@ -180,13 +219,13 @@ bool LLHandMotion::onUpdate(F32 time, U8* joint_mask)
                 // while still blending to the other pose!
                 if (mCurrentPose != HAND_POSE_SPREAD)
                 {
-                    mCharacter->setVisualParamWeight(gHandPoseNames[mCurrentPose], 1.f);
+                    setHandVisualParamWeight(mCharacter, gHandPoseNames[mCurrentPose], 1.f);
                 }
 
                 // Update visual params now if we won't blend
                 if (mCurrentPose == *requestedHandPose)
                 {
-                    mCharacter->updateVisualParams();
+                    updateHandVisualParams(mCharacter);
                 }
             }
             mNewPose = *requestedHandPose;
@@ -211,21 +250,21 @@ bool LLHandMotion::onUpdate(F32 time, U8* joint_mask)
 
         if (mNewPose != HAND_POSE_SPREAD)
         {
-            incomingWeight = mCharacter->getVisualParamWeight(gHandPoseNames[mNewPose]);
+            incomingWeight = getHandVisualParamWeight(mCharacter, gHandPoseNames[mNewPose]);
             incomingWeight += (timeDelta / HAND_MORPH_BLEND_TIME);
             incomingWeight = llclamp(incomingWeight, 0.f, 1.f);
-            mCharacter->setVisualParamWeight(gHandPoseNames[mNewPose], incomingWeight);
+            setHandVisualParamWeight(mCharacter, gHandPoseNames[mNewPose], incomingWeight);
         }
 
         if (mCurrentPose != HAND_POSE_SPREAD)
         {
-            outgoingWeight = mCharacter->getVisualParamWeight(gHandPoseNames[mCurrentPose]);
+            outgoingWeight = getHandVisualParamWeight(mCharacter, gHandPoseNames[mCurrentPose]);
             outgoingWeight -= (timeDelta / HAND_MORPH_BLEND_TIME);
             outgoingWeight = llclamp(outgoingWeight, 0.f, 1.f);
-            mCharacter->setVisualParamWeight(gHandPoseNames[mCurrentPose], outgoingWeight);
+            setHandVisualParamWeight(mCharacter, gHandPoseNames[mCurrentPose], outgoingWeight);
         }
 
-        mCharacter->updateVisualParams();
+        updateHandVisualParams(mCharacter);
 
         if (incomingWeight == 1.f && outgoingWeight == 0.f)
         {

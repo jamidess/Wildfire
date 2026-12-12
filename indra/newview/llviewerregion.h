@@ -151,6 +151,7 @@ public:
 //  bool isAlive(); // can become false if circuit disconnects
 // [SL:KB] - Patch: World-MinimapOverlay | Checked: 2012-06-20 (Catznip-3.3)
     bool isAlive() const; // can become false if circuit disconnects
+    bool isDead() const { return mDead; }
 
     typedef std::vector<LLPointer<LLViewerTexture> > tex_matrix_t;
     const tex_matrix_t& getWorldMapTiles() const;

@@ -28,6 +28,9 @@
 
 #include "llviewertextureanim.h"
 #include "llvovolume.h"
+#include "llvoavatar.h"
+#include "lldrawable.h"
+#include "llspatialpartition.h"
 
 #include "llmath.h"
 #include "llerror.h"
@@ -69,8 +72,50 @@ void LLViewerTextureAnim::reset()
 //static
 void LLViewerTextureAnim::updateClass()
 {
+    extern bool gHeadlessClient;
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    extern bool firedodoIsAvatarD3D12Suppressed3D(const LLUUID& avatarId) noexcept;
+    extern bool firedodoIsAvatarD3D12SettledAnimatedProxy(const LLUUID& avatarId) noexcept;
+    const bool throttleSuppressedAnim = !gHeadlessClient && firedodoIsNativeD3D12ZeroGlModeActive();
+    const U32 animFrameNum = LLFrameTimer::getFrameCount();
     for (std::vector<LLViewerTextureAnim*>::iterator iter = sInstanceList.begin(); iter != sInstanceList.end(); ++iter)
     {
+        if (throttleSuppressedAnim && (*iter)->mVObj != nullptr)
+        {
+            LLVOVolume* vo = (*iter)->mVObj;
+            if (vo->isAttachment() && !vo->isHUDAttachment() &&
+                (((animFrameNum + static_cast<U32>(vo->getLocalID())) & 15u) != 0u))
+            {
+                LLVOAvatar* attAv = vo->getAvatar();
+                if (attAv && !attAv->isSelf() &&
+                    (firedodoIsAvatarD3D12Suppressed3D(attAv->getID()) ||
+                     firedodoIsAvatarD3D12SettledAnimatedProxy(attAv->getID()) ||
+                     (!attAv->isControlAvatar() && !attAv->isFullyLoaded())))
+                {
+                    continue;
+                }
+            }
+            else if (!vo->isHUDAttachment())
+            {
+                if (LLDrawable* drw = vo->mDrawable.get(); drw != nullptr && !drw->isDead())
+                {
+                    if (!drw->isVisible() && !drw->isRecentlyVisible())
+                    {
+                        if (((animFrameNum + static_cast<U32>(vo->getLocalID())) & 15u) != 0u)
+                        {
+                            continue;
+                        }
+                    }
+                    else if (LLSpatialGroup* sg = drw->getSpatialGroup(); sg != nullptr && sg->mDistance > 48.0f)
+                    {
+                        if (((animFrameNum + static_cast<U32>(vo->getLocalID())) & 3u) != 0u)
+                        {
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
         (*iter)->mVObj->animateTextures();
     }
 }

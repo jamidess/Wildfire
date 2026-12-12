@@ -30,6 +30,7 @@
 
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "llassetstorage.h"
 #include "llhudicon.h" // <FS:Ansariel> Changed to get the attached icon
@@ -805,6 +806,10 @@ public:
     // index into LLViewerObjectList::mActiveObjects or -1 if not in list
     S32             mListIndex;
 
+    // index into LLViewerObjectList::mObjects or -1 if not in list
+    S32             mObjectListIndex = -1;
+    bool            mQueuedForDeadCleanup = false;
+
     // last index data for mIndexAndLocalIDToUUID
     U32             mRegionIndex;
 
@@ -836,7 +841,7 @@ private:
     std::unique_ptr<LLReflectionProbeParams> mReflectionProbeParams;
 
     static std::map<std::string, U32> sObjectDataMap;
-    static std::unordered_map<LLUUID, std::vector<LLViewerObject*>> sPendingUpdatesByOwner;
+    static std::unordered_map<LLUUID, std::unordered_set<LLViewerObject*>> sPendingUpdatesByOwner;
 public:
     // Sent to sim in UPDATE_FLAGS, received in ObjectPhysicsProperties
     U8              mPhysicsShapeType;

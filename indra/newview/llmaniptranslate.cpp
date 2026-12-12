@@ -62,9 +62,13 @@
 #include "pipeline.h"
 #include "llviewershadermgr.h"
 #include "lltrans.h"
+#include <algorithm>
+#include <cmath>
 // [RLVa:KB] - Checked: 2010-03-23 (RLVa-1.2.0a)
 #include "rlvhandler.h"
 // [/RLVa:KB]
+
+extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
 
 const S32 NUM_AXES = 3;
 const S32 MOUSE_DRAG_SLOP = 2;       // pixels
@@ -530,6 +534,20 @@ bool LLManipTranslate::handleHover(S32 x, S32 y, MASK mask)
     LLSelectMgr::getInstance()->updateSelectionCenter();
     LLVector3d current_pos_global = gAgent.getPosGlobalFromAgent(getPivotPoint());
 
+    const bool snap_enabled = gSavedSettings.getBOOL("SnapEnabled");
+    if (snap_enabled && mObjectSelection->getSelectType() != SELECT_TYPE_HUD &&
+        firedodoIsNativeD3D12FullCutoverActive())
+    {
+        updateGridSettings();
+        if (axis_exists)
+        {
+            LLVector3 grid_origin;
+            LLVector3 grid_scale;
+            LLQuaternion grid_rotation;
+            LLSelectMgr::getInstance()->getGrid(grid_origin, grid_rotation, grid_scale);
+            updateTranslationSnapOffset(*selectNode, grid_rotation);
+        }
+    }
     mSubdivisions = getSubdivisionLevel(getPivotPoint(), axis_f, getMinGridScale());
 
     // Project the cursor onto that plane
@@ -563,7 +581,7 @@ bool LLManipTranslate::handleHover(S32 x, S32 y, MASK mask)
     getMousePointOnPlaneGlobal(cursor_point_snap_line, x, y, current_pos_global, mSnapOffsetAxis % axis_f);
     off_axis_magnitude = axis_exists ? llabs((cursor_point_snap_line - current_pos_global) * LLVector3d(mSnapOffsetAxis)) : 0.f;
 
-    if (gSavedSettings.getBOOL("SnapEnabled"))
+    if (snap_enabled)
     {
         if (off_axis_magnitude > mSnapOffsetMeters)
         {
@@ -819,7 +837,7 @@ void LLManipTranslate::highlightManipulators(S32 x, S32 y)
 {
     mHighlightedPart = LL_NO_PART;
 
-    if (!mObjectSelection->getObjectCount())
+    if (!mObjectSelection || !mObjectSelection->getObjectCount())
     {
         return;
     }
@@ -828,13 +846,21 @@ void LLManipTranslate::highlightManipulators(S32 x, S32 y)
     LLMatrix4 projMatrix = LLViewerCamera::getInstance()->getProjection();
     LLMatrix4 modelView = LLViewerCamera::getInstance()->getModelview();
 
-    LLVector3 object_position = getPivotPoint();
-
-    LLVector3 grid_origin;
-    LLVector3 grid_scale;
+    LLVector3 object_position;
     LLQuaternion grid_rotation;
-
-    LLSelectMgr::getInstance()->getGrid(grid_origin, grid_rotation, grid_scale);
+    const bool native_world_handles = mObjectSelection->getSelectType() != SELECT_TYPE_HUD &&
+        firedodoIsNativeD3D12FullCutoverActive();
+    if (native_world_handles)
+    {
+        if (!prepareTranslationHandles(object_position, grid_rotation)) return;
+    }
+    else
+    {
+        object_position = getPivotPoint();
+        LLVector3 grid_origin;
+        LLVector3 grid_scale;
+        LLSelectMgr::getInstance()->getGrid(grid_origin, grid_rotation, grid_scale);
+    }
 
     LLVector3 relative_camera_dir;
 
@@ -996,7 +1022,9 @@ void LLManipTranslate::highlightManipulators(S32 x, S32 y)
     LLRect world_view_rect = gViewerWindow->getWorldViewRectScaled();
     F32 half_width = (F32)world_view_rect.getWidth() / 2.f;
     F32 half_height = (F32)world_view_rect.getHeight() / 2.f;
-    LLVector2 mousePos((F32)x - half_width, (F32)y - half_height);
+    const S32 left = native_world_handles ? world_view_rect.mLeft : 0;
+    const S32 bottom = native_world_handles ? world_view_rect.mBottom : 0;
+    LLVector2 mousePos((F32)(x - left) - half_width, (F32)(y - bottom) - half_height);
     LLVector2 mouse_delta;
 
     // Keep order consistent with insertion via stable_sort
@@ -1111,6 +1139,97 @@ void LLManipTranslate::render()
     renderText();
 }
 
+void LLManipTranslate::updateTranslationSnapOffset(const LLSelectNode& first_node, const LLQuaternion& grid_rotation)
+{
+    LLVector3 saved_selection_center = getSavedPivotPoint(); //LLSelectMgr::getInstance()->getSavedBBoxOfSelection().getCenterAgent();
+    LLVector3 at_axis_abs;
+    if (mObjectSelection->getSelectType() == SELECT_TYPE_HUD)
+    {
+        at_axis_abs = LLVector3::x_axis * ~grid_rotation;
+    }
+    else
+    {
+        at_axis_abs = saved_selection_center - LLViewerCamera::getInstance()->getOrigin();
+        at_axis_abs.normVec();
+
+        at_axis_abs = at_axis_abs * ~grid_rotation;
+    }
+    at_axis_abs.abs();
+
+    if (at_axis_abs.mV[VX] > at_axis_abs.mV[VY] && at_axis_abs.mV[VX] > at_axis_abs.mV[VZ])
+    {
+        if (mManipPart == LL_Y_ARROW)
+        {
+            mSnapOffsetAxis = LLVector3::z_axis;
+        }
+        else if (mManipPart == LL_Z_ARROW)
+        {
+            mSnapOffsetAxis = LLVector3::y_axis;
+        }
+        else if (at_axis_abs.mV[VY] > at_axis_abs.mV[VZ])
+        {
+            mSnapOffsetAxis = LLVector3::z_axis;
+        }
+        else
+        {
+            mSnapOffsetAxis = LLVector3::y_axis;
+        }
+    }
+    else if (at_axis_abs.mV[VY] > at_axis_abs.mV[VZ])
+    {
+        if (mManipPart == LL_X_ARROW)
+        {
+            mSnapOffsetAxis = LLVector3::z_axis;
+        }
+        else if (mManipPart == LL_Z_ARROW)
+        {
+            mSnapOffsetAxis = LLVector3::x_axis;
+        }
+        else if (at_axis_abs.mV[VX] > at_axis_abs.mV[VZ])
+        {
+            mSnapOffsetAxis = LLVector3::z_axis;
+        }
+        else
+        {
+            mSnapOffsetAxis = LLVector3::x_axis;
+        }
+    }
+    else
+    {
+        if (mManipPart == LL_X_ARROW)
+        {
+            mSnapOffsetAxis = LLVector3::y_axis;
+        }
+        else if (mManipPart == LL_Y_ARROW)
+        {
+            mSnapOffsetAxis = LLVector3::x_axis;
+        }
+        else if (at_axis_abs.mV[VX] > at_axis_abs.mV[VY])
+        {
+            mSnapOffsetAxis = LLVector3::y_axis;
+        }
+        else
+        {
+            mSnapOffsetAxis = LLVector3::x_axis;
+        }
+    }
+
+    mSnapOffsetAxis = mSnapOffsetAxis * grid_rotation;
+
+    if (mObjectSelection->getSelectType() == SELECT_TYPE_HUD)
+    {
+        mSnapOffsetMeters = mArrowLengthMeters * 1.5f;
+    }
+    else
+    {
+        F32 fraction_of_fov = mAxisArrowLength / (F32) LLViewerCamera::getInstance()->getViewHeightInPixels();
+        F32 apparent_angle = fraction_of_fov * LLViewerCamera::getInstance()->getView();  // radians
+        F32 offset_at_camera = tan(apparent_angle) * 1.5f;
+        F32 range = dist_vec(gAgent.getPosAgentFromGlobal(first_node.mSavedPositionGlobal), LLViewerCamera::getInstance()->getOrigin());
+        mSnapOffsetMeters = range * offset_at_camera;
+    }
+}
+
 void LLManipTranslate::renderSnapGuides()
 {
     if (!gSavedSettings.getBOOL("SnapEnabled"))
@@ -1145,7 +1264,6 @@ void LLManipTranslate::renderSnapGuides()
     LLQuaternion grid_rotation;
 
     LLSelectMgr::getInstance()->getGrid(grid_origin, grid_rotation, grid_scale);
-    LLVector3 saved_selection_center = getSavedPivotPoint(); //LLSelectMgr::getInstance()->getSavedBBoxOfSelection().getCenterAgent();
     LLVector3 selection_center = getPivotPoint();
 
     LLViewerObject *first_object = first_node->getObject();
@@ -1181,99 +1299,12 @@ void LLManipTranslate::renderSnapGuides()
         mManipPart = temp_manip;
         getManipAxis(first_object, mManipPart, translate_axis);
 
-        LLVector3 at_axis_abs;
-        if (mObjectSelection->getSelectType() == SELECT_TYPE_HUD)
-        {
-            at_axis_abs = LLVector3::x_axis * ~grid_rotation;
-        }
-        else
-        {
-            at_axis_abs = saved_selection_center - LLViewerCamera::getInstance()->getOrigin();
-            at_axis_abs.normVec();
-
-            at_axis_abs = at_axis_abs * ~grid_rotation;
-        }
-        at_axis_abs.abs();
-
-        if (at_axis_abs.mV[VX] > at_axis_abs.mV[VY] && at_axis_abs.mV[VX] > at_axis_abs.mV[VZ])
-        {
-            if (mManipPart == LL_Y_ARROW)
-            {
-                mSnapOffsetAxis = LLVector3::z_axis;
-            }
-            else if (mManipPart == LL_Z_ARROW)
-            {
-                mSnapOffsetAxis = LLVector3::y_axis;
-            }
-            else if (at_axis_abs.mV[VY] > at_axis_abs.mV[VZ])
-            {
-                mSnapOffsetAxis = LLVector3::z_axis;
-            }
-            else
-            {
-                mSnapOffsetAxis = LLVector3::y_axis;
-            }
-        }
-        else if (at_axis_abs.mV[VY] > at_axis_abs.mV[VZ])
-        {
-            if (mManipPart == LL_X_ARROW)
-            {
-                mSnapOffsetAxis = LLVector3::z_axis;
-            }
-            else if (mManipPart == LL_Z_ARROW)
-            {
-                mSnapOffsetAxis = LLVector3::x_axis;
-            }
-            else if (at_axis_abs.mV[VX] > at_axis_abs.mV[VZ])
-            {
-                mSnapOffsetAxis = LLVector3::z_axis;
-            }
-            else
-            {
-                mSnapOffsetAxis = LLVector3::x_axis;
-            }
-        }
-        else
-        {
-            if (mManipPart == LL_X_ARROW)
-            {
-                mSnapOffsetAxis = LLVector3::y_axis;
-            }
-            else if (mManipPart == LL_Y_ARROW)
-            {
-                mSnapOffsetAxis = LLVector3::x_axis;
-            }
-            else if (at_axis_abs.mV[VX] > at_axis_abs.mV[VY])
-            {
-                mSnapOffsetAxis = LLVector3::y_axis;
-            }
-            else
-            {
-                mSnapOffsetAxis = LLVector3::x_axis;
-            }
-        }
-
-        mSnapOffsetAxis = mSnapOffsetAxis * grid_rotation;
-
-        F32 guide_size_meters;
-
-        if (mObjectSelection->getSelectType() == SELECT_TYPE_HUD)
-        {
-            guide_size_meters = 1.f / gAgentCamera.mHUDCurZoom;
-            mSnapOffsetMeters = mArrowLengthMeters * 1.5f;
-        }
-        else
-        {
-            LLVector3 cam_to_selection = getPivotPoint() - LLViewerCamera::getInstance()->getOrigin();
-            F32 current_range = cam_to_selection.normVec();
-            guide_size_meters = SNAP_GUIDE_SCREEN_SIZE * gViewerWindow->getWorldViewHeightRaw() * current_range / LLViewerCamera::getInstance()->getPixelMeterRatio();
-
-            F32 fraction_of_fov = mAxisArrowLength / (F32) LLViewerCamera::getInstance()->getViewHeightInPixels();
-            F32 apparent_angle = fraction_of_fov * LLViewerCamera::getInstance()->getView();  // radians
-            F32 offset_at_camera = tan(apparent_angle) * 1.5f;
-            F32 range = dist_vec(gAgent.getPosAgentFromGlobal(first_node->mSavedPositionGlobal), LLViewerCamera::getInstance()->getOrigin());
-            mSnapOffsetMeters = range * offset_at_camera;
-        }
+        updateTranslationSnapOffset(*first_node, grid_rotation);
+        const auto* camera = LLViewerCamera::getInstance();
+        const F32 guide_size_meters = mObjectSelection->getSelectType() == SELECT_TYPE_HUD
+            ? 1.f / gAgentCamera.mHUDCurZoom
+            : SNAP_GUIDE_SCREEN_SIZE * gViewerWindow->getWorldViewHeightRaw() *
+                dist_vec(selection_center, camera->getOrigin()) / camera->getPixelMeterRatio();
 
         LLVector3 tick_start;
         LLVector3 tick_end;
@@ -1727,19 +1758,38 @@ void LLManipTranslate::highlightIntersection(LLVector3 normal,
             LLPipeline::toggleRenderType(LLPipeline::RENDER_TYPE_CLOUDS);
         }
 
+        extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+        extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+        extern void firedodoSetNativeUiTrackedCullFace(U32 glCullFaceEnum) noexcept;
+        const bool zero_gl_manip = firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive();
+
         //stencil in volumes
         //glStencilOp(GL_INCR, GL_INCR, GL_INCR);
-        glCullFace(GL_FRONT);
-        for (U32 i = 0; i < num_types; i++)
+        if (zero_gl_manip)
         {
-            gPipeline.renderObjects(types[i], LLVertexBuffer::MAP_VERTEX, false);
+            firedodoSetNativeUiTrackedCullFace(GL_FRONT);
+        }
+        else
+        {
+            glCullFace(GL_FRONT);
+            for (U32 i = 0; i < num_types; i++)
+            {
+                gPipeline.renderObjects(types[i], LLVertexBuffer::MAP_VERTEX, false);
+            }
         }
 
         //glStencilOp(GL_DECR, GL_DECR, GL_DECR);
-        glCullFace(GL_BACK);
-        for (U32 i = 0; i < num_types; i++)
+        if (zero_gl_manip)
         {
-            gPipeline.renderObjects(types[i], LLVertexBuffer::MAP_VERTEX, false);
+            firedodoSetNativeUiTrackedCullFace(GL_BACK);
+        }
+        else
+        {
+            glCullFace(GL_BACK);
+            for (U32 i = 0; i < num_types; i++)
+            {
+                gPipeline.renderObjects(types[i], LLVertexBuffer::MAP_VERTEX, false);
+            }
         }
 
         if (particles)
@@ -1770,19 +1820,29 @@ void LLManipTranslate::highlightIntersection(LLVector3 normal,
         shader->bind();
     }
 
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+    const bool zero_gl_stencil = firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive();
+
     //draw volume/plane intersections
     {
         gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
         LLGLDepthTest depth(GL_FALSE);
         //LLGLEnable stencil(GL_STENCIL_TEST);
-        glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
-        glStencilFunc(GL_EQUAL, 0, stencil_mask);
+        if (!zero_gl_stencil)
+        {
+            glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+            glStencilFunc(GL_EQUAL, 0, stencil_mask);
+        }
         renderGrid(0,0,tiles,inner_color.mV[0], inner_color.mV[1], inner_color.mV[2], 0.25f);
     }
 
-    glStencilFunc(GL_ALWAYS, 255, 0xFFFFFFFF);
-    glStencilMask(0xFFFFFFFF);
-    glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+    if (!zero_gl_stencil)
+    {
+        glStencilFunc(GL_ALWAYS, 255, 0xFFFFFFFF);
+        glStencilMask(0xFFFFFFFF);
+        glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+    }
 
     gGL.popMatrix();
 #endif
@@ -1806,12 +1866,10 @@ void LLManipTranslate::renderText()
     }
 }
 
-void LLManipTranslate::renderTranslationHandles()
+LLViewerObject* LLManipTranslate::prepareTranslationHandles(LLVector3& selection_center, LLQuaternion& grid_rotation)
 {
     LLVector3 grid_origin;
     LLVector3 grid_scale;
-    LLQuaternion grid_rotation;
-    LLGLDepthTest gls_depth(GL_FALSE);
 
     LLSelectMgr::getInstance()->getGrid(grid_origin, grid_rotation, grid_scale);
     LLVector3 at_axis;
@@ -1852,9 +1910,9 @@ void LLManipTranslate::renderTranslationHandles()
     }
 
     LLViewerObject *first_object = mObjectSelection->getFirstMoveableObject(true);
-    if (!first_object) return;
+    if (!first_object) return nullptr;
 
-    LLVector3 selection_center = getPivotPoint();
+    selection_center = getPivotPoint();
 
     // Drag handles
     if (mObjectSelection->getSelectType() == SELECT_TYPE_HUD)
@@ -1873,7 +1931,7 @@ void LLManipTranslate::renderTranslationHandles()
         {
             if (range_from_agent > gSavedSettings.getF32("MaxSelectDistance"))
             {
-                return;
+                return nullptr;
             }
         }
 
@@ -1901,6 +1959,120 @@ void LLManipTranslate::renderTranslationHandles()
     mPlaneManipOffsetMeters = mArrowLengthMeters * 1.8f;
     mGridSizeMeters = gSavedSettings.getF32("GridDrawSize");
     mConeSize = mArrowLengthMeters / 4.f;
+    return first_object;
+}
+
+LLManipTranslate::NativeMoveHandleVertices LLManipTranslate::collectNativeMoveHandles(const LLRect& viewport)
+{
+    NativeMoveHandleVertices vertices;
+    if (!mObjectSelection || mObjectSelection->getSelectType() == SELECT_TYPE_HUD ||
+        viewport.getWidth() <= 0 || viewport.getHeight() <= 0)
+    {
+        return vertices;
+    }
+
+    LLVector3 selection_center;
+    LLQuaternion grid_rotation;
+    if (!prepareTranslationHandles(selection_center, grid_rotation)) return vertices;
+
+    const auto* camera = LLViewerCamera::getInstance();
+    LLMatrix4 transform;
+    transform.initRotTrans(grid_rotation, LLVector4(selection_center));
+    transform *= camera->getModelview();
+    transform *= camera->getProjection();
+
+    // Use the same camera and local grid transform as the manipulator's CPU hit test.
+    const F32 half_width = static_cast<F32>(viewport.getWidth()) * .5f;
+    const F32 half_height = static_cast<F32>(viewport.getHeight()) * .5f;
+    const auto project = [&](const LLVector3& local, LLVector2& screen) {
+        const LLVector4 clip = LLVector4(local) * transform;
+        const F32 w = clip.mV[VW];
+        if (!clip.isFinite() || w <= 0.f || llabs(clip.mV[VZ]) > w) return false;
+        screen.setVec(static_cast<F32>(viewport.mLeft) + (clip.mV[VX] / w + 1.f) * half_width,
+                      static_cast<F32>(viewport.mBottom) + (clip.mV[VY] / w + 1.f) * half_height);
+        return screen.isFinite();
+    };
+    const auto triangle = [&](const LLVector2& a, const LLVector2& b, const LLVector2& c, const LLColor4& color) {
+        const LLColor4U packed = color;
+        for (const auto& p : {a, b, c})
+        {
+            const U32 offset = 4u * vertices.count++;
+            vertices.positions[offset] = p.mV[VX];
+            vertices.positions[offset + 1u] = p.mV[VY];
+            vertices.positions[offset + 3u] = 1.f;
+            std::copy_n(packed.mV, 4u, vertices.colors.data() + offset);
+        }
+    };
+
+    LLVector3 camera_dir = (selection_center - camera->getOrigin()) * ~grid_rotation;
+    camera_dir.normVec();
+    for (S32 normal = 0; normal < NUM_AXES; ++normal)
+    {
+        const auto part = MANIPULATOR_IDS[6 + normal];
+        if ((mManipPart != LL_NO_PART && mManipPart != part) ||
+            llabs(camera_dir.mV[normal]) <= MIN_PLANE_MANIP_DOT_PRODUCT) continue;
+
+        const S32 u = (normal + 1) % NUM_AXES;
+        const S32 v = (normal + 2) % NUM_AXES;
+        const bool active = mHighlightedPart == part || mManipPart == part;
+        const F32 size = mPlaneManipOffsetMeters * PLANE_TICK_SIZE * (active ? SELECTED_ARROW_SCALE : 1.f);
+        const auto corner = [&](F32 x, F32 y) {
+            LLVector3 p;
+            p.mV[u] = (mPlaneManipOffsetMeters + x * size) * mPlaneManipPositions.mV[u];
+            p.mV[v] = (mPlaneManipOffsetMeters + y * size) * mPlaneManipPositions.mV[v];
+            return p;
+        };
+        LLVector2 inner, outer, along_u, along_v;
+        if (project(corner(-.25f, -.25f), inner) && project(corner(.25f, .25f), outer) &&
+            project(corner(.25f, -.75f), along_u) && project(corner(-.75f, .25f), along_v))
+        {
+            const F32 opacity = active ? 1.f : .6f;
+            triangle(inner, along_u, outer, getUserEditColor(u, opacity));
+            triangle(outer, along_v, inner, getUserEditColor(v, opacity));
+        }
+    }
+
+    const F32 ui_scale = LLUI::getScaleFactor().mV[VX];
+    for (S32 axis = 0; axis < NUM_AXES; ++axis)
+    {
+        const auto part = MANIPULATOR_IDS[axis];
+        if (mManipPart != LL_NO_PART && mManipPart != part) continue;
+
+        const bool active = mHighlightedPart == part || mManipPart == part;
+        const LLColor4 color = getUserEditColor(axis, active ? 1.f : .75f);
+        const F32 far_sign = camera_dir.mV[axis] >= 0.f ? 1.f : -1.f;
+        for (F32 sign : {far_sign, -far_sign})
+        {
+            LLVector3 inner, outer;
+            inner.mV[axis] = sign * mConeSize;
+            outer.mV[axis] = sign * mArrowLengthMeters * MANIPULATOR_HOTSPOT_END;
+            LLVector2 start, tip;
+            if (!project(inner, start) || !project(outer, tip)) continue;
+
+            LLVector2 direction = tip - start;
+            const F32 length = direction.normVec();
+            if (length < 2.f || !std::isfinite(length)) continue;
+
+            const LLVector2 perpendicular(-direction.mV[VY], direction.mV[VX]);
+            const F32 head_length = std::min(.35f * length, (active ? 13.f : 10.f) * ui_scale);
+            const LLVector2 base = tip - direction * head_length;
+            const LLVector2 shaft = perpendicular * ((active ? 1.5f : 1.f) * ui_scale);
+            const LLVector2 head = perpendicular * (.55f * head_length);
+            triangle(start - shaft, start + shaft, base + shaft, color);
+            triangle(start - shaft, base + shaft, base - shaft, color);
+            triangle(base - head, base + head, tip, color);
+        }
+    }
+    return vertices;
+}
+
+void LLManipTranslate::renderTranslationHandles()
+{
+    LLGLDepthTest gls_depth(GL_FALSE);
+    LLVector3 selection_center;
+    LLQuaternion grid_rotation;
+    LLViewerObject* first_object = prepareTranslationHandles(selection_center, grid_rotation);
+    if (!first_object) return;
 
     gGL.matrixMode(LLRender::MM_MODELVIEW);
     gGL.pushMatrix();

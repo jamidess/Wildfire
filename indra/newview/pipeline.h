@@ -53,6 +53,13 @@ class LLVOPartGroup;
 class LLGLSLShader;
 class LLDrawPoolAlpha;
 class LLSettingsSky;
+struct FiredodoCameraLateralProjection;
+struct FiredodoFinalWorldGroups;
+struct FiredodoWorldEepLighting;
+struct FiredodoSnapshotCullTile;
+struct FiredodoSkyCullRow;
+struct FiredodoPostSortCullResultProof;
+namespace firedodo_display_geometry { struct Sample; struct Queues; }
 
 typedef enum e_avatar_skinning_method
 {
@@ -89,6 +96,129 @@ extern LLTrace::BlockTimerStatHandle FTM_CLIENT_COPY;
 extern LLTrace::BlockTimerStatHandle FTM_RENDER_UI_HUD;
 extern LLTrace::BlockTimerStatHandle FTM_RENDER_UI_3D;
 extern LLTrace::BlockTimerStatHandle FTM_RENDER_UI_2D;
+
+struct FiredodoLateBridgeResultProbe
+{
+    U32 viewerFrame = 0u;
+    U32 explicitCalls = 0u;
+    U32 legacyCalls = 0u;
+    U32 explicitNestedVisits = 0u;
+    U32 legacyNestedVisits = 0u;
+    U32 visibleGroupsAppended = 0u;
+    U32 drawableGroupsAppended = 0u;
+    U32 visibleGroupsProcessed = 0u;
+    bool listedBeforeLatePublication = false;
+    U64 orderedNestedGroupDigest = 0u;
+};
+
+const LLSpatialBridge* firedodoExchangeLateBridgeResultProbeForTest(const LLSpatialBridge* bridge) noexcept;
+bool firedodoGetLateBridgeResultProbeForTest(U32 viewerFrame, FiredodoLateBridgeResultProbe& sample) noexcept;
+
+// Keeps the accepted HUD glTF draws alive through native UI material registration and rendering.
+struct FiredodoHudGltfInputs
+{
+    using Draws = std::vector<LLPointer<LLDrawInfo>>;
+    Draws opaque;
+    Draws mask;
+    bool ownsGeometry = false;
+};
+
+struct FiredodoHudAlphaProof
+{
+    U32 completedReads = 0;
+    U32 legacyBegins = 0;
+    U32 legacyEnds = 0;
+    std::size_t groups = 0;
+    std::size_t batches = 0;
+    U64 orderedDigest = 14695981039346656037ull;
+};
+
+// The HUD display invocation owns the ordered group list through the synchronous pool traversal.
+struct FiredodoHudAlphaInput
+{
+    using Groups = std::span<LLSpatialGroup* const>;
+    const Groups* completed = nullptr;
+    FiredodoHudAlphaProof* proof = nullptr;
+};
+
+struct FiredodoMorphFullbrightPreviewProof
+{
+    bool forceLegacy = false;
+    U32 viewerFrame = 0;
+    std::size_t ownedWrites = 0;
+    std::size_t legacyWrites = 0;
+    std::size_t legacyFlatEntries = 0;
+    U32 ownedReads = 0;
+    U32 legacyReads = 0;
+    std::size_t ownedBatchCalls = 0;
+    U64 orderedDigest = 14695981039346656037ull;
+};
+
+struct FiredodoMorphFullbrightRiggedMaskPreviewProof
+{
+    FiredodoMorphFullbrightPreviewProof route;
+    const LLViewerTexture* watchedTexture = nullptr;
+    const LLVOAvatar* watchedAvatar = nullptr;
+    std::size_t watchedEntries = 0;
+    std::size_t paletteVisits = 0;
+    std::size_t paletteReady = 0;
+    std::size_t paletteSkipped = 0;
+    std::size_t watchedPaletteVisits = 0;
+    std::size_t watchedBatchCalls = 0;
+    std::size_t legacyBatchCalls = 0;
+    bool watches(const LLDrawInfo& draw) const noexcept;
+    void notePalette(const LLDrawInfo& draw, bool ready, bool owned) noexcept;
+};
+
+struct FiredodoMorphFullbrightPreviewInputs
+{
+    std::vector<LLPointer<LLDrawInfo>> fullbright;
+    std::vector<LLPointer<LLDrawInfo>> fullbrightMask;
+    std::vector<LLPointer<LLDrawInfo>> fullbrightRiggedMask;
+    bool owns = false;
+    bool ready = false;
+    bool ownsMask = false;
+    bool maskReady = false;
+    bool ownsRiggedMask = false;
+    bool riggedMaskReady = false;
+    FiredodoMorphFullbrightPreviewProof* proof = nullptr;
+    FiredodoMorphFullbrightPreviewProof* maskProof = nullptr;
+    FiredodoMorphFullbrightRiggedMaskPreviewProof* riggedMaskProof = nullptr;
+};
+
+FiredodoMorphFullbrightPreviewProof* firedodoExchangeMorphFullbrightPreviewProofForTest(
+    FiredodoMorphFullbrightPreviewProof*) noexcept;
+FiredodoMorphFullbrightPreviewProof* firedodoExchangeMorphFullbrightMaskPreviewProofForTest(
+    FiredodoMorphFullbrightPreviewProof*) noexcept;
+
+FiredodoMorphFullbrightRiggedMaskPreviewProof* firedodoExchangeMorphFullbrightRiggedMaskPreviewProofForTest(
+    FiredodoMorphFullbrightRiggedMaskPreviewProof*) noexcept;
+
+struct FiredodoHudGltfHighlightProof
+{
+    struct Route
+    {
+        U32 reads = 0;
+        std::size_t entries = 0;
+        std::size_t draws = 0;
+    };
+    Route owned;
+    Route legacy;
+};
+
+struct FiredodoHudGltfGeometryProof
+{
+    struct Pass
+    {
+        U32 ownedPoolCalls = 0;
+        U32 legacyPoolCalls = 0;
+        std::size_t ownedDraws = 0;
+    };
+
+    Pass opaque;
+    Pass mask;
+    FiredodoHudGltfHighlightProof highlight;
+};
 
 class LLPipeline
 {
@@ -158,10 +288,15 @@ public:
     void tonemap(LLRenderTarget* src, LLRenderTarget* dst, bool gamma_correct);
     void gammaCorrect(LLRenderTarget* src, LLRenderTarget* dst);
     void generateGlow(LLRenderTarget* src);
-    void applyCAS(LLRenderTarget* src, LLRenderTarget* dst);
+    void applyCAS(LLRenderTarget* src, LLRenderTarget* dst, F32 sharpnessOverride = -1.0f);
     void applyFXAA(LLRenderTarget* src, LLRenderTarget* dst);
     void generateSMAABuffers(LLRenderTarget* src);
     void applySMAA(LLRenderTarget* src, LLRenderTarget* dst);
+    // <FS:Firedodo> 3D-Guided Neural Rendering & DLSS
+    void generateVelocityBuffer();
+    void applyDLSS(LLRenderTarget* src, LLRenderTarget* dst);
+    void applyNeuralMaterials(LLRenderTarget* src, LLRenderTarget* dst);
+    // </FS:Firedodo>
     void renderDoF(LLRenderTarget* src, LLRenderTarget* dst);
     void copyRenderTarget(LLRenderTarget* src, LLRenderTarget* dst);
     void combineGlow(LLRenderTarget* src, LLRenderTarget* dst);
@@ -194,10 +329,13 @@ public:
 
     // Object related methods
     void        markVisible(LLDrawable *drawablep, LLCamera& camera);
+    void        markVisible(LLDrawable* drawablep, LLCamera& camera, LLCullResult& result);
     void        markOccluder(LLSpatialGroup* group);
+    void        markOccluder(LLSpatialGroup* group, LLCullResult& result);
 
     void        doOcclusion(LLCamera& camera);
     void        markNotCulled(LLSpatialGroup* group, LLCamera &camera);
+    void        markNotCulled(LLSpatialGroup* group, LLCamera& camera, LLCullResult& result);
     void        markMoved(LLDrawable *drawablep, bool damped_motion = false);
     void        markShift(LLDrawable *drawablep);
     void        markTextured(LLDrawable *drawablep);
@@ -265,11 +403,18 @@ public:
 
     // Populate given LLCullResult with results of a frustum cull of the entire scene against the given LLCamera
     void updateCull(LLCamera& camera, LLCullResult& result, bool hud_attachments = false);
+    void updateCull(LLCamera& camera, LLCullResult& result, bool hud_attachments,
+                    const FiredodoSnapshotCullTile* snapshot);
+    void updateCull(LLCamera& camera, LLCullResult& result, bool hud_attachments,
+                    const FiredodoSnapshotCullTile* snapshot, bool nativeSkyDisplay, FiredodoSkyCullRow* skyCullRow);
     void createObjects(F32 max_dtime);
     void createObject(LLViewerObject* vobj);
     void processPartitionQ();
     void updateGeom(F32 max_dtime);
+    void updateGeom(F32 max_dtime, bool nativeSkyQueue);
     void updateGL();
+    void updateGL(firedodo_display_geometry::Sample* profile);
+    firedodo_display_geometry::Queues displayGeometryQueues() const noexcept;
     void rebuildPriorityGroups();
     void rebuildGroups();
     void clearRebuildGroups();
@@ -279,11 +424,19 @@ public:
     static F32 calcPixelArea(LLVector3 center, LLVector3 size, LLCamera& camera);
     static F32 calcPixelArea(const LLVector4a& center, const LLVector4a& size, LLCamera &camera);
 
-    void stateSort(LLCamera& camera, LLCullResult& result);
+    void stateSort(LLCamera& camera, LLCullResult& result, FiredodoHudGltfInputs* hudGltfInputs = nullptr);
+    void stateSort(LLCamera& camera, LLCullResult& result, FiredodoHudGltfInputs* hudGltfInputs,
+                   const FiredodoSnapshotCullTile* snapshot);
+    void stateSort(LLCamera& camera, LLCullResult& result, FiredodoHudGltfInputs* hudGltfInputs,
+                   const FiredodoSnapshotCullTile* snapshot, FiredodoMorphFullbrightPreviewInputs* morphInputs,
+                   FiredodoSkyCullRow* skyCullRow);
+    void stateSort(LLCamera& camera, LLCullResult& result, FiredodoHudGltfInputs* hudGltfInputs,
+                   const FiredodoSnapshotCullTile* snapshot, FiredodoMorphFullbrightPreviewInputs* morphInputs,
+                   FiredodoSkyCullRow* skyCullRow, bool nativeSkyQueue);
     void stateSort(LLSpatialGroup* group, LLCamera& camera);
     void stateSort(LLSpatialBridge* bridge, LLCamera& camera, bool fov_changed = false);
     void stateSort(LLDrawable* drawablep, LLCamera& camera);
-    void postSort(LLCamera& camera);
+    void postSort(LLCamera& camera, FiredodoHudGltfInputs* hudGltfInputs = nullptr);
 
     void forAllVisibleDrawables(void (*func)(LLDrawable*));
 
@@ -307,8 +460,18 @@ public:
     void checkReferences(LLDrawInfo* draw_info);
     void checkReferences(LLSpatialGroup* group);
 
-    void renderGeomDeferred(LLCamera& camera, bool do_occlusion = false);
-    void renderGeomPostDeferred(LLCamera& camera);
+    void renderGeomDeferred(LLCamera& camera, bool do_occlusion = false,
+                            const FiredodoCameraLateralProjection* camera_projection = nullptr);
+    void renderGeomDeferred(LLCamera& camera, bool do_occlusion,
+                            const FiredodoCameraLateralProjection* camera_projection,
+                            const FiredodoFinalWorldGroups* final_world_groups);
+    void renderGeomDeferred(LLCamera& camera, bool do_occlusion,
+                            const FiredodoCameraLateralProjection* camera_projection,
+                            const FiredodoFinalWorldGroups* final_world_groups,
+                            const FiredodoWorldEepLighting* eep_lighting);
+    void renderGeomPostDeferred(LLCamera& camera, const FiredodoHudGltfInputs* hudGltfGeometry = nullptr,
+                                FiredodoHudGltfGeometryProof* hudGltfGeometryProof = nullptr,
+                                const FiredodoHudAlphaInput* hudAlpha = nullptr);
     void renderGeomShadow(LLCamera& camera);
     void bindLightFunc(LLGLSLShader& shader);
 
@@ -359,6 +522,7 @@ public:
     void renderPhysicsDisplay();
 
     void rebuildPools(); // Rebuild pools
+    void rebuildPools(firedodo_display_geometry::Sample* profile);
 
     void findReferences(LLDrawable *drawablep); // Find the lists which have references to this object
     bool verify();                      // Verify that all data in the pipeline is "correct"
@@ -487,7 +651,21 @@ private:
     void unloadShaders();
     void addToQuickLookup( LLDrawPool* new_poolp );
     void removeFromQuickLookup( LLDrawPool* poolp );
-    bool updateDrawableGeom(LLDrawable* drawable);
+    bool updateDrawableGeom(LLDrawable* drawable, const LLDrawable* skyWithoutLegacyGeometry,
+                            bool lateSkyQueue = false);
+    void markVisibleInResult(LLDrawable* drawablep, LLCamera& camera, LLCullResult* result, bool explicitResult);
+    void markNotCulledInResult(LLSpatialGroup* group, LLCamera& camera, LLCullResult* result);
+    void markOccluderInResult(LLSpatialGroup* group, LLCullResult* result);
+    void stateSort(LLCamera& camera, LLCullResult& result, FiredodoHudGltfInputs* hudGltfInputs,
+        const FiredodoSnapshotCullTile* snapshot, FiredodoMorphFullbrightPreviewInputs* morphInputs);
+    void postSort(LLCamera& camera, FiredodoHudGltfInputs* hudGltfInputs,
+        LLCullResult* explicitResult, FiredodoPostSortCullResultProof* proof,
+        FiredodoMorphFullbrightPreviewInputs* morphInputs = nullptr, bool nativeSkyQueue = false);
+    void renderGeomPostDeferred(LLCamera& camera, const FiredodoHudGltfInputs* hudGltfGeometry,
+        FiredodoHudGltfGeometryProof* hudGltfGeometryProof, const FiredodoHudAlphaInput* hudAlpha,
+        const FiredodoMorphFullbrightPreviewInputs* morphInputs);
+    bool prepareDrawableForStateSort(LLDrawable* drawablep, LLCamera& camera, LLCullResult* bridgeResult = nullptr);
+    bool stateSortLegacyDrawable(LLDrawable* drawablep, LLCamera& camera);
     void assertInitializedDoError();
     bool assertInitialized() { const bool is_init = isInit(); if (!is_init) assertInitializedDoError(); return is_init; };
     void connectRefreshCachedSettingsSafe(const std::string name);
@@ -723,6 +901,9 @@ public:
         LLRenderTarget          screen;
         LLRenderTarget          deferredScreen;
         LLRenderTarget          deferredLight;
+        // <FS:Firedodo> 3D Guidance & Motion Vectors for DLSS / Neural Rendering
+        LLRenderTarget          deferredVelocity;
+        // </FS:Firedodo>
 
         //sun shadow map
         LLRenderTarget          shadow[4];
@@ -767,6 +948,9 @@ public:
     // FXAA helper target
     LLRenderTarget          mFXAAMap;
     LLRenderTarget          mSMAABlendBuffer;
+    // <FS:Firedodo> DLSS native resolution upscaled target
+    LLRenderTarget          mDLSSOutputTarget;
+    // </FS:Firedodo>
 
     // render ui to buffer target
     LLRenderTarget          mUIScreen;
@@ -891,6 +1075,10 @@ protected:
         };
     };
     typedef std::set< Light, Light::compare > light_set_t;
+
+#if LL_WINDOWS
+    friend struct FiredodoDeferredLightSetupProof;
+#endif
 
     LLDrawable::ordered_drawable_set_t  mLights;
     light_set_t                     mNearbyLights; // lights near camera
@@ -1168,6 +1356,30 @@ public:
     static S32 RenderHeroProbeUpdateRate;
     static S32 RenderHeroProbeConservativeUpdateMultiplier;
     static bool RenderAvatarCloth;
+    static bool RenderRTXContactShadows;
+    static bool RenderRTXReplaceShadows;
+    static F32  RenderRTXShadowPenumbra;
+    static F32  RenderRTXShadowClarity;
+    static bool RenderVolumetricRays;
+    static F32  RenderVolumetricDensity;
+    static bool RenderUseGTAO;
+    static F32  RenderGTAORadius;
+    static bool RenderUseSSGI;
+    static F32  RenderSSGIBounceIntensity;
+    static F32  RenderSSGIRadius;
+    static bool RenderUseSSS;
+    static F32  RenderSSSSkinIntensity;
+    static F32  RenderSSSFoliageIntensity;
+    static F32  RenderSSGIEmissiveBounce;
+    static bool RenderRTXLocalContactShadows;
+    static bool RenderSpecularOcclusion;
+    static bool RenderCinematicEyeAdaptation;
+    static bool RenderWaterCaustics;
+    static F32  RenderWaterCausticsIntensity;
+    static bool RenderWaterPBRFresnel;
+    static bool RenderCloudShadows;
+    static F32  RenderCloudShadowStrength;
+    static bool RenderLitParticles;
 };
 
 void render_bbox(const LLVector3 &min, const LLVector3 &max);

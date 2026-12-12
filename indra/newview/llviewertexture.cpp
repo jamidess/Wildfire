@@ -29,12 +29,17 @@
 
 #include "llviewertexture.h"
 
+#include <mutex>
+#include <string_view>
+#include <unordered_map>
+
 // Library includes
 #include "llmath.h"
 #include "llerror.h"
 #include "llgl.h"
 #include "llglheaders.h"
 #include "llhost.h"
+#include "llhttpconstants.h"
 #include "llimage.h"
 #include "llimagebmp.h"
 #include "llimagej2c.h"
@@ -53,7 +58,16 @@
 #include "llviewercontrol.h"
 #include "pipeline.h"
 #include "llappviewer.h"
+// <FS:Firedodo> 3D-Guided Neural Texture Synthesis
+#include "firedodo_render_bridge.h"
+#include "firedodo_gpu_budget_pressure.h"
+#include "firedodo_viewer_texture_inbox.h"
+#include "firedodo_d3d12_bc5_trials.h"
+#include "firedodo_d3d12_texture_flow.h"
+#include "firedodo_d3d12_texture_trace.h"
+// </FS:Firedodo>
 #include "llface.h"
+#include "llmaterial.h"
 #include "llviewercamera.h"
 #include "lltextureentry.h"
 #include "lltexturemanagerbridge.h"
@@ -61,11 +75,379 @@
 #include "llvovolume.h"
 #include "llviewermedia.h"
 #include "lltexturecache.h"
+#include "llstartup.h"
 #include "llviewerwindow.h"
 #include "llwindow.h"
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <exception>
+#include <memory>
+#include <sstream>
+#if LL_WINDOWS
+#include <windows.h>
+#include <psapi.h>
+void firedodoWorldTextureMipRestoreFetchState(U64 key, bool fetching) noexcept;
+bool firedodoD3D12WorldMipPressureEnabled() noexcept;
+bool firedodoShouldHoldD3D12WorldMipUpgrade(U64 key, U32 requestedExtent) noexcept;
+extern bool firedodoIsWorldTexKeyWantedByVisibleAlphaOrMaskNow(std::uint64_t texKey) noexcept;
+extern bool firedodoIsCameraZoomInspectActiveNow() noexcept;
+extern bool firedodoQueryD3D12DiskBcnWarmCommitInfo(
+    const unsigned char assetUuid[16],
+    std::uintptr_t textureKey,
+    std::uint32_t* outFullWidth,
+    std::uint32_t* outFullHeight,
+    std::uint32_t* outLoadedWidth,
+    std::uint32_t* outLoadedHeight) noexcept;
+extern bool firedodoQueryD3D12DiskBcnWarmCommitInfo(
+    const unsigned char assetUuid[16],
+    std::uintptr_t textureKey,
+    std::uint32_t* outFullWidth,
+    std::uint32_t* outFullHeight,
+    std::uint32_t* outLoadedWidth,
+    std::uint32_t* outLoadedHeight,
+    std::uint8_t* outComponents) noexcept;
+extern bool firedodoQueryD3D12DiskBcnWarmCommitInfo(
+    const unsigned char assetUuid[16],
+    std::uintptr_t textureKey,
+    std::uint32_t* outFullWidth,
+    std::uint32_t* outFullHeight,
+    std::uint32_t* outLoadedWidth,
+    std::uint32_t* outLoadedHeight,
+    std::uint8_t* outComponents,
+    bool* outIsAlphaMask) noexcept;
+
+namespace
+{
+bool isWantedByVisibleAlphaOrMask(const LLViewerTexture* img) noexcept
+{
+    if (!img)
+    {
+        return false;
+    }
+    const U64 nativeCopyKey = img->getNativeCopyTextureResource();
+    if (nativeCopyKey != 0u && firedodoIsWorldTexKeyWantedByVisibleAlphaOrMaskNow(nativeCopyKey))
+    {
+        return true;
+    }
+    const U64 viewerPtrKey = static_cast<U64>(
+        reinterpret_cast<std::uintptr_t>(static_cast<LLViewerTexture*>(const_cast<LLViewerTexture*>(img))));
+    return viewerPtrKey != 0u && firedodoIsWorldTexKeyWantedByVisibleAlphaOrMaskNow(viewerPtrKey);
+}
+
+struct FiredodoImageGLAlphaMaskAccess : public LLImageGL
+{
+    static void syncWarmBcnAlphaMask(LLImageGL* glTex, bool isAlphaMask) noexcept
+    {
+        if (!glTex || glTex->getIsAlphaMask() == isAlphaMask)
+        {
+            return;
+        }
+        if (!isAlphaMask)
+        {
+            glTex->setNeedsAlphaAndPickMask(false);
+            glTex->setNeedsAlphaAndPickMask(true);
+            return;
+        }
+        if (glTex->getPrimaryFormat() != GL_RGBA &&
+            glTex->getPrimaryFormat() != GL_SRGB_ALPHA &&
+            glTex->getPrimaryFormat() != GL_BGRA_EXT)
+        {
+            glTex->*(&FiredodoImageGLAlphaMaskAccess::mFormatInternal) = GL_RGBA8;
+            glTex->*(&FiredodoImageGLAlphaMaskAccess::mFormatPrimary) = GL_RGBA;
+            glTex->*(&FiredodoImageGLAlphaMaskAccess::mFormatType) = GL_UNSIGNED_BYTE;
+        }
+        else if (glTex->getFormatType() == 0)
+        {
+            glTex->*(&FiredodoImageGLAlphaMaskAccess::mFormatType) = GL_UNSIGNED_BYTE;
+        }
+        glTex->setNeedsAlphaAndPickMask(false);
+        glTex->setNeedsAlphaAndPickMask(true);
+        (glTex->*(&FiredodoImageGLAlphaMaskAccess::calcAlphaChannelOffsetAndStride))();
+        static constexpr U8 kSyntheticMaskPixels1x2[8] = {
+            255u, 255u, 255u, 0u,
+            255u, 255u, 255u, 255u
+        };
+        (glTex->*(&FiredodoImageGLAlphaMaskAccess::analyzeAlpha))(kSyntheticMaskPixels1x2, 1u, 2u);
+    }
+};
+}
+#else
+static void firedodoWorldTextureMipRestoreFetchState(U64, bool) noexcept {}
+#endif
+
+static bool isD3D12StartupOrWarmupWindow() noexcept
+{
+    if (LLStartUp::getStartupState() < STATE_STARTED)
+    {
+        return true;
+    }
+    static LLTimer sPostLoginWarmupTimer;
+    static bool sPostLoginWarmupAnchored = false;
+    if (!sPostLoginWarmupAnchored)
+    {
+        sPostLoginWarmupTimer.reset();
+        sPostLoginWarmupAnchored = true;
+    }
+    return sPostLoginWarmupTimer.getElapsedTimeF32() < 45.0f;
+}
 ///////////////////////////////////////////////////////////////////////////////
 
 // statics
+namespace
+{
+// Firedodo fetched-job ownership begin: the registry and intrusive ref are main-only.
+enum class FetchedTextureCreatePhase { Queued, Running, Finished, Failed, Cancelled };
+struct FetchedTextureCreateJob
+{
+    LLPointer<LLViewerFetchedTexture> image;
+    std::atomic<FetchedTextureCreatePhase> phase{FetchedTextureCreatePhase::Queued};
+    std::exception_ptr failure;
+#if LL_IMAGEGL_THREAD_CHECK
+    std::vector<U8> debugBytes;
+#endif
+};
+struct FetchedTextureDispatchGuard
+{
+    explicit FetchedTextureDispatchGuard(const std::shared_ptr<FetchedTextureCreateJob>& job)
+        : pending(job) {}
+    ~FetchedTextureDispatchGuard()
+    {
+        if (auto job = pending.lock())
+        {
+            auto expected = FetchedTextureCreatePhase::Queued;
+            job->phase.compare_exchange_strong(expected, FetchedTextureCreatePhase::Cancelled,
+                std::memory_order_acq_rel);
+        }
+    }
+    std::weak_ptr<FetchedTextureCreateJob> pending;
+};
+struct FetchedTextureCreateRegistry
+{
+    std::array<std::shared_ptr<FetchedTextureCreateJob>, 64> jobs{};
+    bool closing = false;
+};
+FetchedTextureCreateRegistry& fetchedTextureCreateRegistry()
+{
+    // Explicit main pumps empty this registry. A terminal fast-exit must not run
+    // intrusive texture destruction from a late CRT destructor.
+    static auto* registry = new FetchedTextureCreateRegistry;
+    return *registry;
+}
+U64 sD3D12TextureAdmissionDeferred = 0u;
+constexpr U64 kD3D12SavedRawFallbackBudgetBytes = 64ull * 1024ull * 1024ull;
+constexpr U64 kD3D12SavedRawLowMemBudgetBytes = 16ull * 1024ull * 1024ull;
+constexpr F32 kD3D12SavedRawLowMemMaxKeptSeconds = 1.0f;
+// Firedodo fetched-job ownership end.
+
+// Fetch counters are main-thread visit/event totals, not unique textures or
+// a snapshot of the fetch worker map. Raw events may be observed at cleanup.
+// NoImage/CpuReload/Mip classify proxy discard metadata, not D3D12 readiness.
+struct D3D12TextureFetchProgress
+{
+    U64 newNoImageTotal = 0u, newCpuReloadTotal = 0u, newMipTotal = 0u;
+    U64 reusedTotal = 0u, finishedTotal = 0u, transitionTotal = 0u;
+    U64 idleMakeRequestTotal = 0u, idleDeleteTotal = 0u;
+    U64 deferredNoImageTotal = 0u, deferredCpuReloadTotal = 0u, deferredMipTotal = 0u;
+    U64 deferredWindowTotal = 0u, deferredBacklogTotal = 0u;
+    U64 deferredReducedWindowTotal = 0u;
+    U64 deferredCreateBacklogTotal = 0u;
+    U64 deferredUploadCountBacklogTotal = 0u;
+    U64 deferredUploadBytesBacklogTotal = 0u;
+    U64 normalAdmittedTotal = 0u, priorityAdmittedTotal = 0u;
+    U64 prioritizedPbrMipTotal = 0u;
+    U64 normalDeferredTotal = 0u, priorityDeferredTotal = 0u;
+    // Numeric states are the existing LLTextureFetchWorker::e_state values.
+    std::array<U64, 15> pollStateTotals{}, transitionStateTotals{};
+    U64 pollOtherStateTotal = 0u, transitionOtherStateTotal = 0u;
+};
+void noteD3D12TextureAdmissionDeferral(D3D12TextureFetchProgress& progress, U32 outstandingRequests,
+    U32 requestLimit, bool priority, U32 pendingCreates, const firedodo_d3d12_texture_flow::Backlog& backlog,
+    bool restoringWorldMip) noexcept
+{
+    ++(priority ? progress.priorityDeferredTotal : progress.normalDeferredTotal);
+    if (outstandingRequests >= requestLimit)
+    {
+        ++progress.deferredWindowTotal;
+        // Backlog is intentionally not sampled when the request window is closed.
+        if (outstandingRequests < firedodo_d3d12_texture_flow::requestLimit(priority, false))
+            ++progress.deferredReducedWindowTotal;
+        return;
+    }
+
+    ++progress.deferredBacklogTotal;
+    // Attribute the first failing backlog gate in the admission predicate's order.
+    if (!restoringWorldMip && pendingCreates >= firedodo_d3d12_texture_flow::kMaxUploadsPerFrame)
+        ++progress.deferredCreateBacklogTotal;
+    else if (static_cast<U64>(backlog.pendingUploadCount) + backlog.asyncCount >= firedodo_d3d12_texture_flow::kMaxUploadsPerFrame)
+        ++progress.deferredUploadCountBacklogTotal;
+    else if (backlog.pendingUploadBytes + backlog.asyncBytes >= firedodo_d3d12_texture_flow::kMaxUploadBytesPerFrame)
+        ++progress.deferredUploadBytesBacklogTotal;
+}
+
+D3D12TextureFetchProgress sD3D12TextureFetchProgress;
+bool sD3D12TextureFetchProgressEnabled = false;
+bool sD3D12WorldMipPressureHold = false;
+U64 sD3D12WorldMipPressureDeferred = 0u;
+#if LL_WINDOWS
+bool shouldHoldD3D12WorldMipPromotions(bool alreadyHolding, const firedodo_gpu::PressureDecision& pressure,
+    const firedodo_gpu::BudgetSnapshot& budget) noexcept
+{
+    if (!pressure.valid || pressure.reserveBytes == 0u) return false;
+    const U64 reserve = pressure.reserveBytes * (alreadyHolding ? 2u : 1u);
+    return budget.local.headroom() <= reserve;
+}
+#endif
+std::atomic<U64> sD3D12RawNotifyAccepted{0u}, sD3D12RawNotifyRejected{0u};
+std::atomic<U64> sD3D12WorldRawReferencesCleared{0u};
+
+constexpr U32 kD3D12RawRejectBackoffFrames = 24u;
+struct D3D12RawRejectState
+{
+    std::mutex mutex;
+    std::unordered_map<const LLViewerFetchedTexture*, S32> preCreateDiscard;
+    std::unordered_map<const LLViewerFetchedTexture*, U32> backoffUntilFrame;
+};
+
+D3D12RawRejectState& d3d12RawRejectState()
+{
+    // Global texture owners may release their last reference during static teardown.
+    static auto* const state = new D3D12RawRejectState;
+    return *state;
+}
+
+void recordD3D12PreCreateDiscard(const LLViewerFetchedTexture* tex, S32 discard) noexcept
+{
+    if (!tex) return;
+    auto& state = d3d12RawRejectState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.preCreateDiscard[tex] = discard;
+}
+
+S32 consumeD3D12PreCreateDiscard(const LLViewerFetchedTexture* tex, S32 fallbackDiscard) noexcept
+{
+    if (!tex) return fallbackDiscard;
+    auto& state = d3d12RawRejectState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    const auto it = state.preCreateDiscard.find(tex);
+    if (it == state.preCreateDiscard.end()) return fallbackDiscard;
+    const S32 prev = it->second;
+    state.preCreateDiscard.erase(it);
+    return prev;
+}
+
+void setD3D12RawRejectBackoff(const LLViewerFetchedTexture* tex, U32 frames = kD3D12RawRejectBackoffFrames) noexcept
+{
+    if (!tex) return;
+    const U32 untilFrame = LLFrameTimer::getFrameCount() + frames;
+    auto& state = d3d12RawRejectState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.backoffUntilFrame[tex] = untilFrame;
+}
+
+void clearD3D12RawRejectState(const LLViewerFetchedTexture* tex, bool clearPreCreate = false) noexcept
+{
+    if (!tex) return;
+    auto& state = d3d12RawRejectState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.backoffUntilFrame.erase(tex);
+    if (clearPreCreate)
+    {
+        state.preCreateDiscard.erase(tex);
+    }
+}
+
+bool isD3D12RawRejectBackoffActive(const LLViewerFetchedTexture* tex) noexcept
+{
+    if (!tex) return false;
+    const U32 curFrame = LLFrameTimer::getFrameCount();
+    auto& state = d3d12RawRejectState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    const auto it = state.backoffUntilFrame.find(tex);
+    if (it == state.backoffUntilFrame.end()) return false;
+    if (static_cast<S32>(it->second - curFrame) > 0)
+    {
+        return true;
+    }
+    state.backoffUntilFrame.erase(it);
+    return false;
+}
+
+bool isCloudParticleTextureUrl(const std::string& url, FTType ftType) noexcept
+{
+    if (ftType != FTT_LOCAL_FILE || url.empty()) return false;
+    constexpr std::string_view kCloudFilename = "cloud-particle.j2c";
+    return url.size() >= kCloudFilename.size() &&
+        url.compare(url.size() - kCloudFilename.size(), kCloudFilename.size(), kCloudFilename) == 0;
+}
+}
+
+std::uint32_t firedodoGetD3D12TextureCreateJobCount() noexcept
+{
+    U32 count = 0u;
+    for (const auto& job : fetchedTextureCreateRegistry().jobs) count += (job != nullptr);
+    return count;
+}
+
+std::uint64_t firedodoGetD3D12TextureAdmissionDeferred() noexcept
+{
+    return sD3D12TextureAdmissionDeferred;
+}
+
+void firedodoSetD3D12TextureFetchProgressEnabled(bool enabled) noexcept
+{
+    // Supplied on main by the existing create-pass cutover query.
+    sD3D12TextureFetchProgressEnabled = enabled;
+}
+
+void firedodoLogD3D12TextureFetchProgress()
+{
+    const auto& progress = sD3D12TextureFetchProgress;
+    const auto stateTotals = [](const std::array<U64, 15>& states)
+    {
+        std::ostringstream text;
+        for (std::size_t state = 0u; state < states.size(); ++state)
+        {
+            if (state != 0u) text << ',';
+            text << state << ':' << states[state];
+        }
+        return text.str();
+    };
+    LL_INFOS("Firedodo") << "D3D12TextureFetchProgress"
+        << " newNoImageTotal=" << progress.newNoImageTotal
+        << " newCpuReloadTotal=" << progress.newCpuReloadTotal
+        << " newMipTotal=" << progress.newMipTotal
+        << " reusedTotal=" << progress.reusedTotal
+        << " finishedTotal=" << progress.finishedTotal
+        << " transitionTotal=" << progress.transitionTotal
+        << " idleMakeRequestTotal=" << progress.idleMakeRequestTotal
+        << " idleDeleteTotal=" << progress.idleDeleteTotal
+        << " deferredNoImageTotal=" << progress.deferredNoImageTotal
+        << " deferredCpuReloadTotal=" << progress.deferredCpuReloadTotal
+        << " deferredMipTotal=" << progress.deferredMipTotal
+        << " deferredWindowTotal=" << progress.deferredWindowTotal
+        << " deferredBacklogTotal=" << progress.deferredBacklogTotal
+        << " deferredReducedWindowTotal=" << progress.deferredReducedWindowTotal
+        << " deferredCreateBacklogTotal=" << progress.deferredCreateBacklogTotal
+        << " deferredUploadCountBacklogTotal=" << progress.deferredUploadCountBacklogTotal
+        << " deferredUploadBytesBacklogTotal=" << progress.deferredUploadBytesBacklogTotal
+        << " localMipPressureHold=" << sD3D12WorldMipPressureHold
+        << " localMipPressureDeferredTotal=" << sD3D12WorldMipPressureDeferred
+        << " normalAdmittedTotal=" << progress.normalAdmittedTotal
+        << " priorityAdmittedTotal=" << progress.priorityAdmittedTotal
+        << " prioritizedPbrMipTotal=" << progress.prioritizedPbrMipTotal
+        << " normalDeferredTotal=" << progress.normalDeferredTotal
+        << " priorityDeferredTotal=" << progress.priorityDeferredTotal
+        << " pollStateTotals=" << stateTotals(progress.pollStateTotals)
+        << " transitionStateTotals=" << stateTotals(progress.transitionStateTotals)
+        << " pollOtherStateTotal=" << progress.pollOtherStateTotal
+        << " transitionOtherStateTotal=" << progress.transitionOtherStateTotal
+        << " rawNotifyAcceptedTotal=" << sD3D12RawNotifyAccepted.load(std::memory_order_relaxed)
+        << " rawNotifyRejectedTotal=" << sD3D12RawNotifyRejected.load(std::memory_order_relaxed)
+        << " worldRawReferencesClearedTotal=" << sD3D12WorldRawReferencesCleared.load(std::memory_order_relaxed)
+        << LL_ENDL;
+}
+
 LLPointer<LLViewerTexture>        LLViewerTexture::sNullImagep = nullptr;
 LLPointer<LLViewerTexture>        LLViewerTexture::sBlackImagep = nullptr;
 LLPointer<LLViewerTexture>        LLViewerTexture::sCheckerBoardImagep = nullptr;
@@ -519,12 +901,14 @@ void LLViewerTexture::updateClass()
     static LLCachedControl<U32> max_vram_budget(gSavedSettings, "RenderMaxVRAMBudget", 0);
     static LLCachedControl<bool> max_vram_budget_enabled(gSavedSettings, "FSLimitTextureVRAMUsage"); // <FS:Ansariel> Expose max texture VRAM setting
 
-    F64 texture_bytes_alloc = LLImageGL::getTextureBytesAllocated() / 1024.0 / 512.0;
-    F64 vertex_bytes_alloc = LLVertexBuffer::getBytesAllocated() / 1024.0 / 512.0;
+    F64 texture_bytes_alloc = LLImageGL::getTextureBytesAllocated() / 1024.0 / 1024.0;
+    F64 vertex_bytes_alloc = LLVertexBuffer::getBytesAllocated() / 1024.0 / 1024.0;
 
-    // get an estimate of how much video memory we're using
-    // NOTE: our metrics miss about half the vram we use, so this biases high but turns out to typically be within 5% of the real number
-    F32 used = (F32)ll_round(texture_bytes_alloc + vertex_bytes_alloc);
+    // Keep the existing conservative allowance for memory not covered by these
+    // counters (including mip chains and driver/native interop overhead).
+    // This is a pressure estimate, not a measurement of actual GPU residency.
+    constexpr F64 VRAM_ESTIMATE_MULTIPLIER = 2.0;
+    F32 used = (F32)ll_round(VRAM_ESTIMATE_MULTIPLIER * (texture_bytes_alloc + vertex_bytes_alloc));
 
     // <FS:Ansariel> Expose max texture VRAM setting
     // For debugging purposes, it's useful to be able to set the VRAM budget manually.
@@ -540,39 +924,98 @@ void LLViewerTexture::updateClass()
     // can negatively impact performance, so leave 20% of a breathing room for
     // 'bias' calculation to kick in.
     F32 target = llmax(llmin(budget - 512.f, budget * 0.8f), MIN_VRAM_BUDGET);
+    const auto* bridge = FiredodoRenderBridge::getExistingInstance();
+    if (firedodo_gpu::isBridgeD3D12SwapChainActive(bridge))
+    {
+        target = llmin(target, 8192.0f);
+    }
     sFreeVRAMMegabytes = llmax(target - used, 0.f);
 
-    F32 over_pct = (used - target) / target;
+    const F32 estimated_over_pct = (used - target) / target;
+    static firedodo_gpu::TexturePressureController gpu_pressure_controller;
+    static LLCachedControl<bool> textures_fullres(gSavedSettings, "TextureLoadFullRes", false);
+    firedodo_gpu::BudgetSnapshot gpu_budget;
+    if (!bridge || !bridge->getGpuBudgetSnapshot(gpu_budget)) gpu_budget = {};
+    const auto gpu_pressure = gpu_pressure_controller.update(gpu_budget, textures_fullres());
+#if LL_WINDOWS
+    if (firedodoD3D12WorldMipPressureEnabled())
+    {
+        extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+        const bool hold = firedodoIsNativeD3D12FullCutoverActive() &&
+            shouldHoldD3D12WorldMipPromotions(sD3D12WorldMipPressureHold, gpu_pressure, gpu_budget);
+        if (hold != sD3D12WorldMipPressureHold)
+        {
+            sD3D12WorldMipPressureHold = hold;
+            LL_INFOS("Firedodo") << "D3D12WorldMipPressure hold=" << hold
+                << " localHeadroomBytes=" << gpu_budget.local.headroom()
+                << " reserveBytes=" << gpu_pressure.reserveBytes << " sample=" << gpu_pressure.reason << LL_ENDL;
+        }
+    }
+#endif
+    // Independent normalized pressure: do not add process usage to texture
+    // bytes or reinterpret a whole-process budget as a texture-only target.
+    F32 over_pct = estimated_over_pct;
+    if (gpu_pressure.active) over_pct = llmax(over_pct, (F32)gpu_pressure.pressure);
 
     bool is_sys_low = isSystemMemoryLow();
+    bool is_sys_critical = isSystemMemoryCritical();
+    const bool legacy_is_low = is_sys_low || estimated_over_pct > 0.f;
     bool is_low = is_sys_low || over_pct > 0.f;
 
     static bool was_low = false;
+    static bool was_sys_low = false;
+    static LLFrameTimer sEmergencyDownrezTimer;
+    static bool sHasRunEmergencyDownrez = false;
 
-    if (is_low && !was_low)
+    // RAM pressure can begin while VRAM pressure is already active.
+    if (is_sys_low && !was_sys_low)
     {
-        if (is_sys_low)
+        sDesiredDiscardBias = llmax(sDesiredDiscardBias, 1.5f * LLMemory::getSystemMemoryBudgetFactor());
+    }
+    was_sys_low = is_sys_low;
+
+    constexpr F32 FREE_PERCENTAGE_TRESHOLD = -0.1f;
+    constexpr U32 FREE_SYS_MEM_TRESHOLD = 100;
+    static LLCachedControl<U32> min_free_main_memory(gSavedSettings, "RenderMinFreeMainMemoryThreshold", 512);
+    const S32Megabytes MIN_FREE_MAIN_MEMORY(min_free_main_memory() + FREE_SYS_MEM_TRESHOLD);
+    // Keep legacy entry hysteresis independent: prior measured GPU pressure
+    // must not suppress a later legacy/system entry or its existing response.
+    if (!legacy_is_low && estimated_over_pct < -0.05f && getFreeSystemMemory() > MIN_FREE_MAIN_MEMORY)
+    {
+        was_low = false;
+    }
+    if (legacy_is_low && !was_low)
+    {
+        if (!is_sys_low && estimated_over_pct > 0.25f)
         {
-            // Not having system memory is more serious, so discard harder
-            sDesiredDiscardBias = llmax(sDesiredDiscardBias, 1.5f * LLMemory::getSystemMemoryBudgetFactor());
-        }
-        else
-        {
-            // Slam to 1.5 bias the moment we hit low memory (discards off screen textures immediately)
+            // Only jump immediately to 1.5 when exceeding the full VRAM budget (1.25 * target);
+            // between target and budget, let the gradual ramp below adjust bias smoothly.
             sDesiredDiscardBias = llmax(sDesiredDiscardBias, 1.5f);
         }
 
-        if (is_sys_low || over_pct > 2.f)
-        { // if we're low on system memory, emergency purge off screen textures to avoid a death spiral
-            LL_WARNS() << "Low system memory detected, emergency downrezzing off screen textures" << LL_ENDL;
-            for (auto& image : gTextureList)
+        was_low = true;
+    }
+
+    // Recheck severity even if the earlier low-memory state never cleared.
+    const bool is_hw_vram_critical = (estimated_over_pct > 2.f)
+        && (gGLManager.mVRAM <= 0 || used > (F32)gGLManager.mVRAM * 0.90f);
+    if ((is_sys_critical || is_hw_vram_critical)
+        && (!sHasRunEmergencyDownrez || sEmergencyDownrezTimer.getElapsedTimeF32() > 120.f))
+    { // Keep emergency work bounded and preserve the existing cooldown.
+        sHasRunEmergencyDownrez = true;
+        sEmergencyDownrezTimer.reset();
+        sBiasTexturesUpdated = 0;
+        LL_WARNS() << "Low system memory detected, emergency downrezzing off screen textures" << LL_ENDL;
+        U32 immediate_updates = 0;
+        for (auto& image : gTextureList)
+        {
+            gTextureList.updateImageDecodePriority(image, false /*will modify gTextureList otherwise!*/);
+            if (++immediate_updates >= 256)
             {
-                gTextureList.updateImageDecodePriority(image, false /*will modify gTextureList otherwise!*/);
+                break;
             }
         }
     }
-
-    was_low = is_low;
 
     if (is_low)
     {
@@ -587,22 +1030,21 @@ void LLViewerTexture::updateClass()
     }
     else
     {
-        // don't execute above until the slam to 1.5 has a chance to take effect
-        sEvaluationTimer.reset();
-
         // lower discard bias over time when at least 10% of budget is free
-        constexpr F32 FREE_PERCENTAGE_TRESHOLD = -0.1f;
-        constexpr U32 FREE_SYS_MEM_TRESHOLD = 100;
-        static LLCachedControl<U32> min_free_main_memory(gSavedSettings, "RenderMinFreeMainMemoryThreshold", 512);
-        const S32Megabytes MIN_FREE_MAIN_MEMORY(min_free_main_memory() + FREE_SYS_MEM_TRESHOLD);
-        if (sDesiredDiscardBias > 1.f
-            && over_pct < FREE_PERCENTAGE_TRESHOLD
-            && getFreeSystemMemory() > MIN_FREE_MAIN_MEMORY)
+        if (over_pct < FREE_PERCENTAGE_TRESHOLD && getFreeSystemMemory() > MIN_FREE_MAIN_MEMORY
+            && (!firedodo_gpu::isBridgeD3D12SwapChainActive(bridge)
+                || getFreeSystemMemory() > S32Megabytes(2048 + FREE_SYS_MEM_TRESHOLD)))
         {
-            static LLCachedControl<F32> high_mem_discard_decrement(gSavedSettings, "RenderHighMemMinDiscardDecrement", .1f);
+            // don't execute above until the slam to 1.5 has a chance to take effect
+            sEvaluationTimer.reset();
 
-            F32 decrement = high_mem_discard_decrement - llmin(over_pct - FREE_PERCENTAGE_TRESHOLD, 0.f);
-            sDesiredDiscardBias -= decrement * gFrameIntervalSeconds;
+            if (sDesiredDiscardBias > 1.f)
+            {
+                static LLCachedControl<F32> high_mem_discard_decrement(gSavedSettings, "RenderHighMemMinDiscardDecrement", .1f);
+
+                F32 decrement = high_mem_discard_decrement - llmin(over_pct - FREE_PERCENTAGE_TRESHOLD, 0.f);
+                sDesiredDiscardBias -= decrement * gFrameIntervalSeconds;
+            }
         }
     }
 
@@ -643,7 +1085,11 @@ void LLViewerTexture::updateClass()
         }
     }
 
-    sDesiredDiscardBias = llclamp(sDesiredDiscardBias, 1.f, 4.f);
+    sDesiredDiscardBias = llclamp(sDesiredDiscardBias, 1.f, (in_background || is_sys_critical) ? 5.f : 4.f);
+    if (firedodo_gpu::isBridgeD3D12SwapChainActive(bridge) && !in_background && !gpu_pressure.active && !is_sys_low && !is_sys_critical)
+    {
+        sDesiredDiscardBias = llclamp(sDesiredDiscardBias, 1.f, 1.5f);
+    }
     if (last_texture_update_count_bias < sDesiredDiscardBias)
     {
         // bias increased, reset texture update counter to
@@ -660,8 +1106,62 @@ void LLViewerTexture::updateClass()
         last_texture_update_count_bias = sDesiredDiscardBias;
     }
 
+    if (gpu_pressure.entered || gpu_pressure.released || (gpu_pressure.active && gpu_pressure.newSample))
+    {
+        static LLFrameTimer sGpuPressureWarnTimer;
+        static bool sGpuPressureWarned = false;
+        if (!sGpuPressureWarned || sGpuPressureWarnTimer.getElapsedTimeF32() >= 5.0f)
+        {
+            sGpuPressureWarnTimer.reset();
+            sGpuPressureWarned = true;
+            LL_WARNS("Firedodo") << "TextureGpuBudgetPressure frame=" << LLFrameTimer::getFrameCount()
+                << " valid=" << gpu_pressure.valid << " active=" << gpu_pressure.active
+                << " reason=" << gpu_pressure.reason << " sampleSerial=" << gpu_budget.serial
+                << " backendEpoch=" << gpu_budget.backendEpoch << " sampleFrame=" << gpu_budget.frame
+                << " sampleAgeMs=" << gpu_budget.ageSeconds * 1000.0
+                << " localBudgetBytes=" << gpu_budget.local.budgetBytes
+                << " localUsageBytes=" << gpu_budget.local.usageBytes
+                << " reserveBytes=" << gpu_pressure.reserveBytes
+                << " measuredOverPct=" << gpu_pressure.rawPressure
+                << " measuredPressure=" << gpu_pressure.pressure
+                << " estimatedOverPct=" << estimated_over_pct << " combinedOverPct=" << over_pct
+                << " healthySamples=" << gpu_pressure.healthySamples
+                << " discardBias=" << sDesiredDiscardBias << " fullRes=" << textures_fullres() << LL_ENDL;
+        }
+    }
+    if (is_low)
+    {
+        static LLFrameTimer report_timer;
+        static bool reported = false;
+        if (!reported || report_timer.getElapsedTimeF32() >= 10.f)
+        {
+            report_timer.reset();
+            reported = true;
+            LL_WARNS("Firedodo") << "TextureMemoryPressure physicalAvailableMB=" << getFreeSystemMemory().value()
+                << " processResidentMB=" << U32Megabytes(LLMemory::getAllocatedMemKB()).value()
+                << " textureMB=" << texture_bytes_alloc
+                << " vertexMB=" << vertex_bytes_alloc
+                << " estimatedGpuMB=" << used
+                << " targetMB=" << target
+                << " discardBias=" << sDesiredDiscardBias
+                << " systemLow=" << is_sys_low
+                << " systemCritical=" << is_sys_critical
+                << " estimatedOverPct=" << estimated_over_pct
+                << " gpuPressureValid=" << gpu_pressure.valid
+                << " gpuPressureActive=" << gpu_pressure.active
+                << " gpuPressure=" << gpu_pressure.pressure
+                << " combinedOverPct=" << over_pct
+                << " gpuSampleSerial=" << gpu_budget.serial
+                << " gpuBackendEpoch=" << gpu_budget.backendEpoch
+                << " gpuSampleAgeMs=" << gpu_budget.ageSeconds * 1000.0 << LL_ENDL;
+        }
+    }
+
     LLViewerTexture::sFreezeImageUpdates = false;
 }
+
+static U32 sProcessWorkingSetMB = 0;
+static U32 sProcessPagefileUsageMB = 0;
 
 //static
 U32Megabytes LLViewerTexture::getFreeSystemMemory()
@@ -677,27 +1177,58 @@ U32Megabytes LLViewerTexture::getFreeSystemMemory()
     timer.reset();
 
     LLMemory::updateMemoryInfo();
+    // Available physical memory already includes reclaimable standby pages on Windows.
+    // Commit headroom and a trimmed working set do not make more RAM available.
     physical_res = LLMemory::getAvailableMemKB();
+#if defined(LL_LLVIEWERTEXTURE_H)
+#if LL_WINDOWS
+    PROCESS_MEMORY_COUNTERS pmc{};
+    pmc.cb = sizeof(pmc);
+    if (::K32GetProcessMemoryInfo(::GetCurrentProcess(), &pmc, sizeof(pmc)))
+    {
+        sProcessWorkingSetMB = static_cast<U32>(pmc.WorkingSetSize / (1024ULL * 1024ULL));
+        sProcessPagefileUsageMB = static_cast<U32>(pmc.PagefileUsage / (1024ULL * 1024ULL));
+    }
+    else
+    {
+        sProcessWorkingSetMB = U32Megabytes(LLMemory::getAllocatedMemKB()).value();
+        sProcessPagefileUsageMB = sProcessWorkingSetMB;
+    }
+#else
+    sProcessWorkingSetMB = U32Megabytes(LLMemory::getAllocatedMemKB()).value();
+    sProcessPagefileUsageMB = sProcessWorkingSetMB;
+#endif
+#endif
     return physical_res;
 }
 
 S32Megabytes get_render_free_main_memory_treshold()
 {
     static LLCachedControl<U32> min_free_main_memory(gSavedSettings, "RenderMinFreeMainMemoryThreshold", 512);
-    const U32Megabytes MIN_FREE_MAIN_MEMORY(min_free_main_memory);
+    U32 threshold_mb = min_free_main_memory;
+#if defined(LL_LLVIEWERTEXTURE_H)
+    const auto* bridge = FiredodoRenderBridge::getExistingInstance();
+    if (bridge && bridge->isD3D12SwapChainActive())
+    {
+        threshold_mb = llmax(threshold_mb, 1024U);
+    }
+#endif
+    const U32Megabytes MIN_FREE_MAIN_MEMORY(threshold_mb);
     return MIN_FREE_MAIN_MEMORY;
 }
 
 //static
 bool LLViewerTexture::isSystemMemoryLow()
 {
-    return getFreeSystemMemory() < get_render_free_main_memory_treshold();
+    const U32Megabytes free_mem = getFreeSystemMemory();
+    return free_mem < get_render_free_main_memory_treshold();
 }
 
 //static
 bool LLViewerTexture::isSystemMemoryCritical()
 {
-    return getFreeSystemMemory() < get_render_free_main_memory_treshold() / 2;
+    const U32Megabytes free_mem = getFreeSystemMemory();
+    return free_mem < get_render_free_main_memory_treshold() / 2;
 }
 
 //end of static functions
@@ -740,16 +1271,68 @@ LLViewerTexture::LLViewerTexture(const LLImageRaw* raw, bool usemipmaps) :
     sImageCount++;
 }
 
+namespace
+{
+    std::atomic<std::uint64_t> sFiredodoD3D12SceneTexDestroyEpoch{1u};
+}
+
+std::uint64_t firedodoGetD3D12SceneTextureDestroyEpoch() noexcept
+{
+    return sFiredodoD3D12SceneTexDestroyEpoch.load(std::memory_order_acquire);
+}
+
 LLViewerTexture::~LLViewerTexture()
 {
+    if (mD3D12SceneHandle.has_value())
+    {
+        sFiredodoD3D12SceneTexDestroyEpoch.fetch_add(1u, std::memory_order_release);
+    }
+    mD3D12SceneHandle.reset();
+    firedodo_native::ViewerTextureInbox::instance().remove(mNativeCopyTextureResource);
     // LL_DEBUGS("Avatar") << mID << LL_ENDL;
     cleanup();
     sImageCount--;
 }
 
+LLHandle<LLViewerTexture> LLViewerTexture::getD3D12SceneHandle()
+{
+    assert_main_thread();
+    if (!mD3D12SceneHandle) mD3D12SceneHandle.emplace(this);
+    return *mD3D12SceneHandle;
+}
+
+// virtual
+firedodo_native::TextureReofferResult LLViewerTexture::reofferNativeCopyTexture(
+    std::uint64_t expectedEpoch, std::uint64_t maximumBytes)
+{
+    (void)expectedEpoch;
+    (void)maximumBytes;
+    using namespace firedodo_native;
+    TextureReofferResult result;
+    result.status = TextureReofferStatus::UnsupportedSource;
+    result.sourceDiagnostics.gate = TextureSourceGate::BaseUnsupported;
+    // Unsupported classes have no fetched-create observations. Class identity
+    // is metadata only and must not inspect mutable raw/GL producer fields.
+    if (on_main_thread())
+    {
+        switch (getType())
+        {
+        case LOCAL_TEXTURE: result.sourceDiagnostics.sourceClass = TextureSourceClass::Local; break;
+        case MEDIA_TEXTURE: result.sourceDiagnostics.sourceClass = TextureSourceClass::Media; break;
+        case DYNAMIC_TEXTURE: result.sourceDiagnostics.sourceClass = TextureSourceClass::Dynamic; break;
+        case FETCHED_TEXTURE: result.sourceDiagnostics.sourceClass = TextureSourceClass::Fetched; break;
+        case LOD_TEXTURE: result.sourceDiagnostics.sourceClass = TextureSourceClass::LOD; break;
+        default: break;
+        }
+    }
+    return result;
+}
+
 // virtual
 void LLViewerTexture::init(bool firstinit)
 {
+    if (!mNativeCopyTextureResource)
+        mNativeCopyTextureResource = firedodo_native::ViewerTextureInbox::allocateResourceToken();
     mMaxVirtualSize = 0.f;
     mMaxVirtualSizeResetInterval = 1;
     mMaxVirtualSizeResetCounter = mMaxVirtualSizeResetInterval;
@@ -804,7 +1387,24 @@ void LLViewerTexture::setBoostLevel(S32 level)
 {
     if(mBoostLevel != level)
     {
+        const S32 prev_boost = mBoostLevel;
         mBoostLevel = level;
+        if (mGLTexturep.notNull())
+        {
+            extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+            mGLTexturep->setCategory(mBoostLevel);
+            if (LLVertexBuffer::sLazyGLBufferMode &&
+                !firedodoIsNativeD3D12FullCutoverActive() &&
+                getID() != IMG_DEFAULT &&
+                (getType() == LLViewerTexture::FETCHED_TEXTURE ||
+                 getType() == LLViewerTexture::LOD_TEXTURE) &&
+                prev_boost < LLViewerTexture::BOOST_HUD &&
+                mBoostLevel >= LLViewerTexture::BOOST_HUD &&
+                mGLTexturep->getHasGLTexture())
+            {
+                mGLTexturep->forceToInvalidateGLTexture();
+            }
+        }
         if(mBoostLevel != LLViewerTexture::BOOST_NONE &&
             mBoostLevel != LLViewerTexture::BOOST_SELECTED &&
             mBoostLevel != LLViewerTexture::BOOST_ICON &&
@@ -894,6 +1494,17 @@ void LLViewerTexture::addTextureStats(F32 virtual_size, bool needs_gltexture) co
     }
 
     virtual_size = llmin(virtual_size, LLViewerFetchedTexture::sMaxVirtualSize);
+
+    extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+    if (firedodoIsNativeD3D12FullCutoverActive() &&
+        getType() == LLViewerTexture::LOD_TEXTURE &&
+        mBoostLevel == LLViewerTexture::BOOST_NONE &&
+        const_cast<LLViewerTexture*>(this)->getNumVolumes(LLRender::SCULPT_TEX) == 0)
+    {
+        const F32 max_world_vsize = 2048.0f * 2048.0f;
+        virtual_size = llmin(virtual_size, max_world_vsize);
+        mMaxVirtualSize = llmin(mMaxVirtualSize, max_world_vsize);
+    }
 
     if (virtual_size > mMaxVirtualSize)
     {
@@ -1174,6 +1785,7 @@ void LLViewerFetchedTexture::init(bool firstinit)
     mNeedsAux = false;
     mLastWorkerDiscardLevel = -1;
     mRequestedDiscardLevel = -1;
+    mD3D12RejectedRawDiscard = -1;
     mRequestedDownloadPriority = 0.f;
     mFullyLoaded = false;
     mCanUseHTTP = true;
@@ -1231,6 +1843,12 @@ void LLViewerFetchedTexture::init(bool firstinit)
 LLViewerFetchedTexture::~LLViewerFetchedTexture()
 {
     assert_main_thread();
+    // Cleanup invokes loaded callbacks. Expire scene references first.
+    if (mD3D12SceneHandle.has_value())
+    {
+        sFiredodoD3D12SceneTexDestroyEpoch.fetch_add(1u, std::memory_order_release);
+    }
+    mD3D12SceneHandle.reset();
     //*NOTE getTextureFetch can return NULL when Viewer is shutting down.
     // This is due to LLWearableList is singleton and is destroyed after
     // LLAppViewer::cleanup() was called. (see ticket EXT-177)
@@ -1238,6 +1856,7 @@ LLViewerFetchedTexture::~LLViewerFetchedTexture()
     {
         LLAppViewer::getTextureFetch()->deleteRequest(getID(), true);
     }
+    firedodoWorldTextureMipRestoreFetchState(getNativeCopyTextureResource(), false);
     cleanup();
 }
 
@@ -1255,6 +1874,7 @@ FTType LLViewerFetchedTexture::getFTType() const
 void LLViewerFetchedTexture::cleanup()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
+    mWorldPickCoverage.beginUpload();
     for(callback_list_t::iterator iter = mLoadedCallbackList.begin();
         iter != mLoadedCallbackList.end(); )
     {
@@ -1270,6 +1890,7 @@ void LLViewerFetchedTexture::cleanup()
 
     // Clean up image data
     destroyRawImage();
+    clearD3D12RawRejectState(this, true);
     mSavedRawImage = NULL;
     mSavedRawDiscardLevel = -1;
 }
@@ -1335,6 +1956,21 @@ void LLViewerFetchedTexture::loadFromFastCache()
 
             mRequestedDiscardLevel = mDesiredDiscardLevel + 1;
             mIsRawImageValid = true;
+#if LL_WINDOWS
+            extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+            if (mRawDiscardLevel > 0 && mBoostLevel == LLGLTexture::BOOST_NONE &&
+                firedodoIsNativeD3D12FullCutoverActive())
+            {
+                const LLImageDataSharedLock lock(mRawImage);
+                const U64 key = getNativeCopyTextureResource();
+                if (firedodoRememberD3D12FastCachePreview(key, mRawImage->getWidth(), mRawImage->getHeight(),
+                        mRawImage->getComponents(), mRawImage->getData(), mRawImage->getDataSize()))
+                {
+                    firedodoTraceWorldTextureFetch(mID, "fastCachePreviewStored", mRawDiscardLevel,
+                        mRawImage->getWidth(), key);
+                }
+            }
+#endif
             addToCreateTexture();
         }
     }
@@ -1356,6 +1992,7 @@ void LLViewerFetchedTexture::setForSculpt()
     mForSculpt = true;
     if(isForSculptOnly() && hasGLTexture() && !getBoundRecently())
     {
+        mWorldPickCoverage.beginUpload();
         destroyGLTexture(); //sculpt image does not need gl texture.
         mTextureState = ACTIVE;
     }
@@ -1384,6 +2021,12 @@ bool LLViewerFetchedTexture::isFullyLoaded() const
 // virtual
 void LLViewerFetchedTexture::dump()
 {
+    // Threaded creation can be updating the image proxy until main-thread completion.
+    if (mNeedsCreateTexture)
+    {
+        LL_INFOS() << "Dump deferred: create=1" << LL_ENDL;
+        return;
+    }
     LLViewerTexture::dump();
 
     LL_INFOS() << "Dump : " << mID
@@ -1398,6 +2041,20 @@ void LLViewerFetchedTexture::dump()
             << ", mFetchState = " << (S32)mFetchState
             << ", mFetchPriority = " << (S32)mFetchPriority
             << ", mDownloadProgress = " << (F32)mDownloadProgress
+            << LL_ENDL;
+    const S32 currentDiscard = mGLTexturep.notNull() ? getDiscardLevel() : -1;
+    LL_INFOS() << "     : "
+            << " proxy=" << (currentDiscard >= 0 ? getWidth(currentDiscard) : 0)
+            << 'x' << (currentDiscard >= 0 ? getHeight(currentDiscard) : 0)
+            << " currentDiscard=" << currentDiscard
+            << " fetchCurrentDiscard=" << (mGLTexturep.notNull() ? getCurrentDiscardLevelForFetching() : -1)
+            << " desiredDiscard=" << (S32)mDesiredDiscardLevel
+            << " requestedDiscard=" << mRequestedDiscardLevel
+            << " minDiscard=" << mMinDiscardLevel
+            << " saveRaw=" << needsToSaveRawImage()
+            << " knownDraw=" << mKnownDrawWidth << 'x' << mKnownDrawHeight
+            << " maxVirtualSize=" << mMaxVirtualSize
+            << " lastHttp=" << mLastHttpGetStatus.toTerseString()
             << LL_ENDL;
     LL_INFOS() << "     : "
             << " mHasFetcher = " << (S32)mHasFetcher
@@ -1419,11 +2076,17 @@ void LLViewerFetchedTexture::destroyTexture()
     }
 
     //LL_DEBUGS("Avatar") << mID << LL_ENDL;
+    mWorldPickCoverage.beginUpload();
     destroyGLTexture();
+    if (getDiscardLevel() >= 0 && mGLTexturep.notNull())
+    {
+        mGLTexturep->forceToInvalidateGLTexture();
+        mTextureState = DELETED;
+    }
     mFullyLoaded = false;
 }
 
-void LLViewerFetchedTexture::addToCreateTexture()
+void LLViewerFetchedTexture::addToCreateTexture(bool* nativeRawAccepted)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
     bool force_update = false;
@@ -1452,6 +2115,7 @@ void LLViewerFetchedTexture::addToCreateTexture()
     if(isForSculptOnly())
     {
         //just update some variables, not to create a real GL texture.
+        mWorldPickCoverage.beginUpload();
         createGLTexture(mRawDiscardLevel, mRawImage, 0, false);
         mNeedsCreateTexture = false;
         destroyRawImage();
@@ -1459,7 +2123,7 @@ void LLViewerFetchedTexture::addToCreateTexture()
     else if(!force_update && getDiscardLevel() > -1 && getDiscardLevel() <= mRawDiscardLevel)
     {
         mNeedsCreateTexture = false;
-        destroyRawImage();
+        destroyRawImage(nativeRawAccepted);
     }
     else
     {
@@ -1627,10 +2291,318 @@ bool LLViewerFetchedTexture::createTexture(S32 usename/*= 0*/)
         return false;
     }
 
-    bool res = mGLTexturep->createGLTexture(mRawDiscardLevel, mRawImage, usename, true, mBoostLevel);
+    const auto pickRevision = mWorldPickCoverage.beginUpload();
 
+    // Invalidate old CPU backing before ANY upload validation/admission. A
+    // successful GL upload may have no native copy (explicit format/budget).
+    using namespace firedodo_native;
+    auto& nativeInbox = ViewerTextureInbox::instance();
+    auto nativeUpload = nativeInbox.beginUpload(getNativeCopyTextureResource());
+    TextureProducerEvent observed;
+    observed.resource = getNativeCopyTextureResource();
+    observed.epoch = nativeUpload.contextEpoch();
+    observed.generation = nativeUpload.contextGeneration();
+    observed.uploadStamp = nativeUpload.observedStamp();
+    observed.route = on_main_thread() ? TextureProducerRoute::FetchedCreateMain : TextureProducerRoute::FetchedCreateWorker;
+    TextureProducerScope producerObservation(mNativeProducerDiagnostic, observed);
+
+    extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+    if (!firedodoIsNativeD3D12FullCutoverActive()
+        && (!hasGLTexture() || getDiscardLevel() > mDesiredDiscardLevel)
+        && mRawImage.notNull()
+        && getUseMipMaps()
+        && !mDontDiscard
+        && !mForceToSaveRawImage
+        && !mSaveRawImage
+        && mBoostLevel < LLGLTexture::BOOST_HIGH
+        && mFTType != FTT_LOCAL_FILE
+        && mUrl.compare(0, 7, "file://") != 0
+        && mRawDiscardLevel >= 0
+        && mRawDiscardLevel < mDesiredDiscardLevel
+        && mDesiredDiscardLevel <= MAX_DISCARD_LEVEL)
+    {
+        S32 scale_shift = mDesiredDiscardLevel - mRawDiscardLevel;
+        U32 target_w = mRawImage->getWidth() >> scale_shift;
+        U32 target_h = mRawImage->getHeight() >> scale_shift;
+        if (target_w >= 4 && target_h >= 4
+            && (target_w << scale_shift) == (U32)mRawImage->getWidth()
+            && (target_h << scale_shift) == (U32)mRawImage->getHeight())
+        {
+            // The fetch worker and cache may still own the raw image at its original discard.
+            auto scaled = mRawImage->scaled(target_w, target_h, LLImageRaw::ScaleAllocation::AllowFailure);
+            if (scaled.notNull())
+            {
+                mRawImage = scaled;
+                mRawDiscardLevel = mDesiredDiscardLevel;
+            }
+        }
+    }
+
+    extern bool firedodoNotifyWorldTextureRawCreated(
+        U64 textureKey,
+        U32 width,
+        U32 height,
+        const std::uint8_t* rawPixels,
+        U32 srcComponents,
+        bool isAlphaOnlyFormat,
+        bool allowNewSlotAllocation) noexcept;
+#if defined(LL_LLVIEWERTEXTURE_H)
+    if (mRawImage.notNull()
+        && !firedodoIsNativeD3D12FullCutoverActive()
+        && mBoostLevel < LLGLTexture::BOOST_SUPER_HIGH
+        && mBoostLevel != LLGLTexture::BOOST_AVATAR
+        && mBoostLevel != LLGLTexture::BOOST_AVATAR_BAKED
+        && mBoostLevel != LLGLTexture::BOOST_AVATAR_SELF
+        && mBoostLevel != LLGLTexture::BOOST_AVATAR_BAKED_SELF
+        && mBoostLevel != LLGLTexture::BOOST_UI
+        && mBoostLevel != LLGLTexture::BOOST_ICON
+        && mBoostLevel != LLGLTexture::BOOST_THUMBNAIL
+        && mBoostLevel != LLGLTexture::BOOST_SCULPTED
+        && mBoostLevel != LLGLTexture::BOOST_MAP
+        && mBoostLevel != LLGLTexture::BOOST_MAP_VISIBLE
+        && FiredodoRenderBridge::getExistingInstance()
+        && FiredodoRenderBridge::getExistingInstance()->isD3D12SwapChainActive())
+    {
+        const U32 max_dim = (mMaxVirtualSize > 512.0f * 512.0f + 1.0f || mBoostLevel == LLGLTexture::BOOST_TERRAIN) ? 1024u : 512u;
+        U32 target_w = mRawImage->getWidth();
+        U32 target_h = mRawImage->getHeight();
+        S32 extra_discard = 0;
+        while ((target_w > max_dim || target_h > max_dim) && target_w >= 8 && target_h >= 8)
+        {
+            target_w >>= 1;
+            target_h >>= 1;
+            ++extra_discard;
+        }
+        if (extra_discard > 0)
+        {
+            auto scaled = mRawImage->scaled(target_w, target_h, LLImageRaw::ScaleAllocation::AllowFailure);
+            if (scaled.notNull())
+            {
+                mRawImage = scaled;
+            }
+        }
+    }
+#endif
+    const bool isSculptOrUiTex =
+        (mBoostLevel == LLGLTexture::BOOST_UI) ||
+        (mBoostLevel == LLGLTexture::BOOST_ICON) ||
+        (mBoostLevel == LLGLTexture::BOOST_THUMBNAIL) ||
+        (mBoostLevel == LLGLTexture::BOOST_PREVIEW) ||
+        (mBoostLevel == LLGLTexture::BOOST_HUD) ||
+        (mBoostLevel == LLGLTexture::BOOST_SCULPTED) ||
+        (mBoostLevel == LLGLTexture::BOOST_MAP) ||
+        (mBoostLevel == LLGLTexture::BOOST_MAP_VISIBLE) ||
+        (getNumVolumes(LLRender::SCULPT_TEX) > 0);
+    const bool skipRedundantNativeInboxCopy =
+        firedodoIsNativeD3D12FullCutoverActive() &&
+        !isSculptOrUiTex &&
+        (getType() == LLViewerTexture::LOD_TEXTURE || getType() == LLViewerTexture::FETCHED_TEXTURE);
+
+    // CPU-owned bytes after prescale, before GL. Observation adds no pixel owner.
+    ViewerTextureInbox::Prepared nativeCopy;
+    observed.admission = !nativeUpload ? TextureProducerAdmission::UploadUnavailable :
+        mRawImage.isNull() ? TextureProducerAdmission::NoRaw :
+        mGLTexturep->getHasExplicitFormat() ? TextureProducerAdmission::ExplicitFormat : TextureProducerAdmission::NotTried;
+    if (nativeUpload && mRawImage.notNull() && !mGLTexturep->getHasExplicitFormat() && !skipRedundantNativeInboxCopy)
+    {
+        LLImageDataSharedLock lock(mRawImage);
+        nativeCopy = nativeInbox.prepareRaw(getNativeCopyTextureResource(), mRawImage->getData(),
+            static_cast<std::size_t>(mRawImage->getDataSize()),
+            static_cast<U32>(mRawImage->getWidth()), static_cast<U32>(mRawImage->getHeight()),
+            static_cast<unsigned>(mRawImage->getComponents()),
+            mRawDiscardLevel >= 0 ? static_cast<unsigned>(mRawDiscardLevel) : 0u,
+            ViewerTextureSource::GlUpload, nativeUpload.stamp(), observed.prepareReason);
+        observed.admission = nativeCopy ? TextureProducerAdmission::Prepared : TextureProducerAdmission::PrepareRejected;
+        observed.revision = nativeCopy.revision();
+    }
+    observed.stage = TextureProducerStage::Prepared;
+    producerObservation.observe(observed);
+    const bool createGlTexNow = !firedodoIsNativeD3D12FullCutoverActive() || isSculptOrUiTex;
+    const LLPointer<LLImageRaw> uploadedRaw = mRawImage;
+    // An implicit RGB upload can disable legacy alpha analysis for later revisions.
+    // Native coverage uses the layout of this decoded revision.
+    const bool capturePickCoverage = skipRedundantNativeInboxCopy && !createGlTexNow && usename == 0 &&
+        uploadedRaw.notNull() && uploadedRaw->getComponents() == 4 &&
+        mGLTexturep->getTarget() == LLTexUnit::TT_TEXTURE && !mGLTexturep->getHasExplicitFormat();
+    if (firedodoIsNativeD3D12FullCutoverActive() && !isSculptOrUiTex)
+    {
+        recordD3D12PreCreateDiscard(this, getDiscardLevel());
+    }
+    bool res = mGLTexturep->createGLTexture(mRawDiscardLevel, uploadedRaw, usename, createGlTexNow, mBoostLevel);
+    if (res && capturePickCoverage)
+    {
+        LLImageDataSharedLock lock(uploadedRaw);
+        const S32 bytes = uploadedRaw->getDataSize();
+        if (bytes > 0)
+        {
+            mWorldPickCoverage.publish(pickRevision, uploadedRaw->getData(), static_cast<std::size_t>(bytes),
+                                      static_cast<unsigned>(uploadedRaw->getWidth()),
+                                      static_cast<unsigned>(uploadedRaw->getHeight()));
+        }
+    }
+    observed.stage = TextureProducerStage::GLResult;
+    observed.glResult = res ? TextureProducerGlResult::Succeeded : TextureProducerGlResult::Failed;
+    producerObservation.observe(observed);
+    if (res && nativeCopy)
+        observed.publication = nativeInbox.publish(std::move(nativeCopy)) ? TextureProducerPublication::Published : TextureProducerPublication::Rejected;
+    observed.stage = TextureProducerStage::PublishResult;
+    producerObservation.finish(observed);
     return res;
 }
+
+std::optional<bool> LLViewerFetchedTexture::sampleWorldPickCoverage(const LLVector2& uv) const
+{
+    if (!LLVertexBuffer::sLazyGLBufferMode || isMissingAsset()) return {};
+    return mWorldPickCoverage.sample(uv.mV[0], uv.mV[1], [this]() {
+        // The owner holds its exchange lock here, so a worker cannot begin
+        // replacing the current source's metadata during this check.
+        return mGLTexturep.notNull() && mGLTexturep->getTarget() == LLTexUnit::TT_TEXTURE &&
+            !mGLTexturep->getHasExplicitFormat();
+    });
+}
+
+// Firedodo native CPU reoffer begin: no callbacks, fetching or GL readback.
+firedodo_native::TextureReofferResult LLViewerFetchedTexture::reofferNativeCopyTexture(
+    std::uint64_t expectedEpoch, std::uint64_t maximumBytes)
+{
+    using namespace firedodo_native;
+    TextureReofferResult result;
+    auto& observed = result.sourceDiagnostics;
+    const auto finish = [&](TextureReofferResult output, TextureSourceGate gate)
+    {
+        output.sourceDiagnostics = observed;
+        output.sourceDiagnostics.gate = gate;
+        return output;
+    };
+    if (!on_main_thread() || !expectedEpoch ||
+        expectedEpoch == (std::numeric_limits<std::uint64_t>::max)() || !getNativeCopyTextureResource())
+    {
+        result.status = TextureReofferStatus::InvalidRequest;
+        return finish(result, TextureSourceGate::InvalidRequest);
+    }
+    observed.sourceClass = getType() == LOD_TEXTURE ? TextureSourceClass::LOD : TextureSourceClass::Fetched;
+    observed.fetchedType = static_cast<int>(getFTType());
+    auto& inbox = ViewerTextureInbox::instance();
+    const auto expectedGeneration = inbox.generation();
+    observed.producer = mNativeProducerDiagnostic.snapshot(getNativeCopyTextureResource(), expectedEpoch, expectedGeneration);
+    if (!inbox.enabled())
+    {
+        result.status = TextureReofferStatus::Disabled;
+        return finish(result, TextureSourceGate::Disabled);
+    }
+    if (inbox.epoch() != expectedEpoch)
+    {
+        result.status = TextureReofferStatus::StaleEpoch;
+        return finish(result, TextureSourceGate::StaleEpoch);
+    }
+    auto& registry = fetchedTextureCreateRegistry();
+    if (registry.closing)
+    {
+        result.status = TextureReofferStatus::Disabled;
+        return finish(result, TextureSourceGate::Closing);
+    }
+    // Raw pointers/validity are main-owned only after every busy guard.
+    if (mCreatePending || mNeedsCreateTexture)
+    {
+        result.status = TextureReofferStatus::BusyProducer;
+        return finish(result, TextureSourceGate::CreatePending);
+    }
+    for (const auto& job : registry.jobs)
+    {
+        if (job && job->image.get() == this)
+        {
+            result.status = TextureReofferStatus::BusyProducer;
+            return finish(result, TextureSourceGate::WorkerOwned);
+        }
+    }
+    if (mGLTexturep.isNull() || mGLTexturep->getHasExplicitFormat())
+    {
+        result.status = TextureReofferStatus::UnsupportedSource;
+        return finish(result, mGLTexturep.isNull() ? TextureSourceGate::NoGlTexture : TextureSourceGate::ExplicitFormat);
+    }
+    if (!maximumBytes)
+    {
+        result.status = TextureReofferStatus::InboxBudget;
+        return finish(result, TextureSourceGate::FrameBudget);
+    }
+
+    const auto limits = inbox.limits();
+    observed.currentPointer = mRawImage.notNull();
+    observed.currentValid = mIsRawImageValid;
+    observed.savedPointer = mSavedRawImage.notNull();
+    observed.currentRaw = !observed.currentPointer ? TextureCpuEligibility::Absent :
+        !observed.currentValid ? TextureCpuEligibility::CurrentInvalid : TextureCpuEligibility::NotObserved;
+    observed.savedRaw = observed.savedPointer ? TextureCpuEligibility::NotObserved : TextureCpuEligibility::Absent;
+    const std::array<LLPointer<LLImageRaw>, 2> candidates = {
+        mIsRawImageValid ? mRawImage : LLPointer<LLImageRaw>{}, mSavedRawImage};
+    const std::array<int, 2> discards = {mRawDiscardLevel, mSavedRawDiscardLevel};
+    TextureReofferResult frameLimited;
+    bool hasFrameLimited = false;
+    for (std::size_t index = 0; index < candidates.size(); ++index)
+    {
+        const auto& raw = candidates[index];
+        auto& eligibility = index ? observed.savedRaw : observed.currentRaw;
+        if (raw.isNull()) continue;
+        if (index && raw.get() == candidates[0].get())
+        {
+            eligibility = TextureCpuEligibility::Duplicate;
+            continue;
+        }
+        LLImageDataSharedLock lock(raw);
+        result.source = index ? TextureReofferSource::SavedRaw : TextureReofferSource::CurrentRaw;
+        result.rawDiscard = discards[index];
+        result.width = static_cast<std::uint32_t>(raw->getWidth());
+        result.height = static_cast<std::uint32_t>(raw->getHeight());
+        result.components = static_cast<unsigned>(raw->getComponents());
+        const auto pixels = static_cast<std::uint64_t>(result.width) * result.height;
+        if (!raw->getData() || !result.width || !result.height ||
+            result.width > limits.maxExtent || result.height > limits.maxExtent ||
+            (result.components != 3 && result.components != 4) ||
+            result.rawDiscard < 0 || result.rawDiscard > 31 ||
+            static_cast<std::uint64_t>(raw->getDataSize()) != pixels * result.components ||
+            pixels * 4 > limits.maxTextureBytes)
+        {
+            eligibility = classifyTextureCpuRaw(raw->getData() != nullptr, result.width, result.height,
+                result.components, result.rawDiscard, static_cast<std::uint64_t>(raw->getDataSize()),
+                limits.maxExtent, limits.maxTextureBytes);
+            result.status = TextureReofferStatus::UnsupportedSource;
+            continue;
+        }
+        eligibility = TextureCpuEligibility::Eligible;
+        if (pixels * 4 > maximumBytes)
+        {
+            eligibility = TextureCpuEligibility::FrameByteLimit;
+            result.status = TextureReofferStatus::InboxBudget;
+            if (!hasFrameLimited) { frameLimited = result; hasFrameLimited = true; }
+            continue;
+        }
+        auto prepared = inbox.prepareRaw(getNativeCopyTextureResource(), raw->getData(),
+            static_cast<std::size_t>(raw->getDataSize()), result.width, result.height,
+            result.components, static_cast<unsigned>(result.rawDiscard), ViewerTextureSource::CpuReoffer);
+        if (!prepared)
+        {
+            result.status = !inbox.enabled() ? TextureReofferStatus::Disabled :
+                inbox.epoch() != expectedEpoch ? TextureReofferStatus::StaleEpoch : TextureReofferStatus::InboxBudget;
+            return finish(result, TextureSourceGate::PrepareRejected);
+        }
+        result.bytes = pixels * 4;
+        result.copiedBytes = result.bytes;
+        result.revision = prepared.revision();
+        if (!inbox.enabled() || inbox.epoch() != expectedEpoch || inbox.generation() != expectedGeneration)
+        {
+            result.status = !inbox.enabled() ? TextureReofferStatus::Disabled : TextureReofferStatus::StaleEpoch;
+            return finish(result, TextureSourceGate::StaleEpoch);
+        }
+        if (inbox.publish(std::move(prepared))) result.status = TextureReofferStatus::Offered;
+        else result.status = !inbox.enabled() ? TextureReofferStatus::Disabled : TextureReofferStatus::StaleEpoch;
+        return finish(result, result.status == TextureReofferStatus::Offered ? TextureSourceGate::Offered : TextureSourceGate::PublicationRejected);
+    }
+    if (hasFrameLimited) return finish(frameLimited, TextureSourceGate::FrameBudget);
+    if (result.status == TextureReofferStatus::NeedCpuPayload)
+        return finish(inbox.reofferRetained(getNativeCopyTextureResource(), expectedEpoch, expectedGeneration, maximumBytes), TextureSourceGate::RetainedFallback);
+    return finish(result, TextureSourceGate::RawUnsupported);
+}
+// Firedodo native CPU reoffer end.
 
 void LLViewerFetchedTexture::postCreateTexture()
 {
@@ -1665,83 +2637,162 @@ void LLViewerFetchedTexture::postCreateTexture()
     mNeedsCreateTexture = false;
 }
 
-void LLViewerFetchedTexture::scheduleCreateTexture()
+void LLViewerFetchedTexture::initPendingTextureCreations()
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
+    assert_main_thread();
+    auto& registry = fetchedTextureCreateRegistry();
+    for (const auto& job : registry.jobs) if (job) return;
+    registry.closing = false;
+}
 
-    if (!mNeedsCreateTexture)
+void LLViewerFetchedTexture::finishPendingTextureCreations(bool shutting_down)
+{
+    assert_main_thread();
+    auto& registry = fetchedTextureCreateRegistry();
+    if (shutting_down) registry.closing = true;
+    for (auto& pending : registry.jobs)
     {
-        mNeedsCreateTexture = true;
-        if (preCreateTexture())
+        if (!pending) continue;
+        if (registry.closing)
         {
+            auto queued = FetchedTextureCreatePhase::Queued;
+            pending->phase.compare_exchange_strong(queued, FetchedTextureCreatePhase::Cancelled,
+                std::memory_order_acq_rel);
+        }
+        const auto phase = pending->phase.load(std::memory_order_acquire);
+        if (phase == FetchedTextureCreatePhase::Queued || phase == FetchedTextureCreatePhase::Running)
+            continue;
+        // Null the intrusive owner on main before a worker can destroy its last
+        // shared job wrapper. No final LLPointer release is delegated to a queue.
+        LLPointer<LLViewerFetchedTexture> image = std::move(pending->image);
+        auto failure = std::move(pending->failure);
+        pending.reset();
+        if (!image) continue;
 #if LL_IMAGEGL_THREAD_CHECK
-            //grab a copy of the raw image data to make sure it isn't modified pending texture creation
-            U8* data = mRawImage->getData();
-            U8* data_copy = nullptr;
-            S32 size = mRawImage->getDataSize();
-            if (data != nullptr && size > 0)
+        image->mGLTexturep->mActiveThread = LLThread::currentID();
+#endif
+        try
+        {
+            image->mGLTexturep->finishThreadedTextureUpdate();
+            if (phase == FetchedTextureCreatePhase::Finished && !registry.closing)
             {
-                data_copy = new U8[size];
-                memcpy(data_copy, data, size);
+                image->postCreateTexture();
             }
-#endif
-            mNeedsCreateTexture = true;
-            auto mainq = LLImageGLThread::sEnabledTextures ? mMainQueue.lock() : nullptr;
-            if (mainq)
+            else if (phase == FetchedTextureCreatePhase::Cancelled && !registry.closing)
             {
-                ref();
-                mainq->postTo(
-                    mImageQueue,
-                    // work to be done on LLImageGL worker thread
-#if LL_IMAGEGL_THREAD_CHECK
-                    [this, data, data_copy, size]()
-                    {
-                        mGLTexturep->mActiveThread = LLThread::currentID();
-                        //verify data is unmodified
-                        llassert(data == mRawImage->getData());
-                        llassert(mRawImage->getDataSize() == size);
-                        llassert(memcmp(data, data_copy, size) == 0);
-#else
-                    [this]()
-                    {
-#endif
-                        //actually create the texture on a background thread
-                        createTexture();
-
-#if LL_IMAGEGL_THREAD_CHECK
-                        //verify data is unmodified
-                        llassert(data == mRawImage->getData());
-                        llassert(mRawImage->getDataSize() == size);
-                        llassert(memcmp(data, data_copy, size) == 0);
-#endif
-                    },
-                    // callback to be run on main thread
-#if LL_IMAGEGL_THREAD_CHECK
-                        [this, data, data_copy, size]()
-                    {
-                        mGLTexturep->mActiveThread = LLThread::currentID();
-                        llassert(data == mRawImage->getData());
-                        llassert(mRawImage->getDataSize() == size);
-                        llassert(memcmp(data, data_copy, size) == 0);
-                        delete[] data_copy;
-#else
-                        [this]()
-                        {
-#endif
-                        //finalize on main thread
-                        postCreateTexture();
-                        unref();
-                    });
+                // Expired/closed/rejected target: retry through the existing bounded
+                // main-thread creation queue, not a second asynchronous callback.
+                if (!image->mCreatePending)
+                {
+                    image->mCreatePending = true;
+                    gTextureList.mCreateTextureList.push(image);
+                }
             }
             else
             {
-                if (!mCreatePending)
-                {
-                    mCreatePending = true;
-                    gTextureList.mCreateTextureList.push(this);
-                }
+                image->mNeedsCreateTexture = false;
+                image->destroyRawImage();
             }
         }
+        catch (...)
+        {
+            failure = std::current_exception();
+            image->mNeedsCreateTexture = false;
+            image->destroyRawImage();
+        }
+        if (failure)
+        {
+            try { std::rethrow_exception(failure); }
+            catch (const std::exception& error)
+            {
+                LL_WARNS("Texture") << "Threaded texture creation failed: " << error.what() << LL_ENDL;
+            }
+            catch (...) { LL_WARNS("Texture") << "Threaded texture creation failed." << LL_ENDL; }
+        }
+    }
+}
+
+void LLViewerFetchedTexture::scheduleCreateTexture()
+{
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
+    assert_main_thread();
+    if (mNeedsCreateTexture) return;
+    mNeedsCreateTexture = true;
+    if (!preCreateTexture()) return;
+    mNeedsCreateTexture = true;
+    auto& registry = fetchedTextureCreateRegistry();
+    if (registry.closing)
+    {
+        mNeedsCreateTexture = false;
+        destroyRawImage();
+        return;
+    }
+    auto mainq = LLImageGLThread::sEnabledTextures ? mMainQueue.lock() : nullptr;
+    if (mainq)
+    {
+        for (auto& pending : registry.jobs)
+        {
+            if (pending) continue;
+            auto job = std::make_shared<FetchedTextureCreateJob>();
+            job->image = this; // Acquired, and ultimately released, on main.
+            auto dispatch = std::make_shared<FetchedTextureDispatchGuard>(job);
+#if LL_IMAGEGL_THREAD_CHECK
+            job->debugBytes.assign(mRawImage->getData(), mRawImage->getData() + mRawImage->getDataSize());
+#endif
+            if (!mGLTexturep->beginThreadedTextureUpdate())
+            {
+                mNeedsCreateTexture = false;
+                destroyRawImage();
+                return;
+            }
+            pending = job;
+            bool posted = false;
+            std::exception_ptr post_failure;
+            try
+            {
+                posted = LL::WorkQueue::postMaybe(mImageQueue, [job, dispatch]()
+                {
+                    auto queued = FetchedTextureCreatePhase::Queued;
+                    if (!job->phase.compare_exchange_strong(queued, FetchedTextureCreatePhase::Running,
+                        std::memory_order_acq_rel)) return;
+                    try
+                    {
+                        auto* image = job->image.get();
+#if LL_IMAGEGL_THREAD_CHECK
+                        image->mGLTexturep->mActiveThread = LLThread::currentID();
+                        llassert(job->debugBytes.size() == static_cast<std::size_t>(image->mRawImage->getDataSize()));
+                        llassert(memcmp(image->mRawImage->getData(), job->debugBytes.data(), job->debugBytes.size()) == 0);
+#endif
+                        image->createTexture();
+                        job->phase.store(FetchedTextureCreatePhase::Finished, std::memory_order_release);
+                    }
+                    catch (...)
+                    {
+                        job->failure = std::current_exception();
+                        job->phase.store(FetchedTextureCreatePhase::Failed, std::memory_order_release);
+                    }
+                });
+            }
+            catch (...)
+            {
+                post_failure = std::current_exception();
+            }
+            if (!posted)
+            {
+                auto queued = FetchedTextureCreatePhase::Queued;
+                if (job->phase.compare_exchange_strong(queued, FetchedTextureCreatePhase::Cancelled,
+                    std::memory_order_acq_rel) || queued == FetchedTextureCreatePhase::Cancelled)
+                    job->failure = std::move(post_failure);
+                finishPendingTextureCreations();
+            }
+            return;
+        }
+    }
+    // Threading disabled, absent origin, or full bounded job registry.
+    if (!mCreatePending)
+    {
+        mCreatePending = true;
+        gTextureList.mCreateTextureList.push(this);
     }
 }
 
@@ -1806,13 +2857,32 @@ void LLViewerFetchedTexture::processTextureStats()
 
         static LLCachedControl<bool> textures_fullres(gSavedSettings,"TextureLoadFullRes", false);
 
+        extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
         U32 max_tex_res = MAX_IMAGE_SIZE_DEFAULT;
-        if (mBoostLevel < LLGLTexture::BOOST_HIGH)
+        const bool d3d12_world_cap = (!firedodoIsNativeD3D12FullCutoverActive()
+            && mBoostLevel < LLGLTexture::BOOST_HIGH
+            && mBoostLevel != LLGLTexture::BOOST_AVATAR
+            && mBoostLevel != LLGLTexture::BOOST_AVATAR_BAKED
+            && mBoostLevel != LLGLTexture::BOOST_AVATAR_SELF
+            && mBoostLevel != LLGLTexture::BOOST_AVATAR_BAKED_SELF
+            && mBoostLevel != LLGLTexture::BOOST_UI
+            && mBoostLevel != LLGLTexture::BOOST_ICON
+            && mBoostLevel != LLGLTexture::BOOST_THUMBNAIL
+            && mBoostLevel != LLGLTexture::BOOST_SCULPTED
+            && mBoostLevel != LLGLTexture::BOOST_MAP
+            && mBoostLevel != LLGLTexture::BOOST_MAP_VISIBLE
+            && FiredodoRenderBridge::getExistingInstance()
+            && FiredodoRenderBridge::getExistingInstance()->isD3D12SwapChainActive());
+        if (mBoostLevel < LLGLTexture::BOOST_HIGH || d3d12_world_cap)
         {
             // restrict texture resolution to download based on RenderMaxTextureResolution
             static LLCachedControl<U32> max_texture_resolution(gSavedSettings, "RenderMaxTextureResolution", 2048);
             // sanity clamp debug setting to avoid settings hack shenanigans
             max_tex_res = (U32)llclamp((U32)max_texture_resolution, 512, MAX_IMAGE_SIZE_DEFAULT);
+            if (d3d12_world_cap)
+            {
+                max_tex_res = llmin(max_tex_res, 512u);
+            }
             mMaxVirtualSize = llmin(mMaxVirtualSize, (F32)(max_tex_res * max_tex_res));
         }
 
@@ -1857,6 +2927,14 @@ void LLViewerFetchedTexture::processTextureStats()
                 mDesiredDiscardLevel = llmin(mDesiredDiscardLevel, (S32)mLoadedCallbackDesiredDiscardLevel);
             }
             mKnownDrawSizeChanged = false;
+            if (d3d12_world_cap && mFullWidth > 0 && mFullHeight > 0)
+            {
+                while (mDesiredDiscardLevel < getMaxDiscardLevel()
+                       && ((mFullWidth >> mDesiredDiscardLevel) > 512 || (mFullHeight >> mDesiredDiscardLevel) > 512))
+                {
+                    ++mDesiredDiscardLevel;
+                }
+            }
 
             if(getDiscardLevel() >= 0 && (getDiscardLevel() <= mDesiredDiscardLevel))
             {
@@ -1871,6 +2949,33 @@ void LLViewerFetchedTexture::processTextureStats()
         if(getDiscardLevel() < 0 || getDiscardLevel() > mDesiredDiscardLevel)
         {
             mFullyLoaded = false;
+        }
+    }
+
+    extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+    if (!firedodoIsNativeD3D12FullCutoverActive()
+        && mBoostLevel < LLGLTexture::BOOST_HIGH
+        && mBoostLevel != LLGLTexture::BOOST_AVATAR
+        && mBoostLevel != LLGLTexture::BOOST_AVATAR_BAKED
+        && mBoostLevel != LLGLTexture::BOOST_AVATAR_SELF
+        && mBoostLevel != LLGLTexture::BOOST_AVATAR_BAKED_SELF
+        && mBoostLevel != LLGLTexture::BOOST_UI
+        && mBoostLevel != LLGLTexture::BOOST_ICON
+        && mBoostLevel != LLGLTexture::BOOST_THUMBNAIL
+        && mBoostLevel != LLGLTexture::BOOST_SCULPTED
+        && mBoostLevel != LLGLTexture::BOOST_MAP
+        && mBoostLevel != LLGLTexture::BOOST_MAP_VISIBLE
+        && mFullWidth > 0 && mFullHeight > 0
+        && firedodo_gpu::isBridgeD3D12SwapChainActive(FiredodoRenderBridge::getExistingInstance()))
+    {
+        while (mDesiredDiscardLevel < getMaxDiscardLevel()
+               && ((mFullWidth >> mDesiredDiscardLevel) > 512 || (mFullHeight >> mDesiredDiscardLevel) > 512))
+        {
+            ++mDesiredDiscardLevel;
+        }
+        if (getDiscardLevel() >= 0 && getDiscardLevel() <= mDesiredDiscardLevel)
+        {
+            mFullyLoaded = true;
         }
     }
 }
@@ -1913,15 +3018,78 @@ bool LLViewerFetchedTexture::isActiveFetching()
 
 void LLViewerFetchedTexture::setBoostLevel(S32 level)
 {
+    const S32 old_boost = mBoostLevel;
     LLViewerTexture::setBoostLevel(level);
+    if (this == sDefaultImagep.get() || mID == IMG_DEFAULT)
+    {
+        return;
+    }
 
     if (level >= LLViewerTexture::BOOST_HIGH)
     {
         mDesiredDiscardLevel = 0;
     }
+    if (mBoostLevel >= LLGLTexture::BOOST_HUD && mBoostLevel < LLGLTexture::BOOST_MAX_LEVEL)
+    {
+        if (mMinDiscardLevel > 0)
+        {
+            mMinDiscardLevel = 0;
+        }
+        mD3D12RejectedRawDiscard = -1;
+        clearD3D12RawRejectState(this);
+    }
+
+    extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+    const bool wasHudOrUi =
+        (old_boost == LLViewerTexture::BOOST_HUD) || (old_boost == LLViewerTexture::BOOST_UI);
+    const bool isHudOrUi =
+        (level == LLViewerTexture::BOOST_HUD) || (level == LLViewerTexture::BOOST_UI);
+    if (!wasHudOrUi && isHudOrUi)
+    {
+        const bool wasDownscaledPreviewBoost =
+            (old_boost == LLViewerTexture::BOOST_ICON) || (old_boost == LLViewerTexture::BOOST_THUMBNAIL);
+        const bool alreadyFullResResident =
+            !wasDownscaledPreviewBoost &&
+            mGLTexturep.notNull() &&
+            mGLTexturep->getHasGLTexture() &&
+            getDiscardLevel() == 0;
+        if (!alreadyFullResResident)
+        {
+            if (mGLTexturep.notNull() && (!mGLTexturep->getHasGLTexture() || wasDownscaledPreviewBoost))
+            {
+                mGLTexturep->forceToInvalidateGLTexture();
+            }
+            mFullyLoaded = false;
+            if (firedodoIsNativeD3D12FullCutoverActive() &&
+                (mGLTexturep.isNull() || !mGLTexturep->getHasGLTexture() || getDiscardLevel() != 0))
+            {
+                forceToSaveRawImage(0, 10.0f);
+            }
+            if (on_main_thread() && mInImageList && mGLTexturep.notNull() &&
+                !gCubeSnapshot && !LLPipeline::sShadowRender)
+            {
+                gTextureList.forceImmediateUpdate(this);
+            }
+        }
+    }
+    else if (old_boost < LLViewerTexture::BOOST_HUD &&
+        old_boost != level &&
+        level != LLViewerTexture::BOOST_NONE &&
+        level != LLViewerTexture::BOOST_SELECTED &&
+        (!firedodoIsNativeD3D12FullCutoverActive() ||
+         level >= LLViewerTexture::BOOST_HUD ||
+         level == LLViewerTexture::BOOST_SCULPTED) &&
+        mGLTexturep.notNull() &&
+        !mGLTexturep->getHasGLTexture() &&
+        getDiscardLevel() >= 0)
+    {
+        mGLTexturep->forceToInvalidateGLTexture();
+        mFullyLoaded = false;
+    }
 }
 
-bool LLViewerFetchedTexture::processFetchResults(S32& desired_discard, S32 current_discard, S32 fetch_discard, F32 decode_priority)
+bool LLViewerFetchedTexture::processFetchResults(S32& desired_discard, S32 current_discard, S32 fetch_discard, F32 decode_priority,
+                                                bool* nativeRawAccepted)
 {
     // We may have data ready regardless of whether or not we are finished (e.g. waiting on write)
     if (mRawImage.notNull())
@@ -1957,9 +3125,11 @@ bool LLViewerFetchedTexture::processFetchResults(S32& desired_discard, S32 curre
                 return false;
             }
 
+            firedodoTraceWorldTextureFetch(mID, "decodedRaw", mRawDiscardLevel, mRawImage->getWidth());
             mIsRawImageValid = true;
 
-            if (mBoostLevel == LLGLTexture::BOOST_ICON)
+            extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+            if (mBoostLevel == LLGLTexture::BOOST_ICON && !firedodoIsNativeD3D12FullCutoverActive())
             {
                 S32 expected_width = mKnownDrawWidth > 0 ? mKnownDrawWidth : DEFAULT_ICON_DIMENSIONS;
                 S32 expected_height = mKnownDrawHeight > 0 ? mKnownDrawHeight : DEFAULT_ICON_DIMENSIONS;
@@ -1978,7 +3148,7 @@ bool LLViewerFetchedTexture::processFetchResults(S32& desired_discard, S32 curre
                 }
             }
 
-            if (mBoostLevel == LLGLTexture::BOOST_THUMBNAIL)
+            if (mBoostLevel == LLGLTexture::BOOST_THUMBNAIL && !firedodoIsNativeD3D12FullCutoverActive())
             {
                 S32 expected_width = mKnownDrawWidth > 0 ? mKnownDrawWidth : DEFAULT_THUMBNAIL_DIMENSIONS;
                 S32 expected_height = mKnownDrawHeight > 0 ? mKnownDrawHeight : DEFAULT_THUMBNAIL_DIMENSIONS;
@@ -1997,7 +3167,7 @@ bool LLViewerFetchedTexture::processFetchResults(S32& desired_discard, S32 curre
                 }
             }
 
-            addToCreateTexture();
+            addToCreateTexture(nativeRawAccepted);
 
             return true;
         }
@@ -2064,6 +3234,73 @@ bool LLViewerFetchedTexture::processFetchResults(S32& desired_discard, S32 curre
     return true;
 }
 
+#if LL_WINDOWS
+extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+extern bool firedodoRequireLegacyEmissiveDiffuseRgb(U64 textureKey) noexcept;
+
+namespace
+{
+void noteLegacyEmissiveDiffuseTexture(LLViewerFetchedTexture& texture, bool scheduleRawRefresh)
+{
+    const U64 key = texture.getNativeCopyTextureResource();
+    if (!key || texture.getFTType() != FTT_DEFAULT || !texture.getUrl().empty() || texture.getID().isNull() ||
+        texture.getNumVolumes(LLRender::SCULPT_TEX) > 0 || !firedodoRequireLegacyEmissiveDiffuseRgb(key))
+    {
+        return;
+    }
+
+    const S32 currentDiscard = texture.getDiscardLevel();
+    if (!scheduleRawRefresh || currentDiscard < 0 || texture.isMissingAsset()) return;
+
+    const S32 desiredDiscard = texture.getDesiredDiscardLevel();
+    const S32 discard = desiredDiscard >= 0 ? std::min(currentDiscard, desiredDiscard) : currentDiscard;
+    const S32 savedDiscard = texture.getSavedRawImageLevel();
+    if (!texture.hasCallbacks() && savedDiscard >= 0 && savedDiscard <= discard)
+    {
+        // An adequate saved image would otherwise suppress the new raw offer.
+        texture.forceToRefetchTexture(discard, 2.f);
+    }
+    else
+    {
+        texture.forceToSaveRawImage(discard, 2.f);
+    }
+}
+
+void noteLegacyEmissiveDiffuseFaces(LLViewerFetchedTexture& texture)
+{
+    if (!on_main_thread() || !firedodoIsNativeD3D12FullCutoverActive()) return;
+    const auto& faces = *texture.getFaceList(LLRender::DIFFUSE_MAP);
+    const auto count = std::min(faces.size(), static_cast<std::size_t>(texture.getNumFaces(LLRender::DIFFUSE_MAP)));
+    for (std::size_t index = 0; index < count; ++index)
+    {
+        const LLFace* face = faces[index];
+        const LLViewerObject* object = face ? face->getViewerObject() : nullptr;
+        if (!object || object->isDead() || object->isHUDAttachment()) continue;
+        const S32 te = face->getTEOffset();
+        if (te < 0 || te >= object->getNumTEs()) continue;
+        const LLTextureEntry* entry = face->getTextureEntry();
+        const LLMaterial* material = entry ? entry->getMaterialParams().get() : nullptr;
+        if (material && material->getDiffuseAlphaMode() == LLMaterial::DIFFUSE_ALPHA_MODE_EMISSIVE &&
+            entry->getID() == texture.getID() && object->getRenderMaterialID(static_cast<U8>(te)).isNull() &&
+            !entry->getGLTFMaterial() && !entry->getGLTFRenderMaterial())
+        {
+            noteLegacyEmissiveDiffuseTexture(texture, false);
+            return;
+        }
+    }
+}
+}
+
+void firedodoNoteLegacyEmissiveDiffuseTexture(LLViewerTexture* texture)
+{
+    if (texture && on_main_thread() && firedodoIsNativeD3D12FullCutoverActive() &&
+        (texture->getType() == LLViewerTexture::FETCHED_TEXTURE || texture->getType() == LLViewerTexture::LOD_TEXTURE))
+    {
+        noteLegacyEmissiveDiffuseTexture(static_cast<LLViewerFetchedTexture&>(*texture), true);
+    }
+}
+#endif
+
 bool LLViewerFetchedTexture::updateFetch()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
@@ -2073,6 +3310,9 @@ bool LLViewerFetchedTexture::updateFetch()
     {
         return false;
     }
+
+    extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+    const bool observeD3D12Fetch = sD3D12TextureFetchProgressEnabled;
 
     mFetchState = 0;
     mFetchPriority = 0;
@@ -2115,9 +3355,212 @@ bool LLViewerFetchedTexture::updateFetch()
         return false;
     }
 
+#if LL_WINDOWS
+    // Classify already-linked faces before the first compressed cache lookup can claim the asset.
+    if (getDiscardLevel() < 0) noteLegacyEmissiveDiffuseFaces(*this);
+#endif
     S32 current_discard = getCurrentDiscardLevelForFetching();
     S32 desired_discard = getDesiredDiscardLevel();
     F32 decode_priority = mMaxVirtualSize;
+    S32 mipRestoreDiscard = -1;
+    S32 warmResidentDiscard = -1;
+    std::uint32_t warmResidentLoadedW = 0u;
+    // <FS:Ansariel> Replace frequently called gSavedSettings
+    //const U32 override_tex_discard_level = gSavedSettings.getU32("TextureDiscardLevel");
+    static LLCachedControl<U32> sTextureDiscardLevel(gSavedSettings, "TextureDiscardLevel");
+    // </FS:Ansariel>
+#if LL_WINDOWS
+    const bool allowHudBcnCache =
+        (mBoostLevel == LLGLTexture::BOOST_HUD) &&
+        !mSaveRawImage &&
+        mSavedRawImage.isNull() &&
+        mLoadedCallbackList.empty() &&
+        !mNeedsAux;
+    const bool eligibleD3D12WorldBcnCache =
+        mFTType == FTT_DEFAULT && mUrl.empty() && mID.notNull() &&
+        (!needsToSaveRawImage() || allowHudBcnCache) &&
+        mLoadedCallbackList.empty() && !mNeedsAux &&
+        !mForSculpt && getNumVolumes(LLRender::SCULPT_TEX) == 0 &&
+        mBoostLevel != LLGLTexture::BOOST_UI &&
+        mBoostLevel != LLGLTexture::BOOST_ICON &&
+        mBoostLevel != LLGLTexture::BOOST_THUMBNAIL &&
+        mBoostLevel != LLGLTexture::BOOST_PREVIEW &&
+        mBoostLevel != LLGLTexture::BOOST_SCULPTED &&
+        mBoostLevel != LLGLTexture::BOOST_MAP &&
+        mBoostLevel != LLGLTexture::BOOST_MAP_VISIBLE &&
+        mBoostLevel != LLGLTexture::BOOST_AVATAR &&
+        mBoostLevel != LLGLTexture::BOOST_AVATAR_SELF &&
+        mBoostLevel != LLGLTexture::BOOST_AVATAR_BAKED &&
+        mBoostLevel != LLGLTexture::BOOST_AVATAR_BAKED_SELF &&
+        mID != IMG_INVISIBLE &&
+        mID != IMG_DEFAULT &&
+        mID != IMG_DEFAULT_AVATAR &&
+        mID != IMG_WHITE &&
+        firedodoIsNativeD3D12FullCutoverActive();
+    if (eligibleD3D12WorldBcnCache)
+    {
+        const std::uintptr_t texKey = static_cast<std::uintptr_t>(getNativeCopyTextureResource());
+        std::uint32_t warmFw = 0u, warmFh = 0u, warmLw = 0u, warmLh = 0u;
+        std::uint8_t warmComponents = 0u;
+        bool warmIsAlphaMask = false;
+        const bool warmQueryOk = (texKey != 0u) &&
+            firedodoQueryD3D12DiskBcnWarmCommitInfo(
+                mID.mData, texKey, &warmFw, &warmFh, &warmLw, &warmLh, &warmComponents, &warmIsAlphaMask);
+        if (warmQueryOk)
+        {
+            const std::uint8_t resolvedWarmComponents =
+                (warmComponents == 3u || warmComponents == 4u)
+                    ? warmComponents
+                    : (warmIsAlphaMask ? 4u : 0u);
+            bool componentsChanged = false;
+            const bool allowWarmComponentsUpdate =
+                (getComponents() == 0) ||
+                (getDiscardLevel() < 0 && getComponents() == 3 && resolvedWarmComponents == 4u);
+            if ((resolvedWarmComponents == 3u || resolvedWarmComponents == 4u) &&
+                allowWarmComponentsUpdate &&
+                getComponents() != static_cast<S8>(resolvedWarmComponents))
+            {
+                mComponents = static_cast<S8>(resolvedWarmComponents);
+                if (mGLTexturep.notNull())
+                {
+                    mGLTexturep->setComponents(mComponents);
+                }
+                componentsChanged = true;
+            }
+            bool alphaMaskChanged = false;
+            if (mGLTexturep.notNull())
+            {
+                const bool wantAlphaMask =
+                    warmIsAlphaMask && (resolvedWarmComponents == 4u || getComponents() == 4);
+                const bool prevAlphaMask = mGLTexturep->getIsAlphaMask();
+                if (prevAlphaMask != wantAlphaMask)
+                {
+                    FiredodoImageGLAlphaMaskAccess::syncWarmBcnAlphaMask(mGLTexturep.get(), wantAlphaMask);
+                    alphaMaskChanged = (mGLTexturep->getIsAlphaMask() != prevAlphaMask);
+                }
+            }
+            if (componentsChanged || alphaMaskChanged)
+            {
+                for (U32 j = 0; j < LLRender::NUM_TEXTURE_CHANNELS; ++j)
+                {
+                    llassert(mNumFaces[j] <= mFaceList[j].size());
+                    for (U32 i = 0; i < mNumFaces[j] && i < mFaceList[j].size(); ++i)
+                    {
+                        LLFace* facep = mFaceList[j][i];
+                        if (facep && facep->getDrawable() != nullptr && !facep->getDrawable()->isDead())
+                        {
+                            facep->dirtyTexture();
+                            if (LLViewerObject* vobj = facep->getViewerObject(); vobj && !vobj->isDead())
+                            {
+                                vobj->dirtyMesh();
+                            }
+                        }
+                    }
+                }
+                for (U32 j = 0; j < LLRender::NUM_VOLUME_TEXTURE_CHANNELS; ++j)
+                {
+                    llassert(mNumVolumes[j] <= mVolumeList[j].size());
+                    for (U32 i = 0; i < mNumVolumes[j] && i < mVolumeList[j].size(); ++i)
+                    {
+                        if (LLVOVolume* volp = mVolumeList[j][i]; volp && !volp->isDead())
+                        {
+                            volp->dirtyMesh();
+                        }
+                    }
+                }
+            }
+            warmResidentLoadedW = warmLw;
+            if (warmFw > 0u && warmFh > 0u &&
+                (mFullWidth == 0 || mFullHeight == 0) &&
+                warmFw >= warmLw && warmFh >= warmLh &&
+                warmFw <= static_cast<std::uint32_t>(MAX_IMAGE_SIZE) &&
+                warmFh <= static_cast<std::uint32_t>(MAX_IMAGE_SIZE))
+            {
+                mFullWidth = static_cast<S32>(warmFw);
+                mFullHeight = static_cast<S32>(warmFh);
+                setTexelsPerImage();
+                if (mOrigWidth == 0 || mOrigHeight == 0)
+                {
+                    mOrigWidth = mFullWidth;
+                    mOrigHeight = mFullHeight;
+                }
+                if (decode_priority > 0.f && !gCubeSnapshot && !LLPipeline::sShadowRender)
+                {
+                    processTextureStats();
+                    desired_discard = getDesiredDiscardLevel();
+                    decode_priority = mMaxVirtualSize;
+                }
+            }
+        }
+        if (texKey == 0u || !warmQueryOk || warmLw <= 64u || warmLh == 0u)
+        {
+            warmResidentDiscard = -1;
+        }
+        else
+        {
+            const std::uint32_t maxD3D12Dim = static_cast<std::uint32_t>(MAX_IMAGE_SIZE_DEFAULT);
+            const std::uint32_t effFw = (mFullWidth > 0)
+                ? static_cast<std::uint32_t>(mFullWidth)
+                : (warmFw > 0u ? warmFw : maxD3D12Dim);
+            const std::uint32_t effFh = (mFullHeight > 0)
+                ? static_cast<std::uint32_t>(mFullHeight)
+                : (warmFh > 0u ? warmFh : maxD3D12Dim);
+            const std::uint32_t capFw = std::min(effFw, maxD3D12Dim);
+            const std::uint32_t capFh = std::min(effFh, maxD3D12Dim);
+            if (warmLw >= capFw && warmLh >= capFh)
+            {
+                warmResidentDiscard = (effFw > maxD3D12Dim || effFh > maxD3D12Dim) ? 1 : 0;
+            }
+            else
+            {
+                S32 d = 0;
+                while (d < MAX_DISCARD_LEVEL &&
+                       ((std::max<std::uint32_t>(1u, effFw >> static_cast<std::uint32_t>(d)) > warmLw) ||
+                        (std::max<std::uint32_t>(1u, effFh >> static_cast<std::uint32_t>(d)) > warmLh)))
+                {
+                    ++d;
+                }
+                warmResidentDiscard = d;
+            }
+            if (current_discard < 0 || warmResidentDiscard < current_discard)
+            {
+                current_discard = warmResidentDiscard;
+            }
+            if (allowHudBcnCache && warmResidentDiscard >= 0 && warmResidentDiscard <= desired_discard)
+            {
+                if (mForceToSaveRawImage)
+                {
+                    mForceToSaveRawImage = false;
+                    mDesiredSavedRawDiscardLevel = -1;
+                    mKeptSavedRawImageTime = 0.0f;
+                }
+                if (warmResidentDiscard == 0)
+                {
+                    mFullyLoaded = true;
+                }
+            }
+        }
+    }
+    extern S32 firedodoWorldTextureMipRestoreDiscard(U64 key, U32 width, U32 height,
+        S32 desiredDiscard, S32 maxDiscard, bool mayStart) noexcept;
+    extern void firedodoCancelWorldTextureMipRestore(U64 key) noexcept;
+    const U64 mipRestoreKey = getNativeCopyTextureResource();
+    if (mFTType == FTT_DEFAULT && mID.notNull() && mUrl.empty() && mFullWidth > 0 && mFullHeight > 0 &&
+        decode_priority > 0.f && current_discard >= 0 && !mForSculpt && !needsToSaveRawImage() &&
+        mLoadedCallbackList.empty() && (mBoostLevel == LLGLTexture::BOOST_NONE || mBoostLevel == LLGLTexture::BOOST_SELECTED) &&
+        sTextureDiscardLevel() == 0u)
+    {
+        mipRestoreDiscard = firedodoWorldTextureMipRestoreDiscard(mipRestoreKey,
+            static_cast<U32>(mFullWidth), static_cast<U32>(mFullHeight), desired_discard, getMaxDiscardLevel(),
+            !mIsFetching && current_discard <= desired_discard);
+        if (mipRestoreDiscard >= 0)
+        {
+            // Reacquire the same quality from the normal fetch/cache path without retaining a saved raw image.
+            current_discard = -1;
+            desired_discard = mipRestoreDiscard;
+        }
+    }
+#endif
 
     if (mIsFetching)
     {
@@ -2128,8 +3571,9 @@ bool LLViewerFetchedTexture::updateFetch()
         if (mRawImage.notNull()) sRawCount--;
         if (mAuxRawImage.notNull()) sAuxCount--;
         // keep in mind that fetcher still might need raw image, don't modify original
+        bool completedWithResult = false;
         bool finished = LLAppViewer::getTextureFetch()->getRequestFinished(getID(), fetch_discard, mFetchState, mRawImage, mAuxRawImage,
-            mLastHttpGetStatus);
+            mLastHttpGetStatus, completedWithResult);
         if (mRawImage.notNull()) sRawCount++;
         if (mAuxRawImage.notNull())
         {
@@ -2138,6 +3582,11 @@ bool LLViewerFetchedTexture::updateFetch()
         }
         if (finished)
         {
+#if LL_WINDOWS
+            firedodoWorldTextureMipRestoreFetchState(mipRestoreKey, false);
+#endif
+            if (mRawImage.isNull())
+                firedodoTraceWorldTextureFetch(mID, "finishedNoRaw", mRequestedDiscardLevel, mFetchState);
             mIsFetching = false;
             mLastFetchState = -1;
             mLastPacketTimer.reset();
@@ -2148,9 +3597,58 @@ bool LLViewerFetchedTexture::updateFetch()
                 mFetchPriority, mFetchDeltaTime, mRequestDeltaTime, mCanUseHTTP);
         }
 
-        if (!processFetchResults(desired_discard, current_discard, fetch_discard, decode_priority))
+        if (observeD3D12Fetch)
+        {
+            auto& progress = sD3D12TextureFetchProgress;
+            progress.finishedTotal += finished;
+            if (mFetchState >= 0 && static_cast<std::size_t>(mFetchState) < progress.pollStateTotals.size())
+                ++progress.pollStateTotals[mFetchState];
+            else
+                ++progress.pollOtherStateTotal;
+        }
+
+        const bool finishingForcedRawRecovery = finished && current_discard < 0 &&
+            mForceToSaveRawImage && getDiscardLevel() >= 0 && !mSaveRawImage && mLoadedCallbackList.empty();
+#if LL_WINDOWS
+        if (mipRestoreDiscard >= 0 && finished && completedWithResult && mRawImage.isNull() &&
+            mLastHttpGetStatus.getType() == HTTP_FORBIDDEN)
+        {
+            firedodoCancelWorldTextureMipRestore(mipRestoreKey);
+            mipRestoreDiscard = -1;
+            current_discard = getCurrentDiscardLevelForFetching();
+            desired_discard = getDesiredDiscardLevel();
+        }
+#endif
+        if (finishingForcedRawRecovery && completedWithResult && mRawImage.isNull() && mFTType == FTT_DEFAULT && mUrl.empty() &&
+            mLastHttpGetStatus.getType() == HTTP_FORBIDDEN && firedodoIsNativeD3D12FullCutoverActive())
+        {
+            mD3D12RejectedRawDiscard = mRequestedDiscardLevel;
+        }
+        bool nativeRawAccepted = false;
+        if (!processFetchResults(desired_discard, current_discard, fetch_discard, decode_priority,
+                                (finishingForcedRawRecovery || mipRestoreDiscard >= 0) ? &nativeRawAccepted : nullptr))
         {
             return false;
+        }
+
+        if (mipRestoreDiscard >= 0 && finished)
+        {
+            // A completed restore offer can leave an encode in flight or a retry cooldown.
+            // Re-evaluate the renderer's request on the next update.
+            mipRestoreDiscard = -1;
+            current_discard = getCurrentDiscardLevelForFetching();
+            desired_discard = getDesiredDiscardLevel();
+        }
+        else if (nativeRawAccepted && !mForceToSaveRawImage && fetch_discard >= 0)
+        {
+            // A finished worker still holds the same raw image. Use the updated
+            // discard only when that delivery already satisfied the request.
+            const S32 requiredDiscard = llmin(desired_discard, getMaxDiscardLevel());
+            const S32 refreshedDiscard = getCurrentDiscardLevelForFetching();
+            if (fetch_discard <= requiredDiscard && refreshedDiscard >= 0 && refreshedDiscard <= requiredDiscard)
+            {
+                current_discard = refreshedDiscard;
+            }
         }
 
         if (mIsFetching)
@@ -2164,7 +3662,25 @@ bool LLViewerFetchedTexture::updateFetch()
         }
     }
 
+    if (warmResidentDiscard >= 0 && mipRestoreDiscard < 0 &&
+        (current_discard < 0 || warmResidentDiscard < current_discard))
+    {
+        current_discard = warmResidentDiscard;
+    }
+
     desired_discard = llmin(desired_discard, getMaxDiscardLevel());
+
+#if LL_WINDOWS
+    const bool wantedAlphaOrMask =
+        firedodoIsNativeD3D12FullCutoverActive() && isWantedByVisibleAlphaOrMask(this);
+    if (wantedAlphaOrMask && mD3D12RejectedRawDiscard >= 0 && current_discard < 0)
+    {
+        mD3D12RejectedRawDiscard = -1;
+        clearD3D12RawRejectState(this);
+    }
+#else
+    const bool wantedAlphaOrMask = false;
+#endif
 
     bool make_request = true;
     if (decode_priority <= 0)
@@ -2172,7 +3688,7 @@ bool LLViewerFetchedTexture::updateFetch()
         LL_PROFILE_ZONE_NAMED_CATEGORY_TEXTURE("vftuf - priority <= 0");
         make_request = false;
     }
-    else if (mDesiredDiscardLevel > getMaxDiscardLevel())
+    else if (mipRestoreDiscard < 0 && mDesiredDiscardLevel > getMaxDiscardLevel())
     {
         LL_PROFILE_ZONE_NAMED_CATEGORY_TEXTURE("vftuf - desired > max");
         make_request = false;
@@ -2182,10 +3698,41 @@ bool LLViewerFetchedTexture::updateFetch()
         LL_PROFILE_ZONE_NAMED_CATEGORY_TEXTURE("vftuf - create or missing");
         make_request = false;
     }
+    else if (!mIsFetching && current_discard < 0 && getDiscardLevel() >= 0 && mForceToSaveRawImage &&
+             !wantedAlphaOrMask &&
+             !(mBoostLevel >= LLGLTexture::BOOST_HUD && mBoostLevel < LLGLTexture::BOOST_MAX_LEVEL) &&
+             mD3D12RejectedRawDiscard >= 0 && desired_discard == mD3D12RejectedRawDiscard &&
+             !mSaveRawImage && mLoadedCallbackList.empty() && firedodoIsNativeD3D12FullCutoverActive())
+    {
+        // A forbidden raw recovery is terminal for this request. Keep the
+        // displayed image and let the completed worker retire normally.
+        make_request = false;
+    }
+    else if (firedodoIsNativeD3D12FullCutoverActive() &&
+             !mIsFetching &&
+             !(mBoostLevel >= LLGLTexture::BOOST_HUD && mBoostLevel < LLGLTexture::BOOST_MAX_LEVEL) &&
+             !isCloudParticleTextureUrl(mUrl, mFTType) &&
+             isD3D12RawRejectBackoffActive(this))
+    {
+        make_request = false;
+    }
     else if (current_discard >= 0 && current_discard <= mMinDiscardLevel)
     {
-        LL_PROFILE_ZONE_NAMED_CATEGORY_TEXTURE("vftuf - current < min");
-        make_request = false;
+        if (mBoostLevel >= LLGLTexture::BOOST_HUD &&
+            mBoostLevel < LLGLTexture::BOOST_MAX_LEVEL &&
+            mMinDiscardLevel > 0 &&
+            current_discard > desired_discard &&
+            (mFetchDeltaTime > 4.0f || (!mIsFetching && mLastPacketTimer.getElapsedTimeF32() > 4.0f)))
+        {
+            mMinDiscardLevel = 0;
+            mD3D12RejectedRawDiscard = -1;
+            mLastPacketTimer.reset();
+        }
+        else
+        {
+            LL_PROFILE_ZONE_NAMED_CATEGORY_TEXTURE("vftuf - current < min");
+            make_request = false;
+        }
     }
 
     if (make_request)
@@ -2210,6 +3757,220 @@ bool LLViewerFetchedTexture::updateFetch()
         }
     }
 
+#if LL_WINDOWS
+    extern bool firedodoRequestD3D12WorldBcnDiskCacheWarmLoad(
+        const U8 assetUuidBytes[16],
+        U64 textureKey,
+        class LLViewerFetchedTexture* ownerTex,
+        S32 requestedGoalDim,
+        bool wantBc5Normal);
+    extern bool firedodoShouldHoldD3D12WorldBcnCacheFetch(
+        U64 textureKey,
+        S32 desiredDiscard,
+        S32 fullWidth,
+        S32 fullHeight);
+    if (make_request && mipRestoreDiscard < 0 && eligibleD3D12WorldBcnCache)
+    {
+        const U64 bcnTexKey = getNativeCopyTextureResource();
+        if (bcnTexKey != 0u)
+        {
+            bool bcnHoldFetch = false;
+            const S32 fullW = static_cast<S32>(mFullWidth);
+            const S32 fullH = static_cast<S32>(mFullHeight);
+            if (desired_discard >= 0 && desired_discard < 32)
+            {
+                S32 requestedGoalDim = 64;
+                if (fullW > 0 && fullH > 0)
+                {
+                    requestedGoalDim = llmax(64, llmax(fullW, fullH) >> desired_discard);
+                }
+                else if (mDontDiscard || !mUseMipMaps || mBoostLevel >= LLGLTexture::BOOST_HIGH)
+                {
+                    requestedGoalDim = MAX_IMAGE_SIZE_DEFAULT;
+                }
+                else
+                {
+                    requestedGoalDim = llclamp(
+                        static_cast<S32>(ceilf(sqrtf(llmax(mMaxVirtualSize, 64.f * 64.f)))),
+                        64,
+                        static_cast<S32>(MAX_IMAGE_SIZE_DEFAULT));
+                }
+                const bool wantBc5Normal =
+                    (firedodoClassifyWorldBc5FaceUse(*this) == firedodo_d3d12_bc5::RawRole::NormalOnly);
+                if (firedodoRequestD3D12WorldBcnDiskCacheWarmLoad(
+                        mID.mData, bcnTexKey, this, requestedGoalDim, wantBc5Normal))
+                {
+                    bcnHoldFetch = true;
+                }
+            }
+            if (bcnHoldFetch ||
+                firedodoShouldHoldD3D12WorldBcnCacheFetch(bcnTexKey, desired_discard, fullW, fullH))
+            {
+                make_request = false;
+                firedodoTraceWorldTextureFetch(mID, "bcnDiskCacheHold", desired_discard, llmax(fullW, fullH));
+            }
+        }
+    }
+
+    // Keep the submitted mip while LOCAL headroom is tight. Existing workers still poll above.
+    if (make_request && sD3D12WorldMipPressureHold && mipRestoreDiscard < 0 &&
+        mFTType == FTT_DEFAULT && mID.notNull() && mUrl.empty() && getType() == LLViewerTexture::LOD_TEXTURE &&
+        mBoostLevel == LLGLTexture::BOOST_NONE && !needsToSaveRawImage() && mLoadedCallbackList.empty() &&
+        !mForSculpt && getNumVolumes(LLRender::SCULPT_TEX) == 0 && sTextureDiscardLevel() == 0u &&
+        current_discard > desired_discard && desired_discard >= 0 && desired_discard < 32 &&
+        mFullWidth > 0 && mFullHeight > 0 && firedodoIsNativeD3D12FullCutoverActive())
+    {
+        const U32 requestedExtent = static_cast<U32>(std::max(mFullWidth, mFullHeight)) >> desired_discard;
+        const U32 alphaMaskGoalExtent = firedodoIsCameraZoomInspectActiveNow() ? 256u : 128u;
+        const bool exemptAlphaMaskBaseOrLowMip =
+            wantedAlphaOrMask &&
+            (requestedExtent <= 256u || warmResidentDiscard < 0 || warmResidentLoadedW < alphaMaskGoalExtent);
+        if (!exemptAlphaMaskBaseOrLowMip &&
+            firedodoShouldHoldD3D12WorldMipUpgrade(getNativeCopyTextureResource(), requestedExtent))
+        {
+            make_request = false;
+            ++sD3D12WorldMipPressureDeferred;
+            firedodoTraceWorldTextureFetch(mID, "localMipPressureHold", desired_discard, static_cast<S32>(requestedExtent));
+        }
+    }
+#endif
+
+    bool isNewD3D12Request = false, newRequestPriority = false;
+    bool prioritizedPbrMip = false;
+    U32 pendingCreates = 0u;
+    if (observeD3D12Fetch && mHasFetcher && !mIsFetching && make_request)
+        ++sD3D12TextureFetchProgress.idleMakeRequestTotal;
+    if (make_request && firedodoIsNativeD3D12FullCutoverActive() &&
+        LLAppViewer::getTextureFetch()->getWorker(mID) == nullptr)
+    {
+        // Existing workers retain their request slot through both create paths.
+        // Throttle before decode; keep polling and idle deletion below running.
+        const bool rawConsumer = mSaveRawImage || !mLoadedCallbackList.empty() ||
+            mBoostLevel == LLGLTexture::BOOST_UI || mBoostLevel == LLGLTexture::BOOST_ICON ||
+            mBoostLevel == LLGLTexture::BOOST_THUMBNAIL || mBoostLevel == LLGLTexture::BOOST_HUD ||
+            mBoostLevel == LLGLTexture::BOOST_SCULPTED || mBoostLevel == LLGLTexture::BOOST_MAP ||
+            mBoostLevel == LLGLTexture::BOOST_MAP_VISIBLE || getNumVolumes(LLRender::SCULPT_TEX) > 0;
+        const bool nativeFirstImage = getDiscardLevel() < 0 && warmResidentDiscard < 0;
+        const bool initialBaseMipFetch = !mHasFetcher && nativeFirstImage;
+        const bool nativeRawRecovery = mipRestoreDiscard >= 0 ||
+            (mForceToSaveRawImage && getDiscardLevel() >= 0 && current_discard < 0);
+        // PBR demand and coarse visible world mips compete ahead of fine background polish upgrades.
+        // These mip upgrades still consume a request slot and obey the world backlog limits.
+        constexpr F32 kNativePbrPriorityAreaCap = 512.f * 512.f;
+        prioritizedPbrMip = !rawConsumer && current_discard >= 0 && current_discard > desired_discard &&
+            mBoostLevel == LLGLTexture::BOOST_NONE && getType() == LLViewerTexture::LOD_TEXTURE &&
+            mMaxVirtualSize > kNativePbrPriorityAreaCap + 1.f &&
+            (getNumFaces(LLRender::BASECOLOR_MAP) > 0 ||
+             getNumFaces(LLRender::METALLIC_ROUGHNESS_MAP) > 0 ||
+             getNumFaces(LLRender::GLTF_NORMAL_MAP) > 0 ||
+             getNumFaces(LLRender::EMISSIVE_MAP) > 0);
+        const bool coarseVisibleWorldMip = !rawConsumer && current_discard > 2 && current_discard > desired_discard &&
+            mBoostLevel == LLGLTexture::BOOST_NONE && getType() == LLViewerTexture::LOD_TEXTURE &&
+            mMaxVirtualSize > 256.f * 256.f && getTotalNumFaces() > 0;
+        const U32 activeRequests = static_cast<U32>(LLAppViewer::getTextureFetch()->getNumRequests());
+        const U32 outstandingRequests = activeRequests;
+        const bool isHighPrioHudOrUi =
+            (mBoostLevel >= LLGLTexture::BOOST_HUD && mBoostLevel < LLGLTexture::BOOST_MAX_LEVEL);
+        const bool missingOrPreviewOnly =
+            (getDiscardLevel() < 0) || (warmResidentDiscard < 0) || (warmResidentLoadedW <= 64u);
+#if LL_WINDOWS
+        const U32 alphaMaskGoalExtent =
+            (wantedAlphaOrMask && firedodoIsCameraZoomInspectActiveNow()) ? 256u : 128u;
+#else
+        const U32 alphaMaskGoalExtent = 128u;
+#endif
+        const bool urgentVisibleAlphaMaskBaseMip =
+            wantedAlphaOrMask &&
+            ((getDiscardLevel() < 0) ||
+             (current_discard < 0) ||
+             (warmResidentDiscard < 0) ||
+             (warmResidentLoadedW < alphaMaskGoalExtent) ||
+             (mFullWidth > 0 && mFullHeight > 0 && desired_discard >= 0 && desired_discard < 32 &&
+              ((static_cast<U32>(std::max(mFullWidth, mFullHeight)) >> desired_discard) <= 256u)));
+        const bool residencyPressure = firedodoIsD3D12WorldTextureUnderPressure();
+        const U32 baseRequestLimit = firedodo_d3d12_texture_flow::requestLimit(true, residencyPressure);
+        const bool isCloudParticleTex = isCloudParticleTextureUrl(mUrl, mFTType);
+        const bool isSelfAvatarHighPrio =
+            (mBoostLevel == LLGLTexture::BOOST_AVATAR_SELF ||
+             mBoostLevel == LLGLTexture::BOOST_AVATAR_BAKED_SELF);
+        const U32 hudOrUiEmergencyLimit = std::max<U32>(baseRequestLimit, 80u);
+        const U32 alphaMaskEmergencyLimit = std::max<U32>(baseRequestLimit, 88u);
+        const U32 selfAvatarEmergencyLimit = std::max<U32>(baseRequestLimit, 96u);
+        const bool bypassMissingOrPreviewStall =
+            (missingOrPreviewOnly && (outstandingRequests < 64u)) ||
+            (isHighPrioHudOrUi && (outstandingRequests < hudOrUiEmergencyLimit)) ||
+            (urgentVisibleAlphaMaskBaseMip && (outstandingRequests < alphaMaskEmergencyLimit)) ||
+            ((isSelfAvatarHighPrio || isCloudParticleTex) && (outstandingRequests < selfAvatarEmergencyLimit));
+        const bool priority = isHighPrioHudOrUi || isCloudParticleTex || rawConsumer || nativeFirstImage || bypassMissingOrPreviewStall ||
+            wantedAlphaOrMask || nativeRawRecovery || prioritizedPbrMip || coarseVisibleWorldMip ||
+            mBoostLevel == LLGLTexture::BOOST_TERRAIN ||
+            mBoostLevel == LLGLTexture::BOOST_AVATAR || mBoostLevel == LLGLTexture::BOOST_AVATAR_SELF ||
+            mBoostLevel == LLGLTexture::BOOST_AVATAR_BAKED || mBoostLevel == LLGLTexture::BOOST_AVATAR_BAKED_SELF;
+        isNewD3D12Request = true;
+        newRequestPriority = priority;
+        const U32 requestLimit = firedodo_d3d12_texture_flow::requestLimit(priority, residencyPressure);
+        U32 effectiveRequestLimit = isHighPrioHudOrUi
+            ? std::max<U32>(requestLimit, 80u)
+            : requestLimit;
+        if (isSelfAvatarHighPrio || isCloudParticleTex)
+        {
+            effectiveRequestLimit = std::max<U32>(effectiveRequestLimit, 96u);
+        }
+        if (urgentVisibleAlphaMaskBaseMip)
+        {
+            effectiveRequestLimit = std::max<U32>(effectiveRequestLimit, 88u);
+        }
+        const bool exemptWorldBacklog =
+            isHighPrioHudOrUi || isSelfAvatarHighPrio || isCloudParticleTex || rawConsumer || urgentVisibleAlphaMaskBaseMip ||
+            (outstandingRequests < 32u) || initialBaseMipFetch || bypassMissingOrPreviewStall;
+        const bool inspectWorldBacklog = outstandingRequests < effectiveRequestLimit && !exemptWorldBacklog;
+        firedodo_d3d12_texture_flow::Backlog backlog{};
+        if (inspectWorldBacklog)
+        {
+            static U32 sCachedBacklogFrame = 0xFFFFFFFFu;
+            static firedodo_d3d12_texture_flow::Backlog sCachedBacklog{};
+            const U32 curFrame = LLFrameTimer::getFrameCount();
+            if (sCachedBacklogFrame != curFrame)
+            {
+                sCachedBacklog = firedodoGetD3D12TextureBacklog();
+                sCachedBacklogFrame = curFrame;
+            }
+            backlog = sCachedBacklog;
+            if (!residencyPressure)
+            {
+                // Async encoder jobs hold uncompressed RGBA8 (compressing 4x-8x into BC1/BC3/BC5 across
+                // 4-8 worker threads); convert to equivalent compressed upload pressure for admission.
+                backlog.asyncCount /= 4u;
+                backlog.asyncBytes /= 4u;
+            }
+        }
+        const U32 rawPendingCreates = inspectWorldBacklog ?
+            static_cast<U32>(gTextureList.mCreateTextureList.size()) + firedodoGetD3D12TextureCreateJobCount() : 0u;
+        pendingCreates = (!residencyPressure) ? (rawPendingCreates / 2u) : rawPendingCreates;
+        if (!bypassMissingOrPreviewStall &&
+            !(isHighPrioHudOrUi && outstandingRequests < effectiveRequestLimit) &&
+            !(urgentVisibleAlphaMaskBaseMip && outstandingRequests < effectiveRequestLimit) &&
+            !firedodo_d3d12_texture_flow::canAdmitNewRequest(
+                outstandingRequests, priority, exemptWorldBacklog, pendingCreates, backlog, residencyPressure, mipRestoreDiscard >= 0))
+        {
+            if (outstandingRequests >= effectiveRequestLimit)
+                firedodoTraceWorldTextureFetch(mID, "admissionWindow", desired_discard, static_cast<S32>(outstandingRequests));
+            else
+                firedodoTraceWorldTextureFetch(mID, "admissionBacklog", desired_discard, static_cast<S32>(pendingCreates));
+            make_request = false;
+            ++sD3D12TextureAdmissionDeferred;
+            if (observeD3D12Fetch)
+            {
+                auto& progress = sD3D12TextureFetchProgress;
+                noteD3D12TextureAdmissionDeferral(progress, outstandingRequests, effectiveRequestLimit, priority,
+                    pendingCreates, backlog, mipRestoreDiscard >= 0);
+                if (getDiscardLevel() < 0) ++progress.deferredNoImageTotal;
+                else if (current_discard < 0) ++progress.deferredCpuReloadTotal;
+                else ++progress.deferredMipTotal;
+            }
+        }
+    }
+
     if (make_request)
     {
         LL_PROFILE_ZONE_NAMED_CATEGORY_TEXTURE("vftuf - make request");
@@ -2220,12 +3981,14 @@ bool LLViewerFetchedTexture::updateFetch()
             h = mGLTexturep->getHeight(0);
             c = mComponents;
         }
+        else if (mFullWidth > 0 && mFullHeight > 0)
+        {
+            w = mFullWidth;
+            h = mFullHeight;
+            c = (mComponents > 0) ? mComponents : 4;
+        }
 
-        // <FS:Ansariel> Replace frequently called gSavedSettings
-        //const U32 override_tex_discard_level = gSavedSettings.getU32("TextureDiscardLevel");
-        static LLCachedControl<U32> sTextureDiscardLevel(gSavedSettings, "TextureDiscardLevel");
         const U32 override_tex_discard_level = sTextureDiscardLevel();
-        // </FS:Ansariel>
         if (override_tex_discard_level != 0 && override_tex_discard_level <= MAX_DISCARD_LEVEL)
         {
             desired_discard = override_tex_discard_level;
@@ -2235,17 +3998,36 @@ bool LLViewerFetchedTexture::updateFetch()
         S32 fetch_request_response = -1;
         S32 worker_discard = -1;
         fetch_request_response = LLAppViewer::getTextureFetch()->createRequest(mFTType, mUrl, getID(), getTargetHost(), decode_priority,
-            w, h, c, desired_discard, needsAux(), mCanUseHTTP);
+            w, h, c, desired_discard, needsAux(), mCanUseHTTP, /*trace_world_acceptance=*/true);
 
         if (fetch_request_response >= 0) // positive values and 0 are discard values
         {
             LL_PROFILE_ZONE_NAMED_CATEGORY_TEXTURE("vftuf - request created");
+#if LL_WINDOWS
+            if (mipRestoreDiscard >= 0) firedodoWorldTextureMipRestoreFetchState(mipRestoreKey, true);
+#endif
+            mD3D12RejectedRawDiscard = -1;
+            if (observeD3D12Fetch)
+            {
+                auto& progress = sD3D12TextureFetchProgress;
+                if (!isNewD3D12Request) ++progress.reusedTotal;
+                else
+                {
+                    ++(newRequestPriority ? progress.priorityAdmittedTotal : progress.normalAdmittedTotal);
+                    if (prioritizedPbrMip) ++progress.prioritizedPbrMipTotal;
+                    if (getDiscardLevel() < 0) ++progress.newNoImageTotal;
+                    else if (current_discard < 0) ++progress.newCpuReloadTotal;
+                    else ++progress.newMipTotal;
+                }
+            }
             mHasFetcher = true;
             mIsFetching = true;
             mLastWorkerDiscardLevel = worker_discard;
             // in some cases createRequest can modify discard, as an example
             // bake textures are always at discard 0
             mRequestedDiscardLevel = llmin(desired_discard, fetch_request_response);
+            if (mipRestoreDiscard >= 0 && isNewD3D12Request)
+                firedodoTraceWorldTextureFetch(mID, "restoreFetchAdmitted", mRequestedDiscardLevel, static_cast<S32>(pendingCreates));
             mFetchState = LLAppViewer::getTextureFetch()->getFetchState(mID, mDownloadProgress, mRequestedDownloadPriority,
                 mFetchPriority, mFetchDeltaTime, mRequestDeltaTime, mCanUseHTTP);
         }
@@ -2261,6 +4043,16 @@ bool LLViewerFetchedTexture::updateFetch()
             S32 decoded_discard;
             bool decoded;
             S32 fetch_state = LLAppViewer::getTextureFetch()->getLastFetchState(mID, desired_discard, decoded_discard, decoded);
+            firedodoTraceWorldTextureFetch(mID, "requestTransition", fetch_state > 1 ? desired_discard : -1, fetch_state);
+            if (observeD3D12Fetch)
+            {
+                auto& progress = sD3D12TextureFetchProgress;
+                ++progress.transitionTotal;
+                if (fetch_state >= 0 && static_cast<std::size_t>(fetch_state) < progress.transitionStateTotals.size())
+                    ++progress.transitionStateTotals[fetch_state];
+                else
+                    ++progress.transitionOtherStateTotal;
+            }
             if (fetch_state > 1 && decoded && decoded_discard >= 0 && decoded_discard <= desired_discard)
             {
                 // worker actually has the image
@@ -2273,7 +4065,13 @@ bool LLViewerFetchedTexture::updateFetch()
                     mHasAux = true;
                     sAuxCount++;
                 }
+                if (decoded_discard < 0 || mRawImage.isNull())
+                    firedodoTraceWorldTextureFetch(mID, "transitionNoRaw", decoded_discard, fetch_state);
                 processFetchResults(desired_discard, current_discard, decoded_discard, decode_priority);
+            }
+            else
+            {
+                firedodoTraceWorldTextureFetch(mID, "transitionReplaySkipped", fetch_state > 1 ? decoded_discard : -1, fetch_state);
             }
         }
 
@@ -2293,6 +4091,7 @@ bool LLViewerFetchedTexture::updateFetch()
         {
             LL_DEBUGS("Texture") << "exceeded idle time " << FETCH_IDLE_TIME << ", deleting request: " << getID() << LL_ENDL;
             LLAppViewer::getTextureFetch()->deleteRequest(getID(), true);
+            if (observeD3D12Fetch) ++sD3D12TextureFetchProgress.idleDeleteTotal;
             mHasFetcher = false;
         }
     }
@@ -2311,6 +4110,7 @@ void LLViewerFetchedTexture::clearFetchedResults()
     }
 
     cleanup();
+    mD3D12RejectedRawDiscard = -1;
     destroyGLTexture();
 
     if(getDiscardLevel() >= 0) //sculpty texture, force to invalidate
@@ -2325,6 +4125,7 @@ void LLViewerFetchedTexture::forceToDeleteRequest()
     {
         mHasFetcher = false;
         mIsFetching = false;
+        firedodoWorldTextureMipRestoreFetchState(getNativeCopyTextureResource(), false);
     }
 
     resetTextureStats();
@@ -2338,6 +4139,7 @@ void LLViewerFetchedTexture::setIsMissingAsset(bool is_missing)
     {
         return;
     }
+    mWorldPickCoverage.beginUpload();
     if (is_missing)
     {
         if (mUrl.empty())
@@ -2359,6 +4161,7 @@ void LLViewerFetchedTexture::setIsMissingAsset(bool is_missing)
             LLAppViewer::getTextureFetch()->deleteRequest(getID(), true);
             mHasFetcher = false;
             mIsFetching = false;
+            firedodoWorldTextureMipRestoreFetchState(getNativeCopyTextureResource(), false);
             mLastPacketTimer.reset();
             mFetchState = 0;
             mFetchPriority = 0;
@@ -2600,8 +4403,10 @@ bool LLViewerFetchedTexture::doLoadedCallbacks()
                 " Desired discard: " << getDesiredDiscardLevel() << "decode Pri: " << mMaxVirtualSize << LL_ENDL;
         }
 
+        // Failed final callbacks still consume the per-frame callback budget.
+        const bool callbacks_fired = !mLoadedCallbackList.empty();
         clearCallbackEntryList() ; //remove all callbacks.
-        return false ;
+        return callbacks_fired;
     }
 
     bool res = false;
@@ -2622,13 +4427,14 @@ bool LLViewerFetchedTexture::doLoadedCallbacks()
             // We never finished loading the image.  Indicate failure.
             // Note: this allows mLoadedCallbackUserData to be cleaned up.
             entryp->mCallback(false, this, NULL, NULL, 0, true, entryp->mUserData);
+            res = true;
             delete entryp;
         }
         mLoadedCallbackList.clear();
 
         // Remove ourself from the global list of textures with callbacks
         gTextureList.mCallbackList.erase(this);
-        return false;
+        return res;
     }
 
     S32 gl_discard = getDiscardLevel();
@@ -2835,6 +4641,23 @@ bool LLViewerFetchedTexture::doLoadedCallbacks()
 //virtual
 void LLViewerFetchedTexture::forceImmediateUpdate()
 {
+    extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+    if (mGLTexturep.notNull() &&
+        !mGLTexturep->getHasGLTexture() &&
+        getDiscardLevel() >= 0 &&
+        (!firedodoIsNativeD3D12FullCutoverActive() ||
+         mBoostLevel >= LLGLTexture::BOOST_HUD ||
+         mBoostLevel == LLGLTexture::BOOST_SCULPTED))
+    {
+        if (mBoostLevel == LLGLTexture::BOOST_NONE)
+        {
+            setBoostLevel(LLGLTexture::BOOST_HIGH);
+        }
+        mGLTexturep->forceToInvalidateGLTexture();
+        mFullyLoaded = false;
+        gTextureList.forceImmediateUpdate(this);
+        return;
+    }
     //only immediately update a deleted texture which is now being re-used.
     if(!isDeleted())
     {
@@ -2855,7 +4678,27 @@ bool LLViewerFetchedTexture::needsToSaveRawImage()
     return mForceToSaveRawImage || mSaveRawImage;
 }
 
-void LLViewerFetchedTexture::destroyRawImage()
+firedodo_d3d12_bc5::RawRole firedodoClassifyWorldBc5FaceUse(const LLViewerTexture& tex) noexcept
+{
+    using namespace firedodo_d3d12_bc5;
+    if (!on_main_thread() || tex.getNativeCopyTextureResource() == 0u ||
+        (tex.getType() != LLViewerTexture::FETCHED_TEXTURE && tex.getType() != LLViewerTexture::LOD_TEXTURE))
+    {
+        return RawRole::Unknown;
+    }
+    // Destruction clears the weak scene handle before offering any remaining raw data.
+    const S32 refs = tex.getNumRefs();
+    if (refs <= 0 || refs == LL_REFCOUNT_FREE) return RawRole::Unknown;
+    const auto& fetched = static_cast<const LLViewerFetchedTexture&>(tex);
+    if (fetched.getFTType() != FTT_DEFAULT || !fetched.getUrl().empty()) return RawRole::Unknown;
+
+    const S32 normalFaces = static_cast<S32>(tex.getNumFaces(LLRender::GLTF_NORMAL_MAP)) +
+                            static_cast<S32>(tex.getNumFaces(LLRender::NORMAL_MAP));
+    return classifyFaceUse(normalFaces, static_cast<S32>(tex.getTotalNumFaces()),
+        tex.getNumVolumes(LLRender::SCULPT_TEX) > 0 || tex.getNumVolumes(LLRender::LIGHT_TEX) > 0);
+}
+
+void LLViewerFetchedTexture::destroyRawImage(bool* nativeRawAccepted)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
     if (mAuxRawImage.notNull() && !needsToSaveRawImage())
@@ -2867,15 +4710,248 @@ void LLViewerFetchedTexture::destroyRawImage()
     if (mRawImage.notNull())
     {
         sRawCount--;
+        bool observedWorldRawClear = false;
 
         if(mIsRawImageValid)
         {
-            if(needsToSaveRawImage())
+            extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+            extern void firedodoTagAsyncWorldTexEncodeAssetMeta(
+                U64 textureKey,
+                const U8 assetUuidBytes[16],
+                U16 fullWidth,
+                U16 fullHeight,
+                bool isImmutableGridAsset);
+            const bool isSculptOrUiTex =
+                (mBoostLevel == LLGLTexture::BOOST_UI) ||
+                (mBoostLevel == LLGLTexture::BOOST_ICON) ||
+                (mBoostLevel == LLGLTexture::BOOST_THUMBNAIL) ||
+                (mBoostLevel == LLGLTexture::BOOST_PREVIEW) ||
+                (mBoostLevel == LLGLTexture::BOOST_HUD) ||
+                (mBoostLevel == LLGLTexture::BOOST_SCULPTED) ||
+                (mBoostLevel == LLGLTexture::BOOST_MAP) ||
+                (mBoostLevel == LLGLTexture::BOOST_MAP_VISIBLE) ||
+                (getNumVolumes(LLRender::SCULPT_TEX) > 0);
+            S32 rawHandoffStatus = -1;
+            if (!isSculptOrUiTex && firedodoIsNativeD3D12FullCutoverActive())
+            {
+                observedWorldRawClear = true;
+#if LL_WINDOWS
+                noteLegacyEmissiveDiffuseFaces(*this);
+#endif
+                const bool observeBc5Raw = firedodoWorldBc5RawCensusEnabled();
+                const auto role = (firedodoWorldBc5TrialUsesEarlyRawRoles() || observeBc5Raw)
+                    ? firedodoClassifyWorldBc5FaceUse(*this) : firedodo_d3d12_bc5::RawRole::Unknown;
+                U32 earlyTrial = firedodo_d3d12_bc5::kTableSize;
+                {
+                    LLImageDataSharedLock lock(mRawImage);
+                    if (mRawImage->getData() && mRawImage->getWidth() > 0 && mRawImage->getHeight() > 0)
+                    {
+                        const U64 texKey = (getNativeCopyTextureResource() != 0u)
+                            ? getNativeCopyTextureResource()
+                            : static_cast<U64>(reinterpret_cast<std::uintptr_t>(static_cast<LLViewerTexture*>(this)));
+                        const bool isFastCacheOrCoarseMip =
+                            mRawImage->getWidth() <= 64 && mRawImage->getHeight() <= 64;
+                        const bool isCoarsePreviewPlaceholder =
+                            isFastCacheOrCoarseMip && (mRawDiscardLevel > 2 || mFullWidth <= 0 || mFullHeight <= 0);
+                        const U16 taggedFullWidth = (isCoarsePreviewPlaceholder || mFullWidth <= 0)
+                            ? 0u
+                            : static_cast<U16>(std::min<U32>(static_cast<U32>(mFullWidth), 65535u));
+                        const U16 taggedFullHeight = (isCoarsePreviewPlaceholder || mFullHeight <= 0)
+                            ? 0u
+                            : static_cast<U16>(std::min<U32>(static_cast<U32>(mFullHeight), 65535u));
+                        const bool hasWorldConsumer =
+                            getTotalNumFaces() > 0 || getNumVolumes(LLRender::LIGHT_TEX) > 0;
+                        const bool wantedAlphaOrMask = isWantedByVisibleAlphaOrMask(this);
+                        const bool allowWarmupSlot =
+                            !firedodoIsD3D12WorldTextureUnderPressure() &&
+                            (isFastCacheOrCoarseMip ||
+                             (isD3D12StartupOrWarmupWindow() &&
+                              (hasWorldConsumer || LLStartUp::getStartupState() < STATE_STARTED)));
+                        const bool isCloudParticleTex = isCloudParticleTextureUrl(mUrl, mFTType);
+                        if (isCloudParticleTex)
+                        {
+                            extern void firedodoPinWorldTextureKey(U64 texKey) noexcept;
+                            firedodoPinWorldTextureKey(texKey);
+                        }
+                        const bool allowNewSlot =
+                            isCloudParticleTex ||
+                            (mBoostLevel == LLGLTexture::BOOST_AVATAR_BAKED) ||
+                            (mBoostLevel == LLGLTexture::BOOST_AVATAR_BAKED_SELF) ||
+                            (mBoostLevel == LLGLTexture::BOOST_AVATAR) ||
+                            (mBoostLevel == LLGLTexture::BOOST_AVATAR_SELF) ||
+                            (mBoostLevel == LLGLTexture::BOOST_TERRAIN) ||
+                            (mBoostLevel > LLGLTexture::BOOST_NONE) ||
+                            allowWarmupSlot ||
+                            (wantedAlphaOrMask && hasWorldConsumer) ||
+                            (mMaxVirtualSize > 64.f * 64.f && hasWorldConsumer);
+                        firedodoTagAsyncWorldTexEncodeAssetMeta(
+                            texKey,
+                            mID.mData,
+                            taggedFullWidth,
+                            taggedFullHeight,
+                            !isCoarsePreviewPlaceholder &&
+                                taggedFullWidth > 0u &&
+                                taggedFullHeight > 0u &&
+                                (mFTType == FTT_DEFAULT && mUrl.empty() && mID.notNull() && !mForSculpt));
+                        firedodoTraceWorldTextureFetch(mID, "nativeRawOffer",
+                            mRawDiscardLevel, mRawImage->getWidth(), texKey);
+                        const bool accepted = firedodoNotifyWorldTextureRawCreated(
+                            texKey,
+                            static_cast<U32>(mRawImage->getWidth()),
+                            static_cast<U32>(mRawImage->getHeight()),
+                            mRawImage->getData(),
+                            static_cast<U32>(mRawImage->getComponents()),
+                            mGLTexturep && (mGLTexturep->getPrimaryFormat() == GL_ALPHA),
+                            allowNewSlot, role, earlyTrial, observeBc5Raw);
+                        rawHandoffStatus = accepted;
+                        (accepted ? sD3D12RawNotifyAccepted : sD3D12RawNotifyRejected).fetch_add(1u, std::memory_order_relaxed);
+                        if (nativeRawAccepted)
+                        {
+                            *nativeRawAccepted = accepted;
+                        }
+                    }
+                }
+                if (earlyTrial < firedodo_d3d12_bc5::kTableSize)
+                {
+                    firedodoRememberWorldBc5TrialTexture(earlyTrial, this);
+                }
+                if (rawHandoffStatus >= 0)
+                    firedodoTraceWorldTextureFetch(mID, "nativeRawHandoff", mRawDiscardLevel, rawHandoffStatus);
+                if (rawHandoffStatus > 0)
+                {
+                    clearD3D12RawRejectState(this, true);
+                    if (mLoadedCallbackList.empty() && !mSaveRawImage)
+                    {
+                        mSavedRawImage = nullptr;
+                        mForceToSaveRawImage = false;
+                        mKeptSavedRawImageTime = 0.0f;
+                        mSavedRawDiscardLevel = -1;
+                        mDesiredSavedRawDiscardLevel = -1;
+                    }
+                }
+                else if (rawHandoffStatus == 0 && !needsToSaveRawImage())
+                {
+                    const S32 priorDiscard = consumeD3D12PreCreateDiscard(
+                        this, mGLTexturep.notNull() ? mGLTexturep->getDiscardLevel() : -1);
+                    const bool sys_low = isSystemMemoryLow();
+                    const bool sys_critical = isSystemMemoryCritical();
+                    const U64 saved_raw_budget = sys_low
+                        ? kD3D12SavedRawLowMemBudgetBytes
+                        : kD3D12SavedRawFallbackBudgetBytes;
+                    const bool has_zero_demand =
+                        (getTotalNumFaces() == 0) &&
+                        (getNumVolumes(LLRender::LIGHT_TEX) == 0) &&
+                        (getNumVolumes(LLRender::SCULPT_TEX) == 0) &&
+                        (getBoostLevel() == LLGLTexture::BOOST_NONE) &&
+                        (mMaxVirtualSize <= 0.f);
+                    if (!has_zero_demand && !sys_critical &&
+                        LLImageRaw::getAttachedDataBytes() < saved_raw_budget)
+                    {
+                        clearD3D12RawRejectState(this);
+                        forceToSaveRawImage(mRawDiscardLevel, 0.0f);
+                    }
+                    else if (mGLTexturep.notNull())
+                    {
+                        // Apply a bounded frame backoff before updateFetch() retries this rejected raw offer
+                        // instead of spinning at 355/sec. Never invalidate or clear mFullyLoaded when the
+                        // texture already has resident GL or lower-mip data.
+                        setD3D12RawRejectBackoff(this);
+                        const bool hasResidentGlOrLowerMip =
+                            mGLTexturep->getHasGLTexture() || (priorDiscard >= 0);
+                        if (hasResidentGlOrLowerMip)
+                        {
+                            if (!mGLTexturep->getHasGLTexture() &&
+                                priorDiscard >= 0 &&
+                                mGLTexturep->getDiscardLevel() != priorDiscard)
+                            {
+                                mGLTexturep->setDiscardLevel(priorDiscard);
+                            }
+                        }
+                        else
+                        {
+                            // Texture had no prior resident mip; reset discard so it does not claim full quality.
+                            mGLTexturep->forceToInvalidateGLTexture();
+                            mFullyLoaded = false;
+                        }
+                    }
+                }
+                else
+                {
+                    (void)consumeD3D12PreCreateDiscard(this, -1);
+                }
+            }
+            else if (mBoostLevel == LLGLTexture::BOOST_HUD &&
+                     firedodoIsNativeD3D12FullCutoverActive() &&
+                     mRawDiscardLevel == 0 &&
+                     mFTType == FTT_DEFAULT &&
+                     mUrl.empty() &&
+                     mID.notNull() &&
+                     mLoadedCallbackList.empty() &&
+                     !mNeedsAux &&
+                     !mForSculpt &&
+                     getNumVolumes(LLRender::SCULPT_TEX) == 0)
+            {
+                U32 earlyTrial = firedodo_d3d12_bc5::kTableSize;
+                LLImageDataSharedLock lock(mRawImage);
+                if (mRawImage->getData() && mRawImage->getWidth() > 0 && mRawImage->getHeight() > 0)
+                {
+                    const U64 texKey = (getNativeCopyTextureResource() != 0u)
+                        ? getNativeCopyTextureResource()
+                        : static_cast<U64>(reinterpret_cast<std::uintptr_t>(static_cast<LLViewerTexture*>(this)));
+                    const U16 taggedFullWidth = static_cast<U16>(
+                        std::min<U32>(static_cast<U32>(mFullWidth > 0 ? mFullWidth : mRawImage->getWidth()), 65535u));
+                    const U16 taggedFullHeight = static_cast<U16>(
+                        std::min<U32>(static_cast<U32>(mFullHeight > 0 ? mFullHeight : mRawImage->getHeight()), 65535u));
+                    firedodoTagAsyncWorldTexEncodeAssetMeta(
+                        texKey,
+                        mID.mData,
+                        taggedFullWidth,
+                        taggedFullHeight,
+                        taggedFullWidth > 0u && taggedFullHeight > 0u);
+                    firedodoTraceWorldTextureFetch(mID, "nativeRawOfferHud",
+                        mRawDiscardLevel, mRawImage->getWidth(), texKey);
+                    const bool accepted = firedodoNotifyWorldTextureRawCreated(
+                        texKey,
+                        static_cast<U32>(mRawImage->getWidth()),
+                        static_cast<U32>(mRawImage->getHeight()),
+                        mRawImage->getData(),
+                        static_cast<U32>(mRawImage->getComponents()),
+                        mGLTexturep && (mGLTexturep->getPrimaryFormat() == GL_ALPHA),
+                        /*allowNewSlotAllocation=*/true,
+                        firedodo_d3d12_bc5::RawRole::Unknown,
+                        earlyTrial,
+                        false);
+                    (accepted ? sD3D12RawNotifyAccepted : sD3D12RawNotifyRejected).fetch_add(1u, std::memory_order_relaxed);
+                    if (nativeRawAccepted)
+                    {
+                        *nativeRawAccepted = accepted;
+                    }
+                }
+            }
+            const bool skipZeroDemandCutoverSave =
+                firedodoIsNativeD3D12FullCutoverActive() &&
+                !isSculptOrUiTex &&
+                !mSaveRawImage &&
+                mLoadedCallbackList.empty() &&
+                (getTotalNumFaces() == 0) &&
+                (getNumVolumes(LLRender::LIGHT_TEX) == 0) &&
+                (getNumVolumes(LLRender::SCULPT_TEX) == 0) &&
+                (getBoostLevel() == LLGLTexture::BOOST_NONE) &&
+                (mMaxVirtualSize <= 0.f);
+            if (skipZeroDemandCutoverSave)
+            {
+                mForceToSaveRawImage = false;
+            }
+            else if (needsToSaveRawImage() &&
+                (!firedodoIsNativeD3D12FullCutoverActive() || isSculptOrUiTex || mSaveRawImage ||
+                 !mLoadedCallbackList.empty() || rawHandoffStatus <= 0))
             {
                 saveRawImage();
             }
         }
 
+        if (observedWorldRawClear)
+            sD3D12WorldRawReferencesCleared.fetch_add(1u, std::memory_order_relaxed);
         mRawImage = nullptr;
 
         mIsRawImageValid = false;
@@ -2922,16 +4998,44 @@ void LLViewerFetchedTexture::saveRawImage()
     }
     else if (mBoostLevel == LLGLTexture::BOOST_SCULPTED)
     {
-        S32 expected_width = mKnownDrawWidth > 0 ? mKnownDrawWidth : sMaxSculptRez;
-        S32 expected_height = mKnownDrawHeight > 0 ? mKnownDrawHeight : sMaxSculptRez;
-        if (mRawImage->getWidth() > expected_width || mRawImage->getHeight() > expected_height)
+        const S32 raw_width = mRawImage->getWidth();
+        const S32 raw_height = mRawImage->getHeight();
+        if (raw_width != raw_height)
         {
-            mSavedRawImage = new LLImageRaw(expected_width, expected_height, mRawImage->getComponents());
-            mSavedRawImage->copyScaled(mRawImage);
+            // Preserve exact oblong aspect ratio & control-row count (e.g. 512x8, 16x512, 1024x32
+            // sculpted grass/foliage strips) for Zero-GL LLVolume::sculpt(), only halving both
+            // axes together when an oversized dimension exceeds 1024.
+            S32 target_width = raw_width;
+            S32 target_height = raw_height;
+            while ((target_width > 1024 || target_height > 1024) &&
+                   target_width >= 8 && target_height >= 8)
+            {
+                target_width >>= 1;
+                target_height >>= 1;
+            }
+            if (target_width != raw_width || target_height != raw_height)
+            {
+                mSavedRawImage = new LLImageRaw(target_width, target_height, mRawImage->getComponents());
+                mSavedRawImage->copyScaled(mRawImage);
+            }
+            else
+            {
+                mSavedRawImage = new LLImageRaw(mRawImage->getData(), raw_width, raw_height, mRawImage->getComponents());
+            }
         }
         else
         {
-            mSavedRawImage = new LLImageRaw(mRawImage->getData(), mRawImage->getWidth(), mRawImage->getHeight(), mRawImage->getComponents());
+            S32 expected_width = mKnownDrawWidth > 0 ? mKnownDrawWidth : sMaxSculptRez;
+            S32 expected_height = mKnownDrawHeight > 0 ? mKnownDrawHeight : sMaxSculptRez;
+            if (raw_width > expected_width || raw_height > expected_height)
+            {
+                mSavedRawImage = new LLImageRaw(expected_width, expected_height, mRawImage->getComponents());
+                mSavedRawImage->copyScaled(mRawImage);
+            }
+            else
+            {
+                mSavedRawImage = new LLImageRaw(mRawImage->getData(), raw_width, raw_height, mRawImage->getComponents());
+            }
         }
     }
     else
@@ -2950,6 +5054,7 @@ void LLViewerFetchedTexture::saveRawImage()
 //force to refetch the texture to the discard level
 void LLViewerFetchedTexture::forceToRefetchTexture(S32 desired_discard, F32 kept_time)
 {
+    mD3D12RejectedRawDiscard = -1;
     if(mForceToSaveRawImage)
     {
         desired_discard = llmin(desired_discard, mDesiredSavedRawDiscardLevel);
@@ -2970,7 +5075,7 @@ void LLViewerFetchedTexture::forceToSaveRawImage(S32 desired_discard, F32 kept_t
     mKeptSavedRawImageTime = kept_time;
     mLastReferencedSavedRawImageTime = sCurrentTime;
 
-    if(mSavedRawDiscardLevel > -1 && mSavedRawDiscardLevel <= desired_discard)
+    if(mSavedRawImage.notNull() && mSavedRawDiscardLevel > -1 && mSavedRawDiscardLevel <= desired_discard)
     {
         return; //raw imge is ready.
     }
@@ -3012,7 +5117,16 @@ void LLViewerFetchedTexture::readbackRawImage()
 
 void LLViewerFetchedTexture::destroySavedRawImage()
 {
-    if(mLastReferencedSavedRawImageTime < mKeptSavedRawImageTime)
+    extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+    const F32 effective_kept_time =
+        (firedodoIsNativeD3D12FullCutoverActive() &&
+         (isSystemMemoryLow() || isSystemMemoryCritical()) &&
+         mLoadedCallbackList.empty() &&
+         !mSaveRawImage &&
+         mBoostLevel != LLGLTexture::BOOST_PREVIEW)
+        ? llmin(mKeptSavedRawImageTime, kD3D12SavedRawLowMemMaxKeptSeconds)
+        : mKeptSavedRawImageTime;
+    if(getElapsedLastReferencedSavedRawImageTime() < effective_kept_time)
     {
         return; //keep the saved raw image.
     }
@@ -3091,7 +5205,9 @@ S8 LLViewerLODTexture::getType() const
 
 bool LLViewerLODTexture::isUpdateFrozen()
 {
-    return LLViewerTexture::sFreezeImageUpdates;
+    return LLViewerTexture::sFreezeImageUpdates
+        || LLViewerTexture::sDesiredDiscardBias >= 1.75f
+        || !gTextureList.mDownScaleQueue.empty();
 }
 
 // This is gauranteed to get called periodically for every texture
@@ -3100,18 +5216,48 @@ void LLViewerLODTexture::processTextureStats()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
     updateVirtualSize();
+    if (mMaxVirtualSize <= 10.f &&
+        LLStartUp::getStartupState() >= STATE_PRECACHE &&
+        LLStartUp::getStartupState() < STATE_STARTED &&
+        mBoostLevel < LLGLTexture::BOOST_HIGH &&
+        (getTotalNumFaces() > 0 || getNumVolumes(LLRender::LIGHT_TEX) > 0))
+    {
+        // Seed base-mip demand while login finishes so warm .bcn entries and coarse mips
+        // stream into D3D12 VRAM before STATE_STARTED reveals the scene.
+        mMaxVirtualSize = 256.f * 256.f;
+    }
 
     bool did_downscale = false;
 
     static LLCachedControl<bool> textures_fullres(gSavedSettings,"TextureLoadFullRes", false);
 
+    extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
     F32 max_tex_res = MAX_IMAGE_SIZE_DEFAULT;
-    if (mBoostLevel < LLGLTexture::BOOST_HIGH)
+    const bool d3d12_world_cap = (!firedodoIsNativeD3D12FullCutoverActive()
+        && mBoostLevel < LLGLTexture::BOOST_HIGH
+        && mBoostLevel != LLGLTexture::BOOST_AVATAR
+        && mBoostLevel != LLGLTexture::BOOST_AVATAR_BAKED
+        && mBoostLevel != LLGLTexture::BOOST_AVATAR_SELF
+        && mBoostLevel != LLGLTexture::BOOST_AVATAR_BAKED_SELF
+        && mBoostLevel != LLGLTexture::BOOST_UI
+        && mBoostLevel != LLGLTexture::BOOST_ICON
+        && mBoostLevel != LLGLTexture::BOOST_THUMBNAIL
+        && mBoostLevel != LLGLTexture::BOOST_SCULPTED
+        && mBoostLevel != LLGLTexture::BOOST_MAP
+        && mBoostLevel != LLGLTexture::BOOST_MAP_VISIBLE
+        && FiredodoRenderBridge::getExistingInstance()
+        && FiredodoRenderBridge::getExistingInstance()->isD3D12SwapChainActive());
+    if (mBoostLevel < LLGLTexture::BOOST_HIGH || d3d12_world_cap)
     {
         // restrict texture resolution to download based on RenderMaxTextureResolution
         static LLCachedControl<U32> max_texture_resolution(gSavedSettings, "RenderMaxTextureResolution", 2048);
         // sanity clamp debug setting to avoid settings hack shenanigans
         max_tex_res = (F32)llclamp((S32)max_texture_resolution, 512, MAX_IMAGE_SIZE_DEFAULT);
+        const S32 d3d12_cap_dim = (mMaxVirtualSize > 512.0f * 512.0f + 1.0f || mBoostLevel == LLGLTexture::BOOST_TERRAIN) ? 1024 : 512;
+        if (d3d12_world_cap)
+        {
+            max_tex_res = llmin(max_tex_res, (F32)d3d12_cap_dim);
+        }
         mMaxVirtualSize = llmin(mMaxVirtualSize, max_tex_res * max_tex_res);
     }
 
@@ -3163,6 +5309,7 @@ void LLViewerLODTexture::processTextureStats()
             discard_level = (F32)(log(mTexelsPerImage / mMaxVirtualSize) / log_4);
         }
 
+        const F32 raw_discard_level = discard_level;
         discard_level = floorf(discard_level);
 
         F32 min_discard = 0.f;
@@ -3175,6 +5322,15 @@ void LLViewerLODTexture::processTextureStats()
         mDesiredDiscardLevel = llmin(getMaxDiscardLevel() + 1, (S32)discard_level);
         // Clamp to min desired discard
         mDesiredDiscardLevel = llmin(mMinDesiredDiscardLevel, mDesiredDiscardLevel);
+        if (d3d12_world_cap && mFullWidth > 0 && mFullHeight > 0)
+        {
+            const U32 cap_dim = (mMaxVirtualSize > 512.0f * 512.0f + 1.0f || mBoostLevel == LLGLTexture::BOOST_TERRAIN) ? 1024u : 512u;
+            while (mDesiredDiscardLevel < getMaxDiscardLevel()
+                   && (static_cast<U32>(mFullWidth >> mDesiredDiscardLevel) > cap_dim || static_cast<U32>(mFullHeight >> mDesiredDiscardLevel) > cap_dim))
+            {
+                ++mDesiredDiscardLevel;
+            }
+        }
 
         //
         // At this point we've calculated the quality level that we want,
@@ -3183,6 +5339,29 @@ void LLViewerLODTexture::processTextureStats()
         //
 
         S32 current_discard = getDiscardLevel();
+        if (current_discard >= 0 && mMaxVirtualSize > 10.f)
+        {
+            // Apply a deadband around existing GL discard levels so visible textures
+            // near a mip boundary do not continuously downscale and immediately re-fetch.
+            if (mDesiredDiscardLevel == current_discard + 1 && raw_discard_level < (F32)(current_discard + 1) + 0.25f)
+            {
+                mDesiredDiscardLevel = current_discard;
+            }
+            else if (mDesiredDiscardLevel == current_discard - 1 && raw_discard_level > (F32)current_discard - 0.15f)
+            {
+                mDesiredDiscardLevel = current_discard;
+            }
+        }
+        if (d3d12_world_cap && mFullWidth > 0 && mFullHeight > 0)
+        {
+            const U32 cap_dim = (mMaxVirtualSize > 512.0f * 512.0f + 1.0f || mBoostLevel == LLGLTexture::BOOST_TERRAIN) ? 1024u : 512u;
+            while (mDesiredDiscardLevel < getMaxDiscardLevel()
+                   && (static_cast<U32>(mFullWidth >> mDesiredDiscardLevel) > cap_dim || static_cast<U32>(mFullHeight >> mDesiredDiscardLevel) > cap_dim))
+            {
+                ++mDesiredDiscardLevel;
+            }
+        }
+
         if (mBoostLevel < LLGLTexture::BOOST_AVATAR_BAKED)
         {
             if (current_discard < mDesiredDiscardLevel && !mForceToSaveRawImage)
@@ -3193,6 +5372,8 @@ void LLViewerLODTexture::processTextureStats()
 
         if (isUpdateFrozen() // we are out of memory and nearing max allowed bias
             && mBoostLevel < LLGLTexture::BOOST_SCULPTED
+            && current_discard >= 0
+            && current_discard <= 2
             && mDesiredDiscardLevel < current_discard)
         {
             // stop requesting more
@@ -3206,6 +5387,16 @@ void LLViewerLODTexture::processTextureStats()
         mDesiredDiscardLevel = llmin(mDesiredDiscardLevel, (S8)mDesiredSavedRawDiscardLevel);
     }
 
+    if (d3d12_world_cap && mFullWidth > 0 && mFullHeight > 0)
+    {
+        const U32 cap_dim = (mMaxVirtualSize > 512.0f * 512.0f + 1.0f || mBoostLevel == LLGLTexture::BOOST_TERRAIN) ? 1024u : 512u;
+        while (mDesiredDiscardLevel < getMaxDiscardLevel()
+               && (static_cast<U32>(mFullWidth >> mDesiredDiscardLevel) > cap_dim || static_cast<U32>(mFullHeight >> mDesiredDiscardLevel) > cap_dim))
+        {
+            ++mDesiredDiscardLevel;
+        }
+    }
+
     // selection manager will immediately reset BOOST_SELECTED but never unsets it
     // unset it immediately after we consume it
     if (getBoostLevel() == BOOST_SELECTED)
@@ -3214,6 +5405,11 @@ void LLViewerLODTexture::processTextureStats()
         //setBoostLevel(BOOST_NONE);
         // Restore the boost level instead of just setting to BOOST_NONE
         // Can cause Sculpts and other boosted objects to lose boost and become subject to discard levels with Bias over 1.0f
+        const S32 restored_boost = mPrevBoostLevel;
+        if (getBoostLevel() != restored_boost)
+        {
+            setBoostLevel(restored_boost);
+        }
         restoreBoostLevel();
         // </FS:minerjr>> [FIRE-36016]
     }
@@ -3223,7 +5419,8 @@ extern LLGLSLShader gCopyProgram;
 
 bool LLViewerLODTexture::scaleDown()
 {
-    if (mGLTexturep.isNull() || !mGLTexturep->getHasGLTexture())
+    extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+    if (firedodoIsNativeD3D12FullCutoverActive() || mGLTexturep.isNull() || !mGLTexturep->getHasGLTexture())
     {
         return false;
     }

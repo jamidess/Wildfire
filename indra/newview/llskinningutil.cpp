@@ -34,6 +34,18 @@
 #include "llvolume.h"
 #include "llrigginginfo.h"
 
+#include <atomic>
+#include <mutex>
+
+namespace
+{
+std::mutex& firedodoJointNumsMutex() noexcept
+{
+    static std::mutex sJointNumsMutex;
+    return sJointNumsMutex;
+}
+} // namespace
+
 #define DEBUG_SKINNING  LL_DEBUG
 
 void dump_avatar_and_skin_state(const std::string& reason, LLVOAvatar *avatar, const LLMeshSkinInfo *skin)
@@ -119,7 +131,8 @@ void LLSkinningUtil::scrubInvalidJoints(LLVOAvatar *avatar, LLMeshSkinInfo* skin
             LL_DEBUGS("Avatar") << avatar->getDebugName() << " mesh rigged to invalid joint " << skin->mJointNames[j] << LL_ENDL;
             LL_WARNS_ONCE("Avatar") << avatar->getDebugName() << " mesh rigged to invalid joint" << skin->mJointNames[j] << LL_ENDL;
             skin->mJointNames[j] = "mPelvis";
-            skin->mJointNumsInitialized = false; // force update after names change.
+            std::lock_guard<std::mutex> lock(firedodoJointNumsMutex());
+            std::atomic_ref<bool>(skin->mJointNumsInitialized).store(false, std::memory_order_release); // force update after names change.
         }
     }
     skin->mInvalidJointsScrubbed = true;
@@ -133,28 +146,50 @@ void LLSkinningUtil::initSkinningMatrixPalette(
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_AVATAR;
 
-    initJointNums(const_cast<LLMeshSkinInfo*>(skin), avatar);
+    if (LL_UNLIKELY(!std::atomic_ref<bool>(const_cast<LLMeshSkinInfo*>(skin)->mJointNumsInitialized).load(std::memory_order_acquire)))
+    {
+        initJointNums(const_cast<LLMeshSkinInfo*>(skin), avatar);
+    }
 
-    if (skin->mInvBindMatrix.size() < count )
+    if (skin->mInvBindMatrix.size() < count || count <= 0)
     {
         // faulty model? mInvBindMatrix.size() should have matched mJointNames.size()
         return;
     }
 
-    LLMatrix4a world[LL_CHARACTER_MAX_ANIMATED_JOINTS];
+    const auto& skeleton = avatar->getSkeleton();
+    const S32 num_bones = llmin(avatar->mNumBones, static_cast<S32>(skeleton.size()));
+    const S32 num_col_end = avatar->mCollisionVolumes ? (avatar->mNumBones + avatar->mNumCollisionVolumes) : avatar->mNumBones;
+    const LLMatrix4a* invBind = skin->mInvBindMatrix.data();
+    const S32* jointNums = skin->mJointNums.data();
 
     for (S32 j = 0; j < count; ++j)
     {
-        S32 joint_num = skin->mJointNums[j];
-        LLJoint *joint = avatar->getJoint(joint_num);
-
-        if (joint)
+        const S32 joint_num = jointNums[j];
+        LLJoint *joint = nullptr;
+        if (LL_LIKELY(joint_num >= 0))
         {
-            world[j] = joint->getWorldMatrix4a();
+            if (LL_LIKELY(joint_num < num_bones))
+            {
+                joint = skeleton[joint_num];
+            }
+            else if (joint_num < num_col_end)
+            {
+                joint = &avatar->mCollisionVolumes[joint_num - avatar->mNumBones];
+            }
+            else
+            {
+                joint = avatar->getJoint(joint_num);
+            }
+        }
+
+        if (LL_LIKELY(joint != nullptr))
+        {
+            matMulUnsafe(invBind[j], joint->getWorldMatrix4a(), mat[j]);
         }
         else
         {
-            mat[j] = skin->mInvBindMatrix[j];
+            mat[j] = invBind[j];
 #if DEBUG_SKINNING
             // This  shouldn't  happen   -  in  mesh  upload,  skinned
             // rendering  should  be disabled  unless  all joints  are
@@ -169,17 +204,6 @@ void LLSkinningUtil::initSkinningMatrixPalette(
 #endif
             dump_avatar_and_skin_state("initSkinningMatrixPalette joint not found", avatar, skin);
         }
-    }
-
-    //NOTE: pointer striders used here as a micro-optimization over vector/array lookups
-    const LLMatrix4a* invBind = &(skin->mInvBindMatrix[0]);
-    const LLMatrix4a* w = world;
-    LLMatrix4a* m = mat;
-    LLMatrix4a* end = m + count;
-
-    while (m < end)
-    {
-        matMulUnsafe(*(invBind++), *(w++), *(m++));
     }
 }
 
@@ -283,41 +307,46 @@ void LLSkinningUtil::getPerVertexSkinMatrix(
 
 void LLSkinningUtil::initJointNums(LLMeshSkinInfo* skin, LLVOAvatar *avatar)
 {
-    if (!skin->mJointNumsInitialized)
+    std::atomic_ref<bool> initialized(skin->mJointNumsInitialized);
+    if (!initialized.load(std::memory_order_acquire))
     {
-        LL_PROFILE_ZONE_SCOPED_CATEGORY_AVATAR;
-        for (U32 j = 0; j < skin->mJointNames.size(); ++j)
+        std::lock_guard<std::mutex> lock(firedodoJointNumsMutex());
+        if (!initialized.load(std::memory_order_relaxed))
         {
-    #if DEBUG_SKINNING
-            LLJoint *joint = NULL;
-            if (skin->mJointNums[j] == -1)
+            LL_PROFILE_ZONE_SCOPED_CATEGORY_AVATAR;
+            for (U32 j = 0; j < skin->mJointNames.size(); ++j)
             {
-                joint = avatar->getJoint(skin->mJointNames[j]);
-                if (joint)
+        #if DEBUG_SKINNING
+                LLJoint *joint = NULL;
+                if (skin->mJointNums[j] == -1)
                 {
-                    skin->mJointNums[j] = joint->getJointNum();
-                    if (skin->mJointNums[j] < 0)
+                    joint = avatar->getJoint(skin->mJointNames[j]);
+                    if (joint)
                     {
-                        LL_WARNS_ONCE("Avatar") << avatar->getFullname() << " joint has unusual number " << skin->mJointNames[j] << ": " << skin->mJointNums[j] << LL_ENDL;
+                        skin->mJointNums[j] = joint->getJointNum();
+                        if (skin->mJointNums[j] < 0)
+                        {
+                            LL_WARNS_ONCE("Avatar") << avatar->getFullname() << " joint has unusual number " << skin->mJointNames[j] << ": " << skin->mJointNums[j] << LL_ENDL;
+                            LL_WARNS_ONCE("Avatar") << avatar->getFullname() << " avatar build state: isBuilt() " << avatar->isBuilt() << " mInitFlags " << avatar->mInitFlags << LL_ENDL;
+                        }
+                    }
+                    else
+                    {
+                        LL_WARNS_ONCE("Avatar") << avatar->getFullname() << " unable to find joint " << skin->mJointNames[j] << LL_ENDL;
                         LL_WARNS_ONCE("Avatar") << avatar->getFullname() << " avatar build state: isBuilt() " << avatar->isBuilt() << " mInitFlags " << avatar->mInitFlags << LL_ENDL;
+                        dump_avatar_and_skin_state("initJointNums joint not found", avatar, skin);
+                        skin->mJointNums[j] = 0;
                     }
                 }
-                else
-                {
-                    LL_WARNS_ONCE("Avatar") << avatar->getFullname() << " unable to find joint " << skin->mJointNames[j] << LL_ENDL;
-                    LL_WARNS_ONCE("Avatar") << avatar->getFullname() << " avatar build state: isBuilt() " << avatar->isBuilt() << " mInitFlags " << avatar->mInitFlags << LL_ENDL;
-                    dump_avatar_and_skin_state("initJointNums joint not found", avatar, skin);
-                    skin->mJointNums[j] = 0;
-                }
+        #else
+                LLJoint *joint = (skin->mJointNums[j] == -1) ? avatar->getJoint(skin->mJointNames[j]) : avatar->getJoint(skin->mJointNums[j]);
+                skin->mJointNums[j] = joint ? joint->getJointNum() : 0;
+        #endif
+                // insure we have *a* valid joint to reference
+                llassert(skin->mJointNums[j] >= 0);
             }
-    #else
-            LLJoint *joint = (skin->mJointNums[j] == -1) ? avatar->getJoint(skin->mJointNames[j]) : avatar->getJoint(skin->mJointNums[j]);
-            skin->mJointNums[j] = joint ? joint->getJointNum() : 0;
-    #endif
-            // insure we have *a* valid joint to reference
-            llassert(skin->mJointNums[j] >= 0);
+            initialized.store(true, std::memory_order_release);
         }
-        skin->mJointNumsInitialized = true;
     }
 }
 

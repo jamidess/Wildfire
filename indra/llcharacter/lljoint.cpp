@@ -32,10 +32,144 @@
 #include "lljoint.h"
 
 #include "llmath.h"
+#include <algorithm>
+#include <cstring>
+#include <mutex>
+#include <tuple>
+#include <vector>
 #include <boost/algorithm/string.hpp>
+
+class LLCharacter;
 
 S32 LLJoint::sNumUpdates = 0;
 S32 LLJoint::sNumTouches = 0;
+
+namespace
+{
+thread_local bool tInParallelAnimWorker = false;
+thread_local S32 tWorkerJointUpdates = 0;
+thread_local S32 tWorkerJointTouches = 0;
+thread_local std::vector<std::tuple<LLCharacter*, const char*, F32>> tDeferredVisualParamWeights;
+thread_local std::vector<LLCharacter*> tDeferredVisualParamCharacters;
+
+std::mutex sParallelAnimFlushMutex;
+std::vector<std::tuple<LLCharacter*, const char*, F32>> sPendingDeferredVisualParamWeights;
+std::vector<LLCharacter*> sPendingDeferredVisualParamCharacters;
+} // namespace
+
+void firedodoSetParallelAnimWorkerScope(bool active) noexcept
+{
+    if (active)
+    {
+        tInParallelAnimWorker = true;
+        tWorkerJointUpdates = 0;
+        tWorkerJointTouches = 0;
+        tDeferredVisualParamWeights.clear();
+        tDeferredVisualParamCharacters.clear();
+        return;
+    }
+
+    const S32 updates = tWorkerJointUpdates;
+    const S32 touches = tWorkerJointTouches;
+    tWorkerJointUpdates = 0;
+    tWorkerJointTouches = 0;
+
+    if (updates != 0 ||
+        touches != 0 ||
+        !tDeferredVisualParamWeights.empty() ||
+        !tDeferredVisualParamCharacters.empty())
+    {
+        std::lock_guard<std::mutex> lock(sParallelAnimFlushMutex);
+        LLJoint::sNumUpdates += updates;
+        LLJoint::sNumTouches += touches;
+        if (!tDeferredVisualParamWeights.empty())
+        {
+            sPendingDeferredVisualParamWeights.insert(
+                sPendingDeferredVisualParamWeights.end(),
+                tDeferredVisualParamWeights.begin(),
+                tDeferredVisualParamWeights.end());
+            tDeferredVisualParamWeights.clear();
+        }
+        if (!tDeferredVisualParamCharacters.empty())
+        {
+            sPendingDeferredVisualParamCharacters.insert(
+                sPendingDeferredVisualParamCharacters.end(),
+                tDeferredVisualParamCharacters.begin(),
+                tDeferredVisualParamCharacters.end());
+            tDeferredVisualParamCharacters.clear();
+        }
+    }
+    tInParallelAnimWorker = false;
+}
+
+bool firedodoIsInParallelAnimWorkerScope() noexcept
+{
+    return tInParallelAnimWorker;
+}
+
+void firedodoDeferCharacterVisualParamWeight(LLCharacter* character, const char* param_name, F32 weight)
+{
+    if (!character || !param_name)
+    {
+        return;
+    }
+    tDeferredVisualParamWeights.emplace_back(character, param_name, weight);
+}
+
+bool firedodoTryGetDeferredCharacterVisualParamWeight(LLCharacter* character, const char* param_name, F32& out_weight) noexcept
+{
+    if (!character || !param_name)
+    {
+        return false;
+    }
+    for (auto it = tDeferredVisualParamWeights.rbegin(); it != tDeferredVisualParamWeights.rend(); ++it)
+    {
+        if (std::get<0>(*it) == character && std::strcmp(std::get<1>(*it), param_name) == 0)
+        {
+            out_weight = std::get<2>(*it);
+            return true;
+        }
+    }
+    return false;
+}
+
+void firedodoDeferCharacterVisualParamUpdate(LLCharacter* character)
+{
+    if (!character)
+    {
+        return;
+    }
+    if (std::find(tDeferredVisualParamCharacters.begin(), tDeferredVisualParamCharacters.end(), character) ==
+        tDeferredVisualParamCharacters.end())
+    {
+        tDeferredVisualParamCharacters.push_back(character);
+    }
+}
+
+void firedodoTakeDeferredVisualParamWeights(std::vector<std::tuple<LLCharacter*, const char*, F32>>& out_weights)
+{
+    out_weights.clear();
+    std::lock_guard<std::mutex> lock(sParallelAnimFlushMutex);
+    out_weights.swap(sPendingDeferredVisualParamWeights);
+}
+
+void firedodoTakeDeferredVisualParamCharacters(std::vector<LLCharacter*>& out_characters)
+{
+    out_characters.clear();
+    std::vector<LLCharacter*> raw;
+    {
+        std::lock_guard<std::mutex> lock(sParallelAnimFlushMutex);
+        raw.swap(sPendingDeferredVisualParamCharacters);
+    }
+    out_characters.reserve(raw.size());
+    for (LLCharacter* ch : raw)
+    {
+        if (ch && std::find(out_characters.begin(), out_characters.end(), ch) == out_characters.end())
+        {
+            out_characters.push_back(ch);
+        }
+    }
+}
 
 template <class T>
 bool attachment_map_iter_compare_key(const T& a, const T& b)
@@ -199,7 +333,14 @@ void LLJoint::touch(U32 flags)
 {
     if ((flags | mDirtyFlags) != mDirtyFlags)
     {
-        sNumTouches++;
+        if (tInParallelAnimWorker)
+        {
+            tWorkerJointTouches++;
+        }
+        else
+        {
+            sNumTouches++;
+        }
         mDirtyFlags |= flags;
         U32 child_flags = flags;
         if (flags & ROTATION_DIRTY)
@@ -984,7 +1125,14 @@ void LLJoint::updateWorldMatrix()
 {
     if (mDirtyFlags & MATRIX_DIRTY)
     {
-        sNumUpdates++;
+        if (tInParallelAnimWorker)
+        {
+            tWorkerJointUpdates++;
+        }
+        else
+        {
+            sNumUpdates++;
+        }
         mXform.updateMatrix(false);
         mWorldMatrix.loadu(mXform.getWorldMatrix());
         mDirtyFlags = 0x0;

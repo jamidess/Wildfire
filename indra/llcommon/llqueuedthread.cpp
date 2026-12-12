@@ -38,6 +38,7 @@
 LLQueuedThread::LLQueuedThread(const std::string& name, bool threaded, bool should_pause) :
     LLThread(name),
     mIdleThread(true),
+    mThreadedUpdatePending(false),
     mNextHandle(0),
     mStarted(false),
     mThreaded(threaded),
@@ -158,20 +159,25 @@ size_t LLQueuedThread::updateQueue(F32 max_time_ms)
     // Frame Update
     if (mThreaded)
     {
-        // schedule a call to threadedUpdate for every call to updateQueue
-        if (!isQuitting())
+        // schedule a call to threadedUpdate only if one is not already queued
+        if (!isQuitting() && !mThreadedUpdatePending.exchange(true, std::memory_order_acq_rel))
         {
-            mRequestQueue.post([=, this]()
+            const bool posted = mRequestQueue.post([=, this]()
                 {
                     LL_PROFILE_ZONE_NAMED_CATEGORY_THREAD("qt - update");
+                    mThreadedUpdatePending.store(false, std::memory_order_release);
                     mIdleThread = false;
                     threadedUpdate();
                     mIdleThread = true;
                 }
             );
+            if (!posted)
+            {
+                mThreadedUpdatePending.store(false, std::memory_order_release);
+            }
         }
 
-        if(getPending() > 0)
+        if (getPending() > 0 || mThreadedUpdatePending.load(std::memory_order_acquire))
         {
             unpause();
         }
@@ -200,7 +206,12 @@ void LLQueuedThread::incQueue()
 // May be called from any thread
 size_t LLQueuedThread::getPending()
 {
-    return mRequestQueue.size();
+    size_t sz = mRequestQueue.size();
+    if (mThreadedUpdatePending.load(std::memory_order_acquire) && sz > 0)
+    {
+        --sz;
+    }
+    return sz;
 }
 
 // MAIN thread

@@ -44,6 +44,7 @@
 #include "lltextbox.h"
 #include "llfloaterworldmap.h"
 #include "llagent.h"
+#include "firedodo_viewer_d3d12_scopes_internal.h"
 
 //
 // Constants
@@ -257,6 +258,7 @@ void LLFloaterMap::draw()
         getDragHandle()->setMouseOpaque(true);
     }
 
+    FiredodoDynamicUiSubpassScope dynamicMiniMapFloaterSubpass;
     LLFloater::draw();
 }
 

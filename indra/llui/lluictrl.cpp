@@ -37,6 +37,8 @@
 #include "llaccordionctrltab.h"
 #include "lluiusage.h"
 
+extern void firedodoBumpLluiTreeMutationEpoch() noexcept;
+
 static LLDefaultChildRegistry::Register<LLUICtrl> r("ui_ctrl");
 
 F32 LLUICtrl::sActiveControlTransparency = 1.0f;
@@ -433,6 +435,10 @@ bool LLUICtrl::canFocusChildren() const
 
 void LLUICtrl::onCommit()
 {
+    if (!LLView::sIsDrawing)
+    {
+        firedodoBumpLluiTreeMutationEpoch();
+    }
     if (mCommitSignal)
     {
         if (!mFunctionName.empty())
@@ -1102,7 +1108,14 @@ F32 LLUICtrl::getCurrentTransparency()
 
 void LLUICtrl::setTransparencyType(ETypeTransparency type)
 {
-    mTransparencyType = type;
+    if (mTransparencyType != type)
+    {
+        mTransparencyType = type;
+        if (!LLView::sIsDrawing)
+        {
+            firedodoBumpLluiTreeMutationEpoch();
+        }
+    }
 }
 
 boost::signals2::connection LLUICtrl::setCommitCallback(const CommitCallbackParam& cb)

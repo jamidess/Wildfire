@@ -118,14 +118,24 @@ U32 LLViewerJoint::render( F32 pixelArea, bool first_pass, bool is_dummy )
             }
             else
             {
+                extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+                extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+                extern void firedodoSetNativeUiTrackedCullFace(U32 face) noexcept;
+                const bool zeroGlOrUi = firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive();
                 // Render Inside (no Z buffer write)
-                glCullFace(GL_FRONT);
+                if (zeroGlOrUi) { firedodoSetNativeUiTrackedCullFace(GL_FRONT); }
+#if !LL_WINDOWS
+                else { glCullFace(GL_FRONT); }
+#endif
                 {
                     LLGLDepthTest gls_depth(GL_TRUE, GL_FALSE);
                     triangle_count += drawShape( pixelArea, first_pass, is_dummy  );
                 }
                 // Render Outside (write to the Z buffer)
-                glCullFace(GL_BACK);
+                if (zeroGlOrUi) { firedodoSetNativeUiTrackedCullFace(GL_BACK); }
+#if !LL_WINDOWS
+                else { glCullFace(GL_BACK); }
+#endif
                 {
                     triangle_count += drawShape( pixelArea, false, is_dummy  );
                 }

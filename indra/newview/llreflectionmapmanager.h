@@ -33,6 +33,8 @@
 
 class LLSpatialGroup;
 class LLViewerObject;
+namespace firedodo_native {struct ProbeOrdinarySelectionObservation;struct NativeProbeSourceRefreshRequest;
+    enum class NativeProbeSourceRefreshCheck;}
 
 // number of reflection probes to keep in vram
 #define LL_MAX_REFLECTION_PROBE_COUNT 256
@@ -164,6 +166,60 @@ public:
     U32 probeCount();
     U32 probeMemory();
 
+    // Read-only Firedodo inventory used to define the water migration boundary.
+    // These accessors expose policy/readiness only; callers do not own or sample
+    // the OpenGL cube arrays or the probe-volume UBO.
+    U32 firedodoActiveMapCount() const
+    {
+        return mProbeData.refmapCount>0 ? static_cast<U32>(mProbeData.refmapCount) : 0U;
+    }
+    U32 firedodoProbeResolution() const { return mProbeResolution; }
+    const LLReflectionMap* firedodoDefaultProbe() const { return mDefaultProbe.get(); }
+    const std::vector<LLPointer<LLReflectionMap>>& firedodoGetRegisteredProbes() const { return mProbes; }
+    U64 firedodoSourceEpoch() const { return mFiredodoSourceEpoch; }
+    F32 firedodoMaxProbeLOD() const { return mMaxProbeLOD; }
+    bool firedodoRadianceAvailable() const { return mTexture.notNull(); }
+    bool firedodoIrradianceAvailable() const { return mIrradianceMaps.notNull(); }
+    // Diagnostic read-only handles for an explicit synchronous capture. The
+    // caller never retains or mutates the OpenGL object.
+    U32 firedodoRadianceTextureName()
+    {
+        return mTexture.notNull() ? mTexture->getGLName() : 0U;
+    }
+    U32 firedodoRadianceCubeCount() const
+    {
+        return mTexture.notNull() ? mTexture->getCount() : 0U;
+    }
+    U32 firedodoIrradianceTextureName()
+    {
+        return mIrradianceMaps.notNull() ? mIrradianceMaps->getGLName() : 0U;
+    }
+    U32 firedodoIrradianceCubeCount() const
+    {
+        return mIrradianceMaps.notNull() ? mIrradianceMaps->getCount() : 0U;
+    }
+    U32 firedodoIrradianceResolution() const { return LL_IRRADIANCE_MAP_RESOLUTION; }
+    const ReflectionProbeData& firedodoProbeData() const { return mProbeData; }
+    U32 firedodoProbeUniformBufferName() const { return mUBO; }
+    const firedodo_native::ProbeSourceContext& firedodoCurrentSource() const { return mFiredodoCurrentSource; }
+    const firedodo_native::ProbeSourceSelectionObservation& firedodoSourceSelection() const
+    { return mFiredodoSourceSelection; }
+    bool firedodoSourceIdentityCurrent(const firedodo_native::ProbeSourceIdentity& identity);
+    firedodo_native::NativeProbeSourceRefreshCheck firedodoNativeSourceRefreshCheck(
+        const firedodo_native::NativeProbeSourceRefreshRequest& request,
+        bool activeStockCycle=false,bool defaultDue=false);
+    bool firedodoSourceSelectionCurrent(const firedodo_native::ProbeSourceSelectionObservation& observation);
+    bool firedodoCaptureOrdinarySelection(U64 frame,U32 level,const std::array<float,16>& view,
+        const std::array<float,9>& environment,firedodo_native::ProbeOrdinarySelectionObservation& observation,
+        std::vector<std::uint8_t>& uniformBytes) noexcept;
+    bool firedodoOrdinarySelectionCurrent(const firedodo_native::ProbeOrdinarySelectionObservation& observation,
+        const std::vector<std::uint8_t>& uniformBytes) noexcept;
+    void firedodoEnableSourceSelectionObservation(bool enabled)
+    {
+        mFiredodoObserveSourceSelection=enabled;
+        if(!enabled) { mFiredodoSourceSelection={}; mFiredodoSelectionUniformBytes.clear(); }
+    }
+
     // glDeleteQueries is expensive, so we maintain a pool of queries
     GLuint allocateQuery();
     void recycleQuery(GLuint query);
@@ -190,6 +246,7 @@ private:
 
     // update UBO used for rendering (call only once per render pipe flush)
     void updateUniforms();
+    void firedodoObserveSourceSelection();
 
     // bind UBO used for rendering
     void setUniforms();
@@ -264,6 +321,12 @@ private:
 
     // resolution of reflection probes
     U32 mProbeResolution = 128;
+    // Revokes borrowed source observations when their coordinate/provider scope changes.
+    U64 mFiredodoSourceEpoch = 1;
+    firedodo_native::ProbeSourceContext mFiredodoCurrentSource;
+    firedodo_native::ProbeSourceSelectionObservation mFiredodoSourceSelection;
+    std::vector<std::uint8_t> mFiredodoSelectionUniformBytes;
+    bool mFiredodoObserveSourceSelection=false;
 
     // maximum LoD of reflection probes (mip levels - 1)
     F32 mMaxProbeLOD = 6.f;
@@ -279,8 +342,9 @@ private:
 
     // if true, only update the default probe
     bool mPaused = false;
+    // Alternate real native overrides with ordinary local cycle starts.
+    bool mFiredodoNativeRefreshPreferred = false;
     F32 mResumeTime = 0.f;
 
     ReflectionProbeData mProbeData;
 };
-

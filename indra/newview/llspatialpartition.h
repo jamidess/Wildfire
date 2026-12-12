@@ -46,7 +46,10 @@
 //<FS:Beq> needed to resolve render_hull dep
 #include "llmodel.h"
 //</FS:Beq>
+#include <array>
+#include <cstdint>
 #include <queue>
+#include <span>
 #include <unordered_map>
 
 #define SG_STATE_INHERIT_MASK (OCCLUDED)
@@ -58,6 +61,7 @@ class LLSpatialBridge;
 class LLSpatialGroup;
 class LLViewerRegion;
 class LLReflectionMap;
+class LLCullResult;
 
 void pushVerts(LLFace* face);
 //<FS:BEQ> Make helper functions externally visible for use from viewerwindow
@@ -129,6 +133,12 @@ public:
     std::vector<LLPointer<LLViewerTexture> > mTextureList;
 
     LLUUID mMaterialID; // id of LLGLTFMaterial or LLMaterial applied to this draw info
+
+    // Source identity for a legacy alpha draw while experimental scene
+    // replacement is requested. The presentation boundary still requires an
+    // exact retained D3D12 owner/face-mask match before OpenGL is suppressed.
+    LLUUID mFiredodoOwnerID;
+    U64 mFiredodoFaceMask = 0;
 
     U32 mShaderMask = 0;
     F32  mEnvIntensity = 0.f;
@@ -280,6 +290,45 @@ public:
     bool isHUDGroup() const;
 
     void clearDrawMap();
+
+    enum class NativeGroupPass : U8
+    {
+        Alpha,
+        Glow,
+        GlowRigged,
+        GltfGlow,
+        GltfGlowRigged,
+        Count,
+    };
+
+    // These borrows are valid only while the group's current draw map is retained.
+    const drawmap_elem_t* getNativeGroupPassDraws(NativeGroupPass pass) const noexcept
+    {
+        const auto slot = static_cast<std::size_t>(pass);
+        return slot < mNativeGroupPassDraws.size() ? mNativeGroupPassDraws[slot] : nullptr;
+    }
+
+    const drawmap_elem_t* getNativeGroupPassDraws(U32 pass) const noexcept
+    {
+        return getNativeGroupPassDraws(nativeGroupPassFor(pass));
+    }
+
+    drawmap_elem_t& getOrCreateDrawMapEntry(U32 pass)
+    {
+        const auto slot = static_cast<std::size_t>(nativeGroupPassFor(pass));
+        if (slot >= mNativeGroupPassDraws.size())
+        {
+            return mDrawMap[pass];
+        }
+
+        auto*& draws = mNativeGroupPassDraws[slot];
+        if (!draws)
+        {
+            draws = &mDrawMap[pass];
+        }
+        return *draws;
+    }
+
     void validate();
     void validateDrawMap();
 
@@ -366,6 +415,24 @@ public:
     U32 mRenderOrder = 0;
     // Reflection Probe associated with this node (if any)
     LLPointer<LLReflectionMap> mReflectionProbe = nullptr;
+
+private:
+    static constexpr NativeGroupPass nativeGroupPassFor(U32 pass) noexcept
+    {
+        switch (pass)
+        {
+            case LLRenderPass::PASS_ALPHA: return NativeGroupPass::Alpha;
+            case LLRenderPass::PASS_GLOW: return NativeGroupPass::Glow;
+            case LLRenderPass::PASS_GLOW_RIGGED: return NativeGroupPass::GlowRigged;
+            case LLRenderPass::PASS_GLTF_GLOW: return NativeGroupPass::GltfGlow;
+            case LLRenderPass::PASS_GLTF_GLOW_RIGGED: return NativeGroupPass::GltfGlowRigged;
+            default: return NativeGroupPass::Count;
+        }
+    }
+
+    // Borrow map values so key presence, including an empty vector, stays exact.
+    // Only clearDrawMap can erase the referenced map nodes.
+    std::array<drawmap_elem_t*, static_cast<std::size_t>(NativeGroupPass::Count)> mNativeGroupPassDraws{};
 } LL_ALIGN_POSTFIX(16);
 
 class LLGeometryManager
@@ -413,6 +480,7 @@ public:
 
     bool visibleObjectsInFrustum(LLCamera& camera);
     /*virtual*/ S32 cull(LLCamera &camera, bool do_occlusion=false); // Cull on arbitrary frustum
+    S32 cull(LLCamera& camera, LLCullResult& result);
     S32 cull(LLCamera &camera, std::vector<LLDrawable *>* results, bool for_select); // Cull on arbitrary frustum
 
     bool isVisible(const LLVector3& v);
@@ -438,6 +506,9 @@ public:
     U32 mVertexDataMask;
     F32 mSlopRatio; //percentage distance must change before drawables receive LOD update (default is 0.25);
     bool mDepthMask; //if true, objects in this partition will be written to depth during alpha rendering
+
+private:
+    S32 cullSpatial(LLCamera& camera, LLCullResult* result);
 };
 
 // class for creating bridges between spatial partitions
@@ -457,6 +528,7 @@ public:
     virtual void updateSpatialExtents();
     virtual void updateBinRadius();
     virtual void setVisible(LLCamera& camera_in, std::vector<LLDrawable*>* results = NULL, bool for_select = false);
+    void setVisible(LLCamera& camera, LLCullResult& result);
     virtual void updateDistance(LLCamera& camera_in, bool force_update);
     virtual void makeActive();
     virtual void move(LLDrawable *drawablep, LLSpatialGroup *curp, bool immediate = false);
@@ -471,6 +543,10 @@ public:
     //transform agent space bounding box into this Spatial Bridge's coordinate frame
     void transformExtents(const LLVector4a* src, LLVector4a* dst);
     LLDrawable* mDrawable;
+
+private:
+    void setVisibleInResult(LLCamera& camera_in, std::vector<LLDrawable*>* results,
+                            bool for_select, LLCullResult* cullResult);
 };
 
 class LLCullResult
@@ -487,6 +563,276 @@ public:
     typedef LLSpatialBridge** bridge_iterator;
     typedef LLDrawInfo** drawinfo_iterator;
     typedef LLDrawable** drawable_iterator;
+
+    struct WorldOpaqueInputRoute
+    {
+        std::size_t nativeWrites = 0;
+        std::size_t legacyWrites = 0;
+        U32 nativeReads = 0;
+        U32 legacyBegins = 0;
+        U32 legacyEnds = 0;
+    };
+
+    enum class WorldClassicInputKind
+    {
+        Simple,
+        SimpleRigged,
+        Fullbright,
+        FullbrightRigged,
+        AlphaMask,
+        AlphaMaskRigged,
+        FullbrightAlphaMask,
+        FullbrightAlphaMaskRigged,
+        Shiny,
+        ShinyRigged,
+        FullbrightShiny,
+        FullbrightShinyRigged,
+        Bump,
+        BumpRigged,
+        Material,
+        MaterialRigged,
+        MaterialBlend,
+        MaterialBlendRigged,
+        MaterialMask,
+        MaterialMaskRigged,
+        MaterialEmissive,
+        MaterialEmissiveRigged,
+        Specmap,
+        SpecmapRigged,
+        SpecmapBlend,
+        SpecmapBlendRigged,
+        SpecmapMask,
+        SpecmapMaskRigged,
+        SpecmapEmissive,
+        SpecmapEmissiveRigged,
+        Normmap,
+        NormmapRigged,
+        NormmapBlend,
+        NormmapBlendRigged,
+        NormmapMask,
+        NormmapMaskRigged,
+        NormmapEmissive,
+        NormmapEmissiveRigged,
+        Normspec,
+        NormspecRigged,
+        NormspecBlend,
+        NormspecBlendRigged,
+        NormspecMask,
+        NormspecMaskRigged,
+        NormspecEmissive,
+        NormspecEmissiveRigged,
+        Grass,
+        InvisibleRigged,
+        InvisibleShiny,
+        InvisibleShinyRigged,
+        AlphaInvisible,
+        AlphaInvisibleRigged,
+        GltfMask,
+        GltfOpaqueRigged,
+        GltfMaskRigged,
+    };
+
+    enum class WorldClassicInputStage
+    {
+        Palette,
+        Emission,
+    };
+
+    static constexpr std::array<U32, 55> WORLD_CLASSIC_INPUT_PASSES = {
+        LLRenderPass::PASS_SIMPLE,
+        LLRenderPass::PASS_SIMPLE_RIGGED,
+        LLRenderPass::PASS_FULLBRIGHT,
+        LLRenderPass::PASS_FULLBRIGHT_RIGGED,
+        LLRenderPass::PASS_ALPHA_MASK,
+        LLRenderPass::PASS_ALPHA_MASK_RIGGED,
+        LLRenderPass::PASS_FULLBRIGHT_ALPHA_MASK,
+        LLRenderPass::PASS_FULLBRIGHT_ALPHA_MASK_RIGGED,
+        LLRenderPass::PASS_SHINY,
+        LLRenderPass::PASS_SHINY_RIGGED,
+        LLRenderPass::PASS_FULLBRIGHT_SHINY,
+        LLRenderPass::PASS_FULLBRIGHT_SHINY_RIGGED,
+        LLRenderPass::PASS_BUMP,
+        LLRenderPass::PASS_BUMP_RIGGED,
+        LLRenderPass::PASS_MATERIAL,
+        LLRenderPass::PASS_MATERIAL_RIGGED,
+        LLRenderPass::PASS_MATERIAL_ALPHA,
+        LLRenderPass::PASS_MATERIAL_ALPHA_RIGGED,
+        LLRenderPass::PASS_MATERIAL_ALPHA_MASK,
+        LLRenderPass::PASS_MATERIAL_ALPHA_MASK_RIGGED,
+        LLRenderPass::PASS_MATERIAL_ALPHA_EMISSIVE,
+        LLRenderPass::PASS_MATERIAL_ALPHA_EMISSIVE_RIGGED,
+        LLRenderPass::PASS_SPECMAP,
+        LLRenderPass::PASS_SPECMAP_RIGGED,
+        LLRenderPass::PASS_SPECMAP_BLEND,
+        LLRenderPass::PASS_SPECMAP_BLEND_RIGGED,
+        LLRenderPass::PASS_SPECMAP_MASK,
+        LLRenderPass::PASS_SPECMAP_MASK_RIGGED,
+        LLRenderPass::PASS_SPECMAP_EMISSIVE,
+        LLRenderPass::PASS_SPECMAP_EMISSIVE_RIGGED,
+        LLRenderPass::PASS_NORMMAP,
+        LLRenderPass::PASS_NORMMAP_RIGGED,
+        LLRenderPass::PASS_NORMMAP_BLEND,
+        LLRenderPass::PASS_NORMMAP_BLEND_RIGGED,
+        LLRenderPass::PASS_NORMMAP_MASK,
+        LLRenderPass::PASS_NORMMAP_MASK_RIGGED,
+        LLRenderPass::PASS_NORMMAP_EMISSIVE,
+        LLRenderPass::PASS_NORMMAP_EMISSIVE_RIGGED,
+        LLRenderPass::PASS_NORMSPEC,
+        LLRenderPass::PASS_NORMSPEC_RIGGED,
+        LLRenderPass::PASS_NORMSPEC_BLEND,
+        LLRenderPass::PASS_NORMSPEC_BLEND_RIGGED,
+        LLRenderPass::PASS_NORMSPEC_MASK,
+        LLRenderPass::PASS_NORMSPEC_MASK_RIGGED,
+        LLRenderPass::PASS_NORMSPEC_EMISSIVE,
+        LLRenderPass::PASS_NORMSPEC_EMISSIVE_RIGGED,
+        LLRenderPass::PASS_GRASS,
+        LLRenderPass::PASS_INVISIBLE_RIGGED,
+        LLRenderPass::PASS_INVISI_SHINY,
+        LLRenderPass::PASS_INVISI_SHINY_RIGGED,
+        LLRenderPass::PASS_ALPHA_INVISIBLE,
+        LLRenderPass::PASS_ALPHA_INVISIBLE_RIGGED,
+        LLRenderPass::PASS_GLTF_PBR_ALPHA_MASK,
+        LLRenderPass::PASS_GLTF_PBR_RIGGED,
+        LLRenderPass::PASS_GLTF_PBR_ALPHA_MASK_RIGGED,
+    };
+
+    static constexpr std::size_t worldClassicInputIndexForPass(U32 pass) noexcept
+    {
+        return pass < WORLD_CLASSIC_INPUT_INDEX_BY_PASS.size()
+            ? WORLD_CLASSIC_INPUT_INDEX_BY_PASS[pass] : WORLD_CLASSIC_INPUT_PASSES.size();
+    }
+
+    using WorldClassicInputs = std::span<const LLPointer<LLDrawInfo>>;
+    struct WorldClassicInputRoute
+    {
+        std::size_t nativeWrites = 0;
+        std::size_t legacyWrites = 0;
+        std::size_t lateAppends = 0;
+        std::size_t entries = 0;
+        std::size_t appends = 0;
+        U32 nativeReads = 0;
+        U32 legacyBegins = 0;
+        U32 legacyEnds = 0;
+        U64 orderedDigest = 14695981039346656037ull;
+        U64 appendDigest = 14695981039346656037ull;
+        std::size_t hiddenRanges = 0;
+        U64 hiddenDigest = 14695981039346656037ull;
+        std::array<U32, 2> stageReads{};
+        std::array<std::size_t, 2> stageEntries{};
+        std::array<U64, 2> stageDigests{14695981039346656037ull, 14695981039346656037ull};
+    };
+
+    struct WorldInvisibleInputRoute
+    {
+        std::size_t nativeWrites = 0;
+        std::size_t legacyWrites = 0;
+        U32 nativeReads = 0;
+        U32 legacyBegins = 0;
+        U32 legacyEnds = 0;
+    };
+
+    static constexpr std::array<U32, 4> WORLD_GLOW_PASSES = {
+        LLRenderPass::PASS_GLOW,
+        LLRenderPass::PASS_GLOW_RIGGED,
+        LLRenderPass::PASS_GLTF_GLOW,
+        LLRenderPass::PASS_GLTF_GLOW_RIGGED,
+    };
+    static constexpr std::size_t worldGlowPassIndex(U32 pass) noexcept
+    {
+        switch (pass)
+        {
+            case LLRenderPass::PASS_GLOW: return 0;
+            case LLRenderPass::PASS_GLOW_RIGGED: return 1;
+            case LLRenderPass::PASS_GLTF_GLOW: return 2;
+            case LLRenderPass::PASS_GLTF_GLOW_RIGGED: return 3;
+            default: return WORLD_GLOW_PASSES.size();
+        }
+    }
+    using WorldGlowInputs = std::array<drawinfo_list_t, WORLD_GLOW_PASSES.size()>;
+
+    struct WorldGlowInputRoute
+    {
+        struct Pass
+        {
+            std::size_t nativeWrites = 0;
+            std::size_t legacyWrites = 0;
+            U32 legacyBegins = 0;
+            U32 legacyEnds = 0;
+            U32 marks = 0;
+            U64 orderedDigest = 14695981039346656037ull;
+        };
+        U32 nativeReads = 0;
+        std::array<Pass, WORLD_GLOW_PASSES.size()> passes{};
+    };
+
+    using WorldAlphaGroups = std::span<LLSpatialGroup* const>;
+
+    enum class WorldAlphaKind : U8
+    {
+        Unrigged,
+        Rigged,
+    };
+
+    enum class RiggedAlphaConsumer : U8
+    {
+        Highlight,
+        PalettePrep,
+        Emission,
+    };
+
+    struct WorldAlphaInputRoute
+    {
+        std::size_t nativeWrites = 0;
+        std::size_t legacyWrites = 0;
+        U32 nativeReads = 0;
+        U32 legacyBegins = 0;
+        U32 legacyEnds = 0;
+        std::size_t rawGroups = 0;
+        std::size_t liveGroups = 0;
+        U64 orderedDigest = 0;
+        std::array<U32, 3> riggedStageReads{};
+        std::array<std::size_t, 3> riggedStageLiveGroups{};
+        std::size_t riggedEmittedDraws = 0;
+    };
+
+    static constexpr std::array<U32, 3> WORLD_REDUNDANT_FLAT_PASSES = {
+        LLRenderPass::PASS_ALPHA,
+        LLRenderPass::PASS_ALPHA_RIGGED,
+        LLRenderPass::PASS_POST_BUMP,
+    };
+    static constexpr std::size_t worldRedundantFlatPassIndex(U32 pass) noexcept
+    {
+        switch (pass)
+        {
+            case LLRenderPass::PASS_ALPHA: return 0;
+            case LLRenderPass::PASS_ALPHA_RIGGED: return 1;
+            case LLRenderPass::PASS_POST_BUMP: return 2;
+            default: return WORLD_REDUNDANT_FLAT_PASSES.size();
+        }
+    }
+
+    struct WorldRedundantFlatMapRoute
+    {
+        struct Pass
+        {
+            U32 eligible = 0;
+            U32 legacyWrites = 0;
+            U32 legacyBegins = 0;
+            U32 legacyEnds = 0;
+        };
+        struct AlphaGroups
+        {
+            std::size_t groups = 0;
+            std::size_t draws = 0;
+            U64 orderedDigest = 0;
+        };
+        U32 viewerFrame = 0;
+        bool retired = false;
+        U32 indicesAdded = 0;
+        std::array<Pass, WORLD_REDUNDANT_FLAT_PASSES.size()> passes{};
+        AlphaGroups alpha;
+        AlphaGroups riggedAlpha;
+    };
 
     // Helper function for taking advantage of _mm_prefetch when iterating over cull results
     static inline void increment_iterator(LLCullResult::drawinfo_iterator& i, const LLCullResult::drawinfo_iterator& end)
@@ -506,6 +852,24 @@ public:
     }
 
     void clear();
+
+    struct WorldBeaconFaces
+    {
+        U32 viewerFrame = 0;
+        bool ready = false;
+        std::vector<LLFace*> faces;
+        std::size_t inheritedLegacyFaces = 0;
+        std::size_t lateLegacyFaces = 0;
+        std::size_t explicitWrites = 0;
+        std::size_t legacyWrites = 0;
+        std::size_t readEntries = 0;
+        U32 explicitReads = 0;
+        U32 legacyReads = 0;
+    };
+
+    void requestWorldBeaconFaces(U32 viewerFrame) noexcept;
+    WorldBeaconFaces* getWorldBeaconFaces(U32 viewerFrame) noexcept;
+    void restoreUnconsumedWorldBeaconFaces(U32 viewerFrame, std::vector<LLFace*>& legacyFaces);
 
     sg_iterator beginVisibleGroups();
     sg_iterator endVisibleGroups();
@@ -531,6 +895,74 @@ public:
 
     drawinfo_iterator beginRenderMap(U32 type);
     drawinfo_iterator endRenderMap(U32 type);
+
+    void pushNativeWorldOpaqueInput(LLDrawInfo* drawInfo);
+    void publishNativeWorldOpaqueInputs(U32 viewerFrame) noexcept;
+    bool getNativeWorldOpaqueInputs(U32 viewerFrame, drawinfo_iterator& begin, drawinfo_iterator& end) noexcept;
+    void profileWorldOpaqueInputRoute(U32 viewerFrame) noexcept;
+    bool getWorldOpaqueInputRoute(U32 viewerFrame, WorldOpaqueInputRoute& route) const noexcept;
+
+    void pushNativeWorldInvisibleInput(LLDrawInfo* drawInfo);
+    void publishNativeWorldInvisibleInputs(U32 viewerFrame) noexcept;
+    bool getNativeWorldInvisibleInputs(U32 viewerFrame, drawinfo_iterator& begin, drawinfo_iterator& end) noexcept;
+    void requestWorldClassicInput(U32 viewerFrame, WorldClassicInputKind kind = WorldClassicInputKind::Simple) noexcept;
+    void finishWorldClassicInput() noexcept;
+    bool isWorldClassicInputRequested(U32 viewerFrame,
+        WorldClassicInputKind kind = WorldClassicInputKind::Simple) const noexcept;
+    bool hasWorldClassicInputProfile() const noexcept { return mHasWorldClassicInputProfile; }
+    void profileWorldClassicInput(U32 viewerFrame, WorldClassicInputKind kind = WorldClassicInputKind::Simple) noexcept;
+    void pushNativeWorldClassicInput(LLDrawInfo* drawInfo, WorldClassicInputKind kind = WorldClassicInputKind::Simple);
+    void publishNativeWorldClassicInput(U32 viewerFrame,
+        WorldClassicInputKind kind = WorldClassicInputKind::Simple) noexcept;
+    bool acquireNativeWorldClassicInput(U32 viewerFrame, WorldClassicInputs& inputs,
+        WorldClassicInputKind kind = WorldClassicInputKind::Simple) noexcept;
+    bool containsWorldClassicInput(U32 viewerFrame, const LLDrawInfo* draw,
+        WorldClassicInputKind kind = WorldClassicInputKind::Simple) const noexcept;
+    WorldClassicInputRoute* getWorldClassicInputProfile(U32 viewerFrame,
+        WorldClassicInputKind kind = WorldClassicInputKind::Simple) noexcept;
+    bool getWorldClassicInputRoute(U32 viewerFrame, WorldClassicInputRoute& route,
+        WorldClassicInputKind kind = WorldClassicInputKind::Simple) const noexcept;
+    void recordWorldClassicEmittedDraw(U32 viewerFrame, const LLDrawInfo* draw, U64 digest,
+        WorldClassicInputKind kind = WorldClassicInputKind::Simple);
+    bool isWorldClassicEmittedDraw(U32 viewerFrame, const LLDrawInfo* draw,
+        WorldClassicInputKind kind = WorldClassicInputKind::Simple) const noexcept;
+
+    void profileWorldInvisibleInputRoute(U32 viewerFrame) noexcept;
+    bool getWorldInvisibleInputRoute(U32 viewerFrame, WorldInvisibleInputRoute& route) const noexcept;
+
+    void pushNativeWorldGlowInput(std::size_t passIndex, LLDrawInfo* drawInfo);
+    void publishNativeWorldGlowInputs(U32 viewerFrame) noexcept;
+    const WorldGlowInputs* getNativeWorldGlowInputs(U32 viewerFrame) noexcept;
+    void profileWorldGlowInputRoute(U32 viewerFrame) noexcept;
+    WorldGlowInputRoute* getWorldGlowInputProfile(U32 viewerFrame) noexcept;
+    bool getWorldGlowInputRoute(U32 viewerFrame, WorldGlowInputRoute& route) const noexcept;
+
+    void requestWorldAlphaInput(U32 viewerFrame, WorldAlphaKind kind = WorldAlphaKind::Unrigged) noexcept;
+    bool isWorldAlphaInputRequested(U32 viewerFrame, WorldAlphaKind kind = WorldAlphaKind::Unrigged) const noexcept;
+    void finishWorldAlphaInput() noexcept;
+    void pushNativeWorldAlphaGroup(LLSpatialGroup* group, WorldAlphaKind kind = WorldAlphaKind::Unrigged);
+    void publishNativeWorldAlphaGroups(U32 viewerFrame, WorldAlphaKind kind = WorldAlphaKind::Unrigged) noexcept;
+    bool getNativeWorldAlphaGroups(U32 viewerFrame, WorldAlphaGroups& groups,
+        WorldAlphaKind kind = WorldAlphaKind::Unrigged) noexcept;
+    WorldAlphaGroups peekWorldAlphaGroups(U32 viewerFrame, WorldAlphaKind kind = WorldAlphaKind::Unrigged) const noexcept;
+    bool referencesAlphaGroup(const LLSpatialGroup* group) const noexcept;
+    void profileWorldAlphaInputRoute(U32 viewerFrame, WorldAlphaKind kind = WorldAlphaKind::Unrigged) noexcept;
+    bool isWorldAlphaInputProfiled(U32 viewerFrame, WorldAlphaKind kind = WorldAlphaKind::Unrigged) const noexcept;
+    WorldAlphaInputRoute* getWorldAlphaInputProfile(U32 viewerFrame, WorldAlphaKind kind) noexcept;
+    void recordWorldAlphaInputConsumption(U32 viewerFrame, std::size_t rawGroups,
+        std::size_t liveGroups, U64 orderedDigest, WorldAlphaKind kind = WorldAlphaKind::Unrigged) noexcept;
+    bool getWorldAlphaInputRoute(U32 viewerFrame, WorldAlphaInputRoute& route,
+        WorldAlphaKind kind = WorldAlphaKind::Unrigged) const noexcept;
+    void recordWorldRiggedAlphaEmittedDraw(U32 viewerFrame, const LLDrawInfo* draw);
+    bool isWorldRiggedAlphaEmittedDraw(const LLDrawInfo* draw) const noexcept;
+
+    void beginWorldRedundantFlatMapProfile(U32 viewerFrame, bool retired) noexcept;
+    void recordEligibleWorldRedundantFlatDraw(std::size_t passIndex, const LLDrawInfo* draw);
+    bool isEligibleWorldRedundantFlatDraw(std::size_t passIndex, const LLDrawInfo* draw) const;
+    void finishWorldRedundantFlatMapProfile(
+        U32 indicesAdded, const WorldRedundantFlatMapRoute::AlphaGroups& alpha,
+        const WorldRedundantFlatMapRoute::AlphaGroups& riggedAlpha) noexcept;
+    bool getWorldRedundantFlatMapRoute(U32 viewerFrame, WorldRedundantFlatMapRoute& route) const noexcept;
 
     void pushVisibleGroup(LLSpatialGroup* group);
     void pushAlphaGroup(LLSpatialGroup* group);
@@ -590,6 +1022,81 @@ private:
     drawinfo_list_t     mRenderMap[LLRenderPass::NUM_RENDER_TYPES];
     U32                 mRenderMapAllocated[LLRenderPass::NUM_RENDER_TYPES];
     drawinfo_iterator mRenderMapEnd[LLRenderPass::NUM_RENDER_TYPES];
+
+    drawinfo_list_t mNativeWorldOpaqueInputs;
+    U32 mWorldOpaqueInputFrame = 0;
+    bool mNativeWorldOpaqueInputsAvailable = false;
+    bool mProfileWorldOpaqueInputRoute = false;
+    U32 mWorldOpaqueInputNativeReads = 0;
+    U32 mWorldOpaqueInputLegacyBegins = 0;
+    U32 mWorldOpaqueInputLegacyEnds = 0;
+
+    struct WorldClassicInput
+    {
+        std::vector<LLPointer<LLDrawInfo>> draws;
+        U32 viewerFrame = 0;
+        U32 profileFrame = 0;
+        std::size_t lateAppends = 0;
+        bool requested = false;
+        bool available = false;
+        bool profiled = false;
+        WorldClassicInputRoute route;
+        std::vector<const LLDrawInfo*> emittedDraws;
+    };
+    static constexpr std::size_t worldClassicInputIndex(WorldClassicInputKind kind) noexcept
+    {
+        return static_cast<std::size_t>(kind);
+    }
+    static constexpr auto WORLD_CLASSIC_INPUT_INDEX_BY_PASS = [] {
+        static_assert(WORLD_CLASSIC_INPUT_PASSES.size() <= UINT8_MAX);
+        std::array<U8, LLRenderPass::NUM_RENDER_TYPES> indices{};
+        indices.fill(static_cast<U8>(WORLD_CLASSIC_INPUT_PASSES.size()));
+        for (std::size_t i = 0; i < WORLD_CLASSIC_INPUT_PASSES.size(); ++i)
+        {
+            indices[WORLD_CLASSIC_INPUT_PASSES[i]] = static_cast<U8>(i);
+        }
+        return indices;
+    }();
+    WorldBeaconFaces mWorldBeaconFaces;
+
+    bool mHasWorldClassicInputProfile = false;
+    std::array<WorldClassicInput, WORLD_CLASSIC_INPUT_PASSES.size()> mWorldClassicInputs;
+
+    drawinfo_list_t mNativeWorldInvisibleInputs;
+    U32 mWorldInvisibleInputFrame = 0;
+    bool mNativeWorldInvisibleInputsAvailable = false;
+    bool mProfileWorldInvisibleInputRoute = false;
+    WorldInvisibleInputRoute mWorldInvisibleInputRoute;
+
+    WorldGlowInputs mNativeWorldGlowInputs;
+    U32 mWorldGlowInputFrame = 0;
+    bool mNativeWorldGlowInputsAvailable = false;
+    bool mProfileWorldGlowInputRoute = false;
+    WorldGlowInputRoute mWorldGlowInputRoute;
+
+    struct WorldAlphaInput
+    {
+        sg_list_t groups;
+        U32 viewerFrame = 0;
+        bool requested = false;
+        bool ready = false;
+        bool profiled = false;
+        bool consumed = false;
+        WorldAlphaInputRoute route;
+    };
+    static constexpr std::size_t worldAlphaIndex(WorldAlphaKind kind) noexcept
+    {
+        return static_cast<std::size_t>(kind);
+    }
+    static void resetWorldAlphaInput(WorldAlphaInput& input) noexcept;
+    WorldAlphaGroups getLegacyWorldAlphaGroups(WorldAlphaKind kind) const noexcept;
+    std::array<WorldAlphaInput, 2> mWorldAlphaInputs;
+    std::vector<const LLDrawInfo*> mWorldRiggedAlphaEmittedDraws;
+
+    bool mProfileWorldRedundantFlatMaps = false;
+    bool mWorldRedundantFlatMapsProfileComplete = false;
+    WorldRedundantFlatMapRoute mWorldRedundantFlatMapRoute;
+    std::array<std::vector<const LLDrawInfo*>, WORLD_REDUNDANT_FLAT_PASSES.size()> mEligibleWorldRedundantFlatDraws;
 
 };
 

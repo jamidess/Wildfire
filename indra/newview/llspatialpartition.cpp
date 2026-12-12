@@ -58,9 +58,12 @@
 // <FS:Beq> improved normals debug
 #include "llformat.h"
 #include "llselectmgr.h"
+#include "firedodo_d3d12_gpu_scene_internal.h"
 // </FS:Beq>
+#include <mutex>
 
 extern bool gShiftFrame;
+extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
 
 static U32 sZombieGroups = 0;
 U32 LLSpatialGroup::sNodeCount = 0;
@@ -114,8 +117,17 @@ S32 LLSphereAABB(const LLVector3& center, const LLVector3& size, const LLVector3
     return ret;
 }
 
+extern void firedodoInvalidateRetainedSpatialGroup(const LLSpatialGroup* group) noexcept;
+#if LL_WINDOWS
+extern void firedodoUnregisterSpatialGroupColdVboOwner(const LLSpatialGroup* group) noexcept;
+#endif
+
 LLSpatialGroup::~LLSpatialGroup()
 {
+    firedodoInvalidateRetainedSpatialGroup(this);
+#if LL_WINDOWS
+    firedodoUnregisterSpatialGroupColdVboOwner(this);
+#endif
     /*if (sNoDelete)
     {
         LL_ERRS() << "Illegal deletion of LLSpatialGroup!" << LL_ENDL;
@@ -133,11 +145,19 @@ LLSpatialGroup::~LLSpatialGroup()
 
     sNodeCount--;
 
+    if (mReflectionProbe.notNull())
+    {
+        mReflectionProbe->mGroup = nullptr;
+        mReflectionProbe = nullptr;
+    }
+
     clearDrawMap();
 }
 
 void LLSpatialGroup::clearDrawMap()
 {
+    firedodoInvalidateRetainedSpatialGroup(this);
+    mNativeGroupPassDraws.fill(nullptr);
     mDrawMap.clear();
 }
 
@@ -308,6 +328,7 @@ bool LLSpatialGroup::addObject(LLDrawable *drawablep)
     {
         return false;
     }
+    firedodoInvalidateRetainedSpatialGroup(this);
     {
         drawablep->setGroup(this);
         setState(static_cast<U32>(OBJECT_DIRTY) | static_cast<U32>(GEOM_DIRTY));
@@ -326,23 +347,113 @@ bool LLSpatialGroup::addObject(LLDrawable *drawablep)
     return true;
 }
 
+extern bool firedodoIsVboColdCpuEvicted(const LLVertexBuffer* vb) noexcept;
+
+namespace
+{
+bool firedodoSpatialGroupHasColdEvictedVbo(LLSpatialGroup* group) noexcept
+{
+    if (!group)
+    {
+        return false;
+    }
+    if (group->mVertexBuffer.notNull() && firedodoIsVboColdCpuEvicted(group->mVertexBuffer.get()))
+    {
+        return true;
+    }
+    for (const auto& maskPair : group->mBufferMap)
+    {
+        for (const auto& texPair : maskPair.second)
+        {
+            for (const auto& buf : texPair.second)
+            {
+                if (buf.notNull() && firedodoIsVboColdCpuEvicted(buf.get()))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    for (LLSpatialGroup::element_iter it = group->getDataBegin(); it != group->getDataEnd(); ++it)
+    {
+        LLDrawable* drawablep = static_cast<LLDrawable*>((*it)->getDrawable());
+        if (!drawablep || drawablep->isDead())
+        {
+            continue;
+        }
+        for (S32 fi = 0; fi < drawablep->getNumFaces(); ++fi)
+        {
+            LLFace* facep = drawablep->getFace(fi);
+            if (facep && facep->getVertexBuffer() && firedodoIsVboColdCpuEvicted(facep->getVertexBuffer()))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void firedodoPromoteSpatialGroupToRebuildAll(LLSpatialGroup* group)
+{
+    if (!group)
+    {
+        return;
+    }
+    for (LLSpatialGroup::element_iter it = group->getDataBegin(); it != group->getDataEnd(); ++it)
+    {
+        LLDrawable* drawablep = static_cast<LLDrawable*>((*it)->getDrawable());
+        if (drawablep && !drawablep->isDead())
+        {
+            drawablep->setState(LLDrawable::REBUILD_ALL);
+        }
+    }
+    group->setState(LLSpatialGroup::GEOM_DIRTY);
+}
+}
+
 void LLSpatialGroup::rebuildGeom()
 {
     if (!isDead())
     {
+        if (hasState(LLSpatialGroup::GEOM_DIRTY))
+        {
+            firedodoInvalidateRetainedSpatialGroup(this);
+            if (firedodoSpatialGroupHasColdEvictedVbo(this))
+            {
+                firedodoPromoteSpatialGroupToRebuildAll(this);
+            }
+        }
         getSpatialPartition()->rebuildGeom(this);
 
         if (hasState(LLSpatialGroup::MESH_DIRTY))
         {
-            gPipeline.markMeshDirty(this);
+            firedodoInvalidateRetainedSpatialGroup(this);
+            if (firedodoSpatialGroupHasColdEvictedVbo(this))
+            {
+                firedodoPromoteSpatialGroupToRebuildAll(this);
+                getSpatialPartition()->rebuildGeom(this);
+                clearState(LLSpatialGroup::MESH_DIRTY);
+            }
+            else
+            {
+                gPipeline.markMeshDirty(this);
+            }
         }
     }
 }
 
 void LLSpatialGroup::rebuildMesh()
 {
-    if (!isDead())
+    if (!isDead() && hasState(LLSpatialGroup::MESH_DIRTY))
     {
+        firedodoInvalidateRetainedSpatialGroup(this);
+        if (firedodoSpatialGroupHasColdEvictedVbo(this))
+        {
+            firedodoPromoteSpatialGroupToRebuildAll(this);
+            getSpatialPartition()->rebuildGeom(this);
+            clearState(LLSpatialGroup::MESH_DIRTY);
+            return;
+        }
         getSpatialPartition()->rebuildMesh(this);
     }
 }
@@ -352,6 +463,13 @@ void LLSpatialPartition::rebuildGeom(LLSpatialGroup* group)
     if (group->isDead() || !group->hasState(LLSpatialGroup::GEOM_DIRTY))
     {
         return;
+    }
+
+    const bool hadEvictedGroupVbo =
+        group->mVertexBuffer.notNull() && firedodoIsVboColdCpuEvicted(group->mVertexBuffer.get());
+    if (hadEvictedGroupVbo)
+    {
+        firedodoPromoteSpatialGroupToRebuildAll(group);
     }
 
     if (group->changeLOD())
@@ -375,8 +493,10 @@ void LLSpatialPartition::rebuildGeom(LLSpatialGroup* group)
         {
             group->mBuilt = 1.f;
             if (group->mVertexBuffer.isNull() ||
+                hadEvictedGroupVbo ||
+                firedodoIsVboColdCpuEvicted(group->mVertexBuffer.get()) ||
                 group->mVertexBuffer->getNumVerts() != vertex_count ||
-                group->mVertexBuffer->getNumVerts() != index_count)
+                group->mVertexBuffer->getNumIndices() != index_count)
             {
                 group->mVertexBuffer = new LLVertexBuffer(mVertexDataMask);
                 if (!group->mVertexBuffer->allocateBuffer(vertex_count, index_count))
@@ -425,6 +545,7 @@ bool LLSpatialGroup::removeObject(LLDrawable *drawablep, bool from_octree)
         return false;
     }
 
+    firedodoInvalidateRetainedSpatialGroup(this);
     unbound();
     if (mOctreeNode && !from_octree)
     {
@@ -450,6 +571,7 @@ bool LLSpatialGroup::removeObject(LLDrawable *drawablep, bool from_octree)
 
         if (getElementCount() == 0)
         { //delete draw map on last element removal since a rebuild might never happen
+            mAvatarp = nullptr;
             clearDrawMap();
         }
     }
@@ -458,6 +580,7 @@ bool LLSpatialGroup::removeObject(LLDrawable *drawablep, bool from_octree)
 
 void LLSpatialGroup::shift(const LLVector4a &offset)
 {
+    firedodoInvalidateRetainedSpatialGroup(this);
     LLVector4a t = mOctreeNode->getCenter();
     t.add(offset);
     mOctreeNode->setCenter(t);
@@ -469,7 +592,8 @@ void LLSpatialGroup::shift(const LLVector4a &offset)
     mObjectExtents[0].add(offset);
     mObjectExtents[1].add(offset);
 
-    if (!getSpatialPartition()->mRenderByGroup &&
+    if ((!getSpatialPartition()->mRenderByGroup ||
+         getSpatialPartition()->mPartitionType == LLViewerRegion::PARTITION_GRASS) &&
         getSpatialPartition()->mPartitionType != LLViewerRegion::PARTITION_TREE &&
         getSpatialPartition()->mPartitionType != LLViewerRegion::PARTITION_TERRAIN &&
         getSpatialPartition()->mPartitionType != LLViewerRegion::PARTITION_BRIDGE &&
@@ -634,10 +758,23 @@ void LLSpatialGroup::updateDistance(LLCamera &camera)
 #endif
     if (!isEmpty())
     {
-        mRadius = getSpatialPartition()->mRenderByGroup ? mObjectBounds[1].getLength3().getF32() :
+        LLSpatialPartition* partition = getSpatialPartition();
+        mRadius = partition->mRenderByGroup ? mObjectBounds[1].getLength3().getF32() :
                         (F32) mOctreeNode->getSize().getLength3().getF32();
-        mDistance = getSpatialPartition()->calcDistance(this, camera);
-        mPixelArea = getSpatialPartition()->calcPixelArea(this, camera);
+        mDistance = partition->calcDistance(this, camera);
+        if (partition->mPartitionType == LLViewerRegion::PARTITION_VOLUME &&
+            partition->mRenderByGroup && !partition->isBridge() &&
+            firedodoIsNativeD3D12ZeroGlModeActive())
+        {
+            // The world volume partition uses the same extents and scaled camera
+            // distance for its pixel area. Both lengths were just computed above.
+            const F32 pixelRadius = atanf(mRadius / mDistance) * LLDrawable::sCurPixelAngle;
+            mPixelArea = pixelRadius * pixelRadius * F_PI;
+        }
+        else
+        {
+            mPixelArea = partition->calcPixelArea(this, camera);
+        }
     }
 }
 
@@ -653,18 +790,22 @@ F32 LLSpatialPartition::calcDistance(LLSpatialGroup* group, LLCamera& camera)
 
     F32 dist = 0.f;
 
-    if (group->mDrawMap.find(LLRenderPass::PASS_ALPHA) != group->mDrawMap.end())
+    if (group->getNativeGroupPassDraws(LLSpatialGroup::NativeGroupPass::Alpha) != nullptr)
     {
         LLVector4a v = eye;
 
         dist = eye.getLength3().getF32();
-        eye.normalize3fast();
 
-        if (!group->hasState(LLSpatialGroup::ALPHA_DIRTY))
+        extern bool gCubeSnapshot;
+        extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+        if (!gCubeSnapshot && !group->hasState(LLSpatialGroup::ALPHA_DIRTY) &&
+            (!(firedodoIsNativeD3D12FullCutoverActive() || firedodoIsNativeD3D12ZeroGlModeActive()) ||
+             group->hasState(LLSpatialGroup::GEOM_DIRTY)))
         {
             if (!group->getSpatialPartition()->isBridge())
             {
                 LLVector4a view_angle = eye;
+                view_angle.normalize3fast();
 
                 LLVector4a diff;
                 diff.setSub(view_angle, group->mLastUpdateViewAngle);
@@ -748,7 +889,9 @@ bool LLSpatialGroup::changeLOD()
         return true;
     }
 
-    if (getSpatialPartition()->mSlopRatio > 0.f)
+    LLSpatialPartition* part = getSpatialPartition();
+    bool wouldChangeLod = false;
+    if (part && part->mSlopRatio > 0.f)
     {
         F32 ratio = (mDistance - mLastUpdateDistance)/(llmax(mLastUpdateDistance, mRadius));
 
@@ -764,18 +907,60 @@ bool LLSpatialGroup::changeLOD()
         // was large only due to another error, so this logic did not
         // need to be changed.
 
-        if (fabsf(ratio) >= getSpatialPartition()->mSlopRatio)
+        if (fabsf(ratio) >= part->mSlopRatio)
         {
-            return true;
+            wouldChangeLod = true;
         }
     }
 
-    if (needsUpdate())
+    if (!wouldChangeLod && needsUpdate())
     {
-        return true;
+        wouldChangeLod = true;
     }
 
-    return false;
+    if (!wouldChangeLod)
+    {
+        return false;
+    }
+
+    if (firedodoIsNativeD3D12ZeroGlModeActive() &&
+        firedodo_d3d12_gpu_scene::persistentGpuSceneEnabledMainThread() &&
+        part &&
+        part->mPartitionType == LLViewerRegion::PARTITION_VOLUME &&
+        !part->asBridge())
+    {
+        bool anyOwnedVolume = false;
+        bool allStaticOwned = true;
+        for (element_iter it = getDataBegin(); it != getDataEnd(); ++it)
+        {
+            LLDrawable* drawablep = (*it) ? (LLDrawable*)(*it)->getDrawable() : nullptr;
+            LLViewerObject* vobj = drawablep ? drawablep->getVObj() : nullptr;
+            if (!drawablep || drawablep->isDead() || !vobj || vobj->isDead())
+            {
+                continue;
+            }
+            if (drawablep->isActive() || vobj->isAttachment() || vobj->isAvatar() || vobj->isSelected())
+            {
+                allStaticOwned = false;
+                break;
+            }
+            const std::uint64_t objKey64 = firedodo_d3d12_gpu_scene::makeRegionScopedVolumeKey64(
+                vobj->getRegion(), static_cast<std::uint32_t>(vobj->getLocalID()));
+            if (!firedodo_d3d12_gpu_scene::isVolumeOwnedWithResidentLods(objKey64))
+            {
+                allStaticOwned = false;
+                break;
+            }
+            anyOwnedVolume = true;
+        }
+        if (anyOwnedVolume && allStaticOwned)
+        {
+            mLastUpdateDistance = mDistance;
+            return false;
+        }
+    }
+
+    return true;
 }
 
 void LLSpatialGroup::handleInsertion(const TreeNode* node, LLViewerOctreeEntry* entry)
@@ -817,6 +1002,15 @@ void LLSpatialGroup::handleDestruction(const TreeNode* node)
     mBufferMap.clear();
     sZombieGroups++;
     mOctreeNode = NULL;
+    // Round 11: A ref-counted DEAD zombie LLSpatialGroup held in pipeline queues can
+    // outlive its deleted LLViewerRegion / LLSpatialPartition / LLSpatialBridge.
+    // Clear raw non-owning pointers and unregister cold-VBO ownership now so no later
+    // teardown or callback can dereference freed partition/avatar memory.
+    mSpatialPartition = NULL;
+    mAvatarp = nullptr;
+#if LL_WINDOWS
+    firedodoUnregisterSpatialGroupColdVboOwner(this);
+#endif
 }
 
 void LLSpatialGroup::handleChildAddition(const OctreeNode* parent, OctreeNode* child)
@@ -875,8 +1069,10 @@ void LLSpatialGroup::rebound()
 
 void LLSpatialGroup::destroyGLState(bool keep_occlusion)
 {
+    firedodoInvalidateRetainedSpatialGroup(this);
     // <FS:Ansariel> Reset VB during TP
-    bool is_tree_group = getSpatialPartition()->mPartitionType == LLViewerRegion::PARTITION_TREE;
+    LLSpatialPartition* part = isDead() ? nullptr : getSpatialPartition();
+    bool is_tree_group = (part != nullptr && part->mPartitionType == LLViewerRegion::PARTITION_TREE);
 
     setState(LLSpatialGroup::GEOM_DIRTY | LLSpatialGroup::IMAGE_DIRTY);
 
@@ -1054,7 +1250,8 @@ void LLSpatialPartition::shift(const LLVector4a &offset)
 class LLOctreeCull : public LLViewerOctreeCull
 {
 public:
-    LLOctreeCull(LLCamera* camera) : LLViewerOctreeCull(camera) {}
+    LLOctreeCull(LLCamera* camera, LLCullResult* result = nullptr)
+        : LLViewerOctreeCull(camera), mResult(result) {}
 
     virtual bool earlyFail(LLViewerOctreeGroup* base_group)
     {
@@ -1064,6 +1261,11 @@ public:
         }
 
         LLSpatialGroup* group = (LLSpatialGroup*)base_group;
+        if (LLPipeline::sUseOcclusion == 0)
+        {
+            group->clearOcclusionState(LLSpatialGroup::OCCLUDED);
+            return false;
+        }
         group->checkOcclusion();
 
         if (group->getOctreeNode() &&
@@ -1071,7 +1273,14 @@ public:
             LLPipeline::sUseOcclusion &&            //ignore occlusion if disabled
             group->isOcclusionState(LLSpatialGroup::OCCLUDED))
         {
-            gPipeline.markOccluder(group);
+            if (mResult)
+            {
+                gPipeline.markOccluder(group, *mResult);
+            }
+            else
+            {
+                gPipeline.markOccluder(group);
+            }
             return true;
         }
 
@@ -1109,15 +1318,25 @@ public:
         {
             group->doOcclusion(mCamera);
         }*/
-        gPipeline.markNotCulled(group, *mCamera);
+        if (mResult)
+        {
+            gPipeline.markNotCulled(group, *mCamera, *mResult);
+        }
+        else
+        {
+            gPipeline.markNotCulled(group, *mCamera);
+        }
     }
+
+private:
+    LLCullResult* const mResult;
 };
 
 class LLOctreeCullNoFarClip : public LLOctreeCull
 {
 public:
-    LLOctreeCullNoFarClip(LLCamera* camera)
-        : LLOctreeCull(camera) { }
+    LLOctreeCullNoFarClip(LLCamera* camera, LLCullResult* result = nullptr)
+        : LLOctreeCull(camera, result) { }
 
     virtual S32 frustumCheck(const LLViewerOctreeGroup* group)
     {
@@ -1134,8 +1353,8 @@ public:
 class LLOctreeCullShadow : public LLOctreeCull
 {
 public:
-    LLOctreeCullShadow(LLCamera* camera)
-        : LLOctreeCull(camera) { }
+    LLOctreeCullShadow(LLCamera* camera, LLCullResult* result = nullptr)
+        : LLOctreeCull(camera, result) { }
 
     virtual S32 frustumCheck(const LLViewerOctreeGroup* group)
     {
@@ -1448,7 +1667,17 @@ S32 LLSpatialPartition::cull(LLCamera &camera, std::vector<LLDrawable *>* result
 
 extern bool gCubeSnapshot;
 
-S32 LLSpatialPartition::cull(LLCamera &camera, bool do_occlusion)
+S32 LLSpatialPartition::cull(LLCamera& camera, bool)
+{
+    return cullSpatial(camera, nullptr);
+}
+
+S32 LLSpatialPartition::cull(LLCamera& camera, LLCullResult& result)
+{
+    return cullSpatial(camera, &result);
+}
+
+S32 LLSpatialPartition::cullSpatial(LLCamera& camera, LLCullResult* result)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_SPATIAL;
 #if LL_OCTREE_PARANOIA_CHECK
@@ -1463,17 +1692,17 @@ S32 LLSpatialPartition::cull(LLCamera &camera, bool do_occlusion)
 
     if (LLPipeline::sShadowRender)
     {
-        LLOctreeCullShadow culler(&camera);
+        LLOctreeCullShadow culler(&camera, result);
         culler.traverse(mOctree);
     }
     else if (mInfiniteFarClip || (!LLPipeline::sUseFarClip && !gCubeSnapshot))
     {
-        LLOctreeCullNoFarClip culler(&camera);
+        LLOctreeCullNoFarClip culler(&camera, result);
         culler.traverse(mOctree);
     }
     else
     {
-        LLOctreeCull culler(&camera);
+        LLOctreeCull culler(&camera, result);
         culler.traverse(mOctree);
     }
 
@@ -1681,8 +1910,9 @@ void renderOctree(LLSpatialGroup* group)
         col.setVec(0.1f,0.1f,1,0.1f);
 
         {
+            extern void firedodoSetNativeUiTrackedPolygonWireframe(bool wireframe) noexcept;
             LLGLDepthTest gl_depth(false, false);
-            glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+            firedodoSetNativeUiTrackedPolygonWireframe(true);
 
             gGL.diffuseColor4f(1,0,0,group->mBuilt);
             gGL.flush();
@@ -1779,7 +2009,8 @@ void renderOctree(LLSpatialGroup* group)
                     gGL.popMatrix();
                 }
             }
-            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+            gGL.flush();
+            firedodoSetNativeUiTrackedPolygonWireframe(false);
             gDebugProgram.bind(); // make sure non-rigged variant is bound
             gGL.diffuseColor4f(1,1,1,1);
         }
@@ -2083,7 +2314,7 @@ void renderNormals(LLDrawable *drawablep)
         float draw_length = gSavedSettings.getF32("RenderDebugNormalScale") / scale_len;
 
         std::vector<LLVolumeFace>* faces = nullptr;
-        std::vector<LLFace*>* drawable_faces = nullptr;
+        const LLDrawable::face_list_t* drawable_faces = nullptr;
         if (vol)
         {
             LLVolume* volume = vol->getVolume();
@@ -2218,13 +2449,15 @@ void renderMeshBaseHullWithOutline(LLVOVolume* volume, U32 data_mask, LLColor4& 
     {
         if (!decomp->mBaseHullMesh.empty())
         {
+            extern void firedodoSetNativeUiTrackedPolygonWireframe(bool wireframe) noexcept;
             gGL.diffuseColor4fv(color.mV);
             LLVertexBuffer::drawArrays(LLRender::TRIANGLES, decomp->mBaseHullMesh.mPositions);
 
-            glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+            firedodoSetNativeUiTrackedPolygonWireframe(true);
             gGL.diffuseColor4fv(line_color.mV);
             LLVertexBuffer::drawArrays(LLRender::TRIANGLES, decomp->mBaseHullMesh.mPositions);
-            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+            gGL.flush();
+            firedodoSetNativeUiTrackedPolygonWireframe(false);
         }
         else
         {
@@ -2275,14 +2508,16 @@ void renderMeshBaseHull(LLVOVolume* volume, U32 data_mask, LLColor4& color)
 // <FS:Beq> restore physics shape in edit view display
 void render_hull_with_outline(LLModel::PhysicsMesh& mesh, const LLColor4& color, const LLColor4& line_color)
 {
+    extern void firedodoSetNativeUiTrackedPolygonWireframe(bool wireframe) noexcept;
     gGL.diffuseColor4fv(color.mV);
     LLVertexBuffer::drawArrays(LLRender::TRIANGLES, mesh.mPositions);
-    glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+    firedodoSetNativeUiTrackedPolygonWireframe(true);
     gGL.setLineWidth(3.f); // <FS> Line width OGL core profile fix by Rye Mutt
     gGL.diffuseColor4fv(line_color.mV);
     LLVertexBuffer::drawArrays(LLRender::TRIANGLES, mesh.mPositions);
+    gGL.flush();
     gGL.setLineWidth(1.f); // <FS> Line width OGL core profile fix by Rye Mutt
-    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    firedodoSetNativeUiTrackedPolygonWireframe(false);
 }
 // </FS:Beq>
 
@@ -2593,17 +2828,17 @@ void renderPhysicsShape(LLDrawable* drawable, LLVOVolume* volume, bool wireframe
 
         LLVolume* phys_volume = LLPrimitive::sVolumeManager->refVolume(volume_params, detail);
 
-        if (phys_volume->mHullPoints && phys_volume->mHullIndices)
+        if (phys_volume->mHullPoints && phys_volume->mHullIndices &&
+            phys_volume->mNumHullPoints > 0 && phys_volume->mNumHullIndices > 0)
         {
-
             llassert(LLGLSLShader::sCurBoundShader != 0);
-            LLVertexBuffer::unbind();
-            glVertexPointer(3, GL_FLOAT, 16, phys_volume->mHullPoints);
-
             gGL.diffuseColor4fv(color.mV);
-
-            gGL.syncMatrices();
-            glDrawElements(GL_TRIANGLES, phys_volume->mNumHullIndices, GL_UNSIGNED_SHORT, phys_volume->mHullIndices);
+            LLVertexBuffer::drawElements(
+                LLRender::TRIANGLES,
+                phys_volume->mHullPoints,
+                nullptr,
+                phys_volume->mNumHullIndices,
+                phys_volume->mHullIndices);
         }
         else
         {
@@ -2682,14 +2917,16 @@ void renderPhysicsShapes(LLSpatialGroup* group, bool wireframe)
                             LLVertexBuffer* buff = face->getVertexBuffer();
                             if (buff)
                             {
-                                glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+                                extern void firedodoSetNativeUiTrackedPolygonWireframe(bool wireframe) noexcept;
+                                firedodoSetNativeUiTrackedPolygonWireframe(true);
 
                                 buff->setBuffer();
                                 gGL.diffuseColor4f(0.2f, 0.5f, 0.3f, 0.5f);
                                 buff->draw(LLRender::TRIANGLES, buff->getNumIndices(), 0);
+                                gGL.flush();
 
                                 gGL.diffuseColor4f(0.2f, 1.f, 0.3f, 0.75f);
-                                glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+                                firedodoSetNativeUiTrackedPolygonWireframe(false);
                                 buff->draw(LLRender::TRIANGLES, buff->getNumIndices(), 0);
                             }
                         }
@@ -2780,7 +3017,6 @@ void renderTextureAnim(LLDrawInfo* params)
 void renderBatchSize(LLDrawInfo* params)
 {
     LLGLEnable offset(GL_POLYGON_OFFSET_FILL);
-    glPolygonOffset(-1.f, 1.f);
     LLGLSLShader* old_shader = LLGLSLShader::sCurBoundShaderPtr;
     bool bind = false;
     if (params->mAvatar)
@@ -3085,7 +3321,8 @@ void renderRaycast(LLDrawable* drawablep)
                     dir.setSub(end, start);
 
                     gGL.flush();
-                    glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+                    extern void firedodoSetNativeUiTrackedPolygonWireframe(bool wireframe) noexcept;
+                    firedodoSetNativeUiTrackedPolygonWireframe(true);
 
                     {
                         //render face positions
@@ -3103,8 +3340,9 @@ void renderRaycast(LLDrawable* drawablep)
                         renderOctreeRaycast(start, end, face.getOctree());
                     }
 
+                    gGL.flush();
                     gGL.popMatrix();
-                    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+                    firedodoSetNativeUiTrackedPolygonWireframe(false);
                 }
             }
         }
@@ -3688,20 +3926,21 @@ void LLSpatialPartition::renderDebug()
     if (gPipeline.hasRenderDebugMask(LLPipeline::RENDER_DEBUG_OCCLUSION))
     {
         {
+            extern void firedodoSetNativeUiTrackedPolygonWireframe(bool wireframe) noexcept;
             LLGLEnable cull(GL_CULL_FACE);
 
             LLGLEnable blend(GL_BLEND);
             LLGLDepthTest depth_under(GL_TRUE, GL_FALSE, GL_GREATER);
-            glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+            firedodoSetNativeUiTrackedPolygonWireframe(true);
             gGL.diffuseColor4f(0.5f, 0.0f, 0, 0.25f);
 
             LLGLEnable offset(GL_POLYGON_OFFSET_LINE);
-            glPolygonOffset(-1.f, -1.f);
 
             LLOctreeRenderXRay xray(camera);
             xray.traverse(mOctree);
 
-            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+            gGL.flush();
+            firedodoSetNativeUiTrackedPolygonWireframe(false);
         }
     }
     gDebugProgram.unbind();
@@ -4084,8 +4323,67 @@ LLDrawInfo::LLDrawInfo(U16 start, U16 end, U32 count, U32 offset,
     mVertexBuffer->validateRange(mStart, mEnd, mCount, mOffset);
 }
 
+extern bool firedodoQueryOrCacheDrawInfoWorldSphere(
+    const LLDrawInfo* drawInfo,
+    const F32* rawVboPosBytes,
+    U32 vboPosStrideBytes,
+    F32 outWorldCenter[3],
+    F32* outWorldRadius);
+
+void firedodoUnregisterCullDrawInfoBounds(const LLDrawInfo* info) noexcept
+{
+    (void)info;
+}
+
+void firedodoUpdateCullDrawInfoBounds(
+    const LLDrawInfo* info,
+    const F32* extMin,
+    const F32* extMax,
+    bool expandExisting) noexcept
+{
+    (void)info;
+    (void)extMin;
+    (void)extMax;
+    (void)expandExisting;
+}
+
+bool firedodoShouldCullDistantSubPixelDrawInfo(
+    const LLDrawInfo* info,
+    const F32 camOrigin[3],
+    F32 pixelAngleSq) noexcept
+{
+    if (!info || !camOrigin || pixelAngleSq <= 0.f ||
+        info->mAvatar.notNull() || info->mSkinInfo.notNull())
+    {
+        return false;
+    }
+    F32 worldCenter[3] = {0.f, 0.f, 0.f};
+    F32 worldRadius = 0.f;
+    if (!firedodoQueryOrCacheDrawInfoWorldSphere(info, nullptr, 0u, worldCenter, &worldRadius) ||
+        worldRadius <= 0.f)
+    {
+        return false;
+    }
+    const F32 radiusSq = worldRadius * worldRadius;
+    const F32 dx = worldCenter[0] - camOrigin[0];
+    const F32 dy = worldCenter[1] - camOrigin[1];
+    const F32 dz = worldCenter[2] - camOrigin[2];
+    const F32 distSq = dx * dx + dy * dy + dz * dz;
+    // Sub-pixel (< 1.0px radius) distant batches beyond 32m:
+    return (distSq > 32.0f * 32.0f) &&
+           (distSq > radiusSq * 4.0f) &&
+           (radiusSq * pixelAngleSq < distSq);
+}
+
+extern void firedodoRegisterDrawInfoExtents(
+    const LLDrawInfo* info,
+    const F32* extMin,
+    const F32* extMax,
+    bool expandExisting) noexcept;
+
 LLDrawInfo::~LLDrawInfo()
 {
+    firedodoRegisterDrawInfoExtents(this, nullptr, nullptr, false);
     if (gDebugGL)
     {
         gPipeline.checkReferences(this);
@@ -4169,8 +4467,74 @@ void LLCullResult::pushBack(T& head, U32& count, V* val)
     count++;
 }
 
+void LLCullResult::requestWorldBeaconFaces(U32 viewerFrame) noexcept
+{
+    // Preserve allocation across viewer frames and invalidate any previous view.
+    auto faces = std::move(mWorldBeaconFaces.faces);
+    faces.clear();
+    mWorldBeaconFaces = {};
+    mWorldBeaconFaces.faces = std::move(faces);
+    mWorldBeaconFaces.viewerFrame = viewerFrame;
+}
+
+LLCullResult::WorldBeaconFaces* LLCullResult::getWorldBeaconFaces(U32 viewerFrame) noexcept
+{
+    return viewerFrame != 0 && mWorldBeaconFaces.viewerFrame == viewerFrame ? &mWorldBeaconFaces : nullptr;
+}
+
+void LLCullResult::restoreUnconsumedWorldBeaconFaces(U32 viewerFrame, std::vector<LLFace*>& legacyFaces)
+{
+    if (auto* beacon = getWorldBeaconFaces(viewerFrame); beacon && beacon->ready)
+    {
+        // An auxiliary publication after postSort belongs after the main contribution.
+        beacon->lateLegacyFaces = legacyFaces.size();
+        legacyFaces.insert(legacyFaces.begin(), beacon->faces.begin(), beacon->faces.end());
+        beacon->faces.clear();
+        beacon->ready = false;
+    }
+}
+
 void LLCullResult::clear()
 {
+    mWorldBeaconFaces.viewerFrame = 0;
+    mWorldBeaconFaces.ready = false;
+    mWorldBeaconFaces.faces.clear();
+
+    if (mProfileWorldRedundantFlatMaps)
+    {
+        for (auto& draws : mEligibleWorldRedundantFlatDraws)
+        {
+            draws.clear();
+        }
+    }
+    mProfileWorldRedundantFlatMaps = false;
+    mWorldRedundantFlatMapsProfileComplete = false;
+
+    mNativeWorldOpaqueInputs.clear();
+    mWorldOpaqueInputFrame = 0;
+    mNativeWorldOpaqueInputsAvailable = false;
+    mProfileWorldOpaqueInputRoute = false;
+    mWorldOpaqueInputNativeReads = 0;
+    mWorldOpaqueInputLegacyBegins = 0;
+    mWorldOpaqueInputLegacyEnds = 0;
+
+    finishWorldClassicInput();
+    finishWorldAlphaInput();
+
+    mNativeWorldInvisibleInputs.clear();
+    mWorldInvisibleInputFrame = 0;
+    mNativeWorldInvisibleInputsAvailable = false;
+    mProfileWorldInvisibleInputRoute = false;
+    mWorldInvisibleInputRoute = {};
+
+    for (auto& pass : mNativeWorldGlowInputs)
+    {
+        pass.clear();
+    }
+    mWorldGlowInputFrame = 0;
+    mNativeWorldGlowInputsAvailable = false;
+    mProfileWorldGlowInputRoute = false;
+
     mVisibleGroupsSize = 0;
     mVisibleGroupsEnd = &mVisibleGroups[0];
 
@@ -4218,21 +4582,41 @@ LLCullResult::sg_iterator LLCullResult::endVisibleGroups()
 
 LLCullResult::sg_iterator LLCullResult::beginAlphaGroups()
 {
+    auto& input = mWorldAlphaInputs[worldAlphaIndex(WorldAlphaKind::Unrigged)];
+    if (input.profiled)
+    {
+        ++input.route.legacyBegins;
+    }
     return &mAlphaGroups[0];
 }
 
 LLCullResult::sg_iterator LLCullResult::endAlphaGroups()
 {
+    auto& input = mWorldAlphaInputs[worldAlphaIndex(WorldAlphaKind::Unrigged)];
+    if (input.profiled)
+    {
+        ++input.route.legacyEnds;
+    }
     return mAlphaGroupsEnd;
 }
 
 LLCullResult::sg_iterator LLCullResult::beginRiggedAlphaGroups()
 {
+    auto& input = mWorldAlphaInputs[worldAlphaIndex(WorldAlphaKind::Rigged)];
+    if (input.profiled)
+    {
+        ++input.route.legacyBegins;
+    }
     return &mRiggedAlphaGroups[0];
 }
 
 LLCullResult::sg_iterator LLCullResult::endRiggedAlphaGroups()
 {
+    auto& input = mWorldAlphaInputs[worldAlphaIndex(WorldAlphaKind::Rigged)];
+    if (input.profiled)
+    {
+        ++input.route.legacyEnds;
+    }
     return mRiggedAlphaGroupsEnd;
 }
 
@@ -4278,12 +4662,570 @@ LLCullResult::bridge_iterator LLCullResult::endVisibleBridge()
 
 LLCullResult::drawinfo_iterator LLCullResult::beginRenderMap(U32 type)
 {
+    if (mProfileWorldRedundantFlatMaps)
+    {
+        const auto pass = worldRedundantFlatPassIndex(type);
+        if (pass < WORLD_REDUNDANT_FLAT_PASSES.size())
+        {
+            ++mWorldRedundantFlatMapRoute.passes[pass].legacyBegins;
+        }
+    }
+    if (mHasWorldClassicInputProfile)
+    {
+        const auto classicIndex = worldClassicInputIndexForPass(type);
+        if (classicIndex < mWorldClassicInputs.size() && mWorldClassicInputs[classicIndex].profiled)
+        {
+            ++mWorldClassicInputs[classicIndex].route.legacyBegins;
+        }
+    }
+    if (mProfileWorldOpaqueInputRoute && type == LLRenderPass::PASS_GLTF_PBR)
+    {
+        ++mWorldOpaqueInputLegacyBegins;
+    }
+    if (mProfileWorldInvisibleInputRoute && type == LLRenderPass::PASS_INVISIBLE)
+    {
+        ++mWorldInvisibleInputRoute.legacyBegins;
+    }
+    if (mProfileWorldGlowInputRoute)
+    {
+        const auto pass = worldGlowPassIndex(type);
+        if (pass < WORLD_GLOW_PASSES.size())
+        {
+            ++mWorldGlowInputRoute.passes[pass].legacyBegins;
+        }
+    }
     return &mRenderMap[type][0];
 }
 
 LLCullResult::drawinfo_iterator LLCullResult::endRenderMap(U32 type)
 {
+    if (mProfileWorldRedundantFlatMaps)
+    {
+        const auto pass = worldRedundantFlatPassIndex(type);
+        if (pass < WORLD_REDUNDANT_FLAT_PASSES.size())
+        {
+            ++mWorldRedundantFlatMapRoute.passes[pass].legacyEnds;
+        }
+    }
+    if (mHasWorldClassicInputProfile)
+    {
+        const auto classicIndex = worldClassicInputIndexForPass(type);
+        if (classicIndex < mWorldClassicInputs.size() && mWorldClassicInputs[classicIndex].profiled)
+        {
+            ++mWorldClassicInputs[classicIndex].route.legacyEnds;
+        }
+    }
+    if (mProfileWorldOpaqueInputRoute && type == LLRenderPass::PASS_GLTF_PBR)
+    {
+        ++mWorldOpaqueInputLegacyEnds;
+    }
+    if (mProfileWorldInvisibleInputRoute && type == LLRenderPass::PASS_INVISIBLE)
+    {
+        ++mWorldInvisibleInputRoute.legacyEnds;
+    }
+    if (mProfileWorldGlowInputRoute)
+    {
+        const auto pass = worldGlowPassIndex(type);
+        if (pass < WORLD_GLOW_PASSES.size())
+        {
+            ++mWorldGlowInputRoute.passes[pass].legacyEnds;
+        }
+    }
     return mRenderMapEnd[type];
+}
+
+void LLCullResult::pushNativeWorldOpaqueInput(LLDrawInfo* drawInfo)
+{
+    mNativeWorldOpaqueInputs.push_back(drawInfo);
+}
+
+void LLCullResult::publishNativeWorldOpaqueInputs(U32 viewerFrame) noexcept
+{
+    mWorldOpaqueInputFrame = viewerFrame;
+    mNativeWorldOpaqueInputsAvailable = true;
+}
+
+bool LLCullResult::getNativeWorldOpaqueInputs(U32 viewerFrame, drawinfo_iterator& begin, drawinfo_iterator& end) noexcept
+{
+    if (!mNativeWorldOpaqueInputsAvailable || mWorldOpaqueInputFrame != viewerFrame)
+    {
+        return false;
+    }
+
+    if (mProfileWorldOpaqueInputRoute)
+    {
+        ++mWorldOpaqueInputNativeReads;
+    }
+    begin = mNativeWorldOpaqueInputs.data();
+    end = mNativeWorldOpaqueInputs.empty() ? begin : begin + mNativeWorldOpaqueInputs.size();
+    return true;
+}
+
+void LLCullResult::profileWorldOpaqueInputRoute(U32 viewerFrame) noexcept
+{
+    mWorldOpaqueInputFrame = viewerFrame;
+    mProfileWorldOpaqueInputRoute = true;
+}
+
+bool LLCullResult::getWorldOpaqueInputRoute(U32 viewerFrame, WorldOpaqueInputRoute& route) const noexcept
+{
+    if (!mProfileWorldOpaqueInputRoute || mWorldOpaqueInputFrame != viewerFrame)
+    {
+        return false;
+    }
+
+    route = {
+        mNativeWorldOpaqueInputs.size(), mRenderMapSize[LLRenderPass::PASS_GLTF_PBR],
+        mWorldOpaqueInputNativeReads, mWorldOpaqueInputLegacyBegins, mWorldOpaqueInputLegacyEnds,
+    };
+    return true;
+}
+
+void LLCullResult::requestWorldClassicInput(U32 viewerFrame, WorldClassicInputKind kind) noexcept
+{
+    auto& input = mWorldClassicInputs[worldClassicInputIndex(kind)];
+    if (!input.requested)
+    {
+        input.viewerFrame = viewerFrame;
+        input.requested = true;
+    }
+}
+
+void LLCullResult::finishWorldClassicInput() noexcept
+{
+    mHasWorldClassicInputProfile = false;
+    for (auto& input : mWorldClassicInputs)
+    {
+        input.viewerFrame = 0;
+        input.profileFrame = 0;
+        input.lateAppends = 0;
+        input.requested = false;
+        input.available = false;
+        input.profiled = false;
+        input.route = {};
+        input.emittedDraws.clear();
+        input.draws.clear();
+    }
+}
+
+bool LLCullResult::isWorldClassicInputRequested(U32 viewerFrame, WorldClassicInputKind kind) const noexcept
+{
+    const auto& input = mWorldClassicInputs[worldClassicInputIndex(kind)];
+    return input.requested && input.viewerFrame == viewerFrame;
+}
+
+void LLCullResult::profileWorldClassicInput(U32 viewerFrame, WorldClassicInputKind kind) noexcept
+{
+    auto& input = mWorldClassicInputs[worldClassicInputIndex(kind)];
+    input.route = {};
+    input.emittedDraws.clear();
+    input.profileFrame = viewerFrame;
+    input.profiled = true;
+    mHasWorldClassicInputProfile = true;
+}
+
+void LLCullResult::pushNativeWorldClassicInput(LLDrawInfo* drawInfo, WorldClassicInputKind kind)
+{
+    const auto index = worldClassicInputIndex(kind);
+    auto& input = mWorldClassicInputs[index];
+    llassert(input.requested && mRenderMapSize[WORLD_CLASSIC_INPUT_PASSES[index]] == 0 && !input.available);
+    input.draws.emplace_back(drawInfo);
+}
+
+void LLCullResult::publishNativeWorldClassicInput(U32 viewerFrame, WorldClassicInputKind kind) noexcept
+{
+    const auto index = worldClassicInputIndex(kind);
+    if (isWorldClassicInputRequested(viewerFrame, kind) && mRenderMapSize[WORLD_CLASSIC_INPUT_PASSES[index]] == 0)
+    {
+        mWorldClassicInputs[index].available = true;
+    }
+}
+
+bool LLCullResult::acquireNativeWorldClassicInput(U32 viewerFrame, WorldClassicInputs& inputs,
+                                                WorldClassicInputKind kind) noexcept
+{
+    auto& input = mWorldClassicInputs[worldClassicInputIndex(kind)];
+    if (!input.available || input.viewerFrame != viewerFrame)
+    {
+        return false;
+    }
+    if (auto* profile = getWorldClassicInputProfile(viewerFrame, kind))
+    {
+        ++profile->nativeReads;
+    }
+    inputs = WorldClassicInputs{input.draws};
+    return true;
+}
+
+bool LLCullResult::containsWorldClassicInput(U32 viewerFrame, const LLDrawInfo* draw,
+                                          WorldClassicInputKind kind) const noexcept
+{
+    if (!draw)
+    {
+        return false;
+    }
+    const auto index = worldClassicInputIndex(kind);
+    const auto& input = mWorldClassicInputs[index];
+    if (input.available && input.viewerFrame == viewerFrame)
+    {
+        return std::any_of(input.draws.begin(), input.draws.end(),
+                           [draw](const auto& entry) { return entry.get() == draw; });
+    }
+    const auto pass = WORLD_CLASSIC_INPUT_PASSES[index];
+    const auto begin = mRenderMap[pass].begin();
+    const auto end = begin + mRenderMapSize[pass];
+    return std::find(begin, end, draw) != end;
+}
+
+LLCullResult::WorldClassicInputRoute* LLCullResult::getWorldClassicInputProfile(U32 viewerFrame,
+                                                                           WorldClassicInputKind kind) noexcept
+{
+    auto& input = mWorldClassicInputs[worldClassicInputIndex(kind)];
+    return input.profiled && input.profileFrame == viewerFrame ? &input.route : nullptr;
+}
+
+bool LLCullResult::getWorldClassicInputRoute(U32 viewerFrame, WorldClassicInputRoute& route,
+                                          WorldClassicInputKind kind) const noexcept
+{
+    const auto index = worldClassicInputIndex(kind);
+    const auto& input = mWorldClassicInputs[index];
+    if (!input.profiled || input.profileFrame != viewerFrame)
+    {
+        return false;
+    }
+    route = input.route;
+    route.nativeWrites = input.draws.size() - input.lateAppends;
+    route.legacyWrites = mRenderMapSize[WORLD_CLASSIC_INPUT_PASSES[index]];
+    route.lateAppends = input.lateAppends;
+    return true;
+}
+
+void LLCullResult::recordWorldClassicEmittedDraw(U32 viewerFrame, const LLDrawInfo* draw, U64 digest,
+                                              WorldClassicInputKind kind)
+{
+    auto* profile = getWorldClassicInputProfile(viewerFrame, kind);
+    if (!profile || !draw)
+    {
+        return;
+    }
+    mWorldClassicInputs[worldClassicInputIndex(kind)].emittedDraws.push_back(draw);
+    ++profile->appends;
+    // Hash the stable packet signature in little-endian order.
+    for (std::size_t byte = 0; byte < sizeof(digest); ++byte)
+    {
+        profile->appendDigest = (profile->appendDigest ^ static_cast<U8>(digest)) * 1099511628211ull;
+        digest >>= 8u;
+    }
+}
+
+bool LLCullResult::isWorldClassicEmittedDraw(U32 viewerFrame, const LLDrawInfo* draw,
+                                          WorldClassicInputKind kind) const noexcept
+{
+    const auto& input = mWorldClassicInputs[worldClassicInputIndex(kind)];
+    return draw && input.profiled && input.profileFrame == viewerFrame &&
+        std::find(input.emittedDraws.begin(), input.emittedDraws.end(), draw) != input.emittedDraws.end();
+}
+
+void LLCullResult::pushNativeWorldInvisibleInput(LLDrawInfo* drawInfo)
+{
+    mNativeWorldInvisibleInputs.push_back(drawInfo);
+}
+
+void LLCullResult::publishNativeWorldInvisibleInputs(U32 viewerFrame) noexcept
+{
+    mWorldInvisibleInputFrame = viewerFrame;
+    mNativeWorldInvisibleInputsAvailable = true;
+}
+
+bool LLCullResult::getNativeWorldInvisibleInputs(
+    U32 viewerFrame, drawinfo_iterator& begin, drawinfo_iterator& end) noexcept
+{
+    if (!mNativeWorldInvisibleInputsAvailable || mWorldInvisibleInputFrame != viewerFrame)
+    {
+        return false;
+    }
+    if (mProfileWorldInvisibleInputRoute)
+    {
+        ++mWorldInvisibleInputRoute.nativeReads;
+    }
+    begin = mNativeWorldInvisibleInputs.data();
+    end = mNativeWorldInvisibleInputs.empty() ? begin : begin + mNativeWorldInvisibleInputs.size();
+    return true;
+}
+
+void LLCullResult::profileWorldInvisibleInputRoute(U32 viewerFrame) noexcept
+{
+    mWorldInvisibleInputFrame = viewerFrame;
+    mProfileWorldInvisibleInputRoute = true;
+}
+
+bool LLCullResult::getWorldInvisibleInputRoute(U32 viewerFrame, WorldInvisibleInputRoute& route) const noexcept
+{
+    if (!mProfileWorldInvisibleInputRoute || mWorldInvisibleInputFrame != viewerFrame)
+    {
+        return false;
+    }
+    route = mWorldInvisibleInputRoute;
+    route.nativeWrites = mNativeWorldInvisibleInputs.size();
+    route.legacyWrites = mRenderMapSize[LLRenderPass::PASS_INVISIBLE];
+    return true;
+}
+
+void LLCullResult::pushNativeWorldGlowInput(std::size_t passIndex, LLDrawInfo* drawInfo)
+{
+    mNativeWorldGlowInputs[passIndex].push_back(drawInfo);
+}
+
+void LLCullResult::publishNativeWorldGlowInputs(U32 viewerFrame) noexcept
+{
+    mWorldGlowInputFrame = viewerFrame;
+    mNativeWorldGlowInputsAvailable = true;
+}
+
+const LLCullResult::WorldGlowInputs* LLCullResult::getNativeWorldGlowInputs(U32 viewerFrame) noexcept
+{
+    if (!mNativeWorldGlowInputsAvailable || mWorldGlowInputFrame != viewerFrame)
+    {
+        return nullptr;
+    }
+    if (mProfileWorldGlowInputRoute)
+    {
+        ++mWorldGlowInputRoute.nativeReads;
+    }
+    return &mNativeWorldGlowInputs;
+}
+
+void LLCullResult::profileWorldGlowInputRoute(U32 viewerFrame) noexcept
+{
+    mWorldGlowInputRoute = {};
+    mWorldGlowInputFrame = viewerFrame;
+    mProfileWorldGlowInputRoute = true;
+}
+
+LLCullResult::WorldGlowInputRoute* LLCullResult::getWorldGlowInputProfile(U32 viewerFrame) noexcept
+{
+    return mProfileWorldGlowInputRoute && mWorldGlowInputFrame == viewerFrame ? &mWorldGlowInputRoute : nullptr;
+}
+
+bool LLCullResult::getWorldGlowInputRoute(U32 viewerFrame, WorldGlowInputRoute& route) const noexcept
+{
+    if (!mProfileWorldGlowInputRoute || mWorldGlowInputFrame != viewerFrame)
+    {
+        return false;
+    }
+    route = mWorldGlowInputRoute;
+    for (std::size_t pass = 0; pass < WORLD_GLOW_PASSES.size(); ++pass)
+    {
+        route.passes[pass].nativeWrites = mNativeWorldGlowInputs[pass].size();
+        route.passes[pass].legacyWrites = mRenderMapSize[WORLD_GLOW_PASSES[pass]];
+    }
+    return true;
+}
+
+void LLCullResult::requestWorldAlphaInput(U32 viewerFrame, WorldAlphaKind kind) noexcept
+{
+    if (!isWorldAlphaInputRequested(viewerFrame, kind))
+    {
+        auto& input = mWorldAlphaInputs[worldAlphaIndex(kind)];
+        resetWorldAlphaInput(input);
+        input.viewerFrame = viewerFrame;
+        input.requested = true;
+        if (kind == WorldAlphaKind::Rigged)
+        {
+            mWorldRiggedAlphaEmittedDraws.clear();
+        }
+    }
+}
+
+bool LLCullResult::isWorldAlphaInputRequested(U32 viewerFrame, WorldAlphaKind kind) const noexcept
+{
+    const auto& input = mWorldAlphaInputs[worldAlphaIndex(kind)];
+    return input.requested && input.viewerFrame == viewerFrame;
+}
+
+void LLCullResult::resetWorldAlphaInput(WorldAlphaInput& input) noexcept
+{
+    input.groups.clear();
+    input.viewerFrame = 0;
+    input.requested = false;
+    input.ready = false;
+    input.profiled = false;
+    input.consumed = false;
+}
+
+void LLCullResult::finishWorldAlphaInput() noexcept
+{
+    for (auto& input : mWorldAlphaInputs)
+    {
+        resetWorldAlphaInput(input);
+    }
+    mWorldRiggedAlphaEmittedDraws.clear();
+}
+
+LLCullResult::WorldAlphaGroups LLCullResult::getLegacyWorldAlphaGroups(WorldAlphaKind kind) const noexcept
+{
+    return kind == WorldAlphaKind::Rigged ? WorldAlphaGroups{mRiggedAlphaGroups.data(), mRiggedAlphaGroupsSize} :
+        WorldAlphaGroups{mAlphaGroups.data(), mAlphaGroupsSize};
+}
+
+void LLCullResult::pushNativeWorldAlphaGroup(LLSpatialGroup* group, WorldAlphaKind kind)
+{
+    auto& input = mWorldAlphaInputs[worldAlphaIndex(kind)];
+    llassert(input.requested && !input.ready && getLegacyWorldAlphaGroups(kind).empty());
+    input.groups.push_back(group);
+}
+
+void LLCullResult::publishNativeWorldAlphaGroups(U32 viewerFrame, WorldAlphaKind kind) noexcept
+{
+    if (isWorldAlphaInputRequested(viewerFrame, kind) && getLegacyWorldAlphaGroups(kind).empty())
+    {
+        mWorldAlphaInputs[worldAlphaIndex(kind)].ready = true;
+    }
+}
+
+bool LLCullResult::getNativeWorldAlphaGroups(U32 viewerFrame, WorldAlphaGroups& groups, WorldAlphaKind kind) noexcept
+{
+    auto& input = mWorldAlphaInputs[worldAlphaIndex(kind)];
+    if (!input.ready || input.viewerFrame != viewerFrame)
+    {
+        return false;
+    }
+    if (input.profiled)
+    {
+        ++input.route.nativeReads;
+    }
+    groups = WorldAlphaGroups{input.groups};
+    return true;
+}
+
+LLCullResult::WorldAlphaGroups LLCullResult::peekWorldAlphaGroups(U32 viewerFrame, WorldAlphaKind kind) const noexcept
+{
+    const auto& input = mWorldAlphaInputs[worldAlphaIndex(kind)];
+    return input.ready && input.viewerFrame == viewerFrame ? WorldAlphaGroups{input.groups} :
+        getLegacyWorldAlphaGroups(kind);
+}
+
+bool LLCullResult::referencesAlphaGroup(const LLSpatialGroup* group) const noexcept
+{
+    const auto legacy = getLegacyWorldAlphaGroups(WorldAlphaKind::Unrigged);
+    return std::find(legacy.begin(), legacy.end(), group) != legacy.end() ||
+        std::any_of(mWorldAlphaInputs.begin(), mWorldAlphaInputs.end(), [group](const auto& input) {
+            return std::find(input.groups.begin(), input.groups.end(), group) != input.groups.end();
+        });
+}
+
+void LLCullResult::profileWorldAlphaInputRoute(U32 viewerFrame, WorldAlphaKind kind) noexcept
+{
+    if (isWorldAlphaInputRequested(viewerFrame, kind))
+    {
+        auto& input = mWorldAlphaInputs[worldAlphaIndex(kind)];
+        input.route = {};
+        input.consumed = false;
+        input.profiled = true;
+        if (kind == WorldAlphaKind::Rigged)
+        {
+            mWorldRiggedAlphaEmittedDraws.clear();
+        }
+    }
+}
+
+bool LLCullResult::isWorldAlphaInputProfiled(U32 viewerFrame, WorldAlphaKind kind) const noexcept
+{
+    const auto& input = mWorldAlphaInputs[worldAlphaIndex(kind)];
+    return input.profiled && input.viewerFrame == viewerFrame;
+}
+
+LLCullResult::WorldAlphaInputRoute* LLCullResult::getWorldAlphaInputProfile(U32 viewerFrame, WorldAlphaKind kind) noexcept
+{
+    return isWorldAlphaInputProfiled(viewerFrame, kind) ? &mWorldAlphaInputs[worldAlphaIndex(kind)].route : nullptr;
+}
+
+void LLCullResult::recordWorldAlphaInputConsumption(U32 viewerFrame, std::size_t rawGroups,
+    std::size_t liveGroups, U64 orderedDigest, WorldAlphaKind kind) noexcept
+{
+    if (auto* route = getWorldAlphaInputProfile(viewerFrame, kind))
+    {
+        route->rawGroups = rawGroups;
+        route->liveGroups = liveGroups;
+        route->orderedDigest = orderedDigest;
+        mWorldAlphaInputs[worldAlphaIndex(kind)].consumed = true;
+    }
+}
+
+bool LLCullResult::getWorldAlphaInputRoute(U32 viewerFrame, WorldAlphaInputRoute& route, WorldAlphaKind kind) const noexcept
+{
+    const auto& input = mWorldAlphaInputs[worldAlphaIndex(kind)];
+    if (!isWorldAlphaInputProfiled(viewerFrame, kind) || !input.consumed)
+    {
+        return false;
+    }
+    route = input.route;
+    route.nativeWrites = input.groups.size();
+    route.legacyWrites = getLegacyWorldAlphaGroups(kind).size();
+    return true;
+}
+
+void LLCullResult::recordWorldRiggedAlphaEmittedDraw(U32 viewerFrame, const LLDrawInfo* draw)
+{
+    if (isWorldAlphaInputProfiled(viewerFrame, WorldAlphaKind::Rigged))
+    {
+        mWorldRiggedAlphaEmittedDraws.push_back(draw);
+    }
+}
+
+bool LLCullResult::isWorldRiggedAlphaEmittedDraw(const LLDrawInfo* draw) const noexcept
+{
+    return std::find(mWorldRiggedAlphaEmittedDraws.begin(), mWorldRiggedAlphaEmittedDraws.end(), draw) !=
+        mWorldRiggedAlphaEmittedDraws.end();
+}
+
+void LLCullResult::beginWorldRedundantFlatMapProfile(U32 viewerFrame, bool retired) noexcept
+{
+    mWorldRedundantFlatMapRoute = {};
+    for (auto& draws : mEligibleWorldRedundantFlatDraws)
+    {
+        draws.clear();
+    }
+    mWorldRedundantFlatMapRoute.viewerFrame = viewerFrame;
+    mWorldRedundantFlatMapRoute.retired = retired;
+    mProfileWorldRedundantFlatMaps = true;
+    mWorldRedundantFlatMapsProfileComplete = false;
+}
+
+void LLCullResult::recordEligibleWorldRedundantFlatDraw(std::size_t passIndex, const LLDrawInfo* draw)
+{
+    mEligibleWorldRedundantFlatDraws[passIndex].push_back(draw);
+}
+
+bool LLCullResult::isEligibleWorldRedundantFlatDraw(std::size_t passIndex, const LLDrawInfo* draw) const
+{
+    const auto& accepted = mEligibleWorldRedundantFlatDraws[passIndex];
+    return std::find(accepted.begin(), accepted.end(), draw) != accepted.end();
+}
+
+void LLCullResult::finishWorldRedundantFlatMapProfile(
+    U32 indicesAdded, const WorldRedundantFlatMapRoute::AlphaGroups& alpha,
+    const WorldRedundantFlatMapRoute::AlphaGroups& riggedAlpha) noexcept
+{
+    mWorldRedundantFlatMapRoute.indicesAdded = indicesAdded;
+    mWorldRedundantFlatMapRoute.alpha = alpha;
+    mWorldRedundantFlatMapRoute.riggedAlpha = riggedAlpha;
+    mWorldRedundantFlatMapsProfileComplete = true;
+}
+
+bool LLCullResult::getWorldRedundantFlatMapRoute(U32 viewerFrame, WorldRedundantFlatMapRoute& route) const noexcept
+{
+    if (!mWorldRedundantFlatMapsProfileComplete || mWorldRedundantFlatMapRoute.viewerFrame != viewerFrame)
+    {
+        return false;
+    }
+    route = mWorldRedundantFlatMapRoute;
+    for (std::size_t i = 0; i < WORLD_REDUNDANT_FLAT_PASSES.size(); ++i)
+    {
+        route.passes[i].eligible = static_cast<U32>(mEligibleWorldRedundantFlatDraws[i].size());
+        route.passes[i].legacyWrites = mRenderMapSize[WORLD_REDUNDANT_FLAT_PASSES[i]];
+    }
+    return true;
 }
 
 void LLCullResult::pushVisibleGroup(LLSpatialGroup* group)
@@ -4394,6 +5336,18 @@ void LLCullResult::pushBridge(LLSpatialBridge* bridge)
 
 void LLCullResult::pushDrawInfo(U32 type, LLDrawInfo* draw_info)
 {
+    const auto classicIndex = worldClassicInputIndexForPass(type);
+    if (classicIndex < mWorldClassicInputs.size())
+    {
+        auto& input = mWorldClassicInputs[classicIndex];
+        if (input.available)
+        {
+            // Keep existing postSort injections in the selected pass and its order.
+            input.draws.emplace_back(draw_info);
+            ++input.lateAppends;
+            return;
+        }
+    }
     if (mRenderMapSize[type] < mRenderMapAllocated[type])
     {
         mRenderMap[type][mRenderMapSize[type]] = draw_info;
@@ -4409,6 +5363,29 @@ void LLCullResult::pushDrawInfo(U32 type, LLDrawInfo* draw_info)
 
 void LLCullResult::assertDrawMapsEmpty()
 {
+    if (std::any_of(mWorldAlphaInputs.begin(), mWorldAlphaInputs.end(),
+                    [](const auto& input) { return !input.groups.empty(); }))
+    {
+        LL_ERRS() << "Stale native world alpha groups in LLCullResult" << LL_ENDL;
+    }
+    if (!mNativeWorldOpaqueInputs.empty())
+    {
+        LL_ERRS() << "Stale native world opaque inputs in LLCullResult" << LL_ENDL;
+    }
+    if (std::any_of(mWorldClassicInputs.begin(), mWorldClassicInputs.end(),
+                    [](const auto& input) { return !input.draws.empty(); }))
+    {
+        LL_ERRS() << "Stale native world classic inputs in LLCullResult" << LL_ENDL;
+    }
+    if (!mNativeWorldInvisibleInputs.empty())
+    {
+        LL_ERRS() << "Stale native world invisible inputs in LLCullResult" << LL_ENDL;
+    }
+    if (std::any_of(mNativeWorldGlowInputs.begin(), mNativeWorldGlowInputs.end(),
+                    [](const auto& pass) { return !pass.empty(); }))
+    {
+        LL_ERRS() << "Stale native world glow inputs in LLCullResult" << LL_ENDL;
+    }
     for (U32 i = 0; i < LLRenderPass::NUM_RENDER_TYPES; i++)
     {
         if (mRenderMapSize[i] != 0)

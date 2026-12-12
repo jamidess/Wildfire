@@ -33,6 +33,145 @@
 #include "llselectmgr.h"
 #include "llshadermgr.h"
 #include "pipeline.h"
+#if LL_WINDOWS
+#include "firedodo_d3d12_step2a_cache_internal.h"
+#endif
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <unordered_map>
+
+namespace
+{
+    struct FailedFetchedGltfEntry
+    {
+        std::chrono::steady_clock::time_point time;
+        bool httpForbidden = false;
+    };
+
+    struct FailedFetchedGltfRegistry
+    {
+        std::mutex mutex;
+        std::unordered_map<const LLGLTFMaterial*, FailedFetchedGltfEntry> entries;
+    };
+
+    FailedFetchedGltfRegistry& getFailedFetchedGltfRegistry() noexcept
+    {
+        static FailedFetchedGltfRegistry* const sRegistry = new FailedFetchedGltfRegistry();
+        return *sRegistry;
+    }
+
+    std::atomic<std::size_t> gFailedFetchedGltfCount{0u};
+    std::atomic<std::uint64_t> gFailedFetchedGltfEpoch{1u};
+
+    void recordFailedFetchedGltfMaterial(const LLGLTFMaterial* mat) noexcept
+    {
+        if (!mat)
+        {
+            return;
+        }
+        auto& reg = getFailedFetchedGltfRegistry();
+        std::lock_guard<std::mutex> lock(reg.mutex);
+        reg.entries[mat] = {std::chrono::steady_clock::now()};
+        gFailedFetchedGltfCount.store(reg.entries.size(), std::memory_order_release);
+        gFailedFetchedGltfEpoch.fetch_add(1u, std::memory_order_release);
+    }
+
+    void eraseFailedFetchedGltfMaterial(const LLGLTFMaterial* mat) noexcept
+    {
+        if (!mat || gFailedFetchedGltfCount.load(std::memory_order_acquire) == 0u)
+        {
+            return;
+        }
+        auto& reg = getFailedFetchedGltfRegistry();
+        std::lock_guard<std::mutex> lock(reg.mutex);
+        if (reg.entries.erase(mat) > 0u)
+        {
+            gFailedFetchedGltfCount.store(reg.entries.size(), std::memory_order_release);
+            gFailedFetchedGltfEpoch.fetch_add(1u, std::memory_order_release);
+        }
+    }
+}
+
+bool firedodoIsFailedFetchedGltfMaterial(const LLGLTFMaterial* mat) noexcept
+{
+    if (!mat || gFailedFetchedGltfCount.load(std::memory_order_acquire) == 0u)
+    {
+        return false;
+    }
+    const std::uint64_t curEpoch = gFailedFetchedGltfEpoch.load(std::memory_order_acquire);
+    struct FailedGltfMemoSlot
+    {
+        const LLGLTFMaterial* mat = nullptr;
+        std::uint64_t epoch = 0u;
+        bool failed = false;
+    };
+    static thread_local std::array<FailedGltfMemoSlot, 512u> sMemo{};
+    const std::size_t slotIdx =
+        static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(mat) >> 4u) * 2654435761u) & 511u;
+    FailedGltfMemoSlot& slot = sMemo[slotIdx];
+    if (slot.epoch == curEpoch && slot.mat == mat)
+    {
+        return slot.failed;
+    }
+    bool failed = false;
+    {
+        auto& reg = getFailedFetchedGltfRegistry();
+        std::lock_guard<std::mutex> lock(reg.mutex);
+        failed = (reg.entries.find(mat) != reg.entries.end());
+    }
+    slot.mat = mat;
+    slot.epoch = curEpoch;
+    slot.failed = failed;
+    return failed;
+}
+
+void firedodoNoteFetchedGltfMaterialHttpForbidden(const LLGLTFMaterial* mat) noexcept
+{
+    auto& reg = getFailedFetchedGltfRegistry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    const auto it = reg.entries.find(mat);
+    if (it != reg.entries.end())
+    {
+        it->second.httpForbidden = true;
+    }
+}
+
+bool firedodoGltfMaterialHttpForbidden(const LLGLTFMaterial* mat) noexcept
+{
+    if (!mat || gFailedFetchedGltfCount.load(std::memory_order_acquire) == 0u)
+    {
+        return false;
+    }
+    auto& reg = getFailedFetchedGltfRegistry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    const auto it = reg.entries.find(mat);
+    return it != reg.entries.end() && it->second.httpForbidden;
+}
+
+bool firedodoGetFailedFetchedGltfMaterialElapsedMs(const LLGLTFMaterial* mat, U64& outElapsedMs) noexcept
+{
+    outElapsedMs = 0u;
+    if (!mat || gFailedFetchedGltfCount.load(std::memory_order_acquire) == 0u)
+    {
+        return false;
+    }
+    auto& reg = getFailedFetchedGltfRegistry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    const auto it = reg.entries.find(mat);
+    if (it == reg.entries.end())
+    {
+        return false;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const auto elapsed = (now >= it->second.time)
+        ? std::chrono::duration_cast<std::chrono::milliseconds>(now - it->second.time).count()
+        : 0LL;
+    outElapsedMs = static_cast<U64>(elapsed > 0 ? elapsed : 0);
+    return true;
+}
 
 //static
 LLFetchedGLTFMaterial LLFetchedGLTFMaterial::sDefault;
@@ -46,7 +185,7 @@ LLFetchedGLTFMaterial::LLFetchedGLTFMaterial()
 
 LLFetchedGLTFMaterial::~LLFetchedGLTFMaterial()
 {
-
+    eraseFailedFetchedGltfMaterial(this);
 }
 
 LLFetchedGLTFMaterial& LLFetchedGLTFMaterial::operator=(const LLFetchedGLTFMaterial& rhs)
@@ -58,91 +197,15 @@ LLFetchedGLTFMaterial& LLFetchedGLTFMaterial::operator=(const LLFetchedGLTFMater
     mMetallicRoughnessTexture = rhs.mMetallicRoughnessTexture;
     mEmissiveTexture = rhs.mEmissiveTexture;
 
+    eraseFailedFetchedGltfMaterial(this);
+#if LL_WINDOWS
+    firedodo_step2a_cache::noteGltfMaterialMutation();
+#endif
+
     return *this;
 }
 
-void LLFetchedGLTFMaterial::bind(LLViewerTexture* media_tex)
-{
-    // glTF 2.0 Specification 3.9.4. Alpha Coverage
-    // mAlphaCutoff is only valid for LLGLTFMaterial::ALPHA_MODE_MASK
-    F32 min_alpha = -1.0;
-
-    LLGLSLShader* shader = LLGLSLShader::sCurBoundShaderPtr;
-
-    // override emissive and base color textures with media tex if present
-    LLViewerTexture* baseColorTex = media_tex ? media_tex : mBaseColorTexture;
-    LLViewerTexture* emissiveTex = media_tex ? media_tex : mEmissiveTexture;
-
-    if (!LLPipeline::sShadowRender || (mAlphaMode == LLGLTFMaterial::ALPHA_MODE_MASK))
-    {
-        if (mAlphaMode == LLGLTFMaterial::ALPHA_MODE_MASK)
-        {
-            min_alpha = mAlphaCutoff;
-        }
-        shader->uniform1f(LLShaderMgr::MINIMUM_ALPHA, min_alpha);
-    }
-
-    if (baseColorTex != nullptr)
-    {
-        shader->bindTexture(LLShaderMgr::DIFFUSE_MAP, baseColorTex);
-    }
-    else
-    {
-        shader->bindTexture(LLShaderMgr::DIFFUSE_MAP, LLViewerFetchedTexture::sWhiteImagep);
-    }
-
-    F32 base_color_packed[8];
-    mTextureTransform[GLTF_TEXTURE_INFO_BASE_COLOR].getPacked(base_color_packed);
-    shader->uniform4fv(LLShaderMgr::TEXTURE_BASE_COLOR_TRANSFORM, 2, (F32*)base_color_packed);
-
-    if (!LLPipeline::sShadowRender)
-    {
-        if (mNormalTexture.notNull() && mNormalTexture->getDiscardLevel() <= 4)
-        {
-            shader->bindTexture(LLShaderMgr::BUMP_MAP, mNormalTexture);
-        }
-        else
-        {
-            shader->bindTexture(LLShaderMgr::BUMP_MAP, LLViewerFetchedTexture::sFlatNormalImagep);
-        }
-
-        if (mMetallicRoughnessTexture.notNull())
-        {
-            shader->bindTexture(LLShaderMgr::SPECULAR_MAP, mMetallicRoughnessTexture); // PBR linear packed Occlusion, Roughness, Metal.
-        }
-        else
-        {
-            shader->bindTexture(LLShaderMgr::SPECULAR_MAP, LLViewerFetchedTexture::sWhiteImagep);
-        }
-
-        if (emissiveTex != nullptr)
-        {
-            shader->bindTexture(LLShaderMgr::EMISSIVE_MAP, emissiveTex);  // PBR sRGB Emissive
-        }
-        else
-        {
-            shader->bindTexture(LLShaderMgr::EMISSIVE_MAP, LLViewerFetchedTexture::sWhiteImagep);
-        }
-
-        // NOTE: base color factor is baked into vertex stream
-
-        shader->uniform1f(LLShaderMgr::ROUGHNESS_FACTOR, mRoughnessFactor);
-        shader->uniform1f(LLShaderMgr::METALLIC_FACTOR, mMetallicFactor);
-        shader->uniform3fv(LLShaderMgr::EMISSIVE_COLOR, 1, mEmissiveColor.mV);
-
-        F32 normal_packed[8];
-        mTextureTransform[GLTF_TEXTURE_INFO_NORMAL].getPacked(normal_packed);
-        shader->uniform4fv(LLShaderMgr::TEXTURE_NORMAL_TRANSFORM, 2, (F32*)normal_packed);
-
-        F32 metallic_roughness_packed[8];
-        mTextureTransform[GLTF_TEXTURE_INFO_METALLIC_ROUGHNESS].getPacked(metallic_roughness_packed);
-        shader->uniform4fv(LLShaderMgr::TEXTURE_METALLIC_ROUGHNESS_TRANSFORM, 2, (F32*)metallic_roughness_packed);
-
-        F32 emissive_packed[8];
-        mTextureTransform[GLTF_TEXTURE_INFO_EMISSIVE].getPacked(emissive_packed);
-        shader->uniform4fv(LLShaderMgr::TEXTURE_EMISSIVE_TRANSFORM, 2, (F32*)emissive_packed);
-    }
-}
+#include "firedodo_gltf_material_bind.h"
 
 LLViewerFetchedTexture* fetch_texture(const LLUUID& id)
 {
@@ -150,7 +213,7 @@ LLViewerFetchedTexture* fetch_texture(const LLUUID& id)
     if (id.notNull())
     {
         img = LLViewerTextureManager::getFetchedTexture(id, FTT_DEFAULT, true, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE);
-        img->addTextureStats(64.f * 64.f, true);
+        img->addTextureStats(2048.f * 2048.f, true);
     }
     return img;
 };
@@ -194,6 +257,9 @@ bool LLFetchedGLTFMaterial::replaceLocalTexture(const LLUUID& tracking_id, const
     if (res)
     {
         mTrackingIdToLocalTexture[tracking_id] = new_id;
+#if LL_WINDOWS
+        firedodo_step2a_cache::noteGltfMaterialMutation();
+#endif
     }
     else
     {
@@ -228,12 +294,19 @@ void LLFetchedGLTFMaterial::clearFetchedTextures()
     mNormalTexture = nullptr;
     mMetallicRoughnessTexture = nullptr;
     mEmissiveTexture = nullptr;
+#if LL_WINDOWS
+    firedodo_step2a_cache::noteGltfMaterialMutation();
+#endif
 }
 
 void LLFetchedGLTFMaterial::materialBegin()
 {
     llassert(!mFetching);
     mFetching = true;
+    eraseFailedFetchedGltfMaterial(this);
+#if LL_WINDOWS
+    firedodo_step2a_cache::noteGltfMaterialMutation();
+#endif
 }
 
 void LLFetchedGLTFMaterial::onMaterialComplete(std::function<void()> material_complete)
@@ -254,6 +327,17 @@ void LLFetchedGLTFMaterial::materialComplete(bool success)
     llassert(mFetching);
     mFetching = false;
     mFetchSuccess = success;
+    if (success)
+    {
+        eraseFailedFetchedGltfMaterial(this);
+    }
+    else
+    {
+        recordFailedFetchedGltfMaterial(this);
+    }
+#if LL_WINDOWS
+    firedodo_step2a_cache::noteGltfMaterialMutation();
+#endif
 
     for (std::function<void()> material_complete : materialCompleteCallbacks)
     {

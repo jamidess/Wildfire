@@ -28,6 +28,7 @@
 
 #include "llcubemaparray.h"
 #include "llmemory.h"
+#include "firedodo_native_probe_source_identity.h"
 
 class LLSpatialGroup;
 class LLViewerObject;
@@ -86,10 +87,16 @@ public:
     bool isActive() const;
 
     // perform occlusion query/readback
-    void doOcclusion(const LLVector4a& eye);
+    void doOcclusion(const LLVector4a& eye, bool hero = false);
 
     // return false if this probe isn't currently relevant (for example, disabled due to graphics preferences)
     bool isRelevant() const;
+
+    // A value-only source witness. Effective object/group properties are
+    // observed again before use; the process address and transient row index
+    // never authorize a retained native source or cube publication.
+    firedodo_native::ProbeSourceIdentity firedodoSourceIdentity(U64 manager_epoch);
+    U64 firedodoSourceSerial() const { return mFiredodoSourceIdentity.sourceSerial(); }
 
     // point at which environment map was last generated from (in agent space)
     LLVector4a mOrigin;
@@ -145,5 +152,10 @@ public:
     U32 mOcclusionPendingFrames = 0;
 
     ProbeType mType;
-};
 
+private:
+    friend class LLReflectionMapManager;
+    firedodo_native::ProbeSourceIdentityState mFiredodoSourceIdentity;
+    void firedodoAssignCubeSlot(S32 cube_index) { mFiredodoSourceIdentity.assignSlot(cube_index); }
+    void firedodoReleaseCubeSlot() { mFiredodoSourceIdentity.releaseSlot(); }
+};

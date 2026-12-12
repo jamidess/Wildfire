@@ -40,10 +40,14 @@
 
 #include "lldrawpoolavatar.h"
 #include "lldrawpoolbump.h"
+#include "firedodo_emboss_direction.h"
+#if LL_WINDOWS
+#include "firedodo_display_geometry_profile.h"
+#include "firedodo_final_world_groups.h"
+#endif
 #include "llgl.h"
 #include "llrender.h"
 #include "lllightconstants.h"
-#include "llsky.h"
 #include "llviewercamera.h"
 #include "llviewertexturelist.h"
 #include "llvopartgroup.h"
@@ -59,6 +63,7 @@
 #include "llskinningutil.h"
 // [RLVa:KB] - Checked: RLVa-2.0.0
 #include "rlvhandler.h"
+extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
 // [/RLVa:KB]
 #include "llperfstats.h"
 
@@ -345,8 +350,8 @@ void LLFace::dirtyTexture()
         {
             if (mTexture[ch].notNull() && mTexture[ch]->getComponents() == 4)
             { //dirty texture on an alpha object should be treated as an LoD update
-                LLVOVolume* vobj = drawablep->getVOVolume();
-                if (vobj)
+                LLVOVolume* vobj = drawablep ? drawablep->getVOVolume() : nullptr;
+                if (vobj && !vobj->isDead())
                 {
                     vobj->mLODChanged = true;
 
@@ -423,7 +428,7 @@ void LLFace::setSize(S32 num_vertices, S32 num_indices, bool align)
     {
         mGeomCount    = num_vertices;
         mIndicesCount = num_indices;
-        mVertexBuffer = NULL;
+        assignOwnerVertexBuffer(nullptr);
     }
 
     llassert(verify());
@@ -434,7 +439,7 @@ void LLFace::setGeomIndex(U16 idx)
     if (mGeomIndex != idx)
     {
         mGeomIndex = idx;
-        mVertexBuffer = NULL;
+        assignOwnerVertexBuffer(nullptr);
     }
 }
 
@@ -463,11 +468,100 @@ void LLFace::setIndicesIndex(S32 idx)
     if (mIndicesIndex != idx)
     {
         mIndicesIndex = idx;
-        mVertexBuffer = NULL;
+        assignOwnerVertexBuffer(nullptr);
     }
 }
 
 //============================================================================
+
+namespace
+{
+    template <class T>
+    inline bool bindMappedAttrStriderNoEpochBump(
+        LLVertexBuffer& vbo,
+        LLVertexBuffer::AttributeType type,
+        LLStrider<T>& strider,
+        U32 index,
+        S32 count)
+    {
+        if (vbo.hasDataType(type))
+        {
+            U8* base = vbo.getMappedData();
+            const U32 stride = LLVertexBuffer::sTypeSize[type];
+            if (base != nullptr)
+            {
+                strider = reinterpret_cast<T*>(base + vbo.getOffset(type) + stride * index);
+                strider.setStride(stride);
+                return true;
+            }
+            U8* ptr = vbo.mapVertexBuffer(type, index, count);
+            if (ptr != nullptr)
+            {
+                strider = reinterpret_cast<T*>(ptr);
+                strider.setStride(stride);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    inline bool bindMappedIndexStriderNoEpochBump(
+        LLVertexBuffer& vbo,
+        LLStrider<U16>& strider,
+        U32 index,
+        S32 count)
+    {
+        U8* base = vbo.getMappedIndices();
+        if (base != nullptr && vbo.getIndicesStride() == sizeof(U16))
+        {
+            strider = reinterpret_cast<U16*>(base + sizeof(U16) * index);
+            strider.setStride(0);
+            return true;
+        }
+        return vbo.getIndexStrider(strider, index, count);
+    }
+
+    template <class T>
+    inline bool bindMutatingAttrStriderSingleEpochBump(
+        LLVertexBuffer& vbo,
+        LLVertexBuffer::AttributeType type,
+        LLStrider<T>& strider,
+        U32 index,
+        S32 count,
+        bool& bumpedEpoch)
+    {
+        if (!bumpedEpoch && vbo.hasDataType(type))
+        {
+            U8* ptr = vbo.mapVertexBuffer(type, index, count);
+            if (ptr != nullptr)
+            {
+                bumpedEpoch = true;
+                strider = reinterpret_cast<T*>(ptr);
+                strider.setStride(LLVertexBuffer::sTypeSize[type]);
+                return true;
+            }
+        }
+        return bindMappedAttrStriderNoEpochBump(vbo, type, strider, index, count);
+    }
+
+    inline bool bindMutatingIndexStriderSingleEpochBump(
+        LLVertexBuffer& vbo,
+        LLStrider<U16>& strider,
+        U32 index,
+        S32 count,
+        bool& bumpedEpoch)
+    {
+        if (!bumpedEpoch)
+        {
+            if (vbo.getIndexStrider(strider, index, count))
+            {
+                bumpedEpoch = true;
+                return true;
+            }
+        }
+        return bindMappedIndexStriderNoEpochBump(vbo, strider, index, count);
+    }
+}
 
 U16 LLFace::getGeometryAvatar(
                         LLStrider<LLVector3> &vertices,
@@ -481,11 +575,12 @@ U16 LLFace::getGeometryAvatar(
 {
     if (mVertexBuffer.notNull())
     {
-        mVertexBuffer->getVertexStrider      (vertices, mGeomIndex, mGeomCount);
-        mVertexBuffer->getNormalStrider      (normals, mGeomIndex, mGeomCount);
-        mVertexBuffer->getTexCoord0Strider    (tex_coords, mGeomIndex, mGeomCount);
-        mVertexBuffer->getWeightStrider(vertex_weights, mGeomIndex, mGeomCount);
-        mVertexBuffer->getClothWeightStrider(clothing_weights, mGeomIndex, mGeomCount);
+        bool bumpedEpoch = false;
+        bindMutatingAttrStriderSingleEpochBump(*mVertexBuffer, LLVertexBuffer::TYPE_VERTEX, vertices, mGeomIndex, mGeomCount, bumpedEpoch);
+        bindMutatingAttrStriderSingleEpochBump(*mVertexBuffer, LLVertexBuffer::TYPE_NORMAL, normals, mGeomIndex, mGeomCount, bumpedEpoch);
+        bindMutatingAttrStriderSingleEpochBump(*mVertexBuffer, LLVertexBuffer::TYPE_TEXCOORD0, tex_coords, mGeomIndex, mGeomCount, bumpedEpoch);
+        bindMutatingAttrStriderSingleEpochBump(*mVertexBuffer, LLVertexBuffer::TYPE_WEIGHT, vertex_weights, mGeomIndex, mGeomCount, bumpedEpoch);
+        bindMutatingAttrStriderSingleEpochBump(*mVertexBuffer, LLVertexBuffer::TYPE_CLOTHWEIGHT, clothing_weights, mGeomIndex, mGeomCount, bumpedEpoch);
     }
 
     return mGeomIndex;
@@ -496,17 +591,18 @@ U16 LLFace::getGeometry(LLStrider<LLVector3> &vertices, LLStrider<LLVector3> &no
 {
     if (mVertexBuffer.notNull())
     {
-        mVertexBuffer->getVertexStrider(vertices,   mGeomIndex, mGeomCount);
+        bool bumpedEpoch = false;
+        bindMutatingAttrStriderSingleEpochBump(*mVertexBuffer, LLVertexBuffer::TYPE_VERTEX, vertices, mGeomIndex, mGeomCount, bumpedEpoch);
         if (mVertexBuffer->hasDataType(LLVertexBuffer::TYPE_NORMAL))
         {
-            mVertexBuffer->getNormalStrider(normals,    mGeomIndex, mGeomCount);
+            bindMutatingAttrStriderSingleEpochBump(*mVertexBuffer, LLVertexBuffer::TYPE_NORMAL, normals, mGeomIndex, mGeomCount, bumpedEpoch);
         }
         if (mVertexBuffer->hasDataType(LLVertexBuffer::TYPE_TEXCOORD0))
         {
-            mVertexBuffer->getTexCoord0Strider(tex_coords, mGeomIndex, mGeomCount);
+            bindMutatingAttrStriderSingleEpochBump(*mVertexBuffer, LLVertexBuffer::TYPE_TEXCOORD0, tex_coords, mGeomIndex, mGeomCount, bumpedEpoch);
         }
 
-        mVertexBuffer->getIndexStrider(indicesp, mIndicesIndex, mIndicesCount);
+        bindMutatingIndexStriderSingleEpochBump(*mVertexBuffer, indicesp, mIndicesIndex, mIndicesCount, bumpedEpoch);
     }
 
     return mGeomIndex;
@@ -522,6 +618,18 @@ void LLFace::updateCenterAgent()
     {
         mCenterAgent = mCenterLocal;
     }
+}
+
+LLVertexBuffer* LLFace::getSelectionVertexBuffer() const
+{
+    if (mVertexBuffer.isNull())
+    {
+        return nullptr;
+    }
+    // To display selection markers (white squares with the rounded cross at the center)
+    // on faces with GLTF textures we use a special vertex buffer with other transforms.
+    const LLTextureEntry* te = getTextureEntry();
+    return te && te->getGLTFRenderMaterial() ? mVertexBufferGLTF.get() : mVertexBuffer.get();
 }
 
 void LLFace::renderSelected(LLViewerTexture *imagep, const LLColor4& color)
@@ -568,7 +676,12 @@ void LLFace::renderSelected(LLViewerTexture *imagep, const LLColor4& color)
                 {
                     // called when selecting a face during edit of a mesh object
                     LLGLEnable offset(GL_POLYGON_OFFSET_FILL);
-                    glPolygonOffset(-1.f, -1.f);
+                    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+                    extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+                    if (!firedodoIsNativeD3D12ZeroGlModeActive() && !firedodoIsNativeD3D12UiPassScopeActive())
+                    {
+                        glPolygonOffset(-1.f, -1.f);
+                    }
                     gGL.multMatrix((F32*) volume->getRelativeXform().mMatrix);
                     const LLVolumeFace& vol_face = rigged->getVolumeFace(getTEOffset());
                     // <FS:Ansariel> Use a vbo for the static LLVertexBuffer::drawArray/Element functions; by Drake Arconis/Shyotl Kuhr
@@ -592,18 +705,8 @@ void LLFace::renderSelected(LLViewerTexture *imagep, const LLColor4& color)
         {
             // cheaters sometimes prosper...
             //
-            LLVertexBuffer* vertex_buffer = mVertexBuffer.get();
-            // To display selection markers (white squares with the rounded cross at the center)
-            // on faces with GLTF textures we use a spectal vertex buffer with other transforms
-            if (const LLTextureEntry* te = getTextureEntry())
-            {
-                if (te->getGLTFRenderMaterial())
-                {
-                    vertex_buffer = mVertexBufferGLTF.get();
-                }
-            }
             // Draw the selection marker using the correctly chosen vertex buffer
-            if (vertex_buffer)
+            if (LLVertexBuffer* vertex_buffer = getSelectionVertexBuffer())
             {
                 vertex_buffer->setBuffer();
                 vertex_buffer->draw(LLRender::TRIANGLES, mIndicesCount, mIndicesIndex);
@@ -671,9 +774,27 @@ void LLFace::renderOneWireframe(const LLColor4 &color, F32 fogCfx, bool wirefram
         LLGLDisable depth(wireframe_selection ? 0 : GL_BLEND);
 
         LLGLEnable offset(GL_POLYGON_OFFSET_LINE);
-        glPolygonOffset(3.f, 3.f);
+        extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+        extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+        extern void firedodoSetNativeUiTrackedPolygonWireframe(bool wireframe) noexcept;
+        const bool zeroGlOrUi = firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive();
+#if !LL_WINDOWS
+        if (!zeroGlOrUi)
+        {
+            glPolygonOffset(3.f, 3.f);
+        }
+#endif
         gGL.setLineWidth(5.f); // <FS> Line width OGL core profile fix by Rye Mutt
-        glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+        if (zeroGlOrUi)
+        {
+            firedodoSetNativeUiTrackedPolygonWireframe(true);
+        }
+#if !LL_WINDOWS
+        else
+        {
+            glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+        }
+#endif
         renderFace(mDrawablep, this);
     }
 }
@@ -1226,8 +1347,8 @@ bool LLFace::canRenderAsMask()
         return true;
     }
 
-    if (isState(LLFace::RIGGED))
-    { // never auto alpha-mask rigged faces
+    if (isState(LLFace::RIGGED) || getViewerObject()->isAttachment())
+    { // never auto alpha-mask rigged faces or avatar attachments (hair, jewelry, ribbons)
         return false;
     }
 
@@ -1358,16 +1479,90 @@ bool LLFace::getGeometryVolume(const LLVolume& volume,
     if (!tep)
         return false;
 
+    if (!rebuild_for_gltf && mVertexBuffer.notNull())
+    {
+        extern bool firedodoIsVboColdCpuEvicted(const LLVertexBuffer* vb) noexcept;
+        extern void firedodoPinVboPreventColdCpuEvictionWithReason(const LLVertexBuffer* vb, uint32_t reasonMask) noexcept;
+
+        const bool face_selected = tep->isSelected() || (mVObjp && mVObjp->isSelected());
+        if (face_selected)
+        {
+            firedodoPinVboPreventColdCpuEvictionWithReason(
+                mVertexBuffer.get(), LLVertexBuffer::COLD_PIN_SELECTED);
+        }
+        if (firedodoIsVboColdCpuEvicted(mVertexBuffer.get()))
+        {
+            firedodoPinVboPreventColdCpuEvictionWithReason(
+                mVertexBuffer.get(),
+                face_selected ? LLVertexBuffer::COLD_PIN_SELECTED : LLVertexBuffer::COLD_PIN_MISS_REBUILD);
+            LLSpatialGroup* group = (mDrawablep && !mDrawablep->isDead()) ? mDrawablep->getSpatialGroup() : nullptr;
+            if (group && !group->isDead() && group->getSpatialPartition())
+            {
+                static thread_local const LLSpatialGroup* sColdEvictRebuildGroup = nullptr;
+                if (sColdEvictRebuildGroup != group)
+                {
+                    struct ScopedColdRebuildGuard
+                    {
+                        const LLSpatialGroup* prev = nullptr;
+                        explicit ScopedColdRebuildGuard(const LLSpatialGroup* g) noexcept
+                            : prev(sColdEvictRebuildGroup)
+                        {
+                            sColdEvictRebuildGroup = g;
+                        }
+                        ~ScopedColdRebuildGuard() noexcept
+                        {
+                            sColdEvictRebuildGroup = prev;
+                        }
+                    } guard(group);
+
+                    for (LLSpatialGroup::element_iter it = group->getDataBegin(); it != group->getDataEnd(); ++it)
+                    {
+                        if (!(*it) || !(*it)->hasDrawable())
+                        {
+                            continue;
+                        }
+                        LLDrawable* drawablep = static_cast<LLDrawable*>((*it)->getDrawable());
+                        if (drawablep && !drawablep->isDead())
+                        {
+                            drawablep->setState(LLDrawable::REBUILD_ALL);
+                        }
+                    }
+                    group->setState(LLSpatialGroup::GEOM_DIRTY);
+                    group->getSpatialPartition()->rebuildGeom(group);
+                    group->clearState(LLSpatialGroup::MESH_DIRTY | LLSpatialGroup::NEW_DRAWINFO);
+                    if (mVertexBuffer.notNull() && face_selected)
+                    {
+                        firedodoPinVboPreventColdCpuEvictionWithReason(
+                            mVertexBuffer.get(), LLVertexBuffer::COLD_PIN_SELECTED);
+                    }
+                    return mVertexBuffer.notNull() && !firedodoIsVboColdCpuEvicted(mVertexBuffer.get());
+                }
+            }
+        }
+    }
+
     LLGLTFMaterial* gltf_mat = tep->getGLTFRenderMaterial();
     // To display selection markers (white squares with the rounded cross at the center)
     // on faces with GLTF textures we use a special vertex buffer with other transforms
     if (gltf_mat && !rebuild_for_gltf && tep->isSelected() && mVertexBuffer.notNull())
     {
+        extern bool firedodoIsVboColdCpuEvicted(const LLVertexBuffer* vb) noexcept;
+        extern void firedodoPinVboPreventColdCpuEvictionWithReason(const LLVertexBuffer* vb, uint32_t reasonMask) noexcept;
+
+        firedodoPinVboPreventColdCpuEvictionWithReason(
+            mVertexBuffer.get(), LLVertexBuffer::COLD_PIN_SELECTED);
+        if (firedodoIsVboColdCpuEvicted(mVertexBuffer.get()))
+        {
+            return false;
+        }
+
         // Create a temporary vertex buffer to provide transforms for GLTF textures
         if (mVertexBufferGLTF.isNull())
         {
             mVertexBufferGLTF = new LLVertexBuffer(mVertexBuffer->getTypeMask());
         }
+        firedodoPinVboPreventColdCpuEvictionWithReason(
+            mVertexBufferGLTF.get(), LLVertexBuffer::COLD_PIN_SELECTED);
 
         // Clone the existing vertex buffer into the temporary   one
         // TODO: factor out the need for mVertexBufferGLTF and make selection highlight shader work with the existing vertex buffer
@@ -1476,8 +1671,9 @@ bool LLFace::getGeometryVolume(const LLVolume& volume,
 
             bool shiny_in_alpha = false;
 
-            //store shiny in alpha if we don't have a specular map
-            if  (!mat || mat->getSpecularID().isNull())
+            //store shiny in alpha if we don't have a specular map and aren't legacy alpha-blend
+            if ((!mat || mat->getSpecularID().isNull()) &&
+                (!mat || mat->getDiffuseAlphaMode() != LLMaterial::DIFFUSE_ALPHA_MODE_BLEND))
             {
                 shiny_in_alpha = true;
             }
@@ -1499,10 +1695,11 @@ bool LLFace::getGeometryVolume(const LLVolume& volume,
     }
 
     // INDICES
+    bool bumpedVolumeVboEpoch = false;
     if (full_rebuild)
     {
         LL_PROFILE_ZONE_NAMED_CATEGORY_FACE("getGeometryVolume - indices");
-        mVertexBuffer->getIndexStrider(indicesp, mIndicesIndex, mIndicesCount);
+        bindMutatingIndexStriderSingleEpochBump(*mVertexBuffer, indicesp, mIndicesIndex, mIndicesCount, bumpedVolumeVboEpoch);
 
         volatile __m128i* dst = (__m128i*) indicesp.get();
         __m128i* src = (__m128i*) vf.mIndices;
@@ -1616,6 +1813,24 @@ bool LLFace::getGeometryVolume(const LLVolume& volume,
     const LLMeshSkinInfo* skin = nullptr;
     LLMatrix4a mat_vert;
     LLMatrix4a mat_normal;
+    const bool rebuild_emboss_uv = rebuild_tcoord && !mat && !gltf_mat && bump_code &&
+        mVertexBuffer->hasDataType(LLVertexBuffer::TYPE_TEXCOORD1);
+
+#if LL_WINDOWS
+    using firedodo_display_geometry::ClassicUv1Work;
+    using firedodo_display_geometry::ClassicUv1Rebuild;
+    using firedodo_display_geometry::Clock;
+    using firedodo_display_geometry::currentClassicUv1;
+    using firedodo_display_geometry::recordClassicUv1Interval;
+    ClassicUv1Work* classicUv1Work = nullptr;
+    if (rebuild_emboss_uv && currentClassicUv1 && !mVObjp->isHUDAttachment() &&
+        firedodoCanUseFinalWorldGroups())
+    {
+        const auto rebuild = full_rebuild ? ClassicUv1Rebuild::Full :
+            (rebuild_pos || rebuild_color) ? ClassicUv1Rebuild::Partial : ClassicUv1Rebuild::UvOnly;
+        classicUv1Work = &currentClassicUv1->select(rigged, rebuild);
+    }
+#endif
 
     // prepare mat_vert
     if (rebuild_pos)
@@ -1631,9 +1846,14 @@ bool LLFace::getGeometryVolume(const LLVolume& volume,
         }
     }
 
-    if (rebuild_normal || rebuild_tangent)
+    if (rebuild_normal || rebuild_tangent || rebuild_emboss_uv)
     { //override mat_normal with inverse of skin->mBindShapeMatrix
         LL_PROFILE_ZONE_NAMED_CATEGORY_FACE("getGeometryVolume - norm mat override");
+#if LL_WINDOWS
+        auto* matrixInterval = classicUv1Work && !rebuild_normal && !rebuild_tangent
+            ? &classicUv1Work->exclusiveMatrix : nullptr;
+        const auto matrixStart = matrixInterval ? Clock::now() : Clock::time_point{};
+#endif
         if (rigged)
         {
             if (skin == nullptr)
@@ -1650,6 +1870,9 @@ bool LLFace::getGeometryVolume(const LLVolume& volume,
         {
             mat_normal.loadu(mat_norm_in);
         }
+#if LL_WINDOWS
+        if (matrixInterval) recordClassicUv1Interval(*matrixInterval, matrixStart);
+#endif
     }
 
     {
@@ -1661,10 +1884,14 @@ bool LLFace::getGeometryVolume(const LLVolume& volume,
         {
             LL_PROFILE_ZONE_NAMED_CATEGORY_FACE("getGeometryVolume - tcoord");
 
+#if LL_WINDOWS
+            const auto readyUvStart = classicUv1Work ? Clock::now() : Clock::time_point{};
+#endif
             //bump setup
             LLVector4a binormal_dir( -sin_ang, cos_ang, 0.f );
             LLVector4a bump_s_primary_light_ray(0.f, 0.f, 0.f);
             LLVector4a bump_t_primary_light_ray(0.f, 0.f, 0.f);
+            FiredodoEmbossDirectionProof* emboss_proof = nullptr;
 
             LLQuaternion bump_quat;
             if (mDrawablep->isActive())
@@ -1683,7 +1910,7 @@ bool LLFace::getGeometryVolume(const LLVolume& volume,
                     break;
                     case BE_BRIGHTNESS:
                     case BE_DARKNESS:
-                    if( mTexture[LLRender::DIFFUSE_MAP].notNull() && mTexture[LLRender::DIFFUSE_MAP]->hasGLTexture())
+                    if( mTexture[LLRender::DIFFUSE_MAP].notNull() && (mTexture[LLRender::DIFFUSE_MAP]->hasGLTexture() || mTexture[LLRender::DIFFUSE_MAP]->getDiscardLevel() >= 0))
                     {
                         // Offset by approximately one texel
                         S32 cur_discard = mTexture[LLRender::DIFFUSE_MAP]->getDiscardLevel();
@@ -1706,16 +1933,14 @@ bool LLFace::getGeometryVolume(const LLVolume& volume,
                 F32 s_scale = tep->getScaleS();
                 F32 t_scale = tep->getScaleT();
 
-                // Use the nudged south when coming from above sun angle, such
-                // that emboss mapping always shows up on the upward faces of cubes when
-                // it's noon (since a lot of builders build with the sun forced to noon).
-                LLVector3   sun_ray  = gSky.mVOSkyp->mBumpSunDir;
-                LLVector3   moon_ray = gSky.mVOSkyp->getMoon().getDirection();
-                LLVector3& primary_light_ray = (sun_ray.mV[VZ] > 0) ? sun_ray : moon_ray;
+                const LLVector3 primary_light_ray = firedodoReadEmbossLightDirection(this, emboss_proof);
 
                 bump_s_primary_light_ray.load3((offset_multiple * s_scale * primary_light_ray).mV);
                 bump_t_primary_light_ray.load3((offset_multiple * t_scale * primary_light_ray).mV);
             }
+#if LL_WINDOWS
+            if (classicUv1Work) recordClassicUv1Interval(classicUv1Work->readyUv, readyUvStart);
+#endif
 
             const LLTextureEntry* tep = getTextureEntry();
             U8 texgen = tep ? tep->getTexGen() : LLTextureEntry::TEX_GEN_DEFAULT;
@@ -1775,7 +2000,7 @@ bool LLFace::getGeometryVolume(const LLVolume& volume,
 
             if (!do_bump)
             { //not bump mapped, might be able to do a cheap update
-                mVertexBuffer->getTexCoord0Strider(tex_coords0, mGeomIndex, mGeomCount);
+                bindMutatingAttrStriderSingleEpochBump(*mVertexBuffer, LLVertexBuffer::TYPE_TEXCOORD0, tex_coords0, mGeomIndex, mGeomCount, bumpedVolumeVboEpoch);
 
                 if (texgen != LLTextureEntry::TEX_GEN_PLANAR)
                 {
@@ -1920,13 +2145,13 @@ bool LLFace::getGeometryVolume(const LLVolume& volume,
                     {
                         case 0:
                             xform_channel = XFORM_BLINNPHONG_COLOR;
-                            mVertexBuffer->getTexCoord0Strider(dst, mGeomIndex, mGeomCount);
+                            bindMutatingAttrStriderSingleEpochBump(*mVertexBuffer, LLVertexBuffer::TYPE_TEXCOORD0, dst, mGeomIndex, mGeomCount, bumpedVolumeVboEpoch);
                             break;
                         case 1:
                             xform_channel = XFORM_BLINNPHONG_NORMAL;
                             if (mVertexBuffer->hasDataType(LLVertexBuffer::TYPE_TEXCOORD1))
                             {
-                                mVertexBuffer->getTexCoord1Strider(dst, mGeomIndex, mGeomCount);
+                                bindMutatingAttrStriderSingleEpochBump(*mVertexBuffer, LLVertexBuffer::TYPE_TEXCOORD1, dst, mGeomIndex, mGeomCount, bumpedVolumeVboEpoch);
                                 if (mat && !tex_anim)
                                 {
                                     r  = mat->getNormalRotation();
@@ -1947,7 +2172,7 @@ bool LLFace::getGeometryVolume(const LLVolume& volume,
                             xform_channel = XFORM_BLINNPHONG_SPECULAR;
                             if (mVertexBuffer->hasDataType(LLVertexBuffer::TYPE_TEXCOORD2))
                             {
-                                mVertexBuffer->getTexCoord2Strider(dst, mGeomIndex, mGeomCount);
+                                bindMutatingAttrStriderSingleEpochBump(*mVertexBuffer, LLVertexBuffer::TYPE_TEXCOORD2, dst, mGeomIndex, mGeomCount, bumpedVolumeVboEpoch);
                                 if (mat && !tex_anim)
                                 {
                                     r  = mat->getSpecularRotation();
@@ -2027,10 +2252,14 @@ bool LLFace::getGeometryVolume(const LLVolume& volume,
                     }
                 }
 
-                if ((!mat && !gltf_mat) && do_bump)
+                if (rebuild_emboss_uv)
                 {
                     LL_PROFILE_ZONE_NAMED_CATEGORY_FACE("tgd - do bump");
-                    mVertexBuffer->getTexCoord1Strider(tex_coords1, mGeomIndex, mGeomCount);
+#if LL_WINDOWS
+                    const auto overwriteStart = classicUv1Work && num_vertices > 0 ? Clock::now() : Clock::time_point{};
+#endif
+                    [[maybe_unused]] const bool boundUv1 = bindMutatingAttrStriderSingleEpochBump(
+                        *mVertexBuffer, LLVertexBuffer::TYPE_TEXCOORD1, tex_coords1, mGeomIndex, mGeomCount, bumpedVolumeVboEpoch);
 
                     mVObjp->getVolume()->genTangents(face_index);
 
@@ -2074,7 +2303,27 @@ bool LLFace::getGeometryVolume(const LLVolume& volume,
                         tc += LLVector2( bump_s_primary_light_ray.dot3(tangent).getF32(), bump_t_primary_light_ray.dot3(binormal).getF32() );
 
                         *tex_coords1++ = tc;
+                        if (emboss_proof)
+                        {
+                            const U32 index = emboss_proof->uv1Writes++;
+                            if (index < emboss_proof->uv1.size()) emboss_proof->uv1[index] = tc;
+                            else emboss_proof->overflow = true;
+                        }
                     }
+#if LL_WINDOWS
+                    if (classicUv1Work && num_vertices > 0)
+                    {
+                        if (boundUv1)
+                        {
+                            recordClassicUv1Interval(classicUv1Work->overwrite, overwriteStart);
+                            classicUv1Work->vertices += static_cast<U64>(num_vertices);
+                        }
+                        else
+                        {
+                            ++classicUv1Work->writeBindFailures;
+                        }
+                    }
+#endif
                 }
             }
         }
@@ -2090,7 +2339,7 @@ bool LLFace::getGeometryVolume(const LLVolume& volume,
 
             llassert(num_vertices > 0);
 
-            mVertexBuffer->getVertexStrider(vert, mGeomIndex, mGeomCount);
+            bindMutatingAttrStriderSingleEpochBump(*mVertexBuffer, LLVertexBuffer::TYPE_VERTEX, vert, mGeomIndex, mGeomCount, bumpedVolumeVboEpoch);
 
 
             F32* dst = (F32*) vert.get();
@@ -2153,7 +2402,7 @@ bool LLFace::getGeometryVolume(const LLVolume& volume,
         {
             LL_PROFILE_ZONE_NAMED_CATEGORY_FACE("getGeometryVolume - normal");
 
-            mVertexBuffer->getNormalStrider(norm, mGeomIndex, mGeomCount);
+            bindMutatingAttrStriderSingleEpochBump(*mVertexBuffer, LLVertexBuffer::TYPE_NORMAL, norm, mGeomIndex, mGeomCount, bumpedVolumeVboEpoch);
             F32* normals = (F32*) norm.get();
             LLVector4a* src = vf.mNormals;
             LLVector4a* end = src+num_vertices;
@@ -2181,7 +2430,7 @@ bool LLFace::getGeometryVolume(const LLVolume& volume,
         if (rebuild_tangent)
         {
             LL_PROFILE_ZONE_NAMED_CATEGORY_FACE("getGeometryVolume - tangent");
-            mVertexBuffer->getTangentStrider(tangent, mGeomIndex, mGeomCount);
+            bindMutatingAttrStriderSingleEpochBump(*mVertexBuffer, LLVertexBuffer::TYPE_TANGENT, tangent, mGeomIndex, mGeomCount, bumpedVolumeVboEpoch);
             F32* tangents = (F32*) tangent.get();
 
             mVObjp->getVolume()->genTangents(face_index);
@@ -2219,7 +2468,7 @@ bool LLFace::getGeometryVolume(const LLVolume& volume,
         if (rebuild_weights && vf.mWeights)
         {
             LL_PROFILE_ZONE_NAMED_CATEGORY_FACE("getGeometryVolume - weight");
-            mVertexBuffer->getWeight4Strider(wght, mGeomIndex, mGeomCount);
+            bindMutatingAttrStriderSingleEpochBump(*mVertexBuffer, LLVertexBuffer::TYPE_WEIGHT4, wght, mGeomIndex, mGeomCount, bumpedVolumeVboEpoch);
             // <FS:Ansariel> Vectorized Weight4Strider and ClothWeightStrider by Drake Arconis
             //F32* weights = (F32*) wght.get();
             //LLVector4a::memcpyNonAliased16(weights, (F32*) vf.mWeights, num_vertices*4*sizeof(F32));
@@ -2233,7 +2482,7 @@ bool LLFace::getGeometryVolume(const LLVolume& volume,
         if (rebuild_color && mVertexBuffer->hasDataType(LLVertexBuffer::TYPE_COLOR) )
         {
             LL_PROFILE_ZONE_NAMED_CATEGORY_FACE("getGeometryVolume - color");
-            mVertexBuffer->getColorStrider(colors, mGeomIndex, mGeomCount);
+            bindMutatingAttrStriderSingleEpochBump(*mVertexBuffer, LLVertexBuffer::TYPE_COLOR, colors, mGeomIndex, mGeomCount, bumpedVolumeVboEpoch);
 
             LLVector4a src;
 
@@ -2260,7 +2509,7 @@ bool LLFace::getGeometryVolume(const LLVolume& volume,
         {
             LL_PROFILE_ZONE_NAMED_CATEGORY_FACE("getGeometryVolume - emissive");
             LLStrider<LLColor4U> emissive;
-            mVertexBuffer->getEmissiveStrider(emissive, mGeomIndex, mGeomCount);
+            bindMutatingAttrStriderSingleEpochBump(*mVertexBuffer, LLVertexBuffer::TYPE_EMISSIVE, emissive, mGeomIndex, mGeomCount, bumpedVolumeVboEpoch);
 
             const LLTextureEntry* tep = getTextureEntry();
             U8 glow = 0;
@@ -2406,7 +2655,7 @@ bool LLFace::calcPixelArea(F32& cos_angle_to_view_dir, F32& radius)
     // don't update every frame
     if (gFrameTimeSeconds - mLastPixelAreaUpdate < PIXEL_AREA_UPDATE_PERIOD)
     {
-        return true;
+        return mInFrustum;
     }
 
     LL_PROFILE_ZONE_SCOPED_CATEGORY_FACE;
@@ -2424,48 +2673,62 @@ bool LLFace::calcPixelArea(F32& cos_angle_to_view_dir, F32& radius)
 
         if (avatar && avatar->mDrawable)
         {
-            LLVolume* volume = mVObjp->getVolume();
-            if (volume)
+            if (firedodoIsNativeD3D12ZeroGlModeActive() && !avatar->isSelf())
             {
-                LLVolumeFace& face = volume->getVolumeFace(mTEOffset);
-
-                auto& rigInfo = face.mJointRiggingInfoTab;
-
-                if (rigInfo.needsUpdate())
+                const LLVector4a* avExt = avatar->mDrawable->getSpatialExtents();
+                if (avExt && avExt[0].isFinite3() && avExt[1].isFinite3() &&
+                    avExt[0].lessEqual(avExt[1]).areAllSet(LLVector4Logical::MASK_XYZ))
                 {
-                    LLVOVolume* vo_volume = (LLVOVolume*)mVObjp.get();
-                    const LLMeshSkinInfo* skin = vo_volume->getSkinInfo();
-                    if (skin)
-                    {
-                        LLSkinningUtil::updateRiggingInfo(skin, avatar, face);
-                    }
+                    mRiggedExtents[0] = avExt[0];
+                    mRiggedExtents[1] = avExt[1];
+                    hasRiggedExtents = true;
                 }
-
-                // calculate the world space bounding box of the face by combining the bounding boxes of all the joints
-                LLVector4a& minp = mRiggedExtents[0];
-                LLVector4a& maxp = mRiggedExtents[1];
-                minp = LLVector4a(FLT_MAX, FLT_MAX, FLT_MAX);
-                maxp = LLVector4a(-FLT_MAX, -FLT_MAX, -FLT_MAX);
-
-                for (S32 i = 0; i < rigInfo.size(); i++)
+            }
+            if (!hasRiggedExtents)
+            {
+                LLVolume* volume = mVObjp->getVolume();
+                if (volume)
                 {
-                    auto& jointInfo = rigInfo[i];
-                    if (jointInfo.isRiggedTo())
+                    LLVolumeFace& face = volume->getVolumeFace(mTEOffset);
+
+                    auto& rigInfo = face.mJointRiggingInfoTab;
+
+                    if (rigInfo.needsUpdate())
                     {
-                        LLJoint* joint = avatar->getJoint(i);
-
-                        if (joint)
+                        LLVOVolume* vo_volume = (LLVOVolume*)mVObjp.get();
+                        const LLMeshSkinInfo* skin = vo_volume->getSkinInfo();
+                        if (skin)
                         {
-                            LLMatrix4a worldMat;
-                            worldMat.loadu((F32*)&joint->getWorldMatrix().mMatrix[0][0]);
+                            LLSkinningUtil::updateRiggingInfo(skin, avatar, face);
+                        }
+                    }
 
-                            LLVector4a extents[2];
+                    // calculate the world space bounding box of the face by combining the bounding boxes of all the joints
+                    LLVector4a& minp = mRiggedExtents[0];
+                    LLVector4a& maxp = mRiggedExtents[1];
+                    minp = LLVector4a(FLT_MAX, FLT_MAX, FLT_MAX);
+                    maxp = LLVector4a(-FLT_MAX, -FLT_MAX, -FLT_MAX);
 
-                            matMulBoundBox(worldMat, jointInfo.getRiggedExtents(), extents);
+                    for (S32 i = 0; i < rigInfo.size(); i++)
+                    {
+                        auto& jointInfo = rigInfo[i];
+                        if (jointInfo.isRiggedTo())
+                        {
+                            LLJoint* joint = avatar->getJoint(i);
 
-                            minp.setMin(minp, extents[0]);
-                            maxp.setMax(maxp, extents[1]);
-                            hasRiggedExtents = true;
+                            if (joint)
+                            {
+                                LLMatrix4a worldMat;
+                                worldMat.loadu((F32*)&joint->getWorldMatrix().mMatrix[0][0]);
+
+                                LLVector4a extents[2];
+
+                                matMulBoundBox(worldMat, jointInfo.getRiggedExtents(), extents);
+
+                                minp.setMin(minp, extents[0]);
+                                maxp.setMax(maxp, extents[1]);
+                                hasRiggedExtents = true;
+                            }
                         }
                     }
                 }
@@ -2497,6 +2760,16 @@ bool LLFace::calcPixelArea(F32& cos_angle_to_view_dir, F32& radius)
         center.load3(getPositionAgent().mV);
         size.setSub(mExtents[1], mExtents[0]);
     }
+    const bool is_particle_group =
+        mDrawablep && mVObjp.notNull() &&
+        mVObjp->getPartitionType() == LLViewerRegion::PARTITION_PARTICLE &&
+        mDrawablep->getSpatialGroup() != nullptr;
+    LLVector4a aabb_center = center;
+    if (mDrawablep && mDrawablep->isStatic() && !isState(LLFace::RIGGED) && !is_particle_group)
+    {
+        aabb_center.setAdd(mExtents[1], mExtents[0]);
+        aabb_center.mul(0.5f);
+    }
     size.mul(0.5f);
 
     LLViewerCamera* camera = LLViewerCamera::getInstance();
@@ -2524,12 +2797,32 @@ bool LLFace::calcPixelArea(F32& cos_angle_to_view_dir, F32& radius)
     x_axis.load3(camera->getXAxis().mV);
     cos_angle_to_view_dir = lookAt.dot3(x_axis).getF32();
 
+    // Test frustum visibility for non-HUD faces outside the camera's immediate interior sphere
+    // so offscreen faces behind the camera do not flood onscreen texture fetch priority.
+    const bool is_hud_face = mVObjp.notNull() && mVObjp->isHUDAttachment();
+    if (!is_hud_face && dist >= mBoundingSphereRadius && size_squared > 1e-8f)
+    {
+        const bool has_world_aabb =
+            isState(LLFace::RIGGED) || is_particle_group || (mDrawablep && mDrawablep->isStatic());
+        const bool out_of_frustum = has_world_aabb
+            ? !camera->AABBInFrustumNoFarClip(aabb_center, size)
+            : (mDrawablep && !mDrawablep->isStatic() &&
+               camera->sphereInFrustum(LLVector3(center.getF32ptr()), sqrtf(size_squared)) == 0);
+        if (out_of_frustum)
+        {
+            mImportanceToCamera = 0.f;
+            mInFrustum = false;
+            return false;
+        }
+    }
+
     //if has media, check if the face is out of the view frustum.
     if(hasMedia())
     {
         if(!camera->AABBInFrustum(center, size))
         {
             mImportanceToCamera = 0.f ;
+            mInFrustum = false;
             return false ;
         }
         if(cos_angle_to_view_dir > camera->getCosHalfFov()) //the center is within the view frustum
@@ -2558,6 +2851,7 @@ bool LLFace::calcPixelArea(F32& cos_angle_to_view_dir, F32& radius)
         mImportanceToCamera = LLFace::calcImportanceToCamera(cos_angle_to_view_dir, dist) ;
     }
 
+    mInFrustum = true;
     return true ;
 }
 
@@ -2737,19 +3031,29 @@ const LLMatrix4& LLFace::getRenderMatrix() const
 
 S32 LLFace::getColors(LLStrider<LLColor4U> &colors)
 {
-    if (!mGeomCount)
+    if (!mGeomCount || mVertexBuffer.isNull())
     {
         return -1;
     }
 
     // llassert(mGeomIndex >= 0);
-    mVertexBuffer->getColorStrider(colors, mGeomIndex, mGeomCount);
+    if (!bindMappedAttrStriderNoEpochBump(*mVertexBuffer, LLVertexBuffer::TYPE_COLOR, colors, mGeomIndex, mGeomCount))
+    {
+        return -1;
+    }
     return mGeomIndex;
 }
 
 S32 LLFace::getIndices(LLStrider<U16> &indicesp)
 {
-    mVertexBuffer->getIndexStrider(indicesp, mIndicesIndex, mIndicesCount);
+    if (mVertexBuffer.isNull() || !mIndicesCount)
+    {
+        return -1;
+    }
+    if (!bindMappedIndexStriderNoEpochBump(*mVertexBuffer, indicesp, mIndicesIndex, mIndicesCount))
+    {
+        return -1;
+    }
     llassert(indicesp[0] != indicesp[1]);
     return mIndicesIndex;
 }
@@ -2831,6 +3135,18 @@ void LLFace::setDefaultTexture(U32 nChannel, bool fShowDefault) const
 }
 // [/SL:KB]
 
+void LLFace::assignOwnerVertexBuffer(LLVertexBuffer* buffer)
+{
+    if (mVertexBuffer.get() != buffer)
+    {
+        if (mDrawablep)
+        {
+            mDrawablep->noteOwnerFaceBindingChanged();
+        }
+        mVertexBuffer = buffer;
+    }
+}
+
 void LLFace::setVertexBuffer(LLVertexBuffer* buffer)
 {
     if (buffer)
@@ -2843,7 +3159,7 @@ void LLFace::setVertexBuffer(LLVertexBuffer* buffer)
         LLSculptIDSize::instance().dec(mDrawablep);
     }
 
-    mVertexBuffer = buffer;
+    assignOwnerVertexBuffer(buffer);
     llassert(verify());
 }
 
@@ -2854,7 +3170,7 @@ void LLFace::clearVertexBuffer()
         LLSculptIDSize::instance().dec(mDrawablep);
     }
 
-    mVertexBuffer = NULL;
+    assignOwnerVertexBuffer(nullptr);
 }
 
 S32 LLFace::getRiggedIndex(U32 type) const

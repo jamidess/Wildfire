@@ -484,8 +484,20 @@ void LLVOCacheEntry::updateDebugSettings()
     static const F32 KB_to_MB = 1.f / 1024.f;
     // <FS:Beq> FIRE-32688 Area search and other visibility issues
     // If this machine has limited RAM, then restore the LL defaults.
-    // So long as we have at least 8GB of RAM, then we will use our values.
-    if( LLMemory::getAvailableMemKB() * KB_to_MB < 8096 )
+    // So long as we have at least 8GB of total physical RAM, then we will use our values.
+    U32 total_phys_mem_MB = static_cast<U32>((LLMemory::getMaxMemKB() * KB_to_MB).value());
+#if LL_WINDOWS
+    if (total_phys_mem_MB == 0)
+    {
+        MEMORYSTATUSEX mem_status{};
+        mem_status.dwLength = sizeof(mem_status);
+        if (GlobalMemoryStatusEx(&mem_status))
+        {
+            total_phys_mem_MB = static_cast<U32>(mem_status.ullTotalPhys / (1024ULL * 1024ULL));
+        }
+    }
+#endif
+    if (total_phys_mem_MB > 0 && total_phys_mem_MB < 8096)
     {
         if( (U32)low_mem_bound_MB > 768 )
         {
@@ -496,10 +508,17 @@ void LLVOCacheEntry::updateDebugSettings()
             gSavedSettings.setU32("SceneLoadHighMemoryBound", 2048);
         }
     }
+    else if (total_phys_mem_MB >= 12288 && ((U32)low_mem_bound_MB <= 768 || (U32)high_mem_bound_MB <= 2048))
+    {
+        gSavedSettings.setU32("SceneLoadLowMemoryBound", 4096);
+        gSavedSettings.setU32("SceneLoadHighMemoryBound", 8192);
+    }
     // </FS:Beq>
-    U32 clamped_memory = (U32)llclamp(allocated_mem * KB_to_MB, (F32) low_mem_bound_MB, (F32) high_mem_bound_MB);
-    const F32 adjust_range = (F32)(high_mem_bound_MB - low_mem_bound_MB);
-    const F32 adjust_factor = (high_mem_bound_MB - clamped_memory) / adjust_range; // [0, 1]
+    const F32 low_bound = (F32)low_mem_bound_MB;
+    const F32 high_bound = llmax((F32)high_mem_bound_MB, low_bound + 1.f);
+    U32 clamped_memory = (U32)llclamp(allocated_mem * KB_to_MB, low_bound, high_bound);
+    const F32 adjust_range = high_bound - low_bound;
+    const F32 adjust_factor = (high_bound - clamped_memory) / adjust_range; // [0, 1]
 
     //min radius: all objects within this radius remain loaded in memory
     static LLCachedControl<F32> min_radius(gSavedSettings,"SceneLoadMinRadius");

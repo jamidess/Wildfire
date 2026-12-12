@@ -29,10 +29,14 @@
 #include <iostream>
 #include <map>
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <sstream>
 
 #include "lltexturefetch.h"
 
+#include "firedodo_d3d12_texture_trace.h"
+#include "firedodo_mirror_asset_trace.h"
 #include "lldir.h"
 #include "llhttpconstants.h"
 #include "llimage.h"
@@ -606,6 +610,8 @@ private:
     LLTimer mRegionRetryTimer;
     S32 mRegionRetryAttempt;
     LLUUID mLastRegionId;
+    const char* mMirrorTraceAssetRoute = "explicit";
+    bool mMirrorTraceViewerAssetOverride = false;
 
 
     // Work Data
@@ -915,7 +921,7 @@ LLTextureFetchWorker::LLTextureFetchWorker(LLTextureFetch* fetcher,
       mUrl(url),
       mImagePriority(priority),
       mRequestedPriority(0.f),
-      mDesiredDiscard(-1),
+      mDesiredDiscard(discard),
       mSimRequestedDiscard(-1), // <FS:Ansariel> OpenSim compatibility
       mRequestedDiscard(-1),
       mLoadedDiscard(-1),
@@ -928,7 +934,7 @@ LLTextureFetchWorker::LLTextureFetchWorker(LLTextureFetch* fetcher,
       mCacheWriteHandle(LLTextureCache::nullHandle()),
       mRequestedSize(0),
       mRequestedOffset(0),
-      mDesiredSize(TEXTURE_CACHE_ENTRY_SIZE),
+      mDesiredSize(llmax(size, TEXTURE_CACHE_ENTRY_SIZE)),
       mFileSize(0),
       mSkippedStatesTime(0),
       mCachedSize(0),
@@ -971,11 +977,6 @@ LLTextureFetchWorker::LLTextureFetchWorker(LLTextureFetch* fetcher,
 
     mType = host.isOk() ? LLImageBase::TYPE_AVATAR_BAKE : LLImageBase::TYPE_NORMAL;
 //  LL_INFOS(LOG_TXT) << "Create: " << mID << " mHost:" << host << " Discard=" << discard << LL_ENDL;
-    if (!mFetcher->mDebugPause)
-    {
-        addWork(0);
-    }
-    setDesiredDiscard(discard, size);
 }
 
 LLTextureFetchWorker::~LLTextureFetchWorker()
@@ -1065,23 +1066,13 @@ void LLTextureFetchWorker::setupPacketData()
 }
 // </FS:Ansariel>
 
-// Locks:  Mw (ctor invokes without lock)
+// Locks:  Mw
 void LLTextureFetchWorker::setDesiredDiscard(S32 discard, S32 size)
 {
     bool prioritize = false;
     if (mDesiredDiscard != discard)
     {
-        if (!haveWork())
-        {
-            if (!mFetcher->mDebugPause)
-            {
-                addWork(0);
-            }
-        }
-        else if (mDesiredDiscard < discard)
-        {
-            prioritize = true;
-        }
+        prioritize = (mDesiredDiscard < discard);
         mDesiredDiscard = discard;
         mDesiredSize = size;
     }
@@ -1207,6 +1198,13 @@ bool LLTextureFetchWorker::doWork(S32 param)
     {
         LL_PROFILE_ZONE_NAMED_CATEGORY_TEXTURE("tfwdw - INIT"); //<FS:Beq/> fix incorrect category
 
+        if (mGetStatus.getType() == HTTP_FORBIDDEN)
+        {
+            // A reused worker can finish from the cache before sending any HTTP request.
+            static const LLCore::HttpStatus no_http_result;
+            mGetStatus = no_http_result;
+        }
+
         // <FS> Asset Blacklist
         if (FSAssetBlacklist::getInstance()->isBlacklisted(mID, LLAssetType::AT_TEXTURE))
         {
@@ -1299,6 +1297,10 @@ bool LLTextureFetchWorker::doWork(S32 param)
             {
                 setState(LOAD_FROM_NETWORK);
             }
+            if (mCacheReadHandle != LLTextureCache::nullHandle())
+            {
+                firedodoTraceWorldTextureFetch(mID, "cacheReadStart", mDesiredDiscard, size);
+            }
         }
 
         if (mLoaded)
@@ -1358,6 +1360,12 @@ bool LLTextureFetchWorker::doWork(S32 param)
                 LL_WARNS(LOG_TXT) << mID << ": abort, failed to load local file " << mUrl << LL_ENDL;
                 return true;
             }
+            else if ((mUrl.empty() || mFTType == FTT_SERVER_BAKE) && mFetcher->canLoadFromCache() &&
+                     mCachedSize > 0 && mFileSize > mCachedSize && mCacheReadCount < 2)
+            {
+                setState(LOAD_FROM_TEXTURE_CACHE);
+                return false;
+            }
             // need more data
             else
             {
@@ -1399,6 +1407,7 @@ bool LLTextureFetchWorker::doWork(S32 param)
             if (region)
             {
                 std::string http_url = region->getViewerAssetUrl();
+                const bool useViewerAsset = !http_url.empty();
                 // <FS:Ansariel> [UDP Assets]
                 if (http_url.empty())
                 {
@@ -1412,6 +1421,12 @@ bool LLTextureFetchWorker::doWork(S32 param)
                         LL_WARNS(LOG_TXT) << "Trying to fetch a texture of non-default type by UUID. This probably won't work!" << LL_ENDL;
                     }
                     setUrl(http_url + "/?texture_id=" + mID.asString().c_str());
+                    if (firedodoMirrorAssetTraceEnabled())
+                    {
+                        mMirrorTraceAssetRoute = useViewerAsset ? "ViewerAsset" : "GetTexture";
+                        const char* overrideUrl = std::getenv("VIEWERASSET");
+                        mMirrorTraceViewerAssetOverride = useViewerAsset && overrideUrl && http_url == overrideUrl;
+                    }
                     LL_DEBUGS(LOG_TXT) << "Texture URL: " << mUrl << LL_ENDL;
                     mWriteToCacheState = CAN_WRITE ; //because this texture has a fixed texture id.
                     mCanUseCapability = true;
@@ -1651,8 +1666,10 @@ bool LLTextureFetchWorker::doWork(S32 param)
                            << LL_ENDL;
 
         // Will call callbackHttpGet when curl request completes
-        // Only server bake images use the returned headers currently, for getting retry-after field.
-        LLCore::HttpOptions::ptr_t options = (mFTType == FTT_SERVER_BAKE) ? mFetcher->mHttpOptionsWithHeaders: mFetcher->mHttpOptions;
+        // Server bakes use Retry-After. The mirror trace checks 403 response metadata.
+        const bool wantHeaders = mFTType == FTT_SERVER_BAKE ||
+            (mFTType == FTT_DEFAULT && firedodoMirrorAssetTraceEnabled());
+        LLCore::HttpOptions::ptr_t options = wantHeaders ? mFetcher->mHttpOptionsWithHeaders : mFetcher->mHttpOptions;
         if (disable_range_req)
         {
             // 'Range:' requests may be disabled in which case all HTTP
@@ -1693,6 +1710,7 @@ bool LLTextureFetchWorker::doWork(S32 param)
         mFetcher->addToHTTPQueue(mID);
         recordTextureStart(true);
         setState(WAIT_HTTP_REQ);
+        firedodoTraceWorldTextureFetch(mID, "networkSend", mRequestedDiscard, mRequestedSize);
 
         // fall through
     }
@@ -2016,6 +2034,7 @@ bool LLTextureFetchWorker::doWork(S32 param)
             LL_DEBUGS(LOG_TXT) << mID << " DECODE_IMAGE abort: failed to post for decoding" << LL_ENDL;
             return true;
         }
+        firedodoTraceWorldTextureFetch(mID, "decodeQueued", discard, mFormattedImage->getDataSize());
         // fall though
     }
 
@@ -2182,6 +2201,26 @@ void LLTextureFetchWorker::onCompleted(LLCore::HttpHandle handle, LLCore::HttpRe
     bool success = true;
     bool partial = false;
     LLCore::HttpStatus status(response->getStatus());
+    if (mState == WAIT_HTTP_REQ && !mLoaded && mHttpHandle == handle)
+    {
+        firedodoTraceWorldTextureFetch(mID, "networkComplete", mRequestedDiscard,
+                                      status.isHttpStatus() ? static_cast<S32>(status.getType()) : -1);
+        if (mFTType == FTT_DEFAULT && firedodoMirrorAssetTraceEnabled() &&
+            status.isHttpStatus() && status.getType() == HTTP_FORBIDDEN)
+        {
+            const auto headers = response->getHeaders();
+            const auto* blockedReason = headers ? headers->find("x-mitmproxy-blocked-reason") : nullptr;
+            LL_INFOS("FiredodoMirrorAsset") << "kind=texture assetId=" << mID << " status=403"
+                << " route=" << mMirrorTraceAssetRoute << " regionId=" << mLastRegionId
+                << " scheme=" << firedodoMirrorAssetRequestScheme(mUrl)
+                << " lindenCDN=" << firedodoMirrorAssetUsesLindenCdn(mUrl)
+                << " viewerAssetOverride=" << mMirrorTraceViewerAssetOverride
+                << " viaHeader=" << (headers && headers->find("via"))
+                << " proxyAuthHeader=" << (headers && headers->find("proxy-authenticate"))
+                << " httpsOnlyBlock=" << (blockedReason && *blockedReason == "HTTPS-ONLY")
+                << LL_ENDL;
+        }
+    }
     if (!status && (mFTType == FTT_SERVER_BAKE))
     {
         LL_INFOS(LOG_TXT) << mID << " state " << e_state_name[mState] << LL_ENDL;
@@ -2568,6 +2607,11 @@ void LLTextureFetchWorker::callbackCacheRead(bool success, LLImageFormatted* ima
             mHaveAllData = true;
         }
     }
+    if (!mLoaded)
+    {
+        firedodoTraceWorldTextureFetch(mID, "cacheReadComplete", mDesiredDiscard,
+                                      success ? image->getDataSize() : -1);
+    }
     mLoaded = true;
 }                                                                       // -Mw
 
@@ -2629,6 +2673,7 @@ void LLTextureFetchWorker::callbackDecoded(bool success, const std::string &erro
         removeFromCache();
         mDecodedDiscard = -1; // Redundant, here for clarity and paranoia
     }
+    firedodoTraceWorldTextureFetch(mID, "decodeComplete", mDecodedDiscard, success ? raw->getDataSize() : -1);
     mDecoded = true;
 //  LL_INFOS(LOG_TXT) << mID << " : DECODE COMPLETE " << LL_ENDL;
 }                                                                       // -Mw
@@ -2782,7 +2827,21 @@ LLTextureFetch::~LLTextureFetch()
 S32 LLTextureFetch::createRequest(FTType f_type, const std::string& url, const LLUUID& id, const LLHost& host, F32 priority,
     S32 w, S32 h, S32 c, S32 desired_discard, bool needs_aux, bool can_use_http)
 {
+    return createRequest(f_type, url, id, host, priority, w, h, c, desired_discard, needs_aux, can_use_http,
+                         /*trace_world_acceptance=*/false);
+}
+
+S32 LLTextureFetch::createRequest(FTType f_type, const std::string& url, const LLUUID& id, const LLHost& host, F32 priority,
+    S32 w, S32 h, S32 c, S32 desired_discard, bool needs_aux, bool can_use_http, bool trace_world_acceptance)
+{
     LL_PROFILE_ZONE_SCOPED;
+    const S32 caller_discard = desired_discard;
+    const auto traceAcceptance = [&] {
+        if (trace_world_acceptance && desired_discard >= 0)
+        {
+            firedodoTraceWorldTextureFetch(id, "requestAccepted", llmin(caller_discard, desired_discard), desired_discard);
+        }
+    };
     if (mDebugPause)
     {
         return CREATE_REQUEST_ERROR_DEFAULT;
@@ -2867,6 +2926,8 @@ S32 LLTextureFetch::createRequest(FTType f_type, const std::string& url, const L
         worker->setImagePriority(priority);
         worker->setDesiredDiscard(desired_discard, desired_size);
         worker->setCanUseHTTP(can_use_http);
+        // Keep the acceptance ordered before the worker can observe the updated request.
+        traceAcceptance();
 
         //MAINT-4184 url is always empty.  Do not set with it.
 
@@ -2875,7 +2936,10 @@ S32 LLTextureFetch::createRequest(FTType f_type, const std::string& url, const L
             worker->setState(LLTextureFetchWorker::INIT);
             worker->unlockWorkMutex();                                  // -Mw
 
-            worker->addWork(0);
+            if (!mDebugPause)
+            {
+                worker->addWork(0);
+            }
         }
         else
         {
@@ -2885,6 +2949,8 @@ S32 LLTextureFetch::createRequest(FTType f_type, const std::string& url, const L
     else
     {
         worker = new LLTextureFetchWorker(this, f_type, url, id, host, priority, desired_discard, desired_size);
+        // This worker is private until the request map publishes it.
+        traceAcceptance();
         lockQueue();                                                    // +Mfq
         mRequestMap[id] = worker;
         unlockQueue();                                                  // -Mfq
@@ -2894,6 +2960,11 @@ S32 LLTextureFetch::createRequest(FTType f_type, const std::string& url, const L
         worker->mNeedsAux = needs_aux;
         worker->setCanUseHTTP(can_use_http);
         worker->unlockWorkMutex();                                      // -Mw
+
+        if (!mDebugPause)
+        {
+            worker->addWork(0);
+        }
     }
 
     LL_DEBUGS(LOG_TXT) << "REQUESTED: " << id << " f_type " << fttype_to_string(f_type)
@@ -3040,6 +3111,93 @@ S32 LLTextureFetch::getNumRequests()
 }
 
 // Threads:  T*
+void LLTextureFetch::getRequestIDs(std::vector<LLUUID>& ids, const LLUUID& start_id, U32 max_count)
+{
+    ids.clear();
+    LLMutexLock lock(&mQueueMutex);
+    const std::size_t count = std::min<std::size_t>(max_count, mRequestMap.size());
+    ids.reserve(count);
+    auto iter = mRequestMap.lower_bound(start_id);
+    for (std::size_t copied = 0u; copied < count; ++copied)
+    {
+        if (iter == mRequestMap.end()) iter = mRequestMap.begin();
+        ids.push_back(iter->first);
+        ++iter;
+    }
+}
+
+void LLTextureFetch::logD3D12FetchCensus()
+{
+    if (!LLTextureCache::d3d12FetchCensusEnabled() || !mTextureCache)
+    {
+        return;
+    }
+
+    using Worker = LLTextureFetchWorker;
+    struct StateSample
+    {
+        U32 count = 0;
+        F32 oldestSec = 0.f;
+    };
+    static_assert(std::size(e_state_name) == Worker::DONE + 1);
+    std::array<StateSample, Worker::DONE + 1> states{};
+
+    constexpr U32 sampleLimit = 128;
+    S32 requests = -1;
+    U32 visited = 0;
+    U32 busy = 0;
+    U32 noWork = 0;
+    U32 readCallbackReady = 0;
+    U32 writeCallbackReady = 0;
+    {
+        // Keep the worker in the map while sampling it. Never wait on a work
+        // mutex here, since a fetch worker can itself need the queue mutex.
+        LLMutexTrylock queueLock(&mQueueMutex);
+        if (queueLock.isLocked())
+        {
+            requests = static_cast<S32>(mRequestMap.size());
+            for (auto it = mRequestMap.begin(); it != mRequestMap.end() && visited < sampleLimit; ++it, ++visited)
+            {
+                auto* worker = it->second;
+                LLMutexTrylock workLock(&worker->mWorkMutex);
+                if (!workLock.isLocked())
+                {
+                    ++busy;
+                    continue;
+                }
+
+                const auto state = worker->mState;
+                auto& sample = states[state];
+                ++sample.count;
+                sample.oldestSec = llmax(sample.oldestSec, worker->mStateTimer.getElapsedTimeF32().value());
+                noWork += !worker->haveWork();
+                readCallbackReady += state == Worker::LOAD_FROM_TEXTURE_CACHE && worker->mLoaded;
+                writeCallbackReady += state == Worker::WAIT_ON_WRITE && worker->mWritten;
+            }
+        }
+    }
+
+    std::ostringstream stateSummary;
+    const char* separator = "";
+    for (size_t i = 0; i < states.size(); ++i)
+    {
+        const auto& sample = states[i];
+        if (sample.count != 0)
+        {
+            stateSummary << separator << e_state_name[i] << ':' << sample.count << ':' << sample.oldestSec;
+            separator = ",";
+        }
+    }
+    const auto stateText = stateSummary.str();
+    LL_INFOS("Firedodo") << "D3D12TextureFetchCensus requests=" << requests
+        << " visited=" << visited << " busy=" << busy << " noWork=" << noWork
+        << " cacheQueued=" << mTextureCache->getPending()
+        << " cacheCallbacksQueued=" << mTextureCache->tryGetNumCompleted()
+        << " cacheReadCallbackReady=" << readCallbackReady << " cacheWriteCallbackReady=" << writeCallbackReady
+        << " stateCountOldestSec=" << (stateText.empty() ? "-" : stateText) << LL_ENDL;
+    mTextureCache->logD3D12CacheTiming();
+}
+
 S32 LLTextureFetch::getNumHTTPRequests()
 {
     mNetworkQueueMutex.lock();                                          // +Mfq
@@ -3086,10 +3244,11 @@ LLTextureFetchWorker* LLTextureFetch::getWorker(const LLUUID& id)
 // Threads:  T*
 bool LLTextureFetch::getRequestFinished(const LLUUID& id, S32& discard_level, S32& worker_state,
                                         LLPointer<LLImageRaw>& raw, LLPointer<LLImageRaw>& aux,
-                                        LLCore::HttpStatus& last_http_get_status)
+                                        LLCore::HttpStatus& last_http_get_status, bool& completed_with_result)
 {
     LL_PROFILE_ZONE_SCOPED;
     bool res = false;
+    completed_with_result = false;
     LLTextureFetchWorker* worker = getWorker(id);
     if (worker)
     {
@@ -3118,6 +3277,7 @@ bool LLTextureFetch::getRequestFinished(const LLUUID& id, S32& discard_level, S3
             F32 skipped_states_time;
             worker->lockWorkMutex();                                    // +Mw
             last_http_get_status = worker->mGetStatus;
+            completed_with_result = true;
             discard_level = worker->mDecodedDiscard;
             raw = worker->mRawImage;
             aux = worker->mAuxImage;
@@ -3216,7 +3376,7 @@ size_t LLTextureFetch::getPending()
     {
         LLMutexLock lock(&mQueueMutex);                                 // +Mfq
 
-        res = mRequestQueue.size();
+        res = LLQueuedThread::getPending();
         res += mCommands.size();
     }                                                                   // -Mfq
     unlockData();                                                       // -Ct

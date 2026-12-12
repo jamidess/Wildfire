@@ -33,9 +33,176 @@
 #include "llpluginmessageclasses.h"
 #include "llcontrol.h"
 
+#if LL_WINDOWS
+#include "firedodo_cef_frame_publication.h"
+#include <chrono>
+#include <new>
+#include <stdexcept>
+#endif
+
 extern LLControlGroup gSavedSettings;
 #if LL_DARWIN
 extern bool gHiDPISupport;
+#endif
+
+#if LL_WINDOWS
+namespace firedodo_cef_frame_publication
+{
+class ViewerConsumer
+{
+public:
+    void update(LLPluginProcessParent& plugin, U32 width, U32 height)
+    {
+        if (mEpoch != 0u && (width != mWidth || height != mHeight)) cancel();
+        if (!plugin.isRunning() || plugin.isBlocked()) return;
+        if (!mMap.empty() && mEpoch == 0u)
+        {
+            if (plugin.getSharedMemorySize(mMap) != 0u)
+            {
+                if (!mRemovalSent)
+                {
+                    plugin.removeSharedMemory(mMap);
+                    mRemovalSent = true;
+                }
+                return;
+            }
+            mMap.clear();
+            mRemovalSent = false;
+        }
+        if (!mMap.empty() || width == 0u || height == 0u || width > kMaxDimension || height > kMaxDimension ||
+            mLastEpoch == (std::numeric_limits<U32>::max)() ||
+            std::chrono::steady_clock::now() < mNextBind ||
+            plugin.getMessageClassVersion("native_world_frame") != "1.0") return;
+
+        mNextBind = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        mMap = plugin.addSharedMemory(static_cast<std::size_t>(width) * height * 8u);
+        if (mMap.empty()) return;
+        mEpoch = ++mLastEpoch;
+        mWidth = width;
+        mHeight = height;
+        LLPluginMessage bind(LLPLUGIN_MESSAGE_CLASS_MEDIA, "native_world_frame_bind");
+        bind.setValue("name", mMap);
+        bind.setValueS32("width", static_cast<S32>(width));
+        bind.setValueS32("height", static_cast<S32>(height));
+        bind.setValueU32("epoch", mEpoch);
+        plugin.sendMessage(bind);
+    }
+
+    void cancel()
+    {
+        mEpoch = 0u;
+        mAccepted = false;
+        mRevision = 0u;
+        mPending.reset();
+    }
+
+    bool receive(const LLPluginMessage& message, const std::string& name)
+    {
+        if (name == "native_world_frame_ready")
+        {
+            const auto ticket = decode(message, name);
+            if (mAccepted && ticket && ticket->epoch == mEpoch && ticket->revision > mRevision && !mPending)
+                mPending = ticket;
+            return true;
+        }
+        if (name != "native_world_frame_bound" && name != "native_world_frame_invalidated") return false;
+        if (mEpoch == 0u || strictU32(message, "epoch") != mEpoch) return true;
+        if (name == "native_world_frame_bound" && message.getValueLLSD("accepted").isBoolean() &&
+            message.getValueBoolean("accepted"))
+            mAccepted = true;
+        else
+            cancel();
+        return true;
+    }
+
+    U32 epoch() const { return mAccepted ? mEpoch : 0u; }
+
+    std::optional<LLPluginClassMedia::NativeWorldFrame> take(LLPluginProcessParent& plugin)
+    {
+        if (!mAccepted || !mPending || !plugin.isRunning() || plugin.isBlocked()) return {};
+        auto* bytes = static_cast<U8*>(plugin.getSharedMemoryAddress(mMap));
+        const auto size = plugin.getSharedMemorySize(mMap);
+        const auto mapping = bytes ? Mapping::attach({bytes, size}, mWidth, mHeight, mEpoch) : std::nullopt;
+        if (!mapping)
+        {
+            cancel();
+            return {};
+        }
+        const Ticket ticket = *mPending;
+        const auto source = mapping->plane(ticket.plane);
+        LLPluginClassMedia::NativeWorldFrame frame{ticket.epoch, ticket.revision, mWidth, mHeight, {}};
+        try
+        {
+            frame.bgra.assign(source.begin(), source.end());
+            const std::string acknowledgement = encode("native_world_frame_consumed", ticket).generate();
+            LLPluginMessage checked;
+            if (acknowledgement.empty() || acknowledgement.find('\0') != std::string::npos ||
+                checked.parse(acknowledgement) < 0 ||
+                decode(checked, "native_world_frame_consumed") != ticket ||
+                !plugin.queueMessageRaw(acknowledgement))
+            {
+                return {};
+            }
+        }
+        catch (const std::bad_alloc&)
+        {
+            return {};
+        }
+        catch (const std::length_error&)
+        {
+            return {};
+        }
+        // The complete ACK is now owned by the pipe. Commit before pumping so
+        // a newly received ready message cannot race an uncommitted ticket.
+        mPending.reset();
+        mRevision = ticket.revision;
+        try
+        {
+            plugin.pumpQueuedMessages();
+        }
+        catch (const std::bad_alloc&)
+        {
+            // Queue acceptance is final; a later pump retries its owned bytes.
+        }
+        return frame;
+    }
+
+private:
+    std::string mMap;
+    std::chrono::steady_clock::time_point mNextBind{};
+    std::optional<Ticket> mPending;
+    U32 mLastEpoch = 0u, mEpoch = 0u, mRevision = 0u;
+    U32 mWidth = 0u, mHeight = 0u;
+    bool mAccepted = false, mRemovalSent = false;
+};
+}
+
+void LLPluginClassMedia::prepareNativeWorldFrameSeed()
+{
+    if (!firedodo_cef_frame_publication::enabled()) return;
+    sendMessage(LLPluginMessage(LLPLUGIN_MESSAGE_CLASS_MEDIA, "native_world_frame_prepare"));
+}
+
+void LLPluginClassMedia::updateNativeWorldFrameBinding(bool requested)
+{
+    if (!mPlugin) return;
+    const U32 width = requested && textureValid() ? static_cast<U32>(getWidth()) : 0u;
+    const U32 height = width ? static_cast<U32>(getHeight()) : 0u;
+    if (!mNativeWorldFrame && width && height &&
+        mPlugin->getMessageClassVersion("native_world_frame") == "1.0")
+        mNativeWorldFrame = std::make_unique<firedodo_cef_frame_publication::ViewerConsumer>();
+    if (mNativeWorldFrame) mNativeWorldFrame->update(*mPlugin, width, height);
+}
+
+U32 LLPluginClassMedia::nativeWorldFrameEpoch() const
+{
+    return mNativeWorldFrame ? mNativeWorldFrame->epoch() : 0u;
+}
+
+std::optional<LLPluginClassMedia::NativeWorldFrame> LLPluginClassMedia::takeNativeWorldFrame()
+{
+    return mNativeWorldFrame && mPlugin ? mNativeWorldFrame->take(*mPlugin) : std::nullopt;
+}
 #endif
 
 static int LOW_PRIORITY_TEXTURE_SIZE_DEFAULT = 256;
@@ -90,6 +257,9 @@ bool LLPluginClassMedia::init(const std::string &launcher_filename, const std::s
 
 void LLPluginClassMedia::reset()
 {
+#if LL_WINDOWS
+    mNativeWorldFrame.reset();
+#endif
     if(mPlugin)
     {
         mPlugin->requestShutdown();
@@ -778,6 +948,9 @@ void LLPluginClassMedia::setCookie(std::string uri, std::string name, std::strin
 
 void LLPluginClassMedia::loadURI(const std::string &uri)
 {
+#if LL_WINDOWS
+    if (mNativeWorldFrame) mNativeWorldFrame->cancel();
+#endif
     LLPluginMessage message(LLPLUGIN_MESSAGE_CLASS_MEDIA, "load_uri");
 
     message.setValue("uri", uri);
@@ -1035,6 +1208,10 @@ void LLPluginClassMedia::receivePluginMessage(const LLPluginMessage &message)
     if(message_class == LLPLUGIN_MESSAGE_CLASS_MEDIA)
     {
         std::string message_name = message.getName();
+
+#if LL_WINDOWS
+        if (mNativeWorldFrame && mNativeWorldFrame->receive(message, message_name)) return;
+#endif
 
         // <FS:ND> Enable gstreamer plugin to report title/artist of current stream
         if( message_name == "ndMediadata_change" )

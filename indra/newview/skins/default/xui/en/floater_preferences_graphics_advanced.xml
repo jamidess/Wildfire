@@ -392,7 +392,7 @@
     left="30"
     top_delta="16"
     name="use HiDPI"
-    tool_tip="Enable OpenGL for High-Resolution Drawing."
+    tool_tip="Enable high-DPI display scaling (macOS only)."
     width="315" />
     <text
       type="string"
@@ -428,6 +428,12 @@
           label="SMAA"
           name="SMAA"
           value="2" />
+        <!-- <FS:Firedodo> -->
+        <combo_box.item
+          label="NVIDIA DLSS"
+          name="DLSS"
+          value="3" />
+        <!-- </FS:Firedodo> -->
     </combo_box>
   <text
     type="string"

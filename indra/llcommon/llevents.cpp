@@ -39,6 +39,7 @@
 #include <set>
 #include <sstream>
 #include <algorithm>
+#include <chrono>
 // std headers
 #include <typeinfo>
 #include <cmath>
@@ -567,7 +568,30 @@ LLBoundListener LLEventPump::listen_impl(const std::string& name, const LLEventL
     }
     // Now that newNode has a value that places it appropriately in mSignal,
     // connect it.
-    LLBoundListener bound = mSignal->connect(nodePosition, listener);
+    LLBoundListener bound;
+    if (getName() == "mainloop" && listener.tracked_objects().empty())
+    {
+        const std::string listenerLabel = name.empty() ? std::string("anonymous") : name;
+        LLEventListener timedListener = [listener, listenerLabel](const LLSD& event) -> bool
+        {
+            const auto tStart = std::chrono::steady_clock::now();
+            const bool handled = listener(event);
+            const double elapsedMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tStart).count();
+            if (elapsedMs >= 250.0)
+            {
+                LL_WARNS("Firedodo")
+                    << "[D3D12MainLoopListenerSlow] pump=mainloop listener=" << listenerLabel
+                    << " ms=" << elapsedMs << LL_ENDL;
+            }
+            return handled;
+        };
+        bound = mSignal->connect(nodePosition, timedListener);
+    }
+    else
+    {
+        bound = mSignal->connect(nodePosition, listener);
+    }
 
     if (!name.empty())
     {   // note that we are not tracking anonymous listeners here either.

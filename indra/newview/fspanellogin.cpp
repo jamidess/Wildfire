@@ -304,10 +304,8 @@ FSPanelLogin::FSPanelLogin(const LLRect &rect,
     getChild<LLPanel>("login")->setDefaultBtn(findChild<LLButton>("connect_btn"));
     getChild<LLPanel>("start_location_panel")->setDefaultBtn(findChild<LLButton>("connect_btn"));
 
-    std::string channel = LLVersionInfo::getInstance()->getChannel();
-    std::string version = llformat("%s (%d)",
-                                   LLVersionInfo::getInstance()->getShortVersion().c_str(),
-                                   LLVersionInfo::getInstance()->getBuild());
+    getChild<LLTextBox>("firedodo_identity")->setText(
+        LLVersionInfo::instance().getChannelAndVersion());
 
     LLTextBox* forgot_password_text = getChild<LLTextBox>("forgot_password_text");
     forgot_password_text->setClickedCallback(onClickForgotPassword, NULL);
@@ -469,6 +467,69 @@ void FSPanelLogin::giveFocus()
     }
 }
 
+namespace
+{
+bool shouldUseWildfireLocalLogin(
+    const LLURI& login_page,
+    const std::string& force_login_url)
+{
+    return force_login_url.empty() &&
+           (login_page.asString().empty() ||
+            login_page.scheme() == "wildfire" ||
+            login_page.authority().find("phoenixviewer.com") != std::string::npos);
+}
+
+std::string resolveWildfireLocalLoginUrl(
+    const LLURI& login_page,
+    const std::string& force_login_url,
+    const LLSD& params)
+{
+    if (!shouldUseWildfireLocalLogin(login_page, force_login_url))
+    {
+        return std::string();
+    }
+
+    const std::string direct_html = gDirUtilp->add(
+        gDirUtilp->getSkinBaseDir(),
+        gDirUtilp->add("default", gDirUtilp->add("html", gDirUtilp->add("common", gDirUtilp->add("wildfire_login", "index.html")))));
+    std::string local_html = gDirUtilp->fileExists(direct_html) ? direct_html : std::string();
+    if (local_html.empty())
+    {
+        const std::string rel_path = gDirUtilp->add("common", gDirUtilp->add("wildfire_login", "index.html"));
+        local_html = gDirUtilp->findSkinnedFilename("html", rel_path);
+    }
+    if (local_html.empty())
+    {
+        return std::string();
+    }
+
+    std::string escaped_path;
+    escaped_path.reserve(local_html.size() + 16);
+    for (char c : local_html)
+    {
+        if (c == '\\')
+            escaped_path += '/';
+        else if (c == ' ')
+            escaped_path += "%20";
+        else if (c == '#')
+            escaped_path += "%23";
+        else
+            escaped_path += c;
+    }
+
+    const std::string prefix = (!escaped_path.empty() && escaped_path[0] == '/') ? "file://" : "file:///";
+    std::string target_url = prefix + escaped_path;
+    if (params.isMap() && params.size() > 0)
+    {
+        target_url +=
+            "?channel=" + LLURI::escape(params["channel"].asString()) +
+            "&version=" + LLURI::escape(params["version"].asString()) +
+            "&grid=" + LLURI::escape(params["grid"].asString());
+    }
+    return target_url;
+}
+} // anonymous namespace
+
 // static
 void FSPanelLogin::showLoginWidgets()
 {
@@ -478,10 +539,40 @@ void FSPanelLogin::showLoginWidgets()
         // It seems to be part of the defunct? reg-in-client project.
         sInstance->getChildView("login_widgets")->setVisible( true);
         LLMediaCtrl* web_browser = sInstance->getChild<LLMediaCtrl>("login_html");
+        LLView* hero_bg = sInstance->findChildView("wildfire_login_hero_bg");
 
         // *TODO: Append all the usual login parameters, like first_login=Y etc.
         std::string splash_screen_url = LLGridManager::getInstance()->getLoginPage();
-        web_browser->navigateTo( splash_screen_url, HTTP_CONTENT_TEXT_HTML );
+        const LLURI splash_uri(splash_screen_url);
+        if (hero_bg && shouldUseWildfireLocalLogin(splash_uri, std::string()))
+        {
+            hero_bg->setVisible(true);
+            if (web_browser)
+            {
+                web_browser->setVisible(false);
+            }
+        }
+        else
+        {
+            if (hero_bg)
+            {
+                hero_bg->setVisible(false);
+            }
+            if (web_browser)
+            {
+                web_browser->setVisible(true);
+                LLSD fallback_params;
+                fallback_params["channel"] = LLVersionInfo::getInstance()->getChannel();
+                fallback_params["version"] = LLVersionInfo::getInstance()->getVersion();
+                fallback_params["grid"] = LLGridManager::getInstance()->getGridId();
+                const std::string local_url = resolveWildfireLocalLoginUrl(splash_uri, std::string(), fallback_params);
+                if (!local_url.empty())
+                {
+                    splash_screen_url = local_url;
+                }
+                web_browser->navigateTo( splash_screen_url, HTTP_CONTENT_TEXT_HTML );
+            }
+        }
         LLUICtrl* username_combo = sInstance->getChild<LLUICtrl>("username_combo");
         username_combo->setFocus(true);
     }
@@ -909,9 +1000,7 @@ void FSPanelLogin::loadLoginPage()
     }
 
     // Channel and Version
-    params["version"] = llformat("%s (%d)",
-                                 LLVersionInfo::getInstance()->getShortVersion().c_str(),
-                                 LLVersionInfo::getInstance()->getBuild());
+    params["version"] = LLVersionInfo::getInstance()->getVersion();
     params["channel"] = LLVersionInfo::getInstance()->getChannel();
 
     // Grid
@@ -952,17 +1041,44 @@ void FSPanelLogin::loadLoginPage()
 		params[m.second] = gSavedSettings.getBOOL(m.first) ? "1" : "0";
 	}
 
-    // Make an LLURI with this augmented info
-    std::string url = login_page.scheme().empty()? login_page.authority() : login_page.scheme() + "://" + login_page.authority();
-    LLURI login_uri(LLURI::buildHTTP(url,
-                                     login_page.path(),
-                                     params));
-
+    // Wildfire native hero image: display full-bleed artwork directly without spawning a
+    // browser news page when using Wildfire default / Second Life login.
     LLMediaCtrl* web_browser = sInstance->getChild<LLMediaCtrl>("login_html");
-    if (web_browser->getCurrentNavUrl() != login_uri.asString())
+    LLView* hero_bg = sInstance->findChildView("wildfire_login_hero_bg");
+    if (hero_bg && shouldUseWildfireLocalLogin(login_page, force_login_url))
     {
-        LL_DEBUGS("AppInit") << "loading:    " << login_uri << LL_ENDL;
-        web_browser->navigateTo( login_uri.asString(), HTTP_CONTENT_TEXT_HTML );
+        hero_bg->setVisible(true);
+        if (web_browser)
+        {
+            web_browser->setVisible(false);
+        }
+        return;
+    }
+
+    if (hero_bg)
+    {
+        hero_bg->setVisible(false);
+    }
+
+    // Make an LLURI with this augmented info (external OpenSim grid or ForceLoginURL)
+    std::string target_url = resolveWildfireLocalLoginUrl(login_page, force_login_url, params);
+    if (target_url.empty())
+    {
+        std::string url = login_page.scheme().empty()? login_page.authority() : login_page.scheme() + "://" + login_page.authority();
+        LLURI login_uri(LLURI::buildHTTP(url,
+                                         login_page.path(),
+                                         params));
+        target_url = login_uri.asString();
+    }
+
+    if (web_browser)
+    {
+        web_browser->setVisible(true);
+        if (web_browser->getCurrentNavUrl() != target_url)
+        {
+            LL_DEBUGS("AppInit") << "loading:    " << target_url << LL_ENDL;
+            web_browser->navigateTo( target_url, HTTP_CONTENT_TEXT_HTML );
+        }
     }
 }
 

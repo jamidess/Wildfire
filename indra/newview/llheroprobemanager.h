@@ -86,12 +86,19 @@ public:
     void unregisterViewerObject(LLVOVolume* drawablep);
 
     bool isMirrorPass() const { return mRenderingMirror; }
+    bool isRenderingPlanarMirror() const { return mRenderingPlanarMirror; }
+    bool hasPlanarMirror() const { return mHasPlanarMirror && !mRenderingPlanarMirror; }
+    void bindPlanarMirror(S32 channel);
 
     LLVector3 mMirrorPosition;
     LLVector3     mMirrorNormal;
     HeroProbeData mHeroData;
 
 private:
+    bool mHasPlanarMirror = false;
+    bool mRenderingPlanarMirror = false;
+    LLViewerObject* mLastHeroObject = nullptr;
+    void renderPlanarMirror();
     friend class LLPipeline;
     friend class LLReflectionMapManager;
 

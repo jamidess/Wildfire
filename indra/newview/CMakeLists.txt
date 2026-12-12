@@ -1,5 +1,11 @@
 # -*- cmake -*-
 
+# Dependency preparation only: no automatic link to the viewer or HWND takeover.
+option(FIREDODO_NATIVE_COMPONENTS "Expose isolated native D3D12 component targets" OFF)
+if(FIREDODO_NATIVE_COMPONENTS)
+    add_subdirectory(native EXCLUDE_FROM_ALL)
+endif()
+
 project(viewer)
 
 include(00-Common)
@@ -36,7 +42,9 @@ include(LLWindow)
 include(NDOF)
 include(NVAPI)
 include(OPENAL)
-include(OpenGL)
+if (NOT WINDOWS)
+  include(OpenGL)
+endif ()
 include(OpenSSL)
 include(OpenXR)
 include(PNG)
@@ -938,7 +946,7 @@ else (OPENSIM)
         )
 endif (OPENSIM)
 
-set(VIEWER_BINARY_NAME "firestorm-bin" CACHE STRING
+set(VIEWER_BINARY_NAME "wildfire-bin" CACHE STRING
     "The name of the viewer executable to create.")
 
 set(viewer_HEADER_FILES
@@ -1750,6 +1758,89 @@ set(viewer_HEADER_FILES
     pieseparator.h
     pieslice.h
     pipeline.h
+    # <FS:Firedodo> 3D-Guided Neural Rendering & DLSS Bridge
+    firedodo_render_bridge.h
+    firedodo_render_bridge_internal.h
+    firedodo_d3d12_cutover_internal.h
+    firedodo_d3d12_core_shared_internal.h
+    firedodo_d3d12_core_present_recorder_internal.h
+    firedodo_d3d12_pso_library_internal.h
+    firedodo_d3d12_bcn_disk_cache_internal.h
+    firedodo_d3d12_ui_engine_internal.h
+    firedodo_d3d12_texture_slab_allocator_internal.h
+    firedodo_d3d12_nextgen_state_internal.h
+    firedodo_d3d12_world_post_engine_internal.h
+    firedodo_d3d12_arenas_internal.h
+    firedodo_d3d12_buffer_factory_internal.h
+    firedodo_d3d12_crowd_budget_policy_internal.h
+    firedodo_network_arrival_policy_internal.h
+    firedodo_d3d12_pipelines_internal.h
+    firedodo_d3d12_nextgen_targets_internal.h
+    firedodo_d3d12_queues_and_bcn_internal.h
+    firedodo_d3d12_pass_epilogue_compute_internal.h
+    firedodo_d3d12_world_tex_encoder_internal.h
+    firedodo_d3d12_ray_picking_internal.h
+    firedodo_d3d12_reflection_probes_internal.h
+    firedodo_d3d12_readbacks_internal.h
+    firedodo_d3d12_pass_post_and_present_internal.h
+    firedodo_d3d12_dxr_and_skin_queries_internal.h
+    firedodo_d3d12_pass_gtao_and_hiz_internal.h
+    firedodo_d3d12_pass_water_prep_internal.h
+    firedodo_d3d12_pass_vrs_and_depth_resolve_internal.h
+    firedodo_d3d12_scene_material_and_trace_internal.h
+    firedodo_d3d12_scene_rigged_helpers_internal.h
+    firedodo_d3d12_scene_drawinfo_cache_internal.h
+    firedodo_d3d12_scene_impostor_tracker_internal.h
+    firedodo_d3d12_scene_eep_and_sky_internal.h
+    firedodo_d3d12_scene_pass_common_internal.h
+    firedodo_d3d12_scene_terrain_internal.h
+    firedodo_d3d12_scene_water_and_lights_internal.h
+    firedodo_d3d12_scene_local_probes_internal.h
+    firedodo_d3d12_scene_texture_resolver_internal.h
+    firedodo_d3d12_scene_crowd_prepass_internal.h
+    firedodo_d3d12_scene_gbuffer_recorder_internal.h
+    firedodo_d3d12_caps_internal.h
+    firedodo_d3d12_vram_governor_internal.h
+    firedodo_d3d12_shadow_opt_internal.h
+    firedodo_d3d12_arena_indirection_internal.h
+    firedodo_d3d12_reserved_arena_internal.h
+    firedodo_d3d12_reserved_compact_internal.h
+    firedodo_d3d12_residency_guard_internal.h
+    firedodo_d3d12_root_sig_helper_internal.h
+    firedodo_d3d12_hybrid_impostor_policy_internal.h
+    firedodo_d3d12_crowd_step0_telemetry_internal.h
+    firedodo_d3d12_animated_avatar_proxy_internal.h
+    firedodo_d3d12_animated_avatar_proxy_manager.h
+    firedodo_d3d12_split_crowd_regulator_internal.h
+    firedodo_d3d12_tiled_impostor_atlas_internal.h
+    firedodo_d3d12_cpu_c6_opt_internal.h
+    firedodo_d3d12_compact_rigged_vb_internal.h
+    firedodo_d3d12_static_instancing_internal.h
+    firedodo_d3d12_dxr_alpha_policy_internal.h
+    firedodo_d3d12_pos_shadow_vb_internal.h
+    firedodo_render_bridge_probes_internal.h
+    firedodo_render_bridge_world_diag_internal.h
+    firedodo_render_bridge_impostor_diag_internal.h
+    firedodo_render_bridge_interop_scopes_internal.h
+    firedodo_viewer_d3d12_scopes_internal.h
+    firedodo_d3d12_rtx_shared_internal.h
+    firedodo_d3d12_rtx_dlss_and_reflex_internal.h
+    firedodo_d3d12_rtx_dxr_raytracing_internal.h
+    firedodo_d3d12_rtx_dxr_bvh_internal.h
+    firedodo_native_impostor_raster.h
+    firedodo_native_impostor_sampling.h
+    firedodo_impostor_material_witness.h
+    firedodo_gl_impostor_material_observation.h
+    firedodo_native_regression.h
+    firedodo_native_regression_compare.h
+    firedodo_native_regression_artifacts.h
+    firedodo_native_regression_report.h
+    firedodo_native_regression_viewer.h
+    firedodo_impostor_world_observation.h
+    firedodo_impostor_world_exclusion.h
+    firedodo_native_regression_retry.h
+    firedodo_neural_materials.h
+    # </FS:Firedodo>
     rlvactions.h
     rlvcommon.h
     rlvdefines.h
@@ -2284,11 +2375,263 @@ endif()
 
 list(APPEND viewer_SOURCE_FILES ${viewer_HEADER_FILES})
 
+# The renderer is OpenGL-based on macOS/Linux.  Keep the public bridge API
+# available there through a no-op implementation, but compile Direct3D, WGL
+# interop and CUDA only where those APIs exist.
+if (WINDOWS)
+    list(APPEND viewer_SOURCE_FILES
+        firedodo_render_bridge.cpp
+        firedodo_native_impostor_bridge.cpp
+        firedodo_native_water_diagnostics.cpp
+        firedodo_native_world_diagnostics.cpp
+        firedodo_legacy_material_capture.cpp
+        firedodo_d3d12_shaders.cpp
+        firedodo_d3d12_shaders_lit_classic.cpp
+        firedodo_d3d12_shaders_lit_bindless.cpp
+        firedodo_d3d12_shaders_ui_impostor.cpp
+        firedodo_d3d12_shaders_cull_skin.cpp
+        firedodo_d3d12_shaders_dxr_bcn.cpp
+        firedodo_d3d12_shaders_post.cpp
+        firedodo_d3d12_job_pool.cpp
+        firedodo_d3d12_csm_indirect.cpp
+        firedodo_d3d12_pso_library.cpp
+        firedodo_d3d12_bcn_disk_cache.cpp
+        firedodo_d3d12_ui_engine.cpp
+        firedodo_d3d12_texture_slab_allocator.cpp
+        firedodo_d3d12_world_post_engine.cpp
+        firedodo_d3d12_arenas.cpp
+        firedodo_d3d12_buffer_factory.cpp
+        firedodo_d3d12_pipelines.cpp
+        firedodo_d3d12_nextgen_targets.cpp
+        firedodo_d3d12_queues_and_bcn.cpp
+        firedodo_d3d12_pass_epilogue_compute.cpp
+        firedodo_d3d12_world_tex_encoder.cpp
+        firedodo_d3d12_ray_picking.cpp
+        firedodo_d3d12_reflection_probes.cpp
+        firedodo_d3d12_readbacks.cpp
+        firedodo_d3d12_pass_post_and_present.cpp
+        firedodo_d3d12_dxr_and_skin_queries.cpp
+        firedodo_d3d12_pass_gtao_and_hiz.cpp
+        firedodo_d3d12_pass_water_prep.cpp
+        firedodo_d3d12_pass_vrs_and_depth_resolve.cpp
+        firedodo_d3d12_scene_material_and_trace.cpp
+        firedodo_d3d12_scene_rigged_helpers.cpp
+        firedodo_d3d12_scene_drawinfo_cache.cpp
+        firedodo_d3d12_scene_impostor_tracker.cpp
+        firedodo_d3d12_scene_eep_and_sky.cpp
+        firedodo_d3d12_scene_terrain.cpp
+        firedodo_d3d12_scene_water_and_lights.cpp
+        firedodo_d3d12_scene_local_probes.cpp
+        firedodo_d3d12_scene_texture_resolver.cpp
+        firedodo_d3d12_scene_crowd_prepass.cpp
+        firedodo_d3d12_scene_avatar_census.cpp
+        firedodo_d3d12_avatar_generated_lod.cpp
+        firedodo_d3d12_scene_step2b_volumes.cpp
+        firedodo_d3d12_scene_mirrors_outlines.cpp
+        firedodo_d3d12_scene_step2a_static.cpp
+        firedodo_d3d12_scene_avatar_harvest.cpp
+        firedodo_d3d12_scene_avatar_proxy_harvest.cpp
+        firedodo_d3d12_animated_avatar_proxy_manager.cpp
+        firedodo_d3d12_scene_slice_cache.cpp
+        firedodo_d3d12_scene_drawinfo_batch.cpp
+        firedodo_d3d12_core_world_tex_commit.cpp
+        firedodo_d3d12_core_lifecycle.cpp
+        firedodo_d3d12_core_memory_and_mip.cpp
+        firedodo_d3d12_core_api_facade.cpp
+        firedodo_d3d12_pass_shadows.cpp
+        firedodo_d3d12_pass_skin_and_impostors.cpp
+        firedodo_d3d12_pass_opaque_and_indirect.cpp
+        firedodo_d3d12_pass_alpha_water_ui.cpp
+        firedodo_d3d12_pass_world_tex_upload.cpp
+        firedodo_d3d12_cutover_core.cpp
+        firedodo_d3d12_cutover_scene.cpp
+        firedodo_d3d12_step2a_cache.cpp
+        firedodo_d3d12_rigged_async_pack.cpp
+        firedodo_d3d12_static_vbo_eviction.cpp
+        firedodo_d3d12_backend_interop.cpp
+        firedodo_streamline_runtime.cpp
+        firedodo_d3d12_streaming_session.cpp
+        firedodo_d3d12_rtx_shared.cpp
+        firedodo_d3d12_rtx_dlss_and_reflex.cpp
+        firedodo_d3d12_rtx_dxr_raytracing.cpp
+        firedodo_d3d12_rtx_dxr_bvh.cpp
+        firedodo_d3d12_rtx_features.cpp
+        firedodo_neural_materials.cpp
+    )
+    set_source_files_properties(
+        firedodo_render_bridge.cpp
+        firedodo_native_impostor_bridge.cpp
+        firedodo_native_water_diagnostics.cpp
+        firedodo_native_world_diagnostics.cpp
+        firedodo_d3d12_shaders.cpp
+        firedodo_d3d12_shaders_lit_classic.cpp
+        firedodo_d3d12_shaders_lit_bindless.cpp
+        firedodo_d3d12_shaders_ui_impostor.cpp
+        firedodo_d3d12_shaders_cull_skin.cpp
+        firedodo_d3d12_shaders_dxr_bcn.cpp
+        firedodo_d3d12_shaders_post.cpp
+        firedodo_d3d12_pso_library.cpp
+        firedodo_d3d12_bcn_disk_cache.cpp
+        firedodo_d3d12_ui_engine.cpp
+        firedodo_d3d12_texture_slab_allocator.cpp
+        firedodo_d3d12_world_post_engine.cpp
+        firedodo_d3d12_arenas.cpp
+        firedodo_d3d12_pipelines.cpp
+        firedodo_d3d12_nextgen_targets.cpp
+        firedodo_d3d12_queues_and_bcn.cpp
+        firedodo_d3d12_pass_epilogue_compute.cpp
+        firedodo_d3d12_world_tex_encoder.cpp
+        firedodo_d3d12_ray_picking.cpp
+        firedodo_d3d12_reflection_probes.cpp
+        firedodo_d3d12_readbacks.cpp
+        firedodo_d3d12_pass_post_and_present.cpp
+        firedodo_d3d12_dxr_and_skin_queries.cpp
+        firedodo_d3d12_pass_gtao_and_hiz.cpp
+        firedodo_d3d12_pass_water_prep.cpp
+        firedodo_d3d12_pass_vrs_and_depth_resolve.cpp
+        firedodo_d3d12_scene_material_and_trace.cpp
+        firedodo_d3d12_scene_rigged_helpers.cpp
+        firedodo_d3d12_scene_drawinfo_cache.cpp
+        firedodo_d3d12_scene_impostor_tracker.cpp
+        firedodo_d3d12_scene_eep_and_sky.cpp
+        firedodo_d3d12_scene_texture_resolver.cpp
+        firedodo_d3d12_scene_crowd_prepass.cpp
+        firedodo_d3d12_scene_avatar_census.cpp
+        firedodo_d3d12_avatar_generated_lod.cpp
+        firedodo_d3d12_scene_step2b_volumes.cpp
+        firedodo_d3d12_scene_mirrors_outlines.cpp
+        firedodo_d3d12_scene_step2a_static.cpp
+        firedodo_d3d12_scene_avatar_harvest.cpp
+        firedodo_d3d12_scene_avatar_proxy_harvest.cpp
+        firedodo_d3d12_animated_avatar_proxy_manager.cpp
+        firedodo_d3d12_scene_slice_cache.cpp
+        firedodo_d3d12_scene_drawinfo_batch.cpp
+        firedodo_d3d12_core_world_tex_commit.cpp
+        firedodo_d3d12_core_lifecycle.cpp
+        firedodo_d3d12_core_memory_and_mip.cpp
+        firedodo_d3d12_core_api_facade.cpp
+        firedodo_d3d12_pass_shadows.cpp
+        firedodo_d3d12_pass_skin_and_impostors.cpp
+        firedodo_d3d12_pass_opaque_and_indirect.cpp
+        firedodo_d3d12_pass_alpha_water_ui.cpp
+        firedodo_d3d12_pass_world_tex_upload.cpp
+        firedodo_d3d12_cutover_core.cpp
+        firedodo_d3d12_cutover_scene.cpp
+        firedodo_d3d12_backend_interop.cpp
+        firedodo_d3d12_streaming_session.cpp
+        firedodo_d3d12_rtx_features.cpp
+        PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_cutover_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_core_shared_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_core_present_recorder_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pso_library_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_bcn_disk_cache_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_ui_engine_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_texture_slab_allocator_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_nextgen_state_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_world_post_engine_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_arenas_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pipelines_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_nextgen_targets_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_queues_and_bcn_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pass_epilogue_compute_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_world_tex_encoder_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_ray_picking_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_reflection_probes_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_readbacks_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pass_post_and_present_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_dxr_and_skin_queries_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pass_gtao_and_hiz_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pass_water_prep_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pass_vrs_and_depth_resolve_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_material_and_trace_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_rigged_helpers_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_drawinfo_cache_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_impostor_tracker_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_eep_and_sky_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_texture_resolver_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_crowd_prepass_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_gbuffer_recorder_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_caps_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_vram_governor_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_shadow_opt_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_arena_indirection_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_reserved_arena_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_reserved_compact_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_residency_guard_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_root_sig_helper_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_hybrid_impostor_policy_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_crowd_step0_telemetry_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_animated_avatar_proxy_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_animated_avatar_proxy_manager.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_split_crowd_regulator_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_tiled_impostor_atlas_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_cpu_c6_opt_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_compact_rigged_vb_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_static_instancing_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_dxr_alpha_policy_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pos_shadow_vb_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_render_bridge_probes_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_render_bridge_world_diag_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_render_bridge_impostor_diag_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_render_bridge_interop_scopes_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_viewer_d3d12_scopes_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_render_bridge_internal.h"
+    )
+    set(FIREDODO_STREAMLINE_SDK_ROOT "" CACHE PATH
+        "Optional external NVIDIA Streamline 2.14.16 x64 pilot SDK")
+    if (NOT FIREDODO_STREAMLINE_SDK_ROOT AND
+        EXISTS "${CMAKE_SOURCE_DIR}/../third_party/NVIDIA-Streamline/v2.14.16/bin/x64/sl.interposer.dll")
+        set(FIREDODO_STREAMLINE_SDK_ROOT
+            "${CMAKE_SOURCE_DIR}/../third_party/NVIDIA-Streamline/v2.14.16"
+            CACHE PATH "Auto-detected NVIDIA Streamline 2.14.16 x64 SDK" FORCE)
+    endif ()
+    if (FIREDODO_STREAMLINE_SDK_ROOT)
+        get_filename_component(firedodo_streamline_sdk "${FIREDODO_STREAMLINE_SDK_ROOT}" ABSOLUTE)
+        execute_process(
+            COMMAND "${PYTHON_EXECUTABLE}" -B
+                "${CMAKE_SOURCE_DIR}/../scripts/firedodo_streamline_preflight.py"
+                --verify-only --sdk-root "${firedodo_streamline_sdk}"
+            RESULT_VARIABLE firedodo_streamline_verify
+            OUTPUT_VARIABLE firedodo_streamline_receipt
+            ERROR_VARIABLE firedodo_streamline_error)
+        if (NOT firedodo_streamline_verify STREQUAL "0")
+            message(FATAL_ERROR
+                "Firedodo requires the verified Streamline 2.14.16 pilot SDK.\n"
+                "${firedodo_streamline_receipt}${firedodo_streamline_error}")
+        endif ()
+        file(GLOB firedodo_streamline_headers CONFIGURE_DEPENDS "${firedodo_streamline_sdk}/include/*.h")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${firedodo_streamline_headers})
+        set_source_files_properties(firedodo_streamline_runtime.cpp PROPERTIES
+            COMPILE_DEFINITIONS FIREDODO_STREAMLINE_SDK_2_14_16=1
+            INCLUDE_DIRECTORIES "${firedodo_streamline_sdk}/include")
+        message(STATUS "Firedodo Streamline 2.14.16 initialization pilot enabled")
+    endif ()
+else ()
+    list(APPEND viewer_SOURCE_FILES
+        firedodo_render_bridge_stub.cpp
+    )
+endif ()
+
+if (WINDOWS)
+    set(FIREDODO_DLSS_SDK_INCLUDE_DIR "" CACHE PATH
+        "Optional external NVIDIA DLSS/NGX SDK include directory (containing nvsdk_ngx.h)")
+    if (NOT FIREDODO_DLSS_SDK_INCLUDE_DIR)
+        foreach(_firedodo_dlss_inc
+            "${CMAKE_SOURCE_DIR}/../third_party/NVIDIA-DLSS/v310.9.16/include"
+            "${CMAKE_SOURCE_DIR}/../third_party/NVIDIA-DLSS/v310.9.1/include")
+            if (EXISTS "${_firedodo_dlss_inc}/nvsdk_ngx.h" AND
+                EXISTS "${_firedodo_dlss_inc}/nvsdk_ngx_defs.h" AND
+                EXISTS "${_firedodo_dlss_inc}/nvsdk_ngx_params.h")
+                set(FIREDODO_DLSS_SDK_INCLUDE_DIR "${_firedodo_dlss_inc}" CACHE PATH
+                    "Auto-detected NVIDIA DLSS/NGX SDK include directory" FORCE)
+                break()
+            endif ()
+        endforeach()
+    endif ()
+    set(FIREDODO_HAS_NVIDIA_NGX_SDK 0)
+    if (FIREDODO_DLSS_SDK_INCLUDE_DIR AND
+        EXISTS "${FIREDODO_DLSS_SDK_INCLUDE_DIR}/nvsdk_ngx.h" AND
+        EXISTS "${FIREDODO_DLSS_SDK_INCLUDE_DIR}/nvsdk_ngx_defs.h" AND
+        EXISTS "${FIREDODO_DLSS_SDK_INCLUDE_DIR}/nvsdk_ngx_params.h")
+        set(FIREDODO_HAS_NVIDIA_NGX_SDK 1)
+        message(STATUS "Wildfire NVIDIA DLSS/NGX SDK headers enabled: ${FIREDODO_DLSS_SDK_INCLUDE_DIR}")
+    else ()
+        message(STATUS "Wildfire building without NVIDIA DLSS/NGX SDK headers (DLSS disabled; fallback active)")
+    endif ()
+
+    # NVIDIA's pinned NGX archive is /MT, while Firestorm is /MD. Isolate the
+    # archive and SDK wrappers in a tiny C-ABI DLL rather than mixing CRTs in
+    # the viewer process image.
+    set(FIREDODO_NGX_STATIC_ARCHIVE
+        ${CMAKE_SOURCE_DIR}/../third_party/NVIDIA-DLSS/v310.9.16/nvsdk_ngx_s.lib)
+    if (FIREDODO_HAS_NVIDIA_NGX_SDK AND EXISTS ${FIREDODO_NGX_STATIC_ARCHIVE})
+        file(SHA256 ${FIREDODO_NGX_STATIC_ARCHIVE} FIREDODO_NGX_STATIC_SHA256)
+        if (NOT FIREDODO_NGX_STATIC_SHA256 STREQUAL
+            "4e5d355086d2bc11e1a0842457d2519ea528ee1f3e112c45679a84960c07dff3")
+            message(FATAL_ERROR "Firedodo pinned NVIDIA NGX archive hash mismatch")
+        endif ()
+        add_library(firedodo_ngx_d3d12_shim SHARED
+            firedodo_ngx_d3d12_shim.cpp)
+        set_target_properties(firedodo_ngx_d3d12_shim PROPERTIES
+            OUTPUT_NAME "firedodo_ngx_d3d12_shim"
+            MSVC_RUNTIME_LIBRARY "MultiThreaded")
+        # 00-Common globally excludes LIBCMT for the /MD viewer family. Replace
+        # that inherited target property only here so this /MT boundary gets its
+        # required CRT startup and support objects.
+        set_property(TARGET firedodo_ngx_d3d12_shim PROPERTY LINK_OPTIONS
+            "/LARGEADDRESSAWARE;/IGNORE:4099")
+        target_include_directories(firedodo_ngx_d3d12_shim PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            "${FIREDODO_DLSS_SDK_INCLUDE_DIR}")
+        target_link_libraries(firedodo_ngx_d3d12_shim PRIVATE
+            ${FIREDODO_NGX_STATIC_ARCHIVE}
+            d3d12 advapi32 user32)
+    else ()
+        message(STATUS "Wildfire native D3D12 DLSS shim disabled (pinned NGX archive or SDK headers absent)")
+    endif ()
+endif ()
+
 add_executable(${VIEWER_BINARY_NAME}
     WIN32
     MACOSX_BUNDLE
     ${viewer_SOURCE_FILES}
     )
+
+add_dependencies(${VIEWER_BINARY_NAME} firedodo_check_identity)
+
+# Protect all viewer objects (including the generated PCH) against incomplete
+# MSBuild include tracking. Header edits change their compile commands; ordinary
+# cpp and resource edits retain normal incremental compilation.
+if(NOT FIREDODO_VIEWER_HEADER_ABI_ID MATCHES "^[0-9]+$")
+    message(FATAL_ERROR "Firedodo viewer header identity is missing")
+endif()
+target_compile_definitions(${VIEWER_BINARY_NAME} PRIVATE
+    FIREDODO_VIEWER_HEADER_ABI_ID=${FIREDODO_VIEWER_HEADER_ABI_ID})
 
 # add package files
 file(GLOB EVENT_HOST_SCRIPT_GLOB_LIST
@@ -2330,9 +2673,11 @@ if (WINDOWS)
     # stores a list in the variable myfile in which each item is a line from the input file."
     # And of course it's straightforward to read a text file in Python.
 
+    set(FIREDODO_UI_BATCH_HLSL app_settings/shaders_hlsl/ui/d3d12_ui_batch_uber.hlsl)
     set(COPY_INPUT_DEPENDENCIES
       # The following commented dependencies are determined variably at build time. Can't do this here.
       app_settings/message.xml
+      ${FIREDODO_UI_BATCH_HLSL}
       ${CMAKE_SOURCE_DIR}/../scripts/messages/message_template.msg
       #${SHARED_LIB_STAGING_DIR}/openjp2.dll # <FS:Ansariel> Only copy OpenJPEG dll if needed
       ${SHARED_LIB_STAGING_DIR}/llwebrtc.dll
@@ -2343,6 +2688,7 @@ if (WINDOWS)
       ${CMAKE_CURRENT_SOURCE_DIR}/licenses-win32.txt
       ${CMAKE_CURRENT_SOURCE_DIR}/featuretable.txt
       ${viewer_APPSETTINGS_FILES}
+      ${CMAKE_CURRENT_SOURCE_DIR}/skins/default/xui/en/panel_preferences_graphics1.xml
       ${ARCH_PREBUILT_DIRS_RELEASE}/growl.dll
       ${SHARED_LIB_STAGING_DIR}/glod.dll # <FS:Beq> Restore GLOD build dependencies
       SLPlugin
@@ -2392,7 +2738,7 @@ if (WINDOWS)
     endif ()
 
     add_custom_command(
-      OUTPUT  ${CMAKE_CFG_INTDIR}/copy_touched.bat
+      OUTPUT  ${CMAKE_CFG_INTDIR}/copy_touched.bat ${CMAKE_CFG_INTDIR}/${FIREDODO_UI_BATCH_HLSL}
       COMMAND ${PYTHON_EXECUTABLE}
       ARGS
         ${CMAKE_CURRENT_SOURCE_DIR}/viewer_manifest.py
@@ -2423,7 +2769,9 @@ if (WINDOWS)
       COMMENT "Performing viewer_manifest copy"
       )
 
-    add_custom_target(copy_w_viewer_manifest ALL DEPENDS ${CMAKE_CFG_INTDIR}/copy_touched.bat)
+    add_custom_target(copy_w_viewer_manifest ALL DEPENDS
+      ${CMAKE_CFG_INTDIR}/copy_touched.bat
+      ${CMAKE_CFG_INTDIR}/${FIREDODO_UI_BATCH_HLSL})
 
     add_dependencies(${VIEWER_BINARY_NAME} stage_third_party_libs llcommon llwebrtc copy_w_viewer_manifest)
 
@@ -2662,6 +3010,110 @@ if (WINDOWS OR DARWIN)
 endif (WINDOWS OR DARWIN)
 # </FS:Ansariel>
 
+# The native D3D12 cloud diagnostic compiles its small, fixed shader set when
+# the one-shot is requested. D3DCompile is exported by d3dcompiler.lib and
+# D3D12SerializeRootSignature by d3d12.lib.
+if (WINDOWS)
+    target_link_libraries(${VIEWER_BINARY_NAME} d3d12 d3dcompiler delayimp bcrypt)
+    # Zero-GL Windows builds do not link or delay-load OPENGL32.dll;
+    # keep delayimp for runtime __pfnDliNotifyHook2 verification.
+
+    target_compile_definitions(${VIEWER_BINARY_NAME} PRIVATE
+        FIREDODO_HAS_NVIDIA_NGX_SDK=${FIREDODO_HAS_NVIDIA_NGX_SDK})
+    if (FIREDODO_HAS_NVIDIA_NGX_SDK)
+        target_include_directories(${VIEWER_BINARY_NAME} PRIVATE
+            "${FIREDODO_DLSS_SDK_INCLUDE_DIR}")
+    endif ()
+
+    # The NVIDIA static archive uses /MT while the viewer uses /MD. Wildfire
+    # therefore calls the public NGX D3D12 wrappers through the separate /MT
+    # C-ABI shim above. The archive is never linked into wildfire-bin.exe.
+    if (TARGET firedodo_ngx_d3d12_shim)
+        target_compile_definitions(${VIEWER_BINARY_NAME} PRIVATE
+            FIREDODO_NATIVE_DLSS_DYNAMIC_DISPATCH=1)
+        add_dependencies(${VIEWER_BINARY_NAME} firedodo_ngx_d3d12_shim)
+        add_custom_command(TARGET ${VIEWER_BINARY_NAME} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${CMAKE_SOURCE_DIR}/../third_party/NVIDIA-DLSS/v310.9.16/nvngx_dlss.dll
+                $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/nvngx_dlss.dll
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${CMAKE_SOURCE_DIR}/../third_party/NVIDIA-DLSS/v310.9.16/NVIDIA_DLSS_LICENSE.txt
+                $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/NVIDIA_DLSS_LICENSE.txt
+            COMMENT "Staging NVIDIA DLSS 310.9.16 runtime alongside viewer binary"
+        )
+        if (EXISTS "${CMAKE_SOURCE_DIR}/../third_party/NVIDIA-DLSS/v310.9.16/nvngx_dlssd.dll")
+            add_custom_command(TARGET ${VIEWER_BINARY_NAME} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    ${CMAKE_SOURCE_DIR}/../third_party/NVIDIA-DLSS/v310.9.16/nvngx_dlssd.dll
+                    $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/nvngx_dlssd.dll
+                COMMENT "Staging NVIDIA DLSS-RR (nvngx_dlssd.dll) 310.9.16 runtime alongside viewer binary"
+            )
+        endif ()
+        message(STATUS "Firedodo public native D3D12 DLSS dynamic dispatch enabled")
+    endif ()
+    if (FIREDODO_STREAMLINE_SDK_ROOT AND EXISTS "${firedodo_streamline_sdk}/bin/x64/sl.interposer.dll")
+        add_custom_command(TARGET ${VIEWER_BINARY_NAME} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${firedodo_streamline_sdk}/bin/x64/sl.interposer.dll"
+                $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/sl.interposer.dll
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${firedodo_streamline_sdk}/bin/x64/sl.common.dll"
+                $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/sl.common.dll
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${firedodo_streamline_sdk}/bin/x64/sl.dlss_g.dll"
+                $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/sl.dlss_g.dll
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${firedodo_streamline_sdk}/bin/x64/sl.reflex.dll"
+                $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/sl.reflex.dll
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${firedodo_streamline_sdk}/bin/x64/sl.pcl.dll"
+                $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/sl.pcl.dll
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${firedodo_streamline_sdk}/bin/x64/nvngx_dlssg.dll"
+                $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/nvngx_dlssg.dll
+            COMMENT "Staging NVIDIA Streamline 2.14.16 runtime alongside viewer binary"
+        )
+    endif ()
+    # Wildfire R157 (Path Tracing Steg 3A): Retail DirectX 12 Agility SDK 1.621.0 (DXR 1.2 / SM 6.9 / OMM)
+    # and matched retail DXC v1.10.2611 compiler + DXIL validator.
+    set(FIREDODO_AGILITY_SDK_ROOT
+        "${CMAKE_SOURCE_DIR}/../third_party/DirectX-Agility-SDK/1.621.0")
+    if (EXISTS "${FIREDODO_AGILITY_SDK_ROOT}/build/native/include/d3d12.h" AND
+        EXISTS "${FIREDODO_AGILITY_SDK_ROOT}/build/native/bin/x64/D3D12Core.dll")
+        target_include_directories(${VIEWER_BINARY_NAME} BEFORE PRIVATE
+            "${FIREDODO_AGILITY_SDK_ROOT}/build/native/include")
+        target_compile_definitions(${VIEWER_BINARY_NAME} PRIVATE
+            FIREDODO_D3D12_AGILITY_SDK_VERSION=621)
+        add_custom_command(TARGET ${VIEWER_BINARY_NAME} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory
+                $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/D3D12
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${FIREDODO_AGILITY_SDK_ROOT}/build/native/bin/x64/D3D12Core.dll"
+                $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/D3D12/D3D12Core.dll
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${FIREDODO_AGILITY_SDK_ROOT}/build/native/bin/x64/d3d12SDKLayers.dll"
+                $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/D3D12/d3d12SDKLayers.dll
+            COMMENT "Staging DirectX 12 Agility SDK 1.621.0 runtime into D3D12/"
+        )
+        message(STATUS "Wildfire DirectX 12 Agility SDK 1.621.0 enabled (DXR 1.2 / SM 6.9)")
+    endif ()
+    set(FIREDODO_DXC_SDK_ROOT
+        "${CMAKE_SOURCE_DIR}/../third_party/DirectX-Shader-Compiler/v1.10.2611")
+    if (EXISTS "${FIREDODO_DXC_SDK_ROOT}/bin/x64/dxcompiler.dll" AND
+        EXISTS "${FIREDODO_DXC_SDK_ROOT}/bin/x64/dxil.dll")
+        add_custom_command(TARGET ${VIEWER_BINARY_NAME} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${FIREDODO_DXC_SDK_ROOT}/bin/x64/dxcompiler.dll"
+                $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/dxcompiler.dll
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${FIREDODO_DXC_SDK_ROOT}/bin/x64/dxil.dll"
+                $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/dxil.dll
+            COMMENT "Staging retail DXC v1.10.2611 (SM 6.9/6.10) alongside viewer binary"
+        )
+        message(STATUS "Wildfire retail DXC v1.10.2611 (SM 6.9/6.10) runtime staging enabled")
+    endif ()
+endif (WINDOWS)
+
 if( TARGET ll::nvapi )
    target_link_libraries(${VIEWER_BINARY_NAME} ll::nvapi )
 endif()
@@ -2811,11 +3263,11 @@ if (DARWIN)
   #set(product "${VIEWER_CHANNEL}")
   set(product "Firestorm")
   set(MACOSX_EXECUTABLE_NAME "Firestorm")
-  set(MACOSX_BUNDLE_INFO_STRING "Firestorm Viewer")
+  set(MACOSX_BUNDLE_INFO_STRING "Wildfire Viewer")
   set(MACOSX_BUNDLE_ICON_FILE "firestorm_icon.icns")
-  set(MACOSX_BUNDLE_GUI_IDENTIFIER "org.firestormviewer.firestorm")
+  set(MACOSX_BUNDLE_GUI_IDENTIFIER "org.wildfire.viewer")
   set(MACOSX_BUNDLE_LONG_VERSION_STRING "${VIEWER_CHANNEL} ${VIEWER_SHORT_VERSION}.${VIEWER_VERSION_REVISION}")
-  set(MACOSX_BUNDLE_BUNDLE_NAME "Firestorm")
+  set(MACOSX_BUNDLE_BUNDLE_NAME "Wildfire")
   set(MACOSX_BUNDLE_SHORT_VERSION_STRING "${VIEWER_SHORT_VERSION}.${VIEWER_VERSION_REVISION}")
   set(MACOSX_BUNDLE_BUNDLE_VERSION "${VIEWER_SHORT_VERSION}${VIEWER_MACOSX_PHASE}${VIEWER_REVISION}")
   set(MACOSX_BUNDLE_COPYRIGHT "Copyright 2010-2026 The Phoenix Firestorm Project, Inc.")

@@ -1,0 +1,2 @@
+#define FIREDODO_WATER_WAVE_REFRACTION_STRESS_TEST
+#include "firedodo_water_original_wave_refraction_test.cpp"

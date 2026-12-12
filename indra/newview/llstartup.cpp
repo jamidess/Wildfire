@@ -40,6 +40,7 @@
 #   include <sys/stat.h>        // mkdir()
 #endif
 #include <memory>                   // std::unique_ptr
+#include <chrono>
 
 #include "llviewermedia_streamingaudio.h"
 #include "llaudioengine.h"
@@ -654,6 +655,29 @@ void set_flags_and_update_appearance()
 // true when all initialization done.
 bool idle_startup()
 {
+    // <FS:Firedodo> Measure work between loading-screen draws as well as the
+    // draws themselves. Font/texture and world initialization can enter the GL
+    // driver here; elapsed wall time identifies the startup step after a stall
+    // without inserting a GPU fence or changing network processing.
+    struct StartupStepTiming
+    {
+        using Clock = std::chrono::steady_clock;
+        Clock::time_point start = Clock::now();
+        EStartupState state = LLStartUp::getStartupState();
+        std::string state_name = LLStartUp::getStartupStateString();
+        ~StartupStepTiming()
+        {
+            const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            if (state < STATE_STARTED && elapsed >= 250.0)
+            {
+                LL_WARNS("Firedodo") << "StartupStepSlow elapsedMs=" << elapsed
+                    << " entryState=" << state_name
+                    << " exitState=" << LLStartUp::getStartupStateString() << LL_ENDL;
+            }
+        }
+    } startup_step_timing;
+    // </FS:Firedodo>
+
     if (gViewerWindow == NULL)
     {
         // We expect window to be initialized
@@ -1013,7 +1037,7 @@ bool idle_startup()
 
 // <AW: opensim>
 #ifndef SINGLEGRID
-        if(!gSavedSettings.getBOOL("GridListDownload"))
+        if(!gSavedSettings.getBOOL("GridListDownload") || gSavedSettings.getString("GridListDownloadURL").empty())
         {
             sGridListRequestReady = true;
         }
@@ -3192,6 +3216,10 @@ bool idle_startup()
 
         do_startup_frame();
 
+        LLViewerTexture::updateClass();
+        update_texture_fetch();
+        gTextureList.updateImages(0.010f);
+
         // wait precache-delay and for agent's avatar or a lot longer.
         if ((timeout_frac > 1.f) && isAgentAvatarValid())
         {
@@ -3211,7 +3239,6 @@ bool idle_startup()
         }
         else
         {
-            update_texture_fetch();
             set_startup_status(0.60f + 0.30f * timeout_frac,
                 LLTrans::getString("LoginPrecaching"),
                     gAgent.mMOTD.c_str());
@@ -3244,6 +3271,9 @@ bool idle_startup()
         }
 
         do_startup_frame();
+        LLViewerTexture::updateClass();
+        update_texture_fetch();
+        gTextureList.updateImages(0.010f);
 
         if (gAgent.isOutfitChosen() && (wearables_time > MAX_WEARABLES_TIME))
         {
@@ -3452,8 +3482,12 @@ bool idle_startup()
         // <FS:PP>
         if (gSavedSettings.getBOOL("AutoQueryGridStatus"))
         {
-            FSCoreHttpUtil::callbackHttpGetRaw(gSavedSettings.getString("AutoQueryGridStatusURL"),
-                downloadGridstatusComplete, [](const LLSD& data) { downloadGridstatusError(data, gSavedSettings.getString("AutoQueryGridStatusURL")); });
+            const std::string grid_status_url = gSavedSettings.getString("AutoQueryGridStatusURL");
+            if (!grid_status_url.empty())
+            {
+                FSCoreHttpUtil::callbackHttpGetRaw(grid_status_url,
+                    downloadGridstatusComplete, [grid_status_url](const LLSD& data) { downloadGridstatusError(data, grid_status_url); });
+            }
         }
         // </FS:PP>
 

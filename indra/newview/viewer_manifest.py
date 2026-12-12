@@ -229,6 +229,8 @@ class ViewerManifest(LLManifest,FSViewerManifest):
                     with self.prefix(src="*/html", dst="*/html"):
                         #self.path("*/*/*/*.js") # <FS:Ansariel> Copied outside packaging and from packages directory already
                         self.path("*/*/*.html")
+                        self.path("*/*/*.jpg")
+                        self.path("*/*/*.png")
 
             #build_data.json.  Standard with exception handling is fine.  If we can't open a new file for writing, we have worse problems
             #platform is computed above with other arg parsing
@@ -277,7 +279,7 @@ class ViewerManifest(LLManifest,FSViewerManifest):
         #<FS:TS> Somehow, we started leaving the - separating the variant from the app name
         # on the beginning of the channel qualifier. This screws up later processing that
         # depends on the channel type. If it's there, we chop it off.
-        if channel_qualifier[0] == '-':
+        if channel_qualifier.startswith('-'):
             channel_qualifier = channel_qualifier[1:]
         if channel_qualifier.startswith('release'):
             channel_type='release'
@@ -296,6 +298,10 @@ class ViewerManifest(LLManifest,FSViewerManifest):
             channel_type='manual'
         elif channel_qualifier.startswith('profiling'):
             channel_type='profiling'
+        elif channel_qualifier.startswith('test'):
+            channel_type='test'
+        elif channel_qualifier.startswith('project'):
+            channel_type='project'
         else:
             channel_type='private'
         return channel_type
@@ -321,7 +327,7 @@ class ViewerManifest(LLManifest,FSViewerManifest):
         global CHANNEL_VENDOR_BASE
         # a standard map of strings for replacing in the templates
         #<FS:TS> tag "OS" after CHANNEL_VENDOR_BASE and before any suffix
-        channel_base = "Phoenix-" + CHANNEL_VENDOR_BASE
+        channel_base = CHANNEL_VENDOR_BASE
         if self.fs_is_opensim():
             channel_base = channel_base + "OS"
         #</FS:TS>
@@ -619,14 +625,52 @@ class Windows_x86_64_Manifest(ViewerManifest):
 
     def construct(self):
         super().construct()
+        self.path("app_settings/shaders_hlsl/ui/d3d12_ui_batch_uber.hlsl")
+        if not self.is_packaging_viewer():
+            self.path("app_settings/settings.xml")
+            self.path("app_settings/grids.xml")
+            self.path("skins/default/textures/textures.xml")
+            self.path("skins/default/textures/windows/login_fs_logo.png")
+            self.path("skins/default/textures/windows/wildfire_login_hero.jpg")
+            self.path("skins/default/xui/en/panel_preferences_graphics1.xml")
+            self.path("skins/default/xui/en/strings.xml")
+            self.path("skins/default/xui/en/floater_about.xml")
+            self.path("skins/default/xui/en/panel_fs_login.xml")
+            self.path("skins/default/xui/en/panel_fs_nui_login.xml")
+            self.path("skins/starlight/xui/en/panel_fs_login.xml")
+            self.path("skins/starlight/xui/en/panel_fs_nui_login.xml")
+            self.path("skins/starlightcui/xui/en/panel_fs_login.xml")
+            self.path("skins/starlightcui/xui/en/panel_fs_nui_login.xml")
+            self.path("skins/default/html/common/wildfire_login/index.html")
+            self.path("skins/default/html/common/wildfire_login/hero.jpg")
+            self.path("skins/default/html/common/wildfire_login/logo.png")
 
         pkgdir = os.path.join(self.args['build'], os.pardir, 'packages')
         relpkgdir = os.path.join(pkgdir, "lib", "release")
         debpkgdir = os.path.join(pkgdir, "lib", "debug")
 
         if self.is_packaging_viewer():
-            # Find firestorm-bin.exe in the 'configuration' dir, then rename it to the result of final_exe.
-            self.path(src='%s/firestorm-bin.exe' % self.args['configuration'], dst=self.final_exe())
+            # Find wildfire-bin.exe in the 'configuration' dir, then rename it to the result of final_exe.
+            self.path(src='%s/wildfire-bin.exe' % self.args['configuration'], dst=self.final_exe())
+            self.path_optional(src='%s/firedodo_ngx_d3d12_shim.dll' % self.args['configuration'], dst='firedodo_ngx_d3d12_shim.dll')
+
+        dlss_root = os.path.normpath(os.path.join(
+            self.args['source'], os.pardir, os.pardir,
+            'third_party', 'NVIDIA-DLSS', 'v310.9.16'))
+        with self.prefix(src=dlss_root):
+            self.path_optional('nvngx_dlss.dll')
+            self.path_optional('nvngx_dlssd.dll')
+            self.path_optional('NVIDIA_DLSS_LICENSE.txt')
+        streamline_bin = os.path.normpath(os.path.join(
+            self.args['source'], os.pardir, os.pardir,
+            'third_party', 'NVIDIA-Streamline', 'v2.14.16', 'bin', 'x64'))
+        with self.prefix(src=streamline_bin):
+            self.path_optional('sl.interposer.dll')
+            self.path_optional('sl.common.dll')
+            self.path_optional('sl.dlss_g.dll')
+            self.path_optional('sl.reflex.dll')
+            self.path_optional('sl.pcl.dll')
+            self.path_optional('nvngx_dlssg.dll')
 
             # <FS:Ansariel> Undo Github-Build stuff - I don't think we need this
             # GITHUB_OUTPUT = os.getenv('GITHUB_OUTPUT')
@@ -946,18 +990,8 @@ class Windows_x86_64_Manifest(ViewerManifest):
         return result
         # </FS:Ansariel>
     def dl_url_from_channel(self):
-        if self.channel_type() == 'release':
-            return 'https://www.firestormviewer.org/choose-your-platform'
-        elif self.channel_type() == 'beta':
-            return 'https://www.firestormviewer.org/early-access-beta-downloads'
-        elif self.channel_type() == 'alpha':
-            return 'https://www.firestormviewer.org/early-access-alpha-downloads'
-        elif self.channel_type() == 'manual':
-            return 'https://www.firestormviewer.org/early-access-manual-downloads'
-        elif self.channel_type() == 'profiling':
-            return 'https://www.firestormviewer.org/profiling-downloads'
-        elif self.channel_type() == 'nightly':
-            return 'https://www.firestormviewer.org/firestorm-nightly-build-downloads'
+        if self.channel_type() in ('release', 'beta', 'alpha', 'manual', 'profiling', 'nightly'):
+            return 'https://github.com/jamidess/Wildfire/releases'
         else:
             return '<NO-URL>'
         
@@ -989,7 +1023,7 @@ class Windows_x86_64_Manifest(ViewerManifest):
         #installer_base = self.installer_base_name()
         #exclude_pattern = r'.*\.pdb|.*\.map|.*\.bat|.*\.exp|.*\.lib|.*\.nsi|.*\.tar\.xz|secondlife-bin\..*|.*_Setup\.exe|.*-Setup\.exe'
         installer_base = self.fs_installer_basename()
-        exclude_pattern = r'.*\.pdb|.*\.map|.*\.bat|.*\.exp|.*\.lib|.*\.nsi|.*\.tar\.xz|firestorm-bin\..*|.*_Setup\.exe|.*-Setup\.exe'
+        exclude_pattern = r'.*\.pdb|.*\.map|.*\.bat|.*\.exp|.*\.lib|.*\.nsi|.*\.tar\.xz|wildfire-bin\..*|.*_Setup\.exe|.*-Setup\.exe'
         # </FS:TJ>
 
         # Channel-specific icon for the Velopack installer.
@@ -1514,7 +1548,7 @@ class Darwin_x86_64_Manifest(ViewerManifest):
                         self.path(libfile)
 
             with self.prefix(dst="MacOS"):
-                executable = self.dst_path_of(CHANNEL_VENDOR_BASE)
+                executable = self.dst_path_of('Firestorm')
                 if self.args.get('bugsplat'):
                     # According to Apple Technical Note TN2206:
                     # https://developer.apple.com/library/archive/technotes/tn2206/_index.html#//apple_ref/doc/uid/DTS40007919-CH1-TNTAG207
@@ -2139,7 +2173,7 @@ class LinuxManifest(ViewerManifest):
             self.path("FIRESTORM_DESKTOPINSTALL.txt","FIRESTORM_DESKTOPINSTALL.txt")
             self.path("client-readme-voice.txt","README-linux-voice.txt")
             self.path("client-readme-joystick.txt","README-linux-joystick.txt")
-            self.path("wrapper.sh","firestorm")
+            self.path("wrapper.sh","wildfire")
             with self.prefix(dst="etc"):
                 self.path("handle_secondlifeprotocol.sh")
                 self.path("register_secondlifeprotocol.sh")
@@ -2149,7 +2183,7 @@ class LinuxManifest(ViewerManifest):
 
         with self.prefix(dst="bin"):
             self.path( os.path.join(os.pardir,'build_data.json'), "build_data.json" )
-            self.path("firestorm-bin","do-not-directly-run-firestorm-bin")
+            self.path("wildfire-bin","do-not-directly-run-wildfire-bin")
             self.path("../linux_crash_logger/linux-crash-logger","linux-crash-logger.bin")
             self.path2basename("../llplugin/slplugin", "SLPlugin")
             #this copies over the python wrapper script, associated utilities and required libraries, see SL-321, SL-322 and SL-323

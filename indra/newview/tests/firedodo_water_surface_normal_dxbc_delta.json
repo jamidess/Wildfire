@@ -1,0 +1,4378 @@
+{
+  "schema": 1,
+  "description": "Current compiler literal DXBC suffix deltas: normalized-wave index49+ compared with surface-normal index53+. No register renaming or operand normalization. Not GPU equivalence evidence.",
+  "modes": {
+    "original": [
+      {
+        "baseline": 49,
+        "surface": 53,
+        "normalized": "mad r1.w, r8.z, l(8.000000), l(8.000000)",
+        "surfaceInstruction": "mad r1.w, l(8.000000), r7.z, l(8.000000)"
+      },
+      {
+        "baseline": 62,
+        "surface": 66,
+        "normalized": "mul r10.xyz, r7.xyzx, r9.yyyy",
+        "surfaceInstruction": "mul r10.xyz, r8.xyzx, r9.yyyy"
+      },
+      {
+        "baseline": 157,
+        "surface": 161,
+        "normalized": "dp3 r0.y, r8.xyzx, -r12.xyzx",
+        "surfaceInstruction": "dp3 r0.y, r7.xyzx, -r12.xyzx"
+      },
+      {
+        "baseline": 248,
+        "surface": 252,
+        "normalized": "mad r16.xyz, r16.xyzx, r3.yyyy, r8.xyzx",
+        "surfaceInstruction": "mad r16.xyz, r16.xyzx, r3.yyyy, r7.xyzx"
+      },
+      {
+        "baseline": 252,
+        "surface": 256,
+        "normalized": "mul r7.xyz, r7.xyzx, cb1[42].yyyy",
+        "surfaceInstruction": "mul r8.xyz, r8.xyzx, cb1[42].yyyy"
+      },
+      {
+        "baseline": 253,
+        "surface": 257,
+        "normalized": "mad r7.xyz, cb1[42].xxxx, v6.xyzx, r7.xyzx",
+        "surfaceInstruction": "mad r8.xyz, cb1[42].xxxx, v6.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 254,
+        "surface": 258,
+        "normalized": "mad r7.xyz, cb1[42].zzzz, v1.xyzx, r7.xyzx",
+        "surfaceInstruction": "mad r8.xyz, cb1[42].zzzz, v1.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 255,
+        "surface": 259,
+        "normalized": "dp3 r3.y, r7.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3 r3.y, r8.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 257,
+        "surface": 261,
+        "normalized": "mul r17.xyz, r3.yyyy, r7.xyzx",
+        "surfaceInstruction": "mul r17.xyz, r3.yyyy, r8.xyzx"
+      },
+      {
+        "baseline": 272,
+        "surface": 276,
+        "normalized": "mad r7.xyz, r7.xyzx, r3.yyyy, -r12.xyzx",
+        "surfaceInstruction": "mad r8.xyz, r8.xyzx, r3.yyyy, -r12.xyzx"
+      },
+      {
+        "baseline": 273,
+        "surface": 277,
+        "normalized": "dp3 r3.y, r7.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3 r3.y, r8.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 275,
+        "surface": 279,
+        "normalized": "mul r7.xyz, r3.yyyy, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r3.yyyy, r8.xyzx"
+      },
+      {
+        "baseline": 282,
+        "surface": 286,
+        "normalized": "dp3_sat r8.w, r16.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3_sat r8.w, r16.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 283,
+        "surface": 287,
+        "normalized": "dp3_sat r7.x, -r12.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3_sat r8.x, -r12.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 285,
+        "surface": 289,
+        "normalized": "add r6.w, -r7.x, l(1.000000)",
+        "surfaceInstruction": "add r6.w, -r8.x, l(1.000000)"
+      },
+      {
+        "baseline": 286,
+        "surface": 290,
+        "normalized": "mul r7.x, r6.w, r6.w",
+        "surfaceInstruction": "mul r8.x, r6.w, r6.w"
+      },
+      {
+        "baseline": 287,
+        "surface": 291,
+        "normalized": "mul r7.x, r7.x, r7.x",
+        "surfaceInstruction": "mul r8.x, r8.x, r8.x"
+      },
+      {
+        "baseline": 288,
+        "surface": 292,
+        "normalized": "mul r6.w, r6.w, r7.x",
+        "surfaceInstruction": "mul r6.w, r6.w, r8.x"
+      },
+      {
+        "baseline": 289,
+        "surface": 293,
+        "normalized": "mad r7.xyz, r17.xyzx, r6.wwww, r18.xyzx",
+        "surfaceInstruction": "mad r8.xyz, r17.xyzx, r6.wwww, r18.xyzx"
+      },
+      {
+        "baseline": 309,
+        "surface": 313,
+        "normalized": "mul r7.xyz, r4.wwww, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r4.wwww, r8.xyzx"
+      },
+      {
+        "baseline": 310,
+        "surface": 314,
+        "normalized": "mul r7.xyz, r5.wwww, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r5.wwww, r8.xyzx"
+      },
+      {
+        "baseline": 313,
+        "surface": 317,
+        "normalized": "div r7.xyz, r7.xyzx, r4.wwww",
+        "surfaceInstruction": "div r8.xyz, r8.xyzx, r4.wwww"
+      },
+      {
+        "baseline": 314,
+        "surface": 318,
+        "normalized": "mul r7.xyz, r3.yyyy, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r3.yyyy, r8.xyzx"
+      },
+      {
+        "baseline": 315,
+        "surface": 319,
+        "normalized": "max r7.xyz, r7.xyzx, l(0.000000, 0.000000, 0.000000, 0.000000)",
+        "surfaceInstruction": "max r8.xyz, r8.xyzx, l(0.000000, 0.000000, 0.000000, 0.000000)"
+      },
+      {
+        "baseline": 316,
+        "surface": 320,
+        "normalized": "min r7.xyz, r7.xyzx, l(10.000000, 10.000000, 10.000000, 0.000000)",
+        "surfaceInstruction": "min r8.xyz, r8.xyzx, l(10.000000, 10.000000, 10.000000, 0.000000)"
+      },
+      {
+        "baseline": 317,
+        "surface": 321,
+        "normalized": "mul r4.xyz, r4.xyzx, r7.xyzx",
+        "surfaceInstruction": "mul r4.xyz, r4.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 319,
+        "surface": 323,
+        "normalized": "mov o7.w, r7.x",
+        "surfaceInstruction": "mov o7.w, r8.x"
+      },
+      {
+        "baseline": 324,
+        "surface": 328,
+        "normalized": "mul r7.xyz, r3.yyyy, cb1[0].xyzx",
+        "surfaceInstruction": "mul r8.xyz, r3.yyyy, cb1[0].xyzx"
+      },
+      {
+        "baseline": 325,
+        "surface": 329,
+        "normalized": "dp3_sat r5.w, r8.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3_sat r5.w, r7.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 327,
+        "surface": 331,
+        "normalized": "mul r7.xyz, r0.yyyy, -r10.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r0.yyyy, -r10.xyzx"
+      },
+      {
+        "baseline": 328,
+        "surface": 332,
+        "normalized": "mul r7.xyz, r7.xyzx, l(1.442695, 1.442695, 1.442695, 0.000000)",
+        "surfaceInstruction": "mul r8.xyz, r8.xyzx, l(1.442695, 1.442695, 1.442695, 0.000000)"
+      },
+      {
+        "baseline": 329,
+        "surface": 333,
+        "normalized": "exp r7.xyz, r7.xyzx",
+        "surfaceInstruction": "exp r8.xyz, r8.xyzx"
+      },
+      {
+        "baseline": 330,
+        "surface": 334,
+        "normalized": "mul r10.xyz, r7.xyzx, cb1[1].xyzx",
+        "surfaceInstruction": "mul r10.xyz, r8.xyzx, cb1[1].xyzx"
+      },
+      {
+        "baseline": 333,
+        "surface": 337,
+        "normalized": "mad r7.xyz, cb1[1].xyzx, r7.xyzx, l(0.055000, 0.055000, 0.055000, 0.000000)",
+        "surfaceInstruction": "mad r8.xyz, cb1[1].xyzx, r8.xyzx, l(0.055000, 0.055000, 0.055000, 0.000000)"
+      },
+      {
+        "baseline": 334,
+        "surface": 338,
+        "normalized": "mul r7.xyz, r7.xyzx, l(0.947867, 0.947867, 0.947867, 0.000000)",
+        "surfaceInstruction": "mul r8.xyz, r8.xyzx, l(0.947867, 0.947867, 0.947867, 0.000000)"
+      },
+      {
+        "baseline": 335,
+        "surface": 339,
+        "normalized": "log r7.xyz, r7.xyzx",
+        "surfaceInstruction": "log r8.xyz, r8.xyzx"
+      },
+      {
+        "baseline": 336,
+        "surface": 340,
+        "normalized": "mul r7.xyz, r7.xyzx, l(2.400000, 2.400000, 2.400000, 0.000000)",
+        "surfaceInstruction": "mul r8.xyz, r8.xyzx, l(2.400000, 2.400000, 2.400000, 0.000000)"
+      },
+      {
+        "baseline": 337,
+        "surface": 341,
+        "normalized": "exp r7.xyz, r7.xyzx",
+        "surfaceInstruction": "exp r8.xyz, r8.xyzx"
+      },
+      {
+        "baseline": 340,
+        "surface": 344,
+        "normalized": "mad r7.xyz, -r10.xyzx, l(0.077399, 0.077399, 0.077399, 0.000000), r7.xyzx",
+        "surfaceInstruction": "mad r8.xyz, -r10.xyzx, l(0.077399, 0.077399, 0.077399, 0.000000), r8.xyzx"
+      },
+      {
+        "baseline": 341,
+        "surface": 345,
+        "normalized": "mad r7.xyz, r16.xyzx, r7.xyzx, r14.xyzx",
+        "surfaceInstruction": "mad r8.xyz, r16.xyzx, r8.xyzx, r14.xyzx"
+      },
+      {
+        "baseline": 342,
+        "surface": 346,
+        "normalized": "mul r7.xyz, r7.xyzx, l(1.350000, 1.350000, 1.350000, 0.000000)",
+        "surfaceInstruction": "mul r8.xyz, r8.xyzx, l(1.350000, 1.350000, 1.350000, 0.000000)"
+      },
+      {
+        "baseline": 343,
+        "surface": 347,
+        "normalized": "movc r7.xyz, r0.yyyy, r7.xyzx, r10.xyzx",
+        "surfaceInstruction": "movc r8.xyz, r0.yyyy, r8.xyzx, r10.xyzx"
+      },
+      {
+        "baseline": 344,
+        "surface": 348,
+        "normalized": "mul r7.xyz, r7.xyzx, cb1[3].wwww",
+        "surfaceInstruction": "mul r8.xyz, r8.xyzx, cb1[3].wwww"
+      },
+      {
+        "baseline": 350,
+        "surface": 354,
+        "normalized": "dp3_sat r3.y, r8.xyzx, r10.xyzx",
+        "surfaceInstruction": "dp3_sat r3.y, r7.xyzx, r10.xyzx"
+      },
+      {
+        "baseline": 357,
+        "surface": 361,
+        "normalized": "mul r7.xyz, r7.xyzx, r10.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r8.xyzx, r10.xyzx"
+      },
+      {
+        "baseline": 358,
+        "surface": 362,
+        "normalized": "mul r7.xyz, r0.yyyy, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r0.yyyy, r8.xyzx"
+      },
+      {
+        "baseline": 359,
+        "surface": 363,
+        "normalized": "mul r4.xyz, r7.xyzx, cb1[0].wwww",
+        "surfaceInstruction": "mul r4.xyz, r8.xyzx, cb1[0].wwww"
+      },
+      {
+        "baseline": 363,
+        "surface": 367,
+        "normalized": "lt r7.xy, l(8.500000, 3.500000, 0.000000, 0.000000), cb0[13].xxxx",
+        "surfaceInstruction": "lt r8.xy, l(8.500000, 3.500000, 0.000000, 0.000000), cb0[13].xxxx"
+      },
+      {
+        "baseline": 364,
+        "surface": 368,
+        "normalized": "if_nz r7.x",
+        "surfaceInstruction": "if_nz r8.x"
+      },
+      {
+        "baseline": 368,
+        "surface": 372,
+        "normalized": "movc r7.xzw, r0.yyyy, cb1[27].xxyz, cb1[28].xxyz",
+        "surfaceInstruction": "movc r8.xzw, r0.yyyy, cb1[27].xxyz, cb1[28].xxyz"
+      },
+      {
+        "baseline": 369,
+        "surface": 373,
+        "normalized": "dp3 r0.y, r7.xzwx, r7.xzwx",
+        "surfaceInstruction": "dp3 r0.y, r8.xzwx, r8.xzwx"
+      },
+      {
+        "baseline": 371,
+        "surface": 375,
+        "normalized": "mul r7.xzw, r0.yyyy, r7.xxzw",
+        "surfaceInstruction": "mul r8.xzw, r0.yyyy, r8.xxzw"
+      },
+      {
+        "baseline": 372,
+        "surface": 376,
+        "normalized": "dp3 r0.y, r8.xyzx, r7.xzwx",
+        "surfaceInstruction": "dp3 r0.y, r7.xyzx, r8.xzwx"
+      },
+      {
+        "baseline": 375,
+        "surface": 379,
+        "normalized": "mul r10.xyz, r5.wwww, r7.xzwx",
+        "surfaceInstruction": "mul r10.xyz, r5.wwww, r8.xzwx"
+      },
+      {
+        "baseline": 398,
+        "surface": 402,
+        "normalized": "lt r8.w, l(0.500000), cb1[30].z",
+        "surfaceInstruction": "lt r7.w, l(0.500000), cb1[30].z"
+      },
+      {
+        "baseline": 399,
+        "surface": 403,
+        "normalized": "if_nz r8.w",
+        "surfaceInstruction": "if_nz r7.w"
+      },
+      {
+        "baseline": 435,
+        "surface": 439,
+        "normalized": "if_z r8.w",
+        "surfaceInstruction": "if_z r7.w"
+      },
+      {
+        "baseline": 436,
+        "surface": 440,
+        "normalized": "mul r8.w, r3.w, r20.w",
+        "surfaceInstruction": "mul r7.w, r3.w, r20.w"
+      },
+      {
+        "baseline": 437,
+        "surface": 441,
+        "normalized": "frc r8.w, r8.w",
+        "surfaceInstruction": "frc r7.w, r7.w"
+      },
+      {
+        "baseline": 438,
+        "surface": 442,
+        "normalized": "mad r8.w, r19.y, r20.z, r8.w",
+        "surfaceInstruction": "mad r7.w, r19.y, r20.z, r7.w"
+      },
+      {
+        "baseline": 439,
+        "surface": 443,
+        "normalized": "round_ni r8.w, r8.w",
+        "surfaceInstruction": "round_ni r7.w, r7.w"
+      },
+      {
+        "baseline": 440,
+        "surface": 444,
+        "normalized": "div r19.x, r8.w, r20.z",
+        "surfaceInstruction": "div r19.x, r7.w, r20.z"
+      },
+      {
+        "baseline": 441,
+        "surface": 445,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r8.w, r19.xzxx, t12.xxxx, s3, r6.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r7.w, r19.xzxx, t12.xxxx, s3, r6.w"
+      },
+      {
+        "baseline": 445,
+        "surface": 449,
+        "normalized": "mad r8.w, r8.w, l(4.000000), r12.w",
+        "surfaceInstruction": "mad r7.w, r7.w, l(4.000000), r12.w"
+      },
+      {
+        "baseline": 447,
+        "surface": 451,
+        "normalized": "add r8.w, r8.w, r12.w",
+        "surfaceInstruction": "add r7.w, r7.w, r12.w"
+      },
+      {
+        "baseline": 451,
+        "surface": 455,
+        "normalized": "add r8.w, r8.w, r12.w",
+        "surfaceInstruction": "add r7.w, r7.w, r12.w"
+      },
+      {
+        "baseline": 453,
+        "surface": 457,
+        "normalized": "add r6.w, r6.w, r8.w",
+        "surfaceInstruction": "add r6.w, r6.w, r7.w"
+      },
+      {
+        "baseline": 457,
+        "surface": 461,
+        "normalized": "add r8.w, -cb1[26].w, cb1[26].z",
+        "surfaceInstruction": "add r7.w, -cb1[26].w, cb1[26].z"
+      },
+      {
+        "baseline": 458,
+        "surface": 462,
+        "normalized": "div r6.w, r6.w, r8.w",
+        "surfaceInstruction": "div r6.w, r6.w, r7.w"
+      },
+      {
+        "baseline": 472,
+        "surface": 476,
+        "normalized": "mad r8.w, cb1[26].z, l(-0.750000), -r10.z",
+        "surfaceInstruction": "mad r7.w, cb1[26].z, l(-0.750000), -r10.z"
+      },
+      {
+        "baseline": 473,
+        "surface": 477,
+        "normalized": "max r8.w, r8.w, l(0.000000)",
+        "surfaceInstruction": "max r7.w, r7.w, l(0.000000)"
+      },
+      {
+        "baseline": 474,
+        "surface": 478,
+        "normalized": "div r8.w, r8.w, r17.z",
+        "surfaceInstruction": "div r7.w, r7.w, r17.z"
+      },
+      {
+        "baseline": 475,
+        "surface": 479,
+        "normalized": "add r6.w, r6.w, -r8.w",
+        "surfaceInstruction": "add r6.w, r6.w, -r7.w"
+      },
+      {
+        "baseline": 480,
+        "surface": 484,
+        "normalized": "dp4 r8.w, cb1[21].xyzw, r10.xyzw",
+        "surfaceInstruction": "dp4 r7.w, cb1[21].xyzw, r10.xyzw"
+      },
+      {
+        "baseline": 481,
+        "surface": 485,
+        "normalized": "div r19.yzw, r19.yyzw, r8.wwww",
+        "surfaceInstruction": "div r19.yzw, r19.yyzw, r7.wwww"
+      },
+      {
+        "baseline": 482,
+        "surface": 486,
+        "normalized": "add r8.w, r19.w, cb1[29].z",
+        "surfaceInstruction": "add r7.w, r19.w, cb1[29].z"
+      },
+      {
+        "baseline": 494,
+        "surface": 498,
+        "normalized": "mad r12.w, -r12.w, l(0.750000), r8.w",
+        "surfaceInstruction": "mad r12.w, -r12.w, l(0.750000), r7.w"
+      },
+      {
+        "baseline": 527,
+        "surface": 531,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r9.w, r19.xzxx, t11.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r9.w, r19.xzxx, t11.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 530,
+        "surface": 534,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.x, r21.xyxx, t11.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.x, r21.xyxx, t11.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 532,
+        "surface": 536,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.x, r21.zwzz, t11.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.x, r21.zwzz, t11.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 536,
+        "surface": 540,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.x, r19.xyxx, t11.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.x, r19.xyxx, t11.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 538,
+        "surface": 542,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r8.w, r19.zwzz, t11.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r7.w, r19.zwzz, t11.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 539,
+        "surface": 543,
+        "normalized": "add r8.w, r8.w, r9.w",
+        "surfaceInstruction": "add r7.w, r7.w, r9.w"
+      },
+      {
+        "baseline": 540,
+        "surface": 544,
+        "normalized": "mul r12.w, r8.w, l(0.125000)",
+        "surfaceInstruction": "mul r12.w, r7.w, l(0.125000)"
+      },
+      {
+        "baseline": 550,
+        "surface": 554,
+        "normalized": "mad r8.w, cb1[26].y, l(-0.750000), -r10.z",
+        "surfaceInstruction": "mad r7.w, cb1[26].y, l(-0.750000), -r10.z"
+      },
+      {
+        "baseline": 551,
+        "surface": 555,
+        "normalized": "max r8.w, r8.w, l(0.000000)",
+        "surfaceInstruction": "max r7.w, r7.w, l(0.000000)"
+      },
+      {
+        "baseline": 552,
+        "surface": 556,
+        "normalized": "div r8.w, r8.w, r17.y",
+        "surfaceInstruction": "div r7.w, r7.w, r17.y"
+      },
+      {
+        "baseline": 553,
+        "surface": 557,
+        "normalized": "add r6.w, r6.w, -r8.w",
+        "surfaceInstruction": "add r6.w, r6.w, -r7.w"
+      },
+      {
+        "baseline": 558,
+        "surface": 562,
+        "normalized": "dp4 r8.w, cb1[17].xyzw, r10.xyzw",
+        "surfaceInstruction": "dp4 r7.w, cb1[17].xyzw, r10.xyzw"
+      },
+      {
+        "baseline": 559,
+        "surface": 563,
+        "normalized": "div r14.yzw, r14.yyzw, r8.wwww",
+        "surfaceInstruction": "div r14.yzw, r14.yyzw, r7.wwww"
+      },
+      {
+        "baseline": 560,
+        "surface": 564,
+        "normalized": "add r8.w, r14.w, cb1[29].z",
+        "surfaceInstruction": "add r7.w, r14.w, cb1[29].z"
+      },
+      {
+        "baseline": 572,
+        "surface": 576,
+        "normalized": "mad r12.w, -r12.w, l(0.750000), r8.w",
+        "surfaceInstruction": "mad r12.w, -r12.w, l(0.750000), r7.w"
+      },
+      {
+        "baseline": 605,
+        "surface": 609,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r9.w, r14.xzxx, t10.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r9.w, r14.xzxx, t10.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 608,
+        "surface": 612,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.y, r20.xyxx, t10.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.y, r20.xyxx, t10.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 610,
+        "surface": 614,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.y, r20.zwzz, t10.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.y, r20.zwzz, t10.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 614,
+        "surface": 618,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.x, r14.xyxx, t10.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.x, r14.xyxx, t10.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 616,
+        "surface": 620,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r8.w, r14.zwzz, t10.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r7.w, r14.zwzz, t10.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 617,
+        "surface": 621,
+        "normalized": "add r8.w, r8.w, r9.w",
+        "surfaceInstruction": "add r7.w, r7.w, r9.w"
+      },
+      {
+        "baseline": 618,
+        "surface": 622,
+        "normalized": "mul r12.w, r8.w, l(0.125000)",
+        "surfaceInstruction": "mul r12.w, r7.w, l(0.125000)"
+      },
+      {
+        "baseline": 632,
+        "surface": 636,
+        "normalized": "dp4 r8.w, cb1[13].xyzw, r10.xyzw",
+        "surfaceInstruction": "dp4 r7.w, cb1[13].xyzw, r10.xyzw"
+      },
+      {
+        "baseline": 633,
+        "surface": 637,
+        "normalized": "div r10.yzw, r14.yyzw, r8.wwww",
+        "surfaceInstruction": "div r10.yzw, r14.yyzw, r7.wwww"
+      },
+      {
+        "baseline": 634,
+        "surface": 638,
+        "normalized": "add r8.w, r10.w, cb1[29].z",
+        "surfaceInstruction": "add r7.w, r10.w, cb1[29].z"
+      },
+      {
+        "baseline": 646,
+        "surface": 650,
+        "normalized": "mad r0.y, -r0.y, l(0.750000), r8.w",
+        "surfaceInstruction": "mad r0.y, -r0.y, l(0.750000), r7.w"
+      },
+      {
+        "baseline": 679,
+        "surface": 683,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r9.w, r10.xzxx, t9.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r9.w, r10.xzxx, t9.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 682,
+        "surface": 686,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r10.y, r16.xyxx, t9.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r10.y, r16.xyxx, t9.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 684,
+        "surface": 688,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r10.y, r16.zwzz, t9.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r10.y, r16.zwzz, t9.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 688,
+        "surface": 692,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r10.x, r10.xyxx, t9.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r10.x, r10.xyxx, t9.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 690,
+        "surface": 694,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r8.w, r10.zwzz, t9.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r7.w, r10.zwzz, t9.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 691,
+        "surface": 695,
+        "normalized": "add r8.w, r8.w, r9.w",
+        "surfaceInstruction": "add r7.w, r7.w, r9.w"
+      },
+      {
+        "baseline": 692,
+        "surface": 696,
+        "normalized": "mul r0.y, r8.w, l(0.125000)",
+        "surfaceInstruction": "mul r0.y, r7.w, l(0.125000)"
+      },
+      {
+        "baseline": 716,
+        "surface": 720,
+        "normalized": "mad r10.xyz, r8.xyzx, r3.yyyy, v4.xyzx",
+        "surfaceInstruction": "mad r10.xyz, r7.xyzx, r3.yyyy, v4.xyzx"
+      },
+      {
+        "baseline": 717,
+        "surface": 721,
+        "normalized": "mad r10.xyz, r7.xzwx, l(0.004000, 0.004000, 0.004000, 0.000000), r10.xyzx",
+        "surfaceInstruction": "mad r10.xyz, r8.xzwx, l(0.004000, 0.004000, 0.004000, 0.000000), r10.xyzx"
+      },
+      {
+        "baseline": 736,
+        "surface": 740,
+        "normalized": "mad r14.xyz, r7.xzwx, r6.wwww, r10.xyzx",
+        "surfaceInstruction": "mad r14.xyz, r8.xzwx, r6.wwww, r10.xyzx"
+      },
+      {
+        "baseline": 737,
+        "surface": 741,
+        "normalized": "dp4 r8.w, cb1[34].xyzw, r14.xyzw",
+        "surfaceInstruction": "dp4 r7.w, cb1[34].xyzw, r14.xyzw"
+      },
+      {
+        "baseline": 738,
+        "surface": 742,
+        "normalized": "ge r9.w, l(0.000100), r8.w",
+        "surfaceInstruction": "ge r9.w, l(0.000100), r7.w"
+      },
+      {
+        "baseline": 744,
+        "surface": 748,
+        "normalized": "div r17.xy, r17.xyxx, r8.wwww",
+        "surfaceInstruction": "div r17.xy, r17.xyxx, r7.wwww"
+      },
+      {
+        "baseline": 748,
+        "surface": 752,
+        "normalized": "or r8.w, r17.z, r18.x",
+        "surfaceInstruction": "or r7.w, r17.z, r18.x"
+      },
+      {
+        "baseline": 749,
+        "surface": 753,
+        "normalized": "or r8.w, r17.w, r8.w",
+        "surfaceInstruction": "or r7.w, r17.w, r7.w"
+      },
+      {
+        "baseline": 750,
+        "surface": 754,
+        "normalized": "or r8.w, r18.y, r8.w",
+        "surfaceInstruction": "or r7.w, r18.y, r7.w"
+      },
+      {
+        "baseline": 751,
+        "surface": 755,
+        "normalized": "if_nz r8.w",
+        "surfaceInstruction": "if_nz r7.w"
+      },
+      {
+        "baseline": 754,
+        "surface": 758,
+        "normalized": "sample_l_indexable(texture2d)(float,float,float,float) r8.w, r17.xyxx, t3.yzwx, s5, l(0.000000)",
+        "surfaceInstruction": "sample_l_indexable(texture2d)(float,float,float,float) r7.w, r17.xyxx, t3.yzwx, s5, l(0.000000)"
+      },
+      {
+        "baseline": 755,
+        "surface": 759,
+        "normalized": "ge r9.w, r8.w, l(0.999900)",
+        "surfaceInstruction": "ge r9.w, r7.w, l(0.999900)"
+      },
+      {
+        "baseline": 761,
+        "surface": 765,
+        "normalized": "mad r16.z, l(2.000000), r8.w, l(-1.000000)",
+        "surfaceInstruction": "mad r16.z, l(2.000000), r7.w, l(-1.000000)"
+      },
+      {
+        "baseline": 762,
+        "surface": 766,
+        "normalized": "add r8.w, r16.z, cb1[33].z",
+        "surfaceInstruction": "add r7.w, r16.z, cb1[33].z"
+      },
+      {
+        "baseline": 763,
+        "surface": 767,
+        "normalized": "lt r9.w, |r8.w|, l(0.000010)",
+        "surfaceInstruction": "lt r9.w, |r7.w|, l(0.000010)"
+      },
+      {
+        "baseline": 769,
+        "surface": 773,
+        "normalized": "div r8.w, -cb1[33].w, r8.w",
+        "surfaceInstruction": "div r7.w, -cb1[33].w, r7.w"
+      },
+      {
+        "baseline": 770,
+        "surface": 774,
+        "normalized": "add r8.w, -r14.z, r8.w",
+        "surfaceInstruction": "add r7.w, -r14.z, r7.w"
+      },
+      {
+        "baseline": 772,
+        "surface": 776,
+        "normalized": "lt r10.w, l(0.003000), r8.w",
+        "surfaceInstruction": "lt r10.w, l(0.003000), r7.w"
+      },
+      {
+        "baseline": 773,
+        "surface": 777,
+        "normalized": "lt r9.w, r8.w, r9.w",
+        "surfaceInstruction": "lt r9.w, r7.w, r9.w"
+      },
+      {
+        "baseline": 783,
+        "surface": 787,
+        "normalized": "dp3 r9.w, r18.xyzx, r8.xyzx",
+        "surfaceInstruction": "dp3 r9.w, r18.xyzx, r7.xyzx"
+      },
+      {
+        "baseline": 792,
+        "surface": 796,
+        "normalized": "add r8.w, r8.w, l(-0.003000)",
+        "surfaceInstruction": "add r7.w, r7.w, l(-0.003000)"
+      },
+      {
+        "baseline": 794,
+        "surface": 798,
+        "normalized": "mul_sat r6.w, r6.w, r8.w",
+        "surfaceInstruction": "mul_sat r6.w, r6.w, r7.w"
+      },
+      {
+        "baseline": 795,
+        "surface": 799,
+        "normalized": "mad r8.w, r6.w, l(-2.000000), l(3.000000)",
+        "surfaceInstruction": "mad r7.w, r6.w, l(-2.000000), l(3.000000)"
+      },
+      {
+        "baseline": 797,
+        "surface": 801,
+        "normalized": "mad r6.w, -r8.w, r6.w, l(1.000000)",
+        "surfaceInstruction": "mad r6.w, -r7.w, r6.w, l(1.000000)"
+      },
+      {
+        "baseline": 800,
+        "surface": 804,
+        "normalized": "mad r8.w, r5.w, l(-2.000000), l(3.000000)",
+        "surfaceInstruction": "mad r7.w, r5.w, l(-2.000000), l(3.000000)"
+      },
+      {
+        "baseline": 802,
+        "surface": 806,
+        "normalized": "mad r5.w, -r8.w, r5.w, l(1.000000)",
+        "surfaceInstruction": "mad r5.w, -r7.w, r5.w, l(1.000000)"
+      },
+      {
+        "baseline": 805,
+        "surface": 809,
+        "normalized": "min r8.w, r14.y, r14.x",
+        "surfaceInstruction": "min r7.w, r14.y, r14.x"
+      },
+      {
+        "baseline": 806,
+        "surface": 810,
+        "normalized": "mul_sat r8.w, r8.w, l(20.000000)",
+        "surfaceInstruction": "mul_sat r7.w, r7.w, l(20.000000)"
+      },
+      {
+        "baseline": 807,
+        "surface": 811,
+        "normalized": "mad r9.w, r8.w, l(-2.000000), l(3.000000)",
+        "surfaceInstruction": "mad r9.w, r7.w, l(-2.000000), l(3.000000)"
+      },
+      {
+        "baseline": 808,
+        "surface": 812,
+        "normalized": "mul r8.w, r8.w, r8.w",
+        "surfaceInstruction": "mul r7.w, r7.w, r7.w"
+      },
+      {
+        "baseline": 809,
+        "surface": 813,
+        "normalized": "mul r8.w, r8.w, r9.w",
+        "surfaceInstruction": "mul r7.w, r7.w, r9.w"
+      },
+      {
+        "baseline": 811,
+        "surface": 815,
+        "normalized": "mul r5.w, r8.w, r5.w",
+        "surfaceInstruction": "mul r5.w, r7.w, r5.w"
+      },
+      {
+        "baseline": 847,
+        "surface": 851,
+        "normalized": "if_nz r7.y",
+        "surfaceInstruction": "if_nz r8.y"
+      },
+      {
+        "baseline": 851,
+        "surface": 855,
+        "normalized": "dp3 r7.x, cb1[7].xyzx, r3.yzwy",
+        "surfaceInstruction": "dp3 r8.x, cb1[7].xyzx, r3.yzwy"
+      },
+      {
+        "baseline": 852,
+        "surface": 856,
+        "normalized": "dp3 r7.y, cb1[8].xyzx, r3.yzwy",
+        "surfaceInstruction": "dp3 r8.y, cb1[8].xyzx, r3.yzwy"
+      },
+      {
+        "baseline": 853,
+        "surface": 857,
+        "normalized": "dp3 r7.z, cb1[9].xyzx, r3.yzwy",
+        "surfaceInstruction": "dp3 r8.z, cb1[9].xyzx, r3.yzwy"
+      },
+      {
+        "baseline": 861,
+        "surface": 865,
+        "normalized": "mov r7.w, l(0)",
+        "surfaceInstruction": "mov r8.w, l(0)"
+      },
+      {
+        "baseline": 862,
+        "surface": 866,
+        "normalized": "sample_l_indexable(texturecubearray)(float,float,float,float) r12.xyz, r7.xyzw, t6.xyzw, s2, r0.x",
+        "surfaceInstruction": "sample_l_indexable(texturecubearray)(float,float,float,float) r12.xyz, r8.xyzw, t6.xyzw, s2, r0.x"
+      },
+      {
+        "baseline": 865,
+        "surface": 869,
+        "normalized": "sample_l_indexable(texturecube)(float,float,float,float) r14.xyz, r7.xyzx, t5.xyzw, s2, r0.x",
+        "surfaceInstruction": "sample_l_indexable(texturecube)(float,float,float,float) r14.xyz, r8.xyzx, t5.xyzw, s2, r0.x"
+      },
+      {
+        "baseline": 872,
+        "surface": 876,
+        "normalized": "lt r8.zw, l(0.000000, 0.000000, 6.500000, 7.500000), cb0[13].xxxx",
+        "surfaceInstruction": "lt r7.zw, l(0.000000, 0.000000, 6.500000, 7.500000), cb0[13].xxxx"
+      },
+      {
+        "baseline": 876,
+        "surface": 880,
+        "normalized": "and r0.z, r0.z, r8.w",
+        "surfaceInstruction": "and r0.z, r0.z, r7.w"
+      },
+      {
+        "baseline": 1590,
+        "surface": 1594,
+        "normalized": "movc r21.xyz, r8.zzzz, r22.xyzx, r7.xyzx",
+        "surfaceInstruction": "movc r21.xyz, r7.zzzz, r22.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 1668,
+        "surface": 1672,
+        "normalized": "div r7.xyz, r6.xyzx, r0.xxxx",
+        "surfaceInstruction": "div r8.xyz, r6.xyzx, r0.xxxx"
+      },
+      {
+        "baseline": 1669,
+        "surface": 1673,
+        "normalized": "movc r6.xyz, r0.zzzz, r7.xyzx, r6.xyzx",
+        "surfaceInstruction": "movc r6.xyz, r0.zzzz, r8.xyzx, r6.xyzx"
+      },
+      {
+        "baseline": 1672,
+        "surface": 1676,
+        "normalized": "mov r7.xyz, x4[1].xyzx",
+        "surfaceInstruction": "mov r8.xyz, x4[1].xyzx"
+      },
+      {
+        "baseline": 1673,
+        "surface": 1677,
+        "normalized": "div r14.xyz, r7.xyzx, r0.xxxx",
+        "surfaceInstruction": "div r14.xyz, r8.xyzx, r0.xxxx"
+      },
+      {
+        "baseline": 1682,
+        "surface": 1686,
+        "normalized": "movc r7.xyz, r3.wwww, r14.xyzx, r7.xyzx",
+        "surfaceInstruction": "movc r8.xyz, r3.wwww, r14.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 1693,
+        "surface": 1697,
+        "normalized": "movc r7.xyz, r3.wwww, r16.xyzx, r15.xyzx",
+        "surfaceInstruction": "movc r8.xyz, r3.wwww, r16.xyzx, r15.xyzx"
+      },
+      {
+        "baseline": 1704,
+        "surface": 1708,
+        "normalized": "add r12.xyz, r7.xyzx, r3.xyzx",
+        "surfaceInstruction": "add r12.xyz, r8.xyzx, r3.xyzx"
+      },
+      {
+        "baseline": 1773,
+        "surface": 1777,
+        "normalized": "div r0.xy, r8.xyxx, r1.wwww",
+        "surfaceInstruction": "div r0.xy, r7.xyxx, r1.wwww"
+      }
+    ],
+    "noexports": [
+      {
+        "baseline": 49,
+        "surface": 53,
+        "normalized": "mad r1.w, r8.z, l(8.000000), l(8.000000)",
+        "surfaceInstruction": "mad r1.w, l(8.000000), r7.z, l(8.000000)"
+      },
+      {
+        "baseline": 62,
+        "surface": 66,
+        "normalized": "mul r10.xyz, r7.xyzx, r9.yyyy",
+        "surfaceInstruction": "mul r10.xyz, r8.xyzx, r9.yyyy"
+      },
+      {
+        "baseline": 157,
+        "surface": 161,
+        "normalized": "dp3 r0.y, r8.xyzx, -r12.xyzx",
+        "surfaceInstruction": "dp3 r0.y, r7.xyzx, -r12.xyzx"
+      },
+      {
+        "baseline": 248,
+        "surface": 252,
+        "normalized": "mad r16.xyz, r16.xyzx, r3.yyyy, r8.xyzx",
+        "surfaceInstruction": "mad r16.xyz, r16.xyzx, r3.yyyy, r7.xyzx"
+      },
+      {
+        "baseline": 252,
+        "surface": 256,
+        "normalized": "mul r7.xyz, r7.xyzx, cb1[42].yyyy",
+        "surfaceInstruction": "mul r8.xyz, r8.xyzx, cb1[42].yyyy"
+      },
+      {
+        "baseline": 253,
+        "surface": 257,
+        "normalized": "mad r7.xyz, cb1[42].xxxx, v6.xyzx, r7.xyzx",
+        "surfaceInstruction": "mad r8.xyz, cb1[42].xxxx, v6.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 254,
+        "surface": 258,
+        "normalized": "mad r7.xyz, cb1[42].zzzz, v1.xyzx, r7.xyzx",
+        "surfaceInstruction": "mad r8.xyz, cb1[42].zzzz, v1.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 255,
+        "surface": 259,
+        "normalized": "dp3 r3.y, r7.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3 r3.y, r8.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 257,
+        "surface": 261,
+        "normalized": "mul r17.xyz, r3.yyyy, r7.xyzx",
+        "surfaceInstruction": "mul r17.xyz, r3.yyyy, r8.xyzx"
+      },
+      {
+        "baseline": 272,
+        "surface": 276,
+        "normalized": "mad r7.xyz, r7.xyzx, r3.yyyy, -r12.xyzx",
+        "surfaceInstruction": "mad r8.xyz, r8.xyzx, r3.yyyy, -r12.xyzx"
+      },
+      {
+        "baseline": 273,
+        "surface": 277,
+        "normalized": "dp3 r3.y, r7.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3 r3.y, r8.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 275,
+        "surface": 279,
+        "normalized": "mul r7.xyz, r3.yyyy, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r3.yyyy, r8.xyzx"
+      },
+      {
+        "baseline": 282,
+        "surface": 286,
+        "normalized": "dp3_sat r8.w, r16.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3_sat r8.w, r16.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 283,
+        "surface": 287,
+        "normalized": "dp3_sat r7.x, -r12.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3_sat r8.x, -r12.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 285,
+        "surface": 289,
+        "normalized": "add r6.w, -r7.x, l(1.000000)",
+        "surfaceInstruction": "add r6.w, -r8.x, l(1.000000)"
+      },
+      {
+        "baseline": 286,
+        "surface": 290,
+        "normalized": "mul r7.x, r6.w, r6.w",
+        "surfaceInstruction": "mul r8.x, r6.w, r6.w"
+      },
+      {
+        "baseline": 287,
+        "surface": 291,
+        "normalized": "mul r7.x, r7.x, r7.x",
+        "surfaceInstruction": "mul r8.x, r8.x, r8.x"
+      },
+      {
+        "baseline": 288,
+        "surface": 292,
+        "normalized": "mul r6.w, r6.w, r7.x",
+        "surfaceInstruction": "mul r6.w, r6.w, r8.x"
+      },
+      {
+        "baseline": 289,
+        "surface": 293,
+        "normalized": "mad r7.xyz, r17.xyzx, r6.wwww, r18.xyzx",
+        "surfaceInstruction": "mad r8.xyz, r17.xyzx, r6.wwww, r18.xyzx"
+      },
+      {
+        "baseline": 309,
+        "surface": 313,
+        "normalized": "mul r7.xyz, r4.wwww, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r4.wwww, r8.xyzx"
+      },
+      {
+        "baseline": 310,
+        "surface": 314,
+        "normalized": "mul r7.xyz, r5.wwww, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r5.wwww, r8.xyzx"
+      },
+      {
+        "baseline": 313,
+        "surface": 317,
+        "normalized": "div r7.xyz, r7.xyzx, r4.wwww",
+        "surfaceInstruction": "div r8.xyz, r8.xyzx, r4.wwww"
+      },
+      {
+        "baseline": 314,
+        "surface": 318,
+        "normalized": "mul r7.xyz, r3.yyyy, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r3.yyyy, r8.xyzx"
+      },
+      {
+        "baseline": 315,
+        "surface": 319,
+        "normalized": "max r7.xyz, r7.xyzx, l(0.000000, 0.000000, 0.000000, 0.000000)",
+        "surfaceInstruction": "max r8.xyz, r8.xyzx, l(0.000000, 0.000000, 0.000000, 0.000000)"
+      },
+      {
+        "baseline": 316,
+        "surface": 320,
+        "normalized": "min r7.xyz, r7.xyzx, l(10.000000, 10.000000, 10.000000, 0.000000)",
+        "surfaceInstruction": "min r8.xyz, r8.xyzx, l(10.000000, 10.000000, 10.000000, 0.000000)"
+      },
+      {
+        "baseline": 317,
+        "surface": 321,
+        "normalized": "mul r4.xyz, r4.xyzx, r7.xyzx",
+        "surfaceInstruction": "mul r4.xyz, r4.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 319,
+        "surface": 323,
+        "normalized": "mov o7.w, r7.x",
+        "surfaceInstruction": "mov o7.w, r8.x"
+      },
+      {
+        "baseline": 324,
+        "surface": 328,
+        "normalized": "mul r7.xyz, r3.yyyy, cb1[0].xyzx",
+        "surfaceInstruction": "mul r8.xyz, r3.yyyy, cb1[0].xyzx"
+      },
+      {
+        "baseline": 325,
+        "surface": 329,
+        "normalized": "dp3_sat r5.w, r8.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3_sat r5.w, r7.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 327,
+        "surface": 331,
+        "normalized": "mul r7.xyz, r0.yyyy, -r10.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r0.yyyy, -r10.xyzx"
+      },
+      {
+        "baseline": 328,
+        "surface": 332,
+        "normalized": "mul r7.xyz, r7.xyzx, l(1.442695, 1.442695, 1.442695, 0.000000)",
+        "surfaceInstruction": "mul r8.xyz, r8.xyzx, l(1.442695, 1.442695, 1.442695, 0.000000)"
+      },
+      {
+        "baseline": 329,
+        "surface": 333,
+        "normalized": "exp r7.xyz, r7.xyzx",
+        "surfaceInstruction": "exp r8.xyz, r8.xyzx"
+      },
+      {
+        "baseline": 330,
+        "surface": 334,
+        "normalized": "mul r10.xyz, r7.xyzx, cb1[1].xyzx",
+        "surfaceInstruction": "mul r10.xyz, r8.xyzx, cb1[1].xyzx"
+      },
+      {
+        "baseline": 333,
+        "surface": 337,
+        "normalized": "mad r7.xyz, cb1[1].xyzx, r7.xyzx, l(0.055000, 0.055000, 0.055000, 0.000000)",
+        "surfaceInstruction": "mad r8.xyz, cb1[1].xyzx, r8.xyzx, l(0.055000, 0.055000, 0.055000, 0.000000)"
+      },
+      {
+        "baseline": 334,
+        "surface": 338,
+        "normalized": "mul r7.xyz, r7.xyzx, l(0.947867, 0.947867, 0.947867, 0.000000)",
+        "surfaceInstruction": "mul r8.xyz, r8.xyzx, l(0.947867, 0.947867, 0.947867, 0.000000)"
+      },
+      {
+        "baseline": 335,
+        "surface": 339,
+        "normalized": "log r7.xyz, r7.xyzx",
+        "surfaceInstruction": "log r8.xyz, r8.xyzx"
+      },
+      {
+        "baseline": 336,
+        "surface": 340,
+        "normalized": "mul r7.xyz, r7.xyzx, l(2.400000, 2.400000, 2.400000, 0.000000)",
+        "surfaceInstruction": "mul r8.xyz, r8.xyzx, l(2.400000, 2.400000, 2.400000, 0.000000)"
+      },
+      {
+        "baseline": 337,
+        "surface": 341,
+        "normalized": "exp r7.xyz, r7.xyzx",
+        "surfaceInstruction": "exp r8.xyz, r8.xyzx"
+      },
+      {
+        "baseline": 340,
+        "surface": 344,
+        "normalized": "mad r7.xyz, -r10.xyzx, l(0.077399, 0.077399, 0.077399, 0.000000), r7.xyzx",
+        "surfaceInstruction": "mad r8.xyz, -r10.xyzx, l(0.077399, 0.077399, 0.077399, 0.000000), r8.xyzx"
+      },
+      {
+        "baseline": 341,
+        "surface": 345,
+        "normalized": "mad r7.xyz, r16.xyzx, r7.xyzx, r14.xyzx",
+        "surfaceInstruction": "mad r8.xyz, r16.xyzx, r8.xyzx, r14.xyzx"
+      },
+      {
+        "baseline": 342,
+        "surface": 346,
+        "normalized": "mul r7.xyz, r7.xyzx, l(1.350000, 1.350000, 1.350000, 0.000000)",
+        "surfaceInstruction": "mul r8.xyz, r8.xyzx, l(1.350000, 1.350000, 1.350000, 0.000000)"
+      },
+      {
+        "baseline": 343,
+        "surface": 347,
+        "normalized": "movc r7.xyz, r0.yyyy, r7.xyzx, r10.xyzx",
+        "surfaceInstruction": "movc r8.xyz, r0.yyyy, r8.xyzx, r10.xyzx"
+      },
+      {
+        "baseline": 344,
+        "surface": 348,
+        "normalized": "mul r7.xyz, r7.xyzx, cb1[3].wwww",
+        "surfaceInstruction": "mul r8.xyz, r8.xyzx, cb1[3].wwww"
+      },
+      {
+        "baseline": 350,
+        "surface": 354,
+        "normalized": "dp3_sat r3.y, r8.xyzx, r10.xyzx",
+        "surfaceInstruction": "dp3_sat r3.y, r7.xyzx, r10.xyzx"
+      },
+      {
+        "baseline": 357,
+        "surface": 361,
+        "normalized": "mul r7.xyz, r7.xyzx, r10.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r8.xyzx, r10.xyzx"
+      },
+      {
+        "baseline": 358,
+        "surface": 362,
+        "normalized": "mul r7.xyz, r0.yyyy, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r0.yyyy, r8.xyzx"
+      },
+      {
+        "baseline": 359,
+        "surface": 363,
+        "normalized": "mul r4.xyz, r7.xyzx, cb1[0].wwww",
+        "surfaceInstruction": "mul r4.xyz, r8.xyzx, cb1[0].wwww"
+      },
+      {
+        "baseline": 363,
+        "surface": 367,
+        "normalized": "lt r7.xy, l(8.500000, 3.500000, 0.000000, 0.000000), cb0[13].xxxx",
+        "surfaceInstruction": "lt r8.xy, l(8.500000, 3.500000, 0.000000, 0.000000), cb0[13].xxxx"
+      },
+      {
+        "baseline": 364,
+        "surface": 368,
+        "normalized": "if_nz r7.x",
+        "surfaceInstruction": "if_nz r8.x"
+      },
+      {
+        "baseline": 368,
+        "surface": 372,
+        "normalized": "movc r7.xzw, r0.yyyy, cb1[27].xxyz, cb1[28].xxyz",
+        "surfaceInstruction": "movc r8.xzw, r0.yyyy, cb1[27].xxyz, cb1[28].xxyz"
+      },
+      {
+        "baseline": 369,
+        "surface": 373,
+        "normalized": "dp3 r0.y, r7.xzwx, r7.xzwx",
+        "surfaceInstruction": "dp3 r0.y, r8.xzwx, r8.xzwx"
+      },
+      {
+        "baseline": 371,
+        "surface": 375,
+        "normalized": "mul r7.xzw, r0.yyyy, r7.xxzw",
+        "surfaceInstruction": "mul r8.xzw, r0.yyyy, r8.xxzw"
+      },
+      {
+        "baseline": 372,
+        "surface": 376,
+        "normalized": "dp3 r0.y, r8.xyzx, r7.xzwx",
+        "surfaceInstruction": "dp3 r0.y, r7.xyzx, r8.xzwx"
+      },
+      {
+        "baseline": 375,
+        "surface": 379,
+        "normalized": "mul r10.xyz, r5.wwww, r7.xzwx",
+        "surfaceInstruction": "mul r10.xyz, r5.wwww, r8.xzwx"
+      },
+      {
+        "baseline": 398,
+        "surface": 402,
+        "normalized": "lt r8.w, l(0.500000), cb1[30].z",
+        "surfaceInstruction": "lt r7.w, l(0.500000), cb1[30].z"
+      },
+      {
+        "baseline": 399,
+        "surface": 403,
+        "normalized": "if_nz r8.w",
+        "surfaceInstruction": "if_nz r7.w"
+      },
+      {
+        "baseline": 435,
+        "surface": 439,
+        "normalized": "if_z r8.w",
+        "surfaceInstruction": "if_z r7.w"
+      },
+      {
+        "baseline": 436,
+        "surface": 440,
+        "normalized": "mul r8.w, r3.w, r20.w",
+        "surfaceInstruction": "mul r7.w, r3.w, r20.w"
+      },
+      {
+        "baseline": 437,
+        "surface": 441,
+        "normalized": "frc r8.w, r8.w",
+        "surfaceInstruction": "frc r7.w, r7.w"
+      },
+      {
+        "baseline": 438,
+        "surface": 442,
+        "normalized": "mad r8.w, r19.y, r20.z, r8.w",
+        "surfaceInstruction": "mad r7.w, r19.y, r20.z, r7.w"
+      },
+      {
+        "baseline": 439,
+        "surface": 443,
+        "normalized": "round_ni r8.w, r8.w",
+        "surfaceInstruction": "round_ni r7.w, r7.w"
+      },
+      {
+        "baseline": 440,
+        "surface": 444,
+        "normalized": "div r19.x, r8.w, r20.z",
+        "surfaceInstruction": "div r19.x, r7.w, r20.z"
+      },
+      {
+        "baseline": 441,
+        "surface": 445,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r8.w, r19.xzxx, t12.xxxx, s3, r6.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r7.w, r19.xzxx, t12.xxxx, s3, r6.w"
+      },
+      {
+        "baseline": 445,
+        "surface": 449,
+        "normalized": "mad r8.w, r8.w, l(4.000000), r12.w",
+        "surfaceInstruction": "mad r7.w, r7.w, l(4.000000), r12.w"
+      },
+      {
+        "baseline": 447,
+        "surface": 451,
+        "normalized": "add r8.w, r8.w, r12.w",
+        "surfaceInstruction": "add r7.w, r7.w, r12.w"
+      },
+      {
+        "baseline": 451,
+        "surface": 455,
+        "normalized": "add r8.w, r8.w, r12.w",
+        "surfaceInstruction": "add r7.w, r7.w, r12.w"
+      },
+      {
+        "baseline": 453,
+        "surface": 457,
+        "normalized": "add r6.w, r6.w, r8.w",
+        "surfaceInstruction": "add r6.w, r6.w, r7.w"
+      },
+      {
+        "baseline": 457,
+        "surface": 461,
+        "normalized": "add r8.w, -cb1[26].w, cb1[26].z",
+        "surfaceInstruction": "add r7.w, -cb1[26].w, cb1[26].z"
+      },
+      {
+        "baseline": 458,
+        "surface": 462,
+        "normalized": "div r6.w, r6.w, r8.w",
+        "surfaceInstruction": "div r6.w, r6.w, r7.w"
+      },
+      {
+        "baseline": 472,
+        "surface": 476,
+        "normalized": "mad r8.w, cb1[26].z, l(-0.750000), -r10.z",
+        "surfaceInstruction": "mad r7.w, cb1[26].z, l(-0.750000), -r10.z"
+      },
+      {
+        "baseline": 473,
+        "surface": 477,
+        "normalized": "max r8.w, r8.w, l(0.000000)",
+        "surfaceInstruction": "max r7.w, r7.w, l(0.000000)"
+      },
+      {
+        "baseline": 474,
+        "surface": 478,
+        "normalized": "div r8.w, r8.w, r17.z",
+        "surfaceInstruction": "div r7.w, r7.w, r17.z"
+      },
+      {
+        "baseline": 475,
+        "surface": 479,
+        "normalized": "add r6.w, r6.w, -r8.w",
+        "surfaceInstruction": "add r6.w, r6.w, -r7.w"
+      },
+      {
+        "baseline": 480,
+        "surface": 484,
+        "normalized": "dp4 r8.w, cb1[21].xyzw, r10.xyzw",
+        "surfaceInstruction": "dp4 r7.w, cb1[21].xyzw, r10.xyzw"
+      },
+      {
+        "baseline": 481,
+        "surface": 485,
+        "normalized": "div r19.yzw, r19.yyzw, r8.wwww",
+        "surfaceInstruction": "div r19.yzw, r19.yyzw, r7.wwww"
+      },
+      {
+        "baseline": 482,
+        "surface": 486,
+        "normalized": "add r8.w, r19.w, cb1[29].z",
+        "surfaceInstruction": "add r7.w, r19.w, cb1[29].z"
+      },
+      {
+        "baseline": 494,
+        "surface": 498,
+        "normalized": "mad r12.w, -r12.w, l(0.750000), r8.w",
+        "surfaceInstruction": "mad r12.w, -r12.w, l(0.750000), r7.w"
+      },
+      {
+        "baseline": 527,
+        "surface": 531,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r9.w, r19.xzxx, t11.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r9.w, r19.xzxx, t11.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 530,
+        "surface": 534,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.x, r21.xyxx, t11.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.x, r21.xyxx, t11.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 532,
+        "surface": 536,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.x, r21.zwzz, t11.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.x, r21.zwzz, t11.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 536,
+        "surface": 540,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.x, r19.xyxx, t11.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.x, r19.xyxx, t11.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 538,
+        "surface": 542,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r8.w, r19.zwzz, t11.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r7.w, r19.zwzz, t11.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 539,
+        "surface": 543,
+        "normalized": "add r8.w, r8.w, r9.w",
+        "surfaceInstruction": "add r7.w, r7.w, r9.w"
+      },
+      {
+        "baseline": 540,
+        "surface": 544,
+        "normalized": "mul r12.w, r8.w, l(0.125000)",
+        "surfaceInstruction": "mul r12.w, r7.w, l(0.125000)"
+      },
+      {
+        "baseline": 550,
+        "surface": 554,
+        "normalized": "mad r8.w, cb1[26].y, l(-0.750000), -r10.z",
+        "surfaceInstruction": "mad r7.w, cb1[26].y, l(-0.750000), -r10.z"
+      },
+      {
+        "baseline": 551,
+        "surface": 555,
+        "normalized": "max r8.w, r8.w, l(0.000000)",
+        "surfaceInstruction": "max r7.w, r7.w, l(0.000000)"
+      },
+      {
+        "baseline": 552,
+        "surface": 556,
+        "normalized": "div r8.w, r8.w, r17.y",
+        "surfaceInstruction": "div r7.w, r7.w, r17.y"
+      },
+      {
+        "baseline": 553,
+        "surface": 557,
+        "normalized": "add r6.w, r6.w, -r8.w",
+        "surfaceInstruction": "add r6.w, r6.w, -r7.w"
+      },
+      {
+        "baseline": 558,
+        "surface": 562,
+        "normalized": "dp4 r8.w, cb1[17].xyzw, r10.xyzw",
+        "surfaceInstruction": "dp4 r7.w, cb1[17].xyzw, r10.xyzw"
+      },
+      {
+        "baseline": 559,
+        "surface": 563,
+        "normalized": "div r14.yzw, r14.yyzw, r8.wwww",
+        "surfaceInstruction": "div r14.yzw, r14.yyzw, r7.wwww"
+      },
+      {
+        "baseline": 560,
+        "surface": 564,
+        "normalized": "add r8.w, r14.w, cb1[29].z",
+        "surfaceInstruction": "add r7.w, r14.w, cb1[29].z"
+      },
+      {
+        "baseline": 572,
+        "surface": 576,
+        "normalized": "mad r12.w, -r12.w, l(0.750000), r8.w",
+        "surfaceInstruction": "mad r12.w, -r12.w, l(0.750000), r7.w"
+      },
+      {
+        "baseline": 605,
+        "surface": 609,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r9.w, r14.xzxx, t10.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r9.w, r14.xzxx, t10.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 608,
+        "surface": 612,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.y, r20.xyxx, t10.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.y, r20.xyxx, t10.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 610,
+        "surface": 614,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.y, r20.zwzz, t10.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.y, r20.zwzz, t10.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 614,
+        "surface": 618,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.x, r14.xyxx, t10.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.x, r14.xyxx, t10.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 616,
+        "surface": 620,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r8.w, r14.zwzz, t10.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r7.w, r14.zwzz, t10.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 617,
+        "surface": 621,
+        "normalized": "add r8.w, r8.w, r9.w",
+        "surfaceInstruction": "add r7.w, r7.w, r9.w"
+      },
+      {
+        "baseline": 618,
+        "surface": 622,
+        "normalized": "mul r12.w, r8.w, l(0.125000)",
+        "surfaceInstruction": "mul r12.w, r7.w, l(0.125000)"
+      },
+      {
+        "baseline": 632,
+        "surface": 636,
+        "normalized": "dp4 r8.w, cb1[13].xyzw, r10.xyzw",
+        "surfaceInstruction": "dp4 r7.w, cb1[13].xyzw, r10.xyzw"
+      },
+      {
+        "baseline": 633,
+        "surface": 637,
+        "normalized": "div r10.yzw, r14.yyzw, r8.wwww",
+        "surfaceInstruction": "div r10.yzw, r14.yyzw, r7.wwww"
+      },
+      {
+        "baseline": 634,
+        "surface": 638,
+        "normalized": "add r8.w, r10.w, cb1[29].z",
+        "surfaceInstruction": "add r7.w, r10.w, cb1[29].z"
+      },
+      {
+        "baseline": 646,
+        "surface": 650,
+        "normalized": "mad r0.y, -r0.y, l(0.750000), r8.w",
+        "surfaceInstruction": "mad r0.y, -r0.y, l(0.750000), r7.w"
+      },
+      {
+        "baseline": 679,
+        "surface": 683,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r9.w, r10.xzxx, t9.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r9.w, r10.xzxx, t9.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 682,
+        "surface": 686,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r10.y, r16.xyxx, t9.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r10.y, r16.xyxx, t9.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 684,
+        "surface": 688,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r10.y, r16.zwzz, t9.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r10.y, r16.zwzz, t9.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 688,
+        "surface": 692,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r10.x, r10.xyxx, t9.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r10.x, r10.xyxx, t9.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 690,
+        "surface": 694,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r8.w, r10.zwzz, t9.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r7.w, r10.zwzz, t9.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 691,
+        "surface": 695,
+        "normalized": "add r8.w, r8.w, r9.w",
+        "surfaceInstruction": "add r7.w, r7.w, r9.w"
+      },
+      {
+        "baseline": 692,
+        "surface": 696,
+        "normalized": "mul r0.y, r8.w, l(0.125000)",
+        "surfaceInstruction": "mul r0.y, r7.w, l(0.125000)"
+      },
+      {
+        "baseline": 716,
+        "surface": 720,
+        "normalized": "mad r10.xyz, r8.xyzx, r3.yyyy, v4.xyzx",
+        "surfaceInstruction": "mad r10.xyz, r7.xyzx, r3.yyyy, v4.xyzx"
+      },
+      {
+        "baseline": 717,
+        "surface": 721,
+        "normalized": "mad r10.xyz, r7.xzwx, l(0.004000, 0.004000, 0.004000, 0.000000), r10.xyzx",
+        "surfaceInstruction": "mad r10.xyz, r8.xzwx, l(0.004000, 0.004000, 0.004000, 0.000000), r10.xyzx"
+      },
+      {
+        "baseline": 736,
+        "surface": 740,
+        "normalized": "mad r14.xyz, r7.xzwx, r6.wwww, r10.xyzx",
+        "surfaceInstruction": "mad r14.xyz, r8.xzwx, r6.wwww, r10.xyzx"
+      },
+      {
+        "baseline": 737,
+        "surface": 741,
+        "normalized": "dp4 r8.w, cb1[34].xyzw, r14.xyzw",
+        "surfaceInstruction": "dp4 r7.w, cb1[34].xyzw, r14.xyzw"
+      },
+      {
+        "baseline": 738,
+        "surface": 742,
+        "normalized": "ge r9.w, l(0.000100), r8.w",
+        "surfaceInstruction": "ge r9.w, l(0.000100), r7.w"
+      },
+      {
+        "baseline": 744,
+        "surface": 748,
+        "normalized": "div r17.xy, r17.xyxx, r8.wwww",
+        "surfaceInstruction": "div r17.xy, r17.xyxx, r7.wwww"
+      },
+      {
+        "baseline": 748,
+        "surface": 752,
+        "normalized": "or r8.w, r17.z, r18.x",
+        "surfaceInstruction": "or r7.w, r17.z, r18.x"
+      },
+      {
+        "baseline": 749,
+        "surface": 753,
+        "normalized": "or r8.w, r17.w, r8.w",
+        "surfaceInstruction": "or r7.w, r17.w, r7.w"
+      },
+      {
+        "baseline": 750,
+        "surface": 754,
+        "normalized": "or r8.w, r18.y, r8.w",
+        "surfaceInstruction": "or r7.w, r18.y, r7.w"
+      },
+      {
+        "baseline": 751,
+        "surface": 755,
+        "normalized": "if_nz r8.w",
+        "surfaceInstruction": "if_nz r7.w"
+      },
+      {
+        "baseline": 754,
+        "surface": 758,
+        "normalized": "sample_l_indexable(texture2d)(float,float,float,float) r8.w, r17.xyxx, t3.yzwx, s5, l(0.000000)",
+        "surfaceInstruction": "sample_l_indexable(texture2d)(float,float,float,float) r7.w, r17.xyxx, t3.yzwx, s5, l(0.000000)"
+      },
+      {
+        "baseline": 755,
+        "surface": 759,
+        "normalized": "ge r9.w, r8.w, l(0.999900)",
+        "surfaceInstruction": "ge r9.w, r7.w, l(0.999900)"
+      },
+      {
+        "baseline": 761,
+        "surface": 765,
+        "normalized": "mad r16.z, l(2.000000), r8.w, l(-1.000000)",
+        "surfaceInstruction": "mad r16.z, l(2.000000), r7.w, l(-1.000000)"
+      },
+      {
+        "baseline": 762,
+        "surface": 766,
+        "normalized": "add r8.w, r16.z, cb1[33].z",
+        "surfaceInstruction": "add r7.w, r16.z, cb1[33].z"
+      },
+      {
+        "baseline": 763,
+        "surface": 767,
+        "normalized": "lt r9.w, |r8.w|, l(0.000010)",
+        "surfaceInstruction": "lt r9.w, |r7.w|, l(0.000010)"
+      },
+      {
+        "baseline": 769,
+        "surface": 773,
+        "normalized": "div r8.w, -cb1[33].w, r8.w",
+        "surfaceInstruction": "div r7.w, -cb1[33].w, r7.w"
+      },
+      {
+        "baseline": 770,
+        "surface": 774,
+        "normalized": "add r8.w, -r14.z, r8.w",
+        "surfaceInstruction": "add r7.w, -r14.z, r7.w"
+      },
+      {
+        "baseline": 772,
+        "surface": 776,
+        "normalized": "lt r10.w, l(0.003000), r8.w",
+        "surfaceInstruction": "lt r10.w, l(0.003000), r7.w"
+      },
+      {
+        "baseline": 773,
+        "surface": 777,
+        "normalized": "lt r9.w, r8.w, r9.w",
+        "surfaceInstruction": "lt r9.w, r7.w, r9.w"
+      },
+      {
+        "baseline": 783,
+        "surface": 787,
+        "normalized": "dp3 r9.w, r18.xyzx, r8.xyzx",
+        "surfaceInstruction": "dp3 r9.w, r18.xyzx, r7.xyzx"
+      },
+      {
+        "baseline": 792,
+        "surface": 796,
+        "normalized": "add r8.w, r8.w, l(-0.003000)",
+        "surfaceInstruction": "add r7.w, r7.w, l(-0.003000)"
+      },
+      {
+        "baseline": 794,
+        "surface": 798,
+        "normalized": "mul_sat r6.w, r6.w, r8.w",
+        "surfaceInstruction": "mul_sat r6.w, r6.w, r7.w"
+      },
+      {
+        "baseline": 795,
+        "surface": 799,
+        "normalized": "mad r8.w, r6.w, l(-2.000000), l(3.000000)",
+        "surfaceInstruction": "mad r7.w, r6.w, l(-2.000000), l(3.000000)"
+      },
+      {
+        "baseline": 797,
+        "surface": 801,
+        "normalized": "mad r6.w, -r8.w, r6.w, l(1.000000)",
+        "surfaceInstruction": "mad r6.w, -r7.w, r6.w, l(1.000000)"
+      },
+      {
+        "baseline": 800,
+        "surface": 804,
+        "normalized": "mad r8.w, r5.w, l(-2.000000), l(3.000000)",
+        "surfaceInstruction": "mad r7.w, r5.w, l(-2.000000), l(3.000000)"
+      },
+      {
+        "baseline": 802,
+        "surface": 806,
+        "normalized": "mad r5.w, -r8.w, r5.w, l(1.000000)",
+        "surfaceInstruction": "mad r5.w, -r7.w, r5.w, l(1.000000)"
+      },
+      {
+        "baseline": 805,
+        "surface": 809,
+        "normalized": "min r8.w, r14.y, r14.x",
+        "surfaceInstruction": "min r7.w, r14.y, r14.x"
+      },
+      {
+        "baseline": 806,
+        "surface": 810,
+        "normalized": "mul_sat r8.w, r8.w, l(20.000000)",
+        "surfaceInstruction": "mul_sat r7.w, r7.w, l(20.000000)"
+      },
+      {
+        "baseline": 807,
+        "surface": 811,
+        "normalized": "mad r9.w, r8.w, l(-2.000000), l(3.000000)",
+        "surfaceInstruction": "mad r9.w, r7.w, l(-2.000000), l(3.000000)"
+      },
+      {
+        "baseline": 808,
+        "surface": 812,
+        "normalized": "mul r8.w, r8.w, r8.w",
+        "surfaceInstruction": "mul r7.w, r7.w, r7.w"
+      },
+      {
+        "baseline": 809,
+        "surface": 813,
+        "normalized": "mul r8.w, r8.w, r9.w",
+        "surfaceInstruction": "mul r7.w, r7.w, r9.w"
+      },
+      {
+        "baseline": 811,
+        "surface": 815,
+        "normalized": "mul r5.w, r8.w, r5.w",
+        "surfaceInstruction": "mul r5.w, r7.w, r5.w"
+      },
+      {
+        "baseline": 847,
+        "surface": 851,
+        "normalized": "if_nz r7.y",
+        "surfaceInstruction": "if_nz r8.y"
+      },
+      {
+        "baseline": 851,
+        "surface": 855,
+        "normalized": "dp3 r7.x, cb1[7].xyzx, r3.yzwy",
+        "surfaceInstruction": "dp3 r8.x, cb1[7].xyzx, r3.yzwy"
+      },
+      {
+        "baseline": 852,
+        "surface": 856,
+        "normalized": "dp3 r7.y, cb1[8].xyzx, r3.yzwy",
+        "surfaceInstruction": "dp3 r8.y, cb1[8].xyzx, r3.yzwy"
+      },
+      {
+        "baseline": 853,
+        "surface": 857,
+        "normalized": "dp3 r7.z, cb1[9].xyzx, r3.yzwy",
+        "surfaceInstruction": "dp3 r8.z, cb1[9].xyzx, r3.yzwy"
+      },
+      {
+        "baseline": 861,
+        "surface": 865,
+        "normalized": "mov r7.w, l(0)",
+        "surfaceInstruction": "mov r8.w, l(0)"
+      },
+      {
+        "baseline": 862,
+        "surface": 866,
+        "normalized": "sample_l_indexable(texturecubearray)(float,float,float,float) r12.xyz, r7.xyzw, t6.xyzw, s2, r0.x",
+        "surfaceInstruction": "sample_l_indexable(texturecubearray)(float,float,float,float) r12.xyz, r8.xyzw, t6.xyzw, s2, r0.x"
+      },
+      {
+        "baseline": 865,
+        "surface": 869,
+        "normalized": "sample_l_indexable(texturecube)(float,float,float,float) r14.xyz, r7.xyzx, t5.xyzw, s2, r0.x",
+        "surfaceInstruction": "sample_l_indexable(texturecube)(float,float,float,float) r14.xyz, r8.xyzx, t5.xyzw, s2, r0.x"
+      },
+      {
+        "baseline": 872,
+        "surface": 876,
+        "normalized": "lt r8.zw, l(0.000000, 0.000000, 6.500000, 7.500000), cb0[13].xxxx",
+        "surfaceInstruction": "lt r7.zw, l(0.000000, 0.000000, 6.500000, 7.500000), cb0[13].xxxx"
+      },
+      {
+        "baseline": 876,
+        "surface": 880,
+        "normalized": "and r0.z, r0.z, r8.w",
+        "surfaceInstruction": "and r0.z, r0.z, r7.w"
+      },
+      {
+        "baseline": 1590,
+        "surface": 1594,
+        "normalized": "movc r21.xyz, r8.zzzz, r22.xyzx, r7.xyzx",
+        "surfaceInstruction": "movc r21.xyz, r7.zzzz, r22.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 1668,
+        "surface": 1672,
+        "normalized": "div r7.xyz, r6.xyzx, r0.xxxx",
+        "surfaceInstruction": "div r8.xyz, r6.xyzx, r0.xxxx"
+      },
+      {
+        "baseline": 1669,
+        "surface": 1673,
+        "normalized": "movc r6.xyz, r0.zzzz, r7.xyzx, r6.xyzx",
+        "surfaceInstruction": "movc r6.xyz, r0.zzzz, r8.xyzx, r6.xyzx"
+      },
+      {
+        "baseline": 1672,
+        "surface": 1676,
+        "normalized": "mov r7.xyz, x4[1].xyzx",
+        "surfaceInstruction": "mov r8.xyz, x4[1].xyzx"
+      },
+      {
+        "baseline": 1673,
+        "surface": 1677,
+        "normalized": "div r14.xyz, r7.xyzx, r0.xxxx",
+        "surfaceInstruction": "div r14.xyz, r8.xyzx, r0.xxxx"
+      },
+      {
+        "baseline": 1682,
+        "surface": 1686,
+        "normalized": "movc r7.xyz, r3.wwww, r14.xyzx, r7.xyzx",
+        "surfaceInstruction": "movc r8.xyz, r3.wwww, r14.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 1693,
+        "surface": 1697,
+        "normalized": "movc r7.xyz, r3.wwww, r16.xyzx, r15.xyzx",
+        "surfaceInstruction": "movc r8.xyz, r3.wwww, r16.xyzx, r15.xyzx"
+      },
+      {
+        "baseline": 1704,
+        "surface": 1708,
+        "normalized": "add r12.xyz, r7.xyzx, r3.xyzx",
+        "surfaceInstruction": "add r12.xyz, r8.xyzx, r3.xyzx"
+      },
+      {
+        "baseline": 1773,
+        "surface": 1777,
+        "normalized": "div r0.xy, r8.xyxx, r1.wwww",
+        "surfaceInstruction": "div r0.xy, r7.xyxx, r1.wwww"
+      }
+    ],
+    "bit4": [
+      {
+        "baseline": 49,
+        "surface": 53,
+        "normalized": "mad r1.w, r8.z, l(8.000000), l(8.000000)",
+        "surfaceInstruction": "mad r1.w, l(8.000000), r7.z, l(8.000000)"
+      },
+      {
+        "baseline": 62,
+        "surface": 66,
+        "normalized": "mul r10.xyz, r7.xyzx, r9.yyyy",
+        "surfaceInstruction": "mul r10.xyz, r8.xyzx, r9.yyyy"
+      },
+      {
+        "baseline": 157,
+        "surface": 161,
+        "normalized": "dp3 r1.x, r8.xyzx, -r12.xyzx",
+        "surfaceInstruction": "dp3 r1.x, r7.xyzx, -r12.xyzx"
+      },
+      {
+        "baseline": 248,
+        "surface": 252,
+        "normalized": "mad r15.xyz, r15.xyzx, r4.wwww, r8.xyzx",
+        "surfaceInstruction": "mad r15.xyz, r15.xyzx, r4.wwww, r7.xyzx"
+      },
+      {
+        "baseline": 252,
+        "surface": 256,
+        "normalized": "mul r7.xyz, r7.xyzx, cb1[42].yyyy",
+        "surfaceInstruction": "mul r8.xyz, r8.xyzx, cb1[42].yyyy"
+      },
+      {
+        "baseline": 253,
+        "surface": 257,
+        "normalized": "mad r7.xyz, cb1[42].xxxx, v6.xyzx, r7.xyzx",
+        "surfaceInstruction": "mad r8.xyz, cb1[42].xxxx, v6.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 254,
+        "surface": 258,
+        "normalized": "mad r7.xyz, cb1[42].zzzz, v1.xyzx, r7.xyzx",
+        "surfaceInstruction": "mad r8.xyz, cb1[42].zzzz, v1.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 255,
+        "surface": 259,
+        "normalized": "dp3 r4.w, r7.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3 r4.w, r8.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 257,
+        "surface": 261,
+        "normalized": "mul r16.xyz, r4.wwww, r7.xyzx",
+        "surfaceInstruction": "mul r16.xyz, r4.wwww, r8.xyzx"
+      },
+      {
+        "baseline": 272,
+        "surface": 276,
+        "normalized": "mad r7.xyz, r7.xyzx, r4.wwww, -r12.xyzx",
+        "surfaceInstruction": "mad r8.xyz, r8.xyzx, r4.wwww, -r12.xyzx"
+      },
+      {
+        "baseline": 273,
+        "surface": 277,
+        "normalized": "dp3 r4.w, r7.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3 r4.w, r8.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 275,
+        "surface": 279,
+        "normalized": "mul r7.xyz, r4.wwww, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r4.wwww, r8.xyzx"
+      },
+      {
+        "baseline": 282,
+        "surface": 286,
+        "normalized": "dp3_sat r9.w, r15.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3_sat r9.w, r15.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 283,
+        "surface": 287,
+        "normalized": "dp3_sat r7.x, -r12.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3_sat r8.x, -r12.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 284,
+        "surface": 288,
+        "normalized": "add r7.yzw, -r17.xxyz, r7.wwww",
+        "surfaceInstruction": "add r16.xyz, -r17.xyzx, r7.wwww"
+      },
+      {
+        "baseline": 285,
+        "surface": 289,
+        "normalized": "add r7.x, -r7.x, l(1.000000)",
+        "surfaceInstruction": "add r7.w, -r8.x, l(1.000000)"
+      },
+      {
+        "baseline": 286,
+        "surface": 290,
+        "normalized": "mul r10.w, r7.x, r7.x",
+        "surfaceInstruction": "mul r8.x, r7.w, r7.w"
+      },
+      {
+        "baseline": 287,
+        "surface": 291,
+        "normalized": "mul r10.w, r10.w, r10.w",
+        "surfaceInstruction": "mul r8.x, r8.x, r8.x"
+      },
+      {
+        "baseline": 288,
+        "surface": 292,
+        "normalized": "mul r7.x, r7.x, r10.w",
+        "surfaceInstruction": "mul r7.w, r7.w, r8.x"
+      },
+      {
+        "baseline": 289,
+        "surface": 293,
+        "normalized": "mad r7.xyz, r7.yzwy, r7.xxxx, r17.xyzx",
+        "surfaceInstruction": "mad r8.xyz, r16.xyzx, r7.wwww, r17.xyzx"
+      },
+      {
+        "baseline": 309,
+        "surface": 313,
+        "normalized": "mul r7.xyz, r5.wwww, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r5.wwww, r8.xyzx"
+      },
+      {
+        "baseline": 310,
+        "surface": 314,
+        "normalized": "mul r7.xyz, r6.wwww, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r6.wwww, r8.xyzx"
+      },
+      {
+        "baseline": 313,
+        "surface": 317,
+        "normalized": "div r7.xyz, r7.xyzx, r5.wwww",
+        "surfaceInstruction": "div r8.xyz, r8.xyzx, r5.wwww"
+      },
+      {
+        "baseline": 314,
+        "surface": 318,
+        "normalized": "mul r7.xyz, r4.wwww, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r4.wwww, r8.xyzx"
+      },
+      {
+        "baseline": 315,
+        "surface": 319,
+        "normalized": "max r7.xyz, r7.xyzx, l(0.000000, 0.000000, 0.000000, 0.000000)",
+        "surfaceInstruction": "max r8.xyz, r8.xyzx, l(0.000000, 0.000000, 0.000000, 0.000000)"
+      },
+      {
+        "baseline": 316,
+        "surface": 320,
+        "normalized": "min r7.xyz, r7.xyzx, l(10.000000, 10.000000, 10.000000, 0.000000)",
+        "surfaceInstruction": "min r8.xyz, r8.xyzx, l(10.000000, 10.000000, 10.000000, 0.000000)"
+      },
+      {
+        "baseline": 317,
+        "surface": 321,
+        "normalized": "mul r7.yzw, r14.xxyz, r7.xxyz",
+        "surfaceInstruction": "mul r8.yzw, r14.xxyz, r8.xxyz"
+      },
+      {
+        "baseline": 318,
+        "surface": 322,
+        "normalized": "mul r13.xyz, r13.xyzx, r7.yzwy",
+        "surfaceInstruction": "mul r13.xyz, r13.xyzx, r8.yzwy"
+      },
+      {
+        "baseline": 319,
+        "surface": 323,
+        "normalized": "mov o7.w, r7.x",
+        "surfaceInstruction": "mov o7.w, r8.x"
+      },
+      {
+        "baseline": 324,
+        "surface": 328,
+        "normalized": "mul r7.xyz, r4.wwww, cb1[0].xyzx",
+        "surfaceInstruction": "mul r8.xyz, r4.wwww, cb1[0].xyzx"
+      },
+      {
+        "baseline": 325,
+        "surface": 329,
+        "normalized": "dp3_sat r5.w, r8.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3_sat r5.w, r7.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 327,
+        "surface": 331,
+        "normalized": "mul r7.xyz, r0.zzzz, -r10.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r0.zzzz, -r10.xyzx"
+      },
+      {
+        "baseline": 328,
+        "surface": 332,
+        "normalized": "mul r7.xyz, r7.xyzx, l(1.442695, 1.442695, 1.442695, 0.000000)",
+        "surfaceInstruction": "mul r8.xyz, r8.xyzx, l(1.442695, 1.442695, 1.442695, 0.000000)"
+      },
+      {
+        "baseline": 329,
+        "surface": 333,
+        "normalized": "exp r7.xyz, r7.xyzx",
+        "surfaceInstruction": "exp r8.xyz, r8.xyzx"
+      },
+      {
+        "baseline": 330,
+        "surface": 334,
+        "normalized": "mul r10.xyz, r7.xyzx, cb1[1].xyzx",
+        "surfaceInstruction": "mul r10.xyz, r8.xyzx, cb1[1].xyzx"
+      },
+      {
+        "baseline": 333,
+        "surface": 337,
+        "normalized": "mad r7.xyz, cb1[1].xyzx, r7.xyzx, l(0.055000, 0.055000, 0.055000, 0.000000)",
+        "surfaceInstruction": "mad r8.xyz, cb1[1].xyzx, r8.xyzx, l(0.055000, 0.055000, 0.055000, 0.000000)"
+      },
+      {
+        "baseline": 334,
+        "surface": 338,
+        "normalized": "mul r7.xyz, r7.xyzx, l(0.947867, 0.947867, 0.947867, 0.000000)",
+        "surfaceInstruction": "mul r8.xyz, r8.xyzx, l(0.947867, 0.947867, 0.947867, 0.000000)"
+      },
+      {
+        "baseline": 335,
+        "surface": 339,
+        "normalized": "log r7.xyz, r7.xyzx",
+        "surfaceInstruction": "log r8.xyz, r8.xyzx"
+      },
+      {
+        "baseline": 336,
+        "surface": 340,
+        "normalized": "mul r7.xyz, r7.xyzx, l(2.400000, 2.400000, 2.400000, 0.000000)",
+        "surfaceInstruction": "mul r8.xyz, r8.xyzx, l(2.400000, 2.400000, 2.400000, 0.000000)"
+      },
+      {
+        "baseline": 337,
+        "surface": 341,
+        "normalized": "exp r7.xyz, r7.xyzx",
+        "surfaceInstruction": "exp r8.xyz, r8.xyzx"
+      },
+      {
+        "baseline": 340,
+        "surface": 344,
+        "normalized": "mad r7.xyz, -r10.xyzx, l(0.077399, 0.077399, 0.077399, 0.000000), r7.xyzx",
+        "surfaceInstruction": "mad r8.xyz, -r10.xyzx, l(0.077399, 0.077399, 0.077399, 0.000000), r8.xyzx"
+      },
+      {
+        "baseline": 341,
+        "surface": 345,
+        "normalized": "mad r7.xyz, r15.xyzx, r7.xyzx, r14.xyzx",
+        "surfaceInstruction": "mad r8.xyz, r15.xyzx, r8.xyzx, r14.xyzx"
+      },
+      {
+        "baseline": 342,
+        "surface": 346,
+        "normalized": "mul r7.xyz, r7.xyzx, l(1.350000, 1.350000, 1.350000, 0.000000)",
+        "surfaceInstruction": "mul r8.xyz, r8.xyzx, l(1.350000, 1.350000, 1.350000, 0.000000)"
+      },
+      {
+        "baseline": 343,
+        "surface": 347,
+        "normalized": "movc r7.xyz, r0.zzzz, r7.xyzx, r10.xyzx",
+        "surfaceInstruction": "movc r8.xyz, r0.zzzz, r8.xyzx, r10.xyzx"
+      },
+      {
+        "baseline": 344,
+        "surface": 348,
+        "normalized": "mul r7.xyz, r7.xyzx, cb1[3].wwww",
+        "surfaceInstruction": "mul r8.xyz, r8.xyzx, cb1[3].wwww"
+      },
+      {
+        "baseline": 350,
+        "surface": 354,
+        "normalized": "dp3_sat r4.w, r8.xyzx, r10.xyzx",
+        "surfaceInstruction": "dp3_sat r4.w, r7.xyzx, r10.xyzx"
+      },
+      {
+        "baseline": 357,
+        "surface": 361,
+        "normalized": "mul r7.xyz, r7.xyzx, r10.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r8.xyzx, r10.xyzx"
+      },
+      {
+        "baseline": 358,
+        "surface": 362,
+        "normalized": "mul r7.xyz, r0.zzzz, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r0.zzzz, r8.xyzx"
+      },
+      {
+        "baseline": 359,
+        "surface": 363,
+        "normalized": "mul r13.xyz, r7.xyzx, cb1[0].wwww",
+        "surfaceInstruction": "mul r13.xyz, r8.xyzx, cb1[0].wwww"
+      },
+      {
+        "baseline": 363,
+        "surface": 367,
+        "normalized": "lt r7.xy, l(8.500000, 3.500000, 0.000000, 0.000000), cb0[13].xxxx",
+        "surfaceInstruction": "lt r8.xy, l(8.500000, 3.500000, 0.000000, 0.000000), cb0[13].xxxx"
+      },
+      {
+        "baseline": 364,
+        "surface": 368,
+        "normalized": "if_nz r7.x",
+        "surfaceInstruction": "if_nz r8.x"
+      },
+      {
+        "baseline": 368,
+        "surface": 372,
+        "normalized": "movc r7.xzw, r0.zzzz, cb1[27].xxyz, cb1[28].xxyz",
+        "surfaceInstruction": "movc r8.xzw, r0.zzzz, cb1[27].xxyz, cb1[28].xxyz"
+      },
+      {
+        "baseline": 369,
+        "surface": 373,
+        "normalized": "dp3 r0.z, r7.xzwx, r7.xzwx",
+        "surfaceInstruction": "dp3 r0.z, r8.xzwx, r8.xzwx"
+      },
+      {
+        "baseline": 371,
+        "surface": 375,
+        "normalized": "mul r7.xzw, r0.zzzz, r7.xxzw",
+        "surfaceInstruction": "mul r8.xzw, r0.zzzz, r8.xxzw"
+      },
+      {
+        "baseline": 372,
+        "surface": 376,
+        "normalized": "dp3 r0.z, r8.xyzx, r7.xzwx",
+        "surfaceInstruction": "dp3 r0.z, r7.xyzx, r8.xzwx"
+      },
+      {
+        "baseline": 375,
+        "surface": 379,
+        "normalized": "mul r10.xyz, r5.wwww, r7.xzwx",
+        "surfaceInstruction": "mul r10.xyz, r5.wwww, r8.xzwx"
+      },
+      {
+        "baseline": 398,
+        "surface": 402,
+        "normalized": "lt r8.w, l(0.500000), cb1[30].z",
+        "surfaceInstruction": "lt r7.w, l(0.500000), cb1[30].z"
+      },
+      {
+        "baseline": 399,
+        "surface": 403,
+        "normalized": "if_nz r8.w",
+        "surfaceInstruction": "if_nz r7.w"
+      },
+      {
+        "baseline": 435,
+        "surface": 439,
+        "normalized": "if_z r8.w",
+        "surfaceInstruction": "if_z r7.w"
+      },
+      {
+        "baseline": 436,
+        "surface": 440,
+        "normalized": "mul r8.w, r3.w, r19.w",
+        "surfaceInstruction": "mul r7.w, r3.w, r19.w"
+      },
+      {
+        "baseline": 437,
+        "surface": 441,
+        "normalized": "frc r8.w, r8.w",
+        "surfaceInstruction": "frc r7.w, r7.w"
+      },
+      {
+        "baseline": 438,
+        "surface": 442,
+        "normalized": "mad r8.w, r18.y, r19.z, r8.w",
+        "surfaceInstruction": "mad r7.w, r18.y, r19.z, r7.w"
+      },
+      {
+        "baseline": 439,
+        "surface": 443,
+        "normalized": "round_ni r8.w, r8.w",
+        "surfaceInstruction": "round_ni r7.w, r7.w"
+      },
+      {
+        "baseline": 440,
+        "surface": 444,
+        "normalized": "div r18.x, r8.w, r19.z",
+        "surfaceInstruction": "div r18.x, r7.w, r19.z"
+      },
+      {
+        "baseline": 441,
+        "surface": 445,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r8.w, r18.xzxx, t12.xxxx, s3, r6.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r7.w, r18.xzxx, t12.xxxx, s3, r6.w"
+      },
+      {
+        "baseline": 445,
+        "surface": 449,
+        "normalized": "mad r8.w, r8.w, l(4.000000), r12.w",
+        "surfaceInstruction": "mad r7.w, r7.w, l(4.000000), r12.w"
+      },
+      {
+        "baseline": 447,
+        "surface": 451,
+        "normalized": "add r8.w, r8.w, r12.w",
+        "surfaceInstruction": "add r7.w, r7.w, r12.w"
+      },
+      {
+        "baseline": 451,
+        "surface": 455,
+        "normalized": "add r8.w, r8.w, r12.w",
+        "surfaceInstruction": "add r7.w, r7.w, r12.w"
+      },
+      {
+        "baseline": 453,
+        "surface": 457,
+        "normalized": "add r6.w, r6.w, r8.w",
+        "surfaceInstruction": "add r6.w, r6.w, r7.w"
+      },
+      {
+        "baseline": 457,
+        "surface": 461,
+        "normalized": "add r8.w, -cb1[26].w, cb1[26].z",
+        "surfaceInstruction": "add r7.w, -cb1[26].w, cb1[26].z"
+      },
+      {
+        "baseline": 458,
+        "surface": 462,
+        "normalized": "div r6.w, r6.w, r8.w",
+        "surfaceInstruction": "div r6.w, r6.w, r7.w"
+      },
+      {
+        "baseline": 472,
+        "surface": 476,
+        "normalized": "mad r8.w, cb1[26].z, l(-0.750000), -r10.z",
+        "surfaceInstruction": "mad r7.w, cb1[26].z, l(-0.750000), -r10.z"
+      },
+      {
+        "baseline": 473,
+        "surface": 477,
+        "normalized": "max r8.w, r8.w, l(0.000000)",
+        "surfaceInstruction": "max r7.w, r7.w, l(0.000000)"
+      },
+      {
+        "baseline": 474,
+        "surface": 478,
+        "normalized": "div r8.w, r8.w, r16.z",
+        "surfaceInstruction": "div r7.w, r7.w, r16.z"
+      },
+      {
+        "baseline": 475,
+        "surface": 479,
+        "normalized": "add r6.w, r6.w, -r8.w",
+        "surfaceInstruction": "add r6.w, r6.w, -r7.w"
+      },
+      {
+        "baseline": 480,
+        "surface": 484,
+        "normalized": "dp4 r8.w, cb1[21].xyzw, r10.xyzw",
+        "surfaceInstruction": "dp4 r7.w, cb1[21].xyzw, r10.xyzw"
+      },
+      {
+        "baseline": 481,
+        "surface": 485,
+        "normalized": "div r18.yzw, r18.yyzw, r8.wwww",
+        "surfaceInstruction": "div r18.yzw, r18.yyzw, r7.wwww"
+      },
+      {
+        "baseline": 482,
+        "surface": 486,
+        "normalized": "add r8.w, r18.w, cb1[29].z",
+        "surfaceInstruction": "add r7.w, r18.w, cb1[29].z"
+      },
+      {
+        "baseline": 494,
+        "surface": 498,
+        "normalized": "mad r12.w, -r12.w, l(0.750000), r8.w",
+        "surfaceInstruction": "mad r12.w, -r12.w, l(0.750000), r7.w"
+      },
+      {
+        "baseline": 527,
+        "surface": 531,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r9.w, r18.xzxx, t11.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r9.w, r18.xzxx, t11.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 530,
+        "surface": 534,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.x, r20.xyxx, t11.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.x, r20.xyxx, t11.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 532,
+        "surface": 536,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.x, r20.zwzz, t11.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.x, r20.zwzz, t11.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 536,
+        "surface": 540,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.x, r18.xyxx, t11.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.x, r18.xyxx, t11.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 538,
+        "surface": 542,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r8.w, r18.zwzz, t11.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r7.w, r18.zwzz, t11.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 539,
+        "surface": 543,
+        "normalized": "add r8.w, r8.w, r9.w",
+        "surfaceInstruction": "add r7.w, r7.w, r9.w"
+      },
+      {
+        "baseline": 540,
+        "surface": 544,
+        "normalized": "mul r12.w, r8.w, l(0.125000)",
+        "surfaceInstruction": "mul r12.w, r7.w, l(0.125000)"
+      },
+      {
+        "baseline": 550,
+        "surface": 554,
+        "normalized": "mad r8.w, cb1[26].y, l(-0.750000), -r10.z",
+        "surfaceInstruction": "mad r7.w, cb1[26].y, l(-0.750000), -r10.z"
+      },
+      {
+        "baseline": 551,
+        "surface": 555,
+        "normalized": "max r8.w, r8.w, l(0.000000)",
+        "surfaceInstruction": "max r7.w, r7.w, l(0.000000)"
+      },
+      {
+        "baseline": 552,
+        "surface": 556,
+        "normalized": "div r8.w, r8.w, r16.y",
+        "surfaceInstruction": "div r7.w, r7.w, r16.y"
+      },
+      {
+        "baseline": 553,
+        "surface": 557,
+        "normalized": "add r6.w, r6.w, -r8.w",
+        "surfaceInstruction": "add r6.w, r6.w, -r7.w"
+      },
+      {
+        "baseline": 558,
+        "surface": 562,
+        "normalized": "dp4 r8.w, cb1[17].xyzw, r10.xyzw",
+        "surfaceInstruction": "dp4 r7.w, cb1[17].xyzw, r10.xyzw"
+      },
+      {
+        "baseline": 559,
+        "surface": 563,
+        "normalized": "div r14.yzw, r14.yyzw, r8.wwww",
+        "surfaceInstruction": "div r14.yzw, r14.yyzw, r7.wwww"
+      },
+      {
+        "baseline": 560,
+        "surface": 564,
+        "normalized": "add r8.w, r14.w, cb1[29].z",
+        "surfaceInstruction": "add r7.w, r14.w, cb1[29].z"
+      },
+      {
+        "baseline": 572,
+        "surface": 576,
+        "normalized": "mad r12.w, -r12.w, l(0.750000), r8.w",
+        "surfaceInstruction": "mad r12.w, -r12.w, l(0.750000), r7.w"
+      },
+      {
+        "baseline": 605,
+        "surface": 609,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r9.w, r14.xzxx, t10.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r9.w, r14.xzxx, t10.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 608,
+        "surface": 612,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.y, r19.xyxx, t10.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.y, r19.xyxx, t10.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 610,
+        "surface": 614,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.y, r19.zwzz, t10.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.y, r19.zwzz, t10.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 614,
+        "surface": 618,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.x, r14.xyxx, t10.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r14.x, r14.xyxx, t10.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 616,
+        "surface": 620,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r8.w, r14.zwzz, t10.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r7.w, r14.zwzz, t10.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 617,
+        "surface": 621,
+        "normalized": "add r8.w, r8.w, r9.w",
+        "surfaceInstruction": "add r7.w, r7.w, r9.w"
+      },
+      {
+        "baseline": 618,
+        "surface": 622,
+        "normalized": "mul r12.w, r8.w, l(0.125000)",
+        "surfaceInstruction": "mul r12.w, r7.w, l(0.125000)"
+      },
+      {
+        "baseline": 632,
+        "surface": 636,
+        "normalized": "dp4 r8.w, cb1[13].xyzw, r10.xyzw",
+        "surfaceInstruction": "dp4 r7.w, cb1[13].xyzw, r10.xyzw"
+      },
+      {
+        "baseline": 633,
+        "surface": 637,
+        "normalized": "div r10.yzw, r14.yyzw, r8.wwww",
+        "surfaceInstruction": "div r10.yzw, r14.yyzw, r7.wwww"
+      },
+      {
+        "baseline": 634,
+        "surface": 638,
+        "normalized": "add r8.w, r10.w, cb1[29].z",
+        "surfaceInstruction": "add r7.w, r10.w, cb1[29].z"
+      },
+      {
+        "baseline": 646,
+        "surface": 650,
+        "normalized": "mad r0.z, -r0.z, l(0.750000), r8.w",
+        "surfaceInstruction": "mad r0.z, -r0.z, l(0.750000), r7.w"
+      },
+      {
+        "baseline": 679,
+        "surface": 683,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r9.w, r10.xzxx, t9.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r9.w, r10.xzxx, t9.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 682,
+        "surface": 686,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r10.y, r15.xyxx, t9.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r10.y, r15.xyxx, t9.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 684,
+        "surface": 688,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r10.y, r15.zwzz, t9.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r10.y, r15.zwzz, t9.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 688,
+        "surface": 692,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r10.x, r10.xyxx, t9.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r10.x, r10.xyxx, t9.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 690,
+        "surface": 694,
+        "normalized": "sample_c_lz_indexable(texture2d)(float,float,float,float) r8.w, r10.zwzz, t9.xxxx, s3, r8.w",
+        "surfaceInstruction": "sample_c_lz_indexable(texture2d)(float,float,float,float) r7.w, r10.zwzz, t9.xxxx, s3, r7.w"
+      },
+      {
+        "baseline": 691,
+        "surface": 695,
+        "normalized": "add r8.w, r8.w, r9.w",
+        "surfaceInstruction": "add r7.w, r7.w, r9.w"
+      },
+      {
+        "baseline": 692,
+        "surface": 696,
+        "normalized": "mul r0.z, r8.w, l(0.125000)",
+        "surfaceInstruction": "mul r0.z, r7.w, l(0.125000)"
+      },
+      {
+        "baseline": 716,
+        "surface": 720,
+        "normalized": "mad r10.xyz, r8.xyzx, r4.wwww, v4.xyzx",
+        "surfaceInstruction": "mad r10.xyz, r7.xyzx, r4.wwww, v4.xyzx"
+      },
+      {
+        "baseline": 717,
+        "surface": 721,
+        "normalized": "mad r10.xyz, r7.xzwx, l(0.004000, 0.004000, 0.004000, 0.000000), r10.xyzx",
+        "surfaceInstruction": "mad r10.xyz, r8.xzwx, l(0.004000, 0.004000, 0.004000, 0.000000), r10.xyzx"
+      },
+      {
+        "baseline": 737,
+        "surface": 741,
+        "normalized": "mad r14.xyz, r7.xzwx, r6.wwww, r10.xyzx",
+        "surfaceInstruction": "mad r14.xyz, r8.xzwx, r6.wwww, r10.xyzx"
+      },
+      {
+        "baseline": 738,
+        "surface": 742,
+        "normalized": "dp4 r8.w, cb1[34].xyzw, r14.xyzw",
+        "surfaceInstruction": "dp4 r7.w, cb1[34].xyzw, r14.xyzw"
+      },
+      {
+        "baseline": 739,
+        "surface": 743,
+        "normalized": "ge r9.w, l(0.000100), r8.w",
+        "surfaceInstruction": "ge r9.w, l(0.000100), r7.w"
+      },
+      {
+        "baseline": 745,
+        "surface": 749,
+        "normalized": "div r16.xy, r16.xyxx, r8.wwww",
+        "surfaceInstruction": "div r16.xy, r16.xyxx, r7.wwww"
+      },
+      {
+        "baseline": 749,
+        "surface": 753,
+        "normalized": "or r8.w, r16.z, r17.x",
+        "surfaceInstruction": "or r7.w, r16.z, r17.x"
+      },
+      {
+        "baseline": 750,
+        "surface": 754,
+        "normalized": "or r8.w, r16.w, r8.w",
+        "surfaceInstruction": "or r7.w, r16.w, r7.w"
+      },
+      {
+        "baseline": 751,
+        "surface": 755,
+        "normalized": "or r8.w, r17.y, r8.w",
+        "surfaceInstruction": "or r7.w, r17.y, r7.w"
+      },
+      {
+        "baseline": 752,
+        "surface": 756,
+        "normalized": "if_nz r8.w",
+        "surfaceInstruction": "if_nz r7.w"
+      },
+      {
+        "baseline": 755,
+        "surface": 759,
+        "normalized": "sample_l_indexable(texture2d)(float,float,float,float) r8.w, r16.xyxx, t3.yzwx, s5, l(0.000000)",
+        "surfaceInstruction": "sample_l_indexable(texture2d)(float,float,float,float) r7.w, r16.xyxx, t3.yzwx, s5, l(0.000000)"
+      },
+      {
+        "baseline": 756,
+        "surface": 760,
+        "normalized": "ge r9.w, r8.w, l(0.999900)",
+        "surfaceInstruction": "ge r9.w, r7.w, l(0.999900)"
+      },
+      {
+        "baseline": 762,
+        "surface": 766,
+        "normalized": "mad r15.z, l(2.000000), r8.w, l(-1.000000)",
+        "surfaceInstruction": "mad r15.z, l(2.000000), r7.w, l(-1.000000)"
+      },
+      {
+        "baseline": 763,
+        "surface": 767,
+        "normalized": "add r8.w, r15.z, cb1[33].z",
+        "surfaceInstruction": "add r7.w, r15.z, cb1[33].z"
+      },
+      {
+        "baseline": 764,
+        "surface": 768,
+        "normalized": "lt r9.w, |r8.w|, l(0.000010)",
+        "surfaceInstruction": "lt r9.w, |r7.w|, l(0.000010)"
+      },
+      {
+        "baseline": 770,
+        "surface": 774,
+        "normalized": "div r8.w, -cb1[33].w, r8.w",
+        "surfaceInstruction": "div r7.w, -cb1[33].w, r7.w"
+      },
+      {
+        "baseline": 771,
+        "surface": 775,
+        "normalized": "add r8.w, -r14.z, r8.w",
+        "surfaceInstruction": "add r7.w, -r14.z, r7.w"
+      },
+      {
+        "baseline": 773,
+        "surface": 777,
+        "normalized": "lt r10.w, l(0.003000), r8.w",
+        "surfaceInstruction": "lt r10.w, l(0.003000), r7.w"
+      },
+      {
+        "baseline": 774,
+        "surface": 778,
+        "normalized": "lt r9.w, r8.w, r9.w",
+        "surfaceInstruction": "lt r9.w, r7.w, r9.w"
+      },
+      {
+        "baseline": 784,
+        "surface": 788,
+        "normalized": "dp3 r9.w, r17.xyzx, r8.xyzx",
+        "surfaceInstruction": "dp3 r9.w, r17.xyzx, r7.xyzx"
+      },
+      {
+        "baseline": 793,
+        "surface": 797,
+        "normalized": "add r8.w, r8.w, l(-0.003000)",
+        "surfaceInstruction": "add r7.w, r7.w, l(-0.003000)"
+      },
+      {
+        "baseline": 795,
+        "surface": 799,
+        "normalized": "mul_sat r6.w, r6.w, r8.w",
+        "surfaceInstruction": "mul_sat r6.w, r6.w, r7.w"
+      },
+      {
+        "baseline": 796,
+        "surface": 800,
+        "normalized": "mad r8.w, r6.w, l(-2.000000), l(3.000000)",
+        "surfaceInstruction": "mad r7.w, r6.w, l(-2.000000), l(3.000000)"
+      },
+      {
+        "baseline": 798,
+        "surface": 802,
+        "normalized": "mad r6.w, -r8.w, r6.w, l(1.000000)",
+        "surfaceInstruction": "mad r6.w, -r7.w, r6.w, l(1.000000)"
+      },
+      {
+        "baseline": 801,
+        "surface": 805,
+        "normalized": "mad r8.w, r5.w, l(-2.000000), l(3.000000)",
+        "surfaceInstruction": "mad r7.w, r5.w, l(-2.000000), l(3.000000)"
+      },
+      {
+        "baseline": 803,
+        "surface": 807,
+        "normalized": "mad r5.w, -r8.w, r5.w, l(1.000000)",
+        "surfaceInstruction": "mad r5.w, -r7.w, r5.w, l(1.000000)"
+      },
+      {
+        "baseline": 806,
+        "surface": 810,
+        "normalized": "min r8.w, r14.y, r14.x",
+        "surfaceInstruction": "min r7.w, r14.y, r14.x"
+      },
+      {
+        "baseline": 807,
+        "surface": 811,
+        "normalized": "mul_sat r8.w, r8.w, l(20.000000)",
+        "surfaceInstruction": "mul_sat r7.w, r7.w, l(20.000000)"
+      },
+      {
+        "baseline": 808,
+        "surface": 812,
+        "normalized": "mad r9.w, r8.w, l(-2.000000), l(3.000000)",
+        "surfaceInstruction": "mad r9.w, r7.w, l(-2.000000), l(3.000000)"
+      },
+      {
+        "baseline": 809,
+        "surface": 813,
+        "normalized": "mul r8.w, r8.w, r8.w",
+        "surfaceInstruction": "mul r7.w, r7.w, r7.w"
+      },
+      {
+        "baseline": 810,
+        "surface": 814,
+        "normalized": "mul r8.w, r8.w, r9.w",
+        "surfaceInstruction": "mul r7.w, r7.w, r9.w"
+      },
+      {
+        "baseline": 812,
+        "surface": 816,
+        "normalized": "mul r5.w, r8.w, r5.w",
+        "surfaceInstruction": "mul r5.w, r7.w, r5.w"
+      },
+      {
+        "baseline": 848,
+        "surface": 852,
+        "normalized": "if_nz r7.y",
+        "surfaceInstruction": "if_nz r8.y"
+      },
+      {
+        "baseline": 851,
+        "surface": 855,
+        "normalized": "mad r7.xyz, r6.xyzx, -r0.xxxx, r12.xyzx",
+        "surfaceInstruction": "mad r8.xyz, r6.xyzx, -r0.xxxx, r12.xyzx"
+      },
+      {
+        "baseline": 852,
+        "surface": 856,
+        "normalized": "dp3 r10.x, cb1[7].xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3 r10.x, cb1[7].xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 853,
+        "surface": 857,
+        "normalized": "dp3 r10.y, cb1[8].xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3 r10.y, cb1[8].xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 854,
+        "surface": 858,
+        "normalized": "dp3 r10.z, cb1[9].xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3 r10.z, cb1[9].xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 896,
+        "surface": 900,
+        "normalized": "ishl r8.zw, r14.zzzz, l(0, 0, 4, 6)",
+        "surfaceInstruction": "ishl r7.zw, r14.zzzz, l(0, 0, 4, 6)"
+      },
+      {
+        "baseline": 897,
+        "surface": 901,
+        "normalized": "iadd r15.xy, r8.zzzz, l(0x00006000, 0x00004000, 0, 0)",
+        "surfaceInstruction": "iadd r15.xy, r7.zzzz, l(0x00006000, 0x00004000, 0, 0)"
+      },
+      {
+        "baseline": 901,
+        "surface": 905,
+        "normalized": "ld_raw_indexable(raw_buffer)(mixed,mixed,mixed,mixed) r16.xyz, r8.w, t7.xyzx",
+        "surfaceInstruction": "ld_raw_indexable(raw_buffer)(mixed,mixed,mixed,mixed) r16.xyz, r7.w, t7.xyzx"
+      },
+      {
+        "baseline": 911,
+        "surface": 915,
+        "normalized": "or r7.w, r16.y, r16.x",
+        "surfaceInstruction": "or r7.z, r16.y, r16.x"
+      },
+      {
+        "baseline": 912,
+        "surface": 916,
+        "normalized": "or r7.w, r16.z, r7.w",
+        "surfaceInstruction": "or r7.z, r16.z, r7.z"
+      },
+      {
+        "baseline": 913,
+        "surface": 917,
+        "normalized": "ieq r8.z, r7.w, l(0)",
+        "surfaceInstruction": "ieq r7.w, r7.z, l(0)"
+      },
+      {
+        "baseline": 914,
+        "surface": 918,
+        "normalized": "movc r16.x, r6.w, r7.w, l(-1)",
+        "surfaceInstruction": "movc r16.x, r6.w, r7.z, l(-1)"
+      },
+      {
+        "baseline": 916,
+        "surface": 920,
+        "normalized": "not r7.w, r16.x",
+        "surfaceInstruction": "not r7.z, r16.x"
+      },
+      {
+        "baseline": 917,
+        "surface": 921,
+        "normalized": "and r5.w, r5.w, r7.w",
+        "surfaceInstruction": "and r5.w, r5.w, r7.z"
+      },
+      {
+        "baseline": 920,
+        "surface": 924,
+        "normalized": "dp3 r7.w, r15.yzwy, r15.yzwy",
+        "surfaceInstruction": "dp3 r7.z, r15.yzwy, r15.yzwy"
+      },
+      {
+        "baseline": 922,
+        "surface": 926,
+        "normalized": "ge r7.w, r8.w, r7.w",
+        "surfaceInstruction": "ge r7.z, r8.w, r7.z"
+      },
+      {
+        "baseline": 923,
+        "surface": 927,
+        "normalized": "movc r5.w, r5.w, l(0), r7.w",
+        "surfaceInstruction": "movc r5.w, r5.w, l(0), r7.z"
+      },
+      {
+        "baseline": 924,
+        "surface": 928,
+        "normalized": "movc r5.w, r6.w, r8.z, r5.w",
+        "surfaceInstruction": "movc r5.w, r6.w, r7.w, r5.w"
+      },
+      {
+        "baseline": 929,
+        "surface": 933,
+        "normalized": "ld_raw_indexable(raw_buffer)(mixed,mixed,mixed,mixed) r8.zw, r5.w, t7.xxxy",
+        "surfaceInstruction": "ld_raw_indexable(raw_buffer)(mixed,mixed,mixed,mixed) r7.zw, r5.w, t7.xxxy"
+      },
+      {
+        "baseline": 930,
+        "surface": 934,
+        "normalized": "ine r5.w, r8.z, l(-1)",
+        "surfaceInstruction": "ine r5.w, r7.z, l(-1)"
+      },
+      {
+        "baseline": 932,
+        "surface": 936,
+        "normalized": "ishl r5.w, r8.z, l(4)",
+        "surfaceInstruction": "ishl r5.w, r7.z, l(4)"
+      },
+      {
+        "baseline": 938,
+        "surface": 942,
+        "normalized": "ilt r6.w, r15.z, r8.w",
+        "surfaceInstruction": "ilt r6.w, r15.z, r7.w"
+      },
+      {
+        "baseline": 939,
+        "surface": 943,
+        "normalized": "ilt r7.w, r15.y, l(32)",
+        "surfaceInstruction": "ilt r7.z, r15.y, l(32)"
+      },
+      {
+        "baseline": 940,
+        "surface": 944,
+        "normalized": "and r6.w, r6.w, r7.w",
+        "surfaceInstruction": "and r6.w, r6.w, r7.z"
+      },
+      {
+        "baseline": 947,
+        "surface": 951,
+        "normalized": "iadd r7.w, r17.x, l(12)",
+        "surfaceInstruction": "iadd r7.z, r17.x, l(12)"
+      },
+      {
+        "baseline": 948,
+        "surface": 952,
+        "normalized": "ld_raw_indexable(raw_buffer)(mixed,mixed,mixed,mixed) r7.w, r7.w, t7.xxxx",
+        "surfaceInstruction": "ld_raw_indexable(raw_buffer)(mixed,mixed,mixed,mixed) r7.z, r7.z, t7.xxxx"
+      },
+      {
+        "baseline": 949,
+        "surface": 953,
+        "normalized": "ilt r8.z, r7.w, l(0)",
+        "surfaceInstruction": "ilt r8.w, r7.z, l(0)"
+      },
+      {
+        "baseline": 964,
+        "surface": 968,
+        "normalized": "movc r15.x, r8.z, r9.w, r15.x",
+        "surfaceInstruction": "movc r15.x, r8.w, r9.w, r15.x"
+      },
+      {
+        "baseline": 965,
+        "surface": 969,
+        "normalized": "ieq r7.w, r7.w, l(0)",
+        "surfaceInstruction": "ieq r7.z, r7.z, l(0)"
+      },
+      {
+        "baseline": 967,
+        "surface": 971,
+        "normalized": "and r7.w, r7.w, r9.w",
+        "surfaceInstruction": "and r7.z, r7.z, r9.w"
+      },
+      {
+        "baseline": 973,
+        "surface": 977,
+        "normalized": "movc r7.w, r7.w, l(0), r9.w",
+        "surfaceInstruction": "movc r7.z, r7.z, l(0), r9.w"
+      },
+      {
+        "baseline": 974,
+        "surface": 978,
+        "normalized": "movc r7.w, r8.z, r10.w, r7.w",
+        "surfaceInstruction": "movc r7.z, r8.w, r10.w, r7.z"
+      },
+      {
+        "baseline": 975,
+        "surface": 979,
+        "normalized": "if_nz r7.w",
+        "surfaceInstruction": "if_nz r7.z"
+      },
+      {
+        "baseline": 976,
+        "surface": 980,
+        "normalized": "iadd r7.w, r15.y, l(1)",
+        "surfaceInstruction": "iadd r7.z, r15.y, l(1)"
+      },
+      {
+        "baseline": 978,
+        "surface": 982,
+        "normalized": "mov r15.y, r7.w",
+        "surfaceInstruction": "mov r15.y, r7.z"
+      },
+      {
+        "baseline": 1040,
+        "surface": 1044,
+        "normalized": "ilt r7.w, r15.x, l(32)",
+        "surfaceInstruction": "ilt r7.z, r15.x, l(32)"
+      },
+      {
+        "baseline": 1041,
+        "surface": 1045,
+        "normalized": "and r6.w, r6.w, r7.w",
+        "surfaceInstruction": "and r6.w, r6.w, r7.z"
+      },
+      {
+        "baseline": 1043,
+        "surface": 1047,
+        "normalized": "ishl r8.zw, r15.zzzz, l(0, 0, 4, 6)",
+        "surfaceInstruction": "ishl r7.zw, r15.zzzz, l(0, 0, 4, 6)"
+      },
+      {
+        "baseline": 1044,
+        "surface": 1048,
+        "normalized": "iadd r14.zw, r8.zzzz, l(0, 0, 0x00006000, 0x00004000)",
+        "surfaceInstruction": "iadd r14.zw, r7.zzzz, l(0, 0, 0x00006000, 0x00004000)"
+      },
+      {
+        "baseline": 1047,
+        "surface": 1051,
+        "normalized": "ld_raw_indexable(raw_buffer)(mixed,mixed,mixed,mixed) r16.xyz, r8.w, t7.xyzx",
+        "surfaceInstruction": "ld_raw_indexable(raw_buffer)(mixed,mixed,mixed,mixed) r16.xyz, r7.w, t7.xyzx"
+      },
+      {
+        "baseline": 1057,
+        "surface": 1061,
+        "normalized": "or r7.w, r16.y, r16.x",
+        "surfaceInstruction": "or r7.z, r16.y, r16.x"
+      },
+      {
+        "baseline": 1058,
+        "surface": 1062,
+        "normalized": "or r7.w, r16.z, r7.w",
+        "surfaceInstruction": "or r7.z, r16.z, r7.z"
+      },
+      {
+        "baseline": 1059,
+        "surface": 1063,
+        "normalized": "ieq r7.w, r7.w, l(0)",
+        "surfaceInstruction": "ieq r7.z, r7.z, l(0)"
+      },
+      {
+        "baseline": 1060,
+        "surface": 1064,
+        "normalized": "ige r8.z, r6.w, l(0)",
+        "surfaceInstruction": "ige r7.w, r6.w, l(0)"
+      },
+      {
+        "baseline": 1067,
+        "surface": 1071,
+        "normalized": "movc r6.w, r8.z, r6.w, r7.w",
+        "surfaceInstruction": "movc r6.w, r7.w, r6.w, r7.z"
+      },
+      {
+        "baseline": 1071,
+        "surface": 1075,
+        "normalized": "iadd r7.w, r14.z, l(4)",
+        "surfaceInstruction": "iadd r7.z, r14.z, l(4)"
+      },
+      {
+        "baseline": 1072,
+        "surface": 1076,
+        "normalized": "ld_raw_indexable(raw_buffer)(mixed,mixed,mixed,mixed) r8.zw, r7.w, t7.xxxy",
+        "surfaceInstruction": "ld_raw_indexable(raw_buffer)(mixed,mixed,mixed,mixed) r7.zw, r7.z, t7.xxxy"
+      },
+      {
+        "baseline": 1073,
+        "surface": 1077,
+        "normalized": "ine r7.w, r8.z, l(-1)",
+        "surfaceInstruction": "ine r8.w, r7.z, l(-1)"
+      },
+      {
+        "baseline": 1074,
+        "surface": 1078,
+        "normalized": "if_nz r7.w",
+        "surfaceInstruction": "if_nz r8.w"
+      },
+      {
+        "baseline": 1075,
+        "surface": 1079,
+        "normalized": "ishl r7.w, r8.z, l(4)",
+        "surfaceInstruction": "ishl r7.z, r7.z, l(4)"
+      },
+      {
+        "baseline": 1076,
+        "surface": 1080,
+        "normalized": "iadd r7.w, r7.w, l(0x00007000)",
+        "surfaceInstruction": "iadd r7.z, r7.z, l(0x00007000)"
+      },
+      {
+        "baseline": 1080,
+        "surface": 1084,
+        "normalized": "ilt r8.z, r16.z, r8.w",
+        "surfaceInstruction": "ilt r8.w, r16.z, r7.w"
+      },
+      {
+        "baseline": 1082,
+        "surface": 1086,
+        "normalized": "and r8.z, r8.z, r9.w",
+        "surfaceInstruction": "and r8.w, r8.w, r9.w"
+      },
+      {
+        "baseline": 1083,
+        "surface": 1087,
+        "normalized": "breakc_z r8.z",
+        "surfaceInstruction": "breakc_z r8.w"
+      },
+      {
+        "baseline": 1084,
+        "surface": 1088,
+        "normalized": "ishl r8.z, r16.z, l(2)",
+        "surfaceInstruction": "ishl r8.w, r16.z, l(2)"
+      },
+      {
+        "baseline": 1085,
+        "surface": 1089,
+        "normalized": "iadd r8.z, r7.w, r8.z",
+        "surfaceInstruction": "iadd r8.w, r7.z, r8.w"
+      },
+      {
+        "baseline": 1086,
+        "surface": 1090,
+        "normalized": "ld_raw_indexable(raw_buffer)(mixed,mixed,mixed,mixed) r8.z, r8.z, t7.xxxx",
+        "surfaceInstruction": "ld_raw_indexable(raw_buffer)(mixed,mixed,mixed,mixed) r8.w, r8.w, t7.xxxx"
+      },
+      {
+        "baseline": 1087,
+        "surface": 1091,
+        "normalized": "ishl r14.zw, r8.zzzz, l(0, 0, 4, 6)",
+        "surfaceInstruction": "ishl r14.zw, r8.wwww, l(0, 0, 4, 6)"
+      },
+      {
+        "baseline": 1092,
+        "surface": 1096,
+        "normalized": "bfi r18.xyz, l(26, 26, 26, 0), l(6, 6, 6, 0), r8.zzzz, l(16, 32, 48, 0)",
+        "surfaceInstruction": "bfi r18.xyz, l(26, 26, 26, 0), l(6, 6, 6, 0), r8.wwww, l(16, 32, 48, 0)"
+      },
+      {
+        "baseline": 1114,
+        "surface": 1118,
+        "normalized": "mov x2[r16.y + 0].x, r8.z",
+        "surfaceInstruction": "mov x2[r16.y + 0].x, r8.w"
+      },
+      {
+        "baseline": 1130,
+        "surface": 1134,
+        "normalized": "mov r7.w, x2[1].x",
+        "surfaceInstruction": "mov r7.z, x2[1].x"
+      },
+      {
+        "baseline": 1131,
+        "surface": 1135,
+        "normalized": "mov r8.z, x2[2].x",
+        "surfaceInstruction": "mov r7.w, x2[2].x"
+      },
+      {
+        "baseline": 1164,
+        "surface": 1168,
+        "normalized": "mov x1[1].x, r7.w",
+        "surfaceInstruction": "mov x1[1].x, r7.z"
+      },
+      {
+        "baseline": 1165,
+        "surface": 1169,
+        "normalized": "mov x1[2].x, r8.z",
+        "surfaceInstruction": "mov x1[2].x, r7.w"
+      },
+      {
+        "baseline": 1199,
+        "surface": 1203,
+        "normalized": "mov x3[1].x, r7.w",
+        "surfaceInstruction": "mov x3[1].x, r7.z"
+      },
+      {
+        "baseline": 1200,
+        "surface": 1204,
+        "normalized": "mov x3[2].x, r8.z",
+        "surfaceInstruction": "mov x3[2].x, r7.w"
+      },
+      {
+        "baseline": 1240,
+        "surface": 1244,
+        "normalized": "ishl r8.zw, r15.zzzz, l(0, 0, 4, 6)",
+        "surfaceInstruction": "ishl r7.zw, r15.zzzz, l(0, 0, 4, 6)"
+      },
+      {
+        "baseline": 1241,
+        "surface": 1245,
+        "normalized": "iadd r14.zw, r8.zzzz, l(0, 0, 0x00006000, 0x00004000)",
+        "surfaceInstruction": "iadd r14.zw, r7.zzzz, l(0, 0, 0x00006000, 0x00004000)"
+      },
+      {
+        "baseline": 1245,
+        "surface": 1249,
+        "normalized": "ld_raw_indexable(raw_buffer)(mixed,mixed,mixed,mixed) r16.xyz, r8.w, t7.xyzx",
+        "surfaceInstruction": "ld_raw_indexable(raw_buffer)(mixed,mixed,mixed,mixed) r16.xyz, r7.w, t7.xyzx"
+      },
+      {
+        "baseline": 1255,
+        "surface": 1259,
+        "normalized": "or r7.w, r16.y, r16.x",
+        "surfaceInstruction": "or r7.z, r16.y, r16.x"
+      },
+      {
+        "baseline": 1256,
+        "surface": 1260,
+        "normalized": "or r7.w, r16.z, r7.w",
+        "surfaceInstruction": "or r7.z, r16.z, r7.z"
+      },
+      {
+        "baseline": 1257,
+        "surface": 1261,
+        "normalized": "ieq r8.z, r7.w, l(0)",
+        "surfaceInstruction": "ieq r7.w, r7.z, l(0)"
+      },
+      {
+        "baseline": 1258,
+        "surface": 1262,
+        "normalized": "movc r16.x, r6.w, r7.w, l(-1)",
+        "surfaceInstruction": "movc r16.x, r6.w, r7.z, l(-1)"
+      },
+      {
+        "baseline": 1260,
+        "surface": 1264,
+        "normalized": "not r7.w, r16.x",
+        "surfaceInstruction": "not r7.z, r16.x"
+      },
+      {
+        "baseline": 1261,
+        "surface": 1265,
+        "normalized": "and r5.w, r5.w, r7.w",
+        "surfaceInstruction": "and r5.w, r5.w, r7.z"
+      },
+      {
+        "baseline": 1264,
+        "surface": 1268,
+        "normalized": "dp3 r7.w, r17.xyzx, r17.xyzx",
+        "surfaceInstruction": "dp3 r7.z, r17.xyzx, r17.xyzx"
+      },
+      {
+        "baseline": 1266,
+        "surface": 1270,
+        "normalized": "ge r7.w, r8.w, r7.w",
+        "surfaceInstruction": "ge r7.z, r8.w, r7.z"
+      },
+      {
+        "baseline": 1267,
+        "surface": 1271,
+        "normalized": "movc r5.w, r5.w, l(0), r7.w",
+        "surfaceInstruction": "movc r5.w, r5.w, l(0), r7.z"
+      },
+      {
+        "baseline": 1268,
+        "surface": 1272,
+        "normalized": "movc r5.w, r6.w, r8.z, r5.w",
+        "surfaceInstruction": "movc r5.w, r6.w, r7.w, r5.w"
+      },
+      {
+        "baseline": 1273,
+        "surface": 1277,
+        "normalized": "ld_raw_indexable(raw_buffer)(mixed,mixed,mixed,mixed) r8.zw, r5.w, t7.xxxy",
+        "surfaceInstruction": "ld_raw_indexable(raw_buffer)(mixed,mixed,mixed,mixed) r7.zw, r5.w, t7.xxxy"
+      },
+      {
+        "baseline": 1274,
+        "surface": 1278,
+        "normalized": "ine r5.w, r8.z, l(-1)",
+        "surfaceInstruction": "ine r5.w, r7.z, l(-1)"
+      },
+      {
+        "baseline": 1276,
+        "surface": 1280,
+        "normalized": "ishl r5.w, r8.z, l(4)",
+        "surfaceInstruction": "ishl r5.w, r7.z, l(4)"
+      },
+      {
+        "baseline": 1282,
+        "surface": 1286,
+        "normalized": "ilt r6.w, r17.z, r8.w",
+        "surfaceInstruction": "ilt r6.w, r17.z, r7.w"
+      },
+      {
+        "baseline": 1283,
+        "surface": 1287,
+        "normalized": "ilt r7.w, r17.y, l(32)",
+        "surfaceInstruction": "ilt r7.z, r17.y, l(32)"
+      },
+      {
+        "baseline": 1284,
+        "surface": 1288,
+        "normalized": "and r6.w, r6.w, r7.w",
+        "surfaceInstruction": "and r6.w, r6.w, r7.z"
+      },
+      {
+        "baseline": 1291,
+        "surface": 1295,
+        "normalized": "iadd r7.w, r18.x, l(12)",
+        "surfaceInstruction": "iadd r7.z, r18.x, l(12)"
+      },
+      {
+        "baseline": 1292,
+        "surface": 1296,
+        "normalized": "ld_raw_indexable(raw_buffer)(mixed,mixed,mixed,mixed) r7.w, r7.w, t7.xxxx",
+        "surfaceInstruction": "ld_raw_indexable(raw_buffer)(mixed,mixed,mixed,mixed) r7.z, r7.z, t7.xxxx"
+      },
+      {
+        "baseline": 1293,
+        "surface": 1297,
+        "normalized": "ilt r8.z, r7.w, l(0)",
+        "surfaceInstruction": "ilt r8.w, r7.z, l(0)"
+      },
+      {
+        "baseline": 1308,
+        "surface": 1312,
+        "normalized": "movc r17.x, r8.z, r9.w, r17.x",
+        "surfaceInstruction": "movc r17.x, r8.w, r9.w, r17.x"
+      },
+      {
+        "baseline": 1309,
+        "surface": 1313,
+        "normalized": "ieq r7.w, r7.w, l(0)",
+        "surfaceInstruction": "ieq r7.z, r7.z, l(0)"
+      },
+      {
+        "baseline": 1311,
+        "surface": 1315,
+        "normalized": "and r7.w, r7.w, r9.w",
+        "surfaceInstruction": "and r7.z, r7.z, r9.w"
+      },
+      {
+        "baseline": 1317,
+        "surface": 1321,
+        "normalized": "movc r7.w, r7.w, l(0), r9.w",
+        "surfaceInstruction": "movc r7.z, r7.z, l(0), r9.w"
+      },
+      {
+        "baseline": 1318,
+        "surface": 1322,
+        "normalized": "movc r7.w, r8.z, r10.w, r7.w",
+        "surfaceInstruction": "movc r7.z, r8.w, r10.w, r7.z"
+      },
+      {
+        "baseline": 1319,
+        "surface": 1323,
+        "normalized": "if_nz r7.w",
+        "surfaceInstruction": "if_nz r7.z"
+      },
+      {
+        "baseline": 1320,
+        "surface": 1324,
+        "normalized": "iadd r7.w, r17.y, l(1)",
+        "surfaceInstruction": "iadd r7.z, r17.y, l(1)"
+      },
+      {
+        "baseline": 1322,
+        "surface": 1326,
+        "normalized": "mov r17.y, r7.w",
+        "surfaceInstruction": "mov r17.y, r7.z"
+      },
+      {
+        "baseline": 1348,
+        "surface": 1352,
+        "normalized": "mov r7.w, x3[4].x",
+        "surfaceInstruction": "mov r7.z, x3[4].x"
+      },
+      {
+        "baseline": 1349,
+        "surface": 1353,
+        "normalized": "mov r8.z, x3[5].x",
+        "surfaceInstruction": "mov r7.w, x3[5].x"
+      },
+      {
+        "baseline": 1382,
+        "surface": 1386,
+        "normalized": "mov x1[4].x, r7.w",
+        "surfaceInstruction": "mov x1[4].x, r7.z"
+      },
+      {
+        "baseline": 1383,
+        "surface": 1387,
+        "normalized": "mov x1[5].x, r8.z",
+        "surfaceInstruction": "mov x1[5].x, r7.w"
+      },
+      {
+        "baseline": 1419,
+        "surface": 1423,
+        "normalized": "mov r7.w, x1[4].x",
+        "surfaceInstruction": "mov r7.z, x1[4].x"
+      },
+      {
+        "baseline": 1420,
+        "surface": 1424,
+        "normalized": "mov r8.z, x1[5].x",
+        "surfaceInstruction": "mov r7.w, x1[5].x"
+      },
+      {
+        "baseline": 1453,
+        "surface": 1457,
+        "normalized": "mov x0[4].x, r7.w",
+        "surfaceInstruction": "mov x0[4].x, r7.z"
+      },
+      {
+        "baseline": 1454,
+        "surface": 1458,
+        "normalized": "mov x0[5].x, r8.z",
+        "surfaceInstruction": "mov x0[5].x, r7.w"
+      },
+      {
+        "baseline": 1500,
+        "surface": 1504,
+        "normalized": "iadd r7.w, r6.w, l(0x00006000)",
+        "surfaceInstruction": "iadd r7.z, r6.w, l(0x00006000)"
+      },
+      {
+        "baseline": 1501,
+        "surface": 1505,
+        "normalized": "iadd r8.z, r7.w, l(12)",
+        "surfaceInstruction": "iadd r7.w, r7.z, l(12)"
+      },
+      {
+        "baseline": 1502,
+        "surface": 1506,
+        "normalized": "ld_raw_indexable(raw_buffer)(mixed,mixed,mixed,mixed) r8.z, r8.z, t7.xxxx",
+        "surfaceInstruction": "ld_raw_indexable(raw_buffer)(mixed,mixed,mixed,mixed) r7.w, r7.w, t7.xxxx"
+      },
+      {
+        "baseline": 1503,
+        "surface": 1507,
+        "normalized": "imax r8.w, -r8.z, r8.z",
+        "surfaceInstruction": "imax r8.w, -r7.w, r7.w"
+      },
+      {
+        "baseline": 1514,
+        "surface": 1518,
+        "normalized": "ld_raw_indexable(raw_buffer)(mixed,mixed,mixed,mixed) r7.w, r7.w, t7.xxxx",
+        "surfaceInstruction": "ld_raw_indexable(raw_buffer)(mixed,mixed,mixed,mixed) r7.z, r7.z, t7.xxxx"
+      },
+      {
+        "baseline": 1529,
+        "surface": 1533,
+        "normalized": "ige r9.w, r8.z, l(0)",
+        "surfaceInstruction": "ige r9.w, r7.w, l(0)"
+      },
+      {
+        "baseline": 1550,
+        "surface": 1554,
+        "normalized": "ilt r5.w, r8.z, l(0)",
+        "surfaceInstruction": "ilt r5.w, r7.w, l(0)"
+      },
+      {
+        "baseline": 1554,
+        "surface": 1558,
+        "normalized": "mul r21.xyzw, r7.yyyy, r17.xyzx",
+        "surfaceInstruction": "mul r21.xyzw, r8.yyyy, r17.xyzx"
+      },
+      {
+        "baseline": 1555,
+        "surface": 1559,
+        "normalized": "mad r21.xyzw, r15.xyzx, r7.xxxx, r21.xyzw",
+        "surfaceInstruction": "mad r21.xyzw, r15.xyzx, r8.xxxx, r21.xyzw"
+      },
+      {
+        "baseline": 1556,
+        "surface": 1560,
+        "normalized": "mad r21.xyzw, r16.xywx, r7.zzzz, r21.xyzw",
+        "surfaceInstruction": "mad r21.xyzw, r16.xywx, r8.zzzz, r21.xyzw"
+      },
+      {
+        "baseline": 1572,
+        "surface": 1576,
+        "normalized": "mad r21.xyz, r7.xyzx, r9.wwww, v4.xyzx",
+        "surfaceInstruction": "mad r21.xyz, r8.xyzx, r9.wwww, v4.xyzx"
+      },
+      {
+        "baseline": 1575,
+        "surface": 1579,
+        "normalized": "dp3 r9.w, r22.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3 r9.w, r22.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 1578,
+        "surface": 1582,
+        "normalized": "ilt r12.w, r8.z, l(1)",
+        "surfaceInstruction": "ilt r12.w, r7.w, l(1)"
+      },
+      {
+        "baseline": 1585,
+        "surface": 1589,
+        "normalized": "mad r21.xyz, r7.xyzx, r9.wwww, v4.xyzx",
+        "surfaceInstruction": "mad r21.xyz, r8.xyzx, r9.wwww, v4.xyzx"
+      },
+      {
+        "baseline": 1592,
+        "surface": 1596,
+        "normalized": "ilt r9.w, r7.w, l(0)",
+        "surfaceInstruction": "ilt r9.w, r7.z, l(0)"
+      },
+      {
+        "baseline": 1594,
+        "surface": 1598,
+        "normalized": "itof r21.w, r7.w",
+        "surfaceInstruction": "itof r21.w, r7.z"
+      },
+      {
+        "baseline": 1629,
+        "surface": 1633,
+        "normalized": "ilt r8.z, r8.z, l(1)",
+        "surfaceInstruction": "ilt r7.w, r7.w, l(1)"
+      },
+      {
+        "baseline": 1631,
+        "surface": 1635,
+        "normalized": "movc r8.z, r8.z, l(16777216.000000), r14.z",
+        "surfaceInstruction": "movc r7.w, r7.w, l(16777216.000000), r14.z"
+      },
+      {
+        "baseline": 1632,
+        "surface": 1636,
+        "normalized": "add r8.z, -r12.w, r8.z",
+        "surfaceInstruction": "add r7.w, -r12.w, r7.w"
+      },
+      {
+        "baseline": 1633,
+        "surface": 1637,
+        "normalized": "max r8.z, r8.z, l(0.000000)",
+        "surfaceInstruction": "max r7.w, r7.w, l(0.000000)"
+      },
+      {
+        "baseline": 1634,
+        "surface": 1638,
+        "normalized": "sqrt r8.z, r8.z",
+        "surfaceInstruction": "sqrt r7.w, r7.w"
+      },
+      {
+        "baseline": 1635,
+        "surface": 1639,
+        "normalized": "add r5.w, r5.w, r8.z",
+        "surfaceInstruction": "add r5.w, r5.w, r7.w"
+      },
+      {
+        "baseline": 1642,
+        "surface": 1646,
+        "normalized": "iadd r5.w, r7.w, l(1)",
+        "surfaceInstruction": "iadd r5.w, r7.z, l(1)"
+      },
+      {
+        "baseline": 1669,
+        "surface": 1673,
+        "normalized": "div r7.xyz, r6.xyzx, r0.xxxx",
+        "surfaceInstruction": "div r8.xyz, r6.xyzx, r0.xxxx"
+      },
+      {
+        "baseline": 1670,
+        "surface": 1674,
+        "normalized": "movc r6.xyz, r4.yyyy, r7.xyzx, r6.xyzx",
+        "surfaceInstruction": "movc r6.xyz, r4.yyyy, r8.xyzx, r6.xyzx"
+      },
+      {
+        "baseline": 1673,
+        "surface": 1677,
+        "normalized": "mov r7.xyz, x4[1].xyzx",
+        "surfaceInstruction": "mov r8.xyz, x4[1].xyzx"
+      },
+      {
+        "baseline": 1674,
+        "surface": 1678,
+        "normalized": "div r10.xyz, r7.xyzx, r0.xxxx",
+        "surfaceInstruction": "div r10.xyz, r8.xyzx, r0.xxxx"
+      },
+      {
+        "baseline": 1683,
+        "surface": 1687,
+        "normalized": "movc r7.xyz, r5.wwww, r10.xyzx, r7.xyzx",
+        "surfaceInstruction": "movc r8.xyz, r5.wwww, r10.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 1694,
+        "surface": 1698,
+        "normalized": "movc r7.xyz, r5.wwww, r15.xyzx, r14.xyzx",
+        "surfaceInstruction": "movc r8.xyz, r5.wwww, r15.xyzx, r14.xyzx"
+      },
+      {
+        "baseline": 1705,
+        "surface": 1709,
+        "normalized": "add r12.xyz, r7.xyzx, r4.xzwx",
+        "surfaceInstruction": "add r12.xyz, r8.xyzx, r4.xzwx"
+      },
+      {
+        "baseline": 1768,
+        "surface": 1772,
+        "normalized": "div r0.xy, r8.xyxx, r1.wwww",
+        "surfaceInstruction": "div r0.xy, r7.xyxx, r1.wwww"
+      }
+    ],
+    "zero": [
+      {
+        "baseline": 49,
+        "surface": 53,
+        "normalized": "mad r1.w, r8.z, l(8.000000), l(8.000000)",
+        "surfaceInstruction": "mad r1.w, l(8.000000), r7.z, l(8.000000)"
+      },
+      {
+        "baseline": 62,
+        "surface": 66,
+        "normalized": "mul r10.xyz, r7.xyzx, r9.yyyy",
+        "surfaceInstruction": "mul r10.xyz, r8.xyzx, r9.yyyy"
+      },
+      {
+        "baseline": 157,
+        "surface": 161,
+        "normalized": "dp3 r1.x, r8.xyzx, -r12.xyzx",
+        "surfaceInstruction": "dp3 r1.x, r7.xyzx, -r12.xyzx"
+      },
+      {
+        "baseline": 248,
+        "surface": 252,
+        "normalized": "mad r14.xyz, r14.xyzx, r3.yyyy, r8.xyzx",
+        "surfaceInstruction": "mad r14.xyz, r14.xyzx, r3.yyyy, r7.xyzx"
+      },
+      {
+        "baseline": 252,
+        "surface": 256,
+        "normalized": "mul r7.xyz, r7.xyzx, cb1[42].yyyy",
+        "surfaceInstruction": "mul r8.xyz, r8.xyzx, cb1[42].yyyy"
+      },
+      {
+        "baseline": 253,
+        "surface": 257,
+        "normalized": "mad r7.xyz, cb1[42].xxxx, v6.xyzx, r7.xyzx",
+        "surfaceInstruction": "mad r8.xyz, cb1[42].xxxx, v6.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 254,
+        "surface": 258,
+        "normalized": "mad r7.xyz, cb1[42].zzzz, v1.xyzx, r7.xyzx",
+        "surfaceInstruction": "mad r8.xyz, cb1[42].zzzz, v1.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 255,
+        "surface": 259,
+        "normalized": "dp3 r3.y, r7.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3 r3.y, r8.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 257,
+        "surface": 261,
+        "normalized": "mul r15.xyz, r3.yyyy, r7.xyzx",
+        "surfaceInstruction": "mul r15.xyz, r3.yyyy, r8.xyzx"
+      },
+      {
+        "baseline": 272,
+        "surface": 276,
+        "normalized": "mad r7.xyz, r7.xyzx, r3.yyyy, -r12.xyzx",
+        "surfaceInstruction": "mad r8.xyz, r8.xyzx, r3.yyyy, -r12.xyzx"
+      },
+      {
+        "baseline": 273,
+        "surface": 277,
+        "normalized": "dp3 r3.y, r7.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3 r3.y, r8.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 275,
+        "surface": 279,
+        "normalized": "mul r7.xyz, r3.yyyy, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r3.yyyy, r8.xyzx"
+      },
+      {
+        "baseline": 282,
+        "surface": 286,
+        "normalized": "dp3_sat r8.w, r14.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3_sat r8.w, r14.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 283,
+        "surface": 287,
+        "normalized": "dp3_sat r7.x, -r12.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3_sat r8.x, -r12.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 285,
+        "surface": 289,
+        "normalized": "add r6.w, -r7.x, l(1.000000)",
+        "surfaceInstruction": "add r6.w, -r8.x, l(1.000000)"
+      },
+      {
+        "baseline": 286,
+        "surface": 290,
+        "normalized": "mul r7.x, r6.w, r6.w",
+        "surfaceInstruction": "mul r8.x, r6.w, r6.w"
+      },
+      {
+        "baseline": 287,
+        "surface": 291,
+        "normalized": "mul r7.x, r7.x, r7.x",
+        "surfaceInstruction": "mul r8.x, r8.x, r8.x"
+      },
+      {
+        "baseline": 288,
+        "surface": 292,
+        "normalized": "mul r6.w, r6.w, r7.x",
+        "surfaceInstruction": "mul r6.w, r6.w, r8.x"
+      },
+      {
+        "baseline": 289,
+        "surface": 293,
+        "normalized": "mad r7.xyz, r15.xyzx, r6.wwww, r16.xyzx",
+        "surfaceInstruction": "mad r8.xyz, r15.xyzx, r6.wwww, r16.xyzx"
+      },
+      {
+        "baseline": 309,
+        "surface": 313,
+        "normalized": "mul r7.xyz, r4.wwww, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r4.wwww, r8.xyzx"
+      },
+      {
+        "baseline": 310,
+        "surface": 314,
+        "normalized": "mul r7.xyz, r5.wwww, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r5.wwww, r8.xyzx"
+      },
+      {
+        "baseline": 313,
+        "surface": 317,
+        "normalized": "div r7.xyz, r7.xyzx, r4.wwww",
+        "surfaceInstruction": "div r8.xyz, r8.xyzx, r4.wwww"
+      },
+      {
+        "baseline": 314,
+        "surface": 318,
+        "normalized": "mul r7.xyz, r3.yyyy, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r3.yyyy, r8.xyzx"
+      },
+      {
+        "baseline": 315,
+        "surface": 319,
+        "normalized": "max r7.xyz, r7.xyzx, l(0.000000, 0.000000, 0.000000, 0.000000)",
+        "surfaceInstruction": "max r8.xyz, r8.xyzx, l(0.000000, 0.000000, 0.000000, 0.000000)"
+      },
+      {
+        "baseline": 316,
+        "surface": 320,
+        "normalized": "min r7.xyz, r7.xyzx, l(10.000000, 10.000000, 10.000000, 0.000000)",
+        "surfaceInstruction": "min r8.xyz, r8.xyzx, l(10.000000, 10.000000, 10.000000, 0.000000)"
+      },
+      {
+        "baseline": 317,
+        "surface": 321,
+        "normalized": "mul r4.xyz, r4.xyzx, r7.xyzx",
+        "surfaceInstruction": "mul r4.xyz, r4.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 319,
+        "surface": 323,
+        "normalized": "mov o7.w, r7.x",
+        "surfaceInstruction": "mov o7.w, r8.x"
+      },
+      {
+        "baseline": 324,
+        "surface": 328,
+        "normalized": "mul r7.xyz, r3.yyyy, cb1[0].xyzx",
+        "surfaceInstruction": "mul r8.xyz, r3.yyyy, cb1[0].xyzx"
+      },
+      {
+        "baseline": 325,
+        "surface": 329,
+        "normalized": "dp3_sat r5.w, r8.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3_sat r5.w, r7.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 330,
+        "surface": 334,
+        "normalized": "mul r7.xyz, r2.xyzx, cb1[1].xyzx",
+        "surfaceInstruction": "mul r8.xyz, r2.xyzx, cb1[1].xyzx"
+      },
+      {
+        "baseline": 332,
+        "surface": 336,
+        "normalized": "mul r10.xyz, r7.xyzx, l(0.077399, 0.077399, 0.077399, 0.000000)",
+        "surfaceInstruction": "mul r10.xyz, r8.xyzx, l(0.077399, 0.077399, 0.077399, 0.000000)"
+      },
+      {
+        "baseline": 338,
+        "surface": 342,
+        "normalized": "ge r14.xyz, r7.xyzx, l(0.040450, 0.040450, 0.040450, 0.000000)",
+        "surfaceInstruction": "ge r14.xyz, r8.xyzx, l(0.040450, 0.040450, 0.040450, 0.000000)"
+      },
+      {
+        "baseline": 340,
+        "surface": 344,
+        "normalized": "mad r2.xyz, -r7.xyzx, l(0.077399, 0.077399, 0.077399, 0.000000), r2.xyzx",
+        "surfaceInstruction": "mad r2.xyz, -r8.xyzx, l(0.077399, 0.077399, 0.077399, 0.000000), r2.xyzx"
+      },
+      {
+        "baseline": 343,
+        "surface": 347,
+        "normalized": "movc r2.xyz, r0.zzzz, r2.xyzx, r7.xyzx",
+        "surfaceInstruction": "movc r2.xyz, r0.zzzz, r2.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 345,
+        "surface": 349,
+        "normalized": "mad r7.xyz, cb1[0].xyzx, r3.yyyy, -r12.xyzx",
+        "surfaceInstruction": "mad r8.xyz, cb1[0].xyzx, r3.yyyy, -r12.xyzx"
+      },
+      {
+        "baseline": 346,
+        "surface": 350,
+        "normalized": "dp3 r0.z, r7.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3 r0.z, r8.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 348,
+        "surface": 352,
+        "normalized": "mul r7.xyz, r0.zzzz, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r0.zzzz, r8.xyzx"
+      },
+      {
+        "baseline": 350,
+        "surface": 354,
+        "normalized": "dp3_sat r3.y, r8.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3_sat r3.y, r7.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 356,
+        "surface": 360,
+        "normalized": "max r7.xyz, cb1[6].xyzx, l(0.000000, 0.000000, 0.000000, 0.000000)",
+        "surfaceInstruction": "max r8.xyz, cb1[6].xyzx, l(0.000000, 0.000000, 0.000000, 0.000000)"
+      },
+      {
+        "baseline": 357,
+        "surface": 361,
+        "normalized": "mul r2.xyz, r2.xyzx, r7.xyzx",
+        "surfaceInstruction": "mul r2.xyz, r2.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 368,
+        "surface": 372,
+        "normalized": "movc r7.xyz, r0.zzzz, cb1[27].xyzx, cb1[28].xyzx",
+        "surfaceInstruction": "movc r8.xyz, r0.zzzz, cb1[27].xyzx, cb1[28].xyzx"
+      },
+      {
+        "baseline": 369,
+        "surface": 373,
+        "normalized": "dp3 r0.z, r7.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3 r0.z, r8.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 371,
+        "surface": 375,
+        "normalized": "mul r7.xyz, r0.zzzz, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r0.zzzz, r8.xyzx"
+      },
+      {
+        "baseline": 372,
+        "surface": 376,
+        "normalized": "dp3 r0.z, r8.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3 r0.z, r7.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 375,
+        "surface": 379,
+        "normalized": "mul r10.xyz, r2.zzzz, r7.xyzx",
+        "surfaceInstruction": "mul r10.xyz, r2.zzzz, r8.xyzx"
+      },
+      {
+        "baseline": 716,
+        "surface": 720,
+        "normalized": "mad r10.xyz, r8.xyzx, r2.xxxx, v4.xyzx",
+        "surfaceInstruction": "mad r10.xyz, r7.xyzx, r2.xxxx, v4.xyzx"
+      },
+      {
+        "baseline": 717,
+        "surface": 721,
+        "normalized": "mad r10.xyz, r7.xyzx, l(0.004000, 0.004000, 0.004000, 0.000000), r10.xyzx",
+        "surfaceInstruction": "mad r10.xyz, r8.xyzx, l(0.004000, 0.004000, 0.004000, 0.000000), r10.xyzx"
+      },
+      {
+        "baseline": 737,
+        "surface": 741,
+        "normalized": "mad r14.xyz, r7.xyzx, r3.wwww, r10.xyzx",
+        "surfaceInstruction": "mad r14.xyz, r8.xyzx, r3.wwww, r10.xyzx"
+      },
+      {
+        "baseline": 784,
+        "surface": 788,
+        "normalized": "dp3 r6.w, r17.xyzx, r8.xyzx",
+        "surfaceInstruction": "dp3 r6.w, r17.xyzx, r7.xyzx"
+      },
+      {
+        "baseline": 852,
+        "surface": 856,
+        "normalized": "dp3 r7.x, cb1[7].xyzx, r2.xyzx",
+        "surfaceInstruction": "dp3 r8.x, cb1[7].xyzx, r2.xyzx"
+      },
+      {
+        "baseline": 853,
+        "surface": 857,
+        "normalized": "dp3 r7.y, cb1[8].xyzx, r2.xyzx",
+        "surfaceInstruction": "dp3 r8.y, cb1[8].xyzx, r2.xyzx"
+      },
+      {
+        "baseline": 854,
+        "surface": 858,
+        "normalized": "dp3 r7.z, cb1[9].xyzx, r2.xyzx",
+        "surfaceInstruction": "dp3 r8.z, cb1[9].xyzx, r2.xyzx"
+      },
+      {
+        "baseline": 862,
+        "surface": 866,
+        "normalized": "mov r7.w, l(0)",
+        "surfaceInstruction": "mov r8.w, l(0)"
+      },
+      {
+        "baseline": 863,
+        "surface": 867,
+        "normalized": "sample_l_indexable(texturecubearray)(float,float,float,float) r10.xyz, r7.xyzw, t6.xyzw, s2, r0.z",
+        "surfaceInstruction": "sample_l_indexable(texturecubearray)(float,float,float,float) r10.xyz, r8.xyzw, t6.xyzw, s2, r0.z"
+      },
+      {
+        "baseline": 866,
+        "surface": 870,
+        "normalized": "sample_l_indexable(texturecube)(float,float,float,float) r12.xyz, r7.xyzx, t5.xyzw, s2, r0.z",
+        "surfaceInstruction": "sample_l_indexable(texturecube)(float,float,float,float) r12.xyz, r8.xyzx, t5.xyzw, s2, r0.z"
+      },
+      {
+        "baseline": 873,
+        "surface": 877,
+        "normalized": "lt r8.zw, l(0.000000, 0.000000, 6.500000, 7.500000), cb0[13].xxxx",
+        "surfaceInstruction": "lt r7.zw, l(0.000000, 0.000000, 6.500000, 7.500000), cb0[13].xxxx"
+      },
+      {
+        "baseline": 877,
+        "surface": 881,
+        "normalized": "and r5.w, r5.w, r8.w",
+        "surfaceInstruction": "and r5.w, r5.w, r7.w"
+      },
+      {
+        "baseline": 1591,
+        "surface": 1595,
+        "normalized": "movc r19.xyz, r8.zzzz, r20.xyzx, r7.xyzx",
+        "surfaceInstruction": "movc r19.xyz, r7.zzzz, r20.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 1669,
+        "surface": 1673,
+        "normalized": "div r7.xyz, r6.xyzx, r0.zzzz",
+        "surfaceInstruction": "div r8.xyz, r6.xyzx, r0.zzzz"
+      },
+      {
+        "baseline": 1670,
+        "surface": 1674,
+        "normalized": "movc r6.xyz, r5.wwww, r7.xyzx, r6.xyzx",
+        "surfaceInstruction": "movc r6.xyz, r5.wwww, r8.xyzx, r6.xyzx"
+      },
+      {
+        "baseline": 1673,
+        "surface": 1677,
+        "normalized": "mov r7.xyz, x4[1].xyzx",
+        "surfaceInstruction": "mov r8.xyz, x4[1].xyzx"
+      },
+      {
+        "baseline": 1674,
+        "surface": 1678,
+        "normalized": "div r12.xyz, r7.xyzx, r0.zzzz",
+        "surfaceInstruction": "div r12.xyz, r8.xyzx, r0.zzzz"
+      },
+      {
+        "baseline": 1675,
+        "surface": 1679,
+        "normalized": "and r7.w, r5.w, r6.w",
+        "surfaceInstruction": "and r7.z, r5.w, r6.w"
+      },
+      {
+        "baseline": 1678,
+        "surface": 1682,
+        "normalized": "movc r13.xyz, r7.wwww, r14.xyzx, r13.xyzx",
+        "surfaceInstruction": "movc r13.xyz, r7.zzzz, r14.xyzx, r13.xyzx"
+      },
+      {
+        "baseline": 1683,
+        "surface": 1687,
+        "normalized": "movc r7.xyz, r6.wwww, r12.xyzx, r7.xyzx",
+        "surfaceInstruction": "movc r8.xyz, r6.wwww, r12.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 1694,
+        "surface": 1698,
+        "normalized": "movc r7.xyz, r6.wwww, r14.xyzx, r13.xyzx",
+        "surfaceInstruction": "movc r8.xyz, r6.wwww, r14.xyzx, r13.xyzx"
+      },
+      {
+        "baseline": 1705,
+        "surface": 1709,
+        "normalized": "add r10.xyz, r7.xyzx, r2.xyzx",
+        "surfaceInstruction": "add r10.xyz, r8.xyzx, r2.xyzx"
+      },
+      {
+        "baseline": 1765,
+        "surface": 1769,
+        "normalized": "div r0.xy, r8.xyxx, r1.wwww",
+        "surfaceInstruction": "div r0.xy, r7.xyxx, r1.wwww"
+      }
+    ],
+    "full": [
+      {
+        "baseline": 49,
+        "surface": 53,
+        "normalized": "mad r1.w, r8.z, l(8.000000), l(8.000000)",
+        "surfaceInstruction": "mad r1.w, l(8.000000), r7.z, l(8.000000)"
+      },
+      {
+        "baseline": 62,
+        "surface": 66,
+        "normalized": "mul r10.xyz, r7.xyzx, r9.yyyy",
+        "surfaceInstruction": "mul r10.xyz, r8.xyzx, r9.yyyy"
+      },
+      {
+        "baseline": 157,
+        "surface": 161,
+        "normalized": "dp3 r1.x, r8.xyzx, -r12.xyzx",
+        "surfaceInstruction": "dp3 r1.x, r7.xyzx, -r12.xyzx"
+      },
+      {
+        "baseline": 246,
+        "surface": 250,
+        "normalized": "mad r14.xyz, r14.xyzx, r3.yyyy, r8.xyzx",
+        "surfaceInstruction": "mad r14.xyz, r14.xyzx, r3.yyyy, r7.xyzx"
+      },
+      {
+        "baseline": 250,
+        "surface": 254,
+        "normalized": "mul r7.xyz, r7.xyzx, cb1[42].yyyy",
+        "surfaceInstruction": "mul r8.xyz, r8.xyzx, cb1[42].yyyy"
+      },
+      {
+        "baseline": 251,
+        "surface": 255,
+        "normalized": "mad r7.xyz, cb1[42].xxxx, v6.xyzx, r7.xyzx",
+        "surfaceInstruction": "mad r8.xyz, cb1[42].xxxx, v6.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 252,
+        "surface": 256,
+        "normalized": "mad r7.xyz, cb1[42].zzzz, v1.xyzx, r7.xyzx",
+        "surfaceInstruction": "mad r8.xyz, cb1[42].zzzz, v1.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 253,
+        "surface": 257,
+        "normalized": "dp3 r3.y, r7.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3 r3.y, r8.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 255,
+        "surface": 259,
+        "normalized": "mul r15.xyz, r3.yyyy, r7.xyzx",
+        "surfaceInstruction": "mul r15.xyz, r3.yyyy, r8.xyzx"
+      },
+      {
+        "baseline": 270,
+        "surface": 274,
+        "normalized": "mad r7.xyz, r7.xyzx, r3.yyyy, -r12.xyzx",
+        "surfaceInstruction": "mad r8.xyz, r8.xyzx, r3.yyyy, -r12.xyzx"
+      },
+      {
+        "baseline": 271,
+        "surface": 275,
+        "normalized": "dp3 r3.y, r7.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3 r3.y, r8.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 273,
+        "surface": 277,
+        "normalized": "mul r7.xyz, r3.yyyy, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r3.yyyy, r8.xyzx"
+      },
+      {
+        "baseline": 280,
+        "surface": 284,
+        "normalized": "dp3_sat r9.w, r14.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3_sat r9.w, r14.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 281,
+        "surface": 285,
+        "normalized": "dp3_sat r7.x, -r12.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3_sat r8.x, -r12.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 282,
+        "surface": 286,
+        "normalized": "add r7.yzw, -r16.xxyz, r7.wwww",
+        "surfaceInstruction": "add r14.xyz, -r16.xyzx, r7.wwww"
+      },
+      {
+        "baseline": 283,
+        "surface": 287,
+        "normalized": "add r7.x, -r7.x, l(1.000000)",
+        "surfaceInstruction": "add r7.w, -r8.x, l(1.000000)"
+      },
+      {
+        "baseline": 284,
+        "surface": 288,
+        "normalized": "mul r10.w, r7.x, r7.x",
+        "surfaceInstruction": "mul r8.x, r7.w, r7.w"
+      },
+      {
+        "baseline": 285,
+        "surface": 289,
+        "normalized": "mul r10.w, r10.w, r10.w",
+        "surfaceInstruction": "mul r8.x, r8.x, r8.x"
+      },
+      {
+        "baseline": 286,
+        "surface": 290,
+        "normalized": "mul r7.x, r7.x, r10.w",
+        "surfaceInstruction": "mul r7.w, r7.w, r8.x"
+      },
+      {
+        "baseline": 287,
+        "surface": 291,
+        "normalized": "mad r7.xyz, r7.yzwy, r7.xxxx, r16.xyzx",
+        "surfaceInstruction": "mad r8.xyz, r14.xyzx, r7.wwww, r16.xyzx"
+      },
+      {
+        "baseline": 307,
+        "surface": 311,
+        "normalized": "mul r7.xyz, r4.wwww, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r4.wwww, r8.xyzx"
+      },
+      {
+        "baseline": 308,
+        "surface": 312,
+        "normalized": "mul r7.xyz, r6.wwww, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r6.wwww, r8.xyzx"
+      },
+      {
+        "baseline": 311,
+        "surface": 315,
+        "normalized": "div r7.xyz, r7.xyzx, r4.wwww",
+        "surfaceInstruction": "div r8.xyz, r8.xyzx, r4.wwww"
+      },
+      {
+        "baseline": 312,
+        "surface": 316,
+        "normalized": "mul r7.xyz, r3.yyyy, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r3.yyyy, r8.xyzx"
+      },
+      {
+        "baseline": 313,
+        "surface": 317,
+        "normalized": "max r7.xyz, r7.xyzx, l(0.000000, 0.000000, 0.000000, 0.000000)",
+        "surfaceInstruction": "max r8.xyz, r8.xyzx, l(0.000000, 0.000000, 0.000000, 0.000000)"
+      },
+      {
+        "baseline": 314,
+        "surface": 318,
+        "normalized": "min r7.xyz, r7.xyzx, l(10.000000, 10.000000, 10.000000, 0.000000)",
+        "surfaceInstruction": "min r8.xyz, r8.xyzx, l(10.000000, 10.000000, 10.000000, 0.000000)"
+      },
+      {
+        "baseline": 315,
+        "surface": 319,
+        "normalized": "mul r4.xyz, r4.xyzx, r7.xyzx",
+        "surfaceInstruction": "mul r4.xyz, r4.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 320,
+        "surface": 324,
+        "normalized": "mul r7.xyz, r3.yyyy, cb1[0].xyzx",
+        "surfaceInstruction": "mul r8.xyz, r3.yyyy, cb1[0].xyzx"
+      },
+      {
+        "baseline": 321,
+        "surface": 325,
+        "normalized": "dp3_sat r4.w, r8.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3_sat r4.w, r7.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 326,
+        "surface": 330,
+        "normalized": "mul r7.xyz, r2.xyzx, cb1[1].xyzx",
+        "surfaceInstruction": "mul r8.xyz, r2.xyzx, cb1[1].xyzx"
+      },
+      {
+        "baseline": 328,
+        "surface": 332,
+        "normalized": "mul r10.xyz, r7.xyzx, l(0.077399, 0.077399, 0.077399, 0.000000)",
+        "surfaceInstruction": "mul r10.xyz, r8.xyzx, l(0.077399, 0.077399, 0.077399, 0.000000)"
+      },
+      {
+        "baseline": 334,
+        "surface": 338,
+        "normalized": "ge r14.xyz, r7.xyzx, l(0.040450, 0.040450, 0.040450, 0.000000)",
+        "surfaceInstruction": "ge r14.xyz, r8.xyzx, l(0.040450, 0.040450, 0.040450, 0.000000)"
+      },
+      {
+        "baseline": 336,
+        "surface": 340,
+        "normalized": "mad r2.xyz, -r7.xyzx, l(0.077399, 0.077399, 0.077399, 0.000000), r2.xyzx",
+        "surfaceInstruction": "mad r2.xyz, -r8.xyzx, l(0.077399, 0.077399, 0.077399, 0.000000), r2.xyzx"
+      },
+      {
+        "baseline": 339,
+        "surface": 343,
+        "normalized": "movc r2.xyz, r0.zzzz, r2.xyzx, r7.xyzx",
+        "surfaceInstruction": "movc r2.xyz, r0.zzzz, r2.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 341,
+        "surface": 345,
+        "normalized": "mad r7.xyz, cb1[0].xyzx, r3.yyyy, -r12.xyzx",
+        "surfaceInstruction": "mad r8.xyz, cb1[0].xyzx, r3.yyyy, -r12.xyzx"
+      },
+      {
+        "baseline": 342,
+        "surface": 346,
+        "normalized": "dp3 r0.z, r7.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3 r0.z, r8.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 344,
+        "surface": 348,
+        "normalized": "mul r7.xyz, r0.zzzz, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r0.zzzz, r8.xyzx"
+      },
+      {
+        "baseline": 346,
+        "surface": 350,
+        "normalized": "dp3_sat r3.y, r8.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3_sat r3.y, r7.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 352,
+        "surface": 356,
+        "normalized": "max r7.xyz, cb1[6].xyzx, l(0.000000, 0.000000, 0.000000, 0.000000)",
+        "surfaceInstruction": "max r8.xyz, cb1[6].xyzx, l(0.000000, 0.000000, 0.000000, 0.000000)"
+      },
+      {
+        "baseline": 353,
+        "surface": 357,
+        "normalized": "mul r2.xyz, r2.xyzx, r7.xyzx",
+        "surfaceInstruction": "mul r2.xyz, r2.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 363,
+        "surface": 367,
+        "normalized": "movc r7.xyz, r0.zzzz, cb1[27].xyzx, cb1[28].xyzx",
+        "surfaceInstruction": "movc r8.xyz, r0.zzzz, cb1[27].xyzx, cb1[28].xyzx"
+      },
+      {
+        "baseline": 364,
+        "surface": 368,
+        "normalized": "dp3 r0.z, r7.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3 r0.z, r8.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 366,
+        "surface": 370,
+        "normalized": "mul r7.xyz, r0.zzzz, r7.xyzx",
+        "surfaceInstruction": "mul r8.xyz, r0.zzzz, r8.xyzx"
+      },
+      {
+        "baseline": 367,
+        "surface": 371,
+        "normalized": "dp3 r0.z, r8.xyzx, r7.xyzx",
+        "surfaceInstruction": "dp3 r0.z, r7.xyzx, r8.xyzx"
+      },
+      {
+        "baseline": 370,
+        "surface": 374,
+        "normalized": "mul r10.xyz, r2.zzzz, r7.xyzx",
+        "surfaceInstruction": "mul r10.xyz, r2.zzzz, r8.xyzx"
+      },
+      {
+        "baseline": 711,
+        "surface": 715,
+        "normalized": "mad r10.xyz, r8.xyzx, r2.xxxx, v4.xyzx",
+        "surfaceInstruction": "mad r10.xyz, r7.xyzx, r2.xxxx, v4.xyzx"
+      },
+      {
+        "baseline": 712,
+        "surface": 716,
+        "normalized": "mad r10.xyz, r7.xyzx, l(0.004000, 0.004000, 0.004000, 0.000000), r10.xyzx",
+        "surfaceInstruction": "mad r10.xyz, r8.xyzx, l(0.004000, 0.004000, 0.004000, 0.000000), r10.xyzx"
+      },
+      {
+        "baseline": 731,
+        "surface": 735,
+        "normalized": "mad r14.xyz, r7.xyzx, r4.wwww, r10.xyzx",
+        "surfaceInstruction": "mad r14.xyz, r8.xyzx, r4.wwww, r10.xyzx"
+      },
+      {
+        "baseline": 778,
+        "surface": 782,
+        "normalized": "dp3 r7.w, r17.xyzx, r8.xyzx",
+        "surfaceInstruction": "dp3 r7.w, r17.xyzx, r7.xyzx"
+      },
+      {
+        "baseline": 854,
+        "surface": 858,
+        "normalized": "sample_l_indexable(texturecubearray)(float,float,float,float) r7.xyz, r4.xyzw, t6.xyzw, s2, r0.z",
+        "surfaceInstruction": "sample_l_indexable(texturecubearray)(float,float,float,float) r8.xyz, r4.xyzw, t6.xyzw, s2, r0.z"
+      },
+      {
+        "baseline": 855,
+        "surface": 859,
+        "normalized": "max r7.xyz, r7.xyzx, l(0.000000, 0.000000, 0.000000, 0.000000)",
+        "surfaceInstruction": "max r8.xyz, r8.xyzx, l(0.000000, 0.000000, 0.000000, 0.000000)"
+      },
+      {
+        "baseline": 858,
+        "surface": 862,
+        "normalized": "max r7.xyz, r10.xyzx, l(0.000000, 0.000000, 0.000000, 0.000000)",
+        "surfaceInstruction": "max r8.xyz, r10.xyzx, l(0.000000, 0.000000, 0.000000, 0.000000)"
+      },
+      {
+        "baseline": 864,
+        "surface": 868,
+        "normalized": "lt r8.zw, l(0.000000, 0.000000, 6.500000, 7.500000), cb0[13].xxxx",
+        "surfaceInstruction": "lt r7.zw, l(0.000000, 0.000000, 6.500000, 7.500000), cb0[13].xxxx"
+      },
+      {
+        "baseline": 868,
+        "surface": 872,
+        "normalized": "and r4.w, r4.w, r8.w",
+        "surfaceInstruction": "and r4.w, r4.w, r7.w"
+      },
+      {
+        "baseline": 1582,
+        "surface": 1586,
+        "normalized": "movc r18.xyz, r8.zzzz, r19.xyzx, r4.xyzx",
+        "surfaceInstruction": "movc r18.xyz, r7.zzzz, r19.xyzx, r4.xyzx"
+      },
+      {
+        "baseline": 1666,
+        "surface": 1670,
+        "normalized": "and r7.w, r4.w, r6.x",
+        "surfaceInstruction": "and r7.z, r4.w, r6.x"
+      },
+      {
+        "baseline": 1669,
+        "surface": 1673,
+        "normalized": "movc r12.xyz, r7.wwww, r13.xyzx, r12.xyzx",
+        "surfaceInstruction": "movc r12.xyz, r7.zzzz, r13.xyzx, r12.xyzx"
+      },
+      {
+        "baseline": 1696,
+        "surface": 1700,
+        "normalized": "add r7.xyz, r6.yzwy, r2.xyzx",
+        "surfaceInstruction": "add r8.xyz, r6.yzwy, r2.xyzx"
+      },
+      {
+        "baseline": 1704,
+        "surface": 1708,
+        "normalized": "mul r3.xyz, r9.zzzz, r7.xyzx",
+        "surfaceInstruction": "mul r3.xyz, r9.zzzz, r8.xyzx"
+      },
+      {
+        "baseline": 1747,
+        "surface": 1751,
+        "normalized": "div r0.xy, r8.xyxx, r1.wwww",
+        "surfaceInstruction": "div r0.xy, r7.xyxx, r1.wwww"
+      }
+    ]
+  }
+}

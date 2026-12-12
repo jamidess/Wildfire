@@ -284,6 +284,7 @@
          layout="topleft"
          left_delta="0"
          name="ScreenSpaceReflections"
+         tool_tip="Enables Hi-Z accelerated D3D12 Screen-Space Reflections with 3x3 variance-clipped temporal stabilization and PBR metallic tinting (automatically yields to DXR Ray-Traced Reflections when active)."
          top_pad="1"
          width="256">
          <check_box.commit_callback
@@ -982,7 +983,7 @@
          left="10"
          top_pad="5"
          name="use HiDPI"
-         tool_tip="Enable OpenGL for High-Resolution Drawing."
+         tool_tip="Enable high-DPI display scaling (macOS only)."
          width="315" />
         <text
          type="string"
@@ -1020,6 +1021,8 @@
          name="fsaa"
          top_pad="8"
          width="130">
+            <combo_box.commit_callback
+             function="Pref.FSAATypeUpdate" />
             <combo_box.item
              label="Disabled"
              name="FSAADisabled"
@@ -1032,6 +1035,12 @@
              label="SMAA"
              name="SMAA"
              value="2" />
+            <!-- <FS:Firedodo> -->
+            <combo_box.item
+             label="NVIDIA DLSS"
+             name="DLSS"
+             value="3" />
+            <!-- </FS:Firedodo> -->
         </combo_box>
         <combo_box
          control_name="RenderFSAASamples"
@@ -1230,6 +1239,1551 @@ If you do not understand the distinction then leave this control alone."
          width="100">
             Second(s)
         </text>
+    </panel>
+
+<!--Firedodo RTX & Next-Gen Shaders-->
+    <panel
+     top_pad="5"
+     bottom="-1"
+     left="1"
+     right="-1"
+     follows="all"
+     label="Wildfire RTX"
+     name="Firedodo RTX panel" >
+      <scroll_container
+       color="DkGray2"
+       follows="all"
+       layout="topleft"
+       left="0"
+       top="0"
+       bottom="-1"
+       right="-1"
+       name="firedodo_rtx_scroll"
+       reserve_scroll_corner="false"
+       opaque="false">
+        <panel
+         border="false"
+         follows="top|left|right"
+         height="1520"
+         layout="topleft"
+         left="0"
+         top="0"
+         width="535"
+         name="firedodo_rtx_content" >
+
+        <!-- ============================================================= -->
+        <!-- PRESETS & LIVE PIPELINE STATUS BAR                            -->
+        <!-- ============================================================= -->
+        <text
+         type="string"
+         length="1"
+         follows="left|top"
+         height="16"
+         font="SansSerifBold"
+         layout="topleft"
+         left="10"
+         name="firedodo_rtx_preset_label"
+         top="10"
+         width="125"
+         tool_tip="Applies a curated combination of Native D3D12 graphics features, or switch back to Custom at any time.">
+          RTX Graphics Preset:
+        </text>
+        <combo_box
+         height="22"
+         initial_value="0"
+         follows="left|top"
+         layout="topleft"
+         left="140"
+         name="firedodo_rtx_preset"
+         top="6"
+         width="390"
+         tool_tip="One-click presets for Native D3D12 rendering (all individual checkboxes below can still be fine-tuned afterwards).">
+          <combo_box.commit_callback
+           function="Pref.FiredodoRtxPresetApply" />
+          <combo_box.item
+           label="Custom (Manual Configuration)"
+           name="PresetCustom"
+           value="0"/>
+          <combo_box.item
+           label="Stock Parity (Clean SL)"
+           name="PresetStock"
+           value="1"/>
+          <combo_box.item
+           label="Club / High FPS (VRS + TAAU 80% + CAS)"
+           name="PresetClubHighFps"
+           value="2"/>
+          <combo_box.item
+           label="Balanced D3D12 (TAA + SSR + Contact Shadows + PCSS + Water)"
+           name="PresetBalanced"
+           value="3"/>
+          <combo_box.item
+           label="Cinematic (SSGI + Vol Rays + Vol Fog + PCSS 2x Shadows)"
+           name="PresetCinematic"
+           value="4"/>
+          <combo_box.item
+           label="RTX Ultra (DXR Reflections &amp; GI + DLSS Quality)"
+           name="PresetRtxUltra"
+           value="5"/>
+        </combo_box>
+        <text
+         type="string"
+         length="1"
+         follows="left|top"
+         height="16"
+         font="SansSerifSmall"
+         layout="topleft"
+         left="10"
+         name="firedodo_rtx_live_status"
+         text_color="LtGray"
+         top="33"
+         width="520">
+          Pipeline: D3D12 Native
+        </text>
+
+        <!-- ============================================================= -->
+        <!-- COLUMN 1: NVIDIA DLSS, FRAME PACING & EXPERIMENTAL RTX/NEURAL -->
+        <!-- ============================================================= -->
+        <text
+         type="string"
+         length="1"
+         follows="left|top"
+         height="14"
+         font="SansSerifBold"
+         layout="topleft"
+         left="10"
+         name="dlss_section_header"
+         top="58"
+         width="250">
+          Super Resolution &amp; Frame Pacing:
+        </text>
+
+        <text
+         type="string"
+         length="1"
+         follows="left|top"
+         height="12"
+         layout="topleft"
+         left="10"
+         name="dlss_mode_label"
+         top_pad="8"
+         width="250"
+         tool_tip="Selects a preset for the current renderer.">
+          Requested Super Resolution Mode:
+        </text>
+        <combo_box
+         control_name="RenderDLSSMode"
+         height="22"
+         initial_value="1"
+         follows="left|top"
+         layout="topleft"
+         left="10"
+         name="dlss_mode"
+         top_pad="3"
+         width="250">
+          <combo_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+            <combo_box.item
+             label="Disabled (Off)"
+             name="DLSSDisabled"
+             value="0" />
+            <combo_box.item
+             label="Quality (High FPS)"
+             name="DLSSQuality"
+             value="1" />
+            <combo_box.item
+             label="Balanced"
+             name="DLSSBalanced"
+             value="2" />
+            <combo_box.item
+             label="Performance (Max FPS)"
+             name="DLSSPerf"
+             value="3" />
+            <combo_box.item
+             label="Ultra Performance"
+             name="DLSSUltraPerf"
+             value="4" />
+            <combo_box.item
+             label="DLAA (100% Native)"
+             name="DLSSDLAA"
+             value="5" />
+        </combo_box>
+
+        <text
+         type="string"
+         length="1"
+         follows="left|top"
+         height="12"
+         layout="topleft"
+         left="10"
+         name="dlss_render_preset_label"
+         top_pad="6"
+         width="250"
+         tool_tip="Selects the NVIDIA DLSS 4 neural model preset (Auto picks Transformer Preset K for DLAA/Quality/Balanced, M for Performance, L for Ultra Performance).">
+          DLSS Neural Model Preset:
+        </text>
+        <combo_box
+         control_name="RenderDLSSRenderPreset"
+         height="22"
+         initial_value="0"
+         follows="left|top"
+         layout="topleft"
+         left="10"
+         name="dlss_render_preset"
+         top_pad="3"
+         width="250">
+          <combo_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+            <combo_box.item
+             label="Auto (DLSS 4 Transformer K/M/L)"
+             name="DLSSPresetAuto"
+             value="0" />
+            <combo_box.item
+             label="Preset J (Transformer)"
+             name="DLSSPresetJ"
+             value="10" />
+            <combo_box.item
+             label="Preset K (Transformer - Crisp)"
+             name="DLSSPresetK"
+             value="11" />
+            <combo_box.item
+             label="Preset L (UltraPerf Optimized)"
+             name="DLSSPresetL"
+             value="12" />
+            <combo_box.item
+             label="Preset M (Performance Optimized)"
+             name="DLSSPresetM"
+             value="13" />
+        </combo_box>
+
+        <check_box
+          control_name="RenderDLSSFrameGen"
+          height="16"
+          label="DLSS Frame Generation (RTX 40-series)"
+          layout="topleft"
+          left="10"
+          top_pad="8"
+          name="RenderDLSSFrameGen"
+          tool_tip="Generates AI interpolated frames using the NVIDIA Ada Lovelace/Blackwell Optical Flow Accelerator (requires RTX 40/50 series). Automatically enables NVIDIA Reflex; disable Limit Framerate for best pacing."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+
+        <check_box
+          enabled="false"
+          height="16"
+          initial_value="false"
+          label="Native DirectX 12 Swapchain"
+          layout="topleft"
+          left="10"
+          top_pad="6"
+          name="RenderD3D12SwapChain"
+          tool_tip="Shows whether the native DirectX 12 swapchain is active."
+          width="250"
+        />
+        <check_box
+          control_name="RenderDirectXHDR"
+          height="16"
+          label="HDR10 Display Output (ST.2084 PQ)"
+          layout="topleft"
+          left="10"
+          top_pad="6"
+          name="RenderDirectXHDR"
+          tool_tip="Enables 10-bit ST.2084 PQ HDR10 presentation on the D3D12 swapchain with calibrated display peak-nits tone mapping and shared SDR/HDR highlight roll-off."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+        <text
+         type="string"
+         length="1"
+         follows="left|top"
+         height="12"
+         layout="topleft"
+         left="10"
+         name="hdr_mode_label"
+         top_pad="5"
+         width="250"
+         tool_tip="Controls how HDR10 presentation is activated: follow the checkbox above, automatically follow Windows HDR, or force On/Off.">
+          HDR10 Presentation Mode:
+        </text>
+        <combo_box
+         control_name="RenderDirectXHDRMode"
+         height="22"
+         initial_value="0"
+         follows="left|top"
+         layout="topleft"
+         left="10"
+         name="hdr_mode_combo"
+         top_pad="3"
+         width="250">
+          <combo_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+            <combo_box.item
+             label="Follow HDR10 Checkbox"
+             name="HDRModeFollowCheckbox"
+             value="0" />
+            <combo_box.item
+             label="Auto (Follow Windows HDR)"
+             name="HDRModeAuto"
+             value="1" />
+            <combo_box.item
+             label="Force On (HDR10 PQ)"
+             name="HDRModeForceOn"
+             value="2" />
+            <combo_box.item
+             label="Force Off (SDR)"
+             name="HDRModeForceOff"
+             value="3" />
+        </combo_box>
+        <slider
+          control_name="RenderHDR10PaperWhiteNits"
+          enabled_control="RenderDirectXHDR"
+          follows="left|top"
+          height="16"
+          increment="5.0"
+          decimal_digits="0"
+          initial_value="203.0"
+          min_val="80.0"
+          max_val="400.0"
+          label="HDR10 Paper White (nits)"
+          label_width="140"
+          layout="topleft"
+          left="10"
+          name="RenderHDR10PaperWhiteNits"
+          show_text="true"
+          top_pad="5"
+          tool_tip="Reference paper-white luminance in nits for SDR/UI elements when HDR10 PQ output is active (80-400 nits)."
+          width="250"
+        >
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+        <slider
+          control_name="RenderHDR10PeakNitsOverride"
+          follows="left|top"
+          height="16"
+          increment="50.0"
+          decimal_digits="0"
+          initial_value="0.0"
+          min_val="0.0"
+          max_val="4000.0"
+          label="HDR10 Peak Nits (0=Auto)"
+          label_width="140"
+          layout="topleft"
+          left="10"
+          name="RenderHDR10PeakNitsOverride"
+          show_text="true"
+          top_pad="5"
+          tool_tip="Manual display peak luminance calibration in nits for HDR10 PQ tone mapping (0 = use monitor EDID/DXGI reported peak; 200-4000 = explicit override)."
+          width="250"
+        >
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+
+        <text
+         type="string"
+         length="1"
+         follows="left|top"
+         height="12"
+         layout="topleft"
+         left="10"
+         name="nvidia_reflex_label"
+         top_pad="8"
+         width="250"
+         tool_tip="Controls NVIDIA Reflex Low Latency frame pacing and CPU/GPU render queue synchronization on DirectX 12.">
+          NVIDIA Reflex Low Latency:
+        </text>
+        <combo_box
+         control_name="RenderNVIDIAReflex"
+         height="22"
+         initial_value="0"
+         follows="left|top"
+         layout="topleft"
+         left="10"
+         name="nvidia_reflex_mode"
+         top_pad="3"
+         width="250">
+          <combo_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+            <combo_box.item
+             label="Disabled (Off)"
+             name="ReflexDisabled"
+             value="0" />
+            <combo_box.item
+             label="Enabled (Low Latency)"
+             name="ReflexEnabled"
+             value="1" />
+            <combo_box.item
+             label="Enabled + Boost (Max GPU Clock)"
+             name="ReflexBoost"
+             value="2" />
+        </combo_box>
+
+        <check_box
+          control_name="RenderFiredodoDebugOverlay"
+          height="16"
+          label="Show Wildfire RTX Debug OSD"
+          layout="topleft"
+          left="10"
+          top_pad="6"
+          name="RenderFiredodoDebugOverlay"
+          tool_tip="Displays on-screen display with real-time VRAM bridge latency, Tensor Core neural evaluation telemetry, and buffer statuses."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+
+        <!-- ============================================================= -->
+        <!-- EXPERIMENTAL (3D-GUIDED NEURAL MATERIALS & RAYTRACING)        -->
+        <!-- ============================================================= -->
+        <text
+         type="string"
+         length="1"
+         follows="left|top"
+         height="14"
+         font="SansSerifBold"
+         layout="topleft"
+         left="10"
+         name="experimental_neural_rtx_section_header"
+         top_pad="12"
+         width="260">
+          Experimental (3D-Guided Neural Materials &amp; Raytracing):
+        </text>
+
+        <check_box
+          control_name="Render3DGuidedNeuralRendering"
+          height="16"
+          label="3D-Guided Neural Materials &amp; PBR"
+          layout="topleft"
+          left="10"
+          top_pad="8"
+          name="Render3DGuidedNeuralRendering"
+          tool_tip="Experimental AI neural rendering guided by geometry buffers (depth, normals, PBR ORM, motion vectors)."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+
+        <check_box
+          control_name="RenderNeuralUpscaleTextures"
+          enabled_control="Render3DGuidedNeuralRendering"
+          height="16"
+          label="Neural 2x World Texture Upscaling"
+          layout="topleft"
+          left="10"
+          top_pad="6"
+          name="RenderNeuralUpscaleTextures"
+          tool_tip="Experimental 2x neural microdetail synthesis and upscaling for world textures when 3D-Guided Neural Materials is active."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+
+        <check_box
+          control_name="RenderNRAutoMask"
+          enabled_control="Render3DGuidedNeuralRendering"
+          height="16"
+          label="Automatic Mask (Protect Sky &amp; Flat Surfaces)"
+          layout="topleft"
+          left="10"
+          top_pad="6"
+          name="RenderNRAutoMask"
+          tool_tip="Directs neural network synthesis strictly to textured surfaces and microgeometry while protecting clear sky, smooth water, and flat geometry from noise."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+
+        <text
+         type="string"
+         length="1"
+         follows="left|top"
+         height="12"
+         layout="topleft"
+         left="10"
+         name="nr_style_label"
+         top_pad="8"
+         width="250"
+         tool_tip="Selects the AI Neural Rendering synthesis style profile.">
+          Neural Style Preset:
+        </text>
+        <combo_box
+         control_name="RenderNRStyle"
+         enabled_control="Render3DGuidedNeuralRendering"
+         height="22"
+         initial_value="1"
+         follows="left|top"
+         layout="topleft"
+         left="10"
+         name="nr_style"
+         top_pad="3"
+         width="250">
+            <combo_box.item
+             label="Balanced (Natural)"
+             name="NRStyleBalanced"
+             value="0" />
+            <combo_box.item
+             label="Ultra PBR (High Contrast)"
+             name="NRStylePBR"
+             value="1" />
+            <combo_box.item
+             label="Cinematic (Film Tone)"
+             name="NRStyleCinematic"
+             value="2" />
+        </combo_box>
+
+        <slider
+          control_name="RenderNRIntensity"
+          enabled_control="Render3DGuidedNeuralRendering"
+          follows="left|top"
+          height="16"
+          increment="0.05"
+          initial_value="1.0"
+          min_val="0.0"
+          max_val="2.0"
+          label="Neural Master Intensity"
+          label_width="140"
+          layout="topleft"
+          left="10"
+          name="RenderNRIntensity"
+          show_text="true"
+          top_pad="6"
+          tool_tip="Overall blend strength of neural synthesis over the native rendered image."
+          width="250"
+        >
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+
+        <slider
+          control_name="RenderNRLocalTone"
+          enabled_control="Render3DGuidedNeuralRendering"
+          follows="left|top"
+          height="16"
+          increment="0.05"
+          initial_value="1.0"
+          min_val="0.0"
+          max_val="2.0"
+          label="Local Tone Mapping"
+          label_width="140"
+          layout="topleft"
+          left="10"
+          name="RenderNRLocalTone"
+          show_text="true"
+          top_pad="5"
+          tool_tip="Adjusts neural dynamic range compression and micro-contrast."
+          width="250"
+        >
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+
+        <slider
+          control_name="RenderNRLocalStructure"
+          enabled_control="Render3DGuidedNeuralRendering"
+          follows="left|top"
+          height="16"
+          increment="0.05"
+          initial_value="1.0"
+          min_val="0.0"
+          max_val="2.0"
+          label="Local Structure Strength"
+          label_width="140"
+          layout="topleft"
+          left="10"
+          name="RenderNRLocalStructure"
+          show_text="true"
+          top_pad="5"
+          tool_tip="Controls high-frequency structural edge crispness, fabric weave, and geometry seams."
+          width="250"
+        >
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+
+        <slider
+          control_name="RenderNRSkinStructure"
+          enabled_control="Render3DGuidedNeuralRendering"
+          follows="left|top"
+          height="16"
+          increment="0.05"
+          initial_value="1.0"
+          min_val="0.0"
+          max_val="2.0"
+          label="Skin Structure Strength"
+          label_width="140"
+          layout="topleft"
+          left="10"
+          name="RenderNRSkinStructure"
+          show_text="true"
+          top_pad="5"
+          tool_tip="Controls character epidermal micro-pores and subsurface skin detail for all avatars."
+          width="250"
+        >
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+
+        <slider
+          control_name="RenderNRWorkScale"
+          enabled_control="Render3DGuidedNeuralRendering"
+          follows="left|top"
+          height="16"
+          increment="0.05"
+          initial_value="0.65"
+          min_val="0.35"
+          max_val="1.0"
+          label="Neural Resolution Scale"
+          label_width="140"
+          layout="topleft"
+          left="10"
+          name="RenderNRWorkScale"
+          show_text="true"
+          top_pad="5"
+          tool_tip="Internal resolution scale fed to the neural network (0.35 to 1.0). Lower values increase AI reconstruction and generation while boosting FPS."
+          width="250"
+        >
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+
+        <check_box
+          control_name="RenderDirectXRaytracing"
+          height="16"
+          label="DirectX Raytracing (DXR)"
+          layout="topleft"
+          left="10"
+          top_pad="8"
+          name="RenderDirectXRaytracing"
+          tool_tip="Experimental hardware-accelerated DirectX Raytracing (DXR) via RTX RT Cores for real-time reflections and indirect lighting."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+
+        <check_box
+          control_name="RenderDLSSRayReconstruction"
+          enabled_control="RenderDirectXRaytracing"
+          height="16"
+          label="DLSS 3.5 Ray Reconstruction (DLSS-RR)"
+          layout="topleft"
+          left="10"
+          top_pad="6"
+          name="RenderDLSSRayReconstruction"
+          tool_tip="Experimental AI denoiser replacing traditional hand-tuned denoisers for ray-traced reflections and indirect lighting. Requires DirectX Raytracing (DXR) and staged nvngx_dlssd.dll."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+        <check_box
+          control_name="RenderRTXIndirectLighting"
+          enabled_control="RenderDirectXRaytracing"
+          height="16"
+          label="DXR Indirect Diffuse Bounce Lighting"
+          layout="topleft"
+          left="10"
+          top_pad="6"
+          name="RenderRTXIndirectLighting"
+          tool_tip="Experimental 1-bounce ray-traced indirect diffuse color bleeding from sunlit surfaces into shadowed areas. Requires DirectX Raytracing (DXR)."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+        <check_box
+          control_name="RenderRTXReflections"
+          enabled_control="RenderDirectXRaytracing"
+          height="16"
+          label="DXR Ray-Traced Reflections"
+          layout="topleft"
+          left="10"
+          top_pad="6"
+          name="RenderRTXReflections"
+          tool_tip="Enables hardware DXR ray-traced glossy PBR reflections (replaces Screen-Space Reflections when active). Requires DirectX Raytracing (DXR) and Reflections."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+        <check_box
+          control_name="RenderDXRTraceShadowMask"
+          enabled_control="RenderDirectXRaytracing"
+          height="16"
+          label="DXR Ray-Traced Sun Shadows"
+          layout="topleft"
+          left="10"
+          top_pad="6"
+          name="RenderDXRTraceShadowMask"
+          tool_tip="Traces hardware DXR sun shadow rays (0-48 m) fused into the unified screen-space sun shadow mask with 16-tap PCSS. Requires DirectX Raytracing (DXR) and Shadows."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+        <check_box
+          control_name="RenderDXRRestirDi"
+          enabled_control="RenderDirectXRaytracing"
+          height="16"
+          label="DXR Ray-Traced Local Lights (ReSTIR DI)"
+          layout="topleft"
+          left="10"
+          top_pad="6"
+          name="RenderDXRRestirDi"
+          tool_tip="Uses spatiotemporal ReSTIR DI to trace hardware DXR shadows and lighting from all up to 128 local point lights, spotlights, and projectors, eliminating indoor light leakage through walls and floors. Requires DirectX Raytracing (DXR)."
+          width="265"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+        <check_box
+          control_name="RenderDXRMultiBounceGi"
+          enabled_control="RenderRTXIndirectLighting"
+          height="16"
+          label="DXR Multi-Bounce GI &amp; Radiance Cache"
+          layout="topleft"
+          left="10"
+          top_pad="6"
+          name="RenderDXRMultiBounceGi"
+          tool_tip="Traces a second DXR indirect bounce terminated in a world-space hash radiance cache for multi-bounce indoor color bleeding and richer reflections, plus DLSS-RR specular hit distance. Requires DXR and RTX Indirect Lighting."
+          width="265"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+        <text
+          type="string"
+          length="1"
+          follows="left|top"
+          height="14"
+          layout="topleft"
+          left="10"
+          name="dxr_pt_quality_label"
+          top_pad="8"
+          width="115">
+          Path Tracing Tier:
+        </text>
+        <combo_box
+          control_name="RenderDXRPathTracingQuality"
+          enabled_control="RenderDirectXRaytracing"
+          height="20"
+          layout="topleft"
+          left_pad="6"
+          top_delta="-3"
+          name="RenderDXRPathTracingQuality"
+          tool_tip="Controls Ray Tracing vs Path Tracing modes: Auto (Adaptive) uses Full Path Tracing where possible and cleanly drops to Ray Tracing Only (Hybrid) in busy clubs, during teleport warmup, or under VRAM pressure. Pick Tier 1: Hybrid (RT Only) to use Ray Tracing without Path Tracing everywhere."
+          width="175"
+        >
+          <combo_box.item label="Auto (Adaptive) - PT/RT" name="pt_tier_auto" value="0" />
+          <combo_box.item label="Tier 1: Hybrid (RT Only)" name="pt_tier_hybrid" value="1" />
+          <combo_box.item label="Tier 2: PT Direct" name="pt_tier_direct" value="2" />
+          <combo_box.item label="Tier 3: PT Full" name="pt_tier_full" value="3" />
+          <combo_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </combo_box>
+        <check_box
+         control_name="RenderDXROpacityMicromaps"
+         enabled_control="RenderDirectXRaytracing"
+         height="16"
+         initial_value="true"
+         label="DXR 1.2 Hardware Opacity Micromaps (OMM)"
+         layout="topleft"
+         left="10"
+         name="RenderDXROpacityMicromaps"
+         tool_tip="Accelerates alpha-cutout foliage, trees, and fences in RTX hardware using DXR 1.2 Opacity Micromaps (Agility SDK 1.621 + SM 6.9). Safe no-op fallback on older GPUs."
+         top_pad="6"
+         width="285">
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+
+        <text
+         type="string"
+         length="1"
+         follows="left|top"
+         height="14"
+         font="SansSerifBold"
+         layout="topleft"
+         left="10"
+         name="water_section_header"
+         top_pad="12"
+         width="250">
+          Water &amp; Atmosphere Detailing:
+        </text>
+
+        <check_box
+          control_name="RenderWaterCaustics"
+          height="16"
+          label="Underwater &amp; Shoreline Caustics"
+          layout="topleft"
+          left="10"
+          top_pad="8"
+          name="RenderWaterCaustics"
+          tool_tip="Simulates animated refractive sunlight caustics dancing on underwater terrain, pool floors, rocks, and avatar skin."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+
+        <slider
+          control_name="RenderWaterCausticsIntensity"
+          enabled_control="RenderWaterCaustics"
+          follows="left|top"
+          height="16"
+          increment="0.05"
+          initial_value="1.0"
+          min_val="0.0"
+          max_val="2.5"
+          label="Caustics Brightness"
+          label_width="140"
+          layout="topleft"
+          left="10"
+          name="RenderWaterCausticsIntensity"
+          show_text="true"
+          top_pad="5"
+          tool_tip="Intensity of underwater sunlight caustics."
+          width="250"
+        >
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+
+        <check_box
+          control_name="RenderWaterPBRFresnel"
+          height="16"
+          label="PBR Dielectric Water Surface"
+          layout="topleft"
+          left="10"
+          top_pad="8"
+          name="RenderWaterPBRFresnel"
+          tool_tip="Uses physically-based Schlick dielectric Fresnel optics (IOR 1.333) for crystal clear overhead water transmission and natural grazing-angle reflections."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+
+        <text
+         type="string"
+         length="1"
+         follows="left|top"
+         height="14"
+         font="SansSerifBold"
+         layout="topleft"
+         left="10"
+         name="mirrors_section_header"
+         top_pad="12"
+         width="250">
+          Realtime Mirrors &amp; Reflections:
+        </text>
+
+        <check_box
+          control_name="RenderMirrors"
+          height="16"
+          label="Enable Realtime Mirrors"
+          layout="topleft"
+          left="10"
+          top_pad="6"
+          name="RenderMirrors"
+          tool_tip="Enables realtime mirrors on mirror-designated reflection probes."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+
+        <check_box
+          control_name="RenderPlanarMirrors"
+          enabled_control="RenderMirrors"
+          height="16"
+          label="True 2D Planar Mirrors (High FPS)"
+          layout="topleft"
+          left="10"
+          top_pad="6"
+          name="RenderPlanarMirrors"
+          tool_tip="Replaces legacy 6-pass cubemap hero probes with an ultra-fast 1-pass 2D planar reflection pipeline. Massive FPS boost and optically perfect reflections."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+
+        <text
+         type="string"
+         length="1"
+         follows="left|top"
+         height="14"
+         font="SansSerifBold"
+         layout="topleft"
+         left="10"
+         name="look_grading_section_header"
+         top_pad="12"
+         width="250">
+          Camera Look &amp; Film Grading:
+        </text>
+
+        <text
+         type="string"
+         length="1"
+         follows="left|top"
+         height="14"
+         layout="topleft"
+         left="10"
+         name="look_profile_label"
+         top_pad="5"
+         width="250">
+          Color &amp; Tone Profile:
+        </text>
+
+        <combo_box
+          control_name="RenderLookProfile"
+          height="22"
+          follows="left|top"
+          layout="topleft"
+          left="10"
+          top_pad="3"
+          name="RenderLookProfile"
+          tool_tip="Optional camera tone curve and color grading profile (0 ms overhead). SL-Faithful preserves exact Second Life tonemapping; AgX Filmic prevents neon/highlight hue skew; Cinematic Club deepens darks with cool-shadow/warm-highlight mood; Vivid Daylight boosts outdoor clarity."
+          width="250"
+        >
+          <combo_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+          <combo_box.item
+           label="SL-Faithful (Default)"
+           name="LookSLFaithful"
+           value="0"/>
+          <combo_box.item
+           label="AgX Filmic (Balanced)"
+           name="LookAgxFilmic"
+           value="1"/>
+          <combo_box.item
+           label="Cinematic Club / Moody"
+           name="LookCinematicClub"
+           value="2"/>
+          <combo_box.item
+           label="Vivid Daylight"
+           name="LookVividDaylight"
+           value="3"/>
+        </combo_box>
+
+        <slider
+          control_name="RenderLookVignette"
+          follows="left|top"
+          height="16"
+          increment="0.05"
+          initial_value="0.0"
+          min_val="0.0"
+          max_val="1.0"
+          label="Lens Vignette"
+          label_width="120"
+          layout="topleft"
+          left="10"
+          name="RenderLookVignette"
+          show_text="true"
+          top_pad="6"
+          tool_tip="Subtle optical corner darkening (0.0 = off, 0.20-0.35 = natural cinema lens)."
+          width="250"
+        >
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+
+        <slider
+          control_name="RenderLookFilmGrain"
+          follows="left|top"
+          height="16"
+          increment="0.05"
+          initial_value="0.0"
+          min_val="0.0"
+          max_val="1.0"
+          label="Film Grain"
+          label_width="120"
+          layout="topleft"
+          left="10"
+          name="RenderLookFilmGrain"
+          show_text="true"
+          top_pad="5"
+          tool_tip="Perceptually-weighted subtle film grain that softens 8-bit dark-scene banding (0.0 = off, 0.15-0.25 = fine film texture)."
+          width="250"
+        >
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+
+        <!-- ============================================================= -->
+        <!-- COLUMN 2: SHADOWS & ATMOSPHERE LIGHTING                       -->
+        <!-- ============================================================= -->
+        <text
+         type="string"
+         length="1"
+         follows="left|top"
+         height="14"
+         font="SansSerifBold"
+         layout="topleft"
+         left="280"
+         name="shadows_section_header"
+         top="58"
+         width="250">
+          Shadows &amp; Specular Occlusion:
+        </text>
+
+        <text
+         type="string"
+         length="1"
+         follows="left|top"
+         height="12"
+         layout="topleft"
+         left="280"
+         name="shadow_detail_rtx_label"
+         top_pad="8"
+         width="250"
+         tool_tip="Controls Second Life base shadow casting (None, Sun/Moon, or Sun/Moon + Projectors).">
+          Second Life Shadow Sources:
+        </text>
+        <combo_box
+         control_name="RenderShadowDetail"
+         height="22"
+         layout="topleft"
+         left="280"
+         name="ShadowDetailRTX"
+         top_pad="3"
+         width="250">
+          <combo_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+          <combo_box.item
+           label="None"
+           name="0"
+           value="0"/>
+          <combo_box.item
+           label="Sun / Moon"
+           name="1"
+           value="1"/>
+          <combo_box.item
+           label="Sun / Moon + Projectors"
+           name="2"
+           value="2"/>
+        </combo_box>
+
+        <check_box
+          control_name="RenderRTXReplaceShadows"
+          height="16"
+          label="Filmic Soft Shadows (16-tap PCSS)"
+          layout="topleft"
+          left="280"
+          top_pad="8"
+          name="RenderRTXReplaceShadows"
+          tool_tip="Enables the unified full-resolution screen-space sun shadow mask with 16-tap Vogel-disk variable penumbra PCSS filtering (plus optional DXR sun shadow fusion). Requires Sun/Moon shadows."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+        <slider
+          control_name="RenderRTXShadowPenumbra"
+          enabled_control="RenderRTXReplaceShadows"
+          follows="left|top"
+          height="16"
+          increment="0.05"
+          initial_value="1.0"
+          min_val="0.0"
+          max_val="2.5"
+          label="Shadow Penumbra Softness"
+          label_width="140"
+          layout="topleft"
+          left="280"
+          name="RenderRTXShadowPenumbra"
+          show_text="true"
+          top_pad="5"
+          tool_tip="Softness spread of filmic 16-tap PCSS shadow edges (0.0 = crisp, 1.0 = natural sun disk, 2.5 = extra soft)."
+          width="250"
+        >
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+        <slider
+          control_name="RenderRTXShadowClarity"
+          enabled_control="RenderRTXReplaceShadows"
+          follows="left|top"
+          height="16"
+          increment="0.05"
+          initial_value="1.5"
+          min_val="0.5"
+          max_val="4.0"
+          label="Shadow Cascade Clarity"
+          label_width="140"
+          layout="topleft"
+          left="280"
+          name="RenderRTXShadowClarity"
+          show_text="true"
+          top_pad="5"
+          tool_tip="Controls CSM near-cascade radius and distance sharpness when Filmic Soft Shadows are active."
+          width="250"
+        >
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+
+        <check_box
+          control_name="RenderContactShadows"
+          height="16"
+          label="Screen-Space Contact Shadows"
+          layout="topleft"
+          left="280"
+          top_pad="6"
+          name="RenderContactShadows"
+          tool_tip="Adds crisp near-field depth-buffer micro-contact shadows in hair creases, furniture legs, clothes, and cobblestones (requires Sun / Moon shadows)."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+
+        <check_box
+          control_name="RenderSpecularOcclusion"
+          height="16"
+          label="Physically-Based Specular Occlusion"
+          layout="topleft"
+          left="280"
+          top_pad="8"
+          name="RenderSpecularOcclusion"
+          tool_tip="Couples ambient occlusion with environment specular reflections to eliminate unnatural plastic shine in occluded crevices and cavities."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+        <check_box
+          control_name="RenderSpecularAA"
+          height="16"
+          label="Specular Anti-Aliasing (Roughness AA)"
+          layout="topleft"
+          left="280"
+          top_pad="8"
+          name="RenderSpecularAA"
+          tool_tip="Broadens microfacet roughness from geometry normal curvature to reduce specular aliasing and shimmering on curved edges."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+        <check_box
+          control_name="RenderNativeVRS"
+          height="16"
+          label="Native D3D12 Variable Rate Shading (Tier 2)"
+          layout="topleft"
+          left="280"
+          top_pad="6"
+          name="RenderNativeVRS"
+          tool_tip="Enables hardware Variable Rate Shading Tier 2 on native D3D12 opaque geometry passes using luminance-guided coarse shading tiles. Prepass VRS is automatically disabled while DLSS, TAA, GTAO, or DXR are active."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+        <check_box
+          control_name="RenderNativeTAA"
+          height="16"
+          label="Native D3D12 Temporal AA (TAA)"
+          layout="topleft"
+          left="280"
+          top_pad="6"
+          name="RenderNativeTAA"
+          tool_tip="Enables native D3D12 Temporal Anti-Aliasing with Halton sub-pixel jitter and YCoCg variance clamping when DLSS/FSR are disabled."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+        <slider
+          control_name="RenderNativeRenderScale"
+          enabled_control="RenderNativeTAA"
+          follows="left|top"
+          height="16"
+          increment="0.05"
+          initial_value="1.0"
+          min_val="0.50"
+          max_val="1.00"
+          label="Native Render Scale (TAAU)"
+          label_width="140"
+          layout="topleft"
+          left="280"
+          name="RenderNativeRenderScale"
+          show_text="true"
+          top_pad="5"
+          tool_tip="Vendor-agnostic internal render scale (0.50 = Performance, 0.75 = Quality, 1.00 = Native TAA) upscaled by Native D3D12 TAAU when DLSS is off."
+          width="250"
+        >
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+        <check_box
+          control_name="RenderClusteredForwardLights"
+          height="16"
+          label="Clustered Forward Local Lights"
+          layout="topleft"
+          left="280"
+          top_pad="8"
+          name="RenderClusteredForwardLights"
+          tool_tip="Evaluates point and spot lights through the D3D12 3D clustered forward light culling grid."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+
+        <text
+         type="string"
+         length="1"
+         follows="left|top"
+         height="14"
+         font="SansSerifBold"
+         layout="topleft"
+         left="280"
+         name="lighting_section_header"
+         top_pad="12"
+         width="250">
+          Atmosphere &amp; Global Illumination:
+        </text>
+
+        <check_box
+          control_name="RenderVolumetricRays"
+          height="16"
+          label="Volumetric Light Shafts (God Rays)"
+          layout="topleft"
+          left="280"
+          top_pad="8"
+          name="RenderVolumetricRays"
+          tool_tip="Enables atmospheric crepuscular light shafts (god rays) streaming through foliage, windows, and architecture with Mie forward scattering."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+
+        <slider
+          control_name="RenderVolumetricDensity"
+          enabled_control="RenderVolumetricRays"
+          follows="left|top"
+          height="16"
+          increment="0.05"
+          initial_value="1.0"
+          min_val="0.1"
+          max_val="2.5"
+          label="God Rays Density"
+          label_width="140"
+          layout="topleft"
+          left="280"
+          name="RenderVolumetricDensity"
+          show_text="true"
+          top_pad="5"
+          tool_tip="Intensity of volumetric atmospheric scattering and light shaft brightness."
+          width="250"
+        >
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+
+        <check_box
+          control_name="RenderVolumetricFog"
+          height="16"
+          label="Volumetric Fog &amp; Light Cones"
+          layout="topleft"
+          left="280"
+          top_pad="6"
+          name="RenderVolumetricFog"
+          tool_tip="Enables true 3D froxel (160x90x64) D3D12 volumetric fog with temporal reprojection, CSM sun god-rays, spotlight shadow &amp; gobo cookies, and depth-exact alpha/water sampling."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+
+        <slider
+          control_name="RenderVolumetricFogDensity"
+          enabled_control="RenderVolumetricFog"
+          follows="left|top"
+          height="16"
+          increment="0.05"
+          initial_value="0.75"
+          min_val="0.1"
+          max_val="2.5"
+          label="Volumetric Fog Density"
+          label_width="140"
+          layout="topleft"
+          left="280"
+          name="RenderVolumetricFogDensity"
+          show_text="true"
+          top_pad="5"
+          tool_tip="Controls optical scattering density of 3D froxel volumetric fog, horizon haze, and projector light cones (0.1-2.5, default 0.75)."
+          width="250"
+        >
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+
+        <check_box
+          control_name="RenderCinematicEyeAdaptation"
+          height="16"
+          label="Cinematic Eye Adaptation"
+          layout="topleft"
+          left="280"
+          top_pad="5"
+          name="RenderCinematicEyeAdaptation"
+          tool_tip="Simulates human eye pupil adaptation with smooth, asymmetric exposure transitions between bright outdoor and dark indoor areas."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+
+        <check_box
+          control_name="RenderUseGTAO"
+          enabled_control="RenderDeferredSSAO"
+          height="16"
+          label="Ground-Truth Ambient Occlusion (GTAO)"
+          layout="topleft"
+          left="280"
+          top_pad="6"
+          name="RenderUseGTAO"
+          tool_tip="Enables Intel XeGTAO two-horizon ambient occlusion with bent normals for physically-based indirect IBL and specular occlusion when Ambient Occlusion is enabled."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+
+        <slider
+          control_name="RenderGTAORadius"
+          enabled_control="RenderUseGTAO"
+          follows="left|top"
+          height="16"
+          increment="0.05"
+          initial_value="0.85"
+          min_val="0.25"
+          max_val="3.5"
+          label="GTAO Search Radius (m)"
+          label_width="140"
+          layout="topleft"
+          left="280"
+          name="RenderGTAORadius"
+          show_text="true"
+          top_pad="5"
+          tool_tip="Physical world-space horizon search radius in meters for XeGTAO with bent normals (0.25-3.5 m, default 0.85 m)."
+          width="250"
+        >
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+
+        <check_box
+          control_name="RenderUseSSGI"
+          height="16"
+          label="Screen-Space Global Illumination (SSGI)"
+          layout="topleft"
+          left="280"
+          top_pad="6"
+          name="RenderUseSSGI"
+          tool_tip="Simulates real-time horizon-occluded indirect diffuse light bouncing with firefly-suppressed temporal filtering from sunlit and emissive surfaces into shadowed corners."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+
+        <slider
+          control_name="RenderSSGIBounceIntensity"
+          enabled_control="RenderUseSSGI"
+          follows="left|top"
+          height="16"
+          increment="0.05"
+          initial_value="1.0"
+          min_val="0.0"
+          max_val="2.5"
+          label="SSGI Bounce Intensity"
+          label_width="140"
+          layout="topleft"
+          left="280"
+          name="RenderSSGIBounceIntensity"
+          show_text="true"
+          top_pad="5"
+          tool_tip="Multiplier for indirect diffuse bounce irradiance."
+          width="250"
+        >
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+
+        <slider
+          control_name="RenderSSGIRadius"
+          enabled_control="RenderUseSSGI"
+          follows="left|top"
+          height="16"
+          increment="0.25"
+          initial_value="3.5"
+          min_val="0.5"
+          max_val="8.0"
+          label="SSGI Search Radius (m)"
+          label_width="140"
+          layout="topleft"
+          left="280"
+          name="RenderSSGIRadius"
+          show_text="true"
+          top_pad="5"
+          tool_tip="World-space distance for indirect light bounces (default: 3.5m)."
+          width="250"
+        >
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+
+        <slider
+          control_name="RenderSSGIEmissiveBounce"
+          enabled_control="RenderUseSSGI"
+          follows="left|top"
+          height="16"
+          increment="0.1"
+          initial_value="1.0"
+          min_val="0.0"
+          max_val="2.5"
+          label="SSGI Emissive Glow Bounce"
+          label_width="140"
+          layout="topleft"
+          left="280"
+          name="RenderSSGIEmissiveBounce"
+          show_text="true"
+          top_pad="5"
+          tool_tip="Controls indirect colored light bouncing from glowing emissive / neon surfaces onto nearby walls, floors, and avatars."
+          width="250"
+        >
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+
+        <check_box
+          control_name="RenderUseSSS"
+          height="16"
+          label="Subsurface Scattering (SSS)"
+          layout="topleft"
+          left="280"
+          top_pad="6"
+          name="RenderUseSSS"
+          tool_tip="Simulates translucent light diffusion beneath human skin (ears, nose, cheeks) and thin foliage (leaves, petals) in backlit lighting."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+
+        <slider
+          control_name="RenderSSSSkinIntensity"
+          enabled_control="RenderUseSSS"
+          follows="left|top"
+          height="16"
+          increment="0.05"
+          initial_value="1.0"
+          min_val="0.0"
+          max_val="2.5"
+          label="Skin Translucency"
+          label_width="140"
+          layout="topleft"
+          left="280"
+          name="RenderSSSSkinIntensity"
+          show_text="true"
+          top_pad="5"
+          tool_tip="Controls the intensity of subdermal blood scatter along shadow terminators and backlit ear/nose rim translucency."
+          width="250"
+        >
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+
+        <slider
+          control_name="RenderSSSFoliageIntensity"
+          enabled_control="RenderUseSSS"
+          follows="left|top"
+          height="16"
+          increment="0.05"
+          initial_value="1.0"
+          min_val="0.0"
+          max_val="2.5"
+          label="Foliage Translucency"
+          label_width="140"
+          layout="topleft"
+          left="280"
+          name="RenderSSSFoliageIntensity"
+          show_text="true"
+          top_pad="5"
+          tool_tip="Controls chlorophyll light transmission through leaves, grass, and plant petals."
+          width="250"
+        >
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+
+        <check_box
+          control_name="RenderCloudShadows"
+          height="16"
+          label="Dynamic Cloud Shadows"
+          layout="topleft"
+          left="280"
+          top_pad="6"
+          name="RenderCloudShadows"
+          tool_tip="Projects dynamic cloud shadows onto terrain, water, and objects based on current EEP sky cloud coverage and wind drift."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+
+        <slider
+          control_name="RenderCloudShadowStrength"
+          enabled_control="RenderCloudShadows"
+          follows="left|top"
+          height="16"
+          increment="0.05"
+          initial_value="0.65"
+          min_val="0.0"
+          max_val="1.0"
+          label="Cloud Shadow Strength"
+          label_width="140"
+          layout="topleft"
+          left="280"
+          name="RenderCloudShadowStrength"
+          show_text="true"
+          top_pad="5"
+          tool_tip="Darkness intensity of dynamic cloud shadows on the ground and water."
+          width="250"
+        >
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+
+        <check_box
+          control_name="RenderLitParticles"
+          height="16"
+          label="Lit Smoke &amp; Dust Particles"
+          layout="topleft"
+          left="280"
+          top_pad="6"
+          name="RenderLitParticles"
+          tool_tip="Enables 3D volumetric wrap lighting, directional sun shadow reception, and local lamp attenuation for smoke, dust, and mist."
+          width="250"
+        >
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+        </panel>
+      </scroll_container>
     </panel>
 
 <!--Rendering-->
@@ -1466,6 +3020,25 @@ If you do not understand the distinction then leave this control alone."
 		mouse_opaque="true"
 		show_text="true"
 		width="150" />
+        <slider
+         enabled_control="RenderGlow"
+         control_name="RenderGlowMinLuminance"
+         decimal_digits="2"
+         follows="left|top"
+         height="16"
+         increment="0.05"
+         initial_value="0.75"
+         label="Bloom Threshold:"
+         tool_tip="Minimum linear HDR luminance required for bright surfaces to trigger Native D3D12 9-pass bloom."
+         label_width="135"
+         layout="topleft"
+         left="20"
+         max_val="2.50"
+         min_val="0.75"
+         name="RenderBloomThreshold"
+         show_text="true"
+         top_pad="2"
+         width="260" />
 		<check_box
          control_name="RenderUnloadedAvatar"
          height="16"
@@ -1606,12 +3179,12 @@ If you do not understand the distinction then leave this control alone."
          increment="0.1"
          initial_value="1.0"
          label="Quality of the Shadows"
-         tool_tip="What is the quality of the Shadows (default is 1)"
+         tool_tip="Scales Cascaded Shadow Map (CSM) resolution from 1.0x (2048 px) up to 2.0x (4096 px) for sharper near- and mid-range shadows (default 1.0)."
          label_width="330"
          layout="topleft"
          left="10"
          min_val="1.0"
-         max_val="4.0"
+         max_val="2.0"
          name="ShadowResolution"
          top_pad="1"
          width="438" />
@@ -1647,6 +3220,7 @@ If you do not understand the distinction then leave this control alone."
          max_val="1.0"
          name="RenderSharpness"
          show_text="true"
+         tool_tip="Controls AMD FidelityFX Contrast Adaptive Sharpening (CAS) post-tonemap sharpening (0.0 = Off, 1.0 = Max; works consistently with Native TAAU, DLSS Super Resolution, and DLSS-RR)."
          top_pad="0"
          width="435">
         </slider>

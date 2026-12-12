@@ -32,9 +32,13 @@
 #include "../llviewercontrol.h"
 #include "../llviewertexturelist.h"
 #include "../pipeline.h"
+#include "../gltfscenemanager.h"
+#include "../llviewercamera.h"
+#include "../firedodo_d3d12_texture_flow.h"
 #include "buffer_util.h"
 #include "llimagejpeg.h"
 #include "../llskinningutil.h"
+#include "glm/mat3x3.hpp"
 
 #include <future>
 
@@ -178,14 +182,30 @@ void Asset::uploadTransforms()
         mp[idx + 11] = m[14];
     }
 
-    if (mNodesUBO == 0)
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    constexpr U32 kFiredodoSyntheticUboBase = 0x60000000u;
+    if (firedodoIsNativeD3D12ZeroGlModeActive())
     {
-        glGenBuffers(1, &mNodesUBO);
+        if (mNodesUBO == 0)
+        {
+            mNodesUBO = kFiredodoSyntheticUboBase + 1u;
+        }
     }
+    else
+    {
+        if (mNodesUBO >= kFiredodoSyntheticUboBase)
+        {
+            mNodesUBO = 0;
+        }
+        if (mNodesUBO == 0)
+        {
+            glGenBuffers(1, &mNodesUBO);
+        }
 
-    glBindBuffer(GL_UNIFORM_BUFFER, mNodesUBO);
-    glBufferData(GL_UNIFORM_BUFFER, glmp.size() * sizeof(F32), glmp.data(), GL_STREAM_DRAW);
-    glBindBuffer(GL_UNIFORM_BUFFER, 0);
+        glBindBuffer(GL_UNIFORM_BUFFER, mNodesUBO);
+        glBufferData(GL_UNIFORM_BUFFER, glmp.size() * sizeof(F32), glmp.data(), GL_STREAM_DRAW);
+        glBindBuffer(GL_UNIFORM_BUFFER, 0);
+    }
 }
 
 void Asset::uploadMaterials()
@@ -227,14 +247,30 @@ void Asset::uploadMaterials()
             min_alpha);
     }
 
-    if (mMaterialsUBO == 0)
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    constexpr U32 kFiredodoSyntheticUboBase = 0x60000000u;
+    if (firedodoIsNativeD3D12ZeroGlModeActive())
     {
-        glGenBuffers(1, &mMaterialsUBO);
+        if (mMaterialsUBO == 0)
+        {
+            mMaterialsUBO = kFiredodoSyntheticUboBase + 2u;
+        }
     }
+    else
+    {
+        if (mMaterialsUBO >= kFiredodoSyntheticUboBase)
+        {
+            mMaterialsUBO = 0;
+        }
+        if (mMaterialsUBO == 0)
+        {
+            glGenBuffers(1, &mMaterialsUBO);
+        }
 
-    glBindBuffer(GL_UNIFORM_BUFFER, mMaterialsUBO);
-    glBufferData(GL_UNIFORM_BUFFER, md.size() * sizeof(vec4), md.data(), GL_STREAM_DRAW);
-    glBindBuffer(GL_UNIFORM_BUFFER, 0);
+        glBindBuffer(GL_UNIFORM_BUFFER, mMaterialsUBO);
+        glBufferData(GL_UNIFORM_BUFFER, md.size() * sizeof(vec4), md.data(), GL_STREAM_DRAW);
+        glBindBuffer(GL_UNIFORM_BUFFER, 0);
+    }
 }
 
 S32 Asset::lineSegmentIntersect(const LLVector4a& start, const LLVector4a& end,
@@ -475,15 +511,94 @@ void Asset::update()
         {
             LL_PROFILE_ZONE_NAMED_CATEGORY_GLTF("gltf - addTextureStats");
 
+            vec3 asset_min(FLT_MAX, FLT_MAX, FLT_MAX);
+            vec3 asset_max(-FLT_MAX, -FLT_MAX, -FLT_MAX);
+            bool has_asset_bounds = false;
+            for (const auto& node : mNodes)
+            {
+                if (node.mMesh >= 0 && node.mMesh < static_cast<S32>(mMeshes.size()))
+                {
+                    const glm::mat3 abs_node(
+                        glm::abs(vec3(node.mAssetMatrix[0])),
+                        glm::abs(vec3(node.mAssetMatrix[1])),
+                        glm::abs(vec3(node.mAssetMatrix[2])));
+                    for (const auto& primitive : mMeshes[node.mMesh].mPrimitives)
+                    {
+                        if (primitive.mOctree.notNull())
+                        {
+                            const auto* listener = static_cast<const LLVolumeOctreeListener*>(primitive.mOctree->getListener(0));
+                            if (listener)
+                            {
+                                const F32* c = listener->mBounds[0].getF32ptr();
+                                const F32* s = listener->mBounds[1].getF32ptr();
+                                const vec3 local_center(c[0], c[1], c[2]);
+                                const vec3 local_half(fabsf(s[0]), fabsf(s[1]), fabsf(s[2]));
+                                const vec3 ac = vec3(node.mAssetMatrix * vec4(local_center, 1.f));
+                                const vec3 ah = abs_node * local_half;
+                                asset_min = glm::min(asset_min, ac - ah);
+                                asset_max = glm::max(asset_max, ac + ah);
+                                has_asset_bounds = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            F32 max_vsize = 0.f;
+            bool found_owner = false;
+            LLViewerCamera* camera = LLViewerCamera::getInstance();
+            if (auto* mgr = LL::GLTFSceneManager::getInstance(); mgr && camera)
+            {
+                const vec3 asset_center = has_asset_bounds ? (0.5f * (asset_min + asset_max)) : vec3(0.f);
+                const vec3 asset_half = has_asset_bounds ? glm::max(0.5f * (asset_max - asset_min), vec3(0.05f)) : vec3(0.5f);
+                for (const auto& obj : mgr->mObjects)
+                {
+                    if (obj.notNull() && !obj->isDead() && obj->mGLTFAsset.get() == this)
+                    {
+                        found_owner = true;
+                        const LLMatrix4a asset_to_agent = obj->getGLTFAssetToAgentTransform();
+                        const mat4 a2w = glm::make_mat4(reinterpret_cast<const F32*>(asset_to_agent.mMatrix));
+                        const vec3 wc = vec3(a2w * vec4(asset_center, 1.f));
+                        const glm::mat3 abs_w(
+                            glm::abs(vec3(a2w[0])),
+                            glm::abs(vec3(a2w[1])),
+                            glm::abs(vec3(a2w[2])));
+                        const vec3 wh = abs_w * asset_half;
+                        const LLVector3 look_at = LLVector3(wc.x, wc.y, wc.z) - camera->getOrigin();
+                        F32 dist = look_at.length();
+                        if (dist < 16.f)
+                        {
+                            dist /= 16.f;
+                            dist *= dist;
+                            dist *= 16.f;
+                        }
+                        const F32 radius_world = LLVector3(wh.x, wh.y, wh.z).length();
+                        const F32 app_angle = (dist > 1e-5f) ? atanf(radius_world / dist) : F_PI_BY_TWO;
+                        const F32 radius_px = app_angle * LLDrawable::sCurPixelAngle;
+                        max_vsize = llmax(max_vsize, radius_px * radius_px * F_PI);
+                    }
+                }
+            }
+
+            const bool under_pressure =
+                LLViewerTexture::isSystemMemoryLow() ||
+                LLViewerTexture::isSystemMemoryCritical() ||
+                (LLViewerTexture::sDesiredDiscardBias > 1.5f) ||
+                firedodoIsD3D12WorldTextureUnderPressure();
+            const F32 target_vsize = found_owner
+                ? llclamp(max_vsize, 0.f, 2048.f * 2048.f)
+                : (under_pressure ? 512.f * 512.f : 2048.f * 2048.f);
+
             for (auto& image : mImages)
             {
-                if (image.mLoadIntoTexturePipe)
+                if (image.mLoadIntoTexturePipe && image.mTexture.notNull())
                 {
-                    if (image.mTexture.notNull())
-                    { // HACK - force texture to be loaded full rez
-                        // TODO: calculate actual vsize
-                        image.mTexture->addTextureStats(2048.f * 2048.f);
-                        image.mTexture->setBoostLevel(LLViewerTexture::BOOST_HIGH);
+                    image.mTexture->addTextureStats(target_vsize);
+                    if (image.mTexture->getBoostLevel() != LLViewerTexture::BOOST_PREVIEW)
+                    {
+                        const bool boost_high = !under_pressure && (target_vsize >= 256.f * 256.f);
+                        image.mTexture->setBoostLevel(
+                            boost_high ? LLViewerTexture::BOOST_HIGH : LLViewerTexture::BOOST_NONE);
                     }
                 }
             }
@@ -685,6 +800,13 @@ bool Asset::prep()
         }
     }
     #endif
+    if (!isLocalPreview())
+    {
+        for (auto& buffer : mBuffers)
+        {
+            std::vector<U8>().swap(buffer.mData);
+        }
+    }
     return true;
 }
 
@@ -903,6 +1025,17 @@ bool Asset::save(const std::string& filename)
 {
     // get folder path
     std::string folder = gDirUtilp->getDirName(filename);
+
+    for (auto& buffer : mBuffers)
+    {
+        if (buffer.mData.empty() && buffer.mByteLength > 0)
+        {
+            if (!buffer.prep(*this))
+            {
+                return false;
+            }
+        }
+    }
 
     // save images
     for (auto& image : mImages)

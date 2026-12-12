@@ -105,6 +105,15 @@ LLCubeMapArray::LLCubeMapArray()
 
 }
 
+#if !LL_WINDOWS
+extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+
+namespace
+{
+    constexpr U32 kFiredodoSyntheticCubeTexBase = 0x10000000u;
+}
+#endif
+
 LLCubeMapArray::LLCubeMapArray(LLCubeMapArray& lhs, U32 width, U32 count) : mTextureStage(0)
 {
     mWidth = width;
@@ -113,12 +122,19 @@ LLCubeMapArray::LLCubeMapArray(LLCubeMapArray& lhs, U32 width, U32 count) : mTex
     // Allocate a new cubemap array with the same criteria as the incoming cubemap array
     allocate(mWidth, lhs.mImage->getComponents(), count, lhs.mImage->getUseMipMaps(), lhs.mHDR);
 
+#if !LL_WINDOWS
+    const bool skipGl =
+        firedodoIsNativeD3D12ZeroGlModeActive() ||
+        lhs.mImage.isNull() ||
+        mImage.isNull() ||
+        static_cast<U32>(lhs.mImage->getTexName()) >= kFiredodoSyntheticCubeTexBase ||
+        static_cast<U32>(mImage->getTexName()) >= kFiredodoSyntheticCubeTexBase;
+
     // Copy each cubemap from the incoming array to the new array
-    U32 min_count = std::min(count, lhs.mCount);
-    for (U32 i = 0; i < min_count * 6; ++i)
+    if (!skipGl)
     {
-        U32 src_resolution = lhs.mWidth;
-        U32 dst_resolution = mWidth;
+        U32 min_count = std::min(count, lhs.mCount);
+        for (U32 i = 0; i < min_count * 6; ++i)
         {
             GLint components = GL_RGB;
             if (mImage->getComponents() == 4)
@@ -133,6 +149,7 @@ LLCubeMapArray::LLCubeMapArray(LLCubeMapArray& lhs, U32 width, U32 count) : mTex
             glTexSubImage3D(GL_TEXTURE_CUBE_MAP_ARRAY, 0, 0, 0, i, mWidth, mWidth, 1, components, GL_UNSIGNED_BYTE, scaled_image->getData());
         }
     }
+#endif
 }
 
 LLCubeMapArray::~LLCubeMapArray()
@@ -164,20 +181,28 @@ void LLCubeMapArray::allocate(U32 resolution, U32 components, U32 count, bool us
     {
         format = components == 4 ? GL_RGBA8 : GL_RGB8;
     }
-    U32 mip = 0;
-    U32 mip_resolution = resolution;
-    while (mip_resolution >= 1)
+#if !LL_WINDOWS
+    const bool skipGl =
+        firedodoIsNativeD3D12ZeroGlModeActive() ||
+        (texname >= kFiredodoSyntheticCubeTexBase);
+    if (!skipGl)
     {
-        glTexImage3D(GL_TEXTURE_CUBE_MAP_ARRAY, mip, format, mip_resolution, mip_resolution, count * 6, 0,
-            GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-
-        if (!use_mips)
+        U32 mip = 0;
+        U32 mip_resolution = resolution;
+        while (mip_resolution >= 1)
         {
-            break;
+            glTexImage3D(GL_TEXTURE_CUBE_MAP_ARRAY, mip, format, mip_resolution, mip_resolution, count * 6, 0,
+                GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+
+            if (!use_mips)
+            {
+                break;
+            }
+            mip_resolution /= 2;
+            ++mip;
         }
-        mip_resolution /= 2;
-        ++mip;
     }
+#endif
 
     alloc_tex_image(resolution, resolution, format, count * 6);
 

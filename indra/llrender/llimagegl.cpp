@@ -28,8 +28,11 @@
 // TODO: create 2 classes for images w/ and w/o discard levels?
 
 #include "linden_common.h"
+#include "llgl.h"
+#include "llglviewport.h"
 
 #include "llimagegl.h"
+#include "llgltexture.h"
 
 #include "llerror.h"
 #include "llfasttimer.h"
@@ -39,9 +42,105 @@
 #include "llgl.h"
 #include "llglslshader.h"
 #include "llrender.h"
+#include "llvertexbuffer.h"
 #include "llwindow.h"
 #include "llframetimer.h"
+#include <atomic>
+#include <mutex>
 #include <unordered_set>
+
+extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+extern void firedodoScrubNativeTexUnitOwnerImageGL(const LLImageGL* img, U32 retiredTexName) noexcept;
+
+using FiredodoNativeUiStageFullImageFn = void (*)(
+    const LLImageGL* owner,
+    U32 texName,
+    S32 width,
+    S32 height,
+    S32 formatInternal,
+    U32 formatPrimary,
+    U32 formatType,
+    S32 components,
+    bool isCompressed,
+    const U8* srcPixels,
+    U32 srcBytes,
+    S32 addressMode,
+    S32 filterOption,
+    bool useMipMaps) noexcept;
+
+using FiredodoNativeUiStageSubImageFn = void (*)(
+    const LLImageGL* owner,
+    U32 texName,
+    S32 texWidth,
+    S32 texHeight,
+    S32 dataWidth,
+    S32 dataHeight,
+    S32 xPos,
+    S32 yPos,
+    S32 width,
+    S32 height,
+    S32 formatInternal,
+    U32 formatPrimary,
+    U32 formatType,
+    S32 components,
+    const U8* datap,
+    S32 addressMode,
+    S32 filterOption) noexcept;
+
+using FiredodoNativeUiCopyFromFramebufferFn = void (*)(
+    const LLImageGL* owner,
+    U32 texName,
+    S32 texWidth,
+    S32 texHeight,
+    S32 dstX,
+    S32 dstY,
+    S32 srcX,
+    S32 srcY,
+    S32 width,
+    S32 height,
+    S32 addressMode,
+    S32 filterOption) noexcept;
+
+using FiredodoNativeUiUpdateSamplerFn = void (*)(
+    const LLImageGL* owner,
+    U32 texName,
+    S32 addressMode,
+    S32 filterOption) noexcept;
+
+using FiredodoNativeUiRetireTextureFn = void (*)(
+    const LLImageGL* owner,
+    U32 texName) noexcept;
+
+namespace
+{
+std::atomic<bool> sMutationTrackingActive{false};
+std::mutex sMutatedTexturesMutex;
+std::vector<U32> sMutatedTextures;
+bool sMutatedAllTextures = false;
+constexpr std::size_t kMaxMutatedTextureQueue = 65536;
+constexpr U32 kFiredodoSyntheticTexBase = 0x10000000u;
+std::atomic<U32> sFiredodoNextSyntheticTexName{kFiredodoSyntheticTexBase};
+std::atomic<FiredodoNativeUiStageFullImageFn> sFiredodoStageFullImageFn{nullptr};
+std::atomic<FiredodoNativeUiStageSubImageFn> sFiredodoStageSubImageFn{nullptr};
+std::atomic<FiredodoNativeUiCopyFromFramebufferFn> sFiredodoCopyFromFbFn{nullptr};
+std::atomic<FiredodoNativeUiUpdateSamplerFn> sFiredodoUpdateSamplerFn{nullptr};
+std::atomic<FiredodoNativeUiRetireTextureFn> sFiredodoRetireTextureFn{nullptr};
+}
+
+void firedodoRegisterNativeD3D12UiTextureHooks(
+    FiredodoNativeUiStageFullImageFn stageFullFn,
+    FiredodoNativeUiStageSubImageFn stageSubFn,
+    FiredodoNativeUiCopyFromFramebufferFn copyFbFn,
+    FiredodoNativeUiUpdateSamplerFn updateSamplerFn,
+    FiredodoNativeUiRetireTextureFn retireFn) noexcept
+{
+    sFiredodoStageFullImageFn.store(stageFullFn, std::memory_order_release);
+    sFiredodoStageSubImageFn.store(stageSubFn, std::memory_order_release);
+    sFiredodoCopyFromFbFn.store(copyFbFn, std::memory_order_release);
+    sFiredodoUpdateSamplerFn.store(updateSamplerFn, std::memory_order_release);
+    sFiredodoRetireTextureFn.store(retireFn, std::memory_order_release);
+}
 
 extern LL_COMMON_API bool on_main_thread();
 
@@ -175,63 +274,8 @@ U32* LLImageGL::sManualScratch = nullptr;
 
 void LLImageGL::checkTexSize(bool forced) const
 {
-    if ((forced || gDebugGL) && mTarget == GL_TEXTURE_2D)
-    {
-        {
-            //check viewport
-            GLint vp[4] ;
-            glGetIntegerv(GL_VIEWPORT, vp) ;
-            llcallstacks << "viewport: " << vp[0] << " : " << vp[1] << " : " << vp[2] << " : " << vp[3] << llcallstacksendl ;
-        }
-
-        GLint texname;
-        glGetIntegerv(GL_TEXTURE_BINDING_2D, &texname);
-        bool error = false;
-        if (texname != mTexName)
-        {
-            LL_INFOS() << "Bound: " << texname << " Should bind: " << mTexName << " Default: " << LLImageGL::sDefaultGLTexture->getTexName() << LL_ENDL;
-
-            error = true;
-            if (gDebugSession)
-            {
-                gFailLog << "Invalid texture bound!" << std::endl;
-            }
-            else
-            {
-                LL_ERRS() << "Invalid texture bound!" << LL_ENDL;
-            }
-        }
-        stop_glerror() ;
-        LLGLint x = 0, y = 0 ;
-        glGetTexLevelParameteriv(mTarget, 0, GL_TEXTURE_WIDTH, (GLint*)&x);
-        glGetTexLevelParameteriv(mTarget, 0, GL_TEXTURE_HEIGHT, (GLint*)&y) ;
-        stop_glerror() ;
-        llcallstacks << "w: " << x << " h: " << y << llcallstacksendl ;
-
-        if(!x || !y)
-        {
-            return ;
-        }
-        if(x != (mWidth >> mCurrentDiscardLevel) || y != (mHeight >> mCurrentDiscardLevel))
-        {
-            error = true;
-            if (gDebugSession)
-            {
-                gFailLog << "wrong texture size and discard level!" <<
-                    mWidth << " Height: " << mHeight << " Current Level: " << (S32)mCurrentDiscardLevel << std::endl;
-            }
-            else
-            {
-                LL_ERRS() << "wrong texture size and discard level: width: " <<
-                    mWidth << " Height: " << mHeight << " Current Level: " << (S32)mCurrentDiscardLevel << LL_ENDL ;
-            }
-        }
-
-        if (error)
-        {
-            ll_fail("LLImageGL::checkTexSize failed.");
-        }
-    }
+    (void)forced;
+    // Phase 9 Zero-GL: raw GL texture/viewport readback checks purged.
 }
 //end of debug functions
 //**************************************************************************************
@@ -248,20 +292,16 @@ bool is_little_endian()
 //static
 void LLImageGL::initClass(LLWindow* window, S32 num_catagories, bool skip_analyze_alpha /* = false */, bool thread_texture_loads /* = false */, bool thread_media_updates /* = false */)
 {
+    (void)window;
+    (void)num_catagories;
+    (void)thread_texture_loads;
+    (void)thread_media_updates;
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
     sSkipAnalyzeAlpha = skip_analyze_alpha;
-
-    if (sScratchPBO == 0)
-    {
-        glGenBuffers(1, &sScratchPBO);
-    }
-
-    if (thread_texture_loads || thread_media_updates)
-    {
-        LLImageGLThread::createInstance(window);
-        LLImageGLThread::sEnabledTextures = gGLManager.mGLVersion > 3.95f ? thread_texture_loads : false;
-        LLImageGLThread::sEnabledMedia = gGLManager.mGLVersion > 3.95f ? thread_media_updates : false;
-    }
+    sScratchPBO = 0;
+    sScratchPBOSize = 0;
+    LLImageGLThread::sEnabledTextures = false;
+    LLImageGLThread::sEnabledMedia = false;
 }
 
 void LLImageGL::allocateConversionBuffer()
@@ -285,12 +325,8 @@ void LLImageGL::cleanupClass()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
     LLImageGLThread::deleteSingleton();
-    if (sScratchPBO != 0)
-    {
-        glDeleteBuffers(1, &sScratchPBO);
-        sScratchPBO = 0;
-        sScratchPBOSize = 0;
-    }
+    sScratchPBO = 0;
+    sScratchPBOSize = 0;
 
     delete[] sManualScratch;
 }
@@ -417,6 +453,11 @@ void LLImageGL::updateStats(F32 current_time)
 //static
 void LLImageGL::destroyGL()
 {
+    {
+        std::lock_guard<std::mutex> lock(sMutatedTexturesMutex);
+        sMutatedTextures.clear();
+        sMutatedAllTextures = true;
+    }
     for (S32 stage = 0; stage < gGLManager.mNumTextureImageUnits; stage++)
     {
         gGL.getTexUnit(stage)->unbind(LLTexUnit::TT_TEXTURE);
@@ -497,6 +538,7 @@ LLImageGL::LLImageGL(
     LLGLenum formatPrimary,
     LLGLenum formatType,
     LLTexUnit::eTextureAddressMode addressMode)
+:   mSaveData(0), mExternalTexture(false)
 {
     init(false, true);
     mTexName = texName;
@@ -506,11 +548,18 @@ LLImageGL::LLImageGL(
     mFormatType = formatType;
     mFormatInternal = formatInternal;
     mFormatPrimary = formatPrimary;
+    sImageList.insert(this);
+    sCount++;
 }
 
 
 LLImageGL::~LLImageGL()
 {
+    firedodoScrubNativeTexUnitOwnerImageGL(this, static_cast<U32>(mTexName));
+    if (auto retireFn = sFiredodoRetireTextureFn.load(std::memory_order_acquire))
+    {
+        retireFn(this, static_cast<U32>(mTexName));
+    }
     if (!mExternalTexture && gGLManager.mInited)
     {
         LLImageGL::cleanup();
@@ -583,7 +632,7 @@ void LLImageGL::init(bool usemipmaps, bool allow_compression)
 
 void LLImageGL::cleanup()
 {
-    if (!gGLManager.mIsDisabled)
+    if (!gGLManager.mIsDisabled || static_cast<U32>(mTexName) >= kFiredodoSyntheticTexBase)
     {
         destroyGLTexture();
     }
@@ -745,288 +794,106 @@ void LLImageGL::setImage(const LLImageRaw* imageraw)
     setImage(rawdata, false);
 }
 
+U32 type_width_from_pixtype(U32 pixtype);
+
 bool LLImageGL::setImage(const U8* data_in, bool data_hasmips /* = false */, S32 usename /* = 0 */)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
+    LLImageGL::notifyTextureMutated(usename != 0 ? static_cast<U32>(usename) : static_cast<U32>(mTexName));
 
     const bool is_compressed = isCompressed();
+    const bool d3d12WorldTexProxy =
+        (LLVertexBuffer::sLazyGLBufferMode || firedodoIsNativeD3D12ZeroGlModeActive()) &&
+        mUseMipMaps &&
+        !is_compressed &&
+        mTarget == GL_TEXTURE_2D &&
+        mFormatType == GL_UNSIGNED_BYTE &&
+        mComponents >= 1 && mComponents <= 4 &&
+        mCategory >= 0 &&
+        mCategory < LLGLTexture::BOOST_HUD &&
+        mCategory != LLGLTexture::BOOST_UI &&
+        mCategory != LLGLTexture::BOOST_SCULPTED;
+    if (d3d12WorldTexProxy && data_in != nullptr)
+    {
+        const S32 w = getWidth(mCurrentDiscardLevel);
+        const S32 h = getHeight(mCurrentDiscardLevel);
+        if (w > 32 || h > 32)
+        {
+            analyzeAlpha(data_in, w, h);
+            updatePickMask(w, h, data_in);
+            mHasMipMaps = false;
+            mMipLevels = 0;
+            if (usename == 0 && mTexName == 0)
+            {
+                LLImageGL::generateTextures(1, &mTexName);
+            }
+            mGLTextureCreated = true;
+            return true;
+        }
+    }
 
+    if (usename == 0 && mTexName == 0)
+    {
+        LLImageGL::generateTextures(1, &mTexName);
+    }
+    const U32 targetTexName = (usename != 0) ? static_cast<U32>(usename) : static_cast<U32>(mTexName);
     if (mUseMipMaps)
     {
-        //set has mip maps to true before binding image so tex parameters get set properly
-        gGL.getTexUnit(0)->unbind(mBindTarget);
-
         mHasMipMaps = true;
         mTexOptionsDirty = true;
-        setFilteringOption(LLTexUnit::TFO_ANISOTROPIC);
+        mFilterOption = LLTexUnit::TFO_ANISOTROPIC;
     }
     else
     {
         mHasMipMaps = false;
     }
 
-    gGL.getTexUnit(0)->bind(this, false, false, usename);
+    const S32 w = mUseMipMaps ? getWidth(mCurrentDiscardLevel) : getWidth();
+    const S32 h = mUseMipMaps ? getHeight(mCurrentDiscardLevel) : getHeight();
+    mMipLevels = mUseMipMaps
+        ? (data_hasmips ? llmax(0, static_cast<S32>(mMaxDiscardLevel) - static_cast<S32>(mCurrentDiscardLevel))
+                        : static_cast<S32>(wpo2(llmax(1, llmax(w, h)))))
+        : 0;
 
-    if (data_in == nullptr)
+    if (mTarget == GL_TEXTURE_2D)
     {
-        S32 w = getWidth();
-        S32 h = getHeight();
-        LLImageGL::setManualImage(mTarget, 0, mFormatInternal, w, h,
-            mFormatPrimary, mFormatType, (GLvoid*)data_in, mAllowCompression);
-    }
-    else if (mUseMipMaps)
-    {
-        if (data_hasmips)
+        if (data_in != nullptr && !is_compressed && w > 0 && h > 0)
         {
-            // NOTE: data_in points to largest image; smaller images
-            // are stored BEFORE the largest image
-            for (S32 d=mCurrentDiscardLevel; d<=mMaxDiscardLevel; d++)
-            {
-
-                S32 w = getWidth(d);
-                S32 h = getHeight(d);
-                S32 gl_level = d-mCurrentDiscardLevel;
-
-                mMipLevels = llmax(mMipLevels, gl_level);
-
-                if (d > mCurrentDiscardLevel)
-                {
-                    data_in -= dataFormatBytes(mFormatPrimary, w, h); // see above comment
-                }
-                if (is_compressed)
-                {
-                    GLsizei tex_size = (GLsizei)dataFormatBytes(mFormatPrimary, w, h);
-                    glCompressedTexImage2D(mTarget, gl_level, mFormatPrimary, w, h, 0, tex_size, (GLvoid *)data_in);
-                    stop_glerror();
-                }
-                else
-                {
-                    if(mFormatSwapBytes)
-                    {
-                        glPixelStorei(GL_UNPACK_SWAP_BYTES, 1);
-                        stop_glerror();
-                    }
-
-                    LLImageGL::setManualImage(mTarget, gl_level, mFormatInternal, w, h, mFormatPrimary, GL_UNSIGNED_BYTE, (GLvoid*)data_in, mAllowCompression);
-                    if (gl_level == 0)
-                    {
-                        analyzeAlpha(data_in, w, h);
-                    }
-                    updatePickMask(w, h, data_in);
-
-                    if(mFormatSwapBytes)
-                    {
-                        glPixelStorei(GL_UNPACK_SWAP_BYTES, 0);
-                        stop_glerror();
-                    }
-
-                    stop_glerror();
-                }
-                stop_glerror();
-            }
-        }
-        else if (!is_compressed)
-        {
-            if (mAutoGenMips)
-            {
-                stop_glerror();
-                {
-                    if(mFormatSwapBytes)
-                    {
-                        glPixelStorei(GL_UNPACK_SWAP_BYTES, 1);
-                        stop_glerror();
-                    }
-
-                    S32 w = getWidth(mCurrentDiscardLevel);
-                    S32 h = getHeight(mCurrentDiscardLevel);
-
-                    mMipLevels = wpo2(llmax(w, h));
-
-                    //use legacy mipmap generation mode (note: making this condional can cause rendering issues)
-                    // -- but making it not conditional triggers deprecation warnings when core profile is enabled
-                    //      (some rendering issues while core profile is enabled are acceptable at this point in time)
-                    if (!LLRender::sGLCoreProfile)
-                    {
-                        glTexParameteri(mTarget, GL_GENERATE_MIPMAP, GL_TRUE);
-                    }
-
-                    LLImageGL::setManualImage(mTarget, 0, mFormatInternal,
-                                 w, h,
-                                 mFormatPrimary, mFormatType,
-                                 data_in, mAllowCompression);
-                    analyzeAlpha(data_in, w, h);
-                    stop_glerror();
-
-                    updatePickMask(w, h, data_in);
-
-                    if(mFormatSwapBytes)
-                    {
-                        glPixelStorei(GL_UNPACK_SWAP_BYTES, 0);
-                        stop_glerror();
-                    }
-
-                    if (LLRender::sGLCoreProfile)
-                    {
-                        LL_PROFILE_GPU_ZONE("generate mip map");
-                        glGenerateMipmap(mTarget);
-                    }
-                    stop_glerror();
-                }
-            }
-            else
-            {
-                // Create mips by hand
-                // ~4x faster than gluBuild2DMipmaps
-                S32 width = getWidth(mCurrentDiscardLevel);
-                S32 height = getHeight(mCurrentDiscardLevel);
-                S32 nummips = mMaxDiscardLevel - mCurrentDiscardLevel + 1;
-                S32 w = width, h = height;
-
-
-                const U8* new_data = 0;
-                (void)new_data;
-
-                const U8* prev_mip_data = 0;
-                const U8* cur_mip_data = 0;
-#ifdef SHOW_ASSERT
-                S32 cur_mip_size = 0;
-#endif
-                mMipLevels = nummips;
-
-                for (int m=0; m<nummips; m++)
-                {
-                    if (m==0)
-                    {
-                        cur_mip_data = data_in;
-#ifdef SHOW_ASSERT
-                        cur_mip_size = width * height * mComponents;
-#endif
-                    }
-                    else
-                    {
-                        S32 bytes = w * h * mComponents;
-#ifdef SHOW_ASSERT
-                        llassert(prev_mip_data);
-                        llassert(cur_mip_size == bytes*4);
-#endif
-                        U8* new_data = new(std::nothrow) U8[bytes];
-                        if (!new_data)
-                        {
-                            stop_glerror();
-
-                            if (prev_mip_data)
-                            {
-                                if (prev_mip_data != cur_mip_data)
-                                    delete[] prev_mip_data;
-                                prev_mip_data = nullptr;
-                            }
-                            if (cur_mip_data)
-                            {
-                                delete[] cur_mip_data;
-                                cur_mip_data = nullptr;
-                            }
-
-                            mGLTextureCreated = false;
-                            return false;
-                        }
-                        else
-                        {
-
-#ifdef SHOW_ASSERT
-                            llassert(prev_mip_data);
-                            llassert(cur_mip_size == bytes * 4);
-#endif
-
-                            LLImageBase::generateMip(prev_mip_data, new_data, w, h, mComponents);
-                            cur_mip_data = new_data;
-#ifdef SHOW_ASSERT
-                            cur_mip_size = bytes;
-#endif
-                        }
-
-                    }
-                    llassert(w > 0 && h > 0 && cur_mip_data);
-                    (void)cur_mip_data;
-                    {
-                        if(mFormatSwapBytes)
-                        {
-                            glPixelStorei(GL_UNPACK_SWAP_BYTES, 1);
-                            stop_glerror();
-                        }
-
-                        LLImageGL::setManualImage(mTarget, m, mFormatInternal, w, h, mFormatPrimary, mFormatType, cur_mip_data, mAllowCompression);
-                        if (m == 0)
-                        {
-                            analyzeAlpha(data_in, w, h);
-                        }
-                        stop_glerror();
-                        if (m == 0)
-                        {
-                            updatePickMask(w, h, cur_mip_data);
-                        }
-
-                        if(mFormatSwapBytes)
-                        {
-                            glPixelStorei(GL_UNPACK_SWAP_BYTES, 0);
-                            stop_glerror();
-                        }
-                    }
-                    if (prev_mip_data && prev_mip_data != data_in)
-                    {
-                        delete[] prev_mip_data;
-                    }
-                    prev_mip_data = cur_mip_data;
-                    w >>= 1;
-                    h >>= 1;
-                }
-                if (prev_mip_data && prev_mip_data != data_in)
-                {
-                    delete[] prev_mip_data;
-                    prev_mip_data = NULL;
-                }
-            }
-        }
-        else
-        {
-            LL_ERRS() << "Compressed Image has mipmaps but data does not (can not auto generate compressed mips)" << LL_ENDL;
-        }
-    }
-    else
-    {
-        mMipLevels = 0;
-        S32 w = getWidth();
-        S32 h = getHeight();
-        if (is_compressed)
-        {
-            GLsizei tex_size = (GLsizei)dataFormatBytes(mFormatPrimary, w, h);
-            glCompressedTexImage2D(mTarget, 0, mFormatPrimary, w, h, 0, tex_size, (GLvoid *)data_in);
-            stop_glerror();
-        }
-        else
-        {
-            if(mFormatSwapBytes)
-            {
-                glPixelStorei(GL_UNPACK_SWAP_BYTES, 1);
-                stop_glerror();
-            }
-
-            LLImageGL::setManualImage(mTarget, 0, mFormatInternal, w, h,
-                         mFormatPrimary, mFormatType, (GLvoid *)data_in, mAllowCompression);
             analyzeAlpha(data_in, w, h);
-
             updatePickMask(w, h, data_in);
-
-            stop_glerror();
-
-            if(mFormatSwapBytes)
+        }
+        if (mCategory != LLGLTexture::BOOST_SCULPTED)
+        {
+            if (auto stageFn = sFiredodoStageFullImageFn.load(std::memory_order_acquire))
             {
-                glPixelStorei(GL_UNPACK_SWAP_BYTES, 0);
-                stop_glerror();
+                U32 srcBytes = 0u;
+                if (data_in != nullptr && w > 0 && h > 0)
+                {
+                    srcBytes = is_compressed
+                        ? static_cast<U32>(dataFormatBytes(mFormatPrimary, w, h))
+                        : static_cast<U32>(w) * static_cast<U32>(h) *
+                          static_cast<U32>(llmax(1, static_cast<S32>(mComponents))) *
+                          llmax(1u, type_width_from_pixtype(mFormatType));
+                }
+                stageFn(
+                    this,
+                    targetTexName,
+                    w,
+                    h,
+                    mFormatInternal,
+                    mFormatPrimary,
+                    mFormatType,
+                    static_cast<S32>(mComponents),
+                    is_compressed,
+                    data_in,
+                    srcBytes,
+                    static_cast<S32>(mAddressMode),
+                    static_cast<S32>(mFilterOption),
+                    mUseMipMaps);
             }
-
         }
     }
-    stop_glerror();
+
     mGLTextureCreated = true;
     return true;
 }
@@ -1056,69 +923,14 @@ U32 type_width_from_pixtype(U32 pixtype)
     return type_width;
 }
 
-bool should_stagger_image_set(bool compressed)
+bool LLImageGL::hasReusableOpaqueBgra8Backing() const noexcept
 {
-#if LL_DARWIN
-    return !compressed && on_main_thread() && gGLManager.mIsAMD;
-#else
-    // glTexSubImage2D doesn't work with compressed textures on select tested Nvidia GPUs on Windows 10 -Cosmic,2023-03-08
-    // Setting media textures off-thread seems faster when not using sub_image_lines (Nvidia/Windows 10) -Cosmic,2023-03-31
-    return !compressed && on_main_thread() && !gGLManager.mIsIntel;
-#endif
-}
-
-// Equivalent to calling glSetSubImage2D(target, miplevel, x_offset, y_offset, width, height, pixformat, pixtype, src), assuming the total width of the image is data_width
-// However, instead there are multiple calls to glSetSubImage2D on smaller slices of the image
-void sub_image_lines(U32 target, S32 miplevel, S32 x_offset, S32 y_offset, S32 width, S32 height, U32 pixformat, U32 pixtype, const U8* src, S32 data_width)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
-
-    LL_PROFILE_ZONE_NUM(width);
-    LL_PROFILE_ZONE_NUM(height);
-
-    U32 components = LLImageGL::dataFormatComponents(pixformat);
-    U32 type_width = type_width_from_pixtype(pixtype);
-
-    const U32 line_width = data_width * components * type_width;
-    const U32 y_offset_end = y_offset + height;
-
-    if (width == data_width && height % 32 == 0)
-    {
-        LL_PROFILE_ZONE_NAMED_CATEGORY_TEXTURE("subimage - batched lines");
-
-        // full width, batch multiple lines at a time
-        // set batch size based on width
-        U32 batch_size = 32;
-
-        if (width > 1024)
-        {
-            batch_size = 8;
-        }
-        else if (width > 512)
-        {
-            batch_size = 16;
-        }
-
-        // full width texture, do 32 lines at a time
-        for (U32 y_pos = y_offset; y_pos < y_offset_end; y_pos += batch_size)
-        {
-            // If this keeps crashing, pass down data_size, looks like it is using
-            // imageraw->getData(); for data, but goes way over allocated size limit
-            glTexSubImage2D(target, miplevel, x_offset, y_pos, width, batch_size, pixformat, pixtype, src);
-            src += line_width * batch_size;
-        }
-    }
-    else
-    {
-        // partial width or strange height
-        for (U32 y_pos = y_offset; y_pos < y_offset_end; y_pos += 1)
-        {
-            // If this keeps crashing, pass down data_size, looks like it is using
-            // imageraw->getData(); for data, but goes way over allocated size limit
-            glTexSubImage2D(target, miplevel, x_offset, y_pos, width, 1, pixformat, pixtype, src);
-            src += line_width;
-        }
-    }
+    return mTexName != 0 && mGLTextureCreated && mTarget == GL_TEXTURE_2D &&
+        mWidth > 0 && mHeight > 0 && mCurrentDiscardLevel == 0 &&
+        mHasExplicitFormat && mFormatInternal == GL_RGB && mFormatPrimary == GL_BGRA &&
+        mFormatType == GL_UNSIGNED_BYTE && !mFormatSwapBytes && mComponents == 4 &&
+        !mUseMipMaps && !mHasMipMaps && mMipLevels == 0 && !mNeedsAlphaAndPickMask &&
+        !mIsMask && mCategory != LLGLTexture::BOOST_SCULPTED;
 }
 
 bool LLImageGL::setSubImage(const U8* datap, S32 data_width, S32 data_height, S32 x_pos, S32 y_pos, S32 width, S32 height, bool force_fast_update /* = false */, LLGLuint use_name)
@@ -1131,18 +943,14 @@ bool LLImageGL::setSubImage(const U8* datap, S32 data_width, S32 data_height, S3
     LLGLuint tex_name = use_name != 0 ? use_name : mTexName;
     if (0 == tex_name)
     {
-        // *TODO: Re-enable warning?  Ran into thread locking issues? DK 2011-02-18
-        //LL_WARNS() << "Setting subimage on image without GL texture" << LL_ENDL;
         return false;
     }
     if (datap == NULL)
     {
-        // *TODO: Re-enable warning?  Ran into thread locking issues? DK 2011-02-18
-        //LL_WARNS() << "Setting subimage on image with NULL datap" << LL_ENDL;
         return false;
     }
+    LLImageGL::notifyTextureMutated(static_cast<U32>(tex_name));
 
-    // HACK: allow the caller to explicitly force the fast path (i.e. using glTexSubImage2D here instead of calling setImage) even when updating the full texture.
     if (!force_fast_update && x_pos == 0 && y_pos == 0 && width == getWidth() && height == getHeight() && data_width == width && data_height == height)
     {
         setImage(datap, false, tex_name);
@@ -1185,46 +993,31 @@ bool LLImageGL::setSubImage(const U8* datap, S32 data_width, S32 data_height, S3
                    << LL_ENDL;
         }
 
-
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, data_width);
-        stop_glerror();
-
-        if(mFormatSwapBytes)
+        if (mTarget == GL_TEXTURE_2D && mCategory != LLGLTexture::BOOST_SCULPTED)
         {
-            glPixelStorei(GL_UNPACK_SWAP_BYTES, 1);
-            stop_glerror();
+            if (auto stageSubFn = sFiredodoStageSubImageFn.load(std::memory_order_acquire))
+            {
+                stageSubFn(
+                    this,
+                    static_cast<U32>(tex_name),
+                    getWidth(),
+                    getHeight(),
+                    data_width,
+                    data_height,
+                    x_pos,
+                    y_pos,
+                    width,
+                    height,
+                    mFormatInternal,
+                    mFormatPrimary,
+                    mFormatType,
+                    static_cast<S32>(getComponents()),
+                    datap,
+                    static_cast<S32>(mAddressMode),
+                    static_cast<S32>(mFilterOption));
+            }
         }
 
-        const U8* sub_datap = datap + (y_pos * data_width + x_pos) * getComponents();
-        // Update the GL texture
-        bool res = gGL.getTexUnit(0)->bindManual(mBindTarget, tex_name);
-        if (!res) LL_ERRS() << "LLImageGL::setSubImage(): bindTexture failed" << LL_ENDL;
-        stop_glerror();
-
-        const bool use_sub_image = should_stagger_image_set(isCompressed());
-        if (!use_sub_image)
-        {
-            // *TODO: Why does this work here, in setSubImage, but not in
-            // setManualImage? Maybe because it only gets called with the
-            // dimensions of the full image?  Or because the image is never
-            // compressed?
-            glTexSubImage2D(mTarget, 0, x_pos, y_pos, width, height, mFormatPrimary, mFormatType, sub_datap);
-        }
-        else
-        {
-            sub_image_lines(mTarget, 0, x_pos, y_pos, width, height, mFormatPrimary, mFormatType, sub_datap, data_width);
-        }
-        gGL.getTexUnit(0)->disable();
-        stop_glerror();
-
-        if(mFormatSwapBytes)
-        {
-            glPixelStorei(GL_UNPACK_SWAP_BYTES, 0);
-            stop_glerror();
-        }
-
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-        stop_glerror();
         mGLTextureCreated = true;
     }
     return true;
@@ -1239,45 +1032,43 @@ bool LLImageGL::setSubImage(const LLImageRaw* imageraw, S32 x_pos, S32 y_pos, S3
 // Copy sub image from frame buffer
 bool LLImageGL::setSubImageFromFrameBuffer(S32 fb_x, S32 fb_y, S32 x_pos, S32 y_pos, S32 width, S32 height)
 {
-    if (gGL.getTexUnit(0)->bind(this, false, true))
+    if (mTexName == 0)
     {
-        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, fb_x, fb_y, x_pos, y_pos, width, height);
-        mGLTextureCreated = true;
-        stop_glerror();
-        return true;
+        LLImageGL::generateTextures(1, &mTexName);
     }
-    else
+    LLImageGL::notifyTextureMutated(static_cast<U32>(mTexName));
+    if (auto copyFbFn = sFiredodoCopyFromFbFn.load(std::memory_order_acquire))
     {
-        return false;
+        copyFbFn(
+            this,
+            static_cast<U32>(mTexName),
+            getWidth(),
+            getHeight(),
+            fb_x,
+            fb_y,
+            x_pos,
+            y_pos,
+            width,
+            height,
+            static_cast<S32>(mAddressMode),
+            static_cast<S32>(mFilterOption));
     }
+    mGLTextureCreated = true;
+    return true;
 }
 
 // static
 void LLImageGL::generateTextures(S32 numTextures, U32 *textures)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
-    static constexpr U32 pool_size = 1024;
-    static thread_local U32 name_pool[pool_size]; // pool of texture names
-    static thread_local U32 name_count = 0; // number of available names in the pool
-
-    if (name_count == 0)
+    if (numTextures <= 0 || textures == nullptr)
     {
-        LL_PROFILE_ZONE_NAMED_CATEGORY_TEXTURE("iglgt - reup pool");
-        // pool is emtpy, refill it
-        glGenTextures(pool_size, name_pool);
-        name_count = pool_size;
+        return;
     }
-
-    if ((U32)numTextures <= name_count)
+    const U32 firstId = sFiredodoNextSyntheticTexName.fetch_add(static_cast<U32>(numTextures), std::memory_order_relaxed);
+    for (S32 i = 0; i < numTextures; ++i)
     {
-        //copy teture names off the end of the pool
-        memcpy(textures, name_pool + name_count - numTextures, sizeof(U32) * numTextures);
-        name_count -= numTextures;
-    }
-    else
-    {
-        LL_PROFILE_ZONE_NAMED_CATEGORY_TEXTURE("iglgt - pool miss");
-        glGenTextures(numTextures, textures);
+        textures[i] = firstId + static_cast<U32>(i);
     }
 }
 
@@ -1289,14 +1080,20 @@ void LLImageGL::updateClass()
 {
     sFrameCount++;
 
-    // wait a few frames before actually deleting the textures to avoid
-    // synchronization issues with the GPU
     U32 idx = (sFrameCount+DELETE_DELAY) % (DELETE_DELAY+1);
 
     if (!sFreeList[idx].empty())
     {
+        auto retireFn = sFiredodoRetireTextureFn.load(std::memory_order_acquire);
+        for (U32 tex : sFreeList[idx])
+        {
+            notifyTextureMutated(tex);
+            if (retireFn)
+            {
+                retireFn(nullptr, tex);
+            }
+        }
         free_tex_images((GLsizei) sFreeList[idx].size(), sFreeList[idx].data());
-        glDeleteTextures((GLsizei)sFreeList[idx].size(), sFreeList[idx].data());
         sFreeList[idx].resize(0);
     }
 }
@@ -1304,193 +1101,132 @@ void LLImageGL::updateClass()
 // static
 void LLImageGL::deleteTextures(S32 numTextures, const U32 *textures)
 {
+    if (numTextures <= 0 || textures == nullptr)
+    {
+        return;
+    }
+    if (auto retireFn = sFiredodoRetireTextureFn.load(std::memory_order_acquire))
+    {
+        for (S32 i = 0; i < numTextures; ++i)
+        {
+            if (textures[i] != 0u)
+            {
+                retireFn(nullptr, textures[i]);
+            }
+        }
+    }
     if (gGLManager.mInited)
     {
         LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
         U32 idx = sFrameCount % (DELETE_DELAY+1);
         for (S32 i = 0; i < numTextures; ++i)
         {
+            notifyTextureMutated(textures[i]);
             sFreeList[idx].push_back(textures[i]);
         }
     }
 }
 
 // static
+void LLImageGL::setMutationTrackingActive(bool active) noexcept
+{
+    sMutationTrackingActive.store(active, std::memory_order_relaxed);
+}
+
+// static
+bool LLImageGL::isMutationTrackingActive() noexcept
+{
+    return sMutationTrackingActive.load(std::memory_order_relaxed);
+}
+
+// static
+void LLImageGL::notifyTextureMutated(U32 texName) noexcept
+{
+    if (!texName ||
+        !sMutationTrackingActive.load(std::memory_order_relaxed) ||
+        firedodoIsNativeD3D12ZeroGlModeActive() ||
+        LLVertexBuffer::sLazyGLBufferMode)
+    {
+        return;
+    }
+    try
+    {
+        std::lock_guard<std::mutex> lock(sMutatedTexturesMutex);
+        if (sMutatedAllTextures) return;
+        if (sMutatedTextures.size() >= kMaxMutatedTextureQueue)
+        {
+            sMutatedTextures.clear();
+            sMutatedAllTextures = true;
+            return;
+        }
+        sMutatedTextures.push_back(texName);
+    }
+    catch (...)
+    {
+    }
+}
+
+// static
+bool LLImageGL::consumeMutatedTextures(std::vector<U32>& out) noexcept
+{
+    sMutationTrackingActive.store(true, std::memory_order_relaxed);
+    out.clear();
+    try
+    {
+        std::lock_guard<std::mutex> lock(sMutatedTexturesMutex);
+        if (sMutatedAllTextures)
+        {
+            sMutatedAllTextures = false;
+            sMutatedTextures.clear();
+            return true;
+        }
+        out.swap(sMutatedTextures);
+        return false;
+    }
+    catch (...)
+    {
+        return true;
+    }
+}
+
+// static
 void LLImageGL::setManualImage(U32 target, S32 miplevel, S32 intformat, S32 width, S32 height, U32 pixformat, U32 pixtype, const void* pixels, bool allow_compression)
 {
+    (void)allow_compression;
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
-    if (LLRender::sGLCoreProfile)
+    if (target == GL_TEXTURE_2D && miplevel == 0 &&
+        (pixtype == GL_UNSIGNED_BYTE || pixtype == GL_UNSIGNED_INT_8_8_8_8 || pixtype == GL_UNSIGNED_INT_8_8_8_8_REV || pixtype == GL_FLOAT) &&
+        width > 0 && height > 0)
     {
-        LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
-        if (gGLManager.mGLVersion >= CONVERSION_SCRATCH_BUFFER_GL_VERSION)
+        const U32 boundTex = gGL.getTexUnit(gGL.getCurrentTexUnitIndex())->getCurrTexture();
+        if (boundTex != 0u)
         {
-            if (pixformat == GL_ALPHA)
-            { //GL_ALPHA is deprecated, convert to RGBA
-                const GLint mask[] = { GL_ZERO, GL_ZERO, GL_ZERO, GL_RED };
-                glTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_RGBA, mask);
-                pixformat = GL_RED;
-                intformat = GL_R8;
-            }
-
-            if (pixformat == GL_LUMINANCE)
-            { //GL_LUMINANCE is deprecated, convert to GL_RGBA
-                const GLint mask[] = { GL_RED, GL_RED, GL_RED, GL_ONE };
-                glTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_RGBA, mask);
-                pixformat = GL_RED;
-                intformat = GL_R8;
-            }
-
-            if (pixformat == GL_LUMINANCE_ALPHA)
-            { //GL_LUMINANCE_ALPHA is deprecated, convert to RGBA
-                const GLint mask[] = { GL_RED, GL_RED, GL_RED, GL_GREEN };
-                glTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_RGBA, mask);
-                pixformat = GL_RG;
-                intformat = GL_RG8;
-            }
-        }
-        else
-        {
-            if (pixformat == GL_ALPHA && pixtype == GL_UNSIGNED_BYTE)
-            { //GL_ALPHA is deprecated, convert to RGBA
-                if (pixels != nullptr)
-                {
-                    U32 pixel_count = (U32)(width * height);
-                    for (U32 i = 0; i < pixel_count; i++)
-                    {
-                        U8* pix = (U8*)&sManualScratch[i];
-                        pix[0] = pix[1] = pix[2] = 0;
-                        pix[3] = ((U8*)pixels)[i];
-                    }
-
-                    pixels = sManualScratch;
-                }
-
-                pixformat = GL_RGBA;
-                intformat = GL_RGBA8;
-            }
-
-            if (pixformat == GL_LUMINANCE_ALPHA && pixtype == GL_UNSIGNED_BYTE)
-            { //GL_LUMINANCE_ALPHA is deprecated, convert to RGBA
-                if (pixels != nullptr)
-                {
-                    U32 pixel_count = (U32)(width * height);
-                    for (U32 i = 0; i < pixel_count; i++)
-                    {
-                        U8 lum = ((U8*)pixels)[i * 2 + 0];
-                        U8 alpha = ((U8*)pixels)[i * 2 + 1];
-
-                        U8* pix = (U8*)&sManualScratch[i];
-                        pix[0] = pix[1] = pix[2] = lum;
-                        pix[3] = alpha;
-                    }
-
-                    pixels = sManualScratch;
-                }
-
-                pixformat = GL_RGBA;
-                intformat = GL_RGBA8;
-            }
-
-            if (pixformat == GL_LUMINANCE && pixtype == GL_UNSIGNED_BYTE)
-            { //GL_LUMINANCE_ALPHA is deprecated, convert to RGB
-                if (pixels != nullptr)
-                {
-                    U32 pixel_count = (U32)(width * height);
-                    for (U32 i = 0; i < pixel_count; i++)
-                    {
-                        U8 lum = ((U8*)pixels)[i];
-
-                        U8* pix = (U8*)&sManualScratch[i];
-                        pix[0] = pix[1] = pix[2] = lum;
-                        pix[3] = 255;
-                    }
-
-                    pixels = sManualScratch;
-                }
-                pixformat = GL_RGBA;
-                intformat = GL_RGB8;
-            }
-        }
-    }
-
-    const bool compress = LLImageGL::sCompressTextures && allow_compression;
-    if (compress)
-    {
-        switch (intformat)
-        {
-        case GL_RED:
-        case GL_R8:
-            intformat = GL_COMPRESSED_RED;
-            break;
-        case GL_RG:
-        case GL_RG8:
-            intformat = GL_COMPRESSED_RG;
-            break;
-        case GL_RGB:
-        case GL_RGB8:
-            intformat = GL_COMPRESSED_RGB;
-            break;
-        case GL_SRGB:
-        case GL_SRGB8:
-            intformat = GL_COMPRESSED_SRGB;
-            break;
-        case GL_RGBA:
-        case GL_RGBA8:
-            intformat = GL_COMPRESSED_RGBA;
-            break;
-        case GL_SRGB_ALPHA:
-        case GL_SRGB8_ALPHA8:
-            intformat = GL_COMPRESSED_SRGB_ALPHA;
-            break;
-        case GL_LUMINANCE:
-        case GL_LUMINANCE8:
-            intformat = GL_COMPRESSED_LUMINANCE;
-            break;
-        case GL_LUMINANCE_ALPHA:
-        case GL_LUMINANCE8_ALPHA8:
-            intformat = GL_COMPRESSED_LUMINANCE_ALPHA;
-            break;
-        case GL_ALPHA:
-        case GL_ALPHA8:
-            intformat = GL_COMPRESSED_ALPHA;
-            break;
-        default:
-            LL_WARNS() << "Could not compress format: " << std::hex << intformat << std::dec << LL_ENDL;
-            break;
-        }
-    }
-
-    stop_glerror();
-    {
-        LL_PROFILE_ZONE_NAMED_CATEGORY_TEXTURE("glTexImage2D");
-        LL_PROFILE_ZONE_NUM(width);
-        LL_PROFILE_ZONE_NUM(height);
-
-        free_cur_tex_image();
-        const bool use_sub_image = should_stagger_image_set(compress);
-        if (!use_sub_image)
-        {
-            LL_PROFILE_ZONE_NAMED("glTexImage2D alloc + copy");
-            glTexImage2D(target, miplevel, intformat, width, height, 0, pixformat, pixtype, pixels);
-        }
-        else
-        {
-            // break up calls to a manageable size for the GL command buffer
+            if (auto stageFullFn = sFiredodoStageFullImageFn.load(std::memory_order_acquire))
             {
-                LL_PROFILE_ZONE_NAMED("glTexImage2D alloc");
-                glTexImage2D(target, miplevel, intformat, width, height, 0, pixformat, pixtype, nullptr);
-            }
-
-            U8* src = (U8*)(pixels);
-            if (src)
-            {
-                LL_PROFILE_ZONE_NAMED("glTexImage2D copy");
-                sub_image_lines(target, miplevel, 0, 0, width, height, pixformat, pixtype, src, width);
+                S32 comps = 4;
+                if (pixformat == GL_RED || pixformat == GL_ALPHA || pixformat == GL_LUMINANCE) comps = 1;
+                else if (pixformat == GL_RG || pixformat == GL_LUMINANCE_ALPHA) comps = 2;
+                else if (pixformat == GL_RGB || pixformat == GL_BGR) comps = 3;
+                const U32 elemBytes = (pixtype == GL_FLOAT) ? 4u : 1u;
+                const U32 srcBytes = (pixels != nullptr) ? static_cast<U32>(width * height * comps) * elemBytes : 0u;
+                stageFullFn(
+                    nullptr,
+                    boundTex,
+                    width,
+                    height,
+                    intformat,
+                    pixformat,
+                    pixtype,
+                    comps,
+                    false,
+                    static_cast<const U8*>(pixels),
+                    srcBytes,
+                    static_cast<S32>(LLTexUnit::TAM_WRAP),
+                    static_cast<S32>(LLTexUnit::TFO_BILINEAR),
+                    false);
             }
         }
-        alloc_tex_image(width, height, intformat, 1);
     }
-    stop_glerror();
 }
 
 //create an empty GL texture: just create a texture name
@@ -1614,16 +1350,29 @@ bool LLImageGL::createGLTexture(S32 discard_level, const LLImageRaw* imageraw, S
         calcAlphaChannelOffsetAndStride() ;
     }
 
+    setCategory(category);
+
     if(!to_create) //not create a gl texture
     {
-        destroyGLTexture();
+        if (on_main_thread() && mTexName != 0)
+        {
+            destroyGLTexture();
+        }
+        const bool zeroGlOrLazy = LLVertexBuffer::sLazyGLBufferMode || firedodoIsNativeD3D12ZeroGlModeActive();
+        if (mNeedsAlphaAndPickMask && imageraw->getData())
+        {
+            analyzeAlpha(imageraw->getData(), raw_w, raw_h);
+            if (zeroGlOrLazy)
+            {
+                updatePickMask(raw_w, raw_h, imageraw->getData());
+            }
+        }
         mCurrentDiscardLevel = discard_level;
         mLastBindTime = sLastFrameTime;
-        mGLTextureCreated = false;
+        mGLTextureCreated = zeroGlOrLazy;
         return true ;
     }
 
-    setCategory(category);
     const U8* rawdata = imageraw->getData();
     return createGLTexture(discard_level, rawdata, false, usename, defer_copy, tex_name);
 }
@@ -1656,12 +1405,24 @@ bool LLImageGL::createGLTexture(S32 discard_level, const U8* data_in, bool data_
     discard_level = llclamp(discard_level, 0, (S32)mMaxDiscardLevel);
     discard_level = llmin(discard_level, MAX_DISCARD_LEVEL);
 
+    const bool d3d12WorldTexProxy =
+        (LLVertexBuffer::sLazyGLBufferMode || firedodoIsNativeD3D12ZeroGlModeActive()) &&
+        mUseMipMaps &&
+        !isCompressed() &&
+        mTarget == GL_TEXTURE_2D &&
+        mFormatType == GL_UNSIGNED_BYTE &&
+        mComponents >= 1 && mComponents <= 4 &&
+        mCategory >= 0 &&
+        mCategory < LLGLTexture::BOOST_HUD &&
+        mCategory != LLGLTexture::BOOST_UI &&
+        mCategory != LLGLTexture::BOOST_SCULPTED;
     if (main_thread // <--- always force creation of new_texname when not on main thread ...
         && !defer_copy // <--- ... or defer copy is set
-        && mTexName != 0 && discard_level == mCurrentDiscardLevel)
+        && mTexName != 0 && (discard_level == mCurrentDiscardLevel || d3d12WorldTexProxy))
     {
         LL_PROFILE_ZONE_NAMED_CATEGORY_TEXTURE("cglt - early setImage");
-        // This will only be true if the size has not changed
+        mCurrentDiscardLevel = discard_level;
+        // This will only be true if the size has not changed (or using 1x1 D3D12 proxy)
         if (tex_name != nullptr)
         {
             *tex_name = mTexName;
@@ -1679,11 +1440,6 @@ bool LLImageGL::createGLTexture(S32 discard_level, const U8* data_in, bool data_
     else
     {
         LLImageGL::generateTextures(1, &new_texname);
-        {
-            gGL.getTexUnit(0)->bind(this, false, false, new_texname);
-            glTexParameteri(LLTexUnit::getInternalType(mBindTarget), GL_TEXTURE_BASE_LEVEL, 0);
-            glTexParameteri(LLTexUnit::getInternalType(mBindTarget), GL_TEXTURE_MAX_LEVEL, mMaxDiscardLevel - discard_level);
-        }
     }
 
     if (tex_name != nullptr)
@@ -1706,13 +1462,10 @@ bool LLImageGL::createGLTexture(S32 discard_level, const U8* data_in, bool data_
         }
     }
 
-    // Set texture options to our defaults.
-    gGL.getTexUnit(0)->setHasMipMaps(mHasMipMaps);
-    gGL.getTexUnit(0)->setTextureAddressMode(mAddressMode);
-    gGL.getTexUnit(0)->setTextureFilteringOption(mFilterOption);
-
-    // things will break if we don't unbind after creation
-    gGL.getTexUnit(0)->unbind(mBindTarget);
+    if (main_thread && old_texname != 0 && gGL.getTexUnit(0)->getCurrTexture() == old_texname)
+    {
+        gGL.getTexUnit(0)->unbind(mBindTarget);
+    }
 
     //if we're on the image loading thread, be sure to delete old_texname and update mTexName on the main thread
     if (!defer_copy)
@@ -1742,51 +1495,41 @@ bool LLImageGL::createGLTexture(S32 discard_level, const U8* data_in, bool data_
     return true;
 }
 
+bool LLImageGL::beginThreadedTextureUpdate()
+{
+    llassert(on_main_thread());
+    if (mThreadedTextureUpdate) return false;
+    mThreadedTextureUpdate = true;
+    mThreadedTextureName = 0;
+    mThreadedTextureFence = nullptr;
+    return true;
+}
+
+void LLImageGL::finishThreadedTextureUpdate()
+{
+    llassert(on_main_thread());
+    if (!mThreadedTextureUpdate) return;
+    if (mThreadedTextureName) syncTexName(mThreadedTextureName);
+    mThreadedTextureFence = nullptr;
+    mThreadedTextureName = 0;
+    mThreadedTextureUpdate = false;
+}
+
 void LLImageGL::syncToMainThread(LLGLuint new_tex_name)
 {
     LL_PROFILE_ZONE_SCOPED;
     llassert(!on_main_thread());
 
+    if (mThreadedTextureUpdate)
     {
-        LL_PROFILE_ZONE_NAMED_CATEGORY_TEXTURE("cglt - sync");
-        if (gGLManager.mIsNVIDIA)
-        {
-            // wait for texture upload to finish before notifying main thread
-            // upload is complete
-            auto sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-            glFlush();
-            glClientWaitSync(sync, 0, GL_TIMEOUT_IGNORED);
-            glDeleteSync(sync);
-        }
-        else
-        {
-            // post a sync to the main thread (will execute before tex name swap lambda below)
-            // glFlush calls here are partly superstitious and partly backed by observation
-            // on AMD hardware
-            glFlush();
-            auto sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-            glFlush();
-            LL::WorkQueue::postMaybe(
-                mMainQueue,
-                [=]()
-                {
-                    LL_PROFILE_ZONE_NAMED_CATEGORY_TEXTURE("cglt - wait sync");
-                    {
-                        LL_PROFILE_ZONE_NAMED_CATEGORY_TEXTURE("glWaitSync");
-                        glWaitSync(sync, 0, GL_TIMEOUT_IGNORED);
-                    }
-                    {
-                        LL_PROFILE_ZONE_NAMED_CATEGORY_TEXTURE("glDeleteSync");
-                        glDeleteSync(sync);
-                    }
-                });
-        }
+        mThreadedTextureName = new_tex_name;
+        return;
     }
 
     ref();
     LL::WorkQueue::postMaybe(
         mMainQueue,
-        [=, this]()
+        [this, new_tex_name]()
         {
             LL_PROFILE_ZONE_NAMED_CATEGORY_TEXTURE("cglt - delete callback");
             syncTexName(new_tex_name);
@@ -1811,133 +1554,11 @@ void LLImageGL::syncTexName(LLGLuint texname)
 
 bool LLImageGL::readBackRaw(S32 discard_level, LLImageRaw* imageraw, bool compressed_ok) const
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
-
-    if (discard_level < 0)
-    {
-        discard_level = mCurrentDiscardLevel;
-    }
-
-    if (mTexName == 0 || discard_level < mCurrentDiscardLevel || discard_level > mMaxDiscardLevel )
-    {
-        return false;
-    }
-
-    S32 gl_discard = discard_level - mCurrentDiscardLevel;
-
-    //explicitly unbind texture
-    gGL.getTexUnit(0)->unbind(mBindTarget);
-    llverify(gGL.getTexUnit(0)->bindManual(mBindTarget, mTexName));
-
-    //debug code, leave it there commented.
-    //checkTexSize() ;
-
-    LLGLint glwidth = 0;
-    glGetTexLevelParameteriv(mTarget, gl_discard, GL_TEXTURE_WIDTH, (GLint*)&glwidth);
-    if (glwidth == 0)
-    {
-        // No mip data smaller than current discard level
-        return false;
-    }
-
-    S32 width = getWidth(discard_level);
-    S32 height = getHeight(discard_level);
-    S32 ncomponents = getComponents();
-    if (ncomponents == 0)
-    {
-        return false;
-    }
-    if(width < glwidth)
-    {
-        LL_WARNS() << "texture size is smaller than it should be." << LL_ENDL ;
-        LL_WARNS() << "width: " << width << " glwidth: " << glwidth << " mWidth: " << mWidth <<
-            " mCurrentDiscardLevel: " << (S32)mCurrentDiscardLevel << " discard_level: " << (S32)discard_level << LL_ENDL ;
-        return false ;
-    }
-
-    if (width <= 0 || width > 2048 || height <= 0 || height > 2048 || ncomponents < 1 || ncomponents > 4)
-    {
-        LL_ERRS() << llformat("LLImageGL::readBackRaw: bogus params: %d x %d x %d",width,height,ncomponents) << LL_ENDL;
-    }
-
-    LLGLint is_compressed = 0;
-    if (compressed_ok)
-    {
-        glGetTexLevelParameteriv(mTarget, gl_discard, GL_TEXTURE_COMPRESSED, (GLint*)&is_compressed);
-    }
-
-    //-----------------------------------------------------------------------------------------------
-    GLenum error ;
-    while((error = glGetError()) != GL_NO_ERROR)
-    {
-        LL_WARNS() << "GL Error happens before reading back texture. Error code: " << error << LL_ENDL ;
-    }
-    //-----------------------------------------------------------------------------------------------
-
-    LLImageDataLock lock(imageraw);
-
-    if (is_compressed)
-    {
-        LLGLint glbytes;
-        glGetTexLevelParameteriv(mTarget, gl_discard, GL_TEXTURE_COMPRESSED_IMAGE_SIZE, (GLint*)&glbytes);
-        if(!imageraw->allocateDataSize(width, height, ncomponents, glbytes))
-        {
-            constexpr S64 MAX_GL_BYTES = 2048 * 2048;
-            if (glbytes > 0 && glbytes <= MAX_GL_BYTES)
-            {
-                LLError::LLUserWarningMsg::showOutOfMemory();
-                LL_ERRS() << "Memory allocation failed for reading back texture. Data size: " << glbytes << LL_ENDL;
-            }
-            else
-            {
-                LL_WARNS() << "Memory allocation failed for reading back texture. Data size is: " << glbytes << LL_ENDL;
-                LL_WARNS() << "width: " << width << "height: " << height << "components: " << ncomponents << LL_ENDL;
-            }
-            return false ;
-        }
-
-        glGetCompressedTexImage(mTarget, gl_discard, (GLvoid*)(imageraw->getData()));
-        //stop_glerror();
-    }
-    else
-    {
-        if(!imageraw->allocateDataSize(width, height, ncomponents))
-        {
-            constexpr F32 MAX_IMAGE_SIZE = 2048 * 2048;
-            F32 size = (F32)width * (F32)height * (F32)ncomponents;
-            if (size > 0 && size <= MAX_IMAGE_SIZE)
-            {
-                LLError::LLUserWarningMsg::showOutOfMemory();
-                LL_ERRS() << "Memory allocation failed for reading back texture. Data size: " << size << LL_ENDL;
-            }
-            else
-            {
-                LL_WARNS() << "Memory allocation failed for reading back texture." << LL_ENDL;
-                LL_WARNS() << "width: " << width << "height: " << height << "components: " << ncomponents << LL_ENDL;
-            }
-            return false ;
-        }
-
-        glGetTexImage(GL_TEXTURE_2D, gl_discard, mFormatPrimary, mFormatType, (GLvoid*)(imageraw->getData()));
-        //stop_glerror();
-    }
-
-    //-----------------------------------------------------------------------------------------------
-    if((error = glGetError()) != GL_NO_ERROR)
-    {
-        LL_WARNS() << "GL Error happens after reading back texture. Error code: " << error << LL_ENDL ;
-        imageraw->deleteData() ;
-
-        while((error = glGetError()) != GL_NO_ERROR)
-        {
-            LL_WARNS() << "GL Error happens after reading back texture. Error code: " << error << LL_ENDL ;
-        }
-
-        return false ;
-    }
-    //-----------------------------------------------------------------------------------------------
-
-    return true ;
+    (void)discard_level;
+    (void)imageraw;
+    (void)compressed_ok;
+    // Phase 9 Zero-GL: raw GL texture readback purged.
+    return false;
 }
 
 void LLImageGL::destroyGLTexture()
@@ -1949,6 +1570,12 @@ void LLImageGL::destroyGLTexture()
         if(mTextureMemory != S64Bytes(0))
         {
             mTextureMemory = (S64Bytes)0;
+        }
+
+        firedodoScrubNativeTexUnitOwnerImageGL(this, static_cast<U32>(mTexName));
+        if (auto retireFn = sFiredodoRetireTextureFn.load(std::memory_order_acquire))
+        {
+            retireFn(this, static_cast<U32>(mTexName));
         }
 
         LLImageGL::deleteTextures(1, &mTexName);
@@ -1969,6 +1596,7 @@ void LLImageGL::forceToInvalidateGLTexture()
     else
     {
         mCurrentDiscardLevel = -1 ; //invalidate mCurrentDiscardLevel.
+        mGLTextureCreated = false ;
     }
 }
 
@@ -1982,7 +1610,15 @@ void LLImageGL::setAddressMode(LLTexUnit::eTextureAddressMode mode)
         mAddressMode = mode;
     }
 
-    if (gGL.getTexUnit(gGL.getCurrentTexUnitIndex())->getCurrTexture() == mTexName)
+    if (mTexName != 0)
+    {
+        if (auto updateSamplerFn = sFiredodoUpdateSamplerFn.load(std::memory_order_acquire))
+        {
+            updateSamplerFn(this, static_cast<U32>(mTexName), static_cast<S32>(mAddressMode), static_cast<S32>(mFilterOption));
+        }
+    }
+
+    if (mTexName != 0 && gGL.getTexUnit(gGL.getCurrentTexUnitIndex())->getCurrTexture() == mTexName)
     {
         gGL.getTexUnit(gGL.getCurrentTexUnitIndex())->setTextureAddressMode(mode);
         mTexOptionsDirty = false;
@@ -1997,11 +1633,24 @@ void LLImageGL::setFilteringOption(LLTexUnit::eTextureFilterOptions option)
         mFilterOption = option;
     }
 
+    if (mTexName != 0)
+    {
+        if (auto updateSamplerFn = sFiredodoUpdateSamplerFn.load(std::memory_order_acquire))
+        {
+            updateSamplerFn(this, static_cast<U32>(mTexName), static_cast<S32>(mAddressMode), static_cast<S32>(mFilterOption));
+        }
+    }
+
     if (mTexName != 0 && gGL.getTexUnit(gGL.getCurrentTexUnitIndex())->getCurrTexture() == mTexName)
     {
         gGL.getTexUnit(gGL.getCurrentTexUnitIndex())->setTextureFilteringOption(option);
         mTexOptionsDirty = false;
-        stop_glerror();
+        if (!firedodoIsNativeD3D12ZeroGlModeActive() &&
+            !firedodoIsNativeD3D12UiPassScopeActive() &&
+            static_cast<U32>(mTexName) < kFiredodoSyntheticTexBase)
+        {
+            stop_glerror();
+        }
     }
 }
 
@@ -2009,14 +1658,7 @@ bool LLImageGL::getIsResident(bool test_now)
 {
     if (test_now)
     {
-        if (mTexName != 0)
-        {
-            glAreTexturesResident(1, (GLuint*)&mTexName, &mIsResident);
-        }
-        else
-        {
-            mIsResident = false;
-        }
+        mIsResident = (mTexName != 0) ? GL_TRUE : GL_FALSE;
     }
 
     return mIsResident;
@@ -2216,22 +1858,25 @@ void LLImageGL::analyzeAlpha(const void* data_in, U32 w, U32 h)
     {
         llassert(w % 2 == 0);
         llassert(h % 2 == 0);
+        const bool fastAlphaSample = LLVertexBuffer::sLazyGLBufferMode || firedodoIsNativeD3D12ZeroGlModeActive();
+        const U32 stepX = (fastAlphaSample && w > 128u) ? llmax<U32>(2u, (w / 64u) & ~1u) : 2u;
+        const U32 stepY = (fastAlphaSample && h > 128u) ? llmax<U32>(2u, (h / 64u) & ~1u) : 2u;
+        U32 sampledPixels = 0u;
         const GLubyte* rowstart = ((const GLubyte*) data_in) + mAlphaOffset;
-        for (U32 y = 0; y < h; y += 2)
+        for (U32 y = 0; y + 1 < h; y += stepY)
         {
             const GLubyte* current = rowstart;
-            for (U32 x = 0; x < w; x += 2)
+            for (U32 x = 0; x + 1 < w; x += stepX)
             {
                 const U32 s1 = current[0];
                 alphatotal += s1;
                 const U32 s2 = current[w * mAlphaStride];
                 alphatotal += s2;
-                current += mAlphaStride;
-                const U32 s3 = current[0];
+                const U32 s3 = current[mAlphaStride];
                 alphatotal += s3;
-                const U32 s4 = current[w * mAlphaStride];
+                const U32 s4 = current[(w + 1) * mAlphaStride];
                 alphatotal += s4;
-                current += mAlphaStride;
+                current += stepX * mAlphaStride;
 
                 ++sample[s1/16];
                 ++sample[s2/16];
@@ -2241,11 +1886,12 @@ void LLImageGL::analyzeAlpha(const void* data_in, U32 w, U32 h)
                 const U32 asum = (s1+s2+s3+s4);
                 alphatotal += asum;
                 sample[asum/(16*4)] += 4;
+                sampledPixels += 8u;
             }
 
-            rowstart += 2 * w * mAlphaStride;
+            rowstart += stepY * w * mAlphaStride;
         }
-        length *= 2; // we sampled everything twice, essentially
+        length = llmax<U32>(1u, sampledPixels); // we sampled everything twice per 2x2 block
     }
     else
     {
@@ -2351,6 +1997,12 @@ void LLImageGL::updatePickMask(S32 width, S32 height, const U8* data_in)
     if(!mNeedsAlphaAndPickMask)
     {
         return ;
+    }
+
+    if (LLVertexBuffer::sLazyGLBufferMode || firedodoIsNativeD3D12ZeroGlModeActive())
+    {
+        freePickMask();
+        return;
     }
 
     if (mFormatType != GL_UNSIGNED_BYTE ||
@@ -2483,84 +2135,7 @@ bool LLImageGL::scaleDown(S32 desired_discard)
         return false;
     }
 
-    S32 mip = desired_discard - mCurrentDiscardLevel;
-
-    S32 desired_width = getWidth(desired_discard);
-    S32 desired_height = getHeight(desired_discard);
-
-    if (gGLManager.mDownScaleMethod == 0)
-    { // use an FBO to downscale the texture
-        glViewport(0, 0, desired_width, desired_height);
-
-        // draw a full screen triangle
-        if (gGL.getTexUnit(0)->bind(this, true, true))
-        {
-            glDrawArrays(GL_TRIANGLES, 0, 3);
-
-            free_tex_image(mTexName);
-            glTexImage2D(mTarget, 0, mFormatInternal, desired_width, desired_height, 0, mFormatPrimary, mFormatType, nullptr);
-            glCopyTexSubImage2D(mTarget, 0, 0, 0, 0, 0, desired_width, desired_height);
-            alloc_tex_image(desired_width, desired_height, mFormatInternal, 1);
-
-            mTexOptionsDirty = true;
-
-            if (mHasMipMaps)
-            { // generate mipmaps if needed
-                LL_PROFILE_ZONE_NAMED_CATEGORY_TEXTURE("scaleDown - glGenerateMipmap");
-                gGL.getTexUnit(0)->bind(this);
-                glGenerateMipmap(mTarget);
-                gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
-            }
-        }
-        else
-        {
-            LL_WARNS_ONCE("LLImageGL") << "Failed to bind texture for downscaling." << LL_ENDL;
-            return false;
-        }
-    }
-    else
-    { // use a PBO to downscale the texture
-        U64 size = getBytes(desired_discard);
-        llassert(size <= 2048 * 2048 * 4); // we shouldn't be using this method to downscale huge textures, but it'll work
-        gGL.getTexUnit(0)->bind(this, false, true);
-
-        if (sScratchPBO == 0)
-        {
-            glGenBuffers(1, &sScratchPBO);
-            sScratchPBOSize = 0;
-        }
-
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, sScratchPBO);
-
-        if (size > sScratchPBOSize)
-        {
-            glBufferData(GL_PIXEL_PACK_BUFFER, size, NULL, GL_STREAM_COPY);
-            sScratchPBOSize = (U32)size;
-        }
-
-        glGetTexImage(mTarget, mip, mFormatPrimary, mFormatType, nullptr);
-
-        free_tex_image(mTexName);
-
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-
-        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, sScratchPBO);
-        glTexImage2D(mTarget, 0, mFormatInternal, desired_width, desired_height, 0, mFormatPrimary, mFormatType, nullptr);
-        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-
-        alloc_tex_image(desired_width, desired_height, mFormatInternal, 1);
-
-        if (mHasMipMaps)
-        {
-            LL_PROFILE_ZONE_NAMED_CATEGORY_TEXTURE("scaleDown - glGenerateMipmap");
-            glGenerateMipmap(mTarget);
-        }
-
-        gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
-    }
-
     mCurrentDiscardLevel = desired_discard;
-
     return true;
 }
 
@@ -2660,4 +2235,3 @@ void LLImageGLThread::run()
     gGL.shutdown();
     mWindow->destroySharedContext(mContext);
 }
-

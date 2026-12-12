@@ -25,16 +25,76 @@
  */
 
 #include "linden_common.h"
+#include "llgl.h"
+#include "llglviewport.h"
 
 #include "llrendertarget.h"
+#include "llrendertargettelemetry.h"
 #include "llrender.h"
 #include "llgl.h"
+
+#include <atomic>
+
+extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+extern bool firedodoIsNativeD3D12UiPassScopeActive() noexcept;
+extern void firedodoSetNativeUiCustomViewport(bool active, S32 x, S32 y, S32 width, S32 height) noexcept;
+extern void firedodoScrubNativeTexUnitOwnerRenderTarget(const LLRenderTarget* rt) noexcept;
+
+using FiredodoNativeRttRegisterFn = void (*)(
+    const LLRenderTarget* target,
+    U32 fboId,
+    U32 colorTexId,
+    U32 depthTexId,
+    U32 resX,
+    U32 resY,
+    U32 colorFormat,
+    bool useDepth) noexcept;
+
+using FiredodoNativeRttBindFn = void (*)(const LLRenderTarget* target) noexcept;
+
+using FiredodoNativeRttClearFn = void (*)(
+    const LLRenderTarget* target,
+    bool clearColor,
+    bool clearDepth) noexcept;
+
+using FiredodoNativeRttRetireFn = void (*)(
+    const LLRenderTarget* target,
+    U32 fboId,
+    U32 colorTexId,
+    U32 depthTexId) noexcept;
+
+namespace
+{
+constexpr U32 kFiredodoSyntheticFboBase = 0x20000000u;
+std::atomic<U32> sFiredodoNextSyntheticFbo{kFiredodoSyntheticFboBase};
+std::atomic<FiredodoNativeRttRegisterFn> sFiredodoRttRegisterFn{nullptr};
+std::atomic<FiredodoNativeRttBindFn> sFiredodoRttBindFn{nullptr};
+std::atomic<FiredodoNativeRttClearFn> sFiredodoRttClearFn{nullptr};
+std::atomic<FiredodoNativeRttRetireFn> sFiredodoRttRetireFn{nullptr};
+}
+
+void firedodoRegisterNativeD3D12RenderTargetHooks(
+    FiredodoNativeRttRegisterFn registerFn,
+    FiredodoNativeRttBindFn bindFn,
+    FiredodoNativeRttClearFn clearFn,
+    FiredodoNativeRttRetireFn retireFn) noexcept
+{
+    sFiredodoRttRegisterFn.store(registerFn, std::memory_order_release);
+    sFiredodoRttBindFn.store(bindFn, std::memory_order_release);
+    sFiredodoRttClearFn.store(clearFn, std::memory_order_release);
+    sFiredodoRttRetireFn.store(retireFn, std::memory_order_release);
+}
 
 LLRenderTarget* LLRenderTarget::sBoundTarget = NULL;
 U32 LLRenderTarget::sBytesAllocated = 0;
 
 void check_framebuffer_status()
 {
+#if !LL_WINDOWS
+    if (firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive())
+    {
+        return;
+    }
     if (gDebugGL)
     {
         GLenum status = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
@@ -48,6 +108,7 @@ void check_framebuffer_status()
             break;
         }
     }
+#endif
 }
 
 bool LLRenderTarget::sUseFBO = false;
@@ -65,12 +126,15 @@ LLRenderTarget::LLRenderTarget() :
     mFBO(0),
     mDepth(0),
     mUseDepth(false),
+    mGenerateMipMaps(LLTexUnit::TMG_NONE),
+    mMipLevels(1),
     mUsage(LLTexUnit::TT_TEXTURE)
 {
 }
 
 LLRenderTarget::~LLRenderTarget()
 {
+    firedodoScrubNativeTexUnitOwnerRenderTarget(this);
     release();
 }
 
@@ -82,12 +146,48 @@ void LLRenderTarget::resize(U32 resx, U32 resy)
     mResX = resx;
     mResY = resy;
 
+    if (mGenerateMipMaps != LLTexUnit::TMG_NONE)
+    {
+        mMipLevels = 1 + (U32)floor(log10((float)llmax(mResX, mResY)) / log10(2.0));
+    }
+
     llassert(mInternalFormat.size() == mTex.size());
 
+    if (mFBO >= kFiredodoSyntheticFboBase || firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive())
+    {
+        for (U32 i = 0; i < mTex.size(); ++i)
+        {
+            sBytesAllocated += pix_diff * 4;
+        }
+        if (mDepth)
+        {
+            sBytesAllocated += pix_diff * 4;
+        }
+        if (auto regFn = sFiredodoRttRegisterFn.load(std::memory_order_acquire))
+        {
+            regFn(
+                this,
+                mFBO,
+                mTex.empty() ? 0u : mTex[0],
+                mDepth,
+                mResX,
+                mResY,
+                mInternalFormat.empty() ? 0u : mInternalFormat[0],
+                mUseDepth);
+        }
+        return;
+    }
+
+#if !LL_WINDOWS
     for (U32 i = 0; i < mTex.size(); ++i)
     { //resize color attachments
         gGL.getTexUnit(0)->bindManual(mUsage, mTex[i]);
         LLImageGL::setManualImage(LLTexUnit::getInternalType(mUsage), 0, mInternalFormat[i], mResX, mResY, GL_RGBA, GL_UNSIGNED_BYTE, NULL, false);
+        if (i == 0 && mGenerateMipMaps == LLTexUnit::TMG_AUTO)
+        {
+            glGenerateMipmap(LLTexUnit::getInternalType(mUsage));
+            stop_glerror();
+        }
         sBytesAllocated += pix_diff*4;
     }
 
@@ -99,6 +199,9 @@ void LLRenderTarget::resize(U32 resx, U32 resy)
 
         sBytesAllocated += pix_diff*4;
     }
+#else
+    (void)pix_diff;
+#endif
 }
 
 
@@ -108,12 +211,13 @@ bool LLRenderTarget::allocate(U32 resx, U32 resy, U32 color_fmt, bool depth, LLT
     llassert(usage == LLTexUnit::TT_TEXTURE);
     llassert(!isBoundInStack());
 
-    if(mResX == resx && mResY == resy && mUsage == usage && depth == mUseDepth && mGenerateMipMaps == generateMipMaps)
+    if(mResX == resx && mResY == resy && mUsage == usage && depth == mUseDepth && mGenerateMipMaps == generateMipMaps && mFBO != 0)
     {
         return true;
     }
-    resx = llmin(resx, (U32) gGLManager.mGLMaxTextureSize);
-    resy = llmin(resy, (U32) gGLManager.mGLMaxTextureSize);
+    const U32 maxTexSize = (gGLManager.mGLMaxTextureSize > 0) ? static_cast<U32>(gGLManager.mGLMaxTextureSize) : 16384u;
+    resx = llmin(resx, maxTexSize);
+    resy = llmin(resy, maxTexSize);
 
     release();
 
@@ -130,6 +234,29 @@ bool LLRenderTarget::allocate(U32 resx, U32 resy, U32 color_fmt, bool depth, LLT
         mMipLevels = 1 + (U32)floor(log10((float)llmax(mResX, mResY)) / log10(2.0));
     }
 
+    if (firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive())
+    {
+        if (depth)
+        {
+            if (!allocateDepth())
+            {
+                LL_WARNS() << "Failed to allocate depth buffer for render target." << LL_ENDL;
+                return false;
+            }
+        }
+        mFBO = sFiredodoNextSyntheticFbo.fetch_add(1u, std::memory_order_relaxed);
+        const bool ok = addColorAttachment(color_fmt);
+        if (ok && color_fmt == 0)
+        {
+            if (auto regFn = sFiredodoRttRegisterFn.load(std::memory_order_acquire))
+            {
+                regFn(this, mFBO, 0u, mDepth, mResX, mResY, 0u, mUseDepth);
+            }
+        }
+        return ok;
+    }
+
+#if !LL_WINDOWS
     if (depth)
     {
         if (!allocateDepth())
@@ -151,20 +278,33 @@ bool LLRenderTarget::allocate(U32 resx, U32 resy, U32 color_fmt, bool depth, LLT
     }
 
     return addColorAttachment(color_fmt);
+#else
+    return false;
+#endif
 }
 
 void LLRenderTarget::setColorAttachment(LLImageGL* img, LLGLuint use_name)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
     llassert(img != nullptr); // img must not be null
-    llassert(sUseFBO); // FBO support must be enabled
+    llassert(sUseFBO || firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive()); // FBO support must be enabled
     llassert(mDepth == 0); // depth buffers not supported with this mode
     llassert(mTex.empty()); // mTex must be empty with this mode (binding target should be done via LLImageGL)
     llassert(!isBoundInStack());
 
+    const bool zeroGl = firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive() || (mFBO >= kFiredodoSyntheticFboBase);
     if (mFBO == 0)
     {
-        glGenFramebuffers(1, (GLuint*)&mFBO);
+        if (zeroGl)
+        {
+            mFBO = sFiredodoNextSyntheticFbo.fetch_add(1u, std::memory_order_relaxed);
+        }
+#if !LL_WINDOWS
+        else
+        {
+            glGenFramebuffers(1, (GLuint*)&mFBO);
+        }
+#endif
     }
 
     mResX = img->getWidth();
@@ -178,6 +318,16 @@ void LLRenderTarget::setColorAttachment(LLImageGL* img, LLGLuint use_name)
 
     mTex.push_back(use_name);
 
+    if (zeroGl)
+    {
+        if (auto regFn = sFiredodoRttRegisterFn.load(std::memory_order_acquire))
+        {
+            regFn(this, mFBO, static_cast<U32>(use_name), 0u, mResX, mResY, GL_RGBA8, false);
+        }
+        return;
+    }
+
+#if !LL_WINDOWS
     glBindFramebuffer(GL_FRAMEBUFFER, mFBO);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
             LLTexUnit::getInternalType(mUsage), use_name, 0);
@@ -186,6 +336,7 @@ void LLRenderTarget::setColorAttachment(LLImageGL* img, LLGLuint use_name)
     check_framebuffer_status();
 
     glBindFramebuffer(GL_FRAMEBUFFER, sCurFBO);
+#endif
 }
 
 void LLRenderTarget::releaseColorAttachment()
@@ -195,11 +346,23 @@ void LLRenderTarget::releaseColorAttachment()
     llassert(mTex.size() == 1); //cannot use releaseColorAttachment with LLRenderTarget managed color targets
     llassert(mFBO != 0);  // mFBO must be valid
 
+    if (mFBO >= kFiredodoSyntheticFboBase || firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive())
+    {
+        if (auto retireFn = sFiredodoRttRetireFn.load(std::memory_order_acquire))
+        {
+            retireFn(this, mFBO, mTex[0], 0u);
+        }
+        mTex.clear();
+        return;
+    }
+
+#if !LL_WINDOWS
     glBindFramebuffer(GL_FRAMEBUFFER, mFBO);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, LLTexUnit::getInternalType(mUsage), 0, 0);
     glBindFramebuffer(GL_FRAMEBUFFER, sCurFBO);
 
     mTex.clear();
+#endif
 }
 
 bool LLRenderTarget::addColorAttachment(U32 color_fmt)
@@ -226,6 +389,21 @@ bool LLRenderTarget::addColorAttachment(U32 color_fmt)
         return false;
     }
 
+    if (mFBO >= kFiredodoSyntheticFboBase || firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive())
+    {
+        U32 tex = 0;
+        LLImageGL::generateTextures(1, &tex);
+        sBytesAllocated += mResX * mResY * 4;
+        mTex.push_back(tex);
+        mInternalFormat.push_back(color_fmt);
+        if (auto regFn = sFiredodoRttRegisterFn.load(std::memory_order_acquire))
+        {
+            regFn(this, mFBO, mTex[0], mDepth, mResX, mResY, mInternalFormat[0], mUseDepth);
+        }
+        return true;
+    }
+
+#if !LL_WINDOWS
     U32 tex;
     LLImageGL::generateTextures(1, &tex);
     gGL.getTexUnit(0)->bindManual(mUsage, tex);
@@ -252,6 +430,11 @@ bool LLRenderTarget::addColorAttachment(U32 color_fmt)
     { //use bilinear filtering on single texture render targets that aren't multisampled
         gGL.getTexUnit(0)->setTextureFilteringOption(LLTexUnit::TFO_BILINEAR);
         stop_glerror();
+        if (mGenerateMipMaps == LLTexUnit::TMG_AUTO)
+        {
+            glGenerateMipmap(LLTexUnit::getInternalType(mUsage));
+            stop_glerror();
+        }
     }
     else
     { //don't filter data attachments
@@ -293,11 +476,22 @@ bool LLRenderTarget::addColorAttachment(U32 color_fmt)
 
 
     return true;
+#else
+    return false;
+#endif
 }
 
 bool LLRenderTarget::allocateDepth()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DISPLAY;
+    if (mFBO >= kFiredodoSyntheticFboBase || firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive())
+    {
+        LLImageGL::generateTextures(1, &mDepth);
+        sBytesAllocated += mResX * mResY * 4;
+        return true;
+    }
+
+#if !LL_WINDOWS
     LLImageGL::generateTextures(1, &mDepth);
     gGL.getTexUnit(0)->bindManual(mUsage, mDepth);
 
@@ -316,6 +510,9 @@ bool LLRenderTarget::allocateDepth()
     }
 
     return true;
+#else
+    return false;
+#endif
 }
 
 void LLRenderTarget::shareDepthBuffer(LLRenderTarget& target)
@@ -339,6 +536,28 @@ void LLRenderTarget::shareDepthBuffer(LLRenderTarget& target)
 
     if (mDepth)
     {
+        if (mFBO >= kFiredodoSyntheticFboBase ||
+            target.mFBO >= kFiredodoSyntheticFboBase ||
+            firedodoIsNativeD3D12ZeroGlModeActive() ||
+            firedodoIsNativeD3D12UiPassScopeActive())
+        {
+            target.mUseDepth = true;
+            if (auto regFn = sFiredodoRttRegisterFn.load(std::memory_order_acquire))
+            {
+                regFn(
+                    &target,
+                    target.mFBO,
+                    target.mTex.empty() ? 0u : target.mTex[0],
+                    mDepth,
+                    target.mResX,
+                    target.mResY,
+                    target.mInternalFormat.empty() ? 0u : target.mInternalFormat[0],
+                    true);
+            }
+            return;
+        }
+
+#if !LL_WINDOWS
         glBindFramebuffer(GL_FRAMEBUFFER, target.mFBO);
 
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, LLTexUnit::getInternalType(mUsage), mDepth, 0);
@@ -348,6 +567,7 @@ void LLRenderTarget::shareDepthBuffer(LLRenderTarget& target)
         glBindFramebuffer(GL_FRAMEBUFFER, sCurFBO);
 
         target.mUseDepth = true;
+#endif
     }
 }
 
@@ -355,7 +575,42 @@ void LLRenderTarget::release()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DISPLAY;
     llassert(!isBoundInStack());
+    firedodoScrubNativeTexUnitOwnerRenderTarget(this);
 
+    if (mFBO != 0 || !mTex.empty() || mDepth != 0)
+    {
+        if (auto retireFn = sFiredodoRttRetireFn.load(std::memory_order_acquire))
+        {
+            retireFn(this, mFBO, mTex.empty() ? 0u : mTex[0], mDepth);
+        }
+    }
+
+    if (mFBO >= kFiredodoSyntheticFboBase || firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive())
+    {
+        if (mDepth)
+        {
+            LLImageGL::deleteTextures(1, &mDepth);
+            mDepth = 0;
+            sBytesAllocated -= mResX * mResY * 4;
+        }
+        for (size_t i = 0; i < mTex.size(); ++i)
+        {
+            sBytesAllocated -= mResX * mResY * 4;
+            LLImageGL::deleteTextures(1, &mTex[i]);
+        }
+        if (mFBO == sCurFBO)
+        {
+            sCurFBO = 0;
+        }
+        mFBO = 0;
+        mUseDepth = false;
+        mTex.clear();
+        mInternalFormat.clear();
+        mResX = mResY = 0;
+        return;
+    }
+
+#if !LL_WINDOWS
     if (mDepth)
     {
         LLImageGL::deleteTextures(1, &mDepth);
@@ -415,14 +670,32 @@ void LLRenderTarget::release()
     mInternalFormat.clear();
 
     mResX = mResY = 0;
+#endif
 }
 
 void LLRenderTarget::bindTarget()
 {
+    llrt_telemetry::Scope cpu(llrt_telemetry::Stage::Bind);
     LL_PROFILE_GPU_ZONE("bindTarget");
     llassert(mFBO);
     llassert(!isBoundInStack());
 
+    if (mFBO >= kFiredodoSyntheticFboBase || firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive())
+    {
+        sCurFBO = mFBO;
+        sCurResX = mResX;
+        sCurResY = mResY;
+        mPreviousRT = sBoundTarget;
+        sBoundTarget = this;
+        firedodoSetNativeUiCustomViewport(true, 0, 0, static_cast<S32>(mResX), static_cast<S32>(mResY));
+        if (auto bindFn = sFiredodoRttBindFn.load(std::memory_order_acquire))
+        {
+            bindFn(this);
+        }
+        return;
+    }
+
+#if !LL_WINDOWS
     glBindFramebuffer(GL_FRAMEBUFFER, mFBO);
     sCurFBO = mFBO;
 
@@ -444,12 +717,13 @@ void LLRenderTarget::bindTarget()
     }
     check_framebuffer_status();
 
-    glViewport(0, 0, mResX, mResY);
+    llSetRenderTargetViewport(this, mResX, mResY);
     sCurResX = mResX;
     sCurResY = mResY;
 
     mPreviousRT = sBoundTarget;
     sBoundTarget = this;
+#endif
 }
 
 void LLRenderTarget::clear(U32 mask_in)
@@ -462,20 +736,34 @@ void LLRenderTarget::clear(U32 mask_in)
         mask |= GL_DEPTH_BUFFER_BIT;
 
     }
+    const U32 effectiveMask = mask & mask_in;
+    if (mFBO >= kFiredodoSyntheticFboBase || firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive())
+    {
+        if (auto clearFn = sFiredodoRttClearFn.load(std::memory_order_acquire))
+        {
+            clearFn(
+                this,
+                (effectiveMask & GL_COLOR_BUFFER_BIT) != 0u,
+                (effectiveMask & GL_DEPTH_BUFFER_BIT) != 0u);
+        }
+        return;
+    }
+#if !LL_WINDOWS
     if (mFBO)
     {
         check_framebuffer_status();
         stop_glerror();
-        glClear(mask & mask_in);
+        glClear(effectiveMask);
         stop_glerror();
     }
     else
     {
         LLGLEnable scissor(GL_SCISSOR_TEST);
-        glScissor(0, 0, mResX, mResY);
+        llSetTrackedGLScissor(0, 0, mResX, mResY);
         stop_glerror();
-        glClear(mask & mask_in);
+        glClear(effectiveMask);
     }
+#endif
 }
 
 U32 LLRenderTarget::getTexture(U32 attachment) const
@@ -502,12 +790,36 @@ void LLRenderTarget::bindTexture(U32 index, S32 channel, LLTexUnit::eTextureFilt
 
 void LLRenderTarget::flush()
 {
+    llrt_telemetry::Scope cpu(llrt_telemetry::Stage::Restore);
     LL_PROFILE_GPU_ZONE("rt flush");
     gGL.flush();
     llassert(mFBO);
     llassert(sCurFBO == mFBO);
     llassert(sBoundTarget == this);
 
+    if (mFBO >= kFiredodoSyntheticFboBase || firedodoIsNativeD3D12ZeroGlModeActive() || firedodoIsNativeD3D12UiPassScopeActive())
+    {
+        if (mPreviousRT)
+        {
+            sBoundTarget = mPreviousRT->mPreviousRT;
+            mPreviousRT->bindTarget();
+        }
+        else
+        {
+            sBoundTarget = nullptr;
+            sCurFBO = 0;
+            sCurResX = gGLViewport[2];
+            sCurResY = gGLViewport[3];
+            firedodoSetNativeUiCustomViewport(false, gGLViewport[0], gGLViewport[1], gGLViewport[2], gGLViewport[3]);
+            if (auto bindFn = sFiredodoRttBindFn.load(std::memory_order_acquire))
+            {
+                bindFn(nullptr);
+            }
+        }
+        return;
+    }
+
+#if !LL_WINDOWS
     if (mGenerateMipMaps == LLTexUnit::TMG_AUTO)
     {
         LL_PROFILE_GPU_ZONE("rt generate mipmaps");
@@ -527,12 +839,13 @@ void LLRenderTarget::flush()
         sBoundTarget = nullptr;
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         sCurFBO = 0;
-        glViewport(gGLViewport[0], gGLViewport[1], gGLViewport[2], gGLViewport[3]);
+        llSetGLViewport(gGLViewport[0], gGLViewport[1], gGLViewport[2], gGLViewport[3]);
         sCurResX = gGLViewport[2];
         sCurResY = gGLViewport[3];
         glReadBuffer(GL_BACK);
         glDrawBuffer(GL_BACK);
     }
+#endif
 }
 
 bool LLRenderTarget::isComplete() const
@@ -586,4 +899,13 @@ void LLRenderTarget::swapFBORefs(LLRenderTarget& other)
 
     std::swap(mFBO, other.mFBO);
     std::swap(mTex, other.mTex);
+
+    if (mFBO >= kFiredodoSyntheticFboBase || other.mFBO >= kFiredodoSyntheticFboBase)
+    {
+        if (auto regFn = sFiredodoRttRegisterFn.load(std::memory_order_acquire))
+        {
+            regFn(this, mFBO, mTex.empty() ? 0u : mTex[0], mDepth, mResX, mResY, mInternalFormat.empty() ? 0u : mInternalFormat[0], mUseDepth);
+            regFn(&other, other.mFBO, other.mTex.empty() ? 0u : other.mTex[0], other.mDepth, other.mResX, other.mResY, other.mInternalFormat.empty() ? 0u : other.mInternalFormat[0], other.mUseDepth);
+        }
+    }
 }

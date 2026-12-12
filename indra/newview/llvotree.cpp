@@ -608,26 +608,26 @@ bool LLVOTree::updateGeometry(LLDrawable *drawable)
         *(indicesp++) = 1;
         index_count++;
 
-        // Same leaf, inverse winding/normals
-        *(normals++) =      LLVector3(-SRR2, SRR2, 0.f);
+        // Same leaf, inverse winding/normals (negate all 3 components so D3D12 CULL_NONE two-sided flip matches front quad)
+        *(normals++) =      LLVector3(SRR2, SRR2, 0.f);
         *(tex_coords++) =   LLVector2(LEAF_LEFT, LEAF_BOTTOM);
         *(vertices++) =     LLVector3(-0.5f*LEAF_WIDTH, 0.f, 0.f);
         *(colors++) =       LLColor4U::white;
         vertex_count++;
 
-        *(normals++) =      LLVector3(SRR3, SRR3, SRR3);
+        *(normals++) =      LLVector3(-SRR3, SRR3, -SRR3);
         *(tex_coords++) =   LLVector2(LEAF_RIGHT, LEAF_TOP);
         *(vertices++) =     LLVector3(0.5f*LEAF_WIDTH, 0.f, 1.f);
         *(colors++) =       LLColor4U::white;
         vertex_count++;
 
-        *(normals++) =      LLVector3(-SRR3, SRR3, SRR3);
+        *(normals++) =      LLVector3(SRR3, SRR3, -SRR3);
         *(tex_coords++) =   LLVector2(LEAF_LEFT, LEAF_TOP);
         *(vertices++) =     LLVector3(-0.5f*LEAF_WIDTH, 0.f, 1.f);
         *(colors++) =       LLColor4U::white;
         vertex_count++;
 
-        *(normals++) =      LLVector3(SRR2, SRR2, 0.f);
+        *(normals++) =      LLVector3(-SRR2, SRR2, 0.f);
         *(tex_coords++) =   LLVector2(LEAF_RIGHT, LEAF_BOTTOM);
         *(vertices++) =     LLVector3(0.5f*LEAF_WIDTH, 0.f, 0.f);
         *(colors++) =       LLColor4U::white;
@@ -688,26 +688,26 @@ bool LLVOTree::updateGeometry(LLDrawable *drawable)
         index_count++;
 
 
-        // other side of same leaf
-        *(normals++) =      LLVector3(-SRR2, -SRR2, 0.f);
+        // other side of same leaf (negate all 3 components so D3D12 CULL_NONE two-sided flip matches front quad)
+        *(normals++) =      LLVector3(-SRR2, SRR2, 0.f);
         *(tex_coords++) =   LLVector2(LEAF_LEFT, LEAF_BOTTOM);
         *(vertices++) =     LLVector3(0.f, -0.5f*LEAF_WIDTH, 0.f);
         *(colors++) =       LLColor4U::white;
         vertex_count++;
 
-        *(normals++) =      LLVector3(-SRR3, SRR3, SRR3);
+        *(normals++) =      LLVector3(-SRR3, -SRR3, -SRR3);
         *(tex_coords++) =   LLVector2(LEAF_RIGHT, LEAF_TOP);
         *(vertices++) =     LLVector3(0.f, 0.5f*LEAF_WIDTH, 1.f);
         *(colors++) =       LLColor4U::white;
         vertex_count++;
 
-        *(normals++) =      LLVector3(-SRR3, -SRR3, SRR3);
+        *(normals++) =      LLVector3(-SRR3, SRR3, -SRR3);
         *(tex_coords++) =   LLVector2(LEAF_LEFT, LEAF_TOP);
         *(vertices++) =     LLVector3(0.f, -0.5f*LEAF_WIDTH, 1.f);
         *(colors++) =       LLColor4U::white;
         vertex_count++;
 
-        *(normals++) =      LLVector3(-SRR2, SRR2, 0.f);
+        *(normals++) =      LLVector3(-SRR2, -SRR2, 0.f);
         *(tex_coords++) =   LLVector2(LEAF_RIGHT, LEAF_BOTTOM);
         *(vertices++) =     LLVector3(0.f, 0.5f*LEAF_WIDTH, 0.f);
         *(colors++) =       LLColor4U::white;

@@ -38,6 +38,7 @@
 #include "llmanip.h"
 #include "llviewerobject.h"
 #include "llbbox.h"
+#include "firedodo_edit_overlay.h"
 
 
 F32 get_default_max_prim_scale(bool is_flora = false);
@@ -86,6 +87,10 @@ public:
     virtual void    highlightManipulators(S32 x, S32 y);    // decided which manipulator, if any, should be highlighted by mouse hover
     virtual bool    canAffectSelection();
 
+    // Fourteen squares, six optional axis bars and twelve box edges.
+    using NativeScaleHandleVertices = FiredodoEditOverlayVertices<192u>;
+    NativeScaleHandleVertices collectNativeScaleHandles(const LLRect& viewport);
+
     static void     setUniform( bool b );
     static bool     getUniform();
     static void     setStretchTextures( bool b );
@@ -94,6 +99,22 @@ public:
     static bool     getShowAxes();
 
 private:
+    struct NativeScaleProjection
+    {
+        struct Handle
+        {
+            LLVector2 screen;
+            F32 depth = 0.f;
+            S32 index = 0;
+        };
+
+        std::array<Handle, NUM_MANIPULATORS> handles;
+        U32 count = 0u;
+        LLVector2 center;
+        bool centerVisible = false;
+    };
+
+    NativeScaleProjection projectNativeScaleHandles(const LLBBox& bbox, const LLRect& viewport);
     void            renderCorners( const LLBBox& local_bbox );
     void            renderFaces( const LLBBox& local_bbox );
     void            renderBoxHandle( F32 x, F32 y, F32 z );

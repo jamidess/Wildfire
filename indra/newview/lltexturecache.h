@@ -27,6 +27,13 @@
 #ifndef LL_LLTEXTURECACHE_H
 #define LL_LLTEXTURECACHE_H
 
+#include <atomic>
+#if LL_WINDOWS
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#endif
+
 #include "lldir.h"
 #include "llstl.h"
 #include "llstring.h"
@@ -35,6 +42,7 @@
 #include "llworkerthread.h"
 
 class LLImageFormatted;
+class LLAPRFile;
 class LLTextureCacheWorker;
 class LLImageRaw;
 
@@ -142,6 +150,13 @@ public:
     // debug
     S32 getNumReads() { return static_cast<S32>(mReaders.size()); }
     S32 getNumWrites() { return static_cast<S32>(mWriters.size()); }
+    S32 tryGetNumCompleted()
+    {
+        LLMutexTrylock lock(&mListMutex);
+        return lock.isLocked() ? static_cast<S32>(mCompletedList.size()) : -1;
+    }
+    static bool d3d12FetchCensusEnabled();
+    void logD3D12CacheTiming() const;
     S64Bytes getUsage() { return S64Bytes(mTexturesSizeTotal); }
     S64Bytes getMaxUsage() { return S64Bytes(sCacheMaxTexturesSize); }
     U32 getEntries() { return mHeaderEntriesInfo.mEntries; }
@@ -191,6 +206,38 @@ private:
     bool writeToFastCache(LLUUID image_id, S32 cache_id, LLPointer<LLImageRaw> raw, S32 discardlevel);
 
 private:
+    enum class TimingStage : U8
+    {
+        Idle, Read, Write, LocalFile, HeaderLock, HeaderEntry, HeaderRefresh,
+        HeaderData, BodyPrepare, BodyOpen, BodyHandleSize, BodyAllocate, BodyRead,
+        FastCacheWrite, HeaderDataWrite, BodyWrite, FinishPending,
+        FinishResponder, CompletionLock, CompletionPublish, Count
+    };
+    void setTimingStage(TimingStage stage);
+    void recordTimingStart(U64 queuedAtUs);
+
+    // A single cache worker publishes each phase and its start time together.
+    std::atomic<U64> mTimingStage{0};
+    std::atomic<U64> mTimingSlowestStage{0};
+    std::atomic<U64> mTimingLongestQueueUs{0};
+    std::atomic<U64> mTimingStarted{0};
+    std::atomic<U64> mTimingFinished{0};
+
+    void openRemoteBody(LLAPRFile& bodyFile, const std::string& filename);
+#if LL_WINDOWS
+    void pollRemoteBodyOpen();
+    void runRemoteBodyOpenWatchdog();
+    bool mBodyOpenWatchdogEnabled;
+    std::mutex mBodyOpenMutex;
+    std::atomic<U64> mBodyOpenDeadlineUs{0};
+    U32 mBodyOpenThreadId = 0;
+    U32 mBodyOpenNotFoundRetries = 0;
+    U64 mBodyOpenNextNotFoundLogUs = 0;
+    std::condition_variable mBodyOpenWatchdogWake;
+    bool mBodyOpenWatchdogStopping = false;
+    std::thread mBodyOpenWatchdogThread;
+#endif
+
     // Internal
     LLMutex mWorkersMutex;
     LLMutex mHeaderMutex;

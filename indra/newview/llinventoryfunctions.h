@@ -37,8 +37,9 @@
 const S32 COMPUTE_STOCK_INFINITE = -1;
 const S32 COMPUTE_STOCK_NOT_EVALUATED = -2;
 
-// <FS:TT> - Firestorm folder name for use by AO, bridge and possibly others
-#define ROOT_FIRESTORM_FOLDER   "#Firestorm"
+// <FS:TT> - Viewer root folder name for use by AO, bridge and possibly others
+// Wildfire TPV isolation: dedicated #Wildfire folder so Firestorm's #Firestorm inventory folder is never modified.
+#define ROOT_FIRESTORM_FOLDER   "#Wildfire"
 // </FS:TT>
 
 /********************************************************************************

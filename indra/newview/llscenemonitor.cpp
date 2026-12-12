@@ -309,6 +309,7 @@ void LLSceneMonitor::capture()
 
         last_capture_frame = gFrameCount;
 
+#if !LL_WINDOWS
         LLRenderTarget& cur_target = getCaptureTarget();
 
         U32 old_FBO = LLRenderTarget::sCurFBO;
@@ -323,6 +324,7 @@ void LLSceneMonitor::capture()
         glBindFramebuffer(GL_FRAMEBUFFER, old_FBO);
 
         mDiffState = NEED_DIFF;
+#endif
     }
 }
 
@@ -431,10 +433,12 @@ void LLSceneMonitor::calcDiffAggregate()
     }
 
     LLGLDepthTest depth(true, false, GL_ALWAYS);
+#if !LL_WINDOWS
     if(!mDebugViewerVisible)
     {
         glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
     }
+#endif
 
     LLGLSLShader* cur_shader = NULL;
 
@@ -462,10 +466,12 @@ void LLSceneMonitor::calcDiffAggregate()
         cur_shader->bind();
     }
 
+#if !LL_WINDOWS
     if(!mDebugViewerVisible)
     {
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     }
+#endif
 #endif
 }
 

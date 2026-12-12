@@ -50,6 +50,8 @@
 #include "llviewerinventory.h"
 
 #include "llenvironment.h"
+#include "firedodo_eep_sky_textures.h"
+#include "firedodo_world_eep_lighting_writer.h"
 #include "llsky.h"
 
 #include "llpermissions.h"
@@ -676,16 +678,13 @@ void LLSettingsVOSky::updateSettings()
     mSceneLightStrength = 2.0f * (0.75f + sun_dynamic_range * dp);
 
     gSky.setSunAndMoonDirectionsCFR(sun_direction, moon_direction);
-    gSky.setSunTextures(getSunTextureId(), getNextSunTextureId());
-    gSky.setMoonTextures(getMoonTextureId(), getNextMoonTextureId());
-    gSky.setCloudNoiseTextures(getCloudNoiseTextureId(), getNextCloudNoiseTextureId());
-    gSky.setBloomTextures(getBloomTextureId(), getNextBloomTextureId());
+    if (!firedodoOwnActiveEepSkyTextures()) firedodoPublishLegacyEepSkyTextures(*this);
 
     gSky.setSunScale(getSunScale());
     gSky.setMoonScale(getMoonScale());
 }
 
-void draw_color(LLShaderUniforms* shader, const LLColor3& col, S32 shader_key)
+static LLVector3 draw_color(LLShaderUniforms* shader, const LLColor3& col, S32 shader_key)
 {
     // always identify as a radiance pass if desaturating irradiance is disabled
     static LLCachedControl<bool> desaturate_irradiance(gSavedSettings, "RenderDesaturateIrradiance", true);
@@ -714,7 +713,9 @@ void draw_color(LLShaderUniforms* shader, const LLColor3& col, S32 shader_key)
     }
 
     //_WARNS("RIDER") << "pushing '" << (*it).first << "' as " << vect4 << LL_ENDL;
-    shader->uniform3fv(shader_key, LLVector3(vect4.mV));
+    const LLVector3 value(vect4.mV);
+    shader->uniform3fv(shader_key, value);
+    return value;
 }
 
 inline void draw_real(LLShaderUniforms* shader, F32 value, S32 shader_key)
@@ -727,28 +728,41 @@ void LLSettingsVOSky::applyToUniforms(void* ptarget)
     LLShaderUniforms* shader = &((LLShaderUniforms*)ptarget)[LLGLSLShader::SG_ANY];
 
     draw_color(shader, getAmbientColor(), LLShaderMgr::AMBIENT);
-    draw_color(shader, getBlueDensity(), LLShaderMgr::BLUE_DENSITY);
+    const LLVector3 blueDensity = draw_color(shader, getBlueDensity(), LLShaderMgr::BLUE_DENSITY);
     draw_color(shader, getBlueHorizon(), LLShaderMgr::BLUE_HORIZON);
-    draw_real(shader, getHazeDensity(), LLShaderMgr::HAZE_DENSITY);
+    const F32 hazeDensity = getHazeDensity();
+    draw_real(shader, hazeDensity, LLShaderMgr::HAZE_DENSITY);
     draw_real(shader, getHazeHorizon(), LLShaderMgr::HAZE_HORIZON);
     draw_real(shader, getDensityMultiplier(), LLShaderMgr::DENSITY_MULTIPLIER);
     draw_real(shader, getDistanceMultiplier(), LLShaderMgr::DISTANCE_MULTIPLIER);
     draw_color(shader, getCloudPosDensity2(), LLShaderMgr::CLOUD_POS_DENSITY2);
     draw_real(shader, getCloudScale(), LLShaderMgr::CLOUD_SCALE);
-    draw_real(shader, getCloudShadow(), LLShaderMgr::CLOUD_SHADOW);
+    const F32 cloudShadow = getCloudShadow();
+    draw_real(shader, cloudShadow, LLShaderMgr::CLOUD_SHADOW);
     draw_real(shader, getCloudVariance(), LLShaderMgr::CLOUD_VARIANCE);
     draw_color(shader, getGlow(), LLShaderMgr::GLOW);
-    draw_real(shader, getMaxY(), LLShaderMgr::MAX_Y);
+    const F32 maxY = getMaxY();
+    draw_real(shader, maxY, LLShaderMgr::MAX_Y);
     draw_real(shader, getMoonBrightness(), LLShaderMgr::MOON_BRIGHTNESS);
     draw_real(shader, getSkyMoistureLevel(), LLShaderMgr::MOISTURE_LEVEL);
     draw_real(shader, getSkyDropletRadius(), LLShaderMgr::DROPLET_RADIUS);
     draw_real(shader, getSkyIceLevel(), LLShaderMgr::ICE_LEVEL);
     draw_real(shader, getReflectionProbeAmbiance(), LLShaderMgr::REFLECTION_PROBE_AMBIANCE);
+
+    if (auto* writer = firedodo_world_eep_lighting::SkyWriter::find(this, ptarget))
+    {
+        writer->output.blueDensity = {blueDensity.mV[0], blueDensity.mV[1], blueDensity.mV[2]};
+        writer->output.hazeDensity = hazeDensity;
+        writer->output.cloudShadow = cloudShadow;
+        writer->output.maxY = maxY;
+        writer->wroteBase = true;
+    }
 }
 
 void LLSettingsVOSky::applySpecial(void *ptarget, bool force)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
+    auto* const writer = firedodo_world_eep_lighting::SkyWriter::find(this, ptarget);
     LLVector3 light_direction = LLVector3(LLEnvironment::instance().getClampedLightNorm().mV);
 
     bool irradiance_pass = gCubeSnapshot && !gPipeline.mReflectionMapManager.isRadiancePass();
@@ -814,23 +828,29 @@ void LLSettingsVOSky::applySpecial(void *ptarget, bool force)
         psky->setTonemapMix(tonemap_mix_setting);
     }
 
-    shader->uniform1f(LLShaderMgr::SKY_SUNLIGHT_SCALE, hdr ? sunlight_hdr_scale : sunlight_scale);
-    shader->uniform1f(LLShaderMgr::SKY_AMBIENT_SCALE, ambient_scale);
+    const F32 skySunlightScale = hdr ? sunlight_hdr_scale : sunlight_scale;
+    shader->uniform1f(LLShaderMgr::SKY_SUNLIGHT_SCALE, skySunlightScale);
+    const F32 skyAmbientScale = ambient_scale;
+    shader->uniform1f(LLShaderMgr::SKY_AMBIENT_SCALE, skyAmbientScale);
     shader->uniform1i(LLShaderMgr::CLASSIC_MODE, classic_mode);
 
     LLRender::sClassicMode = classic_mode;
 
+    const auto writeAmbient = [shader, writer](const LLVector3& value) {
+        shader->uniform3fv(LLShaderMgr::AMBIENT, value);
+        if (writer) writer->output.ambient = {value.mV[0], value.mV[1], value.mV[2]};
+    };
     F32 probe_ambiance = getReflectionProbeAmbiance();
 
     if (irradiance_pass)
     { // during an irradiance map update, disable ambient lighting (direct lighting only) and desaturate sky color (avoid tinting the world blue)
-        shader->uniform3fv(LLShaderMgr::AMBIENT, LLVector3::zero.mV);
+        writeAmbient(LLVector3::zero);
     }
     else
     {
         if (psky->getReflectionProbeAmbiance() != 0.f)
         {
-            shader->uniform3fv(LLShaderMgr::AMBIENT, LLVector3(ambient.mV));
+            writeAmbient(LLVector3(ambient.mV));
             shader->uniform1f(LLShaderMgr::SKY_HDR_SCALE, sqrtf(g)*2.0f); // use a modifier here so 1.0 maps to the "most desirable" default and the maximum value doesn't go off the rails
 
             // Low quality setting
@@ -839,7 +859,7 @@ void LLSettingsVOSky::applySpecial(void *ptarget, bool force)
         }
         else if (psky->canAutoAdjust() && should_auto_adjust)
         { // auto-adjust legacy sky to take advantage of probe ambiance
-            shader->uniform3fv(LLShaderMgr::AMBIENT, (ambient * auto_adjust_ambient_scale).mV);
+            writeAmbient(LLVector3((ambient * auto_adjust_ambient_scale).mV));
             shader->uniform1f(LLShaderMgr::SKY_HDR_SCALE, auto_adjust_hdr_scale);
             LLColor3 blue_horizon = getBlueHorizon() * auto_adjust_blue_horizon_scale;
             LLColor3 blue_density = getBlueDensity() * auto_adjust_blue_density_scale;
@@ -847,6 +867,7 @@ void LLSettingsVOSky::applySpecial(void *ptarget, bool force)
 
             shader->uniform3fv(LLShaderMgr::SUNLIGHT_COLOR, sun_light_color.mV);
             shader->uniform3fv(LLShaderMgr::BLUE_DENSITY, blue_density.mV);
+            if (writer) writer->output.blueDensity = {blue_density.mV[0], blue_density.mV[1], blue_density.mV[2]};
             shader->uniform3fv(LLShaderMgr::BLUE_HORIZON, blue_horizon.mV);
 
             probe_ambiance = sAutoAdjustProbeAmbiance;
@@ -854,18 +875,31 @@ void LLSettingsVOSky::applySpecial(void *ptarget, bool force)
         else
         {
             shader->uniform1f(LLShaderMgr::SKY_HDR_SCALE, 1.f);
-            shader->uniform3fv(LLShaderMgr::AMBIENT, LLVector3(ambient.mV));
+            writeAmbient(LLVector3(ambient.mV));
         }
     }
 
     shader->uniform1f(LLShaderMgr::REFLECTION_PROBE_AMBIANCE, probe_ambiance);
 
-    shader->uniform1i(LLShaderMgr::SUN_UP_FACTOR, getIsSunUp() ? 1 : 0);
+    const S32 sunUp = getIsSunUp() ? 1 : 0;
+    shader->uniform1i(LLShaderMgr::SUN_UP_FACTOR, sunUp);
     shader->uniform1f(LLShaderMgr::SUN_MOON_GLOW_FACTOR, getSunMoonGlowFactor());
-    shader->uniform1f(LLShaderMgr::DENSITY_MULTIPLIER, getDensityMultiplier());
+    const F32 densityMultiplier = getDensityMultiplier();
+    shader->uniform1f(LLShaderMgr::DENSITY_MULTIPLIER, densityMultiplier);
     shader->uniform1f(LLShaderMgr::DISTANCE_MULTIPLIER, getDistanceMultiplier());
 
     shader->uniform1f(LLShaderMgr::GAMMA, g);
+
+    if (writer)
+    {
+        writer->output.lightNorm = {light_direction.mV[0], light_direction.mV[1], light_direction.mV[2]};
+        writer->output.classicMode = classic_mode ? 1 : 0;
+        writer->output.sunUp = sunUp;
+        writer->output.densityMultiplier = densityMultiplier;
+        writer->output.skySunlightScale = skySunlightScale;
+        writer->output.skyAmbientScale = skyAmbientScale;
+        writer->wroteSpecial = true;
+    }
 }
 
 LLSettingsSky::parammapping_t LLSettingsVOSky::getParameterMap() const

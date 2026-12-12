@@ -570,6 +570,8 @@ public:
 
 protected:
     void createSpilloverBranch();
+    bool drawsMenuShadow() const { return mDropShadowed && !mTornOff; }
+    bool menuBackgroundTintForDraw(LLColor4& tint) const;
     void cleanupSpilloverBranch();
     // Add the menu item to this menu.
     virtual bool append( LLMenuItemGL* item );
@@ -792,6 +794,8 @@ protected:
 // A menu bar displays menus horizontally.
 //~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+struct LLMenuBarCachedPaint;
+
 class LLMenuBarGL : public LLMenuGL
 {
 public:
@@ -808,6 +812,27 @@ public:
 
     /*virtual*/ void draw();
     /*virtual*/ bool jumpKeysActive();
+
+    // Called at the original bar paint point, after its normal interaction update.
+    bool captureCachedMenuPaint(LLMenuBarCachedPaint& output) const noexcept;
+    bool hasPendingPaintLayout() const { return mNeedsArrange; }
+
+    class ScopedCachedPaintOffer
+    {
+    public:
+        using Offer = bool (*)(void*, const LLMenuBarCachedPaint&) noexcept;
+        ScopedCachedPaintOffer(const LLMenuBarGL* menu, void* context, Offer offer) noexcept;
+        ~ScopedCachedPaintOffer();
+        ScopedCachedPaintOffer(const ScopedCachedPaintOffer&) = delete;
+        ScopedCachedPaintOffer& operator=(const ScopedCachedPaintOffer&) = delete;
+
+    private:
+        friend class LLMenuBarGL;
+        const LLMenuBarGL* mMenu;
+        void* mContext;
+        Offer mOffer;
+        const ScopedCachedPaintOffer* mPrevious;
+    };
 
     // add a vertical separator to this menu
     virtual bool addSeparator();
@@ -828,6 +853,7 @@ private:
     virtual void arrange( void );
 
     void checkMenuTrigger();
+    static thread_local const ScopedCachedPaintOffer* sCachedPaintOffer;
 
     std::list <LLMenuKeyboardBinding*>  mAccelerators;
     bool                        mAltKeyTrigger;
@@ -862,6 +888,11 @@ public:
     virtual const LLRect getMenuRect() const { return getLocalRect(); }
     LLView*const getVisibleMenu() const;
     virtual bool hasVisibleMenu() const {return getVisibleMenu() != NULL;}
+    bool hasActivationFadeForDraw() const { return getActivationFadeItemForDraw() != nullptr; }
+
+private:
+    LLMenuItemGL* getActivationFadeItemForDraw() const;
+public:
 
     static void setActivatedItem(LLMenuItemGL* item);
 

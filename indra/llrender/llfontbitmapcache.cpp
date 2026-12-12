@@ -27,6 +27,7 @@
 #include "linden_common.h"
 
 #include "llgl.h"
+#include "llgltexture.h"
 #include "llfontbitmapcache.h"
 
 LLFontBitmapCache::LLFontBitmapCache()
@@ -119,6 +120,10 @@ bool LLFontBitmapCache::nextOpenPos(S32 width, S32& pos_x, S32& pos_y, EFontGlyp
             // Make corresponding GL image.
             mImageGLVec[bitmap_idx].emplace_back(new LLImageGL(image_raw, false, false));
             LLImageGL* image_gl = getImageGL(bitmap_type, bitmap_num);
+            if (image_gl)
+            {
+                image_gl->setCategory(LLGLTexture::BOOST_UI);
+            }
 
             // Start at beginning of the new image.
             mCurrentOffsetX[bitmap_idx] = 1;

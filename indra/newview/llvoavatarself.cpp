@@ -79,6 +79,7 @@
 #include "llviewernetwork.h"
 // </FS:Ansariel> [Legacy Bake]
 
+#include <algorithm>
 #include <boost/lexical_cast.hpp>
 
 LLPointer<LLVOAvatarSelf> gAgentAvatarp = NULL;
@@ -1345,6 +1346,38 @@ void LLVOAvatarSelf::updateRegion(LLViewerRegion *regionp)
     mRegionCrossingTimer.reset();
     LLViewerObject::updateRegion(regionp);
     setIsCrossingRegion(false); // <FS:Ansariel> FIRE-12004: Attachments getting lost on TP
+    if (regionp)
+    {
+        extern void firedodoMarkSelfRiggedRefreshNeeded(const LLVOAvatar* avatar, U32 frames) noexcept;
+        firedodoMarkSelfRiggedRefreshNeeded(this, 8u);
+        updateLODRiggedAttachments();
+        for (attachment_map_t::iterator iter = mAttachmentPoints.begin();
+             iter != mAttachmentPoints.end();
+             ++iter)
+        {
+            LLViewerJointAttachment* attachment = iter->second;
+            if (!attachment || attachment->getIsHUDAttachment())
+            {
+                continue;
+            }
+            for (LLViewerJointAttachment::attachedobjs_vec_t::iterator att_iter = attachment->mAttachedObjects.begin();
+                 att_iter != attachment->mAttachedObjects.end();
+                 ++att_iter)
+            {
+                LLViewerObject* attached_object = att_iter->get();
+                if (!attached_object || attached_object->isDead() || !attached_object->mDrawable)
+                {
+                    continue;
+                }
+                if (LLSpatialBridge* bridge = attached_object->mDrawable->getSpatialBridge())
+                {
+                    bridge->setState(LLDrawable::MOVE_UNDAMPED);
+                    bridge->updateMove();
+                    bridge->setState(LLDrawable::EARLY_MOVE);
+                }
+            }
+        }
+    }
 }
 
 //--------------------------------------------------------------------
@@ -2069,6 +2102,10 @@ bool LLVOAvatarSelf::isTextureDefined(LLAvatarAppearanceDefines::ETextureIndex t
     {
         const LLWearableType::EType wearable_type = sAvatarDictionary->getTEWearableType(type);
         const U32 wearable_count = gAgentWearables.getWearableCount(wearable_type);
+        if (wearable_count == 0)
+        {
+            return false;
+        }
         if (index >= wearable_count)
         {
             // invalid index passed in. check all textures of a given type
@@ -2486,6 +2523,91 @@ void LLVOAvatarSelf::dumpTotalLocalTextureByteCount()
     LL_INFOS() << "Total Avatar LocTex GL:" << (gl_bytes/1024) << "KB" << LL_ENDL;
 }
 
+namespace
+{
+bool isSystemEyeJointHidden(const LLAvatarJoint* joint)
+{
+    struct JointVisibility : LLAvatarJoint
+    {
+        static bool isHidden(const LLAvatarJoint& joint)
+        {
+            return !(joint.*(&JointVisibility::mVisible));
+        }
+    };
+    return joint && JointVisibility::isHidden(*joint);
+}
+
+bool wearableHidesSystemEyes(const LLVOAvatarSelf& avatar)
+{
+    const U32 layers = gAgentWearables.getWearableCount(LLWearableType::WT_ALPHA);
+    for (U32 index = 0; index < layers; ++index)
+    {
+        // The stock visibility mask treats only this ID as fully invisible.
+        if (avatar.getLocalTextureID(TEX_EYES_ALPHA, index) == IMG_INVISIBLE)
+            return true;
+    }
+    return false;
+}
+
+bool wearableHidesSystemHair(const LLVOAvatarSelf& avatar)
+{
+    const U32 alpha_layers = gAgentWearables.getWearableCount(LLWearableType::WT_ALPHA);
+    for (U32 index = 0; index < alpha_layers; ++index)
+    {
+        if (avatar.getLocalTextureID(TEX_HAIR_ALPHA, index) == IMG_INVISIBLE)
+            return true;
+    }
+    const U32 hair_layers = gAgentWearables.getWearableCount(LLWearableType::WT_HAIR);
+    for (U32 index = 0; index < hair_layers; ++index)
+    {
+        if (avatar.getLocalTextureID(TEX_HAIR, index) == IMG_INVISIBLE)
+            return true;
+    }
+    return false;
+}
+
+bool objectUsesTextureID(const LLViewerObject& object, const LLUUID& target_id)
+{
+    for (U8 face = 0; face < object.getNumTEs(); ++face)
+    {
+        const LLTextureEntry* entry = object.getTE(face);
+        if (!entry)
+            continue;
+        if (entry->getID() == target_id)
+            return true;
+        if (const auto* material = entry->getGLTFRenderMaterial())
+        {
+            const auto& texture_ids = material->mTextureId;
+            if (std::find(texture_ids.begin(), texture_ids.end(), target_id) != texture_ids.end())
+                return true;
+        }
+    }
+    return false;
+}
+
+bool attachmentsUseTextureID(const LLVOAvatar::attachment_map_t& points, const LLUUID& target_id)
+{
+    for (const auto& [point_id, point] : points)
+    {
+        if (!point)
+            continue;
+        for (const auto& object : point->mAttachedObjects)
+        {
+            if (object.isNull())
+                continue;
+            if (objectUsesTextureID(*object, target_id))
+                return true;
+            for (const auto& child : object->getChildren())
+            {
+                if (child.notNull() && objectUsesTextureID(*child, target_id))
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+} // namespace
+
 bool LLVOAvatarSelf::getHasMissingParts() const
 {
     // Let people know why they're clouded without spamming them into oblivion.
@@ -2559,8 +2681,27 @@ bool LLVOAvatarSelf::getHasMissingParts() const
 
             // Check for the case that texture is defined but not sufficiently loaded to display anything.
             const LLViewerTexture* baked_img = getImage( texture_data.mTextureIndex, 0 );
+            if (baked_img && baked_img->getID() == IMG_INVISIBLE)
+                continue;
             if (!baked_img || !baked_img->hasGLTexture())
             {
+                if (i == BAKED_EYES)
+                {
+                    const bool eye_joints_hidden = mMeshLOD.size() > static_cast<std::size_t>(MESH_ID_EYEBALL_RIGHT) &&
+                        isSystemEyeJointHidden(mMeshLOD[MESH_ID_EYEBALL_LEFT]) &&
+                        isSystemEyeJointHidden(mMeshLOD[MESH_ID_EYEBALL_RIGHT]);
+                    if ((eye_joints_hidden || wearableHidesSystemEyes(*this)) &&
+                        !attachmentsUseTextureID(mAttachmentPoints, IMG_USE_BAKED_EYES))
+                        continue;
+                }
+                if (i == BAKED_HAIR)
+                {
+                    const bool hair_joint_hidden = mMeshLOD.size() > static_cast<std::size_t>(MESH_ID_HAIR) &&
+                        isSystemEyeJointHidden(mMeshLOD[MESH_ID_HAIR]);
+                    if ((hair_joint_hidden || wearableHidesSystemHair(*this)) &&
+                        !attachmentsUseTextureID(mAttachmentPoints, IMG_USE_BAKED_HAIR))
+                        continue;
+                }
                 if (do_warn)
                 {
                     LL_INFOS() << "Self is clouded because texture at index " << i
@@ -3046,7 +3187,10 @@ void LLVOAvatarSelf::addLocalTextureStats( ETextureIndex type, LLViewerFetchedTe
                 F32 desired_pixels;
                 desired_pixels = llmin(mPixelArea, (F32)getTexImageArea());
 
-                imagep->setBoostLevel(getAvatarBoostLevel());
+                if (imagep->getID() != IMG_DEFAULT && imagep->getBoostLevel() < LLGLTexture::BOOST_AVATAR_SELF)
+                {
+                    imagep->setBoostLevel(LLGLTexture::BOOST_AVATAR_SELF);
+                }
                 imagep->resetTextureStats();
                 imagep->setMaxVirtualSizeResetInterval(MAX_TEXTURE_VIRTUAL_SIZE_RESET_INTERVAL);
                 imagep->addTextureStats( desired_pixels / texel_area_ratio );

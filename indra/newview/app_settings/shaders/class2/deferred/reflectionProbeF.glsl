@@ -28,6 +28,7 @@
 uniform float reflection_probe_ambiance;
 
 uniform samplerCube environmentMap;
+uniform sampler2D   sceneMap;
 
 uniform mat3 env_mat;
 

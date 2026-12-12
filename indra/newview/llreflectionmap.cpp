@@ -27,11 +27,15 @@
 #include "llviewerprecompiledheaders.h"
 
 #include "llreflectionmap.h"
+#include "firedodo_render_bridge.h"
+#include "firedodo_scene_performance.h"
 #include "pipeline.h"
 #include "llviewerwindow.h"
 #include "llviewerregion.h"
 #include "llworld.h"
 #include "llshadermgr.h"
+
+#include <algorithm>
 
 extern F32SecondsImplicit gFrameTimeSeconds;
 
@@ -48,6 +52,31 @@ LLReflectionMap::~LLReflectionMap()
         gPipeline.mReflectionMapManager.recycleQuery(mOcclusionQuery);
         mOcclusionQuery = 0;
     }
+}
+
+firedodo_native::ProbeSourceIdentity LLReflectionMap::firedodoSourceIdentity(U64 manager_epoch)
+{
+    firedodo_native::ProbeSourceProperties properties;
+    std::copy_n(mOrigin.getF32ptr(),3,properties.origin.begin());
+    properties.radius=mRadius; properties.nearClip=getNearClip(); properties.ambiance=getAmbiance();
+    properties.spatialGroup=reinterpret_cast<std::uintptr_t>(mGroup);
+    properties.priority=mPriority; properties.dynamic=getIsDynamic();
+    properties.manual=mViewerObject.notNull();
+    if(mViewerObject)
+    {
+        properties.objectDead=mViewerObject->isDead();
+        std::copy_n(mViewerObject->getID().mData,properties.objectId.size(),properties.objectId.begin());
+        std::copy_n(mViewerObject->getScale().mV,3,properties.scale.begin());
+        properties.box=mViewerObject->getVolumeConst() && mViewerObject->getReflectionProbeIsBox();
+        properties.drawable=mViewerObject->mDrawable.notNull();
+        if(properties.drawable)
+            std::copy_n(reinterpret_cast<const F32*>(mViewerObject->mDrawable->getWorldMatrix().mMatrix),
+                properties.worldTransform.size(),properties.worldTransform.begin());
+    }
+    auto identity=mFiredodoSourceIdentity.observe(manager_epoch,properties);
+    // A missed assignment hook fails closed rather than guessing the new slot.
+    if(mCubeArray.isNull() || identity.cubeIndex!=mCubeIndex) return {};
+    return identity;
 }
 
 void LLReflectionMap::update(U32 resolution, U32 face, bool force_dynamic, F32 near_clip, bool useClipPlane, LLPlane clipPlane)
@@ -69,7 +98,8 @@ void LLReflectionMap::update(U32 resolution, U32 face, bool force_dynamic, F32 n
     }
 
     F32 clip = (near_clip > 0) ? near_clip : getNearClip();
-    bool dynamic = force_dynamic || getIsDynamic();
+    bool dynamic = !FiredodoRenderBridge::getInstance().isD3D12SwapChainActive()
+        && (force_dynamic || getIsDynamic());
 
     gViewerWindow->cubeSnapshot(LLVector3(mOrigin), mCubeArray, mCubeIndex, face, clip, dynamic, useClipPlane, clipPlane);
 }
@@ -343,11 +373,15 @@ bool LLReflectionMap::isRelevant() const
 }
 
 
-void LLReflectionMap::doOcclusion(const LLVector4a& eye)
+void LLReflectionMap::doOcclusion(const LLVector4a& eye, bool hero)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
+    auto& perf = firedodo_perf::state();
+    auto& metrics = perf.probeOcclusion[hero ? 1 : 0];
+    if (perf.enabled) ++metrics.visited;
     if (LLGLSLShader::sProfileEnabled)
     {
+        if (perf.enabled) ++metrics.profileSkipped;
         return;
     }
 
@@ -364,6 +398,7 @@ void LLReflectionMap::doOcclusion(const LLVector4a& eye)
 
     if (o.getLength3().getF32() < dist)
     { // eye is inside radius, don't attempt to occlude
+        if (perf.enabled) ++metrics.inside;
         mOccluded = false;
         return;
     }
@@ -383,6 +418,7 @@ void LLReflectionMap::doOcclusion(const LLVector4a& eye)
 
         if (result > 0)
         {
+            if (perf.enabled) ++metrics.ready;
             do_query = true;
             glGetQueryObjectuiv(mOcclusionQuery, GL_QUERY_RESULT, &result);
             mOccluded = result == 0;
@@ -390,12 +426,14 @@ void LLReflectionMap::doOcclusion(const LLVector4a& eye)
         }
         else
         {
+            if (perf.enabled) ++metrics.pending;
             mOcclusionPendingFrames++;
         }
     }
 
     if (do_query)
     {
+        if (perf.enabled) ++metrics.issued;
         LL_PROFILE_ZONE_NAMED_CATEGORY_PIPELINE("rmdo - push query");
         glBeginQuery(GL_ANY_SAMPLES_PASSED, mOcclusionQuery);
 

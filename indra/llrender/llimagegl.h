@@ -74,6 +74,10 @@ public:
     // These 2 functions replace glGenTextures() and glDeleteTextures()
     static void generateTextures(S32 numTextures, U32 *textures);
     static void deleteTextures(S32 numTextures, const U32 *textures);
+    static void notifyTextureMutated(U32 texName) noexcept;
+    static bool consumeMutatedTextures(std::vector<U32>& out) noexcept;
+    static void setMutationTrackingActive(bool active) noexcept;
+    static bool isMutationTrackingActive() noexcept;
 
     // Size calculation
     static S32 dataFormatBits(S32 dataformat);
@@ -139,6 +143,10 @@ public:
     // wait for gl commands to finish on current thread and push
     // a lambda to main thread to swap mNewTexName and mTexName
     void syncToMainThread(LLGLuint new_tex_name);
+    // Fetched-texture jobs reserve/finalize on main; worker completion publishes
+    // these fields through the job's release/acquire flag. No dropped reply owns a ref.
+    bool beginThreadedTextureUpdate();
+    void finishThreadedTextureUpdate();
 
     // Read back a raw image for this discard level, if it exists
     bool readBackRaw(S32 discard_level, LLImageRaw* imageraw, bool compressed_ok) const;
@@ -167,6 +175,9 @@ public:
     bool getHasExplicitFormat() const { return mHasExplicitFormat; }
     LLGLenum getPrimaryFormat() const { return mFormatPrimary; }
     LLGLenum getFormatType() const { return mFormatType; }
+
+    // The native media writer may reuse this alias without rebuilding image metadata.
+    bool hasReusableOpaqueBgra8Backing() const noexcept;
 
     bool getHasGLTexture() const { return mTexName != 0; }
     LLGLuint getTexName() const { return mTexName; }
@@ -275,6 +286,9 @@ protected:
     LLGLenum mFormatPrimary;  // = GL format (pixel data format)
     LLGLenum mFormatType;
     bool     mFormatSwapBytes;// if true, use glPixelStorei(GL_UNPACK_SWAP_BYTES, 1)
+    bool mThreadedTextureUpdate = false;
+    LLGLuint mThreadedTextureName = 0;
+    void* mThreadedTextureFence = nullptr;
 
     bool mExternalTexture;
 

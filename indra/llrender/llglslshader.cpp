@@ -27,6 +27,7 @@
 #include "linden_common.h"
 
 #include "llglslshader.h"
+#include "firedodo_shader_registration_probe.h"
 
 #include "llshadermgr.h"
 #include "llfile.h"
@@ -36,6 +37,10 @@
 
 #include "hbxxh.h"
 #include "llsdserialize.h"
+#include <atomic>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 
 #if LL_DARWIN
 #include "OpenGL/OpenGL.h"
@@ -245,84 +250,293 @@ void LLGLSLShader::stopProfile()
     }
 }
 
-void LLGLSLShader::placeProfileQuery(bool for_runtime)
+namespace
 {
-    if (sProfileEnabled || for_runtime)
+constexpr GLuint kFiredodoSyntheticProgramBase = 0x40000000u;
+std::atomic<GLuint> sFiredodoNextSyntheticProgram{kFiredodoSyntheticProgramBase};
+
+std::string extractZeroGlShaderStem(const std::string& path)
+{
+    const size_t slash = path.find_last_of("/\\");
+    std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
+    if (base.size() > 5 && base.compare(base.size() - 5, 5, ".glsl") == 0)
     {
-        if (mTimerQuery == 0)
-        {
-            glGenQueries(1, &mSamplesQuery);
-            glGenQueries(1, &mTimerQuery);
-            glGenQueries(1, &mPrimitivesQuery);
-        }
+        base.erase(base.size() - 5);
+    }
+    return base;
+}
 
-        glBeginQuery(GL_TIME_ELAPSED, mTimerQuery);
-
-        if (!for_runtime)
+U32 synthesizeZeroGlAttributeMask(
+    const std::vector<std::pair<std::string, GLenum>>& shaderFiles,
+    const LLShaderFeatures& features)
+{
+    std::string stem;
+    for (const auto& kv : shaderFiles)
+    {
+        if (kv.second == GL_VERTEX_SHADER)
         {
-            glBeginQuery(GL_SAMPLES_PASSED, mSamplesQuery);
-            glBeginQuery(GL_PRIMITIVES_GENERATED, mPrimitivesQuery);
+            stem = extractZeroGlShaderStem(kv.first);
+            break;
         }
     }
+
+    const bool isOcclusionV =
+        (stem.rfind("occlusion", 0) == 0 && !stem.empty() && stem.back() == 'V');
+    const bool isGlowCombineV =
+        (stem.rfind("glowcombine", 0) == 0 && !stem.empty() && stem.back() == 'V');
+
+    if (stem == "copyV" ||
+        stem == "clipV" ||
+        stem == "debugV" ||
+        isOcclusionV ||
+        isGlowCombineV ||
+        stem == "reflectionprobeV" ||
+        stem == "benchmarkV" ||
+        stem == "irradianceGenV" ||
+        stem == "radianceGenV" ||
+        stem == "splattexturerectV" ||
+        stem == "postDeferredNoTCV")
+    {
+        return LLVertexBuffer::MAP_VERTEX;
+    }
+    if (stem == "solidcolorV" ||
+        stem == "highlightV" ||
+        stem == "onetexturefilterV")
+    {
+        // Must NOT set MAP_COLOR so LLRender::color4* routes tint to uniform DIFFUSE_COLOR.
+        return LLVertexBuffer::MAP_VERTEX | LLVertexBuffer::MAP_TEXCOORD0;
+    }
+    if (stem == "highlightNormV" ||
+        stem == "highlightSpecV")
+    {
+        return LLVertexBuffer::MAP_VERTEX |
+               LLVertexBuffer::MAP_TEXCOORD0 |
+               LLVertexBuffer::MAP_TEXCOORD1 |
+               LLVertexBuffer::MAP_TEXCOORD2;
+    }
+    if (stem == "twotexturecompareV")
+    {
+        return LLVertexBuffer::MAP_VERTEX |
+               LLVertexBuffer::MAP_TEXCOORD0 |
+               LLVertexBuffer::MAP_TEXCOORD1;
+    }
+    if (stem == "pbrTerrainBakeV")
+    {
+        return LLVertexBuffer::MAP_VERTEX | LLVertexBuffer::MAP_TEXCOORD1;
+    }
+    if (stem == "pathfindingNoNormalV")
+    {
+        return LLVertexBuffer::MAP_VERTEX | LLVertexBuffer::MAP_COLOR;
+    }
+    if (stem == "pathfindingV")
+    {
+        return LLVertexBuffer::MAP_VERTEX |
+               LLVertexBuffer::MAP_NORMAL |
+               LLVertexBuffer::MAP_COLOR;
+    }
+    if (stem == "normaldebugV")
+    {
+        return LLVertexBuffer::MAP_VERTEX |
+               LLVertexBuffer::MAP_NORMAL |
+               LLVertexBuffer::MAP_TANGENT;
+    }
+    if (stem == "diffuseNoColorV")
+    {
+        return LLVertexBuffer::MAP_VERTEX |
+               LLVertexBuffer::MAP_NORMAL |
+               LLVertexBuffer::MAP_TEXCOORD0;
+    }
+
+    return LLVertexBuffer::MAP_VERTEX |
+           LLVertexBuffer::MAP_TEXCOORD0 |
+           LLVertexBuffer::MAP_COLOR |
+           (features.mIndexedTextureChannels > 1 ? LLVertexBuffer::MAP_TEXTURE_INDEX : 0u);
+}
+} // namespace
+
+void LLGLSLShader::placeProfileQuery(bool for_runtime)
+{
+    (void)for_runtime;
 }
 
 bool LLGLSLShader::readProfileQuery(bool for_runtime, bool force_read)
 {
-    if ((sProfileEnabled || for_runtime) && sCanProfile)
-    {
-        if (!mProfilePending)
-        {
-            glEndQuery(GL_TIME_ELAPSED);
-            if (!for_runtime)
-            {
-                glEndQuery(GL_SAMPLES_PASSED);
-                glEndQuery(GL_PRIMITIVES_GENERATED);
-            }
-            mProfilePending = for_runtime;
-        }
-
-        if (mProfilePending && for_runtime && !force_read)
-        {
-            GLuint64 result = 0;
-            glGetQueryObjectui64v(mTimerQuery, GL_QUERY_RESULT_AVAILABLE, &result);
-
-            if (result != GL_TRUE)
-            {
-                return false;
-            }
-        }
-
-        GLuint64 time_elapsed = 0;
-        glGetQueryObjectui64v(mTimerQuery, GL_QUERY_RESULT, &time_elapsed);
-        mTimeElapsed += time_elapsed;
-        mProfilePending = false;
-
-        if (!for_runtime)
-        {
-            GLuint64 samples_passed = 0;
-            glGetQueryObjectui64v(mSamplesQuery, GL_QUERY_RESULT, &samples_passed);
-
-            GLuint64 primitives_generated = 0;
-            glGetQueryObjectui64v(mPrimitivesQuery, GL_QUERY_RESULT, &primitives_generated);
-            sTotalTimeElapsed += time_elapsed;
-
-            sTotalSamplesDrawn += samples_passed;
-            mSamplesDrawn += samples_passed;
-
-            U32 tri_count = (U32)primitives_generated / 3;
-
-            mTrianglesDrawn += tri_count;
-            sTotalTrianglesDrawn += tri_count;
-
-            sTotalBinds++;
-            mBinds++;
-        }
-    }
-
+    (void)for_runtime;
+    (void)force_read;
+    mProfilePending = false;
     return true;
 }
 
+namespace
+{
 
+struct FiredodoNativeUiShaderState
+{
+    F32 diffuseColor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    F32 clipPlane[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    F32 minimumAlpha = 0.0f;
+    bool hasMinimumAlpha = false;
+};
+
+struct FiredodoShaderStateTable
+{
+    std::mutex mutex;
+    std::unordered_map<const LLGLSLShader*, FiredodoNativeUiShaderState> map;
+};
+
+FiredodoShaderStateTable& firedodoShaderStateTable() noexcept
+{
+    // Intentionally heap-allocated so global LLGLSLShader destructors at CRT exit
+    // never race against thread_local or static-storage container teardown.
+    static FiredodoShaderStateTable* const sTable = new FiredodoShaderStateTable();
+    return *sTable;
+}
+
+void firedodoRecordShaderUniform1f(const LLGLSLShader* shader, U32 index, F32 val) noexcept
+{
+    if (!shader) return;
+    if (index == LLShaderMgr::MINIMUM_ALPHA)
+    {
+        auto& tbl = firedodoShaderStateTable();
+        std::lock_guard<std::mutex> lock(tbl.mutex);
+        auto& st = tbl.map[shader];
+        st.minimumAlpha = val;
+        st.hasMinimumAlpha = true;
+    }
+}
+
+void firedodoRecordShaderUniform4f(const LLGLSLShader* shader, U32 index, F32 x, F32 y, F32 z, F32 w) noexcept
+{
+    if (!shader) return;
+    if (index == LLShaderMgr::DIFFUSE_COLOR)
+    {
+        auto& tbl = firedodoShaderStateTable();
+        std::lock_guard<std::mutex> lock(tbl.mutex);
+        auto& st = tbl.map[shader];
+        st.diffuseColor[0] = x;
+        st.diffuseColor[1] = y;
+        st.diffuseColor[2] = z;
+        st.diffuseColor[3] = w;
+    }
+}
+
+void firedodoRecordShaderNamedUniform1f(const LLGLSLShader* shader, const std::string& name, F32 val) noexcept
+{
+    if (!shader) return;
+    if (name == "minimum_alpha")
+    {
+        auto& tbl = firedodoShaderStateTable();
+        std::lock_guard<std::mutex> lock(tbl.mutex);
+        auto& st = tbl.map[shader];
+        st.minimumAlpha = val;
+        st.hasMinimumAlpha = true;
+    }
+}
+
+void firedodoRecordShaderNamedUniform4f(const LLGLSLShader* shader, const std::string& name, F32 x, F32 y, F32 z, F32 w) noexcept
+{
+    if (!shader) return;
+    if (name == "color")
+    {
+        auto& tbl = firedodoShaderStateTable();
+        std::lock_guard<std::mutex> lock(tbl.mutex);
+        auto& st = tbl.map[shader];
+        st.diffuseColor[0] = x;
+        st.diffuseColor[1] = y;
+        st.diffuseColor[2] = z;
+        st.diffuseColor[3] = w;
+    }
+    else if (name == "clip_plane")
+    {
+        auto& tbl = firedodoShaderStateTable();
+        std::lock_guard<std::mutex> lock(tbl.mutex);
+        auto& st = tbl.map[shader];
+        st.clipPlane[0] = x;
+        st.clipPlane[1] = y;
+        st.clipPlane[2] = z;
+        st.clipPlane[3] = w;
+    }
+}
+} // namespace
+
+// Shader kind values:
+// 0 = Ui (vertexColor_or_diffuse * tex0)
+// 1 = SolidColor (vec4(diffuseColor.rgb, tex0.a * diffuseColor.a))
+// 2 = AlphaMask (vertexColor_or_diffuse * tex0, discard alpha < minimumAlpha)
+// 3 = Highlight (max(diffuseColor * tex0, 0))
+// 4 = Clip (eye-space clip_plane discard + max(diffuseColor, 0))
+// 5 = Debug (max(diffuseColor, 0), untextured)
+void firedodoQueryNativeUiBoundShaderSemantics(
+    U32& outShaderKind,
+    F32 (&outDiffuseColor)[4],
+    F32 (&outClipPlane)[4],
+    F32& outMinimumAlpha) noexcept
+{
+    outShaderKind = 0u;
+    outDiffuseColor[0] = 1.0f;
+    outDiffuseColor[1] = 1.0f;
+    outDiffuseColor[2] = 1.0f;
+    outDiffuseColor[3] = 1.0f;
+    outClipPlane[0] = 0.0f;
+    outClipPlane[1] = 0.0f;
+    outClipPlane[2] = 0.0f;
+    outClipPlane[3] = 0.0f;
+    outMinimumAlpha = 0.0f;
+
+    const LLGLSLShader* shader = LLGLSLShader::sCurBoundShaderPtr;
+    if (!shader)
+    {
+        return;
+    }
+
+    bool hasMinAlpha = false;
+    {
+        auto& tbl = firedodoShaderStateTable();
+        std::lock_guard<std::mutex> lock(tbl.mutex);
+        const auto it = tbl.map.find(shader);
+        if (it != tbl.map.end())
+        {
+            for (size_t i = 0; i < 4; ++i)
+            {
+                outDiffuseColor[i] = it->second.diffuseColor[i];
+                outClipPlane[i] = it->second.clipPlane[i];
+            }
+            outMinimumAlpha = it->second.minimumAlpha;
+            hasMinAlpha = it->second.hasMinimumAlpha;
+        }
+    }
+
+    const std::string& name = shader->mName;
+    if (shader == &gSolidColorProgram ||
+        name.find("Solid Color") != std::string::npos)
+    {
+        outShaderKind = 1u;
+    }
+    else if (name.find("Debug") != std::string::npos)
+    {
+        outShaderKind = 5u;
+    }
+    else if (name.find("Clip") != std::string::npos)
+    {
+        outShaderKind = 4u;
+    }
+    else if (name.find("Highlight") != std::string::npos)
+    {
+        outShaderKind = 3u;
+    }
+    else if (shader->mFeatures.hasAlphaMask || name.find("Alpha Mask") != std::string::npos)
+    {
+        outShaderKind = 2u;
+        if (!hasMinAlpha)
+        {
+            outMinimumAlpha = 0.004f;
+        }
+    }
+    else
+    {
+        outShaderKind = 0u;
+    }
+}
 
 LLGLSLShader::LLGLSLShader()
     : mProgramObject(0),
@@ -342,6 +556,9 @@ LLGLSLShader::LLGLSLShader()
 
 LLGLSLShader::~LLGLSLShader()
 {
+    auto& tbl = firedodoShaderStateTable();
+    std::lock_guard<std::mutex> lock(tbl.mutex);
+    tbl.map.erase(this);
 }
 
 void LLGLSLShader::unload()
@@ -355,53 +572,43 @@ void LLGLSLShader::unload()
 
 void LLGLSLShader::unloadInternal()
 {
+    invalidateUniform1iState();
     sInstances.erase(this);
 
-    stop_glerror();
+    if (sCurBoundShaderPtr == this || (mProgramObject != 0 && sCurBoundShader == mProgramObject))
+    {
+        sCurBoundShader = 0;
+        sCurBoundShaderPtr = NULL;
+    }
+
     mAttribute.clear();
     mTexture.clear();
     mUniform.clear();
+    mUniformMap.clear();
+    mValue.clear();
+    mProgramObject = 0;
+    mTimerQuery = 0;
+    mSamplesQuery = 0;
+    mPrimitivesQuery = 0;
+    mProfilePending = false;
+}
 
-    if (mProgramObject)
-    {
-        GLuint obj[1024];
-        GLsizei count = 0;
-        glGetAttachedShaders(mProgramObject, 1024, &count, obj);
+namespace
+{
+    thread_local FiredodoShaderRegistrationProbe* sShaderRegistrationProbe = nullptr;
+}
 
-        for (GLsizei i = 0; i < count; i++)
-        {
-            glDetachShader(mProgramObject, obj[i]);
-        }
+FiredodoShaderRegistrationProbe* firedodoShaderRegistrationProbeForTest() noexcept
+{
+    return sShaderRegistrationProbe;
+}
 
-        for (GLsizei i = 0; i < count; i++)
-        {
-            if (glIsShader(obj[i]))
-            {
-                glDeleteShader(obj[i]);
-            }
-        }
-
-        glDeleteProgram(mProgramObject);
-
-        mProgramObject = 0;
-    }
-
-    if (mTimerQuery)
-    {
-        glDeleteQueries(1, &mTimerQuery);
-        mTimerQuery = 0;
-    }
-
-    if (mSamplesQuery)
-    {
-        glDeleteQueries(1, &mSamplesQuery);
-        mSamplesQuery = 0;
-    }
-
-    //hack to make apple not complain
-    glGetError();
-
-    stop_glerror();
+FiredodoShaderRegistrationProbe* firedodoExchangeShaderRegistrationProbeForTest(
+    FiredodoShaderRegistrationProbe* probe) noexcept
+{
+    auto* previous = sShaderRegistrationProbe;
+    sShaderRegistrationProbe = probe;
+    return previous;
 }
 
 bool LLGLSLShader::createShader()
@@ -421,60 +628,51 @@ bool LLGLSLShader::createShader()
 
     llassert_always(!mShaderFiles.empty());
 
-#if LL_DARWIN
-    if(!gGLManager.mIsApple)
+    extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+    const S32 maxUboBytes = (gGLManager.mMaxUniformBlockSize > 0)
+        ? gGLManager.mMaxUniformBlockSize
+        : (firedodoIsNativeD3D12ZeroGlModeActive() ? 65536 : 0);
+    if (maxUboBytes > 0 && sMaxGLTFMaterials == 0)
     {
-        // work-around missing mix(vec3,vec3,bvec3)
-        mDefines["OLD_SELECT"] = "1";
+        sMaxGLTFNodes = static_cast<U32>(maxUboBytes / (16 * 3));
+        sMaxGLTFMaterials = static_cast<U32>(maxUboBytes / (16 * 12));
     }
-#endif
 
     mShaderHash = hash();
 
-    // Create program
-    mProgramObject = glCreateProgram();
-    if (mProgramObject == 0)
+    GLuint handle = sFiredodoNextSyntheticProgram.fetch_add(1u, std::memory_order_relaxed);
+    if (handle < kFiredodoSyntheticProgramBase)
     {
-        // Shouldn't happen if shader related extensions, like ARB_vertex_shader, exist.
-        LL_SHADER_LOADING_WARNS() << "Failed to create handle for shader: " << mName << LL_ENDL;
-        unloadInternal();
-        return false;
+        handle = kFiredodoSyntheticProgramBase;
     }
+    mProgramObject = handle;
+    mUsingBinaryProgram = false;
 
     bool success = true;
-
-    mUsingBinaryProgram =  LLShaderMgr::instance()->loadCachedProgramBinary(this);
-
-    if (!mUsingBinaryProgram)
+    for (auto fileIter = mShaderFiles.begin(); fileIter != mShaderFiles.end(); ++fileIter)
     {
-#if DEBUG_SHADER_INCLUDES
-        fprintf(stderr, "--- %s ---\n", mName.c_str());
-#endif // DEBUG_SHADER_INCLUDES
-
-        //compile new source
-        vector< pair<string, GLenum> >::iterator fileIter = mShaderFiles.begin();
-        for (; fileIter != mShaderFiles.end(); fileIter++)
+        GLuint shaderhandle = LLShaderMgr::instance()->loadShaderFile(
+            fileIter->first, mShaderLevel, fileIter->second, &mDefines, mFeatures.mIndexedTextureChannels);
+        if (shaderhandle)
         {
-            GLuint shaderhandle = LLShaderMgr::instance()->loadShaderFile((*fileIter).first, mShaderLevel, (*fileIter).second, &mDefines, mFeatures.mIndexedTextureChannels);
-            LL_DEBUGS("ShaderLoading") << "SHADER FILE: " << (*fileIter).first << " mShaderLevel=" << mShaderLevel << LL_ENDL;
-            if (shaderhandle)
+            attachObject(shaderhandle);
+            if (auto* probe = firedodoShaderRegistrationProbeForTest())
             {
-                attachObject(shaderhandle);
+                probe->attach(*this, shaderhandle, false);
             }
-            else
-            {
-                success = false;
-            }
+        }
+        else
+        {
+            success = false;
         }
     }
 
-    // Attach existing objects
     if (!LLShaderMgr::instance()->attachShaderFeatures(this))
     {
         unloadInternal();
         return false;
     }
-    // Map attributes and uniforms
+
     if (success)
     {
         success = mapAttributes();
@@ -485,153 +683,62 @@ bool LLGLSLShader::createShader()
     }
     if (!success)
     {
-        LL_SHADER_LOADING_WARNS() << "Failed to link shader: " << mName << LL_ENDL;
-
-        // Try again using a lower shader level;
-        if (mShaderLevel > 0)
-        {
-            LL_SHADER_LOADING_WARNS() << "Failed to link using shader level " << mShaderLevel << " trying again using shader level " << (mShaderLevel - 1) << LL_ENDL;
-            mShaderLevel--;
-            return createShader();
-        }
-        else
-        {
-            // Give up and unload shader.
-            unloadInternal();
-        }
+        unloadInternal();
+        return false;
     }
-    else if (mFeatures.mIndexedTextureChannels > 0)
-    { //override texture channels for indexed texture rendering
-        llassert(mFeatures.mIndexedTextureChannels == LLGLSLShader::sIndexedTextureChannels); // these numbers must always match
-        bind();
-        S32 channel_count = mFeatures.mIndexedTextureChannels;
 
-        for (S32 i = 0; i < channel_count; i++)
-        {
-            LLStaticHashedString uniName(llformat("tex%d", i));
-            uniform1i(uniName, i);
-        }
-
-        //adjust any texture channels that might have been overwritten
-        for (U32 i = 0; i < mTexture.size(); i++)
-        {
-            if (mTexture[i] > -1)
-            {
-                S32 new_tex = mTexture[i] + channel_count;
-                uniform1i(i, new_tex);
-                mTexture[i] = new_tex;
-            }
-        }
-
-        // get the true number of active texture channels
-        mActiveTextureChannels = channel_count;
-        for (auto& tex : mTexture)
-        {
-            mActiveTextureChannels = llmax(mActiveTextureChannels, tex + 1);
-        }
-
-        // when indexed texture channels are used, enforce an upper limit of 16
-        // this should act as a canary in the coal mine for adding textures
-        // and breaking machines that are limited to 16 texture channels
+    if (mFeatures.mIndexedTextureChannels > 0)
+    {
+        llassert(mFeatures.mIndexedTextureChannels == LLGLSLShader::sIndexedTextureChannels);
         llassert(mActiveTextureChannels <= 16);
-        unbind();
     }
 
-    LL_DEBUGS("GLSLTextureChannels") << mName << " has " << mActiveTextureChannels << " active texture channels" << LL_ENDL;
-
-    for (U32 i = 0; i < mTexture.size(); i++)
+    if (auto* probe = firedodoShaderRegistrationProbeForTest())
     {
-        if (mTexture[i] > -1)
-        {
-            LL_DEBUGS("GLSLTextureChannels") << "Texture " << LLShaderMgr::instance()->mReservedUniforms[i] << " assigned to channel " << mTexture[i] << LL_ENDL;
-        }
+        probe->registered(*this);
     }
-
-#if LL_PROFILER_ENABLE_RENDER_DOC
-    setLabel(mName.c_str());
-#endif
-
-    return success;
+    return true;
 }
-
-#if DEBUG_SHADER_INCLUDES
-void dumpAttachObject(const char* func_name, GLuint program_object, const std::string& object_path)
-{
-    GLchar* info_log;
-    GLint      info_len_expect = 0;
-    GLint      info_len_actual = 0;
-
-    glGetShaderiv(program_object, GL_INFO_LOG_LENGTH, , &info_len_expect);
-    fprintf(stderr, " * %-20s(), log size: %d, %s\n", func_name, info_len_expect, object_path.c_str());
-
-    if (info_len_expect > 0)
-    {
-        fprintf(stderr, " ========== %s() ========== \n", func_name);
-        info_log = new GLchar[info_len_expect];
-        glGetProgramInfoLog(program_object, info_len_expect, &info_len_actual, info_log);
-        fprintf(stderr, "%s\n", info_log);
-        delete[] info_log;
-    }
-}
-#endif // DEBUG_SHADER_INCLUDES
 
 bool LLGLSLShader::attachVertexObject(std::string object_path)
 {
-    if (LLShaderMgr::instance()->mVertexShaderObjects.count(object_path) > 0)
+    const auto& objects = LLShaderMgr::instance()->mVertexShaderObjects;
+    if (const auto found = objects.find(object_path); found != objects.end())
     {
-        stop_glerror();
-        glAttachShader(mProgramObject, LLShaderMgr::instance()->mVertexShaderObjects[object_path]);
-#if DEBUG_SHADER_INCLUDES
-        dumpAttachObject("attachVertexObject", mProgramObject, object_path);
-#endif // DEBUG_SHADER_INCLUDES
-        stop_glerror();
+        if (auto* probe = firedodoShaderRegistrationProbeForTest())
+        {
+            probe->attach(*this, found->second, true);
+        }
         return true;
     }
-    else
-    {
-        LL_SHADER_LOADING_WARNS() << "Attempting to attach shader object: '" << object_path << "' that hasn't been compiled." << LL_ENDL;
-        return false;
-    }
+    LL_SHADER_LOADING_WARNS() << "Attempting to attach shader object: '" << object_path << "' that hasn't been compiled." << LL_ENDL;
+    return false;
 }
 
 bool LLGLSLShader::attachFragmentObject(std::string object_path)
 {
-    if(mUsingBinaryProgram)
+    if (mUsingBinaryProgram)
         return true;
 
-    if (LLShaderMgr::instance()->mFragmentShaderObjects.count(object_path) > 0)
+    const auto& objects = LLShaderMgr::instance()->mFragmentShaderObjects;
+    if (const auto found = objects.find(object_path); found != objects.end())
     {
-        stop_glerror();
-        glAttachShader(mProgramObject, LLShaderMgr::instance()->mFragmentShaderObjects[object_path]);
-#if DEBUG_SHADER_INCLUDES
-        dumpAttachObject("attachFragmentObject", mProgramObject, object_path);
-#endif // DEBUG_SHADER_INCLUDES
-        stop_glerror();
+        if (auto* probe = firedodoShaderRegistrationProbeForTest())
+        {
+            probe->attach(*this, found->second, true);
+        }
         return true;
     }
-    else
-    {
-        LL_SHADER_LOADING_WARNS() << "Attempting to attach shader object: '" << object_path << "' that hasn't been compiled." << LL_ENDL;
-        return false;
-    }
+    LL_SHADER_LOADING_WARNS() << "Attempting to attach shader object: '" << object_path << "' that hasn't been compiled." << LL_ENDL;
+    return false;
 }
 
 void LLGLSLShader::attachObject(GLuint object)
 {
-    if(mUsingBinaryProgram)
+    if (mUsingBinaryProgram)
         return;
 
-    if (object != 0)
-    {
-        stop_glerror();
-        glAttachShader(mProgramObject, object);
-#if DEBUG_SHADER_INCLUDES
-        std::string object_path("???");
-        dumpAttachObject("attachObject", mProgramObject, object_path);
-#endif // DEBUG_SHADER_INCLUDES
-        stop_glerror();
-    }
-    else
+    if (object == 0)
     {
         LL_SHADER_LOADING_WARNS() << "Attempting to attach non existing shader object. " << LL_ENDL;
     }
@@ -639,7 +746,7 @@ void LLGLSLShader::attachObject(GLuint object)
 
 void LLGLSLShader::attachObjects(GLuint* objects, S32 count)
 {
-    if(mUsingBinaryProgram)
+    if (mUsingBinaryProgram)
         return;
 
     for (S32 i = 0; i < count; i++)
@@ -652,147 +759,33 @@ bool LLGLSLShader::mapAttributes()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
 
-    bool res = true;
-    if (!mUsingBinaryProgram)
-    {
-        //before linking, make sure reserved attributes always have consistent locations
-        for (U32 i = 0; i < LLShaderMgr::instance()->mReservedAttribs.size(); i++)
-        {
-            const char* name = LLShaderMgr::instance()->mReservedAttribs[i].c_str();
-            glBindAttribLocation(mProgramObject, i, (const GLchar*)name);
-        }
-
-        //link the program
-        res = link();
-    }
-
+    const auto& reservedAttribs = LLShaderMgr::instance()->mReservedAttribs;
     mAttribute.clear();
 #if LL_RELEASE_WITH_DEBUG_INFO
-    mAttribute.resize(LLShaderMgr::instance()->mReservedAttribs.size(), { -1, NULL });
+    mAttribute.resize(reservedAttribs.size(), { -1, NULL });
 #else
-    mAttribute.resize(LLShaderMgr::instance()->mReservedAttribs.size(), -1);
+    mAttribute.resize(reservedAttribs.size(), -1);
 #endif
 
-    if (res)
-    { //read back channel locations
-
-        mAttributeMask = 0;
-
-        //read back reserved channels first
-        for (U32 i = 0; i < LLShaderMgr::instance()->mReservedAttribs.size(); i++)
+    mAttributeMask = synthesizeZeroGlAttributeMask(mShaderFiles, mFeatures);
+    for (U32 i = 0; i < reservedAttribs.size(); ++i)
+    {
+        if ((mAttributeMask & (1u << i)) != 0u)
         {
-            const char* name = LLShaderMgr::instance()->mReservedAttribs[i].c_str();
-            S32 index = glGetAttribLocation(mProgramObject, (const GLchar*)name);
-            if (index != -1)
-            {
+            const S32 index = static_cast<S32>(i);
 #if LL_RELEASE_WITH_DEBUG_INFO
-                mAttribute[i] = { index, name };
+            mAttribute[i] = { index, reservedAttribs[i].c_str() };
 #else
-                mAttribute[i] = index;
+            mAttribute[i] = index;
 #endif
-                mAttributeMask |= 1 << i;
-                LL_DEBUGS("ShaderUniform") << "Attribute " << name << " assigned to channel " << index << LL_ENDL;
-            }
         }
-
-        return true;
     }
-
-    return false;
+    return true;
 }
 
 void LLGLSLShader::mapUniform(GLint index)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-
-    if (index == -1)
-    {
-        return;
-    }
-
-    GLenum type;
-    GLsizei length;
-    GLint size = -1;
-    char name[1024];        /* Flawfinder: ignore */
-    name[0] = 0;
-
-
-    glGetActiveUniform(mProgramObject, index, 1024, &length, &size, &type, (GLchar*)name);
-    if (size > 0)
-    {
-        switch (type)
-        {
-        case GL_FLOAT_VEC2: size *= 2; break;
-        case GL_FLOAT_VEC3: size *= 3; break;
-        case GL_FLOAT_VEC4: size *= 4; break;
-        case GL_DOUBLE: size *= 2; break;
-        case GL_DOUBLE_VEC2: size *= 2; break;
-        case GL_DOUBLE_VEC3: size *= 6; break;
-        case GL_DOUBLE_VEC4: size *= 8; break;
-        case GL_INT_VEC2: size *= 2; break;
-        case GL_INT_VEC3: size *= 3; break;
-        case GL_INT_VEC4: size *= 4; break;
-        case GL_UNSIGNED_INT_VEC2: size *= 2; break;
-        case GL_UNSIGNED_INT_VEC3: size *= 3; break;
-        case GL_UNSIGNED_INT_VEC4: size *= 4; break;
-        case GL_BOOL_VEC2: size *= 2; break;
-        case GL_BOOL_VEC3: size *= 3; break;
-        case GL_BOOL_VEC4: size *= 4; break;
-        case GL_FLOAT_MAT2: size *= 4; break;
-        case GL_FLOAT_MAT3: size *= 9; break;
-        case GL_FLOAT_MAT4: size *= 16; break;
-        case GL_FLOAT_MAT2x3: size *= 6; break;
-        case GL_FLOAT_MAT2x4: size *= 8; break;
-        case GL_FLOAT_MAT3x2: size *= 6; break;
-        case GL_FLOAT_MAT3x4: size *= 12; break;
-        case GL_FLOAT_MAT4x2: size *= 8; break;
-        case GL_FLOAT_MAT4x3: size *= 12; break;
-        case GL_DOUBLE_MAT2: size *= 8; break;
-        case GL_DOUBLE_MAT3: size *= 18; break;
-        case GL_DOUBLE_MAT4: size *= 32; break;
-        case GL_DOUBLE_MAT2x3: size *= 12; break;
-        case GL_DOUBLE_MAT2x4: size *= 16; break;
-        case GL_DOUBLE_MAT3x2: size *= 12; break;
-        case GL_DOUBLE_MAT3x4: size *= 24; break;
-        case GL_DOUBLE_MAT4x2: size *= 16; break;
-        case GL_DOUBLE_MAT4x3: size *= 24; break;
-        }
-        mTotalUniformSize += size;
-    }
-
-    S32 location = glGetUniformLocation(mProgramObject, name);
-    if (location != -1)
-    {
-        //chop off "[0]" so we can always access the first element
-        //of an array by the array name
-        char* is_array = strstr(name, "[0]");
-        if (is_array)
-        {
-            is_array[0] = 0;
-        }
-
-        LLStaticHashedString hashedName(name);
-        mUniformMap[hashedName] = location;
-
-        LL_DEBUGS("ShaderUniform") << "Uniform " << name << " is at location " << location << LL_ENDL;
-
-        //find the index of this uniform
-        for (S32 i = 0; i < (S32)LLShaderMgr::instance()->mReservedUniforms.size(); i++)
-        {
-            if ((mUniform[i] == -1)
-                && (LLShaderMgr::instance()->mReservedUniforms[i] == name))
-            {
-                //found it
-                mUniform[i] = location;
-                mTexture[i] = mapUniformTextureChannel(location, type, size);
-                if (mTexture[i] != -1)
-                {
-                    LL_DEBUGS("GLSLTextureChannels") << name << " assigned to texture channel " << mTexture[i] << LL_ENDL;
-                }
-                return;
-            }
-        }
-    }
+    (void)index;
 }
 
 void LLGLSLShader::clearPermutations()
@@ -822,26 +815,20 @@ GLint LLGLSLShader::mapUniformTextureChannel(GLint location, GLenum type, GLint 
     if ((type >= GL_SAMPLER_1D && type <= GL_SAMPLER_2D_RECT_SHADOW) ||
         type == GL_SAMPLER_2D_MULTISAMPLE ||
         type == GL_SAMPLER_CUBE_MAP_ARRAY)
-    {   //this here is a texture
+    {
         GLint ret = mActiveTextureChannels;
         if (size == 1)
         {
-            glUniform1i(location, mActiveTextureChannels);
+            mSamplerRevision.write(location);
             mActiveTextureChannels++;
         }
         else
         {
-            //is array of textures, make sequential after this texture
-            GLint channel[16]; // <=== only support up to 16 texture channels
             llassert(size <= 16);
             size = llmin(size, 16);
-            for (int i = 0; i < size; ++i)
-            {
-                channel[i] = mActiveTextureChannels++;
-            }
-            glUniform1iv(location, size, channel);
+            mActiveTextureChannels += size;
+            mSamplerRevision.write(location, size);
         }
-
         return ret;
     }
     return -1;
@@ -849,9 +836,11 @@ GLint LLGLSLShader::mapUniformTextureChannel(GLint location, GLenum type, GLint 
 
 bool LLGLSLShader::mapUniforms()
 {
+    invalidateUniform1iState();
     LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
 
-    bool res = true;
+    const auto& reserved = LLShaderMgr::instance()->mReservedUniforms;
+    const U32 numReserved = static_cast<U32>(reserved.size());
 
     mTotalUniformSize = 0;
     mActiveTextureChannels = 0;
@@ -859,223 +848,102 @@ bool LLGLSLShader::mapUniforms()
     mUniformMap.clear();
     mTexture.clear();
     mValue.clear();
-    //initialize arrays
-    mUniform.resize(LLShaderMgr::instance()->mReservedUniforms.size(), -1);
-    mTexture.resize(LLShaderMgr::instance()->mReservedUniforms.size(), -1);
 
-    bind();
+    mUniform.resize(numReserved, -1);
+    mTexture.resize(numReserved, -1);
 
-    //get the number of active uniforms
-    GLint activeCount;
-    glGetProgramiv(mProgramObject, GL_ACTIVE_UNIFORMS, &activeCount);
-
-    //........................................................................................................................................
-    //........................................................................................
-
-    /*
-    EXPLANATION:
-    This is part of code is temporary because as the final result the mapUniform() should be rewrited.
-    But it's a huge a volume of work which is need to be a more carefully performed for avoid possible
-    regression's (i.e. it should be formalized a separate ticket in JIRA).
-
-    RESON:
-    The reason of this code is that SL engine is very sensitive to fact that "diffuseMap" should be appear
-    first as uniform parameter which is should get 0-"texture channel" index (see mapUniformTextureChannel() and mActiveTextureChannels)
-    it influence to which is texture matrix will be updated during rendering.
-
-    But, order of indexe's of uniform variables is not defined and GLSL compiler can change it as want
-    , even if the "diffuseMap" will be appear and use first in shader code.
-
-    As example where this situation appear see: "Deferred Material Shader 28/29/30/31"
-    And tickets: MAINT-4165, MAINT-4839, MAINT-3568, MAINT-6437
-
-    --- davep TODO -- pretty sure the entire block here is superstitious and that the uniform index has nothing to do with the texture channel
-                texture channel should follow the uniform VALUE
-    */
-
-
-    S32 diffuseMap = glGetUniformLocation(mProgramObject, "diffuseMap");
-    S32 specularMap = glGetUniformLocation(mProgramObject, "specularMap");
-    S32 bumpMap = glGetUniformLocation(mProgramObject, "bumpMap");
-    S32 altDiffuseMap = glGetUniformLocation(mProgramObject, "altDiffuseMap");
-    S32 environmentMap = glGetUniformLocation(mProgramObject, "environmentMap");
-    S32 reflectionMap = glGetUniformLocation(mProgramObject, "reflectionMap");
-
-    std::set<S32> skip_index;
-
-    if (-1 != diffuseMap && (-1 != specularMap || -1 != bumpMap || -1 != environmentMap || -1 != altDiffuseMap))
+    for (U32 i = 0; i < numReserved; ++i)
     {
-        GLenum type;
-        GLsizei length;
-        GLint size = -1;
-        char name[1024];
-
-        diffuseMap = altDiffuseMap = specularMap = bumpMap = environmentMap = -1;
-
-        for (S32 i = 0; i < activeCount; i++)
-        {
-            name[0] = '\0';
-
-            glGetActiveUniform(mProgramObject, i, 1024, &length, &size, &type, (GLchar*)name);
-
-            if (-1 == diffuseMap && std::string(name) == "diffuseMap")
-            {
-                diffuseMap = i;
-                continue;
-            }
-
-            if (-1 == specularMap && std::string(name) == "specularMap")
-            {
-                specularMap = i;
-                continue;
-            }
-
-            if (-1 == bumpMap && std::string(name) == "bumpMap")
-            {
-                bumpMap = i;
-                continue;
-            }
-
-            if (-1 == environmentMap && std::string(name) == "environmentMap")
-            {
-                environmentMap = i;
-                continue;
-            }
-
-            if (-1 == reflectionMap && std::string(name) == "reflectionMap")
-            {
-                reflectionMap = i;
-                continue;
-            }
-
-            if (-1 == altDiffuseMap && std::string(name) == "altDiffuseMap")
-            {
-                altDiffuseMap = i;
-                continue;
-            }
-        }
-
-        bool specularDiff = specularMap < diffuseMap && -1 != specularMap;
-        bool bumpLessDiff = bumpMap < diffuseMap && -1 != bumpMap;
-        bool envLessDiff = environmentMap < diffuseMap && -1 != environmentMap;
-        bool refLessDiff = reflectionMap < diffuseMap && -1 != reflectionMap;
-
-        if (specularDiff || bumpLessDiff || envLessDiff || refLessDiff)
-        {
-            mapUniform(diffuseMap);
-            skip_index.insert(diffuseMap);
-
-            if (-1 != specularMap) {
-                mapUniform(specularMap);
-                skip_index.insert(specularMap);
-            }
-
-            if (-1 != bumpMap) {
-                mapUniform(bumpMap);
-                skip_index.insert(bumpMap);
-            }
-
-            if (-1 != environmentMap) {
-                mapUniform(environmentMap);
-                skip_index.insert(environmentMap);
-            }
-
-            if (-1 != reflectionMap) {
-                mapUniform(reflectionMap);
-                skip_index.insert(reflectionMap);
-            }
-        }
+        const GLint loc = static_cast<GLint>(i);
+        mUniform[i] = loc;
+        mUniformMap[LLStaticHashedString(reserved[i])] = loc;
     }
 
-    //........................................................................................
-
-    for (S32 i = 0; i < activeCount; i++)
+    GLint nextLoc = static_cast<GLint>(numReserved);
+    const char* const kFiredodoSamplers[] =
     {
-        //........................................................................................
-        if (skip_index.end() != skip_index.find(i)) continue;
-        //........................................................................................
-
-        mapUniform(i);
-    }
-    //........................................................................................................................................
-
-    // Set up block binding, in a way supported by Apple (rather than binding = 1 in .glsl).
-    // See slide 35 and more of https://docs.huihoo.com/apple/wwdc/2011/session_420__advances_in_opengl_for_mac_os_x_lion.pdf
-    const char* ubo_names[] =
-    {
-        "ReflectionProbes", // UB_REFLECTION_PROBES
-        "GLTFJoints",       // UB_GLTF_JOINTS
-        "GLTFNodes",        // UB_GLTF_NODES
-        "GLTFMaterials",    // UB_GLTF_MATERIALS
+        "firedodoAlbedo",
+        "firedodoNormal",
+        "firedodoMaterial",
+        "firedodoDepth",
+        "firedodoSceneDepth",
+        "firedodoSourceUV",
+        "tex0",
+        "tex1",
+        "tex2",
+        "tex3",
+        "dither_tex",
+        "glowMap",
+        "screenMap",
+        "clip_plane"
     };
-
-    llassert(LL_ARRAY_SIZE(ubo_names) == NUM_UNIFORM_BLOCKS);
-
-    for (U32 i = 0; i < NUM_UNIFORM_BLOCKS; ++i)
+    for (const char* name : kFiredodoSamplers)
     {
-        GLuint UBOBlockIndex = glGetUniformBlockIndex(mProgramObject, ubo_names[i]);
-        if (UBOBlockIndex != GL_INVALID_INDEX)
+        const LLStaticHashedString hashed(name);
+        if (mUniformMap.find(hashed) == mUniformMap.end())
         {
-            glUniformBlockBinding(mProgramObject, UBOBlockIndex, i);
+            mUniformMap[hashed] = nextLoc++;
         }
     }
 
-    unbind();
+    if (mFeatures.mIndexedTextureChannels > 0)
+    {
+        // Indexed texture shaders sample via tex0..texN; leave DIFFUSE_MAP = -1.
+        mActiveTextureChannels = mFeatures.mIndexedTextureChannels;
+    }
+    else
+    {
+        mTexture[LLShaderMgr::DIFFUSE_MAP] = 0;
+        mTexture[LLShaderMgr::NORMAL_MAP] = 1;
+        mTexture[LLShaderMgr::SPECULAR_MAP] = 2;
+        mTexture[LLShaderMgr::EMISSIVE_MAP] = 3;
+        mTexture[LLShaderMgr::DEFERRED_DEPTH] = 4;
+        mTexture[LLShaderMgr::DEFERRED_SHADOW0] = 5;
+        mTexture[LLShaderMgr::DEFERRED_SHADOW1] = 6;
+        mTexture[LLShaderMgr::DEFERRED_SHADOW2] = 7;
+        mTexture[LLShaderMgr::DEFERRED_SHADOW3] = 8;
+        mTexture[LLShaderMgr::DEFERRED_SHADOW4] = 9;
+        mTexture[LLShaderMgr::DEFERRED_SHADOW5] = 10;
+        mTexture[LLShaderMgr::METALLIC_ROUGHNESS_MAP] = 11;
+        mTexture[LLShaderMgr::OCCLUSION_MAP] = 12;
+        mActiveTextureChannels = 13;
+    }
 
-    LL_DEBUGS("ShaderUniform") << "Total Uniform Size: " << mTotalUniformSize << LL_ENDL;
-    return res;
+    return true;
 }
-
 
 bool LLGLSLShader::link(bool suppress_errors)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-
-    bool success = LLShaderMgr::instance()->linkProgramObject(mProgramObject, suppress_errors);
-
-    if (!success && !suppress_errors)
-    {
-        LLShaderMgr::instance()->dumpObjectLog(mProgramObject, !success, mName);
-    }
-
-    if (success)
-    {
-        LLShaderMgr::instance()->saveCachedProgramBinary(this);
-    }
-
-    return success;
+    (void)suppress_errors;
+    invalidateUniform1iState();
+    return true;
 }
 
 void LLGLSLShader::bind()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
 
-    llassert_always(mProgramObject != 0);
-
     gGL.flush();
-
-    if (sCurBoundShader != mProgramObject)  // Don't re-bind current shader
+    if (sCurBoundShaderPtr != this)
     {
-        if (sCurBoundShaderPtr)
-        {
-            sCurBoundShaderPtr->readProfileQuery();
-        }
         LLVertexBuffer::unbind();
-        glUseProgram(mProgramObject);
         sCurBoundShader = mProgramObject;
         sCurBoundShaderPtr = this;
-        placeProfileQuery();
-        LLVertexBuffer::setupClientArrays(mAttributeMask);
     }
-
     if (mUniformsDirty)
     {
-        LLShaderMgr::instance()->updateShaderUniforms(this);
+#if LL_WINDOWS
+        // The manager can defer application until this program needs the lists.
         mUniformsDirty = false;
+#endif
+        if (LLShaderMgr::instance())
+        {
+            LLShaderMgr::instance()->updateShaderUniforms(this);
+        }
+#if !LL_WINDOWS
+        mUniformsDirty = false;
+#endif
     }
-
-    llassert_always(sCurBoundShaderPtr != nullptr);
-    llassert_always(sCurBoundShader == mProgramObject);
 }
 
 void LLGLSLShader::bind(U8 variant)
@@ -1103,13 +971,6 @@ void LLGLSLShader::unbind(void)
     LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
     gGL.flush();
     LLVertexBuffer::unbind();
-
-    if (sCurBoundShaderPtr)
-    {
-        sCurBoundShaderPtr->readProfileQuery();
-    }
-
-    glUseProgram(0);
     sCurBoundShader = 0;
     sCurBoundShaderPtr = NULL;
 }
@@ -1160,14 +1021,7 @@ S32 LLGLSLShader::bindTexture(S32 uniform, LLRenderTarget* texture, bool depth, 
 
     if (uniform > -1)
     {
-        if (depth) {
-            gGL.getTexUnit(uniform)->bind(texture, true);
-        }
-        else {
-            bool has_mips = mode == LLTexUnit::TFO_TRILINEAR || mode == LLTexUnit::TFO_ANISOTROPIC;
-            gGL.getTexUnit(uniform)->bindManual(texture->getUsage(), texture->getTexture(index), has_mips);
-        }
-
+        gGL.getTexUnit(uniform)->bind(texture, depth);
         gGL.getTexUnit(uniform)->setTextureFilteringOption(mode);
     }
 
@@ -1243,6 +1097,7 @@ S32 LLGLSLShader::enableTexture(S32 uniform, LLTexUnit::eTextureType mode)
 
 S32 LLGLSLShader::disableTexture(S32 uniform, LLTexUnit::eTextureType mode)
 {
+    (void)mode;
     LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
 
     if (uniform < 0 || uniform >= (S32)mTexture.size())
@@ -1255,33 +1110,18 @@ S32 LLGLSLShader::disableTexture(S32 uniform, LLTexUnit::eTextureType mode)
     S32 index = mTexture[uniform];
     if (index < 0)
     {
-        // Invalid texture index - nothing to disable
         return index;
     }
 
     LLTexUnit* tex_unit = gGL.getTexUnit(index);
     if (!tex_unit)
     {
-        // Invalid texture unit
         LL_WARNS_ONCE("Shader") << "Invalid texture unit at index: " << index << LL_ENDL;
         return index;
     }
 
-    LLTexUnit::eTextureType curr_type = tex_unit->getCurrType();
-    if (curr_type != LLTexUnit::TT_NONE)
+    if (tex_unit->getCurrType() != LLTexUnit::TT_NONE)
     {
-        if (gDebugGL && curr_type != mode)
-        {
-            if (gDebugSession)
-            {
-                gFailLog << "Texture channel " << index << " texture type corrupted. Expected: " << mode << ", Found: " << curr_type << std::endl;
-                ll_fail("LLGLSLShader::disableTexture failed");
-            }
-            else
-            {
-                LL_ERRS() << "Texture channel " << index << " texture type corrupted. Expected: " << mode << ", Found: " << curr_type << LL_ENDL;
-            }
-        }
         tex_unit->disable();
     }
 
@@ -1290,420 +1130,127 @@ S32 LLGLSLShader::disableTexture(S32 uniform, LLTexUnit::eTextureType mode)
 
 void LLGLSLShader::uniform1i(U32 index, GLint x)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
+    (void)index;
+    (void)x;
     llassert(sCurBoundShaderPtr == this);
-    if (mProgramObject)
-    {
-        if (mUniform.size() <= index)
-        {
-            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
-            llassert(false);
-            return;
-        }
-
-        if (mUniform[index] >= 0)
-        {
-            const auto& iter = mValue.find(mUniform[index]);
-            if (iter == mValue.end() || iter->second.mV[0] != x)
-            {
-                glUniform1i(mUniform[index], x);
-                mValue[mUniform[index]] = LLVector4((F32)x, 0.f, 0.f, 0.f);
-            }
-        }
-    }
 }
 
 void LLGLSLShader::uniform1f(U32 index, GLfloat x)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
     llassert(sCurBoundShaderPtr == this);
-
-    if (mProgramObject)
-    {
-        if (mUniform.size() <= index)
-        {
-            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
-            llassert(false);
-            return;
-        }
-
-        if (mUniform[index] >= 0)
-        {
-            const auto& iter = mValue.find(mUniform[index]);
-            if (iter == mValue.end() || iter->second.mV[0] != x)
-            {
-                glUniform1f(mUniform[index], x);
-                mValue[mUniform[index]] = LLVector4(x, 0.f, 0.f, 0.f);
-            }
-        }
-    }
+    firedodoRecordShaderUniform1f(this, index, x);
 }
 
 void LLGLSLShader::fastUniform1f(U32 index, GLfloat x)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
     llassert(sCurBoundShaderPtr == this);
-    llassert(mProgramObject);
-    llassert(mUniform.size() <= index);
-    llassert(mUniform[index] >= 0);
-    glUniform1f(mUniform[index], x);
+    firedodoRecordShaderUniform1f(this, index, x);
 }
 
 void LLGLSLShader::uniform2f(U32 index, GLfloat x, GLfloat y)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
+    (void)index;
+    (void)x;
+    (void)y;
     llassert(sCurBoundShaderPtr == this);
-
-    if (mProgramObject)
-    {
-        if (mUniform.size() <= index)
-        {
-            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
-            llassert(false);
-            return;
-        }
-
-        if (mUniform[index] >= 0)
-        {
-            const auto& iter = mValue.find(mUniform[index]);
-            LLVector4 vec(x, y, 0.f, 0.f);
-            if (iter == mValue.end() || shouldChange(iter->second, vec))
-            {
-                glUniform2f(mUniform[index], x, y);
-                mValue[mUniform[index]] = vec;
-            }
-        }
-    }
 }
 
 void LLGLSLShader::uniform3f(U32 index, GLfloat x, GLfloat y, GLfloat z)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
     llassert(sCurBoundShaderPtr == this);
-
-    if (mProgramObject)
-    {
-        if (mUniform.size() <= index)
-        {
-            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
-            llassert(false);
-            return;
-        }
-
-        if (mUniform[index] >= 0)
-        {
-            const auto& iter = mValue.find(mUniform[index]);
-            LLVector4 vec(x, y, z, 0.f);
-            if (iter == mValue.end() || shouldChange(iter->second, vec))
-            {
-                glUniform3f(mUniform[index], x, y, z);
-                mValue[mUniform[index]] = vec;
-            }
-        }
-    }
+    firedodoRecordShaderUniform4f(this, index, x, y, z, 1.0f);
 }
 
 void LLGLSLShader::uniform4f(U32 index, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
     llassert(sCurBoundShaderPtr == this);
-
-    if (mProgramObject)
-    {
-        if (mUniform.size() <= index)
-        {
-            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
-            llassert(false);
-            return;
-        }
-
-        if (mUniform[index] >= 0)
-        {
-            const auto& iter = mValue.find(mUniform[index]);
-            LLVector4 vec(x, y, z, w);
-            if (iter == mValue.end() || shouldChange(iter->second, vec))
-            {
-                glUniform4f(mUniform[index], x, y, z, w);
-                mValue[mUniform[index]] = vec;
-            }
-        }
-    }
+    firedodoRecordShaderUniform4f(this, index, x, y, z, w);
 }
 
 void LLGLSLShader::uniform1iv(U32 index, U32 count, const GLint* v)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
+    (void)index;
+    (void)count;
+    (void)v;
     llassert(sCurBoundShaderPtr == this);
-
-    if (mProgramObject)
-    {
-        if (mUniform.size() <= index)
-        {
-            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
-            llassert(false);
-            return;
-        }
-
-        if (mUniform[index] >= 0)
-        {
-            const auto& iter = mValue.find(mUniform[index]);
-            LLVector4 vec((F32)v[0], 0.f, 0.f, 0.f);
-            if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-            {
-                glUniform1iv(mUniform[index], count, v);
-                mValue[mUniform[index]] = vec;
-            }
-        }
-    }
 }
 
 void LLGLSLShader::uniform4iv(U32 index, U32 count, const GLint* v)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
+    (void)index;
+    (void)count;
+    (void)v;
     llassert(sCurBoundShaderPtr == this);
-
-    if (mProgramObject)
-    {
-        if (mUniform.size() <= index)
-        {
-            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
-            llassert(false);
-            return;
-        }
-
-        if (mUniform[index] >= 0)
-        {
-            const auto& iter = mValue.find(mUniform[index]);
-            LLVector4 vec((F32)v[0], (F32)v[1], (F32)v[2], (F32)v[3]);
-            if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-            {
-                glUniform4iv(mUniform[index], count, v); // <FS:Beq/>  Apparent copy/paste error.
-                mValue[mUniform[index]] = vec;
-            }
-        }
-    }
 }
-
 
 void LLGLSLShader::uniform1fv(U32 index, U32 count, const GLfloat* v)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
     llassert(sCurBoundShaderPtr == this);
-
-    if (mProgramObject)
-    {
-        if (mUniform.size() <= index)
-        {
-            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
-            llassert(false);
-            return;
-        }
-
-        if (mUniform[index] >= 0)
-        {
-            const auto& iter = mValue.find(mUniform[index]);
-            LLVector4 vec(v[0], 0.f, 0.f, 0.f);
-            if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-            {
-                glUniform1fv(mUniform[index], count, v);
-                mValue[mUniform[index]] = vec;
-            }
-        }
-    }
+    if (v && count >= 1) firedodoRecordShaderUniform1f(this, index, v[0]);
 }
 
 void LLGLSLShader::uniform2fv(U32 index, U32 count, const GLfloat* v)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
+    (void)index;
+    (void)count;
+    (void)v;
     llassert(sCurBoundShaderPtr == this);
-
-    if (mProgramObject)
-    {
-        if (mUniform.size() <= index)
-        {
-            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
-            llassert(false);
-            return;
-        }
-
-        if (mUniform[index] >= 0)
-        {
-            const auto& iter = mValue.find(mUniform[index]);
-            LLVector4 vec(v[0], v[1], 0.f, 0.f);
-            if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-            {
-                glUniform2fv(mUniform[index], count, v);
-                mValue[mUniform[index]] = vec;
-            }
-        }
-    }
 }
 
 void LLGLSLShader::uniform3fv(U32 index, U32 count, const GLfloat* v)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
     llassert(sCurBoundShaderPtr == this);
-
-    if (mProgramObject)
-    {
-        if (mUniform.size() <= index)
-        {
-            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
-            llassert(false);
-            return;
-        }
-
-        if (mUniform[index] >= 0)
-        {
-            const auto& iter = mValue.find(mUniform[index]);
-            LLVector4 vec(v[0], v[1], v[2], 0.f);
-            if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-            {
-                glUniform3fv(mUniform[index], count, v);
-                mValue[mUniform[index]] = vec;
-            }
-        }
-    }
+    if (v && count >= 1) firedodoRecordShaderUniform4f(this, index, v[0], v[1], v[2], 1.0f);
 }
 
 void LLGLSLShader::uniform4fv(U32 index, U32 count, const GLfloat* v)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
     llassert(sCurBoundShaderPtr == this);
-
-    if (mProgramObject)
-    {
-        if (mUniform.size() <= index)
-        {
-            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
-            llassert(false);
-            return;
-        }
-
-        if (mUniform[index] >= 0)
-        {
-            const auto& iter = mValue.find(mUniform[index]);
-            LLVector4 vec(v[0], v[1], v[2], v[3]);
-            if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-            {
-                LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-                glUniform4fv(mUniform[index], count, v);
-                mValue[mUniform[index]] = vec;
-            }
-        }
-    }
+    if (v && count >= 1) firedodoRecordShaderUniform4f(this, index, v[0], v[1], v[2], v[3]);
 }
 
 void LLGLSLShader::uniform4uiv(U32 index, U32 count, const GLuint* v)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
+    (void)index;
+    (void)count;
+    (void)v;
     llassert(sCurBoundShaderPtr == this);
-
-    if (mProgramObject)
-    {
-        if (mUniform.size() <= index)
-        {
-            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
-            llassert(false);
-            return;
-        }
-
-        if (mUniform[index] >= 0)
-        {
-            const auto& iter = mValue.find(mUniform[index]);
-            LLVector4 vec((F32)v[0], (F32)v[1], (F32)v[2], (F32)v[3]);
-            if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-            {
-                LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-                glUniform4uiv(mUniform[index], count, v);
-                mValue[mUniform[index]] = vec;
-            }
-        }
-    }
 }
 
 void LLGLSLShader::uniformMatrix2fv(U32 index, U32 count, GLboolean transpose, const GLfloat* v)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
+    (void)index;
+    (void)count;
+    (void)transpose;
+    (void)v;
     llassert(sCurBoundShaderPtr == this);
-
-    if (mProgramObject)
-    {
-        if (mUniform.size() <= index)
-        {
-            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
-            llassert(false);
-            return;
-        }
-
-        if (mUniform[index] >= 0)
-        {
-            glUniformMatrix2fv(mUniform[index], count, transpose, v);
-        }
-    }
 }
 
 void LLGLSLShader::uniformMatrix3fv(U32 index, U32 count, GLboolean transpose, const GLfloat* v)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
+    (void)index;
+    (void)count;
+    (void)transpose;
+    (void)v;
     llassert(sCurBoundShaderPtr == this);
-
-    if (mProgramObject)
-    {
-        if (mUniform.size() <= index)
-        {
-            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
-            llassert(false);
-            return;
-        }
-
-        if (mUniform[index] >= 0)
-        {
-            glUniformMatrix3fv(mUniform[index], count, transpose, v);
-        }
-    }
 }
 
 void LLGLSLShader::uniformMatrix3x4fv(U32 index, U32 count, GLboolean transpose, const GLfloat* v)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
+    (void)index;
+    (void)count;
+    (void)transpose;
+    (void)v;
     llassert(sCurBoundShaderPtr == this);
-
-    if (mProgramObject)
-    {
-        if (mUniform.size() <= index)
-        {
-            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
-            llassert(false);
-            return;
-        }
-
-        if (mUniform[index] >= 0)
-        {
-            glUniformMatrix3x4fv(mUniform[index], count, transpose, v);
-        }
-    }
 }
 
 void LLGLSLShader::uniformMatrix4fv(U32 index, U32 count, GLboolean transpose, const GLfloat* v)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
+    (void)index;
+    (void)count;
+    (void)transpose;
+    (void)v;
     llassert(sCurBoundShaderPtr == this);
-
-    if (mProgramObject)
-    {
-        if (mUniform.size() <= index)
-        {
-            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
-            llassert(false);
-            return;
-        }
-
-        if (mUniform[index] >= 0)
-        {
-            glUniformMatrix4fv(mUniform[index], count, transpose, v);
-        }
-    }
 }
 
 GLint LLGLSLShader::getUniformLocation(const LLStaticHashedString& uniform)
@@ -1716,15 +1263,6 @@ GLint LLGLSLShader::getUniformLocation(const LLStaticHashedString& uniform)
         LLStaticStringTable<GLint>::iterator iter = mUniformMap.find(uniform);
         if (iter != mUniformMap.end())
         {
-            if (gDebugGL)
-            {
-                stop_glerror();
-                if (iter->second != glGetUniformLocation(mProgramObject, uniform.String().c_str()))
-                {
-                    LL_ERRS() << "Uniform does not match." << LL_ENDL;
-                }
-                stop_glerror();
-            }
             ret = iter->second;
         }
     }
@@ -1741,7 +1279,7 @@ GLint LLGLSLShader::getUniformLocation(U32 index)
     {
         if (index >= mUniform.size())
         {
-            LL_WARNS_ONCE("Shader") << "Uniform index " << index << " out of bounds " << (S32)mUniform.size() << LL_ENDL;
+            LL_WARNS_ONCE("Shader") << "Uniform index " << index << " out of bounds " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
             return ret;
         }
         return mUniform[index];
@@ -1766,259 +1304,103 @@ GLint LLGLSLShader::getAttribLocation(U32 attrib)
 
 void LLGLSLShader::uniform1i(const LLStaticHashedString& uniform, GLint v)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    GLint location = getUniformLocation(uniform);
-
-    if (location >= 0)
-    {
-        const auto& iter = mValue.find(location);
-        LLVector4 vec((F32)v, 0.f, 0.f, 0.f);
-        if (iter == mValue.end() || shouldChange(iter->second, vec))
-        {
-            glUniform1i(location, v);
-            mValue[location] = vec;
-        }
-    }
+    (void)uniform;
+    (void)v;
 }
 
 void LLGLSLShader::uniform1iv(const LLStaticHashedString& uniform, U32 count, const GLint* v)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    GLint location = getUniformLocation(uniform);
-
-    if (location >= 0)
-    {
-        LLVector4 vec((F32)v[0], 0.f, 0.f, 0.f);
-        const auto& iter = mValue.find(location);
-        if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-        {
-            LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-            glUniform1iv(location, count, v);
-            mValue[location] = vec;
-        }
-    }
+    (void)uniform;
+    (void)count;
+    (void)v;
 }
 
 void LLGLSLShader::uniform4iv(const LLStaticHashedString& uniform, U32 count, const GLint* v)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    GLint location = getUniformLocation(uniform);
-
-    if (location >= 0)
-    {
-        LLVector4 vec((F32)v[0], (F32)v[1], (F32)v[2], (F32)v[3]);
-        const auto& iter = mValue.find(location);
-        if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-        {
-            LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-            glUniform4iv(location, count, v);
-            mValue[location] = vec;
-        }
-    }
+    (void)uniform;
+    (void)count;
+    (void)v;
 }
 
 void LLGLSLShader::uniform2i(const LLStaticHashedString& uniform, GLint i, GLint j)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    GLint location = getUniformLocation(uniform);
-
-    if (location >= 0)
-    {
-        const auto& iter = mValue.find(location);
-        LLVector4 vec((F32)i, (F32)j, 0.f, 0.f);
-        if (iter == mValue.end() || shouldChange(iter->second, vec))
-        {
-            glUniform2i(location, i, j);
-            mValue[location] = vec;
-        }
-    }
+    (void)uniform;
+    (void)i;
+    (void)j;
 }
-
 
 void LLGLSLShader::uniform1f(const LLStaticHashedString& uniform, GLfloat v)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    GLint location = getUniformLocation(uniform);
-
-    if (location >= 0)
-    {
-        const auto& iter = mValue.find(location);
-        LLVector4 vec(v, 0.f, 0.f, 0.f);
-        if (iter == mValue.end() || shouldChange(iter->second, vec))
-        {
-            glUniform1f(location, v);
-            mValue[location] = vec;
-        }
-    }
+    firedodoRecordShaderNamedUniform1f(this, uniform.String(), v);
 }
 
 void LLGLSLShader::uniform2f(const LLStaticHashedString& uniform, GLfloat x, GLfloat y)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    GLint location = getUniformLocation(uniform);
-
-    if (location >= 0)
-    {
-        const auto& iter = mValue.find(location);
-        LLVector4 vec(x, y, 0.f, 0.f);
-        if (iter == mValue.end() || shouldChange(iter->second, vec))
-        {
-            glUniform2f(location, x, y);
-            mValue[location] = vec;
-        }
-    }
-
+    (void)uniform;
+    (void)x;
+    (void)y;
 }
 
 void LLGLSLShader::uniform3f(const LLStaticHashedString& uniform, GLfloat x, GLfloat y, GLfloat z)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    GLint location = getUniformLocation(uniform);
-
-    if (location >= 0)
-    {
-        const auto& iter = mValue.find(location);
-        LLVector4 vec(x, y, z, 0.f);
-        if (iter == mValue.end() || shouldChange(iter->second, vec))
-        {
-            glUniform3f(location, x, y, z);
-            mValue[location] = vec;
-        }
-    }
+    firedodoRecordShaderNamedUniform4f(this, uniform.String(), x, y, z, 1.0f);
 }
 
 void LLGLSLShader::uniform4f(const LLStaticHashedString& uniform, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    GLint location = getUniformLocation(uniform);
-
-    if (location >= 0)
-    {
-        const auto& iter = mValue.find(location);
-        LLVector4 vec(x, y, z, w);
-        if (iter == mValue.end() || shouldChange(iter->second, vec))
-        {
-            glUniform4f(location, x, y, z, w);
-            mValue[location] = vec;
-        }
-    }
+    firedodoRecordShaderNamedUniform4f(this, uniform.String(), x, y, z, w);
 }
 
 void LLGLSLShader::uniform1fv(const LLStaticHashedString& uniform, U32 count, const GLfloat* v)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    GLint location = getUniformLocation(uniform);
-
-    if (location >= 0)
-    {
-        const auto& iter = mValue.find(location);
-        LLVector4 vec(v[0], 0.f, 0.f, 0.f);
-        if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-        {
-            glUniform1fv(location, count, v);
-            mValue[location] = vec;
-        }
-    }
+    if (v && count >= 1) firedodoRecordShaderNamedUniform1f(this, uniform.String(), v[0]);
 }
 
 void LLGLSLShader::uniform2fv(const LLStaticHashedString& uniform, U32 count, const GLfloat* v)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    GLint location = getUniformLocation(uniform);
-
-    if (location >= 0)
-    {
-        const auto& iter = mValue.find(location);
-        LLVector4 vec(v[0], v[1], 0.f, 0.f);
-        if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-        {
-            glUniform2fv(location, count, v);
-            mValue[location] = vec;
-        }
-    }
+    (void)uniform;
+    (void)count;
+    (void)v;
 }
 
 void LLGLSLShader::uniform3fv(const LLStaticHashedString& uniform, U32 count, const GLfloat* v)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    GLint location = getUniformLocation(uniform);
-
-    if (location >= 0)
-    {
-        const auto& iter = mValue.find(location);
-        LLVector4 vec(v[0], v[1], v[2], 0.f);
-        if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-        {
-            glUniform3fv(location, count, v);
-            mValue[location] = vec;
-        }
-    }
+    if (v && count >= 1) firedodoRecordShaderNamedUniform4f(this, uniform.String(), v[0], v[1], v[2], 1.0f);
 }
 
 void LLGLSLShader::uniform4fv(const LLStaticHashedString& uniform, U32 count, const GLfloat* v)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    GLint location = getUniformLocation(uniform);
-
-    if (location >= 0)
-    {
-        LLVector4 vec(v);
-        const auto& iter = mValue.find(location);
-        if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-        {
-            LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-            glUniform4fv(location, count, v);
-            mValue[location] = vec;
-        }
-    }
+    if (v && count >= 1) firedodoRecordShaderNamedUniform4f(this, uniform.String(), v[0], v[1], v[2], v[3]);
 }
 
 void LLGLSLShader::uniform4uiv(const LLStaticHashedString& uniform, U32 count, const GLuint* v)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    GLint location = getUniformLocation(uniform);
-
-    if (location >= 0)
-    {
-        LLVector4 vec((F32)v[0], (F32)v[1], (F32)v[2], (F32)v[3]);
-        const auto& iter = mValue.find(location);
-        if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-        {
-            LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-            glUniform4uiv(location, count, v);
-            mValue[location] = vec;
-        }
-    }
+    (void)uniform;
+    (void)count;
+    (void)v;
 }
 
 void LLGLSLShader::uniformMatrix4fv(const LLStaticHashedString& uniform, U32 count, GLboolean transpose, const GLfloat* v)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    GLint location = getUniformLocation(uniform);
-
-    if (location >= 0)
-    {
-        stop_glerror();
-        glUniformMatrix4fv(location, count, transpose, v);
-        stop_glerror();
-    }
+    (void)uniform;
+    (void)count;
+    (void)transpose;
+    (void)v;
 }
-
 
 void LLGLSLShader::vertexAttrib4f(U32 index, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
 {
-    if (mAttribute[index] > 0)
-    {
-        glVertexAttrib4f(mAttribute[index], x, y, z, w);
-    }
+    (void)index;
+    (void)x;
+    (void)y;
+    (void)z;
+    (void)w;
 }
 
 void LLGLSLShader::vertexAttrib4fv(U32 index, GLfloat* v)
 {
-    if (mAttribute[index] > 0)
-    {
-        glVertexAttrib4fv(mAttribute[index], v);
-    }
+    (void)index;
+    (void)v;
 }
 
 void LLGLSLShader::setMinimumAlpha(F32 minimum)

@@ -42,6 +42,7 @@
 #include "pipeline.h"
 #include "llviewercontrol.h"
 #include "rlvactions.h"
+#include "firedodo_render_bridge.h"
 
 LLFloaterPreferenceGraphicsAdvanced::LLFloaterPreferenceGraphicsAdvanced(const LLSD& key)
     : LLFloater(key)
@@ -65,20 +66,34 @@ LLFloaterPreferenceGraphicsAdvanced::~LLFloaterPreferenceGraphicsAdvanced()
 
 bool LLFloaterPreferenceGraphicsAdvanced::postBuild()
 {
-    // Disable FSAA combo when shaders are not loaded
+    // Disable FSAA combo when shaders are not loaded (legacy OpenGL only)
     //
     {
         LLComboBox* combo = getChild<LLComboBox>("fsaa");
-        if (!gFXAAProgram[0].isComplete())
-            combo->remove("FXAA");
-
-        if (!gSMAAEdgeDetectProgram[0].isComplete())
-            combo->remove("SMAA");
-
-        if (!gFXAAProgram[0].isComplete() && !gSMAAEdgeDetectProgram[0].isComplete())
+        extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
+        const auto& bridge = FiredodoRenderBridge::getInstance();
+        const bool nativeD3D12 =
+            firedodoIsNativeD3D12ZeroGlModeActive() ||
+            (bridge.isD3D12SwapChainActive() && !bridge.isMainWindowNativePresenterQuarantined());
+        if (nativeD3D12)
         {
-            combo->setEnabled(false);
-            getChild<LLComboBox>("fsaa quality")->setEnabled(false);
+            LLComboBox* qualityCombo = getChild<LLComboBox>("fsaa quality");
+            qualityCombo->setEnabled(false);
+            qualityCombo->setToolTip(LLStringExplicit("Not used on Native D3D12 (FXAA/SMAA uses fixed native shader quality)."));
+        }
+        else
+        {
+            if (!gFXAAProgram[0].isComplete())
+                combo->remove("FXAA");
+
+            if (!gSMAAEdgeDetectProgram[0].isComplete())
+                combo->remove("SMAA");
+
+            if (!gFXAAProgram[0].isComplete() && !gSMAAEdgeDetectProgram[0].isComplete())
+            {
+                combo->setEnabled(false);
+                getChild<LLComboBox>("fsaa quality")->setEnabled(false);
+            }
         }
     }
 

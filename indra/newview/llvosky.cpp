@@ -52,9 +52,15 @@
 
 #include "llsettingssky.h"
 #include "llenvironment.h"
+#include "firedodo_eep_sky_textures.h"
+#include "firedodo_emboss_direction.h"
+#include "firedodo_sky_geometry_queue_probe.h"
+#include "firedodo_startup_sky_probe.h"
 
 #include "lltrace.h"
 #include "llfasttimer.h"
+
+bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
 
 #undef min
 #undef max
@@ -466,31 +472,54 @@ void LLVOSky::init()
     // Update sky at least once to get correct initial sun/moon directions and lighting calcs performed
     LLSettingsSky::ptr_t psky = LLEnvironment::instance().getCurrentSky();
     psky->update();
+    firedodoRefreshActiveEepSkyTextures(psky.get());
 
     updateDirections(psky);
 
-    cacheEnvironment(psky,m_atmosphericsVars);
+    extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+    const bool skipLegacyGlSkyTex = firedodoIsNativeD3D12FullCutoverActive();
 
-    // Initialize the cached normalized direction vectors
-    for (S32 side = 0; side < NUM_CUBEMAP_FACES; ++side)
+    auto* const proof = firedodo_startup_sky::initProbe;
+    if (proof)
     {
-        for (S32 tile = 0; tile < NUM_TILES; ++tile)
-        {
-            initSkyTextureDirs(side, tile);
-            createSkyTexture(psky, m_atmosphericsVars, side, tile);
-        }
-        mSkyTex[side].create();
-        mShinyTex[side].create();
+        ++proof->invocations;
+        proof->fullCutover = skipLegacyGlSkyTex;
     }
-
-    initCubeMap();
+    if (!skipLegacyGlSkyTex || (proof && proof->forceLegacyRaster))
+    {
+        cacheEnvironment(psky, m_atmosphericsVars);
+        if (proof) ++proof->cacheBuilds;
+        for (S32 side = 0; side < NUM_CUBEMAP_FACES; ++side)
+        {
+            for (S32 tile = 0; tile < NUM_TILES; ++tile)
+            {
+                initSkyTextureDirs(side, tile);
+                if (proof) ++proof->directionTiles;
+                createSkyTexture(psky, m_atmosphericsVars, side, tile);
+                if (proof) ++proof->rasterTiles;
+            }
+            if (!skipLegacyGlSkyTex)
+            {
+                mSkyTex[side].create();
+                mShinyTex[side].create();
+                if (proof) proof->textureCreates += 2;
+            }
+        }
+    }
+    if (!skipLegacyGlSkyTex)
+    {
+        initCubeMap();
+        if (proof) ++proof->cubeCreates;
+    }
 
     mInitialized = true;
 
     mHeavenlyBodyUpdated = false ;
 
-    mRainbowMap = LLViewerTextureManager::getFetchedTexture(psky->getRainbowTextureId(), FTT_DEFAULT, true, LLGLTexture::BOOST_UI);
-    mHaloMap    = LLViewerTextureManager::getFetchedTexture(psky->getHaloTextureId(),  FTT_DEFAULT, true, LLGLTexture::BOOST_UI);
+    const LLGLTexture::EBoostLevel skyAuxBoost =
+        skipLegacyGlSkyTex ? LLGLTexture::BOOST_HIGH : LLGLTexture::BOOST_UI;
+    mRainbowMap = LLViewerTextureManager::getFetchedTexture(psky->getRainbowTextureId(), FTT_DEFAULT, true, skyAuxBoost);
+    mHaloMap    = LLViewerTextureManager::getFetchedTexture(psky->getHaloTextureId(),  FTT_DEFAULT, true, skyAuxBoost);
 }
 
 
@@ -570,15 +599,24 @@ void LLVOSky::cleanupGL()
 
 void LLVOSky::restoreGL()
 {
+    extern bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
+    const bool skipLegacyGlSkyTex = firedodoIsNativeD3D12FullCutoverActive();
     S32 i;
-    for (i = 0; i < NUM_CUBEMAP_FACES; i++)
+    if (!skipLegacyGlSkyTex)
     {
-        mSkyTex[i].restoreGL();
+        for (i = 0; i < NUM_CUBEMAP_FACES; i++)
+        {
+            mSkyTex[i].restoreGL();
+        }
     }
 
     LLSettingsSky::ptr_t psky = LLEnvironment::instance().getCurrentSky();
 
-    if (psky)
+    if (firedodoOwnActiveEepSkyTextures())
+    {
+        firedodoRefreshActiveEepSkyTextures(psky.get());
+    }
+    else if (psky)
     {
         setSunTextures(psky->getSunTextureId(), psky->getNextSunTextureId());
         setMoonTextures(psky->getMoonTextureId(), psky->getNextMoonTextureId());
@@ -586,7 +624,7 @@ void LLVOSky::restoreGL()
 
     updateDirections(psky);
 
-    if (gSavedSettings.getBOOL("RenderWater") && LLCubeMap::sUseCubeMaps)
+    if (!skipLegacyGlSkyTex && gSavedSettings.getBOOL("RenderWater") && LLCubeMap::sUseCubeMaps)
     {
         initCubeMap();
     }
@@ -656,7 +694,9 @@ void LLVOSky::createSkyTexture(const LLSettingsSky::ptr_t &psky, AtmosphericsVar
 void LLVOSky::updateDirections(LLSettingsSky::ptr_t psky)
 {
     mSun.setDirection(psky->getSunDirection());
-    mMoon.setDirection(psky->getMoonDirection());
+    const LLVector3 raw_moon = psky->getMoonDirection();
+    mMoon.setDirection(raw_moon);
+    if (gSky.mVOSkyp.get() == this) firedodoPublishEmbossMoon(raw_moon);
     mSun.setRotation(psky->getSunRotation());
     mMoon.setRotation(psky->getMoonRotation());
     mSun.renewDirection();
@@ -704,7 +744,7 @@ bool LLVOSky::updateSky()
     LLHeavenBody::setInterpVal( mInterpVal );
     updateDirections(psky);
 
-    if (!mCubeMap || LLPipeline::sReflectionProbesEnabled)
+    if (!mCubeMap || LLPipeline::sReflectionProbesEnabled || firedodoIsNativeD3D12FullCutoverActive())
     {
         mCubeMapUpdateStage = NUM_CUBEMAP_FACES;
         mForceUpdate = false;
@@ -808,6 +848,8 @@ bool LLVOSky::updateSky()
 
 void LLVOSky::updateTextures()
 {
+    if (firedodoOwnActiveEepSkyTextures()) return;
+
     if (mSunTexturep[0])
     {
         mSunTexturep[0]->addTextureStats( (F32)MAX_IMAGE_AREA );
@@ -982,6 +1024,10 @@ void LLVOSky::setBloomTextures(const LLUUID& bloom_texture, const LLUUID& bloom_
 bool LLVOSky::updateGeometry(LLDrawable *drawable)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWABLE;
+    if (auto* proof = firedodo_sky_geometry_queue::active; proof && gSky.mVOSkyp.get() == this)
+    {
+        ++proof->legacyGeometryCalls;
+    }
     if (mFace[FACE_REFLECTION] == NULL)
     {
         LLDrawPoolWater *poolp = (LLDrawPoolWater*) gPipeline.getPool(LLDrawPool::POOL_WATER);
@@ -1556,19 +1602,9 @@ void LLVOSky::setSunAndMoonDirectionsCFR(const LLVector3 &sun_dir_cfr, const LLV
     mSun.setDirection(sun_dir_cfr);
     mMoon.setDirection(moon_dir_cfr);
 
-    // Push the sun "South" as it approaches directly overhead so that we can always see bump mapping
-    // on the upward facing faces of cubes.
-    // Same as dot product with the up direction + clamp.
-    F32 sunDot = llmax(0.f, sun_dir_cfr.mV[2]);
-    sunDot *= sunDot;
-
-    // Create normalized vector that has the sunDir pushed south about an hour and change.
-    LLVector3 adjustedDir = (sun_dir_cfr + LLVector3(0.f, -0.70711f, 0.70711f)) * 0.5f;
-
-    // Blend between normal sun dir and adjusted sun dir based on how close we are
-    // to having the sun overhead.
-    mBumpSunDir = adjustedDir * sunDot + sun_dir_cfr * (1.0f - sunDot);
-    mBumpSunDir.normalize();
+    const LLVector3 nudged_sun = firedodoNudgeEmbossSun(sun_dir_cfr);
+    mBumpSunDir = nudged_sun;
+    if (gSky.mVOSkyp.get() == this) firedodoPublishEmbossSun(nudged_sun);
 
     LLSettingsSky::ptr_t psky = LLEnvironment::instance().getCurrentSky();
     updateDirections(psky);
@@ -1578,19 +1614,9 @@ void LLVOSky::setSunDirectionCFR(const LLVector3 &sun_dir_cfr)
 {
     mSun.setDirection(sun_dir_cfr);
 
-    // Push the sun "South" as it approaches directly overhead so that we can always see bump mapping
-    // on the upward facing faces of cubes.
-    // Same as dot product with the up direction + clamp.
-    F32 sunDot = llmax(0.f, sun_dir_cfr.mV[2]);
-    sunDot *= sunDot;
-
-    // Create normalized vector that has the sunDir pushed south about an hour and change.
-    LLVector3 adjustedDir = (sun_dir_cfr + LLVector3(0.f, -0.70711f, 0.70711f)) * 0.5f;
-
-    // Blend between normal sun dir and adjusted sun dir based on how close we are
-    // to having the sun overhead.
-    mBumpSunDir = adjustedDir * sunDot + sun_dir_cfr * (1.0f - sunDot);
-    mBumpSunDir.normalize();
+    const LLVector3 nudged_sun = firedodoNudgeEmbossSun(sun_dir_cfr);
+    mBumpSunDir = nudged_sun;
+    if (gSky.mVOSkyp.get() == this) firedodoPublishEmbossSun(nudged_sun);
 
     LLSettingsSky::ptr_t psky = LLEnvironment::instance().getCurrentSky();
     updateDirections(psky);

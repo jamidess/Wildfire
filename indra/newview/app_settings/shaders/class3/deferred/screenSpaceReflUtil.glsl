@@ -118,7 +118,13 @@ bool traceScreenRay(vec3 position, vec3 reflection, out vec4 hitColor, out float
                 vec4 color = vec4(1);
                 if(debugDraw)
                     color = vec4( 0.5+ sign(delta)/2,0.3,0.5- sign(delta)/2, 0);
-                hitColor = texture(sceneMap, screenPosition) * color;
+
+                // <FS:Firedodo> Hit Screen Edge Vignette Fade: Smoothly fade out reflections as they approach screen edges
+                vec2 hit_dist = min(screenPosition, 1.0 - screenPosition);
+                float hit_edge_fade = clamp(min(hit_dist.x, hit_dist.y) * 10.0, 0.0, 1.0);
+                hitColor = texture(sceneMap, screenPosition) * color * hit_edge_fade;
+                // </FS:Firedodo>
+
                 hitDepth = depthFromScreen;
                 hit = true;
                 break;
@@ -172,7 +178,13 @@ bool traceScreenRay(vec3 position, vec3 reflection, out vec4 hitColor, out float
                     vec4 color = vec4(1);
                     if(debugDraw)
                         color = vec4( 0.5+ sign(delta)/2,0.3,0.5- sign(delta)/2, 0);
-                    hitColor = texture(sceneMap, screenPosition) * color;
+
+                    // <FS:Firedodo> Hit Screen Edge Vignette Fade
+                    vec2 hit_dist = min(screenPosition, 1.0 - screenPosition);
+                    float hit_edge_fade = clamp(min(hit_dist.x, hit_dist.y) * 10.0, 0.0, 1.0);
+                    hitColor = texture(sceneMap, screenPosition) * color * hit_edge_fade;
+                    // </FS:Firedodo>
+
                     hitDepth = depthFromScreen;
                     hit = true;
                     break;
@@ -336,59 +348,65 @@ collectedColor = vec4(1, 0, 1, 1);
     float c = (uv2.x + uv2.y) * 0.125;
     float jitter = mod( c, 1.0);
 
-    vec2 screenpos = 1 - abs(tc * 2 - 1);
-    float vignette = clamp((abs(screenpos.x) * abs(screenpos.y)) * 16,0, 1);
-    vignette *= clamp((dot(normalize(viewPos), n) * 0.5 + 0.5) * 5.5 - 0.8, 0, 1);
+    // <FS:Firedodo> Screen edge vignette and glancing angle fade
+    vec2 screenpos = 1.0 - abs(tc * 2.0 - 1.0);
+    float vignette = clamp((abs(screenpos.x) * abs(screenpos.y)) * 16.0, 0.0, 1.0);
+    vignette *= clamp((dot(normalize(viewPos), n) * 0.5 + 0.5) * 5.5 - 0.8, 0.0, 1.0);
 
-    float zFar = 128.0;
-    vignette *= clamp(1.0+(viewPos.z/zFar), 0.0, 1.0);
+    // Distance fade up to 256m
+    float zFar = 256.0;
+    vignette *= clamp(1.0 + (viewPos.z / zFar), 0.0, 1.0);
 
-    vignette *= clamp(glossiness * 3 - 1.7, 0, 1);
+    // Smooth glossiness fade down to 0.45 (roughness up to 0.55)
+    vignette *= clamp((glossiness - 0.45) * 2.5, 0.0, 1.0);
 
     vec4 hitpoint;
+    float roughness = clamp(1.0 - glossiness, 0.0, 1.0);
 
-    glossiness = 1 - glossiness;
-
-    totalSamples = int(max(glossySampleCount, glossySampleCount * glossiness * vignette));
-
+    totalSamples = int(max(glossySampleCount, glossySampleCount * roughness * vignette));
     totalSamples = max(totalSamples, 1);
-    if (glossiness < 0.35)
+
+    if (roughness < 0.55)
     {
-        if (vignette > 0)
+        if (vignette > 0.0)
         {
+            // Interleaved Gradient Noise (IGN) per-pixel rotation for smooth, temporal-stable specular broadening
+            float ign = fract(52.9829189 * fract(dot(tc * screen_res, vec2(0.06711056, 0.00583715))));
+            float ign_angle = ign * 6.2831853;
+            mat2 ign_rot = mat2(cos(ign_angle), -sin(ign_angle), sin(ign_angle), cos(ign_angle));
+
             for (int i = 0; i < totalSamples; i++)
             {
                 vec3 firstBasis = normalize(cross(getPoissonSample(i), rayDirection));
                 vec3 secondBasis = normalize(cross(rayDirection, firstBasis));
-                vec2 coeffs = vec2(random(tc + vec2(0, i)) + random(tc + vec2(i, 0)));
-                vec3 reflectionDirectionRandomized = rayDirection + ((firstBasis * coeffs.x + secondBasis * coeffs.y) * glossiness);
-
-                //float hitDepth;
+                vec2 raw_sample = getPoissonSample((i + 3) & 127).xy;
+                vec2 coeffs = ign_rot * raw_sample * 0.5;
+                // GGX perceptual roughness squared cone expansion
+                vec3 reflectionDirectionRandomized = rayDirection + ((firstBasis * coeffs.x + secondBasis * coeffs.y) * (roughness * roughness));
 
                 bool hit = traceScreenRay(viewPos, normalize(reflectionDirectionRandomized), hitpoint, depth, depth, source);
-
-                hitpoint.a = 0;
+                hitpoint.a = 0.0;
 
                 if (hit)
                 {
                     ++hits;
                     collectedColor += hitpoint;
-                    collectedColor.a += 1;
+                    collectedColor.a += 1.0;
                 }
             }
 
             if (hits > 0)
             {
-                collectedColor /= hits;
+                collectedColor /= float(hits);
             }
             else
             {
-                collectedColor = vec4(0);
+                collectedColor = vec4(0.0);
             }
         }
     }
-    float hitAlpha = hits;
-    hitAlpha /= totalSamples;
+    float hitAlpha = float(hits) / float(totalSamples);
     collectedColor.a = hitAlpha * vignette;
-    return hits;
+    return float(hits);
+    // </FS:Firedodo>
 }

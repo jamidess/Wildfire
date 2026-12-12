@@ -42,6 +42,9 @@
 #include "llmemory.h"
 
 #include <boost/preprocessor.hpp>
+#include <atomic>
+#include <memory>
+#include <new>
 
 //..................................................................................
 //..................................................................................
@@ -827,6 +830,44 @@ U32 LLImageBase::getAllocationErrors()
 
 S32 LLImageRaw::sRawImageCount = 0;
 
+namespace
+{
+    std::atomic<U64> sRawAttachedDataBytes{0u};
+    std::atomic<U64> sPeakRawAttachedDataBytes{0u};
+}
+
+U64 LLImageRaw::getAttachedDataBytes() noexcept
+{
+    return sRawAttachedDataBytes.load(std::memory_order_relaxed);
+}
+
+U64 LLImageRaw::getPeakAttachedDataBytes() noexcept
+{
+    return sPeakRawAttachedDataBytes.load(std::memory_order_relaxed);
+}
+
+void LLImageRaw::updateAttachedDataBytes(const U8* attachedData, S32 declaredSize) noexcept
+{
+    // The caller holds the existing image lock; nested virtual delete is charged once.
+    const U64 attachedBytes = attachedData && declaredSize > 0 ? static_cast<U64>(declaredSize) : 0u;
+    if (attachedBytes == mAccountedAttachedBytes) return;
+    if (attachedBytes > mAccountedAttachedBytes)
+    {
+        const U64 addedBytes = attachedBytes - mAccountedAttachedBytes;
+        const U64 currentBytes = sRawAttachedDataBytes.fetch_add(addedBytes, std::memory_order_relaxed) + addedBytes;
+        U64 peakBytes = sPeakRawAttachedDataBytes.load(std::memory_order_relaxed);
+        while (peakBytes < currentBytes &&
+               !sPeakRawAttachedDataBytes.compare_exchange_weak(peakBytes, currentBytes, std::memory_order_relaxed))
+        {
+        }
+    }
+    else
+    {
+        sRawAttachedDataBytes.fetch_sub(mAccountedAttachedBytes - attachedBytes, std::memory_order_relaxed);
+    }
+    mAccountedAttachedBytes = attachedBytes;
+}
+
 LLImageRaw::LLImageRaw()
     : LLImageBase()
 {
@@ -848,6 +889,7 @@ LLImageRaw::LLImageRaw(const U8* data, U16 width, U16 height, S8 components)
     {
         memcpy(getData(), data, width * height * components);
     }
+    ++sRawImageCount;
 }
 
 LLImageRaw::LLImageRaw(U8 *data, U16 width, U16 height, S8 components, bool no_copy)
@@ -884,6 +926,7 @@ U8* LLImageRaw::allocateData(S32 size)
     LLImageDataLock lock(this);
 
     U8* res = LLImageBase::allocateData(size);
+    updateAttachedDataBytes(res, getDataSize());
     return res;
 }
 
@@ -893,6 +936,7 @@ U8* LLImageRaw::reallocateData(S32 size)
     LLImageDataLock lock(this);
 
     U8* res = LLImageBase::reallocateData(size);
+    if (res) updateAttachedDataBytes(res, getDataSize());
     return res;
 }
 
@@ -902,6 +946,7 @@ void LLImageRaw::releaseData()
 
     LLImageBase::setSize(0, 0, 0);
     LLImageBase::setDataAndSize(nullptr, 0);
+    updateAttachedDataBytes(nullptr, 0);
 }
 
 // virtual
@@ -910,6 +955,7 @@ void LLImageRaw::deleteData()
     LLImageDataLock lock(this);
 
     LLImageBase::deleteData();
+    updateAttachedDataBytes(nullptr, 0);
 }
 
 void LLImageRaw::setDataAndSize(U8 *data, S32 width, S32 height, S8 components)
@@ -925,6 +971,7 @@ void LLImageRaw::setDataAndSize(U8 *data, S32 width, S32 height, S8 components)
 
     LLImageBase::setSize(width, height, components) ;
     LLImageBase::setDataAndSize(data, width * height * components) ;
+    updateAttachedDataBytes(data, getDataSize());
 }
 
 bool LLImageRaw::resize(U16 width, U16 height, S8 components)
@@ -1101,10 +1148,18 @@ bool LLImageRaw::makeAlpha()
     if (getComponents() == 3)
     {
         U8* data = getData();
+        if (!data)
+        {
+            return false;
+        }
         U32 pixels = getWidth() * getHeight();
 
         // alpha channel doesn't exist, make a new copy of data with alpha channel
-        U8* new_data = (U8*) ll_aligned_malloc_16(getWidth() * getHeight() * 4);
+        U8* new_data = (U8*) ll_aligned_malloc_16(pixels * 4);
+        if (!new_data)
+        {
+            return false;
+        }
 
         for (U32 i = 0; i < pixels; ++i)
         {
@@ -1114,9 +1169,10 @@ bool LLImageRaw::makeAlpha()
             {
                 new_data[di+j] = data[si+j];
             }
+            new_data[di+3] = 255;
         }
 
-        setDataAndSize(new_data, getWidth(), getHeight(), 3);
+        setDataAndSize(new_data, getWidth(), getHeight(), 4);
 
         return true;
     }
@@ -1722,6 +1778,11 @@ bool LLImageRaw::scale( S32 new_width, S32 new_height, bool scale_image_data )
 
 LLPointer<LLImageRaw> LLImageRaw::scaled(S32 new_width, S32 new_height)
 {
+    return scaled(new_width, new_height, ScaleAllocation::Default);
+}
+
+LLPointer<LLImageRaw> LLImageRaw::scaled(S32 new_width, S32 new_height, ScaleAllocation allocation)
+{
     LLPointer<LLImageRaw> result;
 
     LLImageDataLock lock(this);
@@ -1742,30 +1803,68 @@ LLPointer<LLImageRaw> LLImageRaw::scaled(S32 new_width, S32 new_height)
     S32 old_width = getWidth();
     S32 old_height = getHeight();
 
-    if ((old_width == new_width) && (old_height == new_height))
+    const bool allow_failure = allocation == ScaleAllocation::AllowFailure;
+    if (allow_failure && (new_width <= 0 || new_height <= 0
+                          || new_width > MAX_IMAGE_SIZE || new_height > MAX_IMAGE_SIZE
+                          || old_width <= 0 || old_height <= 0
+                          || static_cast<S64>(old_width) * old_height * components != getDataSize()))
     {
-        result = new LLImageRaw(old_width, old_height, components);
+        return result;
+    }
+
+    const S32 new_data_size = new_width * new_height * components;
+    if (new_data_size <= 0)
+    {
+        return result;
+    }
+
+    const auto fill_scaled_pixels = [&](U8* pixels)
+    {
+        if ((old_width == new_width) && (old_height == new_height))
+        {
+            memcpy(pixels, getData(), getDataSize());
+        }
+        else
+        {
+            bilinear_scale(getData(), old_width, old_height, components, old_width*components, pixels, new_width, new_height, components, new_width*components);
+        }
+    };
+
+    if (allow_failure)
+    {
+        // Optional prescaling can keep the original image when allocation fails.
+        // allocateData() treats small allocation failures as fatal.
+        std::unique_ptr<U8, decltype(&ll_aligned_free_16)> pixels(
+            static_cast<U8*>(ll_aligned_malloc_16(new_data_size)), &ll_aligned_free_16);
+        if (!pixels)
+        {
+            return result;
+        }
+        try
+        {
+            fill_scaled_pixels(pixels.get());
+            std::string comment = mComment;
+            result = new LLImageRaw();
+            result->mComment = std::move(comment);
+        }
+        catch (const std::bad_alloc&)
+        {
+            return {};
+        }
+        // The new image is still private to this call, so it needs no data lock.
+        result->setSize(new_width, new_height, components);
+        result->LLImageBase::setDataAndSize(pixels.get(), new_data_size);
+        result->updateAttachedDataBytes(pixels.release(), new_data_size);
+    }
+    else
+    {
+        result = new LLImageRaw(new_width, new_height, components);
         if (!result || result->isBufferInvalid())
         {
             LL_WARNS() << "Failed to allocate new image" << LL_ENDL;
             return result;
         }
-        memcpy(result->getData(), getData(), getDataSize());
-    }
-    else
-    {
-        S32 new_data_size = new_width * new_height * components;
-
-        if (new_data_size > 0)
-        {
-            result = new LLImageRaw(new_width, new_height, components);
-            if (!result || result->isBufferInvalid())
-            {
-                LL_WARNS() << "Failed to allocate new image" << LL_ENDL;
-                return result;
-            }
-            bilinear_scale(getData(), old_width, old_height, components, old_width*components, result->getData(), new_width, new_height, components, new_width*components);
-        }
+        fill_scaled_pixels(result->getData());
     }
 
     return result;

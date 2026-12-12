@@ -285,6 +285,54 @@ bool LLVOGrass::isActive() const
     return true;
 }
 
+namespace
+{
+U64 computeOverlappedGrassPatchesStamp(LLViewerRegion* regionp, const LLVector3& posRegion, const LLVector3& scale) noexcept
+{
+    if (!regionp)
+    {
+        return 0ULL;
+    }
+    LLSurface& land = regionp->getLand();
+    const S32 patchesPerEdge = land.getPatchesPerEdge();
+    const F32 patchMeters = static_cast<F32>(land.getGridsPerPatchEdge()) * land.getMetersPerGrid();
+    if (patchesPerEdge <= 0 || patchMeters <= 0.0f)
+    {
+        return 0ULL;
+    }
+    const F32 reachX = llmax(scale.mV[VX], 1.0f) + 2.0f;
+    const F32 reachY = llmax(scale.mV[VY], 1.0f) + 2.0f;
+    const S32 minPx = llclamp(llfloor((posRegion.mV[VX] - reachX) / patchMeters), 0, patchesPerEdge - 1);
+    const S32 maxPx = llclamp(llfloor((posRegion.mV[VX] + reachX) / patchMeters), 0, patchesPerEdge - 1);
+    const S32 minPy = llclamp(llfloor((posRegion.mV[VY] - reachY) / patchMeters), 0, patchesPerEdge - 1);
+    const S32 maxPy = llclamp(llfloor((posRegion.mV[VY] + reachY) / patchMeters), 0, patchesPerEdge - 1);
+
+    U64 h = 14695981039346656037ULL;
+    auto mix = [&](U64 v) noexcept {
+        h = (h ^ v) * 1099511628211ULL;
+    };
+    for (S32 py = minPy; py <= maxPy; ++py)
+    {
+        for (S32 px = minPx; px <= maxPx; ++px)
+        {
+            if (LLSurfacePatch* patch = land.getPatch(px, py))
+            {
+                mix(patch->getHasReceivedData() ? 0xA5A5A5A5ULL : 0x5A5A5A5AULL);
+                mix(patch->getLastUpdateTime());
+                U32 minBits = 0u, maxBits = 0u;
+                const F32 mnZ = patch->getMinZ();
+                const F32 mxZ = patch->getMaxZ();
+                memcpy(&minBits, &mnZ, sizeof(U32));
+                memcpy(&maxBits, &mxZ, sizeof(U32));
+                mix(minBits);
+                mix(maxBits);
+            }
+        }
+    }
+    return (h == 0ULL) ? 1ULL : h;
+}
+} // namespace
+
 void LLVOGrass::idleUpdate(LLAgent &agent, const F64 &time)
 {
     if (mDead || !(gPipeline.hasRenderType(LLPipeline::RENDER_TYPE_GRASS)))
@@ -303,7 +351,15 @@ void LLVOGrass::idleUpdate(LLAgent &agent, const F64 &time)
         gPipeline.markRebuild(mDrawable, LLDrawable::REBUILD_ALL);
         return;
     }
-    if (mPatch && (mLastPatchUpdateTime != mPatch->getLastUpdateTime()))
+    if (mRegionp)
+    {
+        const U64 curStamp = computeOverlappedGrassPatchesStamp(mRegionp, getPositionRegion(), mScale);
+        if (mLastPatchUpdateTime != curStamp)
+        {
+            gPipeline.markRebuild(mDrawable, LLDrawable::REBUILD_VOLUME);
+        }
+    }
+    else if (mPatch && (mLastPatchUpdateTime != mPatch->getLastUpdateTime()))
     {
         gPipeline.markRebuild(mDrawable, LLDrawable::REBUILD_VOLUME);
     }
@@ -486,8 +542,7 @@ void LLVOGrass::getGeometry(S32 idx,
     }
 
     mPatch = mRegionp->getLand().resolvePatchRegion(getPositionRegion());
-    if (mPatch)
-        mLastPatchUpdateTime = mPatch->getLastUpdateTime();
+    mLastPatchUpdateTime = computeOverlappedGrassPatchesStamp(mRegionp, getPositionRegion(), mScale);
 
     LLVector3 position;
     // Create random blades of grass with gaussian distribution
@@ -541,7 +596,7 @@ void LLVOGrass::getGeometry(S32 idx,
         (*verticesp++).load3(v2.mV);
 
         position.mV[0]  = mPosition.mV[VX] + x - xf;
-        position.mV[1]  = mPosition.mV[VY] + y - xf;
+        position.mV[1]  = mPosition.mV[VY] + y - yf;
         position.mV[2]  = mRegionp->getLand().resolveHeightRegion(position);
         v3 = position + mRegionp->getOriginAgent();
         (*verticesp++).load3(v3.mV);
@@ -551,7 +606,6 @@ void LLVOGrass::getGeometry(S32 idx,
         normal1.mV[VZ] = 0.75f;
         normal1.normalize();
         LLVector3 normal2 = -normal1;
-        normal2.mV[VZ] = -normal2.mV[VZ];
 
         position.mV[0] += dzx;
         position.mV[1] += dzy;
@@ -703,7 +757,7 @@ void LLGrassPartition::getGeometry(LLSpatialGroup* group)
     buffer->getTexCoord0Strider(texcoordsp);
     buffer->getIndexStrider(indicesp);
 
-    LLSpatialGroup::drawmap_elem_t& draw_vec = group->mDrawMap[mRenderPass];
+    LLSpatialGroup::drawmap_elem_t& draw_vec = group->getOrCreateDrawMapEntry(mRenderPass);
 
     for (std::vector<LLFace*>::iterator i = mFaceList.begin(); i != mFaceList.end(); ++i)
     {
@@ -765,8 +819,8 @@ void LLGrassPartition::getGeometry(LLSpatialGroup* group)
             U32 offset = facep->getIndicesStart();
             U32 count = facep->getIndicesCount();
             LLDrawInfo* info = new LLDrawInfo(start,end,count,offset,facep->getTexture(),
-                //facep->getTexture(),
-                buffer, object->isSelected(), fullbright);
+                buffer, fullbright, 0u);
+            info->mSpecColor.setVec(0.0f, 0.0f, 0.0f, 0.0f);
 
             draw_vec.push_back(info);
             //for alpha sorting
@@ -851,7 +905,7 @@ bool LLVOGrass::lineSegmentIntersect(const LLVector4a& start, const LLVector4a& 
         v[1]    = v2 = position + mRegionp->getOriginAgent();
 
         position.mV[0]  = mPosition.mV[VX] + x - xf;
-        position.mV[1]  = mPosition.mV[VY] + y - xf;
+        position.mV[1]  = mPosition.mV[VY] + y - yf;
         position.mV[2]  = mRegionp->getLand().resolveHeightRegion(position);
         v[2]    = v3 = position + mRegionp->getOriginAgent();
 
@@ -917,8 +971,10 @@ bool LLVOGrass::lineSegmentIntersect(const LLVector4a& start, const LLVector4a& 
                     closest_t = t;
                     if (intersection != NULL)
                     {
-                        dir.mul(closest_t);
-                        intersection->setAdd(start, dir);
+                        // Keep the original segment direction for subsequent blades.
+                        LLVector4a hit_offset = dir;
+                        hit_offset.mul(closest_t);
+                        intersection->setAdd(start, hit_offset);
                     }
 
                     if (tex_coord != NULL)

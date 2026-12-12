@@ -2568,6 +2568,11 @@ std::ostream& operator<<(std::ostream &s, const LLAgent &agent)
 //-----------------------------------------------------------------------------
 bool LLAgent::needsRenderAvatar()
 {
+    if (gPipeline.mHeroProbeManager.isMirrorPass())
+    {
+        return mShowAvatar && mOutfitChosen;
+    }
+
 //  if (gAgentCamera.cameraMouselook() && !LLVOAvatar::sVisibleInFirstPerson)
 // [RLVa:KB] - Checked: RLVa-2.0.2
     if ( (gAgentCamera.cameraMouselook() && !LLVOAvatar::sVisibleInFirstPerson) || (gRlvHandler.hasBehaviour(RLV_BHVR_SHOWSELF)) )
@@ -2582,6 +2587,11 @@ bool LLAgent::needsRenderAvatar()
 // true if we need to render your own avatar's head.
 bool LLAgent::needsRenderHead()
 {
+    if (gPipeline.mHeroProbeManager.isMirrorPass())
+    {
+        return true;
+    }
+
 // [RLVa:KB] - Checked: RLVa-2.0.2
     return ((LLVOAvatar::sVisibleInFirstPerson && LLPipeline::sReflectionRender) || (mShowAvatar && !gAgentCamera.cameraMouselook())) && (!gRlvHandler.hasBehaviour(RLV_BHVR_SHOWSELFHEAD));
 // [/RLVa:KB]
@@ -6517,7 +6527,7 @@ void LLAgent::sendAgentSetAppearance()
         return;
     }
 
-    if (!isAgentAvatarValid() || (getRegion() && getRegion()->getCentralBakeVersion())) return;
+    if (!isAgentAvatarValid() || !gMessageSystem || (getRegion() && getRegion()->getCentralBakeVersion())) return;
 
     // At this point we have a complete appearance to send and are in a non-baking region.
     // DRANO FIXME

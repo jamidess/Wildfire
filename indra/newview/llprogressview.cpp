@@ -51,6 +51,7 @@
 #include "llappviewer.h"
 #include "llweb.h"
 #include "lluictrlfactory.h"
+extern bool gDisconnected;
 // <FS:Ansariel> [FS Login Panel]
 //#include "llpanellogin.h"
 #include "fspanellogin.h"
@@ -283,15 +284,30 @@ void LLProgressView::fade(bool in)
 
 void LLProgressView::drawStartTexture(F32 alpha)
 {
+    static bool sLoadedForLogoutSnapshot = false;
+    const bool hasLogoutSnapshot = !gDisconnected && LLAppViewer::instance() &&
+        LLAppViewer::instance()->hasSavedFinalSnapshot();
+    if (!hasLogoutSnapshot)
+    {
+        sLoadedForLogoutSnapshot = false;
+    }
+    else if (!sLoadedForLogoutSnapshot)
+    {
+        sLoadedForLogoutSnapshot = true;
+        initStartTexture(START_LOCATION_ID_LAST, false);
+    }
+    gGL.matrixMode(LLRender::MM_MODELVIEW);
     gGL.pushMatrix();
-    if (gStartTexture)
+    if (gStartTexture.notNull() && gStartTexture != LLViewerTexture::sBlackImagep)
     {
         LLGLSUIDefault gls_ui;
         gGL.getTexUnit(0)->bind(gStartTexture.get());
         gGL.color4f(1.f, 1.f, 1.f, alpha);
-        F32 image_aspect = (F32)gStartImageWidth / (F32)gStartImageHeight;
+        const S32 img_w = (gStartImageWidth > 0) ? gStartImageWidth : llmax(1, (S32)gStartTexture->getWidth());
+        const S32 img_h = (gStartImageHeight > 0) ? gStartImageHeight : llmax(1, (S32)gStartTexture->getHeight());
+        F32 image_aspect = (F32)img_w / (F32)img_h;
         S32 width = getRect().getWidth();
-        S32 height = getRect().getHeight();
+        S32 height = llmax(1, getRect().getHeight());
         F32 view_aspect = (F32)width / (F32)height;
         // stretch image to maintain aspect ratio
         if (image_aspect > view_aspect)
@@ -346,6 +362,13 @@ void LLProgressView::drawLogos(F32 alpha)
 void LLProgressView::draw()
 {
     static LLTimer timer;
+
+    const bool immediateOpaqueLogout = gDisconnected ||
+        (LLAppViewer::instance() && LLAppViewer::instance()->hasSavedFinalSnapshot());
+    if (immediateOpaqueLogout && mFadeFromLoginTimer.getStarted())
+    {
+        mFadeFromLoginTimer.stop();
+    }
 
     if (mFadeFromLoginTimer.getStarted())
     {

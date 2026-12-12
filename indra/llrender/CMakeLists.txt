@@ -3,7 +3,9 @@
 project(llrender)
 
 include(00-Common)
-include(OpenGL)
+if (NOT WINDOWS)
+  include(OpenGL)
+endif ()
 include(FreeType)
 include(LLCommon)
 include(LLImage)
@@ -104,7 +106,8 @@ target_link_libraries(llrender
         llxml
         llwindow
         ll::freetype
-        OpenGL::GL
-        OpenGL::GLU
         )
+if (NOT WINDOWS)
+  target_link_libraries(llrender OpenGL::GL OpenGL::GLU)
+endif ()
 

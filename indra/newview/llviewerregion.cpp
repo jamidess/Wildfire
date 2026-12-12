@@ -27,6 +27,7 @@
 #include "llviewerprecompiledheaders.h"
 
 #include "llviewerregion.h"
+#include "firedodo_network_arrival_policy_internal.h"
 
 // linden libraries
 #include "indra_constants.h"
@@ -49,6 +50,7 @@
 #include "llcallingcard.h"
 #include "llcommandhandler.h"
 #include "lldir.h"
+#include "llenvironment.h"
 #include "lleventpoll.h"
 #include "llfloatergodtools.h"
 #include "llfloaterreporter.h"
@@ -192,6 +194,7 @@ public:
         mHttpResponderID(0),
         mLastCameraUpdate(0),
         mLastCameraOrigin(),
+        mLastDrawDistance(0.f),
         mVOCachePartition(NULL),
         mLandp(NULL)
     {}
@@ -250,6 +253,7 @@ public:
 
     LLVector3   mLastCameraOrigin;
     U32         mLastCameraUpdate;
+    F32         mLastDrawDistance;
 
     static void        requestBaseCapabilitiesCoro(U64 regionHandle);
     static void        requestBaseCapabilitiesCompleteCoro(U64 regionHandle);
@@ -1507,7 +1511,10 @@ void LLViewerRegion::updateVisibleEntries(F32 max_time)
     const F32 LARGE_SCENE_CONTRIBUTION = 1000.f; //a large number to force to load the object.
     const LLVector3 camera_origin = LLViewerCamera::getInstance()->getOrigin();
     const U32 cur_frame = LLViewerOctreeEntryData::getCurrentFrame();
-    bool needs_update = ((cur_frame - mImpl->mLastCameraUpdate) > 5) && ((camera_origin - mImpl->mLastCameraOrigin).lengthSquared() > 10.f);
+    F32 projection_threshold = LLVOCacheEntry::getSquaredPixelThreshold(mImpl->mVOCachePartition->isFrontCull());
+    F32 dist_threshold = mImpl->mVOCachePartition->isFrontCull() ? gAgentCamera.mDrawDistance : LLVOCacheEntry::sRearFarRadius;
+    const bool draw_dist_changed = (fabsf(dist_threshold - mImpl->mLastDrawDistance) > 1.0f);
+    bool needs_update = draw_dist_changed || (((cur_frame - mImpl->mLastCameraUpdate) > 5) && ((camera_origin - mImpl->mLastCameraOrigin).lengthSquared() > 10.f));
     U32 last_update = mImpl->mLastCameraUpdate;
     LLVector4a local_origin;
     local_origin.load3((camera_origin - getOriginAgent()).mV);
@@ -1537,10 +1544,6 @@ void LLViewerRegion::updateVisibleEntries(F32 max_time)
     //
     //process visible groups
     //
-    //object projected area threshold
-    F32 projection_threshold = LLVOCacheEntry::getSquaredPixelThreshold(mImpl->mVOCachePartition->isFrontCull());
-    F32 dist_threshold = mImpl->mVOCachePartition->isFrontCull() ? gAgentCamera.mDrawDistance : LLVOCacheEntry::sRearFarRadius;
-
     std::set< LLPointer<LLViewerOctreeGroup> >::iterator group_iter = mImpl->mVisibleGroups.begin();
     for(; group_iter != mImpl->mVisibleGroups.end(); ++group_iter)
     {
@@ -1580,6 +1583,7 @@ void LLViewerRegion::updateVisibleEntries(F32 max_time)
     {
         mImpl->mLastCameraOrigin = camera_origin;
         mImpl->mLastCameraUpdate = cur_frame;
+        mImpl->mLastDrawDistance = dist_threshold;
     }
 
     return;
@@ -3193,6 +3197,8 @@ void LLViewerRegion::requestCacheMisses()
 
     mCacheDirty = true ;
     // LL_INFOS() << "KILLDEBUG Sent cache miss full " << full_count << " crc " << crc_count << LL_ENDL;
+    firedodo_network_arrival::objectMessageCounters().cacheMissReqs.fetch_add(
+        static_cast<std::uint64_t>(mCacheMissList.size()), std::memory_order_relaxed);
     LLViewerStatsRecorder::instance().requestCacheMissesEvent(static_cast<S32>(mCacheMissList.size()));
 
     mCacheMissList.clear();
@@ -3288,9 +3294,18 @@ void LLViewerRegion::unpackRegionHandshake()
     setBillableFactor(billable_factor);
     setCacheID(cache_id);
 
+    const LLUUID prev_region_id = getRegionID();
     LLUUID region_id;
     msg->getUUID("RegionInfo2", "RegionID", region_id);
     setRegionID(region_id);
+    if (this == gAgent.getRegion() && getRegionID().notNull() && LLEnvironment::instanceExists())
+    {
+        if (!LLEnvironment::instance().hasEnvironment(LLEnvironment::ENV_REGION) ||
+            (prev_region_id.notNull() && prev_region_id != getRegionID()))
+        {
+            LLEnvironment::instance().requestRegion();
+        }
+    }
 
     // Retrieve the CR-53 (Homestead/Land SKU) information
     S32 classID = 0;

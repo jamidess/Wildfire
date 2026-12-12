@@ -31,6 +31,17 @@ uniform vec4 matrixPalette[45];
 mat4 getSkinnedTransform()
 {
     mat4 ret;
+    // The shipped upper-body mesh has exact weight14 for its terminal joint.
+    // Its zero interpolation fraction needs no adjacent entry; row45 would
+    // be outside matrixPalette[45]. Preserve every ordinary blend below14.
+    if (weight.x == 14.0)
+    {
+        ret[0] = matrixPalette[14];
+        ret[1] = matrixPalette[29];
+        ret[2] = matrixPalette[44];
+        ret[3] = vec4(0,0,0,1);
+        return ret;
+    }
     int i = int(floor(weight.x));
     float x = fract(weight.x);
 

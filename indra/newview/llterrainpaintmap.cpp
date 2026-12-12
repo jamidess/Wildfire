@@ -25,6 +25,8 @@
  */
 
 #include "llterrainpaintmap.h"
+#include "llgl.h"
+#include "llglviewport.h"
 
 #include "llviewerprecompiledheaders.h"
 
@@ -73,6 +75,27 @@ bool LLTerrainPaintMap::bakeHeightNoiseIntoPBRPaintMapRGB(const LLViewerRegion& 
     }
 #endif
 
+    extern void firedodoPushNativeD3D12UiPassScope() noexcept;
+    extern void firedodoPopNativeD3D12UiPassScope() noexcept;
+    extern void firedodoSetNativeUiCustomViewport(bool active, S32 x, S32 y, S32 w, S32 h) noexcept;
+    extern void firedodoRecordNativeD3D12BoundTargetOrMainClear(
+        bool clearColor, const float (&rgba)[4], bool clearDepth, float depth) noexcept;
+
+    struct ScopedPaintmapUiPass
+    {
+        ScopedPaintmapUiPass() noexcept
+        {
+            gGL.flush();
+            firedodoPushNativeD3D12UiPassScope();
+        }
+        ~ScopedPaintmapUiPass() noexcept
+        {
+            gGL.flush();
+            firedodoSetNativeUiCustomViewport(false, 0, 0, 0, 0);
+            firedodoPopNativeD3D12UiPassScope();
+        }
+    } paintmapUiScope;
+
     // Bind the debug shader and render terrain to tex
     // Use a scratch render target because its dimensions may exceed the standard bake target, and this is a one-off bake
     LLRenderTarget scratch_target;
@@ -89,8 +112,8 @@ bool LLTerrainPaintMap::bakeHeightNoiseIntoPBRPaintMapRGB(const LLViewerRegion& 
     stop_glerror();
 
     scratch_target.bindTarget();
-    glClearColor(0, 0, 0, 0);
-    scratch_target.clear();
+    const float kZeroClear[4] = { 0.f, 0.f, 0.f, 0.f };
+    firedodoRecordNativeD3D12BoundTargetOrMainClear(true, kZeroClear, false, 1.0f);
 
     // Render terrain heightmap to paint map via shader
 
@@ -109,7 +132,10 @@ bool LLTerrainPaintMap::bakeHeightNoiseIntoPBRPaintMapRGB(const LLViewerRegion& 
     camera.lookAt(camera_origin, region_center, LLVector3::y_axis);
     camera.setAspect(F32(scratch_target.getWidth()) / F32(scratch_target.getHeight()));
     const LLRect texture_rect(0, scratch_target.getHeight(), scratch_target.getWidth(), 0);
-    glViewport(texture_rect.mLeft, texture_rect.mBottom, texture_rect.getWidth(), texture_rect.getHeight());
+#if !LL_WINDOWS
+    llSetGLViewport(texture_rect.mLeft, texture_rect.mBottom, texture_rect.getWidth(), texture_rect.getHeight());
+#endif
+    firedodoSetNativeUiCustomViewport(true, texture_rect.mLeft, texture_rect.mBottom, texture_rect.getWidth(), texture_rect.getHeight());
     // Manually get modelview matrix from camera orientation.
     glm::mat4 modelview(glm::make_mat4((GLfloat *) OGL_TO_CFR_ROTATION));
     GLfloat ogl_matrix[16];
@@ -275,7 +301,6 @@ bool LLTerrainPaintMap::bakeHeightNoiseIntoPBRPaintMapRGB(const LLViewerRegion& 
     {
         LL_WARNS() << "Failed to copy framebuffer to paintmap" << LL_ENDL;
     }
-    glGenerateMipmap(GL_TEXTURE_2D);
     stop_glerror();
 
     scratch_target.flush();

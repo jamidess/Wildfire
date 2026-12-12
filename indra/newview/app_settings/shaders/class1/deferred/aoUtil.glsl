@@ -34,6 +34,11 @@ uniform float ssao_factor_inv;
 uniform mat4 inv_proj;
 uniform vec2 screen_res;
 
+// <FS:Firedodo> Ground-Truth Ambient Occlusion (GTAO)
+uniform int   use_gtao;
+uniform float gtao_radius;
+uniform mat4  projection_matrix;
+
 vec2 getScreenCoordinateAo(vec2 screenpos)
 {
     vec2 sc = screenpos.xy * 2.0;
@@ -57,6 +62,114 @@ vec4 getPositionAo(vec2 pos_screen)
     return pos;
 }
 
+float calcGTAO(vec4 pos, vec3 norm, vec2 pos_screen)
+{
+    // Fast exit if normal is invalid or point is sky/far clip or beyond 60m
+    if (dot(norm, norm) < 0.1 || -pos.z > 60.0)
+    {
+        return 1.0;
+    }
+
+    vec3 P = pos.xyz;
+    vec3 N = normalize(norm);
+
+    // Smooth distance fade between 35m and 60m to eliminate distant subpixel buzzing
+    float dist_fade = clamp((60.0 - (-P.z)) / 25.0, 0.0, 1.0);
+
+    // Projected search radius in screen UV space
+    // Scale user radius (default ~1.2m) inversely with camera depth
+    float R_world = max(gtao_radius, 0.1);
+    float proj_scale = projection_matrix[0][0] * 0.5;
+    float R_screen = clamp((R_world * proj_scale) / (-P.z), 3.0 / screen_res.x, 0.22);
+
+    // Deterministic 4x4 Bayer matrix to eliminate temporal noise and flickering
+    ivec2 pixel_coord = ivec2(pos_screen * screen_res);
+    int bayer_val = ((pixel_coord.x & 3) ^ ((pixel_coord.y & 3) * 2));
+    float bayer_noise = float(bayer_val) * (1.0 / 8.0);
+    float phi = bayer_noise * 3.14159265;
+
+    // Aspect ratio correction for circular screen search
+    vec2 aspect_ratio = vec2(1.0, screen_res.x / max(screen_res.y, 1.0));
+
+    const int NUM_SLICES = 3;
+    const int STEPS_PER_DIR = 3;
+    float total_occlusion = 0.0;
+    float max_thickness = 0.25 * R_world;
+
+    for (int s = 0; s < NUM_SLICES; ++s)
+    {
+        float angle = phi + float(s) * (3.14159265 / float(NUM_SLICES));
+        vec2 dir = vec2(cos(angle), sin(angle)) * aspect_ratio;
+
+        float h1 = 0.0;
+        float h2 = 0.0;
+
+        // March positive direction (+dir)
+        for (int j = 1; j <= STEPS_PER_DIR; ++j)
+        {
+            float t = pow(float(j) / float(STEPS_PER_DIR), 1.35) * R_screen;
+            vec2 sample_uv = pos_screen + dir * t;
+
+            if (sample_uv.x < 0.001 || sample_uv.x > 0.999 || sample_uv.y < 0.001 || sample_uv.y > 0.999) break;
+
+            vec3 S = getPositionAo(sample_uv).xyz;
+            vec3 D = S - P;
+            float dist2 = dot(D, D);
+            float dist = sqrt(dist2);
+
+            if (dist > 0.001 && dist < R_world)
+            {
+                // Distance falloff: smooth dropoff to 0 at R_world (prevents dark halos around characters)
+                float falloff = clamp(1.0 - (dist2 / (R_world * R_world)), 0.0, 1.0);
+
+                // Height above surface tangent plane
+                float NdotD = dot(D, N);
+
+                // Thickness gating: samples hovering far above the surface without continuous contact
+                // are rejected to prevent disconnected objects from casting black halos on floors
+                float thickness_weight = clamp(1.0 - max(0.0, NdotD - max_thickness) / (R_world * 0.35), 0.0, 1.0);
+
+                // Cosine-weighted elevation above surface tangent plane
+                float elev = max(0.0, NdotD / dist) * thickness_weight;
+                h1 = max(h1, elev * falloff);
+            }
+        }
+
+        // March negative direction (-dir)
+        for (int j = 1; j <= STEPS_PER_DIR; ++j)
+        {
+            float t = pow(float(j) / float(STEPS_PER_DIR), 1.35) * R_screen;
+            vec2 sample_uv = pos_screen - dir * t;
+
+            if (sample_uv.x < 0.001 || sample_uv.x > 0.999 || sample_uv.y < 0.001 || sample_uv.y > 0.999) break;
+
+            vec3 S = getPositionAo(sample_uv).xyz;
+            vec3 D = S - P;
+            float dist2 = dot(D, D);
+            float dist = sqrt(dist2);
+
+            if (dist > 0.001 && dist < R_world)
+            {
+                float falloff = clamp(1.0 - (dist2 / (R_world * R_world)), 0.0, 1.0);
+                float NdotD = dot(D, N);
+                float thickness_weight = clamp(1.0 - max(0.0, NdotD - max_thickness) / (R_world * 0.35), 0.0, 1.0);
+                float elev = max(0.0, NdotD / dist) * thickness_weight;
+                h2 = max(h2, elev * falloff);
+            }
+        }
+
+        total_occlusion += (h1 + h2) * 0.5;
+    }
+
+    float raw_ao = clamp(1.0 - (total_occlusion / float(NUM_SLICES)) * ssao_factor, 0.0, 1.0);
+
+    // Multi-bounce approximation (Jimenez 2016): prevents harsh charcoal blackness in deep crevices
+    float gtao_mb = raw_ao * ((1.0 + 0.35 * raw_ao) / 1.35);
+
+    return mix(1.0, clamp(gtao_mb, 0.0, 1.0), dist_fade);
+}
+// </FS:Firedodo>
+
 vec2 getKern(int i)
 {
     vec2 kern[8];
@@ -76,6 +189,13 @@ vec2 getKern(int i)
 //calculate decreases in ambient lighting when crowded out (SSAO)
 float calcAmbientOcclusion(vec4 pos, vec3 norm, vec2 pos_screen)
 {
+    // <FS:Firedodo> Ground-Truth Ambient Occlusion (GTAO)
+    if (use_gtao == 1)
+    {
+        return calcGTAO(pos, norm, pos_screen);
+    }
+    // </FS:Firedodo>
+
     float ret = 1.0;
     vec3 pos_world = pos.xyz;
     vec2 noise_reflect = texture(noiseMap, pos_screen.xy * (screen_res / 128)).xy;
