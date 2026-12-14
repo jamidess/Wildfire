@@ -1480,6 +1480,13 @@
                  function="RLV.EnableIfNot"
                  parameter="setenv" />
             </menu_item_call>
+            <menu_item_call
+             label="Personal Weather..."
+             name="personal_weather">
+                <menu_item_call.on_click
+                 function="World.EnvSettings"
+                 parameter="personal_weather" />
+            </menu_item_call>
             <menu_item_separator/>
             <menu_item_check
              label="Pause Clouds"

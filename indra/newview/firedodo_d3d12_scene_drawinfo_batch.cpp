@@ -175,10 +175,9 @@ namespace firedodo_d3d12_scene
             ~Step2aMeshClock() { next(nullptr); }
         };
 
-        // Wildfire R149: Resolve true SL per-face glow intensity from LLVertexBuffer::TYPE_EMISSIVE
-        // (alpha byte = te->getGlow() * 255) instead of misreading TYPE_COLOR vertex alpha (= 255 on
-        // opaque surfaces). When a shared VBO carries TYPE_EMISSIVE, faces whose vertices have glow == 0
-        // are cleanly rejected even if another face in the same VBO glows.
+        // Wildfire R149 + R159: Resolve true SL per-face glow intensity from LLVertexBuffer::TYPE_EMISSIVE
+        // (alpha byte = te->getGlow() * 255) across the full vertex range — INCLUDING alpha faces that SL
+        // never submits to PASS_GLOW — while cleanly rejecting non-glowing faces whose TYPE_EMISSIVE is 0.
         inline float resolveFiredodoVertexGlow01(
             bool glowFeatureEnabled,
             bool hasGlowHint,
@@ -190,11 +189,11 @@ namespace firedodo_d3d12_scene
             bool& outEffectiveGlow) noexcept
         {
             outEffectiveGlow = false;
-            if (!glowFeatureEnabled || !hasGlowHint)
+            if (!glowFeatureEnabled)
             {
                 return 0.0f;
             }
-            if (envIntensity < 0.0f && std::isfinite(envIntensity))
+            if (hasGlowHint && envIntensity < 0.0f && std::isfinite(envIntensity))
             {
                 const float synthGlow = std::clamp(-envIntensity, 0.0f, 1.0f);
                 if (synthGlow <= 1e-4f)
@@ -206,17 +205,29 @@ namespace firedodo_d3d12_scene
             }
             if (emissiveBase != nullptr && vEnd >= vStart && vStart < numVertsTotal && vEnd < numVertsTotal)
             {
-                const U32 vMid = vStart + ((vEnd - vStart) >> 1u);
-                const U8 gStart = emissiveBase[static_cast<std::size_t>(vStart) * 4u + 3u];
-                const U8 gMid = emissiveBase[static_cast<std::size_t>(vMid) * 4u + 3u];
-                const U8 gEnd = emissiveBase[static_cast<std::size_t>(vEnd) * 4u + 3u];
-                const U8 gMax = std::max(gStart, std::max(gMid, gEnd));
+                // Wildfire R159c: Scan EVERY vertex in [vStart, vEnd] (never stride-skip) so tiny
+                // 4-64 vertex lamp / fairy-light faces batched inside large spatial-group VBOs
+                // never lose their TYPE_EMISSIVE glow byte.
+                U8 gMax = 0u;
+                for (U32 v = vStart; v <= vEnd; ++v)
+                {
+                    const U8 g = emissiveBase[static_cast<std::size_t>(v) * 4u + 3u];
+                    if (g > gMax)
+                    {
+                        gMax = g;
+                        if (gMax == 255u) break;
+                    }
+                }
                 if (gMax == 0u)
                 {
                     return 0.0f;
                 }
                 outEffectiveGlow = true;
                 return static_cast<float>(gMax) * (1.0f / 255.0f);
+            }
+            if (!hasGlowHint)
+            {
+                return 0.0f;
             }
             outEffectiveGlow = true;
             return 0.35f;
@@ -1280,12 +1291,17 @@ namespace firedodo_d3d12_scene
                     if (diffAlphaMode == LLMaterial::DIFFUSE_ALPHA_MODE_EMISSIVE)
                     {
                         matFlags |= 1024u;
-                        // R108: Separate Blinn-Phong DIFFUSE_ALPHA_MODE_EMISSIVE (self-lit mask, no glow halo)
-                        // from SL Prim Glow (effectiveHasGlow) using a negative emissive parameter when glow == 0
-                        // so non-glowing emissive-mask prims never write worldHdr.a = 1.0f into the 24x bloom mask.
+                        // R108 + Wildfire R159: Encode Blinn-Phong DIFFUSE_ALPHA_MODE_EMISSIVE with negative
+                        // emissive: [-1.0, 0) = self-lit mask with 0 glow halo; < -1.001 = self-lit mask PLUS
+                        // texAlpha-modulated Prim Glow (-1.0f - hdrGlowEmissive). Plain opaque Prim Glow stays
+                        // positive so an ignored diffuse texture alpha=0 channel can never erase opaque glow.
                         if (!effectiveHasGlow)
                         {
                             emissive = -0.85f;
+                        }
+                        else if (!info->mFullbright)
+                        {
+                            emissive = -(1.0f + hdrGlowEmissive);
                         }
                     }
                 }
@@ -2269,44 +2285,127 @@ namespace firedodo_d3d12_scene
                     dest->push_back(i1);
                     dest->push_back(i2);
                 }
+                auto appendGlowAwareSubBatch = [&](U32 texIdx, const std::vector<U32>& srcIndices) {
+                    if (srcIndices.size() < 3u) return;
+                    const bool trackSbGlow = (emissiveBase != nullptr && vStart < numVertsTotal);
+                    auto buildSubBatch = [&](const std::vector<U32>& inds, std::uint8_t fixedGlowMax) {
+                        if (inds.size() < 3u) return;
+                        D3D12CachedStaticSubBatch sb{};
+                        sb.textureListIndex = texIdx;
+                        sb.firstIndexInSlice = static_cast<U32>(newSlice.localIndices.size());
+                        sb.indexCount = static_cast<U32>(inds.size());
+                        std::array<float, 3> sbMin = {1e30f, 1e30f, 1e30f};
+                        std::array<float, 3> sbMax = {-1e30f, -1e30f, -1e30f};
+                        for (U32 bi : inds)
+                        {
+                            if (bi < newSlice.localVerts.size())
+                            {
+                                const auto& lv = newSlice.localVerts[bi].position;
+                                const float wx = lv[0] + newSlice.refOrigin[0];
+                                const float wy = lv[1] + newSlice.refOrigin[1];
+                                const float wz = lv[2] + newSlice.refOrigin[2];
+                                sbMin[0] = std::min(sbMin[0], wx);
+                                sbMin[1] = std::min(sbMin[1], wy);
+                                sbMin[2] = std::min(sbMin[2], wz);
+                                sbMax[0] = std::max(sbMax[0], wx);
+                                sbMax[1] = std::max(sbMax[1], wy);
+                                sbMax[2] = std::max(sbMax[2], wz);
+                            }
+                        }
+                        sb.maxGlow255 = fixedGlowMax;
+                        sb.hasVertexGlowData = trackSbGlow;
+                        sb.subMinE = sbMin;
+                        sb.subMaxE = sbMax;
+                        sb.localCenterOffset = {
+                            0.5f * (sbMin[0] + sbMax[0]) - newSlice.refOrigin[0],
+                            0.5f * (sbMin[1] + sbMax[1]) - newSlice.refOrigin[1],
+                            0.5f * (sbMin[2] + sbMax[2]) - newSlice.refOrigin[2]};
+                        newSlice.localIndices.insert(newSlice.localIndices.end(), inds.begin(), inds.end());
+                        newSlice.subBatches.push_back(sb);
+                    };
+                    std::uint8_t sbMaxGlow = 0u;
+                    bool anyZeroTri = false;
+                    bool anyGlowTri = false;
+                    if (trackSbGlow)
+                    {
+                        for (std::size_t tiIdx = 0u; tiIdx + 2u < srcIndices.size(); tiIdx += 3u)
+                        {
+                            const U32 b0 = srcIndices[tiIdx];
+                            const U32 b1 = srcIndices[tiIdx + 1u];
+                            const U32 b2 = srcIndices[tiIdx + 2u];
+                            const U8 g0 = ((vStart + b0) < numVertsTotal) ? emissiveBase[static_cast<std::size_t>(vStart + b0) * 4u + 3u] : 0u;
+                            const U8 g1 = ((vStart + b1) < numVertsTotal) ? emissiveBase[static_cast<std::size_t>(vStart + b1) * 4u + 3u] : 0u;
+                            const U8 g2 = ((vStart + b2) < numVertsTotal) ? emissiveBase[static_cast<std::size_t>(vStart + b2) * 4u + 3u] : 0u;
+                            const U8 triG = std::max(g0, std::max(g1, g2));
+                            if (triG > 0u)
+                            {
+                                anyGlowTri = true;
+                                if (triG > sbMaxGlow) sbMaxGlow = triG;
+                            }
+                            else
+                            {
+                                anyZeroTri = true;
+                            }
+                        }
+                    }
+                    // Wildfire R159c: When a single texture bucket (e.g. blank white or a reindeer atlas)
+                    // batches both non-glowing surfaces and tiny glowing bulbs together, split them into
+                    // separate non-glowing and glowing sub-batches so bulbs glow cleanly without lighting walls.
+                    if (trackSbGlow && anyZeroTri && anyGlowTri && info->mGLTFMaterial.isNull())
+                    {
+                        static thread_local std::vector<U32> sNonGlowTrisScratch;
+                        static thread_local std::vector<U32> sGlowTrisScratch;
+                        sNonGlowTrisScratch.clear();
+                        sGlowTrisScratch.clear();
+                        for (std::size_t tiIdx = 0u; tiIdx + 2u < srcIndices.size(); tiIdx += 3u)
+                        {
+                            const U32 b0 = srcIndices[tiIdx];
+                            const U32 b1 = srcIndices[tiIdx + 1u];
+                            const U32 b2 = srcIndices[tiIdx + 2u];
+                            const U8 g0 = ((vStart + b0) < numVertsTotal) ? emissiveBase[static_cast<std::size_t>(vStart + b0) * 4u + 3u] : 0u;
+                            const U8 g1 = ((vStart + b1) < numVertsTotal) ? emissiveBase[static_cast<std::size_t>(vStart + b1) * 4u + 3u] : 0u;
+                            const U8 g2 = ((vStart + b2) < numVertsTotal) ? emissiveBase[static_cast<std::size_t>(vStart + b2) * 4u + 3u] : 0u;
+                            auto& dstVec = (std::max(g0, std::max(g1, g2)) > 0u) ? sGlowTrisScratch : sNonGlowTrisScratch;
+                            dstVec.push_back(b0);
+                            dstVec.push_back(b1);
+                            dstVec.push_back(b2);
+                        }
+                        buildSubBatch(sNonGlowTrisScratch, 0u);
+                        buildSubBatch(sGlowTrisScratch, sbMaxGlow);
+                        return;
+                    }
+                    buildSubBatch(srcIndices, sbMaxGlow);
+                };
                 if (hasMapTexIndex)
                 {
                     for (U32 ti = 0u; ti < numTexList; ++ti)
                     {
-                        const auto& bucketIndices = sPerTexIndicesScratch[ti];
-                        if (bucketIndices.size() >= 3u)
-                        {
-                            D3D12CachedStaticSubBatch sb{};
-                            sb.textureListIndex = ti;
-                            sb.firstIndexInSlice = static_cast<U32>(newSlice.localIndices.size());
-                            sb.indexCount = static_cast<U32>(bucketIndices.size());
-                            std::array<float, 3> sbMin = {1e30f, 1e30f, 1e30f};
-                            std::array<float, 3> sbMax = {-1e30f, -1e30f, -1e30f};
-                            for (U32 bi : bucketIndices)
-                            {
-                                if (bi < newSlice.localVerts.size())
-                                {
-                                    const auto& lv = newSlice.localVerts[bi].position;
-                                    const float wx = lv[0] + newSlice.refOrigin[0];
-                                    const float wy = lv[1] + newSlice.refOrigin[1];
-                                    const float wz = lv[2] + newSlice.refOrigin[2];
-                                    sbMin[0] = std::min(sbMin[0], wx);
-                                    sbMin[1] = std::min(sbMin[1], wy);
-                                    sbMin[2] = std::min(sbMin[2], wz);
-                                    sbMax[0] = std::max(sbMax[0], wx);
-                                    sbMax[1] = std::max(sbMax[1], wy);
-                                    sbMax[2] = std::max(sbMax[2], wz);
-                                }
-                            }
-                            sb.subMinE = sbMin;
-                            sb.subMaxE = sbMax;
-                            sb.localCenterOffset = {
-                                0.5f * (sbMin[0] + sbMax[0]) - newSlice.refOrigin[0],
-                                0.5f * (sbMin[1] + sbMax[1]) - newSlice.refOrigin[1],
-                                0.5f * (sbMin[2] + sbMax[2]) - newSlice.refOrigin[2]};
-                            newSlice.localIndices.insert(newSlice.localIndices.end(), bucketIndices.begin(), bucketIndices.end());
-                            newSlice.subBatches.push_back(sb);
-                        }
+                        appendGlowAwareSubBatch(ti, sPerTexIndicesScratch[ti]);
+                    }
+                }
+                else if (emissiveBase != nullptr && vStart < numVertsTotal && info->mGLTFMaterial.isNull() && newSlice.localIndices.size() >= 6u)
+                {
+                    bool anyZeroTri = false;
+                    bool anyGlowTri = false;
+                    for (std::size_t tiIdx = 0u; tiIdx + 2u < newSlice.localIndices.size(); tiIdx += 3u)
+                    {
+                        const U32 b0 = newSlice.localIndices[tiIdx];
+                        const U32 b1 = newSlice.localIndices[tiIdx + 1u];
+                        const U32 b2 = newSlice.localIndices[tiIdx + 2u];
+                        const U8 g0 = ((vStart + b0) < numVertsTotal) ? emissiveBase[static_cast<std::size_t>(vStart + b0) * 4u + 3u] : 0u;
+                        const U8 g1 = ((vStart + b1) < numVertsTotal) ? emissiveBase[static_cast<std::size_t>(vStart + b1) * 4u + 3u] : 0u;
+                        const U8 g2 = ((vStart + b2) < numVertsTotal) ? emissiveBase[static_cast<std::size_t>(vStart + b2) * 4u + 3u] : 0u;
+                        if (std::max(g0, std::max(g1, g2)) > 0u) anyGlowTri = true;
+                        else anyZeroTri = true;
+                        if (anyZeroTri && anyGlowTri) break;
+                    }
+                    if (anyZeroTri && anyGlowTri)
+                    {
+                        static thread_local std::vector<U32> sSingleTexSrcScratch;
+                        sSingleTexSrcScratch.swap(newSlice.localIndices);
+                        newSlice.localIndices.clear();
+                        newSlice.localIndices.reserve(sSingleTexSrcScratch.size());
+                        appendGlowAwareSubBatch(0u, sSingleTexSrcScratch);
                     }
                 }
                 meshClock.next(&sStep2aMeshStages.sliceBookkeepingMs);
@@ -2710,14 +2809,16 @@ namespace firedodo_d3d12_scene
             {
                 firedodoNoteVboGpuArenaResident(vb, frameNum);
             }
-            if (hasMapTexIndex)
+            if (hasMapTexIndex || !cachedSlice.subBatches.empty())
             {
                 bool anyCachedSubBatchEmitted = false;
                 bool anyCachedSubBatchBakeEmitted = false;
                 bool anyCachedSubBatchSkippedUnloadedTex = false;
                 U32 outBaseVertCached = 0u;
+                U32 sbEmitOrd = 0u;
                 for (auto& sb : cachedSlice.subBatches)
                 {
+                    ++sbEmitOrd;
                     LLViewerTexture* bucketTex = (sb.textureListIndex < info->mTextureList.size())
                         ? info->mTextureList[sb.textureListIndex].get()
                         : nullptr;
@@ -2909,6 +3010,53 @@ namespace firedodo_d3d12_scene
                             info->mGLTFMaterial.notNull() && info->mGLTFMaterial->mDoubleSided,
                             drawHasPositiveScale,
                             isRiggedDraw || hasRiggedSkin);
+                    // Wildfire R159: Per-sub-batch vertex glow resolution so merged multi-texture draws
+                    // apply exact glow ONLY to glowing lamp sub-batches without bleeding onto dark neighbors.
+                    U32 sbMatFlags = matFlags;
+                    float sbEmissive = emissive;
+                    if (sb.hasVertexGlowData && info->mGLTFMaterial.isNull() && glowFeatureEnabled)
+                    {
+                        const bool sbIsDiffAlphaEm =
+                            (info->mMaterial.notNull() &&
+                             info->mMaterial->getDiffuseAlphaMode() == LLMaterial::DIFFUSE_ALPHA_MODE_EMISSIVE &&
+                             bucketDrawMode == 0u);
+                        if (sb.maxGlow255 > 0u)
+                        {
+                            const float sbGlow01 = static_cast<float>(sb.maxGlow255) * (1.0f / 255.0f);
+                            const float sbHdrGlow = sbGlow01 * (1.20f + sbGlow01 * 1.80f);
+                            if (info->mFullbright)
+                            {
+                                sbEmissive = 0.55f + sbHdrGlow;
+                            }
+                            else if (sbIsDiffAlphaEm)
+                            {
+                                sbMatFlags |= 1024u;
+                                sbEmissive = -(1.0f + sbHdrGlow);
+                            }
+                            else
+                            {
+                                sbMatFlags |= 1024u;
+                                sbEmissive = sbHdrGlow;
+                            }
+                        }
+                        else
+                        {
+                            if (info->mFullbright)
+                            {
+                                sbEmissive = 0.55f;
+                            }
+                            else if (sbIsDiffAlphaEm)
+                            {
+                                sbMatFlags |= 1024u;
+                                sbEmissive = -0.85f;
+                            }
+                            else
+                            {
+                                sbMatFlags &= ~1024u;
+                                sbEmissive = 0.0f;
+                            }
+                        }
+                    }
                     D3D12NativeMeshDrawItem draw{};
                     draw.drawId = localObjId;
                     draw.firstIndex = bucketFirstIdx;
@@ -2922,7 +3070,7 @@ namespace firedodo_d3d12_scene
                     draw.normalTextureSlot = normalTexSlot;
                     draw.ormTextureSlot = ormTexSlot;
                     draw.emissiveTextureSlot = emissiveTexSlot;
-                    draw.materialFlags = matFlags;
+                    draw.materialFlags = sbMatFlags;
                     draw.pipelineKind = bucketDrawMode;
                     draw.isWater = (bucketDrawMode == 3u);
                     draw.useStaticArena = inStaticArena;
@@ -2933,13 +3081,13 @@ namespace firedodo_d3d12_scene
                     draw.worldHalfExtents = sbHalfExtents;
                     draw.worldMatrixCamRel = sliceWorldMatCamRel;
                     draw.baseColor = baseCol;
-                    draw.materialParams = {roughness, metallic, emissive, 0.0f};
+                    draw.materialParams = {roughness, metallic, sbEmissive, 0.0f};
                     draw.texCoordScaleBias = {
                         normScaleU,
                         normScaleV,
                         bucketAlphaCutoff,
                         (bucketDrawMode == 2u) ? 1.0f : 0.0f};
-                    appendOrdinaryDraw(draw, sb.textureListIndex + 1u, bucketTex);
+                    appendOrdinaryDraw(draw, sbEmitOrd, bucketTex);
                     anyCachedSubBatchBakeEmitted = true;
                     if (bucketDrawMode == 3u)
                     {
@@ -2961,7 +3109,23 @@ namespace firedodo_d3d12_scene
                     renderedDrawKeys.insert(drawKey);
                     markVbRangeRendered(vb, vStart, info->mEnd, sliceCacheKey);
 
+                    bool anyMixedSubBatchGlow = false;
+                    if (!cachedSlice.subBatches.empty())
+                    {
+                        const std::uint8_t refSbGlow = cachedSlice.subBatches[0].maxGlow255;
+                        for (const auto& sbChk : cachedSlice.subBatches)
+                        {
+                            if (sbChk.hasVertexGlowData && sbChk.maxGlow255 != refSbGlow)
+                            {
+                                anyMixedSubBatchGlow = true;
+                                break;
+                            }
+                        }
+                    }
                     if (inStaticArena &&
+                        hasMapTexIndex &&
+                        !anyMixedSubBatchGlow &&
+                        !(effectiveHasGlow && !hasGlowHint) &&
                         !activeHarvestIsParticle &&
                         !showDebugAlpha &&
                         !isRiggedPass &&
@@ -3244,6 +3408,7 @@ namespace firedodo_d3d12_scene
             auto tryStoreSingleTexFastDesc = [&]() {
                 if (!inStaticArena ||
                     activeHarvestIsParticle ||
+                    (effectiveHasGlow && !hasGlowHint) ||
                     showDebugAlpha ||
                     isFailedFetchedGltf ||
                     cachedSlice.emittedIndexCount < 3u ||

@@ -1443,7 +1443,7 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
     {
         if (firedodoCompileD3D12Sm69BindlessBytecode(
                 nativeDevice.get(),
-                "dxr_bindless_inline_trace_cs69_omm_v1",
+                "dxr_bindless_inline_trace_cs69_omm_v6",
                 hlslSrc,
                 std::strlen(hlslSrc),
                 "CSDxrBindlessTraceMain",
@@ -1468,7 +1468,7 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
     {
         if (!firedodoCompileD3D12Sm66BindlessBytecode(
                 nativeDevice.get(),
-                "dxr_bindless_inline_trace_cs66_v12",
+                "dxr_bindless_inline_trace_cs66_v17",
                 hlslSrc,
                 std::strlen(hlslSrc),
                 "CSDxrBindlessTraceMain",
@@ -1533,8 +1533,8 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
     HRESULT hrPso = firedodoLoadOrCreateComputePso(
         dev5,
         useSm69OmmPath
-            ? L"dxr_sm69_bindless_inline_rayquery_omm_cs_v1"
-            : L"dxr_sm66_bindless_inline_rayquery_cs_v11",
+            ? L"dxr_sm69_bindless_inline_rayquery_omm_cs_v4"
+            : L"dxr_sm66_bindless_inline_rayquery_cs_v14",
         psoDesc,
         &pso);
     if ((FAILED(hrPso) || !pso) && useSm69OmmPath)
@@ -1546,7 +1546,7 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
         compileErr.clear();
         if (firedodoCompileD3D12Sm66BindlessBytecode(
                 nativeDevice.get(),
-                "dxr_bindless_inline_trace_cs66_v12",
+                "dxr_bindless_inline_trace_cs66_v17",
                 hlslSrc,
                 std::strlen(hlslSrc),
                 "CSDxrBindlessTraceMain",
@@ -1560,7 +1560,7 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
             psoDesc.CS.BytecodeLength = csBytecode.size();
             hrPso = firedodoLoadOrCreateComputePso(
                 dev5,
-                L"dxr_sm66_bindless_inline_rayquery_cs_v11",
+                L"dxr_sm66_bindless_inline_rayquery_cs_v14",
                 psoDesc,
                 &pso);
         }
@@ -1618,8 +1618,8 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
             outPso = rPso;
         }
     };
-    buildRestirPso("dxr_restir_di_temporal_cs66_v3", "dxr_restir_di_temporal_cs69_omm_v1", "CSRestirDiTemporalMain", L"dxr_sm66_restir_di_temporal_cs_v3", L"dxr_sm69_restir_di_temporal_omm_cs_v1", true, sDxrRestirTemporalPso);
-    buildRestirPso("dxr_restir_di_spatial_shade_cs66_v4", "dxr_restir_di_spatial_shade_cs69_omm_v1", "CSRestirDiSpatialShadeMain", L"dxr_sm66_restir_di_spatial_shade_cs_v4", L"dxr_sm69_restir_di_spatial_shade_omm_cs_v1", true, sDxrRestirSpatialShadePso);
+    buildRestirPso("dxr_restir_di_temporal_cs66_v5", "dxr_restir_di_temporal_cs69_omm_v3", "CSRestirDiTemporalMain", L"dxr_sm66_restir_di_temporal_cs_v5", L"dxr_sm69_restir_di_temporal_omm_cs_v3", true, sDxrRestirTemporalPso);
+    buildRestirPso("dxr_restir_di_spatial_shade_cs66_v6", "dxr_restir_di_spatial_shade_cs69_omm_v3", "CSRestirDiSpatialShadeMain", L"dxr_sm66_restir_di_spatial_shade_cs_v6", L"dxr_sm69_restir_di_spatial_shade_omm_cs_v3", true, sDxrRestirSpatialShadePso);
     buildRestirPso("dxr_restir_di_denoise_cs66_v1", nullptr, "CSRestirDiDenoiseMain", L"dxr_sm66_restir_di_denoise_cs_v1", nullptr, false, sDxrRestirDenoisePso);
     buildRestirPso("dxr_rad_cache_resolve_cs66_v1", nullptr, "CSDxrRadCacheResolveMain", L"dxr_sm66_rad_cache_resolve_cs_v1", nullptr, false, sDxrRadCacheResolvePso);
 
@@ -2690,14 +2690,16 @@ bool prepareMultiPartStaticBLASResources(
                      staticIbRes != sLastSpanCheckIb);
                 if (needSpanOverlapCheck)
                 {
-                    struct IncomingIdxSpan
+                    struct IncomingRangeSpan
                     {
-                        std::uint32_t beginIdx = 0u;
-                        std::uint32_t endIdx = 0u;
+                        std::uint32_t beginOff = 0u;
+                        std::uint32_t endOff = 0u;
                         std::uint64_t contentRev = 0u;
                     };
-                    static thread_local std::vector<IncomingIdxSpan> sIncomingIdxSpans;
+                    static thread_local std::vector<IncomingRangeSpan> sIncomingIdxSpans;
                     static thread_local std::vector<std::uint32_t> sIncomingMaxEnd;
+                    static thread_local std::vector<IncomingRangeSpan> sIncomingVertSpans;
+                    static thread_local std::vector<std::uint32_t> sIncomingVertMaxEnd;
                     static thread_local std::vector<std::uint8_t> sSupMask;
                     static thread_local std::vector<MultiPartStaticBlasEntry> sActiveGenEntries;
 
@@ -2707,7 +2709,7 @@ bool prepareMultiPartStaticBLASResources(
                         if (entry.key.vertices == staticVbRes &&
                             entry.key.indices == staticIbRes &&
                             (curStaticArenaGen == 0u || entry.arenaGen == 0u || entry.arenaGen == curStaticArenaGen) &&
-                            entry.key.indexCount > 0u)
+                            (entry.key.indexCount > 0u || entry.key.vertexCount > 0u))
                         {
                             anyNeedsSpanOverlapCheck = true;
                             break;
@@ -2716,9 +2718,33 @@ bool prepareMultiPartStaticBLASResources(
 
                     sIncomingIdxSpans.clear();
                     sIncomingMaxEnd.clear();
+                    sIncomingVertSpans.clear();
+                    sIncomingVertMaxEnd.clear();
                     if (anyNeedsSpanOverlapCheck)
                     {
+                        auto finalizeSpanIndex = [](
+                            std::vector<IncomingRangeSpan>& spans,
+                            std::vector<std::uint32_t>& maxEnds) {
+                            std::sort(
+                                spans.begin(),
+                                spans.end(),
+                                [](const IncomingRangeSpan& a, const IncomingRangeSpan& b) noexcept {
+                                    if (a.beginOff != b.beginOff)
+                                    {
+                                        return a.beginOff < b.beginOff;
+                                    }
+                                    return a.endOff < b.endOff;
+                                });
+                            maxEnds.resize(spans.size());
+                            std::uint32_t runningMaxEnd = 0u;
+                            for (std::size_t si = 0u; si < spans.size(); ++si)
+                            {
+                                runningMaxEnd = std::max(runningMaxEnd, spans[si].endOff);
+                                maxEnds[si] = runningMaxEnd;
+                            }
+                        };
                         sIncomingIdxSpans.reserve(rawParts.size());
+                        sIncomingVertSpans.reserve(rawParts.size());
                         for (const auto& rp : rawParts)
                         {
                             if (rp.range.indexCount > 0u)
@@ -2728,29 +2754,55 @@ bool prepareMultiPartStaticBLASResources(
                                     static_cast<std::uint64_t>(rp.range.indexCount);
                                 const std::uint32_t clampedEnd =
                                     (end64 > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<std::uint32_t>(end64);
-                                sIncomingIdxSpans.push_back(IncomingIdxSpan{
+                                sIncomingIdxSpans.push_back(IncomingRangeSpan{
                                     rp.range.firstIndex, clampedEnd, rp.range.contentRevision });
                             }
+                            if (rp.range.vertexCount > 0u && rp.range.baseVertex >= 0)
+                            {
+                                const std::uint32_t bv = static_cast<std::uint32_t>(rp.range.baseVertex);
+                                const std::uint64_t vEnd64 =
+                                    static_cast<std::uint64_t>(bv) +
+                                    static_cast<std::uint64_t>(rp.range.vertexCount);
+                                const std::uint32_t clampedVEnd =
+                                    (vEnd64 > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<std::uint32_t>(vEnd64);
+                                sIncomingVertSpans.push_back(IncomingRangeSpan{
+                                    bv, clampedVEnd, rp.range.contentRevision });
+                            }
                         }
-                        std::sort(
-                            sIncomingIdxSpans.begin(),
-                            sIncomingIdxSpans.end(),
-                            [](const IncomingIdxSpan& a, const IncomingIdxSpan& b) noexcept {
-                                if (a.beginIdx != b.beginIdx)
-                                {
-                                    return a.beginIdx < b.beginIdx;
-                                }
-                                return a.endIdx < b.endIdx;
-                            });
-                        sIncomingMaxEnd.resize(sIncomingIdxSpans.size());
-                        std::uint32_t runningMaxEnd = 0u;
-                        for (std::size_t si = 0u; si < sIncomingIdxSpans.size(); ++si)
-                        {
-                            runningMaxEnd = std::max(runningMaxEnd, sIncomingIdxSpans[si].endIdx);
-                            sIncomingMaxEnd[si] = runningMaxEnd;
-                        }
+                        finalizeSpanIndex(sIncomingIdxSpans, sIncomingMaxEnd);
+                        finalizeSpanIndex(sIncomingVertSpans, sIncomingVertMaxEnd);
                     }
 
+                    auto spanConflictsIncoming = [](
+                        std::uint32_t eBegin,
+                        std::uint32_t eCount,
+                        std::uint64_t eRev,
+                        const std::vector<IncomingRangeSpan>& spans,
+                        const std::vector<std::uint32_t>& maxEnds) noexcept -> bool {
+                        if (eCount == 0u || spans.empty())
+                        {
+                            return false;
+                        }
+                        const std::uint64_t eEnd64 =
+                            static_cast<std::uint64_t>(eBegin) +
+                            static_cast<std::uint64_t>(eCount);
+                        const std::uint32_t eEnd =
+                            (eEnd64 > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<std::uint32_t>(eEnd64);
+                        const auto it = std::upper_bound(maxEnds.begin(), maxEnds.end(), eBegin);
+                        for (std::size_t si = static_cast<std::size_t>(it - maxEnds.begin());
+                             si < spans.size() && spans[si].beginOff < eEnd;
+                             ++si)
+                        {
+                            if (spans[si].endOff > eBegin && spans[si].contentRev != eRev)
+                            {
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+
+                    // Wildfire R159b: Check BOTH index-span AND vertex-span overlap with differing
+                    // contentRevision because static-arena vertex and index free-lists allocate independently.
                     auto isEntrySuperseded = [&](const MultiPartStaticBlasEntry& entry) noexcept -> bool {
                         if (entry.key.vertices != staticVbRes || entry.key.indices != staticIbRes)
                         {
@@ -2762,27 +2814,19 @@ bool prepareMultiPartStaticBLASResources(
                         {
                             return true;
                         }
-                        if (entry.key.indexCount == 0u || sIncomingIdxSpans.empty())
+                        if (spanConflictsIncoming(
+                                entry.key.firstIndex, entry.key.indexCount, entry.key.contentRevision,
+                                sIncomingIdxSpans, sIncomingMaxEnd))
                         {
-                            return false;
+                            return true;
                         }
-                        const std::uint32_t eBegin = entry.key.firstIndex;
-                        const std::uint64_t eEnd64 =
-                            static_cast<std::uint64_t>(eBegin) +
-                            static_cast<std::uint64_t>(entry.key.indexCount);
-                        const std::uint32_t eEnd =
-                            (eEnd64 > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<std::uint32_t>(eEnd64);
-                        const auto it = std::upper_bound(
-                            sIncomingMaxEnd.begin(), sIncomingMaxEnd.end(), eBegin);
-                        for (std::size_t si = static_cast<std::size_t>(it - sIncomingMaxEnd.begin());
-                             si < sIncomingIdxSpans.size() && sIncomingIdxSpans[si].beginIdx < eEnd;
-                             ++si)
+                        const std::uint32_t eBv =
+                            static_cast<std::uint32_t>(std::max<std::int32_t>(0, entry.key.baseVertex));
+                        if (spanConflictsIncoming(
+                                eBv, entry.key.vertexCount, entry.key.contentRevision,
+                                sIncomingVertSpans, sIncomingVertMaxEnd))
                         {
-                            if (sIncomingIdxSpans[si].endIdx > eBegin &&
-                                sIncomingIdxSpans[si].contentRev != entry.key.contentRevision)
-                            {
-                                return true;
-                            }
+                            return true;
                         }
                         return false;
                     };
@@ -2874,14 +2918,19 @@ bool prepareMultiPartStaticBLASResources(
                     ((camPos - sLastBlasPrepCamPos).lengthSquared() > (0.04f * 0.04f));
                 sLastBlasPrepCamPos = camPos;
                 sHasLastBlasPrepCamPos = true;
-                // R82 (D6): Govern cold static BLAS intake with a per-frame CPU time budget (1.5 ms
-                // moving / 3.0 ms stationary) and triangle work budget alongside a generous count cap
-                // so large scenes warm up in ~1-2 seconds without frame hitches.
+                // R82 (D6) + Wildfire R159f: Govern cold static BLAS intake with a per-frame CPU budget
+                // while granting close-range (<= 24m) LOD transitions a priority fast-track allowance so
+                // walking closer to trees/buildings never drops their shadow caster from TLAS for 1-5 frames.
                 const std::uint32_t kMaxColdStaticBlasBuildsPerFrame = isBlasCamMoving ? 24u : 64u;
+                const std::uint32_t kMaxNearColdStaticBlasBuildsPerFrame = isBlasCamMoving ? 48u : 80u;
                 const std::uint32_t kMaxColdStaticBlasTrisPerFrame = isBlasCamMoving ? 120000u : 300000u;
+                const std::uint32_t kMaxNearColdStaticBlasTrisPerFrame = isBlasCamMoving ? 240000u : 400000u;
                 const std::int64_t kColdStaticBlasBudgetUs = isBlasCamMoving ? 1500 : 3000;
+                const std::int64_t kNearColdStaticBlasBudgetUs = isBlasCamMoving ? 3500 : 4500;
+                // BUG-08: Widen close-range priority radius to 40m so nearby trees/foliage never drop out of TLAS.
+                constexpr float kNearColdBlasPriorityDistSq = 40.0f * 40.0f;
                 const auto coldIntakeStartTime = std::chrono::steady_clock::now();
-                const std::size_t neededEntries = sMultiPartStaticBlasCache.size() + kMaxColdStaticBlasBuildsPerFrame + 16u;
+                const std::size_t neededEntries = sMultiPartStaticBlasCache.size() + kMaxNearColdStaticBlasBuildsPerFrame + 16u;
                 std::size_t hashTableCap = 64u;
                 while (hashTableCap < neededEntries * 2u + 16u)
                 {
@@ -2998,11 +3047,17 @@ bool prepareMultiPartStaticBLASResources(
                         }
                         return a.partIdx < b.partIdx;
                     };
-                    if (sColdCandidates.size() > kMaxColdStaticBlasBuildsPerFrame)
+                    if (sColdCandidates.size() > kMaxNearColdStaticBlasBuildsPerFrame)
                     {
-                        auto mid = sColdCandidates.begin() + static_cast<std::ptrdiff_t>(kMaxColdStaticBlasBuildsPerFrame);
+                        auto mid = sColdCandidates.begin() + static_cast<std::ptrdiff_t>(kMaxNearColdStaticBlasBuildsPerFrame);
                         std::nth_element(sColdCandidates.begin(), mid, sColdCandidates.end(), coldCmp);
                         std::sort(sColdCandidates.begin(), mid, coldCmp);
+                    }
+                    else
+                    {
+                        // BUG-08: Always sort smaller cold batches by distance too so far objects never burn
+                        // the CPU build budget before close-range foliage/tree shadow casters are admitted!
+                        std::sort(sColdCandidates.begin(), sColdCandidates.end(), coldCmp);
                     }
 
                     std::uint32_t coldBuildsScheduled = 0u;
@@ -3031,7 +3086,17 @@ bool prepareMultiPartStaticBLASResources(
                             }
                         }
 
-                        if (coldBuildsScheduled >= kMaxColdStaticBlasBuildsPerFrame)
+                        const bool isNearPriorityCold = (cc.distSq <= kNearColdBlasPriorityDistSq);
+                        const std::uint32_t effMaxBuilds = isNearPriorityCold
+                            ? kMaxNearColdStaticBlasBuildsPerFrame
+                            : kMaxColdStaticBlasBuildsPerFrame;
+                        const std::uint32_t effMaxTris = isNearPriorityCold
+                            ? kMaxNearColdStaticBlasTrisPerFrame
+                            : kMaxColdStaticBlasTrisPerFrame;
+                        const std::int64_t effBudgetUs = isNearPriorityCold
+                            ? kNearColdStaticBlasBudgetUs
+                            : kColdStaticBlasBudgetUs;
+                        if (coldBuildsScheduled >= effMaxBuilds)
                         {
                             continue;
                         }
@@ -3039,8 +3104,8 @@ bool prepareMultiPartStaticBLASResources(
                         {
                             const auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
                                 std::chrono::steady_clock::now() - coldIntakeStartTime).count();
-                            if (elapsedUs >= kColdStaticBlasBudgetUs ||
-                                coldTrisScheduled >= kMaxColdStaticBlasTrisPerFrame)
+                            if (elapsedUs >= effBudgetUs ||
+                                coldTrisScheduled >= effMaxTris)
                             {
                                 continue;
                             }
@@ -3069,6 +3134,7 @@ bool prepareMultiPartStaticBLASResources(
                         D3D12_RAYTRACING_GEOMETRY_OMM_LINKAGE_DESC ommLinkDesc = {};
                         if (ommEnabledThisFrame &&
                             coldOmmBuildsScheduled < kMaxColdOmmBuildsPerFrame &&
+                            sColdCandidates.size() <= 16u &&
                             sStaticOmmSlabPool.totalUsedBytes() < kStaticOmmSoftCapBytes &&
                             isDxrPartEligibleForStaticOmm(part))
                         {

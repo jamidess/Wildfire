@@ -1481,6 +1481,69 @@ namespace firedodo_d3d12_cutover
         hasExplicitVertSpans = spansVertOk && !spanSt.coalescedVertSpans.empty();
         hasExplicitIdxSpans = spansIdxOk && !spanSt.coalescedIdxSpans.empty();
 
+        // Wildfire R159b: Build sorted, merged exact GPU overwrite intervals during prepare() so
+        // commitAfterExecute() publishes them with O(1) noexcept swaps and zero allocations.
+        auto buildOverwriteIntervals = [](
+            bool hasExplicit,
+            const std::vector<FiredodoRiggedBindCopySpan>& coalesced,
+            U32 preservedCnt,
+            U32 deltaCnt,
+            std::vector<StaticArenaOverwriteInterval>& outIntervals) {
+            outIntervals.clear();
+            if (deltaCnt == 0u) return;
+            if (hasExplicit)
+            {
+                outIntervals.reserve(coalesced.size());
+                for (const auto& sp : coalesced)
+                {
+                    if (sp.elementCount == 0u) continue;
+                    const U64 end64 = static_cast<U64>(sp.dstBaseOffset) + static_cast<U64>(sp.elementCount);
+                    const U32 end32 = (end64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<U32>(end64);
+                    outIntervals.push_back(StaticArenaOverwriteInterval{sp.dstBaseOffset, end32});
+                }
+                if (outIntervals.size() > 1u)
+                {
+                    std::sort(
+                        outIntervals.begin(),
+                        outIntervals.end(),
+                        [](const StaticArenaOverwriteInterval& a, const StaticArenaOverwriteInterval& b) noexcept {
+                            return (a.begin != b.begin) ? (a.begin < b.begin) : (a.end < b.end);
+                        });
+                    std::size_t writeIdx = 0u;
+                    for (std::size_t i = 1u; i < outIntervals.size(); ++i)
+                    {
+                        if (outIntervals[i].begin <= outIntervals[writeIdx].end)
+                        {
+                            outIntervals[writeIdx].end = std::max(outIntervals[writeIdx].end, outIntervals[i].end);
+                        }
+                        else
+                        {
+                            outIntervals[++writeIdx] = outIntervals[i];
+                        }
+                    }
+                    outIntervals.resize(writeIdx + 1u);
+                }
+            }
+            else
+            {
+                const U64 end64 = static_cast<U64>(preservedCnt) + static_cast<U64>(deltaCnt);
+                const U32 end32 = (end64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<U32>(end64);
+                outIntervals.push_back(StaticArenaOverwriteInterval{preservedCnt, end32});
+            }
+        };
+        spanSt.preparedOverwriteTrackOk = true;
+        try
+        {
+            buildOverwriteIntervals(hasExplicitVertSpans, spanSt.coalescedVertSpans, preservedVerts, deltaVerts, spanSt.preparedVertOverwrites);
+            buildOverwriteIntervals(hasExplicitIdxSpans, spanSt.coalescedIdxSpans, preservedIndices, deltaIndices, spanSt.preparedIdxOverwrites);
+        }
+        catch (...)
+        {
+            spanSt.preparedVertOverwrites.clear();
+            spanSt.preparedIdxOverwrites.clear();
+            spanSt.preparedOverwriteTrackOk = false;
+        }
+
         const bool vertLayoutValid = hasExplicitVertSpans
             ? (deltaVerts > 0u)
             : (spansVertOk && deltaVerts <= totalVerts && (totalVerts - deltaVerts == preservedVerts));
@@ -2186,6 +2249,14 @@ namespace firedodo_d3d12_cutover
                 sFas19Telemetry.staticArenaGpuBytesFreedTotal.fetch_add(gpuShrinkBytesPlanned, std::memory_order_relaxed);
                 sFas19Telemetry.deferredFenceRetirementsQueuedTotal.fetch_add(retiredCnt, std::memory_order_relaxed);
             }
+            {
+                auto& spanSt = staticArenaCopySpanState();
+                spanSt.lastCommittedVertOverwrites.clear();
+                spanSt.lastCommittedIdxOverwrites.clear();
+                spanSt.lastCommittedResetAll = true;
+                spanSt.lastCommittedArenaGen = generation;
+                ++spanSt.lastCommittedWriteSerial;
+            }
             sFas19Telemetry.staticArenaGpuCapBytesLastFrame.store(0u, std::memory_order_relaxed);
             return;
         }
@@ -2360,6 +2431,21 @@ namespace firedodo_d3d12_cutover
         }
         st.staticArenaContentRevision = firedodo_dxr_static::nextContentRevision(
             st.staticArenaContentRevision, vbDeltaBytes != 0u || ibDeltaBytes != 0u);
+        {
+            auto& spanSt = staticArenaCopySpanState();
+            spanSt.lastCommittedVertOverwrites.swap(spanSt.preparedVertOverwrites);
+            spanSt.lastCommittedIdxOverwrites.swap(spanSt.preparedIdxOverwrites);
+            spanSt.preparedVertOverwrites.clear();
+            spanSt.preparedIdxOverwrites.clear();
+            spanSt.lastCommittedResetAll =
+                !spanSt.preparedOverwriteTrackOk ||
+                (oldUploadedGeneration != generation) ||
+                (oldVb != plannedVb) ||
+                (oldIb != plannedIb);
+            spanSt.preparedOverwriteTrackOk = true;
+            spanSt.lastCommittedArenaGen = generation;
+            ++spanSt.lastCommittedWriteSerial;
+        }
         auto consumeStagedSpans = [](std::vector<FiredodoRiggedBindCopySpan>& spans, U32 consumedDelta) noexcept {
             if (consumedDelta == 0u || spans.empty()) return;
             std::size_t w = 0u;

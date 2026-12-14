@@ -514,15 +514,16 @@ float restirComputeEmitterClearance(DxrGpuPunctualLight lt, float3 L, float ligh
             ? (lt.spotDirAndCosCutoff.xyz * rsqrt(spotLenSq))
             : float3(0.0f, 0.0f, -1.0f);
         const float cosRay = max(dot(-L, spotDir), 0.35f);
-        return clamp(frontOffset / cosRay, 0.08f, 2.25f);
+        return clamp(frontOffset / cosRay, 0.14f, 2.50f);
     }
     return (clearCm > 0.5f)
         ? clamp(clearCm * 0.01f, 0.06f, 0.65f)
         : clamp(lightDist * 0.03f, 0.06f, 0.16f);
 }
 
-// Wildfire R154 + R154c (PT Steg 2): Hardware DXR shadow ray helper for local point lights, spotlights, and projectors
-// using InstanceMask 0x02u (shadow casters only — fullbright bulbs/globes/lenses with 0x01u never self-shadow).
+// Wildfire R154 + R154c + R159f (PT Steg 2): Hardware DXR shadow ray helper for local point lights, spotlights,
+// and projectors using InstanceMask 0x04u (local-light shadow casters only — fullbright bulbs/lenses with 0x01u
+// and compact light-enclosing lamp housings with 0x03u cast crisp sun shadows without self-shadowing their own light).
 float traceDxrPunctualShadowVis(float3 origin, float3 dir, float lightDist, float emitterClearance, uint maxAlphaSteps)
 {
     const float backoff = (emitterClearance > 0.01f)
@@ -539,7 +540,7 @@ float traceDxrPunctualShadowVis(float3 origin, float3 dir, float lightDist, floa
     ray.TMax = max(lightDist - backoff, 0.02f);
 
     FIREDODO_RAYQUERY rq;
-    rq.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x02u, ray);
+    rq.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x04u, ray);
     float trans = 1.0f;
     uint steps = 0u;
     uint emptySkips = 0u;
@@ -552,7 +553,7 @@ float traceDxrPunctualShadowVis(float3 origin, float3 dir, float lightDist, floa
                 rq.CandidatePrimitiveIndex(),
                 rq.CandidateTriangleBarycentrics(),
                 0.5f);
-            if (cov <= 0.01f && emptySkips < 12u)
+            if (cov <= 0.01f && emptySkips < 32u)
             {
                 ++emptySkips;
                 continue;
@@ -682,8 +683,9 @@ float3 evaluateDxrPunctualLightsAtHit(
         const uint secProjCode = uint(max(ltSec.projParams.w, 0.0f) + 0.5f);
         if ((secProjCode & 1u) != 0u)
         {
+            const float3 secSpotDir = normalize(ltSec.spotDirAndCosCutoff.xyz);
             const float4 pClip = mul(ltSec.worldCamRelToProjUvClip, float4(hitCamRel, 1.0f));
-            if (pClip.w <= 1e-5f || pClip.z <= 0.0f) { continue; }
+            if (pClip.w <= 1e-5f || dot(-Lp, secSpotDir) <= 0.0f) { continue; }
             const float2 pUv = pClip.xy * rcp(pClip.w);
             if (pUv.x <= 0.0f || pUv.x >= 1.0f || pUv.y <= 0.0f || pUv.y >= 1.0f) { continue; }
             const float2 b2 = min(pUv, 1.0f - pUv);
@@ -1063,16 +1065,17 @@ void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
         }
         else
         {
-            // R108: Smooth grazing-angle shadow-terminator bias so curved skinned meshes (avatar faces)
-            // do not self-intersect flat BLAS triangles near the sun terminator.
+            // R108: Smooth grazing-angle shadow-terminator bias so curved skinned meshes and normal-mapped
+            // surfaces never self-intersect flat BLAS triangles or strobe under Halton sub-pixel jitter.
             const float grazingSun = 1.0f - saturate(nDotL);
+            const float shNormBias = max(normalBias, 0.024f) * (1.0f + 0.85f * grazingSun * grazingSun);
             const float3 shadowOrigin = hitWorldPos +
-                worldN * (normalBias * (1.0f + 0.65f * grazingSun)) +
-                sunDir * (0.008f * grazingSun);
+                worldN * shNormBias +
+                sunDir * (0.010f * grazingSun);
             RayDesc shadowRay;
             shadowRay.Origin = shadowOrigin;
             shadowRay.Direction = sunDir;
-            shadowRay.TMin = 0.012f;
+            shadowRay.TMin = 0.015f;
             shadowRay.TMax = maxShadowDist;
 
             float shadowTrans = 1.0f;
@@ -1085,34 +1088,27 @@ void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
 
             uint shadowSteps = 0u;
             uint emptyAlphaSkips = 0u;
-            uint overlappingAlphaHits = 0u;
-            while (rqShadow.Proceed() && shadowSteps < maxShadowReflSteps)
+            const uint shadowMaxSteps = max(maxShadowReflSteps, 32u);
+            while (rqShadow.Proceed() && shadowSteps < shadowMaxSteps)
             {
                 if (rqShadow.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
                 {
                     const float candT = max(rqShadow.CandidateTriangleRayT(), 0.25f);
-                    // Wildfire R150 + R151: Keep primary DXR foliage shadow masks crisp (mip 0.15..1.0)
-                    // while prefiltering secondary overlapping leaf layers (+0.40 mip, capped at 1.35)
-                    // and allowing transparent card borders (up to 32 skips) without starving step budget.
-                    const float baseShMipLod = clamp(log2(max(candT * 0.14f, 1.0f)), 0.15f, 1.0f);
-                    const float shMipLod = (overlappingAlphaHits > 0u)
-                        ? min(baseShMipLod + 0.40f, 1.35f)
-                        : baseShMipLod;
+                    // Wildfire R159c: Keep DXR alpha-cutout shadow transmittance strictly commutative
+                    // (order-independent across arbitrary hardware BVH visit order) by computing shMipLod
+                    // solely from each candidate's own candT and giving overlapping foliage generous budgets.
+                    const float shMipLod = clamp(log2(max(candT * 0.14f, 1.0f)), 0.25f, 1.25f);
                     const float cov = evaluateDxrCandidateAlphaCoverage(
                         rqShadow.CandidateInstanceID(),
                         rqShadow.CandidatePrimitiveIndex(),
                         rqShadow.CandidateTriangleBarycentrics(),
                         shMipLod);
-                    if (cov <= 0.01f && emptyAlphaSkips < 32u)
+                    if (cov <= 0.01f && emptyAlphaSkips < 64u)
                     {
                         ++emptyAlphaSkips;
                         continue;
                     }
                     ++shadowSteps;
-                    if (cov > 0.04f)
-                    {
-                        ++overlappingAlphaHits;
-                    }
                     if (cov >= 0.98f)
                     {
                         shadowTrans = 0.0f;
@@ -1157,6 +1153,7 @@ void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
     const float effRoughCut = lerp(min(roughCut, 0.18f), roughCut, effMirrorMetallic);
 
     float sharedPrimMetallic = isMirrorHintPx ? effMirrorMetallic : 0.0f;
+    float gbufAuthoredMetal = 0.0f;
     float3 sharedPrimRawAlbedo = float3(0.18f, 0.18f, 0.18f);
     float3 sharedPrimEmissive = float3(0.0f, 0.0f, 0.0f);
     bool sharedPrimHit = false;
@@ -1185,6 +1182,7 @@ void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
             primIsExplicitMirror = (pFlags8 & 16u) != 0u;
             primHasEmissiveGbuf = (pFlags8 & 32u) != 0u;
             const float gbufMetal = float((pFlags8 >> 6u) & 3u) * (1.0f / 3.0f);
+            gbufAuthoredMetal = primIsPbr ? gbufMetal : 0.0f;
             sharedPrimMetallic = isMirrorHintPx ? effMirrorMetallic : (primIsPbr ? gbufMetal : 0.0f);
         }
     }
@@ -1266,7 +1264,7 @@ void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
                     if (primExplicitRecv && (roughness <= 0.18f))
                     {
                         const float primMaxAlb = max(sharedPrimRawAlbedo.r, max(sharedPrimRawAlbedo.g, sharedPrimRawAlbedo.b));
-                        primIsExplicitMirror = !primIsPbr || primAlphaGlass || (sharedPrimMetallic >= 0.50f) || (primMaxAlb <= 0.12f);
+                        primIsExplicitMirror = !primIsPbr || (sharedPrimMetallic >= 0.50f) || (!primAlphaGlass && primMaxAlb <= 0.05f && roughness <= 0.12f);
                     }
                     sharedPrimHit = true;
                 }
@@ -1297,7 +1295,7 @@ void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
                 if (primExplicitRecv && (roughness <= 0.18f))
                 {
                     const float primMaxAlb = max(sharedPrimRawAlbedo.r, max(sharedPrimRawAlbedo.g, sharedPrimRawAlbedo.b));
-                    primIsExplicitMirror = !primIsPbr || primAlphaGlass || (sharedPrimMetallic >= 0.50f) || (primMaxAlb <= 0.12f);
+                    primIsExplicitMirror = !primIsPbr || (sharedPrimMetallic >= 0.50f) || (!primAlphaGlass && primMaxAlb <= 0.05f && roughness <= 0.12f);
                 }
             }
         }
@@ -1305,6 +1303,9 @@ void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
 
 )") + std::string(R"(
     const bool actAsPlanarMirrorPx = isMirrorHintPx || primIsExplicitMirror;
+    const bool isMetallicTexturedMirrorPx = actAsPlanarMirrorPx && primIsPbr && sharedPrimHit && (gbufAuthoredMetal >= 0.50f);
+    const float3 mirTexturedTintRgb = lerp(float3(0.04f, 0.04f, 0.04f), sharedPrimRawAlbedo, gbufAuthoredMetal);
+    const float mirTexturedTintPeak = saturate(max(mirTexturedTintRgb.r, max(mirTexturedTintRgb.g, mirTexturedTintRgb.b)));
     const float nonMirrorMetal = sharedPrimHit
         ? (primIsPbr ? sharedPrimMetallic : (mirrorMetallic * 0.35f))
         : (mirrorMetallic * 0.35f);
@@ -1401,9 +1402,11 @@ void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
             const float mirrorSmoothW = 1.0f - smoothstep(0.06f, 0.12f, roughness);
             if (actAsPlanarMirrorPx)
             {
-                const float reflWeight = max(saturate(glossWeight * mirrorScalarFresnel), 0.88f * mirrorSmoothW);
+                const float baseMirW = max(saturate(glossWeight * mirrorScalarFresnel), 0.88f * mirrorSmoothW);
+                const float reflWeight = isMetallicTexturedMirrorPx ? saturate(baseMirW * mirTexturedTintPeak) : baseMirW;
+                const float3 reflTint = isMetallicTexturedMirrorPx ? (baseMirW * mirTexturedTintRgb) : reflWeight.xxx;
                 const float encodedAlpha = (isSmoothMirrorPx && reflWeight < 0.05f) ? -max(reflWeight, 1e-4f) : reflWeight;
-                reflColor = float4(shadedWater * reflWeight, encodedAlpha);
+                reflColor = float4(shadedWater * reflTint, encodedAlpha);
             }
             else
             {
@@ -1517,9 +1520,11 @@ void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
             const float mirrorSmoothW = 1.0f - smoothstep(0.06f, 0.12f, roughness);
             if (actAsPlanarMirrorPx)
             {
-                const float reflWeight = max(saturate(glossWeight * mirrorScalarFresnel), 0.88f * mirrorSmoothW);
+                const float baseMirW = max(saturate(glossWeight * mirrorScalarFresnel), 0.88f * mirrorSmoothW);
+                const float reflWeight = isMetallicTexturedMirrorPx ? saturate(baseMirW * mirTexturedTintPeak) : baseMirW;
+                const float3 reflTint = isMetallicTexturedMirrorPx ? (baseMirW * mirTexturedTintRgb) : reflWeight.xxx;
                 const float encodedAlpha = (isSmoothMirrorPx && reflWeight < 0.05f) ? -max(reflWeight, 1e-4f) : reflWeight;
-                reflColor = float4(shadedHit * reflWeight, encodedAlpha);
+                reflColor = float4(shadedHit * reflTint, encodedAlpha);
             }
             else
             {
@@ -1535,11 +1540,13 @@ void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
             const float missScale = isSmoothMirrorPx ? ((dot(envCol, envCol) > 1e-5f) ? 0.10f : 0.0f) : 0.25f;
             if (actAsPlanarMirrorPx)
             {
-                const float envWeight = saturate(missScale * glossWeight * mirrorScalarFresnel);
+                const float baseEnvW = saturate(missScale * glossWeight * mirrorScalarFresnel);
+                const float envWeight = isMetallicTexturedMirrorPx ? saturate(baseEnvW * mirTexturedTintPeak) : baseEnvW;
+                const float3 envTint = isMetallicTexturedMirrorPx ? (baseEnvW * mirTexturedTintRgb) : envWeight.xxx;
                 const float encodedAlpha = isSmoothMirrorPx
                     ? ((envWeight < 0.05f) ? -max(envWeight, 1e-4f) : envWeight)
                     : envWeight;
-                reflColor = float4(envCol * envWeight, encodedAlpha);
+                reflColor = float4(envCol * envTint, encodedAlpha);
             }
             else
             {
@@ -1559,8 +1566,16 @@ void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
         float3 rrF0 = lerp(float3(0.04f, 0.04f, 0.04f), max(sharedPrimRawAlbedo, float3(0.0f, 0.0f, 0.0f)), sharedPrimMetallic);
         if (actAsPlanarMirrorPx)
         {
-            rrF0 = max(rrF0, float3(0.88f, 0.88f, 0.90f));
-            rrDiffuse *= 0.08f;
+            if (isMetallicTexturedMirrorPx)
+            {
+                rrF0 = mirTexturedTintRgb;
+                rrDiffuse = max(sharedPrimRawAlbedo, float3(0.0f, 0.0f, 0.0f)) * (1.0f - gbufAuthoredMetal);
+            }
+            else
+            {
+                rrF0 = max(rrF0, float3(0.88f, 0.88f, 0.90f));
+                rrDiffuse *= 0.08f;
+            }
         }
         else
         {
@@ -2001,8 +2016,9 @@ float3 evalRestirLightContribution(
     float coneAtten = 1.0f;
     if (isProjector)
     {
+        const float3 spotDirN = normalize(lt.spotDirAndCosCutoff.xyz);
         const float4 projClip = mul(lt.worldCamRelToProjUvClip, float4(posCamRel, 1.0f));
-        if (projClip.w <= 1e-5f || projClip.z <= 0.0f)
+        if (projClip.w <= 1e-5f || dot(-outL, spotDirN) <= 0.0f)
         {
             return float3(0.0f, 0.0f, 0.0f);
         }
@@ -2281,8 +2297,9 @@ uint restirFindDeterministicTop4Lights(
         float3 cookieRgb = float3(1.0f, 1.0f, 1.0f);
         if (isProjector)
         {
+            const float3 spotDirN = normalize(lt.spotDirAndCosCutoff.xyz);
             const float4 projClip = mul(lt.worldCamRelToProjUvClip, float4(posCamRel, 1.0f));
-            if (projClip.w <= 1e-5f || projClip.z <= 0.0f) { continue; }
+            if (projClip.w <= 1e-5f || dot(-L, spotDirN) <= 0.0f) { continue; }
             const float2 projUv = projClip.xy * rcp(projClip.w);
             if (projUv.x <= 0.0f || projUv.x >= 1.0f || projUv.y <= 0.0f || projUv.y >= 1.0f) { continue; }
             const float2 border2 = min(projUv, 1.0f - projUv);
@@ -2500,7 +2517,7 @@ void CSRestirDiTemporalMain(uint3 dtid : SV_DispatchThreadID)
     if (initLight != 0xFFu && initW > 0.0f)
     {
         const float3 shOrig = restirShadowRayOrigin(hitWorldPos, worldN, viewDir, initL, viewDist, isRigged);
-        const float initVis = traceDxrPunctualShadowVis(shOrig, initL, initDist, initClear, 6u);
+        const float initVis = traceDxrPunctualShadowVis(shOrig, initL, initDist, initClear, 12u);
         if (initVis <= 0.02f)
         {
             initW = 0.0f;
@@ -2639,7 +2656,7 @@ void CSRestirDiSpatialShadeMain(uint3 dtid : SV_DispatchThreadID)
         if (tPdf > 1e-7f)
         {
             const float3 shOrig = restirShadowRayOrigin(hitWorldPos, worldN, viewDir, tL, viewDist, isRigged);
-            const float tVis = traceDxrPunctualShadowVis(shOrig, tL, tDist, tClear, 8u);
+            const float tVis = traceDxrPunctualShadowVis(shOrig, tL, tDist, tClear, 16u);
             if (tVis > 0.01f)
             {
                 outHdr += tRgb * tVis;
@@ -2786,7 +2803,7 @@ void CSRestirDiSpatialShadeMain(uint3 dtid : SV_DispatchThreadID)
             if (winShadePdf > 1e-7f)
             {
                 const float3 shOrig = restirShadowRayOrigin(hitWorldPos, worldN, viewDir, winL, viewDist, isRigged);
-                const float vis = traceDxrPunctualShadowVis(shOrig, winL, winDist, winClear, 8u);
+                const float vis = traceDxrPunctualShadowVis(shOrig, winL, winDist, winClear, 16u);
                 if (vis > 0.01f)
                 {
                     outHdr += shadeRgb * (vis * finalW);
@@ -2968,12 +2985,13 @@ float4 PSDxrHdrComposite(float4 pos : SV_Position) : SV_Target0
     }
     const float4 safeRefl = reflFinite ? refl : float4(0.0f, 0.0f, 0.0f, 0.0f);
     const float4 thinG = tThinGBuf.Load(int3(center, 0));
-    // R81 (DXR 6.3): Preserve non-mirror foreground transparent alpha / water / particles
-    // from being overwritten by background opaque DXR reflections, indirect GI, or ReSTIR DI.
-    const bool isMirrorGlass = (abs(thinG.a - 0.67f) < 0.12f);
+    // R81 (DXR 6.3) + Wildfire R159f: Always preserve foreground alpha overlays (including PBR patina/aged-glass
+    // overlays on top of mirrors, windows, and water) from being overwritten by background opaque DXR reflections!
+    // Clean opaque mirrors without alpha overlays have alphaOverlay == 0 -> opaqueKeep == 1.0 (full crisp DXR mirror).
     const float alphaOverlay = saturate(tAlphaOverlayMask.Load(int3(center, 0)));
-    const float opaqueKeep = isMirrorGlass ? 1.0f : saturate(1.0f - alphaOverlay);
-    if (opaqueKeep <= 0.02f)
+    const float opaqueKeep = saturate(1.0f - alphaOverlay);
+    const float restirKeep = lerp(1.0f, 0.35f, smoothstep(0.65f, 0.99f, alphaOverlay));
+    if (opaqueKeep <= 0.02f && (!hasRestir || restirKeep <= 0.02f))
     {
         discard;
     }
@@ -2981,7 +2999,7 @@ float4 PSDxrHdrComposite(float4 pos : SV_Position) : SV_Target0
     {
         const float bypassA = saturate(-safeRefl.a) * opaqueKeep;
         const float3 bypassRgb = max(safeRefl.rgb, float3(0.0f, 0.0f, 0.0f)) * opaqueKeep +
-            restirRgb * (opaqueKeep * (1.0f - bypassA));
+            restirRgb * (restirKeep * (1.0f - bypassA));
         if (bypassA <= 2e-4f && dot(bypassRgb, bypassRgb) <= 1e-8f)
         {
             discard;
@@ -2995,14 +3013,14 @@ float4 PSDxrHdrComposite(float4 pos : SV_Position) : SV_Target0
         if (centerRough <= 0.08f)
         {
             const float effA = saturate(safeRefl.a * opaqueKeep);
-            return float4(centerRgb * opaqueKeep + restirRgb * (opaqueKeep * (1.0f - effA)), effA);
+            return float4(centerRgb * opaqueKeep + restirRgb * (restirKeep * (1.0f - effA)), effA);
         }
         const float roughAtten = (1.0f - 0.30f * smoothstep(0.10f, 0.35f, centerRough)) * opaqueKeep;
         const float effA = saturate(safeRefl.a * roughAtten);
-        return float4(centerRgb * roughAtten + restirRgb * (opaqueKeep * (1.0f - effA)), effA);
+        return float4(centerRgb * roughAtten + restirRgb * (restirKeep * (1.0f - effA)), effA);
     }
     const float3 bounceRgb = min(max(safeRefl.rgb, float3(0.0f, 0.0f, 0.0f)) * opaqueKeep, float3(3.0f, 3.0f, 3.0f));
-    const float3 outRgb = bounceRgb + restirRgb * opaqueKeep;
+    const float3 outRgb = bounceRgb + restirRgb * restirKeep;
     const float outA = saturate(safeRefl.a * opaqueKeep);
     if (outA <= 1e-4f && dot(outRgb, outRgb) <= 1e-8f)
     {

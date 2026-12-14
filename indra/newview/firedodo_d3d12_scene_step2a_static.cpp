@@ -3198,7 +3198,10 @@ namespace firedodo_d3d12_scene
                         lodVertColorOk = true;
                     }
                 }
-                if (dOut.pipelineKind > 1u)
+                if (dOut.pipelineKind > 1u ||
+                    dOut.opaqueDoubleSidedOrMirrored ||
+                    dOut.isDynamicShadowCaster ||
+                    (vovol->isMesh() && vovol->getLOD() < 3))
                 {
                     markObjMultiLodIncomplete();
                 }
@@ -7449,13 +7452,17 @@ namespace firedodo_d3d12_scene
                     td.worldTranslation[1],
                     td.worldTranslation[2]};
                 sPendingExactWorldTransValid = true;
-                sPendingMultiLodSliceKey = td.sliceCacheKey;
+                sPendingMultiLodSliceKey = (d.opaqueDoubleSidedOrMirrored || d.isDynamicShadowCaster)
+                    ? 0u
+                    : td.sliceCacheKey;
                 if (allRetainedGroupDrawsHaveMultiLod)
                 {
-                    const auto itLod = (td.sliceCacheKey != 0u)
-                        ? sSliceKeyToMultiLodMap.find(td.sliceCacheKey)
+                    const auto itLod = (sPendingMultiLodSliceKey != 0u)
+                        ? sSliceKeyToMultiLodMap.find(sPendingMultiLodSliceKey)
                         : sSliceKeyToMultiLodMap.end();
-                    if (itLod == sSliceKeyToMultiLodMap.end() ||
+                    if (d.opaqueDoubleSidedOrMirrored ||
+                        d.isDynamicShadowCaster ||
+                        itLod == sSliceKeyToMultiLodMap.end() ||
                         itLod->second.arenaGen != sStaticArenaGeneration ||
                         (itLod->second.lodEntry.availLodMask & firedodo_d3d12_gpu_scene::kRequiredOwnedLodMask) == 0u ||
                         itLod->second.baseSliceBaseVertex != d.baseVertex ||

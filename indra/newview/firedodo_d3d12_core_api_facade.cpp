@@ -2315,10 +2315,34 @@ bool firedodoBindDirectNativeD3D12Context(
     std::lock_guard<std::recursive_mutex> renderLock(renderFrameMutex());
     ID3D12Device* dev = reinterpret_cast<ID3D12Device*>(d3d12Device);
     ID3D12CommandQueue* q = reinterpret_cast<ID3D12CommandQueue*>(d3d12Queue);
-    if (st.directPresentDevice != dev || st.directPresentQueue != q ||
-        (swapChainFormat != 0u && st.directPresentTargetFormat != 0u && st.directPresentTargetFormat != swapChainFormat))
+    const bool deviceOrQueueChanged = (st.directPresentDevice != dev || st.directPresentQueue != q);
+    const bool formatChangedOnly =
+        !deviceOrQueueChanged &&
+        swapChainFormat != 0u &&
+        st.directPresentTargetFormat != 0u &&
+        st.directPresentTargetFormat != swapChainFormat;
+    if (deviceOrQueueChanged)
     {
         if (!releaseDirectNativePresentTargetLocked(st)) return false;
+    }
+    else if (formatChangedOnly)
+    {
+        // Wildfire R159d: Switching swapchain format (SDR R8G8B8A8 <-> HDR10 R10G10B10A2) on the
+        // same ID3D12Device/Queue must NOT nuke UI font glyph atlases, world textures, static/rigged
+        // arenas, or DXR BLAS caches. Drain the queue and drop only the swapchain-format output
+        // targets so DirectNativePresentRecorder::record() cleanly rebuilds display RTs next frame.
+        if (!drainDirectNativeQueueLocked(st, "swap-format-change", true)) return false;
+        nativeWorldPostEngine().invalidateSceneSrvs();
+        if (st.directPresentTargetD3D12)
+        {
+            st.directPresentTargetD3D12->Release();
+            st.directPresentTargetD3D12 = nullptr;
+        }
+        if (st.directPresentCompositeD3D12)
+        {
+            st.directPresentCompositeD3D12->Release();
+            st.directPresentCompositeD3D12 = nullptr;
+        }
     }
     {
         WorldTexRegistryLockGuard regLock(st);

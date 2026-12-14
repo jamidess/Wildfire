@@ -339,6 +339,77 @@ namespace firedodo_d3d12_cutover
         U32 volFogHistoryPingPongIdx = 0u;
         bool volFogHistoryValid = false;
         bool volFogFroxelIntegratedValid = false;
+        U64 lastWeatherFogHistoryResetSerial = 0u;
+
+        // Weather Phase 1/2: Procedural GPU precipitation (rain + snow) & 512x512 top-down shelter heightmap
+        ID3D12RootSignature* weatherPrecipRootSig = nullptr;
+        ID3D12PipelineState* weatherPrecipPsoStdZ = nullptr;
+        ID3D12PipelineState* weatherPrecipPsoRevZ = nullptr;
+        ID3D12Resource* weatherSnowAtlasD3D12 = nullptr;
+        ID3D12Resource* weatherSnowAtlasUpload = nullptr;
+        bool weatherSnowAtlasUploaded = false;
+        bool weatherPrecipInitFailed = false;
+
+        ID3D12Resource* weatherShelterDepthD3D12 = nullptr;
+        ID3D12DescriptorHeap* weatherShelterDsvHeap = nullptr;
+        ID3D12DescriptorHeap* weatherShelterSrvHeap = nullptr;
+        ID3D12RootSignature* weatherShelterRootSig = nullptr;
+        ID3D12PipelineState* weatherShelterPso = nullptr;
+        bool weatherShelterInitFailed = false;
+        bool weatherShelterValid = false;
+        std::array<float, 3> weatherShelterAnchorWorld{0.0f, 0.0f, 0.0f};
+        U64 weatherShelterLastUpdateFrame = 0u;
+        ID3D12Resource* lastBoundWeatherShelterDepth = nullptr;
+        ID3D12DescriptorHeap* lastBoundWeatherShelterHeap = nullptr;
+        // Phase 4: 1-thread CS shelter probe -> 16B async GPU->CPU readback (zero depth-stencil copy violations).
+        ID3D12RootSignature* weatherShelterAudioProbeRootSig = nullptr;
+        ID3D12PipelineState* weatherShelterAudioProbePso = nullptr;
+        ID3D12Resource* weatherShelterAudioStatsD3D12 = nullptr;
+        bool weatherShelterAudioProbeInitFailed = false;
+        std::array<ID3D12Resource*, 3> weatherShelterReadback{};
+        std::array<void*, 3> weatherShelterReadbackMapped{};
+        std::array<bool, 3> weatherShelterReadbackValid{};
+        std::atomic<float> weatherAudioUnderRoof{0.0f};
+        std::atomic<float> weatherAudioEnclosure{0.0f};
+        std::atomic<float> weatherAudioRoofDistM{32.0f};
+
+        // Phase 4: 256x256 world-space 2D cloud coverage map (SRV 8253u) + Quarter-Res Volumetric 3D Clouds (SRV 8254u)
+        ID3D12Resource* weatherCloudMapD3D12 = nullptr;
+        ID3D12RootSignature* weatherCloudMapRootSig = nullptr;
+        ID3D12PipelineState* weatherCloudMapPso = nullptr;
+        bool weatherCloudMapInitFailed = false;
+        bool weatherCloudMapValid = false;
+        std::array<float, 2> weatherCloudMapOriginXY{0.0f, 0.0f};
+        ID3D12Resource* lastBoundWeatherCloudMap = nullptr;
+        ID3D12DescriptorHeap* lastBoundWeatherCloudMapHeap = nullptr;
+
+        ID3D12Resource* weatherCloudShapeNoise3D = nullptr;  // 64x64x64 RGBA8_UNORM (~1 MiB)
+        ID3D12Resource* weatherCloudDetailNoise3D = nullptr; // 32x32x32 RGBA8_UNORM (128 KiB)
+        bool weatherCloudNoiseBaked = false;
+        ID3D12RootSignature* weatherCloudBakeRootSig = nullptr;
+        ID3D12PipelineState* weatherCloudBakePso = nullptr;
+
+        std::array<ID3D12Resource*, 2> weatherVolCloudsHistoryD3D12{}; // Quarter-res R16G16B16A16_FLOAT ping-pong
+        U32 weatherVolCloudsWidth = 0u;
+        U32 weatherVolCloudsHeight = 0u;
+        U32 weatherVolCloudsPingPongIdx = 0u;
+        bool weatherVolCloudsHistoryValid = false;
+        U64 lastWeatherCloudsHistoryResetSerial = 0u;
+        ID3D12RootSignature* weatherVolCloudsRootSig = nullptr;
+        ID3D12RootSignature* weatherVolCloudsCompRootSig = nullptr;
+        ID3D12PipelineState* weatherVolCloudsRaymarchPso = nullptr;
+        ID3D12PipelineState* weatherVolCloudsCompositePso = nullptr;
+        bool weatherVolCloudsInitFailed = false;
+        ID3D12Resource* lastBoundWeatherVolClouds = nullptr;
+        ID3D12DescriptorHeap* lastBoundWeatherVolCloudsHeap = nullptr;
+
+        // Region Water 9C Step 3: 256x256 R32_FLOAT terrain heightfield GPU texture (SRV 8255u)
+        ID3D12Resource* waterTerrainHeightD3D12 = nullptr;
+        ID3D12Resource* waterTerrainHeightUpload = nullptr;
+        U64 waterTerrainHeightUploadedGen = 0u;
+        bool waterTerrainHeightValid = false;
+        ID3D12Resource* lastBoundWaterTerrainHeight = nullptr;
+        ID3D12DescriptorHeap* lastBoundWaterTerrainHeightHeap = nullptr;
         ID3D12Resource* lastBoundVolFogFroxel = nullptr;
         ID3D12DescriptorHeap* lastBoundVolFogFroxelHeap = nullptr;
         std::array<U32, 4> volFogProjCookieSlots{0u, 0u, 0u, 0u};

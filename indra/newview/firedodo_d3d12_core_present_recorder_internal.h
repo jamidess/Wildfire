@@ -549,6 +549,8 @@ namespace firedodo_d3d12_cutover
         ID3D12Device* device, ID3D12DescriptorHeap* heap) noexcept;
     D3D12_CPU_DESCRIPTOR_HANDLE directPresentCompositeRtv(
         ID3D12Device* device, ID3D12DescriptorHeap* heap) noexcept;
+    D3D12_CPU_DESCRIPTOR_HANDLE directPresentWorldHdrUpscaledRtv(
+        ID3D12Device* device, ID3D12DescriptorHeap* heap) noexcept;
 
     inline void setWorldSlotBit(WorldSlotBitset& bits, U32 wi) noexcept
     {

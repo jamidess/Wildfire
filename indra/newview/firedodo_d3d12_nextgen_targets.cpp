@@ -1791,7 +1791,7 @@ float PSResolveDepthRevZ(float4 p : SV_Position) : SV_Depth
                 !firedodoCompileD3D12HlslBytecode(
                     dev, "dxr_hdr_refl_comp_vs_v1", hlsl, hlslLen, "VSDxrHdrCompositeFullScreen", "vs", true, compVs) ||
                 !firedodoCompileD3D12HlslBytecode(
-                    dev, "dxr_hdr_refl_comp_ps_v6", hlsl, hlslLen, "PSDxrHdrComposite", "ps", true, compPs))
+                    dev, "dxr_hdr_refl_comp_ps_v8", hlsl, hlslLen, "PSDxrHdrComposite", "ps", true, compPs))
             {
                 ng.dxrCompositeInitFailed = true;
                 return false;
@@ -1818,7 +1818,7 @@ float PSResolveDepthRevZ(float4 p : SV_Position) : SV_Depth
             psoDesc.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
             psoDesc.SampleDesc.Count = 1u;
             if (FAILED(::firedodoLoadOrCreateGraphicsPso(
-                    dev, L"ng_dxr_composite_pso_v4", psoDesc, &ng.dxrCompositePso)) ||
+                    dev, L"ng_dxr_composite_pso_v6", psoDesc, &ng.dxrCompositePso)) ||
                 !ng.dxrCompositePso)
             {
                 ng.dxrCompositeInitFailed = true;
@@ -3593,7 +3593,7 @@ float2 PSSkyVelocityMain(VSSkyVelOut pin) : SV_Target0
                     dev, ng.ssrRootSig, "native_ssr_temporal_cs_v1", ssrHlsl,
                     "CSSsrTemporalResolve", ng.ssrTemporalPso) ||
                 !compileAndCreateNativeComputePsoLocked(
-                    dev, ng.ssrRootSig, "native_ssr_comp_cs_v5", ssrHlsl,
+                    dev, ng.ssrRootSig, "native_ssr_comp_cs_v6", ssrHlsl,
                     "CSSsrComposite", ng.ssrCompositePso))
             {
                 LL_WARNS("Firedodo") << "[FiredodoSSR] Init failed: compute root signature or PSO creation failed; SSR disabled for session." << LL_ENDL;
@@ -3753,13 +3753,13 @@ float2 PSSkyVelocityMain(VSSkyVelOut pin) : SV_Target0
             if (!createNativeComputeRootSigLocked(
                     dev, 36u, 12u, 2u, true, ng.volFogRootSig) ||
                 !compileAndCreateNativeComputePsoLocked(
-                    dev, ng.volFogRootSig, "native_volfog_half_cs_v5", vfHlsl,
+                    dev, ng.volFogRootSig, "native_volfog_half_cs_v9", vfHlsl,
                     "CSVolumetricFogHalfRes", ng.volFogTracePso) ||
                 !compileAndCreateNativeComputePsoLocked(
-                    dev, ng.volFogRootSig, "native_volfog_accum_cs_v5", vfHlsl,
+                    dev, ng.volFogRootSig, "native_volfog_accum_cs_v9", vfHlsl,
                     "CSVolumetricFogAccumulate", ng.volFogAccumulatePso) ||
                 !compileAndCreateNativeComputePsoLocked(
-                    dev, ng.volFogRootSig, "native_volfog_comp_cs_v5", vfHlsl,
+                    dev, ng.volFogRootSig, "native_volfog_comp_cs_v10", vfHlsl,
                     "CSVolumetricFogComposite", ng.volFogCompositePso))
             {
                 ng.volFogInitFailed = true;
@@ -3767,7 +3767,7 @@ float2 PSSkyVelocityMain(VSSkyVelOut pin) : SV_Target0
             }
         }
         // R91 (B9 / Graphics 4.10): True 3D Froxel Volumetric Fog (160x90x64 FP16 Texture3D)
-        // with temporal 3D ping-pong history + front-to-back integrated LUT bound on slot 8235u.
+        // with temporal 3D ping-pong history + front-to-back integrated LUT bound on slot 8225u.
         constexpr U32 froxelW = DirectNativeNextGenState::kVolFogFroxelW;
         constexpr U32 froxelH = DirectNativeNextGenState::kVolFogFroxelH;
         constexpr U32 froxelD = DirectNativeNextGenState::kVolFogFroxelD;
@@ -3973,7 +3973,7 @@ float2 PSSkyVelocityMain(VSSkyVelOut pin) : SV_Target0
         {
             const char* ssHlsl = firedodoGetScreenSpaceSunShadowComputeHlsl();
             if (!compileAndCreateNativeComputePsoLocked(
-                    dev, ng.screenShadowRootSig, "native_screen_sun_shadow_cs_v2", ssHlsl,
+                    dev, ng.screenShadowRootSig, "native_screen_sun_shadow_cs_v5", ssHlsl,
                     "CSScreenSpaceSunShadowMaskMain", ng.screenShadowPso))
             {
                 ng.screenShadowInitFailed = true;

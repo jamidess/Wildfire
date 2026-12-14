@@ -1387,7 +1387,6 @@ bool FiredodoRenderBridge::evaluateDLSS(const Firedodo3DGuidancePack& pack)
             return disableDlssForFrame();
         }
 
-        mDLSSNRActive = false;
         if (!mNGXInitialized)
         {
             initNGX();
@@ -1767,49 +1766,6 @@ bool FiredodoRenderBridge::evaluateDLSS(const Firedodo3DGuidancePack& pack)
         dxrActiveThisFrame ? 0u : 1u, std::memory_order_relaxed);
     return true;
 #endif
-}
-bool FiredodoRenderBridge::synthesizeNeuralMaterials(const Firedodo3DGuidancePack& pack)
-{
-    if (!mD3D12SwapChainActive)
-    {
-        return false;
-    }
-    if (gCubeSnapshot || gSnapshot || LLPipeline::sReflectionRender ||
-        LLPipeline::sShadowRender || LLPipeline::sImpostorRender || LLPipeline::sRenderingHUDs ||
-        LLViewerCamera::sCurCameraID != LLViewerCamera::CAMERA_WORLD)
-    {
-        return false;
-    }
-    if (!mInitialized || !is3DGuidedNeuralRenderingEnabled() || !pack.mNormals || !pack.mDepthBuffer)
-    {
-        return false;
-    }
-
-    auto& neuralMaterials = FiredodoNeuralMaterials::getInstance();
-    if (!neuralMaterials.init())
-    {
-        return false;
-    }
-    if (neuralMaterials.isHardwareAccelerated())
-    {
-        mTensorRTSupported = true;
-    }
-    if (!mTensorRTSupported)
-    {
-        return false;
-    }
-
-    return neuralMaterials.synthesizeScreenSpaceMaterials(pack);
-}
-
-bool FiredodoRenderBridge::synthesizeOrUpscaleRawTexture(LLPointer<LLImageRaw>& rawImage, const LLUUID& id)
-{
-    if (!mInitialized || !is3DGuidedNeuralRenderingEnabled() || !rawImage)
-    {
-        return false;
-    }
-
-    return FiredodoNeuralMaterials::getInstance().synthesizeTexture(rawImage, id);
 }
 
 // ============================================================================

@@ -7,6 +7,7 @@
 #include "llviewerprecompiledheaders.h"
 #include "firedodo_d3d12_pass_epilogue_compute_internal.h"
 #include "firedodo_d3d12_nextgen_targets_internal.h"
+#include "firedodo_d3d12_weather_clouds.h"
 
 #include <algorithm>
 #include <array>
@@ -23,7 +24,8 @@ namespace firedodo_d3d12_cutover
             !ctx.runSsgiThisFrame &&
             !ctx.runSsrThisFrame &&
             !ctx.runVolRaysThisFrame &&
-            !ctx.runVolFogThisFrame)
+            !ctx.runVolFogThisFrame &&
+            !ctx.runWeatherVolCloudsThisFrame)
         {
             return;
         }
@@ -578,8 +580,16 @@ namespace firedodo_d3d12_cutover
                 std::array<float, 4> eepHazeColorAndDensity;
                 std::array<float, 4> csmSplits;
                 std::array<U32, 4> projCookieWorldSlots;
+                std::array<float, 4> weatherFogParams;
+                std::array<float, 4> weatherFogOptions;
+                std::array<float, 4> fogBankCenterAndFade;
+                std::array<float, 4> fogBankExtentsAndExt;
+                std::array<float, 4> fogBankScaleHAndBaseZ;
+                std::array<float, 4> coastalFrontParams;
+                std::array<float, 4> coastalFrontTiming;
+                std::array<float, 4> cloudMapParams;
             };
-            static_assert(sizeof(VolFogCsmDataCpu) == 320u, "VolFogCsmDataCpu must match HLSL layout (320B <= 512B)");
+            static_assert(sizeof(VolFogCsmDataCpu) == 448u, "VolFogCsmDataCpu must match HLSL layout (448B <= 512B)");
 
             // R89 (B9): Validate up to 4 active projector cookie textures so VolFog samples real gobos/cookies.
             std::array<U32, 4> boundProjCookieSlots{0u, 0u, 0u, 0u};
@@ -619,8 +629,57 @@ namespace firedodo_d3d12_cutover
                     std::clamp(ctx.pktEepHorizonHaze[1], 0.01f, 2.5f),
                     std::clamp(ctx.pktEepHorizonHaze[2], 0.01f, 2.5f),
                     std::clamp(ctx.pktEepHorizonHaze[3], 0.0f, 1.0f)};
+                const bool vfHasWaterPlane =
+                    ctx.volFogWaterPlaneActive && std::isfinite(ctx.waterHeightZ);
                 csmCpu.csmSplits = ctx.pktCsmSplits;
+                if (vfHasWaterPlane)
+                {
+                    csmCpu.csmSplits[3] = ctx.waterHeightZ;
+                }
                 csmCpu.projCookieWorldSlots = boundProjCookieSlots;
+                csmCpu.weatherFogParams = {
+                    ctx.weatherFogActive ? std::clamp(ctx.weatherFogExtinction, 0.0f, 0.5f) : 0.0f,
+                    ctx.weatherFogBaseZ,
+                    std::clamp(ctx.weatherFogScaleHeight, 0.5f, 2000.0f),
+                    ctx.camWorldPos[2]};
+                csmCpu.weatherFogOptions = {
+                    std::clamp(ctx.weatherFogBaseR91Density, 0.0f, 2.5f),
+                    std::clamp(ctx.weatherFogFarMaxDist, 129.0f, 4096.0f),
+                    ctx.weatherFogActive ? 1.0f : 0.0f,
+                    std::clamp(ctx.enhancedEepHazeBoost, 0.0f, 1.5f)};
+                csmCpu.fogBankCenterAndFade = {
+                    ctx.fogBankCenter[0],
+                    ctx.fogBankCenter[1],
+                    ctx.fogBankCenter[2],
+                    std::clamp(ctx.fogBankFadeM, 0.25f, 500.0f)};
+                csmCpu.fogBankExtentsAndExt = {
+                    std::clamp(ctx.fogBankHalfExtents[0], 1.0f, 512.0f),
+                    std::clamp(ctx.fogBankHalfExtents[1], 1.0f, 512.0f),
+                    std::clamp(ctx.fogBankHalfExtents[2], 1.0f, 256.0f),
+                    ctx.fogBankActive ? std::clamp(ctx.fogBankExtinction, 0.0f, 0.5f) : 0.0f};
+                csmCpu.fogBankScaleHAndBaseZ = {
+                    std::clamp(ctx.fogBankScaleHeight, 0.5f, 2000.0f),
+                    ctx.fogBankBaseZ,
+                    ctx.fogBankActive ? 1.0f : 0.0f,
+                    ctx.camWorldPos[0]};
+                csmCpu.coastalFrontParams = {
+                    ctx.coastalFrontOriginXY[0],
+                    ctx.coastalFrontOriginXY[1],
+                    ctx.coastalFrontDirXY[0],
+                    ctx.coastalFrontDirXY[1]};
+                csmCpu.coastalFrontTiming = {
+                    ctx.coastalFrontPosAlongDir,
+                    std::clamp(ctx.coastalFrontHalfWidth, 4.0f, 1000.0f),
+                    ctx.coastalFrontActive ? 1.0f : 0.0f,
+                    ctx.camWorldPos[1]};
+                const bool vfHasCloudMap =
+                    ctx.ng.weatherCloudMapValid && (ctx.ng.weatherCloudMapD3D12 != nullptr) &&
+                    ctx.weatherSnap.hasCloudMap();
+                csmCpu.cloudMapParams = {
+                    ctx.ng.weatherCloudMapOriginXY[0],
+                    ctx.ng.weatherCloudMapOriginXY[1],
+                    vfHasCloudMap ? (1.0f / 2048.0f) : 0.0f,
+                    vfHasCloudMap ? std::clamp(ctx.cloudShadowStrength, 0.0f, 1.0f) : 0.0f};
                 std::memcpy(ctx.ng.volFogCsmMapped[ctx.slot], &csmCpu, sizeof(VolFogCsmDataCpu));
             }
 
@@ -716,7 +775,15 @@ namespace firedodo_d3d12_cutover
                     : nullptr;
 
             // Set 0: CSVolumetricFogHalfRes (R91 3D Froxel Inject: 12 SRVs t0..t11 + 2 UAVs u0..u1)
-            ctx.st.directPresentDevice->CreateShaderResourceView(nullptr, &depthSrv, vfCpu(0u, 0u));
+            const bool vfBindCloudMap =
+                ctx.ng.weatherCloudMapValid && (ctx.ng.weatherCloudMapD3D12 != nullptr) &&
+                ctx.weatherSnap.hasCloudMap();
+            D3D12_SHADER_RESOURCE_VIEW_DESC cloudMapR16Srv = depthSrv;
+            cloudMapR16Srv.Format = DXGI_FORMAT_R16_FLOAT;
+            ctx.st.directPresentDevice->CreateShaderResourceView(
+                vfBindCloudMap ? ctx.ng.weatherCloudMapD3D12 : nullptr,
+                vfBindCloudMap ? &cloudMapR16Srv : &depthSrv,
+                vfCpu(0u, 0u));
             ctx.st.directPresentDevice->CreateShaderResourceView(ctx.ng.punctualLightsUpload[ctx.slot], &lightsSrv, vfCpu(0u, 1u));
             ctx.st.directPresentDevice->CreateShaderResourceView(nullptr, &froxel3dSrv, vfCpu(0u, 2u));
             ctx.st.directPresentDevice->CreateShaderResourceView(vfCsmRes, &csmSrv, vfCpu(0u, 3u));
@@ -790,14 +857,23 @@ namespace firedodo_d3d12_cutover
             const float fogB = std::clamp(ctx.pktEepSunColor[2], 0.0f, 2.5f);
             const bool vfHistValidNow =
                 ctx.ng.volFogHistoryValid &&
-                ctx.hasValidPrevCamRelHistory && !ctx.worldTeleportedThisFrame;
-            const bool vfHasForwardAlphaAtten =
-                ctx.volFogFroxelForwardAlphaActive && (ctx.reactiveMaskTex != nullptr);
+                ctx.hasValidPrevCamRelHistory && !ctx.worldTeleportedThisFrame &&
+                !ctx.weatherFogResetHistory;
+            // Do NOT attenuate composite fog by gReactiveMask (bit 4) in production: gReactiveMask is a 3x3 dilated
+            // DLSS reactivity mask, so skipping composite fog where gReactiveMask > 0 caused opaque PBR geometry with
+            // PBR alpha overlays (grass, snow, decals, shoreline water, glass) to punch straight through fog with blocky
+            // edges. Instead, unified CSVolumetricFogComposite fogs opaque, PBR alpha, and water-plane rays (bit 7) in
+            // one pass without double-fogging water (bit 4 stays wired in HLSL for the R95 GPU test suite).
+            const bool vfHasWaterPlane =
+                ctx.volFogWaterPlaneActive && std::isfinite(ctx.waterHeightZ);
+            (void)ctx.volFogFroxelForwardAlphaActive;
             const U32 vfFlags =
                 ((vfCsmRes != nullptr && ctx.ng.volFogCsmUpload[ctx.slot] != nullptr) ? 1u : 0u) |
                 (vfHistValidNow ? 2u : 0u) |
                 ((vfProjRes != nullptr) ? 8u : 0u) |
-                (vfHasForwardAlphaAtten ? 16u : 0u);
+                (ctx.weatherFogActive ? 32u : 0u) |
+                (vfBindCloudMap ? 64u : 0u) |
+                (vfHasWaterPlane ? 128u : 0u);
 
             execState.vfConsts = {
                 ctx.pktInvViewProjMatrix,
@@ -834,7 +910,8 @@ namespace firedodo_d3d12_cutover
             (ctx.runSsgiThisFrame && execState.runSsgiTrace) ||
             ctx.runSsrThisFrame ||
             ctx.runVolRaysThisFrame ||
-            ctx.runVolFogThisFrame;
+            ctx.runVolFogThisFrame ||
+            ctx.runWeatherVolCloudsThisFrame;
 
         auto mapAsyncHdrStateToAccess = [](D3D12_RESOURCE_STATES s) noexcept -> RgResourceAccess {
             if (s == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) return RgResourceAccess::UnorderedAccess;
@@ -899,7 +976,8 @@ namespace firedodo_d3d12_cutover
 
         std::uint32_t rgReactiveMask = UINT32_MAX;
         if (ctx.reactiveMaskTex != nullptr &&
-            (ctx.runContactShadowsThisFrame || ctx.runSsgiThisFrame || ctx.runSsrThisFrame || vfUseFroxel3d))
+            (ctx.runContactShadowsThisFrame || ctx.runSsgiThisFrame || ctx.runSsrThisFrame ||
+             ctx.runWeatherVolCloudsThisFrame || vfUseFroxel3d))
         {
             RgResourceDesc reactDesc{};
             reactDesc.name = "EpilogueReactiveAlphaMask";
@@ -961,7 +1039,7 @@ namespace firedodo_d3d12_cutover
             RgResourceDesc vfIntDesc{};
             vfIntDesc.name = "EpilogueVolFogIntegrated3D";
             vfIntDesc.resource = vfIntegratedTex;
-            // Rests in PS|NON_PS on Direct queue (for forward alpha/water slot 8235u),
+            // Rests in PS|NON_PS on Direct queue (for forward alpha/water slot 8225u),
             // or NON_PS on Async Compute queue (bracketed by stageABars/stageBBars on Direct queue).
             vfIntDesc.initialAccess = RgResourceAccess::ShaderReadAll;
             vfIntDesc.finalAccess = RgResourceAccess::ShaderReadAll;
@@ -1156,6 +1234,37 @@ namespace firedodo_d3d12_cutover
                 &c.perf.resourceBarrierCalls, &c.perf.resourceTransitionsCount);
         };
 
+        auto execWeatherVolClouds = [](void* raw, ID3D12GraphicsCommandList* cl) {
+            auto& es = *static_cast<EpilogueGraphExecState*>(raw);
+            auto& c = *es.ctx;
+            D3D12ScopedPixEvent pix(cl, L"Pass_WeatherVolumetricClouds");
+            const DirectNativeWeatherVolCloudsContext vcCtx{
+                c.st, c.ng, c.perf, cl,
+                c.slot, c.renderW, c.renderH,
+                c.st.directPresentDepthD3D12,
+                c.reactiveMaskTex,
+                c.st.directPresentWorldHdrD3D12,
+                c.pktInvViewProjMatrix,
+                c.prevViewProjForCurrCamRel,
+                c.camWorldPos,
+                c.prevCamDelta,
+                c.pktSunDir,
+                c.pktEepSunColor,
+                c.pktEepHorizonHaze,
+                c.pktEepSkyZenith,
+                c.pktEepCloudColor,
+                c.weatherSnap,
+                c.eepCloudCoverage,
+                c.frameCamFarZ,
+                c.weatherFrameIndex,
+                c.reverseMainDepthPrepass,
+                c.hasValidPrevCamRelHistory,
+                c.worldTeleportedThisFrame,
+                true,
+                c.canAsyncEpilogueCompute};
+            (void)recordDirectNativeWeatherVolCloudsPassLocked(vcCtx);
+        };
+
         auto execVolFogTrace = [](void* raw, ID3D12GraphicsCommandList* cl) {
             auto& es = *static_cast<EpilogueGraphExecState*>(raw);
             auto& c = *es.ctx;
@@ -1286,6 +1395,20 @@ namespace firedodo_d3d12_cutover
         {
             ctx.ng.ssrHistoryValid = false;
         }
+        if (ctx.runWeatherVolCloudsThisFrame)
+        {
+            RgPassAccess vcAcc[3] = {
+                {rgDepth, RgResourceAccess::ShaderReadCS},
+                {rgWorldHdr, RgResourceAccess::UnorderedAccess},
+                {0u, RgResourceAccess::Common}};
+            std::uint32_t vcN = 2u;
+            if (rgReactiveMask != UINT32_MAX)
+            {
+                vcAcc[vcN++] = {rgReactiveMask, RgResourceAccess::ShaderReadCS};
+            }
+            chainPass("Epilogue_WeatherVolClouds", vcAcc, vcN, execWeatherVolClouds);
+        }
+
         if (vfUseFroxel3d)
         {
             RgPassAccess traceAcc[3] = {
@@ -1405,6 +1528,10 @@ namespace firedodo_d3d12_cutover
         else
         {
             ctx.ng.ssrHistoryValid = false;
+        }
+        if (!ctx.runWeatherVolCloudsThisFrame)
+        {
+            ctx.ng.weatherVolCloudsHistoryValid = false;
         }
         if (vfUseFroxel3d)
         {

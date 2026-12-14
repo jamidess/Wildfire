@@ -166,7 +166,6 @@
 #include "firedodo_scene_performance.h"
 #include "llfocusmgr.h"
 #include "llnotificationsutil.h"
-#include "firedodo_neural_materials.h"
 
 #include "llerror.h"
 #include "llgl.h"
@@ -239,7 +238,6 @@
 extern bool gSnapshot;
 extern bool gSnapshotNoPost;
 extern LLGLSLShader gCopyProgram;
-extern LLGLSLShader gNRResidualProgram;
 extern LLGLSLShader gFiredodoGBufferPreviewProgram;
 extern LLGLSLShader gFiredodoLitAlphaProgram;
 extern LLGLSLShader gFiredodoNormalAlphaProgram;

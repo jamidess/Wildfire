@@ -48,11 +48,7 @@ void FiredodoRenderBridge::setDLSSMode(EFiredodoDLSSMode mode) { mDLSSMode = mod
 EFiredodoDLSSMode FiredodoRenderBridge::getDLSSMode() const { return mDLSSMode; }
 void FiredodoRenderBridge::setFrameGenEnabled(bool enabled) { mFrameGenEnabled = enabled; }
 bool FiredodoRenderBridge::isFrameGenEnabled() const { return false; }
-void FiredodoRenderBridge::set3DGuidedNeuralRenderingEnabled(bool enabled) { m3DGuidedNeuralRendering = enabled; }
-bool FiredodoRenderBridge::is3DGuidedNeuralRenderingEnabled() const { return m3DGuidedNeuralRendering; }
 bool FiredodoRenderBridge::evaluateDLSS(const Firedodo3DGuidancePack&) { return false; }
-bool FiredodoRenderBridge::synthesizeNeuralMaterials(const Firedodo3DGuidancePack&) { return false; }
-bool FiredodoRenderBridge::synthesizeOrUpscaleRawTexture(LLPointer<LLImageRaw>&, const LLUUID&) { return false; }
 bool FiredodoRenderBridge::nativeTextureStreamingRequested() const { return false; }
 bool FiredodoRenderBridge::captureNativeCpuTexture(U64 resource,firedodo_native::SkyTextureSnapshot& out) const
 { return lookupNativeCpuTexture(resource,out).reason==firedodo_native::TextureCopyMiss::Ready; }
@@ -212,9 +208,6 @@ bool FiredodoRenderBridge::runNativeSkyStarDiagnostic(const firedodo_native::Sky
 bool FiredodoRenderBridge::releaseNativeSkyStarDiagnostic(U32) { return true; }
 bool FiredodoRenderBridge::runNativeSkyBodyDiagnostic(const firedodo_native::SkyBodyFrameSnapshot&, bool) { return false; }
 bool FiredodoRenderBridge::releaseNativeSkyBodyDiagnostic(U32) { return true; }
-bool FiredodoRenderBridge::initDLSSNR() { return false; }
-void FiredodoRenderBridge::shutdownDLSSNR() {}
-bool FiredodoRenderBridge::evaluateDLSSNR(const Firedodo3DGuidancePack&) { return false; }
 bool FiredodoRenderBridge::setupArchSpoof() { return false; }
 bool FiredodoRenderBridge::initD3D12SwapChain(void*, U32, U32) { return false; }
 bool FiredodoRenderBridge::releaseD3D12SwapChain() { return true; }

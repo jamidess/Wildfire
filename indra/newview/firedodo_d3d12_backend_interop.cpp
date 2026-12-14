@@ -121,26 +121,6 @@ void FiredodoRenderBridge::setFrameGenEnabled(bool enabled)
     LL_INFOS("Firedodo") << "DLSS Frame Generation set to: " << (enabled ? "ENABLED" : "DISABLED") << LL_ENDL;
 }
 
-bool FiredodoRenderBridge::is3DGuidedNeuralRenderingEnabled() const
-{
-    if (!mIsNvidia) return false;
-    static LLCachedControl<bool> neuralRendering(gSavedSettings, "Render3DGuidedNeuralRendering", false);
-    return neuralRendering();
-}
-
-void FiredodoRenderBridge::set3DGuidedNeuralRenderingEnabled(bool enabled)
-{
-    m3DGuidedNeuralRendering = enabled;
-    if (gSavedSettings.controlExists("Render3DGuidedNeuralRendering"))
-    {
-        gSavedSettings.setBOOL("Render3DGuidedNeuralRendering", enabled);
-    }
-    if (!enabled)
-    {
-        mDLSSNRActive = false;
-    }
-}
-
 F32 FiredodoRenderBridge::getDLSSResolutionScale() const
 {
     return firedodo_bridge::dlssResolutionScale(static_cast<firedodo_bridge::DLSSMode>(mDLSSMode));
@@ -1323,11 +1303,6 @@ void FiredodoRenderBridge::shutdownD3D12Backend()
     mD3D12Initialized = false;
 }
 
-bool FiredodoRenderBridge::initDLSSNR()
-{
-    return false;
-}
-
 bool FiredodoRenderBridge::runPrivateNGXFeature18Preflight()
 {
     return false;
@@ -1349,17 +1324,6 @@ bool FiredodoRenderBridge::releaseSharedResources()
 }
 
 bool FiredodoRenderBridge::allocateSharedResources(U32, U32, U32, U32)
-{
-    return false;
-}
-
-void FiredodoRenderBridge::shutdownDLSSNR()
-{
-    mDLSSNRActive = false;
-    mDLSSNRInitialized = false;
-}
-
-bool FiredodoRenderBridge::evaluateDLSSNR(const Firedodo3DGuidancePack&)
 {
     return false;
 }

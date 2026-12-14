@@ -295,7 +295,6 @@ public:
     // <FS:Firedodo> 3D-Guided Neural Rendering & DLSS
     void generateVelocityBuffer();
     void applyDLSS(LLRenderTarget* src, LLRenderTarget* dst);
-    void applyNeuralMaterials(LLRenderTarget* src, LLRenderTarget* dst);
     // </FS:Firedodo>
     void renderDoF(LLRenderTarget* src, LLRenderTarget* dst);
     void copyRenderTarget(LLRenderTarget* src, LLRenderTarget* dst);

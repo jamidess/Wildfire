@@ -12387,131 +12387,10 @@ Change of this parameter will affect the layout of buttons in notification toast
       <key>Value</key>
       <boolean>0</boolean>
     </map>
-    <key>Render3DGuidedNeuralRendering</key>
-    <map>
-      <key>Comment</key>
-      <string>Enable 3D-Guided Neural Rendering using Depth, Normals and Motion Vectors</string>
-      <key>Persist</key>
-      <integer>1</integer>
-      <key>Type</key>
-      <string>Boolean</string>
-      <key>Value</key>
-      <boolean>0</boolean>
-    </map>
-    <key>RenderNeuralMaterialDetail</key>
-    <map>
-      <key>Comment</key>
-      <string>Detail multiplier for 3D-guided neural material synthesis (0.0 - 2.0)</string>
-      <key>Persist</key>
-      <integer>1</integer>
-      <key>Type</key>
-      <string>F32</string>
-      <key>Value</key>
-      <real>1.0</real>
-    </map>
-    <key>RenderNeuralMaterialSharpness</key>
-    <map>
-      <key>Comment</key>
-      <string>Sharpness multiplier for 3D-guided neural reconstruction (0.0 - 2.0)</string>
-      <key>Persist</key>
-      <integer>1</integer>
-      <key>Type</key>
-      <string>F32</string>
-      <key>Value</key>
-      <real>1.0</real>
-    </map>
-    <key>RenderNRStyle</key>
-    <map>
-      <key>Comment</key>
-      <string>Neural Rendering Style Preset (0 = Balanced Realistic, 1 = Ultra Detail PBR, 2 = Cinematic Clarity)</string>
-      <key>Persist</key>
-      <integer>1</integer>
-      <key>Type</key>
-      <string>U32</string>
-      <key>Value</key>
-      <integer>1</integer>
-    </map>
-    <key>RenderNRIntensity</key>
-    <map>
-      <key>Comment</key>
-      <string>Master blend intensity for Neural Rendering reconstruction (0.0 - 2.0)</string>
-      <key>Persist</key>
-      <integer>1</integer>
-      <key>Type</key>
-      <string>F32</string>
-      <key>Value</key>
-      <real>1.0</real>
-    </map>
-    <key>RenderNRLocalTone</key>
-    <map>
-      <key>Comment</key>
-      <string>Local dynamic tone and contrast strength for Neural Rendering (0.0 - 2.0)</string>
-      <key>Persist</key>
-      <integer>1</integer>
-      <key>Type</key>
-      <string>F32</string>
-      <key>Value</key>
-      <real>1.0</real>
-    </map>
-    <key>RenderNRLocalStructure</key>
-    <map>
-      <key>Comment</key>
-      <string>Local structural edge crispening and microgeometry strength (0.0 - 2.0)</string>
-      <key>Persist</key>
-      <integer>1</integer>
-      <key>Type</key>
-      <string>F32</string>
-      <key>Value</key>
-      <real>1.0</real>
-    </map>
-    <key>RenderNRSkinStructure</key>
-    <map>
-      <key>Comment</key>
-      <string>Dedicated epidermal skin pore and subsurface detail strength for avatars (0.0 - 2.0)</string>
-      <key>Persist</key>
-      <integer>1</integer>
-      <key>Type</key>
-      <string>F32</string>
-      <key>Value</key>
-      <real>1.0</real>
-    </map>
-    <key>RenderNRWorkScale</key>
-    <map>
-      <key>Comment</key>
-      <string>Internal resolution scale fed to the neural network for DLSS-NR (0.35 - 1.0)</string>
-      <key>Persist</key>
-      <integer>1</integer>
-      <key>Type</key>
-      <string>F32</string>
-      <key>Value</key>
-      <real>0.75</real>
-    </map>
-    <key>RenderNRAutoMask</key>
-    <map>
-      <key>Comment</key>
-      <string>Automatically mask sky and non-geometry areas in Neural Rendering</string>
-      <key>Persist</key>
-      <integer>1</integer>
-      <key>Type</key>
-      <string>Boolean</string>
-      <key>Value</key>
-      <boolean>0</boolean>
-    </map>
-    <key>RenderNeuralUpscaleTextures</key>
-    <map>
-      <key>Comment</key>
-      <string>Enable 2x neural microdetail synthesis for world textures</string>
-      <key>Persist</key>
-      <integer>1</integer>
-      <key>Type</key>
-      <string>Boolean</string>
-      <key>Value</key>
-      <boolean>0</boolean>
-    </map>
     <key>RenderFiredodoDebugOverlay</key>
     <map>
       <key>Comment</key>
-      <string>Show real-time Firedodo DLSS and Neural Rendering debug HUD overlay</string>
+      <string>Show real-time Wildfire RTX / DLSS debug HUD overlay</string>
       <key>Persist</key>
       <integer>1</integer>
       <key>Type</key>
@@ -29976,6 +29855,413 @@ Change of this parameter will affect the layout of buttons in notification toast
       <string>Boolean</string>
       <key>Value</key>
       <integer>1</integer>
+    </map>
+    <key>WildfireWeatherMode</key>
+    <map>
+      <key>Comment</key>
+      <string>Local Wildfire weather mode: 0 = Use Shared Environment (default), 1 = Enhanced EEP, 2 = Personal Weather.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>S32</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>WildfireWeatherClimateProfile</key>
+    <map>
+      <key>Comment</key>
+      <string>Local Personal Weather cloud/wind/fog climate profile (manual, nordic_coast, temperate, alpine_winter).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>String</string>
+      <key>Value</key>
+      <string>manual</string>
+    </map>
+    <key>WildfireWeatherLocalSeed</key>
+    <map>
+      <key>Comment</key>
+      <string>Local reproducible seed for Personal Weather climate profiles.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>S32</string>
+      <key>Value</key>
+      <integer>4815</integer>
+    </map>
+    <key>WildfireEnhancedEepStrength</key>
+    <map>
+      <key>Comment</key>
+      <string>Effect strength (0..1.5) for optional Enhanced EEP cloud shadows and atmospheric haze refinement.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>0.75</real>
+    </map>
+    <key>WildfireWaterWaveStrength</key>
+    <map>
+      <key>Comment</key>
+      <string>SL region water deep-water wave lighting strength (0 = exact flat water, 0.5 default when Enhanced EEP or Personal Weather is active).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>0.5</real>
+    </map>
+    <key>WildfireWaterGeoWaveScale</key>
+    <map>
+      <key>Comment</key>
+      <string>SL region water dense geometric wave displacement height scale (Section 9C Step 2; 0 = exact flat water, default 0.75).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>0.75</real>
+    </map>
+    <key>WildfireWaterShoreFoamStrength</key>
+    <map>
+      <key>Comment</key>
+      <string>SL region water depth-driven shoreline and breaker foam strength (Section 9C Step 3; 0..1.5).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>0.85</real>
+    </map>
+    <key>WildfireWeatherVolumetricClouds</key>
+    <map>
+      <key>Comment</key>
+      <string>Phase 4 quarter-res volumetric 3D clouds with 4-frame temporal reprojection synced to the 2D cloud coverage map.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
+    <key>WildfireWeatherAudioEnabled</key>
+    <map>
+      <key>Comment</key>
+      <string>Phase 4 LGPL hybrid local weather audio (rain, roof patter, wind, snowstorm, distance-delayed stereo thunder with Shelter Map indoor occlusion).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
+    <key>WildfireWeatherAudioVolume</key>
+    <map>
+      <key>Comment</key>
+      <string>Phase 4 local weather audio volume multiplier (0..1.5, scaled by SL Master and Ambient volume).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>0.75</real>
+    </map>
+    <key>WildfireWeatherShelterOcclusion</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable 512x512 top-down orthographic shelter heightmap so GPU rain and snow stop cleanly under roofs.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
+    <key>WildfireWeatherFogBankEnabled</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable local OBB fog bank in Personal Weather.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>WildfireWeatherFogBankX</key>
+    <map>
+      <key>Comment</key>
+      <string>Local fog bank center X in region coordinates (m).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>128.0</real>
+    </map>
+    <key>WildfireWeatherFogBankY</key>
+    <map>
+      <key>Comment</key>
+      <string>Local fog bank center Y in region coordinates (m).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>128.0</real>
+    </map>
+    <key>WildfireWeatherFogBankZ</key>
+    <map>
+      <key>Comment</key>
+      <string>Local fog bank center Z in world altitude (m).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>22.0</real>
+    </map>
+    <key>WildfireWeatherFogBankExtentXY</key>
+    <map>
+      <key>Comment</key>
+      <string>Local fog bank half-extent in X/Y (m).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>35.0</real>
+    </map>
+    <key>WildfireWeatherFogBankExtentZ</key>
+    <map>
+      <key>Comment</key>
+      <string>Local fog bank half-extent in Z (m).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>12.0</real>
+    </map>
+    <key>WildfireWeatherFogBankFadeM</key>
+    <map>
+      <key>Comment</key>
+      <string>Local fog bank edge fade distance (m).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>10.0</real>
+    </map>
+    <key>WildfireWeatherFogBankVisibilityM</key>
+    <map>
+      <key>Comment</key>
+      <string>Local fog bank visibility distance in meters.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>45.0</real>
+    </map>
+    <key>WildfireWeatherCoastalFrontEnabled</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable local moving coastal squall front in Personal Weather.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>WildfireWeatherCoastalFrontX</key>
+    <map>
+      <key>Comment</key>
+      <string>Local coastal squall front origin X (m).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>128.0</real>
+    </map>
+    <key>WildfireWeatherCoastalFrontY</key>
+    <map>
+      <key>Comment</key>
+      <string>Local coastal squall front origin Y (m).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>128.0</real>
+    </map>
+    <key>WildfireWeatherCoastalFrontHeading</key>
+    <map>
+      <key>Comment</key>
+      <string>Local coastal squall front travel heading in degrees.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>45.0</real>
+    </map>
+    <key>WildfireWeatherCoastalFrontSpeed</key>
+    <map>
+      <key>Comment</key>
+      <string>Local coastal squall front travel speed in m/s.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>6.0</real>
+    </map>
+    <key>WildfireWeatherCoastalFrontWidth</key>
+    <map>
+      <key>Comment</key>
+      <string>Local coastal squall front half-width in meters.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>45.0</real>
+    </map>
+    <key>WildfireWeatherPreset</key>
+    <map>
+      <key>Comment</key>
+      <string>Active Personal Weather preset key (clear, overcast, fog, rain).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>String</string>
+      <key>Value</key>
+      <string>clear</string>
+    </map>
+    <key>WildfireWeatherVisibilityM</key>
+    <map>
+      <key>Comment</key>
+      <string>Optional visibility distance override in meters at fog base altitude (0 uses preset default).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>0.0</real>
+    </map>
+    <key>WildfireWeatherFogBaseZ</key>
+    <map>
+      <key>Comment</key>
+      <string>World Z base altitude in meters for Personal Weather height fog.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>22.0</real>
+    </map>
+    <key>WildfireWeatherFogScaleHeight</key>
+    <map>
+      <key>Comment</key>
+      <string>Height falloff scale in meters for Personal Weather height fog.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>18.0</real>
+    </map>
+    <key>WildfireWeatherTransitionSec</key>
+    <map>
+      <key>Comment</key>
+      <string>Transition time in seconds for live Personal Weather phase buildup and clearing.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>20.0</real>
+    </map>
+    <key>WildfireWeatherRainScale</key>
+    <map>
+      <key>Comment</key>
+      <string>Intensity multiplier for Personal Weather GPU precipitation (0..2).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>WildfireWeatherWetnessScale</key>
+    <map>
+      <key>Comment</key>
+      <string>Phase 3 PBR surface wetness, darkening, puddles, and raindrop ripple multiplier (0..1.5).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>WildfireWeatherSnowCoverScale</key>
+    <map>
+      <key>Comment</key>
+      <string>Phase 3 PBR dynamic surface snow cover multiplier (0..1.5).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>WildfireWeatherWindScale</key>
+    <map>
+      <key>Comment</key>
+      <string>User wind strength multiplier for Personal Weather and Enhanced EEP (0 = calm vertical rain/snow, 1 = preset default, 2 = strong gusts).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>WildfireWeatherWindDirectionDeg</key>
+    <map>
+      <key>Comment</key>
+      <string>Wind travel heading in degrees (0=E, 90=N, 180=W, 270=S; negative uses Region Wind automatically).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>-1.0</real>
+    </map>
+    <key>WildfireWeatherPreviewLocked</key>
+    <map>
+      <key>Comment</key>
+      <string>When enabled, locks Personal Weather to the reproducible photo-preview timeline slider.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>WildfireWeatherPreviewTimeline</key>
+    <map>
+      <key>Comment</key>
+      <string>Normalized position (0..1) along the reproducible Personal Weather photo-preview arc.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>0.5</real>
     </map>
   </map>
 </llsd>

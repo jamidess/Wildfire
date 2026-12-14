@@ -9,6 +9,7 @@
 #include "firedodo_d3d12_world_post_engine_internal.h"
 #include "firedodo_d3d12_dxr_alpha_policy_internal.h"
 #include "firedodo_d3d12_render_graph_internal.h"
+#include "firedodo_d3d12_weather_precip.h"
 #include <algorithm>
 #include <chrono>
 
@@ -1038,12 +1039,51 @@ namespace firedodo_d3d12_cutover
         // 1. World Post (DoF + Exposure + Bloom + Tonemap + FXAA/SMAA) -> st.directPresentTargetD3D12 (pure HUD-less SDR or HDR10 PQ!)
         if (hdrWorldColor && !zeroGlStartupOrDisconnected && st.directPresentWorldHdrD3D12)
         {
-            D3D12ScopedPixEvent pixPost(epilogueCmdList, L"Pass_NativeWorldExposureAndTonemap");
             ID3D12Resource* const postSrcHdr = dlssEvaluatedThisFrame
                 ? st.directPresentWorldHdrUpscaledD3D12
                 : st.directPresentWorldHdrD3D12;
             const U32 postSrcW = dlssEvaluatedThisFrame ? width : renderW;
             const U32 postSrcH = dlssEvaluatedThisFrame ? height : renderH;
+
+            // Weather Phase 2/3 (Live-test fix 2026-12-13 #2 & #3): Render GPU Rain/Snow/Sleet/Blizzard
+            // directly into the post-DLSS/TAA full-res linear HDR target with software world-depth test
+            // and 512x512 top-down Shelter Map occlusion so DLSS-RR / DLSS SR / Native TAA never erase
+            // moving rain or snow streaks during walking, flying, or camera panning.
+            if (!ctx.frameCubeSnapshotFlag && st.directPresentDepthD3D12 != nullptr)
+            {
+                const auto weatherSnapPost = firedodo_weather::readGlobalWeatherSnapshot();
+                if (weatherSnapPost.hasPrecipitation())
+                {
+                    const bool useUpscaledRtv =
+                        (dlssEvaluatedThisFrame &&
+                         st.directPresentWorldHdrUpscaledD3D12 != nullptr &&
+                         ctx.worldHdrUpscaledRtv.ptr != 0u);
+                    const D3D12_CPU_DESCRIPTOR_HANDLE precipRtv =
+                        useUpscaledRtv ? ctx.worldHdrUpscaledRtv : ctx.worldHdrRtv;
+                    const DXGI_FORMAT precipRtvFormat =
+                        useUpscaledRtv
+                            ? st.directPresentWorldHdrUpscaledD3D12->GetDesc().Format
+                            : st.directPresentWorldHdrD3D12->GetDesc().Format;
+                    if (precipRtv.ptr != 0u)
+                    {
+                        D3D12ScopedPixEvent pixPrecip(epilogueCmdList, L"Pass_WeatherPrecipitationPostDlssHdr");
+                        const DirectNativeWeatherPrecipContext precipCtx{
+                            st, ng, perf, epilogueCmdList,
+                            precipRtv, st.directPresentDepthD3D12,
+                            postSrcW, postSrcH, slot,
+                            dlssEvaluatedThisFrame ? ctx.unjitteredViewProj : ctx.rasterViewProj,
+                            ctx.pktCamOrigin, ng.prevCameraDelta,
+                            ctx.pktEepSunColor, ctx.pktEepHorizonHaze,
+                            weatherSnapPost,
+                            static_cast<U32>(ctx.pktFrameIndex),
+                            reverseMainDepthPrepass,
+                            precipRtvFormat};
+                        (void)recordDirectNativeWeatherPrecipPassLocked(precipCtx);
+                    }
+                }
+            }
+
+            D3D12ScopedPixEvent pixPost(epilogueCmdList, L"Pass_NativeWorldExposureAndTonemap");
             CutoverDisplayAndExposurePolicy effectivePostPolicy = pktDisplayPolicy;
             if (pktNoPost)
             {

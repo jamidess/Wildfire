@@ -6451,8 +6451,16 @@ void LLVolumeGeometryManager::registerFace(LLSpatialGroup* group, LLFace* facep,
         vboMax[2] -= regionOrigin.mV[2];
     }
 
-    bool glow_matches_batch = true;
-    if (info &&
+    // Wildfire R159: Prevent merging glowing lamp faces with non-glowing faces even when the VBO is
+    // unmapped or lacks TYPE_EMISSIVE, and record mHasGlow across ALL passes (including PASS_ALPHA /
+    // PASS_ALPHA_MASK / PASS_FULLBRIGHT) so small lamps never lose glow or get sub-pixel culled.
+    const U8 cur_te_glow_byte = (te && te->getGlow() > 0.f)
+        ? static_cast<U8>(std::clamp(static_cast<int>(std::lround(te->getGlow() * 255.0f)), 1, 255))
+        : 0u;
+    const bool cur_face_has_glow = (cur_te_glow_byte > 0u);
+    bool glow_matches_batch = (!info || (info->mHasGlow == cur_face_has_glow));
+    if (glow_matches_batch &&
+        info &&
         info->mVertexBuffer == facep->getVertexBuffer() &&
         info->mVertexBuffer.notNull() &&
         info->mVertexBuffer->hasDataType(LLVertexBuffer::TYPE_EMISSIVE))
@@ -6544,6 +6552,7 @@ void LLVolumeGeometryManager::registerFace(LLSpatialGroup* group, LLFace* facep,
 
         draw_info->mBump  = bump;
         draw_info->mShiny = shiny;
+        draw_info->mHasGlow = cur_face_has_glow;
 
         static const float alpha[4] =
         {

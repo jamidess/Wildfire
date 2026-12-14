@@ -7,7 +7,11 @@
 #include "firedodo_d3d12_scene_water_and_lights_internal.h"
 #include "firedodo_d3d12_scene_drawinfo_cache_internal.h"
 #include "firedodo_d3d12_scene_rigged_helpers_internal.h"
+#include "firedodo_weather_director.h"
 #include "llagent.h"
+#include "llsurface.h"
+#include "llviewerregion.h"
+#include "llwind.h"
 #include "llenvironment.h"
 #include "llframetimer.h"
 #include "llmaniprotate.h"
@@ -232,6 +236,48 @@ namespace firedodo_d3d12_scene
             sCachedWaterFogColor[1],
             sCachedWaterFogColor[2],
             sCachedWaterFogDensity};
+
+        // Region Water 9C Step 3: Lazily stage 256x256 terrain heightfield for GPU SRV 8255u shallow-wave damping.
+        static thread_local LLViewerRegion* sLastWaterTerrainRegion = nullptr;
+        static thread_local U32 sLastWaterTerrainFrame = 0u;
+        LLViewerRegion* curReg = gAgent.getRegion();
+        if (curReg)
+        {
+            const LLVector3 regOrig = curReg->getOriginAgent();
+            const float regW = std::max(curReg->getWidth(), 16.0f);
+            const bool originMoved =
+                std::fabs(regOrig.mV[VX] - stWater.waterTerrainRegionOriginXY[0]) > 0.5f ||
+                std::fabs(regOrig.mV[VY] - stWater.waterTerrainRegionOriginXY[1]) > 0.5f ||
+                std::fabs(regW - stWater.waterTerrainRegionSizeM) > 0.5f;
+            if (curReg != sLastWaterTerrainRegion || regionChangedOrUnloaded || originMoved ||
+                stWater.waterTerrainHeightsCpu.size() != 65536u ||
+                (frameNum - sLastWaterTerrainFrame) >= 90u)
+            {
+                LLSurface& land = curReg->getLand();
+                const S32 grids = land.getGridsPerEdge();
+                if (grids >= 2)
+                {
+                    stWater.waterTerrainHeightsCpu.resize(65536u);
+                    const float inv255 = 1.0f / 255.0f;
+                    for (U32 ty = 0u; ty < 256u; ++ty)
+                    {
+                        const float ry = static_cast<float>(ty) * inv255 * (regW - 1.0f);
+                        const U32 rowOff = ty * 256u;
+                        for (U32 tx = 0u; tx < 256u; ++tx)
+                        {
+                            const float rx = static_cast<float>(tx) * inv255 * (regW - 1.0f);
+                            const float h = land.resolveHeightRegion(rx, ry);
+                            stWater.waterTerrainHeightsCpu[rowOff + tx] = std::isfinite(h) ? h : 0.0f;
+                        }
+                    }
+                    stWater.waterTerrainRegionOriginXY = {regOrig.mV[VX], regOrig.mV[VY]};
+                    stWater.waterTerrainRegionSizeM = regW;
+                    ++stWater.waterTerrainCpuGen;
+                    sLastWaterTerrainRegion = curReg;
+                    sLastWaterTerrainFrame = frameNum;
+                }
+            }
+        }
     }
 
     U32 waterDiscontinuitiesThisFrame = 0u;
@@ -322,6 +368,13 @@ namespace firedodo_d3d12_scene
 
         if (waterDiscontinuitiesThisFrame > 0u && !sFrameRegionWaterEntries.empty())
         {
+            // Section 9D: Neighbor regions have different water heights -> disable dense geometric waves
+            // to guarantee zero vertical step tears across region boundaries.
+            {
+                auto& stWaterDisc = nativeCutoverState();
+                stWaterDisc.denseWaterGridActive = false;
+                stWaterDisc.denseWaterHalfExtentM = 0.0f;
+            }
             // Multi-height regions present: emit exact non-overlapping per-region water patches
             // (zero cross-region Z interpolation, zero flooding of lower-water neighbor regions)
             // plus non-overlapping 256m void-ocean cells outside loaded regions.
@@ -530,6 +583,120 @@ namespace firedodo_d3d12_scene
                 pushMergedDraw(waterDraw, 0u);
                 ++waterDrawsEmitted;
             }
+
+            // Region Water 9C Step 2 & 9D: Dense camera-following 161x161 (~1m spacing, +/-80m, 25,921 verts)
+            // geometric wave grid uploaded ONCE to static GPU arena and translated in exact integer 1m steps.
+            const auto weatherWaterSnap = firedodo_weather::readGlobalWeatherSnapshot();
+            const bool wantDenseWaves =
+                (weatherWaterSnap.active || weatherWaterSnap.enhancedEepActive) &&
+                (weatherWaterSnap.waterWaveStrength > 1e-3f) &&
+                (weatherWaterSnap.waterGeoWaveScale > 1e-3f);
+            auto& stWaterDense = nativeCutoverState();
+            if (wantDenseWaves)
+            {
+                constexpr U32 kDenseGrid = 161u; // 161x161 = 25,921 vertices, exact 1.0m spacing
+                constexpr float kDenseHalfExtentM = 80.0f;
+                const U32 kDenseVertCount = kDenseGrid * kDenseGrid;
+                const U32 kDenseIdxCount = (kDenseGrid - 1u) * (kDenseGrid - 1u) * 6u;
+                const float denseSnapX = std::floor(camOriginArr[0]);
+                const float denseSnapY = std::floor(camOriginArr[1]);
+
+                static thread_local std::uint64_t sDenseArenaGen = 0u;
+                static thread_local S32 sDenseArenaBaseVert = 0;
+                static thread_local U32 sDenseArenaFirstIdx = 0u;
+                static thread_local U32 sDenseArenaIdxCount = 0u;
+
+                bool denseInArena = (sDenseArenaGen == sStaticArenaGeneration && sDenseArenaIdxCount == kDenseIdxCount);
+                if (!denseInArena)
+                {
+                    std::vector<D3D12NativeSceneVertex> denseVerts;
+                    std::vector<U32> denseIndices;
+                    denseVerts.reserve(kDenseVertCount);
+                    denseIndices.reserve(kDenseIdxCount);
+                    for (U32 wy = 0u; wy < kDenseGrid; ++wy)
+                    {
+                        const float ly = -kDenseHalfExtentM + static_cast<float>(wy);
+                        for (U32 wx = 0u; wx < kDenseGrid; ++wx)
+                        {
+                            const float lx = -kDenseHalfExtentM + static_cast<float>(wx);
+                            D3D12NativeSceneVertex dv{};
+                            dv.position[0] = lx;
+                            dv.position[1] = ly;
+                            dv.position[2] = 0.0f;
+                            dv.normal[0] = 0.0f;
+                            dv.normal[1] = 0.0f;
+                            dv.normal[2] = 1.0f;
+                            dv.uv[0] = lx * 0.0625f;
+                            dv.uv[1] = ly * 0.0625f;
+                            dv.color[0] = 20u; dv.color[1] = 87u; dv.color[2] = 133u; dv.color[3] = 215u;
+                            denseVerts.push_back(dv);
+                        }
+                    }
+                    for (U32 wy = 0u; wy + 1u < kDenseGrid; ++wy)
+                    {
+                        for (U32 wx = 0u; wx + 1u < kDenseGrid; ++wx)
+                        {
+                            const U32 i00 = wy * kDenseGrid + wx;
+                            const U32 i10 = i00 + 1u;
+                            const U32 i01 = (wy + 1u) * kDenseGrid + wx;
+                            const U32 i11 = i01 + 1u;
+                            denseIndices.push_back(i00); denseIndices.push_back(i10); denseIndices.push_back(i11);
+                            denseIndices.push_back(i00); denseIndices.push_back(i11); denseIndices.push_back(i01);
+                        }
+                    }
+                    if (allocStaticArenaRawSpan(
+                            denseVerts.data(), kDenseVertCount,
+                            denseIndices.data(), kDenseIdxCount,
+                            sDenseArenaBaseVert, sDenseArenaFirstIdx))
+                    {
+                        sDenseArenaGen = sStaticArenaGeneration;
+                        sDenseArenaIdxCount = kDenseIdxCount;
+                        denseInArena = true;
+                    }
+                }
+
+                if (denseInArena && mergedDraws.size() < kMaxDirectNativeSceneDraws)
+                {
+                    D3D12NativeMeshDrawItem denseDraw{};
+                    denseDraw.drawId = 0u;
+                    denseDraw.firstIndex = sDenseArenaFirstIdx;
+                    denseDraw.indexCount = sDenseArenaIdxCount;
+                    denseDraw.baseVertex = sDenseArenaBaseVert;
+                    denseDraw.textureSlot = waterNormalTexSlot;
+                    denseDraw.normalTextureSlot = firedodoIsWorldTexSrvSlot(waterNormalTexSlot) ? waterNormalTexSlot : 0u;
+                    denseDraw.materialFlags = firedodoIsWorldTexSrvSlot(waterNormalTexSlot) ? 1u : 0u;
+                    denseDraw.pipelineKind = 3u;
+                    denseDraw.isWater = true;
+                    denseDraw.useStaticArena = true;
+                    denseDraw.hasLocalCenter = true;
+                    denseDraw.localCenter = {0.0f, 0.0f, 0.0f};
+                    denseDraw.worldHalfExtents = {kDenseHalfExtentM, kDenseHalfExtentM, 1.0f};
+                    denseDraw.worldMatrixCamRel = {
+                        1.0f, 0.0f, 0.0f, denseSnapX - camOriginArr[0],
+                        0.0f, 1.0f, 0.0f, denseSnapY - camOriginArr[1],
+                        0.0f, 0.0f, 1.0f, waterHeight - camOriginArr[2],
+                        0.0f, 0.0f, 0.0f, 1.0f};
+                    denseDraw.baseColor = waterFogColor;
+                    // materialParams[0] = 1.0f tags this draw as the dense geometric wave grid in VS & PS!
+                    denseDraw.materialParams = {1.0f, 0.02f, waterFogDensity, waterHeight};
+                    pushMergedDraw(denseDraw, 0u);
+                    ++waterDrawsEmitted;
+
+                    stWaterDense.denseWaterAnchorXY = {denseSnapX, denseSnapY};
+                    stWaterDense.denseWaterHalfExtentM = kDenseHalfExtentM;
+                    stWaterDense.denseWaterGridActive = true;
+                }
+                else
+                {
+                    stWaterDense.denseWaterGridActive = false;
+                    stWaterDense.denseWaterHalfExtentM = 0.0f;
+                }
+            }
+            else
+            {
+                stWaterDense.denseWaterGridActive = false;
+                stWaterDense.denseWaterHalfExtentM = 0.0f;
+            }
         }
     }
 
@@ -714,6 +881,28 @@ namespace firedodo_d3d12_scene
         const float clampedLightNormY = std::max(1e-4f, env.getClampedLightNorm().mV[1]);
         frameEepSkyParams.waterFogKS = 1.0f / std::max(clampedLightNormY, 0.3f);
 
+        // Phase 1 Local Weather Director update (strictly zero-cost no-op when Use Shared Environment is active).
+        static thread_local double sLastWeatherUpdateElapsed = -1.0;
+        const double nowWeatherElapsed = static_cast<double>(LLFrameTimer::getElapsedSeconds());
+        const float weatherDtSec = (sLastWeatherUpdateElapsed >= 0.0)
+            ? std::clamp(static_cast<float>(nowWeatherElapsed - sLastWeatherUpdateElapsed), 0.0f, 0.25f)
+            : 0.0f;
+        sLastWeatherUpdateElapsed = nowWeatherElapsed;
+        float regionWindX = 1.0f;
+        float regionWindY = 0.25f;
+        if (LLViewerRegion* windRegionp = gAgent.getRegion())
+        {
+            const LLVector3 avgWind = windRegionp->mWind.getAverage();
+            if (avgWind.isFinite())
+            {
+                regionWindX = avgWind.mV[0];
+                regionWindY = avgWind.mV[1];
+            }
+        }
+        const firedodo_weather::FiredodoWeatherFrameSnapshot weatherSnap =
+            firedodo_weather::updateWeatherDirectorFromViewerSettings(
+                weatherDtSec, regionWindX, regionWindY, waterHeight);
+
         if (psky)
         {
             static LLCachedControl<bool> shouldAutoAdjust(gSavedSettings, "RenderSkyAutoAdjustLegacy", false);
@@ -789,9 +978,43 @@ namespace firedodo_d3d12_scene
             const float densityMult = std::clamp(sanitizeNonNeg(psky->getDensityMultiplier(), 0.00018f), 1e-7f, 2.0f);
             const float distanceMult = std::clamp(sanitizeNonNeg(psky->getDistanceMultiplier(), 0.8f), 1e-4f, 1000.0f);
             const float maxY = std::clamp(sanitizeNonNeg(psky->getMaxY(), 1605.0f), 0.0f, 10000.0f);
-            const float cloudShadow = std::clamp(sanitizeNonNeg(psky->getCloudShadow(), 0.0f), 0.0f, 1.0f);
-            const float cloudLayerWeight = (cloudPosDens1.mV[2] > 0.001f)
-                ? std::clamp(cloudPosDens1.mV[2], 0.25f, 1.0f)
+            float cloudShadow = std::clamp(sanitizeNonNeg(psky->getCloudShadow(), 0.0f), 0.0f, 1.0f);
+            float cldScale = std::clamp(sanitizeNonNeg(psky->getCloudScale(), 0.42f), 0.001f, 8.0f);
+            float cldDens1 = std::clamp(sanitizeNonNeg(cloudPosDens1.mV[2], 1.0f), 0.0f, 4.0f);
+            float cldRawR = std::clamp(sanitizeNonNeg(rawCloudCol.mV[0], 0.41f), 0.0f, 1.0f);
+            float cldRawG = std::clamp(sanitizeNonNeg(rawCloudCol.mV[1], 0.41f), 0.0f, 1.0f);
+            float cldRawB = std::clamp(sanitizeNonNeg(rawCloudCol.mV[2], 0.41f), 0.0f, 1.0f);
+
+            if (weatherSnap.active)
+            {
+                firedodo_weather::EepLightingBlendValues weatherBlend{};
+                weatherBlend.sunRgb = {sunR, sunG, sunB};
+                weatherBlend.moonRgb = {moonR, moonG, moonB};
+                weatherBlend.ambientRgb = {ambR, ambG, ambB};
+                weatherBlend.cloudRawRgb = {cldRawR, cldRawG, cldRawB};
+                weatherBlend.cloudShadow = cloudShadow;
+                weatherBlend.cloudScale = cldScale;
+                weatherBlend.cloudDensity1 = cldDens1;
+                firedodo_weather::applyWeatherToEepLighting(weatherSnap, weatherBlend);
+                sunR = weatherBlend.sunRgb[0];
+                sunG = weatherBlend.sunRgb[1];
+                sunB = weatherBlend.sunRgb[2];
+                moonR = weatherBlend.moonRgb[0];
+                moonG = weatherBlend.moonRgb[1];
+                moonB = weatherBlend.moonRgb[2];
+                ambR = weatherBlend.ambientRgb[0];
+                ambG = weatherBlend.ambientRgb[1];
+                ambB = weatherBlend.ambientRgb[2];
+                cldRawR = weatherBlend.cloudRawRgb[0];
+                cldRawG = weatherBlend.cloudRawRgb[1];
+                cldRawB = weatherBlend.cloudRawRgb[2];
+                cloudShadow = weatherBlend.cloudShadow;
+                cldScale = weatherBlend.cloudScale;
+                cldDens1 = weatherBlend.cloudDensity1;
+            }
+
+            const float cloudLayerWeight = (cldDens1 > 0.001f)
+                ? std::clamp(cldDens1, 0.25f, 1.0f)
                 : 1.0f;
             const float cloudCoverage = std::clamp(cloudShadow * cloudLayerWeight, 0.0f, 1.0f);
             const float moonBrightness = std::clamp(sanitizeNonNeg(psky->getMoonBrightness(), 0.5f), 0.0f, 2.0f);
@@ -938,9 +1161,6 @@ namespace firedodo_d3d12_scene
             const float surfAmbG = std::clamp(std::pow(std::max(1e-4f, tmpAmbG), 0.90f) * 0.57f * 1.5f, 0.02f, 1.50f);
             const float surfAmbB = std::clamp(std::pow(std::max(1e-4f, tmpAmbB), 0.90f) * 0.57f * 1.5f, 0.02f, 1.50f);
 
-            const float cldRawR = std::clamp(sanitizeNonNeg(rawCloudCol.mV[0], 0.41f), 0.0f, 1.0f);
-            const float cldRawG = std::clamp(sanitizeNonNeg(rawCloudCol.mV[1], 0.41f), 0.0f, 1.0f);
-            const float cldRawB = std::clamp(sanitizeNonNeg(rawCloudCol.mV[2], 0.41f), 0.0f, 1.0f);
             const float cldIllumR = (isSunUp ? (directR + ambR) : (directR + ambR * 0.65f)) * 2.0f;
             const float cldIllumG = (isSunUp ? (directG + ambG) : (directG + ambG * 0.65f)) * 2.0f;
             const float cldIllumB = (isSunUp ? (directB + ambB) : (directB + ambB * 0.65f)) * 2.0f;
@@ -1162,8 +1382,6 @@ namespace firedodo_d3d12_scene
             const float envScrollY = std::isfinite(envScrollDelta.mV[1]) ? std::fmod(envScrollDelta.mV[1], 100.0f) : 0.0f;
             sCachedCloudScrollXY = {envScrollX, envScrollY};
 
-            const float cldScale = std::clamp(sanitizeNonNeg(psky->getCloudScale(), 0.42f), 0.001f, 8.0f);
-            const float cldDens1 = std::clamp(sanitizeNonNeg(cloudPosDens1.mV[2], 1.0f), 0.0f, 4.0f);
             const float cldDens2 = std::clamp(sanitizeNonNeg(cloudPosDens2.mV[2], 0.125f), 0.0f, 4.0f);
             const float cldVar = std::clamp(sanitizeNonNeg(psky->getCloudVariance(), 0.0f), 0.0f, 2.0f);
             sCachedCloudScaleCovDensVar = {cldScale, cloudShadow, cldDens1, cldVar};
@@ -1323,19 +1541,60 @@ namespace firedodo_d3d12_scene
             const float dist = std::sqrt(distSq);
             if (dist - radius > maxLightReach) return;
 
-            // Wildfire R154b: Keep nearby 360-degree lights (18m or radius+2m) and add 2m frustum margin
-            // so turning the camera never pops a light shining onto visible walls/avatars in front of the viewer.
-            if (dist > std::max(radius + 2.0f, 18.0f))
+            // Wildfire R154b + R159: Keep nearby 360-degree lights (32m or radius+4m) and for spotlights /
+            // projectors test BOTH emitter origin AND beam midpoint against frustum planes so ceiling-mounted
+            // stage projectors shining into view are never culled when rotating or pitching the camera.
+            float effPriorityDist = dist;
+            float bmX = cx;
+            float bmY = cy;
+            float bmZ = cz;
+            bool hasBeamMid = false;
+            if (isSpot)
             {
-                for (const auto& pl : lightFrustumPlanes)
+                const LLQuaternion spotQ = hasLiveDr ? vov->getRenderRotation() : vov->getRotationRegion();
+                LLVector3 spotD = LLVector3(0.0f, 0.0f, -1.0f) * spotQ;
+                if (spotD.normalize() > 1e-4f)
                 {
-                    if (pl[0] * cx + pl[1] * cy + pl[2] * cz + pl[3] < -(radius + 2.0f))
+                    const float midOff = radius * 0.55f;
+                    bmX = cx + spotD.mV[0] * midOff;
+                    bmY = cy + spotD.mV[1] * midOff;
+                    bmZ = cz + spotD.mV[2] * midOff;
+                    const float bmDist = std::sqrt(bmX * bmX + bmY * bmY + bmZ * bmZ);
+                    if (std::isfinite(bmDist))
                     {
-                        return;
+                        effPriorityDist = std::min(dist, bmDist);
+                        hasBeamMid = true;
                     }
                 }
             }
-            const float priority = (maxLin * radius) / std::max(dist, 1.0f);
+            if (effPriorityDist > std::max(radius + 4.0f, 32.0f))
+            {
+                bool emitterCulled = false;
+                for (const auto& pl : lightFrustumPlanes)
+                {
+                    if (pl[0] * cx + pl[1] * cy + pl[2] * cz + pl[3] < -(radius + 4.0f))
+                    {
+                        emitterCulled = true;
+                        break;
+                    }
+                }
+                if (emitterCulled)
+                {
+                    if (!hasBeamMid)
+                    {
+                        return;
+                    }
+                    for (const auto& pl : lightFrustumPlanes)
+                    {
+                        if (pl[0] * bmX + pl[1] * bmY + pl[2] * bmZ + pl[3] < -(radius * 0.65f + 4.0f))
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+            const float spotBoost = isSpot ? 1.45f : 1.0f;
+            const float priority = (maxLin * radius * spotBoost) / std::max(effPriorityDist, 1.0f);
             U64 uuidLo = 0u, uuidHi = 0u;
             std::memcpy(&uuidLo, vov->getID().mData, sizeof(uuidLo));
             std::memcpy(&uuidHi, vov->getID().mData + sizeof(uuidLo), sizeof(uuidHi));
@@ -1537,17 +1796,20 @@ namespace firedodo_d3d12_scene
             gl.projParams[0] = 0.0f;
             gl.projParams[1] = 0.0f;
             gl.projParams[2] = 0.0f;
-            // Wildfire R154c: Pack 8-bit emitter clearance (cm) into projParams[3] bits [8..15] so DXR local
-            // shadow rays stop cleanly outside enclosing bulb prims / projector -Z front faces without
-            // erasing crisp shadows of surrounding streetlamp cages, arms, or finials.
+            // Wildfire R154c + R159f: Pack 8-bit emitter clearance (cm) into projParams[3] bits [8..15] so DXR
+            // local shadow rays stop cleanly outside enclosing bulb prims, slender tall bollards/sconces, and
+            // projector -Z front faces without erasing crisp shadows of surrounding furniture or architecture.
             const LLVector3 rawLightScale = vov->getScale();
             const float lsx = std::max(0.02f, std::isfinite(rawLightScale.mV[0]) ? rawLightScale.mV[0] : 0.25f);
             const float lsy = std::max(0.02f, std::isfinite(rawLightScale.mV[1]) ? rawLightScale.mV[1] : 0.25f);
             const float lsz = std::max(0.02f, std::isfinite(rawLightScale.mV[2]) ? rawLightScale.mV[2] : 0.25f);
+            const float minLightScale = std::min({lsx, lsy, lsz});
             const float maxLightScale = std::max({lsx, lsy, lsz});
             const float pointClearM = (maxLightScale <= 0.70f)
                 ? std::clamp(0.5f * std::sqrt(lsx * lsx + lsy * lsy + lsz * lsz) + 0.03f, 0.08f, 0.45f)
-                : std::clamp(std::min({lsx, lsy, lsz}) * 0.35f + 0.04f, 0.08f, 0.18f);
+                : ((minLightScale <= 0.45f && maxLightScale <= 1.60f)
+                    ? std::clamp(0.5f * maxLightScale + 0.04f, 0.12f, 0.55f)
+                    : std::clamp(minLightScale * 0.35f + 0.04f, 0.08f, 0.22f));
             const U32 pointClearCm = std::clamp(static_cast<U32>(std::lround(pointClearM * 100.0f)), 8u, 200u);
             gl.projParams[3] = static_cast<float>(pointClearCm << 8u);
 
@@ -1620,10 +1882,24 @@ namespace firedodo_d3d12_scene
                         gl.projParams[1] = projAmb;
                         gl.projParams[2] = focus;
 
-                        // Match LLPipeline::setupSpotLight virtual apex: near plane past -Z face of prim, apex behind by (sy*0.5)/tan(fov*0.5)
+                        // Wildfire R154c + R159: Compute projector housing clearance past -Z emission face &
+                        // enclosing moving-head spotlight fixtures (especially tiny nested child-prim emitters
+                        // inside club stage cans/lenses) so neither DXR shadow rays nor Tier 1 projector shadow
+                        // maps self-shadow the projector's own housing.
+                        const bool isNestedChildEmitter = !vov->isRoot() && (std::max({sx, sy, sz}) < 0.30f);
+                        const float minHousingClear = isNestedChildEmitter ? 0.48f : 0.32f;
+                        const float projClearM = std::clamp(
+                            std::max({sz * 0.5f + 0.22f, std::max(sx, sy) * 0.5f + 0.16f, minHousingClear}),
+                            0.32f, 2.25f);
+                        const U32 projClearCm = std::clamp(static_cast<U32>(std::lround(projClearM * 100.0f)), 32u, 225u);
+
+                        // Match LLPipeline::setupSpotLight virtual apex for UV projection (r0, r1, r3), while
+                        // pushing shadowNearClip (r2) cleanly past the spotlight housing so the fixture bezel /
+                        // lens cannot fill the Tier 1 projector shadow map and extinguish the beam.
                         const float apexDist = (sy * 0.5f) / tanHalfY;
-                        const float nearClip = std::max(0.02f, apexDist + 0.015f);
-                        const float farClip = std::max(nearClip + 0.25f, lc.radius + apexDist - sz * 0.5f);
+                        const float frontClearPastFace = std::max(0.05f, projClearM - sz * 0.5f);
+                        const float nearClip = std::max(0.05f, apexDist + frontClearPastFace);
+                        const float farClip = std::max(nearClip + 0.50f, lc.radius + apexDist - sz * 0.5f);
                         const float apexBack = apexDist - sz * 0.5f;
                         const float ox = lc.cx - spotDir.mV[0] * apexBack;
                         const float oy = lc.cy - spotDir.mV[1] * apexBack;
@@ -1651,12 +1927,9 @@ namespace firedodo_d3d12_scene
                         gl.worldCamRelToProjUvClip[8]  = r2x; gl.worldCamRelToProjUvClip[9]  = r2y; gl.worldCamRelToProjUvClip[10] = r2z; gl.worldCamRelToProjUvClip[11] = -kZ * (oDotDir + nearClip);
                         gl.worldCamRelToProjUvClip[12] = r3x; gl.worldCamRelToProjUvClip[13] = r3y; gl.worldCamRelToProjUvClip[14] = r3z; gl.worldCamRelToProjUvClip[15] = -oDotDir;
 
-                        // Wildfire R154c: Pack projector front-face clearance (past -Z emission face + housing half-width)
-                        // into projCode bits [8..15] so non-fullbright stage spotlight cans never shadow their own beam.
-                        const float projClearM = std::clamp(
-                            std::max(sz * 0.5f + 0.05f, std::min(sx, sy) * 0.5f + 0.04f), 0.08f, 2.00f);
-                        const U32 projClearCm = std::clamp(static_cast<U32>(std::lround(projClearM * 100.0f)), 8u, 200u);
-                        U32 projCode = ((cookieSlot != 0u) ? 1u : 0u) | (projClearCm << 8u);
+                        // Wildfire R159: Always set projector bit 0 for valid SL spotlights so the rectangular
+                        // projector frustum evaluates cleanly (using smooth cone fallback while cookieSlot == 0).
+                        U32 projCode = 1u | (projClearCm << 8u);
                         if (wantProjectorShadows && frameProjShadowCount < kDirectNativeProjectorShadowSlotCount)
                         {
                             const U32 slotIdx = frameProjShadowCount++;
@@ -1680,19 +1953,44 @@ namespace firedodo_d3d12_scene
             sBuiltPriorityLights.push_back(gl);
         }
 
-        // Wildfire R154b: Persistent per-light slot assignment (keyed by LLUUID hash) so active club
-        // lights NEVER shuffle indices when the camera rotates or avatar moves, preventing ReSTIR DI
-        // temporal reservoirs from cross-referencing a different lamp (shadow jump + overexposure flash).
+        // Wildfire R154b + R159: Persistent per-light slot assignment (keyed by LLUUID hash) AND
+        // per-slot world transform/orientation state hashing so active club lights NEVER shuffle indices
+        // when the camera rotates, while moving/rotating projectors (llTargetOmega / scripted heads)
+        // immediately signal slotChangedMask so ReSTIR DI refreshes beam shadows with zero lag.
         static thread_local std::array<U64, kFiredodoMaxPunctualLights> sPrevLightSlotKeys{};
+        static thread_local std::array<U64, kFiredodoMaxPunctualLights> sPrevLightSlotStateHashes{};
         std::array<U32, 4> slotChangedMask{0u, 0u, 0u, 0u};
         if (regionChangedOrUnloaded)
         {
             sPrevLightSlotKeys.fill(0u);
+            sPrevLightSlotStateHashes.fill(0u);
             slotChangedMask = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
         }
         std::array<U64, kFiredodoMaxPunctualLights> newSlotKeys{};
+        std::array<U64, kFiredodoMaxPunctualLights> newSlotStateHashes{};
         std::array<FiredodoGpuPunctualLight, kFiredodoMaxPunctualLights> slottedLights{};
         std::array<bool, kFiredodoMaxPunctualLights> candPlaced{};
+        const auto computeLightStateHash = [&](const FiredodoGpuPunctualLight& gl) noexcept -> U64 {
+            auto mix64 = [](U64 h, U64 v) noexcept -> U64 {
+                h ^= v + 0x9E3779B97F4A7C15ull + (h << 6u) + (h >> 2u);
+                return h;
+            };
+            auto qVal = [](double v, double scale) noexcept -> U64 {
+                return std::isfinite(v) ? static_cast<U64>(static_cast<S64>(std::llround(v * scale))) : 0ull;
+            };
+            U64 h = 0xCBF29CE484222325ull;
+            h = mix64(h, qVal(static_cast<double>(gl.posCamRelAndRadius[0]) + camOriginArr[0], 20.0));
+            h = mix64(h, qVal(static_cast<double>(gl.posCamRelAndRadius[1]) + camOriginArr[1], 20.0));
+            h = mix64(h, qVal(static_cast<double>(gl.posCamRelAndRadius[2]) + camOriginArr[2], 20.0));
+            h = mix64(h, qVal(static_cast<double>(gl.posCamRelAndRadius[3]), 10.0));
+            h = mix64(h, qVal(static_cast<double>(gl.spotDirAndCosCutoff[0]), 200.0));
+            h = mix64(h, qVal(static_cast<double>(gl.spotDirAndCosCutoff[1]), 200.0));
+            h = mix64(h, qVal(static_cast<double>(gl.spotDirAndCosCutoff[2]), 200.0));
+            h = mix64(h, qVal(static_cast<double>(gl.spotDirAndCosCutoff[3]), 200.0));
+            h = mix64(h, qVal(static_cast<double>(gl.projParams[0]), 1.0));
+            h = mix64(h, qVal(static_cast<double>(gl.projParams[3]), 1.0));
+            return (h != 0u) ? h : 1ull;
+        };
         const std::size_t nBuilt = std::min<std::size_t>(sBuiltPriorityLights.size(), kFiredodoMaxPunctualLights);
         for (std::size_t ci = 0u; ci < nBuilt; ++ci)
         {
@@ -1703,6 +2001,7 @@ namespace firedodo_d3d12_scene
                 {
                     newSlotKeys[s] = key;
                     slottedLights[s] = sBuiltPriorityLights[ci];
+                    newSlotStateHashes[s] = computeLightStateHash(slottedLights[s]);
                     candPlaced[ci] = true;
                     break;
                 }
@@ -1718,6 +2017,7 @@ namespace firedodo_d3d12_scene
                 {
                     newSlotKeys[s] = key;
                     slottedLights[s] = sBuiltPriorityLights[ci];
+                    newSlotStateHashes[s] = computeLightStateHash(slottedLights[s]);
                     candPlaced[ci] = true;
                     break;
                 }
@@ -1726,7 +2026,8 @@ namespace firedodo_d3d12_scene
         std::size_t maxUsedPlus1 = 0u;
         for (std::size_t s = 0u; s < kFiredodoMaxPunctualLights; ++s)
         {
-            if (newSlotKeys[s] != sPrevLightSlotKeys[s])
+            if (newSlotKeys[s] != sPrevLightSlotKeys[s] ||
+                newSlotStateHashes[s] != sPrevLightSlotStateHashes[s])
             {
                 slotChangedMask[s >> 5u] |= (1u << (s & 31u));
             }
@@ -1736,6 +2037,7 @@ namespace firedodo_d3d12_scene
             }
         }
         sPrevLightSlotKeys = newSlotKeys;
+        sPrevLightSlotStateHashes = newSlotStateHashes;
         sFramePunctualLights.assign(slottedLights.begin(), slottedLights.begin() + maxUsedPlus1);
         out.punctualLightSlotChangedMask = slotChangedMask;
 

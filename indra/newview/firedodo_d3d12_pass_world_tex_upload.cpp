@@ -6,6 +6,7 @@
 #include "llviewerprecompiledheaders.h"
 #include "firedodo_d3d12_core_present_recorder_internal.h"
 #include "firedodo_d3d12_bcn_disk_cache_internal.h"
+#include "firedodo_weather_director.h"
 
 namespace firedodo_d3d12_cutover
 {
@@ -4685,8 +4686,17 @@ namespace firedodo_d3d12_cutover
         }
         {
             auto& ngVfCheck = nextGenState();
+            const auto weatherFogSnap = firedodo_weather::readGlobalWeatherSnapshot();
+            const bool volFogAnyActiveForForward =
+                (pktSettings.renderVolumetricFog && pktSettings.renderVolumetricFogDensity > 1e-3f) ||
+                weatherFogSnap.hasAnyVolFogFeature();
+            // Unified CSVolumetricFogComposite fogs opaque, PBR alpha, shoreline, and water-plane rays in one pass
+            // so semi-transparent PBR alpha overlays over opaque PBR geometry never punch unfogged through fog
+            // and water never gets double-fogged. Keep kWaveDFlagVolFogFroxelActive only if composite PSO is absent.
+            const bool useForwardWaterFroxelFallback = (ngVfCheck.volFogCompositePso == nullptr);
             if (hdrWorldColor && !zeroGlStartupOrDisconnected && !frameCubeSnapshotFlag &&
-                pktSettings.renderVolumetricFog && pktSettings.renderVolumetricFogDensity > 1e-3f &&
+                volFogAnyActiveForForward &&
+                useForwardWaterFroxelFallback &&
                 ngVfCheck.volFogFroxelIntegratedD3D12 != nullptr &&
                 ngVfCheck.volFogFroxelIntegratedValid &&
                 !worldTeleportedThisFrame)
@@ -4764,10 +4774,19 @@ namespace firedodo_d3d12_cutover
         {
             waveBFlags |= kWaveCFlagRtxReplaceShadowsActive;
         }
-        const float clampedCloudShadowStrength = std::clamp(pktSettings.renderCloudShadowStrength, 0.0f, 1.0f);
+        const auto weatherCbSnap = firedodo_weather::readGlobalWeatherSnapshot();
+        float effectiveCloudShadowStrength = std::clamp(pktSettings.renderCloudShadowStrength, 0.0f, 1.0f);
+        const bool weatherWantsCloudShadows =
+            (weatherCbSnap.active && weatherCbSnap.cloudBlendWeight > 0.05f && weatherCbSnap.cloudCoverage > 0.15f) ||
+            (weatherCbSnap.enhancedEepActive && weatherCbSnap.enhancedEepStrength > 1e-3f);
+        if (weatherWantsCloudShadows && effectiveCloudShadowStrength < 0.45f)
+        {
+            effectiveCloudShadowStrength = 0.65f;
+        }
+        const float clampedCloudShadowStrength = effectiveCloudShadowStrength;
         const float clampedSssSkinIntensity = std::clamp(pktSettings.renderSssSkinIntensity, 0.0f, 3.0f);
         const float clampedSssFoliageIntensity = std::clamp(pktSettings.renderSssFoliageIntensity, 0.0f, 3.0f);
-        if (pktSettings.renderCloudShadows && clampedCloudShadowStrength > 1e-3f)
+        if ((pktSettings.renderCloudShadows || weatherWantsCloudShadows) && clampedCloudShadowStrength > 1e-3f)
         {
             waveBFlags |= kWaveCFlagCloudShadowsActive;
         }
@@ -4778,6 +4797,39 @@ namespace firedodo_d3d12_cutover
         if (pktSettings.renderLitParticles)
         {
             waveBFlags |= kWaveCFlagLitParticlesActive;
+        }
+        if (weatherCbSnap.hasSurfaceWeather())
+        {
+            waveBFlags |= kWaveDFlagWeatherSurfaceActive;
+        }
+        const auto& ngWeatherFlags = nextGenState();
+        const bool cloudMapReadyForCb =
+            weatherCbSnap.hasCloudMap() && ngWeatherFlags.weatherCloudMapValid &&
+            (ngWeatherFlags.weatherCloudMapD3D12 != nullptr);
+        if (cloudMapReadyForCb)
+        {
+            waveBFlags |= kWaveDFlagWeatherCloudMapActive;
+        }
+        const bool volCloudsActiveForCb =
+            weatherCbSnap.hasVolumetricClouds() &&
+            !zeroGlStartupOrDisconnected &&
+            !frameCubeSnapshotFlag;
+        if (volCloudsActiveForCb)
+        {
+            waveBFlags |= kWaveDFlagWeatherVolCloudsActive;
+        }
+        const float waterGeoWaveAmpCb =
+            (weatherCbSnap.active || weatherCbSnap.enhancedEepActive)
+                ? std::clamp(weatherCbSnap.waterGeoWaveScale, 0.0f, 1.5f)
+                : 0.0f;
+        const bool denseWaterActiveForCb =
+            st.denseWaterGridActive &&
+            (st.denseWaterHalfExtentM > 4.0f) &&
+            (waterGeoWaveAmpCb > 1e-3f) &&
+            ((weatherCbSnap.active || weatherCbSnap.enhancedEepActive) && weatherCbSnap.waterWaveStrength > 1e-3f);
+        if (denseWaterActiveForCb)
+        {
+            waveBFlags |= kWaveDFlagWaterDenseWavesActive;
         }
         sFas18Telemetry.eepUnderwaterActiveLastFrame.store(camUnderwaterActive ? 1u : 0u, std::memory_order_relaxed);
         sFas18Telemetry.eepCustomSunTexActiveLastFrame.store(customSunTexActive ? 1u : 0u, std::memory_order_relaxed);
@@ -4946,6 +4998,106 @@ namespace firedodo_d3d12_cutover
                 customSunTexActive ? 1u : 0u,
                 0u,
                 regionWaterFlagBits};
+        }
+
+        // Weather Phase 1b / 2 / 9C Step 1: pack wave strength, cloud shadow override, rain ripples, and wind.
+        {
+            const float waterWaveStr =
+                (weatherCbSnap.active || weatherCbSnap.enhancedEepActive)
+                    ? std::clamp(weatherCbSnap.waterWaveStrength, 0.0f, 1.5f)
+                    : 0.0f;
+            const float cloudShadowOv = weatherCbSnap.active
+                ? std::clamp(weatherCbSnap.cloudCoverage * weatherCbSnap.cloudBlendWeight, 0.0f, 1.0f)
+                : 0.0f;
+            const float rainRipples = weatherCbSnap.active
+                ? std::clamp(weatherCbSnap.rainIntensity, 0.0f, 1.0f)
+                : 0.0f;
+            const float weatherFlagsF = static_cast<float>(
+                (weatherCbSnap.active ? 1u : 0u) |
+                (weatherCbSnap.enhancedEepActive ? 2u : 0u) |
+                (weatherCbSnap.coastalFrontActive ? 4u : 0u));
+            frameCb.weatherWaterAndWaveParams = {
+                waterWaveStr,
+                cloudShadowOv,
+                rainRipples,
+                weatherCbSnap.weatherTimeSec};
+            frameCb.weatherWindAndFrontParams = {
+                weatherCbSnap.windXY[0],
+                weatherCbSnap.windXY[1],
+                weatherCbSnap.enhancedEepActive ? std::clamp(weatherCbSnap.enhancedEepStrength, 0.0f, 1.5f) : 0.0f,
+                weatherFlagsF};
+
+            // Weather Phase 3: PBR surface wetness, snow cover, surface rain ripples, roof shelter bounds & coastal wake.
+            const auto& ngWeather = nextGenState();
+            const bool shelterActiveForSurface =
+                weatherCbSnap.active &&
+                weatherCbSnap.shelterOcclusionEnabled &&
+                ngWeather.weatherShelterValid &&
+                ngWeather.weatherShelterDepthD3D12 != nullptr;
+            const float surfFlagsF = static_cast<float>(
+                (shelterActiveForSurface ? 1u : 0u) |
+                (weatherCbSnap.coastalFrontActive ? 2u : 0u));
+            frameCb.weatherSurfaceParams = {
+                weatherCbSnap.active ? std::clamp(weatherCbSnap.wetness, 0.0f, 1.0f) : 0.0f,
+                weatherCbSnap.active ? std::clamp(weatherCbSnap.snowCover, 0.0f, 1.0f) : 0.0f,
+                rainRipples,
+                surfFlagsF};
+            frameCb.weatherShelterBounds = {
+                ngWeather.weatherShelterAnchorWorld[0],
+                ngWeather.weatherShelterAnchorWorld[1],
+                ngWeather.weatherShelterAnchorWorld[2] + 96.0f,
+                shelterActiveForSurface ? 128.0f : 0.0f};
+            const float frontHalfW = std::clamp(weatherCbSnap.coastalFrontHalfWidth, 4.0f, 1000.0f);
+            frameCb.weatherFrontGeo = {
+                weatherCbSnap.coastalFrontOriginXY[0],
+                weatherCbSnap.coastalFrontOriginXY[1],
+                weatherCbSnap.coastalFrontDirXY[0],
+                weatherCbSnap.coastalFrontDirXY[1]};
+            frameCb.weatherFrontTiming = {
+                weatherCbSnap.coastalFrontPosAlongDir,
+                frontHalfW,
+                std::max(frontHalfW * 2.4f, 90.0f),
+                0.0f};
+
+            // Weather Phase 4: 2D Cloud Map (SRV 8253u), Volumetric 3D Clouds, Storm Lightning
+            const float cloudMapWeight = weatherCbSnap.active
+                ? std::clamp(std::max(weatherCbSnap.cloudCoverage * weatherCbSnap.cloudBlendWeight, eepReady ? eep.cloudShadow : 0.0f), 0.0f, 1.0f)
+                : std::clamp(eepReady ? eep.cloudShadow : 0.0f, 0.0f, 1.0f);
+            frameCb.weatherCloudMapParams = {
+                ngWeather.weatherCloudMapOriginXY[0],
+                ngWeather.weatherCloudMapOriginXY[1],
+                cloudMapReadyForCb ? (1.0f / 2048.0f) : 0.0f,
+                cloudMapReadyForCb ? cloudMapWeight : 0.0f};
+            const float volCloudBlend = volCloudsActiveForCb
+                ? (weatherCbSnap.active
+                    ? std::clamp(weatherCbSnap.cloudBlendWeight * 0.95f + (weatherCbSnap.coastalFrontActive ? 0.85f : 0.0f), 0.25f, 1.0f)
+                    : std::clamp(weatherCbSnap.enhancedEepStrength * 0.85f, 0.0f, 1.0f))
+                : 0.0f;
+            frameCb.weatherVolCloudAndLightningParams = {
+                volCloudBlend,
+                weatherCbSnap.active ? std::clamp(weatherCbSnap.lightningFlashIntensity, 0.0f, 1.0f) : 0.0f,
+                weatherCbSnap.lightningDirXY[0],
+                weatherCbSnap.lightningDirXY[1]};
+
+            // Region Water 9C Step 2-3: Shared dense water grid anchor (main camera + probes/mirrors)
+            // + 256x256 terrain heightfield SRV (8255u) for shallow-water wave damping & shoreline foam.
+            frameCb.waterDenseGridParams = {
+                st.denseWaterAnchorXY[0],
+                st.denseWaterAnchorXY[1],
+                denseWaterActiveForCb ? st.denseWaterHalfExtentM : 0.0f,
+                denseWaterActiveForCb ? waterGeoWaveAmpCb : 0.0f};
+            const bool waterTerrainReady =
+                ngWeather.waterTerrainHeightValid && (ngWeather.waterTerrainHeightD3D12 != nullptr) &&
+                (st.waterTerrainRegionSizeM > 1.0f);
+            const float shoreFoamStr =
+                (weatherCbSnap.active || weatherCbSnap.enhancedEepActive)
+                    ? std::clamp(weatherCbSnap.waterShoreFoamStrength, 0.0f, 1.5f)
+                    : 0.0f;
+            frameCb.waterTerrainHeightParams = {
+                st.waterTerrainRegionOriginXY[0],
+                st.waterTerrainRegionOriginXY[1],
+                waterTerrainReady ? (1.0f / st.waterTerrainRegionSizeM) : 0.0f,
+                shoreFoamStr};
         }
 
         if (st.directPresentFrameCbvMapped[slot])
@@ -5245,6 +5397,10 @@ namespace firedodo_d3d12_cutover
                         ((activeProjectorShadowCount > 0u) ? (rawProjCode & 6u) : 0u);
                     if ((rawProjCode & 1u) != 0u)
                     {
+                        // Wildfire R159: Always preserve projector bit 0 for valid SL spotlights so the
+                        // rectangular projector frustum evaluates cleanly (using smooth cone fallback while
+                        // the 2D cookie texture streams in, then switching seamlessly to safeCookieSlot).
+                        finalProjCode |= 1u;
                         const float rawCookie = L.projParams[0];
                         const U32 cookieSlot = (std::isfinite(rawCookie) && rawCookie >= 0.0f)
                             ? static_cast<U32>(rawCookie + 0.5f)
@@ -5253,12 +5409,11 @@ namespace firedodo_d3d12_cutover
                             resolveAndTouchWaveBWorldTexSlotUnderLock(cookieSlot, 0u);
                         if (safeCookieSlot == 0u)
                         {
-                            L.projParams[0] = 2.0f;
+                            L.projParams[0] = 0.0f;
                         }
                         else
                         {
                             L.projParams[0] = static_cast<float>(safeCookieSlot);
-                            finalProjCode |= 1u;
                             // R89 (B9): Capture up to 4 distinct validated projector cookie SRV slots for VolFog.
                             if (safeCookieSlot > 2u && li < 64u && volFogCookieCount < 4u)
                             {

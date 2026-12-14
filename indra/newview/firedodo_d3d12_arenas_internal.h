@@ -123,6 +123,12 @@ namespace firedodo_d3d12_cutover
     void harvestCompletedGpuMipFeedbackLocked(
         FiredodoD3D12NativeCutoverState& st) noexcept;
 
+    struct StaticArenaOverwriteInterval
+    {
+        U32 begin = 0u;
+        U32 end = 0u;
+    };
+
     struct StaticArenaCopySpanState
     {
         U64 generation = 0u;
@@ -130,6 +136,16 @@ namespace firedodo_d3d12_cutover
         std::vector<FiredodoRiggedBindCopySpan> stagedIdxSpans;
         std::vector<FiredodoRiggedBindCopySpan> coalescedVertSpans;
         std::vector<FiredodoRiggedBindCopySpan> coalescedIdxSpans;
+        // Wildfire R159b: Exact sorted GPU vertex/index overwrite intervals published on commitAfterExecute
+        // so off-frustum DXR caches immediately prune recycled static-arena spans (zero allocation on commit).
+        std::vector<StaticArenaOverwriteInterval> preparedVertOverwrites;
+        std::vector<StaticArenaOverwriteInterval> preparedIdxOverwrites;
+        std::vector<StaticArenaOverwriteInterval> lastCommittedVertOverwrites;
+        std::vector<StaticArenaOverwriteInterval> lastCommittedIdxOverwrites;
+        U64 lastCommittedWriteSerial = 0u;
+        U64 lastCommittedArenaGen = 0u;
+        bool preparedOverwriteTrackOk = true;
+        bool lastCommittedResetAll = false;
     };
 
     StaticArenaCopySpanState& staticArenaCopySpanState() noexcept;

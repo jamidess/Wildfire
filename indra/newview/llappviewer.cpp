@@ -372,6 +372,7 @@ namespace
 #include "llviewercamera.h"
 #include "lldrawpoolbump.h"
 #include "llvieweraudio.h"
+#include "firedodo_weather_audio.h"
 #include "llimview.h"
 #include "llviewerthrottle.h"
 #include "firedodo_network_arrival_policy_internal.h"
@@ -2519,7 +2520,8 @@ bool LLAppViewer::cleanup()
         // delete sai;
         // gAudiop->setStreamingAudioImpl(NULL);
 
-        // shut down the audio subsystem
+        // shut down the audio subsystem (release weather OpenAL buffers before OpenAL teardown!)
+        firedodo_weather::WeatherAudioEngine::instance().shutdown();
         gAudiop->shutdown();
 
         delete gAudiop;

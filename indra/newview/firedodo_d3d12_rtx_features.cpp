@@ -28,6 +28,7 @@ void releaseWorkerReflexFrameToken() noexcept;
 #include "firedodo_native_rtx_budget_probe.h"
 
 #include <algorithm>
+#include <d3d12sdklayers.h>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -270,6 +271,21 @@ bool resolveDesiredHdr10State(const WindowHdr10ProbeResult& probe, Hdr10EnvMode 
         }
         if (hdrMode == 2u)
         {
+            // Wildfire R159d: Never output un-decoded ST.2084 PQ onto an SDR Windows desktop
+            // (monitorIsHdr10 == false), which washes out the entire world; require Windows HDR
+            // to be active on the monitor unless overridden via FIREDODO_D3D12_HDR10=1.
+            if (!probe.monitorIsHdr10)
+            {
+                static bool sWarnedHdrForceOnSdrDesktop = false;
+                if (!sWarnedHdrForceOnSdrDesktop)
+                {
+                    sWarnedHdrForceOnSdrDesktop = true;
+                    LL_WARNS("Firedodo")
+                        << "RenderDirectXHDRMode=2 (Force On HDR10 PQ) requested, but Windows HDR is disabled on this monitor; "
+                        << "staying in SDR (R8G8B8A8) until Windows HDR is enabled in Display Settings." << LL_ENDL;
+                }
+                return false;
+            }
             return true;
         }
         if (hdrMode == 3u)
@@ -478,8 +494,6 @@ void FiredodoRenderBridge::renderDebugOverlay(S32 screenWidth, S32 screenHeight)
         }
     }
 
-    const auto& neuralMats = FiredodoNeuralMaterials::getInstance();
-
     const F32 renderFPS = static_cast<F32>(LLTrace::get_frame_recording().getPeriodMeanPerSec(LLStatViewer::FPS));
     const LLColor4 fpsColor = (renderFPS >= 55.0f)
         ? LLColor4(0.3f, 1.0f, 0.4f, 1.0f)
@@ -520,20 +534,9 @@ void FiredodoRenderBridge::renderDebugOverlay(S32 screenWidth, S32 screenHeight)
     char gpuBuf[256];
     const auto& gpuName = mD3D12Initialized ? mD3D12StatusName : mGPUModelName;
     const U64 vram = mD3D12Initialized ? mD3D12StatusDedicatedVramBytes : mDedicatedVRAMBytes;
-    if (vendor == EFiredodoGPUVendor::NVIDIA && neuralMats.getComputeCapabilityMajor() > 0)
-    {
-        snprintf(gpuBuf, sizeof(gpuBuf), "GPU: %s (SM %u.%u | %llu MB VRAM)",
-                 gpuName.c_str(),
-                 neuralMats.getComputeCapabilityMajor(),
-                 neuralMats.getComputeCapabilityMinor(),
-                 static_cast<unsigned long long>(vram >> 20));
-    }
-    else
-    {
-        snprintf(gpuBuf, sizeof(gpuBuf), "GPU: %s (%llu MB VRAM)",
-                 gpuName.c_str(),
-                 static_cast<unsigned long long>(vram >> 20));
-    }
+    snprintf(gpuBuf, sizeof(gpuBuf), "GPU: %s (%llu MB VRAM)",
+             gpuName.c_str(),
+             static_cast<unsigned long long>(vram >> 20));
     lines.push_back({ gpuBuf, LLColor4(0.9f, 0.95f, 1.0f, 1.0f) });
 
     char srBuf[176];
@@ -683,12 +686,6 @@ void FiredodoRenderBridge::renderDebugOverlay(S32 screenWidth, S32 screenHeight)
             uiCacheBuf,
             uiLastFrameHit ? LLColor4(0.3f, 1.0f, 0.5f, 1.0f) : LLColor4(0.85f, 0.9f, 0.45f, 1.0f)
         });
-    }
-
-    if (is3DGuidedNeuralRenderingEnabled())
-    {
-        lines.push_back({ "Experimental Neural Materials: Requested (unavailable in native D3D12)",
-                          LLColor4(0.6f, 0.6f, 0.6f, 1.0f) });
     }
 
     static_assert(firedodo_rtx::kDxgiRgba8Unorm == DXGI_FORMAT_R8G8B8A8_UNORM &&
@@ -1278,7 +1275,6 @@ bool FiredodoRenderBridge::releaseD3D12SwapChain()
     mRTXDIActive = false;
     mMeshShaderActive = false;
     mPublicDLSSActive = false;
-    mDLSSNRActive = false;
     mSwapChainWidth = 0;
     mSwapChainHeight = 0;
     firedodoShutdownRenderThread();
@@ -1458,6 +1454,29 @@ bool FiredodoRenderBridge::presentD3D12()
                              << " pageFaultVA=0x" << pageFaultVA
                              << " existingNodes=" << std::dec << existingNodes
                              << " freedNodes=" << freedNodes << LL_ENDL;
+        ID3D12InfoQueue* infoQueue = nullptr;
+        if (SUCCEEDED(device->QueryInterface(__uuidof(ID3D12InfoQueue), reinterpret_cast<void**>(&infoQueue))) && infoQueue)
+        {
+            const UINT64 msgCount = infoQueue->GetNumStoredMessagesAllowedByRetrievalFilter();
+            const UINT64 dumpStart = (msgCount > 24u) ? (msgCount - 24u) : 0u;
+            for (UINT64 mi = dumpStart; mi < msgCount; ++mi)
+            {
+                SIZE_T mLen = 0u;
+                infoQueue->GetMessage(mi, nullptr, &mLen);
+                if (mLen > 0u && mLen < 16384u)
+                {
+                    std::vector<std::uint8_t> mBuf(mLen);
+                    auto* m = reinterpret_cast<D3D12_MESSAGE*>(mBuf.data());
+                    if (SUCCEEDED(infoQueue->GetMessage(mi, m, &mLen)) && m->pDescription)
+                    {
+                        LL_WARNS("Firedodo") << "[D3D12InfoQueue] sev=" << static_cast<int>(m->Severity)
+                                             << " id=" << static_cast<int>(m->ID)
+                                             << " " << m->pDescription << LL_ENDL;
+                    }
+                }
+            }
+            infoQueue->Release();
+        }
         const bool dredWasActive =
             firedodo_d3d12_caps::sessionDredConfiguredFlag().load(std::memory_order_relaxed);
         if (firedodo_d3d12_caps::shouldArmAutoDredOnDeviceRemoval(dredWasActive) &&
@@ -1975,10 +1994,6 @@ bool FiredodoRenderBridge::presentD3D12()
     {
         refreshGpuBudgetSnapshot();
         sNativeRtxBudgetSuppressedFlag.store(mNativeRtxBudgetSuppressed, std::memory_order_relaxed);
-        if (!mNativeRtxBudgetSuppressed)
-        {
-            sNativePtVramSoftPressureFlag.store(false, std::memory_order_relaxed);
-        }
         if (mGpuBudgetDeviceLost)
         {
             quarantineRemovedDevice();
@@ -2199,31 +2214,43 @@ bool FiredodoRenderBridge::presentD3D12()
                 }
             }
             sNativeRtxBudgetSuppressedFlag.store(mNativeRtxBudgetSuppressed, std::memory_order_relaxed);
-        if (!mNativeRtxBudgetSuppressed)
-        {
-            sNativePtVramSoftPressureFlag.store(false, std::memory_order_relaxed);
-        }
-            // Wildfire R158: Two-stage VRAM guard — shed Path Tracing (ReSTIR DI + RadCache) down to
-            // RT-only (Tier 1 Hybrid) once local VRAM approaches reserve, before hard DXR suppression fires.
+            // Wildfire R158 + R159f: Two-stage VRAM guard with sustained hysteresis — shed Path Tracing
+            // (ReSTIR DI + RadCache) down to RT-only (Tier 1 Hybrid) only when local VRAM headroom is
+            // genuinely tight (never on transient >800 MB headroom ticks), and hold a 15s cooldown once
+            // latched so Auto mode never flaps tier=2 <-> tier=1 every few seconds with 60-110ms alloc stalls.
+            static std::chrono::steady_clock::time_point sPtSoftPressureLatchedAt{};
+            const auto ptSoftNowClock = std::chrono::steady_clock::now();
+            const bool ptSoftWasLatched = sNativePtVramSoftPressureFlag.load(std::memory_order_relaxed);
+            const UINT64 ptSoftEnterHeadroomBytes =
+                pressure.reserveBytes + (256ULL * 1024ULL * 1024ULL);
+            const UINT64 ptSoftReleaseHeadroomBytes =
+                std::max<UINT64>(2ULL * pressure.reserveBytes, pressure.reserveBytes + (512ULL * 1024ULL * 1024ULL));
             const bool ptSoftNow =
                 !probeControlled &&
                 pressure.valid &&
                 (mNativeRtxBudgetSuppressed ||
                  pressure.active ||
-                 pressure.nearSamples > 0u ||
-                 pressure.rawPressure > -0.04);
+                 (pressure.nearSamples >= 3u && sample.local.headroom() < ptSoftEnterHeadroomBytes));
+            const double ptSoftElapsedSec = (sPtSoftPressureLatchedAt.time_since_epoch().count() != 0)
+                ? std::chrono::duration<double>(ptSoftNowClock - sPtSoftPressureLatchedAt).count()
+                : 100.0;
             const bool ptSoftHealthyRelease =
                 !probeControlled &&
                 pressure.valid &&
                 !mNativeRtxBudgetSuppressed &&
                 !pressure.active &&
                 pressure.nearSamples == 0u &&
-                (sample.local.headroom() >= (2ULL * pressure.reserveBytes));
+                (ptSoftElapsedSec >= 15.0) &&
+                (sample.local.headroom() >= ptSoftReleaseHeadroomBytes);
             if (ptSoftNow)
             {
+                if (!ptSoftWasLatched)
+                {
+                    sPtSoftPressureLatchedAt = ptSoftNowClock;
+                }
                 sNativePtVramSoftPressureFlag.store(true, std::memory_order_relaxed);
             }
-            else if (ptSoftHealthyRelease || probeControlled)
+            else if (ptSoftHealthyRelease || probeControlled || !pressure.valid)
             {
                 sNativePtVramSoftPressureFlag.store(false, std::memory_order_relaxed);
             }

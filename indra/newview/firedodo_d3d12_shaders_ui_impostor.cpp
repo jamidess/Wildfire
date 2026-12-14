@@ -152,6 +152,16 @@ cbuffer NativeD3D12FrameConstants : register(b1, space0)
     float4 uEepWaterWaveDirs;
     float4 uEepWaterNormalAndFresnel;
     float4 uEepWaterRefractAndBlur;
+    float4 uWeatherWaterAndWaveParams;
+    float4 uWeatherWindAndFrontParams;
+    float4 uWeatherSurfaceParams;
+    float4 uWeatherShelterBounds;
+    float4 uWeatherFrontGeo;
+    float4 uWeatherFrontTiming;
+    float4 uWeatherCloudMapParams;
+    float4 uWeatherVolCloudAndLightningParams;
+    float4 uWaterDenseGridParams;
+    float4 uWaterTerrainHeightParams;
 };
 
 cbuffer BindlessPassFrameCB : register(b2, space0)

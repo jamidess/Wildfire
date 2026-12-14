@@ -1631,7 +1631,7 @@ If you do not understand the distinction then leave this control alone."
           left="10"
           top_pad="6"
           name="RenderFiredodoDebugOverlay"
-          tool_tip="Displays on-screen display with real-time VRAM bridge latency, Tensor Core neural evaluation telemetry, and buffer statuses."
+          tool_tip="Displays on-screen display with real-time D3D12, DLSS, DXR, and VRAM telemetry."
           width="250"
         >
           <check_box.commit_callback
@@ -1639,7 +1639,7 @@ If you do not understand the distinction then leave this control alone."
         </check_box>
 
         <!-- ============================================================= -->
-        <!-- EXPERIMENTAL (3D-GUIDED NEURAL MATERIALS & RAYTRACING)        -->
+        <!-- EXPERIMENTAL (DIRECTX RAYTRACING / DXR)                       -->
         <!-- ============================================================= -->
         <text
          type="string"
@@ -1649,211 +1649,11 @@ If you do not understand the distinction then leave this control alone."
          font="SansSerifBold"
          layout="topleft"
          left="10"
-         name="experimental_neural_rtx_section_header"
+         name="experimental_rtx_section_header"
          top_pad="12"
          width="260">
-          Experimental (3D-Guided Neural Materials &amp; Raytracing):
+          Experimental (DirectX Raytracing / DXR):
         </text>
-
-        <check_box
-          control_name="Render3DGuidedNeuralRendering"
-          height="16"
-          label="3D-Guided Neural Materials &amp; PBR"
-          layout="topleft"
-          left="10"
-          top_pad="8"
-          name="Render3DGuidedNeuralRendering"
-          tool_tip="Experimental AI neural rendering guided by geometry buffers (depth, normals, PBR ORM, motion vectors)."
-          width="250"
-        >
-          <check_box.commit_callback
-           function="Pref.RenderOptionUpdate" />
-        </check_box>
-
-        <check_box
-          control_name="RenderNeuralUpscaleTextures"
-          enabled_control="Render3DGuidedNeuralRendering"
-          height="16"
-          label="Neural 2x World Texture Upscaling"
-          layout="topleft"
-          left="10"
-          top_pad="6"
-          name="RenderNeuralUpscaleTextures"
-          tool_tip="Experimental 2x neural microdetail synthesis and upscaling for world textures when 3D-Guided Neural Materials is active."
-          width="250"
-        >
-          <check_box.commit_callback
-           function="Pref.RenderOptionUpdate" />
-        </check_box>
-
-        <check_box
-          control_name="RenderNRAutoMask"
-          enabled_control="Render3DGuidedNeuralRendering"
-          height="16"
-          label="Automatic Mask (Protect Sky &amp; Flat Surfaces)"
-          layout="topleft"
-          left="10"
-          top_pad="6"
-          name="RenderNRAutoMask"
-          tool_tip="Directs neural network synthesis strictly to textured surfaces and microgeometry while protecting clear sky, smooth water, and flat geometry from noise."
-          width="250"
-        >
-          <check_box.commit_callback
-           function="Pref.RenderOptionUpdate" />
-        </check_box>
-
-        <text
-         type="string"
-         length="1"
-         follows="left|top"
-         height="12"
-         layout="topleft"
-         left="10"
-         name="nr_style_label"
-         top_pad="8"
-         width="250"
-         tool_tip="Selects the AI Neural Rendering synthesis style profile.">
-          Neural Style Preset:
-        </text>
-        <combo_box
-         control_name="RenderNRStyle"
-         enabled_control="Render3DGuidedNeuralRendering"
-         height="22"
-         initial_value="1"
-         follows="left|top"
-         layout="topleft"
-         left="10"
-         name="nr_style"
-         top_pad="3"
-         width="250">
-            <combo_box.item
-             label="Balanced (Natural)"
-             name="NRStyleBalanced"
-             value="0" />
-            <combo_box.item
-             label="Ultra PBR (High Contrast)"
-             name="NRStylePBR"
-             value="1" />
-            <combo_box.item
-             label="Cinematic (Film Tone)"
-             name="NRStyleCinematic"
-             value="2" />
-        </combo_box>
-
-        <slider
-          control_name="RenderNRIntensity"
-          enabled_control="Render3DGuidedNeuralRendering"
-          follows="left|top"
-          height="16"
-          increment="0.05"
-          initial_value="1.0"
-          min_val="0.0"
-          max_val="2.0"
-          label="Neural Master Intensity"
-          label_width="140"
-          layout="topleft"
-          left="10"
-          name="RenderNRIntensity"
-          show_text="true"
-          top_pad="6"
-          tool_tip="Overall blend strength of neural synthesis over the native rendered image."
-          width="250"
-        >
-          <slider.commit_callback
-           function="Pref.RenderOptionUpdate" />
-        </slider>
-
-        <slider
-          control_name="RenderNRLocalTone"
-          enabled_control="Render3DGuidedNeuralRendering"
-          follows="left|top"
-          height="16"
-          increment="0.05"
-          initial_value="1.0"
-          min_val="0.0"
-          max_val="2.0"
-          label="Local Tone Mapping"
-          label_width="140"
-          layout="topleft"
-          left="10"
-          name="RenderNRLocalTone"
-          show_text="true"
-          top_pad="5"
-          tool_tip="Adjusts neural dynamic range compression and micro-contrast."
-          width="250"
-        >
-          <slider.commit_callback
-           function="Pref.RenderOptionUpdate" />
-        </slider>
-
-        <slider
-          control_name="RenderNRLocalStructure"
-          enabled_control="Render3DGuidedNeuralRendering"
-          follows="left|top"
-          height="16"
-          increment="0.05"
-          initial_value="1.0"
-          min_val="0.0"
-          max_val="2.0"
-          label="Local Structure Strength"
-          label_width="140"
-          layout="topleft"
-          left="10"
-          name="RenderNRLocalStructure"
-          show_text="true"
-          top_pad="5"
-          tool_tip="Controls high-frequency structural edge crispness, fabric weave, and geometry seams."
-          width="250"
-        >
-          <slider.commit_callback
-           function="Pref.RenderOptionUpdate" />
-        </slider>
-
-        <slider
-          control_name="RenderNRSkinStructure"
-          enabled_control="Render3DGuidedNeuralRendering"
-          follows="left|top"
-          height="16"
-          increment="0.05"
-          initial_value="1.0"
-          min_val="0.0"
-          max_val="2.0"
-          label="Skin Structure Strength"
-          label_width="140"
-          layout="topleft"
-          left="10"
-          name="RenderNRSkinStructure"
-          show_text="true"
-          top_pad="5"
-          tool_tip="Controls character epidermal micro-pores and subsurface skin detail for all avatars."
-          width="250"
-        >
-          <slider.commit_callback
-           function="Pref.RenderOptionUpdate" />
-        </slider>
-
-        <slider
-          control_name="RenderNRWorkScale"
-          enabled_control="Render3DGuidedNeuralRendering"
-          follows="left|top"
-          height="16"
-          increment="0.05"
-          initial_value="0.65"
-          min_val="0.35"
-          max_val="1.0"
-          label="Neural Resolution Scale"
-          label_width="140"
-          layout="topleft"
-          left="10"
-          name="RenderNRWorkScale"
-          show_text="true"
-          top_pad="5"
-          tool_tip="Internal resolution scale fed to the neural network (0.35 to 1.0). Lower values increase AI reconstruction and generation while boosting FPS."
-          width="250"
-        >
-          <slider.commit_callback
-           function="Pref.RenderOptionUpdate" />
-        </slider>
 
         <check_box
           control_name="RenderDirectXRaytracing"

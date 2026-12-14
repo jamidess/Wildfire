@@ -921,7 +921,7 @@ namespace firedodo_d3d12_cutover
 
     if (bindlessWantThisFrame)
     {
-        constexpr std::size_t kMaxDxrMetaInstances = 4352u;
+        constexpr std::size_t kMaxDxrMetaInstances = 8704u;
         const auto& prevWorldMats16f = gpuSkinStagingScratch().prevDrawWorldMatrices16f;
         const bool riggedAlphaOrdPrep = riggedAlphaOrderedTrialEnabled();
 

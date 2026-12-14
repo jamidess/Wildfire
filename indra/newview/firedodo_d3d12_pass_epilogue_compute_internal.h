@@ -7,6 +7,7 @@
 
 #include "firedodo_d3d12_cutover_internal.h"
 #include "firedodo_d3d12_nextgen_state_internal.h"
+#include "firedodo_weather_director.h"
 
 #include <array>
 #include <atomic>
@@ -69,6 +70,38 @@ namespace firedodo_d3d12_cutover
         const std::array<float, 3>& prevCamDelta;
         bool volFogFroxelForwardAlphaActive = false;
         bool ssrDxrHybridRoughOnly = false;
+        // Weather Phase 1/1b/2: Height fog, OBB fog banks, coastal front & Enhanced EEP haze in R91 froxel
+        bool weatherFogActive = false;
+        bool weatherFogResetHistory = false;
+        float weatherFogBaseR91Density = 0.0f;
+        float weatherFogExtinction = 0.0f;
+        float weatherFogBaseZ = 22.0f;
+        float weatherFogScaleHeight = 18.0f;
+        float weatherFogFarMaxDist = 512.0f;
+        float enhancedEepHazeBoost = 0.0f;
+        std::array<float, 3> camWorldPos{0.0f, 0.0f, 0.0f};
+        bool fogBankActive = false;
+        std::array<float, 3> fogBankCenter{0.0f, 0.0f, 0.0f};
+        std::array<float, 3> fogBankHalfExtents{35.0f, 35.0f, 12.0f};
+        float fogBankFadeM = 10.0f;
+        float fogBankExtinction = 0.0f;
+        float fogBankBaseZ = 22.0f;
+        float fogBankScaleHeight = 10.0f;
+        bool coastalFrontActive = false;
+        std::array<float, 2> coastalFrontOriginXY{0.0f, 0.0f};
+        std::array<float, 2> coastalFrontDirXY{1.0f, 0.0f};
+        float coastalFrontPosAlongDir = 0.0f;
+        float coastalFrontHalfWidth = 45.0f;
+        // Weather Phase 4: Quarter-res volumetric 3D clouds + 2D cloud map sunbeam shadows in VolFog
+        bool runWeatherVolCloudsThisFrame = false;
+        float eepCloudCoverage = 0.0f;
+        float cloudShadowStrength = 0.65f;
+        std::array<float, 4> pktEepSkyZenith{0.22f, 0.42f, 0.78f, 0.0f};
+        std::array<float, 4> pktEepCloudColor{0.82f, 0.84f, 0.88f, 0.0f};
+        firedodo_weather::FiredodoWeatherFrameSnapshot weatherSnap{};
+        U32 weatherFrameIndex = 0u;
+        bool volFogWaterPlaneActive = false;
+        float waterHeightZ = 20.0f;
     };
 
     void recordDirectNativeEpilogueComputePassesLocked(

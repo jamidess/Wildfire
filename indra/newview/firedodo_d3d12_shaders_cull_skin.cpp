@@ -360,7 +360,7 @@ PSPrepassMrtOut buildPrepassMrtOutput(VSPrepassOut input)
     const float3 unitN = (nLenSq > 1e-10f && isfinite(nLenSq))
         ? (input.normalWS * rsqrt(nLenSq))
         : float3(0.0f, 0.0f, 1.0f);
-    const float2 octNormal = encodeOctahedralUnorm(unitN);
+    float2 octNormal = encodeOctahedralUnorm(unitN);
     const float roughness = saturate(uWorldRow0AndRoughness.w);
     const float rawMetallic = saturate(uWorldRow1AndMetallic.w);
     const float metallic = (rawMetallic >= 0.75f) ? 1.0f : ((rawMetallic >= 0.20f) ? 0.33f : 0.0f);
@@ -707,6 +707,16 @@ cbuffer NativeD3D12FrameConstants : register(b1, space0)
     float4 uEepWaterWaveDirs;
     float4 uEepWaterNormalAndFresnel;
     float4 uEepWaterRefractAndBlur;
+    float4 uWeatherWaterAndWaveParams;
+    float4 uWeatherWindAndFrontParams;
+    float4 uWeatherSurfaceParams;
+    float4 uWeatherShelterBounds;
+    float4 uWeatherFrontGeo;
+    float4 uWeatherFrontTiming;
+    float4 uWeatherCloudMapParams;
+    float4 uWeatherVolCloudAndLightningParams;
+    float4 uWaterDenseGridParams;
+    float4 uWaterTerrainHeightParams;
 };
 
 cbuffer BindlessPassFrameCB : register(b2, space0)
@@ -1161,6 +1171,200 @@ float3 firedodoOrientPrepassNormal(
     }
     return unitN;
 }
+)") + std::string(R"(
+// Weather Phase 3 (ThinGBuffer + PrimaryAlbedo): Match PBR wetness, puddles, raindrop ripples,
+// snow cover, roof shelter PCF (SRV 8252u), coastal wet wake, and avatar masking identically
+// so DXR reflections, SSR, SSGI, and DLSS Ray Reconstruction guides stay 100% coherent.
+float firedodoPrepassWeatherHash21(float2 p)
+{
+    float3 p3 = frac(float3(p.xyx) * 0.1031f);
+    p3 += dot(p3, p3.yzx + 33.33f);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+float firedodoPrepassWeatherNoise2D(float2 p)
+{
+    const float2 i = floor(p);
+    const float2 f = frac(p);
+    const float2 u = f * f * (3.0f - 2.0f * f);
+    const float a = firedodoPrepassWeatherHash21(i);
+    const float b = firedodoPrepassWeatherHash21(i + float2(1.0f, 0.0f));
+    const float c = firedodoPrepassWeatherHash21(i + float2(0.0f, 1.0f));
+    const float d = firedodoPrepassWeatherHash21(i + float2(1.0f, 1.0f));
+    return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
+}
+
+float2 firedodoPrepassSurfRainRipples(float2 worldXY, float timeSec, float strength)
+{
+    if (strength <= 1e-3f)
+    {
+        return float2(0.0f, 0.0f);
+    }
+    float2 acc = float2(0.0f, 0.0f);
+    [unroll]
+    for (int layer = 0; layer < 2; ++layer)
+    {
+        const float cellScale = (layer == 0) ? 1.55f : 2.85f;
+        const float2 p = worldXY * cellScale + float2(float(layer) * 19.3f, float(layer) * 11.7f);
+        const float2 cell = floor(p);
+        const float2 f = frac(p);
+        const float h0 = firedodoPrepassWeatherHash21(cell);
+        const float h1 = firedodoPrepassWeatherHash21(cell + float2(37.1f, 17.3f));
+        const float h2 = firedodoPrepassWeatherHash21(cell + float2(91.7f, 53.9f));
+        const float age = frac(timeSec * (1.20f + 0.45f * h2) + h0);
+        const float2 center = float2(0.22f + 0.56f * h1, 0.22f + 0.56f * h2);
+        const float2 d = f - center;
+        const float r = length(d);
+        const float ringR = age * 0.46f;
+        const float band = exp(-pow((r - ringR) * 19.0f, 2.0f));
+        const float wave = sin((r - ringR) * 34.0f) * band * (1.0f - age) * (1.0f - age);
+        const float2 dir = (r > 1e-4f) ? (d / r) : float2(0.0f, 0.0f);
+        acc += dir * (wave * ((layer == 0) ? 0.16f : 0.11f));
+    }
+    return acc * strength;
+}
+
+float firedodoPrepassEvalShelterExposure(float3 worldPos)
+{
+    const uint surfFlags = uint(uWeatherSurfaceParams.w + 0.5f);
+    if ((surfFlags & 1u) == 0u || uWeatherShelterBounds.w <= 1.0f)
+    {
+        return 1.0f;
+    }
+    const float2 sUv = float2(
+        (worldPos.x - uWeatherShelterBounds.x) * (1.0f / 64.0f) + 0.5f,
+        0.5f - (worldPos.y - uWeatherShelterBounds.y) * (1.0f / 64.0f));
+    if (sUv.x <= 0.01f || sUv.x >= 0.99f || sUv.y <= 0.01f || sUv.y >= 0.99f)
+    {
+        return 1.0f;
+    }
+    Texture2D<float> shelterTex = ResourceDescriptorHeap[uSrvHeapFrameBase + 8252u];
+    SamplerState clampSamp = SamplerDescriptorHeap[(uPassAux & 0x30u) + 8u];
+    const float2 tx = float2(1.0f / 512.0f, 1.0f / 512.0f);
+    float visSum = 0.0f;
+    [unroll]
+    for (int oy = 0; oy < 2; ++oy)
+    {
+        [unroll]
+        for (int ox = 0; ox < 2; ++ox)
+        {
+            const float2 suv = sUv + (float2(float(ox), float(oy)) - 0.5f) * tx;
+            const float sd = shelterTex.SampleLevel(clampSamp, suv, 0.0f);
+            const float roofZ = uWeatherShelterBounds.z - sd * uWeatherShelterBounds.w;
+            visSum += (sd >= 0.999f || worldPos.z >= roofZ - 0.35f) ? 1.0f : 0.0f;
+        }
+    }
+    const float2 edgeD = min(sUv, 1.0f - sUv);
+    const float boxW = saturate(min(edgeD.x, edgeD.y) * 14.0f);
+    return lerp(1.0f, visSum * 0.25f, boxW);
+}
+
+void firedodoPrepassApplyWeatherSurface(
+    float3 worldPos,
+    float camDist,
+    bool isRiggedAvatar,
+    float metallic,
+    inout float3 ioLinAlbedo,
+    inout float ioRoughness,
+    inout float3 ioN)
+{
+    const float shelterExp = firedodoPrepassEvalShelterExposure(worldPos);
+    if (shelterExp <= 1e-3f)
+    {
+        return;
+    }
+    float frontWake = 1.0f;
+    float frontActiveRain = 1.0f;
+    const uint surfFlags = uint(uWeatherSurfaceParams.w + 0.5f);
+    if ((surfFlags & 2u) != 0u)
+    {
+        const float2 d = worldPos.xy - uWeatherFrontGeo.xy;
+        const float proj = dot(d, uWeatherFrontGeo.zw);
+        const float halfW = max(uWeatherFrontTiming.y, 4.0f);
+        const float leadEdge = uWeatherFrontTiming.x + halfW;
+        const float behindLead = leadEdge - proj;
+        if (behindLead <= 0.0f)
+        {
+            return;
+        }
+        const float rampIn = smoothstep(0.0f, max(halfW * 0.75f, 8.0f), behindLead);
+        const float trailStart = halfW * 2.0f;
+        const float wakeLen = max(uWeatherFrontTiming.z, 90.0f);
+        const float dryOut = 1.0f - smoothstep(trailStart, trailStart + wakeLen, behindLead);
+        frontWake = rampIn * dryOut;
+        const float edgeSoft = max(halfW * 0.35f, 6.0f);
+        frontActiveRain = 1.0f - smoothstep(max(halfW - edgeSoft, 0.0f), halfW + edgeSoft, abs(proj - uWeatherFrontTiming.x));
+    }
+
+    const float rawWet = saturate(uWeatherSurfaceParams.x) * shelterExp * frontWake;
+    if (rawWet > 0.004f)
+    {
+        const float upBias = smoothstep(-0.15f, 0.30f, ioN.z) * lerp(0.58f, 1.0f, saturate(ioN.z));
+        const float surfWet = rawWet * upBias;
+        if (isRiggedAvatar)
+        {
+            const float avWet = surfWet * 0.65f;
+            ioLinAlbedo *= lerp(1.0f, 0.78f, avWet * (1.0f - metallic));
+            ioRoughness = lerp(ioRoughness, max(0.14f, ioRoughness * 0.50f), avWet);
+        }
+        else
+        {
+            const float porousDark = lerp(1.0f, 0.46f, surfWet * (1.0f - metallic) * saturate(ioRoughness * 1.45f));
+            ioLinAlbedo *= porousDark;
+            ioRoughness = lerp(ioRoughness, max(0.06f, ioRoughness * 0.24f), surfWet);
+
+            if (ioN.z > 0.72f && surfWet > 0.15f)
+            {
+                const float puddleN = 0.65f * firedodoPrepassWeatherNoise2D(worldPos.xy * 0.14f) +
+                                      0.35f * firedodoPrepassWeatherNoise2D(worldPos.xy * 0.42f);
+                const float puddleMask = smoothstep(0.72f, 0.90f, ioN.z) *
+                                         smoothstep(0.56f - surfWet * 0.28f, 0.76f - surfWet * 0.22f, puddleN) *
+                                         smoothstep(0.16f, 0.55f, surfWet);
+                if (puddleMask > 0.01f)
+                {
+                    ioN = normalize(lerp(ioN, float3(0.0f, 0.0f, 1.0f), puddleMask * 0.85f));
+                    ioRoughness = lerp(ioRoughness, 0.045f, puddleMask);
+                }
+                const float rainRate = saturate(uWeatherSurfaceParams.z) * frontActiveRain * shelterExp;
+                if (rainRate > 0.02f && camDist < 42.0f)
+                {
+                    const float ripDistFade = saturate(1.0f - camDist * (1.0f / 42.0f));
+                    const float ripWeight = ripDistFade * rainRate * max(puddleMask, smoothstep(0.78f, 0.94f, ioN.z) * surfWet * 0.42f);
+                    const float2 ripSlope = firedodoPrepassSurfRainRipples(worldPos.xy, uWeatherWaterAndWaveParams.w, ripWeight);
+                    ioN = normalize(ioN + float3(ripSlope.x, ripSlope.y, 0.0f));
+                }
+            }
+        }
+    }
+
+    const float rawSnow = saturate(uWeatherSurfaceParams.y) * shelterExp * frontWake;
+    if (rawSnow > 0.004f)
+    {
+        const float3 snowCol = float3(0.76f, 0.80f, 0.86f);
+        if (isRiggedAvatar)
+        {
+            const float rimFrost = rawSnow * smoothstep(0.78f, 0.96f, ioN.z) * 0.06f;
+            ioLinAlbedo = lerp(ioLinAlbedo, snowCol, rimFrost);
+        }
+        else
+        {
+            const float snowNoise = 0.65f * firedodoPrepassWeatherNoise2D(worldPos.xy * 0.18f + float2(3.7f, -1.9f)) +
+                                    0.35f * firedodoPrepassWeatherNoise2D(worldPos.xy * 0.85f);
+            const float angleThresh = lerp(0.72f, 0.28f, rawSnow);
+            const float snowFactor = saturate(((ioN.z - angleThresh) * 3.4f + (snowNoise - 0.5f) * 0.55f) *
+                                              smoothstep(0.02f, 0.35f, rawSnow)) * rawSnow;
+            if (snowFactor > 0.004f)
+            {
+                ioLinAlbedo = lerp(ioLinAlbedo, snowCol, snowFactor);
+                ioN = normalize(lerp(ioN, float3(0.0f, 0.0f, 1.0f), snowFactor * 0.45f));
+                const float glintDist = saturate(1.0f - camDist * (1.0f / 24.0f));
+                const float glint = step(0.965f, firedodoPrepassWeatherHash21(floor(worldPos.xy * 18.0f))) * glintDist;
+                ioRoughness = lerp(ioRoughness, lerp(0.54f, 0.16f, glint), snowFactor);
+            }
+        }
+    }
+}
+)") + std::string(R"(
 
 PSPrepassMrtOut buildBindlessPrepassMrtOutput(
     VSPrepassBindlessOut input,
@@ -1210,7 +1414,7 @@ PSPrepassMrtOut buildBindlessPrepassMrtOutput(
             worldDet,
             0.04f);
     }
-    const float2 octNormal = encodeOctahedralUnorm(unitN);
+    float2 octNormal = encodeOctahedralUnorm(unitN);
 
     const bool isUnlitFullbright = (matFlags & 0x00300000u) != 0u;
     const bool isTerrainMat = (matFlags & 2048u) != 0u;
@@ -1312,6 +1516,8 @@ PSPrepassMrtOut buildBindlessPrepassMrtOutput(
             : ((roughness <= 0.32f && legacyEnvHint >= 0.25f)
                 ? min(max(legacyEnvHint * 1.45f, (1.0f - roughness) * 0.65f), 0.75f)
                 : saturate(legacyEnvHint * 0.25f));
+        float authoredPbrMetallic = isGltfPbr ? saturate(pkt.materialParams.y) : 0.0f;
+        const float maxPrimLinAlb = max(primaryLinAlbedo.r, max(primaryLinAlbedo.g, primaryLinAlbedo.b));
         if ((matFlags & 2u) != 0u && pkt.srvHeapIndices.z != 0u)
         {
             float2 ormUv = input.uv;
@@ -1331,14 +1537,18 @@ PSPrepassMrtOut buildBindlessPrepassMrtOutput(
             roughness = isGltfPbr
                 ? saturate(roughness * ormSample.g)
                 : clamp(roughness * ormSample.g, 0.04f, 1.0f);
-            metallic = (explicitMirrorFrag && isGltfPbr && ormSample.b >= 0.50f)
-                ? max(saturate(metallic * ormSample.b), saturate(ormSample.b))
-                : saturate(metallic * ormSample.b);
+            const float ormMetal = saturate(ormSample.b);
+            authoredPbrMetallic = isGltfPbr ? saturate(authoredPbrMetallic * ormMetal) : 0.0f;
+            const bool isLegacyDaeAlphaOrm = explicitMirrorFrag && isGltfPbr &&
+                ((matFlags & 16u) != 0u) && (pkt.materialParams.y < 0.05f) &&
+                (pkt.baseColorFactor.a <= 0.26f) && (maxPrimLinAlb <= 0.05f) && (ormMetal >= 0.50f);
+            metallic = isLegacyDaeAlphaOrm ? ormMetal : saturate(metallic * ormMetal);
         }
         else if ((matFlags & 4096u) != 0u)
         {
             metallic = 0.0f;
-            roughness = explicitMirrorFrag ? min(roughness, 0.08f) : clamp(roughness, 0.08f, 0.85f);
+            authoredPbrMetallic = 0.0f;
+            roughness = clamp(roughness, 0.08f, 0.85f);
         }
         else if ((matFlags & 8u) != 0u && pkt.srvHeapIndices.z != 0u)
         {
@@ -1353,17 +1563,28 @@ PSPrepassMrtOut buildBindlessPrepassMrtOutput(
                 ? min(max(legacyEnvHint * effGloss * 1.35f, specPeak * effGloss * 0.75f), 0.75f)
                 : saturate(legacyEnvHint * effGloss * 0.25f);
         }
-        rawPbrMetallic = isGltfPbr ? saturate(metallic) : 0.0f;
-        if (roughness <= 0.30f && explicitMirrorFrag)
+        // Encode true authored PBR metallic into PrimaryAlbedo flags8 (0.0 for dark dielectric / legacy .dae
+        // ORM mirrors so DXR distinguishes untinted dark-glass mirrors from textured metallic PBR mirrors!).
+        rawPbrMetallic = isGltfPbr ? authoredPbrMetallic : 0.0f;
+        if (roughness <= 0.22f && explicitMirrorFrag)
         {
-            if (!isGltfPbr || ((matFlags & 16u) != 0u) || metallic >= 0.50f)
+            if (!isGltfPbr)
+            {
+                encodeMirrorHint = (legacyEnvHint >= 0.25f);
+            }
+            else if ((matFlags & 16u) != 0u)
+            {
+                // Translucent PBR: only legacy .dae low-alpha dark-glass ORM mirrors qualify (never glass/patina!).
+                encodeMirrorHint = (pkt.materialParams.y < 0.05f) && (pkt.baseColorFactor.a <= 0.26f) &&
+                    (maxPrimLinAlb <= 0.05f) && (metallic >= 0.50f);
+            }
+            else if (metallic >= 0.65f)
             {
                 encodeMirrorHint = true;
             }
-            else
+            else if (roughness <= 0.12f)
             {
-                const float3 mirBase = saturate(pkt.baseColorFactor.rgb) * prepassSrgbToLinearRgb(rawBaseTexSrgb);
-                encodeMirrorHint = (max(mirBase.r, max(mirBase.g, mirBase.b)) <= 0.12f);
+                encodeMirrorHint = (maxPrimLinAlb <= 0.05f);
             }
         }
         if (encodeMirrorHint)
@@ -1382,6 +1603,18 @@ PSPrepassMrtOut buildBindlessPrepassMrtOutput(
 
     const uint arenaMode = (pkt.metaPacked.z >> 30u);
     const bool isRiggedSurf = (arenaMode == 2u) || ((matFlags & 128u) != 0u);
+    if ((uPunctualAndWaveBCounts.w & 67108864u) != 0u && !isUnlitFullbright && !explicitMirrorFrag)
+    {
+        firedodoPrepassApplyWeatherSurface(
+            input.worldCamRel + uFrameCameraOriginAndTime.xyz,
+            length(input.worldCamRel),
+            isRiggedSurf,
+            rawPbrMetallic,
+            primaryLinAlbedo,
+            roughness,
+            unitN);
+        octNormal = encodeOctahedralUnorm(unitN);
+    }
     const bool isRiggedCut = (arenaMode == 2u) &&
         ((pkt.texCoordScaleBias.z > 0.0f) || ((matFlags & (16u | 16384u)) != 0u) || hasPreSampledAlbedo);
     const bool hasEmissive = isUnlitFullbright ||

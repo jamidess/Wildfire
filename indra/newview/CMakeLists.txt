@@ -363,6 +363,9 @@ set(viewer_SOURCE_FILES
     llfloatereditextdaycycle.cpp
     llfloateremojipicker.cpp
     llfloaterenvironmentadjust.cpp
+    llfloaterpersonalweather.cpp
+    firedodo_weather_director.cpp
+    firedodo_weather_audio.cpp
     llfloaterevent.cpp
     llfloaterexperiencepicker.cpp
     llfloaterexperienceprofile.cpp
@@ -1228,6 +1231,9 @@ set(viewer_HEADER_FILES
     llfloatereditextdaycycle.h
     llfloateremojipicker.h
     llfloaterenvironmentadjust.h
+    llfloaterpersonalweather.h
+    firedodo_weather_director.h
+    firedodo_weather_audio.h
     llfloaterevent.h
     llfloaterexperiencepicker.h
     llfloaterexperienceprofile.h
@@ -1778,6 +1784,8 @@ set(viewer_HEADER_FILES
     firedodo_d3d12_nextgen_targets_internal.h
     firedodo_d3d12_queues_and_bcn_internal.h
     firedodo_d3d12_pass_epilogue_compute_internal.h
+    firedodo_d3d12_weather_precip.h
+    firedodo_d3d12_weather_clouds.h
     firedodo_d3d12_world_tex_encoder_internal.h
     firedodo_d3d12_ray_picking_internal.h
     firedodo_d3d12_reflection_probes_internal.h
@@ -1839,7 +1847,6 @@ set(viewer_HEADER_FILES
     firedodo_impostor_world_observation.h
     firedodo_impostor_world_exclusion.h
     firedodo_native_regression_retry.h
-    firedodo_neural_materials.h
     # </FS:Firedodo>
     rlvactions.h
     rlvcommon.h
@@ -2405,6 +2412,8 @@ if (WINDOWS)
         firedodo_d3d12_nextgen_targets.cpp
         firedodo_d3d12_queues_and_bcn.cpp
         firedodo_d3d12_pass_epilogue_compute.cpp
+        firedodo_d3d12_weather_precip.cpp
+        firedodo_d3d12_weather_clouds.cpp
         firedodo_d3d12_world_tex_encoder.cpp
         firedodo_d3d12_ray_picking.cpp
         firedodo_d3d12_reflection_probes.cpp
@@ -2456,7 +2465,6 @@ if (WINDOWS)
         firedodo_d3d12_rtx_dxr_raytracing.cpp
         firedodo_d3d12_rtx_dxr_bvh.cpp
         firedodo_d3d12_rtx_features.cpp
-        firedodo_neural_materials.cpp
     )
     set_source_files_properties(
         firedodo_render_bridge.cpp
@@ -2480,6 +2488,8 @@ if (WINDOWS)
         firedodo_d3d12_nextgen_targets.cpp
         firedodo_d3d12_queues_and_bcn.cpp
         firedodo_d3d12_pass_epilogue_compute.cpp
+        firedodo_d3d12_weather_precip.cpp
+        firedodo_d3d12_weather_clouds.cpp
         firedodo_d3d12_world_tex_encoder.cpp
         firedodo_d3d12_ray_picking.cpp
         firedodo_d3d12_reflection_probes.cpp

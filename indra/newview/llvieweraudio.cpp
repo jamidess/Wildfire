@@ -48,6 +48,11 @@
 #include "llstreamingaudio.h"
 
 #include "llvoavatarself.h"
+#include "lldir.h"
+#include "llenvironment.h"
+#include "llsettingswater.h"
+#include "firedodo_weather_director.h"
+#include "firedodo_weather_audio.h"
 
 /////////////////////////////////////////////////////////
 const U32 FMODEX_DECODE_BUFFER_SIZE = 1000; // in milliseconds
@@ -451,7 +456,70 @@ void init_audio()
     }
 
     audio_update_volume(true);
+
+    // Phase 4: Initialize LGPL hybrid weather audio engine with optional local user drop-in override dirs.
+    if (gDirUtilp)
+    {
+        const std::string userWeatherDir = gDirUtilp->getExpandedFilename(LL_PATH_USER_SETTINGS, "weather_sounds");
+        const std::string appWeatherDir  = gDirUtilp->getExpandedFilename(LL_PATH_APP_SETTINGS, "sounds", "weather");
+        firedodo_weather::WeatherAudioEngine::instance().initialize(userWeatherDir, appWeatherDir);
+    }
 }
+
+namespace
+{
+    // Section 9E: Smooth camera submergence factor [0..1] across effective wave-displaced waterline
+    // (evaluated via CPU copy of the 256m-periodic wave function) to eliminate harsh air/water audio pops.
+    float firedodoComputeSmoothCameraSubmergence01() noexcept
+    {
+        LLViewerRegion* region = gAgent.getRegion();
+        LLViewerCamera* cam = LLViewerCamera::getInstance();
+        if (!region || !cam)
+        {
+            return 0.0f;
+        }
+        const LLVector3 camPos = cam->getOrigin();
+        const float baseWaterZ = region->getWaterHeight();
+        const auto weatherSnap = firedodo_weather::readGlobalWeatherSnapshot();
+
+        float waveOffsetZ = 0.0f;
+        if ((weatherSnap.active || weatherSnap.enhancedEepActive) &&
+            weatherSnap.waterWaveStrength > 1e-3f &&
+            weatherSnap.waterGeoWaveScale > 1e-3f)
+        {
+            float w1x = 1.05f, w1y = -0.42f, w2x = 1.11f, w2y = -1.16f, nScaleX = 2.0f;
+            LLSettingsWater::ptr_t pwater = LLEnvironment::instance().getCurrentWater();
+            if (pwater)
+            {
+                const LLVector2 w1 = pwater->getWave1Dir();
+                const LLVector2 w2 = pwater->getWave2Dir();
+                const LLVector3 ns = pwater->getNormalScale();
+                w1x = w1.mV[VX];
+                w1y = w1.mV[VY];
+                w2x = w2.mV[VX];
+                w2y = w2.mV[VY];
+                nScaleX = ns.mV[VX];
+            }
+            const float timeSec = static_cast<float>(LLFrameTimer::getElapsedSeconds());
+            waveOffsetZ = firedodo_weather::evalRegionWaterWaveHeightCpu(
+                camPos.mV[VX],
+                camPos.mV[VY],
+                timeSec,
+                w1x, w1y, w2x, w2y,
+                weatherSnap.windXY[0],
+                weatherSnap.windXY[1],
+                nScaleX,
+                weatherSnap.waterWaveStrength,
+                weatherSnap.waterGeoWaveScale);
+        }
+
+        const float effectiveWaterZ = baseWaterZ + waveOffsetZ;
+        // Smooth transition band across +/- 0.35 m around the waterline
+        const float signedDepth = effectiveWaterZ - camPos.mV[VZ];
+        const float t = std::clamp((signedDepth + 0.35f) / 0.70f, 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    }
+} // namespace
 
 void audio_update_volume(bool force_update)
 {
@@ -475,15 +543,22 @@ void audio_update_volume(bool force_update)
         const F32 AUDIO_LEVEL_DOPPLER = 1.f;
         gAudiop->setDopplerFactor(AUDIO_LEVEL_DOPPLER);
 
-        if(!LLViewerCamera::getInstance()->cameraUnderWater())
+        const F32 AUDIO_LEVEL_ROLLOFF = 1.f;
+        const F32 AUDIO_LEVEL_UNDERWATER_ROLLOFF = 5.f;
+        const float submerge01 = firedodoComputeSmoothCameraSubmergence01();
+        if (submerge01 <= 1e-4f && !LLViewerCamera::getInstance()->cameraUnderWater())
         {
-            const F32 AUDIO_LEVEL_ROLLOFF = 1.f;
             gAudiop->setRolloffFactor(AUDIO_LEVEL_ROLLOFF);
+        }
+        else if (submerge01 >= 0.9999f)
+        {
+            gAudiop->setRolloffFactor(AUDIO_LEVEL_UNDERWATER_ROLLOFF);
         }
         else
         {
-            const F32 AUDIO_LEVEL_UNDERWATER_ROLLOFF = 5.f;
-            gAudiop->setRolloffFactor(AUDIO_LEVEL_UNDERWATER_ROLLOFF);
+            const F32 smoothRolloff =
+                AUDIO_LEVEL_ROLLOFF + (AUDIO_LEVEL_UNDERWATER_ROLLOFF - AUDIO_LEVEL_ROLLOFF) * submerge01;
+            gAudiop->setRolloffFactor(smoothRolloff);
         }
 
         bool progress_view_visible = gViewerWindow->getShowProgress();
@@ -654,6 +729,60 @@ void audio_update_wind(bool force_update)
         }
 
         gAudiop->updateWind(gRelativeWindVec, gAgentCamera.getCameraPositionAgent()[VZ] - gAgent.getRegion()->getWaterHeight());
+
+        // Phase 4: Drive LGPL Hybrid Weather Audio (rain, indoor roof patter, wind/blizzard, delayed thunder)
+        {
+            const auto wSnap = firedodo_weather::readGlobalWeatherSnapshot();
+            firedodo_weather::WeatherAudioControlState aCtrl{};
+            static LLCachedControl<bool> mute_when_min(gSavedSettings, "MuteWhenMinimized");
+            const bool minimizedMuted = (!gViewerWindow->getActive() && mute_when_min());
+            const bool progressMuted = gViewerWindow->getShowProgress();
+            const bool canAudible = wSnap.hasWeatherAudio() && !minimizedMuted && !progressMuted;
+            aCtrl.active = canAudible;
+            aCtrl.masterVolume = canAudible ? (max_wind_volume * wSnap.weatherAudioVolume) : 0.0f;
+            if (canAudible)
+            {
+                const LLVector3 camPos = LLViewerCamera::getInstance()->getOrigin();
+                const float frontW = wSnap.evalCoastalFrontWeightAtXY(camPos.mV[VX], camPos.mV[VY]);
+                aCtrl.rainIntensity = wSnap.rainIntensity * frontW;
+                aCtrl.snowIntensity = wSnap.snowIntensity * frontW;
+                const float wx = wSnap.windXY[0];
+                const float wy = wSnap.windXY[1];
+                const float wSpeed = std::sqrt(wx * wx + wy * wy);
+                aCtrl.windSpeedMs = wSpeed;
+                aCtrl.windGustiness = wSnap.windGustiness;
+                if (wSpeed > 1e-3f)
+                {
+                    aCtrl.windDirXY = {wx / wSpeed, wy / wSpeed};
+                }
+                const LLVector3 camLeft = LLViewerCamera::getInstance()->getLeftAxis();
+                const LLVector3 camAt = LLViewerCamera::getInstance()->getAtAxis();
+                const float rx = -camLeft.mV[VX];
+                const float ry = -camLeft.mV[VY];
+                const float rLen = std::sqrt(rx * rx + ry * ry);
+                if (rLen > 1e-4f)
+                {
+                    aCtrl.listenerRightXY = {rx / rLen, ry / rLen};
+                }
+                const float fx = camAt.mV[VX];
+                const float fy = camAt.mV[VY];
+                const float fLen = std::sqrt(fx * fx + fy * fy);
+                if (fLen > 1e-4f)
+                {
+                    aCtrl.listenerForwardXY = {fx / fLen, fy / fLen};
+                }
+                if (wSnap.shelterOcclusionEnabled)
+                {
+                    firedodo_weather::readWeatherAudioShelterMetrics(
+                        aCtrl.underRoof, aCtrl.enclosure, aCtrl.roofDistM);
+                }
+                aCtrl.underwaterFactor = firedodoComputeSmoothCameraSubmergence01();
+                aCtrl.lightningBoltId = wSnap.lightningBoltId;
+                aCtrl.lightningDistanceM = wSnap.lightningDistanceM;
+                aCtrl.lightningDirXY = wSnap.lightningDirXY;
+            }
+            firedodo_weather::WeatherAudioEngine::instance().update(aCtrl);
+        }
     }
 #endif
 }

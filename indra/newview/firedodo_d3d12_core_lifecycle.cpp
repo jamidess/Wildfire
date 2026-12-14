@@ -7,6 +7,7 @@
 #include "firedodo_d3d12_core_shared_internal.h"
 #include "firedodo_d3d12_animated_avatar_proxy_manager.h"
 #include "firedodo_d3d12_buffer_factory_internal.h"
+#include "firedodo_d3d12_weather_clouds.h"
 
 namespace firedodo_d3d12_cutover
 {
@@ -236,6 +237,86 @@ namespace firedodo_d3d12_cutover
         ng.lastBoundVolFogFroxelHeap = nullptr;
         ng.volFogProjCookieSlots = {0u, 0u, 0u, 0u};
         ng.volFogInitFailed = false;
+        ng.lastWeatherFogHistoryResetSerial = 0u;
+        releasePso(ng.weatherPrecipPsoStdZ);
+        releasePso(ng.weatherPrecipPsoRevZ);
+        releaseRs(ng.weatherPrecipRootSig);
+        if (ng.weatherSnowAtlasD3D12) { ng.weatherSnowAtlasD3D12->Release(); ng.weatherSnowAtlasD3D12 = nullptr; }
+        if (ng.weatherSnowAtlasUpload) { ng.weatherSnowAtlasUpload->Release(); ng.weatherSnowAtlasUpload = nullptr; }
+        ng.weatherSnowAtlasUploaded = false;
+        ng.weatherPrecipInitFailed = false;
+        releasePso(ng.weatherShelterPso);
+        releaseRs(ng.weatherShelterRootSig);
+        if (ng.weatherShelterDepthD3D12) { ng.weatherShelterDepthD3D12->Release(); ng.weatherShelterDepthD3D12 = nullptr; }
+        if (ng.weatherShelterDsvHeap) { ng.weatherShelterDsvHeap->Release(); ng.weatherShelterDsvHeap = nullptr; }
+        if (ng.weatherShelterSrvHeap) { ng.weatherShelterSrvHeap->Release(); ng.weatherShelterSrvHeap = nullptr; }
+        ng.weatherShelterInitFailed = false;
+        ng.weatherShelterValid = false;
+        ng.lastBoundWeatherShelterDepth = nullptr;
+        ng.lastBoundWeatherShelterHeap = nullptr;
+        releasePso(ng.weatherShelterAudioProbePso);
+        releaseRs(ng.weatherShelterAudioProbeRootSig);
+        if (ng.weatherShelterAudioStatsD3D12) { ng.weatherShelterAudioStatsD3D12->Release(); ng.weatherShelterAudioStatsD3D12 = nullptr; }
+        ng.weatherShelterAudioProbeInitFailed = false;
+        for (U32 i = 0u; i < 3u; ++i)
+        {
+            if (ng.weatherShelterReadback[i])
+            {
+                if (ng.weatherShelterReadbackMapped[i])
+                {
+                    ng.weatherShelterReadback[i]->Unmap(0u, nullptr);
+                    ng.weatherShelterReadbackMapped[i] = nullptr;
+                }
+                ng.weatherShelterReadback[i]->Release();
+                ng.weatherShelterReadback[i] = nullptr;
+            }
+            ng.weatherShelterReadbackValid[i] = false;
+        }
+        ng.weatherAudioUnderRoof.store(0.0f, std::memory_order_relaxed);
+        ng.weatherAudioEnclosure.store(0.0f, std::memory_order_relaxed);
+        ng.weatherAudioRoofDistM.store(32.0f, std::memory_order_relaxed);
+        releasePso(ng.weatherCloudMapPso);
+        releaseRs(ng.weatherCloudMapRootSig);
+        if (ng.weatherCloudMapD3D12) { ng.weatherCloudMapD3D12->Release(); ng.weatherCloudMapD3D12 = nullptr; }
+        ng.weatherCloudMapInitFailed = false;
+        ng.weatherCloudMapValid = false;
+        ng.lastBoundWeatherCloudMap = nullptr;
+        ng.lastBoundWeatherCloudMapHeap = nullptr;
+        releasePso(ng.weatherCloudBakePso);
+        releaseRs(ng.weatherCloudBakeRootSig);
+        if (ng.weatherCloudShapeNoise3D) { ng.weatherCloudShapeNoise3D->Release(); ng.weatherCloudShapeNoise3D = nullptr; }
+        if (ng.weatherCloudDetailNoise3D) { ng.weatherCloudDetailNoise3D->Release(); ng.weatherCloudDetailNoise3D = nullptr; }
+        ng.weatherCloudNoiseBaked = false;
+        releasePso(ng.weatherVolCloudsRaymarchPso);
+        releasePso(ng.weatherVolCloudsCompositePso);
+        releaseRs(ng.weatherVolCloudsRootSig);
+        releaseRs(ng.weatherVolCloudsCompRootSig);
+        for (U32 i = 0u; i < 2u; ++i)
+        {
+            if (ng.weatherVolCloudsHistoryD3D12[i])
+            {
+                ng.weatherVolCloudsHistoryD3D12[i]->Release();
+                ng.weatherVolCloudsHistoryD3D12[i] = nullptr;
+            }
+        }
+        ng.weatherVolCloudsWidth = 0u;
+        ng.weatherVolCloudsHeight = 0u;
+        ng.weatherVolCloudsPingPongIdx = 0u;
+        ng.weatherVolCloudsHistoryValid = false;
+        ng.lastWeatherCloudsHistoryResetSerial = 0u;
+        ng.weatherVolCloudsInitFailed = false;
+        ng.lastBoundWeatherVolClouds = nullptr;
+        ng.lastBoundWeatherVolCloudsHeap = nullptr;
+        if (ng.waterTerrainHeightD3D12) { ng.waterTerrainHeightD3D12->Release(); ng.waterTerrainHeightD3D12 = nullptr; }
+        if (ng.waterTerrainHeightUpload) { ng.waterTerrainHeightUpload->Release(); ng.waterTerrainHeightUpload = nullptr; }
+        ng.waterTerrainHeightUploadedGen = 0u;
+        ng.waterTerrainHeightValid = false;
+        ng.lastBoundWaterTerrainHeight = nullptr;
+        ng.lastBoundWaterTerrainHeightHeap = nullptr;
+        releaseDirectNativeWeatherCloudsAuxResourcesLocked();
+        ng.weatherShelterLastUpdateFrame = 0u;
+        ng.lastBoundWeatherShelterDepth = nullptr;
+        ng.lastBoundWeatherShelterHeap = nullptr;
         releasePso(ng.screenShadowPso);
         releaseRs(ng.screenShadowRootSig);
         if (ng.screenShadowMaskTex) { ng.screenShadowMaskTex->Release(); ng.screenShadowMaskTex = nullptr; }

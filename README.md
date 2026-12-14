@@ -36,11 +36,13 @@ $env:AUTOBUILD_VARIABLES_FILE = "C:\path\to\fs-build-variables\variables"
 
 The viewer builds cleanly **without** proprietary NVIDIA SDKs (falling back to non-DLSS upscaling/CAS).
 
-### Optional NVIDIA DLSS / Streamline SDKs
-Proprietary NVIDIA SDK files (headers, static libraries, and runtime DLLs) are intentionally excluded from this source repository in compliance with NVIDIA's RTX SDK license. If you want to build with native DLSS / Streamline support, download the official SDKs directly from NVIDIA and place them in:
+### Optional NVIDIA DLSS / Streamline & DirectX 12 Agility / DXC SDKs
+Proprietary third-party SDK files (headers, static libraries, and runtime DLLs) are intentionally excluded from this source repository in compliance with their respective licenses. The viewer builds cleanly without them. If you want to build with native DLSS / Streamline or DXR 1.2 / Shader Model 6.9 / OMM support, download the official SDKs directly from NVIDIA and Microsoft and place them in:
 - `third_party\NVIDIA-DLSS\v310.9.16\include\` (`nvsdk_ngx.h`, `nvsdk_ngx_defs.h`, `nvsdk_ngx_helpers.h`, `nvsdk_ngx_params.h`)
 - `third_party\NVIDIA-DLSS\v310.9.16\` (`nvsdk_ngx_s.lib`, `nvngx_dlss.dll`, `nvngx_dlssd.dll`, `NVIDIA_DLSS_LICENSE.txt`)
 - `third_party\NVIDIA-Streamline\v2.14.16\` (`include\`, `bin\x64\`)
+- `third_party\DirectX-Agility-SDK\1.621.0\` (`build\native\include\`, `build\native\bin\x64\D3D12Core.dll`)
+- `third_party\DirectX-Shader-Compiler\v1.10.2611\` (`bin\x64\dxcompiler.dll`, `dxil.dll`)
 
 Then re-run `.\build_firedodo.ps1 configure` and `.\build_firedodo.ps1 fastbuild`.
 
@@ -54,6 +56,7 @@ Additional upstream Firestorm build notes are available in:
 - **Wildfire / Firestorm / Second Life Viewer source code:** Licensed under the **GNU Lesser General Public License v2.1 (LGPL-2.1)**. See [LICENSE](LICENSE) and [FIRESTORM-SOURCE_LICENSE_HEADER.txt](FIRESTORM-SOURCE_LICENSE_HEADER.txt).
 - **Optional NVIDIA DLSS / NGX runtime binaries (in binary releases only):** Subject to the **NVIDIA RTX SDKs License** (`NVIDIA_DLSS_LICENSE.txt` included in binary releases). Not licensed under LGPL; isolated dynamically via `firedodo_ngx_d3d12_shim.dll`.
 - **Optional NVIDIA Streamline runtime binaries (in binary releases only):** Subject to the NVIDIA Streamline **MIT License** (`NVIDIA_STREAMLINE_LICENSE.txt` included in binary releases).
+- **Optional Microsoft DirectX 12 Agility SDK & DirectX Shader Compiler binaries (in binary releases only):** Subject to the Microsoft DirectX / DXC software license terms, LLVM Release License, and MIT License (license files included in binary releases).
 
 ## Channel & Policy Compliance
 

@@ -1854,6 +1854,36 @@ namespace firedodo_d3d12_cutover
         return (draw.materialFlags & excludedFlags) == 0u;
     }
 
+    // Returns true ONLY for legacy .dae low-alpha dark-glass ORM mirror sheets
+    // (e.g. baseColor.a <= 0.25, near-black albedo, scalar metallic == 0 with ORM map)
+    // or legacy Blinn-Phong dark low-alpha reflective glass sheets.
+    // Authored translucent PBR metallic glass (e.g. Alpha=0.39, Metallic=0.80, Roughness=0.00)
+    // and textured PBR alpha+metallic patina mirrors return false so they preserve Stock SL
+    // SRC_ALPHA / INV_SRC_ALPHA blending and are never stamped solid into ThinGBuffer/DXR.
+    inline bool firedodoIsLegacySolidAlphaMirrorDraw(
+        const D3D12NativeMeshDrawItem& draw,
+        U32 cleanFlags) noexcept
+    {
+        if (draw.pipelineKind != 2u)
+        {
+            return false;
+        }
+        const bool isPbr = ((cleanFlags & 32u) != 0u);
+        const float maxBaseRgb = std::max({draw.baseColor[0], draw.baseColor[1], draw.baseColor[2]});
+        if (isPbr)
+        {
+            const bool hasOrmMap = ((cleanFlags & 2u) != 0u);
+            return hasOrmMap &&
+                (draw.materialParams[1] < 0.05f) &&
+                (maxBaseRgb <= 0.18f) &&
+                (draw.baseColor[3] <= 0.25f);
+        }
+        return (draw.materialParams[0] <= 0.28f) &&
+            (draw.materialParams[1] >= 0.25f || (cleanFlags & 8u) != 0u) &&
+            (maxBaseRgb <= 0.25f) &&
+            (draw.baseColor[3] <= 0.25f);
+    }
+
     static constexpr U32 kFiredodoMaxPunctualLights = 128u;
     static constexpr U32 kFiredodoMaxTerrainRegions = 32u;
     static constexpr U32 kFiredodoMaxActiveMultiProbes = 16u;
@@ -2351,6 +2381,8 @@ namespace firedodo_d3d12_cutover
         std::array<float, 3> localCenterOffset{0.0f, 0.0f, 0.0f};
         std::array<float, 3> cachedWorldHalfExtents{0.0f, 0.0f, 0.0f};
         bool hasCachedWorldBox = false;
+        std::uint8_t maxGlow255 = 0u;
+        bool hasVertexGlowData = false;
     };
 
     struct D3D12CachedStaticVboSlice
@@ -2989,7 +3021,31 @@ namespace firedodo_d3d12_cutover
         std::array<float, 4> eepWaterNormalAndFresnel{2.0f, 2.0f, 0.40f, 0.50f};
         // .x = normalScale.z, .y = scaleAbove, .z = scaleBelow, .w = blurMultiplier
         std::array<float, 4> eepWaterRefractAndBlur{2.0f, 0.03f, 0.20f, 0.04f};
+        // Weather Phase 1b / 2 / 9C Step 1 at offsets 1760..1776:
+        // .x = waterWaveLightStrength [0..1.5], .y = weatherCloudShadowOverride [0..1], .z = weatherRainRipples [0..1], .w = weatherTimeSec
+        std::array<float, 4> weatherWaterAndWaveParams{0.0f, 0.0f, 0.0f, 0.0f};
+        // .xy = smoothed windXY (m/s), .z = enhancedEepStrength [0..1.5], .w = weatherFlags (bit0=personal, bit1=enhancedEep, bit2=front)
+        std::array<float, 4> weatherWindAndFrontParams{0.0f, 0.0f, 0.0f, 0.0f};
+        // Weather Phase 3 (PBR Wetness, Snow Cover, Surface Rain Ripples, Shelter Map & Coastal Wake) at offsets 1792..1840:
+        // .x = wetness [0..1], .y = snowCover [0..1], .z = surfaceRainRipples [0..1], .w = flags (bit0=shelterSrvValid, bit1=coastalFrontActive)
+        std::array<float, 4> weatherSurfaceParams{0.0f, 0.0f, 0.0f, 0.0f};
+        // .x = shelterSnapX, .y = shelterSnapY, .z = shelterTopWorldZ, .w = shelterRangeZ
+        std::array<float, 4> weatherShelterBounds{0.0f, 0.0f, 0.0f, 0.0f};
+        // .xy = coastalFrontOriginXY, .zw = coastalFrontDirXY
+        std::array<float, 4> weatherFrontGeo{0.0f, 0.0f, 1.0f, 0.0f};
+        // .x = coastalFrontPosAlongDir, .y = coastalFrontHalfWidth, .z = coastalFrontWakeLenM, .w = reserved
+        std::array<float, 4> weatherFrontTiming{0.0f, 45.0f, 108.0f, 0.0f};
+        // Weather Phase 4 (2D World Cloud Map, Volumetric 3D Clouds, Storm Lightning) & Region Water 9C/9E at offsets 1856..1904:
+        // .xy = cloudMapOriginXY, .z = invCloudMapSpanM (1/2048), .w = cloudMapShadowWeight [0..1]
+        std::array<float, 4> weatherCloudMapParams{0.0f, 0.0f, 0.00048828125f, 0.0f};
+        // .x = volCloudsBlend [0..1], .y = lightningFlashIntensity [0..1], .zw = lightningDirXY
+        std::array<float, 4> weatherVolCloudAndLightningParams{0.0f, 0.0f, 0.7071f, 0.7071f};
+        // .xy = shared dense water anchor XY (snapped 1m grid), .z = denseHalfExtentM (80 or 0), .w = geoWaveAmpScale [0..1.5]
+        std::array<float, 4> waterDenseGridParams{0.0f, 0.0f, 0.0f, 0.0f};
+        // .xy = regionOriginXY for 256x256 terrain height SRV (8255u), .z = invRegionSizeM (1/256 or 0), .w = shoreFoamStrength [0..1.5]
+        std::array<float, 4> waterTerrainHeightParams{0.0f, 0.0f, 0.0f, 0.0f};
     };
+    static_assert(sizeof(D3D12NativeFrameConstantsCPU) == 1920u, "D3D12NativeFrameConstantsCPU must be 1920B (2048B 256B-aligned)");
     using SceneGlobalsCB = D3D12NativeFrameConstantsCPU;
 
     static constexpr std::uint32_t kFas18SkyWaterFlagParamsValid         = (1u << 0u);
@@ -3027,8 +3083,12 @@ namespace firedodo_d3d12_cutover
     static constexpr std::uint32_t kWaveCFlagSssActive                = (1u << 21u); // 2097152u
     static constexpr std::uint32_t kWaveCFlagLitParticlesActive       = (1u << 22u); // 4194304u
     static constexpr std::uint32_t kWaveDFlagScreenShadowMaskActive   = (1u << 23u); // 8388608u: SRV 8230u screen-space sun shadow mask active
-    static constexpr std::uint32_t kWaveDFlagVolFogFroxelActive       = (1u << 24u); // 16777216u: SRV 8235u integrated 3D froxel volumetric fog LUT active
+    static constexpr std::uint32_t kWaveDFlagVolFogFroxelActive       = (1u << 24u); // 16777216u: SRV 8225u integrated 3D froxel volumetric fog LUT active
     static constexpr std::uint32_t kWaveDFlagRestirDiOpaqueActive     = (1u << 25u); // 33554432u: Wildfire R154 ReSTIR DI shades opaque local lights with shadows
+    static constexpr std::uint32_t kWaveDFlagWeatherSurfaceActive     = (1u << 26u); // 67108864u: Wildfire Weather Phase 3 PBR wetness/snow surface pass active
+    static constexpr std::uint32_t kWaveDFlagWeatherCloudMapActive    = (1u << 27u); // 134217728u: Wildfire Weather Phase 4 2D world cloud map SRV 8253u active
+    static constexpr std::uint32_t kWaveDFlagWeatherVolCloudsActive   = (1u << 28u); // 268435456u: Wildfire Weather Phase 4 quarter-res volumetric 3D clouds active
+    static constexpr std::uint32_t kWaveDFlagWaterDenseWavesActive    = (1u << 29u); // 536870912u: Region Water 9C Step 2 dense geometric wave grid active
 
     static_assert(offsetof(D3D12NativeFrameConstantsCPU, reflectionProbeParams) == 544u);
     static_assert(offsetof(D3D12NativeFrameConstantsCPU, pbrSelectedLightAndClassicMode) == 560u);
@@ -3072,9 +3132,19 @@ namespace firedodo_d3d12_cutover
     static_assert(offsetof(D3D12NativeFrameConstantsCPU, eepWaterWaveDirs) == 1712u);
     static_assert(offsetof(D3D12NativeFrameConstantsCPU, eepWaterNormalAndFresnel) == 1728u);
     static_assert(offsetof(D3D12NativeFrameConstantsCPU, eepWaterRefractAndBlur) == 1744u);
-    static_assert(sizeof(D3D12NativeFrameConstantsCPU) == 1760u);
+    static_assert(offsetof(D3D12NativeFrameConstantsCPU, weatherWaterAndWaveParams) == 1760u);
+    static_assert(offsetof(D3D12NativeFrameConstantsCPU, weatherWindAndFrontParams) == 1776u);
+    static_assert(offsetof(D3D12NativeFrameConstantsCPU, weatherSurfaceParams) == 1792u);
+    static_assert(offsetof(D3D12NativeFrameConstantsCPU, weatherShelterBounds) == 1808u);
+    static_assert(offsetof(D3D12NativeFrameConstantsCPU, weatherFrontGeo) == 1824u);
+    static_assert(offsetof(D3D12NativeFrameConstantsCPU, weatherFrontTiming) == 1840u);
+    static_assert(offsetof(D3D12NativeFrameConstantsCPU, weatherCloudMapParams) == 1856u);
+    static_assert(offsetof(D3D12NativeFrameConstantsCPU, weatherVolCloudAndLightningParams) == 1872u);
+    static_assert(offsetof(D3D12NativeFrameConstantsCPU, waterDenseGridParams) == 1888u);
+    static_assert(offsetof(D3D12NativeFrameConstantsCPU, waterTerrainHeightParams) == 1904u);
+    static_assert(sizeof(D3D12NativeFrameConstantsCPU) == 1920u);
     static_assert(sizeof(D3D12NativeFrameConstantsCPU) % 16u == 0u);
-    static_assert(((sizeof(D3D12NativeFrameConstantsCPU) + 255u) & ~255u) == 1792u);
+    static_assert(((sizeof(D3D12NativeFrameConstantsCPU) + 255u) & ~255u) == 2048u);
 
     static constexpr U32 kDirectNativeSrvHeapDescriptors = 32768u;
     static constexpr U32 kDirectNativeSrvFrameRegionCount = 3u;
@@ -3138,7 +3208,15 @@ namespace firedodo_d3d12_cutover
     static constexpr U32 kUnifiedMipFeedbackCount = 1u;
     static constexpr U32 kUnifiedScreenShadowOffset = kUnifiedMipFeedbackOffset + kUnifiedMipFeedbackCount;
     static constexpr U32 kUnifiedScreenShadowCount = 8u;
-    static constexpr U32 kUnifiedUiPoolBase = 25000u;
+    static constexpr U32 kUnifiedWeatherPrecipOffset = kUnifiedScreenShadowOffset + kUnifiedScreenShadowCount;
+    static constexpr U32 kUnifiedWeatherPrecipCount = 3u;
+    static constexpr U32 kUnifiedWeatherCloudMapOffset = kUnifiedWeatherPrecipOffset + kUnifiedWeatherPrecipCount;
+    static constexpr U32 kUnifiedWeatherCloudMapCount = 1u;
+    static constexpr U32 kUnifiedWeatherCloudBakeOffset = kUnifiedWeatherCloudMapOffset + kUnifiedWeatherCloudMapCount;
+    static constexpr U32 kUnifiedWeatherCloudBakeCount = 2u;
+    static constexpr U32 kUnifiedWeatherVolCloudsOffset = kUnifiedWeatherCloudBakeOffset + kUnifiedWeatherCloudBakeCount;
+    static constexpr U32 kUnifiedWeatherVolCloudsCount = 10u;
+    static constexpr U32 kUnifiedUiPoolBase = 25024u;
     static constexpr U32 kUnifiedUiPoolCount = kDirectNativeSrvHeapDescriptors - kUnifiedUiPoolBase;
 
     static_assert(kUnifiedWorldSyncEnd == 24646u);
@@ -3153,6 +3231,10 @@ namespace firedodo_d3d12_cutover
     static_assert(kUnifiedPostPassesBase + kWboitResolveSrvOffset + kWboitResolveSrvCount <= kUnifiedUiPoolBase);
     static_assert(kUnifiedPostPassesBase + kUnifiedMipFeedbackOffset + kUnifiedMipFeedbackCount <= kUnifiedUiPoolBase);
     static_assert(kUnifiedPostPassesBase + kUnifiedScreenShadowOffset + kUnifiedScreenShadowCount <= kUnifiedUiPoolBase);
+    static_assert(kUnifiedPostPassesBase + kUnifiedWeatherPrecipOffset + kUnifiedWeatherPrecipCount <= kUnifiedUiPoolBase);
+    static_assert(kUnifiedPostPassesBase + kUnifiedWeatherCloudMapOffset + kUnifiedWeatherCloudMapCount <= kUnifiedUiPoolBase);
+    static_assert(kUnifiedPostPassesBase + kUnifiedWeatherCloudBakeOffset + kUnifiedWeatherCloudBakeCount <= kUnifiedUiPoolBase);
+    static_assert(kUnifiedPostPassesBase + kUnifiedWeatherVolCloudsOffset + kUnifiedWeatherVolCloudsCount <= kUnifiedUiPoolBase);
     static_assert(kUnifiedUiPoolBase + kUnifiedUiPoolCount == kDirectNativeSrvHeapDescriptors);
 
     inline constexpr U32 unifiedSvSlotIndex(U32 frameSlot, U32 subBase, U32 localOffset) noexcept
@@ -3451,9 +3533,12 @@ namespace firedodo_d3d12_cutover
         kDirectNativeClusterTotalCount * kFiredodoMaxPunctualLights; // 442368u
     static constexpr U32 kDirectNativeClusterLightGridSrvSlot         = 8233u; // StructuredBuffer<uint2> (offset, count)
     static constexpr U32 kDirectNativeClusterLightIndexSrvSlot        = 8234u; // StructuredBuffer<uint>
-    static constexpr U32 kDirectNativeVolFogFroxelSrvSlot             = 8235u; // Texture3D<float4> R16G16B16A16_FLOAT integrated 3D froxel volumetric fog LUT
+    // Dedicated Texture3D SRV slot for integrated 3D froxel volumetric fog LUT (8225u; kept strictly
+    // separate from DXR DLSS-RR UAV slots 8235..8237 so enabling VolFog / Enhanced EEP with DXR+RR
+    // never aliases rrDiffuseAlbedoD3D12 Texture2D UAV onto PSWaterMain's Texture3D lookup!).
+    static constexpr U32 kDirectNativeVolFogFroxelSrvSlot             = 8225u; // Texture3D<float4> R16G16B16A16_FLOAT integrated 3D froxel volumetric fog LUT
     // Wildfire R153 (PT Steg 1A): Primary surface albedo + material flags G-buffer (R8G8B8A8_UNORM, sRGB albedo + packed flags).
-    // Slots 8235..8237 are used as DLSS-RR UAVs during DXR; 8238 is dedicated to the Primary Albedo G-buffer SRV.
+    // Slots 8235..8237 are dedicated exclusively to DLSS-RR UAVs during DXR; 8238 is the Primary Albedo G-buffer SRV.
     static constexpr U32 kDirectNativeDxrPrimaryAlbedoSrvSlot         = 8238u;
     // Wildfire R154 (PT Steg 2 — ReSTIR DI): Dedicated reserved global SRV/UAV slots [8239..8246] (< 8256).
     static constexpr U32 kDirectNativeDxrVelocitySrvSlot              = 8239u; // Texture2D<float2> R16G16_FLOAT motion vectors
@@ -3471,6 +3556,24 @@ namespace firedodo_d3d12_cutover
     static constexpr U32 kDirectNativeDxrRadCacheAccumUavSlot         = 8249u; // RWStructuredBuffer<uint4> atomic fixed-point RGB + count
     static constexpr U32 kDirectNativeDxrRadCacheResolvedSrvSlot      = 8250u; // StructuredBuffer<float4> resolved smoothed irradiance + weight
     static constexpr U32 kDirectNativeDxrRadCacheResolvedUavSlot      = 8251u; // RWStructuredBuffer<float4> resolve pass output
+    // Wildfire Weather Phase 3: 512x512 top-down orthographic roof shelter depth map (R32_FLOAT) shared by
+    // ThinGBuffer prepass, forward PBR lit wetness/snow, and post-DLSS GPU precipitation.
+    static constexpr U32 kDirectNativeWeatherShelterSrvSlot           = 8252u;
+    // Wildfire Weather Phase 4: 256x256 world-space 2D cloud coverage map (R16_FLOAT) shared by
+    // cloud shadows, VolFog sunbeams, volumetric 3D clouds, and water/sky reflections.
+    static constexpr U32 kDirectNativeWeatherCloudMapSrvSlot          = 8253u;
+    // Wildfire Weather Phase 4: Quarter-res temporally reprojected volumetric 3D clouds (R16G16B16A16_FLOAT).
+    static constexpr U32 kDirectNativeWeatherVolCloudsSrvSlot         = 8254u;
+    // Region Water 9C Step 3: 256x256 region terrain heightfield (R32_FLOAT) for shallow-water wave damping.
+    static constexpr U32 kDirectNativeWaterTerrainHeightSrvSlot       = 8255u;
+    static_assert(kDirectNativeVolFogFroxelSrvSlot != 8235u &&
+                  kDirectNativeVolFogFroxelSrvSlot != 8236u &&
+                  kDirectNativeVolFogFroxelSrvSlot != 8237u &&
+                  kDirectNativeVolFogFroxelSrvSlot < kDirectNativeWorldTexHighBaseSlot);
+    static_assert(kDirectNativeWeatherShelterSrvSlot < kDirectNativeWorldTexHighBaseSlot);
+    static_assert(kDirectNativeWeatherCloudMapSrvSlot < kDirectNativeWorldTexHighBaseSlot);
+    static_assert(kDirectNativeWeatherVolCloudsSrvSlot < kDirectNativeWorldTexHighBaseSlot);
+    static_assert(kDirectNativeWaterTerrainHeightSrvSlot < kDirectNativeWorldTexHighBaseSlot);
     static_assert(kDirectNativeDxrRestirDenoisedUavSlot < kDirectNativeWorldTexHighBaseSlot);
     static_assert(kDirectNativeDxrRadCacheResolvedUavSlot < kDirectNativeWorldTexHighBaseSlot);
     static_assert(kDirectNativeDxrShadowUavSlot < kDirectNativeWorldTexHighBaseSlot);
@@ -3810,6 +3913,16 @@ namespace firedodo_d3d12_cutover
         std::vector<U32> waterExclusionIndices;
         std::vector<D3D12NativeMeshDrawItem> waterExclusionDraws;
         bool cameraInsideWaterExclusion = false;
+        // Region Water 9C Step 2 & 9D: Shared integer-snapped anchor for dense geometric water grid
+        // so main camera, planar mirrors, and reflection probes evaluate the exact same wave mesh.
+        std::array<float, 2> denseWaterAnchorXY{0.0f, 0.0f};
+        float denseWaterHalfExtentM = 0.0f;
+        bool denseWaterGridActive = false;
+        // Region Water 9C Step 3: CPU-staged 256x256 region terrain heightfield for GPU SRV 8255u upload.
+        std::array<float, 2> waterTerrainRegionOriginXY{0.0f, 0.0f};
+        float waterTerrainRegionSizeM = 256.0f;
+        std::uint64_t waterTerrainCpuGen = 0u;
+        std::vector<float> waterTerrainHeightsCpu;
         bool bloomEnabled = false;
         float bloomIntensity = 0.0f;
         float bloomThreshold = 1.0f;
@@ -4745,7 +4858,8 @@ struct FiredodoDxrStaticPartV1
     float    worldCenter[3]{};       // R78: live world-space center for camera-distance foliage LOD updates
     float    skinnedAabbExtent = 0.0f; // R154c: world AABB diagonal (m) without overwriting meta.samplerHeapIdx
     bool     hasWorldCenter = false;
-    bool     noShadowCaster = false; // R154c: fullbright/no-shadow prims reflect & emit GI (0x01) but never cast shadows (0x02)
+    bool     noShadowCaster = false; // R154c: fullbright/no-shadow prims reflect & emit GI (0x01) but never cast shadows (0x02/0x04)
+    bool     noLocalLightShadowCaster = false; // R159f: compact lamp housings cast sun shadows (0x02) & reflect (0x01) without self-shadowing local lights (0x04)
 };
 
 struct FiredodoNativeRrJitterProof

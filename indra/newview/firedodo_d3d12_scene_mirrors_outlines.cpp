@@ -1351,8 +1351,8 @@ namespace firedodo_d3d12_scene
                                 std::fabs(anchor.axisB[2]) * dhz;
                             const float distA = std::fabs(dxM * anchor.axisA[0] + dyM * anchor.axisA[1] + dzM * anchor.axisA[2]);
                             const float distB = std::fabs(dxM * anchor.axisB[0] + dyM * anchor.axisB[1] + dzM * anchor.axisB[2]);
-                            if (distA <= anchor.halfLatA + projA + 0.35f &&
-                                distB <= anchor.halfLatB + projB + 0.35f)
+                            if (distA <= anchor.halfLatA + projA + 0.18f &&
+                                distB <= anchor.halfLatB + projB + 0.18f)
                             {
                                 nearMirrorAnchor = true;
                                 break;
@@ -1360,7 +1360,7 @@ namespace firedodo_d3d12_scene
                         }
                         else
                         {
-                            const float maxOriginSpan = anchor.radius + maxExt + 0.35f;
+                            const float maxOriginSpan = anchor.radius + maxExt + 0.18f;
                             if ((dxM * dxM + dyM * dyM + dzM * dzM) <= maxOriginSpan * maxOriginSpan)
                             {
                                 nearMirrorAnchor = true;
@@ -1374,32 +1374,68 @@ namespace firedodo_d3d12_scene
                     const float dxM = wx - mox;
                     const float dyM = wy - moy;
                     const float dzM = wz - moz;
-                    const float maxOriginSpan = planarMirrorRadius + maxExt + 0.35f;
+                    const float maxOriginSpan = planarMirrorRadius + maxExt + 0.18f;
                     nearMirrorAnchor = ((dxM * dxM + dyM * dyM + dzM * dzM) <= maxOriginSpan * maxOriginSpan);
                 }
                 if (!nearMirrorAnchor) return;
 
                 const auto [planeDist, projHalfExt] = measureMirrorDrawPlane(d, {wx, wy, wz});
                 const float intervalPlaneDist = std::max(0.0f, planeDist - projHalfExt);
-                if (intervalPlaneDist > 0.42f) return;
+                if (intervalPlaneDist > 0.24f) return;
 
-                const bool isOpaqueColoredDielectricPbr =
-                    ((d.materialFlags & 32u) != 0u) &&
-                    d.pipelineKind == 0u &&
-                    ((d.materialFlags & (2u | 4096u)) == 0u) &&
-                    d.materialParams[1] < 0.30f &&
-                    std::max({d.baseColor[0], d.baseColor[1], d.baseColor[2]}) > 0.16f;
-                if (isOpaqueColoredDielectricPbr) return;
+                const bool isPbrDraw = ((d.materialFlags & 32u) != 0u);
+                const bool hasOrmMap = ((d.materialFlags & 2u) != 0u);
+                const float maxBaseRgb = std::max({d.baseColor[0], d.baseColor[1], d.baseColor[2]});
+                const bool isLegacySolidAlphaMirror =
+                    (d.pipelineKind == 2u) && firedodoIsLegacySolidAlphaMirrorDraw(d, d.materialFlags);
+                if (isPbrDraw)
+                {
+                    // Never hijack translucent PBR metallic glass (e.g. picture frame glass Alpha=0.39,
+                    // Metallic=0.80, Roughness=0.00) or patina overlays into solid opaque mirrors!
+                    // Only genuine legacy .dae low-alpha dark-glass ORM mirror sheets qualify for solid
+                    // alpha-mirror treatment; metallic blend surfaces strictly on the mirror plane (<= 12cm)
+                    // may sample planar reflection radiance while keeping Stock SL SRC_ALPHA blending.
+                    if (d.pipelineKind == 2u)
+                    {
+                        const bool isCoplanarMetallicBlendMirror =
+                            (intervalPlaneDist <= 0.12f) &&
+                            (d.materialParams[1] >= 0.50f) &&
+                            (d.materialParams[0] <= 0.22f);
+                        if (!isLegacySolidAlphaMirror && !isCoplanarMetallicBlendMirror)
+                        {
+                            return;
+                        }
+                    }
+                    else
+                    {
+                        // Reject opaque colored/textured PBR dielectrics (even when they carry an ORM map!)
+                        // so painted walls, wood, ceramics, and furniture near mirrors are never falsely tagged.
+                        const bool isMetallicOpaqueMirror = (d.materialParams[1] >= 0.50f && (d.materialParams[0] <= 0.30f || hasOrmMap));
+                        const bool isDarkGlassOpaqueMirror = (maxBaseRgb <= 0.16f && (d.materialParams[0] <= 0.20f || hasOrmMap));
+                        if (!isMetallicOpaqueMirror && !isDarkGlassOpaqueMirror)
+                        {
+                            return;
+                        }
+                    }
+                }
+                else if (d.pipelineKind == 2u)
+                {
+                    if (!isLegacySolidAlphaMirror)
+                    {
+                        return;
+                    }
+                }
 
-                if (d.materialParams[0] <= 0.42f ||
-                    d.materialParams[1] >= 0.30f ||
-                    ((d.materialFlags & (2u | 8u | 4096u)) != 0u))
+                if (d.materialParams[0] <= 0.32f ||
+                    d.materialParams[1] >= 0.50f ||
+                    ((d.materialFlags & (2u | 8u)) != 0u))
                 {
                     d.materialFlags |= kMatFlagPlanarMirrorReceiver;
                     anySmoothReceiverTagged = true;
-                    // Only thin mirror panels (projHalfExt <= 0.48m) near the mirror plane hide the whole draw in Pass_PlanarHeroMirror;
-                    // thick-AABB mirrors (e.g. Mirror A with projHalfExt > 0.48m) still get kMatFlagPlanarMirrorReceiver!
-                    if (projHalfExt <= 0.48f && planeDist <= 0.45f)
+                    // Only thin opaque mirror panels or legacy .dae solid-alpha mirror sheets (projHalfExt <= 0.48m)
+                    // hide the whole draw in Pass_PlanarHeroMirror; authored translucent PBR glass stays visible!
+                    if ((d.pipelineKind != 2u || isLegacySolidAlphaMirror) &&
+                        projHalfExt <= 0.48f && planeDist <= 0.35f)
                     {
                         d.isPlanarMirrorReceiver = true;
                     }

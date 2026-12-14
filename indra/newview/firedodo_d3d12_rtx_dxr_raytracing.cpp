@@ -2233,9 +2233,14 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                         }
                         std::memcpy(desc.Transform, sp.worldTransform, sizeof(desc.Transform));
                         desc.InstanceID = static_cast<UINT>(pi);
-                        // Wildfire R154c: bit 0 (0x01) = reflection/primary/bounce visibility, bit 1 (0x02) = shadow caster.
-                        // Fullbright globes/lenses/neon and kSceneRiggedNoShadowFlag keep 0x01 so they reflect & emit GI without casting shadows.
-                        desc.InstanceMask = sp.noShadowCaster ? 0x01u : 0x03u;
+                        // Wildfire R154c + R159f: 3-bit hardware RT InstanceMask:
+                        //   bit 0 (0x01) = reflection/primary/bounce visibility
+                        //   bit 1 (0x02) = sun shadow caster
+                        //   bit 2 (0x04) = local punctual light shadow caster
+                        // Compact lamp housings keep 0x03 (reflect + crisp sun shadow) without self-shadowing local lights.
+                        desc.InstanceMask = sp.noShadowCaster
+                            ? 0x01u
+                            : (sp.noLocalLightShadowCaster ? 0x03u : 0x07u);
                         const std::size_t ci = multiPartCacheIndices[pi];
                         const MultiPartStaticBlasEntry* entryPtr =
                             (ci < sMultiPartStaticBlasCache.size()) ? &sMultiPartStaticBlasCache[ci] : nullptr;
@@ -2761,7 +2766,9 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                             (extractStaticPartCamDistSq(activeStaticParts[i], camPos.mV[0], camPos.mV[1], camPos.mV[2]) > (72.0f * 72.0f));
                         std::memcpy(desc.Transform, activeStaticParts[i].worldTransform, sizeof(desc.Transform));
                         desc.InstanceID = i;
-                        desc.InstanceMask = activeStaticParts[i].noShadowCaster ? 0x01u : 0x03u;
+                        desc.InstanceMask = activeStaticParts[i].noShadowCaster
+                            ? 0x01u
+                            : (activeStaticParts[i].noLocalLightShadowCaster ? 0x03u : 0x07u);
                         const std::size_t ci = activeStaticCacheIndices[i];
                         const MultiPartStaticBlasEntry* entryPtr =
                             (ci < sMultiPartStaticBlasCache.size()) ? &sMultiPartStaticBlasCache[ci] : nullptr;
@@ -2783,7 +2790,7 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                 const bool hasAlphaCut = (skinnedParts[si].instanceMeta.uvScaleAndCutoff[2] > 0.0f);
                 std::memcpy(desc.Transform, skinnedParts[si].worldTransform, sizeof(desc.Transform));
                 desc.InstanceID = i;
-                desc.InstanceMask = skinnedParts[si].noShadowCaster ? 0x01u : 0x03u;
+                desc.InstanceMask = skinnedParts[si].noShadowCaster ? 0x01u : 0x07u;
                 desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE |
                     (hasAlphaCut ? D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE
                                  : D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE);
@@ -2856,7 +2863,9 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                             (extractStaticPartCamDistSq(activeStaticParts[i], camPos.mV[0], camPos.mV[1], camPos.mV[2]) > (72.0f * 72.0f));
                         std::memcpy(pInstData[i].Transform, activeStaticParts[i].worldTransform, sizeof(pInstData[i].Transform));
                         pInstData[i].InstanceID = i;
-                        pInstData[i].InstanceMask = activeStaticParts[i].noShadowCaster ? 0x01u : 0x03u;
+                        pInstData[i].InstanceMask = activeStaticParts[i].noShadowCaster
+                            ? 0x01u
+                            : (activeStaticParts[i].noLocalLightShadowCaster ? 0x03u : 0x07u);
                         const std::size_t ci = activeStaticCacheIndices[i];
                         const MultiPartStaticBlasEntry* entryPtr =
                             (ci < sMultiPartStaticBlasCache.size()) ? &sMultiPartStaticBlasCache[ci] : nullptr;
@@ -2871,7 +2880,7 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                         const bool hasAlphaCut = (skinnedParts[si].instanceMeta.uvScaleAndCutoff[2] > 0.0f);
                         std::memcpy(pInstData[i].Transform, skinnedParts[si].worldTransform, sizeof(pInstData[i].Transform));
                         pInstData[i].InstanceID = i;
-                        pInstData[i].InstanceMask = skinnedParts[si].noShadowCaster ? 0x01u : 0x03u;
+                        pInstData[i].InstanceMask = skinnedParts[si].noShadowCaster ? 0x01u : 0x07u;
                         pInstData[i].Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE |
                             (hasAlphaCut ? D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE
                                          : D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE);
@@ -5107,6 +5116,11 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
         sDxrRestirDiResources.hasLastCamPos = true;
         sLastDxrRestirDiRes.store(restirPublishedTex, std::memory_order_release);
     }
+    else
+    {
+        sDxrRestirDiResources.historyValid = false;
+        sLastDxrRestirDiRes.store(nullptr, std::memory_order_release);
+    }
     if (dispatchedRadCache && reflectionFenced)
     {
         sDxrRadCacheResources.historyValid = true;
@@ -5117,8 +5131,7 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
     }
     else
     {
-        sDxrRestirDiResources.historyValid = false;
-        sLastDxrRestirDiRes.store(nullptr, std::memory_order_release);
+        sDxrRadCacheResources.historyValid = false;
     }
 
     commitCpu.finish();

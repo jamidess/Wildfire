@@ -1802,7 +1802,7 @@ void CSSsrComposite(uint3 dtid : SV_DispatchThreadID)
     const float roughness = saturate(thinG.b);
     const float metallic = saturate(thinG.a);
     const bool isMirrorGlass = (abs(metallic - 0.67f) < 0.12f);
-    const float opaqueKeep = isMirrorGlass ? 1.0f : saturate(1.0f - alphaOverlay);
+    const float opaqueKeep = saturate(1.0f - alphaOverlay);
     float dxrHybridMask = 1.0f;
     if ((uFlags & 8u) != 0u)
     {
@@ -2044,8 +2044,16 @@ struct VolFogCsmData
     row_major float4x4 prevViewProjForCurrCamRel;
     float4 prevCamDeltaAndFroxelDepth;
     float4 eepHazeColorAndDensity;
-    float4 csmSplits;
+    float4 csmSplits;             // xyz=cascadeSplits, w=regionWaterHeightZ when uFlags&128
     uint4  projCookieWorldSlots;
+    float4 weatherFogParams;      // x=extinction(m^-1), y=baseZ(m), z=scaleHeight(m), w=camWorldZ(m)
+    float4 weatherFogOptions;     // x=baseR91DensityScale, y=farMaxDist(m), z=weatherFogActive(0/1), w=enhancedEepHazeBoost
+    float4 fogBankCenterAndFade;  // xyz=bankCenterWS, w=fadeDistance(m)
+    float4 fogBankExtentsAndExt;  // xyz=halfExtents(m), w=bankExtinction(m^-1)
+    float4 fogBankScaleHAndBaseZ; // x=bankScaleHeight(m), y=bankBaseZ(m), z=bankActive(0/1), w=camWorldX(m)
+    float4 coastalFrontParams;    // xy=originXY, zw=dirXY
+    float4 coastalFrontTiming;    // x=posAlongDir(m), y=halfWidth(m), z=frontActive(0/1), w=camWorldY(m)
+    float4 cloudMapParams;        // xy=cloudMapOriginXY, z=invSpan(1/2048), w=cloudShadowStrength[0..1]
 };
 
 cbuffer VolFogCB : register(b0)
@@ -2060,7 +2068,7 @@ cbuffer VolFogCB : register(b0)
     uint   uLightCount;
     uint   uReverseZ;
     uint   uFrameIndex;
-    uint   uFlags; // bit0=hasCsmShadow, bit1=hasHistory, bit3=hasProjectorShadows, bit4=hasForwardAlphaAtten
+    uint   uFlags; // bit0=hasCsmShadow, bit1=hasHistory, bit3=hasProjectorShadows, bit4=hasForwardAlphaAtten, bit5=hasWeatherHeightFog, bit6=hasWeatherCloudMap, bit7=hasWaterPlaneClamp
     float  uFroxelNearM;
     float  uFroxelFarM;
     float  uNearZ;
@@ -2221,6 +2229,154 @@ bool vfSampleProjectorCookie(uint cookieSlot, float2 projUv, float focusMip, Vol
     outCookieRgb = vfSrgbToLinearRgb(s.rgb) * saturate(s.a);
     return true;
 }
+
+// Analytical integral of exponential height fog sigma(z) = sigma0 * exp(-max(z - baseZ, 0) / H)
+// along ray segment [t0, t1] where z(t) = camWorldZ + rayDirZ * t.
+float vfIntegrateHeightFogOpticalDepth(
+    float t0,
+    float t1,
+    float camWorldZ,
+    float rayDirZ,
+    float sigma0,
+    float baseZ,
+    float scaleH)
+{
+    const float segLen = max(t1 - t0, 0.0f);
+    if (segLen <= 1e-4f || sigma0 <= 1e-6f)
+    {
+        return 0.0f;
+    }
+    const float H = max(scaleH, 0.5f);
+    const float z0 = camWorldZ + rayDirZ * t0;
+    const float z1 = camWorldZ + rayDirZ * t1;
+
+    // Entire segment at or below baseZ -> constant density sigma0.
+    if (z0 <= baseZ && z1 <= baseZ)
+    {
+        return sigma0 * segLen;
+    }
+
+    float dtBelow = 0.0f;
+    float zHi0 = z0;
+    float zHi1 = z1;
+    float dtAbove = segLen;
+
+    // If the segment crosses z = baseZ, split cleanly into below-base and above-base subsegments.
+    if ((z0 < baseZ && z1 > baseZ) || (z0 > baseZ && z1 < baseZ))
+    {
+        const float tCross = clamp((baseZ - camWorldZ) / rayDirZ, t0, t1);
+        if (z0 < baseZ)
+        {
+            dtBelow = max(tCross - t0, 0.0f);
+            dtAbove = max(t1 - tCross, 0.0f);
+            zHi0 = baseZ;
+            zHi1 = z1;
+        }
+        else
+        {
+            dtAbove = max(tCross - t0, 0.0f);
+            dtBelow = max(t1 - tCross, 0.0f);
+            zHi0 = z0;
+            zHi1 = baseZ;
+        }
+    }
+
+    const float a = min(max(zHi0 - baseZ, 0.0f) / H, 20.0f);
+    const float b = min(max(zHi1 - baseZ, 0.0f) / H, 20.0f);
+    const float diff = b - a;
+    float tauAbove = 0.0f;
+    if (dtAbove > 1e-4f)
+    {
+        if (abs(diff) < 1e-3f)
+        {
+            tauAbove = sigma0 * dtAbove * exp(-0.5f * (a + b));
+        }
+        else
+        {
+            tauAbove = sigma0 * dtAbove * ((exp(-a) - exp(-b)) / diff);
+        }
+    }
+    return max(sigma0 * dtBelow + tauAbove, 0.0f);
+}
+
+float vfEvalFogBankWeight(float3 worldPos, VolFogCsmData csm)
+{
+    if (csm.fogBankScaleHAndBaseZ.z <= 0.5f || csm.fogBankExtentsAndExt.w <= 1e-6f)
+    {
+        return 0.0f;
+    }
+    const float3 localPos = worldPos - csm.fogBankCenterAndFade.xyz;
+    const float3 q = abs(localPos) - max(csm.fogBankExtentsAndExt.xyz, float3(1.0f, 1.0f, 1.0f));
+    const float sd = length(max(q, 0.0f)) + min(max(q.x, max(q.y, q.z)), 0.0f);
+    return saturate(-sd / max(csm.fogBankCenterAndFade.w, 0.25f));
+}
+
+float vfFrontNoise2D(float2 p)
+{
+    const float2 i = floor(p);
+    const float2 f = frac(p);
+    const float2 u = f * f * (3.0f - 2.0f * f);
+    float h00 = frac(sin(dot(i + float2(0.0f, 0.0f), float2(127.1f, 311.7f))) * 43758.5453f);
+    float h10 = frac(sin(dot(i + float2(1.0f, 0.0f), float2(127.1f, 311.7f))) * 43758.5453f);
+    float h01 = frac(sin(dot(i + float2(0.0f, 1.0f), float2(127.1f, 311.7f))) * 43758.5453f);
+    float h11 = frac(sin(dot(i + float2(1.0f, 1.0f), float2(127.1f, 311.7f))) * 43758.5453f);
+    return lerp(lerp(h00, h10, u.x), lerp(h01, h11, u.x), u.y);
+}
+
+float vfEvalCoastalFrontWeight(float2 worldXY, VolFogCsmData csm)
+{
+    if (csm.coastalFrontTiming.z <= 0.5f)
+    {
+        return 1.0f;
+    }
+    const float2 d = worldXY - csm.coastalFrontParams.xy;
+    const float proj = dot(d, csm.coastalFrontParams.zw);
+    const float warp = (vfFrontNoise2D(worldXY * 0.008f) - 0.5f) * 60.0f +
+                       (vfFrontNoise2D(worldXY * 0.022f + float2(13.7f, 7.1f)) - 0.5f) * 24.0f;
+    const float distFromCenter = abs(proj - csm.coastalFrontTiming.x + warp);
+    const float halfW = max(csm.coastalFrontTiming.y, 12.0f);
+    const float edgeSoft = max(halfW * 0.85f, 32.0f);
+    return 1.0f - smoothstep(max(halfW - edgeSoft, 0.0f), halfW + edgeSoft, distFromCenter);
+}
+
+float vfIntegrateFarFogBankOpticalDepth(
+    float t0,
+    float t1,
+    float3 camWorldPos,
+    float3 rayDir,
+    VolFogCsmData csm)
+{
+    if (csm.fogBankScaleHAndBaseZ.z <= 0.5f || csm.fogBankExtentsAndExt.w <= 1e-6f || t1 <= t0 + 0.1f)
+    {
+        return 0.0f;
+    }
+    const float3 bMin = csm.fogBankCenterAndFade.xyz - csm.fogBankExtentsAndExt.xyz;
+    const float3 bMax = csm.fogBankCenterAndFade.xyz + csm.fogBankExtentsAndExt.xyz;
+    const float3 invDir = float3(
+        (abs(rayDir.x) > 1e-5f) ? rcp(rayDir.x) : 1e5f,
+        (abs(rayDir.y) > 1e-5f) ? rcp(rayDir.y) : 1e5f,
+        (abs(rayDir.z) > 1e-5f) ? rcp(rayDir.z) : 1e5f);
+    const float3 tA = (bMin - camWorldPos) * invDir;
+    const float3 tB = (bMax - camWorldPos) * invDir;
+    const float3 tMinV = min(tA, tB);
+    const float3 tMaxV = max(tA, tB);
+    const float tEnter = max(t0, max(tMinV.x, max(tMinV.y, tMinV.z)));
+    const float tExit  = min(t1, min(tMaxV.x, min(tMaxV.y, tMaxV.z)));
+    if (tExit <= tEnter + 0.1f)
+    {
+        return 0.0f;
+    }
+    const float tMid = 0.5f * (tEnter + tExit);
+    const float3 midPos = camWorldPos + rayDir * tMid;
+    const float edgeSoft = saturate((tExit - tEnter) / max(csm.fogBankCenterAndFade.w, 1.0f));
+    const float midW = max(vfEvalFogBankWeight(midPos, csm), edgeSoft * 0.65f);
+    const float tau = vfIntegrateHeightFogOpticalDepth(
+        tEnter, tExit, camWorldPos.z, rayDir.z,
+        csm.fogBankExtentsAndExt.w * midW,
+        csm.fogBankScaleHAndBaseZ.y,
+        csm.fogBankScaleHAndBaseZ.x);
+    return tau;
+}
 )"
 R"(
 // R91 (B9 / Graphics 4.10): Pass 1 - 3D Froxel Scattering & Extinction Injection + 3D Temporal Reprojection.
@@ -2253,9 +2409,42 @@ void CSVolumetricFogHalfRes(uint3 dtid : SV_DispatchThreadID)
     const float dSample = lerp(d0, d1, 0.15f + 0.70f * jitter);
     const float3 p = rayDir * dSample;
 
-    const float densityScale = max(uFogColorAndDensity.w, 0.0f);
+    const bool hasWeatherFog = ((uFlags & 32u) != 0u) && (csmData.weatherFogOptions.z > 0.5f);
+    const float enhHazeBoost = max(csmData.weatherFogOptions.w, 0.0f);
+    const float baseR91Scale = (hasWeatherFog || enhHazeBoost > 1e-3f)
+        ? max(csmData.weatherFogOptions.x, 0.0f)
+        : max(uFogColorAndDensity.w, 0.0f);
     const float heightFactor = exp(-clamp(p.z * 0.045f + 0.25f, -0.5f, 4.0f));
-    const float localSigma = densityScale * (0.0036f + 0.0048f * heightFactor);
+    const float eepHazeDensInit = saturate(csmData.eepHazeColorAndDensity.w);
+    const float enhSigma = (enhHazeBoost > 1e-3f)
+        ? (enhHazeBoost * eepHazeDensInit * (0.0018f + 0.0020f * heightFactor))
+        : 0.0f;
+    const float r91Sigma = baseR91Scale * (0.0036f + 0.0048f * heightFactor) + enhSigma;
+    float weatherSigma = 0.0f;
+    if (hasWeatherFog)
+    {
+        const float3 camWorldPos = float3(
+            csmData.fogBankScaleHAndBaseZ.w,
+            csmData.coastalFrontTiming.w,
+            csmData.weatherFogParams.w);
+        const float3 worldPos = p + camWorldPos;
+        const float frontW = vfEvalCoastalFrontWeight(worldPos.xy, csmData);
+        const float hAbove = max(worldPos.z - csmData.weatherFogParams.y, 0.0f);
+        const float scaleH = max(csmData.weatherFogParams.z, 0.5f);
+        const float globalWeatherSigma =
+            max(csmData.weatherFogParams.x, 0.0f) * exp(-min(hAbove / scaleH, 20.0f)) * frontW;
+
+        const float bankW = vfEvalFogBankWeight(worldPos, csmData);
+        float bankSigma = 0.0f;
+        if (bankW > 1e-4f)
+        {
+            const float bankHAbove = max(worldPos.z - csmData.fogBankScaleHAndBaseZ.y, 0.0f);
+            const float bankScaleH = max(csmData.fogBankScaleHAndBaseZ.x, 0.5f);
+            bankSigma = csmData.fogBankExtentsAndExt.w * bankW * exp(-min(bankHAbove / bankScaleH, 20.0f));
+        }
+        weatherSigma = globalWeatherSigma + bankSigma;
+    }
+    const float localSigma = r91Sigma + weatherSigma;
 
     const float sunLenSq = dot(uSunDirAndVis.xyz, uSunDirAndVis.xyz);
     const float3 sunDir = (sunLenSq > 1e-6f) ? (uSunDirAndVis.xyz * rsqrt(sunLenSq)) : float3(0.0f, 0.0f, 1.0f);
@@ -2265,9 +2454,28 @@ void CSVolumetricFogHalfRes(uint3 dtid : SV_DispatchThreadID)
     const float eepHazeDens = saturate(csmData.eepHazeColorAndDensity.w);
     const float3 sunScatterCol = max(uFogColorAndDensity.rgb, float3(0.0f, 0.0f, 0.0f));
 
-    const float sunShadowVis = vfSampleCsmSunVisibility(p, csmData);
-    float3 stepLight = eepHazeRgb * (0.09f * (1.0f - 0.35f * eepHazeDens)) +
-                       sunScatterCol * (0.60f * saturate(uSunDirAndVis.w) * sunShadowVis * sunPhase);
+    float sunShadowVis = vfSampleCsmSunVisibility(p, csmData);
+    // Weather Phase 4 (Section 5D): Project world-space 2D Cloud Coverage Map along sunDir
+    // into the froxel injection pass so volumetric god-rays/sunbeams move with clouds!
+    if (((uFlags & 64u) != 0u) && (csmData.cloudMapParams.z > 1e-6f) && (csmData.cloudMapParams.w > 1e-3f))
+    {
+        const float3 camWorldForCloud = float3(
+            csmData.fogBankScaleHAndBaseZ.w,
+            csmData.coastalFrontTiming.w,
+            csmData.weatherFogParams.w);
+        const float3 worldP = p + camWorldForCloud;
+        const float cloudAlt = max(240.0f, camWorldForCloud.z + 120.0f);
+        const float denom = max(0.14f, abs(sunDir.z));
+        const float2 projXY = worldP.xy + (sunDir.xy / denom) * max(0.0f, cloudAlt - worldP.z);
+        const float2 cmUv = frac((projXY - csmData.cloudMapParams.xy) * csmData.cloudMapParams.z + 0.5f);
+        const float cloudCov = saturate(gDepth.SampleLevel(gLinearClamp, cmUv, 0.0f));
+        sunShadowVis *= (1.0f - cloudCov * saturate(csmData.cloudMapParams.w) * 0.78f);
+    }
+    const float3 r91BaseLight = eepHazeRgb * (0.09f * (1.0f - 0.35f * eepHazeDens)) +
+                                sunScatterCol * (0.60f * saturate(uSunDirAndVis.w) * sunShadowVis * sunPhase);
+    const float3 weatherBaseLight = vfSrgbToLinearRgb(eepHazeRgb * 0.5f) * 0.85f +
+                                    sunScatterCol * (0.35f * saturate(uSunDirAndVis.w) * sunShadowVis * sunPhase);
+    float3 punctualLight = float3(0.0f, 0.0f, 0.0f);
 
     const uint maxLights = min(uLightCount, 64u);
     [loop]
@@ -2358,10 +2566,13 @@ void CSVolumetricFogHalfRes(uint3 dtid : SV_DispatchThreadID)
         }
 
         const float phase = vfHenyeyGreenstein(dot(-rayDir, L_to_p), 0.48f);
-        stepLight += max(colFall.rgb, 0.0f) * projCookieRgb * (dAtten * coneAtten * projShadowVis * (0.35f + phase) * 0.85f);
+        punctualLight += max(colFall.rgb, 0.0f) * projCookieRgb * (dAtten * coneAtten * projShadowVis * (0.35f + phase) * 0.85f);
     }
 
-    float4 curCell = float4(min(stepLight, float3(4.5f, 4.5f, 4.5f)) * localSigma, localSigma);
+    const float3 totalScatterPerM =
+        min(r91BaseLight + punctualLight, float3(4.5f, 4.5f, 4.5f)) * r91Sigma +
+        min(weatherBaseLight + punctualLight, float3(4.5f, 4.5f, 4.5f)) * weatherSigma;
+    float4 curCell = float4(totalScatterPerM, localSigma);
 
     // True 3D froxel temporal reprojection using unjittered froxel center + prevViewProjForCurrCamRel.
     if ((uFlags & 2u) != 0u)
@@ -2393,7 +2604,8 @@ void CSVolumetricFogHalfRes(uint3 dtid : SV_DispatchThreadID)
 
     gVolFogFroxelUav[dtid] = curCell;
 }
-
+)"
+R"(
 // R91 (B9 / Graphics 4.10): Pass 2 - Analytical front-to-back 64-slice froxel transmittance integration.
 [numthreads(8, 8, 1)]
 void CSVolumetricFogAccumulate(uint3 dtid : SV_DispatchThreadID)
@@ -2406,9 +2618,15 @@ void CSVolumetricFogAccumulate(uint3 dtid : SV_DispatchThreadID)
     const uint froxelD = clamp(uint(csmData.prevCamDeltaAndFroxelDepth.w + 0.5f), 1u, 128u);
     const float froxelNear = max(uFroxelNearM, 0.1f);
     const float froxelFar = max(uFroxelFarM, froxelNear + 1.0f);
-    const float densityScale = max(uFogColorAndDensity.w, 0.0f);
+    const bool hasWeatherFog = ((uFlags & 32u) != 0u) && (csmData.weatherFogOptions.z > 0.5f);
+    const float enhHazeBoost = max(csmData.weatherFogOptions.w, 0.0f);
+    const float densityScale = (hasWeatherFog || enhHazeBoost > 1e-3f)
+        ? max(csmData.weatherFogOptions.x, 0.0f)
+        : max(uFogColorAndDensity.w, 0.0f);
     const float eepHazeDens = saturate(csmData.eepHazeColorAndDensity.w);
-    const float extraExtScale = saturate(densityScale * 0.42f * (1.0f - 0.45f * eepHazeDens));
+    const float extraExtScale = hasWeatherFog
+        ? 1.0f
+        : saturate(max(densityScale * 0.42f, enhHazeBoost * 0.35f) * (1.0f - 0.45f * eepHazeDens));
 
     float3 accumScatter = float3(0.0f, 0.0f, 0.0f);
     float transmittance = 1.0f;
@@ -2453,14 +2671,57 @@ void CSVolumetricFogComposite(uint3 dtid : SV_DispatchThreadID)
     const float rawD = gDepth.Load(int3(fullPx, 0));
     const bool isSky = isVfSkyDepth(rawD);
 
+    const VolFogCsmData csmData = gVolFogCsmData[0];
+    const bool hasWeatherFog = ((uFlags & 32u) != 0u) && (csmData.weatherFogOptions.z > 0.5f);
+    const bool hasWaterPlane = ((uFlags & 128u) != 0u);
     const float froxelNear = max(uFroxelNearM, 0.1f);
     const float froxelFar = max(uFroxelFarM, froxelNear + 1.0f);
     float endDist = froxelFar;
+    float3 rayDir = float3(0.0f, 1.0f, 0.0f);
+    bool rayDirValid = false;
     if (!isSky)
     {
         const float3 endPos = vfReconstructCamRel(uv, rawD);
         endDist = length(endPos);
+        if (endDist > 1e-4f)
+        {
+            rayDir = endPos / endDist;
+            rayDirValid = true;
+        }
     }
+    else if (hasWeatherFog || hasWaterPlane)
+    {
+        const float farD = (uReverseZ != 0u) ? 0.004f : 0.996f;
+        const float3 farPos = vfReconstructCamRel(uv, farD);
+        const float farLenSq = dot(farPos, farPos);
+        if (farLenSq > 1e-6f)
+        {
+            rayDir = farPos * rsqrt(farLenSq);
+            rayDirValid = true;
+        }
+        if (hasWeatherFog)
+        {
+            endDist = max(csmData.weatherFogOptions.y, froxelFar + 1.0f);
+        }
+    }
+    // Clamp air-fog distance to the region water surface for above-water downward rays so ocean water
+    // and submerged shorelines share exact unified 0..512m froxel + height fog with opaque & PBR alpha.
+    bool hitWaterPlane = false;
+    if (hasWaterPlane && rayDirValid && rayDir.z < -1e-4f)
+    {
+        const float camWorldZ = csmData.weatherFogParams.w;
+        const float waterZ = csmData.csmSplits.w;
+        if (camWorldZ > waterZ + 0.01f)
+        {
+            const float waterPlaneDist = (waterZ - camWorldZ) / rayDir.z;
+            if (waterPlaneDist >= 0.0f && waterPlaneDist < endDist)
+            {
+                endDist = waterPlaneDist;
+                hitWaterPlane = true;
+            }
+        }
+    }
+    const bool isSkyRay = isSky && !hitWaterPlane;
     if (endDist <= froxelNear * 0.5f)
     {
         return;
@@ -2489,8 +2750,61 @@ void CSVolumetricFogComposite(uint3 dtid : SV_DispatchThreadID)
         return;
     }
 
-    const float3 inScatter = max(fogSample.rgb, 0.0f) * opaqueBlend;
-    const float trans = lerp(1.0f, clamp(fogSample.a, 0.25f, 1.0f), opaqueBlend);
+    float3 totalScatter = max(fogSample.rgb, 0.0f);
+    float totalTrans = clamp(fogSample.a, hasWeatherFog ? 0.02f : 0.25f, 1.0f);
+
+    // Seamless analytical height-fog + distant OBB fog-bank continuation beyond the 128 m froxel range.
+    if (hasWeatherFog && rayDirValid && endDist > froxelFar + 0.1f)
+    {
+        const float farMaxDist = max(csmData.weatherFogOptions.y, froxelFar + 1.0f);
+        const float farEnd = isSkyRay ? farMaxDist : min(endDist, farMaxDist);
+        const float3 camWorldPos = float3(
+            csmData.fogBankScaleHAndBaseZ.w,
+            csmData.coastalFrontTiming.w,
+            csmData.weatherFogParams.w);
+        float farFrontW = 1.0f;
+        if (csmData.coastalFrontTiming.z > 0.5f)
+        {
+            const float f0 = vfEvalCoastalFrontWeight(camWorldPos.xy + rayDir.xy * lerp(froxelFar, farEnd, 0.15f), csmData);
+            const float f1 = vfEvalCoastalFrontWeight(camWorldPos.xy + rayDir.xy * lerp(froxelFar, farEnd, 0.40f), csmData);
+            const float f2 = vfEvalCoastalFrontWeight(camWorldPos.xy + rayDir.xy * lerp(froxelFar, farEnd, 0.65f), csmData);
+            const float f3 = vfEvalCoastalFrontWeight(camWorldPos.xy + rayDir.xy * lerp(froxelFar, farEnd, 0.90f), csmData);
+            const float elevFade = isSkyRay ? (1.0f - smoothstep(0.05f, 0.35f, rayDir.z)) : 1.0f;
+            farFrontW = 0.25f * (f0 + f1 + f2 + f3) * elevFade;
+        }
+        const float tauGlobalFar = vfIntegrateHeightFogOpticalDepth(
+            froxelFar,
+            farEnd,
+            camWorldPos.z,
+            rayDir.z,
+            max(csmData.weatherFogParams.x, 0.0f) * farFrontW,
+            csmData.weatherFogParams.y,
+            csmData.weatherFogParams.z);
+        const float tauBankFar = vfIntegrateFarFogBankOpticalDepth(
+            froxelFar,
+            farEnd,
+            camWorldPos,
+            rayDir,
+            csmData);
+        const float tauFar = tauGlobalFar + tauBankFar;
+        if (tauFar > 1e-5f)
+        {
+            const float farTrans = exp(-min(tauFar, 8.0f));
+            const float3 eepHazeRgb = max(csmData.eepHazeColorAndDensity.rgb, float3(0.01f, 0.01f, 0.01f));
+            const float3 sunScatterCol = max(uFogColorAndDensity.rgb, float3(0.0f, 0.0f, 0.0f));
+            const float sunLenSq = dot(uSunDirAndVis.xyz, uSunDirAndVis.xyz);
+            const float3 sunDir = (sunLenSq > 1e-6f) ? (uSunDirAndVis.xyz * rsqrt(sunLenSq)) : float3(0.0f, 0.0f, 1.0f);
+            const float sunPhase = vfHenyeyGreenstein(dot(rayDir, sunDir), 0.65f);
+            const float3 weatherFarLight = vfSrgbToLinearRgb(eepHazeRgb * 0.5f) * 0.85f +
+                                           sunScatterCol * (0.35f * saturate(uSunDirAndVis.w) * sunPhase);
+            const float3 farScatter = min(weatherFarLight, float3(4.5f, 4.5f, 4.5f)) * (1.0f - farTrans);
+            totalScatter = totalScatter + totalTrans * farScatter;
+            totalTrans = clamp(totalTrans * farTrans, 0.02f, 1.0f);
+        }
+    }
+
+    const float3 inScatter = totalScatter * opaqueBlend;
+    const float trans = lerp(1.0f, totalTrans, opaqueBlend);
     gWorldHdrUav[fullPx] = float4(max(dst.rgb, 0.0f) * trans + inScatter, dst.a);
 }
 )";
@@ -2778,15 +3092,97 @@ void CSScreenSpaceSunShadowMaskMain(uint3 dtid : SV_DispatchThreadID)
         const float2 prevUv = uv + velPx * float2(uMotionScaleX, uMotionScaleY);
         if (prevUv.x > 0.002f && prevUv.x < 0.998f && prevUv.y > 0.002f && prevUv.y < 0.998f)
         {
-            const float dxrCenter = saturate(gPrevDxrShadow.SampleLevel(sLinearClamp, prevUv, 0.0f).r);
             const int2 maxPx = int2(max(int(uWidth) - 1, 0), max(int(uHeight) - 1, 0));
-            const float depthTol = max(camDist * 0.025f, 0.05f);
+            const float2 dimsF = float2(float(uWidth), float(uHeight));
+            const float2 prevTexelPos = prevUv * dimsF - 0.5f;
+            const int2 prevBasePx = int2(floor(prevTexelPos));
+            const float2 prevFrac = saturate(prevTexelPos - float2(prevBasePx));
+
+            // Wildfire R150 + R158 + R159c: Depth-aware bilateral 2x2 reprojection of gPrevDxrShadow
+            // against gPrevLinDepth so overlapping foreground/background silhouettes NEVER bleed shadows
+            // across depth discontinuities or strobe under Halton sub-pixel jitter.
+            const bool hasPrevLinDepth = ((uFlags & 16u) != 0u);
+            float expectedPrevLinZ = 0.0f;
+            float zTolLo = 0.09f;
+            float zTolHi = 0.28f;
+            float depthDisoccStab = 1.0f;
+            float dxrCenter = saturate(gPrevDxrShadow.SampleLevel(sLinearClamp, prevUv, 0.0f).r);
+            bool prevDepthReady = false;
+            if (hasPrevLinDepth)
+            {
+                const float4 prevClip = mul(fd.prevViewProjForCurrCamRel, float4(worldCamRel, 1.0f));
+                expectedPrevLinZ = prevClip.w;
+                if (!isfinite(expectedPrevLinZ) || expectedPrevLinZ <= 1e-3f)
+                {
+                    depthDisoccStab = 0.0f;
+                }
+                else
+                {
+                    zTolLo = max(expectedPrevLinZ * 0.055f, 0.09f);
+                    zTolHi = max(expectedPrevLinZ * 0.145f, 0.28f);
+                    float bestZErr = 1e9f;
+                    float bestCornerVis = dxrCenter;
+                    float bilinSum = 0.0f;
+                    float bilinWSum = 0.0f;
+                    bool anyValidPrevZ = false;
+                    [unroll]
+                    for (int dy = 0; dy <= 1; ++dy)
+                    {
+                        const float wy = (dy == 0) ? (1.0f - prevFrac.y) : prevFrac.y;
+                        [unroll]
+                        for (int dx = 0; dx <= 1; ++dx)
+                        {
+                            const float wx = (dx == 0) ? (1.0f - prevFrac.x) : prevFrac.x;
+                            const int2 sp = clamp(prevBasePx + int2(dx, dy), int2(0, 0), maxPx);
+                            const float pz = gPrevLinDepth.Load(int3(sp, 0));
+                            if (isfinite(pz) && pz > 1e-3f && pz < 1e5f)
+                            {
+                                const float zErr = abs(pz - expectedPrevLinZ);
+                                const float cornerVis = saturate(gPrevDxrShadow.Load(int3(sp, 0)).r);
+                                if (zErr < bestZErr)
+                                {
+                                    bestZErr = zErr;
+                                    bestCornerVis = cornerVis;
+                                }
+                                anyValidPrevZ = true;
+                                const float zMatchW = 1.0f - smoothstep(zTolLo, zTolHi, zErr);
+                                const float wCorner = wx * wy * zMatchW;
+                                bilinSum += cornerVis * wCorner;
+                                bilinWSum += wCorner;
+                            }
+                        }
+                    }
+                    if (!anyValidPrevZ)
+                    {
+                        depthDisoccStab = 0.0f;
+                    }
+                    else
+                    {
+                        depthDisoccStab = 1.0f - smoothstep(zTolLo, zTolHi, bestZErr);
+                        if (bilinWSum > 1e-4f)
+                        {
+                            dxrCenter = saturate(bilinSum / bilinWSum);
+                        }
+                        else if (bestZErr < zTolHi)
+                        {
+                            dxrCenter = bestCornerVis;
+                        }
+                        prevDepthReady = true;
+                    }
+                }
+            }
+
+            const float depthTol = max(camDist * 0.030f, 0.06f);
+)"
+R"(
             float nbSum = 0.0f;
             float nbWSum = 0.0f;
+            float nbMin = 1.0f;
+            float nbMax = 0.0f;
             float dxrMin = dxrCenter;
             float dxrMax = dxrCenter;
             float velDiffMax = 0.0f;
-            uint rejectedNbCount = 0u;
+            uint depthRejectedNbCount = 0u;
             [unroll]
             for (int oy = -1; oy <= 1; ++oy)
             {
@@ -2803,110 +3199,131 @@ void CSScreenSpaceSunShadowMaskMain(uint3 dtid : SV_DispatchThreadID)
                     const float nbRawD = gDepth.Load(int3(nbPx, 0));
                     if (ssIsSkyDepth(nbRawD))
                     {
-                        ++rejectedNbCount;
+                        ++depthRejectedNbCount;
                         continue;
                     }
                     const float2 nbUv = (float2(nbPx) + 0.5f) * invDims;
                     const float nbDist = length(ssReconstructCamRel(nbUv, nbRawD, fd.invViewProj));
-                    if (abs(nbDist - camDist) > depthTol)
+                    const float nbDepthDelta = abs(nbDist - camDist);
+                    if (nbDepthDelta > depthTol)
                     {
-                        ++rejectedNbCount;
+                        ++depthRejectedNbCount;
                         continue;
                     }
+                    // Wildfire R159f: Do not count normal-map bump variations on continuous floors/cobblestones
+                    // as geometric silhouette disocclusions (which collapsed silEdgeStab & dxrW close to the camera).
                     const float3 nbN = ssDecodeOctahedral(gThinGBuf.Load(int3(nbPx, 0)).xy);
                     const float nAlign = dot(nbN, N);
-                    if (nAlign < 0.80f)
+                    if (nAlign < 0.56f)
                     {
-                        ++rejectedNbCount;
                         continue;
                     }
-                    const float2 nbPrevUv = clamp(prevUv + float2(float(ox), float(oy)) * invDims, 0.001f, 0.999f);
-                    const float nbVis = saturate(gPrevDxrShadow.SampleLevel(sLinearClamp, nbPrevUv, 0.0f).r);
+                    float nbVis = dxrCenter;
+                    float nbPrevDepthW = 1.0f;
+                    if (prevDepthReady)
+                    {
+                        // Sub-pixel bilinear 2x2 depth-validated reprojection for every 3x3 neighbor eliminates
+                        // +-1 px Halton jitter snapping of the bilateral filter stencil on sharp shadow edges.
+                        const int2 nbBasePrevPx = prevBasePx + int2(ox, oy);
+                        const float nbExpectedPrevZ = max(expectedPrevLinZ + (nbDist - camDist), 1e-3f);
+                        const float nbZTolLo = zTolLo + nbDepthDelta;
+                        const float nbZTolHi = zTolHi + nbDepthDelta * 1.75f;
+                        float nbBilinSum = 0.0f;
+                        float nbBilinWSum = 0.0f;
+                        [unroll]
+                        for (int cdy = 0; cdy <= 1; ++cdy)
+                        {
+                            const float cwy = (cdy == 0) ? (1.0f - prevFrac.y) : prevFrac.y;
+                            [unroll]
+                            for (int cdx = 0; cdx <= 1; ++cdx)
+                            {
+                                const float cwx = (cdx == 0) ? (1.0f - prevFrac.x) : prevFrac.x;
+                                const int2 nbPrevPx = clamp(nbBasePrevPx + int2(cdx, cdy), int2(0, 0), maxPx);
+                                const float nbPrevZ = gPrevLinDepth.Load(int3(nbPrevPx, 0));
+                                if (!isfinite(nbPrevZ) || nbPrevZ <= 1e-3f || nbPrevZ >= 1e5f)
+                                {
+                                    continue;
+                                }
+                                const float nbPrevErr = abs(nbPrevZ - nbExpectedPrevZ);
+                                if (nbPrevErr >= nbZTolHi)
+                                {
+                                    continue;
+                                }
+                                const float cDepthW = 1.0f - smoothstep(nbZTolLo, nbZTolHi, nbPrevErr);
+                                const float cW = cwx * cwy * cDepthW;
+                                nbBilinSum += saturate(gPrevDxrShadow.Load(int3(nbPrevPx, 0)).r) * cW;
+                                nbBilinWSum += cW;
+                            }
+                        }
+                        if (nbBilinWSum <= 1e-4f)
+                        {
+                            continue;
+                        }
+                        nbVis = saturate(nbBilinSum / nbBilinWSum);
+                        nbPrevDepthW = saturate(nbBilinWSum);
+                    }
+                    else
+                    {
+                        const float2 nbPrevUv = clamp(prevUv + float2(float(ox), float(oy)) * invDims, 0.001f, 0.999f);
+                        nbVis = saturate(gPrevDxrShadow.SampleLevel(sLinearClamp, nbPrevUv, 0.0f).r);
+                    }
                     const float wSp = ((ox == 0) || (oy == 0)) ? 1.0f : 0.70f;
-                    const float wNb = wSp * saturate((nAlign - 0.80f) * 5.0f);
+                    const float wNb = wSp * nbPrevDepthW * saturate((nAlign - 0.56f) * 2.27f);
+                    if (wNb <= 1e-4f)
+                    {
+                        continue;
+                    }
                     nbSum += nbVis * wNb;
                     nbWSum += wNb;
+                    nbMin = min(nbMin, nbVis);
+                    nbMax = max(nbMax, nbVis);
                     dxrMin = min(dxrMin, nbVis);
                     dxrMax = max(dxrMax, nbVis);
                 }
             }
-            // Wildfire R151: Structure-preserving 1-pixel pinhole despiker eliminates strobe flicker
-            // in overlapping foliage gaps (|center - nbMean| > 0.58) while keeping clean straight edges untouched.
+            // Wildfire R151 + BUG-08: Structure-preserving outlier-envelope & pinhole despiker eliminates
+            // isolated 1-pixel Halton/foliage strobes while keeping straight architectural shadow edges razor-sharp.
             float effCenter = dxrCenter;
-            if (nbWSum >= 2.0f)
+            if (nbWSum >= 1.5f)
             {
+                const float clampedCenter = clamp(dxrCenter, nbMin, nbMax);
+                const float outlierDist = abs(dxrCenter - clampedCenter);
+                if (outlierDist > 0.12f)
+                {
+                    effCenter = lerp(dxrCenter, clampedCenter, smoothstep(0.12f, 0.42f, outlierDist));
+                }
                 const float dxrNbMean = nbSum / nbWSum;
-                const float centerSpike = abs(dxrCenter - dxrNbMean);
-                effCenter = lerp(dxrCenter, dxrNbMean, smoothstep(0.58f, 0.85f, centerSpike));
+                const float centerSpike = abs(effCenter - dxrNbMean);
+                const float nbSpreadLocal = saturate(dxrMax - dxrMin);
+                const float despikeLo = lerp(0.55f, 0.42f, smoothstep(0.30f, 0.70f, nbSpreadLocal));
+                const float despikeHi = lerp(0.82f, 0.70f, smoothstep(0.30f, 0.70f, nbSpreadLocal));
+                effCenter = lerp(effCenter, dxrNbMean, smoothstep(despikeLo, despikeHi, centerSpike));
             }
             const float dxrSum = effCenter * 2.0f + nbSum;
             const float dxrWSum = 2.0f + nbWSum;
             const float dxrVis = saturate(dxrSum / max(dxrWSum, 1e-4f));
             const float motionPx = length(velPx);
-            // Wildfire R150 + R158: Use smear-free 2x2 point-sampled previous-frame geometric depth
-            // disocclusion (gPrevLinDepth vs prevViewProjForCurrCamRel.w) so rotating the camera keeps
-            // rock-solid DXR shadows across real turn speeds instead of blinking to CSM and back.
-            const bool hasPrevLinDepth = ((uFlags & 16u) != 0u);
-            float depthDisoccStab = 1.0f;
-            if (hasPrevLinDepth)
-            {
-                const float4 prevClip = mul(fd.prevViewProjForCurrCamRel, float4(worldCamRel, 1.0f));
-                const float expectedPrevLinZ = prevClip.w;
-                if (!isfinite(expectedPrevLinZ) || expectedPrevLinZ <= 1e-3f)
-                {
-                    depthDisoccStab = 0.0f;
-                }
-                else
-                {
-                    const float2 prevTexelPos = prevUv * float2(float(uWidth), float(uHeight)) - 0.5f;
-                    const int2 prevBasePx = int2(floor(prevTexelPos));
-                    float bestZErr = 1e9f;
-                    bool anyValidPrevZ = false;
-                    [unroll]
-                    for (int dy = 0; dy <= 1; ++dy)
-                    {
-                        [unroll]
-                        for (int dx = 0; dx <= 1; ++dx)
-                        {
-                            const int2 sp = clamp(prevBasePx + int2(dx, dy), int2(0, 0), maxPx);
-                            const float pz = gPrevLinDepth.Load(int3(sp, 0));
-                            if (isfinite(pz) && pz > 1e-3f && pz < 1e5f)
-                            {
-                                bestZErr = min(bestZErr, abs(pz - expectedPrevLinZ));
-                                anyValidPrevZ = true;
-                            }
-                        }
-                    }
-                    if (!anyValidPrevZ)
-                    {
-                        depthDisoccStab = 0.0f;
-                    }
-                    else
-                    {
-                        const float zTolLo = max(expectedPrevLinZ * 0.040f, 0.07f);
-                        const float zTolHi = max(expectedPrevLinZ * 0.110f, 0.22f);
-                        depthDisoccStab = 1.0f - smoothstep(zTolLo, zTolHi, bestZErr);
-                    }
-                }
-            }
             const float edgeMargin = min(min(prevUv.x, 1.0f - prevUv.x), min(prevUv.y, 1.0f - prevUv.y));
             const float borderFade = smoothstep(0.002f, 0.025f, edgeMargin);
             const float motionConf = hasPrevLinDepth
                 ? (1.0f - smoothstep(260.0f, 560.0f, motionPx))
                 : (1.0f - smoothstep(12.0f, 36.0f, motionPx));
-            const float velDiffLo = hasPrevLinDepth ? max(2.0f, motionPx * 0.08f) : 1.5f;
-            const float velDiffHi = hasPrevLinDepth ? max(6.0f, motionPx * 0.22f) : 4.5f;
+            const float velDiffLo = hasPrevLinDepth ? max(3.5f, motionPx * 0.14f) : 1.5f;
+            const float velDiffHi = hasPrevLinDepth ? max(10.0f, motionPx * 0.35f) : 4.5f;
             const float velEdgeStab = 1.0f - smoothstep(velDiffLo, velDiffHi, velDiffMax);
             const float silEdgeStab = hasPrevLinDepth
-                ? (1.0f - smoothstep(12.0f, 48.0f, motionPx) * saturate(float(rejectedNbCount) * 0.08f))
-                : (1.0f - smoothstep(1.5f, 6.0f, motionPx) * saturate(float(rejectedNbCount) * 0.25f));
+                ? (1.0f - smoothstep(18.0f, 64.0f, motionPx) * saturate(float(depthRejectedNbCount) * 0.08f))
+                : (1.0f - smoothstep(1.5f, 6.0f, motionPx) * saturate(float(depthRejectedNbCount) * 0.25f));
             const float distFade = 1.0f - smoothstep(dxrMaxDist * 0.78f, dxrMaxDist, camDist);
             const float terminatorConf = smoothstep(0.02f, 0.14f, NdotL);
-            // Wildfire R150: Keep dappled ray-traced foliage shadows crisp (min 0.68 DXR weight instead of
-            // bleeding 78% blurry CSM onto every dappled leaf pattern).
+            // Wildfire R150 + R159c + R159f: With depth-validated 2x2 center reprojection (prevDepthReady),
+            // never collapse dxrW on bumpy close-range surfaces just because bump-map neighbors disagree.
             const float dxrSpread = saturate(dxrMax - dxrMin);
-            const float foliageSpeckleStab = lerp(1.0f, 0.68f, smoothstep(0.45f, 0.95f, dxrSpread));
-            const float thinIsoStab = smoothstep(1.8f, 4.2f, dxrWSum);
+            const float foliageSpeckleFloor = prevDepthReady ? 0.90f : 0.68f;
+            const float foliageSpeckleStab = lerp(1.0f, foliageSpeckleFloor, smoothstep(0.45f, 0.95f, dxrSpread));
+            const float thinIsoStab = prevDepthReady
+                ? 1.0f
+                : smoothstep(1.8f, 4.2f, dxrWSum);
             const float dxrW = saturate(distFade * borderFade * depthDisoccStab * motionConf * velEdgeStab * silEdgeStab * terminatorConf * foliageSpeckleStab * thinIsoStab * clamp(fd.rtxShadowParams.w, 0.0f, 1.0f));
             vis = lerp(vis, dxrVis, dxrW);
         }

@@ -121,7 +121,6 @@ FiredodoRenderBridge& FiredodoRenderBridge::getInstance()
 FiredodoRenderBridge::FiredodoRenderBridge()
 {
     sExistingFiredodoBridge=this;
-    m3DGuidedNeuralRendering=false;
     mReflexMode=0;
 }
 
@@ -1348,7 +1347,6 @@ bool FiredodoRenderBridge::init()
         if (isLikelyTensorNvidia)
         {
             mDLSSSupported = true;
-            mTensorRTSupported = true;
             mDLSSRRSupported = true;
             mMeshShaderSupported = false;
             mMeshShaderTier = 0;
@@ -1386,11 +1384,6 @@ bool FiredodoRenderBridge::init()
         mFrameGenEnabled = requested && mFrameGenSupported;
         LL_INFOS("Firedodo") << "Frame Generation requested: " << (requested ? "On" : "Off") << LL_ENDL;
     }
-    if (gSavedSettings.controlExists("Render3DGuidedNeuralRendering"))
-    {
-        m3DGuidedNeuralRendering = gSavedSettings.getBOOL("Render3DGuidedNeuralRendering");
-        LL_INFOS("Firedodo") << "Configured 3D-Guided Neural Rendering: " << (m3DGuidedNeuralRendering ? "Enabled" : "Disabled") << LL_ENDL;
-    }
 
     const bool hdrRequested = gSavedSettings.controlExists("RenderDirectXHDR") &&
                               gSavedSettings.getBOOL("RenderDirectXHDR");
@@ -1409,25 +1402,10 @@ bool FiredodoRenderBridge::init()
                           << "', backend='Direct3D 12 (Native Full Cutover / Zero-GL)'"
                           << ", DLSS mode=" << static_cast<U32>(mDLSSMode)
                           << ", upscaler='" << getSuperResolutionTechName() << "'"
-                          << ", neural materials=" << (m3DGuidedNeuralRendering ? "on" : "off")
                           << ", swapchain=" << (mD3D12SwapChainActive && !mMainWindowNativePresenterQuarantined
                                 ? firedodo_rtx::nativeSwapChainModel : "deferred until window ready")
                           << ", presentation mode=" << firedodo_rtx::presentationModeLabel(firedodo_rtx::nativePresentationMode)
                           << ", HDR=" << (hdrRequested ? (mHDRActive ? "active" : "requested") : "off") << LL_ENDL;
-
-    if (is3DGuidedNeuralRenderingEnabled())
-    {
-        auto& neuralMaterials = FiredodoNeuralMaterials::getInstance();
-        neuralMaterials.init();
-        if (neuralMaterials.isHardwareAccelerated())
-        {
-            mTensorRTSupported = true;
-        }
-    }
-    else
-    {
-        LL_INFOS("Firedodo") << "Neural material initialization deferred while 3D-Guided Neural Rendering is disabled." << LL_ENDL;
-    }
 
     if (mIsNvidia)
     {
@@ -1478,8 +1456,7 @@ void FiredodoRenderBridge::shutdown()
     shutdownFrameGeneration();
     if (!releasePresentResources()) return;
     shutdownD3D12Backend();
-    FiredodoNeuralMaterials::getInstance().shutdown();
-    LL_INFOS("Firedodo") << "Shutting down Firedodo Neural Rendering Bridge." << LL_ENDL;
+    LL_INFOS("Firedodo") << "Shutting down Wildfire D3D12 Rendering Bridge." << LL_ENDL;
     mInitialized = false;
 }
 

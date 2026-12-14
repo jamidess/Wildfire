@@ -14604,68 +14604,6 @@ void LLPipeline::applyDLSS(LLRenderTarget* src, LLRenderTarget* dst)
         }
     }
 }
-
-void LLPipeline::applyNeuralMaterials(LLRenderTarget* src, LLRenderTarget* dst)
-{
-    LL_PROFILE_GPU_ZONE("applyNeuralMaterials");
-    if (!gNeuralMaterialProgram.isComplete() || !src || !dst)
-    {
-        copyRenderTarget(src, dst);
-        return;
-    }
-
-    F32 nrIntensity     = gSavedSettings.controlExists("RenderNRIntensity") ? gSavedSettings.getF32("RenderNRIntensity") : 1.0f;
-    F32 localTone       = gSavedSettings.controlExists("RenderNRLocalTone") ? gSavedSettings.getF32("RenderNRLocalTone") : 1.0f;
-    F32 localStructure  = gSavedSettings.controlExists("RenderNRLocalStructure") ? gSavedSettings.getF32("RenderNRLocalStructure") : 1.0f;
-    F32 skinStructure   = gSavedSettings.controlExists("RenderNRSkinStructure") ? gSavedSettings.getF32("RenderNRSkinStructure") : 1.0f;
-    U32 nrStyle         = gSavedSettings.controlExists("RenderNRStyle") ? gSavedSettings.getU32("RenderNRStyle") : 0U;
-    bool autoMask       = gSavedSettings.controlExists("RenderNRAutoMask") ? gSavedSettings.getBOOL("RenderNRAutoMask") : true;
-
-    dst->bindTarget();
-
-    gNeuralMaterialProgram.bind();
-
-    static LLStaticHashedString sScreenRes("screen_res");
-    static LLStaticHashedString sNRIntensity("nr_intensity");
-    static LLStaticHashedString sLocalTone("local_tone_strength");
-    static LLStaticHashedString sLocalStructure("local_structure_strength");
-    static LLStaticHashedString sSkinStructure("skin_structure_strength");
-    static LLStaticHashedString sNRStyle("nr_style");
-    static LLStaticHashedString sAutoMask("auto_mask");
-    static LLStaticHashedString sFrameIndex("frame_index");
-
-    gNeuralMaterialProgram.uniform2f(sScreenRes, (F32)dst->getWidth(), (F32)dst->getHeight());
-    gNeuralMaterialProgram.uniform1f(sNRIntensity, nrIntensity);
-    gNeuralMaterialProgram.uniform1f(sLocalTone, localTone);
-    gNeuralMaterialProgram.uniform1f(sLocalStructure, localStructure);
-    gNeuralMaterialProgram.uniform1f(sSkinStructure, skinStructure);
-    gNeuralMaterialProgram.uniform1f(sNRStyle, static_cast<F32>(nrStyle));
-    gNeuralMaterialProgram.uniform1f(sAutoMask, autoMask ? 1.0f : 0.0f);
-    gNeuralMaterialProgram.uniform1f(sFrameIndex, (F32)FiredodoRenderBridge::getInstance().getFrameCounter());
-
-    gNeuralMaterialProgram.bindTexture(LLShaderMgr::DEFERRED_DIFFUSE, src, false, LLTexUnit::TFO_BILINEAR);
-    if (mRT && mRT->deferredScreen.isComplete())
-    {
-        gNeuralMaterialProgram.bindTexture(LLShaderMgr::NORMAL_MAP, &mRT->deferredScreen, false, LLTexUnit::TFO_BILINEAR, 2);
-        gNeuralMaterialProgram.bindTexture(LLShaderMgr::DEFERRED_DEPTH, &mRT->deferredScreen, true, LLTexUnit::TFO_POINT);
-    }
-
-    {
-        LLGLDepthTest depth_test(GL_TRUE, GL_TRUE, GL_ALWAYS);
-        mScreenTriangleVB->setBuffer();
-        mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
-    }
-
-    gNeuralMaterialProgram.unbindTexture(LLShaderMgr::DEFERRED_DIFFUSE);
-    if (mRT && mRT->deferredScreen.isComplete())
-    {
-        gNeuralMaterialProgram.unbindTexture(LLShaderMgr::NORMAL_MAP);
-        gNeuralMaterialProgram.unbindTexture(LLShaderMgr::DEFERRED_DEPTH);
-    }
-
-    gNeuralMaterialProgram.unbind();
-    dst->flush();
-}
 // </FS:Firedodo>
 
 void LLPipeline::copyRenderTarget(LLRenderTarget* src, LLRenderTarget* dst)
@@ -15434,19 +15372,9 @@ void LLPipeline::renderFinalize()
         std::swap(sourceBuffer, targetBuffer);
         mark_finalize("smaa");
     }
-
-    // Real-time 3D-guided neural material & surface reconstruction pass
-    if (FiredodoRenderBridge::getInstance().is3DGuidedNeuralRenderingEnabled() &&
-        !FiredodoRenderBridge::getInstance().isDLSSNRActive())
-    {
-        llrt_telemetry::Scope cpu(llrt_telemetry::Stage::PostNeural);
-        applyNeuralMaterials(sourceBuffer, targetBuffer);
-        std::swap(sourceBuffer, targetBuffer);
-        mark_finalize("neural");
-    }
     // </FS:Firedodo>
 
-    // Combine Glow (Bloom) on top of the resolved, anti-aliased & neural-reconstructed frame
+    // Combine Glow (Bloom) on top of the resolved, anti-aliased frame
     llrt_telemetry::Scope combineCPU(llrt_telemetry::Stage::PostCombine);
     combineGlow(sourceBuffer, targetBuffer);
     std::swap(sourceBuffer, targetBuffer);

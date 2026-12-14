@@ -506,25 +506,54 @@ float4 PSBloomPrefilterKaris(float4 p : SV_Position) : SV_Target
     float3 g3 = (F + G + K + L) * 0.25;
     float3 g4 = (G + H + L + M) * 0.25;
 
-    // R85 (A4) + R107: Separate SL prim-glow / emissive mask channel in tSource2.a bypasses bloom
-    // luminance threshold AND Karis firefly attenuation so glowing prim edges produce a full,
-    // wide Second Life halo without inflating sun bloom or washing out non-glow surface albedo.
+    // R85 (A4) + R107 + Wildfire R159: Separate SL prim-glow / emissive mask channel in tSource2.a
+    // bypasses bloom luminance threshold AND Karis firefly attenuation. Sample the full 3x3 render-res
+    // footprint (center + 4 cardinals + 4 diagonals) and weight each glowing pixel by its own HDR color
+    // so tiny 1-3px fairy lights / lamp bulbs surrounded by dark background never average to black.
     float3 primOut = 0.0.xxx;
     if ((gFlags & 8u) != 0u)
     {
-        float m0 = saturate(tSource2.SampleLevel(sLinearClamp, uv, 0.0).a);
-        float m1 = saturate(tSource2.SampleLevel(sLinearClamp, uv + texel * float2(-1.0, -1.0), 0.0).a);
-        float m2 = saturate(tSource2.SampleLevel(sLinearClamp, uv + texel * float2( 1.0, -1.0), 0.0).a);
-        float m3 = saturate(tSource2.SampleLevel(sLinearClamp, uv + texel * float2(-1.0,  1.0), 0.0).a);
-        float m4 = saturate(tSource2.SampleLevel(sLinearClamp, uv + texel * float2( 1.0,  1.0), 0.0).a);
-        float mc = max(m0, max(max(m1, m2), max(m3, m4)) * 0.75);
-        float primGlowGain = (gBloomIntensity > 1e-4) ? clamp(2.20 / gBloomIntensity, 2.25, 24.0) : 2.25;
-        float3 glow0 = g0 * (mc * primGlowGain);
-        float3 glow1 = g1 * (m1 * primGlowGain);
-        float3 glow2 = g2 * (m2 * primGlowGain);
-        float3 glow3 = g3 * (m3 * primGlowGain);
-        float3 glow4 = g4 * (m4 * primGlowGain);
-        primOut = glow0 * 0.5 + (glow1 + glow2 + glow3 + glow4) * 0.125;
+        uint glowW = 1u;
+        uint glowH = 1u;
+        tSource2.GetDimensions(glowW, glowH);
+        float2 glowTexel = 1.0 / float2(max(uint2(glowW, glowH), uint2(1u, 1u)));
+        float4 sC  = tSource2.SampleLevel(sLinearClamp, uv,                                  0.0);
+        float4 sL  = tSource2.SampleLevel(sLinearClamp, uv + glowTexel * float2(-1.0,  0.0), 0.0);
+        float4 sR  = tSource2.SampleLevel(sLinearClamp, uv + glowTexel * float2( 1.0,  0.0), 0.0);
+        float4 sU  = tSource2.SampleLevel(sLinearClamp, uv + glowTexel * float2( 0.0, -1.0), 0.0);
+        float4 sDn = tSource2.SampleLevel(sLinearClamp, uv + glowTexel * float2( 0.0,  1.0), 0.0);
+        float4 sUL = tSource2.SampleLevel(sLinearClamp, uv + glowTexel * float2(-1.0, -1.0), 0.0);
+        float4 sUR = tSource2.SampleLevel(sLinearClamp, uv + glowTexel * float2( 1.0, -1.0), 0.0);
+        float4 sDL = tSource2.SampleLevel(sLinearClamp, uv + glowTexel * float2(-1.0,  1.0), 0.0);
+        float4 sDR = tSource2.SampleLevel(sLinearClamp, uv + glowTexel * float2( 1.0,  1.0), 0.0);
+
+        float3 gC  = postSanitizeHdr(sC.rgb)  * saturate(sC.a);
+        float3 gL  = postSanitizeHdr(sL.rgb)  * saturate(sL.a);
+        float3 gR  = postSanitizeHdr(sR.rgb)  * saturate(sR.a);
+        float3 gU  = postSanitizeHdr(sU.rgb)  * saturate(sU.a);
+        float3 gDn = postSanitizeHdr(sDn.rgb) * saturate(sDn.a);
+        float3 gUL = postSanitizeHdr(sUL.rgb) * saturate(sUL.a);
+        float3 gUR = postSanitizeHdr(sUR.rgb) * saturate(sUR.a);
+        float3 gDL = postSanitizeHdr(sDL.rgb) * saturate(sDL.a);
+        float3 gDR = postSanitizeHdr(sDR.rgb) * saturate(sDR.a);
+
+        // Wildfire BUG-10 fix: Energy-conserving linear 3x3 tent filter eliminates 2x Halton-jitter
+        // max()-shimmer on subpixel fairy lights AND stops dense bulb clusters from dilating into a
+        // solid white veil, while preserving crisp starry visibility on isolated 1-3px emitters.
+        float primGlowGain = (gBloomIntensity > 1e-4) ? clamp(0.68 / gBloomIntensity, 0.85, 4.5) : 0.85;
+        float3 areaGlow = gC * 0.25 + (gL + gR + gU + gDn) * 0.125 + (gUL + gUR + gDL + gDR) * 0.0625;
+        float3 peakGlow = max(
+            gC,
+            max(
+                max(max(gL, gR), max(gU, gDn)) * 0.82,
+                max(max(gUL, gUR), max(gDL, gDR)) * 0.68));
+        float areaLuma = postLuma709(areaGlow);
+        float peakLuma = postLuma709(peakGlow);
+        float compactEmitter = (peakLuma > 1e-4) ? saturate((peakLuma - areaLuma) / peakLuma) : 0.0;
+        float3 primBase = max(areaGlow * (1.0 + compactEmitter * 0.35), peakGlow * 0.14);
+        float3 primScaled = primBase * primGlowGain;
+        float primLuma = postLuma709(primScaled);
+        primOut = min(primScaled / (1.0 + primLuma * 0.24), float3(3.2, 3.2, 3.2));
     }
 
     g0 = postApplySoftBloomThreshold(g0 * totalExp, gBloomThreshold, gBloomKnee) * invTotalExp;
@@ -1010,7 +1039,7 @@ float4 PSDisplayCompositeMain(float4 p : SV_Position) : SV_Target
                         dev, "native_world_post_composite_v2", kWorldPostHlsl, postHlslLen,
                         "PSDisplayCompositeMain", "ps", true, compositePs) ||
                     !firedodoCompileD3D12HlslBytecode(
-                        dev, "native_world_post_bloom_prefilter_v3", kWorldPostHlsl, postHlslLen,
+                        dev, "native_world_post_bloom_prefilter_v6", kWorldPostHlsl, postHlslLen,
                         "PSBloomPrefilterKaris", "ps", true, bloomPrefilterPs) ||
                     !firedodoCompileD3D12HlslBytecode(
                         dev, "native_world_post_bloom_down_v1", kWorldPostHlsl, postHlslLen,
@@ -1050,7 +1079,7 @@ float4 PSDisplayCompositeMain(float4 p : SV_Position) : SV_Target
                     rt0.BlendEnable = FALSE;
                     rt0.DestBlend = D3D12_BLEND_ZERO;
                     if (FAILED(::firedodoLoadOrCreateGraphicsPso(
-                            dev, L"post_bloom_prefilter_v3", desc, &mBloomPrefilterPso)) || !mBloomPrefilterPso)
+                            dev, L"post_bloom_prefilter_v4", desc, &mBloomPrefilterPso)) || !mBloomPrefilterPso)
                     {
                         return false;
                     }
@@ -2394,6 +2423,8 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
                         ctx->slotIdx,
                         ctx->hasGlowMaskChannel ? ctx->glowMaskSrvIdx : kBlackFallbackSrvSlot));
                 ctx->perf->rootDescTableCalls += 2u;
+                // Wildfire R159f: Honor configured RenderGlowIterations directly without adding a forced
+                // extra high-res pyramid level that merges dense fairy-light clusters into a white cloud.
                 const U32 activeBloomMips = std::clamp<U32>(ctx->policy.bloomIterations, 2u, kBloomMipCount);
 
                 // Pass 0: Karis-weighted soft-knee prefilter -> mip 0 at 1/2 res

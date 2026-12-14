@@ -1060,7 +1060,6 @@ void FiredodoRenderBridge::beginFrame()
         gPipeline.requestResizeScreenTexture();
         LL_INFOS("Firedodo") << "DLSS preference change detected; scheduling render-target resize and history reset." << LL_ENDL;
     }
-    m3DGuidedNeuralRendering = is3DGuidedNeuralRenderingEnabled();
 }
 
 static void clearD3D12LiveGeometryMemoCache() noexcept

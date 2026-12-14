@@ -2954,28 +2954,6 @@ void LLFloaterPreference::disableUnavailableSettings()
     }
     if (nativeSwapChain)
     {
-        static constexpr const char* kParkedLegacyControls[] = {
-            "Render3DGuidedNeuralRendering",
-            "RenderNeuralUpscaleTextures",
-            "RenderNRAutoMask",
-            "nr_style",
-            "RenderNRIntensity",
-            "RenderNRLocalTone",
-            "RenderNRLocalStructure",
-            "RenderNRSkinStructure",
-            "RenderNRWorkScale",
-        };
-        const std::string parkedHelp =
-            "Parked on the active Native D3D12 renderer (legacy OpenGL/GLSL pass).";
-        for (const char* ctrlName : kParkedLegacyControls)
-        {
-            if (LLView* parkedCtrl = findChild<LLView>(ctrlName, true))
-            {
-                parkedCtrl->setEnabled(false);
-                parkedCtrl->setToolTip(LLStringExplicit(parkedHelp));
-            }
-        }
-
         const bool dxrIndirectSelected =
             dxrActiveUi &&
             gSavedSettings.controlExists("RenderRTXIndirectLighting") &&

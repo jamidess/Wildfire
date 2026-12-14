@@ -709,6 +709,7 @@ namespace
         bool isRttCopyTarget = false;
         bool hasNonUiWorldRole = false;
         bool isLocalSkinFile = false;
+        bool isSubRectAtlas = false;
         S32 ownerCategory = -1;
         U64 worldKey = 0u;
         S32 addressMode = 0; // TAM_WRAP
@@ -1389,7 +1390,10 @@ namespace
         // cannot be rebuilt from a non-POT world representation. Grid-fetched FTT_DEFAULT UUID
         // BOOST_UI textures (e.g. LLUI::getUIImageByID radar/profile/chat icons) reclaim 100%
         // of cpuBytes once uploaded to entry.gpuTex.
-        if (entry.ownerCategory == LLGLTexture::BOOST_UI && entry.isLocalSkinFile)
+        // Wildfire R159d: Retain CPU pixel backing for sub-rect UI atlases (LLFontBitmapCache glyph
+        // atlases) as well as local skin files so UI text can survive any GPU resource reset.
+        if ((entry.ownerCategory == LLGLTexture::BOOST_UI && entry.isLocalSkinFile) ||
+            entry.isSubRectAtlas)
         {
             return 0u;
         }
@@ -1803,6 +1807,7 @@ namespace
         {
             entry.residentWorldMediaPaint.reset();
             entry.isLocalSkinFile = false;
+            entry.isSubRectAtlas = false;
             entry.hasNonUiWorldRole = false;
             entry.worldKey = 0u;
             entry.ownerCategory = -1;
@@ -2008,6 +2013,7 @@ namespace
         {
             entry.residentWorldMediaPaint.reset();
             entry.isLocalSkinFile = false;
+            entry.isSubRectAtlas = false;
             entry.hasNonUiWorldRole = false;
             entry.worldKey = 0u;
             entry.ownerCategory = -1;
@@ -2023,6 +2029,15 @@ namespace
         entry.stagedFrame = static_cast<U64>(LLFrameTimer::getFrameCount());
         entry.pendingUploadFence = 0u;
         entry.pendingUploadFenceRev = 0u;
+        if ((subW < tw || subH < th) &&
+            !entry.isRttCopyTarget &&
+            entry.worldKey == 0u &&
+            !entry.hasNonUiWorldRole &&
+            !entry.isCompressed &&
+            tw <= 2048u && th <= 2048u)
+        {
+            entry.isSubRectAtlas = true;
+        }
 
         const bool gpuReadyForSubRect =
             firedodoIsNativeD3D12ZeroGlModeActive() &&
@@ -2246,6 +2261,7 @@ namespace
         {
             entry.residentWorldMediaPaint.reset();
             entry.isLocalSkinFile = false;
+            entry.isSubRectAtlas = false;
             entry.hasNonUiWorldRole = false;
             entry.worldKey = 0u;
             entry.ownerCategory = -1;
@@ -2340,6 +2356,7 @@ namespace
                 if (!it->second.cpuBytes.empty())
                 {
                     it->second.isLocalSkinFile = false;
+                    it->second.isSubRectAtlas = false;
                     (void)reclaimUiEntryCpuBytesLocked(it->second);
                 }
                 eng.texMap.erase(it);
@@ -2360,6 +2377,7 @@ namespace
                     if (!it->second.cpuBytes.empty())
                     {
                         it->second.isLocalSkinFile = false;
+                        it->second.isSubRectAtlas = false;
                         (void)reclaimUiEntryCpuBytesLocked(it->second);
                     }
                     it = eng.texMap.erase(it);

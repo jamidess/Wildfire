@@ -1128,6 +1128,7 @@ namespace firedodo_d3d12_scene
         {
             return false;
         }
+        const U32 prevTotalIndices = sStaticArenaTotalIndices;
         U32 allocFirstIdx = 0u;
         const U32 maxIdxSpanCandidate = std::max<U32>(
             (wantIndices <= (0xFFFFFFFFu / 4u)) ? (wantIndices * 4u) : 0xFFFFFFFFu,
@@ -1143,6 +1144,10 @@ namespace firedodo_d3d12_scene
                 sGeometryBudgetTight ? 0u : maxIdxSpanCandidate))
         {
             return false;
+        }
+        if (allocFirstIdx < prevTotalIndices)
+        {
+            sRetainedSceneDiag.staticArenaSpanReusesTotal.fetch_add(1u, std::memory_order_relaxed);
         }
         const U32 srcDeltaIdxOff = static_cast<U32>(sStaticArenaDeltaIndices.size());
         sStaticArenaDeltaIndices.insert(sStaticArenaDeltaIndices.end(), srcIndices, srcIndices + wantIndices);
@@ -1288,10 +1293,17 @@ namespace firedodo_d3d12_scene
 
     bool SceneGBufferRecorder::canAdmitSliceToStaticArena(const StaticVboSlice& s) noexcept
     {
+        // BUG-08: Escalating settle cooldown prevents repeatedly-mutating flexi/wind/animated VBOs
+        // from re-entering the Static Arena every 3 frames (2.5-4.3 MB/frame staticDeltaKB + BLAS churn),
+        // while keeping 1-2 mutation initial LOD settles at the fast 3-frame threshold.
+        const U32 vboSettleFrames = (s.vboMutationCount <= 2u) ? 3u
+            : ((s.vboMutationCount <= 5u) ? 30u : 180u);
+        const U32 uvSettleFrames = (s.uvXformChangeCount <= 2u) ? 3u
+            : ((s.uvXformChangeCount <= 5u) ? 30u : 180u);
         const bool vboReady = (s.vboMutationCount == 0u) ||
-            (frameNum >= s.lastMutatedFrame && (frameNum - s.lastMutatedFrame) >= 3u);
+            (frameNum >= s.lastMutatedFrame && (frameNum - s.lastMutatedFrame) >= vboSettleFrames);
         const bool uvReady = (s.uvXformChangeCount == 0u) ||
-            (frameNum >= s.lastUvChangeFrame && (frameNum - s.lastUvChangeFrame) >= 3u);
+            (frameNum >= s.lastUvChangeFrame && (frameNum - s.lastUvChangeFrame) >= uvSettleFrames);
         return vboReady && uvReady;
     }
 

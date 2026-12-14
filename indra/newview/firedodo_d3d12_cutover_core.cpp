@@ -38,6 +38,9 @@
 #include "firedodo_d3d12_brdf_lut.h"
 #include "firedodo_d3d12_cutover_probe.h"
 #include "firedodo_local_probe_publication_proof.h"
+#include "firedodo_weather_director.h"
+#include "firedodo_d3d12_weather_precip.h"
+#include "firedodo_d3d12_weather_clouds.h"
 #include "firedodo_d3d12_debug_text_sample_gpu.h"
 #include "firedodo_d3d12_login_media_gpu.h"
 #include "firedodo_native_media_paint.h"
@@ -438,6 +441,14 @@ bool isPinnedWorldTexKey(U64 texKey) noexcept
         masterSrvCacheState().lastBoundWaterTargetsHeap = nullptr;
         masterSrvCacheState().lastBoundPlanarMirrorHeap = nullptr;
         masterSrvCacheState().lastBoundGtaoTargetsHeap = nullptr;
+        nextGenState().lastBoundWeatherShelterDepth = nullptr;
+        nextGenState().lastBoundWeatherShelterHeap = nullptr;
+        nextGenState().lastBoundWeatherCloudMap = nullptr;
+        nextGenState().lastBoundWeatherCloudMapHeap = nullptr;
+        nextGenState().lastBoundWeatherVolClouds = nullptr;
+        nextGenState().lastBoundWeatherVolCloudsHeap = nullptr;
+        nextGenState().lastBoundWaterTerrainHeight = nullptr;
+        nextGenState().lastBoundWaterTerrainHeightHeap = nullptr;
     }
 
     void markMasterSrvDescriptorDirtyLocked(U32 descIdx) noexcept
@@ -1664,10 +1675,19 @@ namespace firedodo_d3d12_cutover
         return handle;
     }
 
+    D3D12_CPU_DESCRIPTOR_HANDLE directPresentWorldHdrUpscaledRtv(
+        ID3D12Device* device, ID3D12DescriptorHeap* heap) noexcept
+    {
+        auto handle = heap->GetCPUDescriptorHandleForHeapStart();
+        handle.ptr += 5u * static_cast<SIZE_T>(device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV));
+        return handle;
+    }
+
     static void writeDirectPresentColorRtvs(
         ID3D12Device* device,
         ID3D12Resource* target,
         ID3D12Resource* worldHdrTarget,
+        ID3D12Resource* worldHdrUpscaledTarget,
         ID3D12Resource* uiLayerTarget,
         ID3D12Resource* compositeTarget,
         DXGI_FORMAT effDisplayFmt,
@@ -1685,8 +1705,18 @@ namespace firedodo_d3d12_cutover
 
             D3D12_RENDER_TARGET_VIEW_DESC hdrView = {};
             hdrView.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-            hdrView.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            hdrView.Format = worldHdrTarget->GetDesc().Format;
             device->CreateRenderTargetView(worldHdrTarget, &hdrView, directPresentWorldRtv(device, heap, true));
+            if (worldHdrUpscaledTarget)
+            {
+                // R116: Upscaled HDR uses DXGI_FORMAT_R11G11B10_FLOAT — RTV format must match the resource format
+                // exactly or CreateRenderTargetView triggers immediate DXGI_ERROR_INVALID_CALL (0x887A0001)!
+                D3D12_RENDER_TARGET_VIEW_DESC upHdrView = {};
+                upHdrView.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+                upHdrView.Format = worldHdrUpscaledTarget->GetDesc().Format;
+                device->CreateRenderTargetView(
+                    worldHdrUpscaledTarget, &upHdrView, directPresentWorldHdrUpscaledRtv(device, heap));
+            }
         }
         else if (sdrWorldColor)
         {
@@ -2837,7 +2867,7 @@ namespace firedodo_d3d12_cutover
 
             D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc = {};
             rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-            rtvHeapDesc.NumDescriptors = 5u;
+            rtvHeapDesc.NumDescriptors = 6u;
             rtvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
             rtvHeapDesc.NodeMask = 0u;
             if (FAILED(st.directPresentDevice->CreateDescriptorHeap(
@@ -2853,6 +2883,7 @@ namespace firedodo_d3d12_cutover
                 st.directPresentDevice,
                 st.directPresentTargetD3D12,
                 st.directPresentWorldHdrD3D12,
+                st.directPresentWorldHdrUpscaledD3D12,
                 st.directPresentUiLayerD3D12,
                 st.directPresentCompositeD3D12,
                 fmt,
@@ -3561,6 +3592,31 @@ namespace firedodo_d3d12_cutover
             {
                 --sDxrTeleportWarmupFramesRemaining;
             }
+            // Wildfire R159: Peak-hold the club avatar count over ~240 frames (decaying smoothly only
+            // after sustained absence, reset immediately on teleport) so rotating the camera away from
+            // a 60-avatar dance floor for a few seconds does not oscillate between Tier 1 and Tier 2.
+            static U32 sDxrCrowdPeakAvatars = 0u;
+            static U32 sDxrCrowdPeakHoldFrames = 0u;
+            const U32 rawFrameAvatars = static_cast<U32>(sFrameRiggedAvatarIds.size());
+            if (teleportDetectedNow || !st.directPresentWorldStarted || !sHasObservedWorldCameraOrigin)
+            {
+                sDxrCrowdPeakAvatars = rawFrameAvatars;
+                sDxrCrowdPeakHoldFrames = (rawFrameAvatars > 0u) ? 240u : 0u;
+            }
+            else if (rawFrameAvatars >= sDxrCrowdPeakAvatars)
+            {
+                sDxrCrowdPeakAvatars = rawFrameAvatars;
+                sDxrCrowdPeakHoldFrames = 240u;
+            }
+            else if (sDxrCrowdPeakHoldFrames > 0u)
+            {
+                --sDxrCrowdPeakHoldFrames;
+            }
+            else if (sDxrCrowdPeakAvatars > rawFrameAvatars)
+            {
+                --sDxrCrowdPeakAvatars;
+            }
+            const std::uint32_t effectiveCrowdAvatars = std::max(rawFrameAvatars, sDxrCrowdPeakAvatars);
             firedodoUpdateDxrQualityTierForFrame(
                 pktSettings.renderDxrPathTracingQuality,
                 pktSettings.renderDirectXRaytracing && FiredodoRenderBridge::getInstance().isDXREnabled(),
@@ -3569,7 +3625,7 @@ namespace firedodo_d3d12_cutover
                 pktSettings.renderRtxIndirectLighting && pktSettings.renderDxrMultiBounceGi &&
                     firedodoQueryDirectNativeDxrMultiBounceGiEnabled(),
                 lastDxrTotalMs,
-                static_cast<std::uint32_t>(sFrameRiggedAvatarIds.size()),
+                effectiveCrowdAvatars,
                 firedodoIsNativePtVramSoftPressure(),
                 dxrTeleportWarmupActive);
         }
@@ -4064,6 +4120,18 @@ namespace firedodo_d3d12_cutover
             !dxrWantedForPrepass;
 
 
+        const auto weatherSnapForStage1 = firedodo_weather::readGlobalWeatherSnapshot();
+        const bool runWeatherShelterThisFrame =
+            hdrWorldColor && !zeroGlStartupOrDisconnected && !frameCubeSnapshotFlag &&
+            weatherSnapForStage1.active && weatherSnapForStage1.shelterOcclusionEnabled &&
+            (weatherSnapForStage1.hasPrecipitation() || weatherSnapForStage1.hasSurfaceWeather() ||
+             weatherSnapForStage1.hasWeatherAudio()) &&
+            sceneBuffersReady && !activeDrawsRef.empty();
+        const bool runWeatherCloudMapThisFrame =
+            hdrWorldColor && !zeroGlStartupOrDisconnected && !frameCubeSnapshotFlag &&
+            weatherSnapForStage1.hasCloudMap() &&
+            st.directPresentSrvHeap && st.directPresentSrvDescriptorSize != 0u;
+
         hasSortedAlphaForReactive =
             ((sceneDrawViews.sortedAlphaPtr != nullptr &&
               sceneDrawViews.sortedAlphaCount > 0u &&
@@ -4124,6 +4192,81 @@ namespace firedodo_d3d12_cutover
                 zeroGlStartupOrDisconnected, frameSnapshotFlag, frameCubeSnapshotFlag,
                 vrsReadyForOpaqueDraws, mipFeedbackRecordedThisFrame};
             recordDirectNativeVrsBuildAndMipFeedbackClearLocked(vrsFbCtx);
+        }
+
+        // Weather Phase 2/3: Update 512x512 top-down orthographic roof shelter heightmap BEFORE Z-Prepass /
+        // ThinGBuffer / Opaques so PBR wetness/snow, RR guides, and Post-DLSS precipitation share the exact
+        // same shelter map (SRV slot 8252u) and freshly snapped anchor bounds on frame 0.
+        if (runWeatherShelterThisFrame)
+        {
+            const DirectNativeWeatherShelterContext shelterCtx{
+                st, ng, perf, cmdList,
+                pktCamOrigin,
+                activeDrawsRef.data(), activeDrawsRef.size(),
+                static_cast<std::size_t>(staticArenaBatch.plannedIndices),
+                activeIndicesRef.size(),
+                staticVbv, staticIbv, dynamicVbv, dynamicIbv,
+                staticBuffersReady, dynamicBuffersReady,
+                worldTeleportedThisFrame, pktFrameIndex, slot};
+            if (recordDirectNativeWeatherShelterPassLocked(shelterCtx) &&
+                ng.weatherShelterValid &&
+                st.directPresentFrameCbvMapped[slot] != nullptr)
+            {
+                auto* mappedCb = static_cast<D3D12NativeFrameConstantsCPU*>(st.directPresentFrameCbvMapped[slot]);
+                const U32 curSurfFlags =
+                    1u | (weatherSnapForStage1.coastalFrontActive ? 2u : 0u);
+                mappedCb->weatherSurfaceParams[3] = static_cast<float>(curSurfFlags);
+                mappedCb->weatherShelterBounds = {
+                    ng.weatherShelterAnchorWorld[0],
+                    ng.weatherShelterAnchorWorld[1],
+                    ng.weatherShelterAnchorWorld[2] + 96.0f,
+                    128.0f};
+            }
+        }
+
+        // Weather Phase 4 (Section 5D): Update 256x256 world-space 2D Cloud Coverage Map (SRV 8253u) BEFORE
+        // Opaques / Sky / Water / VolFog / VolClouds so all shadows, reflections, and 3D clouds share frame-0 data.
+        if (runWeatherCloudMapThisFrame)
+        {
+            const float eepCovStage1 = pktEepSkyParamsReady
+                ? std::clamp(pktEepSkyParams.cloudShadow, 0.0f, 1.0f)
+                : std::clamp(pktEepCloudColor[3], 0.0f, 1.0f);
+            const std::array<float, 2> eepScrollStage1 = pktEepSkyParamsReady
+                ? pktEepSkyParams.cloudScrollXY
+                : std::array<float, 2>{0.0f, 0.0f};
+            const DirectNativeWeatherCloudMapContext cloudMapCtx{
+                st, ng, perf, cmdList, slot, pktCamOrigin, weatherSnapForStage1,
+                eepCovStage1, eepScrollStage1};
+            if (recordDirectNativeWeatherCloudMapPassLocked(cloudMapCtx) &&
+                ng.weatherCloudMapValid &&
+                st.directPresentFrameCbvMapped[slot] != nullptr)
+            {
+                auto* mappedCb = static_cast<D3D12NativeFrameConstantsCPU*>(st.directPresentFrameCbvMapped[slot]);
+                const float cmWeight = weatherSnapForStage1.active
+                    ? std::clamp(std::max(weatherSnapForStage1.cloudCoverage * weatherSnapForStage1.cloudBlendWeight, eepCovStage1), 0.0f, 1.0f)
+                    : std::clamp(eepCovStage1 * (1.0f + weatherSnapForStage1.enhancedEepStrength * 0.35f), 0.0f, 1.0f);
+                mappedCb->punctualAndWaveBCounts[3] |= kWaveDFlagWeatherCloudMapActive;
+                mappedCb->weatherCloudMapParams = {
+                    ng.weatherCloudMapOriginXY[0],
+                    ng.weatherCloudMapOriginXY[1],
+                    1.0f / 2048.0f,
+                    cmWeight};
+            }
+        }
+
+        // Region Water 9C Step 3: Lazily upload 256x256 R32_FLOAT region terrain heightfield (SRV 8255u)
+        // for shallow-water wave damping in VSWaterMain / VSWaterBindlessMain.
+        if (hdrWorldColor && !zeroGlStartupOrDisconnected && !st.waterTerrainHeightsCpu.empty())
+        {
+            if (syncDirectNativeWaterTerrainHeightLocked(st, ng, perf, cmdList, slot) &&
+                st.directPresentFrameCbvMapped[slot] != nullptr &&
+                st.waterTerrainRegionSizeM > 1.0f)
+            {
+                auto* mappedCb = static_cast<D3D12NativeFrameConstantsCPU*>(st.directPresentFrameCbvMapped[slot]);
+                mappedCb->waterTerrainHeightParams[0] = st.waterTerrainRegionOriginXY[0];
+                mappedCb->waterTerrainHeightParams[1] = st.waterTerrainRegionOriginXY[1];
+                mappedCb->waterTerrainHeightParams[2] = 1.0f / st.waterTerrainRegionSizeM;
+            }
         }
 
         if (preDrawSetupCpuStorage) { preDrawSetupCpuStorage->finish(); preDrawSetupCpuStorage.reset(); }
@@ -4265,6 +4408,10 @@ namespace firedodo_d3d12_cutover
             ng.directPresentVelocityD3D12 != nullptr;
         ID3D12Resource* reactiveMaskForDlss = nullptr;
         D3D12_RESOURCE_STATES reactiveMaskStateForDlss = D3D12_RESOURCE_STATE_COMMON;
+
+        // Note: GPU precipitation now renders Post-DLSS/TAA in recordDirectNativeVrsTaaAndPostTonemapLocked
+        // (full output resolution linear HDR with software world-depth test) so DLSS-RR / DLSS SR / TAA
+        // never erase thin rain/snow streaks during camera motion.
 
         {
             DirectNativeDlssReactiveMaskContext reactCtx{
@@ -5015,7 +5162,7 @@ namespace firedodo_d3d12_cutover
                     renderW, renderH, ebActiveThisFrame, prepassTargetsReadyThisFrame, hdrWorldColor,
                     worldTeleportedThisFrame, reverseMainDepthPrepass, hasValidPrevCamRelHistory,
                     frameCamNearZ, frameCamFarZ, skipHandDenoiseForDlssRr, reactiveMaskForDlss,
-                    dxrHitDistTex, dxrRestirDiTex, pktInvViewProjMatrix, prevViewProjForCurrCamRel};
+                    dxrHitDistTex, dxrRestirDiTex, rasterInvViewProj, prevViewProjForCurrCamRel};
                 recordDirectNativeDxrDenoiseCompositeLocked(dxrCompCtx);
             }
         }
@@ -5028,9 +5175,13 @@ namespace firedodo_d3d12_cutover
         const float csy = pktSunDir[1];
         const float csz = pktSunDir[2];
         const float csLenSq = csx * csx + csy * csy + csz * csz;
+        // Wildfire R159c: Suppress redundant screen-space contact shadows when hardware DXR sun shadows
+        // are actively fused, preventing jittered depth-buffer overlap halos on overlapping surfaces.
+        const bool dxrSunShadowsLiveThisFrame = (screenShadowPrevDxrTexThisFrame != nullptr);
         const bool runContactShadowsThisFrame =
             hdrWorldColor && !zeroGlStartupOrDisconnected &&
             pktSettings.renderContactShadows && pktSettings.renderShadowDetail > 0 &&
+            !dxrSunShadowsLiveThisFrame &&
             prepassTargetsReadyThisFrame &&
             ng.directPresentThinGBufferD3D12 &&
             st.directPresentWorldHdrD3D12 &&
@@ -5150,27 +5301,61 @@ namespace firedodo_d3d12_cutover
         }
 
         const float clampedVolFogDensity = std::clamp(pktSettings.renderVolumetricFogDensity, 0.0f, 2.5f);
+        const auto weatherSnapForEpilogue = firedodo_weather::readGlobalWeatherSnapshot();
+        const bool weatherFogActiveThisFrame = !frameCamUnderwater && weatherSnapForEpilogue.hasWeatherFog();
+        const bool enhancedEepHazeActive =
+            !frameCamUnderwater &&
+            weatherSnapForEpilogue.enhancedEepActive &&
+            weatherSnapForEpilogue.enhancedEepStrength > 1e-3f;
+        const bool baseR91VolFogEnabled = pktSettings.renderVolumetricFog && clampedVolFogDensity > 1e-3f;
+        const bool anyVolFogRequested =
+            baseR91VolFogEnabled || weatherFogActiveThisFrame || enhancedEepHazeActive;
+        const bool weatherFogResetHistoryThisFrame =
+            (weatherSnapForEpilogue.historyResetSerial != ng.lastWeatherFogHistoryResetSerial);
         const bool volFogFroxelForwardAlphaActive =
             hdrWorldColor && !zeroGlStartupOrDisconnected && !frameCubeSnapshotFlag &&
-            pktSettings.renderVolumetricFog && clampedVolFogDensity > 1e-3f &&
+            anyVolFogRequested &&
             ng.volFogFroxelIntegratedD3D12 != nullptr &&
             ng.volFogFroxelIntegratedValid &&
             hasValidPrevCamRelHistory && !worldTeleportedThisFrame;
+        const bool volFogWaterPlaneActiveThisFrame =
+            !frameCamUnderwater &&
+            !pktCamInsideWaterExcl &&
+            hasWaterDrawsThisFrame &&
+            !hasWaterExclDrawsThisFrame &&
+            std::isfinite(pktWaterHeight);
         const bool runVolFogThisFrame =
             hdrWorldColor && !zeroGlStartupOrDisconnected &&
-            pktSettings.renderVolumetricFog && clampedVolFogDensity > 1e-3f &&
+            anyVolFogRequested &&
             st.directPresentWorldHdrD3D12 && st.directPresentDepthD3D12 &&
             ng.punctualLightsUpload[slot] &&
             ensureDirectNativeVolFogTargetsLocked(st, renderW, renderH) &&
             ng.volFogRootSig && ng.volFogTracePso && ng.volFogAccumulatePso && ng.volFogCompositePso &&
             st.directPresentSrvHeap && st.directPresentSrvDescriptorSize != 0u &&
             ng.volFogHistoryD3D12[0] && ng.volFogHistoryD3D12[1] && ng.volFogFroxelIntegratedD3D12;
+        if (runVolFogThisFrame || (!weatherFogActiveThisFrame && !enhancedEepHazeActive))
+        {
+            ng.lastWeatherFogHistoryResetSerial = weatherSnapForEpilogue.historyResetSerial;
+        }
+
+        const float eepCloudCovForEpilogue = pktEepSkyParamsReady
+            ? std::clamp(pktEepSkyParams.cloudShadow, 0.0f, 1.0f)
+            : std::clamp(pktEepCloudColor[3], 0.0f, 1.0f);
+        const bool runWeatherVolCloudsThisFrame =
+            hdrWorldColor && !zeroGlStartupOrDisconnected && !frameCubeSnapshotFlag &&
+            weatherSnapForEpilogue.hasVolumetricClouds() &&
+            ((weatherSnapForEpilogue.active && (weatherSnapForEpilogue.cloudCoverage * weatherSnapForEpilogue.cloudBlendWeight > 0.025f || weatherSnapForEpilogue.coastalFrontActive)) ||
+             eepCloudCovForEpilogue > 0.025f) &&
+            st.directPresentWorldHdrD3D12 && st.directPresentDepthD3D12 &&
+            st.directPresentSrvHeap && st.directPresentSrvDescriptorSize != 0u &&
+            ensureDirectNativeWeatherVolCloudsResourcesLocked(st, ng, renderW, renderH);
 
         const bool anyEpilogueComputePass =
             runContactShadowsThisFrame ||
             runSsgiThisFrame ||
             runSsrThisFrame ||
             runVolRaysThisFrame ||
+            runWeatherVolCloudsThisFrame ||
             runVolFogThisFrame;
         const bool canAsyncEpilogueCompute =
             asyncComputeEnabledThisFrame &&
@@ -5218,9 +5403,11 @@ namespace firedodo_d3d12_cutover
             projShadowsToRecord &&
             activeProjectorShadowCount > 0u &&
             ng.projectorShadowDepthD3D12 != nullptr;
+        bool transitionedCloudMapToAsyncCs = false;
+        bool transitionedVolCloudsToAsyncCs = false;
         if (canAsyncEpilogueCompute)
         {
-            D3D12_RESOURCE_BARRIER stageABars[7] = {};
+            D3D12_RESOURCE_BARRIER stageABars[12] = {};
             UINT stageABarCount = 0u;
             stageABars[stageABarCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             stageABars[stageABarCount].Transition = {
@@ -5268,6 +5455,32 @@ namespace firedodo_d3d12_cutover
                     ng.volFogFroxelIntegratedD3D12, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                     kEpiloguePrepassReadBoth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
                 ++stageABarCount;
+            }
+            if ((runWeatherVolCloudsThisFrame || runVolFogThisFrame) &&
+                ng.weatherCloudMapD3D12 != nullptr)
+            {
+                stageABars[stageABarCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                stageABars[stageABarCount].Transition = {
+                    ng.weatherCloudMapD3D12, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    kEpiloguePrepassReadBoth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                ++stageABarCount;
+                transitionedCloudMapToAsyncCs = true;
+            }
+            if (runWeatherVolCloudsThisFrame &&
+                ng.weatherVolCloudsHistoryD3D12[0] != nullptr &&
+                ng.weatherVolCloudsHistoryD3D12[1] != nullptr)
+            {
+                stageABars[stageABarCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                stageABars[stageABarCount].Transition = {
+                    ng.weatherVolCloudsHistoryD3D12[0], D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    kEpiloguePrepassReadBoth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                ++stageABarCount;
+                stageABars[stageABarCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                stageABars[stageABarCount].Transition = {
+                    ng.weatherVolCloudsHistoryD3D12[1], D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    kEpiloguePrepassReadBoth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                ++stageABarCount;
+                transitionedVolCloudsToAsyncCs = true;
             }
             epilogueCmdList->ResourceBarrier(stageABarCount, stageABars);
             ++perf.resourceBarrierCalls;
@@ -5330,7 +5543,37 @@ namespace firedodo_d3d12_cutover
                 volFogCsmShadowActive, volFogProjShadowActive, worldTeleportedThisFrame, frameCamNearZ, frameCamFarZ,
                 pktCsmViewProj, pktCsmSplits, pktEepHorizonHaze,
                 prevViewProjForCurrCamRel, ng.prevCameraDelta, volFogFroxelForwardAlphaActive,
-                ssrDxrHybridRoughOnly};
+                ssrDxrHybridRoughOnly,
+                weatherFogActiveThisFrame,
+                weatherFogResetHistoryThisFrame,
+                baseR91VolFogEnabled ? clampedVolFogDensity : 0.0f,
+                weatherSnapForEpilogue.fogExtinction,
+                weatherSnapForEpilogue.fogBaseZ,
+                weatherSnapForEpilogue.fogScaleHeight,
+                weatherSnapForEpilogue.fogFarMaxDist,
+                enhancedEepHazeActive ? weatherSnapForEpilogue.enhancedEepStrength : 0.0f,
+                pktCamOrigin,
+                weatherSnapForEpilogue.fogBankActive,
+                weatherSnapForEpilogue.fogBankCenter,
+                weatherSnapForEpilogue.fogBankHalfExtents,
+                weatherSnapForEpilogue.fogBankFadeM,
+                weatherSnapForEpilogue.fogBankExtinction,
+                weatherSnapForEpilogue.fogBankBaseZ,
+                weatherSnapForEpilogue.fogBankScaleHeight,
+                weatherSnapForEpilogue.coastalFrontActive,
+                weatherSnapForEpilogue.coastalFrontOriginXY,
+                weatherSnapForEpilogue.coastalFrontDirXY,
+                weatherSnapForEpilogue.coastalFrontPosAlongDir,
+                weatherSnapForEpilogue.coastalFrontHalfWidth,
+                runWeatherVolCloudsThisFrame,
+                eepCloudCovForEpilogue,
+                std::clamp(pktSettings.renderCloudShadowStrength, 0.0f, 1.0f),
+                pktEepZenithMoon,
+                pktEepCloudColor,
+                weatherSnapForEpilogue,
+                static_cast<U32>(pktFrameIndex & 0xFFFFFFFFu),
+                volFogWaterPlaneActiveThisFrame,
+                pktWaterHeight};
             recordDirectNativeEpilogueComputePassesLocked(epCtx);
         }
 
@@ -5421,7 +5664,7 @@ namespace firedodo_d3d12_cutover
                 sceneProbe.opened(sceneProbe.context, epilogueCmdList);
             }
 
-            D3D12_RESOURCE_BARRIER stageBBars[7] = {};
+            D3D12_RESOURCE_BARRIER stageBBars[12] = {};
             UINT stageBBarCount = 0u;
             stageBBars[stageBBarCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             stageBBars[stageBBarCount].Transition = {
@@ -5467,6 +5710,29 @@ namespace firedodo_d3d12_cutover
                 stageBBars[stageBBarCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                 stageBBars[stageBBarCount].Transition = {
                     ng.volFogFroxelIntegratedD3D12, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, kEpiloguePrepassReadBoth};
+                ++stageBBarCount;
+            }
+            if (transitionedCloudMapToAsyncCs && ng.weatherCloudMapD3D12 != nullptr)
+            {
+                stageBBars[stageBBarCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                stageBBars[stageBBarCount].Transition = {
+                    ng.weatherCloudMapD3D12, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, kEpiloguePrepassReadBoth};
+                ++stageBBarCount;
+            }
+            if (transitionedVolCloudsToAsyncCs &&
+                ng.weatherVolCloudsHistoryD3D12[0] != nullptr &&
+                ng.weatherVolCloudsHistoryD3D12[1] != nullptr)
+            {
+                stageBBars[stageBBarCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                stageBBars[stageBBarCount].Transition = {
+                    ng.weatherVolCloudsHistoryD3D12[0], D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, kEpiloguePrepassReadBoth};
+                ++stageBBarCount;
+                stageBBars[stageBBarCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                stageBBars[stageBBarCount].Transition = {
+                    ng.weatherVolCloudsHistoryD3D12[1], D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, kEpiloguePrepassReadBoth};
                 ++stageBBarCount;
             }
@@ -5657,7 +5923,13 @@ namespace firedodo_d3d12_cutover
                 frameCamNearZ, frameCamFarZ, effectiveHdrPaperWhiteNits, frameJitterPixels, pktSettings,
                 pktDisplayPolicy, pktDisplayPolicyReady, pktNoPost, pktBloomEnabled, pktBloomIntensity,
                 pktBloomThreshold, pktBloomKnee, pktBloomIterations, pktDofEnabled, pktDofFocusDistance, pktDofFNumber,
-                pktDofFocalLengthMm, pktDofMaxCoCPixels, pktDofFovRadians, pktFsaaMode, reactiveMaskForDlss};
+                pktDofFocalLengthMm, pktDofMaxCoCPixels, pktDofFovRadians, pktFsaaMode, reactiveMaskForDlss,
+                worldRtv,
+                (st.directPresentRtvHeap && st.directPresentWorldHdrUpscaledD3D12)
+                    ? directPresentWorldHdrUpscaledRtv(st.directPresentDevice, st.directPresentRtvHeap)
+                    : D3D12_CPU_DESCRIPTOR_HANDLE{0u},
+                unjitteredViewProj, rasterViewProj, pktCamOrigin,
+                pktEepSunColor, pktEepHorizonHaze, pktFrameIndex, frameCubeSnapshotFlag};
             recordDirectNativeVrsTaaAndPostTonemapLocked(postCtx);
         }
 

@@ -1191,6 +1191,7 @@ namespace firedodo_d3d12_cutover
             if (!firedodo_d3d12_root_sig::createRootSignature1_1OrFallback(
                     dev, rsDesc, L"Firedodo_BindlessSceneRootSig", ng.bindlessSceneRootSig))
             {
+                LL_WARNS("Firedodo") << "[BindlessInit] Failed to create Firedodo_BindlessSceneRootSig; disabling SM 6.6 bindless path." << LL_ENDL;
                 ng.bindlessPipelineInitFailed = true;
                 return true;
             }
@@ -1217,6 +1218,7 @@ namespace firedodo_d3d12_cutover
                     __uuidof(ID3D12CommandSignature),
                     reinterpret_cast<void**>(&ng.bindlessIndirectCmdSig))) || !ng.bindlessIndirectCmdSig)
             {
+                LL_WARNS("Firedodo") << "[BindlessInit] Failed to create Firedodo_BindlessIndirectCmdSig; disabling SM 6.6 bindless path." << LL_ENDL;
                 ng.bindlessPipelineInitFailed = true;
                 return true;
             }
@@ -1350,6 +1352,7 @@ namespace firedodo_d3d12_cutover
                         dev, shMaskKey, bindless3dHlsl, bindless3dLen,
                         "PSShadowMaskBindlessMain", "ps_6_6", shMaskDefs, shMaskPs))
                 {
+                    LL_WARNS("Firedodo") << "[BindlessInit] Shadow shader compile failed (" << shMaskKey << "); disabling SM 6.6 bindless path." << LL_ENDL;
                     ng.bindlessPipelineInitFailed = true;
                     return true;
                 }
@@ -1419,9 +1422,9 @@ namespace firedodo_d3d12_cutover
                 char preVsKey[96] = {}, preOpKey[96] = {}, preMkKey[96] = {};
                 std::snprintf(preVsKey, sizeof(preVsKey), "bindless_prepass_vs_r%u_am%u_v3",
                     reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u);
-                std::snprintf(preOpKey, sizeof(preOpKey), "bindless_prepass_op_ps_r%u_v4",
+                std::snprintf(preOpKey, sizeof(preOpKey), "bindless_prepass_op_ps_r%u_v6",
                     reverseMainDepth ? 1u : 0u);
-                std::snprintf(preMkKey, sizeof(preMkKey), "bindless_prepass_mk_ps_r%u_am%u_v5",
+                std::snprintf(preMkKey, sizeof(preMkKey), "bindless_prepass_mk_ps_r%u_am%u_v7",
                     reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u);
 
                 std::vector<std::uint8_t> preVs, preOpPs, preMkPs;
@@ -1435,6 +1438,7 @@ namespace firedodo_d3d12_cutover
                         dev, preMkKey, bindlessPreHlsl, bindlessPreLen,
                         "PSDepthThinGBufferVelocityMaskBindlessMain", "ps_6_6", preMacroPtr, preMkPs))
                 {
+                    LL_WARNS("Firedodo") << "[BindlessInit] Prepass shader compile failed (" << preOpKey << " / " << preMkKey << "); disabling SM 6.6 bindless path." << LL_ENDL;
                     ng.bindlessPipelineInitFailed = true;
                     return true;
                 }
@@ -1487,12 +1491,14 @@ namespace firedodo_d3d12_cutover
             const D3D_SHADER_MACRO* waterPsDefs =
                 buildDefines(waterDefsArr, true, true, false, false, false, false);
 
-            char vsKey[96] = {}, skyVsKey[96] = {}, skyPsKey[96] = {}, litOpKey[96] = {}, litMeshKey[96] = {}, waterKey[96] = {};
+            char vsKey[96] = {}, waterVsKey[96] = {}, skyVsKey[96] = {}, skyPsKey[96] = {}, litOpKey[96] = {}, litMeshKey[96] = {}, waterKey[96] = {};
             std::snprintf(vsKey, sizeof(vsKey), "bindless_mesh_vs_r%u_am%u_uv%u_v3",
+                reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u, pbrRoleUv ? 1u : 0u);
+            std::snprintf(waterVsKey, sizeof(waterVsKey), "bindless_water_vs_r%u_am%u_uv%u_v4",
                 reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u, pbrRoleUv ? 1u : 0u);
             std::snprintf(skyVsKey, sizeof(skyVsKey), "bindless_sky_vs_r%u_v1",
                 reverseMainDepth ? 1u : 0u);
-            std::snprintf(skyPsKey, sizeof(skyPsKey), "bindless_sky_ps_%s_r%u_v2",
+            std::snprintf(skyPsKey, sizeof(skyPsKey), "bindless_sky_ps_%s_r%u_v4",
                 rtvTag, reverseMainDepth ? 1u : 0u);
             const bool csmDiagnostic = tCsmShaderProbe && hdrWorldColor;
             std::string csmBindlessOpaqueSource;
@@ -1504,41 +1510,76 @@ namespace firedodo_d3d12_cutover
             }
             const char* bindlessOpaqueSource = csmDiagnostic ? csmBindlessOpaqueSource.c_str() : bindless3dHlsl;
             const std::size_t bindlessOpaqueLength = csmDiagnostic ? csmBindlessOpaqueSource.size() : bindless3dLen;
-            std::snprintf(litOpKey, sizeof(litOpKey), "bindless_lit_opaque_ps_%s_r%u_am%u_uv%u_e%u_i%u_v14%s",
+            std::snprintf(litOpKey, sizeof(litOpKey), "bindless_lit_opaque_ps_%s_r%u_am%u_uv%u_e%u_i%u_v20%s",
                 rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
                 pbrRoleUv ? 1u : 0u, pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u,
                 csmDiagnostic ? "_csm_probe2" : "");
-            std::snprintf(litMeshKey, sizeof(litMeshKey), "bindless_lit_mesh_ps_%s_r%u_am%u_uv%u_e%u_i%u_v15",
+            std::snprintf(litMeshKey, sizeof(litMeshKey), "bindless_lit_mesh_ps_%s_r%u_am%u_uv%u_e%u_i%u_v21",
                 rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
                 pbrRoleUv ? 1u : 0u, pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u);
-            std::snprintf(waterKey, sizeof(waterKey), "bindless_water_ps_%s_r%u_v9",
+            char litAlphaDualSrcKey[112] = {};
+            std::snprintf(litAlphaDualSrcKey, sizeof(litAlphaDualSrcKey), "bindless_lit_alpha_dualsrc_ps_%s_r%u_am%u_uv%u_e%u_i%u_v6",
+                rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
+                pbrRoleUv ? 1u : 0u, pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u);
+            std::snprintf(waterKey, sizeof(waterKey), "bindless_water_ps_%s_r%u_v14",
                 rtvTag, reverseMainDepth ? 1u : 0u);
 
-            std::vector<std::uint8_t> meshVs, skyVs, skyPs, waterVs, litOpPs, litMeshPs, waterPs;
+            std::vector<std::uint8_t> meshVs, skyVs, skyPs, waterVs, litOpPs, litMeshPs, litAlphaDualSrcPs, waterPs;
             bool opaqueShaderCompiled = true;
+            const char* failedCoreEntry = nullptr;
             if (!firedodoCompileD3D12Sm66BindlessBytecode(
                     dev, vsKey, bindless3dHlsl, bindless3dLen,
-                    "VSLitMeshBindlessMain", "vs_6_6", meshVsDefs, meshVs) ||
-                !firedodoCompileD3D12Sm66BindlessBytecode(
+                    "VSLitMeshBindlessMain", "vs_6_6", meshVsDefs, meshVs))
+            {
+                failedCoreEntry = "VSLitMeshBindlessMain";
+            }
+            else if (!firedodoCompileD3D12Sm66BindlessBytecode(
                     dev, skyVsKey, bindless3dHlsl, bindless3dLen,
-                    "VSSkyMain", "vs_6_6", waterPsDefs, skyVs) ||
-                !firedodoCompileD3D12Sm66BindlessBytecode(
+                    "VSSkyMain", "vs_6_6", waterPsDefs, skyVs))
+            {
+                failedCoreEntry = "VSSkyMain";
+            }
+            else if (!firedodoCompileD3D12Sm66BindlessBytecode(
                     dev, skyPsKey, bindless3dHlsl, bindless3dLen,
-                    "PSSkyMain", "ps_6_6", waterPsDefs, skyPs) ||
-                !firedodoCompileD3D12Sm66BindlessBytecode(
-                    dev, vsKey, bindless3dHlsl, bindless3dLen,
-                    "VSWaterBindlessMain", "vs_6_6", meshVsDefs, waterVs) ||
-                !(opaqueShaderCompiled = firedodoCompileD3D12Sm66BindlessBytecode(
+                    "PSSkyMain", "ps_6_6", waterPsDefs, skyPs))
+            {
+                failedCoreEntry = "PSSkyMain";
+            }
+            else if (!firedodoCompileD3D12Sm66BindlessBytecode(
+                    dev, waterVsKey, bindless3dHlsl, bindless3dLen,
+                    "VSWaterBindlessMain", "vs_6_6", meshVsDefs, waterVs))
+            {
+                failedCoreEntry = "VSWaterBindlessMain";
+            }
+            else if (!(opaqueShaderCompiled = firedodoCompileD3D12Sm66BindlessBytecode(
                     dev, litOpKey, bindlessOpaqueSource, bindlessOpaqueLength,
-                    "PSLitOpaqueBindlessMain", "ps_6_6", litPsDefs, litOpPs)) ||
-                !firedodoCompileD3D12Sm66BindlessBytecode(
+                    "PSLitOpaqueBindlessMain", "ps_6_6", litPsDefs, litOpPs)))
+            {
+                failedCoreEntry = "PSLitOpaqueBindlessMain";
+            }
+            else if (!firedodoCompileD3D12Sm66BindlessBytecode(
                     dev, litMeshKey, bindless3dHlsl, bindless3dLen,
-                    "PSLitMeshBindlessMain", "ps_6_6", litPsDefs, litMeshPs) ||
-                !firedodoCompileD3D12Sm66BindlessBytecode(
+                    "PSLitMeshBindlessMain", "ps_6_6", litPsDefs, litMeshPs))
+            {
+                failedCoreEntry = "PSLitMeshBindlessMain";
+            }
+            else if (!firedodoCompileD3D12Sm66BindlessBytecode(
+                    dev, litAlphaDualSrcKey, bindless3dHlsl, bindless3dLen,
+                    "PSLitAlphaDualSrcBindlessMain", "ps_6_6", litPsDefs, litAlphaDualSrcPs))
+            {
+                failedCoreEntry = "PSLitAlphaDualSrcBindlessMain";
+            }
+            else if (!firedodoCompileD3D12Sm66BindlessBytecode(
                     dev, waterKey, bindless3dHlsl, bindless3dLen,
                     "PSWaterBindlessMain", "ps_6_6", waterPsDefs, waterPs))
             {
+                failedCoreEntry = "PSWaterBindlessMain";
+            }
+            if (failedCoreEntry != nullptr)
+            {
                 if (csmDiagnostic && !opaqueShaderCompiled) return false;
+                LL_WARNS("Firedodo") << "[BindlessInit] Core bindless shader compile failed (entry=" << failedCoreEntry
+                                     << ", rtv=" << rtvTag << "); disabling SM 6.6 bindless path." << LL_ENDL;
                 ng.bindlessPipelineInitFailed = true;
                 return true;
             }
@@ -1583,7 +1624,7 @@ namespace firedodo_d3d12_cutover
                 char specKey[112] = {};
                 std::snprintf(
                     specKey, sizeof(specKey),
-                    "bindless_spec_zw_k%u_%s_r%u_am%u_uv%u_e%u_i%u_v14%s",
+                    "bindless_spec_zw_k%u_%s_r%u_am%u_uv%u_e%u_i%u_v16%s",
                     kind, rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
                     pbrRoleUv ? 1u : 0u, pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u,
                     csmDiagnostic ? "_csm_probe2" : "");
@@ -1593,6 +1634,7 @@ namespace firedodo_d3d12_cutover
                         "PSLitOpaqueBindlessMain", "ps_6_6", specDefs, specPsBytes))
                 {
                     if (csmDiagnostic) return false;
+                    LL_WARNS("Firedodo") << "[BindlessInit] Specialized opaque PS compile failed (" << specKey << "); disabling SM 6.6 bindless path." << LL_ENDL;
                     ng.bindlessPipelineInitFailed = true;
                     return true;
                 }
@@ -1655,13 +1697,14 @@ namespace firedodo_d3d12_cutover
                     char litMeshZwKey[112] = {};
                     std::snprintf(
                         litMeshZwKey, sizeof(litMeshZwKey),
-                        "bindless_lit_mesh_zw_ps_%s_r%u_am%u_uv%u_e%u_i%u_v15",
+                        "bindless_lit_mesh_zw_ps_%s_r%u_am%u_uv%u_e%u_i%u_v20",
                         rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
                         pbrRoleUv ? 1u : 0u, pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u);
                     if (!firedodoCompileD3D12Sm66BindlessBytecode(
                             dev, litMeshZwKey, bindless3dHlsl, bindless3dLen,
                             "PSLitMeshBindlessMain", "ps_6_6", litMeshZwDefs, litMeshZwPs))
                     {
+                        LL_WARNS("Firedodo") << "[BindlessInit] AlphaMask ZW shader compile failed (" << litMeshZwKey << "); disabling SM 6.6 bindless path." << LL_ENDL;
                         ng.bindlessPipelineInitFailed = true;
                         return true;
                     }
@@ -1701,7 +1744,7 @@ namespace firedodo_d3d12_cutover
                     char pmOpKey[112] = {};
                     std::snprintf(
                         pmOpKey, sizeof(pmOpKey),
-                        "bindless_planar_mirror_op_ps_%s_r%u_am%u_uv%u_e%u_i%u_v4%s",
+                        "bindless_planar_mirror_op_ps_%s_r%u_am%u_uv%u_e%u_i%u_v7%s",
                         rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
                         pbrRoleUv ? 1u : 0u, pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u,
                         csmDiagnostic ? "_csm_probe2" : "");
@@ -1710,6 +1753,7 @@ namespace firedodo_d3d12_cutover
                             "PSLitOpaqueBindlessMain", "ps_6_6", pmOpDefs, pmOpPs))
                     {
                         if (csmDiagnostic) return false;
+                        LL_WARNS("Firedodo") << "[BindlessInit] Planar mirror opaque PS compile failed (" << pmOpKey << "); disabling SM 6.6 bindless path." << LL_ENDL;
                         ng.bindlessPipelineInitFailed = true;
                         return true;
                     }
@@ -1762,13 +1806,13 @@ namespace firedodo_d3d12_cutover
                 bindlessPsoBatch.enqueueGraphics(L"bindless_water", wDesc, &ng.bindlessWaterPso);
             }
 
-            // 2-Pass Rigged Hair Core & Fringe PSOs
+            // 2-Pass Rigged Hair Core & Fringe PSOs (Wildfire R159c: dual-source alpha-glow write)
             if (!ng.bindlessRiggedAlphaCorePso || !ng.bindlessRiggedAlphaFringePso)
             {
                 D3D12_GRAPHICS_PIPELINE_STATE_DESC hairDesc = {};
                 initBindlessPsoDesc(hairDesc);
                 hairDesc.VS = {meshVs.data(), meshVs.size()};
-                hairDesc.PS = {litMeshPs.data(), litMeshPs.size()};
+                hairDesc.PS = {litAlphaDualSrcPs.data(), litAlphaDualSrcPs.size()};
                 hairDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
                 // R109: Remove excessive -1/256 slope & -0.00002 clamp depth bias on rigged alpha PSOs
                 // so BoM/alpha-blend bodies never pull 1-7mm forward through tight-fitting opaque clothing,
@@ -1781,8 +1825,9 @@ namespace firedodo_d3d12_cutover
                 rt0.BlendEnable = TRUE;
                 rt0.SrcBlend = D3D12_BLEND_SRC_ALPHA;
                 rt0.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
-                rt0.SrcBlendAlpha = D3D12_BLEND_ZERO;
+                rt0.SrcBlendAlpha = D3D12_BLEND_SRC1_ALPHA;
                 rt0.DestBlendAlpha = D3D12_BLEND_ONE;
+                rt0.BlendOpAlpha = D3D12_BLEND_OP_ADD;
                 if (!ng.bindlessRiggedAlphaCorePso)
                 {
                     bindlessPsoBatch.enqueueGraphics(
@@ -1803,7 +1848,7 @@ namespace firedodo_d3d12_cutover
                 D3D12_GRAPHICS_PIPELINE_STATE_DESC apDesc = {};
                 initBindlessPsoDesc(apDesc);
                 apDesc.VS = {meshVs.data(), meshVs.size()};
-                apDesc.PS = {litMeshPs.data(), litMeshPs.size()};
+                apDesc.PS = {litAlphaDualSrcPs.data(), litAlphaDualSrcPs.size()};
                 apDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
                 apDesc.RasterizerState.DepthBias = mainDepthBiasSign * (-1);
                 apDesc.RasterizerState.DepthBiasClamp = mainDepthBiasFloatSign * (-0.000001f);
@@ -1812,8 +1857,9 @@ namespace firedodo_d3d12_cutover
                 rt0.BlendEnable = TRUE;
                 rt0.SrcBlend = D3D12_BLEND_SRC_ALPHA;
                 rt0.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
-                rt0.SrcBlendAlpha = D3D12_BLEND_ZERO;
+                rt0.SrcBlendAlpha = D3D12_BLEND_SRC1_ALPHA;
                 rt0.DestBlendAlpha = D3D12_BLEND_ONE;
+                rt0.BlendOpAlpha = D3D12_BLEND_OP_ADD;
                 if (!ng.bindlessAlphaDepthPrepassPso)
                 {
                     bindlessPsoBatch.enqueueGraphics(
@@ -1842,7 +1888,7 @@ namespace firedodo_d3d12_cutover
                 D3D12_GRAPHICS_PIPELINE_STATE_DESC aDesc = {};
                 initBindlessPsoDesc(aDesc);
                 aDesc.VS = {meshVs.data(), meshVs.size()};
-                aDesc.PS = {litMeshPs.data(), litMeshPs.size()};
+                aDesc.PS = {litAlphaDualSrcPs.data(), litAlphaDualSrcPs.size()};
                 aDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
                 aDesc.RasterizerState.DepthBias = mainDepthBiasSign * (-1);
                 aDesc.RasterizerState.DepthBiasClamp = mainDepthBiasFloatSign * (-0.00002f);
@@ -1851,8 +1897,11 @@ namespace firedodo_d3d12_cutover
                 rt0.BlendEnable = TRUE;
                 rt0.SrcBlend = D3D12_BLEND_SRC_ALPHA;
                 rt0.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
-                rt0.SrcBlendAlpha = D3D12_BLEND_ZERO;
+                // Wildfire R159c: Dual-source alpha blend writes outAlpha * hdrGlowMask into worldHdr.a
+                // while preserving existing opaque glow (src1.a == 0 on non-glowing transparent glass).
+                rt0.SrcBlendAlpha = D3D12_BLEND_SRC1_ALPHA;
                 rt0.DestBlendAlpha = D3D12_BLEND_ONE;
+                rt0.BlendOpAlpha = D3D12_BLEND_OP_ADD;
                 if (!ng.bindlessAlphaPso)
                 {
                     bindlessPsoBatch.enqueueGraphics(L"bindless_alpha", aDesc, &ng.bindlessAlphaPso);
@@ -1860,6 +1909,7 @@ namespace firedodo_d3d12_cutover
                 if (!ng.bindlessMirrorGlassAlphaPso)
                 {
                     D3D12_GRAPHICS_PIPELINE_STATE_DESC mgDesc = aDesc;
+                    mgDesc.PS = {litMeshPs.data(), litMeshPs.size()};
                     mgDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
                     auto& mgRt0 = mgDesc.BlendState.RenderTarget[0];
                     mgRt0.BlendEnable = TRUE;
@@ -1873,12 +1923,15 @@ namespace firedodo_d3d12_cutover
                 if (!st.bindlessPreWaterAlphaDepthPso)
                 {
                     D3D12_GRAPHICS_PIPELINE_STATE_DESC preWaterDepthDesc = aDesc;
+                    preWaterDepthDesc.PS = {litMeshPs.data(), litMeshPs.size()};
                     preWaterDepthDesc.DepthStencilState.DepthEnable = TRUE;
                     preWaterDepthDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
                     preWaterDepthDesc.DepthStencilState.DepthFunc = mainDepthCompare;
                     preWaterDepthDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
                     auto& pwRt0 = preWaterDepthDesc.BlendState.RenderTarget[0];
                     pwRt0.BlendEnable = FALSE;
+                    pwRt0.SrcBlendAlpha = D3D12_BLEND_ZERO;
+                    pwRt0.DestBlendAlpha = D3D12_BLEND_ONE;
                     pwRt0.RenderTargetWriteMask = 0;
                     bindlessPsoBatch.enqueueGraphics(
                         L"bindless_prewater_alpha_depth", preWaterDepthDesc, &st.bindlessPreWaterAlphaDepthPso);
@@ -1889,8 +1942,9 @@ namespace firedodo_d3d12_cutover
                     auto& addRt0 = addDesc.BlendState.RenderTarget[0];
                     addRt0.SrcBlend = D3D12_BLEND_SRC_ALPHA;
                     addRt0.DestBlend = D3D12_BLEND_ONE;
-                    addRt0.SrcBlendAlpha = D3D12_BLEND_ZERO;
+                    addRt0.SrcBlendAlpha = D3D12_BLEND_SRC1_ALPHA;
                     addRt0.DestBlendAlpha = D3D12_BLEND_ONE;
+                    addRt0.BlendOpAlpha = D3D12_BLEND_OP_ADD;
                     bindlessPsoBatch.enqueueGraphics(
                         L"bindless_alpha_add_srcalpha", addDesc, &ng.bindlessAlphaAdditiveSrcAlphaPso);
                 }
@@ -1900,14 +1954,16 @@ namespace firedodo_d3d12_cutover
                     auto& addRt0 = addDesc.BlendState.RenderTarget[0];
                     addRt0.SrcBlend = D3D12_BLEND_ONE;
                     addRt0.DestBlend = D3D12_BLEND_ONE;
-                    addRt0.SrcBlendAlpha = D3D12_BLEND_ZERO;
+                    addRt0.SrcBlendAlpha = D3D12_BLEND_SRC1_ALPHA;
                     addRt0.DestBlendAlpha = D3D12_BLEND_ONE;
+                    addRt0.BlendOpAlpha = D3D12_BLEND_OP_ADD;
                     bindlessPsoBatch.enqueueGraphics(
                         L"bindless_alpha_add_oneone", addDesc, &ng.bindlessAlphaAdditiveOneOnePso);
                 }
                 if (!ng.bindlessAlphaModulatePso)
                 {
                     D3D12_GRAPHICS_PIPELINE_STATE_DESC modDesc = aDesc;
+                    modDesc.PS = {litMeshPs.data(), litMeshPs.size()};
                     auto& modRt0 = modDesc.BlendState.RenderTarget[0];
                     modRt0.SrcBlend = D3D12_BLEND_DEST_COLOR;
                     modRt0.DestBlend = D3D12_BLEND_ZERO;
@@ -1940,7 +1996,7 @@ namespace firedodo_d3d12_cutover
             if (wantWboitPso && !ng.bindlessWboitPso)
             {
                 char wboitKey[112] = {};
-                std::snprintf(wboitKey, sizeof(wboitKey), "bindless_wboit_ps_%s_r%u_am%u_uv%u_e%u_i%u_v2",
+                std::snprintf(wboitKey, sizeof(wboitKey), "bindless_wboit_ps_%s_r%u_am%u_uv%u_e%u_i%u_v4",
                     rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
                     pbrRoleUv ? 1u : 0u, pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u);
                 std::vector<std::uint8_t> wboitPs;
@@ -1948,6 +2004,7 @@ namespace firedodo_d3d12_cutover
                         dev, wboitKey, bindless3dHlsl, bindless3dLen,
                         "PSWboitBindlessMain", "ps_6_6", litPsDefs, wboitPs))
                 {
+                    LL_WARNS("Firedodo") << "[BindlessInit] WBOIT shader compile failed (" << wboitKey << "); disabling SM 6.6 bindless path." << LL_ENDL;
                     ng.bindlessPipelineInitFailed = true;
                     return true;
                 }
@@ -2194,6 +2251,7 @@ namespace firedodo_d3d12_cutover
                     {
                         return false;
                     }
+                    LL_WARNS("Firedodo") << "[BindlessInit] Parallel graphics PSO batch failed; disabling SM 6.6 bindless path." << LL_ENDL;
                     ng.bindlessPipelineInitFailed = true;
                     return true;
                 }
@@ -2541,6 +2599,32 @@ namespace firedodo_d3d12_cutover
         firedodoCoreMarkMasterSrvDescriptorDirtyLocked(kDirectNativeDxrPrimaryAlbedoSrvSlot);
         firedodoCoreMarkMasterSrvDescriptorDirtyLocked(kDirectNativeVolFogFroxelSrvSlot);
 
+        // 8252u..8255u: Weather Shelter Depth (R32_FLOAT), 2D World Cloud Map (R16_FLOAT),
+        // Quarter-Res Volumetric Clouds (RGBA16F), and Region Water Terrain Heightfield (R32_FLOAT)
+        D3D12_SHADER_RESOURCE_VIEW_DESC weatherNull = {};
+        weatherNull.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        weatherNull.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        weatherNull.Texture2D.MipLevels = 1u;
+        weatherNull.Format = DXGI_FORMAT_R32_FLOAT;
+        dev->CreateShaderResourceView(nullptr, &weatherNull, cpuAt(kDirectNativeWeatherShelterSrvSlot));
+        dev->CreateShaderResourceView(nullptr, &weatherNull, cpuAt(kDirectNativeWaterTerrainHeightSrvSlot));
+        weatherNull.Format = DXGI_FORMAT_R16_FLOAT;
+        dev->CreateShaderResourceView(nullptr, &weatherNull, cpuAt(kDirectNativeWeatherCloudMapSrvSlot));
+        weatherNull.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        dev->CreateShaderResourceView(nullptr, &weatherNull, cpuAt(kDirectNativeWeatherVolCloudsSrvSlot));
+        firedodoCoreMarkMasterSrvDescriptorDirtyLocked(kDirectNativeWeatherShelterSrvSlot);
+        firedodoCoreMarkMasterSrvDescriptorDirtyLocked(kDirectNativeWeatherCloudMapSrvSlot);
+        firedodoCoreMarkMasterSrvDescriptorDirtyLocked(kDirectNativeWeatherVolCloudsSrvSlot);
+        firedodoCoreMarkMasterSrvDescriptorDirtyLocked(kDirectNativeWaterTerrainHeightSrvSlot);
+        nextGenState().lastBoundWeatherShelterDepth = nullptr;
+        nextGenState().lastBoundWeatherShelterHeap = nullptr;
+        nextGenState().lastBoundWeatherCloudMap = nullptr;
+        nextGenState().lastBoundWeatherCloudMapHeap = nullptr;
+        nextGenState().lastBoundWeatherVolClouds = nullptr;
+        nextGenState().lastBoundWeatherVolCloudsHeap = nullptr;
+        nextGenState().lastBoundWaterTerrainHeight = nullptr;
+        nextGenState().lastBoundWaterTerrainHeightHeap = nullptr;
+
         // 8198u, 8205u & R86 8218u..8225u: Primary + 16-Probe TextureCubeArray (8218u/8222u) + Metadata StructuredBuffer (8219u)
         D3D12_SHADER_RESOURCE_VIEW_DESC nullCubeDesc = {};
         nullCubeDesc.Format = DXGI_FORMAT_R11G11B10_FLOAT;
@@ -2569,8 +2653,9 @@ namespace firedodo_d3d12_cutover
         dev->CreateShaderResourceView(nullptr, &bufNull, cpuAt(kDirectNativeMultiProbeMetaSrvSlot));
         firedodoCoreMarkMasterSrvDescriptorDirtyLocked(kDirectNativeMultiProbeMetaSrvSlot);
 
-        // Keep unused legacy probe gap slots (8220, 8221, 8223, 8224, 8225) valid null cubemaps
-        for (U32 unusedSlot : {8220u, 8221u, 8223u, 8224u, 8225u})
+        // Keep unused legacy probe gap slots (8220, 8221, 8223, 8224) valid null cubemaps
+        // (8225u is dedicated to kDirectNativeVolFogFroxelSrvSlot initialized above as Texture3D null SRV).
+        for (U32 unusedSlot : {8220u, 8221u, 8223u, 8224u})
         {
             dev->CreateShaderResourceView(nullptr, &nullCubeDesc, cpuAt(unusedSlot));
             firedodoCoreMarkMasterSrvDescriptorDirtyLocked(unusedSlot);
@@ -3222,8 +3307,8 @@ namespace firedodo_d3d12_cutover
         }
 
         const char* skyPsCacheKey = hdrWorldColor
-            ? "native_cutover_sky_ps_v29_hdr"
-            : (sdrWorldColor ? "native_cutover_sky_ps_v29_sdr" : "native_cutover_sky_ps_v29");
+            ? "native_cutover_sky_ps_v30_hdr"
+            : (sdrWorldColor ? "native_cutover_sky_ps_v30_sdr" : "native_cutover_sky_ps_v30");
         const bool csmDiagnostic = tCsmShaderProbe && hdrWorldColor;
         std::string csmClassicOpaqueSource;
         if (csmDiagnostic &&
@@ -3234,14 +3319,14 @@ namespace firedodo_d3d12_cutover
         }
         const char* classicOpaqueSource = csmDiagnostic ? csmClassicOpaqueSource.c_str() : litShaderSource;
         const char* meshOpaquePsCacheKey = hdrWorldColor
-            ? (csmDiagnostic ? "native_cutover_mesh_opaque_v38_hdr_csm_probe2" : "native_cutover_mesh_opaque_v38_hdr")
-            : (sdrWorldColor ? "native_cutover_mesh_opaque_v38_sdr" : "native_cutover_mesh_opaque_v38");
+            ? (csmDiagnostic ? "native_cutover_mesh_opaque_v40_hdr_csm_probe2" : "native_cutover_mesh_opaque_v40_hdr")
+            : (sdrWorldColor ? "native_cutover_mesh_opaque_v40_sdr" : "native_cutover_mesh_opaque_v40");
         const char* meshPsCacheKey = hdrWorldColor
-            ? "native_cutover_mesh_v39_hdr"
-            : (sdrWorldColor ? "native_cutover_mesh_v39_sdr" : "native_cutover_mesh_v39");
+            ? "native_cutover_mesh_v41_hdr"
+            : (sdrWorldColor ? "native_cutover_mesh_v41_sdr" : "native_cutover_mesh_v41");
         const char* waterPsCacheKey = hdrWorldColor
-            ? "native_cutover_water_v36_hdr"
-            : (sdrWorldColor ? "native_cutover_water_v36_sdr" : "native_cutover_water_v36");
+            ? "native_cutover_water_v37_hdr"
+            : (sdrWorldColor ? "native_cutover_water_v37_sdr" : "native_cutover_water_v37");
 
         auto compileSm66OrFallback = [&](const char* cacheKey,
                                          const char* src,
@@ -3911,7 +3996,7 @@ namespace firedodo_d3d12_cutover
             if (!compileSm66OrFallback(
                     "native_cutover_prepass_vs_v1", preHlsl, "VSDepthVelocityMain", "vs", preVs) ||
                 !compileSm66OrFallback(
-                    "native_cutover_prepass_opaque_ps_v2", preHlsl, "PSDepthThinGBufferVelocityOpaqueMain", "ps", preOpaquePs) ||
+                    "native_cutover_prepass_opaque_ps_v3", preHlsl, "PSDepthThinGBufferVelocityOpaqueMain", "ps", preOpaquePs) ||
                 !compileSm66OrFallback(
                     "native_cutover_prepass_mask_ps_v2", preHlsl, "PSDepthThinGBufferVelocityMaskMain", "ps", preMaskPs))
             {

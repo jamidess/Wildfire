@@ -71,6 +71,7 @@
 #include "llfloatereditextdaycycle.h"
 #include "llfloateremojipicker.h"
 #include "llfloaterenvironmentadjust.h"
+#include "llfloaterpersonalweather.h"
 #include "llfloaterexperienceprofile.h"
 #include "llfloaterexperiences.h"
 #include "llfloaterexperiencepicker.h"
@@ -452,6 +453,7 @@ void LLViewerFloaterReg::registerFloaters()
     // <FS:William_W:EnvFileReplace> [PhotoTools] Use FS specific XML for Fixed Environment Floater
 
     LLFloaterReg::add("env_adjust_snapshot", "floater_adjust_environment.xml", (LLFloaterBuildFunc)&LLFloaterReg::build<LLFloaterEnvironmentAdjust>);
+    LLFloaterReg::add("personal_weather", "floater_personal_weather.xml", (LLFloaterBuildFunc)&LLFloaterReg::build<LLFloaterPersonalWeather>);
 
     LLFloaterReg::add("env_edit_extdaycycle", "floater_edit_ext_day_cycle.xml", (LLFloaterBuildFunc)&LLFloaterReg::build<LLFloaterEditExtDayCycle>);
     LLFloaterReg::add("my_environments", "floater_my_environments.xml", (LLFloaterBuildFunc)&LLFloaterReg::build<LLFloaterMyEnvironment>);

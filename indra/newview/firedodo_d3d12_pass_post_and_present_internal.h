@@ -89,6 +89,16 @@ namespace firedodo_d3d12_cutover
         float pktDofFovRadians = 1.04719755f;
         U32 pktFsaaMode = 0u;
         ID3D12Resource* reactiveMaskTex = nullptr;
+        // Weather Phase 2/3: Post-DLSS/TAA full-res linear HDR GPU precipitation (zero temporal motion erasure).
+        D3D12_CPU_DESCRIPTOR_HANDLE worldHdrRtv{0u};
+        D3D12_CPU_DESCRIPTOR_HANDLE worldHdrUpscaledRtv{0u};
+        const std::array<float, 16>& unjitteredViewProj;
+        const std::array<float, 16>& rasterViewProj;
+        const std::array<float, 3>& pktCamOrigin;
+        const std::array<float, 4>& pktEepSunColor;
+        const std::array<float, 4>& pktEepHorizonHaze;
+        U64 pktFrameIndex = 0u;
+        bool frameCubeSnapshotFlag = false;
     };
 
     void recordDirectNativeVrsTaaAndPostTonemapLocked(

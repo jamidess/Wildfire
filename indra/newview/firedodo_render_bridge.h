@@ -149,7 +149,6 @@ public:
     const char* getSuperResolutionTechName() const;
     bool isDLSSSupported() const { return mDLSSSupported; }
     bool isFrameGenSupported() const { return mFrameGenSupported; }
-    bool isTensorRTSupported() const { return mTensorRTSupported; }
 
     // Runtime configuration
     void setDLSSMode(EFiredodoDLSSMode mode);
@@ -158,13 +157,8 @@ public:
     void setFrameGenEnabled(bool enabled);
     bool isFrameGenEnabled() const;
 
-    void set3DGuidedNeuralRenderingEnabled(bool enabled);
-    bool is3DGuidedNeuralRenderingEnabled() const;
-
     // Core execution hooks
     bool evaluateDLSS(const Firedodo3DGuidancePack& pack);
-    bool synthesizeNeuralMaterials(const Firedodo3DGuidancePack& pack);
-    bool synthesizeOrUpscaleRawTexture(LLPointer<LLImageRaw>& rawImage, const LLUUID& id);
 
     // Interop state
     bool isInteropReady() const { return mInteropInitialized; }
@@ -661,9 +655,6 @@ public:
     bool runNativeTerrainLightMapDiagnostic(LLRenderTarget* lightTarget,
         const firedodo_native::TerrainPointLightSnapshot* pointLights = nullptr,
         const firedodo_native::TerrainSpotLightSnapshot* spotLights = nullptr);
-    bool initDLSSNR();
-    void shutdownDLSSNR();
-    bool evaluateDLSSNR(const Firedodo3DGuidancePack& pack);
     static bool setupArchSpoof();
 
     // <FS:Firedodo> DirectX 12 DirectFlip SwapChain, Auto-HDR & Presentation
@@ -788,7 +779,6 @@ public:
     bool dispatchMeshShaders(const Firedodo3DGuidancePack& pack);
     // </FS:Firedodo>
 
-    bool isDLSSNRActive() const { return mDLSSNRActive; }
     bool isPublicDLSSActive() const { return mPublicDLSSActive && mInitialized && mDLSSSessionFault == DLSSSessionFault::None
         && !mNGXCleanupFailed && mSharedInteropLifetime.allowsCommands()
         && mDLSSMode != EFiredodoDLSSMode::Disabled; }
@@ -797,7 +787,6 @@ public:
         return firedodo_rtx::nativeUpscaler(getPresentationGpuVendor(), mDLSSSupported, requested,
             !mMainWindowNativePresenterQuarantined && isPublicDLSSActive());
     }
-    U64 getDLSSNREvaluationCount() const { return mDLSSNREvaluationCount; }
 
 private:
     FiredodoRenderBridge();
@@ -816,11 +805,9 @@ private:
     U64 mD3D12StatusDedicatedVramBytes = 0u;
     bool mDLSSSupported = false;
     bool mFrameGenSupported = false;
-    bool mTensorRTSupported = false;
 
     EFiredodoDLSSMode mDLSSMode = EFiredodoDLSSMode::Disabled;
     bool mFrameGenEnabled = false;
-    bool m3DGuidedNeuralRendering = true;
     U32 mFrameCounter = 0;
     U64 mGeneratedFramesCount = 0;
     U64 mDLSSEvaluationCount = 0;
@@ -1118,17 +1105,8 @@ private:
     U32 mDLSSOptimalRenderHeight = 0;
     EFiredodoDLSSMode mDLSSOptimalMode = EFiredodoDLSSMode::Disabled;
 
-    // DLSS Neural Rendering (Feature 18) State & Shared VRAM Resources
-    bool mDLSSNRInitialized = false;
-    bool mDLSSNRActive = false;
     bool mPublicDLSSActive = false;
-    bool mDLSSNRSessionDisabled = false;
     void* mForwarderModule = nullptr;
-    void* mDLSSNRParameters = nullptr;
-    void* mDLSSNRFeature = nullptr;
-    U32 mDLSSNRWidth = 0;
-    U32 mDLSSNRHeight = 0;
-    U64 mDLSSNREvaluationCount = 0;
 
     void* mColorSourceD3D12 = nullptr;
     void* mColorTargetD3D12 = nullptr;

@@ -4845,9 +4845,23 @@ namespace firedodo_d3d12_scene
                                     gm->mBaseColor.mV[3] >= 0.02f ||
                                     gm->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_OPAQUE;
                                 if (!isVisibleSmoothFace) continue;
+                                const float maxGmRgb = std::max({gm->mBaseColor.mV[0], gm->mBaseColor.mV[1], gm->mBaseColor.mV[2]});
+                                // Do not let clear dielectric PBR glass panes (windows/picture frames) or
+                                // colored opaque dielectrics hijack mirror probe plane snapping.
+                                if (gm->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_BLEND &&
+                                    gm->mMetallicFactor < 0.50f && maxGmRgb > 0.22f)
+                                {
+                                    continue;
+                                }
+                                if (gm->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_OPAQUE &&
+                                    gm->mMetallicFactor < 0.50f && maxGmRgb > 0.16f)
+                                {
+                                    continue;
+                                }
                                 // Fast-path before dynamic_cast<const LLFetchedGLTFMaterial*>:
-                                if (gm->mRoughnessFactor <= 0.35f ||
-                                    gm->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_METALLIC_ROUGHNESS].notNull())
+                                if ((gm->mRoughnessFactor <= 0.25f && (gm->mMetallicFactor >= 0.50f || maxGmRgb <= 0.16f)) ||
+                                    (gm->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_METALLIC_ROUGHNESS].notNull() &&
+                                     (gm->mMetallicFactor >= 0.50f || maxGmRgb <= 0.22f)))
                                 {
                                     anySmoothReflectiveTe = true;
                                     break;
@@ -4855,8 +4869,8 @@ namespace firedodo_d3d12_scene
                                 const auto* fgm = dynamic_cast<const LLFetchedGLTFMaterial*>(gm);
                                 const bool isFetchingUnloaded = (fgm != nullptr && fgm->isFetching() && !fgm->isLoaded());
                                 const bool hasFetchedOrmTex = (fgm != nullptr && fgm->mMetallicRoughnessTexture.notNull());
-                                if (hasFetchedOrmTex ||
-                                    (!isFetchingUnloaded && gm->mMetallicFactor >= 0.50f && gm->mRoughnessFactor < 0.85f))
+                                if ((hasFetchedOrmTex && (gm->mMetallicFactor >= 0.50f || maxGmRgb <= 0.22f)) ||
+                                    (!isFetchingUnloaded && gm->mMetallicFactor >= 0.50f && gm->mRoughnessFactor <= 0.35f))
                                 {
                                     anySmoothReflectiveTe = true;
                                     break;

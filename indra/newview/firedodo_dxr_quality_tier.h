@@ -1,0 +1,454 @@
+/**
+ * @file firedodo_dxr_quality_tier.h
+ * @brief Wildfire R156 (Path Tracing Steg 6): Adaptive DXR/Path Tracing quality tiers (0..3)
+ *        with GPU-time + avatar-crowd hysteresis and VRAM-pressure safety override.
+ */
+
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
+namespace firedodo_dxr_tier
+{
+enum class QualityTier : std::uint32_t
+{
+    Raster   = 0u, // DXR off or paused under VRAM pressure
+    Hybrid   = 1u, // DXR sun shadows + reflections + 1-bounce GI (club-safe)
+    PtDirect = 2u, // + ReSTIR DI (all 128 shadowed local lights) + 192 skinned parts
+    PtFull   = 3u, // + Multi-Bounce GI & World-Space Radiance Cache + 256 skinned parts
+};
+
+enum class TransitionReason : std::uint32_t
+{
+    CalmScene       = 0u,
+    UserLocked      = 1u,
+    VramPressure    = 2u,
+    GpuBudget       = 3u,
+    AvatarCrowd     = 4u,
+    FeatureCap      = 5u,
+    TeleportWarmup  = 6u,
+};
+
+inline const char* tierName(QualityTier tier) noexcept
+{
+    switch (tier)
+    {
+    case QualityTier::Raster:   return "Raster";
+    case QualityTier::Hybrid:   return "Hybrid";
+    case QualityTier::PtDirect: return "PT Direct";
+    case QualityTier::PtFull:   return "PT Full";
+    default:                    return "Unknown";
+    }
+}
+
+inline const char* reasonName(TransitionReason reason) noexcept
+{
+    switch (reason)
+    {
+    case TransitionReason::CalmScene:    return "calm-scene";
+    case TransitionReason::UserLocked:   return "user-locked";
+    case TransitionReason::VramPressure: return "vram-pressure";
+    case TransitionReason::GpuBudget:    return "gpu-budget";
+    case TransitionReason::AvatarCrowd:    return "avatar-crowd";
+    case TransitionReason::FeatureCap:     return "feature-cap";
+    case TransitionReason::TeleportWarmup: return "teleport-warmup";
+    default:                               return "unknown";
+    }
+}
+
+inline std::uint32_t skinnedPartCapForTier(QualityTier tier) noexcept
+{
+    switch (tier)
+    {
+    case QualityTier::Raster:   return 0u;
+    case QualityTier::Hybrid:   return 128u;
+    case QualityTier::PtDirect: return 192u;
+    case QualityTier::PtFull:   return 256u;
+    default:                    return 128u;
+    }
+}
+
+struct QualityTierInputs
+{
+    std::int32_t userMode = 0;         // 0=Auto (PT where possible / RT in crowds), 1=Hybrid (RT Only), 2=PT Direct, 3=PT Full
+    bool dxrEnabled = false;
+    bool vramSuppressed = false;
+    bool wantRestirDi = false;
+    bool wantMultiBounceGi = false;
+    double lastDxrTotalGpuMs = 0.0;    // AS + Trace + ReSTIR DI GPU time from previous frame
+    std::uint32_t activeRiggedAvatars = 0u;
+    bool ptVramSoftPressure = false;   // Wildfire R158: Shed PT -> RT-only (Hybrid) before pausing DXR completely
+    bool teleportWarmupActive = false; // Wildfire R158: Hold Auto at most Hybrid (RT-only) while new region streams in
+};
+
+struct QualityTierUpdateResult
+{
+    QualityTier tier = QualityTier::Raster;
+    QualityTier prevTier = QualityTier::Raster;
+    TransitionReason reason = TransitionReason::CalmScene;
+    std::uint32_t skinnedPartCap = 0u;
+    double emaDxrGpuMs = 0.0;
+    std::uint32_t activeRiggedAvatars = 0u;
+    bool changed = false;
+};
+
+struct QualityTierController
+{
+    // Hysteresis windows prevent oscillation between tiers in dynamic scenes/clubs.
+    static constexpr std::uint32_t kStepDownConfirmFrames = 45u;  // ~0.75s at 60 FPS
+    static constexpr std::uint32_t kStepUpConfirmFrames   = 180u; // ~3.0s at 60 FPS
+
+    // Step-down thresholds
+    static constexpr double kStepDown3To2GpuMs         = 11.0;
+    static constexpr std::uint32_t kStepDown3To2Avatars = 28u;
+    static constexpr double kStepDown2To1GpuMs         = 15.0;
+    static constexpr std::uint32_t kStepDown2To1Avatars = 55u;
+
+    // Step-up thresholds (strictly separated with ~35-50% hysteresis margin so PT Direct 5.5-6.5ms
+    // scenes never ping-pong back into 12ms PT Full overload — BUG-09).
+    static constexpr double kStepUp1To2GpuMs           = 9.5;
+    static constexpr std::uint32_t kStepUp1To2Avatars  = 42u;
+    static constexpr double kStepUp2To3GpuMs           = 5.2;
+    static constexpr std::uint32_t kStepUp2To3Avatars  = 20u;
+
+    QualityTier activeTier = QualityTier::Raster;
+    TransitionReason activeReason = TransitionReason::CalmScene;
+    bool initialized = false;
+    double emaDxrGpuMs = 0.0;
+    bool hasEmaSample = false;
+    std::uint32_t overloadStreak = 0u;
+    std::uint32_t calmStreak = 0u;
+    // Wildfire R158 + BUG-09: True oscillation detector + per-scene PT Full GPU overhead memory.
+    QualityTier lastStepUpFromTier = QualityTier::Raster;
+    std::uint32_t framesSinceStepUp = 0u;
+    std::uint32_t gpuOscillationLevel = 0u;
+    double lastStepUpDirectEmaMs = 0.0;
+    double measuredPtFullOverheadMs = 0.0;
+
+    void reset() noexcept
+    {
+        activeTier = QualityTier::Raster;
+        activeReason = TransitionReason::CalmScene;
+        initialized = false;
+        emaDxrGpuMs = 0.0;
+        hasEmaSample = false;
+        overloadStreak = 0u;
+        calmStreak = 0u;
+        lastStepUpFromTier = QualityTier::Raster;
+        framesSinceStepUp = 0u;
+        gpuOscillationLevel = 0u;
+        lastStepUpDirectEmaMs = 0.0;
+        measuredPtFullOverheadMs = 0.0;
+    }
+
+    static QualityTier maxFeatureTier(const QualityTierInputs& in) noexcept
+    {
+        if (!in.dxrEnabled || in.vramSuppressed)
+        {
+            return QualityTier::Raster;
+        }
+        if (in.wantMultiBounceGi)
+        {
+            return QualityTier::PtFull;
+        }
+        if (in.wantRestirDi)
+        {
+            return QualityTier::PtDirect;
+        }
+        return QualityTier::Hybrid;
+    }
+
+    QualityTierUpdateResult update(const QualityTierInputs& in) noexcept
+    {
+        const QualityTier prev = activeTier;
+        const QualityTier capTier = maxFeatureTier(in);
+
+        if (std::isfinite(in.lastDxrTotalGpuMs) && in.lastDxrTotalGpuMs > 0.0)
+        {
+            if (!hasEmaSample)
+            {
+                emaDxrGpuMs = in.lastDxrTotalGpuMs;
+                hasEmaSample = true;
+            }
+            else
+            {
+                emaDxrGpuMs = emaDxrGpuMs * 0.88 + in.lastDxrTotalGpuMs * 0.12;
+            }
+        }
+
+        // BUG-09: Only advance the oscillation-reset timer while actually sustaining the higher tier
+        // (never wipe backoff/overhead memory just because we sat down at PtDirect for 60s in the same heavy scene!).
+        const bool holdingHigherTier =
+            (framesSinceStepUp > 0u) &&
+            (static_cast<std::uint32_t>(activeTier) > static_cast<std::uint32_t>(lastStepUpFromTier));
+        if (holdingHigherTier)
+        {
+            if (framesSinceStepUp < 3600u)
+            {
+                ++framesSinceStepUp;
+            }
+            else
+            {
+                gpuOscillationLevel = 0u;
+                lastStepUpFromTier = QualityTier::Raster;
+                framesSinceStepUp = 0u;
+                measuredPtFullOverheadMs = 0.0;
+            }
+        }
+
+        if (!in.dxrEnabled || in.vramSuppressed)
+        {
+            activeTier = QualityTier::Raster;
+            activeReason = in.vramSuppressed ? TransitionReason::VramPressure : TransitionReason::FeatureCap;
+            initialized = true;
+            if (in.teleportWarmupActive)
+            {
+                // Entering a new region resets scene-specific GPU oscillation & overhead memory.
+                gpuOscillationLevel = 0u;
+                lastStepUpFromTier = QualityTier::Raster;
+                framesSinceStepUp = 0u;
+                lastStepUpDirectEmaMs = 0.0;
+                measuredPtFullOverheadMs = 0.0;
+            }
+            overloadStreak = 0u;
+            calmStreak = 0u;
+            return makeResult(prev, in.activeRiggedAvatars);
+        }
+
+        // Explicit user-locked modes (1=Hybrid RT Only, 2=PT Direct, 3=PT Full) respect feature toggles & VRAM guard.
+        if (in.userMode >= 1 && in.userMode <= 3)
+        {
+            const QualityTier wanted = static_cast<QualityTier>(in.userMode);
+            const std::uint32_t clamped = std::min(static_cast<std::uint32_t>(wanted), static_cast<std::uint32_t>(capTier));
+            activeTier = static_cast<QualityTier>(clamped);
+            activeReason = (clamped < static_cast<std::uint32_t>(wanted))
+                ? TransitionReason::FeatureCap
+                : TransitionReason::UserLocked;
+            initialized = true;
+            overloadStreak = 0u;
+            calmStreak = 0u;
+            gpuOscillationLevel = 0u;
+            lastStepUpFromTier = QualityTier::Raster;
+            framesSinceStepUp = 0u;
+            lastStepUpDirectEmaMs = 0.0;
+            measuredPtFullOverheadMs = 0.0;
+            return makeResult(prev, in.activeRiggedAvatars);
+        }
+
+        // Wildfire R158: Mode 0 (Auto — Path Tracing where possible / Ray Tracing Only in crowds,
+        // teleport warmup, or soft VRAM pressure). Cold-start / re-entry picks the safe tier immediately
+        // instead of spiking to Tier 3 PT Full inside a 75-avatar club.
+        if (!initialized || activeTier == QualityTier::Raster)
+        {
+            QualityTier startTier = capTier;
+            TransitionReason startReason = TransitionReason::CalmScene;
+            if (in.ptVramSoftPressure)
+            {
+                startTier = static_cast<QualityTier>(std::min(static_cast<std::uint32_t>(startTier), 1u));
+                startReason = TransitionReason::VramPressure;
+            }
+            else if (in.teleportWarmupActive)
+            {
+                startTier = static_cast<QualityTier>(std::min(static_cast<std::uint32_t>(startTier), 1u));
+                startReason = TransitionReason::TeleportWarmup;
+            }
+            else if (in.activeRiggedAvatars >= kStepDown2To1Avatars)
+            {
+                startTier = static_cast<QualityTier>(std::min(static_cast<std::uint32_t>(startTier), 1u));
+                startReason = TransitionReason::AvatarCrowd;
+            }
+            else if (in.activeRiggedAvatars >= kStepDown3To2Avatars)
+            {
+                const std::uint32_t target = in.wantRestirDi ? 2u : 1u;
+                startTier = static_cast<QualityTier>(std::min(static_cast<std::uint32_t>(startTier), target));
+                startReason = TransitionReason::AvatarCrowd;
+            }
+            activeTier = startTier;
+            activeReason = startReason;
+            initialized = true;
+            if (in.teleportWarmupActive)
+            {
+                // Entering a new region resets scene-specific GPU oscillation & overhead memory.
+                gpuOscillationLevel = 0u;
+                lastStepUpFromTier = QualityTier::Raster;
+                framesSinceStepUp = 0u;
+                lastStepUpDirectEmaMs = 0.0;
+                measuredPtFullOverheadMs = 0.0;
+            }
+            overloadStreak = 0u;
+            calmStreak = 0u;
+            return makeResult(prev, in.activeRiggedAvatars);
+        }
+
+        if (static_cast<std::uint32_t>(activeTier) > static_cast<std::uint32_t>(capTier))
+        {
+            activeTier = capTier;
+            activeReason = TransitionReason::FeatureCap;
+            if (in.teleportWarmupActive)
+            {
+                // Entering a new region resets scene-specific GPU oscillation & overhead memory.
+                gpuOscillationLevel = 0u;
+                lastStepUpFromTier = QualityTier::Raster;
+                framesSinceStepUp = 0u;
+                lastStepUpDirectEmaMs = 0.0;
+                measuredPtFullOverheadMs = 0.0;
+            }
+            overloadStreak = 0u;
+            calmStreak = 0u;
+            return makeResult(prev, in.activeRiggedAvatars);
+        }
+
+        // Wildfire R158: Soft VRAM pressure or active teleport warmup immediately caps Auto mode
+        // at Tier 1 (Hybrid RT Only) to shed PT buffers/work while keeping Ray Tracing alive.
+        if (in.ptVramSoftPressure || in.teleportWarmupActive)
+        {
+            if (static_cast<std::uint32_t>(activeTier) > static_cast<std::uint32_t>(QualityTier::Hybrid))
+            {
+                activeTier = QualityTier::Hybrid;
+                activeReason = in.ptVramSoftPressure
+                    ? TransitionReason::VramPressure
+                    : TransitionReason::TeleportWarmup;
+            }
+            if (in.teleportWarmupActive)
+            {
+                // Entering a new region resets scene-specific GPU oscillation & overhead memory.
+                gpuOscillationLevel = 0u;
+                lastStepUpFromTier = QualityTier::Raster;
+                framesSinceStepUp = 0u;
+                lastStepUpDirectEmaMs = 0.0;
+                measuredPtFullOverheadMs = 0.0;
+            }
+            overloadStreak = 0u;
+            calmStreak = 0u;
+            return makeResult(prev, in.activeRiggedAvatars);
+        }
+
+        // Check step-down triggers from activeTier
+        bool overloaded = false;
+        TransitionReason downReason = TransitionReason::GpuBudget;
+        if (activeTier == QualityTier::PtFull)
+        {
+            const bool crowdOver = (in.activeRiggedAvatars >= kStepDown3To2Avatars);
+            const bool gpuOver = hasEmaSample && (emaDxrGpuMs > kStepDown3To2GpuMs);
+            overloaded = crowdOver || gpuOver;
+            downReason = crowdOver ? TransitionReason::AvatarCrowd : TransitionReason::GpuBudget;
+        }
+        else if (activeTier == QualityTier::PtDirect)
+        {
+            const bool crowdOver = (in.activeRiggedAvatars >= kStepDown2To1Avatars);
+            const bool gpuOver = hasEmaSample && (emaDxrGpuMs > kStepDown2To1GpuMs);
+            overloaded = crowdOver || gpuOver;
+            downReason = crowdOver ? TransitionReason::AvatarCrowd : TransitionReason::GpuBudget;
+        }
+
+        if (overloaded)
+        {
+            calmStreak = 0u;
+            ++overloadStreak;
+            if (overloadStreak >= kStepDownConfirmFrames)
+            {
+                const std::uint32_t nextRaw = (static_cast<std::uint32_t>(activeTier) > 1u)
+                    ? (static_cast<std::uint32_t>(activeTier) - 1u)
+                    : 1u;
+                // Skip PtDirect if user disabled ReSTIR DI and we stepped down from PtFull.
+                const QualityTier nextTier = (nextRaw == static_cast<std::uint32_t>(QualityTier::PtDirect) && !in.wantRestirDi)
+                    ? QualityTier::Hybrid
+                    : static_cast<QualityTier>(nextRaw);
+                // Wildfire R159 + BUG-09: Apply anti-oscillation step-up backoff (up to 32x = ~96s) AND
+                // measure per-scene PT Full GPU overhead so 5.5-6.5ms PT Direct scenes never loop back into 12ms PT Full.
+                if ((downReason == TransitionReason::GpuBudget || downReason == TransitionReason::AvatarCrowd) &&
+                    lastStepUpFromTier == nextTier &&
+                    framesSinceStepUp > 0u &&
+                    framesSinceStepUp < 3600u)
+                {
+                    gpuOscillationLevel = std::min(gpuOscillationLevel + 1u, 5u);
+                    if (downReason == TransitionReason::GpuBudget &&
+                        activeTier == QualityTier::PtFull &&
+                        nextTier == QualityTier::PtDirect &&
+                        hasEmaSample &&
+                        lastStepUpDirectEmaMs > 0.0)
+                    {
+                        const double obsOverhead = std::clamp(emaDxrGpuMs - lastStepUpDirectEmaMs, 1.0, 5.8);
+                        measuredPtFullOverheadMs = std::max(measuredPtFullOverheadMs, obsOverhead);
+                    }
+                }
+                activeTier = nextTier;
+                activeReason = downReason;
+                overloadStreak = 0u;
+            }
+            return makeResult(prev, in.activeRiggedAvatars);
+        }
+
+        overloadStreak = 0u;
+
+        // Check step-up eligibility when below capTier
+        if (static_cast<std::uint32_t>(activeTier) < static_cast<std::uint32_t>(capTier))
+        {
+            bool calmEnough = false;
+            if (activeTier == QualityTier::Hybrid)
+            {
+                const bool gpuCalm = !hasEmaSample || (emaDxrGpuMs < kStepUp1To2GpuMs);
+                calmEnough = gpuCalm && (in.activeRiggedAvatars <= kStepUp1To2Avatars);
+            }
+            else if (activeTier == QualityTier::PtDirect)
+            {
+                const double effStepUp2To3Ms = (measuredPtFullOverheadMs > 0.0)
+                    ? std::min(kStepUp2To3GpuMs, kStepDown3To2GpuMs - measuredPtFullOverheadMs - 0.4)
+                    : kStepUp2To3GpuMs;
+                const bool gpuCalm = !hasEmaSample || (emaDxrGpuMs < effStepUp2To3Ms);
+                calmEnough = gpuCalm && (in.activeRiggedAvatars <= kStepUp2To3Avatars);
+            }
+
+            if (calmEnough)
+            {
+                ++calmStreak;
+                const std::uint32_t reqCalmFrames = kStepUpConfirmFrames << gpuOscillationLevel;
+                if (calmStreak >= reqCalmFrames)
+                {
+                    const QualityTier prevStepTier = activeTier;
+                    std::uint32_t nextRaw = static_cast<std::uint32_t>(activeTier) + 1u;
+                    if (nextRaw == static_cast<std::uint32_t>(QualityTier::PtDirect) && !in.wantRestirDi && in.wantMultiBounceGi)
+                    {
+                        nextRaw = static_cast<std::uint32_t>(QualityTier::PtFull);
+                    }
+                    activeTier = static_cast<QualityTier>(std::min(nextRaw, static_cast<std::uint32_t>(capTier)));
+                    activeReason = TransitionReason::CalmScene;
+                    lastStepUpFromTier = prevStepTier;
+                    framesSinceStepUp = 1u;
+                    if (prevStepTier == QualityTier::PtDirect && activeTier == QualityTier::PtFull && hasEmaSample)
+                    {
+                        lastStepUpDirectEmaMs = emaDxrGpuMs;
+                    }
+                    calmStreak = 0u;
+                }
+            }
+            else
+            {
+                calmStreak = 0u;
+            }
+        }
+        else
+        {
+            calmStreak = 0u;
+        }
+
+        return makeResult(prev, in.activeRiggedAvatars);
+    }
+
+private:
+    QualityTierUpdateResult makeResult(QualityTier prev, std::uint32_t avatars) const noexcept
+    {
+        QualityTierUpdateResult r{};
+        r.tier = activeTier;
+        r.prevTier = prev;
+        r.reason = activeReason;
+        r.skinnedPartCap = skinnedPartCapForTier(activeTier);
+        r.emaDxrGpuMs = emaDxrGpuMs;
+        r.activeRiggedAvatars = avatars;
+        r.changed = (activeTier != prev);
+        return r;
+    }
+};
+} // namespace firedodo_dxr_tier

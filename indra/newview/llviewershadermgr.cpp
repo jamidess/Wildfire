@@ -103,7 +103,6 @@ LLGLSLShader    gBenchmarkProgram;
 LLGLSLShader    gReflectionProbeDisplayProgram;
 LLGLSLShader    gCopyProgram;
 LLGLSLShader    gCopyDepthProgram;
-LLGLSLShader    gNRResidualProgram;
 LLGLSLShader    gFiredodoGBufferPreviewProgram;
 LLGLSLShader    gPBRTerrainBakeProgram;
 LLGLSLShader    gDrawColorProgram;
@@ -219,9 +218,8 @@ LLGLSLShader            gSMAABlendWeightsProgram[4];
 LLGLSLShader            gSMAANeighborhoodBlendProgram[4];
 LLGLSLShader            gCASProgram;
 LLGLSLShader            gCASLegacyGammaProgram;
-// <FS:Firedodo> Motion vector generation and Neural Material shaders for DLSS
+// <FS:Firedodo> Motion vector generation shader for DLSS
 LLGLSLShader            gDeferredVelocityProgram;
-LLGLSLShader            gNeuralMaterialProgram;
 // </FS:Firedodo>
 LLGLSLShader            gDeferredPostNoDoFProgram;
 LLGLSLShader            gDeferredPostNoDoFNoiseProgram;
@@ -1303,7 +1301,6 @@ bool LLViewerShaderMgr::loadShadersDeferred()
         gCASLegacyGammaProgram.unload();
         // <FS:Firedodo>
         gDeferredVelocityProgram.unload();
-        gNeuralMaterialProgram.unload();
         // </FS:Firedodo>
         gEnvironmentMapProgram.unload();
         gDeferredWLSkyProgram.unload();
@@ -2994,20 +2991,6 @@ bool LLViewerShaderMgr::loadShadersDeferred()
             LL_WARNS() << "Failed to create shader '" << gDeferredVelocityProgram.mName << "', disabling!" << LL_ENDL;
             success = true;
         }
-
-        gNeuralMaterialProgram.mName = "3D-Guided Neural Material Shader";
-        gNeuralMaterialProgram.mFeatures.hasSrgb = false;
-        gNeuralMaterialProgram.mDefines["FIREDODO_BUILD"] = std::to_string(time(nullptr));
-        gNeuralMaterialProgram.mShaderFiles.clear();
-        gNeuralMaterialProgram.mShaderFiles.push_back(make_pair("deferred/postDeferredNoTCV.glsl", GL_VERTEX_SHADER));
-        gNeuralMaterialProgram.mShaderFiles.push_back(make_pair("deferred/neuralMaterialF.glsl", GL_FRAGMENT_SHADER));
-        gNeuralMaterialProgram.mShaderLevel = mShaderLevel[SHADER_DEFERRED];
-        success = gNeuralMaterialProgram.createShader();
-        if (!success)
-        {
-            LL_WARNS() << "Failed to create shader '" << gNeuralMaterialProgram.mName << "', disabling!" << LL_ENDL;
-            success = true;
-        }
     }
     // </FS:Firedodo>
 
@@ -3663,16 +3646,6 @@ bool LLViewerShaderMgr::loadShadersInterface()
         gCopyDepthProgram.addPermutation("COPY_DEPTH", "1");
         gCopyDepthProgram.mShaderLevel = mShaderLevel[SHADER_INTERFACE];
         success = gCopyDepthProgram.createShader();
-    }
-
-    if (success)
-    {
-        gNRResidualProgram.mName = "DLSS-NR Residual Composite Shader";
-        gNRResidualProgram.mShaderFiles.clear();
-        gNRResidualProgram.mShaderFiles.push_back(make_pair("interface/copyV.glsl", GL_VERTEX_SHADER));
-        gNRResidualProgram.mShaderFiles.push_back(make_pair("interface/nr_residualF.glsl", GL_FRAGMENT_SHADER));
-        gNRResidualProgram.mShaderLevel = mShaderLevel[SHADER_INTERFACE];
-        gNRResidualProgram.createShader();
     }
 
     if (success)
