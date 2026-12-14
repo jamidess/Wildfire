@@ -51,11 +51,6 @@
 #include "firedodo_gl_sky_texture_capture.h"
 #include "firedodo_gl_simple_texture_capture.h"
 #include "firedodo_render_bridge.h"
-#include "firedodo_grass_once_diagnostics.h"
-#include "firedodo_opaque_glow_capture.h"
-#include "firedodo_fullbright_capture.h"
-#include "firedodo_impostor_simple_attachment_main_capture.h"
-#include "firedodo_impostor_viewer_capture.h"
 #include "firedodo_gl_impostor_avatar_targets.h"
 #include "firedodo_probe_environment_geometry_capture.h"
 
@@ -69,298 +64,6 @@ extern bool gCubeSnapshot;
 namespace
 {
 #if !LL_WINDOWS
-// CPU metadata only. Pixel production happened before GL upload on the texture
-// worker; a missing/pending publication rejects this native pass without readback.
-bool captureNativeCopyMaterialTexture(const LLViewerTexture* source,
-    firedodo_native::SkyTextureSnapshot& output)
-{
-    if(!source || !FiredodoRenderBridge::getInstance().captureNativeCpuTexture(
-        source->getNativeCopyTextureResource(),output)) return false;
-    const auto address=source->getAddressMode();
-    output.u=output.v=address==LLTexUnit::TAM_WRAP?firedodo_native::SkyTextureWrap::Repeat:
-        address==LLTexUnit::TAM_MIRROR?firedodo_native::SkyTextureWrap::Mirror:
-            firedodo_native::SkyTextureWrap::Clamp;
-    const auto* image=source->getGLTexture();
-    output.filter=image && image->getFilteringOption()==LLTexUnit::TFO_POINT?
-        firedodo_native::SkyTextureFilter::Point:firedodo_native::SkyTextureFilter::Linear;
-    return true;
-}
-// Metadata tracks capture admission. Once accepted, the bridge owns the frozen
-// packet and exact GPU leases; no drawable/texture pointer survives a frame.
-struct NativeTextureOnceRequest
-{
-    U64 owner=0,epoch=0,start=0,deadline=0,lastLog=~U64(0);
-    bool lighting=false,retained=false;
-    firedodo_native::RetainedOnceKey key{};
-    std::size_t reofferCursor=0;
-    // IDs only: preserve the prior bounded interest during intermediate trials.
-    std::array<U64,firedodo_native::TextureDiagnosticPacket::maxResources> savedInterest{};
-    std::size_t savedInterestCount=0;
-    bool begin(U64 deviceEpoch,U64 frame,bool lights)
-    {
-        if(owner)return false; // A second click cannot extend the deadline.
-        static U64 next=1;
-        if(!deviceEpoch || deviceEpoch==~U64(0) || next==~U64(0) ||
-            frame>=~U64(0)-firedodo_native::TextureWantedSet::maxTtlFrames)return false;
-        owner=next++;epoch=deviceEpoch;start=frame;lighting=lights;reofferCursor=0;
-        savedInterest={};savedInterestCount=0;
-        deadline=frame+firedodo_native::TextureWantedSet::maxTtlFrames;
-        lastLog=~U64(0);return true;
-    }
-    bool valid(U64 deviceEpoch,U64 frame)const
-    {return owner && epoch==deviceEpoch && frame>=start && frame<deadline;}
-    bool progress(const char* label)
-    {
-        if(!retained) return false;
-        const auto result=FiredodoRenderBridge::getInstance().nativeTextureOnceResult(key);
-        if(result==firedodo_native::NativeOnceResult::Pending)
-        {
-            if(!valid(FiredodoRenderBridge::getInstance().nativeTextureStreamingEpoch(),LLFrameTimer::getFrameCount()))
-                finish(label,"expired-or-invalidated");
-        }
-        else finish(label,result==firedodo_native::NativeOnceResult::Submitted?"submitted":"native-retired-or-failed");
-        return true; // No recapture, including the terminal-observation frame.
-    }
-    void finish(const char* label,const char* outcome)
-    {
-        if(!owner)return;
-        if(retained) FiredodoRenderBridge::getInstance().cancelNativeTextureOnce(key);
-        FiredodoRenderBridge::getInstance().clearNativeTextureWanted(owner);
-        LL_INFOS("Firedodo")<<label<<" request="<<owner<<" epoch="<<epoch
-            <<" outcome="<<outcome<<" startedFrame="<<start<<" deadline="<<deadline
-            <<" diagnosticPacket=1 fullSceneComplete=0"<<LL_ENDL;
-        owner=epoch=start=deadline=0;lastLog=~U64(0);lighting=false;retained=false;key={};reofferCursor=0;
-        savedInterest={};savedInterestCount=0;
-    }
-};
-NativeTextureOnceRequest simpleTextureOnce,grassTextureOnce;
-
-struct NativeTexturePacketSelection
-{
-    firedodo_native::TextureDiagnosticPacket packet;
-    bool ready=false;
-    firedodo_native::TextureCopyMiss reason=firedodo_native::TextureCopyMiss::NeedCpuPayload;
-};
-NativeTexturePacketSelection selectNativeTexturePacket(const std::vector<LLDrawInfo*>& draws,
-    const std::vector<std::vector<U32>>* bindings,NativeTextureOnceRequest& request,const char* label)
-{
-    using namespace firedodo_native;
-    NativeTexturePacketSelection output;
-    auto& bridge=FiredodoRenderBridge::getInstance();
-    const U64 frame=LLFrameTimer::getFrameCount();
-    std::array<std::size_t,static_cast<std::size_t>(TextureCopyMiss::BusyDemand)+1> reasons{};
-    bool selectedReady=true;
-    U64 firstResource=0,firstRevision=0;std::size_t firstDraw=0,firstUnit=0;
-    TextureReofferResult firstSource;
-    LLUUID firstAssetId;
-    S8 firstTextureType=LLViewerTexture::INVALID_TEXTURE_TYPE;
-    std::size_t bindingRejects=0;
-    std::array<std::size_t,static_cast<std::size_t>(TextureSourceGate::Count)> sourceGates{};
-    static_assert(2*TextureDiagnosticPacket::maxResources<=TextureWantedSet::maxResources,
-        "Selected plus pending texture interest must fit the existing wanted bound");
-    constexpr auto pendingInterestLimit=TextureDiagnosticPacket::maxResources;
-    if(!request.valid(bridge.nativeTextureStreamingEpoch(),frame))
-        {request.savedInterest={};request.savedInterestCount=0;}
-    std::array<std::uint64_t,pendingInterestLimit> pendingInterest{};
-    auto stableInterest=request.savedInterest;
-    std::size_t stableInterestCount=request.savedInterestCount;
-    std::size_t pendingInterestCount=0,interestCapacitySkipped=0;
-    const auto rememberInterest=[&](std::uint64_t resource)
-    {
-        if(!resource || resource==TextureWantedSet::invalid)return;
-        for(std::size_t n=0;n<pendingInterestCount;++n)if(pendingInterest[n]==resource)return;
-        if(pendingInterestCount==pendingInterest.size()){++interestCapacitySkipped;return;}
-        pendingInterest[pendingInterestCount++]=resource;
-        bool present=false;
-        for(std::size_t n=0;n<stableInterestCount;++n)present=present || stableInterest[n]==resource;
-        if(!present && stableInterestCount<stableInterest.size())stableInterest[stableInterestCount++]=resource;
-    };
-    const auto unionInterest=[](const std::uint64_t* selected,std::size_t selectedCount,
-        const auto& interest,std::size_t interestCount,auto& output)
-    {
-        std::size_t count=0;
-        for(std::size_t n=0;n<selectedCount;++n)output[count++]=selected[n];
-        for(std::size_t n=0;n<interestCount;++n)
-        {
-            bool present=false;
-            for(std::size_t k=0;k<count;++k)present=present || output[k]==interest[n];
-            if(!present)output[count++]=interest[n];
-        }
-        return count;
-    };
-    // A ready diagnostic must not be postponed by continually selecting new
-    // pending work. Reoffer is attempted only when no complete ready draw fits.
-    bool readyOnly=false;
-    for(std::size_t index=0;index<draws.size() && !readyOnly;++index)
-    {
-        const auto* draw=draws[index];
-        const bool indexed=bindings && draw && draw->mTextureList.size()>1;
-        const auto count=indexed?draw->mTextureList.size():std::size_t(1);
-        std::array<std::uint64_t,256> tokens{};
-        bool valid=draw && count<=tokens.size() && (!bindings || index<bindings->size());
-        for(std::size_t unit=0;valid && unit<count;++unit)
-        {
-            auto* texture=indexed?draw->mTextureList[unit].get():draw->mTexture.get();
-            const auto name=texture?texture->getTexName():0;
-            valid=texture && name && (!bindings ||
-                (unit<(*bindings)[index].size() && (*bindings)[index][unit]==name));
-            if(valid)
-            {
-                tokens[unit]=texture->getNativeCopyTextureResource();
-                SkyTextureSnapshot snapshot;
-                valid=bridge.lookupNativeCpuTexture(tokens[unit],snapshot).reason==TextureCopyMiss::Ready;
-            }
-        }
-        TextureDiagnosticPacket candidate;
-        readyOnly=valid && candidate.consider(index,tokens.data(),count,true)==TexturePacketChoice::Selected;
-    }
-    const auto cursor=draws.empty()?std::size_t(0):request.reofferCursor%draws.size();
-    auto nextCursor=draws.empty()?std::size_t(0):(cursor+1)%draws.size();
-    for(std::size_t scan=0;scan<draws.size();++scan)
-    {
-        const auto index=(cursor+scan)%draws.size();
-        auto* draw=draws[index];
-        const bool indexed=bindings && draw && draw->mTextureList.size()>1;
-        const auto count=indexed?draw->mTextureList.size():std::size_t(1);
-        std::array<std::uint64_t,256> tokens{};
-        std::array<LLViewerTexture*,256> sources{};
-        bool valid=draw && count<=tokens.size() && (!bindings || index<bindings->size());
-        for(std::size_t unit=0;valid && unit<count;++unit)
-        {
-            auto* texture=indexed?draw->mTextureList[unit].get():draw->mTexture.get();
-            const auto name=texture?texture->getTexName():0;
-            valid=texture && name && (!bindings ||
-                (unit<(*bindings)[index].size() && (*bindings)[index][unit]==name));
-            if(valid){tokens[unit]=texture->getNativeCopyTextureResource();sources[unit]=texture;}
-        }
-        if(!valid)
-        {
-            ++bindingRejects;
-            ++reasons[static_cast<std::size_t>(TextureCopyMiss::UnsupportedSource)];
-            (void)output.packet.consider(index,nullptr,0,false);continue;
-        }
-        auto trial=output.packet;
-        if(trial.consider(index,tokens.data(),count,true)!=TexturePacketChoice::Selected)
-        {
-            ++reasons[static_cast<std::size_t>(TextureCopyMiss::Capacity)];
-            (void)output.packet.consider(index,tokens.data(),count,true);continue;
-        }
-        // A complete candidate packet is admitted atomically. It is never
-        // labelled as the full source pool; final selection replaces it below.
-        // Keep the previous window (plus first-frame discoveries while free)
-        // throughout the scan, so a worker arrival is not transiently cold.
-        std::array<std::uint64_t,TextureWantedSet::maxResources> trialWanted{};
-        const auto trialWantedCount=unionInterest(trial.resources(),trial.resourceCount(),
-            stableInterest,stableInterestCount,trialWanted);
-        auto reason=bridge.setNativeTextureWanted(request.owner,request.epoch,frame,request.deadline,
-            trialWanted.data(),trialWantedCount);
-        bool usable=reason==TextureCopyMiss::Ready,ready=usable;
-        if(!usable)++reasons[static_cast<std::size_t>(reason)];
-        for(std::size_t unit=0;usable && unit<count;++unit)
-        {
-            SkyTextureSnapshot snapshot;TextureReofferResult source;
-            const auto result=readyOnly?bridge.lookupNativeCpuTexture(tokens[unit],snapshot):
-                bridge.requestNativeCpuTexture(sources[unit],snapshot,&source);
-            reason=result.reason;++reasons[static_cast<std::size_t>(reason)];
-            const auto sourceGate=static_cast<std::size_t>(source.sourceDiagnostics.gate);
-            if(sourceGate && sourceGate<sourceGates.size())++sourceGates[sourceGate];
-            // Interest is not payload or a selected draw. Keep a bounded moving
-            // window so a later producer can retain/admit this missing source.
-            if(!readyOnly && (reason==TextureCopyMiss::NeedCpuPayload ||
-                reason==TextureCopyMiss::PendingAdmission || reason==TextureCopyMiss::PendingCopy ||
-                reason==TextureCopyMiss::BusyProducer || reason==TextureCopyMiss::InboxBudget))
-                rememberInterest(tokens[unit]);
-            // Actual bytes consume the shared frame budget even when a later
-            // unit makes this draw unusable. Start beyond it next frame.
-            if(source.bytes)nextCursor=(index+1)%draws.size();
-            if(reason!=TextureCopyMiss::Ready && !firstResource)
-            {firstResource=tokens[unit];firstRevision=result.publishedRevision;
-             firstDraw=index;firstUnit=unit;firstSource=source;
-             firstAssetId=sources[unit]->getID();firstTextureType=sources[unit]->getType();}
-            ready=ready && reason==TextureCopyMiss::Ready;
-            usable=reason==TextureCopyMiss::Ready || (!readyOnly &&
-                (reason==TextureCopyMiss::PendingAdmission || reason==TextureCopyMiss::PendingCopy));
-        }
-        if(!usable)output.reason=reason;
-        (void)output.packet.consider(index,tokens.data(),count,usable);
-        if(usable)selectedReady=selectedReady && ready;
-    }
-    request.reofferCursor=nextCursor;
-    // Selected payload remains capped at16. Fresh interest rotates at this
-    // final install; the previous window was stable only during this scan.
-    // Both are metadata only and cannot extend the outer request deadline.
-    std::array<std::uint64_t,TextureWantedSet::maxResources> wantedResources{};
-    const auto wantedCount=unionInterest(output.packet.resources(),output.packet.resourceCount(),
-        pendingInterest,pendingInterestCount,wantedResources);
-    const auto admitted=bridge.setNativeTextureWanted(request.owner,request.epoch,frame,request.deadline,
-        wantedResources.data(),wantedCount);
-    if(admitted==TextureCopyMiss::Ready)
-        {request.savedInterest=pendingInterest;request.savedInterestCount=pendingInterestCount;}
-    output.ready=output.packet.selectedDraws()!=0 && selectedReady && admitted==TextureCopyMiss::Ready;
-    if(admitted!=TextureCopyMiss::Ready)output.reason=admitted;
-    else if(output.ready)output.reason=TextureCopyMiss::Ready;
-    else if(output.packet.selectedDraws())output.reason=TextureCopyMiss::PendingAdmission;
-    if(output.ready || request.lastLog==~U64(0) || frame-request.lastLog>=30)
-    {
-        request.lastLog=frame;
-        LL_INFOS("Firedodo")<<label<<" request="<<request.owner<<" epoch="<<request.epoch
-            <<" frame="<<frame<<" deadline="<<request.deadline
-            <<" reason="<<textureCopyMissName(output.reason)
-            <<" sourceDraws="<<output.packet.sourceDraws()<<" selectedDraws="<<output.packet.selectedDraws()
-            <<" skippedUnavailable="<<output.packet.skippedUnavailable()<<" skippedCapacity="<<output.packet.skippedCapacity()
-            <<" invalidDraws="<<output.packet.invalidDraws()<<" readyOnly="<<readyOnly
-            <<" packetDrawCap="<<TextureDiagnosticPacket::maxDraws<<" packetTextureCap="<<TextureDiagnosticPacket::maxResources
-            <<" wanted="<<wantedCount<<" selectedWanted="<<output.packet.resourceCount()
-            <<" pendingInterest="<<pendingInterestCount<<" pendingInterestCap="<<pendingInterestLimit
-            <<" interestCapacitySkipped="<<interestCapacitySkipped<<" firstResource="<<firstResource
-            <<" firstPublishedRevision="<<firstRevision<<" firstSourceDraw="<<firstDraw<<" firstUnit="<<firstUnit
-            <<" firstAssetId="<<firstAssetId<<" firstTextureType="<<static_cast<int>(firstTextureType)
-            <<" sourceClass="<<textureSourceClassName(firstSource.sourceDiagnostics.sourceClass)
-            <<" fetchedType="<<firstSource.sourceDiagnostics.fetchedType
-            <<" sourceGate="<<textureSourceGateName(firstSource.sourceDiagnostics.gate)
-            <<" currentRaw="<<textureCpuEligibilityName(firstSource.sourceDiagnostics.currentRaw)
-            <<" savedRaw="<<textureCpuEligibilityName(firstSource.sourceDiagnostics.savedRaw)
-            <<" currentPointer="<<firstSource.sourceDiagnostics.currentPointer
-            <<" currentValid="<<firstSource.sourceDiagnostics.currentValid
-            <<" savedPointer="<<firstSource.sourceDiagnostics.savedPointer
-            <<" bindingRejects="<<bindingRejects
-            <<" rawSource="<<static_cast<unsigned>(firstSource.source)<<" rawDiscard="<<firstSource.rawDiscard
-            <<" rawWidth="<<firstSource.width<<" rawHeight="<<firstSource.height<<" rawComponents="<<firstSource.components
-            <<" offeredBytes="<<firstSource.bytes<<" offeredRevision="<<firstSource.revision
-            <<" copiedBytes="<<firstSource.copiedBytes
-            <<" backingReason="<<textureBackingReasonName(firstSource.backingReason)
-            <<" backingProvenance="<<textureBackingProvenanceName(firstSource.backingProvenance)
-            <<" backingReject="<<textureBackingRejectName(firstSource.backingReject)
-            <<" backingVisible="<<firstSource.backingVisible<<" backingWanted="<<firstSource.backingWanted
-            <<" backingRevision="<<firstSource.backingRevision<<" backingUploadStamp="<<firstSource.backingUploadStamp
-            <<" producerCoverage=FetchedCreateOnly"
-            <<" lastProducerState="<<textureProducerStateName(firstSource.sourceDiagnostics.producer.state)
-            <<" lastProducerSerial="<<firstSource.sourceDiagnostics.producer.serial
-            <<" lastProducerIssued="<<firstSource.sourceDiagnostics.producer.issued
-            <<" lastProducerDropped="<<firstSource.sourceDiagnostics.producer.dropped
-            <<" lastProducerLossHistory="<<firstSource.sourceDiagnostics.producer.lossHistory
-            <<" lastProducerResource="<<firstSource.sourceDiagnostics.producer.event.resource
-            <<" lastProducerEpoch="<<firstSource.sourceDiagnostics.producer.event.epoch
-            <<" lastProducerGeneration="<<firstSource.sourceDiagnostics.producer.event.generation
-            <<" lastProducerStamp="<<firstSource.sourceDiagnostics.producer.event.uploadStamp
-            <<" lastProducerRevision="<<firstSource.sourceDiagnostics.producer.event.revision
-            <<" lastProducerRoute="<<textureProducerRouteName(firstSource.sourceDiagnostics.producer.event.route)
-            <<" lastProducerStage="<<textureProducerStageName(firstSource.sourceDiagnostics.producer.event.stage)
-            <<" lastProducerAdmission="<<textureProducerAdmissionName(firstSource.sourceDiagnostics.producer.event.admission)
-            <<" lastProducerPrepareReason="<<texturePrepareRawReasonName(firstSource.sourceDiagnostics.producer.event.prepareReason)
-            <<" lastProducerGlResult="<<textureProducerGlResultName(firstSource.sourceDiagnostics.producer.event.glResult)
-            <<" lastProducerPublication="<<textureProducerPublicationName(firstSource.sourceDiagnostics.producer.event.publication)
-            <<" diagnosticPacket=1 fullSceneComplete=0 GLReadback=0 misses=";
-        for(std::size_t n=0;n<reasons.size();++n)if(reasons[n])
-            LL_CONT<<textureCopyMissName(static_cast<TextureCopyMiss>(n))<<':'<<reasons[n]<<',';
-        LL_CONT<<" sourceGates=";
-        for(std::size_t n=1;n<sourceGates.size();++n)if(sourceGates[n])
-            LL_CONT<<textureSourceGateName(static_cast<TextureSourceGate>(n))<<':'<<sourceGates[n]<<',';
-        LL_CONT<<LL_ENDL;
-    }
-    return output;
-}
-
 struct FiredodoImpostorFullbrightTargetApi
 {
     decltype(&::glGetIntegerv) glGetIntegerv=&::glGetIntegerv;
@@ -387,7 +90,6 @@ public:
         mReady=recovered && firedodoImpostorFullbrightTargets.begin(api);
         if(!mReady)
         {
-            firedodoImpostorViewerUnsupported(1,"fullbright-post-target-routing-unavailable");
             LL_WARNS("Firedodo") << "#Firedodo# ImpostorFullbrightTargets BEGIN_FAIL "
                 << firedodoImpostorFullbrightTargets.diagnostic() << LL_ENDL;
         }
@@ -399,7 +101,6 @@ public:
         if(!firedodoImpostorFullbrightTargets.end(api))
         {
             // Keep the ticket for an explicit retry or source-target teardown.
-            firedodoImpostorViewerUnsupported(1,"fullbright-post-target-routing-restore-failed");
             LL_WARNS("Firedodo") << "#Firedodo# ImpostorFullbrightTargets END_FAIL "
                 << firedodoImpostorFullbrightTargets.diagnostic() << LL_ENDL;
         }
@@ -443,11 +144,6 @@ void LLDrawPoolGlow::renderPostDeferred(S32 pass)
     gGL.setColorMask(false, true);
 
     {
-#if !LL_WINDOWS
-        const bool mainView=!LLPipeline::sReflectionRender && !LLPipeline::sShadowRender &&
-            !LLPipeline::sRenderingHUDs && !LLPipeline::sImpostorRender && !gCubeSnapshot;
-        FiredodoOpaqueGlowCaptureScope nativeGlow(mainView,false);
-#endif
         //first pass -- static objects
         shader->bind();
         pushBatches(LLRenderPass::PASS_GLOW, true, true);
@@ -492,19 +188,14 @@ S32 LLDrawPoolSimple::getNumDeferredPasses()
 static void captureNativeTexturedMeshGeometry(LLRenderPass& pool,
     const std::vector<LLDrawInfo*>& draws,const firedodo_native::GrassFrameView& view,
     const std::vector<std::vector<U32>>& textureBindings,
-    const firedodo_native::TerrainLightingParameters* lighting,bool alphaMask,
-    bool sourceCapture=false,std::size_t paletteSkips=0,NativeTextureOnceRequest* packetRequest=nullptr);
+    bool alphaMask,bool sourceCapture=false,std::size_t paletteSkips=0);
 
-static void renderCapturedTexturedMesh(LLRenderPass& pool,LLGLSLShader& shader,bool alphaMask,bool light,
-    bool mainPresentation=false,bool sourceCapture=false,NativeTextureOnceRequest* packetRequest=nullptr)
+static void renderCapturedTexturedMesh(LLRenderPass& pool,LLGLSLShader& shader,bool alphaMask,
+    bool sourceCapture=false)
 {
-    FiredodoImpostorSimpleAttachmentMainCapture attachmentMain(mainPresentation,alphaMask);
-    auto* worldAudit=mainPresentation?FiredodoRenderBridge::getExistingInstance():nullptr;
-    if(worldAudit) worldAudit->beginNativeImpostorWorldSimpleAudit(alphaMask);
     std::vector<LLDrawInfo*> draws;
     std::vector<std::vector<U32>> textureBindings;
     firedodo_native::GrassFrameView view;
-    firedodo_native::TerrainLightingParameters lighting;
     std::size_t paletteSkips=0,sourceReserved=0;
     std::size_t sourceBudget=0;
     bool sourceReady=true;
@@ -525,8 +216,6 @@ static void renderCapturedTexturedMesh(LLRenderPass& pool,LLGLSLShader& shader,b
         view.width=static_cast<std::uint32_t>(viewport[2]);
         view.height=static_cast<std::uint32_t>(viewport[3]);
     }
-    if(light && !FiredodoRenderBridge::getInstance().captureNativeLightingParameters(lighting))
-        lighting.preExposure=0.f;
     const auto renderCaptured=[&](U32 type,bool rigged)
     {
         auto* begin=gPipeline.beginRenderMap(type);
@@ -609,10 +298,6 @@ static void renderCapturedTexturedMesh(LLRenderPass& pool,LLGLSLShader& shader,b
                 }
             }
             drew=true;pool.pushBatch(*draw,true,true);
-            // The ordinary GL draw always executes. Only the native capture
-            // omits a complete attachment already owned by the self atlas.
-            if(!attachmentMain.captureAfterDraw(*draw,rigged)) continue;
-            if(worldAudit) worldAudit->observeNativeImpostorWorldSimpleCandidate(*draw,rigged,alphaMask);
             draws.push_back(draw);
             if(matricesReady) view.matrices.push_back(std::move(capturedMatrices));
             // bindFast may select a default image while the requested texture
@@ -655,21 +340,17 @@ static void renderCapturedTexturedMesh(LLRenderPass& pool,LLGLSLShader& shader,b
     };
     shader.bind(); renderCaptured(alphaMask?LLRenderPass::PASS_ALPHA_MASK:LLRenderPass::PASS_SIMPLE,false);
     shader.bind(true); renderCaptured(alphaMask?LLRenderPass::PASS_ALPHA_MASK_RIGGED:LLRenderPass::PASS_SIMPLE_RIGGED,true);
-    const bool attachmentMainComplete=attachmentMain.finish();
-    if(worldAudit) worldAudit->finishNativeImpostorWorldSimpleAudit(attachmentMainComplete,alphaMask);
     if(sourceCapture)
     {
         auto& sink=firedodo_native::probePbrViewerCapture();
         const auto mode=alphaMask?firedodo_native::TexturedMeshMode::AlphaMask:
             firedodo_native::TexturedMeshMode::OpaqueSimple;
-        if(!sourceReady || !attachmentMainComplete)
+        if(!sourceReady)
             sink.fail(firedodo_native::PbrMeshMode::Opaque,"local-simple-source-metadata-or-read-budget");
         else if(draws.empty())sink.emptySimple(mode,paletteSkips);
-        else captureNativeTexturedMeshGeometry(pool,draws,view,textureBindings,nullptr,alphaMask,true,paletteSkips);
+        else captureNativeTexturedMeshGeometry(pool,draws,view,textureBindings,alphaMask,true,paletteSkips);
         return;
     }
-    if(attachmentMainComplete && !draws.empty()) captureNativeTexturedMeshGeometry(pool,draws,view,textureBindings,
-        light?&lighting:nullptr,alphaMask,false,0,packetRequest);
 }
 #endif
 
@@ -683,87 +364,26 @@ void LLDrawPoolSimple::renderDeferred(S32 pass)
         firedodo_native::probePbrViewerCapture().active() && firedodo_native::probePbrViewerCapture().capturesSimple();
     if(sourceCapture)
     {
-        renderCapturedTexturedMesh(*this,gDeferredDiffuseProgram,false,false,false,true);
+        renderCapturedTexturedMesh(*this,gDeferredDiffuseProgram,false,true);
         return;
     }
-    static LLCachedControl<bool> nativeOnce(gSavedSettings,
-        "RenderExperimentalD3D12NativeSimpleOnce",false);
-    static LLCachedControl<bool> lightingOnce(gSavedSettings,
-        "RenderExperimentalD3D12NativeSimpleLightingOnce",false);
-    const bool mainView=!LLPipeline::sReflectionRender && !LLPipeline::sShadowRender &&
-        !LLPipeline::sRenderingHUDs && !LLPipeline::sImpostorRender && !gCubeSnapshot;
-    const bool presentation=mainView && FiredodoRenderBridge::getInstance().
-        nativeTerrainSkyPresentationIncludesSimple();
-    NativeTextureOnceRequest* packetRequest=nullptr;
-    if(mainView && simpleTextureOnce.owner &&
-        (presentation || !FiredodoRenderBridge::getInstance().nativeTextureStreamingRequested()))
-        simpleTextureOnce.finish("NativeSimplePacket","disabled-or-scope-changed");
-    if(mainView && !presentation && FiredodoRenderBridge::getInstance().nativeTextureStreamingRequested())
-    {
-        const U64 frame=LLFrameTimer::getFrameCount();
-        const auto epoch=FiredodoRenderBridge::getInstance().nativeTextureStreamingEpoch();
-        if(simpleTextureOnce.owner && !simpleTextureOnce.retained && !simpleTextureOnce.valid(epoch,frame))
-            simpleTextureOnce.finish("NativeSimplePacket","expired-or-invalidated");
-        if(nativeOnce || lightingOnce)
-        {
-            (void)simpleTextureOnce.begin(epoch,frame,lightingOnce);
-            gSavedSettings.setBOOL("RenderExperimentalD3D12NativeSimpleOnce",false);
-            gSavedSettings.setBOOL("RenderExperimentalD3D12NativeSimpleLightingOnce",false);
-        }
-
-        if(simpleTextureOnce.owner && !simpleTextureOnce.progress("NativeSimplePacket"))packetRequest=&simpleTextureOnce;
-    }
-    const bool capture=mainView && (nativeOnce || lightingOnce || presentation || packetRequest);
-    if(!capture)
-    {
-        gDeferredDiffuseProgram.bind();
-        pushBatches(LLRenderPass::PASS_SIMPLE,true,true);
-        gDeferredDiffuseProgram.bind(true);
-        pushRiggedBatches(LLRenderPass::PASS_SIMPLE_RIGGED,true,true);
-        return;
-    }
-
-    if(presentation)
-        firedodo_native::logNativeAvatarPoolCoverageOnce(gPipeline,LLFrameTimer::getFrameCount());
-    renderCapturedTexturedMesh(*this,gDeferredDiffuseProgram,false,packetRequest?packetRequest->lighting:(lightingOnce || presentation),presentation,false,packetRequest);
-    gSavedSettings.setBOOL("RenderExperimentalD3D12NativeSimpleOnce",false);
-    gSavedSettings.setBOOL("RenderExperimentalD3D12NativeSimpleLightingOnce",false);
-#else
+#endif
     gDeferredDiffuseProgram.bind();
     pushBatches(LLRenderPass::PASS_SIMPLE,true,true);
     gDeferredDiffuseProgram.bind(true);
     pushRiggedBatches(LLRenderPass::PASS_SIMPLE_RIGGED,true,true);
-#endif
 }
 
 #if !LL_WINDOWS
 static void captureNativeTexturedMeshGeometry(LLRenderPass& pool,const std::vector<LLDrawInfo*>& sourceDraws,
     const firedodo_native::GrassFrameView& sourceView,
     const std::vector<std::vector<U32>>& sourceBindings,
-    const firedodo_native::TerrainLightingParameters* lighting,bool alphaMask,bool sourceCapture,std::size_t paletteSkips,
-    NativeTextureOnceRequest* packetRequest)
+    bool alphaMask,bool sourceCapture,std::size_t paletteSkips)
 {
     using namespace firedodo_native;
-    std::vector<LLDrawInfo*> packetDraws;
-    std::vector<std::vector<U32>> packetBindings;
-    GrassFrameView packetView;
-    if(packetRequest && !sourceCapture)
-    {
-        if(!sourceView.valid(sourceDraws.size()))
-        {packetRequest->finish("NativeSimplePacket","invalid-source-matrices");return;}
-        const auto selected=selectNativeTexturePacket(sourceDraws,&sourceBindings,*packetRequest,"NativeSimplePacket");
-        if(!selected.ready)return;
-        packetView.width=sourceView.width;packetView.height=sourceView.height;packetView.clear=sourceView.clear;
-        for(std::size_t n=0;n<selected.packet.selectedDraws();++n)
-        {
-            const auto index=selected.packet.selectedIndex(n);
-            packetDraws.push_back(sourceDraws[index]);packetBindings.push_back(sourceBindings[index]);
-            packetView.matrices.push_back(sourceView.matrices[index]);
-        }
-    }
-    const auto& draws=packetRequest?packetDraws:sourceDraws;
-    const auto& textureBindings=packetRequest?packetBindings:sourceBindings;
-    const auto& inputView=packetRequest?packetView:sourceView;
+    const auto& draws=sourceDraws;
+    const auto& textureBindings=sourceBindings;
+    const auto& inputView=sourceView;
     struct OwnedDraw
     {
         SimpleTextureBatch geometry;
@@ -781,7 +401,6 @@ static void captureNativeTexturedMeshGeometry(LLRenderPass& pool,const std::vect
         SimpleTextureCaptureLimits::maxTextures;
     const std::uint64_t textureByteLimit=alphaMask?(std::numeric_limits<std::uint64_t>::max)():
         SimpleTextureCaptureLimits::maxTextureBytes;
-    const bool copyTextures=!sourceCapture && FiredodoRenderBridge::getInstance().nativeTextureStreamingRequested();
     std::uint64_t capturedTextureBytes=0;
     std::size_t sourceBudget=0,sourceReserved=0;
     if(sourceCapture)
@@ -1003,15 +622,11 @@ static void captureNativeTexturedMeshGeometry(LLRenderPass& pool,const std::vect
                     stage="texture-readback";
                     auto* cache=sourceCapture?probePbrViewerCapture().textureCache():nullptr;
                     std::uint64_t newlyReadBytes=0;
-                    const auto textureCheck=copyTextures?
-                        (texture && texture->getTexName()==name && captureNativeCopyMaterialTexture(texture,captured)?
-                            SkyTextureCheck::Ready:SkyTextureCheck::Missing):
-                        captureCachedSkyTexture2D(cache,api,name,0,gGLManager.mHasAnisotropic,
+                    const auto textureCheck=captureCachedSkyTexture2D(cache,api,name,0,gGLManager.mHasAnisotropic,
                             SkyTextureRole::Environment,name,captured,&diagnostics,nullptr,
                             textureByteLimit-capturedTextureBytes,
                             sourceCapture?static_cast<std::uint64_t>(sourceBudget-sourceReserved):SkyTextureSnapshot::maxBytes,
                             &newlyReadBytes);
-                    if(copyTextures) stage="native-copy-pending-or-unsupported";
                     if(textureCheck!=SkyTextureCheck::Ready)
                     {
                         LL_WARNS("Firedodo") << (alphaMask?"NativeAlphaMaskTextureCapture ":"NativeSimpleTextureCapture ") << "sourceDraw=" << drawIndex
@@ -1094,7 +709,7 @@ static void captureNativeTexturedMeshGeometry(LLRenderPass& pool,const std::vect
             static Id epoch=0;
             const auto frame=static_cast<Id>(LLFrameTimer::getFrameCount());
             GrassCaptureDiagnostic diagnostics;
-            const auto captureEpoch=packetRequest?packetRequest->epoch:++epoch;
+            const auto captureEpoch=++epoch;
             check=snapshot.capture({frame,captureEpoch,static_cast<Id>(reinterpret_cast<std::uintptr_t>(&pool)),frame},
                 sources.data(),sources.size(),&diagnostics,textureLimit,textureByteLimit);
             if(check==GrassCheck::InvalidData)
@@ -1135,51 +750,6 @@ static void captureNativeTexturedMeshGeometry(LLRenderPass& pool,const std::vect
             << " fullSceneComplete=0 nativeSubmission=0 sourceImageImports=0 probeImageImports=0" << LL_ENDL;
         return;
     }
-    bool submitted=false;
-#if LL_WINDOWS
-    if(check==GrassCheck::Ready)
-    {
-        stage="native-render";
-        if(packetRequest)
-        {
-            const RetainedOnceKey key{packetRequest->owner,snapshot.identity().resource,packetRequest->epoch,NativeOnceKind::Simple};
-            const auto result=FiredodoRenderBridge::getInstance().queueNativeTextureOnce(key,
-                packetRequest->start,packetRequest->deadline,draws.size(),snapshot,view,lighting);
-            if(result==NativeOnceResult::Pending) { packetRequest->key=key; packetRequest->retained=true; }
-            submitted=result==NativeOnceResult::Submitted;
-        }
-        else submitted=alphaMask?FiredodoRenderBridge::getInstance().runNativeAlphaMaskDiagnostic(snapshot,view,lighting):
-            FiredodoRenderBridge::getInstance().runNativeSimpleDiagnostic(snapshot,view,lighting);
-    }
-#endif
-    LL_INFOS("Firedodo") << (alphaMask?"NativeAlphaMaskCapture ":"NativeSimpleCapture ") << "check=" << static_cast<unsigned>(check)
-        << " stage=" << stage << " sourceDraw=" << sourceDraw << " sourceDraws=" << draws.size()
-        << " defaultTextures=" << defaultTextures
-        << " capturedTextures=" << textures.size() << " textureLimit=" << textureLimit
-        << " capturedTextureBytes=" << capturedTextureBytes << " textureByteLimit=" << textureByteLimit
-        << " repairedNormals=" << normalRepairs.repaired << " degenerateNormalFallbacks=" << normalRepairs.fallback
-        << " recoveredUVVertices=" << uvRepairs.repairedVertices
-        << " recoveredUVComponents=" << uvRepairs.repairedComponents
-        << " neighborUVComponents=" << uvRepairs.neighborComponents
-        << " zeroFallbackUVComponents=" << uvRepairs.zeroFallbackComponents
-        << " draws=" << snapshot.draws().size() << " vertices=" << snapshot.vertices().size()
-        << " indices=" << snapshot.indices().size() << " textures=" << snapshot.textures().size()
-        << " riggedDraws=" << std::count_if(view.matrices.begin(),view.matrices.end(),
-            [](const auto& matrices) { return !matrices.skin.joints.empty(); })
-        << " nativeSubmission=" << submitted
-        << " registryResolvedDraws=" << registryResolvedDraws
-        << " registryContentUpdates=" << registryContentUpdates
-        << " diagnosticPacket=" << (packetRequest!=nullptr)
-        << " fullSceneComplete=0 packetSourceDraws=" << sourceDraws.size()
-        << (alphaMask?" coverage=PASS_ALPHA_MASK,PASS_ALPHA_MASK_RIGGED":" coverage=PASS_SIMPLE,PASS_SIMPLE_RIGGED")
-        << LL_ENDL;
-    if(packetRequest && !packetRequest->retained)
-        packetRequest->finish("NativeSimplePacket",submitted?"submitted":"native-capture-or-render-failed");
-    if(!submitted && (alphaMask?
-       FiredodoRenderBridge::getInstance().nativeTerrainSkyPresentationIncludesAlphaMask():
-       FiredodoRenderBridge::getInstance().nativeTerrainSkyPresentationIncludesSimple()))
-        FiredodoRenderBridge::getInstance().cancelNativeTerrainSkyPresentation(alphaMask?
-            "native-alpha-mask-capture-or-render-failed":"native-simple-capture-or-render-failed");
 }
 #endif
 
@@ -1196,14 +766,7 @@ void LLDrawPoolAlphaMask::renderDeferred(S32 pass)
         firedodo_native::probePbrViewerCapture().active() && firedodo_native::probePbrViewerCapture().capturesSimple();
     if(sourceCapture)
     {
-        renderCapturedTexturedMesh(*this,gDeferredDiffuseAlphaMaskProgram,true,false,false,true);
-        return;
-    }
-    const bool mainView=!LLPipeline::sReflectionRender && !LLPipeline::sShadowRender &&
-        !LLPipeline::sRenderingHUDs && !LLPipeline::sImpostorRender && !gCubeSnapshot;
-    if(mainView && FiredodoRenderBridge::getInstance().nativeTerrainSkyPresentationIncludesAlphaMask())
-    {
-        renderCapturedTexturedMesh(*this,gDeferredDiffuseAlphaMaskProgram,true,true,true);
+        renderCapturedTexturedMesh(*this,gDeferredDiffuseAlphaMaskProgram,true,true);
         return;
     }
 #endif
@@ -1214,76 +777,6 @@ void LLDrawPoolAlphaMask::renderDeferred(S32 pass)
 }
 
 // grass drawpool
-// Main-thread observation only. This state does not own or alter Once work.
-#if !LL_WINDOWS
-namespace
-{
-firedodo_native::GrassOnceDiagnostics grassOnceDiagnostics;
-std::uint8_t grassOnceDiagnosticFlags()
-{
-    static LLCachedControl<bool> native(gSavedSettings,"RenderExperimentalD3D12NativeGrassOnce",false);
-    static LLCachedControl<bool> lighting(gSavedSettings,"RenderExperimentalD3D12NativeGrassLightingOnce",false);
-    static LLCachedControl<bool> capture(gSavedSettings,"RenderExperimentalD3D12NativeGrassCaptureOnce",false);
-    return static_cast<std::uint8_t>((native?1u:0u)|(lighting?2u:0u)|(capture?4u:0u));
-}
-firedodo_native::GrassOnceDiagnosticContext grassOnceDiagnosticContext(std::uint8_t flags)
-{
-    firedodo_native::GrassOnceDiagnosticContext context;
-    context.frame=LLFrameTimer::getFrameCount();context.intentFlags=flags;
-    static LLCachedControl<bool> copy_requested(gSavedSettings,"RenderD3D12TextureStreaming",false);
-    context.copyRequested=copy_requested;
-    context.scopeMask=(LLPipeline::sReflectionRender?1u:0u)|(LLPipeline::sShadowRender?2u:0u)|
-        (LLPipeline::sRenderingHUDs?4u:0u)|(LLPipeline::sImpostorRender?8u:0u)|(gCubeSnapshot?16u:0u);
-    context.mainView=context.scopeMask==0;
-    context.poolEnabled=gPipeline.hasRenderType(LLDrawPool::POOL_GRASS);
-    context.passEmpty=gPipeline.beginRenderMap(LLRenderPass::PASS_GRASS)==gPipeline.endRenderMap(LLRenderPass::PASS_GRASS);
-    if(const auto* bridge=FiredodoRenderBridge::getExistingInstance())
-    {
-        context.epoch=bridge->nativeTextureStreamingEpoch();
-        context.copyRequested=bridge->nativeTextureStreamingRequested();
-        context.presentationRequested=bridge->nativeTerrainSkyPresentationIncludesGrass();
-    }
-    return context;
-}
-void logGrassOnceDiagnostic(const firedodo_native::GrassOnceDiagnosticEvent& event)
-{
-    if(!event)return;
-    LL_INFOS("Firedodo")<<"NativeGrassDiag v1 stage="<<firedodo_native::grassOnceDiagnosticKindName(event.kind)
-        <<" intent="<<event.intent<<" request="<<event.request<<" epoch="<<event.epoch
-        <<" intentEpoch="<<event.intentEpoch<<" frame="<<event.frame<<" startFrame="<<event.start
-        <<" diagnosticDeadline="<<event.deadline<<" requestDeadline="<<event.requestDeadline
-        <<" reason="<<firedodo_native::grassOnceDiagnosticReasonName(event.reason)
-        <<" requestedFlags="<<static_cast<U32>(event.requestedFlags)
-        <<" observedFlags="<<static_cast<U32>(event.observedFlags)
-        <<" mainView="<<event.mainView<<" globalMainSeen="<<event.globalMainSeen<<" poolMainSeen="<<event.poolMainSeen
-        <<" scopeMask="<<event.scopeMask<<" copyRequested="<<event.copyRequested
-        <<" presentationRequested="<<event.presentationRequested<<" poolEnabled="<<event.poolEnabled
-        <<" passEmpty="<<event.passEmpty<<" armAccepted="<<event.armAccepted<<" sourceDraws="<<event.sourceDraws
-        <<" emission="<<static_cast<U32>(event.emission)<<" terminal="<<event.terminal
-        <<" maxFrames=120 maxEmissions=8 diagnosticOnly=1"<<LL_ENDL;
-}
-void logGrassOnceDiagnostics(const firedodo_native::GrassOnceDiagnosticEvents& events)
-{
-    for(std::size_t index=0;index<events.count;++index)logGrassOnceDiagnostic(events.events[index]);
-}
-}
-#endif
-
-void LLDrawPoolGrass::pollOnceDiagnostics()
-{
-#if !LL_WINDOWS
-    const auto flags=grassOnceDiagnosticFlags();
-    if(!flags && !grassOnceDiagnostics.active())
-    {
-        firedodo_native::GrassOnceDiagnosticContext idle;
-        idle.frame=LLFrameTimer::getFrameCount();
-        (void)grassOnceDiagnostics.poll(idle); // Observe automatic flag consumption without touching the bridge.
-        return;
-    }
-    logGrassOnceDiagnostics(grassOnceDiagnostics.poll(grassOnceDiagnosticContext(flags)));
-#endif
-}
-
 LLDrawPoolGrass::LLDrawPoolGrass() :
  LLRenderPass(POOL_GRASS)
 {
@@ -1294,118 +787,8 @@ void LLDrawPoolGrass::renderDeferred(S32 pass)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL;
 #if !LL_WINDOWS
-    pollOnceDiagnostics();
-    if(grassOnceDiagnostics.active())
-    {
-        const auto context=grassOnceDiagnosticContext(grassOnceDiagnosticFlags());
-        logGrassOnceDiagnostic(grassOnceDiagnostics.entry(context));
-        if(!context.mainView)
-            logGrassOnceDiagnostic(grassOnceDiagnostics.gate(context,firedodo_native::GrassOnceDiagnosticReason::MainViewExcluded));
-        else if(context.presentationRequested)
-            logGrassOnceDiagnostic(grassOnceDiagnostics.gate(context,firedodo_native::GrassOnceDiagnosticReason::PresentationScope));
-        else if(!context.copyRequested)
-            logGrassOnceDiagnostic(grassOnceDiagnostics.gate(context,firedodo_native::GrassOnceDiagnosticReason::CopyDisabled));
-    }
     firedodo_probe_environment_capture::Grass localSourceGrass(this);
-    {
-        gDeferredNonIndexedDiffuseAlphaMaskProgram.bind();
-        gDeferredNonIndexedDiffuseAlphaMaskProgram.setMinimumAlpha(0.5f);
-
-        static LLCachedControl<bool> capture_once(gSavedSettings,
-            "RenderExperimentalD3D12NativeGrassCaptureOnce",false);
-        static LLCachedControl<bool> native_once(gSavedSettings,
-            "RenderExperimentalD3D12NativeGrassOnce",false);
-        static LLCachedControl<bool> lighting_once(gSavedSettings,
-            "RenderExperimentalD3D12NativeGrassLightingOnce",false);
-        const bool main_view=!LLPipeline::sReflectionRender &&
-            !LLPipeline::sShadowRender && !LLPipeline::sRenderingHUDs &&
-            !LLPipeline::sImpostorRender && !gCubeSnapshot;
-        const bool presentation_grass_requested=FiredodoRenderBridge::getInstance().
-            nativeTerrainSkyPresentationIncludesGrass();
-        NativeTextureOnceRequest* packetRequest=nullptr;
-        if(main_view && grassTextureOnce.owner &&
-            (presentation_grass_requested || !FiredodoRenderBridge::getInstance().nativeTextureStreamingRequested()))
-            grassTextureOnce.finish("NativeGrassPacket","disabled-or-scope-changed");
-        if(main_view && !presentation_grass_requested && FiredodoRenderBridge::getInstance().nativeTextureStreamingRequested())
-        {
-            const U64 frame=LLFrameTimer::getFrameCount();
-            const auto epoch=FiredodoRenderBridge::getInstance().nativeTextureStreamingEpoch();
-            if(grassTextureOnce.owner && !grassTextureOnce.retained && !grassTextureOnce.valid(epoch,frame))
-                grassTextureOnce.finish("NativeGrassPacket","expired-or-invalidated");
-            if(native_once || lighting_once)
-            {
-                const bool armed=grassTextureOnce.begin(epoch,frame,lighting_once);
-                logGrassOnceDiagnostic(grassOnceDiagnostics.arm(grassOnceDiagnosticContext(grassOnceDiagnosticFlags()),
-                    armed,grassTextureOnce.owner,grassTextureOnce.deadline));
-                gSavedSettings.setBOOL("RenderExperimentalD3D12NativeGrassOnce",false);
-                gSavedSettings.setBOOL("RenderExperimentalD3D12NativeGrassLightingOnce",false);
-                pollOnceDiagnostics(); // Track the existing reset; diagnostic code does not consume flags.
-            }
-
-            if(grassTextureOnce.owner && !grassTextureOnce.progress("NativeGrassPacket"))packetRequest=&grassTextureOnce;
-        }
-        const bool light_requested=(lighting_once || presentation_grass_requested ||
-            (packetRequest && packetRequest->lighting)) && main_view;
-        const bool native_requested=(native_once || light_requested || packetRequest) && main_view;
-        const bool capture=(capture_once || native_requested) && main_view;
-        std::vector<LLDrawInfo*> capturedDraws;
-        firedodo_native::GrassFrameView nativeView;
-        firedodo_native::TerrainLightingParameters nativeLighting;
-        if(native_requested)
-        {
-            GLint viewport[4]={}; glGetIntegerv(GL_VIEWPORT,viewport);
-            if(viewport[2]>0 && viewport[3]>0)
-            {
-                nativeView.width=static_cast<std::uint32_t>(viewport[2]);
-                nativeView.height=static_cast<std::uint32_t>(viewport[3]);
-            }
-            if(light_requested && !FiredodoRenderBridge::getInstance().
-                captureNativeLightingParameters(nativeLighting)) nativeLighting.preExposure=0.f;
-        }
-        auto* begin=gPipeline.beginRenderMap(LLRenderPass::PASS_GRASS);
-        auto* end=gPipeline.endRenderMap(LLRenderPass::PASS_GRASS);
-        if(capture && begin==end)
-            logGrassOnceDiagnostic(grassOnceDiagnostics.emptyMap(grassOnceDiagnosticContext(grassOnceDiagnosticFlags())));
-        for(auto iterator=begin;iterator!=end;)
-        {
-            LLDrawInfo* draw=*iterator;
-            LLCullResult::increment_iterator(iterator,end);
-            if(capture && draw) capturedDraws.push_back(draw);
-            extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
-            if(native_requested && draw && nativeView.width && nativeView.height &&
-               !firedodoIsNativeD3D12ZeroGlModeActive())
-            {
-                applyModelMatrix(*draw);
-                gGL.syncMatrices();
-                const GLuint program=gDeferredNonIndexedDiffuseAlphaMaskProgram.mProgramObject;
-                const bool realGlProgram=(program!=0 && program<0x40000000u);
-                const GLint clipLocation=realGlProgram?
-                    glGetUniformLocation(program,"modelview_projection_matrix"):-1;
-                const GLint modelViewLocation=realGlProgram?
-                    glGetUniformLocation(program,"modelview_matrix"):-1;
-                const GLint normalLocation=realGlProgram?
-                    glGetUniformLocation(program,"normal_matrix"):-1;
-                if(clipLocation>=0 && modelViewLocation>=0 && normalLocation>=0)
-                {
-                    std::array<float,16> clipGl{},modelViewGl{};
-                    std::array<float,9> normalGl{};
-                    glGetUniformfv(program,clipLocation,clipGl.data());
-                    glGetUniformfv(program,modelViewLocation,modelViewGl.data());
-                    glGetUniformfv(program,normalLocation,normalGl.data());
-                    firedodo_native::GrassDrawMatrices matrices;
-                    matrices.modelViewProjection=firedodo_native::treeClipFromOpenGL(clipGl);
-                    matrices.modelView=firedodo_native::treeMatrixFromOpenGL(modelViewGl);
-                    matrices.normalTransform=firedodo_native::treeNormalFromOpenGL(normalGl);
-                    nativeView.matrices.push_back(std::move(matrices));
-                }
-            }
-            if(draw) pushBatch(*draw,true);
-        }
-        if(capture && !capturedDraws.empty()) captureNativeGrassGeometry(capturedDraws,
-            native_requested?&nativeView:nullptr,native_requested,
-            light_requested?&nativeLighting:nullptr);
-    }
-#else
+#endif
     {
         gDeferredNonIndexedDiffuseAlphaMaskProgram.bind();
         gDeferredNonIndexedDiffuseAlphaMaskProgram.setMinimumAlpha(0.5f);
@@ -1418,300 +801,6 @@ void LLDrawPoolGrass::renderDeferred(S32 pass)
             if(draw) pushBatch(*draw,true);
         }
     }
-#endif
-}
-
-void LLDrawPoolGrass::captureNativeGrassGeometry(const std::vector<LLDrawInfo*>& sourceDraws,
-    const firedodo_native::GrassFrameView* sourceView,bool native_requested,
-    const firedodo_native::TerrainLightingParameters* lighting)
-{
-#if !LL_WINDOWS
-    logGrassOnceDiagnostic(grassOnceDiagnostics.captureEntry(grassOnceDiagnosticContext(grassOnceDiagnosticFlags()),sourceDraws.size()));
-    if(gSavedSettings.getBOOL("RenderExperimentalD3D12NativeGrassCaptureOnce"))
-        gSavedSettings.setBOOL("RenderExperimentalD3D12NativeGrassCaptureOnce",false);
-    if(native_requested) gSavedSettings.setBOOL("RenderExperimentalD3D12NativeGrassOnce",false);
-    if(lighting) gSavedSettings.setBOOL("RenderExperimentalD3D12NativeGrassLightingOnce",false);
-    pollOnceDiagnostics();
-    NativeTextureOnceRequest* packetRequest=native_requested && grassTextureOnce.owner &&
-        !FiredodoRenderBridge::getInstance().nativeTerrainSkyPresentationIncludesGrass() &&
-        FiredodoRenderBridge::getInstance().nativeTextureStreamingRequested()?&grassTextureOnce:nullptr;
-    std::vector<LLDrawInfo*> packetDraws;
-    firedodo_native::GrassFrameView packetView;
-    if(packetRequest)
-    {
-        if(!sourceView || !sourceView->valid(sourceDraws.size()))
-        {packetRequest->finish("NativeGrassPacket","invalid-source-matrices");return;}
-        const auto selected=selectNativeTexturePacket(sourceDraws,nullptr,*packetRequest,"NativeGrassPacket");
-        if(!selected.ready)return;
-        packetView.width=sourceView->width;packetView.height=sourceView->height;packetView.clear=sourceView->clear;
-        for(std::size_t n=0;n<selected.packet.selectedDraws();++n)
-        {
-            const auto index=selected.packet.selectedIndex(n);
-            packetDraws.push_back(sourceDraws[index]);packetView.matrices.push_back(sourceView->matrices[index]);
-        }
-    }
-    const auto& draws=packetRequest?packetDraws:sourceDraws;
-    const auto* view=packetRequest?&packetView:sourceView;
-    struct DrawStorage
-    {
-        std::vector<firedodo_native::GrassVertex> vertices;
-        std::vector<std::uint32_t> indices;
-        LLVertexBuffer* buffer=nullptr;
-        const LLDrawInfo* draw=nullptr;
-        GLuint textureName=0;
-        std::size_t textureIndex=0;
-        std::array<float,16> model{{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}};
-        std::array<float,16> textureMatrix{{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}};
-    };
-    std::vector<DrawStorage> storage;
-    std::vector<GLuint> textureNames;
-    firedodo_native::ViewerWorldCaptureBucketCounter registryBuckets;
-    std::size_t registryResolvedDraws=0,registryContentUpdates=0;
-    const auto toRegistryUuid=[](const LLUUID& id)
-    {
-        firedodo_native::WorldObjectRegistryUuid bytes{};
-        std::memcpy(bytes.data(),id.mData,bytes.size());
-        return bytes;
-    };
-    std::vector<firedodo_native::SkyTextureSnapshot> textures;
-    std::vector<std::string> textureDiagnostics;
-    const bool copyTextures=(native_requested || lighting) &&
-        FiredodoRenderBridge::getInstance().nativeTextureStreamingRequested();
-    auto check=firedodo_native::GrassCheck::Ready;
-    try
-    {
-        storage.reserve(draws.size());
-        textureNames.reserve(firedodo_native::GrassSnapshot::maxTextures);
-        textures.reserve(firedodo_native::GrassSnapshot::maxTextures);
-        textureDiagnostics.reserve(firedodo_native::GrassSnapshot::maxTextures);
-        for(const LLDrawInfo* draw:draws)
-        {
-            if(!draw || !draw->mVertexBuffer || draw->mTexture.isNull() || !draw->mCount ||
-               draw->mEnd<draw->mStart)
-            {
-                check=firedodo_native::GrassCheck::Missing; break;
-            }
-            const GLuint textureName=draw->mTexture->getTexName();
-            if(!textureName) { check=firedodo_native::GrassCheck::Missing; break; }
-            std::size_t textureIndex=0;
-            for(;textureIndex<textureNames.size();++textureIndex)
-                if(textureNames[textureIndex]==textureName) break;
-            if(textureIndex==textureNames.size())
-            {
-                if(textures.size()>=firedodo_native::GrassSnapshot::maxTextures)
-                {
-                    check=firedodo_native::GrassCheck::Limit; break;
-                }
-                struct TextureApi
-                {
-                    decltype(::glGetTextureImage) glGetTextureImage=::glGetTextureImage;
-                    decltype(::glGetTextureParameteriv) glGetTextureParameteriv=::glGetTextureParameteriv;
-                    decltype(::glGetTextureParameterfv) glGetTextureParameterfv=::glGetTextureParameterfv;
-                    decltype(::glGetTextureLevelParameteriv) glGetTextureLevelParameteriv=::glGetTextureLevelParameteriv;
-                    decltype(::glBindBuffer) glBindBuffer=::glBindBuffer;
-                } api;
-                firedodo_native::SkyTextureSnapshot texture;
-                std::string diagnostic;
-                const auto textureCheck=copyTextures?
-                    (captureNativeCopyMaterialTexture(draw->mTexture.get(),texture)?
-                        firedodo_native::SkyTextureCheck::Ready:firedodo_native::SkyTextureCheck::Missing):
-                    firedodo_native::captureSkyTexture2D(api,textureName,0,
-                        gGLManager.mHasAnisotropic,firedodo_native::SkyTextureRole::Environment,
-                        static_cast<std::uint64_t>(textureName),texture,&diagnostic);
-                if(textureCheck!=firedodo_native::SkyTextureCheck::Ready)
-                {
-                    check=static_cast<firedodo_native::GrassCheck>(textureCheck); break;
-                }
-                textureNames.push_back(textureName);
-                textures.push_back(std::move(texture));
-                textureDiagnostics.push_back(std::move(diagnostic));
-            }
-
-            DrawStorage owned;
-            owned.buffer=draw->mVertexBuffer.get(); owned.textureIndex=textureIndex;
-            owned.draw=draw; owned.textureName=textureName;
-            const U32 firstVertex=draw->mStart;
-            const U32 vertexCount=U32(draw->mEnd)-firstVertex+1;
-            const U32 indexCount=draw->mCount;
-            owned.vertices.resize(vertexCount); owned.indices.resize(indexCount);
-            LLStrider<LLVector3> position,normal;
-            LLStrider<LLVector2> uv;
-            LLStrider<LLColor4U> color;
-            LLStrider<U16> indices;
-            const bool mapped=owned.buffer->getVertexStrider(position,firstVertex,vertexCount) &&
-                owned.buffer->getNormalStrider(normal,firstVertex,vertexCount) &&
-                owned.buffer->getTexCoord0Strider(uv,firstVertex,vertexCount) &&
-                owned.buffer->getColorStrider(color,firstVertex,vertexCount) &&
-                owned.buffer->getIndexStrider(indices,draw->mOffset,indexCount);
-            if(!mapped)
-            {
-                owned.buffer->unmapBuffer(); check=firedodo_native::GrassCheck::Missing; break;
-            }
-            for(U32 vertex=0;vertex<vertexCount;++vertex)
-            {
-                auto& output=owned.vertices[vertex];
-                output.position={{position[vertex].mV[0],position[vertex].mV[1],
-                    position[vertex].mV[2]}};
-                output.normal={{normal[vertex].mV[0],normal[vertex].mV[1],
-                    normal[vertex].mV[2]}};
-                output.uv={{uv[vertex].mV[0],uv[vertex].mV[1]}};
-                output.color={{color[vertex].mV[0],color[vertex].mV[1],
-                    color[vertex].mV[2],color[vertex].mV[3]}};
-            }
-            for(U32 index=0;index<indexCount;++index)
-            {
-                const U32 value=indices[index];
-                if(value<firstVertex || value>draw->mEnd)
-                {
-                    check=firedodo_native::GrassCheck::InvalidData; break;
-                }
-                owned.indices[index]=value-firstVertex;
-            }
-            owned.buffer->unmapBuffer();
-            if(check!=firedodo_native::GrassCheck::Ready) break;
-            if(draw->mModelMatrix)
-            {
-                std::array<float,16> gl{};
-                std::memcpy(gl.data(),draw->mModelMatrix->mMatrix,sizeof(float)*16);
-                owned.model=firedodo_native::treeMatrixFromOpenGL(gl);
-            }
-            if(draw->mTextureMatrix)
-            {
-                std::array<float,16> gl{};
-                std::memcpy(gl.data(),draw->mTextureMatrix->mMatrix,sizeof(float)*16);
-                owned.textureMatrix=firedodo_native::treeMatrixFromOpenGL(gl);
-            }
-            storage.push_back(std::move(owned));
-        }
-    }
-    catch(const std::exception&)
-    {
-        check=firedodo_native::GrassCheck::Limit;
-    }
-
-    static firedodo_native::GrassSnapshot snapshot;
-    static firedodo_native::Id epoch=0;
-    const auto frame=static_cast<firedodo_native::Id>(LLFrameTimer::getFrameCount());
-    if(check==firedodo_native::GrassCheck::Ready)
-    {
-        std::vector<firedodo_native::GrassDrawSource> sources;
-        sources.reserve(storage.size());
-        for(const auto& owned:storage)
-        {
-            firedodo_native::GrassDrawSource source;
-            firedodo_native::ViewerWorldDrawIdentityDescriptor desc{};
-            desc.domain=firedodo_native::ViewerWorldDrawDomain::Grass;
-            desc.frame=frame;
-            if(owned.draw && owned.draw->mFiredodoOwnerID.notNull())
-                desc.ownerUuid=toRegistryUuid(owned.draw->mFiredodoOwnerID);
-            desc.ownerLifetimeCookie=reinterpret_cast<std::uintptr_t>(this);
-            desc.exclusiveOwnerCookie=false;
-            desc.faceMask=owned.draw?static_cast<std::uint64_t>(owned.draw->mFiredodoFaceMask):0ull;
-            if(owned.draw && owned.draw->mMaterialID.notNull())
-                desc.materialUuid=toRegistryUuid(owned.draw->mMaterialID);
-            if(owned.draw && owned.draw->mTexture.notNull() && owned.draw->mTexture->getID().notNull())
-                desc.textureUuid=toRegistryUuid(owned.draw->mTexture->getID());
-            desc.textureResourceId=(owned.draw && owned.draw->mTexture.notNull() &&
-                owned.draw->mTexture->getNativeCopyTextureResource())?
-                owned.draw->mTexture->getNativeCopyTextureResource():
-                static_cast<std::uint64_t>(owned.textureName);
-            desc.bufferLifetimeCookie=reinterpret_cast<std::uintptr_t>(owned.buffer);
-            desc.viewerMetadataCookie=(static_cast<std::uint64_t>(owned.buffer->getTypeMask())<<32) ^
-                (static_cast<std::uint64_t>(owned.vertices.size())<<16) ^
-                static_cast<std::uint64_t>(owned.indices.size());
-            desc.bucketDrawOrdinal=registryBuckets.nextOrdinal(desc);
-            firedodo_native::WorldObjectRegistryMutationReceipt registryReceipt{};
-            if(!FiredodoRenderBridge::getInstance().resolveNativeWorldDrawGeometry(
-                desc,
-                owned.vertices,owned.indices,
-                owned.model,owned.textureMatrix,nullptr,.5f,false,
-
-
-                source.resource,source.revision,&registryReceipt))
-            {
-                check=firedodo_native::GrassCheck::InvalidData; break;
-            }
-            ++registryResolvedDraws;
-            if(registryReceipt.geometryBufferUpdated) ++registryContentUpdates;
-
-
-
-
-
-            source.vertices=owned.vertices.data(); source.vertexCount=owned.vertices.size();
-            source.indices=owned.indices.data(); source.indexCount=owned.indices.size();
-            source.model=owned.model; source.textureMatrix=owned.textureMatrix;
-            source.alphaCutoff=.5f; source.texture=&textures[owned.textureIndex];
-            sources.push_back(source);
-        }
-        firedodo_native::GrassIdentity identity;
-        identity.frame=frame; identity.epoch=packetRequest?packetRequest->epoch:++epoch;
-        identity.resource=static_cast<firedodo_native::Id>(
-            reinterpret_cast<std::uintptr_t>(this));
-        identity.revision=frame;
-        try { check=snapshot.capture(identity,sources.data(),sources.size()); }
-        catch(const std::exception&)
-        {
-            snapshot.clear(); check=firedodo_native::GrassCheck::Limit;
-        }
-    }
-    else snapshot.clear();
-
-    std::uint64_t geometryHash=1469598103934665603ull;
-    const auto hashBytes=[](std::uint64_t& hash,const void* data,std::size_t count)
-    {
-        const auto* bytes=static_cast<const std::uint8_t*>(data);
-        for(std::size_t index=0;index<count;++index)
-            { hash^=bytes[index]; hash*=1099511628211ull; }
-    };
-    if(snapshot.ready())
-    {
-        hashBytes(geometryHash,snapshot.vertices().data(),
-            snapshot.vertices().size()*sizeof(snapshot.vertices()[0]));
-        hashBytes(geometryHash,snapshot.indices().data(),
-            snapshot.indices().size()*sizeof(snapshot.indices()[0]));
-    }
-    std::uint64_t textureHash=1469598103934665603ull;
-    for(const auto& texture:snapshot.textures())
-    {
-        const auto revision=firedodo_native::skyTextureContentRevision(texture);
-        hashBytes(textureHash,&revision,sizeof(revision));
-    }
-    bool submitted=false;
-#if LL_WINDOWS
-    if(native_requested && snapshot.ready() && view && view->valid(snapshot.draws().size()))
-    {
-        if(packetRequest)
-        {
-            const firedodo_native::RetainedOnceKey key{packetRequest->owner,snapshot.identity().resource,
-                packetRequest->epoch,firedodo_native::NativeOnceKind::Grass};
-            const auto result=FiredodoRenderBridge::getInstance().queueNativeTextureOnce(key,
-                packetRequest->start,packetRequest->deadline,draws.size(),snapshot,*view,lighting);
-            if(result==firedodo_native::NativeOnceResult::Pending)
-            { packetRequest->key=key; packetRequest->retained=true; }
-            submitted=result==firedodo_native::NativeOnceResult::Submitted;
-        }
-        else submitted=FiredodoRenderBridge::getInstance().runNativeGrassDiagnostic(snapshot,*view,lighting);
-    }
-#endif
-    LL_INFOS("Firedodo") << "NativeGrassCapture v1 complete=" << snapshot.ready()
-        << " frame=" << frame << " check=" << static_cast<unsigned>(check)
-        << " draws=" << snapshot.draws().size() << " vertices="
-        << snapshot.vertices().size() << " indices=" << snapshot.indices().size()
-        << " textures=" << snapshot.textures().size() << " geometryHash=0x" << std::hex
-        << geometryHash << " textureHash=0x" << textureHash << std::dec
-        << " vertexColor=owned alphaCutoff=0.5 matrixComplete="
-        << (view && view->valid(snapshot.draws().size()))
-        << " lighting=" << (lighting!=nullptr)
-        << " nativeSubmission=" << submitted
-        << " registryResolvedDraws=" << registryResolvedDraws
-        << " registryContentUpdates=" << registryContentUpdates << " diagnosticPacket=" << (packetRequest!=nullptr)
-        << " packetSourceDraws=" << sourceDraws.size() << " fullSceneComplete=0" << LL_ENDL;
-    if(packetRequest && !packetRequest->retained)
-        packetRequest->finish("NativeGrassPacket",submitted?"submitted":"native-capture-or-render-failed");
-#else
-    (void)sourceDraws; (void)sourceView; (void)native_requested; (void)lighting;
-#endif
 }
 
 
@@ -1743,33 +832,18 @@ void LLDrawPoolFullbright::renderPostDeferred(S32 pass,
 
     gGL.setSceneBlendType(LLRender::BT_ALPHA);
 #if !LL_WINDOWS
-    const bool mainView=!gCubeSnapshot && !LLPipeline::sRenderingHUDs && !LLPipeline::sShadowRender &&
-        !LLPipeline::sReflectionRender && !LLPipeline::sImpostorRender;
-    const bool sourceCapture=gCubeSnapshot && !LLPipeline::sRenderingHUDs && !LLPipeline::sShadowRender &&
-        !LLPipeline::sReflectionRender && !LLPipeline::sImpostorRender &&
-        firedodo_native::probePbrViewerCapture().active() && firedodo_native::probePbrViewerCapture().capturesFullbright();
-    FiredodoFullbrightCaptureScope nativeFullbright(mainView,false,sourceCapture);
     FiredodoImpostorFullbrightTargetScope sourceTargets;
     if(!sourceTargets.ready()) return;
-    const unsigned sourceSweep=LLPipeline::sImpostorRenderAlphaDepthPass?1u:0u;
 
     // render static
     shader->bind();
-    const bool nativeStatic=firedodoImpostorViewerFullbrightPhaseBegin(false,false,sourceSweep);
-    nativeFullbright.phaseBegin(false);
     pushBatches(LLRenderPass::PASS_FULLBRIGHT, true, true);
-    nativeFullbright.phaseEnd(false);
-    if(nativeStatic) firedodoImpostorViewerPhaseEnd();
 
     if (!LLPipeline::sRenderingHUDs)
     {
         // render rigged
         shader->bind(true);
-        const bool nativeRigged=firedodoImpostorViewerFullbrightPhaseBegin(false,true,sourceSweep);
-        nativeFullbright.phaseBegin(true);
         pushRiggedBatches(LLRenderPass::PASS_FULLBRIGHT_RIGGED, true, true);
-        nativeFullbright.phaseEnd(true);
-        if(nativeRigged) firedodoImpostorViewerPhaseEnd();
     }
 #else
     shader->bind();
@@ -1822,33 +896,18 @@ void LLDrawPoolFullbrightAlphaMask::renderPostDeferred(S32 pass,
 
     LLGLDisable blend(GL_BLEND);
 #if !LL_WINDOWS
-    const bool mainView=!gCubeSnapshot && !LLPipeline::sRenderingHUDs && !LLPipeline::sShadowRender &&
-        !LLPipeline::sReflectionRender && !LLPipeline::sImpostorRender;
-    const bool sourceCapture=gCubeSnapshot && !LLPipeline::sRenderingHUDs && !LLPipeline::sShadowRender &&
-        !LLPipeline::sReflectionRender && !LLPipeline::sImpostorRender &&
-        firedodo_native::probePbrViewerCapture().active() && firedodo_native::probePbrViewerCapture().capturesFullbright();
-    FiredodoFullbrightCaptureScope nativeFullbright(mainView,true,sourceCapture);
     FiredodoImpostorFullbrightTargetScope sourceTargets;
     if(!sourceTargets.ready()) return;
-    const unsigned sourceSweep=LLPipeline::sImpostorRenderAlphaDepthPass?1u:0u;
 
     // render static
     shader->bind();
-    const bool nativeStatic=firedodoImpostorViewerFullbrightPhaseBegin(true,false,sourceSweep);
-    nativeFullbright.phaseBegin(false);
     pushMaskBatches(LLRenderPass::PASS_FULLBRIGHT_ALPHA_MASK, true, true);
-    nativeFullbright.phaseEnd(false);
-    if(nativeStatic) firedodoImpostorViewerPhaseEnd();
 
     if (!LLPipeline::sRenderingHUDs)
     {
         // render rigged
         shader->bind(true);
-        const bool nativeRigged=firedodoImpostorViewerFullbrightPhaseBegin(true,true,sourceSweep);
-        nativeFullbright.phaseBegin(true);
         pushRiggedMaskBatches(LLRenderPass::PASS_FULLBRIGHT_ALPHA_MASK_RIGGED, true, true);
-        nativeFullbright.phaseEnd(true);
-        if(nativeRigged) firedodoImpostorViewerPhaseEnd();
     }
 #else
     shader->bind();

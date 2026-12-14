@@ -9,7 +9,7 @@
 
 ### Native Direct3D 12 Renderer & Modern Post-Processing
 - **Native DirectX 12 Pipeline:** Native D3D12 swapchain and rendering backend with bindless descriptor management, GPU-driven culling and skinning, 3D clustered forward local lighting, and native UI compositing.
-- **One-Click Graphics Presets:** Curated profiles under **Preferences → Graphics → Wildfire RTX** (*Stock Parity*, *Club / High FPS*, *Balanced D3D12*, *Cinematic*, and *RTX Ultra*), with full manual control over every option plus an optional real-time **Wildfire RTX Debug OSD** (D3D12, DLSS, DXR, and VRAM telemetry).
+- **One-Click Graphics Presets:** Curated profiles under **Preferences → Graphics → Enhanced Graphics** (*Stock Parity*, *Club / High FPS*, *Balanced D3D12*, *Cinematic*, and *RTX Ultra*), with a clean user-friendly layout, a collapsible Advanced tuning panel, and an optional real-time **Performance Overlay (OSD)** (D3D12, DLSS, DXR, and VRAM telemetry).
 - **Vendor-Agnostic Upscaling & AA:** Native D3D12 **TAA** and **TAAU** (50–100% internal render scale with Halton jitter and YCoCg variance clamping) for all DirectX 12 GPUs (NVIDIA, AMD, and Intel), plus **Variable Rate Shading (VRS Tier 2)** for extra headroom in dense scenes.
 - **HDR10 Output (ST.2084 PQ):** Native 10-bit HDR10 display output with Auto (follow Windows HDR) or manual modes, plus configurable Paper White and Peak Nits calibration.
 - **Camera Look & Film Grading:** Zero-overhead color and tone profiles (*SL-Faithful*, *AgX Filmic*, *Cinematic Club / Moody*, *Vivid Daylight*) with optional **Lens Vignette** and **Film Grain**.
@@ -37,7 +37,8 @@ Accessible from **World → Environment → Personal Weather...**:
 - **Three Environment Modes:** Keep standard *Shared Environment (EEP Default)*, enable *Enhanced EEP* (cloud shadows, atmospheric haze, and enhanced ocean waves on top of parcel/region EEP), or switch to *Personal Weather*.
 - **12 Presets & Climate Profiles:** *Clear*, *Partly Cloudy*, *Overcast*, *Morning Fog*, *Drizzle*, *Rain*, *Storm*, *Thunderstorm*, *Sleet*, *Light Snow*, *Heavy Snow*, and *Blizzard*, plus *Nordic Coast*, *Temperate*, and *Alpine Winter* climate profiles.
 - **Volumetric 3D Clouds & Height Fog:** Quarter-res volumetric 3D clouds synced with ground cloud shadows, volumetric sunbeams, and water reflections, paired with customizable height fog (including quick water-level and skybox camera-altitude presets).
-- **GPU Rain, Snow, Roof Shelter & Surface Effects:** GPU-accelerated rain and a procedural LGPL 256×256 mipmapped snowflake atlas with rotation and bokeh, a **Roof Shelter Map** that blocks rain and snow indoors, dynamic **PBR Surface Wetness** (darkening, puddles, raindrop ripples), and **Snow Cover** with micro-sparkle.
+- **GPU Rain, Snow, Roof Shelter & Surface Effects:** GPU-accelerated rain and a procedural LGPL 256×256 mipmapped snowflake atlas with rotation and bokeh, a smooth PCF **Roof Shelter Map** that blocks rain and snow indoors, dynamic **PBR Surface Wetness** (darkening, puddles, raindrop ripples), **Snow Cover** with micro-sparkle, and optional **Avatar Wetness & Snow Dusting** (own and other avatars outdoors).
+- **3D Lightning, Thunder DSP & Weather Schedules:** 3D animated lightning bolts with Poisson cluster timing, directional sky flash, and 4-layer distance-delayed stereo thunder DSP, plus a local **Personal Weather Schedule Editor** supporting PC 24h Clock, Compressed Local Cycle, or Active EEP Day Cycle clocks with saveable schedules and built-in or Custom Random Pools.
 - **Local Zones & Photo Timeline:** Placeable **Local Fog Banks**, approaching **Coastal Squall Fronts**, and a lockable **Photo Preview Timeline** to scrub deterministically across *Gathering → Precipitation → Drying* for photography.
 - **Hybrid Procedural Weather Audio:** Built-in LGPL weather soundscape (rain, roof patter, wind, snow, and distance-delayed stereo thunder with indoor occlusion; supports custom local `.ogg`/`.wav` drop-ins).
 - **Enhanced Region Water & Optics:** **3D Gerstner Ocean Waves** and geometric wave displacement with terrain damping, depth-driven **Shoreline & Breaker Foam** against terrain/docks/boats, **PBR Dielectric Water Surface** (Schlick Fresnel IOR 1.333), and **Underwater & Shoreline Caustics**.
@@ -46,21 +47,28 @@ Accessible from **World → Environment → Personal Weather...**:
 - **Crowd & Avatar Optimization:** Animated Proxy system and Split Crowd Regulator with 13-view hemisphere impostors and automatic near-avatar protection for smoother frame rates in busy clubs and events, while preserving full-rate Animesh animation.
 - **VRAM & Streaming Efficiency:** Demand-driven bidirectional texture mip streaming, GPU BCn compression (BC1 opaque / BC7 ORM), unified VRAM margin management, and chunked static geometry compaction.
 - **Region & Mainloop Stability:** O(1) region teardown, budgeted dead-object cleanup, mainloop/coroutine stall guards, and self-avatar animation safeguards.
-- **Complete TPV Profile Isolation:** Dedicated `Wildfire` branding, channel, login artwork, mutexes, LSL Bridge (`#Wildfire`), and isolated user/cache directories (`%APPDATA%\Wildfire_x64`, `%LOCALAPPDATA%\Wildfire_x64`)—Firestorm and official Second Life Viewer installations are never modified.
+- **Complete TPV Profile Isolation:** Dedicated `Wildfire` branding, channel (`Wildfire Beta`), login artwork, mutexes, LSL Bridge (`#Wildfire`), and isolated user/cache directories (`%APPDATA%\Wildfire_x64`, `%LOCALAPPDATA%\Wildfire_x64`)—Firestorm and official Second Life Viewer installations are never modified.
 
 ## Download & Installation (Beta)
 
-Pre-built Windows x64 beta packages are published under **GitHub Releases** (marked as *Pre-release*).
+Pre-built Windows x64 beta packages are published under **GitHub Releases** (marked as *Pre-release*), available as either a standard **Windows Installer** or a **Portable ZIP**:
 
-1. Download the latest `Wildfire-*-win64.zip` from the Releases page.
+### Option A: Windows Installer (Recommended)
+1. Download `Wildfire-*-win64-Setup.exe` from the Releases page.
+2. Run the installer and follow the setup wizard (installs cleanly into its own `Wildfire` folder with a standard Windows uninstaller under *Apps & Features*; never modifies Firestorm or official Second Life Viewer).
+   *(Because beta builds are unsigned, Windows SmartScreen may show a warning—click **More info → Run anyway**.)*
+
+### Option B: Portable Archive
+1. Download `Wildfire-*-win64.zip` from the Releases page.
 2. Extract the archive to a folder of your choice (e.g., `C:\Wildfire`).
 3. Run `wildfire-bin.exe` from the extracted folder.
-   *(Requires the standard Microsoft Visual C++ 2015–2022 x64 Redistributable and a DirectX 12 capable GPU on Windows 10/11 64-bit.)*
+
+*(Both options require Windows 10/11 64-bit, a DirectX 12 capable GPU, and the standard Microsoft Visual C++ 2015–2022 x64 Redistributable.)*
 
 ### Uninstallation & Profile Isolation
-Because beta builds are distributed as a portable archive without writing to the Windows Registry or Program Files:
-- Delete the extracted Wildfire folder to remove the application binaries.
-- To remove all user settings, logs, and caches as well, delete Wildfire's isolated folders under `%APPDATA%\Wildfire_x64` / `%LOCALAPPDATA%\Wildfire_x64` (or `WildfireOS_x64` for OpenSim builds).
+- **Installer version:** Uninstall via Windows *Settings → Apps → Installed apps* (Wildfire), or run `uninst.exe` inside the installation directory.
+- **Portable version:** Delete the extracted Wildfire folder.
+- To also remove user settings, logs, and caches, delete Wildfire's isolated folders under `%APPDATA%\Wildfire_x64` / `%LOCALAPPDATA%\Wildfire_x64` (or `WildfireOS_x64` for OpenSim builds).
 
 ## Build from Source (Windows x64)
 
@@ -96,6 +104,7 @@ Additional upstream Firestorm build notes are available in:
 ## Licensing
 
 - **Wildfire / Firestorm / Second Life Viewer source code:** Licensed under the **GNU Lesser General Public License v2.1 (LGPL-2.1)**. See [LICENSE](LICENSE) and [FIRESTORM-SOURCE_LICENSE_HEADER.txt](FIRESTORM-SOURCE_LICENSE_HEADER.txt).
+- **Upstream Viewer UI artwork & skins:** Second Life Viewer UI artwork is licensed under **Creative Commons Attribution-ShareAlike 3.0 (CC BY-SA 3.0)** (see [doc/LICENSE-logos.txt](doc/LICENSE-logos.txt)); bundled community skin, UI artist, and Glyphish icon attributions are retained in **Help → About Wildfire**. Second Life and Firestorm trademarks/logos are replaced with independent Wildfire branding.
 - **Optional NVIDIA DLSS / NGX runtime binaries (in binary releases only):** Subject to the **NVIDIA RTX SDKs License** (`NVIDIA_DLSS_LICENSE.txt` included in binary releases). Not licensed under LGPL; isolated dynamically via `firedodo_ngx_d3d12_shim.dll`.
 - **Optional NVIDIA Streamline runtime binaries (in binary releases only):** Subject to the NVIDIA Streamline **MIT License** (`NVIDIA_STREAMLINE_LICENSE.txt` included in binary releases).
 - **Optional Microsoft DirectX 12 Agility SDK & DirectX Shader Compiler binaries (in binary releases only):** Subject to the Microsoft DirectX / DXC software license terms, LLVM Release License, and MIT License (license files included in binary releases).

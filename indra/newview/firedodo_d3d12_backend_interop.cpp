@@ -640,8 +640,7 @@ bool FiredodoRenderBridge::initD3D12Backend()
             mGpuBudgetScopeActive = true;
         return true;
     }
-    if (mNativeImpostorCache ||
-        (mNativeImpostorCacheClosing && (mD3D12Device || mD3D12Queue)) ||
+    if ((mNativeImpostorCacheClosing && (mD3D12Device || mD3D12Queue)) ||
         mNativeImpostorBackendEpoch >= firedodo_native::invalidCompletion-1)
         return false; // no replacement backend may bypass a retained owner
 
@@ -985,7 +984,6 @@ bool FiredodoRenderBridge::initD3D12Backend()
     mGpuBudgetScopeActive = true;
     mNativeImpostorCacheClosing=false;
     mNativeImpostorBackendShutdownRequested=false;
-    mNativeImpostorCapturePersistent=false;
     mD3D12StatusVendor = firedodo_rtx::adapterVendor(chosenAdapterDesc.VendorId);
     mD3D12StatusName = ll_convert_wide_to_string(chosenAdapterDesc.Description);
     mD3D12StatusDedicatedVramBytes = static_cast<U64>(chosenAdapterDesc.DedicatedVideoMemory);
@@ -1050,35 +1048,6 @@ bool FiredodoRenderBridge::waitGLForInteropFence(U64)
     return false;
 }
 
-bool FiredodoRenderBridge::runD3D12PresentationPreflight()
-{
-    return false;
-}
-
-bool FiredodoRenderBridge::runD3D12PresentationCopyPreflight()
-{
-    return false;
-}
-
-bool FiredodoRenderBridge::runD3D12PresentationFencePreflight()
-{
-    return false;
-}
-
-bool FiredodoRenderBridge::runD3D12DirectInteropCapabilityPreflight()
-{
-    return false;
-}
-
-bool FiredodoRenderBridge::runD3D12DirectInteropSharedTexturePreflight()
-{
-    return false;
-}
-
-bool FiredodoRenderBridge::runD3D12DirectInteropGBufferPreflight(bool)
-{
-    return false;
-}
 void FiredodoRenderBridge::shutdownD3D12Backend()
 {
     // Revoke worker admission before any uncertain-owner early return. The
@@ -1088,66 +1057,13 @@ void FiredodoRenderBridge::shutdownD3D12Backend()
     mNativeCopyTextureClosing=mNativeCopyTextureClosing || mNativeGeometryCache!=nullptr;
     // Invalidate before any uncertain-owner early return can retain a device.
     invalidateGpuBudgetSnapshot();
-    if(!releaseNativeLocalProbeUpdates())return; // retain uncertain local work without waiting
-    if(!releaseNativeDefaultProbeSource())return; // preserve uncertain source work without waiting
-    const bool keepCaptureBackend=mNativeImpostorCapturePersistent && !mNativeImpostorBackendShutdownRequested;
-    if(!keepCaptureBackend)
-    {
-        if(mNativeImpostorContinuous) mNativeImpostorContinuous->reset();
-        mNativeImpostorContinuousFrameActive=false;
-        mNativeImpostorContinuousFrame=0;
-        if(mNativeImpostorGeometryRoute) mNativeImpostorGeometryRoute->reset();
-        mNativeImpostorGeometryFrame=0;
-        cancelNativeImpostorWorldPreparation("world-warm-backend-closing");
-        resetNativeWorldObjectRegistry();
-        mNativeImpostorCacheClosing=true;
-        if(auto* cache=static_cast<firedodo_native::NativeImpostorCache*>(mNativeImpostorCache))
-        {
-            const HRESULT closed=cache->close();
-            if(closed!=S_OK) return; // nonblocking; preserve uncertain producers and backend
-            delete cache; mNativeImpostorCache=nullptr;
-        }
-    }
-    if(auto* job=static_cast<NativeWaterNormalFrameJob*>(mNativeWaterNormalFrameJob)) {
-        job->worker.cancel();
-        pollNativeWaterNormalFrameDiagnostic();
-        if(mNativeWaterNormalFrameJob)return; // keep backend alive; never wait in a frame
-    }
+    resetNativeWorldObjectRegistry();
+    mNativeImpostorCacheClosing=true;
 #if defined(FIREDODO_NATIVE_DLSS_DYNAMIC_DISPATCH)
     // Native NGX owns strong device/queue references and possibly in-flight
     // history. Never tear down the shared backend before its bounded close.
     if (!shutdownNativeNGXSession()) return;
 #endif
-    if (!releaseNativeCloudDiagnostic(5000)) return; // keep uncertain cloud resources and device alive
-    if (!releaseNativeSkyHazeDiagnostic(5000)) return; // keep uncertain haze resources and device alive
-    if (!releaseNativeSkyStarDiagnostic(5000)) return; // keep uncertain star resources and device alive
-    if (!releaseNativeSkyBodyDiagnostic(5000)) return; // keep uncertain body resources and device alive
-    if (!releaseNativeTerrainDiagnostic(5000)) return; // keep uncertain terrain resources and device alive
-    delete static_cast<NativeSsrHistoryOwner*>(mNativeSsrHistory); mNativeSsrHistory=nullptr;
-    delete static_cast<NativeAmbientOcclusionCaptureOwner*>(mNativeAmbientOcclusionCapture);
-    mNativeAmbientOcclusionCapture=nullptr;
-    if (!releaseNativeTreeDiagnostic(5000)) return; // keep uncertain tree resources and device alive
-    if (!releaseNativeGrassDiagnostic(5000)) return; // keep uncertain grass resources and device alive
-    if (!releaseNativeWaterDiagnostic(5000)) return; // keep uncertain water resources and device alive
-    if(auto* combined=static_cast<NativeTerrainTreeSceneDiagnosticOwner*>(
-        mNativeTerrainTreeSceneDiagnostic))
-    {
-        if(combined->uncertain) return;
-        if(combined->submitted && FAILED(combined->commands.wait(5000))) return;
-        if(combined->submitted && FAILED(combined->scene.retire(combined->fenceIdentity,
-            combined->commands.submitted()))) return;
-        delete combined;
-        mNativeTerrainTreeSceneDiagnostic=nullptr;
-    }
-    mNativeTerrainTreeSceneArmed=false;
-    mNativeTerrainTreeSceneFrame=0;
-    delete static_cast<firedodo_native::SpecialSceneFrameOwner*>(mNativeTerrainSkyScene);
-    mNativeTerrainSkyScene=nullptr;
-    mNativeTerrainSkyPresentationArmed=false;
-    mNativeTerrainSkyPresentationIncludesTree=false;
-    mNativeTerrainSkyPresentationIncludesGrass=false;
-    mNativeTerrainSkyPresentationIncludesWater=false;
-    mNativeTerrainSkyRelightingComplete=false;
     if (!releaseNativeContinuousWorldBridge()) return; // Keep in-flight continuous world slots and COPY cache alive.
     if (!releaseLiveGBuffer()) return; // Keep in-flight resources and their device alive on timeout.
     // Latch proof only after ALL preceding owners retired. Closing blocks new
@@ -1177,9 +1093,6 @@ void FiredodoRenderBridge::shutdownD3D12Backend()
     shutdownMeshShaders();
     shutdownVRS();
     shutdownDXR();
-    // A debug-session cache retains the initialized backend infrastructure,
-    // after normal feature-owner cleanup. No cache GPU work runs without an arm.
-    if(keepCaptureBackend) return;
 
     unregisterGpuBudgetChangeNotification();
     shutdownNGX();
@@ -1301,21 +1214,6 @@ void FiredodoRenderBridge::shutdownD3D12Backend()
     mDXRSupported = false;
     mRaytracingTier = 0;
     mD3D12Initialized = false;
-}
-
-bool FiredodoRenderBridge::runPrivateNGXFeature18Preflight()
-{
-    return false;
-}
-
-bool FiredodoRenderBridge::runPrivateNGXFeature18CreatePreflight()
-{
-    return false;
-}
-
-bool FiredodoRenderBridge::runPrivateNGXFeature18EvaluatePreflight()
-{
-    return false;
 }
 
 bool FiredodoRenderBridge::releaseSharedResources()
@@ -1810,12 +1708,6 @@ bool FiredodoRenderBridge::shutdownNativeNGXSession()
         return false;
     }
     mNativeNGXDiagnosticCommands.reset();
-    delete static_cast<NativeNGXBurstDiagnosticOwner*>(mNativeNGXBurstDiagnostic);
-    mNativeNGXBurstDiagnostic=nullptr;
-    delete static_cast<NativeNGXSkyDiagnosticOwner*>(mNativeNGXSkyDiagnostic);
-    mNativeNGXSkyDiagnostic=nullptr;
-    delete static_cast<NativeSkyDxgiPresentationOwner*>(mNativeNGXSkyPresentation);
-    mNativeNGXSkyPresentation=nullptr;
     const auto released=mNGXOwnership.release(mNativeNGXLease,true,true);
     if(released!=firedodo_native::NgxOwnershipResult::Granted)
     {

@@ -39,8 +39,6 @@
 #include "firedodo_gl_sky_texture_capture.h"
 #include "firedodo_native_terrain_lighting.h"
 #include "firedodo_native_probe_pbr_capture.h"
-#include "firedodo_render_bridge.h"
-#include "firedodo_opaque_glow_capture.h"
 
 #include <array>
 #include <cstdint>
@@ -66,7 +64,6 @@ struct NativePbrOwnedDraw
 void renderCapturedPbr(LLRenderPass& pool,U32 type,bool sourceCapture=false)
 {
     using namespace firedodo_native;
-    auto& bridge=FiredodoRenderBridge::getInstance();
     const bool alphaMask=type==LLRenderPass::PASS_GLTF_PBR_ALPHA_MASK;
     const auto mode=alphaMask?PbrMeshMode::AlphaMask:PbrMeshMode::Opaque;
     const char* coverage=alphaMask?"PASS_GLTF_PBR_ALPHA_MASK_STATIC_RIGGED":
@@ -414,12 +411,6 @@ void renderCapturedPbr(LLRenderPass& pool,U32 type,bool sourceCapture=false)
     {
         try
         {
-            if(!sourceCapture)
-            {
-                stage="lighting-parameters";
-                if(!bridge.captureNativeLightingParameters(lighting))
-                    check=GrassCheck::InvalidData;
-            }
             stage=check==GrassCheck::Ready?"owned-snapshot":stage;
             std::vector<PbrMeshDrawSource> sources;
             for(auto& draw:owned)
@@ -443,13 +434,6 @@ void renderCapturedPbr(LLRenderPass& pool,U32 type,bool sourceCapture=false)
                     " component="+std::to_string(details.component)+
                     " value="+std::to_string(details.value);
             }
-#if LL_WINDOWS
-            if(!sourceCapture && check==GrassCheck::Ready)
-            {
-                stage="native-render";
-                submitted=bridge.runNativePbrMeshDiagnostic(snapshot,view,&lighting);
-            }
-#endif
         }
         catch(const std::exception& error)
             { diagnostic=error.what(); check=GrassCheck::Limit; }
@@ -506,11 +490,6 @@ void renderCapturedPbr(LLRenderPass& pool,U32 type,bool sourceCapture=false)
         << " parallelTangents=" << frameRecovery.parallelTangents
         << " coverage=" << coverage << " gltfSceneManagerExcluded=1 "
         << diagnostic << LL_ENDL;
-    if(!submitted && bridge.nativeTerrainSkyPresentationIncludesPbrMesh())
-    {
-        const auto reason=std::string(alphaMask?"native-pbr-alpha-mask-":"native-pbr-mesh-")+stage+"-failed";
-        bridge.cancelNativeTerrainSkyPresentation(reason.c_str());
-    }
 }
 #endif
 }
@@ -544,8 +523,6 @@ void LLDrawPoolGLTFPBR::renderDeferred(S32 pass)
 
     gDeferredPBROpaqueProgram.bind();
 #if !LL_WINDOWS
-    const bool mainView=!LLPipeline::sReflectionRender && !LLPipeline::sShadowRender &&
-        !LLPipeline::sRenderingHUDs && !LLPipeline::sImpostorRender && !gCubeSnapshot;
     // The bounded source sink is independently armed for the actual cube eye.
     // It never borrows the main presentation request or its diagnostic owner.
     const bool sourceCapture=gCubeSnapshot && !LLPipeline::sReflectionRender && !LLPipeline::sShadowRender &&
@@ -553,9 +530,6 @@ void LLDrawPoolGLTFPBR::renderDeferred(S32 pass)
         firedodo_native::probePbrViewerCapture().active();
     if(sourceCapture)
         renderCapturedPbr(*this,mRenderType,true);
-    else if(mainView &&
-        FiredodoRenderBridge::getInstance().nativeTerrainSkyPresentationIncludesPbrMesh())
-        renderCapturedPbr(*this,mRenderType);
     else
     {
         pushGLTFBatches(mRenderType);
@@ -606,11 +580,6 @@ void LLDrawPoolGLTFPBR::renderPostDeferred(S32 pass)
     {
         gGL.setColorMask(false, true);
         {
-#if !LL_WINDOWS
-            const bool mainView=!LLPipeline::sReflectionRender && !LLPipeline::sShadowRender &&
-                !LLPipeline::sImpostorRender && !gCubeSnapshot;
-            FiredodoOpaqueGlowCaptureScope nativeGlow(mainView,true);
-#endif
             gPBRGlowProgram.bind();
             pushGLTFBatches(LLRenderPass::PASS_GLTF_GLOW);
 

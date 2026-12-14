@@ -37,27 +37,9 @@ class FiredodoGLPassViewport;
 extern bool firedodoIsStagedDlssRrRuntimeAvailable() noexcept;
 class FiredodoAlphaSamplerCache;
 class LLDrawInfo;
-class LLVOAvatar;
-class LLViewerObject;
 class LLViewerTexture;
-struct FiredodoImpostorSimpleAttachmentRoots;
-namespace firedodo_native { enum class ImpostorSimpleAttachmentMainStatus; enum class ImpostorSimpleAttachmentMainRoute;
-enum class ImpostorSimpleAttachmentMainProgress; struct ImpostorSimpleAttachmentMainRange;
-struct ImpostorSimpleAttachmentMainTicket; struct ImpostorSimpleAttachmentMainStats; }
-class LLGLSLShader;
-namespace firedodo_native { class ImpostorGenerationCapture; struct ImpostorGenerationPostInputs; }
-namespace firedodo_native { struct ImpostorMaterialAlphaLighting; }
-namespace firedodo_native { struct ImpostorBillboardFrame; template<class Frame> class BasicImpostorMainCapture; }
-namespace firedodo_native { class NativeImpostorRegistry; class NativeImpostorContinuousPolicy; class NativeImpostorGeometryRoute; struct ImpostorIdentity; struct ImpostorCacheReuseStamp; struct ImpostorGenerationSource; class NativeImpostorAtlasImage; struct ImpostorMaterialRasterObservation; }
-namespace firedodo_native { class WaterExclusionSnapshot; class WaterHazeSnapshot; struct WaterSceneSampling; }
-namespace firedodo_native { struct ProbeSourceIdentity; struct ReflectionProbeUpdateIdentity;
-    struct ReflectionProbeUpdateConfig; struct ReflectionProbeNativeGeneration;
-    struct NativeProbeSourceRefreshRequest;enum class NativeProbeSourceRefreshCheck; }
 namespace firedodo_bridge { struct LiveAssetPreflight; }
-namespace firedodo_native { class AlphaBlendSnapshot; class LegacyAlphaSnapshot; struct LegacyAlphaLights;
-    class PbrAlphaSnapshot; class GlowSnapshot; class FullbrightShinySnapshot; class PostBumpSnapshot; class FullbrightSnapshot; struct AlphaBlendAtmosphereParameters; struct AlphaSceneRun; }
-namespace firedodo_native { struct WaterColorReference; struct WaterColorErrorPixel; struct WaterProductionTermObservation; struct WaterLiteralDepthObservation; struct WaterRefractionObservation; struct WaterRefractionProjectionObservation; struct WaterSharedDepthObservation; }
-namespace firedodo_native { struct SkyTextureSnapshot; struct GrassVertex; struct ViewerWorldDrawIdentityDescriptor; struct WorldObjectRegistryMutationReceipt; struct WorldObjectRegistryTelemetry; struct NativeContinuousWorldBridgeTelemetry; struct NativeF4aHandoffTelemetry; struct NativeF4aExecutionRequest; struct NativeF4aTickReceipt; struct NativeF4bInWorldMediaFrame; struct NativeF4bHandoffAndSourceTelemetry; struct NativeF4bExecutionRequest; struct NativeF4bTickReceipt; struct NativeWebMediaFramePacket; struct NativeF4cSessionTelemetry; struct NativeF4cExecutionRequest; struct NativeF4cTickReceipt; enum class NativeF8BackendModePreference : unsigned; enum class NativeF8ResolvedBackend : unsigned; struct NativeF8WindowsReleaseTelemetry; struct NativeF8ExecutionRequest; struct NativeF8TickReceipt; class Session; struct FrameCommands; class SpecialSceneInput; struct CloudFrameSnapshot; struct SkyHazeFrameSnapshot; struct SkyStarFrameSnapshot; struct SkyBodyFrameSnapshot; class TerrainSnapshot; struct TerrainFrameView; struct TerrainParityReference; struct TerrainLightingParameters; struct TerrainPointLightSnapshot; struct TerrainSpotLightSnapshot; class TreeSnapshot; struct TreeFrameView; class GrassSnapshot; class AvatarSnapshot; struct AvatarFrameView; class PbrMeshSnapshot; class LegacyMaterialSnapshot; struct GrassFrameView; class WaterSnapshot; class WaterSceneInputSnapshot; class WaterLightingSnapshot; class WaterProbeSnapshot; class WaterProbeArraySnapshot; class WaterProbeVolumeSnapshot; class WaterIrradianceArraySnapshot; class WaterShadowSnapshot; struct WaterFrameView; }
+namespace firedodo_native { struct SkyTextureSnapshot; struct GrassVertex; struct ViewerWorldDrawIdentityDescriptor; struct WorldObjectRegistryMutationReceipt; struct WorldObjectRegistryTelemetry; struct NativeContinuousWorldBridgeTelemetry; struct NativeF4aHandoffTelemetry; struct NativeF4aExecutionRequest; struct NativeF4aTickReceipt; struct NativeF4bInWorldMediaFrame; struct NativeF4bHandoffAndSourceTelemetry; struct NativeF4bExecutionRequest; struct NativeF4bTickReceipt; struct NativeWebMediaFramePacket; struct NativeF4cSessionTelemetry; struct NativeF4cExecutionRequest; struct NativeF4cTickReceipt; enum class NativeF8BackendModePreference : unsigned; enum class NativeF8ResolvedBackend : unsigned; struct NativeF8WindowsReleaseTelemetry; struct NativeF8ExecutionRequest; struct NativeF8TickReceipt; class Session; struct FrameCommands; class GrassSnapshot; struct GrassFrameView; struct TerrainLightingParameters; }
 
 /**
  * 3D Guidance Buffer Pack:
@@ -292,369 +274,9 @@ public:
     // Automated Self-Test Diagnostic Suite (Layer 3)
     bool runAllPreflights();
 
-    // Direct3D 12 and NGX DLSS Neural Rendering (Feature 18)
+    // Direct3D 12 Backend Lifecycle
     bool initD3D12();
     void shutdownD3D12();
-    // Actual default-probe draw collection and asynchronous native publication.
-    void beginNativeDefaultProbeSource(U64 probe,U32 face,bool bounce,U32 resolution,
-        F32 resetFade,F32 baseDefaultAmbiance);
-    void captureNativeDefaultProbeSourceCamera();
-    void finishNativeDefaultProbeSourceFace(bool rendered=false);
-    void pollNativeDefaultProbeSource();
-    // CPU-only bounded contribution from an actual local probe face. The
-    // session update bank owns up to eight round-robin native coordinators.
-    void beginNativeLocalProbeSource();
-    void beginNativeSameLevelDefaultProbeSource();
-    void captureNativeSameLevelDefaultProbeSourceCamera();
-    void finishNativeSameLevelDefaultProbeSourceFace(bool rendered);
-    void captureNativeLocalProbeSourceCamera();
-    void finishNativeLocalProbeSource();
-    void pollNativeLocalProbeUpdates();
-    // A request prefers the next whole stock source cycle only. Its phase/face
-    // are diagnostic; the manager retains the actual GL cursor and ordering.
-    firedodo_native::NativeProbeSourceRefreshRequest nativeLocalProbeRefreshRequest();
-    void observeNativeLocalProbeRefresh(const firedodo_native::NativeProbeSourceRefreshRequest& request,
-        firedodo_native::NativeProbeSourceRefreshCheck check,bool preferred);
-    // Admission accepts only an independently completed native publication
-    // with current manager/source and backend ownership. No GL image fallback.
-    bool publishNativeLocalProbeDependency(const firedodo_native::ProbeSourceIdentity& source,
-        const firedodo_native::ReflectionProbeUpdateIdentity& producer,
-        const firedodo_native::ReflectionProbeUpdateConfig& config,
-        const firedodo_native::ReflectionProbeNativeGeneration& publication,std::string* diagnostic=nullptr);
-    // Opens the isolated native NGX session without creating or evaluating a
-    // DLSS feature. The session intentionally remains owned until normal
-    // bridge shutdown so the viewer log can certify the bounded close path.
-    bool runNativeNGXSessionDiagnostic();
-    // Creates and evaluates one public SuperSampling feature on private D3D12
-    // resources. No OpenGL resource, viewer target or presentation is touched.
-    bool runNativeNGXEvaluationDiagnostic();
-    // Records three private frames against one public SuperSampling history.
-    // This remains offscreen and never imports or presents a viewer resource.
-    bool runNativeNGXBurstDiagnostic();
-    // Coordinates one same-frame captured WindLight sky with the native
-    // lit-terrain diagnostic.  The isolated presentation remains separate
-    // from Firestorm's HWND and OpenGL ownership.
-    bool armNativeTerrainSkyPresentation(bool includeTree = false,
-                                         bool includeGrass = false,
-                                         bool includeWater = false);
-    bool nativeTerrainSkyPresentationPending() const;
-    bool isD3D12NativePoolCollectionNeeded() const;
-    bool nativeTerrainSkyPresentationIncludesTree() const;
-    bool nativeTerrainSkyPresentationIncludesGrass() const;
-    bool nativeTerrainSkyPresentationIncludesWater() const;
-    bool nativeTerrainSkyPresentationMatches(U64 frame,U32 width,U32 height) const;
-    void cancelNativeTerrainSkyPresentation(const char* reason,bool notify=true);
-    bool runNativeCloudDiagnostic(const firedodo_native::CloudFrameSnapshot& frame,
-                                  bool asynchronous = false,
-                                  bool deferred = false,
-                                  bool paired = false,
-                                  bool fullSky = false,
-                                  bool nativeDlss = false,
-                                  bool nativeDlssBurst = false,
-                                  bool nativeDlssPresent = false,
-                                  bool nativeDlssSequence = false);
-    void pollNativeCloudDiagnostic();
-    bool runNativeSkyHazeDiagnostic(const firedodo_native::SkyHazeFrameSnapshot& frame,
-                                    bool paired = false);
-    bool runNativeSkyStarDiagnostic(const firedodo_native::SkyStarFrameSnapshot& frame,
-                                    bool deferred = false,
-                                    bool paired = false);
-    bool runNativeSkyBodyDiagnostic(const firedodo_native::SkyBodyFrameSnapshot& frame,
-                                    bool paired = false);
-    bool captureNativeTerrainParityBaseline(firedodo_native::TerrainParityReference& reference,
-                                            std::uint32_t width,
-                                            std::uint32_t height);
-    bool runNativeTerrainDiagnostic(const firedodo_native::TerrainSnapshot& snapshot,
-                                    const firedodo_native::TerrainFrameView& view,
-                                    const firedodo_native::TerrainParityReference* reference = nullptr,
-                                    bool transferToScene = false,
-                                    const firedodo_native::TerrainLightingParameters* lighting = nullptr,
-                                    bool deferSunShadow = false,
-                                    bool deferAmbientOcclusion = false,
-                                    bool deferPointLights = false,
-                                    bool deferSpotLights = false,
-                                    bool deferComposition = false,
-                                    bool deferResolve = false,
-                                    bool deferDlss = false,
-                                    bool deferDlssSdr = false,
-                                    bool deferDlssPresent = false,
-                                    bool deferSkyTerrainPresent = false);
-    bool runNativeTreeDiagnostic(const firedodo_native::TreeSnapshot& snapshot,
-                                 const firedodo_native::TreeFrameView& view,
-                                 const firedodo_native::TerrainLightingParameters* lighting = nullptr,
-                                 const firedodo_native::TerrainParityReference* reference = nullptr,
-                                 bool composeScene = false);
-    bool runNativeGrassDiagnostic(const firedodo_native::GrassSnapshot& snapshot,
-                                  const firedodo_native::GrassFrameView& view,
-                                  const firedodo_native::TerrainLightingParameters* lighting = nullptr,
-                                  bool opaqueSimple = false,bool alphaMask = false,bool diagnosticPacket = false);
-    bool runNativeSimpleDiagnostic(const firedodo_native::GrassSnapshot& snapshot,
-                                   const firedodo_native::GrassFrameView& view,
-                                   const firedodo_native::TerrainLightingParameters* lighting = nullptr,bool diagnosticPacket = false)
-        { return runNativeGrassDiagnostic(snapshot,view,lighting,true,false,diagnosticPacket); }
-    bool runNativeAlphaMaskDiagnostic(const firedodo_native::GrassSnapshot& snapshot,
-                                     const firedodo_native::GrassFrameView& view,
-                                     const firedodo_native::TerrainLightingParameters* lighting = nullptr)
-        { return runNativeGrassDiagnostic(snapshot,view,lighting,false,true); }
-    // Lifecycle observations never initialize a GPU backend. The dedicated
-    // generation collector will submit only complete native source packets.
-    bool armNativeImpostorCapture(U64 frame,bool requested);
-    // Continuous source scheduling shares the ordinary registry/cache and never
-    // changes natural impostor classification or imports an OpenGL atlas.
-    bool prepareNativeImpostorUpdates(U64 frame,bool enabled,bool diagnosticRequested) noexcept;
-    // A complete ordinary scene may use existing native geometry when a
-    // rank-limited avatar has no usable cache. Scoped before cull through main.
-    bool beginNativeImpostorGeometryFrame(U64 frame) noexcept;
-    void endNativeImpostorGeometryFrame() noexcept;
-    bool nativeImpostorGeometryOverride(const LLUUID& id,const void* lifetime) const noexcept;
-    bool holdNativeImpostorGeometryCachedGeneration(const LLUUID& id,const void* lifetime) const noexcept;
-    void observeNativeImpostorGeometryOwnedDraw(const LLUUID& id,const void* lifetime,unsigned family) noexcept;
-    bool nativeImpostorContinuousNeedsSource() const noexcept;
-    bool nativeImpostorContinuousWantsUpdate(const LLUUID& id,const void* lifetime) const noexcept;
-    bool beginNativeImpostorSourceCapture(const LLUUID& id,const void* lifetime) noexcept;
-    void finishNativeImpostorContinuousSource(const LLUUID& id,const void* lifetime,bool submitted) noexcept;
-    bool nativeImpostorContinuousSourceActive(const LLUUID& id,const void* lifetime) const noexcept;
-    void endNativeImpostorUpdates() noexcept;
-    firedodo_native::ImpostorGenerationCapture* nativeImpostorCaptureContext();
-    void disarmNativeImpostorCapture();
-    bool nativeImpostorSourceShadowReady(U64 frame) const noexcept;
-    bool captureNativeImpostorPostInputs(U64 frame,LLGLSLShader& actualShader,
-        firedodo_native::ImpostorGenerationPostInputs& output,U32 invocation);
-    bool captureNativeImpostorMaterialAlphaInputs(U64 frame,LLGLSLShader& actualShader,bool pbr,
-        firedodo_native::ImpostorMaterialAlphaLighting& output,std::string& diagnostic,
-        const std::function<bool(std::uint64_t,std::uint64_t)>& reserve,
-        const firedodo_native::ImpostorMaterialAlphaLighting* reusable=nullptr);
-    void noteNativeImpostorGeneration(const LLUUID& id,const void* lifetime);
-    void forgetNativeImpostor(const LLUUID& id,const void* lifetime);
-    void resetNativeImpostors();
-    bool nativeImpostorTicket(const LLUUID& id,const void* lifetime,
-        firedodo_native::ImpostorIdentity& identity,
-        firedodo_native::ImpostorCacheReuseStamp& stamp) const;
-    bool submitNativeImpostor(const LLUUID& id,const void* lifetime,
-        const firedodo_native::ImpostorGenerationSource& source,
-        const firedodo_native::ImpostorCacheReuseStamp& stamp);
-    bool acquireNativeImpostor(const LLUUID& id,const void* lifetime,
-        firedodo_native::NativeImpostorAtlasImage& image);
-    firedodo_native::BasicImpostorMainCapture<firedodo_native::ImpostorBillboardFrame>* nativeImpostorMainCaptureContext() noexcept;
-    void finishNativeImpostorMainCapture() noexcept;
-    bool beginNativeImpostorWorldDepthSceneRequest() noexcept;
-    bool nativeImpostorWorldDepthSceneWantsTarget() const noexcept;
-    bool nativeImpostorWorldPlanarPrimSceneWantsTarget(const LLUUID& id,const void* lifetime) const noexcept;
-    bool nativeImpostorWorldSceneDepthOverride(const LLUUID& id,const void* lifetime) const noexcept;
-    bool requestNativeImpostorWorldPreparation(const LLUUID& id,const void* lifetime) noexcept;
-    void pollNativeImpostorWorldPreparation() noexcept;
-    bool nativeImpostorWorldPreparationNeedsSource() const noexcept;
-    bool nativeImpostorWorldObservationSourceActive(const LLUUID& id,const void* lifetime) const noexcept;
-    bool nativeImpostorWorldMixedSourceAllowed(const LLUUID& id,const void* lifetime) const noexcept;
-    bool nativeImpostorWorldIndexedSourceAllowed(const LLUUID& id,const void* lifetime) const noexcept;
-    bool nativeImpostorWorldPerFacePrimSourceAllowed(const LLUUID& id,const void* lifetime) const noexcept;
-    bool nativeImpostorWorldMaskPerFacePrimSourceAllowed(const LLUUID& id,const void* lifetime) const noexcept;
-    void captureNativeImpostorWorldPreparationSource() noexcept;
-    bool holdNativeImpostorWorldPreparationGeneration(const LLUUID& id,const void* lifetime) const noexcept;
-    void cancelNativeImpostorWorldPreparation(const char* reason,bool notify=false) noexcept;
-    // Optional same-frame diagnostics only; never filter or authorize rendering.
-    void observeNativeImpostorWorldExclusionCollector(unsigned domain,bool begin,bool complete=true) noexcept;
-    void observeNativeImpostorWorldAvatarRoute(const LLUUID& id,const void* lifetime,unsigned family,bool natural) noexcept;
-    void observeNativeImpostorWorldAvatarCandidate(const LLUUID& id,const void* lifetime,unsigned family) noexcept;
-    void observeNativeImpostorWorldAttachmentCull(const LLUUID& id,const void* lifetime,
-        const LLViewerObject* root,const void* bridge,bool naturalSuppressed) noexcept;
-    void beginNativeImpostorWorldSimpleAudit(bool alphaMask=false) noexcept;
-    void observeNativeImpostorWorldSimpleCandidate(const LLDrawInfo& draw,bool rigged,bool alphaMask=false) noexcept;
-    void finishNativeImpostorWorldSimpleAudit(bool complete,bool alphaMask=false) noexcept;
-    // Freeze the admitted new mask family's actual source order and face
-    // cutoff ownership before its native packet is submitted. No GL pixels.
-    void observeNativeImpostorWorldAttachmentSourceDraw(const LLUUID& id,const void* lifetime,
-        const LLDrawInfo& draw,bool alphaMask,float minimumAlpha) noexcept;
-    void observeNativeImpostorWorldAttachmentMaterialSourceDraw(const LLUUID& id,const void* lifetime,
-        const LLDrawInfo& draw,bool alphaMask,std::size_t sourceOrdinal,U64 materialId,U32 image,U32 sampler) noexcept;
-    bool runNativeImpostorDiagnostic(const firedodo_native::ImpostorBillboardFrame& frame,
-        const firedodo_native::TerrainLightingParameters* lighting);
-    bool beginNativeImpostorSelfSceneRequest(const LLUUID& id,const void* lifetime,bool preserveDepth=false) noexcept;
-    bool nativeImpostorSelfSceneWantsSource() noexcept;
-    bool nativeImpostorSelfSceneSourceActive(const LLUUID& id,const void* lifetime) const noexcept;
-    bool nativeImpostorSelfPerFacePrimSourceAllowed(const LLUUID& id,const void* lifetime) const noexcept;
-    bool nativeImpostorSelfMixedSourceAllowed(const LLUUID& id,const void* lifetime) const noexcept;
-    void observeNativeImpostorSelfAttachmentSourceDraw(const LLUUID& id,const void* lifetime,
-        const LLDrawInfo& draw,bool alphaMask,float minimumAlpha) noexcept;
-    void observeNativeImpostorSelfAttachmentMaterialSourceDraw(const LLUUID& id,const void* lifetime,
-        const LLDrawInfo& draw,bool alphaMask,std::size_t sourceOrdinal,U64 materialId,U32 image) noexcept;
-    bool nativeImpostorSelfSceneSourceAttachments(const LLUUID& id,const void* lifetime,
-        FiredodoImpostorSimpleAttachmentRoots& roots) const noexcept;
-    // Explicit-self or pinned world-depth diagnostics; GL pixels never enter a
-    // native source packet, cache, renderer or presentation input.
-    void observeNativeImpostorSourceGL(const LLUUID& id,const void* lifetime,
-        const firedodo_native::ImpostorIdentity& identity,const firedodo_native::ImpostorGenerationSource& source,
-        const std::vector<std::array<float,16>>& vertexProjectionGL,
-        const std::vector<firedodo_native::ImpostorMaterialRasterObservation>& materialObservations,U32 width,U32 height,
-        const std::array<U32,3>& colors,U32 depth) noexcept;
-    void completeNativeImpostorSelfSceneSource(const LLUUID& id,const void* lifetime) noexcept;
-    bool nativeImpostorSelfSceneOverride(const LLUUID& id,const void* lifetime) noexcept;
-    bool nativeImpostorSelfSceneDepthOverride(const LLUUID& id,const void* lifetime) noexcept;
-    bool nativeImpostorSelfIndexedMaterialMatches(const LLUUID& id,const void* lifetime,
-        const std::array<U32,2>& images,const std::array<U32,2>& samplers) const noexcept;
-    bool nativeImpostorSelfAttachmentMaterialMatches(const LLUUID& id,const void* lifetime,
-        const LLDrawInfo& draw,bool alphaMask,U32 image,U32 sampler) const noexcept;
-    firedodo_native::ImpostorSimpleAttachmentMainStatus nativeImpostorSelfSimpleAttachmentMainTarget(
-        LLVOAvatar*& avatar,FiredodoImpostorSimpleAttachmentRoots& roots,firedodo_native::ImpostorSimpleAttachmentMainTicket& ticket,
-        std::size_t& sourceDraws,bool* allowExplicitSelfPerFacePrims=nullptr) noexcept;
-    void completeNativeImpostorSelfSimpleAttachmentMain(const firedodo_native::ImpostorSimpleAttachmentMainTicket& ticket,
-        const firedodo_native::ImpostorSimpleAttachmentMainStats& stats,const char* reason) noexcept;
-    bool beginNativeImpostorSelfMixedAttachmentMain(const firedodo_native::ImpostorSimpleAttachmentMainTicket& ticket,
-        const firedodo_native::ImpostorSimpleAttachmentMainRange* ranges,std::size_t count,bool alphaMask) noexcept;
-    firedodo_native::ImpostorSimpleAttachmentMainRoute observeNativeImpostorSelfMixedAttachmentMain(
-        const firedodo_native::ImpostorSimpleAttachmentMainTicket& ticket,const firedodo_native::ImpostorSimpleAttachmentMainRange& range) noexcept;
-    firedodo_native::ImpostorSimpleAttachmentMainProgress finishNativeImpostorSelfMixedAttachmentMain(
-        const firedodo_native::ImpostorSimpleAttachmentMainTicket& ticket,bool alphaMask,bool localProofComplete,
-        firedodo_native::ImpostorSimpleAttachmentMainStats& stats) noexcept;
-    void pollNativeImpostorSelfSceneRequest() noexcept;
-    void tickNativeRegressionSuite(bool requested) noexcept;
-    void cancelNativeRegressionSuite(const char* reason) noexcept;
-    void cancelNativeImpostorSelfSceneRequest(const char* reason) noexcept;
-    bool nativeTerrainSkyPresentationIncludesAvatar() const;
-    bool runNativeAvatarDiagnostic(const firedodo_native::AvatarSnapshot& snapshot,
-        const firedodo_native::AvatarFrameView& view,
-        const firedodo_native::TerrainLightingParameters* lightingParameters);
-    bool nativeTerrainSkyPresentationIncludesSimple() const;
-    bool nativeTerrainSkyPresentationIncludesAlphaMask() const;
-    bool nativeTerrainSkyPresentationIncludesAlphaBlend() const;
-    bool nativeTerrainSkyPresentationIncludesFullbrightShiny() const;
-    bool stageNativeFullbrightShinyDiagnostic(const firedodo_native::FullbrightShinySnapshot& snapshot,
-        const firedodo_native::GrassFrameView& view);
-    bool nativeTerrainSkyPresentationIncludesPostBump() const;
-    bool stageNativePostBumpDiagnostic(const firedodo_native::PostBumpSnapshot& snapshot,
-        const firedodo_native::GrassFrameView& view);
-    bool nativeTerrainSkyPresentationIncludesFullbright() const;
-    bool stageNativeFullbrightDiagnostic(const firedodo_native::FullbrightSnapshot& snapshot,
-        const firedodo_native::GrassFrameView& view,bool alphaMask);
-    bool nativeTerrainSkyPresentationIncludesAvatarAlpha() const;
-    bool stageNativeAvatarAlphaDiagnostic(const firedodo_native::AlphaBlendSnapshot& snapshot,
-        const firedodo_native::GrassFrameView& view,
-        const firedodo_native::TerrainLightingParameters* lighting,
-        const firedodo_native::AlphaBlendAtmosphereParameters* atmosphere,
-        std::size_t hairDraws,std::size_t lashDraws,std::size_t skirtDraws);
-    bool nativeTerrainSkyPresentationIncludesOpaqueGlow() const;
-    bool runNativeOpaqueGlowSceneDiagnostic(const firedodo_native::GlowSnapshot& snapshot,
-        const firedodo_native::GrassFrameView& view,bool pbrPool);
-    bool runNativeAlphaBlendDiagnostic(const firedodo_native::AlphaBlendSnapshot& snapshot,
-        const firedodo_native::GrassFrameView& view,
-        const firedodo_native::TerrainLightingParameters* lighting,bool preWater,
-        const firedodo_native::AlphaBlendAtmosphereParameters* atmosphere = nullptr);
-    bool runNativeAlphaSceneDiagnostic(const firedodo_native::AlphaBlendSnapshot& simple,
-        const firedodo_native::GrassFrameView& simpleView,
-        const firedodo_native::LegacyAlphaSnapshot& legacy,
-        const firedodo_native::GrassFrameView& legacyView,
-        const std::vector<firedodo_native::AlphaSceneRun>& runs,
-        const firedodo_native::TerrainLightingParameters* lighting,bool preWater,
-        const firedodo_native::AlphaBlendAtmosphereParameters* atmosphere,
-        const firedodo_native::LegacyAlphaLights* localLights,
-        const firedodo_native::PbrAlphaSnapshot* pbr = nullptr,
-        const firedodo_native::GrassFrameView* pbrView = nullptr,
-        const firedodo_native::GlowSnapshot* glow = nullptr,
-        const firedodo_native::GrassFrameView* glowView = nullptr);
-    bool stageNativeTerrainSkyWater(void* waterResource);
-    bool stageNativeTerrainSkyWaterExclusion(const firedodo_native::WaterExclusionSnapshot& snapshot);
-    bool stageNativeTerrainSkyWaterHaze(const firedodo_native::WaterHazeSnapshot& snapshot);
-    bool nativeTerrainSkyPresentationIncludesPbrMesh() const;
-    bool nativeTerrainSkyPresentationIncludesBump() const;
-    bool runNativeBumpDiagnostic(const firedodo_native::LegacyMaterialSnapshot& snapshot,
-        const firedodo_native::GrassFrameView& view,
-        const firedodo_native::TerrainLightingParameters* lightingParameters);
-    bool nativeTerrainSkyPresentationIncludesLegacyMaterial() const;
-    bool runNativeLegacyMaterialDiagnostic(const firedodo_native::LegacyMaterialSnapshot& snapshot,
-                                   const firedodo_native::GrassFrameView& view,
-                                   const firedodo_native::TerrainLightingParameters* lighting = nullptr);
-    bool runNativePbrMeshDiagnostic(const firedodo_native::PbrMeshSnapshot& snapshot,
-                                   const firedodo_native::GrassFrameView& view,
-                                   const firedodo_native::TerrainLightingParameters* lighting = nullptr);
-    bool captureNativeWaterColorReference(firedodo_native::WaterColorReference& reference);
-    bool nativeWaterNormalFrameBusy() const {return mNativeWaterNormalFrameJob!=nullptr;}
-    bool compareNativeWaterColor(const firedodo_native::WaterColorReference& reference,
-        const std::function<bool(const firedodo_native::WaterColorErrorPixel&,int,
-            firedodo_native::WaterProductionTermObservation&)>& productionTerms = {},
-        const std::function<bool(const firedodo_native::WaterColorErrorPixel&,
-            firedodo_native::WaterLiteralDepthObservation&)>& literalDepth = {},
-        const std::function<bool(const firedodo_native::WaterColorErrorPixel&,
-            const firedodo_native::WaterNormalControlSource&,const firedodo_native::WaterExplicitInputs&,
-            firedodo_native::WaterExplicitSamples&)>& literalNormal = {},bool compactWaveUvOnly = false,
-        const std::function<bool(const firedodo_native::WaterColorErrorPixel&,
-            firedodo_native::WaterRefractionObservation&)>& refractionTerms = {},
-        const std::function<bool(const firedodo_native::WaterColorErrorPixel&,
-            firedodo_native::WaterRefractionProjectionObservation&)>& refractionProjection = {},
-        const std::function<bool(const firedodo_native::WaterColorErrorPixel&,
-              firedodo_native::WaterSharedDepthObservation&)>& sharedDepth = {},bool normalQuadOnly = false,
-          bool normalSurvey = false,bool normalFrameOnly = false);
-    bool runNativeWaterDiagnostic(const firedodo_native::WaterSnapshot& snapshot,
-                                  const firedodo_native::WaterFrameView& view,
-                                   const firedodo_native::WaterSceneInputSnapshot* scene = nullptr,
-                                   bool optics = false,
-                                   const firedodo_native::WaterLightingSnapshot* lighting = nullptr,
-                                   const firedodo_native::WaterProbeSnapshot* probe = nullptr,
-                                   const firedodo_native::WaterProbeArraySnapshot* localProbes = nullptr,
-                                   const firedodo_native::WaterProbeVolumeSnapshot* probeVolume = nullptr,
-                                   bool probeParallax = false,
-                                   const firedodo_native::WaterIrradianceArraySnapshot* irradiance = nullptr,
-                                   const firedodo_native::WaterShadowSnapshot* shadow = nullptr,
-                                   bool contactShadow = false);
-    bool runNativeWaterPresentation(const firedodo_native::WaterSnapshot& snapshot,
-                                    const firedodo_native::WaterFrameView& view,
-                                    const firedodo_native::WaterSceneInputSnapshot* scene = nullptr,
-                                    bool optics = false,
-                                    const firedodo_native::WaterLightingSnapshot* lighting = nullptr,
-                                    const firedodo_native::WaterProbeSnapshot* probe = nullptr,
-                                    const firedodo_native::WaterProbeArraySnapshot* localProbes = nullptr,
-                                    const firedodo_native::WaterProbeVolumeSnapshot* probeVolume = nullptr,
-                                    bool probeParallax = false,
-                                    const firedodo_native::WaterIrradianceArraySnapshot* irradiance = nullptr,
-                                    const firedodo_native::WaterShadowSnapshot* shadow = nullptr,
-                                    bool contactShadow = false);
-    bool runNativeSkyTerrainWaterDLSSPresentation(
-        const firedodo_native::WaterSnapshot& snapshot,
-        const firedodo_native::WaterFrameView& view,
-        const firedodo_native::WaterSceneInputSnapshot* scene = nullptr,
-        bool optics = false,
-        const firedodo_native::WaterLightingSnapshot* lighting = nullptr,
-        const firedodo_native::WaterProbeSnapshot* probe = nullptr,
-        const firedodo_native::WaterProbeArraySnapshot* localProbes = nullptr,
-        const firedodo_native::WaterProbeVolumeSnapshot* probeVolume = nullptr,
-        bool probeParallax = false,
-        const firedodo_native::WaterIrradianceArraySnapshot* irradiance = nullptr,
-        const firedodo_native::WaterShadowSnapshot* shadow = nullptr,
-        bool contactShadow = false,
-        const firedodo_native::WaterSceneSampling* nativeSampling = nullptr);
-    // Main-frame publication admission before the water collector reads GL cubes.
-    bool nativeTerrainSkyDefaultProbeInputsAvailable(U64 frame) const;
-    bool nativeTerrainSkySceneProbeInputsAvailable(U64 frame) const;
-    bool nativeImpostorDefaultProbePublication(std::array<std::uint64_t,9>& tokens) const;
-    bool nativeImpostorSceneProbePolicy(std::array<std::uint64_t,5>& scope,U64& revision) const;
-    bool completeSkyTerrainDLSSPresentation(void* waterResource = nullptr);
-    // Observe effective scalar controls after the matched main-view soften draw.
-    void captureNativeDeferredSkyColorPolicy(U64 frame,U32 program,U32 width,U32 height);
-    bool captureNativeWorldCpuSkyBinding(U64 frame,LLGLSLShader& shader,
-        std::string& diagnostic,U32 requiredFields=0);
-    bool captureNativeWorldCpuSkyWater(U64 frame,LLGLSLShader& shader,
-        firedodo_native::WaterProbeSnapshot& cube,std::array<float,9>& environment,
-        float& ambiance,std::string& diagnostic);
-    // Effective main-view AO/blur metadata captured before the aggregate flush.
-    void beginNativeAmbientOcclusionCapture(U64 frame,U32 width,U32 height,
-        bool enabled,U32 lightMapFormat,U32 blurFormat);
-    void captureNativeAmbientOcclusion(U64 frame,U32 program,U32 width,U32 height);
-    void captureNativeProjectorShadow(U64 frame,U32 program,U32 width,U32 height);
-    void captureNativeDirectionalContactShadow(U64 frame,U32 program,U32 width,U32 height,
-        U32 expectedDepthTexture);
-    void captureNativeAmbientOcclusionBlur(U64 frame,U32 program,U32 width,U32 height,U32 pass);
-    // Arms and completes one offscreen same-frame Terrain + classic-tree
-    // Scene/Resolve/Compose ownership diagnostic.  The ordinary pool probes
-    // produce the two immutable lit layers; completion is called after all
-    // deferred pools have rendered.
-    bool armNativeTerrainTreeSceneDiagnostic(U64 frame);
-    bool runNativeTerrainTreeSceneDiagnostic();
-    bool captureNativeLightingParameters(
-        firedodo_native::TerrainLightingParameters& parameters) const;
-    bool nativeTerrainPointLightsPending() const;
-    bool nativeTerrainSpotLightsPending() const;
-    bool runNativeTerrainLightMapDiagnostic(LLRenderTarget* lightTarget,
-        const firedodo_native::TerrainPointLightSnapshot* pointLights = nullptr,
-        const firedodo_native::TerrainSpotLightSnapshot* spotLights = nullptr);
     static bool setupArchSpoof();
 
     // <FS:Firedodo> DirectX 12 DirectFlip SwapChain, Auto-HDR & Presentation
@@ -821,22 +443,6 @@ private:
     // Direct3D 12 Backend for Tensor Core Neural Rendering
     bool initD3D12Backend();
     void shutdownD3D12Backend();
-    bool releaseNativeDefaultProbeSource();
-    bool releaseNativeLocalProbeUpdates();
-    bool releaseNativeCloudDiagnostic(U32 timeoutMs);
-    bool releaseNativeSkyHazeDiagnostic(U32 timeoutMs);
-    bool releaseNativeSkyStarDiagnostic(U32 timeoutMs);
-    bool releaseNativeSkyBodyDiagnostic(U32 timeoutMs);
-    bool releaseNativeTerrainDiagnostic(U32 timeoutMs);
-    bool releaseNativeTreeDiagnostic(U32 timeoutMs);
-    bool releaseNativeGrassDiagnostic(U32 timeoutMs);
-    bool releaseNativeWaterDiagnostic(U32 timeoutMs);
-    bool runD3D12PresentationPreflight();
-    bool runD3D12PresentationCopyPreflight();
-    bool runD3D12PresentationFencePreflight();
-    bool runD3D12DirectInteropCapabilityPreflight();
-    bool runD3D12DirectInteropSharedTexturePreflight();
-    bool runD3D12DirectInteropGBufferPreflight(bool retainResources = false);
     void updateLiveGBuffer();
     bool releaseLiveGBuffer();
     void updateLiveSceneReplacementOwnership();
@@ -881,9 +487,6 @@ private:
     bool mLiveSceneReplacementFaceEditFallbackLogged = false;
     bool mLiveSceneReplacementOwnerWaitLogged = false;
     bool mLiveGBufferSceneConsumerWaitLogged = false;
-    bool runPrivateNGXFeature18Preflight();
-    bool runPrivateNGXFeature18CreatePreflight();
-    bool runPrivateNGXFeature18EvaluatePreflight();
     bool retireSharedInteropResources(U32 timeoutMs);
     bool signalSharedInteropWorkFence();
     bool waitSharedInteropWorkFence(U64 target, U32 timeoutMs, bool* waited = nullptr);
@@ -916,41 +519,8 @@ private:
     bool mGpuBudgetLuidKnown = false;
     bool mGpuBudgetScopeActive = false;
     bool mGpuBudgetDeviceLost = false;
-    std::unique_ptr<firedodo_native::NativeImpostorRegistry> mNativeImpostorRegistry;
-    std::unique_ptr<firedodo_native::NativeImpostorContinuousPolicy> mNativeImpostorContinuous;
-    U64 mNativeImpostorContinuousFrame=0,mNativeImpostorContinuousReportFrame=0,mNativeImpostorContinuousInitRetry=0;
-    U64 mNativeImpostorContinuousAttempts=0,mNativeImpostorContinuousSubmitted=0,mNativeImpostorContinuousRejected=0;
-    std::size_t mNativeImpostorContinuousEligible=0,mNativeImpostorContinuousReady=0,mNativeImpostorContinuousUnsupported=0;
-    bool mNativeImpostorContinuousFrameActive=false,mNativeImpostorCaptureContinuous=false;
-    std::unique_ptr<firedodo_native::NativeImpostorGeometryRoute> mNativeImpostorGeometryRoute;
-    U64 mNativeImpostorGeometryFrame=0;
-    std::array<U64,4> mNativeImpostorGeometryCandidates{},mNativeImpostorGeometryOwned{};
-    // Pending/uncertain producers retain this owner and the shared backend.
-    void* mNativeImpostorCache = nullptr;
     bool mNativeImpostorCacheClosing = false;
-    bool mNativeImpostorCapturePersistent = false;
     bool mNativeImpostorBackendShutdownRequested = false;
-    std::unique_ptr<firedodo_native::ImpostorGenerationCapture> mNativeImpostorCapture;
-    std::unique_ptr<firedodo_native::BasicImpostorMainCapture<firedodo_native::ImpostorBillboardFrame>> mNativeImpostorMainCapture;
-    std::array<U64,4> mNativeImpostorLastSubmitted{};
-    U64 mNativeImpostorMainCaptureFinishedFrame = 0;
-    void* mNativeImpostorSelfSceneRequest = nullptr;
-    void* mNativeRegressionSuite = nullptr;
-    U64 mNativeRegressionRunSerial = 0;
-    void* mNativeImpostorWorldPreparation = nullptr;
-    U64 mNativeImpostorWorldDepthDiscoveryFrame = 0;
-    bool mD3D12PresentationPreflightAttempted = false;
-    bool mD3D12PresentationCopyPreflightAttempted = false;
-    bool mD3D12PresentationFencePreflightAttempted = false;
-    bool mD3D12DirectInteropCapabilityPreflightAttempted = false;
-    bool mD3D12DirectInteropSharedTexturePreflightAttempted = false;
-    bool mD3D12DirectInteropGBufferPreflightAttempted = false;
-    bool mD3D12DirectInteropSelectedObjectGBufferPreflightAttempted = false;
-    bool mD3D12DirectInteropSelectedObjectTextureGBufferPreflightAttempted = false;
-    bool mD3D12DirectInteropSelectedObjectGBufferWaitLogged = false;
-    bool mPrivateNGXFeature18PreflightAttempted = false;
-    bool mPrivateNGXFeature18CreatePreflightAttempted = false;
-    bool mPrivateNGXFeature18EvaluatePreflightAttempted = false;
     void* mD3D12Module = nullptr;
     void* mDXGIModule = nullptr;
     void* mD3D12Device = nullptr;
@@ -979,50 +549,6 @@ private:
     void maintainNativeTextureClose();
     bool maintainNativeTextureMemoPressure(bool fresh);
     void pumpNativeTextureStreaming();
-    // Retained only if a one-shot cloud submission has not safely retired.
-    void* mNativeCloudDiagnostic = nullptr;
-    // Persistent offscreen haze owner; retained across one-shots for reuse and
-    // through any in-flight submission whose completion is not yet proven.
-    void* mNativeSkyHazeDiagnostic = nullptr;
-    // Persistent offscreen star owner; never participates in presentation.
-    void* mNativeSkyStarDiagnostic = nullptr;
-    // Persistent offscreen sun/moon owner; never participates in presentation.
-    void* mNativeSkyBodyDiagnostic = nullptr;
-    // Persistent offscreen legacy-terrain owner; never participates in
-    // composition, OpenGL replacement or presentation.
-    void* mNativeTerrainDiagnostic = nullptr;
-    void* mNativeDefaultProbeSource=nullptr;
-    U64 mNativeDefaultProbeGeneration=0;
-    U64 mNativeDefaultProbeEpoch=0;
-    void* mNativeLocalProbeUpdate=nullptr;
-    // GPU-retired full native preview HDR/depth history, separate from GL and DLSS history.
-    void* mNativeSsrHistory = nullptr;
-    // CPU-only effective AO/blur controls and the authored SSAO noise asset.
-    void* mNativeAmbientOcclusionCapture = nullptr;
-    // Persistent offscreen classic-tree owner; private diagnostic composition
-    // is allowed, but OpenGL replacement and presentation are not.
-    void* mNativeTreeDiagnostic = nullptr;
-    void* mNativeGrassDiagnostic = nullptr;
-    void* mNativeWaterDiagnostic = nullptr;
-    void* mNativeWaterNormalFrameJob = nullptr;
-    void pollNativeWaterNormalFrameDiagnostic();
-    void finishNativeWaterNormalFrameDiagnostic();
-    // Same-frame independently textured classic-tree owners collected only
-    // for the isolated Sky + Terrain + Tree presentation diagnostic.
-    void* mNativeTerrainSkyTreeLayers = nullptr;
-    bool mNativeTerrainTreeSceneArmed = false;
-    U64 mNativeTerrainTreeSceneFrame = 0;
-    // Retained only across an uncertain submitted combined-scene diagnostic.
-    void* mNativeTerrainTreeSceneDiagnostic = nullptr;
-    // Retired same-frame WindLight source ownership staged only for the
-    // bounded Sky|Terrain isolated presentation diagnostic.
-    void* mNativeTerrainSkyScene = nullptr;
-    bool mNativeTerrainSkyPresentationArmed = false;
-    bool mNativeTerrainSkyCancellationNotified = false;
-    bool mNativeTerrainSkyPresentationIncludesTree = false;
-    bool mNativeTerrainSkyPresentationIncludesGrass = false;
-    bool mNativeTerrainSkyPresentationIncludesWater = false;
-    bool mNativeTerrainSkyRelightingComplete = false;
     void* mD3D12Allocators[3] = { nullptr, nullptr, nullptr };
     int   mD3D12FrameSlot = 0;
     void* mD3D12CommandList = nullptr;
@@ -1052,10 +578,6 @@ private:
     bool drainLegacyNGX(U32 timeoutMs, S32& result);
     bool cleanupLegacyNGXState();
     bool initNativeNGXSession();
-    bool runNativeNGXSkyDiagnostic(const firedodo_native::SpecialSceneInput& input,
-                                   bool burst = false,
-                                   bool visiblePresentation = false,
-                                   bool liveSequence = false);
     bool shutdownNativeNGXSession();
     void shutdownNGX();
     void invalidateDLSSOptimalSettings();
@@ -1072,15 +594,6 @@ private:
     // Retained only when an evaluated command list cannot prove retirement.
     // Successful shutdown drains the session before releasing this owner.
     std::unique_ptr<firedodo_native::FrameCommands> mNativeNGXDiagnosticCommands;
-    // Opaque three-frame owner retained only after uncertain submission or
-    // retirement. Session shutdown drains it before this owner is deleted.
-    void* mNativeNGXBurstDiagnostic = nullptr;
-    // Retained native special-scene/DLSS/readback owner after any uncertain
-    // submission. Source snapshots remain owned by the cloud diagnostics.
-    void* mNativeNGXSkyDiagnostic = nullptr;
-    // A successful visible one-shot releases all captured-scene/NGX work but
-    // retains its isolated DXGI window and swapchain until close or shutdown.
-    void* mNativeNGXSkyPresentation = nullptr;
     firedodo_native::NgxLease mNativeNGXLease;
     void* mNativeNGXModule = nullptr;
 #endif

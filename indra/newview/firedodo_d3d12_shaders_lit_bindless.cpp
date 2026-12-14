@@ -1089,37 +1089,57 @@ float firedodoEvalWeatherShelterExposure(float3 worldPos)
         return 1.0f;
     }
 #ifdef FIREDODO_SM66_BINDLESS
+    if (worldPos.z >= uWeatherShelterBounds.z)
+    {
+        return 1.0f;
+    }
+    // Subtle organic world-space rain-splash / snow-drift edge breakup (~+/-10cm)
+    // eliminates straight 12.5cm texel staircases along diagonal roof overhangs.
+    const float2 driftN = float2(
+        firedodoWeatherNoise2D(worldPos.xy * 1.45f + float2(7.3f, 2.1f)) - 0.5f,
+        firedodoWeatherNoise2D(worldPos.xy * 1.45f + float2(-4.1f, 11.7f)) - 0.5f);
+    const float2 jitteredXY = worldPos.xy + driftN * 0.22f;
     const float2 sUv = float2(
-        (worldPos.x - uWeatherShelterBounds.x) * (1.0f / 64.0f) + 0.5f,
-        0.5f - (worldPos.y - uWeatherShelterBounds.y) * (1.0f / 64.0f));
+        (jitteredXY.x - uWeatherShelterBounds.x) * (1.0f / 64.0f) + 0.5f,
+        0.5f - (jitteredXY.y - uWeatherShelterBounds.y) * (1.0f / 64.0f));
     if (sUv.x <= 0.01f || sUv.x >= 0.99f || sUv.y <= 0.01f || sUv.y >= 0.99f)
     {
         return 1.0f;
     }
     Texture2D<float> shelterTex = ResourceDescriptorHeap[uSrvHeapFrameBase + 8252u];
-    SamplerState clampSamp = SamplerDescriptorHeap[firedodoSamplerBankBase() + 8u];
-    const float2 tx = float2(1.0f / 512.0f, 1.0f / 512.0f);
-    float visSum = 0.0f;
+    // Hardware 2x2 bilinear comparison PCF (SamplerComparisonState slot 6, LESS_EQUAL):
+    // compares each of the 4 texels individually BEFORE bilinearly blending 0/1 results,
+    // completely eliminating scalloped circular iso-contours from depth-thresholding!
+    SamplerComparisonState sShelterCmp = SamplerDescriptorHeap[firedodoSamplerBankBase() + 6u];
+    const float invRange = rcp(max(uWeatherShelterBounds.w, 1.0f));
+    const float refD = clamp((uWeatherShelterBounds.z - (worldPos.z + 0.35f)) * invRange, 0.0f, 0.9995f);
+    const float2 radUv = float2(2.65f / 512.0f, 2.65f / 512.0f);
+    const float rotA = firedodoWeatherNoise2D(worldPos.xy * 0.65f) * 6.2831853f;
+    float sR = 0.0f, cR = 1.0f;
+    sincos(rotA, sR, cR);
+    static const float2 kShelterDisk[8] = {
+        float2( 0.42f,  0.14f), float2(-0.38f,  0.22f),
+        float2( 0.16f, -0.44f), float2(-0.20f, -0.40f),
+        float2( 0.92f,  0.34f), float2(-0.88f,  0.42f),
+        float2( 0.38f, -0.90f), float2(-0.44f, -0.86f)
+    };
+    float visSum = shelterTex.SampleCmpLevelZero(sShelterCmp, sUv, refD) * 1.4f;
     [unroll]
-    for (int oy = 0; oy < 2; ++oy)
+    for (int ti = 0; ti < 8; ++ti)
     {
-        [unroll]
-        for (int ox = 0; ox < 2; ++ox)
-        {
-            const float2 suv = sUv + (float2(float(ox), float(oy)) - 0.5f) * tx;
-            const float sd = shelterTex.SampleLevel(clampSamp, suv, 0.0f);
-            const float roofZ = uWeatherShelterBounds.z - sd * uWeatherShelterBounds.w;
-            visSum += (sd >= 0.999f || worldPos.z >= roofZ - 0.35f) ? 1.0f : 0.0f;
-        }
+        const float2 o = kShelterDisk[ti];
+        const float2 ro = float2(o.x * cR - o.y * sR, o.x * sR + o.y * cR);
+        visSum += shelterTex.SampleCmpLevelZero(sShelterCmp, sUv + ro * radUv, refD);
     }
+    const float smoothExp = saturate(visSum * (1.0f / 9.4f));
     const float2 edgeD = min(sUv, 1.0f - sUv);
     const float boxW = saturate(min(edgeD.x, edgeD.y) * 14.0f);
-    return lerp(1.0f, visSum * 0.25f, boxW);
+    return lerp(1.0f, smoothExp, boxW);
 #else
     return 1.0f;
 #endif
 }
-
+)") + std::string(R"(
 void firedodoApplyWeatherSurfacePbr(
     float3 worldPos,
     float camDist,
@@ -1137,6 +1157,11 @@ void firedodoApplyWeatherSurfacePbr(
     {
         return;
     }
+    const uint surfFlags = uint(uWeatherSurfaceParams.w + 0.5f);
+    if (isRiggedAvatar && (surfFlags & 4u) == 0u)
+    {
+        return;
+    }
     const float shelterExp = firedodoEvalWeatherShelterExposure(worldPos);
     if (shelterExp <= 1e-3f)
     {
@@ -1144,7 +1169,6 @@ void firedodoApplyWeatherSurfacePbr(
     }
     float frontWake = 1.0f;
     float frontActiveRain = 1.0f;
-    const uint surfFlags = uint(uWeatherSurfaceParams.w + 0.5f);
     if ((surfFlags & 2u) != 0u)
     {
         const float2 d = worldPos.xy - uWeatherFrontGeo.xy;
@@ -1168,18 +1192,29 @@ void firedodoApplyWeatherSurfacePbr(
     const float rawWet = saturate(uWeatherSurfaceParams.x) * shelterExp * frontWake;
     if (rawWet > 0.004f)
     {
-        const float upBias = smoothstep(-0.15f, 0.30f, ioN.z) * lerp(0.58f, 1.0f, saturate(ioN.z));
-        const float surfWet = rawWet * upBias;
-        outWetFactor = surfWet;
         if (isRiggedAvatar)
         {
-            // Subtle rain sheen on outdoor avatars without flat puddles or ripple rings.
-            const float avWet = surfWet * 0.65f;
-            ioAlbedo *= lerp(1.0f, 0.78f, avWet * (1.0f - metallic));
-            ioRoughness = lerp(ioRoughness, max(0.14f, ioRoughness * 0.50f), avWet);
+            // Natural rain-slicked sheen on own + other avatars outdoors (respects Roof Shelter Map).
+            const float avUpBias = smoothstep(-0.22f, 0.32f, ioN.z) * lerp(0.70f, 1.0f, saturate(ioN.z));
+            const float avWet = rawWet * avUpBias;
+            outWetFactor = avWet * 0.90f;
+            ioAlbedo *= lerp(1.0f, 0.68f, avWet * (1.0f - metallic) * saturate(ioRoughness * 1.15f + 0.15f));
+            ioRoughness = lerp(ioRoughness, max(0.11f, ioRoughness * 0.36f), avWet * 0.92f);
+            const float avRainRate = saturate(uWeatherSurfaceParams.z) * frontActiveRain * shelterExp;
+            if (avRainRate > 0.02f && camDist < 22.0f && abs(ioN.z) < 0.88f)
+            {
+                const float beadFade = saturate(1.0f - camDist * (1.0f / 22.0f)) * avRainRate * avWet;
+                const float2 streakCoord = float2((worldPos.x + worldPos.y) * 14.0f, worldPos.z * 5.5f + uWeatherWaterAndWaveParams.w * 2.2f);
+                const float beadN = firedodoWeatherNoise2D(streakCoord) - 0.5f;
+                const float beadSlope = beadN * beadFade * 0.065f;
+                ioN = normalize(ioN + float3(beadSlope, -beadSlope * 0.7f, beadSlope * 0.4f));
+            }
         }
         else
         {
+            const float upBias = smoothstep(-0.15f, 0.30f, ioN.z) * lerp(0.58f, 1.0f, saturate(ioN.z));
+            const float surfWet = rawWet * upBias;
+            outWetFactor = surfWet;
             const float porousDark = lerp(1.0f, 0.46f, surfWet * (1.0f - metallic) * saturate(ioRoughness * 1.45f));
             ioAlbedo *= porousDark;
             ioRoughness = lerp(ioRoughness, max(0.06f, ioRoughness * 0.24f), surfWet);
@@ -1214,9 +1249,23 @@ void firedodoApplyWeatherSurfacePbr(
         const float3 snowCol = useLinearAlbedo ? float3(0.76f, 0.80f, 0.86f) : float3(0.88f, 0.90f, 0.94f);
         if (isRiggedAvatar)
         {
-            // Keep avatar faces/hair clear of snow; allow at most a faint rim-frost hint on top edges.
-            const float rimFrost = rawSnow * smoothstep(0.78f, 0.96f, ioN.z) * 0.06f;
-            ioAlbedo = lerp(ioAlbedo, snowCol, rimFrost);
+            // Natural snow dusting on upward-facing avatar shoulders, hair, hats & upper clothes;
+            // keeps vertical faces clearly recognizable and stays dry indoors via Roof Shelter Map.
+            const float2 avCoord = worldPos.xy * 1.45f + float2(worldPos.z * 0.90f, -worldPos.z * 0.70f);
+            const float avSnowN = 0.62f * firedodoWeatherNoise2D(avCoord) +
+                                  0.38f * firedodoWeatherNoise2D(avCoord * 2.6f + float2(4.3f, -2.7f));
+            const float avAngleThresh = lerp(0.66f, 0.36f, rawSnow);
+            const float avSnowMask = saturate(((ioN.z - avAngleThresh) * 3.1f + (avSnowN - 0.5f) * 0.44f) *
+                                              smoothstep(0.03f, 0.32f, rawSnow));
+            const float avSnow = avSnowMask * rawSnow * 0.72f;
+            if (avSnow > 0.004f)
+            {
+                ioAlbedo = lerp(ioAlbedo, snowCol, avSnow);
+                ioN = normalize(lerp(ioN, float3(0.0f, 0.0f, 1.0f), avSnow * 0.25f));
+                const float avGlintDist = saturate(1.0f - camDist * (1.0f / 16.0f));
+                const float avGlint = step(0.955f, firedodoWeatherHash21(floor(avCoord * 16.0f))) * avGlintDist;
+                ioRoughness = lerp(ioRoughness, lerp(0.58f, 0.20f, avGlint), avSnow);
+            }
         }
         else
         {
@@ -4868,6 +4917,34 @@ float4 shadeLitMeshCommonWithGlow(
 
     float camWorldZ = uCameraOriginAndTime.z;
     const float3 fragWorldPos = input.worldCamRel + uCameraOriginAndTime.xyz;
+)") + std::string(R"(
+    // Directional Return-Stroke lightning illumination on outdoor world surfaces facing lightningDirXY
+    if (uWeatherVolCloudAndLightningParams.y > 1e-3f && !isParticle && !isExplicitMirrorFrag)
+    {
+        const float flashStr = saturate(uWeatherVolCloudAndLightningParams.y);
+        const float flashShelter = firedodoEvalWeatherShelterExposure(fragWorldPos);
+        if (flashShelter > 1e-3f)
+        {
+            const float3 boltL = normalize(float3(uWeatherVolCloudAndLightningParams.z, uWeatherVolCloudAndLightningParams.w, 0.42f));
+            const float boltNdotL = saturate(dot(N, boltL));
+            const float boltHemi = saturate(N.z * 0.45f + 0.55f);
+            const float3 linAlbFlash = useLinearMeshAlbedo ? albedo : firedodoSrgbToLinearRgb(max(albedo, 0.0f));
+            const float3 boltCol = float3(0.72f, 0.84f, 1.00f);
+            const float3 boltDiff = linAlbFlash * (1.0f - (isGltfPbr ? metallic : 0.0f) * 0.85f) * (boltNdotL * 0.68f + boltHemi * 0.14f);
+            const float3 boltH = normalize(boltL + V);
+            const float boltSpecPow = exp2(6.5f * saturate(1.0f - roughness) + 1.5f);
+            const float boltSpec = pow(saturate(dot(N, boltH)), boltSpecPow) * saturate(1.0f - roughness) * boltNdotL * 0.35f;
+            const float3 flashAdd = boltCol * (boltDiff + boltSpec) * (flashStr * flashStr * flashShelter * 1.15f);
+            if (useLinearMeshAlbedo)
+            {
+                lit += flashAdd;
+            }
+            else
+            {
+                lit = firedodoLinearToSrgbRgb(firedodoSrgbToLinearRgb(max(lit, 0.0f)) + flashAdd);
+            }
+        }
+    }
     float fragWorldZ = fragWorldPos.z;
     float waterHeightZ = firedodoResolveWaterHeightAtWorldXY(fragWorldPos.xy);
     const bool camInDryWaterExcl = isCameraInWaterExclusion();

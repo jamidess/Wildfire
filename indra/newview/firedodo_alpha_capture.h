@@ -32,37 +32,7 @@ inline bool write(const std::string& path, const void* bytes, size_t size)
 
 inline std::string begin()
 {
-    static U32 frame = 0;
-    static unsigned draws = 0;
-    static std::string directory;
-    // Observe live setting changes without a name lookup for every alpha batch.
-    static LLCachedControl<bool> requested(gSavedSettings,
-        "RenderExperimentalD3D12LiveSceneCaptureOnce", false);
-    if (requested)
-    {
-        gSavedSettings.setBOOL("RenderExperimentalD3D12LiveSceneCaptureOnce", false);
-        frame = gFrameCount;
-        draws = 0;
-        capturedBytes = 0;
-        limitReported = false;
-        directory = gDirUtilp->getExpandedFilename(LL_PATH_LOGS,
-            "firedodo-alpha-" + LLUUID::generateNewID().asString());
-        if (LLFile::mkdir(directory) != 0)
-        {
-            LL_WARNS("Firedodo") << "Alpha capture directory creation failed: " << directory << LL_ENDL;
-            directory.clear();
-        }
-        else LL_INFOS("Firedodo") << "Alpha capture directory: " << directory << LL_ENDL;
-    }
-    if (directory.empty() || frame != gFrameCount) return {};
-    if (draws >= 64 || capturedBytes >= captureByteLimit)
-    {
-        if (!limitReported)
-            LL_WARNS("Firedodo") << "Alpha capture truncated at safety limit: " << directory << LL_ENDL;
-        limitReported = true;
-        return {};
-    }
-    return directory + "/draw-" + std::to_string(++draws);
+    return {};
 }
 
 inline void snapshot(const std::string& prefix, int width, int height, GLuint texture,

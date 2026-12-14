@@ -106,7 +106,6 @@
 // <FS:Firedodo>
 #include "firedodo_render_bridge.h"
 #include "firedodo_viewer_d3d12_scopes_internal.h"
-#include "firedodo_impostor_viewer_capture.h"
 #include "firedodo_startup_render_gate.h"
 #include "llconsole.h"
 #include "lldebugview.h"
@@ -1637,51 +1636,11 @@ void display(bool rebuild, F32 zoom_factor, int subfield, bool for_snapshot,
             LLEnvironment::instance().update(&camera, worldEepLighting ? &*worldEepLighting : nullptr);
         }
 
-        // Admit the one-frame cached-self route only after the actual world
-        // camera/environment update, and before its same-frame shadow capture.
-        if (!native_world_only_snapshot && !for_snapshot && !requested_for_snapshot) {
-            static LLCachedControl<bool> regressionOnce(gSavedSettings,"RenderExperimentalD3D12NativeRegressionSuiteOnce",false);
-            const bool requested=regressionOnce();
-            if(requested) gSavedSettings.setBOOL("RenderExperimentalD3D12NativeRegressionSuiteOnce",false);
-            FiredodoRenderBridge::getInstance().tickNativeRegressionSuite(requested);
-        }
-        FiredodoRenderBridge::getInstance().pollNativeImpostorSelfSceneRequest();
-        FiredodoRenderBridge::getInstance().pollNativeImpostorWorldPreparation();
-
-        // Freeze native cache/geometry choices before geometry rebuild and
-        // attachment culling. Every exit restores normal avatar classification.
-        struct NativeImpostorGeometryFrameScope
-        {
-            FiredodoRenderBridge& bridge;
-            bool owns=false;
-            ~NativeImpostorGeometryFrameScope() { if(owns) bridge.endNativeImpostorGeometryFrame(); }
-        } nativeImpostorGeometryFrame{FiredodoRenderBridge::getInstance()};
         LLViewerCamera::sCurCameraID=LLViewerCamera::CAMERA_WORLD;
-        if(!gSnapshot) nativeImpostorGeometryFrame.owns=
-            nativeImpostorGeometryFrame.bridge.beginNativeImpostorGeometryFrame(LLFrameTimer::getFrameCount());
 
-        static LLCachedControl<bool> nativeImpostorWorldDepthSceneOnce(gSavedSettings,
-            "RenderExperimentalD3D12NativeImpostorWorldDepthScenePresentOnce", false);
-        static LLCachedControl<bool> nativeImpostorOnce(gSavedSettings,
-            "RenderExperimentalD3D12NativeImpostorCaptureOnce", false);
-        static LLCachedControl<bool> nativeWaterSceneOnce(gSavedSettings,
-            "RenderExperimentalD3D12NativeSkyTerrainTreeGrassWaterDLSSPresentOnce", false);
-        static LLCachedControl<bool> nativeVegetationSceneOnce(gSavedSettings,
-            "RenderExperimentalD3D12NativeSkyTerrainVegetationWaterDLSSPresentOnce", false);
-        static LLCachedControl<bool> nativeImpostorSelfSceneOnce(gSavedSettings,
-            "RenderExperimentalD3D12NativeImpostorSelfScenePresentOnce", false);
-        static LLCachedControl<bool> nativeImpostorSelfDepthSceneOnce(gSavedSettings,
-            "RenderExperimentalD3D12NativeImpostorSelfDepthScenePresentOnce", false);
-        const auto legacyDiagnosticCaptureRequested = [&] {
-            return nativeImpostorOnce() || nativeImpostorSelfSceneOnce() || nativeImpostorSelfDepthSceneOnce() ||
-                nativeWaterSceneOnce() || nativeVegetationSceneOnce();
-        };
         const auto canDisplayNativeSky = [&] {
             return worldStarted && d3d12_full_cutover && zero_gl_mode && LLPipeline::sRenderDeferred &&
-                !gRestoreGL && !(LLAppViewer::instance()->logoutRequestSent() && LLAppViewer::instance()->hasSavedFinalSnapshot()) &&
-                !legacyDiagnosticCaptureRequested() && !nativeImpostorWorldDepthSceneOnce() &&
-                !nativeImpostorGeometryFrame.bridge.nativeImpostorWorldPreparationNeedsSource() &&
-                !nativeImpostorGeometryFrame.bridge.nativeImpostorContinuousNeedsSource();
+                !gRestoreGL && !(LLAppViewer::instance()->logoutRequestSent() && LLAppViewer::instance()->hasSavedFinalSnapshot());
         };
         const bool skyGeometryQueueView = requested_for_snapshot
             ? gSnapshot && stock_snapshot_projection && !gDisplaySwapBuffers
@@ -1860,19 +1819,8 @@ void display(bool rebuild, F32 zoom_factor, int subfield, bool for_snapshot,
 
             if (!native_world_only_snapshot && !for_snapshot)
             {
-                // Select depth mode before the ordinary full-scene flag is
-                // peeked by this frame's sun-shadow and source captures.
-                if(nativeImpostorWorldDepthSceneOnce()) {
-                    gSavedSettings.setBOOL("RenderExperimentalD3D12NativeImpostorWorldDepthScenePresentOnce",false);
-                    FiredodoRenderBridge::getInstance().beginNativeImpostorWorldDepthSceneRequest();
-                }
-                // Peek the main request before source generation; its existing
-                // main-scene arm remains responsible for consuming those flags.
-                static LLCachedControl<bool> nativeImpostorContinuous(gSavedSettings,
-                    "RenderExperimentalD3D12NativeImpostors",false);
-                const bool anyLegacyDiagnosticCapture = legacyDiagnosticCaptureRequested();
                 auto* const dispatchProof = firedodo_legacy_main_dispatch::active;
-                const bool nativeShadowDispatch = firedodoIsNativeD3D12ZeroGlModeActive() && !anyLegacyDiagnosticCapture;
+                const bool nativeShadowDispatch = firedodoIsNativeD3D12ZeroGlModeActive();
                 if (dispatchProof)
                 {
                     static thread_local U64 generation = 0;
@@ -1895,11 +1843,6 @@ void display(bool rebuild, F32 zoom_factor, int subfield, bool for_snapshot,
                 else
                 {
                     if (dispatchProof) ++dispatchProof->legacyPreparations;
-                    auto& impostorBridge=FiredodoRenderBridge::getInstance();
-                    // Select before shadow generation. Only an admitted source frame
-                    // may collect its caster bank; the setting alone never arms it.
-                    const bool continuousImpostors=impostorBridge.prepareNativeImpostorUpdates(LLFrameTimer::getFrameCount(),
-                        nativeImpostorContinuous(),anyLegacyDiagnosticCapture);
                     startupWorldTiming.mark("shadow-prepare");
                     if (gFrameCount > 1 && !for_snapshot)
                     { //for some reason, ATI 4800 series will error out if you
@@ -1918,60 +1861,12 @@ void display(bool rebuild, F32 zoom_factor, int subfield, bool for_snapshot,
                     glm::mat4 proj = get_current_projection();
                     glm::mat4 mod = get_current_modelview();
 
-                    // Sun/spot shadows leave their camera ID installed. The stock
-                    // updateImpostors selects WORLD, but explicit source requests
-                    // now precede it and need the same phase transition.
                     LLViewerCamera::sCurCameraID = LLViewerCamera::CAMERA_WORLD;
-
-                    const bool captureSelf=nativeImpostorOnce();
-                    if(nativeImpostorSelfSceneOnce() || nativeImpostorSelfDepthSceneOnce())
-                    {
-                        const bool preserveDepth=nativeImpostorSelfDepthSceneOnce();
-                        gSavedSettings.setBOOL("RenderExperimentalD3D12NativeImpostorSelfScenePresentOnce",false);
-                        gSavedSettings.setBOOL("RenderExperimentalD3D12NativeImpostorSelfDepthScenePresentOnce",false);
-                        if(isAgentAvatarValid())
-                            impostorBridge.beginNativeImpostorSelfSceneRequest(gAgentAvatarp->getID(),gAgentAvatarp.get(),preserveDepth);
-                    }
-                    const bool captureSelfScene=impostorBridge.nativeImpostorSelfSceneWantsSource();
-                    const bool diagnosticImpostors=captureSelf || captureSelfScene ||
-                        impostorBridge.nativeImpostorWorldPreparationNeedsSource() || nativeWaterSceneOnce() || nativeVegetationSceneOnce();
-                    const bool earlyArmed=impostorBridge.armNativeImpostorCapture(LLFrameTimer::getFrameCount(),
-                        diagnosticImpostors || continuousImpostors);
-                    if(continuousImpostors && !earlyArmed) impostorBridge.endNativeImpostorUpdates();
-                    if(captureSelf || captureSelfScene)
-                    {
-                        if(captureSelf) gSavedSettings.setBOOL("RenderExperimentalD3D12NativeImpostorCaptureOnce",false);
-                        if(earlyArmed && isAgentAvatarValid()) gPipeline.generateImpostor(gAgentAvatarp);
-                        if(captureSelfScene && isAgentAvatarValid())
-                            impostorBridge.completeNativeImpostorSelfSceneSource(gAgentAvatarp->getID(),gAgentAvatarp.get());
-                        else if(captureSelfScene)
-                            impostorBridge.cancelNativeImpostorSelfSceneRequest("self-scene-agent-not-valid");
-                    }
-                    if(earlyArmed) impostorBridge.captureNativeImpostorWorldPreparationSource();
-                    const bool ranGlImpostors = (earlyArmed || diagnosticImpostors || continuousImpostors);
-                    if (ranGlImpostors)
-                    {
-                        LLVOAvatar::updateImpostors();
-                    }
-                    firedodoCancelImpostorViewerCapture("impostor-update-complete");
-                    impostorBridge.disarmNativeImpostorCapture();
                     startupWorldTiming.mark("impostors");
 
                     set_current_projection(proj);
                     set_current_modelview(mod);
                     gViewerWindow->setup3DViewport();
-                    if (ranGlImpostors)
-                    {
-                        gGL.matrixMode(LLRender::MM_PROJECTION);
-                        gGL.loadMatrix(glm::value_ptr(proj));
-                        gGL.matrixMode(LLRender::MM_MODELVIEW);
-                        gGL.loadMatrix(glm::value_ptr(mod));
-                        gViewerWindow->setup3DViewport();
-                        if (!zero_gl_mode && !gGLManager.mIsDisabled)
-                        {
-                            LLGLState::checkStates();
-                        }
-                    }
                 }
             }
         }
@@ -2464,9 +2359,6 @@ void display_cube_face()
         LLEnvironment::instance().update(LLViewerCamera::getInstance());
     }
 
-    FiredodoRenderBridge::getInstance().captureNativeDefaultProbeSourceCamera();
-    FiredodoRenderBridge::getInstance().captureNativeLocalProbeSourceCamera();
-
     LLSpatialGroup::sNoDelete = true;
 
     S32 occlusion = LLPipeline::sUseOcclusion;
@@ -2522,8 +2414,6 @@ void display_cube_face()
 
     gPipeline.renderDeferredLighting();
 
-    FiredodoRenderBridge::getInstance().finishNativeDefaultProbeSourceFace(true);
-    FiredodoRenderBridge::getInstance().finishNativeLocalProbeSource();
     LLPipeline::sUnderWaterRender = false;
 
     // Finalize scene

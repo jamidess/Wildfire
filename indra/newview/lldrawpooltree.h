@@ -61,9 +61,6 @@ public:
     /*virtual*/ LLColor3 getDebugColor() const; // For AGP debug display
 
     static S32 sDiffTex;
-
-private:
-    void captureNativeTreeGeometry();
 };
 
 #endif // LL_LLDRAWPOOLTREE_H

@@ -33,7 +33,6 @@
 #include "llglcommonfunc.h"
 #include "llvoavatar.h"
 #include "lldrawpoolwater.h"
-#include "firedodo_water_exclusion_capture.h"
 
 extern bool gCubeSnapshot;
 
@@ -46,20 +45,6 @@ LLDrawPoolWaterExclusion::LLDrawPoolWaterExclusion() : LLRenderPass(LLDrawPool::
 void LLDrawPoolWaterExclusion::render(S32 pass)
 {                                             // render invisiprims
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL; // LL_RECORD_BLOCK_TIME(FTM_RENDER_INVISIBLE);
-
-#if !LL_WINDOWS
-    const bool nativeMainView=!gCubeSnapshot && !LLPipeline::sRenderingHUDs &&
-        !LLPipeline::sReflectionRender && !LLPipeline::sShadowRender && !LLPipeline::sImpostorRender;
-    firedodo_water_exclusion_capture::SourceFrameScope sourceCapture(
-        {gPipeline.mWaterExclusionMask.getWidth(),gPipeline.mWaterExclusionMask.getHeight()},
-        reinterpret_cast<std::uintptr_t>(this));
-    auto& bridge=FiredodoRenderBridge::getInstance();
-    firedodo_water_exclusion_capture::FrameScope nativeCapture(
-        nativeMainView && bridge.nativeTerrainSkyPresentationIncludesWater(),
-        static_cast<firedodo_native::Id>(LLFrameTimer::getFrameCount()),
-        {gPipeline.mWaterExclusionMask.getWidth(),gPipeline.mWaterExclusionMask.getHeight()},
-        reinterpret_cast<std::uintptr_t>(this));
-#endif
 
     if (gPipeline.shadersLoaded())
     {

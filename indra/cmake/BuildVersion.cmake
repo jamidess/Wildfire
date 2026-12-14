@@ -2,9 +2,9 @@
 # Construct the viewer version number based on the indra/VIEWER_VERSION file
 
 if (NOT DEFINED VIEWER_SHORT_VERSION) # will be true in indra/, false in indra/newview/
-    set(VIEWER_CHANNEL "Wildfire Test" CACHE STRING "Viewer Channel Name")
+    set(VIEWER_CHANNEL "Wildfire Beta" CACHE STRING "Viewer Channel Name")
     if(NOT VIEWER_CHANNEL MATCHES "^Wildfire( [A-Za-z0-9_-]+)*$")
-        message(FATAL_ERROR "Use a Wildfire channel, for example 'Wildfire Test'.")
+        message(FATAL_ERROR "Use a Wildfire channel, for example 'Wildfire Beta'.")
     endif()
     # <FS:Ansariel> Use own version file to avoid LL's year-as-major-version thing
     # set(VIEWER_VERSION_BASE_FILE "${CMAKE_CURRENT_SOURCE_DIR}/newview/VIEWER_VERSION.txt")

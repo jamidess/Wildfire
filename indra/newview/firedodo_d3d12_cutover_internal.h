@@ -3566,6 +3566,8 @@ namespace firedodo_d3d12_cutover
     static constexpr U32 kDirectNativeWeatherVolCloudsSrvSlot         = 8254u;
     // Region Water 9C Step 3: 256x256 region terrain heightfield (R32_FLOAT) for shallow-water wave damping.
     static constexpr U32 kDirectNativeWaterTerrainHeightSrvSlot       = 8255u;
+    // Region Water AAA Foam: 512x512 mipmapped R8_UNORM tileable sea-foam texture (weather_water_foam.png).
+    static constexpr U32 kDirectNativeWaterFoamSrvSlot                = 8220u;
     static_assert(kDirectNativeVolFogFroxelSrvSlot != 8235u &&
                   kDirectNativeVolFogFroxelSrvSlot != 8236u &&
                   kDirectNativeVolFogFroxelSrvSlot != 8237u &&
@@ -3574,6 +3576,8 @@ namespace firedodo_d3d12_cutover
     static_assert(kDirectNativeWeatherCloudMapSrvSlot < kDirectNativeWorldTexHighBaseSlot);
     static_assert(kDirectNativeWeatherVolCloudsSrvSlot < kDirectNativeWorldTexHighBaseSlot);
     static_assert(kDirectNativeWaterTerrainHeightSrvSlot < kDirectNativeWorldTexHighBaseSlot);
+    static_assert(kDirectNativeWaterFoamSrvSlot >= kDirectNativeWorldTexLowSlotLimit &&
+                  kDirectNativeWaterFoamSrvSlot < kDirectNativeWorldTexHighBaseSlot);
     static_assert(kDirectNativeDxrRestirDenoisedUavSlot < kDirectNativeWorldTexHighBaseSlot);
     static_assert(kDirectNativeDxrRadCacheResolvedUavSlot < kDirectNativeWorldTexHighBaseSlot);
     static_assert(kDirectNativeDxrShadowUavSlot < kDirectNativeWorldTexHighBaseSlot);

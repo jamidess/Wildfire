@@ -64,15 +64,8 @@ public:
 
     LLDrawPoolGrass();
 
-    // Observe Once intent even when no grass pool is dispatched this frame.
-    static void pollOnceDiagnostics();
-
     S32 getNumDeferredPasses() override { return 1; }
     void renderDeferred(S32 pass) override;
-private:
-    void captureNativeGrassGeometry(const std::vector<LLDrawInfo*>& draws,
-        const firedodo_native::GrassFrameView* view,bool native_requested,
-        const firedodo_native::TerrainLightingParameters* lighting);
 };
 
 class LLDrawPoolAlphaMask final : public LLRenderPass

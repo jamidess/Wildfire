@@ -14,7 +14,10 @@
 
 #include <array>
 #include <cstdint>
+#include <mutex>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace firedodo_weather
 {
@@ -59,6 +62,43 @@ namespace firedodo_weather
         Storm = 3u,
         Clearing = 4u,
         Drying = 5u
+    };
+
+    enum class WeatherScheduleClockMode : std::uint8_t
+    {
+        LocalRealTime = 0u,     // Computer's local 24h wall clock
+        LocalCycle = 1u,        // Compressed local repeating cycle (e.g. 2h = 24h weather day)
+        ActiveEepDayCycle = 2u, // Follows active EEP Day Cycle progress (falls back to LocalRealTime on fixed sky)
+        Count = 3u
+    };
+
+    enum class WeatherRandomPool : std::uint8_t
+    {
+        All = 0u,
+        FairMild = 1u,
+        NordicCoast = 2u,
+        RainAndStorm = 3u,
+        Winter = 4u,
+        CustomMask = 5u,
+        Count = 6u
+    };
+
+    struct WeatherScheduleEntry
+    {
+        std::uint16_t startMinute = 0u; // [0..1439] (HH*60 + MM)
+        bool isRandom = false;
+        WeatherPresetId fixedPreset = WeatherPresetId::Clear;
+        WeatherRandomPool randomPool = WeatherRandomPool::NordicCoast;
+        std::uint32_t customPresetMask = 0x0FFFu; // bits [0..11] = WeatherPresetId
+        std::uint16_t randomIntervalMin = 15u;    // real minutes between random rolls [1..180]
+    };
+
+    struct WeatherSchedule
+    {
+        std::string name = "Nordic Day";
+        WeatherScheduleClockMode clockMode = WeatherScheduleClockMode::LocalRealTime;
+        float cycleHours = 2.0f; // [0.25..24.0] real hours per full 24h weather day when LocalCycle
+        std::vector<WeatherScheduleEntry> entries;
     };
 
     struct WeatherPresetParams
@@ -113,6 +153,7 @@ namespace firedodo_weather
         float windScale = 1.0f;                // [0..2] user wind strength multiplier (0 = calm vertical fall)
         float windDirectionDeg = -1.0f;        // < 0 uses Region Wind; [0..360] sets explicit wind heading
         bool shelterOcclusionEnabled = true;   // top-down roof shelter map occlusion
+        bool avatarWeatherEnabled = true;      // rain wetness & snow dusting on own + other avatars outdoors
 
         // Local OBB Fog Bank (Section 3 & 5C)
         bool fogBankEnabled = false;
@@ -133,6 +174,16 @@ namespace firedodo_weather
         bool previewLocked = false;            // photo-preview reproducible timeline lock
         float previewTimeline01 = 0.5f;        // [0..1] scrub position across full weather arc
         std::array<float, 2> regionWindXY{1.0f, 0.25f}; // region wind hint (m/s)
+        std::array<float, 3> camWorldPos{128.0f, 128.0f, 22.0f}; // camera world pos for 3D bolt placement
+        std::array<float, 2> camForwardXY{0.0f, 1.0f};           // camera horizontal look dir for FOV bolt placement
+        float waterHeightZ = 20.0f;                              // region water plane Z for bolt ground/water strike
+
+        // Personal Weather Schedule (strictly client-local opt-in under PersonalWeather)
+        bool scheduleEnabled = false;
+        WeatherScheduleClockMode scheduleClockMode = WeatherScheduleClockMode::LocalRealTime;
+        float scheduleCycleHours = 2.0f;       // [0.25..24.0] hours per full cycle when LocalCycle
+        float localClockDayMinute = 720.0f;    // [0..1440) current local wall-clock minutes since midnight
+        float eepDayProgress01 = -1.0f;        // [0..1) active EEP day progress (< 0 if fixed sky)
     };
 
     // Data-oriented POD frame snapshot passed from viewer thread to D3D12 renderer.
@@ -156,8 +207,12 @@ namespace firedodo_weather
         float weatherAudioVolume = 0.75f;      // [0..1.5] weather audio gain multiplier
         float thunderRate = 0.0f;              // [0..1] active storm/blizzard thunder probability
         float lightningFlashIntensity = 0.0f;  // [0..1] instantaneous sheet-lightning glow in sky/clouds
+        float lightningAgeSec = 10.0f;         // seconds since current bolt initiated (0..0.72s = active 3D bolt)
         std::array<float, 2> lightningDirXY{0.7071f, 0.7071f}; // unit world XY bearing of current lightning bolt
         float lightningDistanceM = 1200.0f;    // bolt distance in meters (drives distance/343s thunder delay)
+        std::array<float, 3> lightningStartWorld{128.0f, 380.0f, 340.0f}; // 3D world cloud-base origin of bolt
+        std::array<float, 3> lightningEndWorld{128.0f, 380.0f, 20.0f};    // 3D world strike endpoint (water/ground/cloud)
+        bool lightningIsCloudToGround = true;  // true = vertical CG/CW strike, false = high cloud-to-cloud fork
         std::uint64_t lightningBoltId = 0u;    // monotonic bolt serial incremented on each new strike
         float sunlightScale = 1.0f;            // [0.1..1.0] multiplier on direct sun/moon light
         float ambientScale = 1.0f;             // [0.5..1.5] multiplier on ambient sky light
@@ -183,6 +238,7 @@ namespace firedodo_weather
         float precipRainFallOffsetM = 0.0f;                 // cumulative rain fall distance (m)
         float precipSnowFallOffsetM = 0.0f;                 // cumulative snow fall distance (m)
         bool shelterOcclusionEnabled = true;
+        bool avatarWeatherEnabled = true;
 
         // Local OBB Fog Bank
         bool fogBankActive = false;
@@ -200,12 +256,31 @@ namespace firedodo_weather
         float coastalFrontPosAlongDir = 0.0f;
         float coastalFrontHalfWidth = 45.0f;
 
+        // Personal Weather Schedule telemetry (POD)
+        bool scheduleActive = false;
+        WeatherScheduleClockMode scheduleClockMode = WeatherScheduleClockMode::LocalRealTime;
+        bool scheduleEepFallback = false;
+        float scheduleDayMinute = 0.0f;            // [0..1440) evaluated schedule clock time
+        std::int32_t scheduleActiveSlotIndex = -1;
+        std::uint16_t scheduleActiveSlotStartMin = 0u;
+        std::uint16_t scheduleNextSlotStartMin = 0u;
+        bool scheduleIsRandomSlot = false;
+        WeatherRandomPool scheduleRandomPool = WeatherRandomPool::NordicCoast;
+        float scheduleRandomRemainingSec = 0.0f;
+        bool scheduleNextSlotIsRandom = false;
+        WeatherPresetId scheduleNextSlotFixedPreset = WeatherPresetId::Clear;
+        WeatherRandomPool scheduleNextSlotRandomPool = WeatherRandomPool::NordicCoast;
+
         std::uint64_t historyResetSerial = 0u; // incremented on scrub/jump to reset temporal froxel
 
         bool valid() const noexcept;
         bool hasWeatherFog() const noexcept { return active && (fogExtinction > 1e-5f || fogBankActive); }
         bool hasAnyVolFogFeature() const noexcept { return hasWeatherFog() || (enhancedEepActive && enhancedEepStrength > 1e-3f); }
         bool hasPrecipitation() const noexcept { return active && (rainIntensity > 1e-3f || snowIntensity > 1e-3f); }
+        bool hasActiveLightningBolt() const noexcept
+        {
+            return active && lightningBoltId > 0u && lightningAgeSec >= 0.0f && lightningAgeSec < 0.72f;
+        }
         bool hasSurfaceWeather() const noexcept { return active && (wetness > 1e-3f || snowCover > 1e-3f); }
         bool hasCloudMap() const noexcept { return active || (enhancedEepActive && enhancedEepStrength > 1e-3f); }
         bool hasVolumetricClouds() const noexcept
@@ -241,6 +316,20 @@ namespace firedodo_weather
     const char* weatherClimateProfileKey(WeatherClimateProfile id) noexcept;
     const char* weatherPhaseDisplayName(WeatherPhase phase) noexcept;
 
+    // Personal Weather Schedule helpers (pure C++20, client-local)
+    const char* weatherScheduleClockModeKey(WeatherScheduleClockMode mode) noexcept;
+    const char* weatherScheduleClockModeDisplayName(WeatherScheduleClockMode mode) noexcept;
+    WeatherScheduleClockMode parseWeatherScheduleClockModeKey(std::string_view key) noexcept;
+    const char* weatherRandomPoolKey(WeatherRandomPool pool) noexcept;
+    const char* weatherRandomPoolDisplayName(WeatherRandomPool pool) noexcept;
+    WeatherRandomPool parseWeatherRandomPoolKey(std::string_view key) noexcept;
+    std::uint32_t weatherRandomPoolPresetMask(WeatherRandomPool pool, std::uint32_t customMask = 0x0FFFu) noexcept;
+    void normalizeWeatherSchedule(WeatherSchedule& ioSchedule) noexcept;
+    WeatherSchedule makeBuiltInWeatherSchedule(std::string_view templateName);
+    std::vector<std::string> getBuiltInWeatherScheduleNames();
+    std::string sanitizeWeatherScheduleFileStem(std::string_view name);
+    std::string formatScheduleDayMinuteHHMM(float dayMinute);
+
     // Converts visibility distance (m, Koschmieder 2% contrast threshold) to extinction (m^-1).
     float visibilityMetersToExtinction(float visibilityM) noexcept;
 
@@ -269,6 +358,12 @@ namespace firedodo_weather
         void requestTemporalHistoryReset() noexcept;
         void restartCoastalFront() noexcept;
         void requestManualLightning() noexcept;
+
+        // Personal Weather Schedule management (thread-safe against evaluate())
+        void setActiveSchedule(WeatherSchedule schedule);
+        WeatherSchedule getActiveSchedule() const;
+        void requestScheduleRandomRollNow() noexcept;
+        void jumpLocalCycleToMinute(float dayMinute) noexcept;
 
         // Advances live state machine or evaluates deterministic photo-preview timeline.
         FiredodoWeatherFrameSnapshot evaluate(const WeatherDirectorConfig& cfg, float dtSec) noexcept;
@@ -339,13 +434,32 @@ namespace firedodo_weather
         float mCurSnowSwirl = 0.0f;
         float mCurThunderRate = 0.0f;
 
-        // Phase 4: Deterministic storm lightning flash & thunder trigger state
+        // Phase 4: Client-private Poisson/cluster lightning trigger, 3D world strike coords & flash decay
         float mLightningCooldownSec = 6.0f;
         float mLightningFlashAgeSec = 10.0f;
         float mLightningBoltDistM = 1200.0f;
         std::array<float, 2> mLightningDirXY{0.7071f, 0.7071f};
+        std::array<float, 3> mLightningStartWorld{128.0f, 380.0f, 340.0f};
+        std::array<float, 3> mLightningEndWorld{128.0f, 380.0f, 20.0f};
+        bool mLightningIsCloudToGround = true;
         std::uint64_t mLightningBoltId = 0u;
+        std::uint64_t mLightningRngState = 0u;
         bool mManualLightningPending = false;
+
+        // Personal Weather Schedule state (strictly client-private RNG & local cycle timer)
+        mutable std::mutex mScheduleMutex;
+        WeatherSchedule mActiveSchedule;
+        bool mScheduleInitialized = false;
+        bool mLastScheduleEnabled = false;
+        WeatherScheduleClockMode mLastScheduleClockMode = WeatherScheduleClockMode::LocalRealTime;
+        float mScheduleCycleMinute = 330.0f; // starts at first slot when LocalCycle is enabled
+        std::int32_t mScheduleLastSlotIndex = -1;
+        WeatherPresetId mScheduleRolledPreset = WeatherPresetId::Clear;
+        float mScheduleRandomTimerSec = 0.0f;
+        bool mScheduleRollNowPending = false;
+        std::uint64_t mScheduleRngState = 0u;
+        std::uint64_t mScheduleRevision = 0u;
+        std::uint64_t mScheduleEvaluatedRevision = 0u;
 
         std::uint64_t mHistoryResetSerial = 0u;
         FiredodoWeatherFrameSnapshot mPublished{};
@@ -357,6 +471,13 @@ namespace firedodo_weather
     WeatherDirector& globalWeatherDirector() noexcept;
 
 #ifndef FIREDODO_WEATHER_STANDALONE
+    // Local LLSD XML persistence in user_settings/weather_schedules/ (100% client-local).
+    std::vector<std::string> listSavedWeatherSchedules();
+    bool saveWeatherScheduleToUserSettings(const WeatherSchedule& schedule, std::string* outError = nullptr);
+    bool loadWeatherScheduleByName(std::string_view name, WeatherSchedule& outSchedule);
+    bool deleteSavedWeatherSchedule(std::string_view name);
+    bool isSavedUserWeatherSchedule(std::string_view name);
+
     // Reads gSavedSettings (WildfireWeather*), advances globalWeatherDirector(), and publishes snapshot.
     FiredodoWeatherFrameSnapshot updateWeatherDirectorFromViewerSettings(
         float dtSec,

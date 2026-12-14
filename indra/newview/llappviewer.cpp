@@ -2008,8 +2008,7 @@ bool LLAppViewer::doFrame()
                     {
                         ++appProbeGate->startedProbeGateCalls;
                         appProbeGate->gateViewerFrame = LLFrameTimer::getFrameCount();
-                        appProbeGate->legacyCaptureRequestedAtGate =
-                            gSavedSettings.getBOOL("RenderExperimentalD3D12NativeLocalProbeUpdates");
+                        appProbeGate->legacyCaptureRequestedAtGate = false;
                     }
                     if (firedodoIsNativeProbeCaptureActiveOrRequested())
                     {

@@ -73,10 +73,8 @@ bool captureImpostorMaterialLitAlphaViewerDraw(LLDrawInfo& draw,LLVOAvatar* avat
     const auto reject=[&](const char* reason){diagnostic=reason;collector.cancel(reason);return false;};
     const bool pbr=draw.mGLTFMaterial.notNull(),legacy=!pbr && draw.mMaterial.notNull();
     if(!pbr && !legacy)return captureImpostorMaterialAlphaViewerDraw(draw,avatar,actualShader,rigged,sweep,ranges,serial,collector,budget,diagnostic);
-    const bool sceneProbes=gSavedSettings.getBOOL("RenderExperimentalD3D12NativeSceneProbes");
     const bool nativeModern=LLPipeline::sReflectionProbesEnabled && gSavedSettings.getBOOL("RenderReflectionsEnabled") &&
-        (sceneProbes?(LLPipeline::sReflectionProbeLevel>=1 && LLPipeline::sReflectionProbeLevel<=3):
-            LLPipeline::sReflectionProbeLevel==0) &&
+        LLPipeline::sReflectionProbeLevel==0 &&
         gSavedSettings.getS32("RenderReflectionProbeLevel")==LLPipeline::sReflectionProbeLevel;
     if(!collector.valid() || !avatar || sweep>=2 || !serial || ranges.empty() || !draw.mCount || draw.mHasGlow || draw.mBump || !draw.mVertexBuffer || draw.mEnd<draw.mStart ||
        !LLPipeline::sImpostorRender || !LLPipeline::sShadowRender || LLPipeline::sReflectionRender || LLPipeline::sRenderingHUDs ||

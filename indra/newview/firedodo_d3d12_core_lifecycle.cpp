@@ -245,6 +245,25 @@ namespace firedodo_d3d12_cutover
         if (ng.weatherSnowAtlasUpload) { ng.weatherSnowAtlasUpload->Release(); ng.weatherSnowAtlasUpload = nullptr; }
         ng.weatherSnowAtlasUploaded = false;
         ng.weatherPrecipInitFailed = false;
+        releasePso(ng.weatherLightningPsoRgba16);
+        releasePso(ng.weatherLightningPsoR11);
+        releaseRs(ng.weatherLightningRootSig);
+        for (U32 i = 0u; i < 3u; ++i)
+        {
+            if (ng.weatherLightningSegUpload[i])
+            {
+                if (ng.weatherLightningSegMapped[i])
+                {
+                    ng.weatherLightningSegUpload[i]->Unmap(0u, nullptr);
+                    ng.weatherLightningSegMapped[i] = nullptr;
+                }
+                ng.weatherLightningSegUpload[i]->Release();
+                ng.weatherLightningSegUpload[i] = nullptr;
+            }
+        }
+        ng.weatherLightningInitFailed = false;
+        ng.weatherLightningCachedBoltId = 0u;
+        ng.weatherLightningCachedSegCount = 0u;
         releasePso(ng.weatherShelterPso);
         releaseRs(ng.weatherShelterRootSig);
         if (ng.weatherShelterDepthD3D12) { ng.weatherShelterDepthD3D12->Release(); ng.weatherShelterDepthD3D12 = nullptr; }
@@ -313,6 +332,11 @@ namespace firedodo_d3d12_cutover
         ng.waterTerrainHeightValid = false;
         ng.lastBoundWaterTerrainHeight = nullptr;
         ng.lastBoundWaterTerrainHeightHeap = nullptr;
+        if (ng.weatherWaterFoamD3D12) { ng.weatherWaterFoamD3D12->Release(); ng.weatherWaterFoamD3D12 = nullptr; }
+        if (ng.weatherWaterFoamUpload) { ng.weatherWaterFoamUpload->Release(); ng.weatherWaterFoamUpload = nullptr; }
+        ng.weatherWaterFoamUploaded = false;
+        ng.lastBoundWaterFoam = nullptr;
+        ng.lastBoundWaterFoamHeap = nullptr;
         releaseDirectNativeWeatherCloudsAuxResourcesLocked();
         ng.weatherShelterLastUpdateFrame = 0u;
         ng.lastBoundWeatherShelterDepth = nullptr;

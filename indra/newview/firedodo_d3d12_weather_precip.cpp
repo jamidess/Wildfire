@@ -419,6 +419,257 @@ float4 PSWeatherPrecip(VSPrecipOut i) : SV_Target0
         return kNativeWeatherPrecipHlsl;
     }
 
+    const char* firedodoGetNativeWeatherLightningHlsl() noexcept
+    {
+        static const char* const kNativeWeatherLightningHlsl = R"(
+struct LightningSegment
+{
+    float4 p0AndWidth;    // xyz=worldStart, w=halfWidthM (or glow radiusM if kind>=2)
+    float4 p1AndProgress; // xyz=worldEnd,   w=progressT [0..1] along strike
+    float4 meta;          // x=brightnessScale, y=kind (0=trunk,1=branch,2=cloudGlow,3=groundGlow), z=segId, w=extra
+};
+
+cbuffer WeatherLightningCB : register(b0)
+{
+    row_major float4x4 uViewProj;
+    float4 uCamOriginAndAge;     // xyz=camWorldPos, w=ageSec [0..0.72]
+    float4 uViewportInvAndRevZ;  // xy=1/targetWH, z=reverseZ(0/1), w=boltSeedHash01
+    float4 uBoltParams;          // x=distanceM, y=isCloudToGround(0/1), z=fogExtinction, w=segCount
+};
+
+Texture2D<float>                   gSceneDepth : register(t0);
+StructuredBuffer<LightningSegment> gSegments   : register(t1);
+SamplerState                       sPointClamp : register(s0);
+
+struct VSLightningOut
+{
+    float4 positionCS : SV_Position;
+    float2 uv         : TEXCOORD0;
+    float4 style      : TEXCOORD1; // x=intensity, y=kind, z=distFogKeep, w=progressT
+};
+
+float evalBoltPhaseEnvelope(float age, float progressT, float kind, float seed01, out float outCoreBoost)
+{
+    outCoreBoost = 1.0f;
+    if (age < 0.0f || age >= 0.72f)
+    {
+        return 0.0f;
+    }
+    // Cloud exit glow (kind == 2): ignites right at leader break and pulses with restrikes
+    if (kind > 1.5f && kind < 2.5f)
+    {
+        const float leader = (age < 0.055f) ? (0.40f + 0.50f * saturate(age / 0.055f)) : 0.0f;
+        const float r0 = (age >= 0.050f) ? exp(-max(age - 0.055f, 0.0f) * 11.0f) : 0.0f;
+        const float r1 = (age >= 0.220f) ? (0.65f * exp(-(age - 0.220f) * 14.0f)) : 0.0f;
+        const float r2 = (age >= 0.420f) ? (0.38f * exp(-(age - 0.420f) * 11.0f)) : 0.0f;
+        return saturate(leader + r0 + r1 + r2);
+    }
+    // Ground / water impact burst (kind == 3): erupts right when stepped leader contacts ground!
+    if (kind >= 2.5f)
+    {
+        if (age < 0.050f)
+        {
+            return 0.0f;
+        }
+        const float rise = saturate((age - 0.050f) / 0.012f);
+        const float r0 = exp(-max(age - 0.055f, 0.0f) * 13.0f) * rise;
+        const float r1 = (age >= 0.220f) ? (0.58f * exp(-(age - 0.220f) * 17.0f)) : 0.0f;
+        return saturate(r0 + r1);
+    }
+
+    const bool isBranch = (kind > 0.5f);
+    // Phase 1: Stepped Leader racing downward from cloud base (0.000..0.055s)
+    if (age < 0.055f)
+    {
+        const float headT = saturate(age / 0.055f);
+        if (progressT > headT)
+        {
+            return 0.0f;
+        }
+        const float tipSpark = exp(-max(headT - progressT, 0.0f) * 12.0f);
+        outCoreBoost = 0.85f + tipSpark * 1.25f;
+        return (isBranch ? 0.30f : 0.48f) + tipSpark * (isBranch ? 0.38f : 0.58f);
+    }
+
+    // Phase 2: Explosive Return Stroke (0.055..0.210s) + Phase 3: Ionized Restrike Flickers (0.210..0.720s)
+    const float postAge = age - 0.055f;
+    const float returnWave = exp(-postAge * (isBranch ? 18.0f : 12.5f));
+    // Per-bolt randomized restrike timings along the hot ionized trunk
+    const float rs1Time = 0.215f + seed01 * 0.045f;
+    const float rs2Time = 0.405f + frac(seed01 * 3.71f) * 0.065f;
+    const float rs1 = (age >= rs1Time)
+        ? ((isBranch ? 0.24f : 0.80f) * exp(-(age - rs1Time) * (isBranch ? 24.0f : 16.5f)))
+        : 0.0f;
+    const float rs2 = (!isBranch && age >= rs2Time)
+        ? (0.48f * exp(-(age - rs2Time) * 14.0f))
+        : 0.0f;
+    const float shimmer = 0.88f + 0.12f * sin(age * 165.0f + progressT * 19.0f + seed01 * 25.0f);
+    const float fadeTail = saturate((0.72f - age) * 7.5f);
+    outCoreBoost = 1.05f + returnWave * 0.95f;
+    return saturate((returnWave + rs1 + rs2) * shimmer) * fadeTail;
+}
+
+VSLightningOut VSLightningBolt(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
+{
+    VSLightningOut o;
+    o.positionCS = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    o.uv = float2(0.0f, 0.0f);
+    o.style = float4(0.0f, 0.0f, 1.0f, 0.0f);
+
+    const uint segCount = uint(uBoltParams.w + 0.5f);
+    if (instanceId >= segCount)
+    {
+        return o;
+    }
+
+    const LightningSegment seg = gSegments[instanceId];
+    const float age = uCamOriginAndAge.w;
+    const float kind = seg.meta.y;
+    const float progressT = seg.p1AndProgress.w;
+    float coreBoost = 1.0f;
+    const float env = evalBoltPhaseEnvelope(age, progressT, kind, uViewportInvAndRevZ.w, coreBoost);
+    if (env <= 1e-4f)
+    {
+        return o;
+    }
+
+    const float3 camOrigin = uCamOriginAndAge.xyz;
+    static const float2 kQuad[6] = {
+        float2(-1.0f, 0.0f),
+        float2( 1.0f, 0.0f),
+        float2(-1.0f, 1.0f),
+        float2(-1.0f, 1.0f),
+        float2( 1.0f, 0.0f),
+        float2( 1.0f, 1.0f)
+    };
+    const float2 corner = kQuad[vertexId % 6u];
+
+    float3 vPosCamRel = float3(0.0f, 0.0f, 0.0f);
+    float distToCam = max(uBoltParams.x, 1.0f);
+
+    if (kind >= 1.5f)
+    {
+        // Volumetric camera-facing radial glow billboard (cloud break or ground/water impact)
+        const float3 centerRel = seg.p0AndWidth.xyz - camOrigin;
+        distToCam = max(length(centerRel), 1.0f);
+        const float3 viewDir = centerRel / distToCam;
+        const float3 side = (abs(viewDir.z) < 0.98f)
+            ? normalize(cross(float3(0.0f, 0.0f, 1.0f), viewDir))
+            : float3(1.0f, 0.0f, 0.0f);
+        const float3 up = normalize(cross(viewDir, side));
+        const float rad = seg.p0AndWidth.w * (0.85f + 0.35f * env);
+        vPosCamRel = centerRel + side * (corner.x * rad) + up * ((corner.y * 2.0f - 1.0f) * rad);
+    }
+    else
+    {
+        // Camera-facing 3D lightning ribbon connecting p0 -> p1 with small overlap cap to prevent corner gaps
+        const float3 p0Rel = seg.p0AndWidth.xyz - camOrigin;
+        const float3 p1Rel = seg.p1AndProgress.xyz - camOrigin;
+        const float3 segVec = p1Rel - p0Rel;
+        const float segLen = max(length(segVec), 1e-3f);
+        const float3 segDir = segVec / segLen;
+        const float3 midRel = 0.5f * (p0Rel + p1Rel);
+        distToCam = max(length(midRel), 1.0f);
+        const float3 viewDir = midRel / distToCam;
+        float3 side = cross(segDir, viewDir);
+        const float sideLenSq = dot(side, side);
+        side = (sideLenSq > 1e-6f) ? (side * rsqrt(sideLenSq)) : float3(1.0f, 0.0f, 0.0f);
+
+        // Enforce minimum screen-space width so distant bolts stay crisp & unbroken without pixel-aliasing
+        const float4 midClip = mul(uViewProj, float4(midRel, 1.0f));
+        const float clipW = max(abs(midClip.w), 1.0f);
+        const float minPx = (kind < 0.5f) ? 4.6f : 2.5f;
+        const float minWorldHalfW = clipW * uViewportInvAndRevZ.y * minPx;
+        const float halfW = max(seg.p0AndWidth.w, minWorldHalfW) * (0.82f + 0.42f * env);
+
+        const float capOverlap = min(halfW * 0.45f, segLen * 0.25f);
+        const float3 endPos = lerp(p0Rel - segDir * capOverlap, p1Rel + segDir * capOverlap, corner.y);
+        vPosCamRel = endPos + side * (corner.x * halfW);
+    }
+
+    float4 clipPos = mul(uViewProj, float4(vPosCamRel, 1.0f));
+    if (clipPos.w > 0.0f)
+    {
+        // Keep distant storm bolts strictly inside the far clip boundary even at low SL Draw Distance
+        // (64-256m) so hardware far-clipping never erases bolts against the sky, while foreground
+        // buildings/terrain/trees (depth >> 2e-6) still occlude bolts cleanly in PSLightningBolt.
+        if (uViewportInvAndRevZ.z > 0.5f)
+        {
+            clipPos.z = max(clipPos.z, 2e-6f * clipPos.w);
+        }
+        else
+        {
+            clipPos.z = min(clipPos.z, (1.0f - 2e-6f) * clipPos.w);
+        }
+    }
+    o.positionCS = clipPos;
+    o.uv = float2(corner.x * 0.5f + 0.5f, corner.y);
+    const float fogKeep = lerp(0.62f, 1.0f, exp(-min(distToCam * max(uBoltParams.z, 0.0f) * 0.30f, 3.0f)));
+    o.style = float4(env * seg.meta.x * coreBoost, kind, fogKeep, progressT);
+    return o;
+}
+
+float4 PSLightningBolt(VSLightningOut i) : SV_Target0
+{
+    const float intensity = i.style.x;
+    if (intensity <= 1e-4f)
+    {
+        discard;
+    }
+
+    // Exact scene-depth occlusion against render-res world depth (buildings, roofs, mountains, islands, palms)
+    const float2 depthUv = saturate(i.positionCS.xy * uViewportInvAndRevZ.xy);
+    const float sceneD = gSceneDepth.SampleLevel(sPointClamp, depthUv, 0.0f);
+    if (uViewportInvAndRevZ.z > 0.5f)
+    {
+        if (i.positionCS.z < sceneD)
+        {
+            discard;
+        }
+    }
+    else
+    {
+        if (i.positionCS.z > sceneD)
+        {
+            discard;
+        }
+    }
+
+    const float kind = i.style.y;
+    const float fogKeep = i.style.z;
+    if (kind >= 1.5f)
+    {
+        // Radial volumetric glow for cloud exit burst (kind==2) or ground/water strike impact (kind==3)
+        const float2 p = i.uv * 2.0f - 1.0f;
+        const float r = length(p);
+        if (r >= 1.0f)
+        {
+            discard;
+        }
+        const float falloff = pow(saturate(1.0f - r), (kind > 2.5f) ? 2.8f : 2.1f);
+        const float hotCenter = exp(-r * r * 10.0f);
+        const float3 glowCol = (kind > 2.5f)
+            ? (float3(0.70f, 0.84f, 1.0f) * falloff * 5.5f + float3(1.0f, 0.99f, 1.0f) * hotCenter * 12.0f)
+            : (float3(0.42f, 0.56f, 0.96f) * falloff * 2.6f + float3(0.86f, 0.92f, 1.0f) * hotCenter * 3.8f);
+        return float4(glowCol * intensity * fogKeep, 0.0f);
+    }
+
+    // Plasma bolt ribbon cross-section: blinding white HDR core + electric violet-blue corona + soft halo
+    const float d = abs(i.uv.x * 2.0f - 1.0f);
+    const float core   = exp(-d * d * 28.0f);
+    const float sheath = exp(-d * d * 5.2f);
+    const float halo   = pow(saturate(1.0f - d), 2.4f);
+
+    const float3 coreRgb   = float3(1.00f, 0.99f, 1.00f) * (core * 32.0f);
+    const float3 sheathRgb = float3(0.48f, 0.74f, 1.00f) * (sheath * 8.5f * fogKeep);
+    const float3 haloRgb   = float3(0.32f, 0.48f, 0.98f) * (halo * 2.2f * fogKeep);
+    const float3 hdrRgb    = (coreRgb + sheathRgb + haloRgb) * intensity;
+    return float4(max(hdrRgb, 0.0f), 0.0f);
+}
+)";
+        return kNativeWeatherLightningHlsl;
+    }
+
     namespace
     {
         constexpr U32 kSnowAtlasDim = 256u;
@@ -774,6 +1025,407 @@ float4 PSWeatherPrecip(VSPrecipOut i) : SV_Target0
             std::array<float, 4> precipDrift;
         };
         static_assert(sizeof(WeatherPrecipRootCbCpu) == 240u, "WeatherPrecipRootCbCpu must be 60 DWORDs (240B)");
+
+        struct WeatherLightningRootCbCpu
+        {
+            std::array<float, 16> viewProj;
+            std::array<float, 4> camOriginAndAge;
+            std::array<float, 4> viewportInvAndRevZ;
+            std::array<float, 4> boltParams;
+        };
+        static_assert(sizeof(WeatherLightningRootCbCpu) == 112u, "WeatherLightningRootCbCpu must be 28 DWORDs (112B)");
+
+        struct LightningSegmentCpu
+        {
+            float p0[3];
+            float width;
+            float p1[3];
+            float progress;
+            float brightness;
+            float kind;
+            float segId;
+            float extra;
+        };
+        static_assert(sizeof(LightningSegmentCpu) == 48u, "LightningSegmentCpu must match HLSL LightningSegment (48B)");
+        constexpr U32 kMaxLightningSegments = 256u;
+
+        // Builds a 3D fractal branched lightning bolt via recursive midpoint displacement (runs once per boltId).
+        void buildProceduralLightningSegments(
+            U64 boltId,
+            const std::array<float, 3>& startWorld,
+            const std::array<float, 3>& endWorld,
+            bool isCloudToGround,
+            std::array<float, 256u * 12u>& outData,
+            U32& outCount) noexcept
+        {
+            outCount = 0u;
+            std::uint32_t rng = static_cast<std::uint32_t>(boltId * 2654435761u) ^ 0x9E3779B9u;
+            if (rng == 0u) rng = 0x13579BDFu;
+            auto nextF = [&rng]() noexcept -> float {
+                rng ^= (rng << 13u);
+                rng ^= (rng >> 17u);
+                rng ^= (rng << 5u);
+                return static_cast<float>(rng & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+            };
+            auto nextSigned = [&nextF]() noexcept -> float {
+                return nextF() * 2.0f - 1.0f;
+            };
+
+            auto pushSeg = [&](const std::array<float, 3>& a,
+                               const std::array<float, 3>& b,
+                               float widthM,
+                               float progressT,
+                               float bright,
+                               float kind) noexcept {
+                if (outCount >= kMaxLightningSegments) return;
+                LightningSegmentCpu s{};
+                s.p0[0] = a[0]; s.p0[1] = a[1]; s.p0[2] = a[2]; s.width = widthM;
+                s.p1[0] = b[0]; s.p1[1] = b[1]; s.p1[2] = b[2]; s.progress = progressT;
+                s.brightness = bright; s.kind = kind; s.segId = static_cast<float>(outCount); s.extra = 0.0f;
+                std::memcpy(&outData[static_cast<std::size_t>(outCount) * 12u], &s, sizeof(s));
+                ++outCount;
+            };
+
+            auto makeOrthonormalBasis = [](const std::array<float, 3>& dir,
+                                           std::array<float, 3>& outU,
+                                           std::array<float, 3>& outV) noexcept {
+                const float ax = std::fabs(dir[0]);
+                const float ay = std::fabs(dir[1]);
+                const float az = std::fabs(dir[2]);
+                const std::array<float, 3> ref = (az < 0.90f)
+                    ? std::array<float, 3>{0.0f, 0.0f, 1.0f}
+                    : ((ax < ay) ? std::array<float, 3>{1.0f, 0.0f, 0.0f} : std::array<float, 3>{0.0f, 1.0f, 0.0f});
+                outU = {
+                    dir[1] * ref[2] - dir[2] * ref[1],
+                    dir[2] * ref[0] - dir[0] * ref[2],
+                    dir[0] * ref[1] - dir[1] * ref[0]};
+                const float uLen = std::sqrt(outU[0] * outU[0] + outU[1] * outU[1] + outU[2] * outU[2]);
+                if (uLen > 1e-5f)
+                {
+                    outU[0] /= uLen; outU[1] /= uLen; outU[2] /= uLen;
+                }
+                else
+                {
+                    outU = {1.0f, 0.0f, 0.0f};
+                }
+                outV = {
+                    dir[1] * outU[2] - dir[2] * outU[1],
+                    dir[2] * outU[0] - dir[0] * outU[2],
+                    dir[0] * outU[1] - dir[1] * outU[0]};
+            };
+
+            // Recursive midpoint-displacement polyline builder (N = 2^levels segments)
+            auto buildDisplacedChain = [&](const std::array<float, 3>& pStart,
+                                           const std::array<float, 3>& pEnd,
+                                           int levels,
+                                           float jitterRatio,
+                                           std::vector<std::array<float, 3>>& outPts) {
+                const std::size_t nSegs = std::size_t{1u} << static_cast<unsigned>(levels);
+                outPts.resize(nSegs + 1u);
+                outPts[0] = pStart;
+                outPts[nSegs] = pEnd;
+
+                const float dx = pEnd[0] - pStart[0];
+                const float dy = pEnd[1] - pStart[1];
+                const float dz = pEnd[2] - pStart[2];
+                const float span = std::max(std::sqrt(dx * dx + dy * dy + dz * dz), 1.0f);
+                const std::array<float, 3> axis = {dx / span, dy / span, dz / span};
+                std::array<float, 3> bU{}, bV{};
+                makeOrthonormalBasis(axis, bU, bV);
+
+                float amp = span * jitterRatio;
+                for (int lv = 0; lv < levels; ++lv)
+                {
+                    const std::size_t step = nSegs >> static_cast<unsigned>(lv);
+                    const std::size_t half = step >> 1u;
+                    for (std::size_t i = 0u; i < nSegs; i += step)
+                    {
+                        const auto& a = outPts[i];
+                        const auto& b = outPts[i + step];
+                        const float jU = nextSigned() * amp;
+                        const float jV = nextSigned() * amp;
+                        outPts[i + half] = {
+                            0.5f * (a[0] + b[0]) + bU[0] * jU + bV[0] * jV,
+                            0.5f * (a[1] + b[1]) + bU[1] * jU + bV[1] * jV,
+                            0.5f * (a[2] + b[2]) + bU[2] * jU + bV[2] * jV};
+                    }
+                    amp *= 0.56f;
+                }
+            };
+
+            // 1. Main Trunk (32 segments = 5 levels of 3D midpoint displacement)
+            std::vector<std::array<float, 3>> trunkPts;
+            buildDisplacedChain(startWorld, endWorld, 5, isCloudToGround ? 0.17f : 0.21f, trunkPts);
+            const std::size_t trunkSegs = trunkPts.size() - 1u;
+            for (std::size_t i = 0u; i < trunkSegs; ++i)
+            {
+                const float t = static_cast<float>(i) / static_cast<float>(trunkSegs);
+                const float w = (isCloudToGround ? 1.15f : 0.95f) * (1.0f - 0.30f * t);
+                pushSeg(trunkPts[i], trunkPts[i + 1u], w, t, 1.0f, 0.0f);
+            }
+
+            // 2. Primary Branches (5..7 jagged forks sprouting off trunk vertices) + Secondary Twigs
+            const float dx = endWorld[0] - startWorld[0];
+            const float dy = endWorld[1] - startWorld[1];
+            const float dz = endWorld[2] - startWorld[2];
+            const float trunkLen = std::max(std::sqrt(dx * dx + dy * dy + dz * dz), 10.0f);
+            const std::array<float, 3> trunkDir = {dx / trunkLen, dy / trunkLen, dz / trunkLen};
+            std::array<float, 3> tU{}, tV{};
+            makeOrthonormalBasis(trunkDir, tU, tV);
+
+            const int numBranches = 5 + static_cast<int>(nextF() * 3.0f); // 5..7 branches
+            for (int bi = 0; bi < numBranches; ++bi)
+            {
+                const std::size_t anchorIdx = 3u + static_cast<std::size_t>(nextF() * 20.0f); // along upper/mid 72%
+                const float parentT = static_cast<float>(anchorIdx) / static_cast<float>(trunkSegs);
+                const auto& origin = trunkPts[anchorIdx];
+
+                const float ang = nextF() * 6.2831853f;
+                const float spread = 0.45f + nextF() * 0.55f;
+                const float forwardComp = isCloudToGround ? (0.65f + nextF() * 0.35f) : (0.35f + nextF() * 0.55f);
+                std::array<float, 3> bDir = {
+                    trunkDir[0] * forwardComp + (tU[0] * std::cos(ang) + tV[0] * std::sin(ang)) * spread,
+                    trunkDir[1] * forwardComp + (tU[1] * std::cos(ang) + tV[1] * std::sin(ang)) * spread,
+                    trunkDir[2] * forwardComp + (tU[2] * std::cos(ang) + tV[2] * std::sin(ang)) * spread};
+                const float bDirLen = std::max(std::sqrt(bDir[0] * bDir[0] + bDir[1] * bDir[1] + bDir[2] * bDir[2]), 1e-4f);
+                bDir[0] /= bDirLen; bDir[1] /= bDirLen; bDir[2] /= bDirLen;
+
+                const float bLen = trunkLen * (0.20f + nextF() * 0.28f) * (1.0f - parentT * 0.45f);
+                const std::array<float, 3> bEnd = {
+                    origin[0] + bDir[0] * bLen,
+                    origin[1] + bDir[1] * bLen,
+                    std::max(endWorld[2] + 8.0f, origin[2] + bDir[2] * bLen)};
+
+                std::vector<std::array<float, 3>> branchPts;
+                buildDisplacedChain(origin, bEnd, 3, 0.22f, branchPts); // 8 segments
+                const std::size_t bSegs = branchPts.size() - 1u;
+                for (std::size_t si = 0u; si < bSegs; ++si)
+                {
+                    const float lt = static_cast<float>(si) / static_cast<float>(bSegs);
+                    const float prog = std::min(0.99f, parentT + lt * 0.32f);
+                    const float w = (0.58f - 0.38f * lt) * (1.0f - 0.25f * parentT);
+                    const float br = (0.72f - 0.44f * lt);
+                    pushSeg(branchPts[si], branchPts[si + 1u], w, prog, br, 1.0f);
+                }
+
+                // Secondary hairline twig off mid-branch for authentic fractal branching
+                if ((bi & 1) == 0 && branchPts.size() > 4u)
+                {
+                    const auto& twOrigin = branchPts[3u];
+                    const float twAng = ang + ((nextF() < 0.5f) ? 0.85f : -0.85f);
+                    const float twLen = bLen * (0.36f + nextF() * 0.24f);
+                    const std::array<float, 3> twEnd = {
+                        twOrigin[0] + (trunkDir[0] * 0.55f + tU[0] * std::cos(twAng) * 0.7f + tV[0] * std::sin(twAng) * 0.7f) * twLen,
+                        twOrigin[1] + (trunkDir[1] * 0.55f + tU[1] * std::cos(twAng) * 0.7f + tV[1] * std::sin(twAng) * 0.7f) * twLen,
+                        std::max(endWorld[2] + 12.0f, twOrigin[2] + trunkDir[2] * twLen * 0.65f)};
+                    std::vector<std::array<float, 3>> twPts;
+                    buildDisplacedChain(twOrigin, twEnd, 2, 0.24f, twPts); // 4 segments
+                    for (std::size_t ti = 0u; ti + 1u < twPts.size(); ++ti)
+                    {
+                        const float lt = static_cast<float>(ti) / 4.0f;
+                        const float prog = std::min(0.99f, parentT + 0.14f + lt * 0.22f);
+                        pushSeg(twPts[ti], twPts[ti + 1u], 0.24f - 0.12f * lt, prog, 0.42f - 0.22f * lt, 1.0f);
+                    }
+                }
+            }
+
+            // 3. Volumetric cloud-base exit burst billboard (kind == 2)
+            pushSeg(startWorld, startWorld, 72.0f, 0.0f, 1.0f, 2.0f);
+
+            // 4. Volumetric ground/water strike impact flash billboard (kind == 3, CG bolts only)
+            if (isCloudToGround)
+            {
+                const std::array<float, 3> impactPos = {endWorld[0], endWorld[1], endWorld[2] + 6.0f};
+                pushSeg(impactPos, impactPos, 34.0f, 1.0f, 1.0f, 3.0f);
+            }
+        }
+
+        bool ensureDirectNativeWeatherLightningPipelinesLocked(
+            FiredodoD3D12NativeCutoverState& st,
+            DirectNativeNextGenState& ng) noexcept
+        {
+            ID3D12Device* dev = st.directPresentDevice;
+            if (!dev || ng.weatherLightningInitFailed)
+            {
+                return false;
+            }
+            if (ng.weatherLightningRootSig && ng.weatherLightningPsoRgba16 && ng.weatherLightningPsoR11 &&
+                ng.weatherLightningSegUpload[0] && ng.weatherLightningSegUpload[1] && ng.weatherLightningSegUpload[2])
+            {
+                return true;
+            }
+
+            if (!ng.weatherLightningRootSig)
+            {
+                D3D12_DESCRIPTOR_RANGE depthRange = {};
+                depthRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+                depthRange.NumDescriptors = 1u; // t0 = gSceneDepth
+                depthRange.BaseShaderRegister = 0u;
+                depthRange.RegisterSpace = 0u;
+                depthRange.OffsetInDescriptorsFromTableStart = 0u;
+
+                D3D12_ROOT_PARAMETER rootParams[3] = {};
+                rootParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                rootParams[0].Constants.ShaderRegister = 0u;
+                rootParams[0].Constants.RegisterSpace = 0u;
+                rootParams[0].Constants.Num32BitValues = static_cast<UINT>(sizeof(WeatherLightningRootCbCpu) / 4u);
+                rootParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+                rootParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                rootParams[1].DescriptorTable.NumDescriptorRanges = 1u;
+                rootParams[1].DescriptorTable.pDescriptorRanges = &depthRange;
+                rootParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+                rootParams[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+                rootParams[2].Descriptor.ShaderRegister = 1u; // t1 = gSegments StructuredBuffer
+                rootParams[2].Descriptor.RegisterSpace = 0u;
+                rootParams[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+
+                D3D12_STATIC_SAMPLER_DESC pointSamp = {};
+                pointSamp.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+                pointSamp.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+                pointSamp.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+                pointSamp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+                pointSamp.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+                pointSamp.MaxLOD = D3D12_FLOAT32_MAX;
+                pointSamp.ShaderRegister = 0u;
+                pointSamp.RegisterSpace = 0u;
+                pointSamp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+                D3D12_ROOT_SIGNATURE_DESC rsDesc = {};
+                rsDesc.NumParameters = 3u;
+                rsDesc.pParameters = rootParams;
+                rsDesc.NumStaticSamplers = 1u;
+                rsDesc.pStaticSamplers = &pointSamp;
+                rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+                ID3DBlob* sigBlob = nullptr;
+                ID3DBlob* errBlob = nullptr;
+                const HRESULT serHr = D3D12SerializeRootSignature(
+                    &rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &errBlob);
+                if (errBlob) errBlob->Release();
+                if (FAILED(serHr) || !sigBlob)
+                {
+                    if (sigBlob) sigBlob->Release();
+                    ng.weatherLightningInitFailed = true;
+                    return false;
+                }
+                const HRESULT rsHr = dev->CreateRootSignature(
+                    0u, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(),
+                    __uuidof(ID3D12RootSignature), reinterpret_cast<void**>(&ng.weatherLightningRootSig));
+                sigBlob->Release();
+                if (FAILED(rsHr) || !ng.weatherLightningRootSig)
+                {
+                    ng.weatherLightningInitFailed = true;
+                    return false;
+                }
+                (void)ng.weatherLightningRootSig->SetName(L"Firedodo_WeatherLightningRootSig_v1");
+            }
+
+            std::vector<std::uint8_t> vsBytes;
+            std::vector<std::uint8_t> psBytes;
+            const char* hlsl = firedodoGetNativeWeatherLightningHlsl();
+            if (!compileDirectNativeHlslCached("weather_lightning_vs_v2", hlsl, "VSLightningBolt", "vs_5_0", vsBytes) ||
+                !compileDirectNativeHlslCached("weather_lightning_ps_v2", hlsl, "PSLightningBolt", "ps_5_0", psBytes) ||
+                vsBytes.empty() || psBytes.empty())
+            {
+                ng.weatherLightningInitFailed = true;
+                return false;
+            }
+
+            if (!ng.weatherLightningPsoRgba16 || !ng.weatherLightningPsoR11)
+            {
+                D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
+                desc.pRootSignature = ng.weatherLightningRootSig;
+                desc.VS = {vsBytes.data(), vsBytes.size()};
+                desc.PS = {psBytes.data(), psBytes.size()};
+                desc.SampleMask = UINT_MAX;
+                desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+                desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+                desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+                desc.RasterizerState.DepthClipEnable = TRUE;
+
+                // Pure additive HDR plasma blend (RGB only so worldHdr.a prim-glow mask stays untouched)
+                auto& rt0 = desc.BlendState.RenderTarget[0];
+                rt0.BlendEnable = TRUE;
+                rt0.SrcBlend = D3D12_BLEND_ONE;
+                rt0.DestBlend = D3D12_BLEND_ONE;
+                rt0.BlendOp = D3D12_BLEND_OP_ADD;
+                rt0.SrcBlendAlpha = D3D12_BLEND_ZERO;
+                rt0.DestBlendAlpha = D3D12_BLEND_ONE;
+                rt0.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+                rt0.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE;
+
+                desc.DepthStencilState.DepthEnable = FALSE;
+                desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+                desc.DepthStencilState.StencilEnable = FALSE;
+
+                desc.NumRenderTargets = 1u;
+                desc.DSVFormat = DXGI_FORMAT_UNKNOWN;
+                desc.SampleDesc.Count = 1u;
+
+                if (!ng.weatherLightningPsoRgba16)
+                {
+                    desc.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                    if (FAILED(firedodoLoadOrCreateGraphicsPso(
+                            dev, L"Firedodo_WeatherLightning_RGBA16F_v2", desc, &ng.weatherLightningPsoRgba16)) ||
+                        !ng.weatherLightningPsoRgba16)
+                    {
+                        ng.weatherLightningInitFailed = true;
+                        return false;
+                    }
+                }
+                if (!ng.weatherLightningPsoR11)
+                {
+                    desc.RTVFormats[0] = DXGI_FORMAT_R11G11B10_FLOAT;
+                    if (FAILED(firedodoLoadOrCreateGraphicsPso(
+                            dev, L"Firedodo_WeatherLightning_R11G11B10F_v2", desc, &ng.weatherLightningPsoR11)) ||
+                        !ng.weatherLightningPsoR11)
+                    {
+                        ng.weatherLightningInitFailed = true;
+                        return false;
+                    }
+                }
+            }
+
+            for (U32 i = 0u; i < 3u; ++i)
+            {
+                if (!ng.weatherLightningSegUpload[i])
+                {
+                    D3D12_HEAP_PROPERTIES upHeap = {};
+                    upHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+                    upHeap.CreationNodeMask = 1u;
+                    upHeap.VisibleNodeMask = 1u;
+                    D3D12_RESOURCE_DESC bufDesc = {};
+                    bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                    bufDesc.Width = static_cast<UINT64>(kMaxLightningSegments) * sizeof(LightningSegmentCpu);
+                    bufDesc.Height = 1u;
+                    bufDesc.DepthOrArraySize = 1u;
+                    bufDesc.MipLevels = 1u;
+                    bufDesc.Format = DXGI_FORMAT_UNKNOWN;
+                    bufDesc.SampleDesc.Count = 1u;
+                    bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                    if (FAILED(dev->CreateCommittedResource(
+                            &upHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+                            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                            IID_PPV_ARGS(&ng.weatherLightningSegUpload[i]))) ||
+                        !ng.weatherLightningSegUpload[i])
+                    {
+                        ng.weatherLightningInitFailed = true;
+                        return false;
+                    }
+                    (void)ng.weatherLightningSegUpload[i]->SetName(L"Firedodo_WeatherLightningSegUpload");
+                    const D3D12_RANGE rr{0u, 0u};
+                    if (FAILED(ng.weatherLightningSegUpload[i]->Map(0u, &rr, &ng.weatherLightningSegMapped[i])) ||
+                        !ng.weatherLightningSegMapped[i])
+                    {
+                        ng.weatherLightningInitFailed = true;
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
 
         void syncWeatherShelterUnifiedSrvLocked(
             FiredodoD3D12NativeCutoverState& st,
@@ -1603,41 +2255,76 @@ float4 PSWeatherPrecip(VSPrecipOut i) : SV_Target0
     bool recordDirectNativeWeatherPrecipPassLocked(
         const DirectNativeWeatherPrecipContext& ctx) noexcept
     {
-        if (!ctx.cmdList || !ctx.weatherSnap.hasPrecipitation() ||
+        const bool wantPrecip = ctx.weatherSnap.hasPrecipitation();
+        const bool wantLightning = ctx.weatherSnap.hasActiveLightningBolt();
+        if (!ctx.cmdList || (!wantPrecip && !wantLightning) ||
             !ctx.sceneDepthRes || ctx.targetWidth == 0u || ctx.targetHeight == 0u ||
             !ctx.st.directPresentDevice || !ctx.st.directPresentSrvHeap ||
             ctx.st.directPresentSrvDescriptorSize == 0u)
         {
             return false;
         }
-        if (!ensureDirectNativeWeatherPrecipPipelinesLocked(ctx.st, ctx.ng))
+
+        bool canDrawPrecip = false;
+        ID3D12PipelineState* precipPso = nullptr;
+        U32 rainCount = 0u;
+        U32 snowCount = 0u;
+        U32 totalCount = 0u;
+        if (wantPrecip && ensureDirectNativeWeatherPrecipPipelinesLocked(ctx.st, ctx.ng))
         {
-            return false;
-        }
-        ID3D12PipelineState* const pso =
-            (ctx.targetRtvFormat == DXGI_FORMAT_R11G11B10_FLOAT)
+            precipPso = (ctx.targetRtvFormat == DXGI_FORMAT_R11G11B10_FLOAT)
                 ? ctx.ng.weatherPrecipPsoRevZ
                 : ctx.ng.weatherPrecipPsoStdZ;
-        if (!pso || !ctx.ng.weatherPrecipRootSig)
-        {
-            return false;
+            const float rainIntensity = std::clamp(ctx.weatherSnap.rainIntensity, 0.0f, 1.0f);
+            const float snowIntensity = std::clamp(ctx.weatherSnap.snowIntensity, 0.0f, 1.0f);
+            rainCount = (rainIntensity > 1e-3f)
+                ? std::clamp(static_cast<U32>(1200.0f + rainIntensity * 14800.0f), 256u, 16000u)
+                : 0u;
+            snowCount = (snowIntensity > 1e-3f)
+                ? std::clamp(static_cast<U32>(1200.0f + snowIntensity * 16800.0f), 256u, 18000u)
+                : 0u;
+            totalCount = rainCount + snowCount;
+            canDrawPrecip = (precipPso != nullptr && ctx.ng.weatherPrecipRootSig != nullptr && totalCount > 0u);
         }
 
-        const float rainIntensity = std::clamp(ctx.weatherSnap.rainIntensity, 0.0f, 1.0f);
-        const float snowIntensity = std::clamp(ctx.weatherSnap.snowIntensity, 0.0f, 1.0f);
-        const U32 rainCount = (rainIntensity > 1e-3f)
-            ? std::clamp(static_cast<U32>(1200.0f + rainIntensity * 14800.0f), 256u, 16000u)
-            : 0u;
-        const U32 snowCount = (snowIntensity > 1e-3f)
-            ? std::clamp(static_cast<U32>(1200.0f + snowIntensity * 16800.0f), 256u, 18000u)
-            : 0u;
-        const U32 totalCount = rainCount + snowCount;
-        if (totalCount == 0u)
+        bool canDrawLightning = false;
+        ID3D12PipelineState* lightningPso = nullptr;
+        if (wantLightning && ensureDirectNativeWeatherLightningPipelinesLocked(ctx.st, ctx.ng))
+        {
+            lightningPso = (ctx.targetRtvFormat == DXGI_FORMAT_R11G11B10_FLOAT)
+                ? ctx.ng.weatherLightningPsoR11
+                : ctx.ng.weatherLightningPsoRgba16;
+            if (ctx.ng.weatherLightningCachedBoltId != ctx.weatherSnap.lightningBoltId)
+            {
+                buildProceduralLightningSegments(
+                    ctx.weatherSnap.lightningBoltId,
+                    ctx.weatherSnap.lightningStartWorld,
+                    ctx.weatherSnap.lightningEndWorld,
+                    ctx.weatherSnap.lightningIsCloudToGround,
+                    ctx.ng.weatherLightningCachedSegData,
+                    ctx.ng.weatherLightningCachedSegCount);
+                ctx.ng.weatherLightningCachedBoltId = ctx.weatherSnap.lightningBoltId;
+            }
+            const U32 slotIdx = ctx.frameSlot % 3u;
+            if (lightningPso && ctx.ng.weatherLightningRootSig &&
+                ctx.ng.weatherLightningCachedSegCount > 0u &&
+                ctx.ng.weatherLightningSegMapped[slotIdx] != nullptr)
+            {
+                std::memcpy(
+                    ctx.ng.weatherLightningSegMapped[slotIdx],
+                    ctx.ng.weatherLightningCachedSegData.data(),
+                    static_cast<std::size_t>(ctx.ng.weatherLightningCachedSegCount) * sizeof(LightningSegmentCpu));
+                canDrawLightning = true;
+            }
+        }
+
+        if (!canDrawPrecip && !canDrawLightning)
         {
             return false;
         }
 
         const bool useShelter =
+            canDrawPrecip &&
             ctx.weatherSnap.shelterOcclusionEnabled &&
             ctx.ng.weatherShelterValid &&
             ctx.ng.weatherShelterDepthD3D12 != nullptr;
@@ -1646,8 +2333,12 @@ float4 PSWeatherPrecip(VSPrecipOut i) : SV_Target0
             ? ctx.ng.weatherShelterDepthD3D12
             : nullptr;
 
-        const bool snowAtlasReady = ensureAndUploadWeatherSnowAtlasLocked(ctx.st, ctx.ng, ctx.cmdList, ctx.perf);
-        ID3D12Resource* const snowAtlasTex = snowAtlasReady ? ctx.ng.weatherSnowAtlasD3D12 : nullptr;
+        ID3D12Resource* snowAtlasTex = nullptr;
+        if (canDrawPrecip)
+        {
+            const bool snowAtlasReady = ensureAndUploadWeatherSnowAtlasLocked(ctx.st, ctx.ng, ctx.cmdList, ctx.perf);
+            snowAtlasTex = snowAtlasReady ? ctx.ng.weatherSnowAtlasD3D12 : nullptr;
+        }
 
         const D3D12_CPU_DESCRIPTOR_HANDLE srv0Cpu = unifiedSvCpuHandle(
             ctx.st.directPresentSrvHeap,
@@ -1673,6 +2364,12 @@ float4 PSWeatherPrecip(VSPrecipOut i) : SV_Target0
             ctx.frameSlot,
             kUnifiedPostPassesBase + kUnifiedWeatherPrecipOffset,
             0u);
+        const D3D12_GPU_DESCRIPTOR_HANDLE depthSrvGpu = unifiedSvGpuHandle(
+            ctx.st.directPresentSrvHeap,
+            ctx.st.directPresentSrvDescriptorSize,
+            ctx.frameSlot,
+            kUnifiedPostPassesBase + kUnifiedWeatherPrecipOffset,
+            1u);
 
         D3D12_SHADER_RESOURCE_VIEW_DESC depthSrv = {};
         depthSrv.Format = DXGI_FORMAT_R32_FLOAT;
@@ -1689,75 +2386,6 @@ float4 PSWeatherPrecip(VSPrecipOut i) : SV_Target0
         snowSrv.Texture2D.MostDetailedMip = 0u;
         snowSrv.Texture2D.MipLevels = kSnowAtlasMips;
         ctx.st.directPresentDevice->CreateShaderResourceView(snowAtlasTex, &snowSrv, srv2Cpu);
-
-        const float skyLinR = wpSrgbToLinear(ctx.eepHorizonHaze[0] * 0.5f);
-        const float skyLinG = wpSrgbToLinear(ctx.eepHorizonHaze[1] * 0.5f);
-        const float skyLinB = wpSrgbToLinear(ctx.eepHorizonHaze[2] * 0.5f);
-        const float sunLinR = wpSrgbToLinear(ctx.eepSunColor[0]);
-        const float sunLinG = wpSrgbToLinear(ctx.eepSunColor[1]);
-        const float sunLinB = wpSrgbToLinear(ctx.eepSunColor[2]);
-        const float tintR = std::clamp(skyLinR * 0.95f + sunLinR * 0.45f + 0.015f, 0.015f, 2.2f);
-        const float tintG = std::clamp(skyLinG * 1.00f + sunLinG * 0.45f + 0.018f, 0.018f, 2.2f);
-        const float tintB = std::clamp(skyLinB * 1.10f + sunLinB * 0.48f + 0.024f, 0.024f, 2.4f);
-
-        const float camVx = std::clamp(ctx.camDeltaPerFrame[0] * 60.0f, -8.0f, 8.0f);
-        const float camVy = std::clamp(ctx.camDeltaPerFrame[1] * 60.0f, -8.0f, 8.0f);
-        const float camVz = std::clamp(ctx.camDeltaPerFrame[2] * 60.0f, -8.0f, 8.0f);
-
-        const U32 flags =
-            (useShelter ? 1u : 0u) |
-            (ctx.weatherSnap.coastalFrontActive ? 2u : 0u);
-
-        WeatherPrecipRootCbCpu cb{};
-        cb.viewProj = ctx.viewProj;
-        cb.camOriginAndTime = {
-            ctx.camOrigin[0], ctx.camOrigin[1], ctx.camOrigin[2],
-            ctx.weatherSnap.weatherTimeSec};
-        // Match WeatherDirector aerodynamic drag curve so streak tilt aligns 100% with integrated advection.
-        const float rawWx = std::clamp(ctx.weatherSnap.windXY[0], -32.0f, 32.0f);
-        const float rawWy = std::clamp(ctx.weatherSnap.windXY[1], -32.0f, 32.0f);
-        const float rawWMag = std::sqrt(rawWx * rawWx + rawWy * rawWy);
-        const float pScale = (rawWMag > 1e-4f) ? (0.26f / (1.0f + rawWMag * 0.055f)) : 0.0f;
-        cb.windAndFall = {
-            rawWx * pScale,
-            rawWy * pScale,
-            3.8f + rainIntensity * 2.4f,
-            rainIntensity};
-        cb.rainTintAndSize = {
-            tintR, tintG, tintB,
-            std::clamp(ctx.weatherSnap.rainDropSize, 0.4f, 1.8f)};
-        cb.camVelAndShutter = {camVx, camVy, camVz, 0.036f};
-        cb.boxSizeAndNearFade = {24.0f, 24.0f, 20.0f, 0.65f};
-        cb.snowParams = {
-            snowIntensity,
-            std::clamp(ctx.weatherSnap.snowSwirl, 0.0f, 1.0f),
-            0.55f + snowIntensity * 0.55f,
-            static_cast<float>(rainCount)};
-        cb.shelterParams = {
-            ctx.ng.weatherShelterAnchorWorld[0],
-            ctx.ng.weatherShelterAnchorWorld[1],
-            ctx.ng.weatherShelterAnchorWorld[2] + kShelterTopOffsetM,
-            useShelter ? kShelterRangeZM : 0.0f};
-        cb.frontOriginAndDir = {
-            ctx.weatherSnap.coastalFrontOriginXY[0],
-            ctx.weatherSnap.coastalFrontOriginXY[1],
-            ctx.weatherSnap.coastalFrontDirXY[0],
-            ctx.weatherSnap.coastalFrontDirXY[1]};
-        cb.frontStateAndFlags = {
-            ctx.weatherSnap.coastalFrontPosAlongDir,
-            std::clamp(ctx.weatherSnap.coastalFrontHalfWidth, 4.0f, 1000.0f),
-            static_cast<float>(flags),
-            static_cast<float>(totalCount)};
-        cb.viewportInvAndRevZ = {
-            1.0f / static_cast<float>(ctx.targetWidth),
-            1.0f / static_cast<float>(ctx.targetHeight),
-            ctx.reverseZ ? 1.0f : 0.0f,
-            0.0f};
-        cb.precipDrift = {
-            ctx.weatherSnap.precipWindDriftXY[0],
-            ctx.weatherSnap.precipWindDriftXY[1],
-            ctx.weatherSnap.precipRainFallOffsetM,
-            ctx.weatherSnap.precipSnowFallOffsetM};
 
         constexpr D3D12_RESOURCE_STATES kPrecipDepthSrv =
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -1781,15 +2409,123 @@ float4 PSWeatherPrecip(VSPrecipOut i) : SV_Target0
         ctx.cmdList->OMSetRenderTargets(1u, &ctx.hdrRtv, FALSE, nullptr);
         ctx.cmdList->RSSetViewports(1u, &vp);
         ctx.cmdList->RSSetScissorRects(1u, &sc);
-        ctx.cmdList->SetGraphicsRootSignature(ctx.ng.weatherPrecipRootSig);
-        ctx.cmdList->SetPipelineState(pso);
         ctx.cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        ctx.cmdList->SetGraphicsRoot32BitConstants(
-            0u, static_cast<UINT>(sizeof(WeatherPrecipRootCbCpu) / 4u), &cb, 0u);
-        ctx.cmdList->SetGraphicsRootDescriptorTable(1u, srvGpuBase);
-        ctx.cmdList->DrawInstanced(6u, totalCount, 0u, 0u);
-        ++ctx.perf.drawInstancedCount;
-        ++ctx.perf.psoSwitchCount;
+
+        // Draw 3D forked animated lightning bolt BEFORE near-camera rain streaks so foreground rain sits in front of the bolt
+        if (canDrawLightning)
+        {
+            const U32 slotIdx = ctx.frameSlot % 3u;
+            const std::uint32_t seedHash = static_cast<std::uint32_t>((ctx.weatherSnap.lightningBoltId * 2654435761u) & 0xFFFFu);
+            WeatherLightningRootCbCpu lcb{};
+            lcb.viewProj = ctx.viewProj;
+            lcb.camOriginAndAge = {
+                ctx.camOrigin[0], ctx.camOrigin[1], ctx.camOrigin[2],
+                ctx.weatherSnap.lightningAgeSec};
+            lcb.viewportInvAndRevZ = {
+                1.0f / static_cast<float>(ctx.targetWidth),
+                1.0f / static_cast<float>(ctx.targetHeight),
+                ctx.reverseZ ? 1.0f : 0.0f,
+                static_cast<float>(seedHash) * (1.0f / 65535.0f)};
+            lcb.boltParams = {
+                ctx.weatherSnap.lightningDistanceM,
+                ctx.weatherSnap.lightningIsCloudToGround ? 1.0f : 0.0f,
+                ctx.weatherSnap.fogExtinction,
+                static_cast<float>(ctx.ng.weatherLightningCachedSegCount)};
+
+            ctx.cmdList->SetGraphicsRootSignature(ctx.ng.weatherLightningRootSig);
+            ctx.cmdList->SetPipelineState(lightningPso);
+            ctx.cmdList->SetGraphicsRoot32BitConstants(
+                0u, static_cast<UINT>(sizeof(WeatherLightningRootCbCpu) / 4u), &lcb, 0u);
+            ctx.cmdList->SetGraphicsRootDescriptorTable(1u, depthSrvGpu);
+            ctx.cmdList->SetGraphicsRootShaderResourceView(
+                2u, ctx.ng.weatherLightningSegUpload[slotIdx]->GetGPUVirtualAddress());
+            ctx.cmdList->DrawInstanced(6u, ctx.ng.weatherLightningCachedSegCount, 0u, 0u);
+            ++ctx.perf.drawInstancedCount;
+            ++ctx.perf.psoSwitchCount;
+        }
+
+        if (canDrawPrecip)
+        {
+            const float rainIntensity = std::clamp(ctx.weatherSnap.rainIntensity, 0.0f, 1.0f);
+            const float snowIntensity = std::clamp(ctx.weatherSnap.snowIntensity, 0.0f, 1.0f);
+            const float skyLinR = wpSrgbToLinear(ctx.eepHorizonHaze[0] * 0.5f);
+            const float skyLinG = wpSrgbToLinear(ctx.eepHorizonHaze[1] * 0.5f);
+            const float skyLinB = wpSrgbToLinear(ctx.eepHorizonHaze[2] * 0.5f);
+            const float sunLinR = wpSrgbToLinear(ctx.eepSunColor[0]);
+            const float sunLinG = wpSrgbToLinear(ctx.eepSunColor[1]);
+            const float sunLinB = wpSrgbToLinear(ctx.eepSunColor[2]);
+            const float tintR = std::clamp(skyLinR * 0.95f + sunLinR * 0.45f + 0.015f, 0.015f, 2.2f);
+            const float tintG = std::clamp(skyLinG * 1.00f + sunLinG * 0.45f + 0.018f, 0.018f, 2.2f);
+            const float tintB = std::clamp(skyLinB * 1.10f + sunLinB * 0.48f + 0.024f, 0.024f, 2.4f);
+
+            const float camVx = std::clamp(ctx.camDeltaPerFrame[0] * 60.0f, -8.0f, 8.0f);
+            const float camVy = std::clamp(ctx.camDeltaPerFrame[1] * 60.0f, -8.0f, 8.0f);
+            const float camVz = std::clamp(ctx.camDeltaPerFrame[2] * 60.0f, -8.0f, 8.0f);
+
+            const U32 flags =
+                (useShelter ? 1u : 0u) |
+                (ctx.weatherSnap.coastalFrontActive ? 2u : 0u);
+
+            WeatherPrecipRootCbCpu cb{};
+            cb.viewProj = ctx.viewProj;
+            cb.camOriginAndTime = {
+                ctx.camOrigin[0], ctx.camOrigin[1], ctx.camOrigin[2],
+                ctx.weatherSnap.weatherTimeSec};
+            // Match WeatherDirector aerodynamic drag curve so streak tilt aligns 100% with integrated advection.
+            const float rawWx = std::clamp(ctx.weatherSnap.windXY[0], -32.0f, 32.0f);
+            const float rawWy = std::clamp(ctx.weatherSnap.windXY[1], -32.0f, 32.0f);
+            const float rawWMag = std::sqrt(rawWx * rawWx + rawWy * rawWy);
+            const float pScale = (rawWMag > 1e-4f) ? (0.26f / (1.0f + rawWMag * 0.055f)) : 0.0f;
+            cb.windAndFall = {
+                rawWx * pScale,
+                rawWy * pScale,
+                3.8f + rainIntensity * 2.4f,
+                rainIntensity};
+            cb.rainTintAndSize = {
+                tintR, tintG, tintB,
+                std::clamp(ctx.weatherSnap.rainDropSize, 0.4f, 1.8f)};
+            cb.camVelAndShutter = {camVx, camVy, camVz, 0.036f};
+            cb.boxSizeAndNearFade = {24.0f, 24.0f, 20.0f, 0.65f};
+            cb.snowParams = {
+                snowIntensity,
+                std::clamp(ctx.weatherSnap.snowSwirl, 0.0f, 1.0f),
+                0.55f + snowIntensity * 0.55f,
+                static_cast<float>(rainCount)};
+            cb.shelterParams = {
+                ctx.ng.weatherShelterAnchorWorld[0],
+                ctx.ng.weatherShelterAnchorWorld[1],
+                ctx.ng.weatherShelterAnchorWorld[2] + kShelterTopOffsetM,
+                useShelter ? kShelterRangeZM : 0.0f};
+            cb.frontOriginAndDir = {
+                ctx.weatherSnap.coastalFrontOriginXY[0],
+                ctx.weatherSnap.coastalFrontOriginXY[1],
+                ctx.weatherSnap.coastalFrontDirXY[0],
+                ctx.weatherSnap.coastalFrontDirXY[1]};
+            cb.frontStateAndFlags = {
+                ctx.weatherSnap.coastalFrontPosAlongDir,
+                std::clamp(ctx.weatherSnap.coastalFrontHalfWidth, 4.0f, 1000.0f),
+                static_cast<float>(flags),
+                static_cast<float>(totalCount)};
+            cb.viewportInvAndRevZ = {
+                1.0f / static_cast<float>(ctx.targetWidth),
+                1.0f / static_cast<float>(ctx.targetHeight),
+                ctx.reverseZ ? 1.0f : 0.0f,
+                0.0f};
+            cb.precipDrift = {
+                ctx.weatherSnap.precipWindDriftXY[0],
+                ctx.weatherSnap.precipWindDriftXY[1],
+                ctx.weatherSnap.precipRainFallOffsetM,
+                ctx.weatherSnap.precipSnowFallOffsetM};
+
+            ctx.cmdList->SetGraphicsRootSignature(ctx.ng.weatherPrecipRootSig);
+            ctx.cmdList->SetPipelineState(precipPso);
+            ctx.cmdList->SetGraphicsRoot32BitConstants(
+                0u, static_cast<UINT>(sizeof(WeatherPrecipRootCbCpu) / 4u), &cb, 0u);
+            ctx.cmdList->SetGraphicsRootDescriptorTable(1u, srvGpuBase);
+            ctx.cmdList->DrawInstanced(6u, totalCount, 0u, 0u);
+            ++ctx.perf.drawInstancedCount;
+            ++ctx.perf.psoSwitchCount;
+        }
 
         D3D12_RESOURCE_BARRIER depthToWrite = {};
         depthToWrite.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -1801,5 +2537,350 @@ float4 PSWeatherPrecip(VSPrecipOut i) : SV_Target0
         ++ctx.perf.resourceBarrierCalls;
         ++ctx.perf.resourceTransitionsCount;
         return true;
+    }
+
+    namespace
+    {
+        constexpr U32 kWaterFoamDim  = 512u;
+        constexpr U32 kWaterFoamMips = 10u; // 512..1
+
+        // Deterministic seamless 512x512 bubbly foam fallback if weather_water_foam.png is missing.
+        void buildFallbackWaterFoam512(std::vector<std::uint8_t>& outPixels) noexcept
+        {
+            outPixels.assign(static_cast<std::size_t>(kWaterFoamDim) * kWaterFoamDim, 0u);
+            auto hash2 = [](S32 x, S32 y, S32 period, U32 seed) noexcept -> float {
+                S32 px = x % period; if (px < 0) px += period;
+                S32 py = y % period; if (py < 0) py += period;
+                U32 h = static_cast<U32>(px) * 374761393u + static_cast<U32>(py) * 668265263u + seed * 1442695041u;
+                h = (h ^ (h >> 13u)) * 1274126177u;
+                return static_cast<float>((h ^ (h >> 16u)) & 0xFFFFu) * (1.0f / 65535.0f);
+            };
+            auto worley = [&hash2](float u, float v, S32 cells, U32 seed) noexcept -> float {
+                const float gx = u * static_cast<float>(cells);
+                const float gy = v * static_cast<float>(cells);
+                const S32 cx = static_cast<S32>(std::floor(gx));
+                const S32 cy = static_cast<S32>(std::floor(gy));
+                float minD2 = 9.0f;
+                for (S32 dy = -1; dy <= 1; ++dy)
+                {
+                    for (S32 dx = -1; dx <= 1; ++dx)
+                    {
+                        const S32 nx = cx + dx;
+                        const S32 ny = cy + dy;
+                        const float px = static_cast<float>(nx) + 0.15f + 0.70f * hash2(nx, ny, cells, seed);
+                        const float py = static_cast<float>(ny) + 0.15f + 0.70f * hash2(nx, ny, cells, seed + 17u);
+                        const float ddx = gx - px;
+                        const float ddy = gy - py;
+                        minD2 = std::min(minD2, ddx * ddx + ddy * ddy);
+                    }
+                }
+                return std::sqrt(minD2);
+            };
+            auto ss = [](float e0, float e1, float x) noexcept -> float {
+                const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+                return t * t * (3.0f - 2.0f * t);
+            };
+            for (U32 y = 0u; y < kWaterFoamDim; ++y)
+            {
+                const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(kWaterFoamDim);
+                for (U32 x = 0u; x < kWaterFoamDim; ++x)
+                {
+                    const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(kWaterFoamDim);
+                    const float w0 = ss(0.18f, 0.65f, worley(u, v, 8, 101u));
+                    const float w1 = ss(0.20f, 0.62f, worley(u, v, 18, 202u));
+                    const float w2 = ss(0.22f, 0.58f, worley(u, v, 36, 303u));
+                    const float val = std::clamp((0.40f * w0 + 0.38f * w1 + 0.22f * w2) * (0.25f + 0.75f * w0), 0.0f, 1.0f);
+                    outPixels[static_cast<std::size_t>(y) * kWaterFoamDim + x] =
+                        static_cast<std::uint8_t>(std::clamp(val * 255.0f + 0.5f, 0.0f, 255.0f));
+                }
+            }
+        }
+
+        // Load LGPL 512x512 tileable sea-foam PNG (user settings override -> skins/default/textures -> fallback).
+        bool loadWaterFoamPngTo512R8(std::vector<std::uint8_t>& outPixels) noexcept
+        {
+            if (!gDirUtilp)
+            {
+                return false;
+            }
+            const std::string candidates[2] = {
+                gDirUtilp->getExpandedFilename(LL_PATH_USER_SETTINGS, "weather_water_foam.png"),
+                gDirUtilp->getExpandedFilename(LL_PATH_SKINS, "default/textures", "weather_water_foam.png")
+            };
+            for (const std::string& path : candidates)
+            {
+                if (path.empty()) continue;
+                try
+                {
+                    LLPointer<LLImagePNG> pngImg = new LLImagePNG;
+                    LLPointer<LLImageRaw> rawImg = new LLImageRaw;
+                    if (!pngImg->load(path) || !pngImg->decode(rawImg, 0.0f))
+                    {
+                        continue;
+                    }
+                    const U8* src = rawImg->getData();
+                    const S32 w = rawImg->getWidth();
+                    const S32 h = rawImg->getHeight();
+                    const S32 c = rawImg->getComponents();
+                    if (!src || w <= 0 || h <= 0 || c <= 0)
+                    {
+                        continue;
+                    }
+                    auto sampleLuma = [src, w, h, c](S32 sx, S32 sy) noexcept -> float {
+                        const S32 cx = std::clamp(sx, 0, w - 1);
+                        // LLImageRaw stores PNG rows bottom-up; flip to top-down D3D12 UV.
+                        const S32 cy = std::clamp((h - 1) - sy, 0, h - 1);
+                        const U8* p = src + (static_cast<std::size_t>(cy) * static_cast<std::size_t>(w) + static_cast<std::size_t>(cx)) * static_cast<std::size_t>(c);
+                        if (c == 1 || c == 2) return static_cast<float>(p[0]) * (1.0f / 255.0f);
+                        return (0.299f * static_cast<float>(p[0]) +
+                                0.587f * static_cast<float>(p[1]) +
+                                0.114f * static_cast<float>(p[2])) * (1.0f / 255.0f);
+                    };
+                    outPixels.assign(static_cast<std::size_t>(kWaterFoamDim) * kWaterFoamDim, 0u);
+                    if (w == static_cast<S32>(kWaterFoamDim) && h == static_cast<S32>(kWaterFoamDim))
+                    {
+                        for (U32 y = 0u; y < kWaterFoamDim; ++y)
+                        {
+                            for (U32 x = 0u; x < kWaterFoamDim; ++x)
+                            {
+                                const float v = sampleLuma(static_cast<S32>(x), static_cast<S32>(y));
+                                outPixels[static_cast<std::size_t>(y) * kWaterFoamDim + x] =
+                                    static_cast<std::uint8_t>(std::clamp(v * 255.0f + 0.5f, 0.0f, 255.0f));
+                            }
+                        }
+                    }
+                    else
+                    {
+                        for (U32 y = 0u; y < kWaterFoamDim; ++y)
+                        {
+                            const float fy = ((static_cast<float>(y) + 0.5f) / static_cast<float>(kWaterFoamDim)) * static_cast<float>(h) - 0.5f;
+                            const S32 y0 = static_cast<S32>(std::floor(fy));
+                            const float wy = fy - static_cast<float>(y0);
+                            for (U32 x = 0u; x < kWaterFoamDim; ++x)
+                            {
+                                const float fx = ((static_cast<float>(x) + 0.5f) / static_cast<float>(kWaterFoamDim)) * static_cast<float>(w) - 0.5f;
+                                const S32 x0 = static_cast<S32>(std::floor(fx));
+                                const float wx = fx - static_cast<float>(x0);
+                                const float v00 = sampleLuma(x0, y0);
+                                const float v10 = sampleLuma(x0 + 1, y0);
+                                const float v01 = sampleLuma(x0, y0 + 1);
+                                const float v11 = sampleLuma(x0 + 1, y0 + 1);
+                                const float v = (v00 * (1.0f - wx) + v10 * wx) * (1.0f - wy) +
+                                                (v01 * (1.0f - wx) + v11 * wx) * wy;
+                                outPixels[static_cast<std::size_t>(y) * kWaterFoamDim + x] =
+                                    static_cast<std::uint8_t>(std::clamp(v * 255.0f + 0.5f, 0.0f, 255.0f));
+                            }
+                        }
+                    }
+                    return true;
+                }
+                catch (...)
+                {
+                }
+            }
+            return false;
+        }
+    } // anonymous namespace
+
+    bool ensureAndSyncDirectNativeWaterFoamLocked(
+        FiredodoD3D12NativeCutoverState& st,
+        DirectNativeNextGenState& ng,
+        D3D12FramePerfStats& perf,
+        ID3D12GraphicsCommandList* cmdList,
+        U32 frameSlot) noexcept
+    {
+        if (ng.weatherWaterFoamUploaded &&
+            ng.weatherWaterFoamD3D12 != nullptr &&
+            ng.lastBoundWaterFoam == ng.weatherWaterFoamD3D12 &&
+            ng.lastBoundWaterFoamHeap == st.directPresentSrvMasterHeap)
+        {
+            return true;
+        }
+        ID3D12Device* dev = st.directPresentDevice;
+        if (!dev || !cmdList || !st.directPresentSrvMasterHeap || !st.directPresentSrvHeap ||
+            st.directPresentSrvDescriptorSize == 0u)
+        {
+            return false;
+        }
+
+        if (!ng.weatherWaterFoamUploaded)
+        {
+            D3D12_RESOURCE_DESC texDesc = {};
+            texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            texDesc.Width = kWaterFoamDim;
+            texDesc.Height = kWaterFoamDim;
+            texDesc.DepthOrArraySize = 1u;
+            texDesc.MipLevels = static_cast<UINT16>(kWaterFoamMips);
+            texDesc.Format = DXGI_FORMAT_R8_UNORM;
+            texDesc.SampleDesc.Count = 1u;
+            texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            texDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+            if (!ng.weatherWaterFoamD3D12)
+            {
+                D3D12_HEAP_PROPERTIES defHeap = {};
+                defHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+                defHeap.CreationNodeMask = 1u;
+                defHeap.VisibleNodeMask = 1u;
+                if (FAILED(dev->CreateCommittedResource(
+                        &defHeap, D3D12_HEAP_FLAG_NONE, &texDesc,
+                        D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                        IID_PPV_ARGS(&ng.weatherWaterFoamD3D12))) ||
+                    !ng.weatherWaterFoamD3D12)
+                {
+                    return false;
+                }
+                (void)ng.weatherWaterFoamD3D12->SetName(L"Firedodo_WaterFoam512_R8");
+            }
+
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[kWaterFoamMips] = {};
+            UINT numRows[kWaterFoamMips] = {};
+            UINT64 rowSizes[kWaterFoamMips] = {};
+            UINT64 totalUploadBytes = 0u;
+            dev->GetCopyableFootprints(
+                &texDesc, 0u, kWaterFoamMips, 0u, footprints, numRows, rowSizes, &totalUploadBytes);
+            if (totalUploadBytes == 0u)
+            {
+                return false;
+            }
+
+            if (!ng.weatherWaterFoamUpload)
+            {
+                D3D12_HEAP_PROPERTIES upHeap = {};
+                upHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+                upHeap.CreationNodeMask = 1u;
+                upHeap.VisibleNodeMask = 1u;
+                D3D12_RESOURCE_DESC upDesc = {};
+                upDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                upDesc.Width = totalUploadBytes;
+                upDesc.Height = 1u;
+                upDesc.DepthOrArraySize = 1u;
+                upDesc.MipLevels = 1u;
+                upDesc.Format = DXGI_FORMAT_UNKNOWN;
+                upDesc.SampleDesc.Count = 1u;
+                upDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                if (FAILED(dev->CreateCommittedResource(
+                        &upHeap, D3D12_HEAP_FLAG_NONE, &upDesc,
+                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                        IID_PPV_ARGS(&ng.weatherWaterFoamUpload))) ||
+                    !ng.weatherWaterFoamUpload)
+                {
+                    return false;
+                }
+                (void)ng.weatherWaterFoamUpload->SetName(L"Firedodo_WaterFoam512Upload");
+            }
+
+            std::vector<std::uint8_t> mipBuf;
+            if (!loadWaterFoamPngTo512R8(mipBuf))
+            {
+                buildFallbackWaterFoam512(mipBuf);
+            }
+
+            void* mapped = nullptr;
+            const D3D12_RANGE readNone{0u, 0u};
+            if (FAILED(ng.weatherWaterFoamUpload->Map(0u, &readNone, &mapped)) || !mapped)
+            {
+                return false;
+            }
+            auto* dstBase = static_cast<std::uint8_t*>(mapped);
+            std::memset(dstBase, 0, static_cast<std::size_t>(totalUploadBytes));
+
+            std::vector<std::uint8_t> curMip = std::move(mipBuf);
+            std::vector<std::uint8_t> nextMip;
+            U32 curDim = kWaterFoamDim;
+            for (U32 m = 0u; m < kWaterFoamMips; ++m)
+            {
+                const auto& fp = footprints[m];
+                for (U32 y = 0u; y < curDim; ++y)
+                {
+                    std::memcpy(
+                        dstBase + fp.Offset + static_cast<std::size_t>(y) * fp.Footprint.RowPitch,
+                        curMip.data() + static_cast<std::size_t>(y) * curDim,
+                        curDim);
+                }
+                if (m + 1u < kWaterFoamMips)
+                {
+                    const U32 nextDim = std::max<U32>(1u, curDim >> 1u);
+                    nextMip.resize(static_cast<std::size_t>(nextDim) * nextDim);
+                    for (U32 ny = 0u; ny < nextDim; ++ny)
+                    {
+                        const U32 sy0 = std::min<U32>(ny * 2u, curDim - 1u);
+                        const U32 sy1 = std::min<U32>(sy0 + 1u, curDim - 1u);
+                        for (U32 nx = 0u; nx < nextDim; ++nx)
+                        {
+                            const U32 sx0 = std::min<U32>(nx * 2u, curDim - 1u);
+                            const U32 sx1 = std::min<U32>(sx0 + 1u, curDim - 1u);
+                            const U32 sum =
+                                static_cast<U32>(curMip[static_cast<std::size_t>(sy0) * curDim + sx0]) +
+                                static_cast<U32>(curMip[static_cast<std::size_t>(sy0) * curDim + sx1]) +
+                                static_cast<U32>(curMip[static_cast<std::size_t>(sy1) * curDim + sx0]) +
+                                static_cast<U32>(curMip[static_cast<std::size_t>(sy1) * curDim + sx1]);
+                            nextMip[static_cast<std::size_t>(ny) * nextDim + nx] =
+                                static_cast<std::uint8_t>((sum + 2u) >> 2u);
+                        }
+                    }
+                    curMip.swap(nextMip);
+                    curDim = nextDim;
+                }
+            }
+            ng.weatherWaterFoamUpload->Unmap(0u, nullptr);
+
+            for (U32 m = 0u; m < kWaterFoamMips; ++m)
+            {
+                D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
+                dstLoc.pResource = ng.weatherWaterFoamD3D12;
+                dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                dstLoc.SubresourceIndex = m;
+
+                D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
+                srcLoc.pResource = ng.weatherWaterFoamUpload;
+                srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                srcLoc.PlacedFootprint = footprints[m];
+
+                cmdList->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
+            }
+
+            D3D12_RESOURCE_BARRIER toSrv = {};
+            toSrv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            toSrv.Transition.pResource = ng.weatherWaterFoamD3D12;
+            toSrv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            toSrv.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            toSrv.Transition.StateAfter =
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            cmdList->ResourceBarrier(1u, &toSrv);
+            ++perf.resourceBarrierCalls;
+            ++perf.resourceTransitionsCount;
+            ng.weatherWaterFoamUploaded = true;
+        }
+
+        if (ng.weatherWaterFoamUploaded &&
+            ng.weatherWaterFoamD3D12 != nullptr &&
+            (ng.lastBoundWaterFoam != ng.weatherWaterFoamD3D12 ||
+             ng.lastBoundWaterFoamHeap != st.directPresentSrvMasterHeap))
+        {
+            D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+            srvDesc.Format = DXGI_FORMAT_R8_UNORM;
+            srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srvDesc.Texture2D.MostDetailedMip = 0u;
+            srvDesc.Texture2D.MipLevels = kWaterFoamMips;
+
+            D3D12_CPU_DESCRIPTOR_HANDLE masterCpu =
+                st.directPresentSrvMasterHeap->GetCPUDescriptorHandleForHeapStart();
+            masterCpu.ptr += static_cast<SIZE_T>(kDirectNativeWaterFoamSrvSlot) *
+                             st.directPresentSrvDescriptorSize;
+            dev->CreateShaderResourceView(ng.weatherWaterFoamD3D12, &srvDesc, masterCpu);
+            firedodoCoreMarkMasterSrvDescriptorDirtyLocked(kDirectNativeWaterFoamSrvSlot);
+
+            const D3D12_CPU_DESCRIPTOR_HANDLE curSlotCpu = unifiedSvCpuHandle(
+                st.directPresentSrvHeap, st.directPresentSrvDescriptorSize,
+                frameSlot % kDirectNativeSrvFrameRegionCount, 0u, kDirectNativeWaterFoamSrvSlot);
+            dev->CopyDescriptorsSimple(
+                1u, curSlotCpu, masterCpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+            ng.lastBoundWaterFoam = ng.weatherWaterFoamD3D12;
+            ng.lastBoundWaterFoamHeap = st.directPresentSrvMasterHeap;
+        }
+        return ng.weatherWaterFoamUploaded;
     }
 } // namespace firedodo_d3d12_cutover

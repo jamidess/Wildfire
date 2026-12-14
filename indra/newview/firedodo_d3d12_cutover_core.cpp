@@ -449,6 +449,8 @@ bool isPinnedWorldTexKey(U64 texKey) noexcept
         nextGenState().lastBoundWeatherVolCloudsHeap = nullptr;
         nextGenState().lastBoundWaterTerrainHeight = nullptr;
         nextGenState().lastBoundWaterTerrainHeightHeap = nullptr;
+        nextGenState().lastBoundWaterFoam = nullptr;
+        nextGenState().lastBoundWaterFoamHeap = nullptr;
     }
 
     void markMasterSrvDescriptorDirtyLocked(U32 descIdx) noexcept
@@ -4214,7 +4216,9 @@ namespace firedodo_d3d12_cutover
             {
                 auto* mappedCb = static_cast<D3D12NativeFrameConstantsCPU*>(st.directPresentFrameCbvMapped[slot]);
                 const U32 curSurfFlags =
-                    1u | (weatherSnapForStage1.coastalFrontActive ? 2u : 0u);
+                    1u |
+                    (weatherSnapForStage1.coastalFrontActive ? 2u : 0u) |
+                    (weatherSnapForStage1.avatarWeatherEnabled ? 4u : 0u);
                 mappedCb->weatherSurfaceParams[3] = static_cast<float>(curSurfFlags);
                 mappedCb->weatherShelterBounds = {
                     ng.weatherShelterAnchorWorld[0],
@@ -4267,6 +4271,11 @@ namespace firedodo_d3d12_cutover
                 mappedCb->waterTerrainHeightParams[1] = st.waterTerrainRegionOriginXY[1];
                 mappedCb->waterTerrainHeightParams[2] = 1.0f / st.waterTerrainRegionSizeM;
             }
+        }
+        // Region Water AAA Foam: Lazily upload 512x512 mipmapped R8_UNORM tileable sea-foam PNG (SRV 8220u).
+        if (!zeroGlStartupOrDisconnected)
+        {
+            (void)ensureAndSyncDirectNativeWaterFoamLocked(st, ng, perf, cmdList, slot);
         }
 
         if (preDrawSetupCpuStorage) { preDrawSetupCpuStorage->finish(); preDrawSetupCpuStorage.reset(); }

@@ -25,9 +25,7 @@ firedodo_native::NativeOnceResult FiredodoRenderBridge::queueNativeTextureOnce(
     if(mNativeRetainedGrassOnce || !key.valid() || !nativeTextureStreamingRequested() ||
         mNativeCopyTextureClosing || mNativeCopyTextureFailed || mGpuBudgetDeviceLost ||
         mNativeImpostorBackendShutdownRequested || key.deviceEpoch!=mNativeImpostorBackendEpoch ||
-        !mD3D12Device || !mD3D12Queue || !mNativeCopyTextureCache ||
-        (key.kind==NativeOnceKind::Simple?nativeTerrainSkyPresentationIncludesSimple():
-            nativeTerrainSkyPresentationIncludesGrass())) return NativeOnceResult::Failed;
+        !mD3D12Device || !mD3D12Queue || !mNativeCopyTextureCache) return NativeOnceResult::Failed;
     try
     {
         if(!ensureNativeGeometryCache()) return NativeOnceResult::Failed;
@@ -35,20 +33,14 @@ firedodo_native::NativeOnceResult FiredodoRenderBridge::queueNativeTextureOnce(
         candidate->key=key; candidate->device=mD3D12Device; candidate->queue=mD3D12Queue;
         candidate->cacheInstallSerial=mNativeCopyCacheInstallSerial;
         candidate->sourceFrame=source.identity().frame;
-        static LLCachedControl<bool> generateMips(gSavedSettings,"RenderExperimentalD3D12NativeOnceMipGeneration",false);
-        candidate->textureMipGeneration=generateMips();
-        static LLCachedControl<bool> sampleMips(gSavedSettings,"RenderExperimentalD3D12NativeOnceMipSampling",false);
-        candidate->textureMipSampling=sampleMips();
+        candidate->textureMipGeneration=false;
+        candidate->textureMipSampling=false;
         NativeFinalizedOnceTextureConfig textureConfig;
-        textureConfig.samplingPolicy=candidate->textureMipSampling?NativeFinalizedSamplingPolicy::GeneratedTrilinear:
-            NativeFinalizedSamplingPolicy::PreserveCaptured;
-        static LLCachedControl<bool> reuseCopy(gSavedSettings,"RenderExperimentalD3D12NativeOnceReuseCopySource",false);
-        candidate->reuseCopySource=reuseCopy();
-        static LLCachedControl<bool> reuseMip(gSavedSettings,"RenderExperimentalD3D12NativeOnceReuseMipOutput",false);
-        candidate->reuseMipOutput=reuseMip();
-        textureConfig.reuseCompletedOutputs=candidate->reuseMipOutput;
-        textureConfig.sourceMode=candidate->reuseCopySource?NativeFinalizedOnceTextureSource::PublishedCopy:
-            NativeFinalizedOnceTextureSource::FrozenCpu;
+        textureConfig.samplingPolicy=NativeFinalizedSamplingPolicy::PreserveCaptured;
+        candidate->reuseCopySource=false;
+        candidate->reuseMipOutput=false;
+        textureConfig.reuseCompletedOutputs=false;
+        textureConfig.sourceMode=NativeFinalizedOnceTextureSource::FrozenCpu;
         if(gViewerWindow)
         {
             candidate->windowWidth=gViewerWindow->getWindowWidthRaw();
@@ -639,8 +631,6 @@ void FiredodoRenderBridge::pumpNativeTextureOnce()
         mGpuBudgetDeviceLost || mNativeImpostorBackendShutdownRequested ||
         owner->key.deviceEpoch!=mNativeImpostorBackendEpoch || owner->device!=mD3D12Device ||
         owner->queue!=mD3D12Queue || owner->cacheInstallSerial!=mNativeCopyCacheInstallSerial ||
-        (owner->key.kind==NativeOnceKind::Simple?nativeTerrainSkyPresentationIncludesSimple():
-            nativeTerrainSkyPresentationIncludesGrass()) ||
         (gViewerWindow && (owner->windowWidth!=gViewerWindow->getWindowWidthRaw() ||
             owner->windowHeight!=gViewerWindow->getWindowHeightRaw()))) owner->retiring=true;
     if(owner->retiring) { (void)releaseNativeTextureOnce(); return; }
@@ -1027,27 +1017,6 @@ void FiredodoRenderBridge::beginFrame()
     pumpNativeGeometryStreaming();
     pumpNativeTextureOnce();
     if (firedodoInteropTimingEnabled()) refreshGpuBudgetSnapshot();
-    pollNativeDefaultProbeSource();
-    pollNativeLocalProbeUpdates();
-    if(auto* cache=static_cast<firedodo_native::NativeImpostorCache*>(mNativeImpostorCache))
-    {
-        std::size_t published=0,discarded=0;
-        const HRESULT retired=cache->poll(&published,&discarded);
-        if(published || discarded)
-        {
-            const auto stats=cache->stats();
-            LL_INFOS("Firedodo") << "#Firedodo# NativeImpostorCache RETIRE published=" << published
-                << " staleDiscarded=" << discarded << " resident=" << stats.residentImages
-                << " pending=" << stats.pendingProducers << " pendingShadowProducers=" << stats.pendingShadowProducers
-                << " pendingShadowSourceBytes=" << stats.pendingShadowSourceBytes
-                << " ownedShadowSourceBytes=" << stats.ownedShadowSourceBytes << " sourceBytes=" << stats.ownedSourceBytes
-                << " GLAtlasUploads=0 backend=" << mNativeImpostorBackendEpoch << LL_ENDL;
-        }
-        if(FAILED(retired) && retired!=E_PENDING)
-            LL_WARNS_ONCE("Firedodo") << "#Firedodo# NativeImpostorCache POLL_FAIL hr=0x"
-                << std::hex << retired << std::dec << "; producer ownership retained." << LL_ENDL;
-    }
-    pollNativeWaterNormalFrameDiagnostic();
     pumpNativeContinuousWorldStreaming();
     mFrameCounter++;
     mFrameGenEnabled = isFrameGenEnabled();
@@ -1100,7 +1069,6 @@ void FiredodoRenderBridge::updateLiveSceneReplacementOwnership()
 
 void FiredodoRenderBridge::updateLiveGBuffer()
 {
-    pollNativeWaterNormalFrameDiagnostic();
 }
 
 void FiredodoRenderBridge::endFrame()

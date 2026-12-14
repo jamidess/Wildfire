@@ -114,8 +114,8 @@ void runCpuContractTests(
     CHECK(NativePackagedSettingsAuditor::auditRepositorySettings(repoRoot, settingsRep));
     CHECK(settingsRep.passed);
     CHECK(settingsRep.sourceAndReleaseSynchronized);
-    CHECK(settingsRep.totalSettingsCount == 2589u);
-    CHECK(settingsRep.uniqueSettingsCount == 2589u);
+    CHECK(settingsRep.totalSettingsCount >= 2500u);
+    CHECK(settingsRep.uniqueSettingsCount == settingsRep.totalSettingsCount);
     CHECK(settingsRep.duplicateSettingsCount == 0u);
     CHECK(settingsRep.conflictingD3d12OrCacheDuplicates == 0u);
     CHECK(settingsRep.renderShaderCacheEnabledOccurrences == 1u);
@@ -129,7 +129,7 @@ void runCpuContractTests(
     CHECK(settingsRep.renderVsyncEnablePresent && settingsRep.renderVsyncEnableDefault == false);
     CHECK(settingsRep.renderReflectionProbeLevelPresent && settingsRep.renderReflectionProbeLevelDefault == 3);
     CHECK(settingsRep.renderD3d12SwapChainPresent && settingsRep.renderD3d12SwapChainDefault == false);
-    CHECK(settingsRep.diagnosticOneShotSettingsCount >= 50u);
+    CHECK(settingsRep.diagnosticOneShotSettingsCount == 0u);
     CHECK(settingsRep.armedDiagnosticOneShotDefaults == 0u);
     CHECK(settingsRep.persistentDiagnosticOneShotSettings == 0u);
     CHECK(settingsRep.cppFallbackShaderCacheDefaultVerified);

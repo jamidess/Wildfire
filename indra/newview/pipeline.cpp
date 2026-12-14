@@ -65,7 +65,6 @@
 #include "firedodo_sky_geometry_queue_probe.h"
 #include "firedodo_legacy_main_dispatch_probe.h"
 #include "firedodo_postsort_cull_result_probe.h"
-#include "firedodo_water_haze_capture.h"
 #include "firedodo_d3d12_step2a_cache_internal.h"
 #include "llfasttimer.h"
 #include "llfontgl.h"
@@ -175,7 +174,6 @@
 #include "SMAASearchTex.h"
 // <FS:Firedodo> 3D-Guided Neural Rendering & DLSS Bridge
 #include "firedodo_render_bridge.h"
-#include "firedodo_impostor_viewer_capture.h"
 #include "firedodo_impostor_source_bounds.h"
 #include "firedodo_gl_impostor_contact_depth.h"
 #include "firedodo_gl_sky_texture_capture.h"
@@ -4665,7 +4663,9 @@ inline firedodo_step2a_cache::StateSortGroupThrottleInput firedodoBuildStateSort
         return in;
     }
     in.groupHash = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(group));
-    in.groupDistance = group->mDistance;
+    // Use bounding-sphere surface distance so large nearby caves/mountains/yachts (large mRadius)
+    // are never misclassified as "distant (>32m)" and throttled while the camera stands right next to/inside them.
+    in.groupDistance = llmax(0.0f, group->mDistance - group->mRadius);
     in.lastUpdateDistance = group->mLastUpdateDistance;
     LLSpatialPartition* part = group->getSpatialPartition();
     in.isVolumePartition = (part != nullptr && part->mPartitionType == LLViewerRegion::PARTITION_VOLUME);
@@ -5134,7 +5134,7 @@ void LLPipeline::rebuildPriorityGroups()
                 scanIn.frameNum = cur_frame_num;
                 scanIn.isVolumePartition = true;
                 scanIn.hasDrawMap = true;
-                scanIn.groupDistance = g->mDistance;
+                scanIn.groupDistance = llmax(0.0f, g->mDistance - g->mRadius);
                 firedodoScanStateSortGroupUrgentElements(g, scanIn);
                 outIsSelfAvatar = scanIn.isSelfAvatar;
                 return scanIn.hasUrgentDrawable || scanIn.isSelfAvatar;
@@ -5652,14 +5652,6 @@ void LLPipeline::markVisibleInResult(LLDrawable* drawablep, LLCamera& camera, LL
                              //|| av->isInMuteList() // <FS:Ansariel> Partially undo MAINT-5700: Draw imposter for muted avatars
                              || (!isSelfAv && !zeroGl && LLVOAvatar::AOA_JELLYDOLL == av->getOverallAppearance() && !av->needsImpostorUpdate()))
                         {
-                            if (impostorSuppressed)
-                            {
-                                if (auto* nativeBridge = FiredodoRenderBridge::getExistingInstance())
-                                {
-                                    nativeBridge->observeNativeImpostorWorldAttachmentCull(av->getID(), av,
-                                        root->getVObj(), drawablep, true);
-                                }
-                            }
                             return;
                         }
                     }
@@ -9243,11 +9235,6 @@ void LLPipeline::renderHighlights()
     {
         return;
     }
-#if !LL_WINDOWS
-    if(firedodoActiveImpostorViewerCapture && hasRenderDebugFeatureMask(RENDER_DEBUG_FEATURE_SELECTED) &&
-        (!mSelectedFaces.empty() || !mHighlightFaces.empty()))
-        firedodoImpostorViewerUnsupported(1,"unrepresented-global-highlight-route");
-#endif
     assertInitialized();
 
     // Draw 3D UI elements here (before we clear the Z buffer in POOL_HUD)
@@ -9416,19 +9403,6 @@ void LLPipeline::renderGeomDeferred(LLCamera& camera, bool do_occlusion,
                                    [[maybe_unused]] const FiredodoFinalWorldGroups* final_world_groups,
                                    [[maybe_unused]] const FiredodoWorldEepLighting* eep_lighting)
 {
-    // Observe Once intent even when the Grass pool is absent or skipped.
-    LLDrawPoolGrass::pollOnceDiagnostics();
-    // Advisory only: enabled pools over-approximate visible draws and cannot
-    // certify complete scene/material/UI coverage. No presentation decision.
-    const bool collect_native_pools = &camera == LLViewerCamera::getInstance()
-        && !sReflectionRender && !sShadowRender && !sRenderingHUDs && !gCubeSnapshot
-        && FiredodoRenderBridge::getInstance().isD3D12NativePoolCollectionNeeded();
-    firedodo_native::PoolInventory native_pools;
-    if (collect_native_pools)
-    {
-        native_pools.frame = LLFrameTimer::getFrameCount();
-        // No viewer-owned native session yet: epoch stays zero, never eligible.
-    }
     LLAppViewer::instance()->pingMainloopTimeout("Pipeline:RenderGeomDeferred");
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL; //LL_RECORD_BLOCK_TIME(FTM_RENDER_GEOMETRY);
     LL_PROFILE_GPU_ZONE("renderGeomDeferred");
@@ -9484,7 +9458,7 @@ void LLPipeline::renderGeomDeferred(LLCamera& camera, bool do_occlusion,
 
 #if LL_WINDOWS
         auto* const poolProof = lightProof && lightProof->profilePoolPrerender ? lightProof : nullptr;
-        const bool retireUnusedPrerender = !collect_native_pools && &camera == LLViewerCamera::getInstance() &&
+        const bool retireUnusedPrerender = &camera == LLViewerCamera::getInstance() &&
             firedodoCanUseFinalWorldGroups() && (!camera_projection || camera_projection->mainWorld) &&
             !(poolProof && poolProof->forceLegacyPoolPrerender);
 #endif
@@ -9495,10 +9469,6 @@ void LLPipeline::renderGeomDeferred(LLCamera& camera, bool do_occlusion,
             const U32 poolType = poolp->getType();
             if (hasRenderType(poolType))
             {
-                if (collect_native_pools)
-                {
-                    firedodo_native::observePool<LLDrawPool>(native_pools, poolType);
-                }
 #if LL_WINDOWS
                 // These overrides only cache an unused per-pool GL shader level.
                 const bool skip = retireUnusedPrerender && (poolType == LLDrawPool::POOL_ALPHA_PRE_WATER ||
@@ -9680,358 +9650,6 @@ void LLPipeline::renderGeomDeferred(LLCamera& camera, bool do_occlusion,
             }
         }
 
-        if (collect_native_pools)
-        {
-            // Face metadata after prerender; special pools may render other geometry.
-            // Do not retain pointers or mistake mDrawFace for executed draw coverage.
-            for (LLDrawPool* pool : mPools)
-            {
-                if (!hasRenderType(pool->getType())) continue;
-                const bool face_pool = pool->isFacePool();
-                firedodo_native::observeSpecialPool<LLDrawPool>(native_pools, pool->getType(), face_pool,
-                    face_pool ? static_cast<LLFacePool*>(pool)->mDrawFace.size() : 0);
-                if (!face_pool) continue;
-                const auto& faces = static_cast<LLFacePool*>(pool)->mDrawFace;
-                auto& output = native_pools.faces;
-                ++output.pools;
-                output.emptyPools += faces.empty();
-                output.listed += faces.size();
-                if (output.truncated) continue;
-                for (const LLFace* face : faces)
-                {
-                    if (!output.observe(face != nullptr, face ? face->getIndicesCount() : 0,
-                        face ? face->getGeomCount() : 0, face && face->getVertexBuffer())) break;
-                }
-            }
-            // Candidate occurrences, not executed/unique draws. No map mutation.
-            const auto observe_draw = [](firedodo_native::DrawInventory& output, const LLDrawInfo* info) {
-                if (!info) return output.observe(nullptr);
-                firedodo_native::DrawFacts facts;
-                facts.indices = info->mCount;
-                facts.textureSlots = static_cast<unsigned>(info->mTextureList.size());
-                facts.shaderMask = info->mShaderMask;
-                facts.alphaMode = info->mDiffuseAlphaMode;
-                facts.vertexBuffer = info->mVertexBuffer.notNull();
-                facts.pbr = info->mGLTFMaterial.notNull();
-                facts.legacyMaterial = info->mMaterial.notNull();
-                facts.normal = info->mNormalMap.notNull();
-                facts.specular = info->mSpecularMap.notNull();
-                facts.rigged = info->mAvatar.notNull() || info->mSkinInfo.notNull();
-                facts.textureTransform = info->mTextureMatrix != nullptr;
-                facts.normalTransform = info->mNormalMapMatrix != nullptr;
-                facts.specularTransform = info->mSpecularMapMatrix != nullptr;
-                return output.observe(&facts);
-            };
-            native_pools.draws.mapAvailable = sCull != nullptr;
-            native_pools.alpha.available = sCull != nullptr;
-            native_pools.alpha.enabled = hasRenderType(LLDrawPool::POOL_ALPHA);
-            native_pools.alpha.draws.mapAvailable = sCull != nullptr;
-            if (sCull)
-            {
-                for (U32 type = LLRenderPass::PASS_SIMPLE;
-                     type < LLRenderPass::NUM_RENDER_TYPES && !native_pools.draws.truncated; ++type)
-                {
-                    if (!hasRenderType(type)) continue;
-                    for (auto it = sCull->beginRenderMap(type); it != sCull->endRenderMap(type); ++it)
-                    {
-                        if (!observe_draw(native_pools.draws, *it)) break;
-                    }
-                }
-                if (native_pools.alpha.enabled)
-                {
-                    for (unsigned rigged = 0; rigged < 2; ++rigged)
-                    {
-                        auto begin = rigged ? sCull->beginRiggedAlphaGroups() : sCull->beginAlphaGroups();
-                        auto end = rigged ? sCull->endRiggedAlphaGroups() : sCull->endAlphaGroups();
-                        for (auto it = begin; it != end; ++it)
-                        {
-                            auto& alpha = native_pools.alpha;
-                            if (alpha.draws.truncated || alpha.groupsTruncated) break;
-                            auto* group = *it;
-                            auto* partition = group && !group->isDead() ? group->getSpatialPartition() : nullptr;
-                            const bool particle = partition &&
-                                (partition->mPartitionType == LLViewerRegion::PARTITION_PARTICLE ||
-                                 partition->mPartitionType == LLViewerRegion::PARTITION_HUD_PARTICLE);
-                            if (!alpha.observeGroup(partition != nullptr,
-                                    partition && partition->mRenderByGroup, particle, rigged != 0)) continue;
-                            // Deliberately no above/below-water or avatar filtering:
-                            // these are candidates before the renderer's later tests.
-                            const auto found = group->mDrawMap.find(rigged ?
-                                LLRenderPass::PASS_ALPHA_RIGGED : LLRenderPass::PASS_ALPHA);
-                            if (found == group->mDrawMap.end()) continue;
-                            for (const auto& info : found->second)
-                            {
-                                if (!observe_draw(alpha.draws, info.get())) break;
-                            }
-                        }
-                    }
-                    if (native_pools.alpha.draws.candidates) native_pools.required |= firedodo_native::Alpha;
-                    if (native_pools.alpha.particleGroups) native_pools.required |= firedodo_native::Particles;
-                }
-            }
-            firedodo_native::mainViewPoolInventory() = native_pools;
-            FiredodoRenderBridge::getInstance().pollNativeCloudDiagnostic();
-            static LLCachedControl<bool> native_ngx_session_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeNGXSessionOnce", false);
-            static LLCachedControl<bool> native_dlss_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeDLSSOnce", false);
-            static LLCachedControl<bool> native_dlss_burst_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeDLSSBurstOnce", false);
-            static LLCachedControl<bool> native_inventory_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeInventoryOnce", false);
-            static LLCachedControl<bool> native_cloud_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeCloudOnce", false);
-            static LLCachedControl<bool> native_cloud_burst_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeCloudBurstOnce", false);
-            static LLCachedControl<bool> native_cloud_deferred_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeCloudDeferredOnce", false);
-            static LLCachedControl<bool> native_cloud_scene_burst_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeCloudSceneBurstOnce", false);
-            static LLCachedControl<bool> native_sky_haze_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeSkyHazeOnce", false);
-            static LLCachedControl<bool> native_sky_star_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeSkyStarOnce", false);
-            static LLCachedControl<bool> native_sky_star_deferred_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeSkyStarDeferredOnce", false);
-            static LLCachedControl<bool> native_sky_full_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeSkyFullOnce", false);
-            static LLCachedControl<bool> native_sky_dlss_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeSkyDLSSOnce", false);
-            static LLCachedControl<bool> native_sky_dlss_burst_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeSkyDLSSBurstOnce", false);
-            static LLCachedControl<bool> native_sky_dlss_present_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeSkyDLSSPresentOnce", false);
-            static LLCachedControl<bool> native_sky_reference_present_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeSkyReferencePresentOnce", false);
-            static LLCachedControl<bool> sky_gl_oracle_capture_once(gSavedSettings,
-                "RenderExperimentalD3D12SkyGLOracleCaptureOnce", false);
-            static LLCachedControl<bool> native_sky_dlss_present_burst_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeSkyDLSSPresentBurstOnce", false);
-            static LLCachedControl<bool> native_sky_dlss_present_sequence_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeSkyDLSSPresentSequenceOnce", false);
-            static LLCachedControl<bool> native_sky_terrain_dlss_present_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeSkyTerrainDLSSPresentOnce", false);
-            static LLCachedControl<bool> native_sky_terrain_tree_dlss_present_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeSkyTerrainTreeDLSSPresentOnce", false);
-            static LLCachedControl<bool> native_sky_terrain_tree_grass_dlss_present_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeSkyTerrainTreeGrassDLSSPresentOnce", false);
-            static LLCachedControl<bool> native_sky_terrain_tree_grass_water_dlss_present_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeSkyTerrainTreeGrassWaterDLSSPresentOnce", false);
-            static LLCachedControl<bool> native_sky_terrain_vegetation_water_dlss_present_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeSkyTerrainVegetationWaterDLSSPresentOnce", false);
-            static LLCachedControl<bool> native_terrain_tree_scene_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeTerrainTreeSceneOnce", false);
-            static LLCachedControl<bool> native_sky_body_capture_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeSkyBodyCaptureOnce", false);
-            static LLCachedControl<bool> native_sky_body_deferred_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeSkyBodyDeferredOnce", false);
-            static LLCachedControl<bool> native_sky_cloud_pair_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeSkyCloudPairOnce", false);
-            static LLCachedControl<bool> native_sky_cloud_pair_burst_once(gSavedSettings,
-                "RenderExperimentalD3D12NativeSkyCloudPairBurstOnce", false);
-            static U32 native_cloud_burst_remaining=0;
-            static U32 native_cloud_scene_burst_remaining=0;
-            static U32 native_sky_cloud_pair_burst_remaining=0;
-            static U32 native_sky_dlss_burst_remaining=0;
-            static U32 native_sky_dlss_present_burst_remaining=0;
-            static U32 native_sky_dlss_present_sequence_remaining=0;
-            // The oracle is one coordinated same-frame capture. Arm the
-            // native 1:1 reference before sky recording; renderFinalize later
-            // consumes the still-set oracle flag and captures the GL stages.
-            const bool coordinated_sky_oracle=sky_gl_oracle_capture_once;
-            bool coordinated_sky_terrain=false;
-            if(native_sky_terrain_dlss_present_once ||
-               native_sky_terrain_tree_dlss_present_once ||
-               native_sky_terrain_tree_grass_dlss_present_once ||
-               native_sky_terrain_tree_grass_water_dlss_present_once ||
-               native_sky_terrain_vegetation_water_dlss_present_once)
-            {
-                const bool include_water=native_sky_terrain_tree_grass_water_dlss_present_once ||
-                    native_sky_terrain_vegetation_water_dlss_present_once;
-                const bool include_grass=native_sky_terrain_tree_grass_dlss_present_once || include_water;
-                const bool include_tree=native_sky_terrain_tree_dlss_present_once || include_grass;
-                gSavedSettings.setBOOL(
-                    "RenderExperimentalD3D12NativeSkyTerrainDLSSPresentOnce",false);
-                gSavedSettings.setBOOL(
-                    "RenderExperimentalD3D12NativeSkyTerrainTreeDLSSPresentOnce",false);
-                gSavedSettings.setBOOL(
-                    "RenderExperimentalD3D12NativeSkyTerrainTreeGrassDLSSPresentOnce",false);
-                gSavedSettings.setBOOL(
-                    "RenderExperimentalD3D12NativeSkyTerrainTreeGrassWaterDLSSPresentOnce",false);
-                gSavedSettings.setBOOL(
-                    "RenderExperimentalD3D12NativeSkyTerrainVegetationWaterDLSSPresentOnce",false);
-                coordinated_sky_terrain=FiredodoRenderBridge::getInstance().
-                    armNativeTerrainSkyPresentation(include_tree,include_grass,include_water);
-                if(!coordinated_sky_terrain) {
-                    FiredodoRenderBridge::getInstance().cancelNativeImpostorSelfSceneRequest("self-scene-coordinated-arm-failed");
-                    FiredodoRenderBridge::getInstance().cancelNativeImpostorWorldPreparation("world-warm-coordinated-arm-failed",true);
-                }
-                // The coordinated bridge request itself remains visible to
-                // every eligible main-view tree pool in this frame. Do not
-                // reuse the single-pool lighting one-shot here: independently
-                // textured Linden trees must become separate ordered layers.
-            }
-            if(native_terrain_tree_scene_once)
-            {
-                gSavedSettings.setBOOL(
-                    "RenderExperimentalD3D12NativeTerrainTreeSceneOnce",false);
-                const U64 frame=LLFrameTimer::getFrameCount();
-                if(FiredodoRenderBridge::getInstance().
-                    armNativeTerrainTreeSceneDiagnostic(frame))
-                {
-                    // LLCachedControl observes these writes immediately. Both
-                    // pool diagnostics therefore capture this same main-view
-                    // frame before the combined owner runs in deferred lighting.
-                    gSavedSettings.setBOOL(
-                        "RenderExperimentalD3D12NativeTerrainLightingOnce",true);
-                    gSavedSettings.setBOOL(
-                        "RenderExperimentalD3D12NativeTreeLightingOnce",true);
-                }
-            }
-            if(coordinated_sky_oracle && !native_sky_reference_present_once)
-                gSavedSettings.setBOOL(
-                    "RenderExperimentalD3D12NativeSkyReferencePresentOnce",true);
-            if (native_ngx_session_once)
-            {
-                gSavedSettings.setBOOL("RenderExperimentalD3D12NativeNGXSessionOnce", false);
-                FiredodoRenderBridge::getInstance().runNativeNGXSessionDiagnostic();
-            }
-            if (native_dlss_once)
-            {
-                gSavedSettings.setBOOL("RenderExperimentalD3D12NativeDLSSOnce", false);
-                FiredodoRenderBridge::getInstance().runNativeNGXEvaluationDiagnostic();
-            }
-            if (native_dlss_burst_once)
-            {
-                gSavedSettings.setBOOL("RenderExperimentalD3D12NativeDLSSBurstOnce", false);
-                FiredodoRenderBridge::getInstance().runNativeNGXBurstDiagnostic();
-            }
-            if (native_cloud_burst_once)
-            {
-                gSavedSettings.setBOOL("RenderExperimentalD3D12NativeCloudBurstOnce", false);
-                native_cloud_burst_remaining=6;
-                LL_INFOS("Firedodo") << "NativeCloudBurst armed frames=6 slots=3 path=ordered-submit,no-present" << LL_ENDL;
-            }
-            if (native_cloud_scene_burst_once)
-            {
-                gSavedSettings.setBOOL("RenderExperimentalD3D12NativeCloudSceneBurstOnce", false);
-                native_cloud_scene_burst_remaining=6;
-                LL_INFOS("Firedodo") << "NativeCloudSceneBurst armed frames=6 slots=3 "
-                    "path=deferred-snapshot,scene-resolve-compose,ordered-submit,no-present" << LL_ENDL;
-            }
-            if (native_sky_cloud_pair_burst_once)
-            {
-                gSavedSettings.setBOOL("RenderExperimentalD3D12NativeSkyCloudPairBurstOnce", false);
-                native_sky_cloud_pair_burst_remaining=6;
-                LL_INFOS("Firedodo") << "NativeSkyCloudPairBurst armed frames=6 slots=3 "
-                    "path=same-frame-haze-cloud,scene-resolve-compose,ordered-submit,no-present" << LL_ENDL;
-            }
-            if (native_sky_dlss_burst_once)
-            {
-                gSavedSettings.setBOOL("RenderExperimentalD3D12NativeSkyDLSSBurstOnce", false);
-                native_sky_dlss_burst_remaining=3;
-                LL_INFOS("Firedodo") << "NativeSkyDLSSBurst armed frames=3 slots=3 "
-                    "path=successive-captured-full-sky,one-public-d3d12-dlss-history,no-present"
-                    << LL_ENDL;
-            }
-            if (native_sky_dlss_present_burst_once)
-            {
-                gSavedSettings.setBOOL("RenderExperimentalD3D12NativeSkyDLSSPresentBurstOnce", false);
-                native_sky_dlss_present_burst_remaining=3;
-                LL_INFOS("Firedodo") << "NativeSkyDLSSPresentBurst armed frames=3 slots=3 "
-                    "path=successive-captured-full-sky,one-public-d3d12-dlss-history,"
-                    "one-isolated-dxgi-swapchain,three-presents" << LL_ENDL;
-            }
-            if (native_sky_dlss_present_sequence_once)
-            {
-                gSavedSettings.setBOOL("RenderExperimentalD3D12NativeSkyDLSSPresentSequenceOnce", false);
-                native_sky_dlss_present_sequence_remaining=60;
-                LL_INFOS("Firedodo") << "NativeSkyDLSSPresentSequence armed frames=60 slots=3 "
-                    "path=successive-captured-full-sky,one-public-d3d12-dlss-history,"
-                    "one-isolated-dxgi-swapchain,retired-pipeline-rebind,"
-                    "first-final-cpu-validation" << LL_ENDL;
-            }
-            const bool pair_burst_requested=native_sky_cloud_pair_burst_remaining!=0;
-            const bool native_sky_dlss_present_burst_requested=
-                native_sky_dlss_present_burst_remaining!=0;
-            const bool native_sky_dlss_present_sequence_requested=
-                native_sky_dlss_present_sequence_remaining!=0;
-            const bool native_sky_dlss_burst_requested=
-                native_sky_dlss_burst_remaining!=0 || native_sky_dlss_present_burst_requested ||
-                native_sky_dlss_present_sequence_requested;
-            const bool native_sky_dlss_present_requested=native_sky_dlss_present_once ||
-                native_sky_reference_present_once || coordinated_sky_oracle ||
-                native_sky_dlss_present_burst_requested || native_sky_dlss_present_sequence_requested;
-            const bool native_sky_dlss_requested=native_sky_dlss_once ||
-                native_sky_dlss_burst_requested || native_sky_dlss_present_requested;
-            const bool full_sky_requested=native_sky_full_once || native_sky_dlss_requested ||
-                coordinated_sky_terrain;
-            const bool pair_requested=native_sky_cloud_pair_once || pair_burst_requested || full_sky_requested;
-            const bool scene_burst_requested=native_cloud_scene_burst_remaining!=0 && !pair_requested;
-            const bool cloud_burst_requested=native_cloud_burst_remaining!=0 &&
-                !scene_burst_requested && !pair_requested;
-            const bool haze_requested=native_sky_haze_once || pair_requested;
-            const bool star_deferred_requested=native_sky_star_deferred_once || full_sky_requested;
-            const bool star_requested=native_sky_star_once || star_deferred_requested;
-            const bool body_deferred_requested=native_sky_body_deferred_once || full_sky_requested;
-            const bool body_capture_requested=native_sky_body_capture_once || body_deferred_requested;
-            if (native_inventory_once || native_cloud_once || native_cloud_deferred_once || haze_requested || star_requested ||
-                body_capture_requested ||
-                cloud_burst_requested || scene_burst_requested)
-            {
-                const bool inventory_requested=native_inventory_once;
-                const bool cloud_requested=native_cloud_once;
-                const bool deferred_once_requested=native_cloud_deferred_once;
-                const bool deferred_requested=deferred_once_requested || scene_burst_requested || pair_requested;
-                if (inventory_requested)
-                {
-                    gSavedSettings.setBOOL("RenderExperimentalD3D12NativeInventoryOnce", false);
-                    firedodo_dlss::historyProbe().arm(LLFrameTimer::getFrameCount());
-                    LL_INFOS("Firedodo") << firedodo_native::inventoryReport(native_pools) << LL_ENDL;
-                }
-                if (cloud_requested) gSavedSettings.setBOOL("RenderExperimentalD3D12NativeCloudOnce", false);
-                if (deferred_once_requested)
-                    gSavedSettings.setBOOL("RenderExperimentalD3D12NativeCloudDeferredOnce", false);
-                if (haze_requested)
-                    gSavedSettings.setBOOL("RenderExperimentalD3D12NativeSkyHazeOnce", false);
-                if (star_requested)
-                {
-                    gSavedSettings.setBOOL("RenderExperimentalD3D12NativeSkyStarOnce", false);
-                    gSavedSettings.setBOOL("RenderExperimentalD3D12NativeSkyStarDeferredOnce", false);
-                }
-                if (pair_requested)
-                    gSavedSettings.setBOOL("RenderExperimentalD3D12NativeSkyCloudPairOnce", false);
-                if (full_sky_requested)
-                    gSavedSettings.setBOOL("RenderExperimentalD3D12NativeSkyFullOnce", false);
-                if (native_sky_dlss_requested)
-                {
-                    gSavedSettings.setBOOL("RenderExperimentalD3D12NativeSkyDLSSOnce", false);
-                    gSavedSettings.setBOOL("RenderExperimentalD3D12NativeSkyDLSSPresentOnce", false);
-                }
-                if (body_capture_requested)
-                {
-                    gSavedSettings.setBOOL("RenderExperimentalD3D12NativeSkyBodyCaptureOnce", false);
-                    gSavedSettings.setBOOL("RenderExperimentalD3D12NativeSkyBodyDeferredOnce", false);
-                }
-                if (gSky.mVOWLSkyp) gSky.mVOWLSkyp->reportNativeSkyGeometry();
-                firedodo_native::skyDomeCapture().arm(native_pools.frame,
-                    cloud_requested || deferred_requested || cloud_burst_requested,
-                    scene_burst_requested || (!cloud_requested && !deferred_requested && cloud_burst_requested),
-                    deferred_requested,haze_requested,pair_requested,star_requested,
-                    star_deferred_requested,full_sky_requested,body_capture_requested,
-                    body_deferred_requested,native_sky_dlss_requested,native_sky_dlss_burst_requested,
-                    native_sky_dlss_present_requested,native_sky_dlss_present_sequence_requested);
-                if (cloud_burst_requested) --native_cloud_burst_remaining;
-                if (scene_burst_requested) --native_cloud_scene_burst_remaining;
-                if (pair_burst_requested) --native_sky_cloud_pair_burst_remaining;
-                if (native_sky_dlss_burst_remaining) --native_sky_dlss_burst_remaining;
-                if (native_sky_dlss_present_burst_requested)
-                    --native_sky_dlss_present_burst_remaining;
-                if (native_sky_dlss_present_sequence_requested)
-                    --native_sky_dlss_present_sequence_remaining;
-            }
-        }
-
         LLVertexBuffer::unbind();
 
         LLGLState::checkStates();
@@ -10075,16 +9693,6 @@ void LLPipeline::renderGeomDeferred(LLCamera& camera, bool do_occlusion,
                 for( S32 i = 0; i < poolp->getNumDeferredPasses(); i++ )
                 {
                     LLVertexBuffer::unbind();
-                    // The approved static attachment executes before avatar
-                    // rigid/body passes, on the same stock source D24 target.
-#if !LL_WINDOWS
-                    const bool nativeSimplePrefix=
-                        (cur_type==LLDrawPool::POOL_MATERIALS && firedodoImpostorViewerLegacyPhaseBegin(static_cast<unsigned>(i))) ||
-                        (i==0 && ((cur_type==LLDrawPool::POOL_SIMPLE && firedodoImpostorViewerSimplePhaseBegin(false)) ||
-                         (cur_type==LLDrawPool::POOL_ALPHA_MASK && firedodoImpostorViewerSimplePhaseBegin(true)) ||
-                         (cur_type==LLDrawPool::POOL_GLTF_PBR && firedodoImpostorViewerPbrPhaseBegin(false)) ||
-                         (cur_type==LLDrawPool::POOL_GLTF_PBR_ALPHA_MASK && firedodoImpostorViewerPbrPhaseBegin(true))));
-#endif
                     poolp->beginDeferredPass(i);
                     for (iter2 = iter1; iter2 != mPools.end(); iter2++)
                     {
@@ -10097,9 +9705,6 @@ void LLPipeline::renderGeomDeferred(LLCamera& camera, bool do_occlusion,
                         if ( !p->getSkipRenderFlag() ) { p->renderDeferred(i); }
                     }
                     poolp->endDeferredPass(i);
-#if !LL_WINDOWS
-                    if(nativeSimplePrefix) firedodoImpostorViewerPhaseEnd();
-#endif
                     LLVertexBuffer::unbind();
 
                     LLGLState::checkStates();
@@ -10885,21 +10490,6 @@ extern std::set<LLSpatialGroup*> visible_selected_groups;
 void LLPipeline::renderDebug()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
-#if !LL_WINDOWS
-    if(firedodoActiveImpostorViewerCapture)
-    {
-        if(mRenderDebugMask || !mDebugBlips.empty() || gSavedSettings.getBOOL("RenderReflectionProbeVolumes"))
-            firedodoImpostorViewerUnsupported(1,"unrepresented-global-debug-route");
-        if(LLPathingLib::getInstance())
-        {
-            const auto character=LLFloaterPathfindingCharacters::getInstanceHandle();
-            const auto console=LLFloaterPathfindingConsole::getInstanceHandle();
-            if((!character.isDead() && (character.get()->getVisible() || gAgentCamera.cameraMouselook())) ||
-               (!console.isDead() && (console.get()->getVisible() || gAgentCamera.cameraMouselook())))
-                firedodoImpostorViewerUnsupported(1,"unrepresented-pathfinding-render-or-clear-route");
-        }
-    }
-#endif
     assertInitialized();
 
     bool hud_only = hasRenderType(LLPipeline::RENDER_TYPE_HUD);
@@ -15258,64 +14848,6 @@ void LLPipeline::renderFinalize()
         mark_finalize("gamma");
     }
 
-#if !LL_WINDOWS
-    // Capture the three live OpenGL stages from one frame so the native sky
-    // diagnostic can be compared with Firestorm's actual deferred pipeline.
-    // This is deliberately before glow/DoF/DLSS: preDLSSBuffer is the exact
-    // final SDR input that the viewer would hand to those later consumers.
-    static LLCachedControl<bool> capture_sky_oracle_once(
-        gSavedSettings, "RenderExperimentalD3D12SkyGLOracleCaptureOnce", false);
-    if (capture_sky_oracle_once)
-    {
-        gSavedSettings.setBOOL("RenderExperimentalD3D12SkyGLOracleCaptureOnce", false);
-        const std::string directory = gDirUtilp->getExpandedFilename(
-            LL_PATH_LOGS, "firedodo-sky-oracle-" + LLUUID::generateNewID().asString());
-        if (LLFile::mkdir(directory) != 0)
-        {
-            LL_WARNS("Firedodo") << "Sky GL oracle capture directory creation failed: "
-                                  << directory << LL_ENDL;
-        }
-        else
-        {
-            firedodo_alpha_capture::capturedBytes = 0;
-            firedodo_alpha_capture::limitReported = false;
-            const std::string frame = "frame=" + std::to_string(gFrameCount);
-
-            if (mRT->deferredScreen.getNumTextures() > 3)
-            {
-                firedodo_alpha_capture::snapshot(
-                    directory + "/01-deferred-emissive",
-                    static_cast<int>(mRT->deferredScreen.getWidth()),
-                    static_cast<int>(mRT->deferredScreen.getHeight()),
-                    mRT->deferredScreen.getTexture(3),
-                    frame + "\nstage=raw deferred emissive G-buffer attachment 3");
-            }
-            else
-            {
-                LL_WARNS("Firedodo")
-                    << "Sky GL oracle has no deferred emissive attachment; textures="
-                    << mRT->deferredScreen.getNumTextures() << LL_ENDL;
-            }
-
-            firedodo_alpha_capture::snapshot(
-                directory + "/02-linear-scene",
-                static_cast<int>(mRT->screen.getWidth()),
-                static_cast<int>(mRT->screen.getHeight()),
-                mRT->screen.getTexture(0),
-                frame + "\nstage=Firestorm deferred linear scene before presentation");
-            firedodo_alpha_capture::snapshot(
-                directory + "/03-predlss-sdr",
-                static_cast<int>(preDLSSBuffer->getWidth()),
-                static_cast<int>(preDLSSBuffer->getHeight()),
-                preDLSSBuffer->getTexture(0),
-                frame + "\nstage=Firestorm final SDR preDLSS buffer before glow");
-
-            LL_INFOS("Firedodo") << "Sky GL oracle capture complete: " << directory
-                                  << " frame=" << gFrameCount << LL_ENDL;
-        }
-    }
-#endif
-
     mark_finalize("oracle");
 
     LLVertexBuffer::unbind();
@@ -15492,14 +15024,6 @@ void LLPipeline::renderFinalize()
 
     LLVertexBuffer::unbind();
 
-    if (FiredodoRenderBridge::getInstance().nativeTerrainSkyPresentationPending() &&
-        FiredodoRenderBridge::getInstance().nativeTerrainSkyPresentationIncludesWater())
-    {
-        // Water and both sorted-alpha pools are now staged. Complete only after
-        // post-deferred drawing; a missing water layer remains a valid frame.
-        FiredodoRenderBridge::getInstance().completeSkyTerrainDLSSPresentation(nullptr);
-    }
-
     // flush calls made to "addTrianglesDrawn" so far to stats machinery
     recordTrianglesDrawn();
     mark_finalize("tail");
@@ -15583,9 +15107,6 @@ void LLPipeline::bindDeferredShaderFast(LLGLSLShader& shader)
         bindLightFunc(shader);
         bindShadowMaps(shader);
         bindReflectionProbes(shader);
-        std::string cpuSkyDiagnostic;
-        FiredodoRenderBridge::getInstance().captureNativeWorldCpuSkyBinding(
-            LLFrameTimer::getFrameCount(),shader,cpuSkyDiagnostic);
     }
     else
     { //wasn't previously bound, use slow path
@@ -15877,9 +15398,6 @@ void LLPipeline::bindDeferredShader(LLGLSLShader& shader, LLRenderTarget* light_
     static LLStaticHashedString sWaterCausticsIntensity("water_caustics_intensity");
     shader.uniform1f(sWaterCausticsIntensity, RenderWaterCausticsIntensity);
     // </FS:Firedodo>
-    std::string cpuSkyDiagnostic;
-    FiredodoRenderBridge::getInstance().captureNativeWorldCpuSkyBinding(
-        LLFrameTimer::getFrameCount(),shader,cpuSkyDiagnostic);
 }
 
 
@@ -16537,12 +16055,6 @@ void LLPipeline::renderDeferredLighting()
         tc_moon = mat * tc_moon;
         mTransformedMoonDir.set(tc_moon);
 
-        auto& terrain_bridge=FiredodoRenderBridge::getInstance();
-        const bool native_ao_main_view=!gCubeSnapshot && !mHeroProbeManager.isRenderingPlanarMirror();
-        if(native_ao_main_view)
-            terrain_bridge.beginNativeAmbientOcclusionCapture(LLFrameTimer::getFrameCount(),
-                mRT->deferredScreen.getWidth(),mRT->deferredScreen.getHeight(),RenderDeferredSSAO,
-                deferred_light_target->getInternalFormat(),screen_target->getInternalFormat());
         const bool terrain_light_map_ready=(RenderDeferredSSAO && !gCubeSnapshot) ||
             RenderShadowDetail>0 || mHeroProbeManager.isRenderingPlanarMirror();
         if (terrain_light_map_ready)
@@ -16584,18 +16096,6 @@ void LLPipeline::renderDeferredLighting()
                         LLGLDisable   blend(GL_BLEND);
                         LLGLDepthTest depth(GL_TRUE, GL_FALSE, GL_ALWAYS);
                         mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
-                        if(native_ao_main_view)
-                            terrain_bridge.captureNativeDirectionalContactShadow(LLFrameTimer::getFrameCount(),
-                                sun_shader.mProgramObject,deferred_light_target->getWidth(),
-                                deferred_light_target->getHeight(),mRT->deferredScreen.getDepth());
-                        if(native_ao_main_view)
-                            terrain_bridge.captureNativeProjectorShadow(LLFrameTimer::getFrameCount(),
-                                sun_shader.mProgramObject,deferred_light_target->getWidth(),
-                                deferred_light_target->getHeight());
-                        if(native_ao_main_view && RenderDeferredSSAO)
-                            terrain_bridge.captureNativeAmbientOcclusion(LLFrameTimer::getFrameCount(),
-                                sun_shader.mProgramObject,deferred_light_target->getWidth(),
-                                deferred_light_target->getHeight());
                     }
 
                     unbindDeferredShader(sun_shader);
@@ -16649,10 +16149,6 @@ void LLPipeline::renderDeferredLighting()
                 LLGLDepthTest depth(GL_TRUE, GL_FALSE, GL_ALWAYS);
                 mScreenTriangleVB->setBuffer();
                 mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
-                if(native_ao_main_view)
-                    terrain_bridge.captureNativeAmbientOcclusionBlur(LLFrameTimer::getFrameCount(),
-                        gDeferredBlurLightProgram.mProgramObject,screen_target->getWidth(),
-                        screen_target->getHeight(),0);
             }
 
             screen_target->flush();
@@ -16669,331 +16165,10 @@ void LLPipeline::renderDeferredLighting()
                 LLGLDepthTest depth(GL_TRUE, GL_FALSE, GL_ALWAYS);
                 mScreenTriangleVB->setBuffer();
                 mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
-                if(native_ao_main_view)
-                    terrain_bridge.captureNativeAmbientOcclusionBlur(LLFrameTimer::getFrameCount(),
-                        gDeferredBlurLightProgram.mProgramObject,deferred_light_target->getWidth(),
-                        deferred_light_target->getHeight(),1);
             }
             deferred_light_target->flush();
             unbindDeferredShader(gDeferredBlurLightProgram);
         }
-
-        // The coordinated aggregate creates the same-frame terrain lighting
-        // owner and its local-light requests.  Flush it before querying those
-        // requests so the current nearby-light set can be deep-captured below.
-        if(!gCubeSnapshot) LLDrawPoolTerrain::flushNativeSkyTerrainDiagnostic();
-        firedodo_native::TerrainPointLightSnapshot terrain_point_lights;
-        const firedodo_native::TerrainPointLightSnapshot* terrain_point_lights_ptr=nullptr;
-        firedodo_native::TerrainSpotLightSnapshot terrain_spot_lights;
-        const firedodo_native::TerrainSpotLightSnapshot* terrain_spot_lights_ptr=nullptr;
-        const bool terrain_point_pending=!gCubeSnapshot && terrain_bridge.nativeTerrainPointLightsPending();
-        const bool terrain_spot_pending=!gCubeSnapshot && terrain_bridge.nativeTerrainSpotLightsPending();
-        if(terrain_point_pending || terrain_spot_pending)
-        {
-            std::array<float,16> projection_gl{};
-            const glm::mat4 projection=get_current_projection();
-            std::memcpy(projection_gl.data(),glm::value_ptr(projection),sizeof(projection_gl));
-            terrain_point_lights.inverseProjection=
-                firedodo_native::terrainLightingInverseProjection(projection_gl);
-            terrain_spot_lights.inverseProjection=terrain_point_lights.inverseProjection;
-
-            const S32 terrain_light_limit=llclamp(
-                gSavedSettings.getS32("RenderLocalLightCount"),0,
-                static_cast<S32>(firedodo_native::TerrainPointLightSnapshot::maxLights));
-            S32 visited=0;
-            for(light_set_t::const_iterator iter=mNearbyLights.begin();
-                iter!=mNearbyLights.end() && visited<terrain_light_limit;++iter,++visited)
-            {
-                LLDrawable* drawable=iter->drawable;
-                LLVOVolume* volume=drawable?drawable->getVOVolume():nullptr;
-                if(!volume || volume->isLightSpotlight() ||
-                   (volume->isAttachment() && !sRenderAttachedLights)) continue;
-                const F32 radius=volume->getLightRadius()*1.5f;
-                const LLColor3 color=volume->getLightLinearColor()*light_scale;
-                if(radius<=.001f || color.magVecSquared()<.001f) continue;
-                const LLVector3 agent=drawable->getPositionAgent();
-                const glm::vec3 eye=mul_mat4_vec3(mat,
-                    glm::vec3(agent.mV[0],agent.mV[1],agent.mV[2]));
-                firedodo_native::TerrainPointLight light;
-                light.positionEye={{eye.x,eye.y,eye.z}};
-                light.radius=radius;
-                light.colorLinear={{color.mV[0],color.mV[1],color.mV[2]}};
-                light.falloff=volume->getLightFalloff(DEFERRED_LIGHT_FALLOFF);
-                terrain_point_lights.lights.push_back(light);
-            }
-            if(terrain_point_lights.valid()) terrain_point_lights_ptr=&terrain_point_lights;
-
-            if(terrain_spot_pending)
-            {
-                const bool collect_all=
-                    terrain_bridge.nativeTerrainSkyPresentationIncludesAlphaBlend();
-                std::uint64_t projector_bytes=0;
-                std::size_t projector_readbacks=0, reused_projectors=0;
-                std::size_t asset_limit_rejections=0, byte_limit_rejections=0;
-                std::vector<GLuint> rejected_projectors;
-                if(collect_all)
-                {
-                    terrain_spot_lights.lights.reserve(
-                        firedodo_native::TerrainSpotLightSnapshot::maxBatchLights);
-                    terrain_spot_lights.bindings.reserve(
-                        firedodo_native::TerrainSpotLightSnapshot::maxBatchLights);
-                    terrain_spot_lights.projectors.reserve(
-                        firedodo_native::TerrainSpotLightSnapshot::maxProjectors);
-                    rejected_projectors.reserve(static_cast<std::size_t>(terrain_light_limit));
-                }
-                const auto classify_spot=[&](const auto& nearby)->int
-                {
-                    LLDrawable* drawable=nearby.drawable;
-                    LLVOVolume* volume=drawable?drawable->getVOVolume():nullptr;
-                    if(!volume || !volume->isLightSpotlight() ||
-                       (volume->isAttachment() && !sRenderAttachedLights)) return -2;
-                    if(RenderShadowDetail>1)
-                        for(S32 shadow_index=0;shadow_index<2;++shadow_index)
-                            if(mShadowSpotLight[shadow_index]==drawable)
-                                return shadow_index==0?2:3;
-                    return -1;
-                };
-                const auto admit_spot=[&](const auto& nearby,int projector_shadow_channel)->bool
-                {
-                    if(collect_all && terrain_spot_lights.lights.size()>=
-                        firedodo_native::TerrainSpotLightSnapshot::maxBatchLights) return false;
-                    LLDrawable* drawable=nearby.drawable;
-                    LLVOVolume* volume=drawable?drawable->getVOVolume():nullptr;
-                    if(!volume) return false;
-                    const F32 projector_shadow_fade=projector_shadow_channel>=2?
-                        1.f-mSpotLightFade[projector_shadow_channel-2]:-1.f;
-                    const F32 radius=volume->getLightRadius()*1.5f;
-                    const LLColor3 color=volume->getLightLinearColor()*light_scale;
-                    const LLVector3 params=volume->getSpotLightParams();
-                    const F32 fov=params.mV[0];
-                    const LLVector3 scale=volume->getScale();
-                    if(radius<=.001f || color.magVecSquared()<.001f ||
-                       !std::isfinite(fov) || fov<=.001f || fov>=3.13f ||
-                       scale.mV[VX]<=.001f || scale.mV[VY]<=.001f) return false;
-
-                    const LLVector3 agent=drawable->getPositionAgent();
-                    if(collect_all)
-                    {
-                        // Match GL's actual local-light admission before reading
-                        // any projector pixels from an off-screen candidate.
-                        LLVector4a center, extent;
-                        center.load3(agent.mV); extent.splat(radius);
-                        if(camera->AABBInFrustumNoFarClip(center,extent)==0) return false;
-                    }
-                    const glm::vec3 eye=mul_mat4_vec3(mat,
-                        glm::vec3(agent.mV[0],agent.mV[1],agent.mV[2]));
-                    const LLQuaternion rotation=volume->getRenderRotation();
-                    LLVector3 at_axis(0.f,0.f,-scale.mV[VZ]*.5f);
-                    at_axis*=rotation;
-                    const LLVector3 near_plane=agent+at_axis;
-                    at_axis.normVec();
-                    const F32 distance=(scale.mV[VY]*.5f)/tanf(fov*.5f);
-                    const F32 near_clip=distance;
-                    const F32 far_clip=radius+distance-scale.mV[VZ];
-                    if(!std::isfinite(distance) || near_clip<=.001f || far_clip<=near_clip) return false;
-                    const LLVector3 origin=near_plane-at_axis*distance;
-                    const LLMatrix4 light_matrix(rotation,LLVector4(origin,1.f));
-                    const glm::mat4 light_to_agent(glm::make_mat4(
-                        reinterpret_cast<const F32*>(light_matrix.mMatrix)));
-                    const glm::mat4 light_to_eye=mat*light_to_agent;
-                    glm::mat4 eye_to_light=glm::inverse(light_to_eye);
-                    const glm::mat4 bias(.5f,0.f,0.f,0.f,
-                        0.f,.5f,0.f,0.f, 0.f,0.f,.5f,0.f, .5f,.5f,.5f,1.f);
-                    eye_to_light=bias*glm::perspective(fov,
-                        scale.mV[VX]/scale.mV[VY],near_clip,far_clip)*eye_to_light;
-                    glm::vec3 p1=mul_mat4_vec3(light_to_eye,glm::vec3(0,0,-(near_clip+.01f)));
-                    glm::vec3 p2=mul_mat4_vec3(light_to_eye,glm::vec3(0,0,-(near_clip+1.f)));
-                    const glm::vec3 projector_normal=glm::normalize(p2-p1);
-                    firedodo_native::TerrainSpotLight light;
-                    light.positionEye={{eye.x,eye.y,eye.z}};
-                    light.radius=radius;
-                    light.colorLinear={{color.mV[0],color.mV[1],color.mV[2]}};
-                    light.falloff=volume->getLightFalloff(DEFERRED_LIGHT_FALLOFF);
-                    // GLM column-major bytes are the row-major transpose needed
-                    // by HLSL's mul(row, matrix) convention.
-                    std::memcpy(light.projection.data(),glm::value_ptr(eye_to_light),
-                        sizeof(light.projection));
-                    light.projectorNormalEye={{projector_normal.x,projector_normal.y,
-                        projector_normal.z}};
-                    const auto projector_origin=mul_mat4_vec3(light_to_eye,glm::vec3(0,0,0));
-                    light.projectorOriginEye={{projector_origin.x,projector_origin.y,projector_origin.z}};
-                    light.ambiance=params.mV[2];
-                    // Validate every scalar, transform and shadow fade before
-                    // asset readback. The admitted texture sets the final LOD.
-                    light.projectorParameters={{params.mV[1],far_clip-near_clip,0.f,
-                        projector_shadow_fade}};
-                    if(!light.valid()) return false;
-
-                    LLViewerTexture* projector=volume->getLightTexture();
-                    if(!projector || !projector->getTexName()) return false;
-                    const GLuint projector_name=projector->getTexName();
-                    std::size_t projector_asset=terrain_spot_lights.projectors.size();
-                    if(collect_all)
-                    {
-                        for(std::size_t i=0;i<terrain_spot_lights.projectors.size();++i)
-                            if(terrain_spot_lights.projectors[i].resource==projector_name)
-                            {
-                                projector_asset=i;
-                                break;
-                            }
-                        if(projector_asset==terrain_spot_lights.projectors.size())
-                        {
-                            if(std::find(rejected_projectors.begin(),rejected_projectors.end(),
-                                projector_name)!=rejected_projectors.end()) return false;
-                            if(projector_asset>=firedodo_native::TerrainSpotLightSnapshot::maxProjectors)
-                            {
-                                ++asset_limit_rejections;
-                                return false;
-                            }
-                            if(projector_bytes>=firedodo_native::TerrainSpotLightSnapshot::maxProjectorBytes)
-                            {
-                                ++byte_limit_rejections;
-                                return false;
-                            }
-                        }
-                    }
-                    const bool new_projector=!collect_all ||
-                        projector_asset==terrain_spot_lights.projectors.size();
-                    firedodo_native::SkyTextureSnapshot projector_snapshot;
-                    std::uint64_t captured_bytes=0;
-                    if(new_projector)
-                    {
-#if !LL_WINDOWS
-                        struct ProjectorTextureApi
-                        {
-                            decltype(::glGetTextureImage) glGetTextureImage=::glGetTextureImage;
-                            decltype(::glGetTextureParameteriv) glGetTextureParameteriv=::glGetTextureParameteriv;
-                            decltype(::glGetTextureParameterfv) glGetTextureParameterfv=::glGetTextureParameterfv;
-                            decltype(::glGetTextureLevelParameteriv) glGetTextureLevelParameteriv=::glGetTextureLevelParameteriv;
-                            decltype(::glBindBuffer) glBindBuffer=::glBindBuffer;
-                        } projector_api;
-                        std::string projector_diagnostic;
-                        firedodo_native::SkyTextureCheck projector_check;
-                        ++projector_readbacks;
-                        try
-                        {
-                            projector_check=firedodo_native::captureSkyTexture2D(projector_api,
-                                projector_name,0,gGLManager.mHasAnisotropic,
-                                firedodo_native::SkyTextureRole::Environment,
-                                projector_name,projector_snapshot,&projector_diagnostic,nullptr,
-                                collect_all?
-                                    firedodo_native::TerrainSpotLightSnapshot::maxProjectorBytes-projector_bytes:
-                                    firedodo_native::SkyTextureSnapshot::maxBytes);
-                        }
-                        catch(const std::exception&)
-                        {
-                            projector_check=firedodo_native::SkyTextureCheck::Limit;
-                        }
-                        if(projector_check!=firedodo_native::SkyTextureCheck::Ready)
-                        {
-                            if(collect_all) rejected_projectors.push_back(projector_name);
-                            if(projector_check==firedodo_native::SkyTextureCheck::Limit)
-                                ++byte_limit_rejections;
-                            LL_WARNS("Firedodo") << "NativeTerrainSpotLightsCapture rejected texture="
-                                << projector_name << " " << projector_diagnostic << LL_ENDL;
-                            return false;
-                        }
-                        for(const auto& mip:projector_snapshot.mips)
-                            captured_bytes+=mip.bytes.size();
-#else
-                        if(collect_all) rejected_projectors.push_back(projector_name);
-                        ++byte_limit_rejections;
-                        return false;
-#endif
-                    }
-                    const auto& projector_source=new_projector?projector_snapshot:
-                        terrain_spot_lights.projectors[projector_asset];
-                    light.projectorParameters[2]=logf(
-                        static_cast<F32>(projector_source.mips.front().width))/logf(2.f);
-                    if(!light.valid()) return false;
-                    if(collect_all)
-                    {
-                        if(new_projector)
-                        {
-                            terrain_spot_lights.projectors.push_back(std::move(projector_snapshot));
-                            projector_bytes+=captured_bytes;
-                        }
-                        else ++reused_projectors;
-                        firedodo_native::TerrainSpotLightBinding binding;
-                        binding.projectorAsset=static_cast<std::uint32_t>(projector_asset);
-                        binding.shadowChannel=projector_shadow_channel;
-                        terrain_spot_lights.lights.push_back(light);
-                        terrain_spot_lights.bindings.push_back(binding);
-                        return true;
-                    }
-                    firedodo_native::TerrainSpotLightSnapshot candidate;
-                    candidate.inverseProjection=terrain_spot_lights.inverseProjection;
-                    candidate.lights.push_back(light);
-                    candidate.projector=std::move(projector_snapshot);
-                    candidate.shadowChannel=projector_shadow_channel;
-                    if(!candidate.valid()) return false;
-                    terrain_spot_lights=std::move(candidate);
-                    return true;
-                };
-                if(collect_all)
-                {
-                    const auto collection=firedodo_native::collectNativeSpotLights(
-                        mNearbyLights.begin(),mNearbyLights.end(),
-                        static_cast<std::size_t>(terrain_light_limit),classify_spot,admit_spot);
-                    const bool ready=terrain_spot_lights.valid();
-                    if(ready) terrain_spot_lights_ptr=&terrain_spot_lights;
-                    LL_INFOS("Firedodo") << "NativeTerrainSpotLightsCapture frame="
-                        << LLFrameTimer::getFrameCount() << " aggregate=1"
-                        << " nearbyLimit=" << terrain_light_limit
-                        << " visitedPrefix=" << collection.visitedPrefix
-                        << " attemptedShadowed=" << collection.attemptedShadowed
-                        << " attemptedOrdinary=" << collection.attemptedOrdinary
-                        << " rejected=" << collection.rejected
-                        << " admitted=" << collection.admitted
-                        << " admittedShadowed=" << collection.admittedShadowed
-                        << " admittedOrdinary=" << collection.admittedOrdinary
-                        << " projectorAssets=" << terrain_spot_lights.projectors.size()
-                        << " projectorBytes=" << projector_bytes
-                        << " projectorReadbacks=" << projector_readbacks
-                        << " reusedProjectors=" << reused_projectors
-                        << " assetLimitRejections=" << asset_limit_rejections
-                        << " byteLimitRejections=" << byte_limit_rejections
-                        << " shadowSlots=" << terrain_spot_lights.usesShadowSlot(0)
-                        << ',' << terrain_spot_lights.usesShadowSlot(1)
-                        << " reason=" << (ready?"ready-owned-projector-batch":
-                            "no-valid-owned-projector-batch-in-prefix") << LL_ENDL;
-                }
-                else
-                {
-                    // Standalone slices retain their original one-light order
-                    // and packet boundary; only the full scene collects a batch.
-                    const auto selection=firedodo_native::selectNativeSpotLight(
-                        mNearbyLights.begin(),mNearbyLights.end(),
-                        static_cast<std::size_t>(terrain_light_limit),false,
-                        classify_spot,admit_spot);
-                    if(selection.selected) terrain_spot_lights_ptr=&terrain_spot_lights;
-                    LL_INFOS("Firedodo") << "NativeTerrainSpotLightsCapture frame="
-                        << LLFrameTimer::getFrameCount() << " aggregate=0 preferShadowed=0"
-                        << " nearbyLimit=" << terrain_light_limit
-                        << " visitedPrefix=" << selection.visitedPrefix
-                        << " attemptedShadowed=" << selection.attemptedShadowed
-                        << " attemptedOrdinary=" << selection.attemptedOrdinary
-                        << " rejected=" << selection.rejected
-                        << " selected=" << selection.selected << " selectedOrdinal="
-                        << (selection.selected?static_cast<S64>(selection.selectedOrdinal):S64(-1))
-                        << " shadowChannel=" << selection.channel
-                        << " shadowFade=" << (selection.selected?
-                            terrain_spot_lights.lights.front().projectorParameters[3]:-1.f)
-                        << " reason=" << (selection.selected?
-                            (selection.channel>=2?"ready-shadowed":"ready-unshadowed"):
-                            "no-valid-owned-spotlight-in-prefix") << LL_ENDL;
-                }
-            }
-        }
-        if(!gCubeSnapshot) terrain_bridge.runNativeTerrainTreeSceneDiagnostic();
-        // Combined water lighting needs the actual current main-view soften
-        // waterPlane/inv_proj, installed below after camera transforms. Keep
-        // standalone diagnostics at their existing boundary.
-        const bool defer_native_water_lighting=terrain_bridge.nativeTerrainSkyPresentationIncludesAlphaBlend();
-        if(!gCubeSnapshot && !defer_native_water_lighting)
-            terrain_bridge.runNativeTerrainLightMapDiagnostic(
-                terrain_light_map_ready?deferred_light_target:nullptr,terrain_point_lights_ptr,
-                terrain_spot_lights_ptr);
 
         screen_target->bindTarget();
         // clear color buffer here - zeroing alpha (glow) is important or it will accumulate against sky
@@ -17139,25 +16314,12 @@ void LLPipeline::renderDeferredLighting()
                 captureDefaultProbeSoften(soften_shader,*screen_target,mRT->deferredScreen);
                 captureLocalPbrProbeSoften(soften_shader,*screen_target);
 #endif
-            if(!gCubeSnapshot && !mHeroProbeManager.isRenderingPlanarMirror())
-            {
-                terrain_bridge.captureNativeDeferredSkyColorPolicy(LLFrameTimer::getFrameCount(),
-                    soften_shader.mProgramObject,screen_target->getWidth(),screen_target->getHeight());
-            }
             unbindDeferredShader(gDeferredSoftenProgram);
         }
-
-        if(!gCubeSnapshot && defer_native_water_lighting)
-            terrain_bridge.runNativeTerrainLightMapDiagnostic(
-                terrain_light_map_ready?deferred_light_target:nullptr,terrain_point_lights_ptr,
-                terrain_spot_lights_ptr);
 
         static LLCachedControl<S32> local_light_count(gSavedSettings, "RenderLocalLightCount", 256);
         static LLCachedControl<S32> probe_level(gSavedSettings, "RenderReflectionProbeLevel", 0);
 
-#if !LL_WINDOWS
-        firedodo_probe_default_post_capture::observeLocalLights();
-#endif
         if (local_light_count > 0 && (!gCubeSnapshot || probe_level > 0 || mHeroProbeManager.isRenderingPlanarMirror()))
         {
             gGL.setSceneBlendType(LLRender::BT_ADD);
@@ -17272,9 +16434,6 @@ void LLPipeline::renderDeferredLighting()
                         gGL.syncMatrices();
 
                         mCubeVB->drawRange(LLRender::TRIANGLE_FAN, 0, 7, 8, get_box_fan_indices(camera, center));
-#if !LL_WINDOWS
-                        firedodo_probe_default_post_capture::localLightBoxDraw(false,gDeferredLightProgram,*mCubeVB);
-#endif
                     }
                     else
                     {
@@ -17337,9 +16496,6 @@ void LLPipeline::renderDeferredLighting()
                     gGL.syncMatrices();
 
                     mCubeVB->drawRange(LLRender::TRIANGLE_FAN, 0, 7, 8, get_box_fan_indices(camera, center));
-#if !LL_WINDOWS
-                    firedodo_probe_default_post_capture::localLightBoxDraw(true,gDeferredSpotLightProgram,*mCubeVB);
-#endif
                 }
                 gDeferredSpotLightProgram.disableTexture(LLShaderMgr::DEFERRED_PROJECTION);
                 unbindDeferredShader(gDeferredSpotLightProgram);
@@ -17380,9 +16536,6 @@ void LLPipeline::renderDeferredLighting()
                         count = 0;
                         mScreenTriangleVB->setBuffer();
                         mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
-#if !LL_WINDOWS
-                        firedodo_probe_default_post_capture::localLightDraw("fullscreen-point-batch");
-#endif
                         unbindDeferredShader(gDeferredMultiLightProgram[idx]);
                     }
                 }
@@ -17418,9 +16571,6 @@ void LLPipeline::renderDeferredLighting()
                     gDeferredMultiSpotLightProgram.uniform1i(LLShaderMgr::CLASSIC_MODE, (psky->canAutoAdjust()) ? 1 : 0);
 
                     mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
-#if !LL_WINDOWS
-                    firedodo_probe_default_post_capture::localLightDraw("fullscreen-spot");
-#endif
                 }
 
                 gDeferredMultiSpotLightProgram.disableTexture(LLShaderMgr::DEFERRED_PROJECTION);
@@ -17495,9 +16645,6 @@ void LLPipeline::doAtmospherics()
         return;
     }
 
-#if !LL_WINDOWS
-    firedodo_probe_default_post_capture::beginAtmosphere(RenderDeferredAtmospheric);
-#endif
     if (RenderDeferredAtmospheric)
     {
         {
@@ -17522,9 +16669,6 @@ void LLPipeline::doAtmospherics()
             gPipeline.mScreenTriangleVB->setBuffer();
             gPipeline.mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
 
-#if !LL_WINDOWS
-            firedodo_probe_default_post_capture::copy(true,gCopyDepthProgram,src,depth_src,dst);
-#endif
             dst.flush();
             mRT->screen.bindTarget();
         }
@@ -17551,9 +16695,6 @@ void LLPipeline::doAtmospherics()
         mScreenTriangleVB->setBuffer();
         mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
 
-#if !LL_WINDOWS
-        firedodo_probe_default_post_capture::atmosphere(mWaterDis);
-#endif
         unbindDeferredShader(haze_shader);
 
         gGL.setSceneBlendType(LLRender::BT_ALPHA);
@@ -17563,20 +16704,6 @@ void LLPipeline::doAtmospherics()
 void LLPipeline::doWaterHaze()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
-#if !LL_WINDOWS
-    const bool nativeMainView=!gCubeSnapshot && !sRenderingHUDs && !sReflectionRender && !sShadowRender && !sImpostorRender;
-    const bool nativeRequested=nativeMainView && FiredodoRenderBridge::getInstance().nativeTerrainSkyPresentationIncludesWater();
-    firedodo_water_haze_capture::FrameScope nativeCapture(
-        nativeRequested,
-        static_cast<firedodo_native::Id>(LLFrameTimer::getFrameCount()),
-        {mRT->screen.getWidth(),mRT->screen.getHeight()},reinterpret_cast<std::uintptr_t>(this),
-        RenderDeferredAtmospheric,sUnderWaterRender?-1:1,
-        nativeRequested?mWaterDis.getDepth():0,nativeRequested?mWaterExclusionMask.getTexture(0):0);
-    firedodo_water_haze_capture::SourceFrameScope nativeSourceCapture(
-        {mRT->screen.getWidth(),mRT->screen.getHeight()},reinterpret_cast<std::uintptr_t>(this),
-        RenderDeferredAtmospheric,sUnderWaterRender?-1:1,mWaterDis.getDepth(),mWaterExclusionMask.getTexture(0),
-        {mWaterExclusionMask.getWidth(),mWaterExclusionMask.getHeight()});
-#endif
     if (sImpostorRender)
     { // do not attempt water haze on impostors
         return;
@@ -17606,9 +16733,6 @@ void LLPipeline::doWaterHaze()
             gPipeline.mScreenTriangleVB->setBuffer();
             gPipeline.mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
 
-#if !LL_WINDOWS
-            firedodo_probe_default_post_capture::copy(false,gCopyDepthProgram,src,depth_src,dst);
-#endif
             dst.flush();
             mRT->screen.bindTarget();
         }
@@ -17638,9 +16762,6 @@ void LLPipeline::doWaterHaze()
             // full screen blit
             mScreenTriangleVB->setBuffer();
             mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
-#if !LL_WINDOWS
-            firedodo_water_haze_capture::afterArrays(*mScreenTriangleVB,0,3);
-#endif
         }
         else
         {
@@ -18571,35 +17692,6 @@ void LLPipeline::generateSunShadow(LLCamera& camera)
 {
     auto* const dispatchProof = firedodo_legacy_main_dispatch::active;
     if (dispatchProof) ++dispatchProof->legacySunEntries;
-    // Shadow culling precedes renderGeomDeferred, where the presentation
-    // request is consumed. Arm only this independent capture while the full
-    // request is still set, so light-visible off-camera casters are retained.
-#if !LL_WINDOWS
-    static LLCachedControl<bool> native_directional_water_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeSkyTerrainTreeGrassWaterDLSSPresentOnce", false);
-    static LLCachedControl<bool> native_directional_water_alias_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeSkyTerrainVegetationWaterDLSSPresentOnce", false);
-    static LLCachedControl<bool> native_impostor_source_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeImpostorCaptureOnce",false);
-    static LLCachedControl<bool> native_impostor_self_scene_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeImpostorSelfScenePresentOnce",false);
-    static LLCachedControl<bool> native_impostor_self_depth_scene_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeImpostorSelfDepthScenePresentOnce",false);
-    firedodo_directional_shadow_capture::FrameScope native_directional_capture(
-        (native_directional_water_once || native_directional_water_alias_once ||
-         native_impostor_source_once || native_impostor_self_scene_once || native_impostor_self_depth_scene_once ||
-         FiredodoRenderBridge::getInstance().nativeImpostorWorldPreparationNeedsSource() ||
-         FiredodoRenderBridge::getInstance().nativeImpostorContinuousNeedsSource()) &&
-        !gCubeSnapshot && !sReflectionRender && !sImpostorRender && !sRenderingHUDs &&
-        LLViewerCamera::sCurCameraID==LLViewerCamera::CAMERA_WORLD,
-        static_cast<firedodo_native::Id>(LLFrameTimer::getFrameCount()));
-    if(native_directional_capture.armed())
-    {
-        firedodo_native::ProjectorShadowParameters parameters;
-        parameters.extent={mRT->deferredScreen.getWidth(),mRT->deferredScreen.getHeight()};
-        native_directional_capture.configureProjectors(std::move(parameters));
-    }
-#endif
     if (!sRenderDeferred || RenderShadowDetail <= 0)
     {
         return;
@@ -19570,139 +18662,6 @@ void LLPipeline::profileAvatar(LLVOAvatar* avatar, bool profile_attachments)
     }
 }
 
-#if !LL_WINDOWS
-// Certify absence of other batch routes instead of treating a supported
-// system-body subset as a complete generated avatar.
-template<class Pools>
-static bool firedodoImpostorCullIsolated(LLCullResult& result,LLVOAvatar& avatar,
-    const Pools& pools)
-{
-    firedodo_impostor_viewer_detail::SimpleAttachmentSetProof attachment;
-    auto& sourceBridge=FiredodoRenderBridge::getInstance();
-    if(!firedodo_impostor_viewer_detail::buildImpostorSourceAttachmentProof(avatar,sourceBridge,attachment) || result.beginAlphaGroups()!=result.endAlphaGroups() ||
-       result.beginRiggedAlphaGroups()!=result.endRiggedAlphaGroups() ||
-       result.hasOcclusionGroups()) return false;
-    for(auto it=result.beginVisibleGroups();it!=result.endVisibleGroups();++it)
-        if(!attachment.group(*it)) return false;
-    for(auto it=result.beginDrawableGroups();it!=result.endDrawableGroups();++it)
-        if(!attachment.group(*it)) return false;
-    std::array<LLSpatialBridge*,2> bridges{};
-    std::size_t bridgeCount=0;
-    for(auto it=result.beginVisibleBridge();it!=result.endVisibleBridge();++it) {
-        if(!attachment.ownsBridge(*it) || bridgeCount>=attachment.roots.count ||
-           std::find(bridges.begin(),bridges.begin()+bridgeCount,*it)!=bridges.begin()+bridgeCount) return false;
-        bridges[bridgeCount++]=*it;
-    }
-    if(bridgeCount!=attachment.roots.count) return false;
-    std::size_t visible=0,visibleAttachment=0;
-    std::array<LLDrawable*,2> attachmentDrawables{};
-    for(auto it=result.beginVisibleList();it!=result.endVisibleList();++it)
-    {
-        if(*it==avatar.mDrawable.get()) ++visible;
-        else if(attachment.ownsDrawable(*it)) {
-            if(visibleAttachment>=attachment.roots.count ||
-               std::find(attachmentDrawables.begin(),attachmentDrawables.begin()+visibleAttachment,*it)!=
-                   attachmentDrawables.begin()+visibleAttachment) return false;
-            attachmentDrawables[visibleAttachment++]=*it;
-        }
-        else return false;
-    }
-    if(visible!=1) return false;
-    std::vector<LLDrawInfo*> simple;
-    for(U32 pass=0;pass<LLRenderPass::NUM_RENDER_TYPES;++pass)
-        for(auto it=result.beginRenderMap(pass);it!=result.endRenderMap(pass);++it) {
-            const auto* owned=attachment.find(*it);
-            if(!owned || pass!=(owned->alphaMask?LLRenderPass::PASS_ALPHA_MASK:LLRenderPass::PASS_SIMPLE) ||
-               std::find(simple.begin(),simple.end(),*it)!=simple.end()) return false;
-            simple.push_back(*it);
-        }
-    if(simple.size()!=attachment.draws.size()) return false;
-    // GLTF scene-manager dispatch does not depend on the normal cull maps.
-    for(const auto& object:LL::GLTFSceneManager::instance().mObjects)
-        if(object && !object->isDead() && object->mGLTFAsset) return false;
-    bool targetPool=false;
-    for(auto* pool:pools)
-    {
-        if(!pool || !pool->isFacePool()) continue;
-        auto* faces=dynamic_cast<LLFacePool*>(pool);
-        if(!faces) return false;
-        if(pool->getType()!=LLDrawPool::POOL_AVATAR)
-        {
-            if(!faces->mDrawFace.empty()) return false;
-            continue;
-        }
-        if(faces->mDrawFace.empty()) continue;
-        if(pool->getSkipRenderFlag()) return false;
-        for(const auto* face:faces->mDrawFace)
-            if(!face || face->getViewerObject()!=&avatar) return false;
-        targetPool=true;
-    }
-    return targetPool;
-}
-
-static bool firedodoImpostorClearProof(U32 width,U32 height)
-{
-    if(firedodoIsNativeD3D12ZeroGlModeActive() || !glGetBooleani_v || !glIsEnabledi) return false;
-    double clearDepth=0; GLfloat clear[4]={}; GLboolean depthWrite=GL_FALSE;
-    glGetDoublev(GL_DEPTH_CLEAR_VALUE,&clearDepth); glGetFloatv(GL_COLOR_CLEAR_VALUE,clear);
-    glGetBooleanv(GL_DEPTH_WRITEMASK,&depthWrite);
-    for(unsigned plane=0;plane<3;++plane)
-    {
-        GLboolean mask[4]={}; glGetBooleani_v(GL_COLOR_WRITEMASK,plane,mask);
-        for(auto value:mask) if(value!=GL_TRUE) return false;
-    }
-    if(glIsEnabledi(GL_SCISSOR_TEST,0))
-    {
-        GLint box[4]={}; glGetIntegerv(GL_SCISSOR_BOX,box);
-        if(box[0]>0 || box[1]>0 || box[2]<0 || box[3]<0 ||
-            std::int64_t(box[0])+box[2]<width || std::int64_t(box[1])+box[3]<height) return false;
-    }
-    return glGetError()==GL_NO_ERROR && clearDepth==1.0 && depthWrite==GL_TRUE &&
-        clear[0]==0.f && clear[1]==0.f && clear[2]==0.f && clear[3]==0.f;
-}
-
-static bool firedodoImpostorMaskProof(U32 width,U32 height)
-{
-    if(firedodoIsNativeD3D12ZeroGlModeActive() || gDebugProgram.mProgramObject >= 0x40000000u ||
-       !glGetBooleani_v || !glIsEnabledi) return false;
-    GLint program=0,function=0,front=0,face=0,polygon[2]={};
-    GLboolean write=GL_TRUE,mask[4]={}; double range[2]={};
-    glGetIntegerv(GL_CURRENT_PROGRAM,&program); glGetIntegerv(GL_DEPTH_FUNC,&function);
-    glGetBooleanv(GL_DEPTH_WRITEMASK,&write); glGetBooleani_v(GL_COLOR_WRITEMASK,0,mask);
-    glGetDoublev(GL_DEPTH_RANGE,range); glGetIntegerv(GL_FRONT_FACE,&front); glGetIntegerv(GL_CULL_FACE_MODE,&face);
-    glGetIntegerv(GL_POLYGON_MODE,polygon);
-    GLint profile=0; glGetIntegerv(GL_CONTEXT_PROFILE_MASK,&profile);
-    if(profile&GL_CONTEXT_CORE_PROFILE_BIT) polygon[1]=polygon[0];
-    if(!glIsEnabled(GL_DEPTH_TEST) || glIsEnabledi(GL_BLEND,0) || glIsEnabled(GL_STENCIL_TEST) ||
-       glIsEnabled(GL_COLOR_LOGIC_OP) || glIsEnabled(GL_POLYGON_OFFSET_FILL) ||
-       glIsEnabled(GL_DEPTH_CLAMP) || glIsEnabled(GL_RASTERIZER_DISCARD)) return false;
-    if(glClipControl)
-    {
-        GLint origin=0,mode=0; glGetIntegerv(GL_CLIP_ORIGIN,&origin); glGetIntegerv(GL_CLIP_DEPTH_MODE,&mode);
-        if(origin!=GL_LOWER_LEFT || mode!=GL_NEGATIVE_ONE_TO_ONE) return false;
-    }
-    if(glIsEnabledi(GL_SCISSOR_TEST,0))
-    {
-        GLint box[4]={}; glGetIntegerv(GL_SCISSOR_BOX,box);
-        if(box[0]>0 || box[1]>0 || box[2]<0 || box[3]<0 ||
-           std::int64_t(box[0])+box[2]<width || std::int64_t(box[1])+box[3]<height) return false;
-    }
-    const GLint transform=glGetUniformLocation(gDebugProgram.mProgramObject,"modelview_projection_matrix");
-    const GLint color=glGetUniformLocation(gDebugProgram.mProgramObject,"color");
-    if(transform<0 || color<0) return false;
-    std::array<float,16> matrix{}; std::array<float,4> rgba{};
-    glGetUniformfv(gDebugProgram.mProgramObject,transform,matrix.data());
-    glGetUniformfv(gDebugProgram.mProgramObject,color,rgba.data());
-    for(unsigned i=0;i<16;++i) if(matrix[i]!=(i%5==0?1.f:0.f)) return false;
-    if(rgba[3]!=1.f) return false;
-    if(glIsEnabled(GL_CULL_FACE) && !((face==GL_BACK && front==GL_CCW) || (face==GL_FRONT && front==GL_CW))) return false;
-    for(unsigned plane=0;plane<8;++plane) if(glIsEnabled(GL_CLIP_DISTANCE0+plane)) return false;
-    return glGetError()==GL_NO_ERROR && static_cast<GLuint>(program)==gDebugProgram.mProgramObject &&
-        function==GL_GREATER && write==GL_FALSE && !mask[0] && !mask[1] && !mask[2] && mask[3] &&
-        range[0]==0 && range[1]==1 && polygon[0]==GL_FILL && polygon[1]==GL_FILL;
-}
-#endif
-
 static thread_local FiredodoMorphFullbrightPreviewProof* sMorphFullbrightPreviewProof = nullptr;
 static thread_local FiredodoMorphFullbrightPreviewProof* sMorphFullbrightMaskPreviewProof = nullptr;
 static thread_local FiredodoMorphFullbrightRiggedMaskPreviewProof* sMorphFullbrightRiggedMaskPreviewProof = nullptr;
@@ -19742,10 +18701,6 @@ void LLPipeline::generateImpostor(LLVOAvatar* avatar, bool preview_avatar, bool 
     result.clear();
     grabReferences(result);
 
-    // Revoke even a failed ordinary regeneration before drawable/source checks.
-    // This CPU observation is independent of the later main-scene capture arm.
-    if(avatar && !avatar->isDead() && !preview_avatar && !for_profile && !specific_attachment)
-        FiredodoRenderBridge::getInstance().noteNativeImpostorGeneration(avatar->getID(),avatar);
     if (!avatar || avatar->isDead() || !avatar->mDrawable)
     {
         LL_WARNS_ONCE("AvatarRenderPipeline") << "Avatar is " << (avatar ? "not drawable" : "null") << LL_ENDL;
@@ -20003,8 +18958,6 @@ void LLPipeline::generateImpostor(LLVOAvatar* avatar, bool preview_avatar, bool 
     LLVector2 tdim;
     U32 resY = 0;
     U32 resX = 0;
-    bool nativeSelfSourceFit = false;
-    F32 nativeSelfSourceNear = 1.f;
 
     if (!preview_avatar)
     {
@@ -20036,152 +18989,13 @@ void LLPipeline::generateImpostor(LLVOAvatar* avatar, bool preview_avatar, bool 
         camera.getOpenGLTransform(ogl_mat);
         glm::mat4 mat = glm::make_mat4((GLfloat*) OGL_TO_CFR_ROTATION) * glm::make_mat4(ogl_mat);
         F32 distance = (pos-camera.getOrigin()).length();
-        auto& nativeBridge = FiredodoRenderBridge::getInstance();
-        if (!for_profile && !specific_attachment && nativeBridge.nativeImpostorSelfSceneSourceActive(avatar->getID(),avatar))
-        {
-            // Joint translations plus the stock fixed padding can omit tall
-            // morphed system hair. Cached avatar bounds can also omit a newly
-            // attached or oversized prim. Fit the actual source camera to the
-            // explicit union of body, posed hair and both certified roots.
-            LLVector3 minimum(ext[0].getF32ptr()), maximum(ext[1].getF32ptr());
-            LLVector3 hairMinimum, hairMaximum;
-            U32 hairVertices = 0;
-            const char* hairDiagnostic = nullptr;
-            const bool hairBounded = avatar->getNativeImpostorHairBounds(LLMatrix4(glm::value_ptr(mat)),
-                hairMinimum,hairMaximum,hairVertices,&hairDiagnostic);
-            if (hairBounded)
-            {
-                for (unsigned axis=0;axis<3;++axis)
-                {
-                    minimum.mV[axis] = llmin(minimum.mV[axis],hairMinimum.mV[axis]);
-                    maximum.mV[axis] = llmax(maximum.mV[axis],hairMaximum.mV[axis]);
-                }
-            }
-            FiredodoImpostorSimpleAttachmentRoots sourceRoots;
-            firedodo_impostor_viewer_detail::SimpleAttachmentSetProof sourceAttachments;
-            std::array<firedodo_native::ImpostorSourceBounds,2> attachmentBounds{};
-            const char* attachmentDiagnostic=nullptr;
-            const bool attachmentsBounded=[&]() {
-                const auto reject=[&](const char* reason) { attachmentDiagnostic=reason; return false; };
-                try {
-                if(!nativeBridge.nativeImpostorSelfSceneSourceAttachments(avatar->getID(),avatar,sourceRoots))
-                    return reject("self-scene-source-attachment-stamp-unavailable");
-                if(!firedodo_impostor_viewer_detail::buildImpostorSourceAttachmentProof(*avatar,nativeBridge,sourceAttachments) || !sourceAttachments.owner(*avatar) ||
-                   !sameFiredodoImpostorSimpleAttachmentRoots(sourceAttachments.roots,sourceRoots))
-                    return reject("self-scene-source-attachment-owner-or-face-proof");
-                for(std::size_t at=0;at<sourceRoots.count;++at) {
-                    const auto& proof=sourceAttachments.proofs[at];
-                    auto* bridge=proof.bridge;
-                    if(proof.root!=sourceRoots.roots[at] || proof.id!=sourceRoots.ids[at] ||
-                       !proof.drawable || !bridge || bridge->isDead() || bridge->mDrawable!=proof.drawable ||
-                       !bridge->mOctree || !bridge->mOctree->getListener(0) || !proof.drawable->getXform())
-                        return reject("self-scene-source-attachment-bridge-unavailable");
-                    const auto& world=proof.drawable->getXform()->getWorldMatrix();
-                    for(unsigned row=0;row<4;++row) for(unsigned column=0;column<4;++column)
-                        if(!std::isfinite(world.mMatrix[row][column]))
-                            return reject("self-scene-source-attachment-world-matrix-invalid");
-                    // This standard CPU update applies the root's current
-                    // world transform to its rebound local octree bounds. Its
-                    // result is in the same agent coordinates as avatar/hair;
-                    // it does not use the avatar's cached radius or span cap.
-                    bridge->updateSpatialExtents();
-                    const auto* current=bridge->getSpatialExtents();
-                    if(!current) return reject("self-scene-source-attachment-world-bounds-unavailable");
-                    for(unsigned axis=0;axis<3;++axis) {
-                        attachmentBounds[at].minimum[axis]=current[0].getF32ptr()[axis];
-                        attachmentBounds[at].maximum[axis]=current[1].getF32ptr()[axis];
-                    }
-                    if(!attachmentBounds[at].valid())
-                        return reject("self-scene-source-attachment-world-bounds-invalid");
-                    for(const auto& draw:proof.draws) if(!proof.matches(draw))
-                        return reject("self-scene-source-attachment-face-proof-changed");
-                }
-                FiredodoImpostorSimpleAttachmentRoots current;
-                if(!sourceAttachments.owner(*avatar) ||
-                   !nativeBridge.nativeImpostorSelfSceneSourceAttachments(avatar->getID(),avatar,current) ||
-                   !sameFiredodoImpostorSimpleAttachmentRoots(current,sourceRoots))
-                    return reject("self-scene-source-attachment-stamp-changed-during-bounds");
-                return true;
-                } catch(...) {
-                    return reject("self-scene-source-attachment-bounds-observation-exception");
-                }
-            }();
-            const firedodo_native::ImpostorSourceBounds bodyAndHair{
-                {{minimum.mV[0],minimum.mV[1],minimum.mV[2]}},
-                {{maximum.mV[0],maximum.mV[1],maximum.mV[2]}}};
-            firedodo_native::ImpostorSourceBounds sourceBounds;
-            const bool worldBounded=hairBounded && attachmentsBounded &&
-                firedodo_native::mergeImpostorSourceBounds(bodyAndHair,attachmentBounds.data(),sourceRoots.count,sourceBounds);
-            std::array<std::array<float,3>,8> eyeCorners{};
-            float minimumEyeDepth = std::numeric_limits<float>::infinity();
-            float maximumEyeDepth = -std::numeric_limits<float>::infinity();
-            for (unsigned corner=0;worldBounded && corner<8;++corner)
-            {
-                const glm::vec4 eye = mat * glm::vec4(
-                    corner&1?sourceBounds.maximum[0]:sourceBounds.minimum[0],
-                    corner&2?sourceBounds.maximum[1]:sourceBounds.minimum[1],
-                    corner&4?sourceBounds.maximum[2]:sourceBounds.minimum[2],1.f);
-                eyeCorners[corner] = {{eye.x,eye.y,eye.z}};
-                minimumEyeDepth = llmin(minimumEyeDepth,-eye.z);
-                maximumEyeDepth = llmax(maximumEyeDepth,-eye.z);
-            }
-            // A near-plane at one metre can cut a close self avatar even when
-            // every bound is in front of the eye. Put it between eye and bounds.
-            const float fittedNear = std::isfinite(minimumEyeDepth) && minimumEyeDepth>0.f?
-                llmin(1.f,minimumEyeDepth*.5f):1.f;
-            firedodo_native::ImpostorSourceFrustumFit fit;
-            const bool bounded = worldBounded && firedodo_native::fitImpostorSourceFrustum(eyeCorners,distance,
-                {{tdim.mV[0],tdim.mV[1]}},512,512,fittedNear,256.f,fit);
-            if (bounded)
-            {
-                tdim.mV[0] = fit.halfDimensions[0]; tdim.mV[1] = fit.halfDimensions[1];
-                nativeSelfSourceFit = true;
-                nativeSelfSourceNear = fittedNear;
-                LL_INFOS("Firedodo") << "#Firedodo# NativeImpostorSourceBounds PASS frame=" << LLFrameTimer::getFrameCount()
-                    << " hairVertices=" << hairVertices << " attachmentRoots=" << sourceRoots.count
-                    << " attachmentBounds=" << attachmentsBounded << " oldNdcMax=" << fit.oldNdcMax[0] << "," << fit.oldNdcMax[1]
-                    << " fittedNdcMax=" << fit.newNdcMax[0] << "," << fit.newNdcMax[1]
-                    << " sourceNear=" << fittedNear << " minimumEyeDepth=" << minimumEyeDepth
-                    << " maximumEyeDepth=" << maximumEyeDepth
-                    << " extent=512x512 guardTexels=1 scope=explicit-self-source" << LL_ENDL;
-            }
-            else
-            {
-                const char* reason = !hairBounded?(hairDiagnostic?hairDiagnostic:"self-scene-source-hair-bounds-unavailable"):
-                    !attachmentsBounded?(attachmentDiagnostic?attachmentDiagnostic:"self-scene-source-attachment-bounds-unavailable"):
-                    !worldBounded?"self-scene-source-world-bounds-invalid":
-                    minimumEyeDepth<=0.f?"self-scene-source-bounds-cross-camera":
-                    maximumEyeDepth>=256.f?"self-scene-source-bounds-beyond-far-plane":
-                    "self-scene-source-perspective-bounds-invalid";
-                LL_WARNS("Firedodo") << "#Firedodo# NativeImpostorSourceBounds FAIL frame=" << LLFrameTimer::getFrameCount()
-                    << " hairBounded=" << hairBounded << " hairVertices=" << hairVertices
-                    << " attachmentRoots=" << sourceRoots.count << " attachmentBounds=" << attachmentsBounded
-                    << " centerDistance=" << distance << " minimumEyeDepth=" << minimumEyeDepth
-                    << " maximumEyeDepth=" << maximumEyeDepth << " sourceNear=" << fittedNear
-                    << " inheritedHalf=" << tdim.mV[0] << "," << tdim.mV[1] << " reason=" << reason << LL_ENDL;
-                nativeBridge.cancelNativeImpostorSelfSceneRequest(reason);
-                nativeBridge.disarmNativeImpostorCapture();
-                // No source target or projection/modelview stack has been
-                // allocated/pushed yet. Restore the outer source scope and
-                // leave the ordinary viewer free to keep its normal route.
-                avatar->mNeedsImpostorUpdate=true;
-                sUseOcclusion=occlusion;
-                sReflectionRender=false;
-                sImpostorRender=false;
-                sShadowRender=false;
-                popRenderTypeMask();
-                LLVertexBuffer::unbind();
-                LLGLState::checkStates();
-                return;
-            }
-        }
 
         gGL.matrixMode(LLRender::MM_PROJECTION);
         gGL.pushMatrix();
 
         F32 fov = atanf(tdim.mV[1]/distance)*2.f*RAD_TO_DEG;
         F32 aspect = tdim.mV[0]/tdim.mV[1];
-        glm::mat4 persp = glm::perspective(glm::radians(fov), aspect, nativeSelfSourceNear, 256.f);
+        glm::mat4 persp = glm::perspective(glm::radians(fov), aspect, 1.f, 256.f);
         set_current_projection(persp);
         gGL.loadMatrix(glm::value_ptr(persp));
 
@@ -20205,9 +19019,6 @@ void LLPipeline::generateImpostor(LLVOAvatar* avatar, bool preview_avatar, bool 
         //get resolution based on angle width and height of impostor (double desired resolution to prevent aliasing)
         resY = llmin(nhpo2((U32) (fov*pa)), (U32) 512);
         resX = llmin(nhpo2((U32) (atanf(tdim.mV[0]/distance)*2.f*RAD_TO_DEG*pa)), (U32) 512);
-        // The explicit self diagnostic uses the existing maximum atlas extent
-        // so the angular fit's one-texel border has an exact resolution.
-        if (nativeSelfSourceFit) resX = resY = 512;
 
         if (!for_profile)
         {
@@ -20233,9 +19044,6 @@ void LLPipeline::generateImpostor(LLVOAvatar* avatar, bool preview_avatar, bool 
         }
     }
 
-#if !LL_WINDOWS
-    bool nativeImpostorMaskComplete=false;
-#endif
     F32 old_alpha = LLDrawPoolAvatar::sMinimumAlpha;
 
     if (visually_muted || too_complex)
@@ -20252,47 +19060,6 @@ void LLPipeline::generateImpostor(LLVOAvatar* avatar, bool preview_avatar, bool 
     else
     {
         avatar->mImpostor.clear();
-#if !LL_WINDOWS
-        if(!specific_attachment)
-        {
-            auto& bridge=FiredodoRenderBridge::getInstance();
-            if(auto* capture=bridge.nativeImpostorCaptureContext())
-            {
-                firedodo_native::ImpostorIdentity identity;
-                firedodo_native::ImpostorCacheReuseStamp stamp;
-                if(bridge.nativeImpostorTicket(avatar->getID(),avatar,identity,stamp) &&
-                   bridge.beginNativeImpostorSourceCapture(avatar->getID(),avatar))
-                {
-                    bool cullIsolated=firedodoImpostorCullIsolated(result,*avatar,mPools);
-                    if(!cullIsolated && bridge.nativeImpostorContinuousSourceActive(avatar->getID(),avatar))
-                    {
-                        FiredodoImpostorMeshAttachmentSet attachments;
-                        firedodo_impostor_viewer_detail::MeshAttachmentSetProof mesh;
-                        bool customGltfEmpty=true;
-                        for(const auto& object:LL::GLTFSceneManager::instance().mObjects)
-                            if(object && !object->isDead() && object->mGLTFAsset) customGltfEmpty=false;
-                        cullIsolated=firedodoImpostorMeshAttachmentsPolicy(*avatar,attachments) &&
-                            mesh.build(*avatar,attachments,result) &&
-                            mesh.isolated(result,*avatar,mPools,customGltfEmpty);
-                        if(!cullIsolated && avatar->mImpostor.getNumTextures()==4) {
-                            FiredodoImpostorMaterialAttachmentSet materialAttachments;
-                            firedodo_impostor_viewer_detail::MaterialAttachmentSetProof material;
-                            cullIsolated=firedodoImpostorMaterialAttachmentsPolicy(*avatar,materialAttachments) &&
-                                material.build(*avatar,materialAttachments,result) &&
-                                material.isolated(result,*avatar,mPools,customGltfEmpty);
-                        }
-                    }
-                    const bool clearComplete=firedodoImpostorClearProof(resX,resY);
-                    if(!bridge.nativeImpostorContinuousSourceActive(avatar->getID(),avatar))
-                    LL_INFOS("Firedodo") << "#Firedodo# NativeImpostorCapture PREFLIGHT frame=" << LLFrameTimer::getFrameCount()
-                        << " cullIsolated=" << cullIsolated << " clearComplete=" << clearComplete
-                        << " sourceColorPlanes=" << avatar->mImpostor.getNumTextures() << LL_ENDL;
-                    firedodoBeginImpostorViewerCapture(avatar,identity,stamp,LLFrameTimer::getFrameCount(),*capture,
-                        cullIsolated && clearComplete,&result);
-                }
-            }
-        }
-#endif
         renderGeomDeferred(camera);
 
         renderGeomPostDeferred(camera);
@@ -20381,10 +19148,6 @@ void LLPipeline::generateImpostor(LLVOAvatar* avatar, bool preview_avatar, bool 
         }
         gGL.end();
         gGL.flush();
-#if !LL_WINDOWS
-        if(firedodoActiveImpostorViewerCapture)
-            nativeImpostorMaskComplete=firedodoImpostorMaskProof(resX,resY);
-#endif
 
         gDebugProgram.unbind();
 
@@ -20395,9 +19158,6 @@ void LLPipeline::generateImpostor(LLVOAvatar* avatar, bool preview_avatar, bool 
 
     if (!preview_avatar && !for_profile)
     {
-#if !LL_WINDOWS
-        firedodoFinishImpostorViewerCapture(nativeImpostorMaskComplete);
-#endif
         avatar->mImpostor.flush();
         avatar->setImpostorDim(tdim);
     }

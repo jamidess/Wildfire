@@ -16,6 +16,7 @@
 namespace firedodo_d3d12_cutover
 {
     const char* firedodoGetNativeWeatherPrecipHlsl() noexcept;
+    const char* firedodoGetNativeWeatherLightningHlsl() noexcept;
     const char* firedodoGetNativeWeatherShelterHlsl() noexcept;
     const char* firedodoGetNativeWeatherShelterAudioProbeHlsl() noexcept;
 
@@ -83,4 +84,13 @@ namespace firedodo_d3d12_cutover
 
     bool recordDirectNativeWeatherPrecipPassLocked(
         const DirectNativeWeatherPrecipContext& ctx) noexcept;
+
+    // Region Water AAA Foam: Lazily upload 512x512 mipmapped R8_UNORM sea-foam PNG
+    // (weather_water_foam.png) and bind it to global SRV slot 8220u (kDirectNativeWaterFoamSrvSlot).
+    bool ensureAndSyncDirectNativeWaterFoamLocked(
+        FiredodoD3D12NativeCutoverState& st,
+        DirectNativeNextGenState& ng,
+        D3D12FramePerfStats& perf,
+        ID3D12GraphicsCommandList* cmdList,
+        U32 frameSlot) noexcept;
 } // namespace firedodo_d3d12_cutover

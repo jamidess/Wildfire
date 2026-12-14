@@ -19,7 +19,6 @@
 #include "firedodo_native_probe_bootstrap.h"
 #include "firedodo_native_probe_ordinary_resources.h"
 #include "firedodo_native_frontend_backend.h"
-#include "firedodo_native_impostor_completed_probes.h"
 #include "firedodo_gl_probe_uniform_buffer.h"
 #include "firedodo_native_reflection_probe_source_water.h"
 #include "firedodo_native_reflection_probe_viewer_scope.h"
@@ -33,126 +32,22 @@
 #include "firedodo_dlss_history_probe.h"
 #include "firedodo_dlss_pixel_probe.h"
 #include "firedodo_dlss_patch_match.h"
-#include "firedodo_native_cloud_scheduler.h"
-#include "firedodo_native_cloud_readback.h"
-#include "firedodo_native_cloud_snapshot.h"
-#include "firedodo_native_cloud_scene.h"
-#include "firedodo_native_cloud_scene_queue.h"
-#include "firedodo_native_sky_haze_frame.h"
-#include "firedodo_native_sky_haze_renderer.h"
-#include "firedodo_native_sky_star_frame.h"
-#include "firedodo_native_sky_star_renderer.h"
-#include "firedodo_native_sky_body_frame.h"
-#include "firedodo_native_sky_body_renderer.h"
-#include "firedodo_native_terrain_renderer.h"
-#include "firedodo_native_terrain_scene.h"
-#include "firedodo_native_terrain_deferred_scene.h"
 #include "firedodo_native_terrain_lighting.h"
-#include "firedodo_native_ssr_resources.h"
-#include "firedodo_ssr_capture.h"
-#include "firedodo_native_terrain_compose.h"
 #include "firedodo_native_targets.h"
-#include "firedodo_native_tree_renderer.h"
 #include "firedodo_native_grass_renderer.h"
 #include "firedodo_native_retained_once_renderer.h"
 #include "firedodo_native_copy_texture_cache.h"
-#include "firedodo_native_avatar_renderer.h"
-#include "firedodo_native_impostor_cache.h"
-#include "firedodo_native_impostor_observation.h"
-#include "firedodo_impostor_vertex_witness.h"
-#include "firedodo_impostor_material_witness.h"
-#include "firedodo_gl_impostor_observation.h"
-#include "firedodo_native_impostor_registry.h"
 #include "firedodo_native_world_object_registry.h"
 #include "firedodo_native_continuous_world_bridge.h"
-#include "firedodo_impostor_continuous_policy.h"
-#include "firedodo_impostor_geometry_route.h"
-#include "firedodo_impostor_generation_capture.h"
-#include "firedodo_gl_impostor_lighting_capture.h"
-#include "firedodo_gl_impostor_cpu_sky_binding.h"
-#include "firedodo_gl_impostor_class2_source_binding.h"
-#include "firedodo_impostor_source_environment_policy.h"
 #include "firedodo_gl_world_cpu_sky_binding.h"
 #include "llcubemap.h"
 #include "llsky.h"
 #include "llvosky.h"
 #include "llviewershadermgr.h"
-#include "firedodo_gl_impostor_probe_capture.h"
-#include "firedodo_gl_impostor_material_probe_capture.h"
-#include "firedodo_gl_impostor_spatial_probe_capture.h"
-#include "firedodo_gl_impostor_shadow_capture.h"
-#include "firedodo_gl_impostor_contact_depth.h"
-#include "firedodo_impostor_main_capture.h"
-#include "firedodo_impostor_self_scene_request.h"
-#include "firedodo_impostor_world_warm_request.h"
-#include "firedodo_impostor_other_prim_planar_policy.h"
-#include "firedodo_impostor_simple_attachment_viewer_policy.h"
-#include "firedodo_impostor_mesh_attachment_viewer_policy.h"
-#include "firedodo_impostor_material_attachment_viewer_policy.h"
-#include "firedodo_impostor_simple_attachment_main.h"
-#include "firedodo_native_pbr_mesh_renderer.h"
-#include "firedodo_native_legacy_material_renderer.h"
-#include "firedodo_native_bump_renderer.h"
-#include "firedodo_native_legacy_alpha_scene.h"
-#include "firedodo_native_pbr_alpha_scene.h"
-#include "firedodo_native_glow_scene.h"
-#include "firedodo_native_fullbright_shiny_scene.h"
-#include "firedodo_native_post_bump_scene.h"
-#include "firedodo_native_fullbright_scene.h"
-#include "firedodo_native_post_bump_sequence.h"
 #include "firedodo_directional_shadow_capture.h"
-#include "firedodo_native_bloom_scene.h"
 #include "firedodo_native_display_policy.h"
 #include "firedodo_native_exposure_capture.h"
-#include "firedodo_gl_deferred_sky_policy_capture.h"
-#include "firedodo_gl_water_absorption_capture.h"
-#include "firedodo_gl_ambient_occlusion_capture.h"
-#include "firedodo_gl_main_contact_capture.h"
-#include "firedodo_gl_projector_shadow_capture.h"
-#include "firedodo_native_projector_shadow_scene.h"
-#include "firedodo_native_opaque_geometry_frame.h"
-#include "firedodo_native_ambient_occlusion.h"
-#include "firedodo_native_exposure_scene.h"
-#include "firedodo_native_ordered_alpha_scene.h"
-#include "firedodo_native_alpha_probe.h"
-#include "firedodo_alpha_probe_capture.h"
-#include "firedodo_native_pbr_probe.h"
-#include "firedodo_pbr_probe_capture.h"
-#include "firedodo_gl_legacy_light_func_capture.h"
-#include "firedodo_native_water_renderer.h"
-#include "firedodo_native_water_scene_recorder.h"
-#include "firedodo_native_water_opaque_haze_recording.h"
-#include "firedodo_native_water_exclusion_scene.h"
-#include "firedodo_native_water_compare.h"
-#include "firedodo_native_water_terms.h"
-#include "firedodo_native_water_sparse_readback.h"
-#include "firedodo_water_primitive_stage_probe.h"
-#include "firedodo_water_frame_stage_probe.h"
-#include "firedodo_water_original_wave_uv_frame.h"
-#include "firedodo_water_original_wave_refraction_frame.h"
-#include "firedodo_water_guard_residual_probe.h"
-#include "firedodo_water_reflection_probe_schedule.h"
-#include "firedodo_water_baseline_probe.h"
-#include "firedodo_water_neighborhood_probe.h"
-#include "firedodo_water_uv_owner_probe.h"
-#include "firedodo_water_uv_optics_probe.h"
-#include "firedodo_water_uv_folded_frame.h"
-#include "firedodo_water_uv_load_frame.h"
-#include "firedodo_water_uv_depth_probe.h"
 #include <new>
-#include "firedodo_water_term_replay.h"
-#include "firedodo_water_arithmetic_probe.h"
-#include "firedodo_water_refraction_projection_probe.h"
-#include "firedodo_water_shared_depth_probe.h"
-#include "firedodo_water_reference_stage_probe.h"
-#include "firedodo_water_raster_probe.h"
-#include "firedodo_water_uv_trace.h"
-#include "firedodo_water_wave_path.h"
-#include "firedodo_water_normal_diagnostic_selection.h"
-#include "firedodo_water_normal_frame_measure.h"
-#include "firedodo_background_diagnostic.h"
-#include "firedodo_water_observer_value_mask_log.h"
-#include "firedodo_water_normal_replay_io.h"
 #include <fstream>
 #include "firedodo_adapter_identity.h"
 #include "firedodo_ngx_retirement.h"
@@ -223,15 +118,6 @@
 #include "llviewertexturelist.h"
 #include "llvlcomposition.h"
 #include "llsdserialize.h"
-#include "firedodo_native_regression_viewer.h"
-#include "firedodo_impostor_world_observation.h"
-#include "firedodo_impostor_world_exclusion.h"
-#include "firedodo_impostor_world_mask_source.h"
-#include "firedodo_impostor_simple_attachment_capture.h"
-#include "firedodo_impostor_source_attachment_scope.h"
-#include "firedodo_impostor_indexed_attachment_viewer_stream.h"
-#include "firedodo_impostor_indexed_attachment_witness.h"
-#include "firedodo_gl_water_term_replay.h"
 #include "firedodo_gl_shader_depth_readback.h"
 #include <unordered_set>
 
@@ -248,10 +134,7 @@ extern LLGLSLShader gFiredodoNormalAlphaProgram;
 #include <dxgi1_6.h>
 #include "firedodo_gl_normal_capture.h"
 #include "firedodo_gl_sky_texture_capture.h"
-#include "firedodo_gl_impostor_sampler_capture.h"
-#include "firedodo_impostor_attachment_material_map.h"
 #include "firedodo_native_lighting_projection.h"
-#include "firedodo_gl_water_probe_capture.h"
 
 #ifndef FIREDODO_HAS_NVIDIA_NGX_SDK
 #  if defined(__has_include) && __has_include(<nvsdk_ngx.h>) && __has_include(<nvsdk_ngx_defs.h>) && __has_include(<nvsdk_ngx_params.h>)
@@ -587,10 +470,31 @@ inline F32 halton(U32 index, U32 base)
     return firedodo_bridge::halton(index, base);
 }
 
-// Paket E (ARCH C7): domain-scoped internal headers split out of firedodo_render_bridge_internal.h
-#include "firedodo_render_bridge_probes_internal.h"
-#include "firedodo_render_bridge_world_diag_internal.h"
-#include "firedodo_render_bridge_impostor_diag_internal.h"
+struct NativeBridgeWorldObjectRegistryOwner
+{
+    U64 backendEpoch = 0;
+    bool epochInitialized = false;
+    firedodo_native::NativeWorldObjectRegistry registry{4096u, 8192u, 1u};
+};
+
+// One explicit standalone packet globally; no scene/presentation admission.
+struct NativeRetainedGrassOnceOwner
+{
+    firedodo_native::RetainedGrassOnceJob job;
+    firedodo_native::RetainedOnceKey key{};
+    void* device = nullptr;
+    void* queue = nullptr;
+    U64 cacheInstallSerial = 0, lastFrame = ~U64(0), sourceFrame = 0;
+    S32 windowWidth = 0, windowHeight = 0;
+    firedodo_native::NativeOnceResult logged = firedodo_native::NativeOnceResult::Inactive;
+    bool retiring = false;
+    bool textureMipGeneration = false;
+    bool textureMipSampling = false;
+    bool reuseCopySource = false;
+    bool reuseMipOutput = false;
+};
+
+// Paket E (ARCH C7): domain-scoped internal header split out of firedodo_render_bridge_internal.h
 #include "firedodo_render_bridge_interop_scopes_internal.h"
 
 #include "firedodo_d3d12_cutover_internal.h"

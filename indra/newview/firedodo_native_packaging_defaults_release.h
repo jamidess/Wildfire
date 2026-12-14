@@ -771,10 +771,10 @@ public:
             outReport.renderD3d12SwapChainDefault = it->second.asBoolean();
         }
 
-        // Verify all *Once diagnostic triggers default to false (0) and Persist == 0
+        // Verify all obsolete RenderExperimental* diagnostic settings have been removed
         for (const auto& [k, rec] : records)
         {
-            if (k.find("RenderExperimentalD3D12") == 0 && k.size() >= 4 && k.substr(k.size() - 4) == "Once")
+            if (k.find("RenderExperimental") == 0)
             {
                 ++outReport.diagnosticOneShotSettingsCount;
                 if (rec.asBoolean())
@@ -839,7 +839,7 @@ public:
             outReport.renderVsyncEnablePresent &&
             outReport.renderReflectionProbeLevelPresent &&
             outReport.renderD3d12SwapChainPresent &&
-            (outReport.diagnosticOneShotSettingsCount >= 50u) &&
+            (outReport.diagnosticOneShotSettingsCount == 0u) &&
             (outReport.armedDiagnosticOneShotDefaults == 0u) &&
             (outReport.persistentDiagnosticOneShotSettings == 0u) &&
             outReport.cppFallbackShaderCacheDefaultVerified &&

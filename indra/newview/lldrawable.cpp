@@ -44,6 +44,7 @@
 #include "llviewercamera.h"
 #include "llviewerregion.h"
 #include "llvolume.h"
+#include "llvolumemgr.h"
 #include "llvoavatar.h"
 #include "llvoavatarself.h"
 #include "llvovolume.h"
@@ -1090,11 +1091,20 @@ void LLDrawable::updateDistance(LLCamera& camera, bool force_update)
         LLVOVolume* volume = getVOVolume();
         LLVOAvatar* avatarp = volume ? volume->getAvatar() : nullptr;
         const bool isNonAvatarDrawable = !isAvatar() && (avatarp == nullptr);
+        const bool meshNeedsLodUpgrade =
+            (volume != nullptr && volume->isMesh() &&
+             (volume->getLOD() < 3 ||
+              (volume->getVolume() != nullptr &&
+               (!volume->getVolume()->isMeshAssetLoaded() ||
+                LLVolumeLODGroup::getVolumeDetailFromScale(volume->getVolume()->getDetail()) < volume->getLOD()))));
+        const bool nearOrLargeMeshUpgrade =
+            meshNeedsLodUpgrade && (sg != nullptr) && ((sg->mDistance - sg->mRadius) <= 64.0f);
         const bool stationaryUnchangedGroup =
             d3d12ZeroGlWorld &&
             isNonAvatarDrawable &&
             !force_update &&
             !isActive() &&
+            !nearOrLargeMeshUpgrade &&
             (mDistanceWRTCamera > 0.0f) &&
             (sg != nullptr && !sg->isDead() && !sg->changeLOD());
         if (stationaryUnchangedGroup)
@@ -1840,9 +1850,6 @@ void LLSpatialBridge::setVisibleInResult(LLCamera& camera_in, std::vector<LLDraw
                 impostor ||
                 !loaded)
             {
-                if(impostor) if(auto* nativeBridge=FiredodoRenderBridge::getExistingInstance())
-                    nativeBridge->observeNativeImpostorWorldAttachmentCull(objparent->getID(),static_cast<LLVOAvatar*>(objparent),
-                        vobj,this,true);
                 return;
             }
         }

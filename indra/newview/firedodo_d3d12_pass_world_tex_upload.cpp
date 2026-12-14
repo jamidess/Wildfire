@@ -5036,7 +5036,8 @@ namespace firedodo_d3d12_cutover
                 ngWeather.weatherShelterDepthD3D12 != nullptr;
             const float surfFlagsF = static_cast<float>(
                 (shelterActiveForSurface ? 1u : 0u) |
-                (weatherCbSnap.coastalFrontActive ? 2u : 0u));
+                (weatherCbSnap.coastalFrontActive ? 2u : 0u) |
+                (weatherCbSnap.avatarWeatherEnabled ? 4u : 0u));
             frameCb.weatherSurfaceParams = {
                 weatherCbSnap.active ? std::clamp(weatherCbSnap.wetness, 0.0f, 1.0f) : 0.0f,
                 weatherCbSnap.active ? std::clamp(weatherCbSnap.snowCover, 0.0f, 1.0f) : 0.0f,

@@ -268,6 +268,7 @@ namespace firedodo_weather
         mOutdoorOccLpL = {};
         mOutdoorOccLpR = {};
         for (auto& d : mDrops) d = {};
+        mThunderDuckEnv = 0.0f;
         mPendingThunders.clear();
         mActiveThunders.clear();
     }
@@ -316,6 +317,38 @@ namespace firedodo_weather
                 mUserClips[i].stereoPcm = std::move(pcm);
                 mUserClips[i].cursorFrame = 0u;
             }
+        }
+
+        // Also scan optional numbered thunder drop-in variants (thunder_close_1..4, thunder_distant_1..4)
+        auto scanVariants = [&](const char* prefix, std::vector<LoadedClip>& outList) {
+            for (int n = 1; n <= 4; ++n)
+            {
+                const std::string base = directoryPath + sep + prefix + "_" + std::to_string(n);
+                std::vector<float> pcm;
+                bool loaded = false;
+#ifndef FIREDODO_WEATHER_AUDIO_STANDALONE
+                loaded = loadOggVorbisStereoFloat(base + ".ogg", pcm);
+#endif
+                if (!loaded)
+                {
+                    loaded = loadSimpleWavStereoFloat(base + ".wav", pcm);
+                }
+                if (loaded && pcm.size() >= 2u)
+                {
+                    LoadedClip clip{};
+                    clip.stereoPcm = std::move(pcm);
+                    clip.cursorFrame = 0u;
+                    outList.push_back(std::move(clip));
+                }
+            }
+        };
+        if (mUserThunderCloseVariants.empty())
+        {
+            scanVariants("thunder_close", mUserThunderCloseVariants);
+        }
+        if (mUserThunderDistantVariants.empty())
+        {
+            scanVariants("thunder_distant", mUserThunderDistantVariants);
         }
     }
 
@@ -383,17 +416,77 @@ namespace firedodo_weather
         {
             mActiveThunders.erase(mActiveThunders.begin());
         }
+        auto rand01 = [this]() noexcept -> float {
+            return clamp01(nextWhite() * 0.5f + 0.5f);
+        };
         ActiveThunderVoice v{};
         v.distanceM = sanitizeF(pt.distanceM, 150.0f, 3500.0f, 1100.0f);
         v.isClose = (v.distanceM < 850.0f);
-        v.durationSec = v.isClose ? 5.8f : 7.2f;
+        const float distNorm = clamp01((v.distanceM - 170.0f) / 1400.0f);
+        v.durationSec = 6.2f + distNorm * 2.8f + rand01() * 1.1f;
         const float dotRight = std::clamp(
             pt.dirXY[0] * ctrl.listenerRightXY[0] + pt.dirXY[1] * ctrl.listenerRightXY[1],
             -1.0f, 1.0f);
-        v.panR = 0.5f + 0.38f * dotRight;
-        const LayerId clipId = v.isClose ? LayerId::ThunderClose : LayerId::ThunderDistant;
-        v.useUserClip = hasUserLayer(clipId);
+        v.panR = 0.5f + 0.36f * dotRight;
+
+        // Pick user clip (multi-variant if present, else base layer)
+        const auto& variants = v.isClose ? mUserThunderCloseVariants : mUserThunderDistantVariants;
+        if (!variants.empty())
+        {
+            v.useUserClip = true;
+            v.clipVariantIdx = static_cast<std::size_t>(rand01() * static_cast<float>(variants.size())) % variants.size();
+            v.clipVariantIdx += 1u; // 1-based indicates variant vector; 0 indicates base mUserClips
+        }
+        else
+        {
+            const LayerId clipId = v.isClose ? LayerId::ThunderClose : LayerId::ThunderDistant;
+            v.useUserClip = hasUserLayer(clipId);
+            v.clipVariantIdx = 0u;
+        }
         v.clipCursor = 0u;
+
+        // Per-bolt randomized acoustic N-wave sub-bass sweep & multi-burst whip-crack
+        v.subPhase = 0.0f;
+        v.subStartHz = 86.0f + rand01() * 34.0f; // 86..120 Hz initial shock
+        v.subEndHz   = 26.0f + rand01() * 12.0f; // dives down to 26..38 Hz deep boom
+        v.crackBurstTimes[0] = 0.0f;
+        v.crackBurstTimes[1] = 0.018f + rand01() * 0.026f;
+        v.crackBurstTimes[2] = 0.052f + rand01() * 0.048f;
+        v.crackBurstTimes[3] = 0.105f + rand01() * 0.070f;
+        v.crackBurstAmps[0]  = 1.00f;
+        v.crackBurstAmps[1]  = 0.55f + rand01() * 0.40f;
+        v.crackBurstAmps[2]  = 0.40f + rand01() * 0.45f;
+        v.crackBurstAmps[3]  = 0.22f + rand01() * 0.38f;
+
+        // 8 unique randomized 3D jagged-channel arrival taps with stereo sky-roll drift
+        const float rollDir = (rand01() < 0.5f) ? -1.0f : 1.0f;
+        const std::size_t surgeIdx = 2u + (static_cast<std::size_t>(rand01() * 4.0f) % 4u);
+        float tCursor = 0.015f;
+        for (std::size_t k = 0u; k < v.taps.size(); ++k)
+        {
+            const float frac = static_cast<float>(k) / static_cast<float>(v.taps.size() - 1u);
+            ThunderTap tap{};
+            tap.delaySec = tCursor;
+            tap.attackSec = 0.014f + frac * 0.095f + distNorm * 0.08f;
+            tap.decayRate = std::clamp((3.6f - frac * 2.85f) * (0.78f + rand01() * 0.45f), 0.42f, 5.2f);
+            float baseGain = (1.0f - frac * 0.58f) * (0.65f + rand01() * 0.55f);
+            if (k == 0u)
+            {
+                baseGain = 1.15f;
+            }
+            else if (k == surgeIdx)
+            {
+                // Classic secondary thunder boom surge mid-roll!
+                baseGain = 0.95f + rand01() * 0.35f;
+            }
+            tap.gain = baseGain;
+            tap.brightness = clamp01((1.0f - frac * 0.85f) * (1.0f - distNorm * 0.65f) * (0.7f + 0.5f * rand01()));
+            tap.panOffset = rollDir * (frac - 0.35f) * (0.28f + 0.14f * rand01());
+            v.taps[k] = tap;
+
+            const float step = (0.14f + frac * 0.72f) * (0.65f + rand01() * 0.85f) * (1.0f + distNorm * 0.35f);
+            tCursor += step;
+        }
         mActiveThunders.push_back(v);
     }
 
@@ -652,9 +745,11 @@ namespace firedodo_weather
                 outOutdoorR += wR * panR;
             }
 
-            // --- 4. Distance-delayed multi-stage stereo thunder ---
+            // --- 4. Distance-delayed 4-layer physical stereo thunder (whip-crack + sub-bass N-wave + tearing mid-body + rolling 8-tap sub rumble) ---
             float thunderL = 0.0f;
             float thunderR = 0.0f;
+            float thunderSubL = 0.0f;
+            float thunderSubR = 0.0f;
             for (std::size_t ti = 0u; ti < mActiveThunders.size(); )
             {
                 auto& tv = mActiveThunders[ti];
@@ -665,75 +760,198 @@ namespace firedodo_weather
                     continue;
                 }
                 float sL = 0.0f, sR = 0.0f;
+                float subOnlyL = 0.0f, subOnlyR = 0.0f;
                 if (tv.useUserClip)
                 {
-                    const auto& clip = mUserClips[static_cast<std::size_t>(
-                        tv.isClose ? LayerId::ThunderClose : LayerId::ThunderDistant)];
-                    const std::size_t totalFrames = clip.stereoPcm.size() / 2u;
-                    if (tv.clipCursor < totalFrames)
+                    const LoadedClip* clipPtr = nullptr;
+                    if (tv.clipVariantIdx > 0u)
                     {
-                        sL = clip.stereoPcm[tv.clipCursor * 2u + 0u];
-                        sR = clip.stereoPcm[tv.clipCursor * 2u + 1u];
+                        const auto& variants = tv.isClose ? mUserThunderCloseVariants : mUserThunderDistantVariants;
+                        const std::size_t vi = tv.clipVariantIdx - 1u;
+                        if (vi < variants.size())
+                        {
+                            clipPtr = &variants[vi];
+                        }
+                    }
+                    else
+                    {
+                        clipPtr = &mUserClips[static_cast<std::size_t>(
+                            tv.isClose ? LayerId::ThunderClose : LayerId::ThunderDistant)];
+                    }
+                    if (clipPtr && tv.clipCursor < (clipPtr->stereoPcm.size() / 2u))
+                    {
+                        sL = clipPtr->stereoPcm[tv.clipCursor * 2u + 0u] * 1.15f;
+                        sR = clipPtr->stereoPcm[tv.clipCursor * 2u + 1u] * 1.15f;
                         ++tv.clipCursor;
                     }
                     else
                     {
                         tv.ageSec = tv.durationSec;
                     }
+                    const float pL = std::sqrt(std::max(0.0f, 1.0f - tv.panR)) * 1.4142f;
+                    const float pR = std::sqrt(std::max(0.0f, tv.panR)) * 1.4142f;
+                    thunderL += sL * pL;
+                    thunderR += sR * pR;
                 }
                 else
                 {
                     const float a = tv.ageSec;
-                    const float distScale = std::clamp(1150.0f / std::max(tv.distanceM, 250.0f), 0.25f, 1.35f);
-                    // Multi-tap rolling thunder envelope (crack + 4 staggered channel echoes)
-                    const float crack = tv.isClose ? (std::exp(-a * 34.0f) * 1.10f) : 0.0f;
-                    const float e0 = std::exp(-std::max(a - 0.05f, 0.0f) * 1.15f) * std::min(a / 0.06f, 1.0f);
-                    const float e1 = (a > 0.32f) ? (0.72f * std::exp(-(a - 0.32f) * 1.05f)) : 0.0f;
-                    const float e2 = (a > 0.85f) ? (0.55f * std::exp(-(a - 0.85f) * 0.82f)) : 0.0f;
-                    const float e3 = (a > 1.65f) ? (0.38f * std::exp(-(a - 1.65f) * 0.68f)) : 0.0f;
-                    const float env = (e0 + e1 + e2 + e3) * 0.45f;
+                    const float proximity = clamp01(1.0f - (tv.distanceM - 170.0f) / 1450.0f);
+                    const float distGain = std::clamp(0.42f + 1.05f * std::pow(proximity, 0.72f), 0.35f, 1.50f);
+
+                    // Evaluate 8 randomized 3D channel arrival taps (separate L/R weighted by per-tap sky-roll pan)
+                    float lowEnvL = 0.0f, lowEnvR = 0.0f;
+                    float midEnvL = 0.0f, midEnvR = 0.0f;
+                    for (std::size_t k = 0u; k < tv.taps.size(); ++k)
+                    {
+                        const auto& tap = tv.taps[k];
+                        const float dtTap = a - tap.delaySec;
+                        if (dtTap <= 0.0f)
+                        {
+                            continue;
+                        }
+                        const float envTap = tap.gain * std::exp(-dtTap * tap.decayRate) * std::min(dtTap / tap.attackSec, 1.0f);
+                        const float tapPanR = std::clamp(tv.panR + tap.panOffset, 0.08f, 0.92f);
+                        const float wR = std::sqrt(tapPanR) * 1.4142f;
+                        const float wL = std::sqrt(1.0f - tapPanR) * 1.4142f;
+                        lowEnvL += envTap * wL;
+                        lowEnvR += envTap * wR;
+                        midEnvL += envTap * tap.brightness * wL;
+                        midEnvR += envTap * tap.brightness * wR;
+                    }
+                    // Smooth fade-out at end of tail so voice never clicks
+                    const float tailFade = clamp01((tv.durationSec - a) * 1.8f);
+                    lowEnvL *= tailFade;
+                    lowEnvR *= tailFade;
+                    midEnvL *= tailFade;
+                    midEnvR *= tailFade;
 
                     const float nL = nextWhite();
                     const float nR = nextWhite();
-                    // Distance-dependent 2-pole sub-bass low-pass (closer = brighter rumble, far = deep 75 Hz boom)
-                    const float rFc = std::clamp(260.0f - tv.distanceM * 0.075f, 65.0f, 240.0f);
-                    const float lpAlpha = 1.0f - std::exp(-kTwoPi * rFc * dtSample);
+
+                    // Layer D: Deep sub-bass rolling rumble (bandwidth-compensated 2-pole LP at 48..145 Hz)
+                    const float subFc = std::clamp(145.0f - tv.distanceM * 0.055f, 48.0f, 145.0f);
+                    const float lpAlpha = 1.0f - std::exp(-kTwoPi * subFc * dtSample);
                     tv.lpStateL += (nL - tv.lpStateL) * lpAlpha;
                     tv.lpStateR += (nR - tv.lpStateR) * lpAlpha;
                     tv.lp2StateL += (tv.lpStateL - tv.lp2StateL) * lpAlpha;
                     tv.lp2StateR += (tv.lpStateR - tv.lp2StateR) * lpAlpha;
+                    const float bwComp = std::sqrt(120.0f / std::max(subFc, 40.0f));
+                    const float rumbleL = std::tanh(tv.lp2StateL * 14.5f * bwComp * lowEnvL) * 0.72f;
+                    const float rumbleR = std::tanh(tv.lp2StateR * 14.5f * bwComp * lowEnvR) * 0.72f;
 
-                    const float rumbleL = tv.lp2StateL * 4.2f * env;
-                    const float rumbleR = tv.lp2StateR * 4.2f * env;
-                    const float crackL = nL * crack * 0.62f;
-                    const float crackR = nR * crack * 0.62f;
-                    sL = (rumbleL + crackL) * distScale;
-                    sR = (rumbleR + crackR) * distScale;
+                    // Layer C: Mid-body jagged tearing roar (SVF bandpass 240..720 Hz with subtle grit)
+                    const float midFc = std::clamp(280.0f + proximity * 420.0f, 220.0f, 760.0f);
+                    const float gMid = std::tan(kPi * midFc / sr);
+                    const float kMid = 1.15f;
+                    const float a1M = 1.0f / (1.0f + gMid * (gMid + kMid));
+                    const float a2M = gMid * a1M;
+                    const float a3M = gMid * a2M;
+                    const float v3ML = nL - tv.midBpL_ic2;
+                    const float bpML = a1M * tv.midBpL_ic1 + a2M * v3ML;
+                    const float lpML = tv.midBpL_ic2 + a2M * tv.midBpL_ic1 + a3M * v3ML;
+                    tv.midBpL_ic1 = 2.0f * bpML - tv.midBpL_ic1;
+                    tv.midBpL_ic2 = 2.0f * lpML - tv.midBpL_ic2;
+                    const float v3MR = nR - tv.midBpR_ic2;
+                    const float bpMR = a1M * tv.midBpR_ic1 + a2M * v3MR;
+                    const float lpMR = tv.midBpR_ic2 + a2M * tv.midBpR_ic1 + a3M * v3MR;
+                    tv.midBpR_ic1 = 2.0f * bpMR - tv.midBpR_ic1;
+                    tv.midBpR_ic2 = 2.0f * lpMR - tv.midBpR_ic2;
+                    const float tearL = std::tanh(bpML * 4.2f * midEnvL) * 0.54f;
+                    const float tearR = std::tanh(bpMR * 4.2f * midEnvR) * 0.54f;
+
+                    // Layer A: Supersonic whip-crack multi-burst (900..2800 Hz tearing snap for close/mid strikes)
+                    float crackL = 0.0f, crackR = 0.0f;
+                    if (a < 0.30f && proximity > 0.15f)
+                    {
+                        float crackEnv = 0.0f;
+                        for (int cb = 0; cb < 4; ++cb)
+                        {
+                            const float dc = a - tv.crackBurstTimes[cb];
+                            if (dc > 0.0f)
+                            {
+                                crackEnv += tv.crackBurstAmps[cb] * std::exp(-dc * 55.0f) * std::min(dc / 0.0025f, 1.0f);
+                            }
+                        }
+                        const float crackFc = 1150.0f + proximity * 1450.0f;
+                        const float gC = std::tan(kPi * crackFc / sr);
+                        const float kC = 0.85f;
+                        const float a1C = 1.0f / (1.0f + gC * (gC + kC));
+                        const float a2C = gC * a1C;
+                        const float a3C = gC * a2C;
+                        const float v3CL = nL - tv.crackBpL_ic2;
+                        const float bpCL = a1C * tv.crackBpL_ic1 + a2C * v3CL;
+                        const float lpCL = tv.crackBpL_ic2 + a2C * tv.crackBpL_ic1 + a3C * v3CL;
+                        tv.crackBpL_ic1 = 2.0f * bpCL - tv.crackBpL_ic1;
+                        tv.crackBpL_ic2 = 2.0f * lpCL - tv.crackBpL_ic2;
+                        const float v3CR = nR - tv.crackBpR_ic2;
+                        const float bpCR = a1C * tv.crackBpR_ic1 + a2C * v3CR;
+                        const float lpCR = tv.crackBpR_ic2 + a2C * tv.crackBpR_ic1 + a3C * v3CR;
+                        tv.crackBpR_ic1 = 2.0f * bpCR - tv.crackBpR_ic1;
+                        tv.crackBpR_ic2 = 2.0f * lpCR - tv.crackBpR_ic2;
+
+                        const float pL0 = std::sqrt(std::max(0.0f, 1.0f - tv.panR)) * 1.4142f;
+                        const float pR0 = std::sqrt(std::max(0.0f, tv.panR)) * 1.4142f;
+                        const float crackGain = crackEnv * proximity * proximity * 1.15f;
+                        crackL = std::tanh(bpCL * 3.4f * crackGain) * 0.68f * pL0;
+                        crackR = std::tanh(bpCR * 3.4f * crackGain) * 0.68f * pR0;
+                    }
+
+                    // Layer B: Acoustic N-wave pitch-diving sub-bass shockwave punch (first 0.35s)
+                    float shockL = 0.0f, shockR = 0.0f;
+                    if (a < 0.40f && proximity > 0.12f)
+                    {
+                        const float sweepT = clamp01(a / 0.24f);
+                        const float curHz = tv.subStartHz + (tv.subEndHz - tv.subStartHz) * std::sqrt(sweepT);
+                        tv.subPhase += kTwoPi * curHz * dtSample;
+                        if (tv.subPhase > kTwoPi) tv.subPhase -= kTwoPi;
+                        const float shockEnv = std::exp(-a * 8.5f) * std::min(a / 0.008f, 1.0f) * proximity;
+                        const float shockWave = std::tanh(std::sin(tv.subPhase) * 2.1f) * shockEnv * 0.58f;
+                        const float pL0 = std::sqrt(std::max(0.0f, 1.0f - tv.panR)) * 1.4142f;
+                        const float pR0 = std::sqrt(std::max(0.0f, tv.panR)) * 1.4142f;
+                        shockL = shockWave * pL0;
+                        shockR = shockWave * pR0;
+                    }
+
+                    sL = (tearL + crackL) * distGain;
+                    sR = (tearR + crackR) * distGain;
+                    subOnlyL = (rumbleL + shockL) * distGain;
+                    subOnlyR = (rumbleR + shockR) * distGain;
+                    thunderL += sL;
+                    thunderR += sR;
+                    thunderSubL += subOnlyL;
+                    thunderSubR += subOnlyR;
                 }
-                const float pL = std::sqrt(std::max(0.0f, 1.0f - tv.panR)) * 1.4142f;
-                const float pR = std::sqrt(std::max(0.0f, tv.panR)) * 1.4142f;
-                thunderL += sL * pL;
-                thunderR += sR * pR;
                 ++ti;
             }
+
+            // Smooth sidechain envelope: subtly ducks rain/wind (~2.5 dB) during strong thunderclap peaks for real punch!
+            const float thunderPeak = std::max(
+                std::fabs(thunderL + thunderSubL),
+                std::fabs(thunderR + thunderSubR));
+            const float duckAlpha = (thunderPeak > mThunderDuckEnv)
+                ? (1.0f - std::exp(-dtSample / 0.006f))
+                : (1.0f - std::exp(-dtSample / 0.45f));
+            mThunderDuckEnv += (thunderPeak - mThunderDuckEnv) * duckAlpha;
+            const float rainWindDuck = 1.0f / (1.0f + mThunderDuckEnv * 0.52f);
 
             // --- 5. Smooth indoor & underwater low-pass occlusion filter ---
             const float indoorFactorCur = std::max(mCurEnclosure, mCurUnderRoof * 0.55f);
             const float outdoorGain = (1.0f - indoorFactorCur * 0.68f) * (1.0f - mCurUnderwater * 0.92f);
             float occLpL, occBpL, occHpL, occLpR, occBpR, occHpR;
-            mOutdoorOccLpL.process(outOutdoorL + thunderL * 1.05f, mCurOutdoorCutoffHz, 0.707f, sr, occLpL, occBpL, occHpL);
-            mOutdoorOccLpR.process(outOutdoorR + thunderR * 1.05f, mCurOutdoorCutoffHz, 0.707f, sr, occLpR, occBpR, occHpR);
+            mOutdoorOccLpL.process(outOutdoorL * rainWindDuck + thunderL * 1.10f, mCurOutdoorCutoffHz, 0.707f, sr, occLpL, occBpL, occHpL);
+            mOutdoorOccLpR.process(outOutdoorR * rainWindDuck + thunderR * 1.10f, mCurOutdoorCutoffHz, 0.707f, sr, occLpR, occBpR, occHpR);
 
-            // Low-frequency thunder sub-bass transmits through walls slightly more than rain treble
-            const float thunderThru = 0.34f * (1.0f - mCurUnderwater * 0.85f);
+            // Deep sub-bass thunder transmits strongly through walls/roofs while crisp highs muffle smoothly via occLp
+            const float subThruGain = (1.0f - indoorFactorCur * 0.32f) * (1.0f - mCurUnderwater * 0.85f);
             const float roofGain = (1.0f - mCurUnderwater);
 
-            const float mixL = (occLpL * outdoorGain + outRoofL * roofGain + thunderL * thunderThru) * mCurMaster;
-            const float mixR = (occLpR * outdoorGain + outRoofR * roofGain + thunderR * thunderThru) * mCurMaster;
+            const float mixL = (occLpL * outdoorGain + outRoofL * roofGain + thunderSubL * subThruGain) * mCurMaster;
+            const float mixR = (occLpR * outdoorGain + outRoofR * roofGain + thunderSubR * subThruGain) * mCurMaster;
 
             // Gentle soft limiter (zero digital clipping!)
-            outInterleavedLR[fi * 2u + 0u] = std::tanh(mixL * 0.88f);
-            outInterleavedLR[fi * 2u + 1u] = std::tanh(mixR * 0.88f);
+            outInterleavedLR[fi * 2u + 0u] = std::tanh(mixL * 0.92f);
+            outInterleavedLR[fi * 2u + 1u] = std::tanh(mixR * 0.92f);
         }
     }
 

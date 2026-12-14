@@ -62,7 +62,6 @@
 #include "lldrawpoolavatar.h"
 #include "firedodo_gl_impostor_avatar_targets.h"
 #include "firedodo_render_bridge.h"
-#include "firedodo_impostor_main_viewer_capture.h"
 #include "firedodo_avatar_cloth_inputs.h"
 #include "firedodo_skin_palette_profile.h"
 #include "lldriverparam.h"
@@ -1389,8 +1388,6 @@ void LLVOAvatar::debugAvatarRezTime(std::string notification_name, std::string c
 LLVOAvatar::~LLVOAvatar()
 {
     forgetAvatarSkeletonState(this);
-    if(auto* bridge=FiredodoRenderBridge::getExistingInstance())
-        bridge->forgetNativeImpostor(getID(),this);
     sInstances.remove(this);
 
     if (!mFullyLoaded)
@@ -1432,8 +1429,6 @@ LLVOAvatar::~LLVOAvatar()
 void LLVOAvatar::markDead()
 {
     forgetAvatarSkeletonState(this);
-    if(auto* bridge=FiredodoRenderBridge::getExistingInstance())
-        bridge->forgetNativeImpostor(getID(),this);
     if (mNameText)
     {
         mNameText->markDead();
@@ -1790,8 +1785,6 @@ void LLVOAvatar::destroyGL()
 //static
 void LLVOAvatar::resetImpostors()
 {
-    if(auto* bridge=FiredodoRenderBridge::getExistingInstance())
-        bridge->resetNativeImpostors();
     firedodo_native::discardImpostorAvatarTargetScope();
     for (LLCharacter* character : LLCharacter::sInstances)
     {
@@ -8251,20 +8244,14 @@ U32 LLVOAvatar::renderImpostor(LLColor4U color, S32 diffuse_channel)
         pos - left + up, pos + left - up, pos - left + up, pos + left + up}};
     constexpr std::array<std::array<F32,2>,6> uvs{{{{0.f,0.f}},{{1.f,0.f}},{{1.f,1.f}},
         {{0.f,0.f}},{{1.f,1.f}},{{0.f,1.f}}}};
-    std::array<firedodo_native::ImpostorBillboardVertex,6> emitted{};
     gGL.begin(LLRender::TRIANGLES);
     for(std::size_t vertex=0;vertex<positions.size();++vertex)
     {
-        std::copy_n(positions[vertex].mV,3,emitted[vertex].position.begin());
-        emitted[vertex].uv=uvs[vertex];
-        gGL.texCoord2f(emitted[vertex].uv[0],emitted[vertex].uv[1]);
-        gGL.vertex3fv(emitted[vertex].position.data());
+        gGL.texCoord2f(uvs[vertex][0],uvs[vertex][1]);
+        gGL.vertex3fv(positions[vertex].mV);
     }
     gGL.end();
     gGL.flush();
-#if !LL_WINDOWS
-    firedodoCaptureMainImpostorAfterDraw(this,emitted);
-#endif
     }
 
     return 6;
@@ -10339,209 +10326,6 @@ void LLVOAvatar::dirtyMesh(S32 priority)
 LLViewerJoint*  LLVOAvatar::getViewerJoint(S32 idx)
 {
     return dynamic_cast<LLViewerJoint*>(mMeshLOD[idx]);
-}
-
-bool LLVOAvatar::getNativeImpostorHairBounds(const LLMatrix4& sourceModelView, LLVector3& minimum,
-    LLVector3& maximum, U32& vertices, const char** diagnostic)
-{
-    if (diagnostic) *diagnostic = nullptr;
-    const auto reject = [diagnostic](const char* reason)
-    {
-        if (diagnostic) *diagnostic = reason;
-        return false;
-    };
-    // Match the executed source's eye-space palette and cloth deformation.
-    // The CPU coordinates are the morph output copied by updateFaceData.
-    try
-    {
-        if (!isBuilt() || mDrawable.isNull() || mMeshLOD.size() <= static_cast<std::size_t>(MESH_ID_HAIR))
-        {
-            return reject("hair-avatar-not-built-or-drawable-missing");
-        }
-        auto* hair = getViewerJoint(MESH_ID_HAIR);
-        if (!hair)
-        {
-            return reject("hair-joint-missing");
-        }
-        const auto finiteVector = [](const LLVector3& value)
-        {
-            return std::isfinite(value.mV[0]) && std::isfinite(value.mV[1]) && std::isfinite(value.mV[2]);
-        };
-        const auto finiteMatrix = [](const LLMatrix4& value)
-        {
-            for (unsigned row = 0; row < 4; ++row)
-                for (unsigned column = 0; column < 4; ++column)
-                    if (!std::isfinite(value.mMatrix[row][column])) return false;
-            return true;
-        };
-        if (!finiteMatrix(sourceModelView)) return reject("hair-source-modelview-invalid");
-        std::array<float,16> nativeView{}, nativeInverse{};
-        for (unsigned row = 0; row < 4; ++row)
-            for (unsigned column = 0; column < 4; ++column)
-                nativeView[row * 4 + column] = sourceModelView.mMatrix[column][row];
-        if (!firedodo_native::impostorDepthInverse(nativeView,nativeInverse)) return reject("hair-source-modelview-singular");
-        LLMatrix4 inverseView;
-        for (unsigned row = 0; row < 4; ++row)
-            for (unsigned column = 0; column < 4; ++column)
-                inverseView.mMatrix[row][column] = nativeInverse[column * 4 + row];
-        if (!finiteMatrix(inverseView)) return reject("hair-source-modelview-inverse-invalid");
-        if (!std::isfinite(mAdjustedPixelArea)) return reject("hair-lod-pixel-area-nonfinite");
-        const auto clothInputs = firedodoBuildAvatarClothInputs(mWindVec,mRipplePhase,
-            LLPipeline::RenderAvatarCloth,CLOTHING_GRAVITY_EFFECT);
-        for (const auto& values : {clothInputs.wind,clothInputs.sine,clothInputs.gravity})
-            for (F32 value : values) if (!std::isfinite(value)) return reject("hair-cloth-inputs-nonfinite");
-        LLVector3 localMinimum, localMaximum;
-        bool haveBounds = false;
-        const auto include = [&](const LLVector3& point)
-        {
-            if (!haveBounds) { localMinimum = localMaximum = point; haveBounds = true; }
-            else for (unsigned lane = 0; lane < 3; ++lane)
-            {
-                localMinimum.mV[lane] = llmin(localMinimum.mV[lane],point.mV[lane]);
-                localMaximum.mV[lane] = llmax(localMaximum.mV[lane],point.mV[lane]);
-            }
-        };
-        U32 localVertices = 0;
-        for (auto* part : hair->mMeshParts)
-        {
-            if (!part) return reject("hair-lod-part-missing");
-            const F32 jointLOD = part->getLOD();
-            if (!std::isfinite(jointLOD)) return reject("hair-lod-threshold-nonfinite");
-            // getValid also includes fallback LODs. Mirror the actual render
-            // threshold and sibling break, rather than scanning alternatives.
-            if (mAdjustedPixelArea < jointLOD && !LLAvatarJoint::sDisableLOD) continue;
-            if (!part->getValid()) return reject("hair-selected-lod-invalid");
-            auto* mesh = part->getMesh();
-            if (!mesh || mesh->getNumFaces() <= 0) return reject("hair-selected-lod-mesh-or-faces-missing");
-            const U32 count = mesh->getNumVertices();
-            if (!count || count > firedodo_native::AvatarSnapshot::maxVertices) return reject("hair-vertex-count-invalid");
-            const auto* coordinates = mesh->getCoords();
-            const auto* normals = mesh->getNormals();
-            const auto* faces = mesh->getFaces();
-            if (!coordinates || !normals || !faces) return reject("hair-cpu-geometry-missing");
-            const bool weighted = mesh->hasWeights();
-            const auto* weights = weighted ? mesh->getWeights() : nullptr;
-            // AVATAR_CLOTH is tested with #ifdef in the source shader, so a
-            // runtime flag alone cannot prove that position cloth is inactive.
-            const auto* clothing = weighted ? mesh->getClothingWeights() : nullptr;
-            if (weighted && (!weights || !clothing)) return reject("hair-weight-or-cloth-stream-missing");
-            std::array<LLMatrix4, LL_CHARACTER_MAX_JOINTS_PER_MESH> matrices;
-            std::array<LLMatrix3, LL_CHARACTER_MAX_JOINTS_PER_MESH> rotations;
-            std::array<LLVector3, LL_CHARACTER_MAX_JOINTS_PER_MESH> pivots;
-            std::array<std::array<F32, 4>, 45> palette{};
-            firedodo_native::AvatarDrawMatrices pose;
-            pose.body = true; pose.cloth = true;
-            pose.modelViewProjection = {{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}};
-            pose.wind = clothInputs.wind; pose.sine = clothInputs.sine; pose.gravity = clothInputs.gravity;
-            LLMatrix4 rigid;
-            if (weighted)
-            {
-                auto* reference = mesh->getReferenceMesh();
-                if (!reference || reference->mJointRenderData.empty() ||
-                    reference->mJointRenderData.size() > LL_CHARACTER_MAX_JOINTS_PER_MESH) return reject("hair-reference-palette-count-invalid");
-                const auto& joints = reference->mJointRenderData;
-                for (std::size_t joint = 0; joint < joints.size(); ++joint)
-                {
-                    if (!joints[joint] || !joints[joint]->mWorldMatrix || !finiteMatrix(*joints[joint]->mWorldMatrix)) return reject("hair-world-joint-matrix-invalid");
-                    matrices[joint] = *joints[joint]->mWorldMatrix;
-                    matrices[joint] *= sourceModelView;
-                    rotations[joint] = matrices[joint].getMat3();
-                }
-                bool lastPivotUploaded = false;
-                std::size_t pivotCount = 0;
-                for (const auto* joint : joints)
-                {
-                    const auto* skin = joint->mSkinJoint;
-                    if (skin)
-                    {
-                        if (!lastPivotUploaded)
-                        {
-                            if (pivotCount >= pivots.size() || !finiteVector(skin->mRootToParentJointSkinOffset)) return reject("hair-parent-pivot-invalid");
-                            pivots[pivotCount++] = skin->mRootToParentJointSkinOffset;
-                        }
-                        if (pivotCount >= pivots.size() || !finiteVector(skin->mRootToJointSkinOffset)) return reject("hair-child-pivot-invalid");
-                        pivots[pivotCount++] = skin->mRootToJointSkinOffset;
-                        lastPivotUploaded = true;
-                    }
-                    else
-                    {
-                        lastPivotUploaded = false;
-                    }
-                }
-                if (pivotCount != joints.size()) return reject("hair-pivot-and-joint-count-mismatch");
-                for (std::size_t joint = 0; joint < pivotCount; ++joint)
-                {
-                    const LLVector3 pivot = pivots[joint] * rotations[joint];
-                    matrices[joint].translate(pivot);
-                    if (!finiteMatrix(matrices[joint])) return reject("hair-eye-palette-matrix-nonfinite");
-                    matrices[joint].transpose();
-                    for (std::size_t axis = 0; axis < 3; ++axis)
-                        for (std::size_t lane = 0; lane < 4; ++lane)
-                            palette[axis * LL_CHARACTER_MAX_JOINTS_PER_MESH + joint][lane] = matrices[joint].mMatrix[axis][lane];
-                }
-                pose.palette = palette;
-            }
-            else
-            {
-                rigid = part->getWorldMatrix();
-                if (!finiteMatrix(rigid)) return reject("hair-rigid-world-matrix-invalid");
-            }
-            std::vector<U8> visited(count, 0);
-            for (S32 face = 0; face < mesh->getNumFaces(); ++face)
-            {
-                for (unsigned corner = 0; corner < 3; ++corner)
-                {
-                    const S32 index = faces[face][corner];
-                    if (index < 0 || static_cast<U32>(index) >= count) return reject("hair-face-index-out-of-range");
-                    if (visited[index]) continue;
-                    visited[index] = 1;
-                    const F32* raw = coordinates[index].getF32ptr();
-                    const LLVector3 position(raw);
-                    if (!finiteVector(position)) return reject("hair-morphed-position-nonfinite");
-                    LLVector3 transformed;
-                    if (weighted)
-                    {
-                        const F32 packedWeight = weights[index];
-                        if (!std::isfinite(packedWeight) || packedWeight < 0.f || packedWeight > 14.f) return reject("hair-packed-weight-invalid");
-                        const U32 joint = static_cast<U32>(std::floor(packedWeight));
-                        if (joint >= mesh->getReferenceMesh()->mJointRenderData.size()) return reject("hair-weight-joint-out-of-range");
-                        firedodo_native::AvatarVertex vertex;
-                        std::copy_n(raw,3,vertex.position.begin());
-                        std::copy_n(normals[index].getF32ptr(),3,vertex.normal.begin());
-                        std::copy_n(clothing[index].getF32ptr(),4,vertex.clothing.begin());
-                        vertex.weight = packedWeight;
-                        for (F32 value : vertex.normal) if (!std::isfinite(value)) return reject("hair-normal-nonfinite");
-                        for (F32 value : vertex.clothing) if (!std::isfinite(value)) return reject("hair-cloth-vertex-nonfinite");
-                        std::array<float,3> eye{};
-                        if (!firedodo_native::validAvatarTransformedVertex(vertex,pose,&eye)) return reject("hair-deformed-position-invalid");
-                        transformed = LLVector3(eye.data()) * inverseView;
-                        if (!finiteVector(transformed)) return reject("hair-deformed-agent-position-nonfinite");
-                        include(transformed);
-                        auto undeformed = pose; undeformed.cloth = false;
-                        if (!firedodo_native::validAvatarTransformedVertex(vertex,undeformed,&eye)) return reject("hair-undeformed-position-invalid");
-                        transformed = LLVector3(eye.data()) * inverseView;
-                    }
-                    else
-                    {
-                        transformed = position * rigid;
-                    }
-                    if (!finiteVector(transformed)) return reject("hair-agent-position-nonfinite");
-                    include(transformed);
-                    ++localVertices;
-                }
-            }
-            if (jointLOD != DEFAULT_AVATAR_JOINT_LOD) break;
-        }
-        if (!localVertices) return reject("hair-selected-lod-has-no-referenced-vertices");
-        minimum = localMinimum;
-        maximum = localMaximum;
-        vertices = localVertices;
-        return true;
-    }
-    catch (...)
-    {
-        return reject("hair-bounds-exception");
-    }
 }
 
 //-----------------------------------------------------------------------------
@@ -14751,16 +14535,10 @@ void LLVOAvatar::updateImpostors()
             && avatar->isVisible()
             && avatar->isImpostor())
         {
-            const bool continuous_native_update =
-                d3d12_bridge.nativeImpostorContinuousWantsUpdate(avatar->getID(), avatar);
-            if ((avatar->needsImpostorUpdate() || continuous_native_update)
-                // Retain exactly one diagnostic source until its native producer
-                // retires and the complete retry consumes it. Keep dirty state.
-                && !d3d12_bridge.holdNativeImpostorWorldPreparationGeneration(avatar->getID(), avatar)
-                && !d3d12_bridge.holdNativeImpostorGeometryCachedGeneration(avatar->getID(), avatar))
+            if (avatar->needsImpostorUpdate())
             {
                 const bool impostor_already_complete = avatar->mImpostor.isComplete();
-                if (throttle_d3d12_gl_impostors && !continuous_native_update)
+                if (throttle_d3d12_gl_impostors)
                 {
                     if (impostor_already_complete &&
                         (updated_complete_impostors >= 1 || updated_incomplete_impostors >= 1))
@@ -14816,8 +14594,6 @@ bool LLVOAvatar::isImpostor()
         return false;
     }
     const bool rankImpostor = sLimitNonImpostors && isVisible() && !isCulled() && shouldImpostor() && mUpdatePeriod >= 32;
-    if(rankImpostor) if(auto* bridge=FiredodoRenderBridge::getExistingInstance())
-        if(bridge->nativeImpostorGeometryOverride(getID(),this)) return false;
     return rankImpostor;
 // </FS:Beq>
 }

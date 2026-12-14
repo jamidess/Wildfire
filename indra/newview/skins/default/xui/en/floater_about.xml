@@ -72,7 +72,7 @@ For issues and releases, see https://github.com/jamidess/Wildfire/issues.
         top="16"
         width="489"
         wrap="true">
-Firestorm would not be possible without the decision from Linden Lab to make their Second Life viewer source code available.
+Wildfire and Firestorm would not be possible without the decision from Linden Lab to make their Second Life viewer source code available.
 
 Second Life is brought to you by the Lindens, 
 with open source contributions from:
@@ -125,7 +125,7 @@ Dummy Name replaced at run time
                  top="0"
                  width="450"
                  wrap="true">
-Firestorm is a community development project to improve the SecondLife(tm) Viewer experience. We package contributions from various community developers along with code from Linden Lab and ourselves to bring you a quality, feature-rich viewer experience backed up by a large volunteer support team. Firestorm is brought to you by The Phoenix Firestorm Project, Inc., a non-profit organization.
+Wildfire is forked from Firestorm, a community development project by The Phoenix Firestorm Project, Inc., a non-profit organization, to improve the SecondLife(tm) Viewer experience. Wildfire is an independent project and is not provided or supported by The Phoenix Firestorm Project. Below are the upstream Firestorm credits:
 
 The Firestorm Development Team:
                 </text>
@@ -177,7 +177,7 @@ Aira Yumi, Albatroz Hird, Alexie Birman, Andromeda Rage, Angus Boyd, Animats, Ar
                  top_pad="8"
                  width="450"
                  wrap="true">
-Special thanks to our Firestorm Support Team, Beta Testers, wiki editors, educators and translators:
+Upstream Firestorm Support Team, Beta Testers, wiki editors, educators and translators:
                 </text>
                 <text
                  enabled="false"
@@ -262,7 +262,9 @@ SDL Copyright (C) 1997, 1998, 1999, 2000, 2001, 2002 Sam Lantinga
 SSLeay Copyright (C) 1995-1998 Eric Young (eay@cryptsoft.com)
 xxHash Copyright (C) 2012-2020 Yann Collet.
 zlib Copyright (C) 1995-2012 Jean-loup Gailly and Mark Adler.
-Some icons by Joseph Wain / glyphish.com
+Some icons by Joseph Wain / glyphish.com (CC BY 3.0).
+
+Second Life(TM) Viewer Artwork Copyright (C) 2008 Linden Research, Inc., licensed under Creative Commons Attribution-ShareAlike 3.0 (CC BY-SA 3.0); see LICENSE-logos.txt. Wildfire replaces Second Life and Firestorm logos and branding with independent Wildfire artwork.
 
 Second Life Viewer uses Havok (TM) Physics. (c)Copyright 1999-2010 Havok.com Inc. (and its Licensors). All Rights Reserved. See www.havok.com for details.
 

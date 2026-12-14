@@ -55,9 +55,6 @@
 #include "m4math.h"
 #include "llmatrix4a.h"
 #include "llperfstats.h"
-#include "firedodo_avatar_capture.h"
-#include "firedodo_avatar_alpha_capture.h"
-#include "firedodo_impostor_viewer_capture.h"
 #include "firedodo_directional_shadow_capture.h"
 #include "firedodo_viewer_d3d12_scopes_internal.h"
 
@@ -376,9 +373,6 @@ U32 LLViewerJointMesh::drawShape( F32 pixelArea, bool first_pass, bool is_dummy)
         buff->setBuffer();
         buff->drawRange(LLRender::TRIANGLES, start, end, count, offset);
 #if !LL_WINDOWS
-        firedodoCaptureImpostorViewerAfterDraw(*this,*mFace,is_dummy,start,end,count,offset);
-        firedodoCaptureAvatarAfterDraw(*this,*mFace,is_dummy,start,end,count,offset);
-        firedodoCaptureAvatarAlphaAfterDraw(*this,*mFace,is_dummy,start,end,count,offset);
         firedodo_directional_shadow_capture::afterAvatar(*this,*mFace,is_dummy,start,end,count,offset);
 #endif
     }
@@ -390,9 +384,6 @@ U32 LLViewerJointMesh::drawShape( F32 pixelArea, bool first_pass, bool is_dummy)
         buff->setBuffer();
         buff->drawRange(LLRender::TRIANGLES, start, end, count, offset);
 #if !LL_WINDOWS
-        firedodoCaptureImpostorViewerAfterDraw(*this,*mFace,is_dummy,start,end,count,offset);
-        firedodoCaptureAvatarAfterDraw(*this,*mFace,is_dummy,start,end,count,offset);
-        firedodoCaptureAvatarAlphaAfterDraw(*this,*mFace,is_dummy,start,end,count,offset);
         firedodo_directional_shadow_capture::afterAvatar(*this,*mFace,is_dummy,start,end,count,offset);
 #endif
         gGL.popMatrix();

@@ -1052,7 +1052,7 @@ namespace firedodo_d3d12_cutover
             if (!ctx.frameCubeSnapshotFlag && st.directPresentDepthD3D12 != nullptr)
             {
                 const auto weatherSnapPost = firedodo_weather::readGlobalWeatherSnapshot();
-                if (weatherSnapPost.hasPrecipitation())
+                if (weatherSnapPost.hasPrecipitation() || weatherSnapPost.hasActiveLightningBolt())
                 {
                     const bool useUpscaledRtv =
                         (dlssEvaluatedThisFrame &&

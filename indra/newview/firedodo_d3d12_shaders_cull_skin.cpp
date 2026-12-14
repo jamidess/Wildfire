@@ -1231,34 +1231,49 @@ float firedodoPrepassEvalShelterExposure(float3 worldPos)
     {
         return 1.0f;
     }
+    if (worldPos.z >= uWeatherShelterBounds.z)
+    {
+        return 1.0f;
+    }
+    const float2 driftN = float2(
+        firedodoPrepassWeatherNoise2D(worldPos.xy * 1.45f + float2(7.3f, 2.1f)) - 0.5f,
+        firedodoPrepassWeatherNoise2D(worldPos.xy * 1.45f + float2(-4.1f, 11.7f)) - 0.5f);
+    const float2 jitteredXY = worldPos.xy + driftN * 0.22f;
     const float2 sUv = float2(
-        (worldPos.x - uWeatherShelterBounds.x) * (1.0f / 64.0f) + 0.5f,
-        0.5f - (worldPos.y - uWeatherShelterBounds.y) * (1.0f / 64.0f));
+        (jitteredXY.x - uWeatherShelterBounds.x) * (1.0f / 64.0f) + 0.5f,
+        0.5f - (jitteredXY.y - uWeatherShelterBounds.y) * (1.0f / 64.0f));
     if (sUv.x <= 0.01f || sUv.x >= 0.99f || sUv.y <= 0.01f || sUv.y >= 0.99f)
     {
         return 1.0f;
     }
     Texture2D<float> shelterTex = ResourceDescriptorHeap[uSrvHeapFrameBase + 8252u];
-    SamplerState clampSamp = SamplerDescriptorHeap[(uPassAux & 0x30u) + 8u];
-    const float2 tx = float2(1.0f / 512.0f, 1.0f / 512.0f);
-    float visSum = 0.0f;
+    SamplerComparisonState sShelterCmp = SamplerDescriptorHeap[(uPassAux & 0x30u) + 6u];
+    const float invRange = rcp(max(uWeatherShelterBounds.w, 1.0f));
+    const float refD = clamp((uWeatherShelterBounds.z - (worldPos.z + 0.35f)) * invRange, 0.0f, 0.9995f);
+    const float2 radUv = float2(2.65f / 512.0f, 2.65f / 512.0f);
+    const float rotA = firedodoPrepassWeatherNoise2D(worldPos.xy * 0.65f) * 6.2831853f;
+    float sR = 0.0f, cR = 1.0f;
+    sincos(rotA, sR, cR);
+    static const float2 kShelterDisk[8] = {
+        float2( 0.42f,  0.14f), float2(-0.38f,  0.22f),
+        float2( 0.16f, -0.44f), float2(-0.20f, -0.40f),
+        float2( 0.92f,  0.34f), float2(-0.88f,  0.42f),
+        float2( 0.38f, -0.90f), float2(-0.44f, -0.86f)
+    };
+    float visSum = shelterTex.SampleCmpLevelZero(sShelterCmp, sUv, refD) * 1.4f;
     [unroll]
-    for (int oy = 0; oy < 2; ++oy)
+    for (int ti = 0; ti < 8; ++ti)
     {
-        [unroll]
-        for (int ox = 0; ox < 2; ++ox)
-        {
-            const float2 suv = sUv + (float2(float(ox), float(oy)) - 0.5f) * tx;
-            const float sd = shelterTex.SampleLevel(clampSamp, suv, 0.0f);
-            const float roofZ = uWeatherShelterBounds.z - sd * uWeatherShelterBounds.w;
-            visSum += (sd >= 0.999f || worldPos.z >= roofZ - 0.35f) ? 1.0f : 0.0f;
-        }
+        const float2 o = kShelterDisk[ti];
+        const float2 ro = float2(o.x * cR - o.y * sR, o.x * sR + o.y * cR);
+        visSum += shelterTex.SampleCmpLevelZero(sShelterCmp, sUv + ro * radUv, refD);
     }
+    const float smoothExp = saturate(visSum * (1.0f / 9.4f));
     const float2 edgeD = min(sUv, 1.0f - sUv);
     const float boxW = saturate(min(edgeD.x, edgeD.y) * 14.0f);
-    return lerp(1.0f, visSum * 0.25f, boxW);
+    return lerp(1.0f, smoothExp, boxW);
 }
-
+)") + std::string(R"(
 void firedodoPrepassApplyWeatherSurface(
     float3 worldPos,
     float camDist,
@@ -1268,6 +1283,11 @@ void firedodoPrepassApplyWeatherSurface(
     inout float ioRoughness,
     inout float3 ioN)
 {
+    const uint surfFlags = uint(uWeatherSurfaceParams.w + 0.5f);
+    if (isRiggedAvatar && (surfFlags & 4u) == 0u)
+    {
+        return;
+    }
     const float shelterExp = firedodoPrepassEvalShelterExposure(worldPos);
     if (shelterExp <= 1e-3f)
     {
@@ -1275,7 +1295,6 @@ void firedodoPrepassApplyWeatherSurface(
     }
     float frontWake = 1.0f;
     float frontActiveRain = 1.0f;
-    const uint surfFlags = uint(uWeatherSurfaceParams.w + 0.5f);
     if ((surfFlags & 2u) != 0u)
     {
         const float2 d = worldPos.xy - uWeatherFrontGeo.xy;
@@ -1299,16 +1318,26 @@ void firedodoPrepassApplyWeatherSurface(
     const float rawWet = saturate(uWeatherSurfaceParams.x) * shelterExp * frontWake;
     if (rawWet > 0.004f)
     {
-        const float upBias = smoothstep(-0.15f, 0.30f, ioN.z) * lerp(0.58f, 1.0f, saturate(ioN.z));
-        const float surfWet = rawWet * upBias;
         if (isRiggedAvatar)
         {
-            const float avWet = surfWet * 0.65f;
-            ioLinAlbedo *= lerp(1.0f, 0.78f, avWet * (1.0f - metallic));
-            ioRoughness = lerp(ioRoughness, max(0.14f, ioRoughness * 0.50f), avWet);
+            const float avUpBias = smoothstep(-0.22f, 0.32f, ioN.z) * lerp(0.70f, 1.0f, saturate(ioN.z));
+            const float avWet = rawWet * avUpBias;
+            ioLinAlbedo *= lerp(1.0f, 0.68f, avWet * (1.0f - metallic) * saturate(ioRoughness * 1.15f + 0.15f));
+            ioRoughness = lerp(ioRoughness, max(0.11f, ioRoughness * 0.36f), avWet * 0.92f);
+            const float avRainRate = saturate(uWeatherSurfaceParams.z) * frontActiveRain * shelterExp;
+            if (avRainRate > 0.02f && camDist < 22.0f && abs(ioN.z) < 0.88f)
+            {
+                const float beadFade = saturate(1.0f - camDist * (1.0f / 22.0f)) * avRainRate * avWet;
+                const float2 streakCoord = float2((worldPos.x + worldPos.y) * 14.0f, worldPos.z * 5.5f + uWeatherWaterAndWaveParams.w * 2.2f);
+                const float beadN = firedodoPrepassWeatherNoise2D(streakCoord) - 0.5f;
+                const float beadSlope = beadN * beadFade * 0.065f;
+                ioN = normalize(ioN + float3(beadSlope, -beadSlope * 0.7f, beadSlope * 0.4f));
+            }
         }
         else
         {
+            const float upBias = smoothstep(-0.15f, 0.30f, ioN.z) * lerp(0.58f, 1.0f, saturate(ioN.z));
+            const float surfWet = rawWet * upBias;
             const float porousDark = lerp(1.0f, 0.46f, surfWet * (1.0f - metallic) * saturate(ioRoughness * 1.45f));
             ioLinAlbedo *= porousDark;
             ioRoughness = lerp(ioRoughness, max(0.06f, ioRoughness * 0.24f), surfWet);
@@ -1343,8 +1372,21 @@ void firedodoPrepassApplyWeatherSurface(
         const float3 snowCol = float3(0.76f, 0.80f, 0.86f);
         if (isRiggedAvatar)
         {
-            const float rimFrost = rawSnow * smoothstep(0.78f, 0.96f, ioN.z) * 0.06f;
-            ioLinAlbedo = lerp(ioLinAlbedo, snowCol, rimFrost);
+            const float2 avCoord = worldPos.xy * 1.45f + float2(worldPos.z * 0.90f, -worldPos.z * 0.70f);
+            const float avSnowN = 0.62f * firedodoPrepassWeatherNoise2D(avCoord) +
+                                  0.38f * firedodoPrepassWeatherNoise2D(avCoord * 2.6f + float2(4.3f, -2.7f));
+            const float avAngleThresh = lerp(0.66f, 0.36f, rawSnow);
+            const float avSnowMask = saturate(((ioN.z - avAngleThresh) * 3.1f + (avSnowN - 0.5f) * 0.44f) *
+                                              smoothstep(0.03f, 0.32f, rawSnow));
+            const float avSnow = avSnowMask * rawSnow * 0.72f;
+            if (avSnow > 0.004f)
+            {
+                ioLinAlbedo = lerp(ioLinAlbedo, snowCol, avSnow);
+                ioN = normalize(lerp(ioN, float3(0.0f, 0.0f, 1.0f), avSnow * 0.25f));
+                const float avGlintDist = saturate(1.0f - camDist * (1.0f / 16.0f));
+                const float avGlint = step(0.955f, firedodoPrepassWeatherHash21(floor(avCoord * 16.0f))) * avGlintDist;
+                ioRoughness = lerp(ioRoughness, lerp(0.58f, 0.20f, avGlint), avSnow);
+            }
         }
         else
         {
@@ -1962,7 +2004,11 @@ uint resolveGpuLodForDraw(
         return 0u;
     }
     const float3 camRelCenter = 0.5f * (rawWorldOrCamBounds.minCamRel + rawWorldOrCamBounds.maxCamRel) - uCameraOriginWorld;
-    const float camDist = length(camRelCenter);
+    const float3 aabbNearest = clamp(uCameraOriginWorld, rawWorldOrCamBounds.minCamRel, rawWorldOrCamBounds.maxCamRel);
+    const float aabbSurfDist = length(aabbNearest - uCameraOriginWorld);
+    const float camDist = (aabbSurfDist <= 4.0f)
+        ? aabbSurfDist
+        : min(length(camRelCenter), aabbSurfDist + max(lodEntry.lodRadius * 0.5f, 1.0f));
     float effDist = max(camDist, 0.01f);
     const float rampDist = max(uLodFactor * 2.0f, 0.01f);
     if (effDist < rampDist)
@@ -2975,7 +3021,11 @@ uint resolveCsmGpuLodForDraw(
         return 0u;
     }
     const float3 camRelCenter = 0.5f * (rawWorldOrCamBounds.minCamRel + rawWorldOrCamBounds.maxCamRel) - uCsmCameraOriginWorld;
-    const float camDist = length(camRelCenter);
+    const float3 aabbNearest = clamp(uCsmCameraOriginWorld, rawWorldOrCamBounds.minCamRel, rawWorldOrCamBounds.maxCamRel);
+    const float aabbSurfDist = length(aabbNearest - uCsmCameraOriginWorld);
+    const float camDist = (aabbSurfDist <= 4.0f)
+        ? aabbSurfDist
+        : min(length(camRelCenter), aabbSurfDist + max(lodEntry.lodRadius * 0.5f, 1.0f));
     float effDist = max(camDist, 0.01f);
     const float rampDist = max(uCsmLodFactor * 2.0f, 0.01f);
     if (effDist < rampDist)

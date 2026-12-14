@@ -544,58 +544,6 @@ LLDrawPoolTerrain::~LLDrawPoolTerrain()
     llassert( gPipeline.findPool( getType(), getTexture() ) == NULL );
 }
 
-bool LLDrawPoolTerrain::flushNativeSkyTerrainDiagnostic()
-{
-#if !LL_WINDOWS
-    auto& aggregate=nativeTerrainSkyAggregate();
-    auto& bridge=FiredodoRenderBridge::getInstance();
-    if(aggregate.failed)
-    {
-        LL_WARNS("Firedodo") << "NativeSkyTerrainAggregate FAIL reason=incompatible-pool"
-            << " frame=" << aggregate.frame << " pools=" << aggregate.pools
-            << LL_ENDL;
-        aggregate.clear();
-        bridge.cancelNativeTerrainSkyPresentation("incompatible-terrain-pool");
-        return false;
-    }
-    if(!aggregate.frame || !aggregate.snapshot.ready() ||
-       !aggregate.view.valid(aggregate.snapshot.draws().size()) ||
-       !bridge.nativeTerrainSkyPresentationMatches(aggregate.frame,
-            aggregate.view.width,aggregate.view.height))
-    {
-        if(aggregate.frame)
-        {
-            aggregate.clear();
-            bridge.cancelNativeTerrainSkyPresentation(
-                "stale-or-mismatched-terrain-aggregate");
-        }
-        return true;
-    }
-    const auto frame=aggregate.frame;
-    const auto pools=aggregate.pools;
-    const auto material_batches=aggregate.snapshot.materialBatchCount();
-    const auto draws=aggregate.snapshot.draws().size();
-    const auto vertices=aggregate.snapshot.vertices().size();
-    const auto indices=aggregate.snapshot.indices().size();
-    const bool submitted=bridge.runNativeTerrainDiagnostic(
-        aggregate.snapshot,aggregate.view,nullptr,true,&aggregate.lighting,
-        true,true,true,true,true,true,true,true,true,true);
-    LL_INFOS("Firedodo") << "NativeSkyTerrainAggregate "
-        << (submitted?"PASS":"FAIL") << " frame=" << frame
-        << " extent=" << aggregate.view.width << 'x' << aggregate.view.height
-        << " pools=" << pools << " materialBatches=" << material_batches
-        << " skippedIncompatiblePools=0"
-        << " draws=" << draws << " vertices=" << vertices
-        << " indices=" << indices << LL_ENDL;
-    aggregate.clear();
-    if(!submitted)
-        bridge.cancelNativeTerrainSkyPresentation("terrain-submission-failed");
-    return submitted;
-#else
-    return true;
-#endif
-}
-
 U32 LLDrawPoolTerrain::getVertexDataMask()
 {
     if (LLPipeline::sShadowRender)
@@ -723,112 +671,6 @@ void LLDrawPoolTerrain::drawLoop()
                 }
             }
         }
-        const bool capture_matrices=nativeTerrainMainView() && nativeTerrainMatrixCapturePending();
-        const bool parity_requested=nativeTerrainParityPending();
-        const bool lighting_requested=nativeTerrainLightingPending();
-        const bool sun_shadow_requested=nativeTerrainSunShadowPending();
-        const bool ambient_occlusion_requested=nativeTerrainAmbientOcclusionPending();
-        const bool point_lights_requested=nativeTerrainPointLightsPending();
-        const bool spot_lights_requested=nativeTerrainSpotLightsPending();
-        const bool composition_requested=nativeTerrainCompositionPending();
-        const bool resolve_requested=nativeTerrainResolvePending();
-        const bool dlss_requested=nativeTerrainDlssPending();
-        const bool dlss_sdr_requested=nativeTerrainDlssSdrPending();
-        const bool dlss_present_requested=nativeTerrainDlssPresentPending();
-        const bool sky_terrain_present_requested=nativeTerrainSkyPresentPending();
-        auto& native_view=nativeTerrainFrameView();
-        auto& native_lighting=nativeTerrainLightingParameters();
-        firedodo_native::TerrainParityReference parity_reference;
-        if (capture_matrices)
-        {
-            native_view={};
-            GLint viewport[4]={}; glGetIntegerv(GL_VIEWPORT,viewport);
-            if (viewport[2]>0 && viewport[3]>0)
-            {
-                native_view.width=static_cast<std::uint32_t>(viewport[2]);
-                native_view.height=static_cast<std::uint32_t>(viewport[3]);
-                native_view.matrices.reserve(mDrawFace.size());
-            }
-            if(lighting_requested)
-            {
-                native_lighting={};
-                LLEnvironment& environment=LLEnvironment::instance();
-                const bool sun_up=environment.getIsSunUp();
-                const bool moon_up=environment.getIsMoonUp();
-                LLSettingsSky::ptr_t sky=environment.getCurrentSky();
-                if(sky)
-                {
-                    LLVector3 world_direction=sun_up ? environment.getSunDirection()
-                        : environment.getMoonDirection();
-                    LLColor3 direct=sun_up ? sky->getSunlightColor() : sky->getMoonlightColor();
-                    if(!sun_up && !moon_up)
-                    {
-                        world_direction.setVec(0.f,1.f,0.f);
-                        direct.setVec(0.f,0.f,0.f);
-                    }
-                    glm::vec4 eye_direction=gGL.getModelviewMatrix()*glm::vec4(
-                        world_direction.mV[0],world_direction.mV[1],world_direction.mV[2],0.f);
-                    const float length=glm::length(glm::vec3(eye_direction));
-                    if(length>0.f && std::isfinite(length)) eye_direction/=length;
-                    native_lighting.lightDirection={{eye_direction.x,eye_direction.y,eye_direction.z}};
-                    F32 maximum=llmax(direct.mV[0],direct.mV[1],direct.mV[2]);
-                    if(maximum>1.f) direct*=1.f/maximum;
-                    for(F32& component:direct.mV) component=llclamp(component,0.f,1.f);
-                    static LLCachedControl<bool> auto_adjust(gSavedSettings,
-                        "RenderSkyAutoAdjustLegacy", false);
-                    static LLCachedControl<F32> sun_scale(gSavedSettings,
-                        "RenderSkyAutoAdjustSunColorScale", 1.f);
-                    if(sun_up && auto_adjust && sky->canAutoAdjust()) direct*=sun_scale;
-                    LLColor4 ambient=sky->getTotalAmbient();
-                    static LLCachedControl<F32> ambient_adjust(gSavedSettings,
-                        "RenderSkyAutoAdjustAmbientScale", .75f);
-                    if(auto_adjust && sky->canAutoAdjust() && sky->getReflectionProbeAmbiance()==0.f)
-                        ambient*=ambient_adjust;
-                    LLColor3 blue_density=sky->getBlueDensity();
-                    static LLCachedControl<F32> blue_density_adjust(gSavedSettings,
-                        "RenderSkyAutoAdjustBlueDensityScale", 1.f);
-                    if(auto_adjust && sky->canAutoAdjust()) blue_density*=blue_density_adjust;
-                    const LLVector4 light_norm=environment.getClampedLightNorm();
-                    static LLCachedControl<bool> hdr(gSavedSettings,"RenderHDREnabled",false);
-                    static LLCachedControl<F32> sunlight_scale(gSavedSettings,
-                        "RenderSkySunlightScale",1.5f);
-                    static LLCachedControl<F32> sunlight_hdr_scale(gSavedSettings,
-                        "RenderHDRSkySunlightScale",1.5f);
-                    static LLCachedControl<F32> ambient_scale(gSavedSettings,
-                        "RenderSkyAmbientScale",1.5f);
-                    native_lighting.sunlight={{direct.mV[0],direct.mV[1],direct.mV[2]}};
-                    native_lighting.ambient={{ambient.mV[0],ambient.mV[1],ambient.mV[2]}};
-                    native_lighting.lightNorm={{light_norm.mV[0],light_norm.mV[1],light_norm.mV[2]}};
-                    native_lighting.blueDensity={{blue_density.mV[0],blue_density.mV[1],blue_density.mV[2]}};
-                    native_lighting.classicMode=sky->canAutoAdjust() && !auto_adjust?1.f:0.f;
-                    native_lighting.skyAmbientScale=ambient_scale;
-                    native_lighting.skySunlightScale=hdr?sunlight_hdr_scale:sunlight_scale;
-                    native_lighting.cloudShadow=sky->getCloudShadow();
-                    native_lighting.hazeDensity=sky->getHazeDensity();
-                    native_lighting.densityMultiplier=sky->getDensityMultiplier();
-                    native_lighting.maxY=sky->getMaxY();
-                    native_lighting.preExposure=1.f;
-                    native_lighting.ssaoIrradianceScale=
-                        gSavedSettings.getF32("RenderSSAOIrradianceScale");
-                    native_lighting.ssaoIrradianceMax=
-                        gSavedSettings.getF32("RenderSSAOIrradianceMax");
-                    const LLVector3 ssao_effect=gSavedSettings.getVector3("RenderSSAOEffect");
-                    native_lighting.ssaoEffectValue=ssao_effect.mV[0];
-                    native_lighting.ssaoEffectSaturation=ssao_effect.mV[1];
-                }
-                else
-                {
-                    // Fail closed: the default packet is valid, so explicitly
-                    // invalidate a capture that has no frame-local sky state.
-                    native_lighting.preExposure=0.f;
-                }
-            }
-            if(parity_requested && native_view.width && native_view.height)
-            {
-                FiredodoRenderBridge::getInstance().captureNativeTerrainParityBaseline(
-                    parity_reference,native_view.width,native_view.height);
-            }
-        }
 #endif
         for (std::vector<LLFace*>::iterator iter = mDrawFace.begin();
              iter != mDrawFace.end(); iter++)
@@ -859,23 +701,6 @@ void LLDrawPoolTerrain::drawLoop()
                 }
                 catch(...) { probeCapture.fail("default-source-terrain-view-ownership"); }
             }
-
-            if (capture_matrices && native_view.width && native_view.height)
-            {
-                gGL.syncMatrices();
-                const glm::mat4 model_view=gGL.getModelviewMatrix();
-                const glm::mat4 clip=gGL.getProjectionMatrix()*model_view;
-                const glm::mat4 normal=glm::transpose(glm::inverse(model_view));
-                std::array<float,16> clip_gl{},model_view_gl{},normal_gl{};
-                std::memcpy(clip_gl.data(),glm::value_ptr(clip),sizeof(clip_gl));
-                std::memcpy(model_view_gl.data(),glm::value_ptr(model_view),sizeof(model_view_gl));
-                std::memcpy(normal_gl.data(),glm::value_ptr(normal),sizeof(normal_gl));
-                firedodo_native::TerrainDrawMatrices matrices;
-                matrices.modelViewProjection=firedodo_native::terrainClipFromOpenGL(clip_gl);
-                matrices.modelView=firedodo_native::terrainMatrixFromOpenGL(model_view_gl);
-                matrices.normalTransform=firedodo_native::terrainMatrixFromOpenGL(normal_gl);
-                native_view.matrices.push_back(std::move(matrices));
-            }
 #endif
 
             facep->renderIndexed();
@@ -888,67 +713,6 @@ void LLDrawPoolTerrain::drawLoop()
 #if !LL_WINDOWS
         if(capture_probe && probeCapture.active())
             probeCapture.finishTerrain(static_cast<firedodo_native::Id>(reinterpret_cast<std::uintptr_t>(this)));
-        if (capture_matrices)
-        {
-            const auto& snapshot=nativeTerrainMaterialSnapshot();
-            const bool complete=snapshot.ready()
-                && native_view.valid(snapshot.draws().size());
-            const bool submit_requested=nativeTerrainSubmissionPending();
-            bool submitted=false;
-            if(complete && submit_requested)
-            {
-                auto& bridge=FiredodoRenderBridge::getInstance();
-                if(sky_terrain_present_requested)
-                {
-                    // One main-view frame can contain several terrain pools.
-                    // Accumulate them all and submit once from renderFinalize,
-                    // after the final pool has drawn. Reflection/probe passes
-                    // are excluded by the staged sky frame+extent identity.
-                    submitted=bridge.nativeTerrainSkyPresentationMatches(
-                        snapshot.identity().frame,native_view.width,native_view.height) &&
-                        nativeTerrainSkyAggregate().append(snapshot,native_view,native_lighting);
-                }
-                else
-                    submitted=bridge.runNativeTerrainDiagnostic(
-                        snapshot,native_view,parity_requested?&parity_reference:nullptr,
-                        nativeTerrainSceneTransferPending(),
-                        lighting_requested?&native_lighting:nullptr,sun_shadow_requested,
-                        ambient_occlusion_requested,point_lights_requested,spot_lights_requested,
-                        composition_requested,resolve_requested,dlss_requested,dlss_sdr_requested,
-                        dlss_present_requested,false);
-            }
-            std::uint64_t hash=1469598103934665603ull;
-            for(const auto& matrices:native_view.matrices)
-            {
-                const auto* bytes=reinterpret_cast<const std::uint8_t*>(&matrices);
-                for(std::size_t index=0;index<sizeof(matrices);++index)
-                    { hash^=bytes[index]; hash*=1099511628211ull; }
-            }
-            LL_INFOS("Firedodo") << (snapshot.material().mode==firedodo_native::TerrainMode::PbrMaterials?
-                "NativeTerrainPbrMatrices v1 complete=":"NativeTerrainLegacyMatrices v1 complete=") <<complete
-                <<" frame="<<LLFrameTimer::getFrameCount()
-                <<" draws="<<native_view.matrices.size()
-                <<" expectedDraws="<<snapshot.draws().size()
-                <<" viewport="<<native_view.width<<"x"<<native_view.height
-                <<" matrixHash=0x"<<std::hex<<hash<<std::dec
-                <<" nativeSubmission="<<submitted<<LL_ENDL;
-            if(!complete) native_view={};
-            nativeTerrainMatrixCapturePending()=false;
-            nativeTerrainSubmissionPending()=false;
-            nativeTerrainParityPending()=false;
-            nativeTerrainSceneTransferPending()=false;
-            nativeTerrainLightingPending()=false;
-            nativeTerrainSunShadowPending()=false;
-            nativeTerrainAmbientOcclusionPending()=false;
-            nativeTerrainPointLightsPending()=false;
-            nativeTerrainSpotLightsPending()=false;
-            nativeTerrainCompositionPending()=false;
-            nativeTerrainResolvePending()=false;
-            nativeTerrainDlssPending()=false;
-            nativeTerrainDlssSdrPending()=false;
-            nativeTerrainDlssPresentPending()=false;
-            nativeTerrainSkyPresentPending()=false;
-        }
 #endif
     }
 }
@@ -991,52 +755,15 @@ void LLDrawPoolTerrain::captureNativeTerrainGeometry(bool legacy_textures)
         captureDefaultProbeTerrainGeometry(this,mDrawFace);
         return;
     }
+    (void)legacy_textures;
+    return;
     if(!nativeTerrainMainView()) return;
     nativeTerrainMaterialCapturePending()=false;
-    static LLCachedControl<bool> capture_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainCaptureOnce", false);
-    static LLCachedControl<bool> legacy_capture_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainLegacyCaptureOnce", false);
-    static LLCachedControl<bool> matrix_capture_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainLegacyMatricesOnce", false);
-    static LLCachedControl<bool> native_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainOnce", false);
-    static LLCachedControl<bool> parity_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainParityOnce", false);
-    static LLCachedControl<bool> scene_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainSceneOnce", false);
-    static LLCachedControl<bool> lighting_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainLightingOnce", false);
-    static LLCachedControl<bool> shadow_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainShadowOnce", false);
-    static LLCachedControl<bool> ssao_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainSSAOOnce", false);
-    static LLCachedControl<bool> point_lights_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainPointLightsOnce", false);
-    static LLCachedControl<bool> spot_lights_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainSpotLightsOnce", false);
-    static LLCachedControl<bool> compose_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainComposeOnce", false);
-    static LLCachedControl<bool> resolve_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainResolveOnce", false);
-    static LLCachedControl<bool> dlss_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainDLSSOnce", false);
-    static LLCachedControl<bool> dlss_sdr_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainDLSSSdrOnce", false);
-    static LLCachedControl<bool> dlss_present_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainDLSSPresentOnce", false);
-    const bool sky_terrain_present_once=FiredodoRenderBridge::getInstance().
-        nativeTerrainSkyPresentationPending();
-    if ((!capture_once && !legacy_capture_once && !matrix_capture_once && !native_once && !parity_once &&
-         !scene_once && !lighting_once && !shadow_once && !ssao_once && !point_lights_once &&
-         !spot_lights_once && !compose_once && !resolve_once && !dlss_once && !dlss_sdr_once &&
-         !dlss_present_once && !sky_terrain_present_once)
-        || mDrawFace.empty())
+    const bool sky_terrain_present_once=false;
+    if (!sky_terrain_present_once || mDrawFace.empty())
     {
         return;
     }
-    if (capture_once)
-        gSavedSettings.setBOOL("RenderExperimentalD3D12NativeTerrainCaptureOnce", false);
     nativeTerrainMaterialCapturePending()=true;
 
     struct FaceStorage
@@ -1209,81 +936,25 @@ void LLDrawPoolTerrain::captureNativeTerrainSnapshot(
         captureDefaultProbeTerrainMaterial(material,texture_units,source_diagnostic);
         return;
     }
+    return;
     if(!nativeTerrainMainView()) return;
-    static LLCachedControl<bool> capture_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainLegacyCaptureOnce", false);
-    static LLCachedControl<bool> matrix_capture_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainLegacyMatricesOnce", false);
-    static LLCachedControl<bool> native_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainOnce", false);
-    static LLCachedControl<bool> parity_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainParityOnce", false);
-    static LLCachedControl<bool> scene_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainSceneOnce", false);
-    static LLCachedControl<bool> lighting_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainLightingOnce", false);
-    static LLCachedControl<bool> shadow_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainShadowOnce", false);
-    static LLCachedControl<bool> ssao_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainSSAOOnce", false);
-    static LLCachedControl<bool> point_lights_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainPointLightsOnce", false);
-    static LLCachedControl<bool> spot_lights_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainSpotLightsOnce", false);
-    static LLCachedControl<bool> compose_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainComposeOnce", false);
-    static LLCachedControl<bool> resolve_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainResolveOnce", false);
-    static LLCachedControl<bool> dlss_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainDLSSOnce", false);
-    static LLCachedControl<bool> dlss_sdr_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainDLSSSdrOnce", false);
-    static LLCachedControl<bool> dlss_present_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainDLSSPresentOnce", false);
-    const bool sky_terrain_present_once=FiredodoRenderBridge::getInstance().
-        nativeTerrainSkyPresentationPending();
-    if (!capture_once && !matrix_capture_once && !native_once && !parity_once && !scene_once &&
-        !lighting_once && !shadow_once && !ssao_once && !point_lights_once &&
-        !spot_lights_once && !compose_once && !resolve_once && !dlss_once && !dlss_sdr_once &&
-        !dlss_present_once && !sky_terrain_present_once) return;
-    const bool compare_parity=parity_once;
-    const bool spot_lights_scene=spot_lights_once;
-    const bool point_lights_scene=point_lights_once;
-    const bool local_lights_scene=point_lights_scene || spot_lights_scene;
-    const bool dlss_present_scene=dlss_present_once || sky_terrain_present_once;
-    const bool dlss_sdr_scene=dlss_sdr_once || dlss_present_scene;
-    const bool dlss_scene=dlss_once || dlss_sdr_scene;
-    const bool resolve_scene=resolve_once || dlss_scene;
-    const bool compose_scene=compose_once || resolve_scene;
-    const bool light_scene=lighting_once || shadow_once || ssao_once || local_lights_scene ||
-        compose_scene;
-    const bool shadow_scene=shadow_once || ssao_once || local_lights_scene || compose_scene;
-    const bool ssao_scene=ssao_once || local_lights_scene || compose_scene;
-    const bool transfer_scene=scene_once || light_scene;
-    const bool submit_native=native_once || compare_parity || transfer_scene;
-    const bool capture_matrices=matrix_capture_once || submit_native;
-    if(capture_once) gSavedSettings.setBOOL("RenderExperimentalD3D12NativeTerrainLegacyCaptureOnce", false);
-    if(matrix_capture_once) gSavedSettings.setBOOL("RenderExperimentalD3D12NativeTerrainLegacyMatricesOnce", false);
-    if(native_once) gSavedSettings.setBOOL("RenderExperimentalD3D12NativeTerrainOnce", false);
-    if(parity_once) gSavedSettings.setBOOL("RenderExperimentalD3D12NativeTerrainParityOnce", false);
-    if(scene_once) gSavedSettings.setBOOL("RenderExperimentalD3D12NativeTerrainSceneOnce", false);
-    if(lighting_once) gSavedSettings.setBOOL("RenderExperimentalD3D12NativeTerrainLightingOnce", false);
-    if(shadow_once) gSavedSettings.setBOOL("RenderExperimentalD3D12NativeTerrainShadowOnce", false);
-    if(ssao_once) gSavedSettings.setBOOL("RenderExperimentalD3D12NativeTerrainSSAOOnce", false);
-    if(point_lights_once)
-        gSavedSettings.setBOOL("RenderExperimentalD3D12NativeTerrainPointLightsOnce", false);
-    if(spot_lights_once)
-        gSavedSettings.setBOOL("RenderExperimentalD3D12NativeTerrainSpotLightsOnce", false);
-    if(compose_once)
-        gSavedSettings.setBOOL("RenderExperimentalD3D12NativeTerrainComposeOnce", false);
-    if(resolve_once)
-        gSavedSettings.setBOOL("RenderExperimentalD3D12NativeTerrainResolveOnce", false);
-    if(dlss_once)
-        gSavedSettings.setBOOL("RenderExperimentalD3D12NativeTerrainDLSSOnce", false);
-    if(dlss_sdr_once)
-        gSavedSettings.setBOOL("RenderExperimentalD3D12NativeTerrainDLSSSdrOnce", false);
-    if(dlss_present_once)
-        gSavedSettings.setBOOL("RenderExperimentalD3D12NativeTerrainDLSSPresentOnce", false);
+    const bool sky_terrain_present_once=false;
+    if (!sky_terrain_present_once) return;
+    const bool compare_parity=false;
+    const bool spot_lights_scene=false;
+    const bool point_lights_scene=false;
+    const bool local_lights_scene=false;
+    const bool dlss_present_scene=sky_terrain_present_once;
+    const bool dlss_sdr_scene=dlss_present_scene;
+    const bool dlss_scene=dlss_sdr_scene;
+    const bool resolve_scene=dlss_scene;
+    const bool compose_scene=resolve_scene;
+    const bool light_scene=compose_scene;
+    const bool shadow_scene=compose_scene;
+    const bool ssao_scene=compose_scene;
+    const bool transfer_scene=light_scene;
+    const bool submit_native=transfer_scene;
+    const bool capture_matrices=submit_native;
 
     auto& geometry=nativeTerrainGeometrySnapshot();
     const auto frame=static_cast<firedodo_native::Id>(LLFrameTimer::getFrameCount());
@@ -1469,112 +1140,9 @@ void LLDrawPoolTerrain::captureNativeTerrainInventory(bool use_local_materials,
                                                        bool use_textures,
                                                        U32 paint_type)
 {
-    static LLCachedControl<bool> capture_once(gSavedSettings,
-        "RenderExperimentalD3D12NativeTerrainInventoryOnce", false);
-    if (!capture_once || mDrawFace.empty())
-    {
-        return;
-    }
-    gSavedSettings.setBOOL("RenderExperimentalD3D12NativeTerrainInventoryOnce", false);
-
-    LLViewerRegion* regionp = mDrawFace[0]->getDrawable()->getVObj()->getRegion();
-    LLVLComposition* compp = regionp ? regionp->getComposition() : nullptr;
-    const U32 required_mask = LLVertexBuffer::MAP_VERTEX | LLVertexBuffer::MAP_NORMAL |
-        LLVertexBuffer::MAP_TANGENT | LLVertexBuffer::MAP_TEXCOORD0 |
-        LLVertexBuffer::MAP_TEXCOORD1;
-    std::set<LLVertexBuffer*> buffers;
-    U64 vertices=0,indices=0;
-    U32 invalid_faces=0,missing_attributes=0,foreign_regions=0;
-    for (LLFace* facep : mDrawFace)
-    {
-        if (!facep || !facep->getDrawable() || !facep->getVertexBuffer())
-        {
-            ++invalid_faces;
-            continue;
-        }
-        LLVertexBuffer* buffer=facep->getVertexBuffer();
-        buffers.insert(buffer);
-        vertices+=facep->getGeomCount();
-        indices+=facep->getIndicesCount();
-        if ((buffer->getTypeMask()&required_mask)!=required_mask) ++missing_attributes;
-        if (static_cast<U32>(facep->getGeomIndex())+facep->getGeomCount()>buffer->getNumVerts()
-            || facep->getIndicesStart()+facep->getIndicesCount()>buffer->getNumIndices()
-            || facep->getIndicesCount()%3) ++invalid_faces;
-        if (facep->getDrawable()->getVObj()->getRegion()!=regionp) ++foreign_regions;
-    }
-
-    U32 texture_roles=0,fallback_roles=0,texture_pixels=0;
-    const auto account=[&](LLViewerTexture* texture, bool fallback)
-    {
-        ++texture_roles;
-        fallback_roles+=fallback ? 1u : 0u;
-        if (texture && texture->getWidth()>0 && texture->getHeight()>0)
-            texture_pixels+=static_cast<U32>(texture->getWidth()*texture->getHeight());
-    };
-    if (use_textures && compp)
-    {
-        for (U32 slot=0;slot<LLVLComposition::ASSET_COUNT;++slot)
-        {
-            LLViewerTexture* texture=LLPipeline::sRenderTextures
-                ? compp->mDetailTextures[slot].get()
-                : LLViewerFetchedTexture::sDefaultDiffuseImagep.get();
-            account(texture,!LLPipeline::sRenderTextures || !compp->mDetailTextures[slot]);
-        }
-        account(mAlphaRampImagep.get(),!mAlphaRampImagep);
-    }
-    else if (compp)
-    {
-        LLPointer<LLFetchedGLTFMaterial> (*fetched)[LLVLComposition::ASSET_COUNT]
-            = &compp->mDetailRenderMaterials;
-        if (use_local_materials) fetched=&gLocalTerrainMaterials.mDetailRenderMaterials;
-        for (U32 slot=0;slot<LLVLComposition::ASSET_COUNT;++slot)
-        {
-            const LLFetchedGLTFMaterial* material=(*fetched)[slot].get();
-            account(material && material->mBaseColorTexture
-                ? material->mBaseColorTexture.get() : LLViewerFetchedTexture::sWhiteImagep.get(),
-                !material || !material->mBaseColorTexture);
-            if (sPBRDetailMode>=TERRAIN_PBR_DETAIL_NORMAL)
-                account(material && material->mNormalTexture
-                    ? material->mNormalTexture.get() : LLViewerFetchedTexture::sFlatNormalImagep.get(),
-                    !material || !material->mNormalTexture);
-            if (sPBRDetailMode>=TERRAIN_PBR_DETAIL_METALLIC_ROUGHNESS)
-                account(material && material->mMetallicRoughnessTexture
-                    ? material->mMetallicRoughnessTexture.get() : LLViewerFetchedTexture::sWhiteImagep.get(),
-                    !material || !material->mMetallicRoughnessTexture);
-            if (sPBRDetailMode>=TERRAIN_PBR_DETAIL_EMISSIVE)
-                account(material && material->mEmissiveTexture
-                    ? material->mEmissiveTexture.get() : LLViewerFetchedTexture::sWhiteImagep.get(),
-                    !material || !material->mEmissiveTexture);
-        }
-        if (paint_type==TERRAIN_PAINT_TYPE_PBR_PAINTMAP)
-        {
-            LLViewerTexture* paint=use_local_materials
-                ? gLocalTerrainMaterials.getPaintMap() : compp->getPaintMap();
-            account(paint ? paint : LLViewerTexture::sBlackImagep.get(),!paint);
-        }
-        else
-        {
-            account(m2DAlphaRampImagep.get(),!m2DAlphaRampImagep);
-        }
-    }
-
-    const bool complete=regionp && compp && !invalid_faces && !missing_attributes
-        && !foreign_regions && indices && !(indices%3) && texture_roles;
-    LL_INFOS("Firedodo") << "NativeTerrainInventory v1 complete="<<complete
-        <<" frame="<<LLFrameTimer::getFrameCount()
-        <<" region="<<(regionp ? regionp->getRegionID().asString() : std::string("none"))
-        <<" mode="<<(use_textures ? "legacy" : "pbr")
-        <<" localMaterials="<<use_local_materials
-        <<" paint="<<paint_type<<" pbrDetail="<<sPBRDetailMode
-        <<" faces="<<mDrawFace.size()<<" vbos="<<buffers.size()
-        <<" vertices="<<vertices<<" indices="<<indices
-        <<" invalidFaces="<<invalid_faces
-        <<" missingAttributes="<<missing_attributes
-        <<" foreignRegions="<<foreign_regions
-        <<" textureRoles="<<texture_roles<<" fallbackRoles="<<fallback_roles
-        <<" baseTexturePixels="<<texture_pixels
-        <<" ownershipOverlaySeparate=1 ownedSnapshot=0 nativeSubmission=0"
-        <<LL_ENDL;
+    (void)use_local_materials;
+    (void)use_textures;
+    (void)paint_type;
 }
 
 void LLDrawPoolTerrain::renderFullShaderTextures()

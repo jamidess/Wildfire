@@ -151,6 +151,10 @@ protected:
     void onRenderOptionEnable();
     void onFiredodoRtxPresetApply();
     void updateFiredodoRtxLiveStatus();
+    void onEnhancedAAModeChange();
+    void onEnhancedHdrModeChange();
+    void onToggleEnhancedAdvanced();
+    void setEnhancedAdvancedExpanded(bool expanded, bool scrollIntoView = false);
     void onFSAATypeChange();
     // callback for when client turns on impostors
     void onAvatarImpostorsEnable();
@@ -353,6 +357,7 @@ private:
     LLScrollListCtrl* mPopupList;
     LLFilterEditor* mPopupFilter;
     // </FS.Zi>
+    bool mEnhancedAdvancedExpandedByUser = false;
 };
 
 class LLPanelPreference : public LLPanel

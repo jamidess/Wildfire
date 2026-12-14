@@ -350,6 +350,17 @@ namespace firedodo_d3d12_cutover
         bool weatherSnowAtlasUploaded = false;
         bool weatherPrecipInitFailed = false;
 
+        // Weather Phase 4b: Procedural 3D animated forked lightning bolts (additive HDR ribbons + depth occlusion)
+        ID3D12RootSignature* weatherLightningRootSig = nullptr;
+        ID3D12PipelineState* weatherLightningPsoRgba16 = nullptr;
+        ID3D12PipelineState* weatherLightningPsoR11 = nullptr;
+        ID3D12Resource* weatherLightningSegUpload[3] = {nullptr, nullptr, nullptr};
+        void* weatherLightningSegMapped[3] = {nullptr, nullptr, nullptr};
+        bool weatherLightningInitFailed = false;
+        U64 weatherLightningCachedBoltId = 0u;
+        U32 weatherLightningCachedSegCount = 0u;
+        std::array<float, 256u * 12u> weatherLightningCachedSegData{};
+
         ID3D12Resource* weatherShelterDepthD3D12 = nullptr;
         ID3D12DescriptorHeap* weatherShelterDsvHeap = nullptr;
         ID3D12DescriptorHeap* weatherShelterSrvHeap = nullptr;
@@ -410,6 +421,12 @@ namespace firedodo_d3d12_cutover
         bool waterTerrainHeightValid = false;
         ID3D12Resource* lastBoundWaterTerrainHeight = nullptr;
         ID3D12DescriptorHeap* lastBoundWaterTerrainHeightHeap = nullptr;
+        // Region Water AAA Foam: 512x512 mipmapped R8_UNORM tileable sea-foam texture (SRV 8220u)
+        ID3D12Resource* weatherWaterFoamD3D12 = nullptr;
+        ID3D12Resource* weatherWaterFoamUpload = nullptr;
+        bool weatherWaterFoamUploaded = false;
+        ID3D12Resource* lastBoundWaterFoam = nullptr;
+        ID3D12DescriptorHeap* lastBoundWaterFoamHeap = nullptr;
         ID3D12Resource* lastBoundVolFogFroxel = nullptr;
         ID3D12DescriptorHeap* lastBoundVolFogFroxelHeap = nullptr;
         std::array<U32, 4> volFogProjCookieSlots{0u, 0u, 0u, 0u};

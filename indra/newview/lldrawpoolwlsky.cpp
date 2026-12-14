@@ -286,24 +286,6 @@ void LLDrawPoolWLSky::renderDome(const LLVector3& camPosLocal, F32 camHeightLoca
 #endif
     gSky.mVOWLSkyp->drawDome();
 #if !LL_WINDOWS
-    static LLCachedControl<bool> capture_sky_oracle_once(gSavedSettings,
-        "RenderExperimentalD3D12SkyGLOracleCaptureOnce", false);
-    if (main_view && capture_sky_oracle_once &&
-        (parameters.pass == firedodo_native::SkyDomePass::Haze ||
-         parameters.pass == firedodo_native::SkyDomePass::Clouds))
-    {
-        std::array<int,4> viewport{};
-        glGetIntegerv(GL_VIEWPORT, viewport.data());
-        const std::string directory = firedodo_alpha_capture::beginSkyLayers();
-        const bool haze = parameters.pass == firedodo_native::SkyDomePass::Haze;
-        const std::string stage = haze
-            ? "stage=live GL deferred emissive immediately after sky haze"
-            : "stage=live GL deferred emissive immediately after sky clouds";
-        firedodo_alpha_capture::snapshotDrawAttachment(
-            directory + (haze ? "/01-live-after-haze" : "/02-live-after-clouds"),
-            viewport[2], viewport[3], GL_COLOR_ATTACHMENT3,
-            stage);
-    }
     if (capture_draw)
     {
         // drawDome may lazily rebuild the geometry; record its resulting revision.
@@ -333,38 +315,6 @@ void LLDrawPoolWLSky::renderDome(const LLVector3& camPosLocal, F32 camHeightLoca
                     << " saved=" << saved << " texturesSerialized=" << (saved ? texture_count : 0) << " frame=" << sample.frame
                     << " pass=" << static_cast<unsigned>(parameters.pass)
                     << " revision=" << sample.geometryRevision << " path=" << path << LL_ENDL;
-#if LL_WINDOWS
-                bool native_pair=false;
-                if (capture.consumeNativeHaze(sample.frame,native_pair))
-                {
-                    firedodo_native::SkyHazeFrameSnapshot native_frame;
-                    firedodo_native::SkyHazeFrameOptions native_options;
-                    const HRESULT native_hr=firedodo_native::makeSkyHazeFrame(sample,viewport,
-                        gSky.mVOWLSkyp->nativeDomeSources(),native_options,native_frame);
-                    if (FAILED(native_hr))
-                        LL_WARNS("Firedodo") << "NativeSkyHazeOnce snapshot rejected hr=0x" << std::hex
-                            << native_hr << std::dec << LL_ENDL;
-                    else FiredodoRenderBridge::getInstance().runNativeSkyHazeDiagnostic(native_frame,native_pair);
-                }
-                bool native_async=false,native_deferred=false,native_full_sky=false,native_dlss=false;
-                bool native_dlss_burst=false,native_dlss_present=false,native_dlss_sequence=false;
-                native_pair=false;
-                if (capture.consumeNativeCloud(sample.frame,native_async,native_deferred,native_pair,
-                    native_full_sky,native_dlss,native_dlss_burst,native_dlss_present,
-                    native_dlss_sequence))
-                {
-                    firedodo_native::CloudFrameSnapshot native_frame;
-                    firedodo_native::CloudFrameOptions native_options;
-                    const HRESULT native_hr=firedodo_native::makeCloudFrame(sample,viewport,
-                        gSky.mVOWLSkyp->nativeDomeSources(),native_options,native_frame);
-                    if (FAILED(native_hr))
-                        LL_WARNS("Firedodo") << "NativeCloudOnce snapshot rejected hr=0x" << std::hex
-                            << native_hr << std::dec << LL_ENDL;
-                    else FiredodoRenderBridge::getInstance().runNativeCloudDiagnostic(
-                        native_frame,native_async,native_deferred,native_pair,native_full_sky,native_dlss,
-                        native_dlss_burst,native_dlss_present,native_dlss_sequence);
-                }
-#endif
             }
         }
     }
@@ -590,23 +540,7 @@ void LLDrawPoolWLSky::renderStarsDeferred(const LLVector3& camPosLocal) const
             LL_INFOS("Firedodo") << "NativeSkyStarReplay v1 frame="<<frame<<" saved="<<saved
                 <<" path="<<path<<" nativeSubmission=false"<<LL_ENDL;
         }
-        const bool complete=sample.complete();
         capture.recordStar(std::move(sample),main_view);
-#if LL_WINDOWS
-        bool native_deferred=false,native_paired=false;
-        if(complete && capture.consumeNativeStar(frame,native_deferred,native_paired))
-        {
-            std::array<int,4> viewport;
-            glGetIntegerv(GL_VIEWPORT,viewport.data());
-            SkyStarFrameSnapshot native_frame;
-            const HRESULT native_hr=makeSkyStarFrame(capture.star,viewport,native_frame);
-            if(FAILED(native_hr))
-                LL_WARNS("Firedodo") << "NativeSkyStarOnce snapshot rejected hr=0x" << std::hex
-                    << native_hr << std::dec << LL_ENDL;
-            else FiredodoRenderBridge::getInstance().runNativeSkyStarDiagnostic(
-                native_frame,native_deferred,native_paired);
-        }
-#endif
     }
 #endif
 
@@ -779,23 +713,7 @@ void captureHeavenlyBody(LLGLSLShader& shader,const LLHeavenBody& body,
     if(!captureMain) return;
     LL_INFOS("Firedodo") << skyBodyReport(sample) << " current={" << currentDiagnostic
         << "} next={" << nextDiagnostic << "}" << LL_ENDL;
-    const bool recorded=capture.recordBody(std::move(sample),mainView);
-#if LL_WINDOWS
-    bool paired=false;
-    if(recorded && capture.consumeNativeBody(frame,kind,paired))
-    {
-        std::array<int,4> viewport;
-        glGetIntegerv(GL_VIEWPORT,viewport.data());
-        const unsigned slot=static_cast<unsigned>(kind);
-        SkyBodyFrameSnapshot nativeFrame;
-        const HRESULT nativeHr=makeSkyBodyFrame(capture.bodies[slot],viewport,nativeFrame);
-        if(FAILED(nativeHr))
-            LL_WARNS("Firedodo") << "NativeSkyBodyDeferredOnce snapshot rejected kind="
-                << (kind==SkyBodyKind::Sun?"sun":"moon") << " hr=0x" << std::hex
-                << nativeHr << std::dec << LL_ENDL;
-        else FiredodoRenderBridge::getInstance().runNativeSkyBodyDiagnostic(nativeFrame,paired);
-    }
-#endif
+    capture.recordBody(std::move(sample),mainView);
 }
 #endif
 }

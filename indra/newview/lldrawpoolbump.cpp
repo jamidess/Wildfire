@@ -27,9 +27,6 @@
 #include "llviewerprecompiledheaders.h"
 
 #include "lldrawpoolbump.h"
-#include "firedodo_fullbright_shiny_capture.h"
-#include "firedodo_bump_capture.h"
-#include "firedodo_post_bump_capture.h"
 
 extern bool gCubeSnapshot;
 
@@ -1159,10 +1156,6 @@ void LLRenderPass::pushBumpBatch(LLDrawInfo& params, bool texture, bool batch_te
 
     params.mVertexBuffer->setBuffer();
     params.mVertexBuffer->drawRange(LLRender::TRIANGLES, params.mStart, params.mEnd, params.mCount, params.mOffset);
-#if !LL_WINDOWS
-    firedodoCaptureBumpAfterDraw(params);
-    firedodoCapturePostBumpAfterDraw(params);
-#endif
 
     if (tex_setup)
     {

@@ -73,10 +73,6 @@ public:
     static F32 sDetailScale; // textures per meter
     static F32 sPBRDetailScale; // textures per meter
 
-    // Submit the frame-wide accumulation used only by the coordinated
-    // Sky|Terrain isolated presentation after every terrain pool has drawn.
-    static bool flushNativeSkyTerrainDiagnostic();
-
 protected:
     void boostTerrainDetailTextures();
 

@@ -774,10 +774,6 @@ public:
     bool        needsImpostorUpdate() const;
     const LLVector3& getImpostorOffset() const;
     const LLVector2& getImpostorDim() const;
-    // CPU-only agent-space bound of the drawn morphed system-hair LOD, using
-    // the actual source view and shared cloth inputs. Does not change pose.
-    bool getNativeImpostorHairBounds(const LLMatrix4& sourceModelView, LLVector3& minimum,
-        LLVector3& maximum, U32& vertices, const char** diagnostic=nullptr);
     void        getImpostorValues(LLVector4a* extents, LLVector3& angle, F32& distance) const;
     void        cacheImpostorValues();
     void        setImpostorDim(const LLVector2& dim);

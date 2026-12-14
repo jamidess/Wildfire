@@ -71,7 +71,7 @@ showUsage()
     echo "  --config                 : Generate a new architecture-specific config"
     echo "  --build                  : Build Wildfire"
     echo "  --version                : Update version number"
-    echo "  --chan  [Test|Release|Beta|Project-name] : Test is the default Wildfire channel"
+    echo "  --chan  [Beta|Release|Test|Project-name] : Beta is the default Wildfire channel"
     echo "  --btype [Release|RelWithDebInfo] : Release is default, whether to use symbols"
     echo "  --kdu                    : Build with KDU"
     echo "  --package                : Build installer"
@@ -388,7 +388,7 @@ else
 fi
 
 
-CHANNEL_SIMPLE="${CHANNEL:-Test}"
+CHANNEL_SIMPLE="${CHANNEL:-Beta}"
 if [[ ! "$CHANNEL_SIMPLE" =~ ^[A-Za-z0-9_-]+$ ]]; then
     echo "Invalid Wildfire channel variant: $CHANNEL_SIMPLE"
     exit 1

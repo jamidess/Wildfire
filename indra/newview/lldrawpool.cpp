@@ -54,13 +54,7 @@
 #include "llvoavatar.h"
 #include "firedodo_d3d12_cutover_internal.h"
 #include "firedodo_morph_rigged_mask_palette_probe.h"
-#include "firedodo_opaque_glow_capture.h"
-#include "firedodo_fullbright_shiny_capture.h"
-#include "firedodo_fullbright_capture.h"
 #include "firedodo_directional_shadow_capture.h"
-#include "firedodo_water_exclusion_capture.h"
-#include "firedodo_water_haze_capture.h"
-#include "firedodo_impostor_viewer_capture.h"
 #include "llviewershadermgr.h"
 #include "firedodo_probe_environment_geometry_capture.h"
 #include "firedodo_viewer_texture_inbox.h"
@@ -342,9 +336,6 @@ void LLFacePool::pushFaceGeometry()
     for (LLFace* const& face : mDrawFace)
     {
         face->renderIndexed();
-#if !LL_WINDOWS
-        firedodo_water_haze_capture::afterFace(*face);
-#endif
     }
 }
 
@@ -765,10 +756,6 @@ void LLRenderPass::pushBatch(LLDrawInfo& params, bool texture, bool batch_textur
     }
 #if !LL_WINDOWS
     firedodo_probe_environment_capture::afterGrass(params);
-    firedodoCaptureImpostorSimpleAfterDraw(params);
-    firedodoCaptureOpaqueGlowAfterDraw(params,false);
-    firedodoCaptureFullbrightShinyAfterDraw(params);
-    firedodoCaptureFullbrightAfterDraw(params);
     firedodo_directional_shadow_capture::afterDraw(params);
 #endif
     if (tex_setup)
@@ -794,7 +781,6 @@ void LLRenderPass::pushUntexturedBatch(LLDrawInfo& params)
     params.mVertexBuffer->drawRange(LLRender::TRIANGLES, params.mStart, params.mEnd, params.mCount, params.mOffset);
 #if !LL_WINDOWS
     firedodo_directional_shadow_capture::afterDraw(params);
-    firedodo_water_exclusion_capture::afterDraw(params);
 #endif
 }
 
@@ -1062,8 +1048,6 @@ void LLRenderPass::pushGLTFBatch(LLDrawInfo& params)
     params.mVertexBuffer->drawRange(LLRender::TRIANGLES, params.mStart, params.mEnd, params.mCount, params.mOffset);
 
 #if !LL_WINDOWS
-    firedodoCaptureImpostorPbrAfterDraw(params);
-    firedodoCaptureOpaqueGlowAfterDraw(params,true);
     firedodo_directional_shadow_capture::afterDraw(params);
 #endif
     teardown_texture_matrix(params);

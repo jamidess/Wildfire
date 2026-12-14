@@ -570,33 +570,8 @@ void LLReflectionMapManager::update()
       default_periodic_priority=true;
     }
 
-    // A native request only prefers the next complete stock cycle. Actual
-    // GL phase/face order, the active cycle and periodic default priority
-    // remain stock-owned. No arbitrary-face capture or scratch filtering.
-    auto& native_bridge=FiredodoRenderBridge::getInstance();
-    const auto native_refresh=native_bridge.nativeLocalProbeRefreshRequest();
-    bool native_refresh_override=false;
-    if(native_refresh.valid())
-    {
-        const auto check=firedodoNativeSourceRefreshCheck(native_refresh,did_update,default_periodic_priority);
-        bool preferred=false;
-        if(check==firedodo_native::NativeProbeSourceRefreshCheck::Ready)
-        {
-            LLReflectionMap* requested=nullptr;
-            for(auto& candidate:mProbes)
-                if(candidate->firedodoSourceSerial()==native_refresh.source.sourceSerial)
-                    {requested=candidate;break;}
-            if(requested && firedodo_native::nativeProbeSourceRefreshPrefer(mFiredodoNativeRefreshPreferred,
-                oldestProbe!=nullptr,oldestProbe==requested))
-            {
-                oldestProbe=requested;preferred=true;native_refresh_override=true;
-            }
-        }
-        native_bridge.observeNativeLocalProbeRefresh(native_refresh,check,preferred);
-    }
-
     // switch to updating the next oldest probe
-    if (!did_update && oldestProbe != nullptr && (allow_gl_probe_step_this_frame || native_refresh_override))
+    if (!did_update && oldestProbe != nullptr && allow_gl_probe_step_this_frame)
     {
         LLReflectionMap* probe = oldestProbe;
         llassert(probe->mCubeIndex != -1);
@@ -605,8 +580,7 @@ void LLReflectionMapManager::update()
 
         sUpdateCount++;
         mUpdatingProbe = probe;
-        if(native_refresh_override)mFiredodoNativeRefreshPreferred=true;
-        else if(probe!=mDefaultProbe)mFiredodoNativeRefreshPreferred=false;
+        if (probe != mDefaultProbe) mFiredodoNativeRefreshPreferred = false;
         doProbeUpdate();
     }
 
@@ -991,24 +965,14 @@ void LLReflectionMapManager::updateProbeFace(LLReflectionMap* probe, U32 face)
         gPipeline.andRenderTypeMask(LLPipeline::RENDER_TYPE_SKY, LLPipeline::RENDER_TYPE_WL_SKY,
             LLPipeline::RENDER_TYPE_WATER, LLPipeline::RENDER_TYPE_VOIDWATER, LLPipeline::RENDER_TYPE_CLOUDS, LLPipeline::RENDER_TYPE_TERRAIN, LLPipeline::END_RENDER_TYPES);
 
-        const auto sky=LLEnvironment::instance().getCurrentSky();
-        const F32 minimumAmbiance=sky?sky->getReflectionProbeAmbiance(
-            gSavedSettings.getBOOL("RenderSkyAutoAdjustLegacy")):0.f;
-        auto& nativeBridge=FiredodoRenderBridge::getInstance();
-        nativeBridge.beginNativeDefaultProbeSource(reinterpret_cast<std::uintptr_t>(probe),face,
-            isRadiancePass(),mProbeResolution,mResetFade,llmax(minimumAmbiance,probe->getAmbiance()));
         probe->update(mRenderTarget.getWidth(), face);
-        nativeBridge.finishNativeDefaultProbeSourceFace(false);
 
         gPipeline.popRenderTypeMask();
     }
     else
     {
         llassert(mRenderReflectionProbeLevel > 0); // should never update a probe that's not the default probe if reflection coverage is none
-        auto& nativeBridge=FiredodoRenderBridge::getInstance();
-        nativeBridge.beginNativeLocalProbeSource();
         probe->update(mRenderTarget.getWidth(), face);
-        nativeBridge.finishNativeLocalProbeSource();
     }
 
     gPipeline.mRT = &gPipeline.mMainRT;

@@ -52,12 +52,8 @@
 #include "llviewerpartsim.h"
 #include "llviewercontrol.h" // for gSavedSettings
 #include "llviewertexturelist.h"
-#include "firedodo_render_bridge.h"
-#include "firedodo_avatar_capture.h"
-#include "firedodo_avatar_alpha_capture.h"
 #include "firedodo_gl_impostor_avatar_targets.h"
 #include "firedodo_gl_impostor_contact_depth.h"
-#include "firedodo_impostor_viewer_capture.h"
 #include "firedodo_avatar_cloth_inputs.h"
 #include "llframetimer.h"
 
@@ -272,18 +268,10 @@ void LLDrawPoolAvatar::beginDeferredPass(S32 pass)
         ++pass;
     }
 
-#if !LL_WINDOWS
-    if(pass==1) firedodoBeginAvatarCapture(getType()==POOL_AVATAR);
-#endif
-
     switch (pass)
     {
     case 0:
         beginDeferredImpostor();
-#if !LL_WINDOWS
-        if(getType()==POOL_AVATAR && !LLPipeline::sShadowRender && !LLPipeline::sReflectionRender)
-            FiredodoRenderBridge::getInstance().nativeImpostorMainCaptureContext();
-#endif
         break;
     case 1:
         beginDeferredRigid();
@@ -292,15 +280,6 @@ void LLDrawPoolAvatar::beginDeferredPass(S32 pass)
         beginDeferredSkinned();
         break;
     }
-#if !LL_WINDOWS
-    if(LLPipeline::sImpostorRender && getType()==POOL_AVATAR)
-    {
-        using Pass=firedodo_native::ImpostorGenerationCapturePass;
-        if(pass>=1 && pass<=3)
-            firedodoImpostorViewerPhaseBegin(pass==1?Pass::DeferredRigid:(pass==2?Pass::DeferredBody:Pass::DeferredNoop));
-        else firedodoImpostorViewerUnsupported(1,"unexpected-deferred-avatar-pass");
-    }
-#endif
 }
 
 void LLDrawPoolAvatar::endDeferredPass(S32 pass)
@@ -314,13 +293,6 @@ void LLDrawPoolAvatar::endDeferredPass(S32 pass)
     {
         ++pass;
     }
-
-#if !LL_WINDOWS
-    if(pass==0 && getType()==POOL_AVATAR && !LLPipeline::sImpostorRender && !LLPipeline::sShadowRender && !LLPipeline::sReflectionRender)
-        FiredodoRenderBridge::getInstance().finishNativeImpostorMainCapture();
-    if(pass==2) firedodoEndAvatarCapture(getType()==POOL_AVATAR);
-    if(LLPipeline::sImpostorRender && getType()==POOL_AVATAR) firedodoImpostorViewerPhaseEnd();
-#endif
 
     switch (pass)
     {
@@ -410,7 +382,6 @@ void LLDrawPoolAvatar::beginPostDeferredPass(S32 pass)
         if(!firedodoImpostorContactDepthReady)
         {
             firedodoImpostorContactDepthFailed=true;
-            firedodoImpostorViewerUnsupported(1,"impostor-contact-depth-snapshot-unavailable");
             LL_WARNS("Firedodo") << "#Firedodo# ImpostorContactDepth BEGIN_FAIL "
                 << firedodoImpostorContactDepthScope.diagnostic() << LL_ENDL;
         }
@@ -420,30 +391,18 @@ void LLDrawPoolAvatar::beginPostDeferredPass(S32 pass)
     sVertexProgram->setMinimumAlpha(LLDrawPoolAvatar::sMinimumAlpha);
 
     sDiffuseChannel = sVertexProgram->enableTexture(LLViewerShaderMgr::DIFFUSE_MAP);
-#if !LL_WINDOWS
-    firedodoBeginAvatarAlphaCapture(getType()==POOL_AVATAR);
-    if(LLPipeline::sImpostorRender && getType()==POOL_AVATAR)
-    {
-        using Pass=firedodo_native::ImpostorGenerationCapturePass;
-        firedodoImpostorViewerPhaseBegin(LLPipeline::sImpostorRenderAlphaDepthPass?Pass::Post1:Pass::Post0,
-            firedodoImpostorAvatarTargetsReady,witnessedEmptyPost);
-    }
-#endif
 }
 
 void LLDrawPoolAvatar::endPostDeferredPass(S32 pass)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_AVATAR;
 #if !LL_WINDOWS
-    firedodoEndAvatarAlphaCapture(getType()==POOL_AVATAR);
-    if(LLPipeline::sImpostorRender && getType()==POOL_AVATAR) firedodoImpostorViewerPhaseEnd();
     if(firedodoImpostorContactDepthRequested && firedodoImpostorContactDepthScope.active())
     {
         gGL.flush(); FiredodoImpostorContactDepthApi contactApi;
         if(!firedodoImpostorContactDepthScope.end(contactApi))
         {
             firedodoImpostorContactDepthFailed=true;
-            firedodoImpostorViewerUnsupported(1,"impostor-contact-depth-restore-failed");
             LL_WARNS("Firedodo") << "#Firedodo# ImpostorContactDepth END_FAIL "
                 << firedodoImpostorContactDepthScope.diagnostic() << LL_ENDL;
         }
@@ -455,7 +414,6 @@ void LLDrawPoolAvatar::endPostDeferredPass(S32 pass)
         gGL.flush(); FiredodoImpostorAvatarTargetApi targetApi;
         if(!firedodoImpostorAvatarTargetScope.end(targetApi))
         {
-            firedodoImpostorViewerUnsupported(1,"post-target-routing-restore-failed");
             LL_WARNS("Firedodo") << "#Firedodo# ImpostorAvatarTargets END_FAIL "
                 << firedodoImpostorAvatarTargetScope.diagnostic() << LL_ENDL;
         }
@@ -481,12 +439,10 @@ void LLDrawPoolAvatar::renderPostDeferred(S32 pass)
     // Main-view rendering never enters this generation-only gate.
     if(firedodoImpostorAvatarTargetsRequested && !firedodoImpostorAvatarTargetsReady)
     {
-        firedodoImpostorViewerUnsupported(1,"post-target-routing-skipped-source");
         return;
     }
     if(firedodoImpostorContactDepthRequested && !firedodoImpostorContactDepthReady)
     {
-        firedodoImpostorViewerUnsupported(1,"impostor-contact-depth-skipped-source");
         return;
     }
 #endif
@@ -1077,9 +1033,7 @@ void LLDrawPoolAvatar::renderAvatars(LLVOAvatar* single_avatar, S32 pass)
         return;
     }
 
-    const bool nativeSelfImpostor=FiredodoRenderBridge::getInstance().
-        nativeImpostorSelfSceneOverride(avatarp->getID(),avatarp);
-    bool impostor = !LLPipeline::sImpostorRender && (avatarp->isImpostor() || nativeSelfImpostor) && !single_avatar;
+    bool impostor = !LLPipeline::sImpostorRender && avatarp->isImpostor() && !single_avatar;
 
 // <FS:Beq> rendertime Tracy annotations
 {
@@ -1090,14 +1044,6 @@ void LLDrawPoolAvatar::renderAvatars(LLVOAvatar* single_avatar, S32 pass)
           || (LLVOAvatar::AOA_NORMAL != avatarp->getOverallAppearance() && !avatarp->needsImpostorUpdate()) ) && pass != 0)
 //        || (LLVOAvatar::AV_DO_NOT_RENDER == avatarp->getVisualMuteSettings() && !avatarp->needsImpostorUpdate()) ) && pass != 0)
     { //don't draw anything but the impostor for impostored avatars
-        if(getType()==POOL_AVATAR && !single_avatar && avatarp->isImpostor())
-        {
-            auto& bridge=FiredodoRenderBridge::getInstance();
-            if(is_post_deferred_render && pass==2)
-                bridge.observeNativeImpostorWorldAvatarRoute(avatarp->getID(),avatarp,2,true);
-            else if(is_deferred_render && (pass==1 || pass==2))
-                bridge.observeNativeImpostorWorldAvatarRoute(avatarp->getID(),avatarp,pass==1?0u:1u,true);
-        }
         return;
     }
 }// <FS:Beq/> rendertime Tracy annotations
@@ -1160,9 +1106,7 @@ void LLDrawPoolAvatar::renderAvatars(LLVOAvatar* single_avatar, S32 pass)
         return;
     }
 
-    if (LLPipeline::RenderAvatarCloth ||
-        (LLPipeline::sImpostorRender && FiredodoRenderBridge::getInstance().
-            nativeImpostorSelfSceneSourceActive(avatarp->getID(),avatarp)))
+    if (LLPipeline::RenderAvatarCloth)
     {
         LL_PROFILE_ZONE_NAMED_CATEGORY_AVATAR("shader level > CLOTH"); // <FS:Beq/> Tracy markup
         const auto cloth=firedodoBuildAvatarClothInputs(avatarp->mWindVec,avatarp->mRipplePhase,

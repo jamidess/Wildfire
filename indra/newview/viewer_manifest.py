@@ -654,16 +654,21 @@ class Windows_x86_64_Manifest(ViewerManifest):
             self.path(src='%s/wildfire-bin.exe' % self.args['configuration'], dst=self.final_exe())
             self.path_optional(src='%s/firedodo_ngx_d3d12_shim.dll' % self.args['configuration'], dst='firedodo_ngx_d3d12_shim.dll')
 
+        repo_root = os.path.normpath(os.path.join(self.args['source'], os.pardir, os.pardir))
+        with self.prefix(src=repo_root):
+            self.path_optional(src='LICENSE', dst='LICENSE_LGPL_2.1.txt')
+
         dlss_root = os.path.normpath(os.path.join(
-            self.args['source'], os.pardir, os.pardir,
-            'third_party', 'NVIDIA-DLSS', 'v310.9.16'))
+            repo_root, 'third_party', 'NVIDIA-DLSS', 'v310.9.16'))
         with self.prefix(src=dlss_root):
             self.path_optional('nvngx_dlss.dll')
             self.path_optional('nvngx_dlssd.dll')
             self.path_optional('NVIDIA_DLSS_LICENSE.txt')
-        streamline_bin = os.path.normpath(os.path.join(
-            self.args['source'], os.pardir, os.pardir,
-            'third_party', 'NVIDIA-Streamline', 'v2.14.16', 'bin', 'x64'))
+        streamline_root = os.path.normpath(os.path.join(
+            repo_root, 'third_party', 'NVIDIA-Streamline', 'v2.14.16'))
+        with self.prefix(src=streamline_root):
+            self.path_optional(src='license.txt', dst='NVIDIA_STREAMLINE_LICENSE.txt')
+        streamline_bin = os.path.join(streamline_root, 'bin', 'x64')
         with self.prefix(src=streamline_bin):
             self.path_optional('sl.interposer.dll')
             self.path_optional('sl.common.dll')
@@ -671,6 +676,24 @@ class Windows_x86_64_Manifest(ViewerManifest):
             self.path_optional('sl.reflex.dll')
             self.path_optional('sl.pcl.dll')
             self.path_optional('nvngx_dlssg.dll')
+
+        agility_root = os.path.normpath(os.path.join(
+            repo_root, 'third_party', 'DirectX-Agility-SDK', '1.621.0'))
+        with self.prefix(src=os.path.join(agility_root, 'build', 'native', 'bin', 'x64'), dst='D3D12'):
+            self.path_optional('D3D12Core.dll')
+            self.path_optional('d3d12SDKLayers.dll')
+        with self.prefix(src=agility_root):
+            self.path_optional(src='LICENSE.txt', dst='MICROSOFT_DIRECTX_AGILITY_SDK_LICENSE.txt')
+
+        dxc_root = os.path.normpath(os.path.join(
+            repo_root, 'third_party', 'DirectX-Shader-Compiler', 'v1.10.2611'))
+        with self.prefix(src=os.path.join(dxc_root, 'bin', 'x64')):
+            self.path_optional('dxcompiler.dll')
+            self.path_optional('dxil.dll')
+        with self.prefix(src=dxc_root):
+            self.path_optional(src='LICENSE-MS.txt', dst='MICROSOFT_DXC_LICENSE.txt')
+            self.path_optional(src='LICENSE-LLVM.txt', dst='DXC_LICENSE_LLVM.txt')
+            self.path_optional(src='LICENCE-MIT.txt', dst='DXC_LICENSE_MIT.txt')
 
             # <FS:Ansariel> Undo Github-Build stuff - I don't think we need this
             # GITHUB_OUTPUT = os.getenv('GITHUB_OUTPUT')
@@ -1194,7 +1217,7 @@ class Windows_x86_64_Manifest(ViewerManifest):
         #                dirs_exist_ok=True)
         # </FS:Ansariel>
 
-        tempfile = "firestorm_setup_tmp.nsi"
+        tempfile = "wildfire_setup_tmp.nsi"
 
         self.fs_sign_win_binaries() # <FS:ND/> Sign files, step one. Sign compiled binaries
 
@@ -1213,21 +1236,28 @@ class Windows_x86_64_Manifest(ViewerManifest):
                 "%%ENGAGEREGISTRY%%":engage_registry,
                 "%%DELETE_FILES%%":self.nsi_file_commands(False)})
 
-        # <FS:Ansariel> Undo Github-Build stuff
-        # Check two paths, one for Program Files, and one for Program Files (x86).
-        # Yay 64bit windows.
-        nsis_path = "makensis.exe"
-        for program_files in '${programfiles}', '${programfiles(x86)}':
-            for nesis_path in 'NSIS', 'NSIS\\Unicode':
-                possible_path = os.path.expandvars(f"{program_files}\\{nesis_path}\\makensis.exe")
-                if os.path.exists(possible_path):
-                    nsis_path = possible_path
+        # Locate makensis.exe cleanly across PATH, Program Files, and Program Files (x86).
+        nsis_path = shutil.which("makensis.exe") or shutil.which("makensis")
+        if not nsis_path:
+            for env_key in ('ProgramFiles(x86)', 'ProgramFiles'):
+                pf_dir = os.environ.get(env_key)
+                if not pf_dir:
+                    continue
+                for sub in ('NSIS', os.path.join('NSIS', 'Unicode')):
+                    candidate = os.path.join(pf_dir, sub, 'makensis.exe')
+                    if os.path.exists(candidate):
+                        nsis_path = candidate
+                        break
+                if nsis_path:
                     break
+        if not nsis_path:
+            nsis_path = "makensis.exe"
 
-        self.run_command([possible_path, '/V2', self.dst_path_of(tempfile)])
+        self.run_command([nsis_path, '/V2', self.dst_path_of(tempfile)])
 
         self.fs_sign_win_installer(substitution_strings) # <FS:ND/> Sign files, step two. Sign installer.
-        self.fs_save_windows_symbols()
+        if os.environ.get('WILDFIRE_SKIP_SYMBOL_ARCHIVE', '0') != '1':
+            self.fs_save_windows_symbols()
 
         self.created_path(self.dst_path_of(installer_file))
         self.package_file = installer_file

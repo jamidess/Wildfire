@@ -112,19 +112,44 @@ namespace firedodo_weather
             std::array<float, 2> dirXY{0.7071f, 0.7071f};
         };
 
+        struct ThunderTap
+        {
+            float delaySec = 0.0f;
+            float attackSec = 0.02f;
+            float decayRate = 1.2f;
+            float gain = 0.5f;
+            float brightness = 0.5f; // 0 = deep sub rumble, 1 = sharp tearing mid-crack
+            float panOffset = 0.0f;  // stereo roll drift across the sky
+        };
+
         struct ActiveThunderVoice
         {
             float ageSec = 0.0f;
-            float durationSec = 5.5f;
+            float durationSec = 7.0f;
             float distanceM = 1000.0f;
             float panR = 0.5f;
             bool useUserClip = false;
             bool isClose = false;
+            std::size_t clipVariantIdx = 0u;
             std::size_t clipCursor = 0u;
+            float subPhase = 0.0f;
+            float subStartHz = 96.0f;
+            float subEndHz = 30.0f;
+            float crackBurstTimes[4]{0.0f, 0.025f, 0.065f, 0.115f};
+            float crackBurstAmps[4]{1.0f, 0.65f, 0.45f, 0.30f};
+            std::array<ThunderTap, 8> taps{};
             float lpStateL = 0.0f;
             float lpStateR = 0.0f;
             float lp2StateL = 0.0f;
             float lp2StateR = 0.0f;
+            float midBpL_ic1 = 0.0f;
+            float midBpL_ic2 = 0.0f;
+            float midBpR_ic1 = 0.0f;
+            float midBpR_ic2 = 0.0f;
+            float crackBpL_ic1 = 0.0f;
+            float crackBpL_ic2 = 0.0f;
+            float crackBpR_ic1 = 0.0f;
+            float crackBpR_ic2 = 0.0f;
         };
 
         struct PinkState
@@ -197,9 +222,12 @@ namespace firedodo_weather
         std::array<DropVoice, 16> mDrops{};
         std::size_t mNextDropSlot = 0u;
 
+        float mThunderDuckEnv = 0.0f;
         std::vector<PendingThunder> mPendingThunders;
         std::vector<ActiveThunderVoice> mActiveThunders;
         std::array<LoadedClip, static_cast<std::size_t>(LayerId::Count)> mUserClips{};
+        std::vector<LoadedClip> mUserThunderCloseVariants;
+        std::vector<LoadedClip> mUserThunderDistantVariants;
     };
 
 #ifndef FIREDODO_WEATHER_AUDIO_STANDALONE

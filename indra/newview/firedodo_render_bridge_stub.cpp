@@ -199,15 +199,6 @@ bool FiredodoRenderBridge::runAllPreflights() { return false; }
 
 bool FiredodoRenderBridge::initD3D12() { return false; }
 void FiredodoRenderBridge::shutdownD3D12() {}
-bool FiredodoRenderBridge::runNativeCloudDiagnostic(const firedodo_native::CloudFrameSnapshot&, bool, bool, bool, bool, bool, bool, bool, bool) { return false; }
-void FiredodoRenderBridge::pollNativeCloudDiagnostic() {}
-bool FiredodoRenderBridge::releaseNativeCloudDiagnostic(U32) { return true; }
-bool FiredodoRenderBridge::runNativeSkyHazeDiagnostic(const firedodo_native::SkyHazeFrameSnapshot&, bool) { return false; }
-bool FiredodoRenderBridge::releaseNativeSkyHazeDiagnostic(U32) { return true; }
-bool FiredodoRenderBridge::runNativeSkyStarDiagnostic(const firedodo_native::SkyStarFrameSnapshot&, bool, bool) { return false; }
-bool FiredodoRenderBridge::releaseNativeSkyStarDiagnostic(U32) { return true; }
-bool FiredodoRenderBridge::runNativeSkyBodyDiagnostic(const firedodo_native::SkyBodyFrameSnapshot&, bool) { return false; }
-bool FiredodoRenderBridge::releaseNativeSkyBodyDiagnostic(U32) { return true; }
 bool FiredodoRenderBridge::setupArchSpoof() { return false; }
 bool FiredodoRenderBridge::initD3D12SwapChain(void*, U32, U32) { return false; }
 bool FiredodoRenderBridge::releaseD3D12SwapChain() { return true; }
@@ -282,14 +273,3 @@ bool FiredodoRenderBridge::processMeshletCulling(U32 count, U32& visible) { visi
 bool FiredodoRenderBridge::dispatchMeshShaders(const Firedodo3DGuidancePack&) { return false; }
 
 bool FiredodoRenderBridge::initD3D12Backend() { return false; }
-bool FiredodoRenderBridge::captureNativeWaterColorReference(firedodo_native::WaterColorReference&)
-{ return false; }
-bool FiredodoRenderBridge::compareNativeWaterColor(const firedodo_native::WaterColorReference&,
-    const std::function<bool(const firedodo_native::WaterColorErrorPixel&,int,
-        firedodo_native::WaterProductionTermObservation&)>&,
-    const std::function<bool(const firedodo_native::WaterColorErrorPixel&,
-        firedodo_native::WaterLiteralDepthObservation&)>&,
-    const std::function<bool(const firedodo_native::WaterColorErrorPixel&,
-        const firedodo_native::WaterNormalControlSource&,const firedodo_native::WaterExplicitInputs&,
-        firedodo_native::WaterExplicitSamples&)>&)
-{ return false; }

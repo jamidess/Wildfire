@@ -1132,9 +1132,9 @@ namespace firedodo_d3d12_csm_indirect
             return SUCCEEDED(hrPso) && outPso != nullptr;
         };
 
-        if (!makePso("wavec_csm_ind_classify_cs_v2", "CS_CsmClassify", mClassifyPso) ||
+        if (!makePso("wavec_csm_ind_classify_cs_v3", "CS_CsmClassify", mClassifyPso) ||
             !makePso("wavec_csm_ind_prefix_scan_cs_v1", "CS_CsmBucketPrefixScan", mPrefixScanPso) ||
-            !makePso("wavec_csm_ind_emit_args_cs_v2", "CS_CsmEmitArgs", mEmitArgsPso))
+            !makePso("wavec_csm_ind_emit_args_cs_v3", "CS_CsmEmitArgs", mEmitArgsPso))
         {
             mPipelineInitFailed = true;
             return false;

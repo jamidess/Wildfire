@@ -1696,8 +1696,23 @@ void LLVOVolume::notifyMeshLoaded()
     sLastRiggingInfoLOD.erase(this);
     mLastRiggingInfoLOD = -1;
     mSculptChanged = true;
-    firedodo_d3d12_gpu_scene::markPersistentVolumeLodDirty(
-        firedodo_d3d12_gpu_scene::makeRegionScopedVolumeKey64(getRegion(), static_cast<std::uint32_t>(getLocalID())));
+    const std::uint64_t volKey64 =
+        firedodo_d3d12_gpu_scene::makeRegionScopedVolumeKey64(getRegion(), static_cast<std::uint32_t>(getLocalID()));
+    firedodo_d3d12_gpu_scene::markPersistentVolumeLodDirty(volKey64);
+    firedodo_d3d12_gpu_scene::unownPersistentVolumeLod(volKey64);
+    if (mDrawable.notNull())
+    {
+        if (LLSpatialGroup* sg = mDrawable->getSpatialGroup())
+        {
+            sg->mLastUpdateDistance = -1.0f;
+            firedodoInvalidateRetainedSpatialGroup(sg);
+        }
+        if (LLViewerCamera* cam = LLViewerCamera::getInstance();
+            cam != nullptr && LLViewerCamera::sCurCameraID == LLViewerCamera::CAMERA_WORLD)
+        {
+            mDrawable->updateDistance(*cam, true);
+        }
+    }
     gPipeline.markRebuild(mDrawable, LLDrawable::REBUILD_GEOMETRY);
 
     if (!mSkinInfo && !mSkinInfoUnavaliable)

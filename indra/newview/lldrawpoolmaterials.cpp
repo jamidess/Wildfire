@@ -37,8 +37,6 @@
 #include "firedodo_native_legacy_material_capture.h"
 #include "firedodo_gl_sky_texture_capture.h"
 #include "firedodo_native_terrain_lighting.h"
-#include "firedodo_render_bridge.h"
-#include "firedodo_impostor_viewer_capture.h"
 #include "firedodo_native_probe_pbr_capture.h"
 
 #include <algorithm>
@@ -385,7 +383,6 @@ struct LLDrawPoolMaterials::NativeCapture
     void finish(LLDrawPoolMaterials& pool)
     {
         using namespace firedodo_native;
-        auto& bridge=FiredodoRenderBridge::getInstance();
         if(sourceCapture && seenPasses!=0x00ffffffu)
             {stage="incomplete-source-pass-sequence";check=GrassCheck::InvalidData;}
         if(!eligibleDraws && check==GrassCheck::Ready)
@@ -416,11 +413,6 @@ struct LLDrawPoolMaterials::NativeCapture
             {
                 if(seenPasses!=0x00ffffffu)
                     { stage="incomplete-pass-sequence"; check=GrassCheck::InvalidData; }
-                else if(!sourceCapture)
-                {
-                    stage="lighting-parameters";
-                    if(!bridge.captureNativeLightingParameters(lighting)) check=GrassCheck::InvalidData;
-                }
                 if(check==GrassCheck::Ready)
                 {
                     stage="owned-snapshot";
@@ -454,13 +446,6 @@ struct LLDrawPoolMaterials::NativeCapture
                         stage="source-contribution";
                         submitted=probePbrViewerCapture().captureLegacy(std::move(snapshot),std::move(view),eligibleDraws,
                             staticDraws,riggedDraws,riggedUnloadedPaletteSkips,seenPasses);
-                    }
-                    else
-                    {
-#if LL_WINDOWS
-                        stage="native-render";
-                        submitted=bridge.runNativeLegacyMaterialDiagnostic(snapshot,view,&lighting);
-#endif
                     }
                 }
             }
@@ -521,11 +506,6 @@ struct LLDrawPoolMaterials::NativeCapture
             << " repairedTangentSigns=" << frameRecovery.tangents.repairedSigns
             << " parallelTangents=" << frameRecovery.parallelTangents
             << " coverage=PASS_MATERIALS_24_STATIC_RIGGED " << diagnostic << LL_ENDL;
-        if(!submitted && bridge.nativeTerrainSkyPresentationIncludesLegacyMaterial())
-        {
-            const auto reason=std::string("native-legacy-material-")+stage+"-failed";
-            bridge.cancelNativeTerrainSkyPresentation(reason.c_str());
-        }
     }
 };
 #else
@@ -608,14 +588,11 @@ void LLDrawPoolMaterials::renderDeferred(S32 pass)
     LL_PROFILE_ZONE_SCOPED_CATEGORY_MATERIAL;
 #if !LL_WINDOWS
     const S32 fullPass=pass;
-    const bool mainView=!LLPipeline::sReflectionRender && !LLPipeline::sShadowRender &&
-        !LLPipeline::sRenderingHUDs && !LLPipeline::sImpostorRender && !gCubeSnapshot;
     const bool sourceCapture=gCubeSnapshot && !LLPipeline::sReflectionRender && !LLPipeline::sShadowRender &&
         !LLPipeline::sRenderingHUDs && !LLPipeline::sImpostorRender &&
         firedodo_native::probePbrViewerCapture().active() && firedodo_native::probePbrViewerCapture().capturesLegacy();
-    const bool nativeCapture=sourceCapture || (mainView &&
-        FiredodoRenderBridge::getInstance().nativeTerrainSkyPresentationIncludesLegacyMaterial());
-    if((mainView || sourceCapture) && fullPass==0)
+    const bool nativeCapture=sourceCapture;
+    if(sourceCapture && fullPass==0)
     {
         mNativeCapture.reset();
         if(nativeCapture)
@@ -623,10 +600,8 @@ void LLDrawPoolMaterials::renderDeferred(S32 pass)
             try { mNativeCapture=std::make_unique<NativeCapture>(LLFrameTimer::getFrameCount(),sourceCapture); }
             catch(const std::exception&)
             {
-                if(sourceCapture)firedodo_native::probePbrViewerCapture().fail(
+                firedodo_native::probePbrViewerCapture().fail(
                     firedodo_native::PbrMeshMode::Opaque,"local-legacy-capture-allocation-failed");
-                else FiredodoRenderBridge::getInstance().cancelNativeTerrainSkyPresentation(
-                        "native-legacy-material-capture-allocation-failed");
             }
         }
     }
@@ -845,7 +820,6 @@ void LLDrawPoolMaterials::renderDeferred(S32 pass)
         params.mVertexBuffer->drawRange(LLRender::TRIANGLES, params.mStart, params.mEnd, params.mCount, params.mOffset);
 
 #if !LL_WINDOWS
-        firedodoCaptureImpostorLegacyAfterDraw(params,static_cast<unsigned>(fullPass));
         if(capture) capture->afterDraw(params,*mShader,fullPass);
 #endif
 
@@ -857,7 +831,7 @@ void LLDrawPoolMaterials::renderDeferred(S32 pass)
         }
     }
 #if !LL_WINDOWS
-    if((mainView || sourceCapture) && fullPass==23 && mNativeCapture)
+    if(sourceCapture && fullPass==23 && mNativeCapture)
     {
         if(capture) capture->finish(*this);
         mNativeCapture.reset();

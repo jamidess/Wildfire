@@ -11,7 +11,9 @@ param (
     [string]$Action = 'fastbuild',
     [string]$Config = 'Release',
     [ValidateRange(1,32)]
-    [int]$CompileJobs = 4
+    [int]$CompileJobs = 4,
+    [ValidatePattern('^[A-Za-z0-9_-]+$')]
+    [string]$Channel = 'Beta'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -111,9 +113,9 @@ function Invoke-FiredodoMSBuild {
 
 switch ($Action) {
     'configure' {
-        Write-Host "Configuring Firedodo (CMake & Autobuild)..." -ForegroundColor Cyan
-        cmd.exe /c "set ""PATH=C:\Program Files\Git\usr\bin;C:\Program Files\CMake\bin;%PATH%"" && set ""AUTOBUILD_VSVER=170"" && autobuild configure -A 64 -c ReleaseFS_open -- -DLL_TESTS:BOOL=FALSE --chan Test"
-        if ($LASTEXITCODE -ne 0) { throw "Firedodo configure failed with exit code $LASTEXITCODE" }
+        Write-Host "Configuring Wildfire (CMake & Autobuild, channel: Wildfire $Channel)..." -ForegroundColor Cyan
+        cmd.exe /c "set ""PATH=C:\Program Files\Git\usr\bin;C:\Program Files\CMake\bin;%PATH%"" && set ""AUTOBUILD_VSVER=170"" && autobuild configure -A 64 -c ReleaseFS_open -- -DLL_TESTS:BOOL=FALSE --chan $Channel"
+        if ($LASTEXITCODE -ne 0) { throw "Wildfire configure failed with exit code $LASTEXITCODE" }
     }
     'open' {
         if (-not (Test-Path $solutionFile)) {

@@ -2283,10 +2283,15 @@ namespace firedodo_d3d12_scene
             !vovol->isAnimatedObject() &&
             !vovol->isFlexible() &&
             objDistSq <= (256.0f * 256.0f);
+        const S32 curActualVolLod = (vovol != nullptr && vovol->getVolume() != nullptr)
+            ? std::clamp(LLVolumeLODGroup::getVolumeDetailFromScale(vovol->getVolume()->getDetail()), 0, 3)
+            : 0;
         const bool isMeshLodLoaded =
             vovol != nullptr &&
             vovol->getVolume() != nullptr &&
-            (!vovol->isMesh() || vovol->getVolume()->isMeshAssetLoaded());
+            (!vovol->isMesh() ||
+             (vovol->getVolume()->isMeshAssetLoaded() &&
+              curActualVolLod == std::clamp(vovol->getLOD(), 0, 3)));
         if (sBakeRedirect.active && vovol != nullptr && vovol->isMesh() && !isMeshLodLoaded)
         {
             sBakeRedirect.hasIncompleteBake = true;
@@ -2513,7 +2518,7 @@ namespace firedodo_d3d12_scene
             if (!face->hasGeometry() && !isLegacyTreeOrGrass)
             {
                 if (objMultiLodComplete &&
-                    vovol->getLOD() < 3 &&
+                    (vovol->getLOD() < 3 || curActualVolLod < 3) &&
                     (!vovol->isMesh() || faceTeIdxForLod >= 64u))
                 {
                     markObjMultiLodIncomplete();
@@ -3198,10 +3203,13 @@ namespace firedodo_d3d12_scene
                         lodVertColorOk = true;
                     }
                 }
+                const S32 actualVolLod = (curVol != nullptr)
+                    ? std::clamp(LLVolumeLODGroup::getVolumeDetailFromScale(curVol->getDetail()), 0, 3)
+                    : 0;
                 if (dOut.pipelineKind > 1u ||
                     dOut.opaqueDoubleSidedOrMirrored ||
                     dOut.isDynamicShadowCaster ||
-                    (vovol->isMesh() && vovol->getLOD() < 3))
+                    (vovol->isMesh() && (vovol->getLOD() < 3 || actualVolLod < 3)))
                 {
                     markObjMultiLodIncomplete();
                 }
@@ -3212,7 +3220,7 @@ namespace firedodo_d3d12_scene
                     dOut.pipelineKind <= 1u &&
                     curVol != nullptr &&
                     volMgr != nullptr &&
-                    (!vovol->isSculpted() || (vovol->isMesh() && curVol->isMeshAssetLoaded())) &&
+                    (!vovol->isSculpted() || (vovol->isMesh() && curVol->isMeshAssetLoaded() && actualVolLod == 3)) &&
                     itBaseSlice != staticVboSliceCache.end() &&
                     itBaseSlice->second.subBatches.empty() &&
                     itBaseSlice->second.cachedUvXformHash == 0u &&
@@ -3267,7 +3275,8 @@ namespace firedodo_d3d12_scene
                     const bool borrowedSliceOk =
                         (itVolLod != sCachedVolFaceMultiLodMap.end()) &&
                         (itVolLod->second.borrowedSliceLod < 0 ||
-                         (itVolLod->second.borrowedSliceKey == lastAppendedStaticSliceKey &&
+                         (itVolLod->second.borrowedSliceLod == actualVolLod &&
+                          itVolLod->second.borrowedSliceKey == lastAppendedStaticSliceKey &&
                           itVolLod->second.borrowedDxrRangeRev == itBaseSlice->second.dxrRangeRevision &&
                           itVolLod->second.borrowedBaseVertex == dOut.baseVertex &&
                           itVolLod->second.borrowedFirstIndex == dOut.firstIndex &&
@@ -3298,7 +3307,9 @@ namespace firedodo_d3d12_scene
                     }
                     else
                     {
-                        const S32 curBuiltLod = std::clamp(vovol->getLOD(), 0, 3);
+                        // Always use the ACTUAL built volume detail (never vovol->getLOD(), which can be 3
+                        // while LLVOVolume::setVolume temporarily substitutes a lower available_lod 0/1 mesh!).
+                        const S32 curBuiltLod = actualVolLod;
                         const float curLodDiag = 2.0f * std::sqrt(
                             dOut.worldHalfExtents[0] * dOut.worldHalfExtents[0] +
                             dOut.worldHalfExtents[1] * dOut.worldHalfExtents[1] +
@@ -3602,7 +3613,7 @@ namespace firedodo_d3d12_scene
 
                     const bool hasRequiredLod3 =
                         ((lodEntry.availLodMask & firedodo_d3d12_gpu_scene::kRequiredOwnedLodMask) != 0u) &&
-                        (!vovol->isMesh() || curVol->isMeshAssetLoaded());
+                        (!vovol->isMesh() || (curVol->isMeshAssetLoaded() && actualVolLod == 3));
                     if (!hasRequiredLod3)
                     {
                         markObjMultiLodIncomplete();
