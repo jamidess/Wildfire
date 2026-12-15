@@ -51,8 +51,10 @@ __declspec(dllexport) extern const char* D3D12SDKPath = ".\\D3D12\\";
 #include <fcntl.h>      //_O_APPEND
 #include <io.h>         //_open_osfhandle()
 #include <WERAPI.H>     // for WerAddExcludedApplication()
+#include <dbghelp.h>    // for MiniDumpWriteDump()
 #include <process.h>    // _spawnl()
 #include <tchar.h>      // For TCHAR support
+#include <atomic>
 
 #include "llviewercontrol.h"
 #include "lldxhardware.h"
@@ -306,6 +308,213 @@ namespace
 namespace
 {
     void (*gOldTerminateHandler)() = NULL;
+
+    // Wildfire local crash minidump state (pre-allocated to avoid heap allocation during crash handling).
+    wchar_t sWildfireCrashDumpDir[MAX_PATH] = L"";
+    std::atomic<LONG> sWildfireInCrashHandler{0};
+
+    void setWildfireCrashDumpDir(const wchar_t* dir)
+    {
+        if (!dir || dir[0] == L'\0')
+        {
+            return;
+        }
+        wcsncpy_s(sWildfireCrashDumpDir, _countof(sWildfireCrashDumpDir), dir, _TRUNCATE);
+        size_t len = wcslen(sWildfireCrashDumpDir);
+        while (len > 3 && (sWildfireCrashDumpDir[len - 1] == L'\\' || sWildfireCrashDumpDir[len - 1] == L'/'))
+        {
+            sWildfireCrashDumpDir[--len] = L'\0';
+        }
+    }
+
+    bool wildfireCrashDialogsSuppressed()
+    {
+        if (IsDebuggerPresent())
+        {
+            return true;
+        }
+        wchar_t envBuf[16] = {};
+        auto isTruthyEnv = [&envBuf](const wchar_t* name) -> bool {
+            DWORD n = GetEnvironmentVariableW(name, envBuf, static_cast<DWORD>(_countof(envBuf)));
+            return n > 0 && envBuf[0] != L'0' && envBuf[0] != L'\0';
+        };
+        return isTruthyEnv(L"FIREDODO_HEADLESS_TEST") || isTruthyEnv(L"FIREDODO_DISABLE_ERROR_DIALOGS");
+    }
+
+    struct WildfireDumpWriteArgs
+    {
+        HANDLE fileHandle;
+        DWORD threadId;
+        EXCEPTION_POINTERS* exceptionInfo;
+        BOOL wroteOk;
+    };
+
+    DWORD WINAPI wildfireWriteMinidumpThreadProc(LPVOID param)
+    {
+        auto* args = static_cast<WildfireDumpWriteArgs*>(param);
+        MINIDUMP_EXCEPTION_INFORMATION exInfo{};
+        exInfo.ThreadId = args->threadId;
+        exInfo.ExceptionPointers = args->exceptionInfo;
+        exInfo.ClientPointers = FALSE;
+        const MINIDUMP_TYPE dumpType = static_cast<MINIDUMP_TYPE>(
+            MiniDumpNormal |
+            MiniDumpWithThreadInfo |
+            MiniDumpWithIndirectlyReferencedMemory |
+            MiniDumpWithUnloadedModules);
+        args->wroteOk = MiniDumpWriteDump(
+            GetCurrentProcess(),
+            GetCurrentProcessId(),
+            args->fileHandle,
+            dumpType,
+            args->exceptionInfo ? &exInfo : nullptr,
+            nullptr,
+            nullptr);
+        return 0;
+    }
+
+    LONG WINAPI wildfireUnhandledExceptionFilter(EXCEPTION_POINTERS* pExceptionInfo)
+    {
+        if (IsDebuggerPresent())
+        {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        if (sWildfireInCrashHandler.exchange(1) != 0)
+        {
+            return EXCEPTION_EXECUTE_HANDLER;
+        }
+
+        wchar_t dumpDir[MAX_PATH] = {};
+        if (sWildfireCrashDumpDir[0] != L'\0')
+        {
+            wcsncpy_s(dumpDir, _countof(dumpDir), sWildfireCrashDumpDir, _TRUNCATE);
+        }
+        else
+        {
+            DWORD n = GetTempPathW(static_cast<DWORD>(_countof(dumpDir)), dumpDir);
+            while (n > 3 && (dumpDir[n - 1] == L'\\' || dumpDir[n - 1] == L'/'))
+            {
+                dumpDir[--n] = L'\0';
+            }
+        }
+
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        wchar_t dumpPath[MAX_PATH] = {};
+        swprintf_s(
+            dumpPath,
+            _countof(dumpPath),
+            L"%s\\Wildfire_crash_%04u%02u%02u_%02u%02u%02u_%lu.dmp",
+            dumpDir,
+            st.wYear,
+            st.wMonth,
+            st.wDay,
+            st.wHour,
+            st.wMinute,
+            st.wSecond,
+            static_cast<unsigned long>(GetCurrentProcessId()));
+
+        BOOL wroteOk = FALSE;
+        HANDLE hFile = CreateFileW(
+            dumpPath,
+            GENERIC_WRITE,
+            FILE_SHARE_READ,
+            nullptr,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (hFile != INVALID_HANDLE_VALUE)
+        {
+            WildfireDumpWriteArgs args{};
+            args.fileHandle = hFile;
+            args.threadId = GetCurrentThreadId();
+            args.exceptionInfo = pExceptionInfo;
+            args.wroteOk = FALSE;
+
+            const bool isStackOverflow =
+                pExceptionInfo &&
+                pExceptionInfo->ExceptionRecord &&
+                pExceptionInfo->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW;
+
+            if (isStackOverflow)
+            {
+                HANDLE hThread = CreateThread(nullptr, 0, &wildfireWriteMinidumpThreadProc, &args, 0, nullptr);
+                if (hThread)
+                {
+                    WaitForSingleObject(hThread, 15000);
+                    CloseHandle(hThread);
+                }
+            }
+            else
+            {
+                wildfireWriteMinidumpThreadProc(&args);
+            }
+            wroteOk = args.wroteOk;
+            CloseHandle(hFile);
+            if (!wroteOk)
+            {
+                DeleteFileW(dumpPath);
+            }
+        }
+
+        if (!wildfireCrashDialogsSuppressed())
+        {
+            wchar_t msg[1024] = {};
+            if (wroteOk)
+            {
+                swprintf_s(
+                    msg,
+                    _countof(msg),
+                    L"Wildfire encountered an unexpected error and had to close.\n\n"
+                    L"A local crash dump was saved to:\n%s\n\n"
+                    L"No crash data is sent automatically. If you report this issue at\n"
+                    L"https://github.com/jamidess/Wildfire/issues,\n"
+                    L"please attach this .dmp file and Wildfire.log from the same folder.",
+                    dumpPath);
+            }
+            else
+            {
+                swprintf_s(
+                    msg,
+                    _countof(msg),
+                    L"Wildfire encountered an unexpected error and had to close.\n\n"
+                    L"Please report this issue at https://github.com/jamidess/Wildfire/issues\n"
+                    L"and attach Wildfire.log from your logs folder.");
+            }
+            MessageBoxW(nullptr, msg, L"Wildfire - Unexpected Crash", MB_OK | MB_ICONERROR | MB_TOPMOST);
+        }
+
+        return EXCEPTION_EXECUTE_HANDLER;
+    }
+
+    void initWildfireCrashDumpHandler()
+    {
+        wchar_t tempDir[MAX_PATH] = {};
+        if (GetTempPathW(static_cast<DWORD>(_countof(tempDir)), tempDir) > 0)
+        {
+            setWildfireCrashDumpDir(tempDir);
+        }
+#if !defined(LL_BUGSPLAT)
+        SetUnhandledExceptionFilter(&wildfireUnhandledExceptionFilter);
+#endif
+    }
+
+    void updateWildfireCrashDumpDirFromLogs()
+    {
+        if (!gDirUtilp)
+        {
+            return;
+        }
+        const std::string logDir = gDirUtilp->getExpandedFilename(LL_PATH_LOGS, "");
+        if (!logDir.empty())
+        {
+            const std::wstring wideLogDir = ll_convert<std::wstring>(logDir);
+            setWildfireCrashDumpDir(wideLogDir.c_str());
+#if !defined(LL_BUGSPLAT)
+            SetUnhandledExceptionFilter(&wildfireUnhandledExceptionFilter);
+#endif
+            LL_INFOS("AppInit") << "Wildfire local crash minidump directory: " << logDir << LL_ENDL;
+        }
+    }
 }
 
 static void exceptionTerminateHandler()
@@ -589,6 +798,7 @@ int APIENTRY WINMAIN(HINSTANCE hInstance,
     LLAppViewerWin32* viewer_app_ptr = new LLAppViewerWin32(ll_convert_wide_to_string(pCmdLine).c_str());
 
     gOldTerminateHandler = std::set_terminate(exceptionTerminateHandler);
+    initWildfireCrashDumpHandler();
 
     // Set a debug info flag to indicate if multiple instances are running.
     bool found_other_instance = !create_app_mutex();
@@ -1083,10 +1293,13 @@ bool LLAppViewerWin32::init()
     if( !success )
         success = LLAppViewer::init();
 
-    // <FS:TJ> Detect and notify if the viewer is trying to run as admin on Windows
     if (success)
+    {
+        updateWildfireCrashDumpDirFromLogs();
+        // <FS:TJ> Detect and notify if the viewer is trying to run as admin on Windows
         detectRunningAsAdmin();
-    // </FS:TJ>
+        // </FS:TJ>
+    }
 
     return success;
 }

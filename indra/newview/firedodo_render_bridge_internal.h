@@ -136,18 +136,9 @@ extern LLGLSLShader gFiredodoNormalAlphaProgram;
 #include "firedodo_gl_sky_texture_capture.h"
 #include "firedodo_native_lighting_projection.h"
 
+// Proprietary NVIDIA NGX SDK headers are not used; DLSS SR/RR/FG run via MIT Streamline BYO-DLL.
 #ifndef FIREDODO_HAS_NVIDIA_NGX_SDK
-#  if defined(__has_include) && __has_include(<nvsdk_ngx.h>) && __has_include(<nvsdk_ngx_defs.h>) && __has_include(<nvsdk_ngx_params.h>)
-#    define FIREDODO_HAS_NVIDIA_NGX_SDK 1
-#  else
-#    define FIREDODO_HAS_NVIDIA_NGX_SDK 0
-#  endif
-#endif
-
-#if FIREDODO_HAS_NVIDIA_NGX_SDK
-#  include <nvsdk_ngx.h>
-#  include <nvsdk_ngx_defs.h>
-#  include <nvsdk_ngx_params.h>
+#  define FIREDODO_HAS_NVIDIA_NGX_SDK 0
 #endif
 #include "firedodo_ngx_d3d12_exceptions.h"
 

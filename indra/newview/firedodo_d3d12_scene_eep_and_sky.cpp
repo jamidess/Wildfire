@@ -409,9 +409,24 @@ bool snapshotNativeDisplayAndExposurePolicy(
         // 1/2..1/32) so SL glowing prims produce a wide multi-mip halo matching stock Second Life.
         candidate.bloomIterations = static_cast<U32>(std::clamp<S32>(rawGlowIter + 3, 3, 5));
 
-        // Wave C (5.1B): RenderFSAAType (0=Off, 1=FXAA, 2=SMAA; >=3 DLSS handled separately)
+        // Wave C (5.1B): RenderFSAAType (0=Off, 1=FXAA, 2=SMAA; 3=DLSS).
+        // When DLSS is selected (3) but unavailable (AMD/Intel/GTX or optional BYO-DLLs not installed),
+        // automatically fall back to SMAA (2) so users still get anti-aliasing out of the box.
         const U32 rawFsaaType = static_cast<U32>(renderFsaaTypeCtrl);
-        candidate.fsaaMode = (rawFsaaType == 1u || rawFsaaType == 2u) ? rawFsaaType : 0u;
+        if (rawFsaaType == 1u || rawFsaaType == 2u)
+        {
+            candidate.fsaaMode = rawFsaaType;
+        }
+        else if (rawFsaaType == 3u)
+        {
+            const auto* bridge = FiredodoRenderBridge::getExistingInstance();
+            const bool dlssAvailable = bridge && bridge->isDLSSSupported();
+            candidate.fsaaMode = dlssAvailable ? 0u : 2u;
+        }
+        else
+        {
+            candidate.fsaaMode = 0u;
+        }
         static LLCachedControl<F32> renderCasSharpnessCtrl(gSavedSettings, "RenderCASSharpness", 0.0f);
         const float rawCasSharpness = renderCasSharpnessCtrl();
         candidate.casSharpness = std::isfinite(rawCasSharpness)

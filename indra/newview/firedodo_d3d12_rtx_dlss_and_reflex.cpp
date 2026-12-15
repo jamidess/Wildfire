@@ -686,6 +686,7 @@ struct NativeDlssInternalRequest
 };
 
 thread_local NativeDlssInternalRequest* tNativeDlssReq = nullptr;
+thread_local firedodo_streamline::DlssCameraConstants tPendingDlssCameraConstants{};
 int sLastCreatedDlssFeatureFlags = 0;
 U32 sLastCreatedDlssRenderPreset = UINT32_MAX;
 F32 sCachedDlssOptimalSharpness = 0.0f;
@@ -793,6 +794,7 @@ bool getDLSSOptimalRenderSize(
     std::uint32_t& outRenderH,
     F32& outOptSharpness) noexcept
 {
+    (void)params;
     outOptSharpness = 0.0f;
     if (outputWidth < 64u || outputHeight < 64u || mode == EFiredodoDLSSMode::Disabled)
     {
@@ -803,75 +805,32 @@ bool getDLSSOptimalRenderSize(
 
     if (mode == EFiredodoDLSSMode::DLAA)
     {
-#if FIREDODO_HAS_NVIDIA_NGX_SDK
-        if (params)
+        std::uint32_t slW = outputWidth;
+        std::uint32_t slH = outputHeight;
+        float slSharp = 0.0f;
+        if (firedodo_streamline::queryDlssOptimalSettings(
+                static_cast<int>(mode), outputWidth, outputHeight, slW, slH, slSharp) &&
+            std::isfinite(slSharp))
         {
-            U32 optW = 0u;
-            U32 optH = 0u;
-            U32 maxW = 0u;
-            U32 maxH = 0u;
-            U32 minW = 0u;
-            U32 minH = 0u;
-            F32 ngxSharpness = 0.0f;
-            const NVSDK_NGX_Result res = safe_ngx_dlss_get_optimal_settings(
-                reinterpret_cast<NVSDK_NGX_Parameter*>(params),
-                outputWidth,
-                outputHeight,
-                NVSDK_NGX_PerfQuality_Value_DLAA,
-                &optW,
-                &optH,
-                &maxW,
-                &maxH,
-                &minW,
-                &minH,
-                &ngxSharpness);
-            if (NVSDK_NGX_SUCCEED(res) && std::isfinite(ngxSharpness))
-            {
-                outOptSharpness = ngxSharpness;
-            }
+            outOptSharpness = slSharp;
         }
-#else
-        (void)params;
-#endif
         outRenderW = outputWidth;
         outRenderH = outputHeight;
         return true;
     }
 
-#if FIREDODO_HAS_NVIDIA_NGX_SDK
-    if (params)
+    std::uint32_t slW = outputWidth;
+    std::uint32_t slH = outputHeight;
+    float slSharp = 0.0f;
+    if (firedodo_streamline::queryDlssOptimalSettings(
+            static_cast<int>(mode), outputWidth, outputHeight, slW, slH, slSharp) &&
+        slW >= 64u && slH >= 64u && slW <= outputWidth && slH <= outputHeight)
     {
-        U32 optW = 0u;
-        U32 optH = 0u;
-        U32 maxW = 0u;
-        U32 maxH = 0u;
-        U32 minW = 0u;
-        U32 minH = 0u;
-        F32 ngxSharpness = 0.0f;
-        const NVSDK_NGX_Result res = safe_ngx_dlss_get_optimal_settings(
-            reinterpret_cast<NVSDK_NGX_Parameter*>(params),
-            outputWidth,
-            outputHeight,
-            getNGXDLSSPerfQuality(mode),
-            &optW,
-            &optH,
-            &maxW,
-            &maxH,
-            &minW,
-            &minH,
-            &ngxSharpness);
-        if (NVSDK_NGX_SUCCEED(res) && optW >= 64u && optH >= 64u &&
-            optW <= outputWidth && optH <= outputHeight)
-        {
-            optW = std::min(outputWidth, std::max(64u, optW & ~1u));
-            optH = std::min(outputHeight, std::max(64u, optH & ~1u));
-            outRenderW = optW;
-            outRenderH = optH;
-            outOptSharpness = std::isfinite(ngxSharpness) ? ngxSharpness : 0.0f;
-            return true;
-        }
+        outRenderW = slW;
+        outRenderH = slH;
+        outOptSharpness = std::isfinite(slSharp) ? slSharp : 0.0f;
+        return true;
     }
-#endif
 
     std::uint32_t fallbackW = outputWidth;
     std::uint32_t fallbackH = outputHeight;
@@ -886,6 +845,11 @@ bool getDLSSOptimalRenderSize(
     return true;
 }
 } // namespace
+
+void firedodoSetNextDlssCameraConstants(const firedodo_streamline::DlssCameraConstants& camera) noexcept
+{
+    tPendingDlssCameraConstants = camera;
+}
 
 bool firedodoValidateStreamlineTaggingForTest(
     const FiredodoFrameGenInputsV2& inputs,
@@ -1257,11 +1221,6 @@ bool firedodoRecordNativeD3D12DlssEvaluateHdr(
 bool FiredodoRenderBridge::evaluateDLSS(const Firedodo3DGuidancePack& pack)
 {
     (void)pack;
-#if !FIREDODO_HAS_NVIDIA_NGX_SDK
-    mPublicDLSSActive = false;
-    sFas19Telemetry.dlssSrActiveWithoutDxrLastFrame.store(0u, std::memory_order_relaxed);
-    return false;
-#else
     NativeDlssInternalRequest* const req = tNativeDlssReq;
     if (!req)
     {
@@ -1311,7 +1270,7 @@ bool FiredodoRenderBridge::evaluateDLSS(const Firedodo3DGuidancePack& pack)
         }
         else if (gSavedSettings.controlExists("RenderFSAAType"))
         {
-            static LLCachedControl<U32> sFsaaType(gSavedSettings, "RenderFSAAType", 3u);
+            static LLCachedControl<U32> sFsaaType(gSavedSettings, "RenderFSAAType", 2u);
             fsaaAllowsDlss = (sFsaaType() == 3u);
         }
         const bool dlssWorldStarted = (tActiveBridgeRenderPacket != nullptr)
@@ -1325,79 +1284,31 @@ bool FiredodoRenderBridge::evaluateDLSS(const Firedodo3DGuidancePack& pack)
                tActiveBridgeRenderPacket->camera.impostorRender)
             : (gCubeSnapshot || gSnapshot ||
                LLPipeline::sReflectionRender || LLPipeline::sShadowRender || LLPipeline::sImpostorRender);
-        // Experimental RR runs after world post-processing, on reflection scratch.
-        // Keep SR available for the main HDR image.
+
         const bool dlssDisabledByConfig =
             !fsaaAllowsDlss || mDLSSMode == EFiredodoDLSSMode::Disabled;
-        if (dlssDisabledByConfig &&
-            !dlssSnapshotBlocked &&
-            mDLSSFeature != nullptr &&
-            mInitialized && mNGXInitialized && mD3D12SwapChainActive &&
-            mDLSSSessionFault == DLSSSessionFault::None && !mNGXCleanupFailed &&
-            mSharedInteropLifetime.allowsCommands() &&
-            nvsdk_ngx_d3d12_releasefeature)
+        if (dlssDisabledByConfig && !dlssSnapshotBlocked && mPublicDLSSActive)
         {
-            const U32 oldW = mDLSSWidth;
-            const U32 oldH = mDLSSHeight;
-            const U32 oldOutW = mDLSSOutputWidth;
-            const U32 oldOutH = mDLSSOutputHeight;
-            const std::uint64_t estOldDlssBytes =
-                static_cast<std::uint64_t>(std::max<U32>(1u, oldOutW)) *
-                static_cast<std::uint64_t>(std::max<U32>(1u, oldOutH)) * 16ULL;
-            if (retireNgxFeatureFenceDeferredOrDrain(
-                    mDLSSFeature,
-                    nvsdk_ngx_d3d12_releasefeature,
-                    estOldDlssBytes,
-                    mD3D12Device, mD3D12Queue,
-                    mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
-                    mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
-                    mD3D12PresentCount,
-                    "native-dlss-sr-disabled",
-                    &mNGXCleanupFailed))
-            {
-                sNativeCutoverDlssOwner.lastEvaluatedFeature = nullptr;
-                sNativeCutoverDlssOwner.optimalValid = false;
-                sNativeCutoverDlssOwner.resetPending = true;
-                mDLSSWidth = 0u;
-                mDLSSHeight = 0u;
-                mDLSSOutputWidth = 0u;
-                mDLSSOutputHeight = 0u;
-                mDLSSFeatureMode = EFiredodoDLSSMode::Disabled;
-                sLastCreatedDlssFeatureFlags = 0;
-                sLastCreatedDlssRenderPreset = 0u;
-                (void)refreshNgxDlssVramStatsAtomic(
-                    reinterpret_cast<NVSDK_NGX_Parameter*>(mNGXParameters),
-                    mDLSSRRFeature != nullptr);
-                LL_INFOS("Firedodo") << "Native D3D12 DLSS SR feature retired on disable ("
-                                     << oldW << "x" << oldH << " -> " << oldOutW << "x" << oldOutH
-                                     << ", estMB=" << (static_cast<double>(estOldDlssBytes) / (1024.0 * 1024.0))
-                                     << ")" << LL_ENDL;
-            }
+            firedodo_streamline::disableDlssSr(false);
+            sNativeCutoverDlssOwner.optimalValid = false;
+            sNativeCutoverDlssOwner.resetPending = true;
+            mDLSSWidth = 0u;
+            mDLSSHeight = 0u;
+            mDLSSOutputWidth = 0u;
+            mDLSSOutputHeight = 0u;
+            mDLSSFeatureMode = EFiredodoDLSSMode::Disabled;
         }
+
         if (req->outputWidth < 64u ||
             req->outputHeight < 64u ||
             !dlssWorldStarted ||
             !mD3D12SwapChainActive ||
             dlssSnapshotBlocked ||
             dlssDisabledByConfig ||
-            !mInitialized || !mIsNvidia || !mDLSSSupported ||
-            mDLSSSessionFault != DLSSSessionFault::None || mNGXCleanupFailed ||
+            !mInitialized || !mIsNvidia ||
+            !firedodo_streamline::isDlssSrSupported() ||
+            mDLSSSessionFault != DLSSSessionFault::None ||
             !mSharedInteropLifetime.allowsCommands())
-        {
-            return disableDlssForFrame();
-        }
-
-        if (!mNGXInitialized)
-        {
-            initNGX();
-        }
-
-        ID3D12Device* dev12 = reinterpret_cast<ID3D12Device*>(mD3D12Device);
-        ID3D12CommandQueue* queue = reinterpret_cast<ID3D12CommandQueue*>(mD3D12Queue);
-        ID3D12GraphicsCommandList* list = reinterpret_cast<ID3D12GraphicsCommandList*>(mD3D12CommandList);
-        NVSDK_NGX_Parameter* params = reinterpret_cast<NVSDK_NGX_Parameter*>(mNGXParameters);
-        if (!mNGXInitialized || !dev12 || !queue || !list || !params ||
-            !nvsdk_ngx_d3d12_createfeature || !nvsdk_ngx_d3d12_evaluatefeature)
         {
             return disableDlssForFrame();
         }
@@ -1420,7 +1331,7 @@ bool FiredodoRenderBridge::evaluateDLSS(const Firedodo3DGuidancePack& pack)
         else
         {
             if (!getDLSSOptimalRenderSize(
-                    params, mDLSSMode, req->outputWidth, req->outputHeight, renderW, renderH, optSharpness))
+                    nullptr, mDLSSMode, req->outputWidth, req->outputHeight, renderW, renderH, optSharpness))
             {
                 return disableDlssForFrame();
             }
@@ -1434,6 +1345,23 @@ bool FiredodoRenderBridge::evaluateDLSS(const Firedodo3DGuidancePack& pack)
             sNativeCutoverDlssOwner.resetPending = true;
         }
 
+        const U32 dlssRenderPreset = queryConfiguredDlssRenderPreset();
+        if (mDLSSWidth != renderW ||
+            mDLSSHeight != renderH ||
+            mDLSSOutputWidth != req->outputWidth ||
+            mDLSSOutputHeight != req->outputHeight ||
+            mDLSSFeatureMode != mDLSSMode ||
+            sLastCreatedDlssRenderPreset != dlssRenderPreset)
+        {
+            mDLSSWidth = renderW;
+            mDLSSHeight = renderH;
+            mDLSSOutputWidth = req->outputWidth;
+            mDLSSOutputHeight = req->outputHeight;
+            mDLSSFeatureMode = mDLSSMode;
+            sLastCreatedDlssRenderPreset = dlssRenderPreset;
+            sNativeCutoverDlssOwner.resetPending = true;
+        }
+
         mDLSSOptimalSettingsAttempted = true;
         mDLSSOptimalSettingsValid = true;
         mDLSSOptimalMode = mDLSSMode;
@@ -1441,118 +1369,6 @@ bool FiredodoRenderBridge::evaluateDLSS(const Firedodo3DGuidancePack& pack)
         mDLSSOptimalOutputHeight = req->outputHeight;
         mDLSSOptimalRenderWidth = renderW;
         mDLSSOptimalRenderHeight = renderH;
-
-        const int createFlags = queryNativeDlssCreateFlags(req->hasEngineExposureTexture);
-        const U32 dlssRenderPreset = queryConfiguredDlssRenderPreset();
-        const NVSDK_NGX_PerfQuality_Value perfQuality = getNGXDLSSPerfQuality(mDLSSMode);
-        if (!mDLSSFeature ||
-            mDLSSWidth != renderW ||
-            mDLSSHeight != renderH ||
-            mDLSSOutputWidth != req->outputWidth ||
-            mDLSSOutputHeight != req->outputHeight ||
-            mDLSSFeatureMode != mDLSSMode ||
-            sLastCreatedDlssFeatureFlags != createFlags ||
-            sLastCreatedDlssRenderPreset != dlssRenderPreset)
-        {
-            if (mDLSSFeature && nvsdk_ngx_d3d12_releasefeature)
-            {
-                const std::uint64_t estOldDlssBytes =
-                    static_cast<std::uint64_t>(mDLSSOutputWidth) *
-                    static_cast<std::uint64_t>(mDLSSOutputHeight) * 16ULL;
-                if (!retireNgxFeatureFenceDeferredOrDrain(
-                        mDLSSFeature,
-                        nvsdk_ngx_d3d12_releasefeature,
-                        estOldDlssBytes,
-                        mD3D12Device, mD3D12Queue,
-                        mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
-                        mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
-                        mD3D12PresentCount,
-                        "native-dlss-sr-recreate",
-                        &mNGXCleanupFailed))
-                {
-                    return disableDlssForFrame();
-                }
-                sNativeCutoverDlssOwner.lastEvaluatedFeature = nullptr;
-            }
-
-            params->Set(NVSDK_NGX_Parameter_CreationNodeMask, 1u);
-            params->Set(NVSDK_NGX_Parameter_VisibilityNodeMask, 1u);
-            params->Set(NVSDK_NGX_Parameter_Width, static_cast<unsigned int>(renderW));
-            params->Set(NVSDK_NGX_Parameter_Height, static_cast<unsigned int>(renderH));
-            params->Set(NVSDK_NGX_Parameter_OutWidth, static_cast<unsigned int>(req->outputWidth));
-            params->Set(NVSDK_NGX_Parameter_OutHeight, static_cast<unsigned int>(req->outputHeight));
-            params->Set(NVSDK_NGX_Parameter_PerfQualityValue, perfQuality);
-            params->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, createFlags);
-            // R87 (VRAM A2): Ask NGX to free DLSS SR VRAM promptly when the feature is released/resized.
-            params->Set("FreeMemOnReleaseFeature", 1);
-            applyDlssRenderPresetHints(params, dlssRenderPreset);
-
-            ID3D12CommandAllocator* createAlloc = acquireAndResetD3D12MainCommandAllocator(
-                mD3D12Allocators, mD3D12FrameSlot, mD3D12Fence, mD3D12FenceEvent);
-            if (!createAlloc || FAILED(list->Reset(createAlloc, nullptr)))
-            {
-                return disableDlssForFrame();
-            }
-
-            void* featureHandle = nullptr;
-            const int createRes = safe_ngx_d3d12_create_feature(
-                nvsdk_ngx_d3d12_createfeature,
-                firedodo_streamline::nativeInterface(list).get(),
-                NVSDK_NGX_Feature_SuperSampling,
-                mNGXParameters,
-                &featureHandle);
-            if (featureHandle)
-            {
-                mDLSSFeature = featureHandle;
-            }
-            if (!isNGXSuccess(createRes) || FAILED(list->Close()))
-            {
-                if (!isNGXSuccess(createRes))
-                {
-                    mDLSSSessionFault = DLSSSessionFault::Quarantined;
-                    LL_WARNS("Firedodo") << "Native D3D12 DLSS SR CreateFeature failed (NGX=0x"
-                        << std::hex << static_cast<std::uint32_t>(createRes) << std::dec
-                        << "); continuing with native raster." << LL_ENDL;
-                }
-                (void)list->Close();
-                return disableDlssForFrame();
-            }
-
-            ID3D12CommandList* createLists[] = { list };
-            queue->ExecuteCommandLists(1u, createLists);
-            recordD3D12MainCommandAllocatorFence(mD3D12FrameSlot, mD3D12Queue, mD3D12Fence, mD3D12FenceValue);
-            if (reinterpret_cast<ID3D12Fence*>(mD3D12Fence)->GetCompletedValue() < mD3D12FenceValue)
-            {
-                reinterpret_cast<ID3D12Fence*>(mD3D12Fence)->SetEventOnCompletion(mD3D12FenceValue, mD3D12FenceEvent);
-                WaitForSingleObject(mD3D12FenceEvent, 5000u);
-            }
-
-            mDLSSWidth = renderW;
-            mDLSSHeight = renderH;
-            mDLSSOutputWidth = req->outputWidth;
-            mDLSSOutputHeight = req->outputHeight;
-            mDLSSFeatureMode = mDLSSMode;
-            sLastCreatedDlssFeatureFlags = createFlags;
-            sLastCreatedDlssRenderPreset = dlssRenderPreset;
-            sNativeCutoverDlssOwner.lastEvaluatedFeature = nullptr;
-            sNativeCutoverDlssOwner.resetPending = true;
-            const U64 ngxVramBytes = refreshNgxDlssVramStatsAtomic(params, true);
-
-            LL_INFOS("Firedodo") << "Native D3D12 Pre-Tonemap DLSS SR feature created: "
-                                 << renderW << "x" << renderH << " -> "
-                                 << req->outputWidth << "x" << req->outputHeight
-                                 << " (mode=" << static_cast<U32>(mDLSSMode)
-                                 << ", perfQuality=" << static_cast<int>(perfQuality)
-                                 << ", flags=0x" << std::hex << createFlags << std::dec
-                                 << ", preset=" << dlssRenderPreset
-                                 << ", ngxVramMB=" << (static_cast<double>(ngxVramBytes) / (1024.0 * 1024.0))
-                                 << ")" << LL_ENDL;
-        }
-        else if (sNativeCutoverDlssOwner.lastEvaluatedFeature != mDLSSFeature)
-        {
-            sNativeCutoverDlssOwner.resetPending = true;
-        }
-
         mDLSSResetPending = sNativeCutoverDlssOwner.resetPending;
 
         float rawSharpness = 0.4f;
@@ -1569,22 +1385,10 @@ bool FiredodoRenderBridge::evaluateDLSS(const Firedodo3DGuidancePack& pack)
             ? std::clamp(rawSharpness, 0.0f, 1.0f)
             : 0.0f;
 
-        if (req->outRenderWidth)
-        {
-            *req->outRenderWidth = renderW;
-        }
-        if (req->outRenderHeight)
-        {
-            *req->outRenderHeight = renderH;
-        }
-        if (req->outSharpness)
-        {
-            *req->outSharpness = effectiveSharpness;
-        }
-        if (req->outResetHistory)
-        {
-            *req->outResetHistory = mDLSSResetPending;
-        }
+        if (req->outRenderWidth) *req->outRenderWidth = renderW;
+        if (req->outRenderHeight) *req->outRenderHeight = renderH;
+        if (req->outSharpness) *req->outSharpness = effectiveSharpness;
+        if (req->outResetHistory) *req->outResetHistory = mDLSSResetPending;
 
         mPublicDLSSActive = true;
         sFas19Telemetry.dlssSrActiveWithoutDxrLastFrame.store(
@@ -1592,180 +1396,67 @@ bool FiredodoRenderBridge::evaluateDLSS(const Firedodo3DGuidancePack& pack)
         return true;
     }
 
-    // Op::RecordEvaluateHdr — record directly onto caller's cmdList (epilogueCmdList),
-    // zero CopyResource, zero extra ExecuteCommandLists!
+    // Op::RecordEvaluateHdr via Streamline BYO-DLL (sl::kFeatureDLSS)
     if (!req->cmdList || !req->worldHdrInput || !req->worldHdrOutput ||
         !req->depthInput || !req->velocityInput ||
         req->worldHdrInput == req->worldHdrOutput ||
         req->renderWidth < 64u || req->renderHeight < 64u ||
         req->outputWidth < req->renderWidth || req->outputHeight < req->renderHeight ||
-        !mInitialized || !mNGXInitialized || !mDLSSFeature || !mNGXParameters ||
-        !nvsdk_ngx_d3d12_evaluatefeature || mDLSSSessionFault != DLSSSessionFault::None || mNGXCleanupFailed ||
-        mDLSSWidth != req->renderWidth || mDLSSHeight != req->renderHeight ||
-        mDLSSOutputWidth != req->outputWidth || mDLSSOutputHeight != req->outputHeight)
+        !mInitialized || !firedodo_streamline::isDlssSrSupported() ||
+        mDLSSSessionFault != DLSSSessionFault::None)
     {
         mPublicDLSSActive = false;
         sFas19Telemetry.dlssSrActiveWithoutDxrLastFrame.store(0u, std::memory_order_relaxed);
         return false;
     }
 
-    NVSDK_NGX_Parameter* params = reinterpret_cast<NVSDK_NGX_Parameter*>(mNGXParameters);
-    D3D12_RESOURCE_BARRIER preBarriers[7] = {};
-    UINT preCount = 0u;
-    appendUniqueTransitionBarrier(
-        preBarriers, preCount, 7u, req->worldHdrInput,
-        req->worldHdrInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    appendUniqueTransitionBarrier(
-        preBarriers, preCount, 7u, req->depthInput,
-        req->depthInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    appendUniqueTransitionBarrier(
-        preBarriers, preCount, 7u, req->velocityInput,
-        req->velocityInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    if (req->normalRoughnessInput)
-    {
-        appendUniqueTransitionBarrier(
-            preBarriers, preCount, 7u, req->normalRoughnessInput,
-            req->normalRoughnessInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    }
-    if (req->reactiveMaskInput)
-    {
-        appendUniqueTransitionBarrier(
-            preBarriers, preCount, 7u, req->reactiveMaskInput,
-            req->reactiveMaskInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    }
-    if (req->exposureInput)
-    {
-        appendUniqueTransitionBarrier(
-            preBarriers, preCount, 7u, req->exposureInput,
-            req->exposureInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    }
+    firedodo_streamline::DlssSrEvalParams slParams{};
+    slParams.cmdList = req->cmdList;
+    slParams.worldHdrInput = req->worldHdrInput;
+    slParams.worldHdrInputState = req->worldHdrInputState;
+    slParams.worldHdrOutput = req->worldHdrOutput;
+    slParams.worldHdrOutputStateBefore = req->worldHdrOutputStateBefore;
+    slParams.worldHdrOutputStateAfter = req->worldHdrOutputStateAfter;
+    slParams.depthInput = req->depthInput;
+    slParams.depthInputState = req->depthInputState;
+    slParams.velocityInput = req->velocityInput;
+    slParams.velocityInputState = req->velocityInputState;
+    slParams.reactiveMaskInput = req->reactiveMaskInput;
+    slParams.reactiveMaskInputState = req->reactiveMaskInputState;
+    slParams.exposureInput = req->exposureInput;
+    slParams.exposureInputState = req->exposureInputState;
+    slParams.exposureScale = req->exposureScale;
+    slParams.renderWidth = req->renderWidth;
+    slParams.renderHeight = req->renderHeight;
+    slParams.outputWidth = req->outputWidth;
+    slParams.outputHeight = req->outputHeight;
+    slParams.dlssMode = static_cast<int>(mDLSSMode);
+    slParams.renderPreset = queryConfiguredDlssRenderPreset();
+    slParams.camera = tPendingDlssCameraConstants;
+    slParams.camera.jitterOffsetPxX = req->jitterOffsetPxX;
+    slParams.camera.jitterOffsetPxY = req->jitterOffsetPxY;
+    slParams.camera.motionVecScaleToUvX =
+        req->mvScaleX / static_cast<float>(std::max<std::uint32_t>(1u, req->renderWidth));
+    slParams.camera.motionVecScaleToUvY =
+        req->mvScaleY / static_cast<float>(std::max<std::uint32_t>(1u, req->renderHeight));
+    slParams.camera.resetHistory = req->resetHistory || sNativeCutoverDlssOwner.resetPending;
 
-    const UINT inputPreCount = preCount;
-    if (req->worldHdrOutputStateBefore != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
-    {
-        appendUniqueTransitionBarrier(
-            preBarriers, preCount, 7u, req->worldHdrOutput,
-            req->worldHdrOutputStateBefore, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    }
-    else if (preCount < 7u)
-    {
-        D3D12_RESOURCE_BARRIER& uavPre = preBarriers[preCount++];
-        uavPre = {};
-        uavPre.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        uavPre.UAV.pResource = req->worldHdrOutput;
-    }
-
-    if (preCount > 0u)
-    {
-        req->cmdList->ResourceBarrier(preCount, preBarriers);
-    }
-
-    const bool doReset = req->resetHistory || sNativeCutoverDlssOwner.resetPending;
-    const float safeJitterX = std::isfinite(req->jitterOffsetPxX) ? req->jitterOffsetPxX : 0.0f;
-    const float safeJitterY = std::isfinite(req->jitterOffsetPxY) ? req->jitterOffsetPxY : 0.0f;
-    const float safeMvScaleX = std::isfinite(req->mvScaleX) ? req->mvScaleX : 1.0f;
-    const float safeMvScaleY = std::isfinite(req->mvScaleY) ? req->mvScaleY : 1.0f;
-    const float safeExpScale = (std::isfinite(req->exposureScale) && req->exposureScale > 0.0f)
-        ? std::clamp(req->exposureScale, 0.05f, 16.0f)
-        : 1.0f;
-
-    params->Set(NVSDK_NGX_Parameter_Color, req->worldHdrInput);
-    params->Set(NVSDK_NGX_Parameter_Output, req->worldHdrOutput);
-    params->Set(NVSDK_NGX_Parameter_Depth, req->depthInput);
-    params->Set(NVSDK_NGX_Parameter_MotionVectors, req->velocityInput);
-    params->Set(NVSDK_NGX_Parameter_GBuffer_Normals, req->normalRoughnessInput);
-    params->Set(NVSDK_NGX_Parameter_GBuffer_Roughness, req->normalRoughnessInput);
-    if (req->reactiveMaskInput)
-    {
-        params->Set(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, req->reactiveMaskInput);
-    }
-    else
-    {
-        params->Set(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, static_cast<ID3D12Resource*>(nullptr));
-    }
-    // R83 (C14 / Sec 4 #14): Bind our engine's 1x1 R32_FLOAT ExposureTexture & manual Exposure_Scale
-    // (input HDR is unexposed so Pre_Exposure remains 1.0; deprecated NGX Sharpness is omitted because CAS handles sharpening).
-    params->Set(NVSDK_NGX_Parameter_ExposureTexture, req->exposureInput);
-    params->Set(NVSDK_NGX_Parameter_Reset, doReset ? 1 : 0);
-    params->Set(NVSDK_NGX_Parameter_Jitter_Offset_X, safeJitterX);
-    params->Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, safeJitterY);
-    params->Set(NVSDK_NGX_Parameter_MV_Scale_X, safeMvScaleX);
-    params->Set(NVSDK_NGX_Parameter_MV_Scale_Y, safeMvScaleY);
-    params->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, static_cast<unsigned int>(req->renderWidth));
-    params->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, static_cast<unsigned int>(req->renderHeight));
-    params->Set(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, 1.0f);
-    params->Set(NVSDK_NGX_Parameter_DLSS_Exposure_Scale, safeExpScale);
-
-    bool evalException = false;
-    const int evalResult = safe_ngx_d3d12_evaluate_feature(
-        nvsdk_ngx_d3d12_evaluatefeature,
-        firedodo_streamline::nativeInterface(req->cmdList).get(),
-        mDLSSFeature,
-        mNGXParameters,
-        nullptr,
-        &evalException);
-    const bool evalOk = isNGXSuccess(evalResult);
-
-    D3D12_RESOURCE_BARRIER postBarriers[7] = {};
-    UINT postCount = 0u;
-    for (UINT i = 0u; i < inputPreCount && postCount < 6u; ++i)
-    {
-        const D3D12_RESOURCE_BARRIER& pb = preBarriers[i];
-        if (pb.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || !pb.Transition.pResource)
-        {
-            continue;
-        }
-        D3D12_RESOURCE_BARRIER& rev = postBarriers[postCount++];
-        rev = pb;
-        rev.Transition.StateBefore = pb.Transition.StateAfter;
-        rev.Transition.StateAfter = pb.Transition.StateBefore;
-    }
-
-    const D3D12_RESOURCE_STATES targetOutState =
-        evalOk ? req->worldHdrOutputStateAfter : req->worldHdrOutputStateBefore;
-    if (targetOutState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
-    {
-        D3D12_RESOURCE_BARRIER& outPost = postBarriers[postCount++];
-        outPost = {};
-        outPost.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        outPost.Transition.pResource = req->worldHdrOutput;
-        outPost.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        outPost.Transition.StateAfter = targetOutState;
-        outPost.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    }
-    else
-    {
-        D3D12_RESOURCE_BARRIER& outUav = postBarriers[postCount++];
-        outUav = {};
-        outUav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        outUav.UAV.pResource = req->worldHdrOutput;
-    }
-
-    if (postCount > 0u)
-    {
-        req->cmdList->ResourceBarrier(postCount, postBarriers);
-    }
-
+    const bool evalOk = firedodo_streamline::evaluateDlssSr(slParams);
     if (!evalOk)
     {
         mPublicDLSSActive = false;
-        mDLSSSessionFault = evalException ? DLSSSessionFault::Quarantined : DLSSSessionFault::EvaluationError;
-        LL_WARNS("Firedodo") << "Native D3D12 DLSS SR EvaluateFeature failed (NGX=0x"
-            << std::hex << static_cast<std::uint32_t>(evalResult) << std::dec
-            << "); continuing with native raster." << LL_ENDL;
+        mDLSSSessionFault = DLSSSessionFault::EvaluationError;
         sFas19Telemetry.dlssSrActiveWithoutDxrLastFrame.store(0u, std::memory_order_relaxed);
         return false;
     }
 
     mDLSSEvaluationCount++;
-    sNativeCutoverDlssOwner.lastEvaluatedFeature = mDLSSFeature;
     sNativeCutoverDlssOwner.resetPending = false;
     mDLSSResetPending = false;
     mPublicDLSSActive = true;
     sFas19Telemetry.dlssSrActiveWithoutDxrLastFrame.store(
         dxrActiveThisFrame ? 0u : 1u, std::memory_order_relaxed);
     return true;
-#endif
 }
 
 // ============================================================================
@@ -2160,188 +1851,41 @@ void FiredodoRenderBridge::setDLSSRREnabled(bool enabled)
 bool FiredodoRenderBridge::initDLSSRR()
 {
     mDLSSRRActive = false;
-#if !FIREDODO_HAS_NVIDIA_NGX_SDK
-    return false;
-#else
-    if (!mIsNvidia || !mDLSSSupported || !isDLSSRREnabled() || mNGXCleanupFailed)
+    if (!mIsNvidia || !isDLSSRREnabled())
     {
         return false;
     }
-
-    if (!mD3D12Initialized)
-    {
-        if (!initD3D12Backend()) return false;
-    }
-
-    if (!nvsdk_ngx_d3d12_createfeature || !nvsdk_ngx_d3d12_evaluatefeature ||
-        !nvsdk_ngx_d3d12_releasefeature)
+    if (!mD3D12Initialized && !initD3D12Backend())
     {
         return false;
     }
-
-    if (!mDLSSRRParameters)
+    if (!firedodo_streamline::isDlssRrSupported())
     {
-        if (!nvsdk_ngx_d3d12_allocateparameters || !nvsdk_ngx_d3d12_destroyparameters)
-        {
-            return false;
-        }
-        void* parameters = nullptr;
-        const int allocRes = firedodo_ngx::guardD3D12Call(nvsdk_ngx_d3d12_allocateparameters, &parameters);
-        if (!isNGXSuccess(allocRes) || !parameters)
-        {
-            if (parameters && !isNGXSuccess(safe_ngx_d3d12_destroy_parameters(nvsdk_ngx_d3d12_destroyparameters, parameters)))
-            {
-                mDLSSRRParameters = parameters;
-                mNGXCleanupFailed = true;
-            }
-            LL_WARNS("Firedodo") << "Failed to allocate DLSS-RR parameters (code: " << allocRes << ")." << LL_ENDL;
-            return false;
-        }
-        mDLSSRRParameters = parameters;
+        return false;
     }
-
     mDLSSRRInitialized = true;
     return true;
-#endif
 }
 
 void FiredodoRenderBridge::releaseDLSSRRResources()
 {
-    if (!sForceBridgeSyncDrain && mD3D12Fence != nullptr &&
-        (mDLSSRRFeature || mDLSSRROutputD3D12 || sPreTonemapRrCmdList ||
-         sPreTonemapRrCmdAlloc[0] || sPreTonemapRrCmdAlloc[1] || sPreTonemapRrCmdAlloc[2] || sPreTonemapRrCmdAlloc[3]))
+    if (sPreTonemapRrCmdList ||
+        sPreTonemapRrCmdAlloc[0] || sPreTonemapRrCmdAlloc[1] || sPreTonemapRrCmdAlloc[2] || sPreTonemapRrCmdAlloc[3] ||
+        mDLSSRROutputD3D12)
     {
-        bool allRetired = true;
-        if (mDLSSRRFeature)
-        {
-            if (!nvsdk_ngx_d3d12_releasefeature)
-            {
-                mNGXCleanupFailed = true;
-                return;
-            }
-            const std::uint64_t approxBytes =
-                static_cast<std::uint64_t>(std::max<U32>(1u, sPreTonemapRrOutputW ? sPreTonemapRrOutputW : mDLSSRRWidth)) *
-                static_cast<std::uint64_t>(std::max<U32>(1u, sPreTonemapRrOutputH ? sPreTonemapRrOutputH : mDLSSRRHeight)) * 8ULL;
-            if (!retireNgxFeatureFenceDeferredOrDrain(
-                    mDLSSRRFeature, nvsdk_ngx_d3d12_releasefeature, approxBytes,
-                    mD3D12Device, mD3D12Queue,
-                    mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
-                    mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
-                    mD3D12PresentCount, "dlss-rr-feature-retire", &mNGXCleanupFailed))
-            {
-                allRetired = false;
-            }
-        }
-        if (mDLSSRROutputD3D12 &&
-            !retireVoidD3D12ResourceFenceDeferredOrDrain(
-                mDLSSRROutputD3D12, 0u,
-                mD3D12Device, mD3D12Queue,
-                mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
-                mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
-                mD3D12PresentCount, "dlss-rr-output-retire"))
-        {
-            allRetired = false;
-        }
-        auto deferRrD3D12Object = [&](IUnknown* obj, U64 extraFence) noexcept -> bool {
-            if (!obj)
-            {
-                return true;
-            }
-            const U64 retireFence = std::max(mD3D12FenceValue, extraFence);
-            if (enqueueBridgeDeferredRelease(
-                    obj, 0u, mD3D12Device, mD3D12Fence, retireFence, mD3D12PresentFenceValue) ||
-                deferReleaseD3D12ObjectWithTelemetry(obj, 0u))
-            {
-                return true;
-            }
-            return false;
-        };
-        if (sPreTonemapRrCmdList)
-        {
-            U64 maxAllocFence = 0u;
-            for (U32 i = 0u; i < 4u; ++i)
-            {
-                maxAllocFence = std::max(maxAllocFence, sPreTonemapRrAllocFence[i]);
-            }
-            if (deferRrD3D12Object(sPreTonemapRrCmdList, maxAllocFence))
-            {
-                sPreTonemapRrCmdList = nullptr;
-            }
-            else
-            {
-                allRetired = false;
-            }
-        }
-        for (U32 i = 0u; i < 4u; ++i)
-        {
-            if (sPreTonemapRrCmdAlloc[i])
-            {
-                if (deferRrD3D12Object(sPreTonemapRrCmdAlloc[i], sPreTonemapRrAllocFence[i]))
-                {
-                    sPreTonemapRrCmdAlloc[i] = nullptr;
-                    sPreTonemapRrAllocFence[i] = 0u;
-                }
-                else
-                {
-                    allRetired = false;
-                }
-            }
-            else
-            {
-                sPreTonemapRrAllocFence[i] = 0u;
-            }
-        }
-        if (allRetired)
-        {
-            sPreTonemapRrAllocSlot = 0u;
-            sPreTonemapDlssRrOwnsFeature = false;
-            sPreTonemapRrRenderW = 0u;
-            sPreTonemapRrRenderH = 0u;
-            sPreTonemapRrOutputW = 0u;
-            sPreTonemapRrOutputH = 0u;
-            sPreTonemapRrPerfQuality = -1;
-            sPreTonemapRrCreateFlags = 0;
-            sPreTonemapRrRenderPreset = UINT32_MAX;
-            mDLSSRRWidth = 0;
-            mDLSSRRHeight = 0;
-            sDlssRrCreationFence = 0u;
-            (void)firedodo_d3d12_rtx::refreshNgxDlssVramStatsAtomic(
-                mNGXParameters,
-                mDLSSFeature != nullptr);
-            return;
-        }
+        (void)waitBridgeD3D12QueueForRelease(
+            mD3D12Device, mD3D12Queue,
+            mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
+            mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
+            mD3D12PresentCount, "dlss-rr-resource-release");
     }
-    if (mDLSSRRFeature || mDLSSRROutputD3D12 || sPreTonemapRrCmdList ||
-        sPreTonemapRrCmdAlloc[0] || sPreTonemapRrCmdAlloc[1] || sPreTonemapRrCmdAlloc[2] || sPreTonemapRrCmdAlloc[3])
-    {
-        if (!waitBridgeD3D12QueueForRelease(
-                mD3D12Device, mD3D12Queue,
-                mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
-                mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
-                mD3D12PresentCount, "dlss-rr-resource-release"))
-        {
-            return;
-        }
-        flushDeferredNgxFeatureReleasesAssumedDrained();
-    }
-
-    if (mDLSSRRFeature)
-    {
-        if (!nvsdk_ngx_d3d12_releasefeature ||
-            !isNGXSuccess(safe_ngx_d3d12_release_feature(nvsdk_ngx_d3d12_releasefeature, mDLSSRRFeature)))
-        {
-            mNGXCleanupFailed = true;
-            return;
-        }
-        mDLSSRRFeature = nullptr;
-    }
-
+    firedodo_streamline::disableDlssRr(true);
+    mDLSSRRFeature = nullptr;
     if (mDLSSRROutputD3D12)
     {
         reinterpret_cast<ID3D12Resource*>(mDLSSRROutputD3D12)->Release();
         mDLSSRROutputD3D12 = nullptr;
     }
-
     if (sPreTonemapRrCmdList)
     {
         sPreTonemapRrCmdList->Release();
@@ -2365,13 +1909,9 @@ void FiredodoRenderBridge::releaseDLSSRRResources()
     sPreTonemapRrPerfQuality = -1;
     sPreTonemapRrCreateFlags = 0;
     sPreTonemapRrRenderPreset = UINT32_MAX;
-
     mDLSSRRWidth = 0;
     mDLSSRRHeight = 0;
     sDlssRrCreationFence = 0u;
-    (void)firedodo_d3d12_rtx::refreshNgxDlssVramStatsAtomic(
-        mNGXParameters,
-        mDLSSFeature != nullptr);
 }
 
 void FiredodoRenderBridge::shutdownDLSSRR()
@@ -2380,803 +1920,168 @@ void FiredodoRenderBridge::shutdownDLSSRR()
     mDLSSRRInitialized = false;
     mDLSSRRActive = false;
     releaseDLSSRRResources();
-    pumpBridgeDeferredReleases(mD3D12Fence, mD3D12PresentFence);
-    if (mDLSSRRFeature || mDLSSRROutputD3D12)
-    {
-        return;
-    }
-
-#if FIREDODO_HAS_NVIDIA_NGX_SDK
-    if (mDLSSRRParameters)
-    {
-        if (!nvsdk_ngx_d3d12_destroyparameters ||
-            !isNGXSuccess(safe_ngx_d3d12_destroy_parameters(nvsdk_ngx_d3d12_destroyparameters, mDLSSRRParameters)))
-        {
-            mNGXCleanupFailed = true;
-            return;
-        }
-        mDLSSRRParameters = nullptr;
-    }
-#else
     mDLSSRRParameters = nullptr;
-#endif
-
-    LL_INFOS("Firedodo") << "DLSS 3.5 Ray Reconstruction subsystem shutdown complete." << LL_ENDL;
+    LL_INFOS("Firedodo") << "DLSS Ray Reconstruction subsystem shutdown complete." << LL_ENDL;
 }
 
 bool FiredodoRenderBridge::allocateDLSSRRResources(U32 w, U32 h)
 {
-#if !FIREDODO_HAS_NVIDIA_NGX_SDK
     (void)w;
     (void)h;
-    return false;
-#else
-    if (mNGXCleanupFailed || (!mDLSSRRInitialized && !initDLSSRR()) || !mDLSSRRParameters ||
-        !nvsdk_ngx_d3d12_createfeature || !nvsdk_ngx_d3d12_releasefeature ||
-        !mD3D12CommandList || !mD3D12Queue || !mD3D12Fence || !mD3D12FenceEvent)
-    {
-        return false;
-    }
-
-    auto* fence = reinterpret_cast<ID3D12Fence*>(mD3D12Fence);
-    const auto creationReady = [fence]() noexcept {
-        const U64 completed = fence->GetCompletedValue();
-        if (completed == UINT64_MAX || completed < sDlssRrCreationFence)
-        {
-            return false;
-        }
-        sDlssRrCreationFence = 0u;
-        return true;
-    };
-    if (sDlssRrCreationFence && !creationReady())
-    {
-        return false;
-    }
-
-    DXGI_FORMAT fmt = mHDRActive ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
-    if (ID3D12Resource* existingRefl = reinterpret_cast<ID3D12Resource*>(
-            mRTReflectionSharedD3D12 ? mRTReflectionSharedD3D12 : mColorSourceD3D12))
-    {
-        const DXGI_FORMAT reflFmt = existingRefl->GetDesc().Format;
-        if (reflFmt != DXGI_FORMAT_UNKNOWN)
-        {
-            fmt = reflFmt;
-        }
-    }
-    if (w == mDLSSRRWidth && h == mDLSSRRHeight && mDLSSRRFeature && mDLSSRROutputD3D12 &&
-        reinterpret_cast<ID3D12Resource*>(mDLSSRROutputD3D12)->GetDesc().Format == fmt)
-    {
-        return true;
-    }
-
-    if (mDLSSRRFeature || mDLSSRROutputD3D12)
-    {
-        const std::uint64_t oldRrBytes =
-            static_cast<std::uint64_t>(mDLSSRRWidth) *
-            static_cast<std::uint64_t>(mDLSSRRHeight) * 8ULL;
-        if (mDLSSRRFeature && nvsdk_ngx_d3d12_releasefeature)
-        {
-            if (!retireNgxFeatureFenceDeferredOrDrain(
-                    mDLSSRRFeature,
-                    nvsdk_ngx_d3d12_releasefeature,
-                    oldRrBytes,
-                    mD3D12Device, mD3D12Queue,
-                    mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
-                    mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
-                    mD3D12PresentCount,
-                    "dlss-rr-feature-resize",
-                    &mNGXCleanupFailed))
-            {
-                return false;
-            }
-        }
-        else
-        {
-            mDLSSRRFeature = nullptr;
-        }
-
-        if (!retireVoidD3D12ResourceFenceDeferredOrDrain(
-                mDLSSRROutputD3D12,
-                oldRrBytes,
-                mD3D12Device, mD3D12Queue,
-                mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
-                mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
-                mD3D12PresentCount,
-                "dlss-rr-output-resize"))
-        {
-            return false;
-        }
-        mDLSSRRWidth = 0;
-        mDLSSRRHeight = 0;
-    }
-
-    ID3D12Device* dev12 = reinterpret_cast<ID3D12Device*>(mD3D12Device);
-    if (!dev12)
-    {
-        return false;
-    }
-
-    Microsoft::WRL::ComPtr<ID3D12Resource> outRes;
-    outRes.Attach(MakeD3D12Tex(dev12, w, h, fmt, true));
-    if (!outRes)
-    {
-        LL_WARNS("Firedodo") << "Failed to create D3D12 DLSS-RR Output target texture." << LL_ENDL;
-        return false;
-    }
-    auto* params = reinterpret_cast<NVSDK_NGX_Parameter*>(mDLSSRRParameters);
-    params->Reset();
-    params->Set(NVSDK_NGX_Parameter_CreationNodeMask, 1u);
-    params->Set(NVSDK_NGX_Parameter_VisibilityNodeMask, 1u);
-    params->Set(NVSDK_NGX_Parameter_Width, w);
-    params->Set(NVSDK_NGX_Parameter_Height, h);
-    params->Set(NVSDK_NGX_Parameter_OutWidth, w);
-    params->Set(NVSDK_NGX_Parameter_OutHeight, h);
-    params->Set(NVSDK_NGX_Parameter_PerfQualityValue, 1);
-    params->Set(NVSDK_NGX_Parameter_RTXValue, 1);
-    params->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, firedodo_dlss::viewerFeatureFlags());
-
-    auto* alloc = acquireAndResetD3D12MainCommandAllocator(
-        mD3D12Allocators, mD3D12FrameSlot, mD3D12Fence, mD3D12FenceEvent);
-    auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(mD3D12CommandList);
-    if (!alloc || FAILED(list->Reset(alloc, nullptr)))
-    {
-        return false;
-    }
-    void* featureHandle = nullptr;
-    const int createRes = safe_ngx_d3d12_create_feature(
-        nvsdk_ngx_d3d12_createfeature, firedodo_streamline::nativeInterface(list).get(),
-        NVSDK_NGX_Feature_RayReconstruction, params, &featureHandle);
-    const HRESULT closeResult = list->Close();
-    if (!isNGXSuccess(createRes) || !featureHandle || FAILED(closeResult))
-    {
-        if (featureHandle && !isNGXSuccess(safe_ngx_d3d12_release_feature(nvsdk_ngx_d3d12_releasefeature, featureHandle)))
-        {
-            mDLSSRRFeature = featureHandle;
-            mNGXCleanupFailed = true;
-        }
-        LL_WARNS("Firedodo") << "DLSS Ray Reconstruction feature creation failed, NGX code 0x"
-                             << std::hex << createRes << ", command list close code 0x" << closeResult
-                             << std::dec << LL_ENDL;
-        return false;
-    }
-
-    ID3D12CommandList* lists[] = { list };
-    reinterpret_cast<ID3D12CommandQueue*>(mD3D12Queue)->ExecuteCommandLists(1, lists);
-    recordD3D12MainCommandAllocatorFence(mD3D12FrameSlot, mD3D12Queue, mD3D12Fence, mD3D12FenceValue);
-    mDLSSRRFeature = featureHandle;
-    mDLSSRROutputD3D12 = outRes.Detach();
-    mDLSSRRWidth = w;
-    mDLSSRRHeight = h;
-    // Keep ownership while creation is pending and let the next frame poll.
-    sDlssRrCreationFence = mD3D12FenceValue;
-    return creationReady();
-#endif
+    return initDLSSRR();
 }
 
 bool FiredodoRenderBridge::evaluateDLSSRR(const Firedodo3DGuidancePack& pack)
 {
-#if !FIREDODO_HAS_NVIDIA_NGX_SDK
     (void)pack;
+    const NativeDlssRrPreTonemapRequest* const rrReq = tNativeDlssRrPreTonemapReq;
     mDLSSRRActive = false;
-    return false;
-#else
-    if (const NativeDlssRrPreTonemapRequest* const rrReq = tNativeDlssRrPreTonemapReq)
-    {
-        mDLSSRRActive = false;
-        if (!firedodoIsStagedDlssRrRuntimeAvailable() ||
-            !mIsNvidia || !mDLSSSupported || !isDLSSRREnabled() || mNGXCleanupFailed ||
-            !mD3D12SwapChainActive || !mD3D12Device || !mD3D12Queue || !mD3D12Fence || !mD3D12FenceEvent ||
-            !nvsdk_ngx_d3d12_createfeature || !nvsdk_ngx_d3d12_evaluatefeature || !nvsdk_ngx_d3d12_releasefeature ||
-            !rrReq->worldHdrInput || !rrReq->worldHdrOutput || !rrReq->depthInput || !rrReq->velocityInput ||
-            rrReq->worldHdrInput == rrReq->worldHdrOutput ||
-            !rrReq->diffuseAlbedoGuide || !rrReq->specularAlbedoGuide || !rrReq->normalRoughnessGuide ||
-            rrReq->renderWidth < 64u || rrReq->renderHeight < 64u ||
-            rrReq->outputWidth < rrReq->renderWidth || rrReq->outputHeight < rrReq->renderHeight)
-        {
-            return false;
-        }
-        sPreTonemapDlssRrHandledThisFrame = true;
-        sPreTonemapDlssRrSucceededThisFrame = false;
-
-        if ((!mDLSSRRInitialized && !initDLSSRR()) || !mDLSSRRParameters)
-        {
-            return false;
-        }
-
-        ID3D12Device* dev12 = reinterpret_cast<ID3D12Device*>(mD3D12Device);
-        ID3D12CommandQueue* queue12 = reinterpret_cast<ID3D12CommandQueue*>(mD3D12Queue);
-        ID3D12Fence* fence12 = reinterpret_cast<ID3D12Fence*>(mD3D12Fence);
-        auto* params = reinterpret_cast<NVSDK_NGX_Parameter*>(mDLSSRRParameters);
-
-        auto ensureRrCmdSlot = [&](U32 slotIdx) noexcept -> bool {
-            if (!sPreTonemapRrCmdAlloc[slotIdx])
-            {
-                if (FAILED(dev12->CreateCommandAllocator(
-                        D3D12_COMMAND_LIST_TYPE_DIRECT,
-                        __uuidof(ID3D12CommandAllocator),
-                        reinterpret_cast<void**>(&sPreTonemapRrCmdAlloc[slotIdx]))) ||
-                    !sPreTonemapRrCmdAlloc[slotIdx])
-                {
-                    return false;
-                }
-            }
-            const U64 waitFence = sPreTonemapRrAllocFence[slotIdx];
-            if (waitFence > 0u)
-            {
-                const U64 completed = fence12->GetCompletedValue();
-                if (completed == UINT64_MAX)
-                {
-                    return false;
-                }
-                if (completed < waitFence)
-                {
-                    fence12->SetEventOnCompletion(waitFence, mD3D12FenceEvent);
-                    WaitForSingleObject(mD3D12FenceEvent, 5000u);
-                }
-            }
-            if (FAILED(sPreTonemapRrCmdAlloc[slotIdx]->Reset()))
-            {
-                return false;
-            }
-            if (!sPreTonemapRrCmdList)
-            {
-                if (FAILED(dev12->CreateCommandList(
-                        0u,
-                        D3D12_COMMAND_LIST_TYPE_DIRECT,
-                        sPreTonemapRrCmdAlloc[slotIdx],
-                        nullptr,
-                        __uuidof(ID3D12GraphicsCommandList),
-                        reinterpret_cast<void**>(&sPreTonemapRrCmdList))) ||
-                    !sPreTonemapRrCmdList)
-                {
-                    return false;
-                }
-            }
-            else if (FAILED(sPreTonemapRrCmdList->Reset(sPreTonemapRrCmdAlloc[slotIdx], nullptr)))
-            {
-                return false;
-            }
-            return true;
-        };
-
-        const int perfQuality = static_cast<int>(getNGXDLSSPerfQuality(mDLSSMode));
-        const int createFlags = queryNativeDlssCreateFlags(rrReq->exposureInput != nullptr);
-        const U32 rrRenderPreset = queryConfiguredDlssRenderPreset();
-        constexpr int kNgxFeatureRayReconstructionLocal = NVSDK_NGX_Feature_RayReconstruction;
-        constexpr const char* kDlssDenoiseModeKey = "DLSS.Denoise.Mode";
-        constexpr const char* kDlssRoughnessModeKey = "DLSS.Roughness.Mode";
-        constexpr const char* kDlssUseHwDepthKey = "DLSS.Use.HW.Depth";
-        constexpr const char* kDlssEnableOutputSubrectsKey = "DLSS.Enable.Output.Subrects";
-        constexpr const char* kFreeMemOnReleaseKey = "FreeMemOnReleaseFeature";
-        constexpr const char* kDlssInputDiffuseAlbedoKey = "DLSS.Input.DiffuseAlbedo";
-        constexpr const char* kDlssInputSpecularAlbedoKey = "DLSS.Input.SpecularAlbedo";
-        constexpr const char* kDlssInputRayTracingHitDistanceKey = "RayTracingHitDistance";
-        constexpr const char* kWorldToViewMatrixKey = "WorldToViewMatrix";
-        constexpr const char* kViewToClipMatrixKey = "ViewToClipMatrix";
-
-        bool rrJustCreated = false;
-        if (!mDLSSRRFeature ||
-            !sPreTonemapDlssRrOwnsFeature ||
-            sPreTonemapRrRenderW != rrReq->renderWidth ||
-            sPreTonemapRrRenderH != rrReq->renderHeight ||
-            sPreTonemapRrOutputW != rrReq->outputWidth ||
-            sPreTonemapRrOutputH != rrReq->outputHeight ||
-            sPreTonemapRrPerfQuality != perfQuality ||
-            sPreTonemapRrCreateFlags != createFlags ||
-            sPreTonemapRrRenderPreset != rrRenderPreset)
-        {
-            if (mDLSSRRFeature && nvsdk_ngx_d3d12_releasefeature)
-            {
-                const std::uint64_t estBytes =
-                    static_cast<std::uint64_t>(std::max<U32>(1u, sPreTonemapRrOutputW)) *
-                    static_cast<std::uint64_t>(std::max<U32>(1u, sPreTonemapRrOutputH)) * 8ULL;
-                if (!retireNgxFeatureFenceDeferredOrDrain(
-                        mDLSSRRFeature,
-                        nvsdk_ngx_d3d12_releasefeature,
-                        estBytes,
-                        mD3D12Device, mD3D12Queue,
-                        mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
-                        mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
-                        mD3D12PresentCount,
-                        "dlss-rr-pretonemap-recreate",
-                        &mNGXCleanupFailed))
-                {
-                    return false;
-                }
-                sPreTonemapDlssRrOwnsFeature = false;
-            }
-            sDlssRrCreationFence = 0u;
-
-            const U32 createSlot = sPreTonemapRrAllocSlot;
-            if (!ensureRrCmdSlot(createSlot))
-            {
-                return false;
-            }
-
-            params->Reset();
-            params->Set(NVSDK_NGX_Parameter_CreationNodeMask, 1u);
-            params->Set(NVSDK_NGX_Parameter_VisibilityNodeMask, 1u);
-            params->Set(NVSDK_NGX_Parameter_Width, static_cast<unsigned int>(rrReq->renderWidth));
-            params->Set(NVSDK_NGX_Parameter_Height, static_cast<unsigned int>(rrReq->renderHeight));
-            params->Set(NVSDK_NGX_Parameter_OutWidth, static_cast<unsigned int>(rrReq->outputWidth));
-            params->Set(NVSDK_NGX_Parameter_OutHeight, static_cast<unsigned int>(rrReq->outputHeight));
-            params->Set(NVSDK_NGX_Parameter_PerfQualityValue, perfQuality);
-            params->Set(NVSDK_NGX_Parameter_RTXValue, 1);
-            params->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, createFlags);
-            applyDlssRenderPresetHints(params, rrRenderPreset);
-            params->Set(kDlssDenoiseModeKey, 1);
-            params->Set(kDlssRoughnessModeKey, 1u);
-            params->Set(kDlssUseHwDepthKey, 1u);
-            params->Set(kDlssEnableOutputSubrectsKey, 0);
-            params->Set(kFreeMemOnReleaseKey, 1);
-
-            void* featureHandle = nullptr;
-            const int createRes = safe_ngx_d3d12_create_feature(
-                nvsdk_ngx_d3d12_createfeature,
-                firedodo_streamline::nativeInterface(sPreTonemapRrCmdList).get(),
-                kNgxFeatureRayReconstructionLocal,
-                mDLSSRRParameters,
-                &featureHandle);
-            const HRESULT closeHr = sPreTonemapRrCmdList->Close();
-            if (!isNGXSuccess(createRes) || !featureHandle || FAILED(closeHr))
-            {
-                if (featureHandle && !isNGXSuccess(safe_ngx_d3d12_release_feature(nvsdk_ngx_d3d12_releasefeature, featureHandle)))
-                {
-                    mDLSSRRFeature = featureHandle;
-                    mNGXCleanupFailed = true;
-                }
-                LL_WARNS("Firedodo") << "Pre-tonemap DLSS-RR CreateFeature failed (NGX=0x"
-                    << std::hex << static_cast<std::uint32_t>(createRes) << ", close=0x" << closeHr << std::dec << ")." << LL_ENDL;
-                return false;
-            }
-
-            ID3D12CommandList* createLists[1] = { sPreTonemapRrCmdList };
-            queue12->ExecuteCommandLists(1u, createLists);
-            if (mD3D12FenceValue < UINT64_MAX - 1u)
-            {
-                ++mD3D12FenceValue;
-                (void)queue12->Signal(fence12, mD3D12FenceValue);
-                sPreTonemapRrAllocFence[createSlot] = mD3D12FenceValue;
-                if (fence12->GetCompletedValue() < mD3D12FenceValue)
-                {
-                    fence12->SetEventOnCompletion(mD3D12FenceValue, mD3D12FenceEvent);
-                    WaitForSingleObject(mD3D12FenceEvent, 5000u);
-                }
-            }
-            sPreTonemapRrAllocSlot = (createSlot + 1u) % 3u;
-            mDLSSRRFeature = featureHandle;
-            sPreTonemapDlssRrOwnsFeature = true;
-            rrJustCreated = true;
-            sPreTonemapRrRenderW = rrReq->renderWidth;
-            sPreTonemapRrRenderH = rrReq->renderHeight;
-            sPreTonemapRrOutputW = rrReq->outputWidth;
-            sPreTonemapRrOutputH = rrReq->outputHeight;
-            sPreTonemapRrPerfQuality = perfQuality;
-            sPreTonemapRrCreateFlags = createFlags;
-            sPreTonemapRrRenderPreset = rrRenderPreset;
-            (void)refreshNgxDlssVramStatsAtomic(params, true);
-        }
-
-        const U32 evalSlot = sPreTonemapRrAllocSlot;
-        if (!ensureRrCmdSlot(evalSlot))
-        {
-            return false;
-        }
-
-        D3D12_RESOURCE_BARRIER preBarriers[6] = {};
-        UINT preCount = 0u;
-        appendUniqueTransitionBarrier(
-            preBarriers, preCount, 6u, rrReq->worldHdrInput,
-            rrReq->worldHdrInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        appendUniqueTransitionBarrier(
-            preBarriers, preCount, 6u, rrReq->worldHdrOutput,
-            rrReq->worldHdrOutputStateBefore, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        appendUniqueTransitionBarrier(
-            preBarriers, preCount, 6u, rrReq->depthInput,
-            rrReq->depthInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        appendUniqueTransitionBarrier(
-            preBarriers, preCount, 6u, rrReq->velocityInput,
-            rrReq->velocityInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        if (rrReq->exposureInput)
-        {
-            appendUniqueTransitionBarrier(
-                preBarriers, preCount, 6u, rrReq->exposureInput,
-                rrReq->exposureInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        }
-        if (rrReq->reactiveMaskInput)
-        {
-            appendUniqueTransitionBarrier(
-                preBarriers, preCount, 6u, rrReq->reactiveMaskInput,
-                rrReq->reactiveMaskInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        }
-        if (preCount > 0u)
-        {
-            sPreTonemapRrCmdList->ResourceBarrier(preCount, preBarriers);
-        }
-
-        const float safeJitterX = std::isfinite(rrReq->jitterOffsetPxX) ? rrReq->jitterOffsetPxX : 0.0f;
-        const float safeJitterY = std::isfinite(rrReq->jitterOffsetPxY) ? rrReq->jitterOffsetPxY : 0.0f;
-        const float safeMvScaleX = std::isfinite(rrReq->mvScaleX) ? rrReq->mvScaleX : 1.0f;
-        const float safeMvScaleY = std::isfinite(rrReq->mvScaleY) ? rrReq->mvScaleY : 1.0f;
-        const float safeRrExpScale = (std::isfinite(rrReq->exposureScale) && rrReq->exposureScale > 0.0f)
-            ? std::clamp(rrReq->exposureScale, 0.05f, 16.0f)
-            : 1.0f;
-
-        params->Set(NVSDK_NGX_Parameter_Color, rrReq->worldHdrInput);
-        params->Set(NVSDK_NGX_Parameter_Output, rrReq->worldHdrOutput);
-        params->Set(NVSDK_NGX_Parameter_Depth, rrReq->depthInput);
-        params->Set(NVSDK_NGX_Parameter_MotionVectors, rrReq->velocityInput);
-        params->Set(kDlssInputDiffuseAlbedoKey, rrReq->diffuseAlbedoGuide);
-        params->Set(kDlssInputSpecularAlbedoKey, rrReq->specularAlbedoGuide);
-        params->Set(NVSDK_NGX_Parameter_GBuffer_Normals, rrReq->normalRoughnessGuide);
-        params->Set(NVSDK_NGX_Parameter_GBuffer_Roughness, rrReq->normalRoughnessGuide);
-        params->Set(kDlssInputRayTracingHitDistanceKey, rrReq->hitDistanceGuide);
-        if (rrReq->reactiveMaskInput)
-        {
-            params->Set(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, rrReq->reactiveMaskInput);
-        }
-        else
-        {
-            params->Set(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, static_cast<ID3D12Resource*>(nullptr));
-        }
-        params->Set(NVSDK_NGX_Parameter_ExposureTexture, rrReq->exposureInput);
-        params->Set(NVSDK_NGX_Parameter_Reset, (rrReq->resetHistory || rrJustCreated) ? 1 : 0);
-        params->Set(NVSDK_NGX_Parameter_Jitter_Offset_X, safeJitterX);
-        params->Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, safeJitterY);
-        params->Set(NVSDK_NGX_Parameter_MV_Scale_X, safeMvScaleX);
-        params->Set(NVSDK_NGX_Parameter_MV_Scale_Y, safeMvScaleY);
-        params->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, static_cast<unsigned int>(rrReq->renderWidth));
-        params->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, static_cast<unsigned int>(rrReq->renderHeight));
-        params->Set(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, 1.0f);
-        params->Set(NVSDK_NGX_Parameter_DLSS_Exposure_Scale, safeRrExpScale);
-
-        // R79b: Supply NVIDIA row-vector (v * M) unjittered camera matrices so nvngx_dlssd.dll
-        // transforms world-space normal guides (GBuffer.Normals) and HW depth accurately.
-        float rrWorldToViewRowVec[16] = {};
-        float rrViewToClipRowVec[16] = {};
-        if (rrReq->hasCameraMatrices)
-        {
-            std::memcpy(rrWorldToViewRowVec, rrReq->worldToViewRowVec, sizeof(rrWorldToViewRowVec));
-            std::memcpy(rrViewToClipRowVec, rrReq->viewToClipRowVec, sizeof(rrViewToClipRowVec));
-            params->Set(kWorldToViewMatrixKey, static_cast<void*>(rrWorldToViewRowVec));
-            params->Set(kViewToClipMatrixKey, static_cast<void*>(rrViewToClipRowVec));
-        }
-
-        bool evalException = false;
-        const int evalRes = safe_ngx_d3d12_evaluate_feature(
-            nvsdk_ngx_d3d12_evaluatefeature,
-            firedodo_streamline::nativeInterface(sPreTonemapRrCmdList).get(),
-            mDLSSRRFeature,
-            mDLSSRRParameters,
-            nullptr,
-            &evalException);
-        if (!isNGXSuccess(evalRes))
-        {
-            (void)sPreTonemapRrCmdList->Close();
-            if (mDLSSRRFeature && nvsdk_ngx_d3d12_releasefeature)
-            {
-                const std::uint64_t estBytes =
-                    static_cast<std::uint64_t>(std::max<U32>(1u, sPreTonemapRrOutputW)) *
-                    static_cast<std::uint64_t>(std::max<U32>(1u, sPreTonemapRrOutputH)) * 8ULL;
-                (void)retireNgxFeatureFenceDeferredOrDrain(
-                    mDLSSRRFeature,
-                    nvsdk_ngx_d3d12_releasefeature,
-                    estBytes,
-                    mD3D12Device, mD3D12Queue,
-                    mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
-                    mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
-                    mD3D12PresentCount,
-                    "dlss-rr-pretonemap-eval-fault",
-                    &mNGXCleanupFailed);
-            }
-            sPreTonemapDlssRrOwnsFeature = false;
-            mDLSSRRActive = false;
-            LL_WARNS("Firedodo") << "Pre-tonemap DLSS-RR EvaluateFeature failed (NGX=0x"
-                << std::hex << static_cast<std::uint32_t>(evalRes) << std::dec
-                << ", seh=" << (evalException ? 1 : 0) << "); falling back to SR." << LL_ENDL;
-            return false;
-        }
-
-        D3D12_RESOURCE_BARRIER uavOut = {};
-        uavOut.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        uavOut.UAV.pResource = rrReq->worldHdrOutput;
-        sPreTonemapRrCmdList->ResourceBarrier(1u, &uavOut);
-
-        D3D12_RESOURCE_BARRIER postBarriers[6] = {};
-        UINT postCount = 0u;
-        for (UINT i = 0u; i < preCount; ++i)
-        {
-            D3D12_RESOURCE_BARRIER& rev = postBarriers[postCount++];
-            rev = preBarriers[i];
-            std::swap(rev.Transition.StateBefore, rev.Transition.StateAfter);
-            if (rev.Transition.pResource == rrReq->worldHdrOutput)
-            {
-                rev.Transition.StateAfter = rrReq->worldHdrOutputStateAfter;
-            }
-        }
-        if (postCount > 0u)
-        {
-            sPreTonemapRrCmdList->ResourceBarrier(postCount, postBarriers);
-        }
-
-        if (FAILED(sPreTonemapRrCmdList->Close()))
-        {
-            return false;
-        }
-
-        ID3D12CommandList* evalLists[1] = { sPreTonemapRrCmdList };
-        queue12->ExecuteCommandLists(1u, evalLists);
-        if (mD3D12FenceValue < UINT64_MAX - 1u)
-        {
-            ++mD3D12FenceValue;
-            (void)queue12->Signal(fence12, mD3D12FenceValue);
-            sPreTonemapRrAllocFence[evalSlot] = mD3D12FenceValue;
-        }
-        sPreTonemapRrAllocSlot = (evalSlot + 1u) % 4u;
-        mDLSSRREvaluationCount++;
-        sNativeCutoverDlssOwner.lastEvaluatedFeature = mDLSSFeature;
-        sNativeCutoverDlssOwner.resetPending = false;
-        mDLSSResetPending = false;
-        mDLSSRRActive = true;
-        sPreTonemapDlssRrSucceededThisFrame = true;
-        return true;
-    }
-
-    // This experimental pass runs after world post-processing and has no
-    // consumer for its reconstructed reflection in the presented HDR image.
-    mDLSSRRActive = false;
-    const bool isFullCutover = firedodoIsNativeD3D12FullCutoverActive();
-    const bool worldStartedRr = tActiveBridgeRenderPacket
-        ? tActiveBridgeRenderPacket->camera.worldStarted
-        : (LLStartUp::getStartupState() >= STATE_STARTED);
-    if (isFullCutover && !worldStartedRr)
+    if (!rrReq)
     {
         return false;
     }
-    if (!mD3D12SwapChainActive)
+    if (!firedodo_streamline::isDlssRrSupported() ||
+        !mIsNvidia || !isDLSSRREnabled() ||
+        !mD3D12SwapChainActive || !mD3D12Device || !mD3D12Queue || !mD3D12Fence || !mD3D12FenceEvent ||
+        !rrReq->worldHdrInput || !rrReq->worldHdrOutput || !rrReq->depthInput || !rrReq->velocityInput ||
+        rrReq->worldHdrInput == rrReq->worldHdrOutput ||
+        !rrReq->diffuseAlbedoGuide || !rrReq->specularAlbedoGuide || !rrReq->normalRoughnessGuide ||
+        rrReq->renderWidth < 64u || rrReq->renderHeight < 64u ||
+        rrReq->outputWidth < rrReq->renderWidth || rrReq->outputHeight < rrReq->renderHeight)
     {
         return false;
     }
-    const bool rrSnapshotPass = tActiveBridgeRenderPacket
-        ? (tActiveBridgeRenderPacket->camera.cubeSnapshot ||
-           tActiveBridgeRenderPacket->camera.snapshot ||
-           tActiveBridgeRenderPacket->camera.reflectionRender ||
-           tActiveBridgeRenderPacket->camera.shadowRender ||
-           tActiveBridgeRenderPacket->camera.impostorRender ||
-           tActiveBridgeRenderPacket->camera.renderingHUDs ||
-           (!isFullCutover && tActiveBridgeRenderPacket->camera.curCameraId != static_cast<std::uint32_t>(LLViewerCamera::CAMERA_WORLD)))
-        : (gCubeSnapshot || gSnapshot || LLPipeline::sReflectionRender ||
-           LLPipeline::sShadowRender || LLPipeline::sImpostorRender || LLPipeline::sRenderingHUDs ||
-           (!isFullCutover && LLViewerCamera::sCurCameraID != LLViewerCamera::CAMERA_WORLD));
-    if (rrSnapshotPass)
-    {
-        return false;
-    }
-    if (!isDLSSRREnabled() || mNGXCleanupFailed || !mD3D12Device || !mD3D12Queue || !mD3D12CommandList ||
-        !nvsdk_ngx_d3d12_evaluatefeature)
-    {
-        return false;
-    }
+    sPreTonemapDlssRrHandledThisFrame = true;
+    sPreTonemapDlssRrSucceededThisFrame = false;
 
-    const NativeCutoverGBufferAndVelocitySnapshot nativeGBuf = queryActiveNativeCutoverGBufferAndVelocity();
-
-    U32 w = mRTTexWidth;
-    U32 h = mRTTexHeight;
-    if (w < 64 || h < 64)
-    {
-        if (nativeGBuf.valid)
-        {
-            w = nativeGBuf.width;
-            h = nativeGBuf.height;
-        }
-        else if (pack.mDepthBuffer)
-        {
-            w = static_cast<U32>(pack.mDepthBuffer->getWidth());
-            h = static_cast<U32>(pack.mDepthBuffer->getHeight());
-        }
-    }
-    if (w < 64 || h < 64)
-    {
-        return false;
-    }
-
-    const bool nativeExtentMatch =
-        nativeGBuf.valid &&
-        nativeGBuf.width == w &&
-        nativeGBuf.height == h;
-    auto* proof = firedodo_rr::currentGuideProofForTest();
-    const auto earlyPixelJitter = firedodo_dlss::projectionJitterToPixels(
-        pack.mCameraJitter.mV[0], pack.mCameraJitter.mV[1],
-        static_cast<int>(w), static_cast<int>(h));
-    if (isFullCutover)
-    {
-        const bool fresh = firedodo_rr::sameSubmittedFrame(
-            pack.mNativeRrWorldSubmission, nativeGBuf.worldSubmission, nativeGBuf.guideSubmission,
-            mNativeRrReflectionSubmission);
-        if (FiredodoNativeRrJitterProof* const jp = firedodoExchangeRrJitterProofForTest(nullptr))
-        {
-            (void)firedodoExchangeRrJitterProofForTest(jp);
-            jp->valid = nativeExtentMatch;
-            jp->gateFresh = fresh;
-            jp->packCameraJitterX = pack.mCameraJitter.mV[0];
-            jp->packCameraJitterY = pack.mCameraJitter.mV[1];
-            jp->rrPixelJitterX = earlyPixelJitter[0];
-            jp->rrPixelJitterY = earlyPixelJitter[1];
-            jp->width = w;
-            jp->height = h;
-        }
-        if (proof)
-        {
-            proof->gateVisited = true;
-            proof->freshnessMatched = fresh;
-            proof->requested = pack.mNativeRrWorldSubmission;
-            proof->world = nativeGBuf.worldSubmission;
-            proof->guides = nativeGBuf.guideSubmission;
-            proof->reflection = mNativeRrReflectionSubmission;
-            proof->width = nativeGBuf.width;
-            proof->height = nativeGBuf.height;
-        }
-        if (!nativeExtentMatch || !nativeGBuf.depthRes || !nativeGBuf.motionVectorsRes ||
-            !nativeGBuf.normalRoughnessRes || !fresh)
-        {
-            return false;
-        }
-    }
-
-    ID3D12Resource* reflRes = reinterpret_cast<ID3D12Resource*>(
-        mRTReflectionSharedD3D12 ? mRTReflectionSharedD3D12 : (isFullCutover ? nullptr : mColorSourceD3D12));
-    if (!reflRes)
-    {
-        return false;
-    }
     if (!mDLSSRRInitialized && !initDLSSRR())
     {
         return false;
     }
 
-    if (!allocateDLSSRRResources(w, h))
+    ID3D12Device* dev12 = reinterpret_cast<ID3D12Device*>(mD3D12Device);
+    ID3D12CommandQueue* queue12 = reinterpret_cast<ID3D12CommandQueue*>(mD3D12Queue);
+    ID3D12Fence* fence12 = reinterpret_cast<ID3D12Fence*>(mD3D12Fence);
+
+    const U32 evalSlot = sPreTonemapRrAllocSlot;
+    if (!sPreTonemapRrCmdAlloc[evalSlot])
+    {
+        if (FAILED(dev12->CreateCommandAllocator(
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                __uuidof(ID3D12CommandAllocator),
+                reinterpret_cast<void**>(&sPreTonemapRrCmdAlloc[evalSlot]))) ||
+            !sPreTonemapRrCmdAlloc[evalSlot])
+        {
+            return false;
+        }
+    }
+    const U64 waitFence = sPreTonemapRrAllocFence[evalSlot];
+    if (waitFence > 0u)
+    {
+        const U64 completed = fence12->GetCompletedValue();
+        if (completed == UINT64_MAX)
+        {
+            return false;
+        }
+        if (completed < waitFence)
+        {
+            fence12->SetEventOnCompletion(waitFence, mD3D12FenceEvent);
+            WaitForSingleObject(mD3D12FenceEvent, 5000u);
+        }
+    }
+    if (FAILED(sPreTonemapRrCmdAlloc[evalSlot]->Reset()))
+    {
+        return false;
+    }
+    if (!sPreTonemapRrCmdList)
+    {
+        if (FAILED(dev12->CreateCommandList(
+                0u,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                sPreTonemapRrCmdAlloc[evalSlot],
+                nullptr,
+                __uuidof(ID3D12GraphicsCommandList),
+                reinterpret_cast<void**>(&sPreTonemapRrCmdList))) ||
+            !sPreTonemapRrCmdList)
+        {
+            return false;
+        }
+    }
+    else if (FAILED(sPreTonemapRrCmdList->Reset(sPreTonemapRrCmdAlloc[evalSlot], nullptr)))
     {
         return false;
     }
 
-    ID3D12Resource* outRes = reinterpret_cast<ID3D12Resource*>(mDLSSRROutputD3D12);
-    if (!outRes || !mDLSSRRFeature || !mDLSSRRParameters)
+    firedodo_streamline::DlssRrEvalParams slRr{};
+    slRr.cmdList = sPreTonemapRrCmdList;
+    slRr.worldHdrInput = rrReq->worldHdrInput;
+    slRr.worldHdrInputState = rrReq->worldHdrInputState;
+    slRr.worldHdrOutput = rrReq->worldHdrOutput;
+    slRr.worldHdrOutputStateBefore = rrReq->worldHdrOutputStateBefore;
+    slRr.worldHdrOutputStateAfter = rrReq->worldHdrOutputStateAfter;
+    slRr.depthInput = rrReq->depthInput;
+    slRr.depthInputState = rrReq->depthInputState;
+    slRr.velocityInput = rrReq->velocityInput;
+    slRr.velocityInputState = rrReq->velocityInputState;
+    slRr.diffuseAlbedoGuide = rrReq->diffuseAlbedoGuide;
+    slRr.specularAlbedoGuide = rrReq->specularAlbedoGuide;
+    slRr.normalRoughnessGuide = rrReq->normalRoughnessGuide;
+    slRr.hitDistanceGuide = rrReq->hitDistanceGuide;
+    slRr.reactiveMaskInput = rrReq->reactiveMaskInput;
+    slRr.reactiveMaskInputState = rrReq->reactiveMaskInputState;
+    slRr.exposureInput = rrReq->exposureInput;
+    slRr.exposureInputState = rrReq->exposureInputState;
+    slRr.exposureScale = rrReq->exposureScale;
+    slRr.renderWidth = rrReq->renderWidth;
+    slRr.renderHeight = rrReq->renderHeight;
+    slRr.outputWidth = rrReq->outputWidth;
+    slRr.outputHeight = rrReq->outputHeight;
+    slRr.dlssMode = static_cast<int>(mDLSSMode);
+    slRr.renderPreset = queryConfiguredDlssRenderPreset();
+    slRr.hasWorldToViewRowVec = rrReq->hasCameraMatrices;
+    if (rrReq->hasCameraMatrices)
     {
-        return false;
+        std::memcpy(slRr.worldToViewRowVec, rrReq->worldToViewRowVec, sizeof(slRr.worldToViewRowVec));
     }
-    const auto reflectionDesc = reflRes->GetDesc();
-    const auto outputDesc = outRes->GetDesc();
-    if (reflectionDesc.Dimension != outputDesc.Dimension || reflectionDesc.Format != outputDesc.Format ||
-        reflectionDesc.Width != outputDesc.Width || reflectionDesc.Height != outputDesc.Height ||
-        reflectionDesc.MipLevels != outputDesc.MipLevels || reflectionDesc.DepthOrArraySize != outputDesc.DepthOrArraySize ||
-        reflectionDesc.SampleDesc.Count != outputDesc.SampleDesc.Count ||
-        reflectionDesc.SampleDesc.Quality != outputDesc.SampleDesc.Quality)
+    slRr.camera = tPendingDlssCameraConstants;
+    slRr.camera.jitterOffsetPxX = rrReq->jitterOffsetPxX;
+    slRr.camera.jitterOffsetPxY = rrReq->jitterOffsetPxY;
+    slRr.camera.motionVecScaleToUvX =
+        rrReq->mvScaleX / static_cast<float>(std::max<std::uint32_t>(1u, rrReq->renderWidth));
+    slRr.camera.motionVecScaleToUvY =
+        rrReq->mvScaleY / static_cast<float>(std::max<std::uint32_t>(1u, rrReq->renderHeight));
+    slRr.camera.resetHistory = rrReq->resetHistory || sNativeCutoverDlssOwner.resetPending;
+
+    const bool evalOk = firedodo_streamline::evaluateDlssRr(slRr);
+    if (!evalOk || FAILED(sPreTonemapRrCmdList->Close()))
     {
-        return false;
-    }
-
-    const bool useNativeDepth = nativeExtentMatch && nativeGBuf.depthRes != nullptr;
-    const bool useNativeMotionVectors = nativeExtentMatch && nativeGBuf.motionVectorsRes != nullptr;
-    const bool useNativeNormalRoughness = nativeExtentMatch && nativeGBuf.normalRoughnessRes != nullptr;
-
-    ID3D12Resource* depthRes = useNativeDepth ? nativeGBuf.depthRes : nullptr;
-    ID3D12Resource* mvecRes = useNativeMotionVectors ? nativeGBuf.motionVectorsRes : nullptr;
-    ID3D12Resource* normalRoughnessRes = useNativeNormalRoughness
-        ? nativeGBuf.normalRoughnessRes
-        : nullptr;
-    if (!depthRes || !mvecRes)
-    {
-        return false;
-    }
-
-    if (proof) proof->sdkSetupReached = true;
-    auto* params = reinterpret_cast<NVSDK_NGX_Parameter*>(mDLSSRRParameters);
-    const auto pixelJitter = firedodo_dlss::projectionJitterToPixels(
-        pack.mCameraJitter.mV[0], pack.mCameraJitter.mV[1],
-        static_cast<int>(w), static_cast<int>(h));
-
-    params->Set(NVSDK_NGX_Parameter_Color, reflRes);
-    params->Set(NVSDK_NGX_Parameter_Output, outRes);
-    params->Set(NVSDK_NGX_Parameter_Depth, depthRes);
-    params->Set(NVSDK_NGX_Parameter_MotionVectors, mvecRes);
-    params->Set(NVSDK_NGX_Parameter_GBuffer_Normals, normalRoughnessRes);
-    params->Set(NVSDK_NGX_Parameter_GBuffer_Roughness, normalRoughnessRes);
-    params->Set(NVSDK_NGX_Parameter_Reset, pack.mResetHistory ? 1 : 0);
-    params->Set(NVSDK_NGX_Parameter_Jitter_Offset_X, pixelJitter[0]);
-    params->Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, pixelJitter[1]);
-    params->Set(NVSDK_NGX_Parameter_MV_Scale_X, nativeGBuf.mvScaleX);
-    params->Set(NVSDK_NGX_Parameter_MV_Scale_Y, nativeGBuf.mvScaleY);
-    params->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, static_cast<unsigned int>(w));
-    params->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, static_cast<unsigned int>(h));
-    params->Set(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, 1.0f);
-    params->Set(NVSDK_NGX_Parameter_DLSS_Exposure_Scale, 1.0f);
-
-    bool rrUsedAuxAlloc = false;
-    S32 rrAllocSlotIdx = 0;
-    bool rrReusedAlloc = false;
-    ID3D12CommandAllocator* alloc = acquireRtxPresentFrameCommandAllocator(
-        mD3D12Allocators,
-        mD3D12FrameSlot,
-        mD3D12Fence,
-        mD3D12FenceEvent,
-        rrUsedAuxAlloc,
-        rrAllocSlotIdx,
-        rrReusedAlloc);
-    (void)rrReusedAlloc;
-    if (!alloc)
-    {
-        return false;
-    }
-    ID3D12GraphicsCommandList* list = reinterpret_cast<ID3D12GraphicsCommandList*>(mD3D12CommandList);
-    if (FAILED(list->Reset(alloc, nullptr)))
-    {
+        if (!evalOk)
+        {
+            (void)sPreTonemapRrCmdList->Close();
+        }
+        mDLSSRRActive = false;
         return false;
     }
 
-    // 1. Transition resources for DLSS-RR evaluation
-    D3D12_RESOURCE_BARRIER preBarriers[5] = {};
-    UINT preCount = 0u;
-    appendUniqueTransitionBarrier(
-        preBarriers, preCount, 5u, reflRes,
-        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    appendUniqueTransitionBarrier(
-        preBarriers, preCount, 5u, outRes,
-        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    appendUniqueTransitionBarrier(
-        preBarriers, preCount, 5u, depthRes,
-        useNativeDepth ? kNativeCutoverDepthSteadyState : D3D12_RESOURCE_STATE_COMMON,
-        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    appendUniqueTransitionBarrier(
-        preBarriers, preCount, 5u, mvecRes,
-        useNativeMotionVectors ? kNativeCutoverSrvSteadyState : D3D12_RESOURCE_STATE_COMMON,
-        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    if (normalRoughnessRes)
+    ID3D12CommandList* evalLists[1] = { sPreTonemapRrCmdList };
+    queue12->ExecuteCommandLists(1u, evalLists);
+    if (mD3D12FenceValue < UINT64_MAX - 1u)
     {
-        appendUniqueTransitionBarrier(
-            preBarriers, preCount, 5u, normalRoughnessRes,
-            kNativeCutoverSrvSteadyState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ++mD3D12FenceValue;
+        (void)queue12->Signal(fence12, mD3D12FenceValue);
+        sPreTonemapRrAllocFence[evalSlot] = mD3D12FenceValue;
     }
-    if (preCount > 0u)
-    {
-        list->ResourceBarrier(preCount, preBarriers);
-    }
-
-    const int evalRes = safe_ngx_d3d12_evaluate_feature(
-        nvsdk_ngx_d3d12_evaluatefeature, firedodo_streamline::nativeInterface(list).get(), mDLSSRRFeature, params, nullptr);
-    if (!isNGXSuccess(evalRes))
-    {
-        (void)list->Close();
-        return false;
-    }
-
-    // 2. Restore exact steady-state resource states for all bound inputs/outputs
-    emitReverseTransitionBarriers(list, preBarriers, preCount);
-
-    // Copy validated output into the experimental reflection resource.
-    D3D12_RESOURCE_BARRIER copyBarriers[2] = {};
-    UINT copyCount = 0u;
-    appendUniqueTransitionBarrier(copyBarriers, copyCount, 2u, reflRes,
-        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-    appendUniqueTransitionBarrier(copyBarriers, copyCount, 2u, outRes,
-        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    list->ResourceBarrier(copyCount, copyBarriers);
-    list->CopyResource(reflRes, outRes);
-    emitReverseTransitionBarriers(list, copyBarriers, copyCount);
-
-    if (FAILED(list->Close()))
-    {
-        return false;
-    }
-
-    ID3D12CommandList* lists[] = { list };
-    reinterpret_cast<ID3D12CommandQueue*>(mD3D12Queue)->ExecuteCommandLists(1, lists);
-    recordRtxPresentFrameCommandAllocatorFence(
-        rrUsedAuxAlloc, rrAllocSlotIdx, mD3D12Queue, mD3D12Fence, mD3D12FenceValue);
-    publishClosedRtxPresentFrameCommandAllocator(alloc, rrUsedAuxAlloc, rrAllocSlotIdx);
-
+    sPreTonemapRrAllocSlot = (evalSlot + 1u) % 4u;
+    sPreTonemapRrRenderW = rrReq->renderWidth;
+    sPreTonemapRrRenderH = rrReq->renderHeight;
+    sPreTonemapRrOutputW = rrReq->outputWidth;
+    sPreTonemapRrOutputH = rrReq->outputHeight;
     mDLSSRREvaluationCount++;
+    sNativeCutoverDlssOwner.resetPending = false;
+    mDLSSResetPending = false;
+    mDLSSRRActive = true;
+    sPreTonemapDlssRrSucceededThisFrame = true;
     return true;
-#endif
 }
 
 bool firedodoEvaluateNativeD3D12DlssRrPreTonemap(
@@ -3271,12 +2176,7 @@ bool firedodoEvaluateNativeD3D12DlssRrPreTonemap(
 
 std::uint64_t firedodoQueryNgxDlssGpuVramBytes() noexcept
 {
-    const auto* bridge = FiredodoRenderBridge::getExistingInstance();
-    if (!bridge || !bridge->hasActiveNgxDlssFeature())
-    {
-        return 0u;
-    }
-    return firedodo_d3d12_rtx::sNgxDlssVramBytesAtomic.load(std::memory_order_relaxed);
+    return firedodo_streamline::queryDlssVramUsageBytes();
 }
 
 std::uint64_t firedodoQuerySwapChainGpuVramBytes() noexcept

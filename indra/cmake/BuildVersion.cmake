@@ -35,6 +35,26 @@ if (NOT DEFINED VIEWER_SHORT_VERSION) # will be true in indra/, false in indra/n
     endif ()
     # </FS:PP>
 
+    # Wildfire: refresh git commit hash dynamically so binary About/version strings match current HEAD.
+    find_package(Git QUIET)
+    if (Git_FOUND)
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" rev-parse --short=10 HEAD
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/.."
+            RESULT_VARIABLE _wildfire_git_status
+            OUTPUT_VARIABLE _wildfire_git_hash
+            ERROR_QUIET
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+        )
+        if (_wildfire_git_status EQUAL 0 AND _wildfire_git_hash MATCHES "^[0-9a-fA-F]+$")
+            set(VIEWER_VERSION_GITHASH "\"${_wildfire_git_hash}\"" CACHE STRING "Git commit hash" FORCE)
+            message(STATUS "Wildfire git commit hash: ${_wildfire_git_hash}")
+        endif ()
+    endif ()
+    if (NOT DEFINED VIEWER_VERSION_GITHASH OR "${VIEWER_VERSION_GITHASH}" STREQUAL "")
+        set(VIEWER_VERSION_GITHASH "\"unknown\"")
+    endif ()
+
     set(VIEWER_CHANNEL_VERSION_DEFINES
         "LL_VIEWER_CHANNEL=${VIEWER_CHANNEL}"
         "LL_VIEWER_VERSION_MAJOR=${VIEWER_VERSION_MAJOR}"

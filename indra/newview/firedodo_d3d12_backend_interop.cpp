@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <d3d12sdklayers.h>
+#include <dxgi1_6.h>
 #include <filesystem>
 
 extern std::uint64_t firedodoQueryD3D12TrackedUploadRingBytes() noexcept;
@@ -21,7 +22,8 @@ namespace
 
 bool firedodoIsStagedDlssRrRuntimeAvailable() noexcept
 {
-    return gFiredodoStagedDlssRrRuntimeAvailable.load(std::memory_order_acquire);
+    return firedodo_streamline::isDlssRrSupported() ||
+        gFiredodoStagedDlssRrRuntimeAvailable.load(std::memory_order_acquire);
 }
 
 EFiredodoDLSSMode FiredodoRenderBridge::getDLSSMode() const
@@ -646,10 +648,11 @@ bool FiredodoRenderBridge::initD3D12Backend()
 
     invalidateGpuBudgetSnapshot();
     mGpuBudgetLuidKnown = false;
+    mDLSSSupported = false;
+    mDLSSRRSupported = false;
     mFrameGenSupported = false;
+    gFiredodoStagedDlssRrRuntimeAvailable.store(false, std::memory_order_release);
     std::optional<firedodo_native::AdapterIdentity> requiredAdapter;
-
-    const bool streamlineInitialized = firedodo_streamline::initialize();
 
     mD3D12Module = LoadLibraryW(L"d3d12.dll");
     mDXGIModule = LoadLibraryW(L"dxgi.dll");
@@ -757,46 +760,150 @@ bool FiredodoRenderBridge::initD3D12Backend()
                          << " autoDred=" << (autoDredTriggered ? 1 : 0)
                          << LL_ENDL;
 
-    IDXGIFactory2* factory = nullptr;
-    HRESULT hr = pfn_CreateDXGIFactory1(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&factory));
-    if (FAILED(hr) || !factory)
+    // Unified high-performance D3D12 adapter selection (IDXGIFactory6 HIGH_PERFORMANCE with D3D12 probe,
+    // falling back to EnumAdapters1) so hybrid Optimus/iGPU+dGPU laptops consistently pick the discrete GPU.
+    auto selectBestD3D12Adapter = [&](IDXGIFactory2* fac, IDXGIAdapter1*& outAdapter,
+                                      LUID& outLuid, DXGI_ADAPTER_DESC1& outDesc,
+                                      const LUID* matchExactLuid) -> bool {
+        auto tryCandidate = [&](IDXGIAdapter1* cand) -> bool {
+            if (!cand) return false;
+            DXGI_ADAPTER_DESC1 desc = {};
+            if (FAILED(cand->GetDesc1(&desc))) return false;
+            if (matchExactLuid &&
+                (desc.AdapterLuid.LowPart != matchExactLuid->LowPart ||
+                 desc.AdapterLuid.HighPart != matchExactLuid->HighPart))
+            {
+                return false;
+            }
+            const auto identity = firedodoAdapterIdentity(desc.AdapterLuid);
+            const bool isSoftwareAdapter = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+            const auto* reqPtr = requiredAdapter ? &*requiredAdapter : nullptr;
+            const bool eligible =
+                firedodo_native::eligibleAdapter(desc.VendorId, isSoftwareAdapter, identity, reqPtr) ||
+                (!requiredAdapter &&
+                 firedodo_native::eligibleModernD3d12BaseAdapter(desc.VendorId, isSoftwareAdapter, identity, nullptr));
+            if (!eligible) return false;
+            // Verify the adapter actually supports D3D12 feature level 11_0 before committing to it.
+            if (FAILED(sysCreateDevice(cand, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), nullptr)))
+            {
+                return false;
+            }
+            outAdapter = cand;
+            outLuid = desc.AdapterLuid;
+            outDesc = desc;
+            return true;
+        };
+
+        IDXGIFactory6* fac6 = nullptr;
+        if (SUCCEEDED(fac->QueryInterface(__uuidof(IDXGIFactory6), reinterpret_cast<void**>(&fac6))) && fac6)
+        {
+            for (UINT i = 0; ; ++i)
+            {
+                IDXGIAdapter1* cand = nullptr;
+                if (fac6->EnumAdapterByGpuPreference(
+                        i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                        __uuidof(IDXGIAdapter1), reinterpret_cast<void**>(&cand)) == DXGI_ERROR_NOT_FOUND)
+                {
+                    break;
+                }
+                if (tryCandidate(cand))
+                {
+                    fac6->Release();
+                    return true;
+                }
+                if (cand) cand->Release();
+            }
+            fac6->Release();
+        }
+        for (UINT i = 0; ; ++i)
+        {
+            IDXGIAdapter1* cand = nullptr;
+            if (fac->EnumAdapters1(i, &cand) == DXGI_ERROR_NOT_FOUND) break;
+            if (tryCandidate(cand))
+            {
+                return true;
+            }
+            if (cand) cand->Release();
+        }
+        return false;
+    };
+
+    IDXGIFactory2* probeFactory = nullptr;
+    HRESULT hr = sysCreateFactory1(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&probeFactory));
+    if (FAILED(hr) || !probeFactory)
     {
         firedodo_streamline::unload();
         LL_WARNS("Firedodo") << "CreateDXGIFactory1 failed." << LL_ENDL;
         return false;
     }
 
-    IDXGIAdapter1* chosenAdapter = nullptr;
+    IDXGIAdapter1* probeAdapter = nullptr;
     LUID chosenAdapterLuid{};
     DXGI_ADAPTER_DESC1 chosenAdapterDesc{};
-    for (UINT i = 0; ; ++i)
+    const bool foundAdapter = selectBestD3D12Adapter(
+        probeFactory, probeAdapter, chosenAdapterLuid, chosenAdapterDesc, nullptr);
+    LARGE_INTEGER umdVer{};
+    const bool hasUmdVer = foundAdapter && probeAdapter &&
+        SUCCEEDED(probeAdapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umdVer)) &&
+        umdVer.QuadPart != 0;
+    if (probeAdapter)
     {
-        IDXGIAdapter1* cand = nullptr;
-        if (factory->EnumAdapters1(i, &cand) == DXGI_ERROR_NOT_FOUND) break;
-        DXGI_ADAPTER_DESC1 desc = {};
-        cand->GetDesc1(&desc);
-        const auto identity=firedodoAdapterIdentity(desc.AdapterLuid);
-        const bool isSoftwareAdapter = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
-        const auto* reqPtr = requiredAdapter ? &*requiredAdapter : nullptr;
-        if (firedodo_native::eligibleAdapter(desc.VendorId, isSoftwareAdapter, identity, reqPtr) ||
-            (!requiredAdapter &&
-             firedodo_native::eligibleModernD3d12BaseAdapter(desc.VendorId, isSoftwareAdapter, identity, nullptr)))
-        {
-            chosenAdapter = cand;
-            chosenAdapterLuid = desc.AdapterLuid;
-            chosenAdapterDesc = desc;
-            break;
-        }
-        cand->Release();
+        probeAdapter->Release();
+        probeAdapter = nullptr;
     }
-    factory->Release();
+    probeFactory->Release();
+    probeFactory = nullptr;
 
-    if(!chosenAdapter)
+    if (!foundAdapter)
     {
         firedodo_streamline::unload();
         LL_WARNS("Firedodo") << "No compatible hardware D3D12 adapter"
             << (requiredAdapter ? " matches the existing D3D11 transport LUID" : " is available")
             << "; native D3D12 is disabled." << LL_ENDL;
+        return false;
+    }
+
+    // Keep bridge vendor/VRAM metadata synchronized with the actual chosen D3D12 adapter.
+    mDedicatedVRAMBytes = static_cast<U64>(chosenAdapterDesc.DedicatedVideoMemory);
+    mGPUModelName = ll_convert_wide_to_string(chosenAdapterDesc.Description);
+    mIsNvidia = (chosenAdapterDesc.VendorId == 0x10DE);
+    mIsAmd = (chosenAdapterDesc.VendorId == 0x1002 || chosenAdapterDesc.VendorId == 0x1022);
+    mIsIntel = (chosenAdapterDesc.VendorId == 0x8086);
+    if (mIsNvidia) mGPUVendor = EFiredodoGPUVendor::NVIDIA;
+    else if (mIsAmd) mGPUVendor = EFiredodoGPUVendor::AMD;
+    else if (mIsIntel) mGPUVendor = EFiredodoGPUVendor::Intel;
+    else mGPUVendor = EFiredodoGPUVendor::Unknown;
+
+    // Only attempt optional Streamline BYO-DLL initialization on NVIDIA hardware adapters.
+    const bool streamlineInitialized = mIsNvidia && firedodo_streamline::initialize();
+
+    IDXGIFactory2* factory = nullptr;
+    auto createFactoryFn = (streamlineInitialized && firedodo_streamline::interposerHooks().createFactory)
+        ? firedodo_streamline::interposerHooks().createFactory
+        : sysCreateFactory1;
+    hr = createFactoryFn(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&factory));
+    if (FAILED(hr) || !factory)
+    {
+        firedodo_streamline::unload();
+        hr = sysCreateFactory1(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&factory));
+        if (FAILED(hr) || !factory)
+        {
+            LL_WARNS("Firedodo") << "CreateDXGIFactory1 failed." << LL_ENDL;
+            return false;
+        }
+    }
+
+    IDXGIAdapter1* chosenAdapter = nullptr;
+    if (!selectBestD3D12Adapter(factory, chosenAdapter, chosenAdapterLuid, chosenAdapterDesc, &chosenAdapterLuid))
+    {
+        (void)selectBestD3D12Adapter(factory, chosenAdapter, chosenAdapterLuid, chosenAdapterDesc, nullptr);
+    }
+    factory->Release();
+
+    if (!chosenAdapter)
+    {
+        firedodo_streamline::unload();
+        LL_WARNS("Firedodo") << "No compatible hardware D3D12 adapter could be re-acquired; native D3D12 is disabled." << LL_ENDL;
         return false;
     }
 
@@ -809,9 +916,16 @@ bool FiredodoRenderBridge::initD3D12Backend()
         {
             pfn_D3D12CreateDevice = hooks.createDevice;
             pfn_CreateDXGIFactory1 = hooks.createFactory;
+            mDLSSSupported = firedodo_streamline::isDlssSrSupported();
+            mDLSSRRSupported = firedodo_streamline::isDlssRrSupported();
             mFrameGenSupported = firedodo_streamline::isLiveFrameGenSupported();
-            LL_INFOS("Firedodo") << "[StreamlinePilot] backend registered; frameGenSupported="
-                                 << (mFrameGenSupported ? 1 : 0) << LL_ENDL;
+            gFiredodoStagedDlssRrRuntimeAvailable.store(mDLSSRRSupported, std::memory_order_release);
+            LL_INFOS("Firedodo") << "[StreamlineBYO] backend registered; dlssSr="
+                                 << (mDLSSSupported ? 1 : 0)
+                                 << " dlssRr=" << (mDLSSRRSupported ? 1 : 0)
+                                 << " frameGen=" << (mFrameGenSupported ? 1 : 0)
+                                 << " reflex=" << (firedodo_streamline::isReflexSupported() ? 1 : 0)
+                                 << LL_ENDL;
         }
         else
         {
@@ -821,23 +935,23 @@ bool FiredodoRenderBridge::initD3D12Backend()
                 dev->Release();
                 dev = nullptr;
             }
-            LL_WARNS("Firedodo") << "[StreamlinePilot] device creation or registration rejected; hr=0x"
+            LL_WARNS("Firedodo") << "[StreamlineBYO] device creation or registration rejected; hr=0x"
                                 << std::hex << hr << std::dec << LL_ENDL;
         }
     }
     if (!dev)
     {
         firedodo_streamline::unload();
+        mDLSSSupported = false;
+        mDLSSRRSupported = false;
+        mFrameGenSupported = false;
+        gFiredodoStagedDlssRrRuntimeAvailable.store(false, std::memory_order_release);
         if (streamlineInitialized)
         {
-            LL_WARNS("Firedodo") << "[StreamlinePilot] falling back to system D3D12 and NVAPI" << LL_ENDL;
+            LL_WARNS("Firedodo") << "[StreamlineBYO] falling back to system D3D12" << LL_ENDL;
         }
         hr = sysCreateDevice(chosenAdapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev));
     }
-    LARGE_INTEGER umdVer{};
-    const bool hasUmdVer =
-        SUCCEEDED(chosenAdapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umdVer)) &&
-        umdVer.QuadPart != 0;
     chosenAdapter->Release();
 
     if (FAILED(hr) || !dev)
@@ -1232,230 +1346,20 @@ bool FiredodoRenderBridge::initInterop(bool initializeLegacyNGX)
 }
 bool FiredodoRenderBridge::initNGX()
 {
-#if !FIREDODO_HAS_NVIDIA_NGX_SDK
-    if (!mNGXAttempted)
-    {
-        mNGXAttempted = true;
-        mDLSSSupported = false;
-        mDLSSRRSupported = false;
-        LL_INFOS("Firedodo") << "Built without NVIDIA NGX SDK headers; native DLSS disabled (using fallback)." << LL_ENDL;
-    }
-    return false;
-#else
     if (mNGXInitialized)
     {
-        return true;
+        return firedodo_streamline::isDlssSrSupported();
     }
-
-    if (LLStartUp::getStartupState() < STATE_STARTED)
-    {
-        return false;
-    }
-
     if (!mD3D12Device && !initD3D12Backend())
     {
         return false;
     }
-
-    if (mNGXAttempted)
-    {
-        return false;
-    }
     mNGXAttempted = true;
-
-    wchar_t runtimeDir[32768] = {};
-    wchar_t shimPath[32768] = {};
-    const DWORD pathLength = GetModuleFileNameW(
-        nullptr, runtimeDir, static_cast<DWORD>(std::size(runtimeDir)));
-    wchar_t* separator = (pathLength && pathLength < std::size(runtimeDir)) ?
-        wcsrchr(runtimeDir, L'\\') : nullptr;
-    HMODULE ngx_mod = nullptr;
-    if (separator)
-    {
-        wcscpy_s(shimPath, runtimeDir);
-        wchar_t* shimSep = wcsrchr(shimPath, L'\\');
-        if (shimSep)
-        {
-            wcscpy_s(shimSep + 1, std::size(shimPath) - (shimSep + 1 - shimPath),
-                     L"firedodo_ngx_d3d12_shim.dll");
-            ngx_mod = LoadLibraryW(shimPath);
-        }
-        *separator = L'\0';
-    }
-    {
-        std::error_code ec;
-        const bool stagedRrAvailable =
-            (runtimeDir[0] != L'\0') &&
-            std::filesystem::is_regular_file(std::filesystem::path(runtimeDir) / L"nvngx_dlssd.dll", ec);
-        gFiredodoStagedDlssRrRuntimeAvailable.store(stagedRrAvailable, std::memory_order_release);
-    }
-
-    if (!ngx_mod)
-    {
-        char ngx_path[MAX_PATH] = { 0 };
-        DWORD path_len = sizeof(ngx_path);
-        HKEY hKey = nullptr;
-        std::string dll_path = "nvngx.dll";
-
-        if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\NVIDIA Corporation\\Global\\NGXCore", 0, KEY_READ, &hKey) == ERROR_SUCCESS)
-        {
-            if (RegQueryValueExA(hKey, "FullPath", nullptr, nullptr, reinterpret_cast<LPBYTE>(ngx_path), &path_len) == ERROR_SUCCESS)
-            {
-                dll_path = std::string(ngx_path) + "\\nvngx.dll";
-            }
-            RegCloseKey(hKey);
-        }
-
-        ngx_mod = LoadLibraryA(dll_path.c_str());
-        if (!ngx_mod)
-        {
-            LL_WARNS("Firedodo") << "Failed to load NVIDIA NGX D3D12 runtime library; native super resolution unavailable." << LL_ENDL;
-            return false;
-        }
-    }
-
-    mNGXModule = ngx_mod;
-
-    auto resolveSym = [&](const char* shimName, const char* rawName) -> FARPROC
-    {
-        FARPROC p = GetProcAddress(ngx_mod, shimName);
-        return p ? p : GetProcAddress(ngx_mod, rawName);
-    };
-
-    nvsdk_ngx_d3d12_init = reinterpret_cast<PFN_NVSDK_NGX_D3D12_Init>(
-        GetProcAddress(ngx_mod, "NVSDK_NGX_D3D12_Init"));
-    nvsdk_ngx_d3d12_init_projectid = reinterpret_cast<PFN_NVSDK_NGX_D3D12_Init_ProjectID>(
-        resolveSym("Firedodo_NGX_D3D12_Init_ProjectID", "NVSDK_NGX_D3D12_Init_ProjectID"));
-    nvsdk_ngx_d3d12_getcapabilityparameters = reinterpret_cast<PFN_NVSDK_NGX_D3D12_GetCapabilityParameters>(
-        resolveSym("Firedodo_NGX_D3D12_GetCapabilityParameters", "NVSDK_NGX_D3D12_GetCapabilityParameters"));
-    nvsdk_ngx_d3d12_allocateparameters = reinterpret_cast<PFN_NVSDK_NGX_D3D12_AllocateParameters>(
-        GetProcAddress(ngx_mod, "NVSDK_NGX_D3D12_AllocateParameters"));
-    if (!nvsdk_ngx_d3d12_allocateparameters &&
-        gFiredodoStagedDlssRrRuntimeAvailable.load(std::memory_order_acquire))
-    {
-        nvsdk_ngx_d3d12_allocateparameters = reinterpret_cast<PFN_NVSDK_NGX_D3D12_AllocateParameters>(
-            nvsdk_ngx_d3d12_getcapabilityparameters);
-    }
-    nvsdk_ngx_d3d12_destroyparameters = reinterpret_cast<PFN_NVSDK_NGX_D3D12_DestroyParameters>(
-        resolveSym("Firedodo_NGX_D3D12_DestroyParameters", "NVSDK_NGX_D3D12_DestroyParameters"));
-    nvsdk_ngx_d3d12_createfeature = reinterpret_cast<PFN_NVSDK_NGX_D3D12_CreateFeature>(
-        resolveSym("Firedodo_NGX_D3D12_CreateFeature", "NVSDK_NGX_D3D12_CreateFeature"));
-    nvsdk_ngx_d3d12_releasefeature = reinterpret_cast<PFN_NVSDK_NGX_D3D12_ReleaseFeature>(
-        resolveSym("Firedodo_NGX_D3D12_ReleaseFeature", "NVSDK_NGX_D3D12_ReleaseFeature"));
-    nvsdk_ngx_d3d12_evaluatefeature = reinterpret_cast<PFN_NVSDK_NGX_D3D12_EvaluateFeature>(
-        resolveSym("Firedodo_NGX_D3D12_EvaluateFeature", "NVSDK_NGX_D3D12_EvaluateFeature"));
-    nvsdk_ngx_d3d12_shutdown1 = reinterpret_cast<PFN_NVSDK_NGX_D3D12_Shutdown1>(
-        resolveSym("Firedodo_NGX_D3D12_Shutdown1", "NVSDK_NGX_D3D12_Shutdown1"));
-
-    if ((!nvsdk_ngx_d3d12_init && !nvsdk_ngx_d3d12_init_projectid) ||
-        !nvsdk_ngx_d3d12_getcapabilityparameters || !nvsdk_ngx_d3d12_destroyparameters ||
-        !nvsdk_ngx_d3d12_createfeature || !nvsdk_ngx_d3d12_evaluatefeature)
-    {
-        LL_WARNS("Firedodo") << "Failed to resolve required NGX D3D12 function entrypoints; native super resolution unavailable." << LL_ENDL;
-        return false;
-    }
-
-    wchar_t tempPath[MAX_PATH] = { 0 };
-    DWORD tLen = GetTempPathW(MAX_PATH, tempPath);
-    if (tLen == 0 || tLen >= MAX_PATH)
-    {
-        wcscpy_s(tempPath, L"C:\\Temp");
-    }
-
-    const wchar_t* paths[] = { runtimeDir };
-    NVSDK_NGX_FeatureCommonInfo featureInfo = {};
-    if (runtimeDir[0] != L'\0')
-    {
-        featureInfo.PathListInfo = { paths, 1 };
-    }
-
-    const auto nativeDevice = firedodo_streamline::nativeInterface(reinterpret_cast<ID3D12Device*>(mD3D12Device));
-    ID3D12Device* dev12 = nativeDevice.get();
-    NVSDK_NGX_Result result = kNGXExternalCallException;
-    if (nvsdk_ngx_d3d12_init_projectid)
-    {
-        result = safe_ngx_d3d12_init_projectid(
-            nvsdk_ngx_d3d12_init_projectid,
-            "24480451-f00d-421a-ab97-8e6f1f42d2a0",
-            NVSDK_NGX_ENGINE_TYPE_CUSTOM,
-            "7.2.5",
-            tempPath,
-            dev12,
-            runtimeDir[0] != L'\0' ? &featureInfo : nullptr,
-            NVSDK_NGX_Version_API
-        );
-    }
-
-    if (!NVSDK_NGX_SUCCEED(result) && nvsdk_ngx_d3d12_init)
-    {
-        result = safe_ngx_d3d12_init(
-            nvsdk_ngx_d3d12_init,
-            24480451ULL,
-            tempPath,
-            dev12,
-            runtimeDir[0] != L'\0' ? &featureInfo : nullptr,
-            NVSDK_NGX_Version_API
-        );
-    }
-
-    if (NVSDK_NGX_SUCCEED(result) && nvsdk_ngx_d3d12_getcapabilityparameters)
-    {
-        NVSDK_NGX_Parameter* rawParams = nullptr;
-        const NVSDK_NGX_Result capabilityResult = safe_ngx_d3d12_get_capability_parameters(
-            nvsdk_ngx_d3d12_getcapabilityparameters, &rawParams);
-        mNGXParameters = rawParams;
-        if (NVSDK_NGX_SUCCEED(capabilityResult) && mNGXParameters)
-        {
-            firedodo_native::NgxLease lease;
-            const auto ownership = mNGXOwnership.acquire(
-                firedodo_native::NgxOwner::LegacyD3D11, lease);
-            if (ownership != firedodo_native::NgxOwnershipResult::Granted)
-            {
-                LL_WARNS("Firedodo") << "Public D3D12 NGX initialization rejected because another NGX backend owns the session."
-                    << LL_ENDL;
-                safe_ngx_d3d12_destroy_parameters(nvsdk_ngx_d3d12_destroyparameters, mNGXParameters);
-                mNGXParameters = nullptr;
-                if (nvsdk_ngx_d3d12_shutdown1) safe_ngx_d3d12_shutdown1(nvsdk_ngx_d3d12_shutdown1, dev12);
-                return false;
-            }
-            mLegacyNGXLease = lease;
-            mNGXInitialized = true;
-            // R83 (C14): Query authoritative NGX runtime capabilities instead of relying on GPU name strings.
-            int dlssAvailable = 0;
-            if (NVSDK_NGX_SUCCEED(rawParams->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &dlssAvailable)))
-            {
-                mDLSSSupported = (dlssAvailable != 0);
-            }
-            int dlssRrAvailable = 0;
-            if (NVSDK_NGX_SUCCEED(rawParams->Get("SuperSamplingDenoising.Available", &dlssRrAvailable)))
-            {
-                mDLSSRRSupported = (dlssRrAvailable != 0);
-            }
-            LL_INFOS("Firedodo") << "NVIDIA public D3D12 NGX runtime initialized successfully (init=0x"
-                                  << std::hex << result << ", capabilities=0x" << capabilityResult
-                                  << std::dec << ", SuperSampling.Available=" << dlssAvailable
-                                  << ", SuperSamplingDenoising.Available=" << dlssRrAvailable << ")." << LL_ENDL;
-            return true;
-        }
-
-        LL_WARNS("Firedodo") << "D3D12 NGX could not obtain capability parameters (0x"
-                              << std::hex << capabilityResult << std::dec
-                              << "); native super resolution unavailable." << LL_ENDL;
-        if (mNGXParameters && nvsdk_ngx_d3d12_destroyparameters)
-        {
-            safe_ngx_d3d12_destroy_parameters(nvsdk_ngx_d3d12_destroyparameters, mNGXParameters);
-            mNGXParameters = nullptr;
-        }
-        if (nvsdk_ngx_d3d12_shutdown1)
-        {
-            safe_ngx_d3d12_shutdown1(nvsdk_ngx_d3d12_shutdown1, dev12);
-        }
-    }
-
-    LL_WARNS("Firedodo") << "D3D12 NGX initialization returned code: 0x" << std::hex << result << std::dec
-                          << "; native super resolution unavailable." << LL_ENDL;
-    return false;
-#endif
+    mDLSSSupported = firedodo_streamline::isDlssSrSupported();
+    mDLSSRRSupported = firedodo_streamline::isDlssRrSupported();
+    gFiredodoStagedDlssRrRuntimeAvailable.store(mDLSSRRSupported, std::memory_order_release);
+    mNGXInitialized = mDLSSSupported || mDLSSRRSupported;
+    return mNGXInitialized;
 }
 
 bool FiredodoRenderBridge::drainLegacyNGX(U32 timeoutMs, S32& result)
@@ -1497,44 +1401,16 @@ bool FiredodoRenderBridge::drainLegacyNGX(U32 timeoutMs, S32& result)
 
 bool FiredodoRenderBridge::cleanupLegacyNGXState()
 {
-    bool cleanupSucceeded = true;
-#if FIREDODO_HAS_NVIDIA_NGX_SDK
-    if (mDLSSFeature)
-    {
-        const bool released = nvsdk_ngx_d3d12_releasefeature &&
-            NVSDK_NGX_SUCCEED(nvsdk_ngx_d3d12_releasefeature(reinterpret_cast<NVSDK_NGX_Handle*>(mDLSSFeature)));
-        cleanupSucceeded = released && cleanupSucceeded;
-        if (released) mDLSSFeature = nullptr;
-    }
-#else
+    firedodo_streamline::disableDlssSr(true);
+    firedodo_streamline::disableDlssRr(true);
     mDLSSFeature = nullptr;
-#endif
     mDLSSWidth = mDLSSHeight = mDLSSOutputWidth = mDLSSOutputHeight = 0;
     mDLSSFeatureMode = EFiredodoDLSSMode::Disabled;
     mDLSSResetPending = true;
     invalidateDLSSOptimalSettings();
-#if FIREDODO_HAS_NVIDIA_NGX_SDK
-    if (mNGXParameters)
-    {
-        const bool destroyed = nvsdk_ngx_d3d12_destroyparameters &&
-            NVSDK_NGX_SUCCEED(safe_ngx_d3d12_destroy_parameters(nvsdk_ngx_d3d12_destroyparameters, mNGXParameters));
-        cleanupSucceeded = destroyed && cleanupSucceeded;
-        if (destroyed) mNGXParameters = nullptr;
-    }
-    if (mNGXInitialized)
-    {
-        const auto nativeDevice = firedodo_streamline::nativeInterface(reinterpret_cast<ID3D12Device*>(mD3D12Device));
-        auto* dev12 = nativeDevice.get();
-        const bool shutDown = nvsdk_ngx_d3d12_shutdown1 && dev12 &&
-            NVSDK_NGX_SUCCEED(safe_ngx_d3d12_shutdown1(nvsdk_ngx_d3d12_shutdown1, dev12));
-        cleanupSucceeded = shutDown && cleanupSucceeded;
-        if (shutDown) mNGXInitialized = false;
-    }
-#else
     mNGXParameters = nullptr;
     mNGXInitialized = false;
-#endif
-    return cleanupSucceeded;
+    return true;
 }
 
 bool FiredodoRenderBridge::initNativeNGXSession()

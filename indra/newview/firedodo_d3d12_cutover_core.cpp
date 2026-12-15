@@ -7,6 +7,7 @@
 #include "firedodo_d3d12_core_shared_internal.h"
 #include "firedodo_d3d12_core_present_recorder_internal.h"
 #include "firedodo_d3d12_cutover_internal.h"
+#include "firedodo_streamline_runtime.h"
 #include "firedodo_d3d12_pso_library_internal.h"
 #include "firedodo_d3d12_bcn_disk_cache_internal.h"
 #include "firedodo_d3d12_ui_engine_internal.h"
@@ -5754,6 +5755,68 @@ namespace firedodo_d3d12_cutover
         bool dlssRrEvaluatedThisFrame = false;
         if (canRunDlssHdrThisFrame)
         {
+            // Supply unjittered camera constants to Streamline BYO-DLL DLSS SR / RR.
+            {
+                firedodo_streamline::DlssCameraConstants slCam{};
+                std::array<float, 16> unjitteredProj = ng.exportedCurrProj;
+                if (!frameSnapshotFlag && !(activeCameraZoomFactor() > 1.0f))
+                {
+                    unjitteredProj[2] = 0.0f;
+                    unjitteredProj[6] = 0.0f;
+                }
+                std::memcpy(slCam.currProj, unjitteredProj.data(), sizeof(slCam.currProj));
+                std::memcpy(slCam.clipToPrevClip, ng.exportedClipToPrevClip.data(), sizeof(slCam.clipToPrevClip));
+                slCam.cameraPosWorld[0] = pktCamOrigin[0];
+                slCam.cameraPosWorld[1] = pktCamOrigin[1];
+                slCam.cameraPosWorld[2] = pktCamOrigin[2];
+                slCam.cameraRight[0] = pktViewMatrix[0];
+                slCam.cameraRight[1] = pktViewMatrix[1];
+                slCam.cameraRight[2] = pktViewMatrix[2];
+                slCam.cameraUp[0] = pktViewMatrix[4];
+                slCam.cameraUp[1] = pktViewMatrix[5];
+                slCam.cameraUp[2] = pktViewMatrix[6];
+                slCam.cameraFwd[0] = -pktViewMatrix[8];
+                slCam.cameraFwd[1] = -pktViewMatrix[9];
+                slCam.cameraFwd[2] = -pktViewMatrix[10];
+                const float xScale = std::fabs(unjitteredProj[0]);
+                const float yScale = std::fabs(unjitteredProj[5]);
+                slCam.fovYRadians = (std::isfinite(yScale) && yScale > 1e-4f)
+                    ? (2.0f * std::atan(1.0f / yScale))
+                    : 1.04719755f;
+                slCam.aspectRatio = (std::isfinite(xScale) && std::isfinite(yScale) && xScale > 1e-4f && yScale > 1e-4f)
+                    ? (yScale / xScale)
+                    : (static_cast<float>(std::max<U32>(1u, renderW)) / static_cast<float>(std::max<U32>(1u, renderH)));
+                const float zs = unjitteredProj[10];
+                const float zo = unjitteredProj[11];
+                float nearZ = 0.1f;
+                float farZ = 1024.0f;
+                if (std::isfinite(zs) && std::isfinite(zo) && std::fabs(zo) > 1e-6f)
+                {
+                    if (ng.exportedReverseZ)
+                    {
+                        const float denomNear = 1.0f + zs;
+                        if (std::fabs(denomNear) > 1e-6f) nearZ = std::fabs(zo / denomNear);
+                        if (std::fabs(zs) > 1e-8f) farZ = std::fabs(zo / zs);
+                    }
+                    else
+                    {
+                        if (std::fabs(zs) > 1e-6f) nearZ = std::fabs(zo / zs);
+                        const float denomFar = 1.0f + zs;
+                        if (std::fabs(denomFar) > 1e-6f) farZ = std::fabs(zo / denomFar);
+                    }
+                }
+                slCam.nearZ = std::clamp(nearZ, 0.01f, 64.0f);
+                slCam.farZ = std::max(farZ, slCam.nearZ + 1.0f);
+                slCam.reverseZ = ng.exportedReverseZ;
+                slCam.jitterOffsetPxX = frameJitterPixels[0];
+                slCam.jitterOffsetPxY = frameJitterPixels[1];
+                slCam.motionVecScaleToUvX = ng.motionVecScaleX / static_cast<float>(std::max<U32>(1u, renderW));
+                slCam.motionVecScaleToUvY = ng.motionVecScaleY / static_cast<float>(std::max<U32>(1u, renderH));
+                slCam.resetHistory = dlssResetHistory || !hasValidPrevCamRelHistory;
+                slCam.hasValidCamera = true;
+                firedodoSetNextDlssCameraConstants(slCam);
+            }
+
             constexpr D3D12_RESOURCE_STATES kPrepassReadBoth =
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
             ID3D12Resource* const engineExposureTexForDlss = nativeWorldPostEngine().currentExposureTexture();

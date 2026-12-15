@@ -21,7 +21,14 @@ thread_local firedodo_streamline::FrameGenPilotFrame* tFrameGenPilotFrame = null
 #include <cmath>
 #include <bcrypt.h>
 #include <dxgi1_4.h>
+#include <filesystem>
+#include <shlobj.h>
+#include <softpub.h>
+#include <wincrypt.h>
+#include <wintrust.h>
 #include <sl.h>
+#include <sl_dlss.h>
+#include <sl_dlss_d.h>
 #include <sl_dlss_g.h>
 #include <sl_matrix_helpers.h>
 #include <sl_pcl.h>
@@ -40,23 +47,6 @@ namespace
 {
 static_assert(sl::kSDKVersion == 0x0002000e0010fedcull);
 
-struct RuntimeFile
-{
-    const wchar_t* name;
-    DWORD size;
-    const char* sha256;
-};
-
-// Production x64 binaries from NVIDIA's verified 2.14.16 archive.
-constexpr RuntimeFile runtimeFiles[] = {
-    { L"sl.interposer.dll", 652928, "b1d7395aebd7b9722841d64dcf7433680020b6a8e421f851c16d5ba0c2182edf" },
-    { L"sl.common.dll", 843904, "38eea3b4209afc455636ea372b5933d65fcc13becec6c84d101dcfc4d8648f75" },
-    { L"sl.dlss_g.dll", 637056, "3ed9538df724993bea8a050195a6a78b9c8c8a566d5b05ade477aab3c390e90f" },
-    { L"sl.reflex.dll", 388736, "443577e869352436ff7ec8f4d9c90418d3e95368436ce219261e0f4f07a38122" },
-    { L"sl.pcl.dll", 360064, "5698c38e722318681f215c9fe68e45b9bedd51378acc699d8eee26e961e57770" },
-    { L"nvngx_dlssg.dll", 7506544, "8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7" },
-};
-
 struct CloseFile
 {
     void operator()(void* file) const noexcept { CloseHandle(file); }
@@ -65,7 +55,14 @@ using File = std::unique_ptr<void, CloseFile>;
 
 struct Runtime
 {
-    std::array<File, std::size(runtimeFiles)> files;
+    std::vector<File> lockedFiles;
+    std::wstring activePluginDir;
+    std::string statusMessage = "Not installed (optional)";
+    bool interposerFound = false;
+    bool dlssSrFilesPresent = false;
+    bool dlssRrFilesPresent = false;
+    bool dlssFgFilesPresent = false;
+    bool reflexFilesPresent = false;
     HMODULE module = nullptr;
     PFun_slShutdown* shutdown = nullptr;
     PFun_slGetFeatureRequirements* requirements = nullptr;
@@ -74,16 +71,24 @@ struct Runtime
     PFun_slGetFeatureFunction* getFeatureFunction = nullptr;
     PFun_slGetNativeInterface* getNativeInterface = nullptr;
     PFun_slGetNewFrameToken* getNewFrameToken = nullptr;
+    PFun_slSetConstants* setFrameConstants = nullptr;
+    PFun_slSetTagForFrame* setFrameTags = nullptr;
+    PFun_slEvaluateFeature* evaluateFeature = nullptr;
+    PFun_slAllocateResources* allocateResources = nullptr;
+    PFun_slFreeResources* freeFeatureResources = nullptr;
+    PFun_slGetFeatureVersion* getFeatureVersion = nullptr;
+    PFun_slDLSSGetOptimalSettings* getDlssOptimalSettings = nullptr;
+    PFun_slDLSSGetState* getDlssState = nullptr;
+    PFun_slDLSSSetOptions* setDlssOptions = nullptr;
+    PFun_slDLSSDGetOptimalSettings* getDlssDOptimalSettings = nullptr;
+    PFun_slDLSSDGetState* getDlssDState = nullptr;
+    PFun_slDLSSDSetOptions* setDlssDOptions = nullptr;
     PFun_slReflexSetOptions* setReflexOptions = nullptr;
     PFun_slReflexSleep* reflexSleep = nullptr;
     PFun_slReflexGetState* getReflexState = nullptr;
     PFun_slPCLSetMarker* pclMarker = nullptr;
-    PFun_slSetConstants* setFrameConstants = nullptr;
-    PFun_slSetTagForFrame* setFrameTags = nullptr;
     PFun_slDLSSGSetOptions* setFrameGenOptions = nullptr;
     PFun_slDLSSGGetState* getFrameGenState = nullptr;
-    PFun_slFreeResources* freeFeatureResources = nullptr;
-    PFun_slGetFeatureVersion* getFeatureVersion = nullptr;
     IDXGISwapChain3* pilotProxy = nullptr;
     ID3D12CommandQueue* pilotQueue = nullptr;
     Microsoft::WRL::ComPtr<ID3D12Fence> pilotFence;
@@ -106,7 +111,21 @@ struct Runtime
     std::uint32_t firstSwapChainFrameIndex = 1;
     bool reflexModeApplied = false;
     bool initialized = false;
+    bool deviceRegistered = false;
+    bool dlssSrAdapterSupported = false;
+    bool dlssRrAdapterSupported = false;
     bool dlssGAdapterSupported = false;
+    bool reflexAdapterSupported = false;
+    bool dlssSrActive = false;
+    bool dlssSrFailed = false;
+    int dlssSrMode = 0;
+    std::uint32_t dlssSrOutputWidth = 0u;
+    std::uint32_t dlssSrOutputHeight = 0u;
+    std::uint32_t dlssSrPreset = 0u;
+    bool dlssSrUseAutoExposure = true;
+    float dlssSrExposureScale = 1.0f;
+    bool dlssRrActive = false;
+    bool dlssRrFailed = false;
     std::uint32_t dlssGMinDimension = 0u;
     bool liveFgEnabled = false;
     bool liveFgInFlight = false;
@@ -127,10 +146,11 @@ struct Runtime
     sl::FrameToken* deliveryToken = nullptr;
 };
 Runtime runtime;
+std::atomic<std::uint64_t> sStreamlineDlssVramBytes{0u};
 std::mutex sReflexStateMutex;
 thread_local sl::FrameToken* tBoundWorkerReflexToken = nullptr;
 thread_local bool tHasBoundWorkerReflexScope = false;
-const char* sLiveFgUnavailableReason = "Streamline not initialized";
+const char* sLiveFgUnavailableReason = "Optional Streamline/DLSS binaries not installed";
 
 sl::FrameToken* activeReflexTokenLocked() noexcept
 {
@@ -408,6 +428,33 @@ bool requested()
     return enabled;
 }
 
+std::string wideToUtf8(const std::wstring& w)
+{
+    if (w.empty())
+    {
+        return {};
+    }
+    const int needed = WideCharToMultiByte(
+        CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0)
+    {
+        return {};
+    }
+    std::string out(static_cast<std::size_t>(needed), '\0');
+    WideCharToMultiByte(
+        CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+std::wstring ensureTrailingBackslash(std::wstring path)
+{
+    if (!path.empty() && path.back() != L'\\' && path.back() != L'/')
+    {
+        path.push_back(L'\\');
+    }
+    return path;
+}
+
 std::wstring executableDirectory()
 {
     wchar_t path[32768]{};
@@ -420,130 +467,301 @@ std::wstring executableDirectory()
     return separator ? std::wstring(path, static_cast<std::size_t>(separator - path + 1)) : std::wstring{};
 }
 
-bool isVerifiedFile(HANDLE file, const RuntimeFile& pin, BCRYPT_ALG_HANDLE algorithm)
+std::wstring defaultUserPluginDirectory()
+{
+    PWSTR localAppData = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localAppData)) && localAppData)
+    {
+        std::wstring dir(localAppData);
+        CoTaskMemFree(localAppData);
+#if defined(OPENSIM)
+        dir += L"\\WildfireOS_x64\\plugins\\streamline\\";
+#else
+        dir += L"\\Wildfire_x64\\plugins\\streamline\\";
+#endif
+        return dir;
+    }
+    if (localAppData)
+    {
+        CoTaskMemFree(localAppData);
+    }
+    const std::wstring exeDir = executableDirectory();
+    return exeDir.empty() ? std::wstring{} : (exeDir + L"plugins\\streamline\\");
+}
+
+bool regularFileExists(const std::wstring& path)
+{
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES &&
+        (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
+}
+
+std::wstring findPluginDirectory()
+{
+    // 1. Explicit developer/test override
+    wchar_t envBuf[32768]{};
+    const DWORD envLen = GetEnvironmentVariableW(
+        L"WILDFIRE_STREAMLINE_PLUGIN_DIR", envBuf, ARRAYSIZE(envBuf));
+    if (envLen > 0u && envLen < ARRAYSIZE(envBuf))
+    {
+        const std::wstring envDir = ensureTrailingBackslash(std::wstring(envBuf, envLen));
+        if (regularFileExists(envDir + L"sl.interposer.dll"))
+        {
+            return envDir;
+        }
+    }
+
+    // 2. Per-user BYO plugin folder (survives viewer updates, no admin needed)
+    const std::wstring userDir = defaultUserPluginDirectory();
+    if (!userDir.empty() && regularFileExists(userDir + L"sl.interposer.dll"))
+    {
+        return userDir;
+    }
+
+    // 3. Portable plugin folder beside executable
+    const std::wstring exeDir = executableDirectory();
+    if (!exeDir.empty())
+    {
+        const std::wstring portableDir = exeDir + L"plugins\\streamline\\";
+        if (regularFileExists(portableDir + L"sl.interposer.dll"))
+        {
+            return portableDir;
+        }
+    }
+
+    return {};
+}
+
+bool verifyNvidiaAuthenticodeOnHandle(HANDLE hFile, const std::wstring& path, std::string& outError)
 {
     FILE_ATTRIBUTE_TAG_INFO attributes{};
-    LARGE_INTEGER size{};
-    if (!GetFileInformationByHandleEx(file, FileAttributeTagInfo, &attributes, sizeof(attributes)) ||
-        (attributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
-        !GetFileSizeEx(file, &size) || size.QuadPart != pin.size)
+    if (!GetFileInformationByHandleEx(hFile, FileAttributeTagInfo, &attributes, sizeof(attributes)) ||
+        (attributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
     {
+        outError = "Not a regular file or is a symlink";
         return false;
     }
-    std::vector<UCHAR> bytes(pin.size);
-    DWORD read = 0;
-    if (!ReadFile(file, bytes.data(), pin.size, &read, nullptr) || read != pin.size)
+
+    WINTRUST_FILE_INFO fileInfo{};
+    fileInfo.cbStruct = sizeof(fileInfo);
+    fileInfo.pcwszFilePath = path.c_str();
+    fileInfo.hFile = hFile;
+
+    WINTRUST_DATA trustData{};
+    trustData.cbStruct = sizeof(trustData);
+    trustData.dwUIChoice = WTD_UI_NONE;
+    trustData.fdwRevocationChecks = WTD_REVOKE_NONE;
+    trustData.dwUnionChoice = WTD_CHOICE_FILE;
+    trustData.pFile = &fileInfo;
+    trustData.dwStateAction = WTD_STATEACTION_VERIFY;
+    trustData.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE;
+
+    GUID policyGuid = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    const LONG status = WinVerifyTrust(
+        static_cast<HWND>(INVALID_HANDLE_VALUE), &policyGuid, &trustData);
+
+    bool signerOk = false;
+    if (status == ERROR_SUCCESS && trustData.hWVTStateData)
     {
-        return false;
-    }
-    BCRYPT_HASH_HANDLE hash = nullptr;
-    if (BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0) < 0)
-    {
-        return false;
-    }
-    UCHAR digest[32]{};
-    const bool hashed = BCryptHashData(hash, bytes.data(), pin.size, 0) >= 0 &&
-        BCryptFinishHash(hash, digest, static_cast<ULONG>(sizeof(digest)), 0) >= 0;
-    BCryptDestroyHash(hash);
-    constexpr char hex[] = "0123456789abcdef";
-    for (size_t i = 0; hashed && i < std::size(digest); ++i)
-    {
-        if (pin.sha256[i * 2] != hex[digest[i] >> 4] || pin.sha256[i * 2 + 1] != hex[digest[i] & 15])
+        CRYPT_PROVIDER_DATA* provData = WTHelperProvDataFromStateData(trustData.hWVTStateData);
+        CRYPT_PROVIDER_SGNR* provSigner = provData
+            ? WTHelperGetProvSignerFromChain(provData, 0, FALSE, 0)
+            : nullptr;
+        CRYPT_PROVIDER_CERT* provCert = provSigner
+            ? WTHelperGetProvCertFromChain(provSigner, 0)
+            : nullptr;
+        if (provCert && provCert->pCert)
         {
+            wchar_t subjectName[256]{};
+            const DWORD nameLen = CertGetNameStringW(
+                provCert->pCert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, nullptr,
+                subjectName, ARRAYSIZE(subjectName));
+            if (nameLen > 1u && _wcsicmp(subjectName, L"NVIDIA Corporation") == 0)
+            {
+                signerOk = true;
+            }
+            else
+            {
+                outError = "Signer is not NVIDIA Corporation (" + wideToUtf8(subjectName) + ")";
+            }
+        }
+        else
+        {
+            outError = "Missing signer certificate";
+        }
+    }
+    else
+    {
+        outError = "Invalid Authenticode signature";
+    }
+
+    trustData.dwStateAction = WTD_STATEACTION_CLOSE;
+    (void)WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &policyGuid, &trustData);
+    return status == ERROR_SUCCESS && signerOk;
+}
+
+bool lockAndVerifyNvidiaDll(const std::wstring& directory, const wchar_t* fileName, std::string& outError)
+{
+    if (GetModuleHandleW(fileName) != nullptr)
+    {
+        outError = "DLL already loaded in process: " + wideToUtf8(fileName);
+        return false;
+    }
+    const std::wstring path = directory + fileName;
+    HANDLE file = CreateFileW(
+        path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+    {
+        outError = "Missing required file: " + wideToUtf8(fileName);
+        return false;
+    }
+    File locked(file);
+    std::string sigErr;
+    if (!verifyNvidiaAuthenticodeOnHandle(file, path, sigErr))
+    {
+        outError = wideToUtf8(fileName) + ": " + sigErr;
+        return false;
+    }
+    runtime.lockedFiles.push_back(std::move(locked));
+    return true;
+}
+
+bool scanAndVerifyPluginDirectory(const std::wstring& directory, std::vector<sl::Feature>& outFeatures)
+{
+    runtime.lockedFiles.clear();
+    runtime.dlssSrFilesPresent = false;
+    runtime.dlssRrFilesPresent = false;
+    runtime.dlssFgFilesPresent = false;
+    runtime.reflexFilesPresent = false;
+    outFeatures.clear();
+
+    // Reject any .json plugin override files inside the BYO directory.
+    {
+        WIN32_FIND_DATAW found{};
+        HANDLE scan = FindFirstFileW((directory + L"sl.*.json").c_str(), &found);
+        if (scan != INVALID_HANDLE_VALUE)
+        {
+            FindClose(scan);
+            runtime.statusMessage = "Blocked: unexpected Streamline .json override in plugin folder";
+            LL_WARNS("Firedodo") << "[StreamlineBYO] " << runtime.statusMessage << LL_ENDL;
             return false;
         }
     }
-    return hashed;
-}
 
-bool hasOnlyPinnedPlugins(const std::wstring& directory)
-{
-    const auto pattern = directory + L"sl.*";
-    WIN32_FIND_DATAW found{};
-    HANDLE scan = FindFirstFileW(pattern.c_str(), &found);
-    if (scan == INVALID_HANDLE_VALUE)
+    // Verify EVERY sl.*.dll and nvngx_*.dll present in the directory is genuinely signed by NVIDIA Corporation.
+    const wchar_t* patterns[] = { L"sl.*.dll", L"nvngx_*.dll" };
+    bool foundInterposer = false;
+    bool foundCommon = false;
+    bool foundSlDlss = false;
+    bool foundNvngxDlss = false;
+    bool foundSlDlssD = false;
+    bool foundNvngxDlssD = false;
+    bool foundSlDlssG = false;
+    bool foundNvngxDlssG = false;
+    bool foundSlReflex = false;
+    bool foundSlPcl = false;
+
+    for (const wchar_t* pat : patterns)
     {
-        return false;
-    }
-    bool verified = true;
-    do
-    {
-        const wchar_t* extension = wcsrchr(found.cFileName, L'.');
-        if (!extension || (_wcsicmp(extension, L".dll") != 0 && _wcsicmp(extension, L".json") != 0))
+        WIN32_FIND_DATAW found{};
+        HANDLE scan = FindFirstFileW((directory + pat).c_str(), &found);
+        if (scan == INVALID_HANDLE_VALUE)
         {
             continue;
         }
-        bool pinned = false;
-        for (const auto& file : runtimeFiles)
+        bool ok = true;
+        do
         {
-            pinned |= _wcsicmp(found.cFileName, file.name) == 0;
-        }
-        if (!pinned)
+            if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            {
+                continue;
+            }
+            // Never load Nsight Perf DLL if user unzipped everything.
+            if (_wcsicmp(found.cFileName, L"sl.nvperf.dll") == 0 ||
+                _wcsicmp(found.cFileName, L"sl_nvperf.dll") == 0)
+            {
+                continue;
+            }
+            std::string err;
+            if (!lockAndVerifyNvidiaDll(directory, found.cFileName, err))
+            {
+                runtime.statusMessage = "Blocked: " + err;
+                LL_WARNS("Firedodo") << "[StreamlineBYO] " << runtime.statusMessage << LL_ENDL;
+                ok = false;
+                break;
+            }
+            if (_wcsicmp(found.cFileName, L"sl.interposer.dll") == 0) foundInterposer = true;
+            else if (_wcsicmp(found.cFileName, L"sl.common.dll") == 0) foundCommon = true;
+            else if (_wcsicmp(found.cFileName, L"sl.dlss.dll") == 0) foundSlDlss = true;
+            else if (_wcsicmp(found.cFileName, L"nvngx_dlss.dll") == 0) foundNvngxDlss = true;
+            else if (_wcsicmp(found.cFileName, L"sl.dlss_d.dll") == 0) foundSlDlssD = true;
+            else if (_wcsicmp(found.cFileName, L"nvngx_dlssd.dll") == 0) foundNvngxDlssD = true;
+            else if (_wcsicmp(found.cFileName, L"sl.dlss_g.dll") == 0) foundSlDlssG = true;
+            else if (_wcsicmp(found.cFileName, L"nvngx_dlssg.dll") == 0) foundNvngxDlssG = true;
+            else if (_wcsicmp(found.cFileName, L"sl.reflex.dll") == 0) foundSlReflex = true;
+            else if (_wcsicmp(found.cFileName, L"sl.pcl.dll") == 0) foundSlPcl = true;
+        } while (FindNextFileW(scan, &found));
+        FindClose(scan);
+        if (!ok)
         {
-            verified = false;
-            break;
-        }
-    } while (FindNextFileW(scan, &found));
-    const bool complete = verified && GetLastError() == ERROR_NO_MORE_FILES;
-    FindClose(scan);
-    return complete;
-}
-
-bool pinRuntimeFiles(const std::wstring& directory)
-{
-    BCRYPT_ALG_HANDLE algorithm = nullptr;
-    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0)
-    {
-        return false;
-    }
-    struct AlgorithmDeleter
-    {
-        void operator()(void* value) const noexcept { BCryptCloseAlgorithmProvider(value, 0); }
-    };
-    const std::unique_ptr<void, AlgorithmDeleter> owner(algorithm);
-    for (size_t i = 0; i < std::size(runtimeFiles); ++i)
-    {
-        const RuntimeFile& pin = runtimeFiles[i];
-        const auto path = directory + pin.name;
-        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                                  OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-        if (file != INVALID_HANDLE_VALUE)
-        {
-            runtime.files[i].reset(file);
-        }
-        if (!runtime.files[i] || GetModuleHandleW(pin.name) || !isVerifiedFile(file, pin, algorithm))
-        {
-            LL_WARNS("Firedodo") << "[StreamlinePilot] missing, already loaded or mismatched runtime file index="
-                                << i << LL_ENDL;
+            runtime.lockedFiles.clear();
             return false;
         }
     }
-    if (!hasOnlyPinnedPlugins(directory))
+
+    if (!foundInterposer || !foundCommon)
     {
-        LL_WARNS("Firedodo") << "[StreamlinePilot] unexpected Streamline plugin or configuration beside executable" << LL_ENDL;
+        runtime.lockedFiles.clear();
+        runtime.statusMessage = "Incomplete install: sl.interposer.dll and sl.common.dll are required";
+        LL_WARNS("Firedodo") << "[StreamlineBYO] " << runtime.statusMessage << LL_ENDL;
         return false;
     }
+
+    runtime.dlssSrFilesPresent = foundSlDlss && foundNvngxDlss;
+    runtime.dlssRrFilesPresent = foundSlDlssD && foundNvngxDlssD;
+    runtime.reflexFilesPresent = foundSlReflex && foundSlPcl;
+    runtime.dlssFgFilesPresent = foundSlDlssG && foundNvngxDlssG && runtime.reflexFilesPresent;
+
+    if (runtime.dlssSrFilesPresent) outFeatures.push_back(sl::kFeatureDLSS);
+    if (runtime.dlssRrFilesPresent) outFeatures.push_back(sl::kFeatureDLSS_RR);
+    if (runtime.reflexFilesPresent)
+    {
+        outFeatures.push_back(sl::kFeatureReflex);
+        outFeatures.push_back(sl::kFeaturePCL);
+    }
+    if (runtime.dlssFgFilesPresent) outFeatures.push_back(sl::kFeatureDLSS_G);
+
+    if (outFeatures.empty())
+    {
+        runtime.lockedFiles.clear();
+        runtime.statusMessage = "No DLSS or Reflex plugin pairs found in plugin folder";
+        LL_WARNS("Firedodo") << "[StreamlineBYO] " << runtime.statusMessage << LL_ENDL;
+        return false;
+    }
+
     return true;
 }
 
 void logMessage(sl::LogType type, const char* message)
 {
-    LL_INFOS("Firedodo") << "[StreamlinePilot] SDK type=" << static_cast<int>(type)
+    LL_INFOS("Firedodo") << "[StreamlineBYO] SDK type=" << static_cast<int>(type)
                         << ' ' << (message ? message : "") << LL_ENDL;
 }
 
-PFun_slInit* loadInterposer(const std::wstring& directory)
+PFun_slInit* loadInterposer(const std::wstring& directory, std::vector<sl::Feature>& outFeatures)
 {
-    if (directory.empty() || !pinRuntimeFiles(directory))
+    if (directory.empty() || !scanAndVerifyPluginDirectory(directory, outFeatures))
     {
         return nullptr;
     }
-    const std::wstring path = directory + runtimeFiles[0].name;
+    const std::wstring path = directory + L"sl.interposer.dll";
     runtime.module = LoadLibraryExW(path.c_str(), nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!runtime.module)
     {
-        LL_WARNS("Firedodo") << "[StreamlinePilot] LoadLibraryEx failed error=" << GetLastError() << LL_ENDL;
+        runtime.statusMessage = "Failed to load sl.interposer.dll (Win32 error " + std::to_string(GetLastError()) + ")";
+        LL_WARNS("Firedodo") << "[StreamlineBYO] " << runtime.statusMessage << LL_ENDL;
         return nullptr;
     }
     const auto module = runtime.module;
@@ -556,6 +774,8 @@ PFun_slInit* loadInterposer(const std::wstring& directory)
     runtime.getNewFrameToken = function<PFun_slGetNewFrameToken>(module, "slGetNewFrameToken");
     runtime.setFrameConstants = function<PFun_slSetConstants>(module, "slSetConstants");
     runtime.setFrameTags = function<PFun_slSetTagForFrame>(module, "slSetTagForFrame");
+    runtime.evaluateFeature = function<PFun_slEvaluateFeature>(module, "slEvaluateFeature");
+    runtime.allocateResources = function<PFun_slAllocateResources>(module, "slAllocateResources");
     runtime.freeFeatureResources = function<PFun_slFreeResources>(module, "slFreeResources");
     runtime.getFeatureVersion = function<PFun_slGetFeatureVersion>(module, "slGetFeatureVersion");
     runtime.hooks.createDevice = reinterpret_cast<PFN_D3D12_CREATE_DEVICE>(GetProcAddress(module, "D3D12CreateDevice"));
@@ -563,18 +783,304 @@ PFun_slInit* loadInterposer(const std::wstring& directory)
     if (!runtime.shutdown || !runtime.requirements || !runtime.supports || !runtime.setDevice ||
         !runtime.getFeatureFunction || !runtime.getNativeInterface ||
         !runtime.hooks.createDevice || !runtime.hooks.createFactory ||
-        !runtime.getNewFrameToken || !runtime.setFrameConstants || !runtime.setFrameTags)
+        !runtime.getNewFrameToken || !runtime.setFrameConstants || !runtime.setFrameTags ||
+        !runtime.evaluateFeature)
     {
-        LL_WARNS("Firedodo") << "[StreamlinePilot] missing required exports" << LL_ENDL;
+        runtime.statusMessage = "Incompatible sl.interposer.dll (missing required Streamline v2 exports)";
+        LL_WARNS("Firedodo") << "[StreamlineBYO] " << runtime.statusMessage << LL_ENDL;
         return nullptr;
     }
     return function<PFun_slInit>(module, "slInit");
+}
+
+void updateStatusMessage()
+{
+    if (!runtime.initialized)
+    {
+        return;
+    }
+    if (!runtime.deviceRegistered)
+    {
+        runtime.statusMessage = "Loaded; awaiting NVIDIA D3D12 device";
+        return;
+    }
+    std::string active;
+    auto append = [&](const char* label) {
+        if (!active.empty()) active += ", ";
+        active += label;
+    };
+    if (runtime.dlssSrAdapterSupported && runtime.setDlssOptions) append("DLSS SR");
+    if (runtime.dlssRrAdapterSupported && runtime.setDlssDOptions) append("DLSS RR");
+    if (runtime.dlssGAdapterSupported && runtime.setFrameGenOptions) append("Frame Gen");
+    if (runtime.reflexAdapterSupported && runtime.setReflexOptions) append("Reflex");
+    if (active.empty())
+    {
+        runtime.statusMessage = "Loaded, but no features supported by current GPU/driver";
+    }
+    else
+    {
+        runtime.statusMessage = "Active (" + active + ")";
+    }
+}
+
+sl::DLSSMode mapDlssMode(int mode) noexcept
+{
+    // Matches EFiredodoDLSSMode: 0=Disabled, 1=Quality, 2=Balanced, 3=Performance, 4=UltraPerformance, 5=DLAA
+    switch (mode)
+    {
+    case 1: return sl::DLSSMode::eMaxQuality;
+    case 2: return sl::DLSSMode::eBalanced;
+    case 3: return sl::DLSSMode::eMaxPerformance;
+    case 4: return sl::DLSSMode::eUltraPerformance;
+    case 5: return sl::DLSSMode::eDLAA;
+    default: return sl::DLSSMode::eOff;
+    }
+}
+
+sl::DLSSPreset resolveDlssPreset(std::uint32_t setting, sl::DLSSPreset autoPreset) noexcept
+{
+    switch (setting)
+    {
+    case 10u: return sl::DLSSPreset::ePresetJ;
+    case 11u: return sl::DLSSPreset::ePresetK;
+    case 12u: return sl::DLSSPreset::ePresetL;
+    case 13u: return sl::DLSSPreset::ePresetM;
+    default:  return autoPreset;
+    }
+}
+
+void fillDlssCameraConstants(
+    const firedodo_streamline::DlssCameraConstants& cam,
+    std::uint32_t renderWidth,
+    std::uint32_t renderHeight,
+    sl::Constants& constants) noexcept
+{
+    auto setIdentity = [](sl::float4x4& m) {
+        m.setRow(0u, {1.f, 0.f, 0.f, 0.f});
+        m.setRow(1u, {0.f, 1.f, 0.f, 0.f});
+        m.setRow(2u, {0.f, 0.f, 1.f, 0.f});
+        m.setRow(3u, {0.f, 0.f, 0.f, 1.f});
+    };
+    setIdentity(constants.cameraViewToClip);
+    setIdentity(constants.clipToCameraView);
+    setIdentity(constants.clipToLensClip);
+    setIdentity(constants.clipToPrevClip);
+    setIdentity(constants.prevClipToClip);
+
+    if (cam.hasValidCamera)
+    {
+        if (!checkedFrameGenMatrices(cam.currProj, constants.cameraViewToClip, constants.clipToCameraView))
+        {
+            setIdentity(constants.cameraViewToClip);
+            setIdentity(constants.clipToCameraView);
+        }
+        if (!checkedFrameGenMatrices(cam.clipToPrevClip, constants.clipToPrevClip, constants.prevClipToClip))
+        {
+            setIdentity(constants.clipToPrevClip);
+            setIdentity(constants.prevClipToClip);
+        }
+        constants.cameraPos = {
+            std::isfinite(cam.cameraPosWorld[0]) ? cam.cameraPosWorld[0] : 0.f,
+            std::isfinite(cam.cameraPosWorld[1]) ? cam.cameraPosWorld[1] : 0.f,
+            std::isfinite(cam.cameraPosWorld[2]) ? cam.cameraPosWorld[2] : 0.f};
+        constants.cameraUp = {
+            std::isfinite(cam.cameraUp[0]) ? cam.cameraUp[0] : 0.f,
+            std::isfinite(cam.cameraUp[1]) ? cam.cameraUp[1] : 1.f,
+            std::isfinite(cam.cameraUp[2]) ? cam.cameraUp[2] : 0.f};
+        constants.cameraRight = {
+            std::isfinite(cam.cameraRight[0]) ? cam.cameraRight[0] : 1.f,
+            std::isfinite(cam.cameraRight[1]) ? cam.cameraRight[1] : 0.f,
+            std::isfinite(cam.cameraRight[2]) ? cam.cameraRight[2] : 0.f};
+        constants.cameraFwd = {
+            std::isfinite(cam.cameraFwd[0]) ? cam.cameraFwd[0] : 0.f,
+            std::isfinite(cam.cameraFwd[1]) ? cam.cameraFwd[1] : 0.f,
+            std::isfinite(cam.cameraFwd[2]) ? cam.cameraFwd[2] : -1.f};
+    }
+    else
+    {
+        constants.cameraPos = {0.f, 0.f, 0.f};
+        constants.cameraUp = {0.f, 1.f, 0.f};
+        constants.cameraRight = {1.f, 0.f, 0.f};
+        constants.cameraFwd = {0.f, 0.f, -1.f};
+    }
+
+    const float safeJitterX = std::isfinite(cam.jitterOffsetPxX) ? cam.jitterOffsetPxX : 0.f;
+    const float safeJitterY = std::isfinite(cam.jitterOffsetPxY) ? cam.jitterOffsetPxY : 0.f;
+    const float fallbackMvX = -1.f / static_cast<float>(std::max<std::uint32_t>(1u, renderWidth));
+    const float fallbackMvY = -1.f / static_cast<float>(std::max<std::uint32_t>(1u, renderHeight));
+    const float safeMvX = (std::isfinite(cam.motionVecScaleToUvX) && std::fabs(cam.motionVecScaleToUvX) > 1e-8f)
+        ? cam.motionVecScaleToUvX : fallbackMvX;
+    const float safeMvY = (std::isfinite(cam.motionVecScaleToUvY) && std::fabs(cam.motionVecScaleToUvY) > 1e-8f)
+        ? cam.motionVecScaleToUvY : fallbackMvY;
+
+    constants.jitterOffset = {safeJitterX, safeJitterY};
+    constants.mvecScale = {safeMvX, safeMvY};
+    constants.cameraPinholeOffset = {0.f, 0.f};
+    constants.cameraNear = (std::isfinite(cam.nearZ) && cam.nearZ > 0.f) ? cam.nearZ : 0.1f;
+    constants.cameraFar = (std::isfinite(cam.farZ) && cam.farZ > constants.cameraNear) ? cam.farZ : (constants.cameraNear + 1024.f);
+    constants.cameraFOV = (std::isfinite(cam.fovYRadians) && cam.fovYRadians > 0.f) ? cam.fovYRadians : 1.04719755f;
+    constants.cameraAspectRatio = (std::isfinite(cam.aspectRatio) && cam.aspectRatio > 0.f)
+        ? cam.aspectRatio
+        : (static_cast<float>(std::max<std::uint32_t>(1u, renderWidth)) /
+           static_cast<float>(std::max<std::uint32_t>(1u, renderHeight)));
+    constants.depthInverted = cam.reverseZ ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+    constants.cameraMotionIncluded = sl::Boolean::eTrue;
+    constants.motionVectors3D = sl::Boolean::eFalse;
+    constants.reset = cam.resetHistory ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+    constants.orthographicProjection = sl::Boolean::eFalse;
+    constants.motionVectorsDilated = sl::Boolean::eFalse;
+    constants.motionVectorsJittered = sl::Boolean::eFalse;
+}
+
+void appendUniqueSlBarrier(
+    D3D12_RESOURCE_BARRIER* barriers,
+    UINT& count,
+    UINT capacity,
+    ID3D12Resource* res,
+    D3D12_RESOURCE_STATES before,
+    D3D12_RESOURCE_STATES after) noexcept
+{
+    if (!res || before == after || count >= capacity)
+    {
+        return;
+    }
+    for (UINT i = 0u; i < count; ++i)
+    {
+        if (barriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
+            barriers[i].Transition.pResource == res)
+        {
+            return;
+        }
+    }
+    D3D12_RESOURCE_BARRIER& b = barriers[count++];
+    b = {};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = res;
+    b.Transition.StateBefore = before;
+    b.Transition.StateAfter = after;
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+}
+
+sl::FrameToken* acquireEvalFrameToken() noexcept
+{
+    std::uint32_t frameIdx = 0u;
+    PFun_slGetNewFrameToken* getTokenFn = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(sReflexStateMutex);
+        if (sl::FrameToken* existing = activeReflexTokenLocked())
+        {
+            return existing;
+        }
+        getTokenFn = runtime.getNewFrameToken;
+        frameIdx = runtime.nextFrameIndex++;
+    }
+    if (!getTokenFn)
+    {
+        return nullptr;
+    }
+    sl::FrameToken* token = nullptr;
+    if (getTokenFn(token, &frameIdx) == sl::Result::eOk && token)
+    {
+        return token;
+    }
+    return nullptr;
+}
+
+void refreshDlssVramUsageLocked() noexcept
+{
+    std::uint64_t totalBytes = 0u;
+    const sl::ViewportHandle viewport{0u};
+    if (runtime.dlssSrActive && runtime.getDlssState)
+    {
+        sl::DLSSState st{};
+        if (runtime.getDlssState(viewport, st) == sl::Result::eOk)
+        {
+            totalBytes += st.estimatedVRAMUsageInBytes;
+        }
+    }
+    if (runtime.dlssRrActive && runtime.getDlssDState)
+    {
+        sl::DLSSDState st{};
+        if (runtime.getDlssDState(viewport, st) == sl::Result::eOk)
+        {
+            totalBytes += st.estimatedVRAMUsageInBytes;
+        }
+    }
+    sStreamlineDlssVramBytes.store(totalBytes, std::memory_order_relaxed);
 }
 }
 #endif
 
 namespace firedodo_streamline
 {
+std::string defaultPluginDirectoryUtf8() noexcept
+{
+#if defined(FIREDODO_STREAMLINE_SDK_2_14_16)
+    try
+    {
+        return wideToUtf8(defaultUserPluginDirectory());
+    }
+    catch (...)
+    {
+    }
+#endif
+    return {};
+}
+
+bool ensurePluginDirectoryExists(std::string* outDirectoryUtf8) noexcept
+{
+#if defined(FIREDODO_STREAMLINE_SDK_2_14_16)
+    try
+    {
+        const std::wstring dir = defaultUserPluginDirectory();
+        if (dir.empty())
+        {
+            return false;
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(dir), ec);
+        if (outDirectoryUtf8)
+        {
+            *outDirectoryUtf8 = wideToUtf8(dir);
+        }
+        return !ec && std::filesystem::is_directory(std::filesystem::path(dir), ec);
+    }
+    catch (...)
+    {
+    }
+#else
+    (void)outDirectoryUtf8;
+#endif
+    return false;
+}
+
+void queryByoRuntimeStatus(ByoRuntimeStatus& out) noexcept
+{
+    out = {};
+#if defined(FIREDODO_STREAMLINE_SDK_2_14_16)
+    try
+    {
+        out.defaultPluginDirectoryUtf8 = wideToUtf8(defaultUserPluginDirectory());
+        out.activeDirectoryUtf8 = wideToUtf8(runtime.activePluginDir);
+        out.interposerFound = runtime.interposerFound;
+        out.initialized = runtime.initialized;
+        out.deviceRegistered = runtime.deviceRegistered;
+        out.dlssSrFilesPresent = runtime.dlssSrFilesPresent;
+        out.dlssSrSupported = isDlssSrSupported();
+        out.dlssRrFilesPresent = runtime.dlssRrFilesPresent;
+        out.dlssRrSupported = isDlssRrSupported();
+        out.dlssFgFilesPresent = runtime.dlssFgFilesPresent;
+        out.dlssFgSupported = isLiveFrameGenSupported();
+        out.reflexFilesPresent = runtime.reflexFilesPresent;
+        out.reflexSupported = isReflexSupported();
+        out.statusMessage = runtime.statusMessage;
+    }
+    catch (...)
+    {
+    }
+#endif
+}
+
 bool initialize() noexcept
 {
 #if defined(FIREDODO_STREAMLINE_SDK_2_14_16)
@@ -584,49 +1090,74 @@ bool initialize() noexcept
     }
     try
     {
-        const auto directory = executableDirectory();
-        if (const auto init = loadInterposer(directory))
+        const std::wstring directory = findPluginDirectory();
+        if (directory.empty())
+        {
+            runtime.interposerFound = false;
+            runtime.statusMessage = "Not installed (optional)";
+            sLiveFgUnavailableReason = "Optional Streamline/DLSS binaries not installed";
+            LL_INFOS("Firedodo") << "[StreamlineBYO] No user-installed sl.interposer.dll found in "
+                                 << wideToUtf8(defaultUserPluginDirectory())
+                                 << "; running native D3D12 without DLSS." << LL_ENDL;
+            return false;
+        }
+        runtime.interposerFound = true;
+        runtime.activePluginDir = directory;
+        std::vector<sl::Feature> features;
+        if (const auto init = loadInterposer(directory, features))
         {
             const wchar_t* paths[] = { directory.c_str() };
-            const sl::Feature features[] = { sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL };
             sl::Preferences preferences{};
             preferences.numPathsToPlugins = static_cast<uint32_t>(std::size(paths));
             preferences.pathsToPlugins = paths;
-            preferences.numFeaturesToLoad = static_cast<uint32_t>(std::size(features));
-            preferences.featuresToLoad = features;
+            preferences.numFeaturesToLoad = static_cast<uint32_t>(features.size());
+            preferences.featuresToLoad = features.data();
             preferences.renderAPI = sl::RenderAPI::eD3D12;
             preferences.engine = sl::EngineType::eCustom;
             preferences.engineVersion = "7.2.5";
-            // Use the same project identity as the viewer's native NGX session.
             preferences.projectId = "24480451-f00d-421a-ab97-8e6f1f42d2a0";
-            // Keep SDK warnings and errors without flooding the viewer's lifecycle log.
             preferences.logLevel = sl::LogLevel::eOff;
             preferences.logMessageCallback = logMessage;
             preferences.flags = sl::PreferenceFlags::eDisableCLStateTracking |
                 sl::PreferenceFlags::eUseDXGIFactoryProxy | sl::PreferenceFlags::eUseFrameBasedResourceTagging;
             const sl::Result result = init(preferences, sl::kSDKVersion);
             runtime.initialized = result == sl::Result::eOk;
-            LL_INFOS("Firedodo") << "[StreamlinePilot] init SDK=2.14.16 result="
-                                << static_cast<int>(result) << LL_ENDL;
+            LL_INFOS("Firedodo") << "[StreamlineBYO] init dir=\"" << wideToUtf8(directory)
+                                 << "\" features=" << features.size()
+                                 << " result=" << static_cast<int>(result)
+                                 << " srFiles=" << (runtime.dlssSrFilesPresent ? 1 : 0)
+                                 << " rrFiles=" << (runtime.dlssRrFilesPresent ? 1 : 0)
+                                 << " fgFiles=" << (runtime.dlssFgFilesPresent ? 1 : 0)
+                                 << " reflexFiles=" << (runtime.reflexFilesPresent ? 1 : 0)
+                                 << LL_ENDL;
             if (runtime.initialized)
             {
-                sLiveFgUnavailableReason = "Waiting for adapter support check";
+                sLiveFgUnavailableReason = runtime.dlssFgFilesPresent
+                    ? "Waiting for adapter support check"
+                    : "sl.dlss_g.dll / nvngx_dlssg.dll not installed";
+                updateStatusMessage();
                 return true;
             }
+            runtime.statusMessage = std::string("Streamline init failed (") + mapStreamlineSupportReason(result) + ")";
             sLiveFgUnavailableReason = mapStreamlineSupportReason(result);
         }
         else
         {
-            sLiveFgUnavailableReason = "Streamline runtime DLLs missing or mismatched";
+            sLiveFgUnavailableReason = "Streamline BYO DLL verification failed";
         }
     }
     catch (const std::exception& error)
     {
+        runtime.statusMessage = "Streamline initialization exception";
         sLiveFgUnavailableReason = "Streamline initialization exception";
-        LL_WARNS("Firedodo") << "[StreamlinePilot] runtime initialization error: " << error.what() << LL_ENDL;
+        LL_WARNS("Firedodo") << "[StreamlineBYO] runtime initialization error: " << error.what() << LL_ENDL;
     }
+    const std::string preservedStatus = runtime.statusMessage;
+    const bool preservedInterposer = runtime.interposerFound;
     unload();
-    LL_WARNS("Firedodo") << "[StreamlinePilot] falling back to system D3D12 and NVAPI" << LL_ENDL;
+    runtime.statusMessage = preservedStatus;
+    runtime.interposerFound = preservedInterposer;
+    LL_WARNS("Firedodo") << "[StreamlineBYO] falling back to native D3D12 without Streamline" << LL_ENDL;
 #endif
     return false;
 }
@@ -639,33 +1170,74 @@ bool supportsAdapter(LUID luid) noexcept
         sl::AdapterInfo adapter{};
         adapter.deviceLUID = reinterpret_cast<uint8_t*>(&luid);
         adapter.deviceLUIDSizeInBytes = static_cast<uint32_t>(sizeof(luid));
-        sl::FeatureRequirements requirements{};
-        const auto requirementResult = runtime.requirements(sl::kFeatureDLSS_G, requirements);
-        const auto frameGen = runtime.supports(sl::kFeatureDLSS_G, adapter);
-        const auto reflex = runtime.supports(sl::kFeatureReflex, adapter);
-        const auto pcl = runtime.supports(sl::kFeaturePCL, adapter);
-        const bool ready = requirementResult == sl::Result::eOk && frameGen == sl::Result::eOk &&
-            reflex == sl::Result::eOk && pcl == sl::Result::eOk &&
-            (requirements.flags & sl::FeatureRequirementFlags::eD3D12Supported);
-        runtime.dlssGAdapterSupported = ready;
-        if (ready)
+
+        auto checkFeature = [&](sl::Feature feat, bool filesPresent, sl::Result& outRes) -> bool {
+            if (!filesPresent)
+            {
+                outRes = sl::Result::eErrorFeatureMissing;
+                return false;
+            }
+            sl::FeatureRequirements req{};
+            const auto reqRes = runtime.requirements(feat, req);
+            outRes = runtime.supports(feat, adapter);
+            return reqRes == sl::Result::eOk &&
+                outRes == sl::Result::eOk &&
+                (req.flags & sl::FeatureRequirementFlags::eD3D12Supported);
+        };
+
+        sl::Result srRes = sl::Result::eErrorFeatureMissing;
+        sl::Result rrRes = sl::Result::eErrorFeatureMissing;
+        sl::Result fgRes = sl::Result::eErrorFeatureMissing;
+        sl::Result reflexRes = sl::Result::eErrorFeatureMissing;
+        sl::Result pclRes = sl::Result::eErrorFeatureMissing;
+
+        runtime.dlssSrAdapterSupported = checkFeature(sl::kFeatureDLSS, runtime.dlssSrFilesPresent, srRes);
+        runtime.dlssRrAdapterSupported = checkFeature(sl::kFeatureDLSS_RR, runtime.dlssRrFilesPresent, rrRes);
+        const bool reflexOk = runtime.reflexFilesPresent &&
+            runtime.supports(sl::kFeatureReflex, adapter) == sl::Result::eOk &&
+            runtime.supports(sl::kFeaturePCL, adapter) == sl::Result::eOk;
+        if (runtime.reflexFilesPresent)
+        {
+            reflexRes = runtime.supports(sl::kFeatureReflex, adapter);
+            pclRes = runtime.supports(sl::kFeaturePCL, adapter);
+        }
+        runtime.reflexAdapterSupported = reflexOk;
+
+        const bool fgFeatureOk = checkFeature(sl::kFeatureDLSS_G, runtime.dlssFgFilesPresent, fgRes);
+        runtime.dlssGAdapterSupported = fgFeatureOk && reflexOk;
+
+        if (runtime.dlssGAdapterSupported)
         {
             sLiveFgUnavailableReason = "";
         }
-        else if (frameGen != sl::Result::eOk)
+        else if (!runtime.dlssFgFilesPresent)
         {
-            sLiveFgUnavailableReason = mapStreamlineSupportReason(frameGen);
+            sLiveFgUnavailableReason = "sl.dlss_g.dll / nvngx_dlssg.dll not installed";
+        }
+        else if (fgRes != sl::Result::eOk)
+        {
+            sLiveFgUnavailableReason = mapStreamlineSupportReason(fgRes);
         }
         else
         {
             sLiveFgUnavailableReason = "Reflex or PCL unsupported on adapter";
         }
-        LL_INFOS("Firedodo") << "[StreamlinePilot] adapter high=" << static_cast<uint32_t>(luid.HighPart)
-                            << " low=" << luid.LowPart << " requirements=" << static_cast<int>(requirementResult)
-                            << " dlssG=" << static_cast<int>(frameGen) << " reflex=" << static_cast<int>(reflex)
-                            << " pcl=" << static_cast<int>(pcl) << " accepted=" << ready
-                            << " reason=\"" << sLiveFgUnavailableReason << "\"" << LL_ENDL;
-        return ready;
+
+        const bool anySupported =
+            runtime.dlssSrAdapterSupported ||
+            runtime.dlssRrAdapterSupported ||
+            runtime.dlssGAdapterSupported ||
+            runtime.reflexAdapterSupported;
+
+        LL_INFOS("Firedodo") << "[StreamlineBYO] adapter high=" << static_cast<uint32_t>(luid.HighPart)
+                             << " low=" << luid.LowPart
+                             << " dlssSr=" << static_cast<int>(srRes) << "(" << (runtime.dlssSrAdapterSupported ? 1 : 0) << ")"
+                             << " dlssRr=" << static_cast<int>(rrRes) << "(" << (runtime.dlssRrAdapterSupported ? 1 : 0) << ")"
+                             << " dlssG=" << static_cast<int>(fgRes) << "(" << (runtime.dlssGAdapterSupported ? 1 : 0) << ")"
+                             << " reflex=" << static_cast<int>(reflexRes) << " pcl=" << static_cast<int>(pclRes)
+                             << " accepted=" << (anySupported ? 1 : 0)
+                             << " fgReason=\"" << sLiveFgUnavailableReason << "\"" << LL_ENDL;
+        return anySupported;
     }
 #else
     (void)luid;
@@ -692,26 +1264,626 @@ bool registerDevice(ID3D12Device& device) noexcept
         const auto registered = runtime.setDevice(&device);
         if (registered == sl::Result::eOk)
         {
-            runtime.setReflexOptions = featureFunction<PFun_slReflexSetOptions>(sl::kFeatureReflex, "slReflexSetOptions");
-            runtime.reflexSleep = featureFunction<PFun_slReflexSleep>(sl::kFeatureReflex, "slReflexSleep");
-            runtime.getReflexState = featureFunction<PFun_slReflexGetState>(sl::kFeatureReflex, "slReflexGetState");
-            runtime.pclMarker = featureFunction<PFun_slPCLSetMarker>(sl::kFeaturePCL, "slPCLSetMarker");
-            runtime.setFrameGenOptions = featureFunction<PFun_slDLSSGSetOptions>(sl::kFeatureDLSS_G, "slDLSSGSetOptions");
-            runtime.getFrameGenState = featureFunction<PFun_slDLSSGGetState>(sl::kFeatureDLSS_G, "slDLSSGGetState");
+            if (runtime.dlssSrAdapterSupported)
+            {
+                runtime.getDlssOptimalSettings = featureFunction<PFun_slDLSSGetOptimalSettings>(sl::kFeatureDLSS, "slDLSSGetOptimalSettings");
+                runtime.getDlssState = featureFunction<PFun_slDLSSGetState>(sl::kFeatureDLSS, "slDLSSGetState");
+                runtime.setDlssOptions = featureFunction<PFun_slDLSSSetOptions>(sl::kFeatureDLSS, "slDLSSSetOptions");
+                if (!runtime.getDlssOptimalSettings || !runtime.setDlssOptions)
+                {
+                    runtime.dlssSrAdapterSupported = false;
+                }
+            }
+            if (runtime.dlssRrAdapterSupported)
+            {
+                runtime.getDlssDOptimalSettings = featureFunction<PFun_slDLSSDGetOptimalSettings>(sl::kFeatureDLSS_RR, "slDLSSDGetOptimalSettings");
+                runtime.getDlssDState = featureFunction<PFun_slDLSSDGetState>(sl::kFeatureDLSS_RR, "slDLSSDGetState");
+                runtime.setDlssDOptions = featureFunction<PFun_slDLSSDSetOptions>(sl::kFeatureDLSS_RR, "slDLSSDSetOptions");
+                if (!runtime.setDlssDOptions)
+                {
+                    runtime.dlssRrAdapterSupported = false;
+                }
+            }
+            if (runtime.reflexAdapterSupported)
+            {
+                runtime.setReflexOptions = featureFunction<PFun_slReflexSetOptions>(sl::kFeatureReflex, "slReflexSetOptions");
+                runtime.reflexSleep = featureFunction<PFun_slReflexSleep>(sl::kFeatureReflex, "slReflexSleep");
+                runtime.getReflexState = featureFunction<PFun_slReflexGetState>(sl::kFeatureReflex, "slReflexGetState");
+                runtime.pclMarker = featureFunction<PFun_slPCLSetMarker>(sl::kFeaturePCL, "slPCLSetMarker");
+                if (!runtime.setReflexOptions || !runtime.reflexSleep || !runtime.getReflexState || !runtime.pclMarker)
+                {
+                    runtime.reflexAdapterSupported = false;
+                }
+            }
+            if (runtime.dlssGAdapterSupported)
+            {
+                runtime.setFrameGenOptions = featureFunction<PFun_slDLSSGSetOptions>(sl::kFeatureDLSS_G, "slDLSSGSetOptions");
+                runtime.getFrameGenState = featureFunction<PFun_slDLSSGGetState>(sl::kFeatureDLSS_G, "slDLSSGGetState");
+                if (!runtime.setFrameGenOptions || !runtime.getFrameGenState || !runtime.reflexAdapterSupported)
+                {
+                    runtime.dlssGAdapterSupported = false;
+                }
+            }
         }
-        const bool resolved = registered == sl::Result::eOk &&
-            runtime.setReflexOptions && runtime.reflexSleep && runtime.getReflexState && runtime.pclMarker &&
-            runtime.setFrameGenOptions && runtime.getFrameGenState;
+        const bool anyResolved = registered == sl::Result::eOk &&
+            (runtime.dlssSrAdapterSupported || runtime.dlssRrAdapterSupported ||
+             runtime.dlssGAdapterSupported || runtime.reflexAdapterSupported);
         const auto native = nativeInterface(&device);
-        LL_INFOS("Firedodo") << "[StreamlinePilot] register device result=" << static_cast<int>(registered)
-                            << " featureFunctions=" << resolved << " deviceProxy=" << (native.get() != &device)
-                            << " nativeDeviceAcquired=" << static_cast<bool>(native.reference) << LL_ENDL;
-        return resolved && native.reference;
+        runtime.deviceRegistered = anyResolved && static_cast<bool>(native.reference);
+        updateStatusMessage();
+        LL_INFOS("Firedodo") << "[StreamlineBYO] register device result=" << static_cast<int>(registered)
+                             << " sr=" << (runtime.dlssSrAdapterSupported ? 1 : 0)
+                             << " rr=" << (runtime.dlssRrAdapterSupported ? 1 : 0)
+                             << " fg=" << (runtime.dlssGAdapterSupported ? 1 : 0)
+                             << " reflex=" << (runtime.reflexAdapterSupported ? 1 : 0)
+                             << " deviceProxy=" << (native.get() != &device)
+                             << " nativeDeviceAcquired=" << static_cast<bool>(native.reference)
+                             << " status=\"" << runtime.statusMessage << "\"" << LL_ENDL;
+        return runtime.deviceRegistered;
     }
 #else
     (void)device;
 #endif
     return false;
+}
+
+bool isDlssSrSupported() noexcept
+{
+#if defined(FIREDODO_STREAMLINE_SDK_2_14_16)
+    return runtime.initialized &&
+           runtime.deviceRegistered &&
+           runtime.dlssSrAdapterSupported &&
+           runtime.setDlssOptions != nullptr &&
+           runtime.evaluateFeature != nullptr &&
+           !runtime.dlssSrFailed;
+#else
+    return false;
+#endif
+}
+
+bool isDlssRrSupported() noexcept
+{
+#if defined(FIREDODO_STREAMLINE_SDK_2_14_16)
+    return runtime.initialized &&
+           runtime.deviceRegistered &&
+           runtime.dlssRrAdapterSupported &&
+           runtime.setDlssDOptions != nullptr &&
+           runtime.evaluateFeature != nullptr &&
+           !runtime.dlssRrFailed;
+#else
+    return false;
+#endif
+}
+
+bool isReflexSupported() noexcept
+{
+#if defined(FIREDODO_STREAMLINE_SDK_2_14_16)
+    return runtime.initialized &&
+           runtime.deviceRegistered &&
+           runtime.reflexAdapterSupported &&
+           runtime.setReflexOptions != nullptr &&
+           runtime.reflexSleep != nullptr &&
+           runtime.getReflexState != nullptr &&
+           runtime.pclMarker != nullptr;
+#else
+    return false;
+#endif
+}
+
+bool queryDlssOptimalSettings(
+    int dlssMode,
+    std::uint32_t outputWidth,
+    std::uint32_t outputHeight,
+    std::uint32_t& outRenderWidth,
+    std::uint32_t& outRenderHeight,
+    float& outSharpness) noexcept
+{
+    outSharpness = 0.0f;
+#if defined(FIREDODO_STREAMLINE_SDK_2_14_16)
+    if (!isDlssSrSupported() || !runtime.getDlssOptimalSettings || outputWidth < 64u || outputHeight < 64u)
+    {
+        return false;
+    }
+    const sl::DLSSMode slMode = mapDlssMode(dlssMode);
+    if (slMode == sl::DLSSMode::eOff)
+    {
+        return false;
+    }
+    sl::DLSSOptions opts{};
+    opts.mode = slMode;
+    opts.outputWidth = outputWidth;
+    opts.outputHeight = outputHeight;
+    opts.colorBuffersHDR = sl::Boolean::eTrue;
+    sl::DLSSOptimalSettings settings{};
+    if (runtime.getDlssOptimalSettings(opts, settings) == sl::Result::eOk &&
+        settings.optimalRenderWidth >= 64u && settings.optimalRenderHeight >= 64u &&
+        settings.optimalRenderWidth <= outputWidth && settings.optimalRenderHeight <= outputHeight)
+    {
+        outRenderWidth = std::min(outputWidth, std::max(64u, settings.optimalRenderWidth & ~1u));
+        outRenderHeight = std::min(outputHeight, std::max(64u, settings.optimalRenderHeight & ~1u));
+        outSharpness = std::isfinite(settings.optimalSharpness) ? settings.optimalSharpness : 0.0f;
+        return true;
+    }
+#else
+    (void)dlssMode;
+    (void)outputWidth;
+    (void)outputHeight;
+    (void)outRenderWidth;
+    (void)outRenderHeight;
+#endif
+    return false;
+}
+
+std::uint64_t queryDlssVramUsageBytes() noexcept
+{
+    return sStreamlineDlssVramBytes.load(std::memory_order_relaxed);
+}
+
+void disableDlssSr(bool freeResources) noexcept
+{
+#if defined(FIREDODO_STREAMLINE_SDK_2_14_16)
+    const sl::ViewportHandle viewport{0u};
+    if (runtime.initialized && runtime.setDlssOptions && runtime.dlssSrActive)
+    {
+        sl::DLSSOptions opts{};
+        opts.mode = sl::DLSSMode::eOff;
+        (void)runtime.setDlssOptions(viewport, opts);
+    }
+    if (freeResources && runtime.initialized && runtime.freeFeatureResources &&
+        (runtime.dlssSrActive || runtime.dlssSrOutputWidth != 0u))
+    {
+        (void)runtime.freeFeatureResources(sl::kFeatureDLSS, viewport);
+    }
+    runtime.dlssSrActive = false;
+    runtime.dlssSrMode = 0;
+    runtime.dlssSrOutputWidth = 0u;
+    runtime.dlssSrOutputHeight = 0u;
+    refreshDlssVramUsageLocked();
+#else
+    (void)freeResources;
+#endif
+}
+
+void disableDlssRr(bool freeResources) noexcept
+{
+#if defined(FIREDODO_STREAMLINE_SDK_2_14_16)
+    const sl::ViewportHandle viewport{0u};
+    if (runtime.initialized && runtime.setDlssDOptions && runtime.dlssRrActive)
+    {
+        sl::DLSSDOptions opts{};
+        opts.mode = sl::DLSSMode::eOff;
+        (void)runtime.setDlssDOptions(viewport, opts);
+    }
+    if (freeResources && runtime.initialized && runtime.freeFeatureResources && runtime.dlssRrActive)
+    {
+        (void)runtime.freeFeatureResources(sl::kFeatureDLSS_RR, viewport);
+    }
+    runtime.dlssRrActive = false;
+    refreshDlssVramUsageLocked();
+#else
+    (void)freeResources;
+#endif
+}
+
+bool evaluateDlssSr(const DlssSrEvalParams& params) noexcept
+{
+#if defined(FIREDODO_STREAMLINE_SDK_2_14_16)
+    if (!isDlssSrSupported() || !params.cmdList || !params.worldHdrInput || !params.worldHdrOutput ||
+        !params.depthInput || !params.velocityInput ||
+        params.worldHdrInput == params.worldHdrOutput ||
+        params.renderWidth < 64u || params.renderHeight < 64u ||
+        params.outputWidth < params.renderWidth || params.outputHeight < params.renderHeight)
+    {
+        return false;
+    }
+
+    const sl::DLSSMode slMode = mapDlssMode(params.dlssMode);
+    if (slMode == sl::DLSSMode::eOff)
+    {
+        return false;
+    }
+
+    sl::FrameToken* const token = acquireEvalFrameToken();
+    if (!token)
+    {
+        return false;
+    }
+
+    const sl::ViewportHandle viewport{0u};
+    const bool useAutoExposure = (params.exposureInput == nullptr);
+    const float safeExpScale = (std::isfinite(params.exposureScale) && params.exposureScale > 0.0f)
+        ? std::clamp(params.exposureScale, 0.05f, 16.0f)
+        : 1.0f;
+
+    const bool optsChanged =
+        !runtime.dlssSrActive ||
+        runtime.dlssSrMode != params.dlssMode ||
+        runtime.dlssSrOutputWidth != params.outputWidth ||
+        runtime.dlssSrOutputHeight != params.outputHeight ||
+        runtime.dlssSrPreset != params.renderPreset ||
+        runtime.dlssSrUseAutoExposure != useAutoExposure ||
+        std::fabs(runtime.dlssSrExposureScale - safeExpScale) > 1e-4f;
+
+    if (optsChanged)
+    {
+        sl::DLSSOptions opts{};
+        opts.mode = slMode;
+        opts.outputWidth = params.outputWidth;
+        opts.outputHeight = params.outputHeight;
+        opts.preExposure = 1.0f;
+        opts.exposureScale = safeExpScale;
+        opts.colorBuffersHDR = sl::Boolean::eTrue;
+        opts.useAutoExposure = useAutoExposure ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+        opts.dlaaPreset = resolveDlssPreset(params.renderPreset, sl::DLSSPreset::ePresetK);
+        opts.ultraQualityPreset = resolveDlssPreset(params.renderPreset, sl::DLSSPreset::ePresetK);
+        opts.qualityPreset = resolveDlssPreset(params.renderPreset, sl::DLSSPreset::ePresetK);
+        opts.balancedPreset = resolveDlssPreset(params.renderPreset, sl::DLSSPreset::ePresetK);
+        opts.performancePreset = resolveDlssPreset(params.renderPreset, sl::DLSSPreset::ePresetM);
+        opts.ultraPerformancePreset = resolveDlssPreset(params.renderPreset, sl::DLSSPreset::ePresetL);
+
+        const sl::Result optRes = runtime.setDlssOptions(viewport, opts);
+        if (optRes != sl::Result::eOk && optRes != sl::Result::eWarnOutOfVRAM)
+        {
+            LL_WARNS("Firedodo") << "[StreamlineDLSS] slDLSSSetOptions failed result="
+                                 << static_cast<int>(optRes) << LL_ENDL;
+            runtime.dlssSrFailed = true;
+            disableDlssSr(false);
+            return false;
+        }
+        runtime.dlssSrActive = true;
+        runtime.dlssSrMode = params.dlssMode;
+        runtime.dlssSrOutputWidth = params.outputWidth;
+        runtime.dlssSrOutputHeight = params.outputHeight;
+        runtime.dlssSrPreset = params.renderPreset;
+        runtime.dlssSrUseAutoExposure = useAutoExposure;
+        runtime.dlssSrExposureScale = safeExpScale;
+        refreshDlssVramUsageLocked();
+    }
+
+    sl::Constants constants{};
+    fillDlssCameraConstants(params.camera, params.renderWidth, params.renderHeight, constants);
+    const sl::Result constRes = runtime.setFrameConstants(constants, *token, viewport);
+    if (constRes != sl::Result::eOk)
+    {
+        LL_WARNS_ONCE("Firedodo") << "[StreamlineDLSS] slSetConstants failed result="
+                                  << static_cast<int>(constRes) << LL_ENDL;
+        return false;
+    }
+
+    D3D12_RESOURCE_BARRIER preBarriers[7]{};
+    UINT preCount = 0u;
+    appendUniqueSlBarrier(preBarriers, preCount, 7u, params.worldHdrInput,
+        params.worldHdrInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    appendUniqueSlBarrier(preBarriers, preCount, 7u, params.depthInput,
+        params.depthInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    appendUniqueSlBarrier(preBarriers, preCount, 7u, params.velocityInput,
+        params.velocityInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    if (params.reactiveMaskInput)
+    {
+        appendUniqueSlBarrier(preBarriers, preCount, 7u, params.reactiveMaskInput,
+            params.reactiveMaskInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+    if (params.exposureInput)
+    {
+        appendUniqueSlBarrier(preBarriers, preCount, 7u, params.exposureInput,
+            params.exposureInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+    const UINT inputPreCount = preCount;
+    if (params.worldHdrOutputStateBefore != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+    {
+        appendUniqueSlBarrier(preBarriers, preCount, 7u, params.worldHdrOutput,
+            params.worldHdrOutputStateBefore, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+    else if (preCount < 7u)
+    {
+        D3D12_RESOURCE_BARRIER& uavPre = preBarriers[preCount++];
+        uavPre = {};
+        uavPre.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        uavPre.UAV.pResource = params.worldHdrOutput;
+    }
+    if (preCount > 0u)
+    {
+        params.cmdList->ResourceBarrier(preCount, preBarriers);
+    }
+
+    const sl::Extent renderExtent{0u, 0u, params.renderWidth, params.renderHeight};
+    const sl::Extent outputExtent{0u, 0u, params.outputWidth, params.outputHeight};
+    const sl::Extent exposureExtent{0u, 0u, 1u, 1u};
+    sl::Resource resColorIn{sl::ResourceType::eTex2d, params.worldHdrInput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    sl::Resource resColorOut{sl::ResourceType::eTex2d, params.worldHdrOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    sl::Resource resDepth{sl::ResourceType::eTex2d, params.depthInput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    sl::Resource resMvec{sl::ResourceType::eTex2d, params.velocityInput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    sl::Resource resReactive{sl::ResourceType::eTex2d, params.reactiveMaskInput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    sl::Resource resExposure{sl::ResourceType::eTex2d, params.exposureInput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+
+    constexpr auto life = sl::ResourceLifecycle::eValidUntilEvaluate;
+    sl::ResourceTag tagColorIn{&resColorIn, sl::kBufferTypeScalingInputColor, life, &renderExtent};
+    sl::ResourceTag tagColorOut{&resColorOut, sl::kBufferTypeScalingOutputColor, life, &outputExtent};
+    sl::ResourceTag tagDepth{&resDepth, sl::kBufferTypeDepth, life, &renderExtent};
+    sl::ResourceTag tagMvec{&resMvec, sl::kBufferTypeMotionVectors, life, &renderExtent};
+    sl::ResourceTag tagReactive{&resReactive, sl::kBufferTypeBiasCurrentColorHint, life, &renderExtent};
+    sl::ResourceTag tagExposure{&resExposure, sl::kBufferTypeExposure, life, &exposureExtent};
+
+    const sl::BaseStructure* inputs[8]{};
+    std::uint32_t numInputs = 0u;
+    inputs[numInputs++] = &viewport;
+    inputs[numInputs++] = &tagColorIn;
+    inputs[numInputs++] = &tagColorOut;
+    inputs[numInputs++] = &tagDepth;
+    inputs[numInputs++] = &tagMvec;
+    if (params.reactiveMaskInput) inputs[numInputs++] = &tagReactive;
+    if (params.exposureInput) inputs[numInputs++] = &tagExposure;
+
+    const sl::Result evalRes = runtime.evaluateFeature(
+        sl::kFeatureDLSS, *token, inputs, numInputs, params.cmdList);
+    const bool evalOk = (evalRes == sl::Result::eOk);
+
+    D3D12_RESOURCE_BARRIER postBarriers[7]{};
+    UINT postCount = 0u;
+    for (UINT i = 0u; i < inputPreCount && postCount < 6u; ++i)
+    {
+        const D3D12_RESOURCE_BARRIER& pb = preBarriers[i];
+        if (pb.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || !pb.Transition.pResource) continue;
+        D3D12_RESOURCE_BARRIER& rev = postBarriers[postCount++];
+        rev = pb;
+        rev.Transition.StateBefore = pb.Transition.StateAfter;
+        rev.Transition.StateAfter = pb.Transition.StateBefore;
+    }
+    const D3D12_RESOURCE_STATES targetOutState =
+        evalOk ? params.worldHdrOutputStateAfter : params.worldHdrOutputStateBefore;
+    if (targetOutState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+    {
+        D3D12_RESOURCE_BARRIER& outPost = postBarriers[postCount++];
+        outPost = {};
+        outPost.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        outPost.Transition.pResource = params.worldHdrOutput;
+        outPost.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        outPost.Transition.StateAfter = targetOutState;
+        outPost.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    }
+    else
+    {
+        D3D12_RESOURCE_BARRIER& outUav = postBarriers[postCount++];
+        outUav = {};
+        outUav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        outUav.UAV.pResource = params.worldHdrOutput;
+    }
+    if (postCount > 0u)
+    {
+        params.cmdList->ResourceBarrier(postCount, postBarriers);
+    }
+
+    if (!evalOk)
+    {
+        LL_WARNS("Firedodo") << "[StreamlineDLSS] slEvaluateFeature(kFeatureDLSS) failed result="
+                             << static_cast<int>(evalRes) << LL_ENDL;
+        runtime.dlssSrFailed = true;
+        return false;
+    }
+    return true;
+#else
+    (void)params;
+    return false;
+#endif
+}
+
+bool evaluateDlssRr(const DlssRrEvalParams& params) noexcept
+{
+#if defined(FIREDODO_STREAMLINE_SDK_2_14_16)
+    if (!isDlssRrSupported() || !params.cmdList || !params.worldHdrInput || !params.worldHdrOutput ||
+        !params.depthInput || !params.velocityInput ||
+        !params.diffuseAlbedoGuide || !params.specularAlbedoGuide || !params.normalRoughnessGuide ||
+        params.worldHdrInput == params.worldHdrOutput ||
+        params.renderWidth < 64u || params.renderHeight < 64u ||
+        params.outputWidth < params.renderWidth || params.outputHeight < params.renderHeight)
+    {
+        return false;
+    }
+
+    const sl::DLSSMode slMode = mapDlssMode(params.dlssMode);
+    if (slMode == sl::DLSSMode::eOff)
+    {
+        return false;
+    }
+
+    sl::FrameToken* const token = acquireEvalFrameToken();
+    if (!token)
+    {
+        return false;
+    }
+
+    const sl::ViewportHandle viewport{0u};
+    const float safeExpScale = (std::isfinite(params.exposureScale) && params.exposureScale > 0.0f)
+        ? std::clamp(params.exposureScale, 0.05f, 16.0f)
+        : 1.0f;
+
+    sl::DLSSDOptions opts{};
+    opts.mode = slMode;
+    opts.outputWidth = params.outputWidth;
+    opts.outputHeight = params.outputHeight;
+    opts.sharpness = 0.0f;
+    opts.preExposure = 1.0f;
+    opts.exposureScale = safeExpScale;
+    opts.colorBuffersHDR = sl::Boolean::eTrue;
+    opts.normalRoughnessMode = sl::DLSSDNormalRoughnessMode::ePacked;
+    if (params.hasWorldToViewRowVec)
+    {
+        for (std::uint32_t r = 0u; r < 4u; ++r)
+        {
+            opts.worldToCameraView.setRow(r, {
+                params.worldToViewRowVec[r * 4u + 0u],
+                params.worldToViewRowVec[r * 4u + 1u],
+                params.worldToViewRowVec[r * 4u + 2u],
+                params.worldToViewRowVec[r * 4u + 3u]});
+        }
+        sl::matrixFullInvert(opts.cameraViewToWorld, opts.worldToCameraView);
+    }
+    else
+    {
+        opts.worldToCameraView.setRow(0u, {1.f, 0.f, 0.f, 0.f});
+        opts.worldToCameraView.setRow(1u, {0.f, 1.f, 0.f, 0.f});
+        opts.worldToCameraView.setRow(2u, {0.f, 0.f, 1.f, 0.f});
+        opts.worldToCameraView.setRow(3u, {0.f, 0.f, 0.f, 1.f});
+        opts.cameraViewToWorld = opts.worldToCameraView;
+    }
+
+    const sl::Result optRes = runtime.setDlssDOptions(viewport, opts);
+    if (optRes != sl::Result::eOk && optRes != sl::Result::eWarnOutOfVRAM)
+    {
+        LL_WARNS("Firedodo") << "[StreamlineDLSSRR] slDLSSDSetOptions failed result="
+                             << static_cast<int>(optRes) << LL_ENDL;
+        runtime.dlssRrFailed = true;
+        disableDlssRr(false);
+        return false;
+    }
+    const bool rrWasActive = runtime.dlssRrActive;
+    runtime.dlssRrActive = true;
+    if (!rrWasActive)
+    {
+        refreshDlssVramUsageLocked();
+    }
+
+    sl::Constants constants{};
+    fillDlssCameraConstants(params.camera, params.renderWidth, params.renderHeight, constants);
+    if (!rrWasActive)
+    {
+        constants.reset = sl::Boolean::eTrue;
+    }
+    const sl::Result constRes = runtime.setFrameConstants(constants, *token, viewport);
+    if (constRes != sl::Result::eOk)
+    {
+        LL_WARNS_ONCE("Firedodo") << "[StreamlineDLSSRR] slSetConstants failed result="
+                                  << static_cast<int>(constRes) << LL_ENDL;
+        return false;
+    }
+
+    D3D12_RESOURCE_BARRIER preBarriers[7]{};
+    UINT preCount = 0u;
+    appendUniqueSlBarrier(preBarriers, preCount, 7u, params.worldHdrInput,
+        params.worldHdrInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    appendUniqueSlBarrier(preBarriers, preCount, 7u, params.depthInput,
+        params.depthInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    appendUniqueSlBarrier(preBarriers, preCount, 7u, params.velocityInput,
+        params.velocityInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    if (params.reactiveMaskInput)
+    {
+        appendUniqueSlBarrier(preBarriers, preCount, 7u, params.reactiveMaskInput,
+            params.reactiveMaskInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+    if (params.exposureInput)
+    {
+        appendUniqueSlBarrier(preBarriers, preCount, 7u, params.exposureInput,
+            params.exposureInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+    const UINT inputPreCount = preCount;
+    if (params.worldHdrOutputStateBefore != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+    {
+        appendUniqueSlBarrier(preBarriers, preCount, 7u, params.worldHdrOutput,
+            params.worldHdrOutputStateBefore, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+    else if (preCount < 7u)
+    {
+        D3D12_RESOURCE_BARRIER& uavPre = preBarriers[preCount++];
+        uavPre = {};
+        uavPre.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        uavPre.UAV.pResource = params.worldHdrOutput;
+    }
+    if (preCount > 0u)
+    {
+        params.cmdList->ResourceBarrier(preCount, preBarriers);
+    }
+
+    const sl::Extent renderExtent{0u, 0u, params.renderWidth, params.renderHeight};
+    const sl::Extent outputExtent{0u, 0u, params.outputWidth, params.outputHeight};
+    const sl::Extent exposureExtent{0u, 0u, 1u, 1u};
+    sl::Resource resColorIn{sl::ResourceType::eTex2d, params.worldHdrInput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    sl::Resource resColorOut{sl::ResourceType::eTex2d, params.worldHdrOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    sl::Resource resDepth{sl::ResourceType::eTex2d, params.depthInput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    sl::Resource resMvec{sl::ResourceType::eTex2d, params.velocityInput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    sl::Resource resAlbedo{sl::ResourceType::eTex2d, params.diffuseAlbedoGuide, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    sl::Resource resSpecAlbedo{sl::ResourceType::eTex2d, params.specularAlbedoGuide, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    sl::Resource resNormRough{sl::ResourceType::eTex2d, params.normalRoughnessGuide, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    sl::Resource resHitDist{sl::ResourceType::eTex2d, params.hitDistanceGuide, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    sl::Resource resReactive{sl::ResourceType::eTex2d, params.reactiveMaskInput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    sl::Resource resExposure{sl::ResourceType::eTex2d, params.exposureInput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+
+    constexpr auto life = sl::ResourceLifecycle::eValidUntilEvaluate;
+    sl::ResourceTag tagColorIn{&resColorIn, sl::kBufferTypeScalingInputColor, life, &renderExtent};
+    sl::ResourceTag tagColorOut{&resColorOut, sl::kBufferTypeScalingOutputColor, life, &outputExtent};
+    sl::ResourceTag tagDepth{&resDepth, sl::kBufferTypeDepth, life, &renderExtent};
+    sl::ResourceTag tagMvec{&resMvec, sl::kBufferTypeMotionVectors, life, &renderExtent};
+    sl::ResourceTag tagAlbedo{&resAlbedo, sl::kBufferTypeAlbedo, life, &renderExtent};
+    sl::ResourceTag tagSpecAlbedo{&resSpecAlbedo, sl::kBufferTypeSpecularAlbedo, life, &renderExtent};
+    sl::ResourceTag tagNormRough{&resNormRough, sl::kBufferTypeNormalRoughness, life, &renderExtent};
+    sl::ResourceTag tagHitDist{&resHitDist, sl::kBufferTypeSpecularHitDistance, life, &renderExtent};
+    sl::ResourceTag tagReactive{&resReactive, sl::kBufferTypeBiasCurrentColorHint, life, &renderExtent};
+    sl::ResourceTag tagExposure{&resExposure, sl::kBufferTypeExposure, life, &exposureExtent};
+
+    const sl::BaseStructure* inputs[12]{};
+    std::uint32_t numInputs = 0u;
+    inputs[numInputs++] = &viewport;
+    inputs[numInputs++] = &tagColorIn;
+    inputs[numInputs++] = &tagColorOut;
+    inputs[numInputs++] = &tagDepth;
+    inputs[numInputs++] = &tagMvec;
+    inputs[numInputs++] = &tagAlbedo;
+    inputs[numInputs++] = &tagSpecAlbedo;
+    inputs[numInputs++] = &tagNormRough;
+    if (params.hitDistanceGuide) inputs[numInputs++] = &tagHitDist;
+    if (params.reactiveMaskInput) inputs[numInputs++] = &tagReactive;
+    if (params.exposureInput) inputs[numInputs++] = &tagExposure;
+
+    const sl::Result evalRes = runtime.evaluateFeature(
+        sl::kFeatureDLSS_RR, *token, inputs, numInputs, params.cmdList);
+    const bool evalOk = (evalRes == sl::Result::eOk);
+
+    D3D12_RESOURCE_BARRIER postBarriers[7]{};
+    UINT postCount = 0u;
+    for (UINT i = 0u; i < inputPreCount && postCount < 6u; ++i)
+    {
+        const D3D12_RESOURCE_BARRIER& pb = preBarriers[i];
+        if (pb.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || !pb.Transition.pResource) continue;
+        D3D12_RESOURCE_BARRIER& rev = postBarriers[postCount++];
+        rev = pb;
+        rev.Transition.StateBefore = pb.Transition.StateAfter;
+        rev.Transition.StateAfter = pb.Transition.StateBefore;
+    }
+    const D3D12_RESOURCE_STATES targetOutState =
+        evalOk ? params.worldHdrOutputStateAfter : params.worldHdrOutputStateBefore;
+    if (targetOutState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+    {
+        D3D12_RESOURCE_BARRIER& outPost = postBarriers[postCount++];
+        outPost = {};
+        outPost.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        outPost.Transition.pResource = params.worldHdrOutput;
+        outPost.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        outPost.Transition.StateAfter = targetOutState;
+        outPost.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    }
+    else
+    {
+        D3D12_RESOURCE_BARRIER& outUav = postBarriers[postCount++];
+        outUav = {};
+        outUav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        outUav.UAV.pResource = params.worldHdrOutput;
+    }
+    if (postCount > 0u)
+    {
+        params.cmdList->ResourceBarrier(postCount, postBarriers);
+    }
+
+    if (!evalOk)
+    {
+        LL_WARNS("Firedodo") << "[StreamlineDLSSRR] slEvaluateFeature(kFeatureDLSS_RR) failed result="
+                             << static_cast<int>(evalRes) << LL_ENDL;
+        runtime.dlssRrFailed = true;
+        return false;
+    }
+    return true;
+#else
+    (void)params;
+    return false;
+#endif
 }
 
 bool bindReflexSwapChain(IDXGISwapChain3& chain) noexcept
@@ -1916,11 +3088,14 @@ void stop() noexcept
 #if defined(FIREDODO_STREAMLINE_SDK_2_14_16)
     if (runtime.initialized)
     {
+        disableDlssSr(true);
+        disableDlssRr(true);
         disableLiveFrameGen(true);
         unbindReflexSwapChain();
         const auto result = runtime.shutdown();
         runtime.initialized = false;
-        LL_INFOS("Firedodo") << "[StreamlinePilot] shutdown result=" << static_cast<int>(result) << LL_ENDL;
+        runtime.deviceRegistered = false;
+        LL_INFOS("Firedodo") << "[StreamlineBYO] shutdown result=" << static_cast<int>(result) << LL_ENDL;
     }
 #endif
 }
@@ -1936,6 +3111,7 @@ void unload() noexcept
         FreeLibrary(runtime.module);
     }
     runtime = {};
+    sStreamlineDlssVramBytes.store(0u, std::memory_order_relaxed);
 #endif
 }
 

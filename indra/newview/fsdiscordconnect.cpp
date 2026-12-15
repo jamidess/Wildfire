@@ -110,6 +110,13 @@ static void handleDiscordDisconnected(int errorCode, const char* message)
 //
 void FSDiscordConnect::discordConnectCoro()
 {
+    if (!DISCORD_API_KEY || DISCORD_API_KEY[0] == '\0')
+    {
+        LL_INFOS("DiscordConnect") << "Discord integration is disabled in Wildfire (no client key configured)." << LL_ENDL;
+        setConnectionState(FSDiscordConnect::DISCORD_NOT_CONNECTED);
+        return;
+    }
+
     DiscordEventHandlers handlers;
     memset(&handlers, 0, sizeof(handlers));
     handlers.ready = handleDiscordReady;
@@ -233,7 +240,7 @@ void FSDiscordConnect::updateRichPresence() const
 
     auto gridLabel = LLGridManager::getInstance()->getGridLabel();
     discordPresence.largeImageText = gridLabel.c_str();
-    discordPresence.smallImageKey = "firestorm_512";
+    discordPresence.smallImageKey = "";
     std::string appName = std::string("via " + APP_NAME);
     discordPresence.smallImageText = appName.c_str();
 

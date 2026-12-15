@@ -7,9 +7,7 @@
 	<string name="SECOND_LIFE_GRID">
 		Grille de Second Life
 	</string>
-	<string name="SUPPORT_SITE">
-		Portail Assistance Firestorm
-	</string>
+	<string name="SUPPORT_SITE">Wildfire Issue Tracker</string>
 	<string name="StartupLoading">
 		Chargement de [APP_NAME]...
 	</string>
@@ -203,7 +201,7 @@ Version serveur vocal : [VOICE_VERSION]
 		Quitter
 	</string>
 	<string name="create_account_url">
-		https://www.firestormviewer.org/join-secondlife/
+		https://join.secondlife.com/
 	</string>
 	<string name="AgniGridLabel">
 		Grille principale de Second Life (Agni)

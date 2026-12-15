@@ -953,13 +953,13 @@ namespace firedodo_d3d12_cutover
     struct FiredodoDriverPsoLibHeader
     {
         static constexpr U64 kMagic = 0x31424C5044323144ull; // "D12DPLB1"
-        static constexpr U32 kVersion = 1u;
+        static constexpr U32 kVersion = 2u; // v2: stable driverVersion + PCI IDs (replaces volatile per-reboot LUID)
 
         U64 magic = kMagic;
         U32 version = kVersion;
         U32 headerBytes = sizeof(FiredodoDriverPsoLibHeader);
-        U32 adapterLuidHigh = 0u;
-        U32 adapterLuidLow = 0u;
+        U32 driverVersionHigh = 0u;
+        U32 driverVersionLow = 0u;
         U32 deviceId = 0u;
         U32 vendorId = 0u;
         U64 shaderCacheFingerprint = 0u;
@@ -1040,8 +1040,8 @@ namespace firedodo_d3d12_cutover
 
         static bool validateHeader(
             const FiredodoDriverPsoLibHeader& hdr,
-            U32 luidHigh,
-            U32 luidLow,
+            U32 driverVerHigh,
+            U32 driverVerLow,
             U32 deviceId,
             U32 vendorId,
             U64 fingerprint,
@@ -1063,9 +1063,9 @@ namespace firedodo_d3d12_cutover
                 outReason = "bad_header_bytes";
                 return false;
             }
-            if (hdr.adapterLuidHigh != luidHigh || hdr.adapterLuidLow != luidLow)
+            if (hdr.driverVersionHigh != driverVerHigh || hdr.driverVersionLow != driverVerLow)
             {
-                outReason = "adapter_luid_mismatch";
+                outReason = "driver_version_mismatch";
                 return false;
             }
             if (hdr.vendorId != vendorId || hdr.deviceId != deviceId)
@@ -1363,19 +1363,17 @@ namespace firedodo_d3d12_cutover
 
         static void queryAdapterInfo(
             ID3D12Device* dev,
-            U32& outLuidHigh,
-            U32& outLuidLow,
+            U32& outDriverVerHigh,
+            U32& outDriverVerLow,
             U32& outVendorId,
             U32& outDeviceId) noexcept
         {
-            outLuidHigh = 0u;
-            outLuidLow = 0u;
+            outDriverVerHigh = 0u;
+            outDriverVerLow = 0u;
             outVendorId = 0u;
             outDeviceId = 0u;
             if (!dev) return;
             const LUID luid = dev->GetAdapterLuid();
-            outLuidHigh = static_cast<U32>(luid.HighPart);
-            outLuidLow = static_cast<U32>(luid.LowPart);
             Microsoft::WRL::ComPtr<IDXGIFactory4> dxgiFactory;
             if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&dxgiFactory))) && dxgiFactory)
             {
@@ -1387,6 +1385,18 @@ namespace firedodo_d3d12_cutover
                     {
                         outVendorId = static_cast<U32>(desc1.VendorId);
                         outDeviceId = static_cast<U32>(desc1.DeviceId);
+                        // Mix SubSysId and Revision into driverVersionHigh fallback if UMD query fails.
+                        LARGE_INTEGER umdVer{};
+                        if (SUCCEEDED(adapter1->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umdVer)) && umdVer.QuadPart != 0)
+                        {
+                            outDriverVerHigh = static_cast<U32>(umdVer.HighPart);
+                            outDriverVerLow = static_cast<U32>(umdVer.LowPart);
+                        }
+                        else
+                        {
+                            outDriverVerHigh = static_cast<U32>(desc1.SubSysId);
+                            outDriverVerLow = static_cast<U32>(desc1.Revision);
+                        }
                     }
                 }
             }
@@ -1502,7 +1512,7 @@ namespace firedodo_d3d12_cutover
                 }
             }
 
-            queryAdapterInfo(dev, mAdapterLuidHigh, mAdapterLuidLow, mVendorId, mDeviceId);
+            queryAdapterInfo(dev, mDriverVersionHigh, mDriverVersionLow, mVendorId, mDeviceId);
             mShaderCacheFingerprint = computeShaderCacheFingerprint(
                 FiredodoD3D12ShaderCompiler::instance().isDxcAvailable());
             mFilePath = resolveFilePath();
@@ -1601,8 +1611,8 @@ namespace firedodo_d3d12_cutover
                 const char* mismatchReason = "unknown";
                 if (!validateHeader(
                         hdr,
-                        mAdapterLuidHigh,
-                        mAdapterLuidLow,
+                        mDriverVersionHigh,
+                        mDriverVersionLow,
                         mDeviceId,
                         mVendorId,
                         mShaderCacheFingerprint,
@@ -1756,8 +1766,8 @@ namespace firedodo_d3d12_cutover
                 }
 
                 FiredodoDriverPsoLibHeader hdr{};
-                hdr.adapterLuidHigh = mAdapterLuidHigh;
-                hdr.adapterLuidLow = mAdapterLuidLow;
+                hdr.driverVersionHigh = mDriverVersionHigh;
+                hdr.driverVersionLow = mDriverVersionLow;
                 hdr.deviceId = mDeviceId;
                 hdr.vendorId = mVendorId;
                 hdr.shaderCacheFingerprint = mShaderCacheFingerprint;
@@ -1834,8 +1844,8 @@ namespace firedodo_d3d12_cutover
         bool mDirty = false;
         std::size_t mStoredSinceLastSave = 0u;
         std::string mFilePath;
-        U32 mAdapterLuidHigh = 0u;
-        U32 mAdapterLuidLow = 0u;
+        U32 mDriverVersionHigh = 0u;
+        U32 mDriverVersionLow = 0u;
         U32 mVendorId = 0u;
         U32 mDeviceId = 0u;
         U64 mShaderCacheFingerprint = 0u;

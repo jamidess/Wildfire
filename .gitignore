@@ -141,3 +141,8 @@ scratch/
 /build-*
 /build.log
 /.symbols/
+/club_*.log
+/*.obj
+/diag/
+/reports/
+/research_notes/

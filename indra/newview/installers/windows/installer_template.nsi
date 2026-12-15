@@ -33,6 +33,7 @@ SetDatablockOptimize off	# Only saves us 0.1%, not worth it
 XPStyle on                  # Add an XP manifest to the installer
 RequestExecutionLevel admin	# For when we write to Program Files
 Unicode true                # Enable unicode support
+ManifestSupportedOS all     # Report true Windows 10/11 build numbers to WinVer.nsh
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Project flags
@@ -139,6 +140,11 @@ SetOverwrite on							# Overwrite files by default
 
 UninstallText $(UninstallTextMsg)
 DirText $(DirectoryChooseTitle) $(DirectoryChooseSetup)
+!define MUI_PAGE_HEADER_TEXT "Wildfire License & End-User Terms"
+!define MUI_PAGE_HEADER_SUBTEXT "Please review the Wildfire open-source license and third-party runtime terms."
+!insertmacro MUI_PAGE_LICENSE "EULA.txt"
+!define MUI_PAGE_HEADER_TEXT $(MUI_TEXT_LICENSE_TITLE)
+!define MUI_PAGE_HEADER_SUBTEXT $(MUI_TEXT_LICENSE_SUBTITLE)
 !insertmacro MUI_PAGE_LICENSE "VivoxAUP.txt"
 ##!insertmacro MULTIUSER_PAGE_INSTALLMODE
 !define MUI_PAGE_CUSTOMFUNCTION_PRE dirPre
@@ -531,22 +537,15 @@ FunctionEnd
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Make sure this computer meets the minimum system requirements.
-;; Currently: Windows Vista SP2
+;; Currently: Windows 10 version 1909 (build 18363) or later for D3D12 Agility SDK.
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 Function CheckWindowsVersion
-  ${If} ${AtMostWin2003}
+  ${IfNot} ${AtLeastWin10}
     MessageBox MB_OK $(CheckWindowsVersionMB)
     Quit
   ${EndIf}
 
-  ${If} ${IsWinVista}
-  ${AndIfNot} ${IsServicePack} 2
-    MessageBox MB_OK $(CheckWindowsVersionMB)
-    Quit
-  ${EndIf}
-
-  ${If} ${IsWin2008}
-  ${AndIfNot} ${IsServicePack} 2
+  ${IfNot} ${AtLeastBuild} 18363
     MessageBox MB_OK $(CheckWindowsVersionMB)
     Quit
   ${EndIf}
@@ -830,7 +829,7 @@ FunctionEnd
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 Function CloseSecondLife
   Push $0
-  FindWindow $0 "Second Life" ""
+  FindWindow $0 "Wildfire" ""
   IntCmp $0 0 DONE
   
   StrCmp $SKIP_DIALOGS "true" CLOSE
@@ -844,13 +843,13 @@ Function CloseSecondLife
     SendMessage $0 16 0 0
 
   LOOP:
-	  FindWindow $0 "Second Life" ""
+	  FindWindow $0 "Wildfire" ""
 	  IntCmp $0 0 SLEEP
 	  Sleep 500
 	  Goto LOOP
 	  
   SLEEP:
-    # Second life window just closed, but program might not be fully done yet
+    # Wildfire window just closed, but program might not be fully done yet
     # and OS might have not released some locks, wait a bit more to make sure
     # all file handles were released.
 	# If something still isn't unlocked, it will trigger a notification from
@@ -868,7 +867,7 @@ FunctionEnd
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 Function un.CloseSecondLife
   Push $0
-  FindWindow $0 "Second Life" ""
+  FindWindow $0 "Wildfire" ""
   IntCmp $0 0 DONE
   MessageBox MB_OKCANCEL $(CloseSecondLifeUnInstMB) IDOK CLOSE IDCANCEL CANCEL_UNINSTALL
 
@@ -880,7 +879,7 @@ Function un.CloseSecondLife
     SendMessage $0 16 0 0
 
   LOOP:
-	  FindWindow $0 "Second Life" ""
+	  FindWindow $0 "Wildfire" ""
 	  IntCmp $0 0 DONE
 	  Sleep 500
 	  Goto LOOP
@@ -1108,19 +1107,25 @@ ClearErrors
 ifSilent NoDelete 0
 	MessageBox MB_YESNO|MB_DEFBUTTON2 $(DeleteRegistryKeysMB) IDYES DeleteKeys IDNO NoDelete
 
+!macro un.DeleteProtocolIfOwned PROTO
+  Push $1
+  ReadRegStr $1 SHELL_CONTEXT "SOFTWARE\Classes\${PROTO}\shell\open\command" ""
+  StrCmp $1 '"$INSTDIR\$VIEWER_EXE" -url "%1"' 0 +2
+    DeleteRegKey SHELL_CONTEXT "SOFTWARE\Classes\${PROTO}"
+  ReadRegStr $1 HKEY_CLASSES_ROOT "${PROTO}\shell\open\command" ""
+  StrCmp $1 '"$INSTDIR\$VIEWER_EXE" -url "%1"' 0 +2
+    DeleteRegKey HKEY_CLASSES_ROOT "${PROTO}"
+  Pop $1
+!macroend
+
 DeleteKeys:
-  DeleteRegKey SHELL_CONTEXT "SOFTWARE\Classes\x-grid-info" # <FS:Ansariel> FIRE-30446: Register x-grid-info hypergrid protocol
-  DeleteRegKey SHELL_CONTEXT "SOFTWARE\Classes\x-grid-location-info"
-  DeleteRegKey SHELL_CONTEXT "SOFTWARE\Classes\secondlife"
-  DeleteRegKey HKEY_CLASSES_ROOT "x-grid-info" # <FS:Ansariel> FIRE-30446: Register x-grid-info hypergrid protocol
-  DeleteRegKey HKEY_CLASSES_ROOT "x-grid-location-info"
-  DeleteRegKey HKEY_CLASSES_ROOT "secondlife"
-  # <FS:Ansariel> Unregister hop:// protocol registry info
+  # Wildfire TPV isolation: only remove URL protocol handlers that point to this Wildfire installation.
+  !insertmacro un.DeleteProtocolIfOwned "x-grid-info"
+  !insertmacro un.DeleteProtocolIfOwned "x-grid-location-info"
+  !insertmacro un.DeleteProtocolIfOwned "secondlife"
   ${If} ${ISOPENSIM} == "1"
-    DeleteRegKey SHELL_CONTEXT "SOFTWARE\Classes\hop"
-    DeleteRegKey HKEY_CLASSES_ROOT "hop"
+    !insertmacro un.DeleteProtocolIfOwned "hop"
   ${EndIf}
-  # </FS:Ansariel>
 
 NoDelete:
 

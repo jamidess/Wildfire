@@ -150,6 +150,7 @@ protected:
     // callback for when client modifies a render option
     void onRenderOptionEnable();
     void onFiredodoRtxPresetApply();
+    void onOpenDlssPluginFolder();
     void updateFiredodoRtxLiveStatus();
     void onEnhancedAAModeChange();
     void onEnhancedHdrModeChange();

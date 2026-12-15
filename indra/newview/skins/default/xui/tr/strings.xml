@@ -7,14 +7,12 @@
 	<string name="SECOND_LIFE">
 		Second Life
 	</string>
-	<string name="APP_NAME">Firedodo</string>
+	<string name="APP_NAME">Wildfire</string>
 	<string name="CAPITALIZED_APP_NAME">FIREDODO</string>
 	<string name="SECOND_LIFE_GRID">
 		Second Life Ağı
 	</string>
-	<string name="SUPPORT_SITE">
-		Firestorm Destek Portalı
-	</string>
+	<string name="SUPPORT_SITE">Wildfire Issue Tracker</string>
 	<string name="StartupDetectingHardware">
 		Donanım saptanıyor...
 	</string>
@@ -188,7 +186,7 @@ Ses Sunucusu Sürümü: [VOICE_VERSION]
 		Çık
 	</string>
 	<string name="create_account_url">
-		https://www.firestormviewer.org/join-secondlife/
+		https://join.secondlife.com/
 	</string>
 	<string name="AgniGridLabel">
 		Second Life Ana Ağı (Agni)

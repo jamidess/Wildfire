@@ -7,6 +7,8 @@
 
 #include "llviewerprecompiledheaders.h"
 #include "firedodo_render_bridge_internal.h"
+#include "firedodo_streamline_runtime.h"
+#include <dxgi1_6.h>
 
 
 bool FiredodoRenderBridge::ownsLiveSceneReplacementObject(const LLUUID&) const
@@ -159,7 +161,7 @@ bool FiredodoRenderBridge::init()
 
     LL_INFOS("Firedodo") << "Initializing Firedodo 3D-Guided Neural Rendering Bridge..." << LL_ENDL;
 
-    // 1. Detect GPU via DXGI adapter enumeration (hardware vendor-agnostic on Windows)
+    // 1. Detect GPU via DXGI high-performance adapter enumeration (matching initD3D12Backend)
     HMODULE dxgiMod = LoadLibraryW(L"dxgi.dll");
     if (dxgiMod)
     {
@@ -169,45 +171,74 @@ bool FiredodoRenderBridge::init()
             IDXGIFactory2* factory = nullptr;
             if (SUCCEEDED(pfnCreateDXGIFactory1(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&factory))) && factory)
             {
-                for (UINT i = 0; ; ++i)
-                {
-                    IDXGIAdapter1* cand = nullptr;
-                    if (factory->EnumAdapters1(i, &cand) == DXGI_ERROR_NOT_FOUND) break;
-                    DXGI_ADAPTER_DESC1 desc = {};
-                    cand->GetDesc1(&desc);
-                    if (!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+                auto recordAdapter = [&](const DXGI_ADAPTER_DESC1& desc) {
+                    char nameBuf[256] = {0};
+                    WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, nameBuf, sizeof(nameBuf) - 1, nullptr, nullptr);
+                    mDedicatedVRAMBytes = static_cast<U64>(desc.DedicatedVideoMemory);
+                    mGPUModelName = nameBuf;
+                    if (desc.VendorId == 0x10DE)
                     {
-                        char nameBuf[256] = {0};
-                        WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, nameBuf, sizeof(nameBuf) - 1, nullptr, nullptr);
-
-                        if (desc.DedicatedVideoMemory > mDedicatedVRAMBytes)
-                        {
-                            mDedicatedVRAMBytes = static_cast<U64>(desc.DedicatedVideoMemory);
-                            mGPUModelName = nameBuf;
-                            if (desc.VendorId == 0x10DE)
-                            {
-                                mGPUVendor = EFiredodoGPUVendor::NVIDIA;
-                                mIsNvidia = true;
-                                mIsAmd = false;
-                                mIsIntel = false;
-                            }
-                            else if (desc.VendorId == 0x1002 || desc.VendorId == 0x1022)
-                            {
-                                mGPUVendor = EFiredodoGPUVendor::AMD;
-                                mIsAmd = true;
-                                mIsNvidia = false;
-                                mIsIntel = false;
-                            }
-                            else if (desc.VendorId == 0x8086)
-                            {
-                                mGPUVendor = EFiredodoGPUVendor::Intel;
-                                mIsIntel = true;
-                                mIsNvidia = false;
-                                mIsAmd = false;
-                            }
-                        }
+                        mGPUVendor = EFiredodoGPUVendor::NVIDIA;
+                        mIsNvidia = true;
+                        mIsAmd = false;
+                        mIsIntel = false;
                     }
-                    cand->Release();
+                    else if (desc.VendorId == 0x1002 || desc.VendorId == 0x1022)
+                    {
+                        mGPUVendor = EFiredodoGPUVendor::AMD;
+                        mIsAmd = true;
+                        mIsNvidia = false;
+                        mIsIntel = false;
+                    }
+                    else if (desc.VendorId == 0x8086)
+                    {
+                        mGPUVendor = EFiredodoGPUVendor::Intel;
+                        mIsIntel = true;
+                        mIsNvidia = false;
+                        mIsAmd = false;
+                    }
+                };
+
+                bool selectedHighPerf = false;
+                IDXGIFactory6* fac6 = nullptr;
+                if (SUCCEEDED(factory->QueryInterface(__uuidof(IDXGIFactory6), reinterpret_cast<void**>(&fac6))) && fac6)
+                {
+                    for (UINT i = 0; ; ++i)
+                    {
+                        IDXGIAdapter1* cand = nullptr;
+                        if (fac6->EnumAdapterByGpuPreference(
+                                i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                                __uuidof(IDXGIAdapter1), reinterpret_cast<void**>(&cand)) == DXGI_ERROR_NOT_FOUND)
+                        {
+                            break;
+                        }
+                        DXGI_ADAPTER_DESC1 desc = {};
+                        if (cand && SUCCEEDED(cand->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+                        {
+                            recordAdapter(desc);
+                            selectedHighPerf = true;
+                            cand->Release();
+                            break;
+                        }
+                        if (cand) cand->Release();
+                    }
+                    fac6->Release();
+                }
+
+                if (!selectedHighPerf)
+                {
+                    for (UINT i = 0; ; ++i)
+                    {
+                        IDXGIAdapter1* cand = nullptr;
+                        if (factory->EnumAdapters1(i, &cand) == DXGI_ERROR_NOT_FOUND) break;
+                        DXGI_ADAPTER_DESC1 desc = {};
+                        cand->GetDesc1(&desc);
+                        if (!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && desc.DedicatedVideoMemory > mDedicatedVRAMBytes)
+                        {
+                            recordAdapter(desc);
+                        }
+                        cand->Release();
+                    }
                 }
                 factory->Release();
             }
@@ -224,60 +255,24 @@ bool FiredodoRenderBridge::init()
         mDedicatedVRAMBytes = static_cast<U64>(gGLManager.mVRAM) * 1024ULL * 1024ULL;
     }
 
+    // DLSS SR, DLSS RR, and Frame Generation support are set authoritatively by initD3D12Backend()
+    // when optional user-installed Streamline/DLSS binaries are verified and registered.
+    mDLSSSupported = false;
+    mDLSSRRSupported = false;
+    mFrameGenSupported = false;
     if (mIsNvidia)
     {
         LL_INFOS("Firedodo") << "NVIDIA GPU Detected: " << mGPUModelName
                              << " (" << (mDedicatedVRAMBytes >> 20) << " MB VRAM)" << LL_ENDL;
-
-        std::string lowerModel = mGPUModelName;
-        std::transform(lowerModel.begin(), lowerModel.end(), lowerModel.begin(), ::tolower);
-        const bool isLegacyNonTensorNvidia =
-            (lowerModel.find("gtx") != std::string::npos) ||
-            (lowerModel.find("gt ") != std::string::npos) ||
-            (lowerModel.find("geforce mx") != std::string::npos) ||
-            (lowerModel.find("nvs ") != std::string::npos) ||
-            (lowerModel.find("quadro k") != std::string::npos) ||
-            (lowerModel.find("quadro m") != std::string::npos) ||
-            (lowerModel.find("quadro p") != std::string::npos);
-        const bool isLikelyTensorNvidia =
-            (lowerModel.find("rtx") != std::string::npos) ||
-            (lowerModel.find("titan") != std::string::npos) ||
-            (lowerModel.find("ada") != std::string::npos) ||
-            (lowerModel.find("blackwell") != std::string::npos) ||
-            (lowerModel.find(" l40") != std::string::npos) ||
-            (lowerModel.find(" l4") != std::string::npos) ||
-            (lowerModel.find(" a40") != std::string::npos) ||
-            (lowerModel.find(" a10") != std::string::npos) ||
-            (lowerModel.find(" a6000") != std::string::npos) ||
-            (lowerModel.find(" a5000") != std::string::npos) ||
-            (lowerModel.find(" a4000") != std::string::npos) ||
-            (lowerModel.find(" a2000") != std::string::npos) ||
-            (!isLegacyNonTensorNvidia && !lowerModel.empty());
-        // R83 (C14): Preliminary Tensor/DLSS eligibility; initNGX() performs the authoritative
-        // NGX SuperSampling.Available / SuperSamplingDenoising.Available capability query.
-        if (isLikelyTensorNvidia)
-        {
-            mDLSSSupported = true;
-            mDLSSRRSupported = true;
-            mMeshShaderSupported = false;
-            mMeshShaderTier = 0;
-            mRTXVSRSupported = false;
-            LL_INFOS("Firedodo") << "Tensor-capable NVIDIA adapter detected (" << mGPUModelName
-                                 << "); authoritative DLSS capability verified via NGX runtime." << LL_ENDL;
-        }
     }
     else if (mIsAmd)
     {
-        mDLSSSupported = false;
-        mFrameGenSupported = false;
         LL_INFOS("Firedodo") << "AMD Radeon GPU Verified: " << mGPUModelName
                              << " (" << (mDedicatedVRAMBytes >> 20) << " MB VRAM)."
                              << LL_ENDL;
     }
     else
     {
-        mDLSSSupported = false;
-        mFrameGenSupported = false;
         LL_INFOS("Firedodo") << "GPU Verified: " << mGPUModelName
                              << " (" << (mDedicatedVRAMBytes >> 20) << " MB VRAM)."
                              << LL_ENDL;

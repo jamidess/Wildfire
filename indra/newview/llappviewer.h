@@ -296,7 +296,8 @@ protected:
     // NSIS's method is somewhat unreliable since window
     // can close long before cleanup is done.
     // sendURLToOtherInstance also relies on this to detect if viewer is up.
-    static constexpr const char* sWindowClass = "Second Life";
+    // Unique window class prevents Wildfire installer/SLURL handoff from colliding with Firestorm or SL Viewer.
+    static constexpr const char* sWindowClass = "Wildfire";
 
 private:
 

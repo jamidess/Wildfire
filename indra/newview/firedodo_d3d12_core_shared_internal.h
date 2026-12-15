@@ -150,6 +150,9 @@ extern const char* firedodoGetBindlessIndirectCullComputeHlsl() noexcept;
 extern const char* firedodoGetBindlessCsmIndirectComputeHlsl() noexcept;
 extern const char* firedodoGetBindlessClusterBuildComputeHlsl() noexcept;
 
+namespace firedodo_streamline { struct DlssCameraConstants; }
+extern void firedodoSetNextDlssCameraConstants(const firedodo_streamline::DlssCameraConstants& camera) noexcept;
+
 extern bool firedodoPrepareNativeD3D12DlssFrame(
     std::uint32_t outputWidth,
     std::uint32_t outputHeight,

@@ -65,6 +65,10 @@
 #include "llnotificationsutil.h"
 #include "firedodo_render_bridge.h"
 #include "firedodo_rtx_preferences_internal.h"
+#include "firedodo_streamline_runtime.h"
+#if LL_WINDOWS
+#include <shellapi.h>
+#endif
 #include "llnotificationtemplate.h"
 // <FS:Ansariel> [FS Login Panel]
 //#include "llpanellogin.h"
@@ -507,6 +511,7 @@ LLFloaterPreference::LLFloaterPreference(const LLSD& key)
     mCommitCallbackRegistrar.add("Pref.UpdateIndirectMaxComplexity",    boost::bind(&LLFloaterPreference::updateMaxComplexity, this));
     mCommitCallbackRegistrar.add("Pref.RenderOptionUpdate",     boost::bind(&LLFloaterPreference::onRenderOptionEnable, this));
     mCommitCallbackRegistrar.add("Pref.FiredodoRtxPresetApply", boost::bind(&LLFloaterPreference::onFiredodoRtxPresetApply, this));
+    mCommitCallbackRegistrar.add("Pref.OpenDlssPluginFolder",   boost::bind(&LLFloaterPreference::onOpenDlssPluginFolder, this));
     mCommitCallbackRegistrar.add("Pref.EnhancedAAModeUpdate",   boost::bind(&LLFloaterPreference::onEnhancedAAModeChange, this));
     mCommitCallbackRegistrar.add("Pref.EnhancedHdrModeUpdate",  boost::bind(&LLFloaterPreference::onEnhancedHdrModeChange, this));
     mCommitCallbackRegistrar.add("Pref.ToggleEnhancedAdvanced", boost::bind(&LLFloaterPreference::onToggleEnhancedAdvanced, this));
@@ -1569,7 +1574,7 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
         setBool("RenderDXRTraceShadowMask", false);
         setBool("RenderDXRRestirDi", false);
         setBool("RenderDXRMultiBounceGi", false);
-        setU32("RenderDXRPathTracingQuality", 1u);
+        setS32("RenderDXRPathTracingQuality", 1);
         setBool("RenderNativeTAA", false);
         setF32("RenderNativeRenderScale", 1.0f);
         setBool("RenderNativeVRS", false);
@@ -1622,7 +1627,7 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
         setBool("RenderDXRTraceShadowMask", false);
         setBool("RenderDXRRestirDi", false);
         setBool("RenderDXRMultiBounceGi", false);
-        setU32("RenderDXRPathTracingQuality", 1u);
+        setS32("RenderDXRPathTracingQuality", 1);
         setBool("RenderNativeVRS", false);
         setF32("RenderCASSharpness", 0.30f);
         setBool("RenderUseGTAO", false);
@@ -1668,7 +1673,7 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
         setBool("RenderDXRTraceShadowMask", false);
         setBool("RenderDXRRestirDi", false);
         setBool("RenderDXRMultiBounceGi", false);
-        setU32("RenderDXRPathTracingQuality", 1u);
+        setS32("RenderDXRPathTracingQuality", 1);
         setBool("RenderNativeVRS", false);
         setF32("RenderCASSharpness", 0.25f);
         setBool("RenderUseGTAO", true);
@@ -1739,13 +1744,14 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
         }
         if (preset == 5 && canDxr)
         {
+            const bool highEndDxrGpu = isNvidia && (bridge.getDedicatedVRAMBytes() >= (10ULL * 1024ULL * 1024ULL * 1024ULL));
             setBool("RenderDirectXRaytracing", true);
-            setU32("RenderDXRPathTracingQuality", 0u); // Auto (Adaptive)
+            setS32("RenderDXRPathTracingQuality", highEndDxrGpu ? 0 : 1); // Auto PT only on >=10GB NVIDIA RTX; Hybrid RT otherwise
             setBool("RenderRTXReflections", true);
             setBool("RenderRTXIndirectLighting", true);
             setBool("RenderDXRTraceShadowMask", true);
-            setBool("RenderDXRRestirDi", true);
-            setBool("RenderDXRMultiBounceGi", true);
+            setBool("RenderDXRRestirDi", highEndDxrGpu);
+            setBool("RenderDXRMultiBounceGi", highEndDxrGpu);
             setBool("RenderDXROpacityMicromaps", true);
             setBool("RenderDLSSRayReconstruction", canDlss && bridge.isDLSSRRSupported());
             // Keep SSGI and SSR enabled as automatic fallback if DXR is paused under VRAM pressure.
@@ -1761,7 +1767,7 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
             setBool("RenderDXRTraceShadowMask", false);
             setBool("RenderDXRRestirDi", false);
             setBool("RenderDXRMultiBounceGi", false);
-            setU32("RenderDXRPathTracingQuality", 1u);
+            setS32("RenderDXRPathTracingQuality", 1);
             setBool("RenderUseSSGI", true);
             setBool("RenderScreenSpaceReflections", true);
         }
@@ -1771,6 +1777,18 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
     refreshEnabledGraphics();
     presetCombo->setValue(preset);
     updateFiredodoRtxLiveStatus();
+}
+
+void LLFloaterPreference::onOpenDlssPluginFolder()
+{
+#if LL_WINDOWS
+    std::string dirUtf8;
+    if (firedodo_streamline::ensurePluginDirectoryExists(&dirUtf8) && !dirUtf8.empty())
+    {
+        const std::wstring wideDir = ll_convert_string_to_wide(dirUtf8);
+        (void)ShellExecuteW(nullptr, L"open", wideDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+#endif
 }
 
 void LLFloaterPreference::updateFiredodoRtxLiveStatus()
@@ -1905,6 +1923,20 @@ void LLFloaterPreference::updateFiredodoRtxLiveStatus()
     }
 
     statusTb->setText(line);
+
+    if (LLView* dlssBtn = findChild<LLView>("open_dlss_plugin_folder_btn", true))
+    {
+        firedodo_streamline::ByoRuntimeStatus byo{};
+        firedodo_streamline::queryByoRuntimeStatus(byo);
+        std::string tip = "Optional NVIDIA Streamline/DLSS plugin status: " +
+            (byo.statusMessage.empty() ? std::string("Not installed") : byo.statusMessage);
+        if (!byo.defaultPluginDirectoryUtf8.empty())
+        {
+            tip += "\nFolder: " + byo.defaultPluginDirectoryUtf8;
+        }
+        tip += "\nPlace official NVIDIA-signed Streamline & DLSS DLLs here and restart Wildfire.";
+        dlssBtn->setToolTip(LLStringExplicit(tip));
+    }
 }
 
 void LLFloaterPreference::onFSAATypeChange()
@@ -3073,7 +3105,7 @@ void LLFloaterPreference::disableUnavailableSettings()
         enhancedAaCombo->setToolTip(LLStringExplicit(
             canDlss
                 ? "Select edge smoothing and upscaling mode. Native TAA works on all GPUs; NVIDIA DLSS / DLAA uses RTX AI upscaling."
-                : "Select edge smoothing and upscaling mode. Native TAA + Render Scale works on all GPUs (NVIDIA DLSS requires a compatible NVIDIA RTX GPU)."));
+                : "Select edge smoothing and upscaling mode. Native TAA + Render Scale works on all GPUs (for NVIDIA DLSS, place official NVIDIA Streamline & DLSS DLLs via 'DLSS Plugins...' and restart)."));
     }
 
     if (fsaaCombo)
@@ -3104,7 +3136,7 @@ void LLFloaterPreference::disableUnavailableSettings()
         {
             frameGenCb->setValue(false);
             frameGenCb->setToolTip(LLStringExplicit(
-                "DLSS Frame Generation requires an NVIDIA RTX 40/50 series GPU and a loaded Streamline runtime."));
+                "DLSS Frame Generation requires an NVIDIA RTX 40/50 GPU and optional user-installed Streamline DLSS-G + Reflex DLLs (click 'DLSS Plugins...' above)."));
         }
         else if (fgEnabledUi && limitFpsEnabled)
         {
@@ -3185,10 +3217,10 @@ void LLFloaterPreference::disableUnavailableSettings()
     const bool dxrActiveUi = dxrSupported &&
         gSavedSettings.controlExists("RenderDirectXRaytracing") &&
         gSavedSettings.getBOOL("RenderDirectXRaytracing");
-    const U32 ptQualityUi = gSavedSettings.controlExists("RenderDXRPathTracingQuality")
-        ? gSavedSettings.getU32("RenderDXRPathTracingQuality")
-        : 0u;
-    const bool ptDirectOrHigher = (ptQualityUi != 1u); // 0=Auto, 2=Direct PT, 3=Full PT; 1=Standard Hybrid RT
+    const S32 ptQualityUi = gSavedSettings.controlExists("RenderDXRPathTracingQuality")
+        ? gSavedSettings.getS32("RenderDXRPathTracingQuality")
+        : 1;
+    const bool ptDirectOrHigher = (ptQualityUi != 1); // 0=Auto, 2=Direct PT, 3=Full PT; 1=Standard Hybrid RT
 
     if (LLView* ptCombo = findChild<LLView>("RenderDXRPathTracingQuality", true))
     {
@@ -3205,7 +3237,7 @@ void LLFloaterPreference::disableUnavailableSettings()
         if (!dlssRRSupported)
         {
             dlssRRCb->setValue(false);
-            dlssRRCb->setToolTip(LLStringExplicit("NVIDIA AI Denoiser (DLSS Ray Reconstruction) requires an NVIDIA RTX GPU."));
+            dlssRRCb->setToolTip(LLStringExplicit("NVIDIA AI Denoiser (DLSS Ray Reconstruction) requires an NVIDIA RTX GPU and optional user-installed sl.dlss_d.dll + nvngx_dlssd.dll (click 'DLSS Plugins...' above)."));
         }
         else if (!dxrActiveUi)
         {

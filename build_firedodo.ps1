@@ -1,13 +1,13 @@
 <#
 .SYNOPSIS
-    Firedodo Build & Environment Script
+    Wildfire Build & Environment Script
 .DESCRIPTION
-    Sets up the build environment for Firedodo (Firestorm Beta 7.2.5 with DLSS/TensorRT extensions)
+    Sets up the build environment for Wildfire (native Direct3D 12 viewer forked from Firestorm)
     and allows building or opening the Visual Studio 2022 solution.
 #>
 param (
     [Parameter(Position=0)]
-    [ValidateSet('build', 'fastbuild', 'rebuild', 'sync', 'run', 'configure', 'open', 'clean', 'test', 'test-native-dlss', 'test-native-scene-queue', 'test-native-ngx-shim')]
+    [ValidateSet('build', 'fastbuild', 'rebuild', 'sync', 'run', 'configure', 'open', 'clean', 'test')]
     [string]$Action = 'fastbuild',
     [string]$Config = 'Release',
     [ValidateRange(1,32)]
@@ -36,20 +36,6 @@ $buildDir = Join-Path $rootDir "build-vc170-64"
 $solutionFile = Join-Path $buildDir "Firestorm.sln"
 $releaseDir = Join-Path $buildDir "newview\Release"
 $exeFile = Join-Path $releaseDir "wildfire-bin.exe"
-$dlssRuntimeDir = Join-Path $rootDir "third_party\NVIDIA-DLSS\v310.9.1"
-$dlssRuntimeDll = Join-Path $dlssRuntimeDir "nvngx_dlss.dll"
-$dlssRuntimeLicense = Join-Path $dlssRuntimeDir "NVIDIA_DLSS_LICENSE.txt"
-
-function Sync-NvidiaDLSSRuntime {
-    if ((Test-Path $dlssRuntimeDll) -and (Test-Path $dlssRuntimeLicense)) {
-        Copy-Item -LiteralPath $dlssRuntimeDll -Destination (Join-Path $releaseDir "nvngx_dlss.dll") -Force
-        Copy-Item -LiteralPath $dlssRuntimeLicense -Destination (Join-Path $releaseDir "NVIDIA_DLSS_LICENSE.txt") -Force
-        Write-Host "Staged NVIDIA DLSS Super Resolution runtime (v310.9.1)." -ForegroundColor Green
-    }
-    else {
-        Write-Warning "NVIDIA DLSS runtime is not installed at $dlssRuntimeDir; public DLSS will use CAS fallback."
-    }
-}
 
 function Sync-DirectXAgilityAndDxcRuntime {
     $agilityBin = Join-Path $rootDir "third_party\DirectX-Agility-SDK\1.621.0\build\native\bin\x64"
@@ -57,9 +43,6 @@ function Sync-DirectXAgilityAndDxcRuntime {
         $d3d12Out = Join-Path $releaseDir "D3D12"
         New-Item -ItemType Directory -Force -Path $d3d12Out | Out-Null
         Copy-Item -LiteralPath (Join-Path $agilityBin "D3D12Core.dll") -Destination (Join-Path $d3d12Out "D3D12Core.dll") -Force
-        if (Test-Path (Join-Path $agilityBin "d3d12SDKLayers.dll")) {
-            Copy-Item -LiteralPath (Join-Path $agilityBin "d3d12SDKLayers.dll") -Destination (Join-Path $d3d12Out "d3d12SDKLayers.dll") -Force
-        }
         Write-Host "Staged DirectX 12 Agility SDK 1.621.0 runtime (D3D12\D3D12Core.dll)." -ForegroundColor Green
     }
     $dxcBin = Join-Path $rootDir "third_party\DirectX-Shader-Compiler\v1.10.2611\bin\x64"
@@ -162,8 +145,21 @@ switch ($Action) {
         robocopy (Join-Path $rootDir "indra\newview\character") (Join-Path $releaseDir "character") /E /XO /NP /NFL /NDL | Out-Null
         robocopy (Join-Path $rootDir "indra\newview\fs_resources") (Join-Path $releaseDir "fs_resources") /E /XO /NP /NFL /NDL | Out-Null
         robocopy (Join-Path $rootDir "indra\newview\res") (Join-Path $releaseDir "res") /E /XO /NP /NFL /NDL | Out-Null
-        Sync-NvidiaDLSSRuntime
         Sync-DirectXAgilityAndDxcRuntime
+        # Clean out any legacy NVIDIA DLLs or D3D12 debug layer left from earlier builds (BYO-DLL architecture).
+        foreach ($stale in @(
+            'nvngx_dlss.dll', 'nvngx_dlssd.dll', 'nvngx_dlssg.dll',
+            'firedodo_ngx_d3d12_shim.dll', 'firedodo_ngx_d3d12_shim.pdb',
+            'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'sl.dlss_d.dll',
+            'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll',
+            'NVIDIA_DLSS_LICENSE.txt', 'NVIDIA_STREAMLINE_LICENSE.txt',
+            'D3D12\d3d12SDKLayers.dll'
+        )) {
+            $stalePath = Join-Path $releaseDir $stale
+            if (Test-Path -LiteralPath $stalePath) {
+                Remove-Item -LiteralPath $stalePath -Force -ErrorAction SilentlyContinue
+            }
+        }
         
         # Clear cached shader binaries to ensure new GLSL shaders compile live
         $cachePath = "$env:LOCALAPPDATA\WildfireOS_x64\shader_cache"
@@ -197,46 +193,6 @@ switch ($Action) {
             Remove-Item -Recurse -Force $buildDir
             Write-Host "Cleaned $buildDir" -ForegroundColor Green
         }
-    }
-    'test-native-dlss' {
-        # Opt-in: requires NVIDIA hardware and the staged public DLSS runtime.
-        Set-Location $rootDir
-        $nativeSdk = Join-Path $dlssRuntimeDir 'nvsdk_ngx_s.lib'
-        if (-not (Test-Path -LiteralPath $nativeSdk)) { throw 'Run scripts\fetch_native_dlss_sdk.ps1 first.' }
-        if ((Get-FileHash -LiteralPath $nativeSdk -Algorithm SHA256).Hash -ne '4E5D355086D2BC11E1A0842457D2519EA528EE1F3E112C45679A84960C07DFF3') {
-            throw 'Native DLSS SDK hash mismatch; refusing to link.'
-        }
-        $nativeCmd = 'call "{0}" -arch=x64 -host_arch=x64 >nul && cl /nologo /EHsc /MT /std:c++17 /W4 /WX /I third_party\NVIDIA-DLSS\v310.9.1\include indra\newview\tests\firedodo_native_dlss_test.cpp /Fo:build-vc170-64\native-dlss-test.obj /Fe:build-vc170-64\native-dlss-test.exe /link third_party\NVIDIA-DLSS\v310.9.1\nvsdk_ngx_s.lib d3d12.lib dxgi.lib d3dcompiler.lib advapi32.lib && build-vc170-64\native-dlss-test.exe' -f $vsDevCmd
-        cmd /c $nativeCmd
-        if ($LASTEXITCODE -ne 0) { throw "Native public DLSS test failed with exit code $LASTEXITCODE" }
-    }
-    'test-native-scene-queue' {
-        # Focused public-D3D12 test: warm one NGX owner, then reuse it for the
-        # Submission-backed whole-scene queue. Destructive session/fault tests
-        # remain in test-native-dlss and are intentionally not repeated here.
-        Set-Location $rootDir
-        $nativeSdk = Join-Path $dlssRuntimeDir 'nvsdk_ngx_s.lib'
-        if (-not (Test-Path -LiteralPath $nativeSdk)) { throw 'Run scripts\fetch_native_dlss_sdk.ps1 first.' }
-        if ((Get-FileHash -LiteralPath $nativeSdk -Algorithm SHA256).Hash -ne '4E5D355086D2BC11E1A0842457D2519EA528EE1F3E112C45679A84960C07DFF3') {
-            throw 'Native DLSS SDK hash mismatch; refusing to link.'
-        }
-        $nativeCmd = 'call "{0}" -arch=x64 -host_arch=x64 >nul && cl /nologo /EHsc /MT /std:c++17 /W4 /WX /I third_party\NVIDIA-DLSS\v310.9.1\include indra\newview\tests\firedodo_native_dlss_test.cpp /Fo:build-vc170-64\native-dlss-test.obj /Fe:build-vc170-64\native-dlss-test.exe /link third_party\NVIDIA-DLSS\v310.9.1\nvsdk_ngx_s.lib d3d12.lib dxgi.lib d3dcompiler.lib advapi32.lib && build-vc170-64\native-dlss-test.exe --test-queue' -f $vsDevCmd
-        cmd /c $nativeCmd
-        if ($LASTEXITCODE -ne 0) { throw "Native scene queue test failed with exit code $LASTEXITCODE" }
-    }
-    'test-native-ngx-shim' {
-        # Certify the real /MD viewer ABI across the isolated /MT SDK wrapper.
-        Set-Location $rootDir
-        $nativeSdk = Join-Path $dlssRuntimeDir 'nvsdk_ngx_s.lib'
-        if (-not (Test-Path -LiteralPath $nativeSdk)) { throw 'Run scripts\fetch_native_dlss_sdk.ps1 first.' }
-        if ((Get-FileHash -LiteralPath $nativeSdk -Algorithm SHA256).Hash -ne '4E5D355086D2BC11E1A0842457D2519EA528EE1F3E112C45679A84960C07DFF3') {
-            throw 'Native DLSS SDK hash mismatch; refusing to link.'
-        }
-        Invoke-FiredodoMSBuild /t:firedodo_ngx_d3d12_shim "/m:1 /v:minimal"
-        if ($LASTEXITCODE -ne 0) { throw "Native NGX shim build failed with exit code $LASTEXITCODE" }
-        $shimCmd = 'call "{0}" -arch=x64 -host_arch=x64 >nul && cl /nologo /EHsc /MD /std:c++17 /W4 /WX /I third_party\NVIDIA-DLSS\v310.9.1\include indra\newview\tests\firedodo_ngx_dynamic_test.cpp /Fo:build-vc170-64\ngx-dynamic-test.obj /Fe:build-vc170-64\ngx-dynamic-test.exe /link d3d12.lib dxgi.lib && build-vc170-64\ngx-dynamic-test.exe' -f $vsDevCmd
-        & cmd.exe /d /s /c $shimCmd
-        if ($LASTEXITCODE -ne 0) { throw "Native NGX shim certificate failed with exit code $LASTEXITCODE" }
     }
     'test' {
         Write-Host "Running Firedodo Offline Test Harness..." -ForegroundColor Cyan

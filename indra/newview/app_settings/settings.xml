@@ -167,13 +167,13 @@
   <key>FSPrimfeedViewerApiKey</key>
   <map>
     <key>Comment</key>
-    <string>Viewer key for API login.</string>
+    <string>Viewer key for API login (disabled in Wildfire).</string>
     <key>Persist</key>
     <integer>1</integer>
     <key>Type</key>
     <string>String</string>
     <key>Value</key>
-    <string>xAcXYt8SBius3Lor4wHle8L96PDHYlAZuWYXIYQUdW4b09mjhQUAwiqmWp5UNYXLpq5GSUtuKHuDYLwaueACPkew93l6MRY8jfBKSH09kv0zyGglpky07X7X7Sp4Rzin</string>
+    <string />
   </map>
   <key>FSGridBuilderURL</key>
   <map>
@@ -12351,7 +12351,7 @@ Change of this parameter will affect the layout of buttons in notification toast
       <key>Type</key>
       <string>U32</string>
       <key>Value</key>
-      <integer>3</integer>
+      <integer>2</integer>
     </map>
     <!-- <FS:Firedodo> 3D-Guided Neural Rendering & DLSS settings -->
     <key>RenderDLSSMode</key>

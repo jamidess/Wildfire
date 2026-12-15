@@ -1336,9 +1336,22 @@ If you do not understand the distinction then leave this control alone."
          name="firedodo_rtx_live_status"
          text_color="LtGray"
          top="34"
-         width="496">
+         width="378">
           D3D12 Native
         </text>
+        <button
+         follows="left|top"
+         height="20"
+         label="DLSS Plugins..."
+         layout="topleft"
+         left="394"
+         name="open_dlss_plugin_folder_btn"
+         top="31"
+         width="112"
+         tool_tip="Opens your local Wildfire Streamline/DLSS plugin folder. Optional official NVIDIA-signed Streamline and DLSS DLLs placed here are automatically verified and enabled on restart.">
+          <button.commit_callback
+           function="Pref.OpenDlssPluginFolder" />
+        </button>
 
         <!-- ============================================================= -->
         <!-- COLUMN 1: DISPLAY & UPSCALING, RAY TRACING, WATER             -->

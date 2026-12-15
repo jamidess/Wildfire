@@ -67,7 +67,7 @@ class ViewerManifest(LLManifest,FSViewerManifest):
         # This manifest is also used to copy
         # files during the build (see copy_w_viewer_manifest
         # and copy_l_viewer_manifest targets)
-        return 'package' in self.args['actions']
+        return ('package' in self.args['actions']) or (os.environ.get('WILDFIRE_STAGE_PORTABLE') == '1')
 
     def construct(self):
         super(ViewerManifest, self).construct()
@@ -652,36 +652,26 @@ class Windows_x86_64_Manifest(ViewerManifest):
         if self.is_packaging_viewer():
             # Find wildfire-bin.exe in the 'configuration' dir, then rename it to the result of final_exe.
             self.path(src='%s/wildfire-bin.exe' % self.args['configuration'], dst=self.final_exe())
-            self.path_optional(src='%s/firedodo_ngx_d3d12_shim.dll' % self.args['configuration'], dst='firedodo_ngx_d3d12_shim.dll')
 
         repo_root = os.path.normpath(os.path.join(self.args['source'], os.pardir, os.pardir))
         with self.prefix(src=repo_root):
             self.path_optional(src='LICENSE', dst='LICENSE_LGPL_2.1.txt')
+            self.path_optional(src='PRIVACY.md', dst='PRIVACY.md')
+            self.path_optional(src='NOTICE', dst='NOTICE.txt')
+            self.path_optional(src='EULA.txt', dst='EULA.txt')
+        with self.prefix(src=os.path.join(repo_root, 'doc')):
+            self.path_optional(src='LICENSE-logos.txt', dst='LICENSE-logos.txt')
+            self.path_optional(src='DLSS_BYO_GUIDE.md', dst='DLSS_BYO_GUIDE.md')
+        with self.prefix(src=os.path.join(self.args['source'], 'third_party', 'streamline')):
+            self.path_optional(src='LICENSE', dst='NVIDIA_STREAMLINE_HEADERS_MIT_LICENSE.txt')
 
-        dlss_root = os.path.normpath(os.path.join(
-            repo_root, 'third_party', 'NVIDIA-DLSS', 'v310.9.16'))
-        with self.prefix(src=dlss_root):
-            self.path_optional('nvngx_dlss.dll')
-            self.path_optional('nvngx_dlssd.dll')
-            self.path_optional('NVIDIA_DLSS_LICENSE.txt')
-        streamline_root = os.path.normpath(os.path.join(
-            repo_root, 'third_party', 'NVIDIA-Streamline', 'v2.14.16'))
-        with self.prefix(src=streamline_root):
-            self.path_optional(src='license.txt', dst='NVIDIA_STREAMLINE_LICENSE.txt')
-        streamline_bin = os.path.join(streamline_root, 'bin', 'x64')
-        with self.prefix(src=streamline_bin):
-            self.path_optional('sl.interposer.dll')
-            self.path_optional('sl.common.dll')
-            self.path_optional('sl.dlss_g.dll')
-            self.path_optional('sl.reflex.dll')
-            self.path_optional('sl.pcl.dll')
-            self.path_optional('nvngx_dlssg.dll')
+        # Proprietary NVIDIA DLSS / Streamline runtime DLLs are intentionally NOT bundled;
+        # users optionally supply signed official NVIDIA binaries via the BYO plugin folder.
 
         agility_root = os.path.normpath(os.path.join(
             repo_root, 'third_party', 'DirectX-Agility-SDK', '1.621.0'))
         with self.prefix(src=os.path.join(agility_root, 'build', 'native', 'bin', 'x64'), dst='D3D12'):
             self.path_optional('D3D12Core.dll')
-            self.path_optional('d3d12SDKLayers.dll')
         with self.prefix(src=agility_root):
             self.path_optional(src='LICENSE.txt', dst='MICROSOFT_DIRECTX_AGILITY_SDK_LICENSE.txt')
 
@@ -923,7 +913,7 @@ class Windows_x86_64_Manifest(ViewerManifest):
                 self.path("libvlccore.dll")
                 self.path("plugins/")
 
-        if not self.is_packaging_viewer():
+        if 'package' not in self.args['actions']:
             self.package_file = "copied_deps"
 
         self.fs_copy_windows_manifest( )

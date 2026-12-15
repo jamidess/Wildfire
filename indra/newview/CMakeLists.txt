@@ -2523,34 +2523,17 @@ if (WINDOWS)
         firedodo_d3d12_rtx_features.cpp
         PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_cutover_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_core_shared_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_core_present_recorder_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pso_library_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_bcn_disk_cache_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_ui_engine_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_texture_slab_allocator_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_nextgen_state_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_world_post_engine_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_arenas_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pipelines_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_nextgen_targets_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_queues_and_bcn_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pass_epilogue_compute_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_world_tex_encoder_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_ray_picking_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_reflection_probes_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_readbacks_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pass_post_and_present_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_dxr_and_skin_queries_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pass_gtao_and_hiz_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pass_water_prep_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pass_vrs_and_depth_resolve_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_material_and_trace_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_rigged_helpers_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_drawinfo_cache_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_impostor_tracker_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_eep_and_sky_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_texture_resolver_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_crowd_prepass_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_gbuffer_recorder_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_caps_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_vram_governor_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_shadow_opt_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_arena_indirection_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_reserved_arena_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_reserved_compact_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_residency_guard_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_root_sig_helper_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_hybrid_impostor_policy_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_crowd_step0_telemetry_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_animated_avatar_proxy_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_animated_avatar_proxy_manager.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_split_crowd_regulator_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_tiled_impostor_atlas_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_cpu_c6_opt_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_compact_rigged_vb_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_static_instancing_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_dxr_alpha_policy_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pos_shadow_vb_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_render_bridge_interop_scopes_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_viewer_d3d12_scopes_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_render_bridge_internal.h"
     )
-    set(FIREDODO_STREAMLINE_SDK_ROOT "" CACHE PATH
-        "Optional external NVIDIA Streamline 2.14.16 x64 pilot SDK")
-    if (NOT FIREDODO_STREAMLINE_SDK_ROOT AND
-        EXISTS "${CMAKE_SOURCE_DIR}/../third_party/NVIDIA-Streamline/v2.14.16/bin/x64/sl.interposer.dll")
-        set(FIREDODO_STREAMLINE_SDK_ROOT
-            "${CMAKE_SOURCE_DIR}/../third_party/NVIDIA-Streamline/v2.14.16"
-            CACHE PATH "Auto-detected NVIDIA Streamline 2.14.16 x64 SDK" FORCE)
-    endif ()
-    if (FIREDODO_STREAMLINE_SDK_ROOT)
-        get_filename_component(firedodo_streamline_sdk "${FIREDODO_STREAMLINE_SDK_ROOT}" ABSOLUTE)
-        execute_process(
-            COMMAND "${PYTHON_EXECUTABLE}" -B
-                "${CMAKE_SOURCE_DIR}/../scripts/firedodo_streamline_preflight.py"
-                --verify-only --sdk-root "${firedodo_streamline_sdk}"
-            RESULT_VARIABLE firedodo_streamline_verify
-            OUTPUT_VARIABLE firedodo_streamline_receipt
-            ERROR_VARIABLE firedodo_streamline_error)
-        if (NOT firedodo_streamline_verify STREQUAL "0")
-            message(FATAL_ERROR
-                "Firedodo requires the verified Streamline 2.14.16 pilot SDK.\n"
-                "${firedodo_streamline_receipt}${firedodo_streamline_error}")
-        endif ()
-        file(GLOB firedodo_streamline_headers CONFIGURE_DEPENDS "${firedodo_streamline_sdk}/include/*.h")
+    # Wildfire BYO-DLL Streamline integration uses vendored MIT-licensed Streamline v2.14.16 host headers
+    # (sl_nvperf.h and all proprietary NVIDIA binaries are excluded). Runtime DLLs are supplied optionally
+    # by the user in their local plugin folder and Authenticode-verified at load time.
+    set(FIREDODO_STREAMLINE_HEADERS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/streamline")
+    if (EXISTS "${FIREDODO_STREAMLINE_HEADERS_DIR}/sl.h")
+        file(GLOB firedodo_streamline_headers CONFIGURE_DEPENDS "${FIREDODO_STREAMLINE_HEADERS_DIR}/*.h")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${firedodo_streamline_headers})
         set_source_files_properties(firedodo_streamline_runtime.cpp PROPERTIES
             COMPILE_DEFINITIONS FIREDODO_STREAMLINE_SDK_2_14_16=1
-            INCLUDE_DIRECTORIES "${firedodo_streamline_sdk}/include")
-        message(STATUS "Firedodo Streamline 2.14.16 initialization pilot enabled")
+            INCLUDE_DIRECTORIES "${FIREDODO_STREAMLINE_HEADERS_DIR}")
+        message(STATUS "Wildfire Streamline BYO-DLL host headers enabled (MIT): ${FIREDODO_STREAMLINE_HEADERS_DIR}")
     endif ()
 else ()
     list(APPEND viewer_SOURCE_FILES
@@ -2559,62 +2542,9 @@ else ()
 endif ()
 
 if (WINDOWS)
-    set(FIREDODO_DLSS_SDK_INCLUDE_DIR "" CACHE PATH
-        "Optional external NVIDIA DLSS/NGX SDK include directory (containing nvsdk_ngx.h)")
-    if (NOT FIREDODO_DLSS_SDK_INCLUDE_DIR)
-        foreach(_firedodo_dlss_inc
-            "${CMAKE_SOURCE_DIR}/../third_party/NVIDIA-DLSS/v310.9.16/include"
-            "${CMAKE_SOURCE_DIR}/../third_party/NVIDIA-DLSS/v310.9.1/include")
-            if (EXISTS "${_firedodo_dlss_inc}/nvsdk_ngx.h" AND
-                EXISTS "${_firedodo_dlss_inc}/nvsdk_ngx_defs.h" AND
-                EXISTS "${_firedodo_dlss_inc}/nvsdk_ngx_params.h")
-                set(FIREDODO_DLSS_SDK_INCLUDE_DIR "${_firedodo_dlss_inc}" CACHE PATH
-                    "Auto-detected NVIDIA DLSS/NGX SDK include directory" FORCE)
-                break()
-            endif ()
-        endforeach()
-    endif ()
+    # Proprietary NVIDIA NGX SDK headers/static archives are no longer built or bundled;
+    # DLSS SR/RR/FG and Reflex are loaded optionally via MIT Streamline BYO-DLL at runtime.
     set(FIREDODO_HAS_NVIDIA_NGX_SDK 0)
-    if (FIREDODO_DLSS_SDK_INCLUDE_DIR AND
-        EXISTS "${FIREDODO_DLSS_SDK_INCLUDE_DIR}/nvsdk_ngx.h" AND
-        EXISTS "${FIREDODO_DLSS_SDK_INCLUDE_DIR}/nvsdk_ngx_defs.h" AND
-        EXISTS "${FIREDODO_DLSS_SDK_INCLUDE_DIR}/nvsdk_ngx_params.h")
-        set(FIREDODO_HAS_NVIDIA_NGX_SDK 1)
-        message(STATUS "Wildfire NVIDIA DLSS/NGX SDK headers enabled: ${FIREDODO_DLSS_SDK_INCLUDE_DIR}")
-    else ()
-        message(STATUS "Wildfire building without NVIDIA DLSS/NGX SDK headers (DLSS disabled; fallback active)")
-    endif ()
-
-    # NVIDIA's pinned NGX archive is /MT, while Firestorm is /MD. Isolate the
-    # archive and SDK wrappers in a tiny C-ABI DLL rather than mixing CRTs in
-    # the viewer process image.
-    set(FIREDODO_NGX_STATIC_ARCHIVE
-        ${CMAKE_SOURCE_DIR}/../third_party/NVIDIA-DLSS/v310.9.16/nvsdk_ngx_s.lib)
-    if (FIREDODO_HAS_NVIDIA_NGX_SDK AND EXISTS ${FIREDODO_NGX_STATIC_ARCHIVE})
-        file(SHA256 ${FIREDODO_NGX_STATIC_ARCHIVE} FIREDODO_NGX_STATIC_SHA256)
-        if (NOT FIREDODO_NGX_STATIC_SHA256 STREQUAL
-            "4e5d355086d2bc11e1a0842457d2519ea528ee1f3e112c45679a84960c07dff3")
-            message(FATAL_ERROR "Firedodo pinned NVIDIA NGX archive hash mismatch")
-        endif ()
-        add_library(firedodo_ngx_d3d12_shim SHARED
-            firedodo_ngx_d3d12_shim.cpp)
-        set_target_properties(firedodo_ngx_d3d12_shim PROPERTIES
-            OUTPUT_NAME "firedodo_ngx_d3d12_shim"
-            MSVC_RUNTIME_LIBRARY "MultiThreaded")
-        # 00-Common globally excludes LIBCMT for the /MD viewer family. Replace
-        # that inherited target property only here so this /MT boundary gets its
-        # required CRT startup and support objects.
-        set_property(TARGET firedodo_ngx_d3d12_shim PROPERTY LINK_OPTIONS
-            "/LARGEADDRESSAWARE;/IGNORE:4099")
-        target_include_directories(firedodo_ngx_d3d12_shim PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}
-            "${FIREDODO_DLSS_SDK_INCLUDE_DIR}")
-        target_link_libraries(firedodo_ngx_d3d12_shim PRIVATE
-            ${FIREDODO_NGX_STATIC_ARCHIVE}
-            d3d12 advapi32 user32)
-    else ()
-        message(STATUS "Wildfire native D3D12 DLSS shim disabled (pinned NGX archive or SDK headers absent)")
-    endif ()
 endif ()
 
 add_executable(${VIEWER_BINARY_NAME}
@@ -3015,66 +2945,12 @@ endif (WINDOWS OR DARWIN)
 # the one-shot is requested. D3DCompile is exported by d3dcompiler.lib and
 # D3D12SerializeRootSignature by d3d12.lib.
 if (WINDOWS)
-    target_link_libraries(${VIEWER_BINARY_NAME} d3d12 d3dcompiler delayimp bcrypt)
+    target_link_libraries(${VIEWER_BINARY_NAME} d3d12 d3dcompiler delayimp bcrypt wintrust crypt32 dbghelp)
     # Zero-GL Windows builds do not link or delay-load OPENGL32.dll;
     # keep delayimp for runtime __pfnDliNotifyHook2 verification.
 
     target_compile_definitions(${VIEWER_BINARY_NAME} PRIVATE
-        FIREDODO_HAS_NVIDIA_NGX_SDK=${FIREDODO_HAS_NVIDIA_NGX_SDK})
-    if (FIREDODO_HAS_NVIDIA_NGX_SDK)
-        target_include_directories(${VIEWER_BINARY_NAME} PRIVATE
-            "${FIREDODO_DLSS_SDK_INCLUDE_DIR}")
-    endif ()
-
-    # The NVIDIA static archive uses /MT while the viewer uses /MD. Wildfire
-    # therefore calls the public NGX D3D12 wrappers through the separate /MT
-    # C-ABI shim above. The archive is never linked into wildfire-bin.exe.
-    if (TARGET firedodo_ngx_d3d12_shim)
-        target_compile_definitions(${VIEWER_BINARY_NAME} PRIVATE
-            FIREDODO_NATIVE_DLSS_DYNAMIC_DISPATCH=1)
-        add_dependencies(${VIEWER_BINARY_NAME} firedodo_ngx_d3d12_shim)
-        add_custom_command(TARGET ${VIEWER_BINARY_NAME} POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                ${CMAKE_SOURCE_DIR}/../third_party/NVIDIA-DLSS/v310.9.16/nvngx_dlss.dll
-                $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/nvngx_dlss.dll
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                ${CMAKE_SOURCE_DIR}/../third_party/NVIDIA-DLSS/v310.9.16/NVIDIA_DLSS_LICENSE.txt
-                $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/NVIDIA_DLSS_LICENSE.txt
-            COMMENT "Staging NVIDIA DLSS 310.9.16 runtime alongside viewer binary"
-        )
-        if (EXISTS "${CMAKE_SOURCE_DIR}/../third_party/NVIDIA-DLSS/v310.9.16/nvngx_dlssd.dll")
-            add_custom_command(TARGET ${VIEWER_BINARY_NAME} POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    ${CMAKE_SOURCE_DIR}/../third_party/NVIDIA-DLSS/v310.9.16/nvngx_dlssd.dll
-                    $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/nvngx_dlssd.dll
-                COMMENT "Staging NVIDIA DLSS-RR (nvngx_dlssd.dll) 310.9.16 runtime alongside viewer binary"
-            )
-        endif ()
-        message(STATUS "Firedodo public native D3D12 DLSS dynamic dispatch enabled")
-    endif ()
-    if (FIREDODO_STREAMLINE_SDK_ROOT AND EXISTS "${firedodo_streamline_sdk}/bin/x64/sl.interposer.dll")
-        add_custom_command(TARGET ${VIEWER_BINARY_NAME} POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${firedodo_streamline_sdk}/bin/x64/sl.interposer.dll"
-                $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/sl.interposer.dll
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${firedodo_streamline_sdk}/bin/x64/sl.common.dll"
-                $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/sl.common.dll
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${firedodo_streamline_sdk}/bin/x64/sl.dlss_g.dll"
-                $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/sl.dlss_g.dll
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${firedodo_streamline_sdk}/bin/x64/sl.reflex.dll"
-                $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/sl.reflex.dll
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${firedodo_streamline_sdk}/bin/x64/sl.pcl.dll"
-                $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/sl.pcl.dll
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${firedodo_streamline_sdk}/bin/x64/nvngx_dlssg.dll"
-                $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/nvngx_dlssg.dll
-            COMMENT "Staging NVIDIA Streamline 2.14.16 runtime alongside viewer binary"
-        )
-    endif ()
+        FIREDODO_HAS_NVIDIA_NGX_SDK=0)
     # Wildfire R157 (Path Tracing Steg 3A): Retail DirectX 12 Agility SDK 1.621.0 (DXR 1.2 / SM 6.9 / OMM)
     # and matched retail DXC v1.10.2611 compiler + DXIL validator.
     set(FIREDODO_AGILITY_SDK_ROOT

@@ -45,12 +45,12 @@ bool LLTransUtil::parseStrings(const std::string& xml_filename, const std::set<s
     if (!success)
     {
         const std::string error_string =
-            "Firestorm couldn't access some of the files it needs and will be closed."
-            "\n\nPlease reinstall viewer from https://www.firestormviewer.org/download and "
-            "contact https://www.firestormviewer.org/support if issue persists after reinstall.";
+            "Wildfire couldn't access some of the files it needs and will be closed."
+            "\n\nPlease reinstall the viewer from https://github.com/jamidess/Wildfire/releases and "
+            "report the issue at https://github.com/jamidess/Wildfire/issues if it persists after reinstall.";
         LLError::LLUserWarningMsg::show(error_string, LLError::LLUserWarningMsg::ERROR_MISSING_FILES);
         gDirUtilp->dumpCurrentDirectories(LLError::LEVEL_WARN);
-        LL_ERRS() << "Couldn't load string table " << xml_filename << ". Please reinstall viewer from https://www.firestormviewer.org/download and contact https://www.firestormviewer.org/support if issue persists after reinstall." << LL_ENDL;
+        LL_ERRS() << "Couldn't load string table " << xml_filename << ". Please reinstall the viewer from https://github.com/jamidess/Wildfire/releases and report the issue at https://github.com/jamidess/Wildfire/issues if it persists after reinstall." << LL_ENDL;
         return false;
     }
 

@@ -5,6 +5,8 @@
 #include "llviewerprecompiledheaders.h"
 #include "llappviewer.h"
 #include "llframetimer.h"
+#include "llwindow.h"
+#include <dxgi1_5.h>
 #include "firedodo_render_bridge_internal.h"
 #include "firedodo_d3d12_render_packet_internal.h"
 #include "firedodo_d3d12_render_thread_internal.h"
@@ -51,6 +53,19 @@ using namespace firedodo_d3d12_rtx;
 
 namespace
 {
+bool sSwapChainAllowTearingSupported = false;
+std::atomic<bool> sPendingDeviceLostDialog{false};
+std::atomic<U32> sPendingDeviceLostReason{0u};
+
+bool firedodoSuppressErrorDialogsForTest() noexcept
+{
+    const char* headless = std::getenv("FIREDODO_HEADLESS_TEST");
+    if (headless && (headless[0] == '1' || _stricmp(headless, "true") == 0)) return true;
+    const char* noDialogs = std::getenv("FIREDODO_DISABLE_ERROR_DIALOGS");
+    if (noDialogs && (noDialogs[0] == '1' || _stricmp(noDialogs, "true") == 0)) return true;
+    return false;
+}
+
 enum class Hdr10EnvMode : uint8_t
 {
     Auto = 0u,
@@ -1005,8 +1020,9 @@ bool FiredodoRenderBridge::initD3D12SwapChain(void* hwnd, U32 width, U32 height)
             }
         }
 
-        constexpr UINT kSwapResizeFlags =
-            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+        const UINT kSwapResizeFlags =
+            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
+            (sSwapChainAllowTearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
         int targetFormat = desiredSwapFormat;
         HRESULT hr = sc3->ResizeBuffers(
             3, width, height, static_cast<DXGI_FORMAT>(targetFormat), kSwapResizeFlags);
@@ -1094,8 +1110,23 @@ bool FiredodoRenderBridge::initD3D12SwapChain(void* hwnd, U32 width, U32 height)
         return false;
     }
 
-    constexpr UINT kSwapCreateFlags =
-        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    bool allowTearingSupported = false;
+    {
+        IDXGIFactory5* factory5 = nullptr;
+        if (SUCCEEDED(factory4->QueryInterface(__uuidof(IDXGIFactory5), reinterpret_cast<void**>(&factory5))) && factory5)
+        {
+            BOOL tearingFlag = FALSE;
+            if (SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearingFlag, sizeof(tearingFlag))))
+            {
+                allowTearingSupported = (tearingFlag == TRUE);
+            }
+            factory5->Release();
+        }
+    }
+    sSwapChainAllowTearingSupported = allowTearingSupported;
+    const UINT kSwapCreateFlags =
+        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
+        (allowTearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
     DXGI_SWAP_CHAIN_DESC1 scd = {};
     scd.Width = width;
     scd.Height = height;
@@ -1485,6 +1516,8 @@ bool FiredodoRenderBridge::presentD3D12()
             LL_WARNS("Firedodo") << "[D3D12AutoDred] armed=1 reason=0x"
                                  << std::hex << static_cast<U32>(reason) << std::dec << LL_ENDL;
         }
+        sPendingDeviceLostReason.store(static_cast<U32>(reason), std::memory_order_relaxed);
+        sPendingDeviceLostDialog.store(true, std::memory_order_release);
     };
 
     if (tActiveWorkerPresentPkt != nullptr)
@@ -1784,7 +1817,7 @@ bool FiredodoRenderBridge::presentD3D12()
 
         const bool vsync = pkt.settings.renderVSyncEnable;
         const UINT syncInterval = vsync ? 1u : 0u;
-        const UINT presentFlags = vsync ? 0u : DXGI_PRESENT_ALLOW_TEARING;
+        const UINT presentFlags = (vsync || !sSwapChainAllowTearingSupported) ? 0u : DXGI_PRESENT_ALLOW_TEARING;
 
         // Emit RENDERSUBMIT_END strictly after all D3D12 ExecuteCommandLists complete on CPU!
         setLatencyMarker(3); // RENDERSUBMIT_END
@@ -1972,6 +2005,25 @@ bool FiredodoRenderBridge::presentD3D12()
 
     if (mMainWindowNativePresenterQuarantined)
     {
+        // B5: Never leave the user staring at a silently frozen frame after a TDR/device-removed event.
+        if (sPendingDeviceLostDialog.exchange(false, std::memory_order_acq_rel))
+        {
+            const U32 reasonCode = sPendingDeviceLostReason.load(std::memory_order_relaxed);
+            if (!firedodoSuppressErrorDialogsForTest())
+            {
+                const std::string msg = llformat(
+                    "Your graphics driver stopped responding or was reset (Direct3D 12 Device Removed, code 0x%08X).\n\n"
+                    "Wildfire has written diagnostic details to Wildfire.log and enabled extended GPU diagnostics (DRED) for your next launch.\n\n"
+                    "If this repeats, try updating your GPU driver or disabling Ray Tracing.\n\n"
+                    "Wildfire will now close.",
+                    reasonCode);
+                OSMessageBox(msg, "Wildfire - Graphics Device Reset (TDR)", OSMB_OK);
+            }
+            if (LLAppViewer::instance())
+            {
+                LLAppViewer::instance()->forceQuit();
+            }
+        }
         // Keep legacy swapBuffers() suppressed while the native presenter owns the window.
         firedodoPumpDirectNativeD3D12DeferredRetirements();
         return true;
@@ -2058,6 +2110,33 @@ bool FiredodoRenderBridge::presentD3D12()
                 if (!initD3D12SwapChain(hwnd, static_cast<U32>(winW), static_cast<U32>(winH)))
                 {
                     quarantineRemovedDevice();
+                    // B4: If D3D12 hardware initialization itself failed (e.g. RDP, VM, WARP, unsupported GPU/OS),
+                    // show an explicit diagnostic dialog once and exit cleanly instead of retrying every frame.
+                    if (!mD3D12Initialized && !sPendingDeviceLostDialog.load(std::memory_order_acquire))
+                    {
+                        mMainWindowNativePresenterQuarantined = true;
+                        static bool sStartupFatalShown = false;
+                        if (!sStartupFatalShown)
+                        {
+                            sStartupFatalShown = true;
+                            LL_WARNS("Firedodo") << "[D3D12StartupFatal] Hardware D3D12 initialization failed; exiting cleanly." << LL_ENDL;
+                            if (!firedodoSuppressErrorDialogsForTest())
+                            {
+                                OSMessageBox(
+                                    "Wildfire could not initialize a hardware Direct3D 12 graphics device.\n\n"
+                                    "Wildfire requires 64-bit Windows 10 (version 1909+) or Windows 11 with a Direct3D 12 hardware GPU.\n"
+                                    "Remote Desktop (RDP), virtual machines without D3D12 passthrough, and software adapters (WARP) are not supported.\n\n"
+                                    "See Wildfire.log for details and check system requirements at:\n"
+                                    "https://github.com/jamidess/Wildfire",
+                                    "Wildfire - Direct3D 12 Required",
+                                    OSMB_OK);
+                            }
+                            if (LLAppViewer::instance())
+                            {
+                                LLAppViewer::instance()->forceQuit();
+                            }
+                        }
+                    }
                     firedodoPumpDirectNativeD3D12DeferredRetirements();
                     return true;
                 }

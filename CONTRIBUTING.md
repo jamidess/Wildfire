@@ -13,7 +13,7 @@ Before opening a new issue, please check [existing issues](https://github.com/ja
 2. **System specs:** Windows version, GPU model, and GPU driver version.
 3. **Graphics configuration:** Active preset/settings (D3D12, TAA/TAAU, DLSS, DXR / Path Tracing, HDR10, Personal Weather, etc.).
 4. **Steps to reproduce** and what you expected vs. what happened.
-5. **Logs or screenshots** if applicable (from `%APPDATA%\Wildfire_x64\logs`, making sure to strip any private information).
+5. **Logs or screenshots** if applicable (from `%APPDATA%\WildfireOS_x64\logs`, including `Wildfire.log` and any matching `Wildfire_crash_*.dmp` minidump; strip any private information).
 
 ## Pull Requests & Code Contributions
 

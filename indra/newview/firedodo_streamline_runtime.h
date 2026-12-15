@@ -4,10 +4,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <d3d12.h>
+#include <string>
 #include <wrl/client.h>
 
 struct FiredodoFrameGenInputsV2;
 struct ID3D12CommandQueue;
+struct ID3D12GraphicsCommandList;
 struct ID3D12Resource;
 struct IDXGISwapChain3;
 
@@ -21,10 +23,127 @@ struct Hooks
     CreateFactory createFactory = nullptr;
 };
 
+struct ByoRuntimeStatus
+{
+    std::string defaultPluginDirectoryUtf8;
+    std::string activeDirectoryUtf8;
+    bool interposerFound = false;
+    bool initialized = false;
+    bool deviceRegistered = false;
+    bool dlssSrFilesPresent = false;
+    bool dlssSrSupported = false;
+    bool dlssRrFilesPresent = false;
+    bool dlssRrSupported = false;
+    bool dlssFgFilesPresent = false;
+    bool dlssFgSupported = false;
+    bool reflexFilesPresent = false;
+    bool reflexSupported = false;
+    std::string statusMessage;
+};
+
+struct DlssCameraConstants
+{
+    float currProj[16] = {};
+    float clipToPrevClip[16] = {};
+    float cameraPosWorld[3] = {};
+    float cameraFwd[3] = {};
+    float cameraUp[3] = {};
+    float cameraRight[3] = {};
+    float jitterOffsetPxX = 0.0f;
+    float jitterOffsetPxY = 0.0f;
+    float motionVecScaleToUvX = 0.0f;
+    float motionVecScaleToUvY = 0.0f;
+    float nearZ = 0.1f;
+    float farZ = 1024.0f;
+    float fovYRadians = 1.04719755f;
+    float aspectRatio = 16.0f / 9.0f;
+    bool reverseZ = true;
+    bool resetHistory = false;
+    bool hasValidCamera = false;
+};
+
+struct DlssSrEvalParams
+{
+    ID3D12GraphicsCommandList* cmdList = nullptr;
+    ID3D12Resource* worldHdrInput = nullptr;
+    D3D12_RESOURCE_STATES worldHdrInputState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    ID3D12Resource* worldHdrOutput = nullptr;
+    D3D12_RESOURCE_STATES worldHdrOutputStateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    D3D12_RESOURCE_STATES worldHdrOutputStateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    ID3D12Resource* depthInput = nullptr;
+    D3D12_RESOURCE_STATES depthInputState = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    ID3D12Resource* velocityInput = nullptr;
+    D3D12_RESOURCE_STATES velocityInputState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    ID3D12Resource* reactiveMaskInput = nullptr;
+    D3D12_RESOURCE_STATES reactiveMaskInputState = D3D12_RESOURCE_STATE_COMMON;
+    ID3D12Resource* exposureInput = nullptr;
+    D3D12_RESOURCE_STATES exposureInputState = D3D12_RESOURCE_STATE_COMMON;
+    float exposureScale = 1.0f;
+    std::uint32_t renderWidth = 0u;
+    std::uint32_t renderHeight = 0u;
+    std::uint32_t outputWidth = 0u;
+    std::uint32_t outputHeight = 0u;
+    int dlssMode = 0; // Matches EFiredodoDLSSMode: 0=Off,1=Quality,2=Balanced,3=Perf,4=UltraPerf,5=DLAA
+    std::uint32_t renderPreset = 0u; // 0=Auto, 10=J, 11=K, 12=L, 13=M
+    DlssCameraConstants camera{};
+};
+
+struct DlssRrEvalParams
+{
+    ID3D12GraphicsCommandList* cmdList = nullptr;
+    ID3D12Resource* worldHdrInput = nullptr;
+    D3D12_RESOURCE_STATES worldHdrInputState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    ID3D12Resource* worldHdrOutput = nullptr;
+    D3D12_RESOURCE_STATES worldHdrOutputStateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    D3D12_RESOURCE_STATES worldHdrOutputStateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    ID3D12Resource* depthInput = nullptr;
+    D3D12_RESOURCE_STATES depthInputState = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    ID3D12Resource* velocityInput = nullptr;
+    D3D12_RESOURCE_STATES velocityInputState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    ID3D12Resource* diffuseAlbedoGuide = nullptr;
+    ID3D12Resource* specularAlbedoGuide = nullptr;
+    ID3D12Resource* normalRoughnessGuide = nullptr;
+    ID3D12Resource* hitDistanceGuide = nullptr;
+    ID3D12Resource* reactiveMaskInput = nullptr;
+    D3D12_RESOURCE_STATES reactiveMaskInputState = D3D12_RESOURCE_STATE_COMMON;
+    ID3D12Resource* exposureInput = nullptr;
+    D3D12_RESOURCE_STATES exposureInputState = D3D12_RESOURCE_STATE_COMMON;
+    float exposureScale = 1.0f;
+    std::uint32_t renderWidth = 0u;
+    std::uint32_t renderHeight = 0u;
+    std::uint32_t outputWidth = 0u;
+    std::uint32_t outputHeight = 0u;
+    int dlssMode = 0;
+    std::uint32_t renderPreset = 0u;
+    bool hasWorldToViewRowVec = false;
+    float worldToViewRowVec[16] = {};
+    DlssCameraConstants camera{};
+};
+
+std::string defaultPluginDirectoryUtf8() noexcept;
+bool ensurePluginDirectoryExists(std::string* outDirectoryUtf8 = nullptr) noexcept;
+void queryByoRuntimeStatus(ByoRuntimeStatus& out) noexcept;
+
 bool initialize() noexcept;
 bool supportsAdapter(LUID luid) noexcept;
 Hooks interposerHooks() noexcept;
 bool registerDevice(ID3D12Device& device) noexcept;
+
+bool isDlssSrSupported() noexcept;
+bool isDlssRrSupported() noexcept;
+bool isReflexSupported() noexcept;
+bool queryDlssOptimalSettings(
+    int dlssMode,
+    std::uint32_t outputWidth,
+    std::uint32_t outputHeight,
+    std::uint32_t& outRenderWidth,
+    std::uint32_t& outRenderHeight,
+    float& outSharpness) noexcept;
+std::uint64_t queryDlssVramUsageBytes() noexcept;
+void disableDlssSr(bool freeResources) noexcept;
+void disableDlssRr(bool freeResources) noexcept;
+bool evaluateDlssSr(const DlssSrEvalParams& params) noexcept;
+bool evaluateDlssRr(const DlssRrEvalParams& params) noexcept;
 
 struct ReflexLatency
 {

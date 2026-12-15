@@ -7,14 +7,12 @@
 	<string name="SECOND_LIFE">
 		[CURRENT_GRID]
 	</string>
-	<string name="APP_NAME">Firedodo</string>
+	<string name="APP_NAME">Wildfire</string>
 	<string name="CAPITALIZED_APP_NAME">FIREDODO</string>
 	<string name="SECOND_LIFE_GRID">
 		Сеть Second Life
 	</string>
-	<string name="SUPPORT_SITE">
-		Портал технической поддержки Firestorm
-	</string>
+	<string name="SUPPORT_SITE">Wildfire Issue Tracker</string>
 	<string name="StartupDetectingHardware">
 		Обнаружение оборудования...
 	</string>
@@ -221,7 +219,7 @@ SLURL: &lt;nolink&gt;[SLURL]&lt;/nolink&gt;
 		Выйти
 	</string>
 	<string name="create_account_url">
-		https://www.firestormviewer.org/join-secondlife/
+		https://join.secondlife.com/
 	</string>
 	<string name="AgniGridLabel">
 		Second Life Главная Сетка (Agni)
@@ -230,11 +228,11 @@ SLURL: &lt;nolink&gt;[SLURL]&lt;/nolink&gt;
 		Second Life Бета-тест Сетка (Aditi)
 	</string>
 	<string name="ViewerDownloadURL">
-		https://www.firestormviewer.org/choose-your-platform/
+		https://github.com/jamidess/Wildfire/releases
 	</string>
 	<string name="LoginFailedViewerNotPermitted">
 		У клиента, которым вы пользуетесь, больше нет доступа к игре Second Life. Загрузить новую версию клиента можно по адресу:
-https://www.firestormviewer.org/choose-your-platform/
+https://github.com/jamidess/Wildfire/releases
 
 Дополнительные сведения смотрите в разделе вопросов и ответов по адресу:
 http://secondlife.com/viewer-access-faq
@@ -867,7 +865,7 @@ support@secondlife.com.
 	</string>
 	<string name="AssetUploadRequestInvalid">
 Ошибка в запросе на загрузку.  Пожалуйста, посетите
-https://www.firestormviewer.org/support за помощь в решении этой проблемы.
+https://github.com/jamidess/Wildfire/issues за помощь в решении этой проблемы.
 	</string>
 	<string name="SettingValidationError">
 		Ошибка при импорте настроек [NAME]
