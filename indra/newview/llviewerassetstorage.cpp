@@ -645,20 +645,23 @@ void LLViewerAssetStorage::assetRequestCoro(
     {
         LL_DEBUGS("ViewerAsset") << "request failed, status " << status.toTerseString() << LL_ENDL;
         result_code = LL_ERR_ASSET_REQUEST_FAILED;
-        if (traceMaterial && status.isHttpStatus() && status.getType() == HTTP_FORBIDDEN)
+        if (atype == LLAssetType::AT_MATERIAL && status.isHttpStatus() && status.getType() == HTTP_FORBIDDEN)
         {
             ext_status = firedodoViewerAssetHttpForbidden;
-            const auto headers = httpResults[LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS_HEADERS];
-            LL_INFOS("FiredodoMirrorAsset") << "kind=material assetId=" << uuid << " status=403"
-                << " route=ViewerAsset regionId=" << requestRegionId
-                << " scheme=" << firedodoMirrorAssetRequestScheme(url)
-                << " lindenCDN=" << firedodoMirrorAssetUsesLindenCdn(url)
-                << " capsReceived=" << receivedCaps << " renderMaterials=" << renderMaterialsAvailable
-                << " viewerAssetOverride=" << viewerAssetOverride
-                << " viaHeader=" << headers.has("via")
-                << " proxyAuthHeader=" << headers.has("proxy-authenticate")
-                << " httpsOnlyBlock=" << (headers["x-mitmproxy-blocked-reason"].asString() == "HTTPS-ONLY")
-                << LL_ENDL;
+            if (traceMaterial)
+            {
+                const auto headers = httpResults[LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS_HEADERS];
+                LL_INFOS("FiredodoMirrorAsset") << "kind=material assetId=" << uuid << " status=403"
+                    << " route=ViewerAsset regionId=" << requestRegionId
+                    << " scheme=" << firedodoMirrorAssetRequestScheme(url)
+                    << " lindenCDN=" << firedodoMirrorAssetUsesLindenCdn(url)
+                    << " capsReceived=" << receivedCaps << " renderMaterials=" << renderMaterialsAvailable
+                    << " viewerAssetOverride=" << viewerAssetOverride
+                    << " viaHeader=" << headers.has("via")
+                    << " proxyAuthHeader=" << headers.has("proxy-authenticate")
+                    << " httpsOnlyBlock=" << (headers["x-mitmproxy-blocked-reason"].asString() == "HTTPS-ONLY")
+                    << LL_ENDL;
+            }
         }
     }
     else if (!result.has(LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS_RAW))

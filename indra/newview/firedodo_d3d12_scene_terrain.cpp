@@ -555,7 +555,8 @@ namespace firedodo_d3d12_scene
                 {
                     const std::size_t di = static_cast<std::size_t>(d);
                     LLUUID detailId = comp->getDetailAssetID(d);
-                    if (detailId.isNull())
+                    const bool usingDefaultLegacyTerrainTex = detailId.isNull();
+                    if (usingDefaultLegacyTerrainTex)
                     {
                         detailId = defaultTerrIds[d];
                     }
@@ -566,16 +567,23 @@ namespace firedodo_d3d12_scene
                     if (detailId.notNull())
                     {
                         const LLGLTFMaterial* matOv = comp->getMaterialOverride(d);
-                        LLFetchedGLTFMaterial* fetchedMat = gGLTFMaterialList.getMaterial(detailId);
-                        const bool hasGltfTexIds = fetchedMat && (
+                        LLFetchedGLTFMaterial* fetchedMat =
+                            usingDefaultLegacyTerrainTex ? nullptr : gGLTFMaterialList.getMaterial(detailId);
+                        const bool fetchedMatValid =
+                            fetchedMat != nullptr &&
+                            fetchedMat->isLoaded() &&
+                            !firedodoIsFailedFetchedGltfMaterial(fetchedMat);
+                        const bool hasGltfTexIds = fetchedMatValid && (
                             fetchedMat->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR].notNull() ||
                             fetchedMat->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_NORMAL].notNull() ||
                             fetchedMat->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_METALLIC_ROUGHNESS].notNull() ||
-                            fetchedMat->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_EMISSIVE].notNull() ||
-                            fetchedMat->isFetching());
-                        if (hasGltfTexIds || matOv != nullptr)
+                            fetchedMat->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_EMISSIVE].notNull());
+                        const bool hasNonDefaultGltfMaterial =
+                            fetchedMatValid &&
+                            (hasGltfTexIds || (static_cast<const LLGLTFMaterial&>(*fetchedMat) != LLGLTFMaterial::sDefault));
+                        if (hasNonDefaultGltfMaterial || matOv != nullptr)
                         {
-                            LLGLTFMaterial mergedMat = fetchedMat ? static_cast<const LLGLTFMaterial&>(*fetchedMat) : LLGLTFMaterial();
+                            LLGLTFMaterial mergedMat = fetchedMatValid ? static_cast<const LLGLTFMaterial&>(*fetchedMat) : LLGLTFMaterial();
                             if (matOv)
                             {
                                 mergedMat.applyOverride(*matOv);
@@ -588,7 +596,7 @@ namespace firedodo_d3d12_scene
                                 detailMatFlags[di] |= 64u;
                             }
                             if (mergedMat.mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_METALLIC_ROUGHNESS].notNull() ||
-                                (fetchedMat && fetchedMat->mMetallicRoughnessTexture.notNull()))
+                                (fetchedMatValid && fetchedMat->mMetallicRoughnessTexture.notNull()))
                             {
                                 detailMatFlags[di] |= 4096u;
                             }
@@ -616,7 +624,7 @@ namespace firedodo_d3d12_scene
                             const float emB = std::isfinite(mergedMat.mEmissiveColor.mV[2]) ? std::clamp(mergedMat.mEmissiveColor.mV[2], 0.0f, 64.0f) : 0.0f;
                             const float emLum = std::max({emR, emG, emB});
                             const bool hasTerrEmTex = mergedMat.mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_EMISSIVE].notNull() ||
-                                (fetchedMat && fetchedMat->mEmissiveTexture.notNull());
+                                (fetchedMatValid && fetchedMat->mEmissiveTexture.notNull());
                             detailMatParams[di] = {
                                 std::clamp(mergedMat.mRoughnessFactor, 0.04f, 1.0f),
                                 std::clamp(mergedMat.mMetallicFactor, 0.0f, 1.0f),
@@ -626,19 +634,19 @@ namespace firedodo_d3d12_scene
                             {
                                 detailEmissiveRgbs[di] = {emR, emG, emB, hasTerrEmTex ? 2.0f : 1.0f};
                             }
-                            detailTex = (fetchedMat && fetchedMat->mBaseColorTexture.notNull())
+                            detailTex = (fetchedMatValid && fetchedMat->mBaseColorTexture.notNull())
                                 ? fetchedMat->mBaseColorTexture.get()
                                 : fetchAndBoostTerrainTex(mergedMat.mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR], statPixels);
                             if (detailTex) detailTex->addTextureStats(statPixels);
-                            normTex = (fetchedMat && fetchedMat->mNormalTexture.notNull())
+                            normTex = (fetchedMatValid && fetchedMat->mNormalTexture.notNull())
                                 ? fetchedMat->mNormalTexture.get()
                                 : fetchAndBoostTerrainTex(mergedMat.mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_NORMAL], statPixels);
                             if (normTex) normTex->addTextureStats(statPixels);
-                            ormTex = (fetchedMat && fetchedMat->mMetallicRoughnessTexture.notNull())
+                            ormTex = (fetchedMatValid && fetchedMat->mMetallicRoughnessTexture.notNull())
                                 ? fetchedMat->mMetallicRoughnessTexture.get()
                                 : fetchAndBoostTerrainTex(mergedMat.mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_METALLIC_ROUGHNESS], statPixels);
                             if (ormTex) ormTex->addTextureStats(statPixels);
-                            emissTex = (fetchedMat && fetchedMat->mEmissiveTexture.notNull())
+                            emissTex = (fetchedMatValid && fetchedMat->mEmissiveTexture.notNull())
                                 ? fetchedMat->mEmissiveTexture.get()
                                 : fetchAndBoostTerrainTex(mergedMat.mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_EMISSIVE], statPixels);
                             if (emissTex) emissTex->addTextureStats(statPixels);

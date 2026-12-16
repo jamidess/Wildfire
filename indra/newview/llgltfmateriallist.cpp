@@ -60,6 +60,7 @@
 extern bool firedodoIsFailedFetchedGltfMaterial(const LLGLTFMaterial* mat) noexcept;
 extern bool firedodoGetFailedFetchedGltfMaterialElapsedMs(const LLGLTFMaterial* mat, U64& outElapsedMs) noexcept;
 extern void firedodoNoteFetchedGltfMaterialHttpForbidden(const LLGLTFMaterial* mat) noexcept;
+extern bool firedodoGltfMaterialHttpForbidden(const LLGLTFMaterial* mat) noexcept;
 
 namespace
 {
@@ -606,17 +607,23 @@ void LLGLTFMaterialList::onAssetLoadComplete(const LLUUID& id, LLAssetType::ETyp
 
     if (status != LL_ERR_NOERR)
     {
-        LL_WARNS("GLTF") << "Error getting material asset data: " << LLAssetStorage::getErrorString(status) << " (" << status << ")" << LL_ENDL;
-        noteFailedGltfAssetId(id, std::chrono::steady_clock::now());
         asset_data->mMaterial->materialComplete(false);
         if (ext_status == firedodoViewerAssetHttpForbidden)
         {
             firedodoNoteFetchedGltfMaterialHttpForbidden(asset_data->mMaterial.get());
+            clearFailedGltfAssetId(id);
+            LL_DEBUGS("GLTF") << "Material asset " << id
+                << " returned HTTP 403 Forbidden; caching non-material failure without retry." << LL_ENDL;
         }
-        else if (firedodoMirrorAssetTraceEnabled())
+        else
         {
-            LL_INFOS("FiredodoMirrorAsset") << "kind=material assetId=" << id
-                << " assetResult=" << status << " extStatus=" << static_cast<U32>(ext_status) << LL_ENDL;
+            LL_WARNS("GLTF") << "Error getting material asset data: " << LLAssetStorage::getErrorString(status) << " (" << status << ")" << LL_ENDL;
+            noteFailedGltfAssetId(id, std::chrono::steady_clock::now());
+            if (firedodoMirrorAssetTraceEnabled())
+            {
+                LL_INFOS("FiredodoMirrorAsset") << "kind=material assetId=" << id
+                    << " assetResult=" << status << " extStatus=" << static_cast<U32>(ext_status) << LL_ENDL;
+            }
         }
         delete asset_data;
     }
@@ -755,7 +762,9 @@ LLFetchedGLTFMaterial* LLGLTFMaterialList::getMaterial(const LLUUID& id)
 void LLGLTFMaterialList::addMaterial(const LLUUID& id, LLFetchedGLTFMaterial* material)
 {
     mList[id] = material;
-    if (material && firedodoIsFailedFetchedGltfMaterial(material))
+    if (material &&
+        firedodoIsFailedFetchedGltfMaterial(material) &&
+        !firedodoGltfMaterialHttpForbidden(material))
     {
         U64 elapsedMs = 0u;
         (void)firedodoGetFailedFetchedGltfMaterialElapsedMs(material, elapsedMs);
@@ -804,7 +813,10 @@ void LLGLTFMaterialList::flushMaterials()
         }
 
         LLPointer<LLFetchedGLTFMaterial> material = iter->second;
-        if (material.notNull() && !material->mFetching && firedodoIsFailedFetchedGltfMaterial(material.get()))
+        if (material.notNull() &&
+            !material->mFetching &&
+            firedodoIsFailedFetchedGltfMaterial(material.get()) &&
+            !firedodoGltfMaterialHttpForbidden(material.get()))
         {
             const LLUUID matId = iter->first;
             U64 regElapsedMs = 0u;
