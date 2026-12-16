@@ -538,7 +538,7 @@ namespace firedodo_d3d12_vram_governor
             std::uint64_t cooldownUntilFrame = 0u;
         };
         using Bucket = std::array<Entry, 4u>;
-        std::array<Bucket, 256u> mBuckets{};
+        std::array<Bucket, 2048u> mBuckets{};
         std::atomic<std::uint64_t> mMarkedCount{0u};
         std::atomic<std::uint64_t> mRescuedCount{0u};
         std::atomic<std::uint64_t> mRescuedSavedBytes{0u};

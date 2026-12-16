@@ -12379,7 +12379,40 @@ Change of this parameter will affect the layout of buttons in notification toast
     <key>RenderDLSSFrameGen</key>
     <map>
       <key>Comment</key>
-      <string>NVIDIA DLSS Frame Generation (Requires RTX 40+ series GPU)</string>
+      <string>NVIDIA DLSS Frame Generation (Requires RTX 40+ series GPU and optional Streamline BYO plugins)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderFSR3Mode</key>
+    <map>
+      <key>Comment</key>
+      <string>AMD FSR Upscaling Quality Mode (used when RenderFSAAType = 4): 0 = Native AA (100%), 1 = Quality (67%), 2 = Balanced (58%), 3 = Performance (50%), 4 = Ultra Performance (33%)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>U32</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
+    <key>RenderFSR3Sharpness</key>
+    <map>
+      <key>Comment</key>
+      <string>AMD FSR Upscaling built-in RCAS sharpening strength (0.0 = Off, 0.25 = recommended, 1.0 = max)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>0.25</real>
+    </map>
+    <key>RenderFSR3FrameGen</key>
+    <map>
+      <key>Comment</key>
+      <string>AMD FSR Frame Generation (Works on NVIDIA, AMD, and Intel DirectX 12 GPUs)</string>
       <key>Persist</key>
       <integer>1</integer>
       <key>Type</key>

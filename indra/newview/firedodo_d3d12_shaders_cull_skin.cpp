@@ -2476,7 +2476,7 @@ void CSCullClassifyStage1Main(
         effFirstIndex = b.firstIndex;
         effBaseVertex = b.baseVertex;
         drawPktIdxForInst = b.drawPacketIdx;
-        staticInstEligible = ((b.cullFlags & 4u) == 0u);
+        staticInstEligible = ((b.cullFlags & (4u | 8u)) == 0u);
         if (!skipMain && effIndexCount > 0u)
         {
             resolveGpuLodForDraw(bRaw, effIndexCount, effFirstIndex, effBaseVertex);
@@ -2605,7 +2605,7 @@ void CSCullClassifyStage2Main(
             effFirstIndex = b.firstIndex;
             effBaseVertex = b.baseVertex;
             drawPktIdxForInst = b.drawPacketIdx;
-            staticInstEligible = ((b.cullFlags & 4u) == 0u);
+            staticInstEligible = ((b.cullFlags & (4u | 8u)) == 0u);
             if (!skipMain && effIndexCount > 0u)
             {
                 resolveGpuLodForDraw(bRaw, effIndexCount, effFirstIndex, effBaseVertex);

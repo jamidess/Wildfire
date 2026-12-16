@@ -2,7 +2,7 @@
 
 **Wildfire** is an experimental, non-commercial, independent Third-Party Viewer for Second Life and OpenSimulator forked from [Firestorm Viewer](https://www.firestormviewer.org), featuring a native Direct3D 12 rendering engine, experimental hardware DirectX Raytracing (DXR) & Path Tracing, a local Personal Weather & Enhanced EEP Water system, and crowd/VRAM optimizations for Windows x64.
 
-*Source revision: `caaa31327f`*
+*Source revision: `ceff663025`*
 
 > [!IMPORTANT]
 > **Third-Party Viewer & Support Notice:** This software is not provided, endorsed, or supported by Linden Lab (makers of Second Life) or The Phoenix Firestorm Project, Inc. Wildfire is provided free of charge as an experimental beta. All bug reports and support questions are handled on a best-effort community basis via [GitHub Issues](https://github.com/jamidess/Wildfire/issues). Please do **not** report Wildfire issues to Linden Lab or Firestorm.
@@ -30,7 +30,7 @@ Wildfire collects **zero telemetry** and never sends automatic crash reports or 
 ### Native Direct3D 12 Renderer & Modern Post-Processing
 - **Native DirectX 12 Pipeline:** Native D3D12 swapchain and rendering backend with bindless descriptor management, GPU-driven culling and skinning, 3D clustered forward local lighting, and native UI compositing.
 - **One-Click Graphics Presets:** Curated profiles under **Preferences → Graphics → Enhanced Graphics** (*Stock Parity*, *Club / High FPS*, *Balanced D3D12*, *Cinematic*, and *Ray Tracing Ultra*), plus a collapsible Advanced panel and optional real-time **Performance Overlay (OSD)**.
-- **Vendor-Agnostic Anti-Aliasing & Upscaling:** Built-in **SMAA** (default), **TAA**, and **TAAU** (50–100% internal render scale with Halton jitter and YCoCg variance clamping) for all DirectX 12 GPUs (NVIDIA, AMD, and Intel), plus **Variable Rate Shading (VRS Tier 2)**.
+- **Vendor-Agnostic Anti-Aliasing, Upscaling & Frame Generation:** Built-in **SMAA** (default), **TAA**, **TAAU** (50–100% internal render scale with Halton jitter and YCoCg variance clamping), and **AMD FSR Upscaling & Frame Generation** for all DirectX 12 GPUs (NVIDIA, AMD, and Intel), plus **Variable Rate Shading (VRS Tier 2)**.
 - **HDR10 Output (ST.2084 PQ):** Native 10-bit HDR10 display output with Auto (follow Windows HDR) or manual modes, plus Paper White and Peak Nits calibration.
 - **Camera Look & Film Grading:** *SL-Faithful*, *AgX Filmic*, *Cinematic Club / Moody*, and *Vivid Daylight* profiles with optional **Lens Vignette** and **Film Grain**.
 
@@ -44,11 +44,14 @@ Wildfire collects **zero telemetry** and never sends automatic crash reports or 
 - **DXR Ray-Traced Reflections & Sun Shadows:** Hardware ray-traced glossy PBR reflections and hardware sun shadow rays fused with 16-tap PCSS.
 - **DXR Ray-Traced Local Lights (ReSTIR DI):** Spatiotemporal ReSTIR Direct Illumination tracing shadows and lighting from local point lights, spotlights, and projectors.
 - **DXR Indirect & Multi-Bounce GI:** 1-bounce and 2-bounce ray-traced indirect diffuse lighting backed by a world-space hash radiance cache.
+- **Wildfire ReBLUR Vendor-Agnostic DXR Denoiser:** Split demodulated Specular & Diffuse GI + albedo-preserving ReSTIR DI denoising with dual Fast+Main anti-lag history, firefly clamping, virtual-hit parallax, and hit-distance/lobe-anisotropic variance-guided À-Trous filtering across NVIDIA, AMD, and Intel GPUs.
 - **Adaptive Path Tracing Tiers:** Choose *Auto (Adaptive PT/RT)*—automatically stepping down cleanly to Hybrid RT in busy clubs, during teleport warmup, or under VRAM pressure—or lock manually to *Hybrid (RT Only)*, *PT Direct*, or *PT Full*.
-- **DXR 1.2 Opacity Micromaps (OMM):** Hardware-accelerated alpha-cutout ray tracing on supported GPUs with automatic fallback.
+- **DXR 1.2 Opacity Micromaps (OMM) & Shader Execution Reordering (SER):** Adaptive GPU-baked OMM for alpha-cutout meshes up to 16,384 triangles plus hardware `lib_6_9` `DispatchRays` SER (`dx::HitObject` + `dx::MaybeReorderThread`) on supported GPUs with automatic Inline RayQuery fallback.
 
 ### Optional User-Supplied DLSS / Streamline Plugins (Bring Your Own DLL)
-Wildfire does **not** bundle proprietary NVIDIA DLSS or Streamline runtime binaries. Built-in **SMAA**, **TAA**, and **TAAU** work out of the box on all GPUs. Users with compatible RTX GPUs who want optional DLSS Super Resolution / DLAA, Ray Reconstruction, Frame Generation, or Reflex can place official NVIDIA-signed DLLs into their local `%LOCALAPPDATA%\WildfireOS_x64\plugins\streamline\` folder (opened via **Preferences → Graphics → Enhanced Graphics → DLSS Plugins...**). Wildfire verifies Windows Authenticode signatures locally before loading any plugin DLL. See [doc/DLSS_BYO_GUIDE.md](doc/DLSS_BYO_GUIDE.md) for step-by-step instructions.
+Wildfire does **not** bundle, host, or redistribute proprietary NVIDIA DLSS or Streamline runtime binaries. Built-in **SMAA**, **TAA**, **TAAU**, and **AMD FSR Upscaling & Frame Generation** work out of the box on all GPUs. Users with compatible RTX GPUs who choose to supply their own official NVIDIA-signed DLLs can place them manually into their local `%LOCALAPPDATA%\WildfireOS_x64\plugins\streamline\` folder (opened via **Preferences → Graphics → Enhanced Graphics → DLSS Plugins...**). Wildfire verifies Windows Authenticode signatures locally before loading any plugin DLL. See [doc/DLSS_BYO_GUIDE.md](doc/DLSS_BYO_GUIDE.md) for manual setup instructions.
+
+As an optional alternative to manual file copying, a separate MIT-licensed utility, [ByoStreamlineManager](https://github.com/jamidess/ByoStreamlineManager), can verify and place user-obtained DLLs from local files or directly from NVIDIA's official GitHub releases after explicit user consent. It is not part of or bundled with Wildfire and distributes no NVIDIA binaries. Any NVIDIA-signed DLLs you obtain remain governed solely by NVIDIA's own license terms; neither Wildfire nor ByoStreamlineManager is affiliated with or endorsed by NVIDIA Corporation.
 
 ### Personal Weather System & Enhanced EEP Water *(Local Client Only)*
 Accessible from **World → Environment → Personal Weather...**:
@@ -94,7 +97,7 @@ $env:AUTOBUILD_VARIABLES_FILE = "C:\path\to\fs-build-variables\variables"
 .\build_firedodo.ps1 fastbuild
 ```
 
-The viewer compiles cleanly with zero proprietary NVIDIA SDKs (MIT-licensed NVIDIA Streamline v2.14.16 host interface headers are vendored in `indra/newview/third_party/streamline/`, excluding `sl_nvperf.h` and all binaries). Optional Microsoft DirectX 12 Agility SDK (`third_party\DirectX-Agility-SDK\1.621.0\`) and DirectX Shader Compiler (`third_party\DirectX-Shader-Compiler\v1.10.2611\`) unlock DXR 1.2 / Shader Model 6.9 / OMM support when present; otherwise the build falls back cleanly to system DirectX headers.
+The viewer compiles cleanly with zero proprietary NVIDIA SDKs (MIT-licensed NVIDIA Streamline v2.14.16 host interface headers are vendored in `indra/newview/third_party/streamline/`, excluding `sl_nvperf.h` and all binaries, and MIT-licensed AMD FidelityFX v2.4.0 API headers are vendored in `indra/newview/third_party/fidelityfx/`). Optional Microsoft DirectX 12 Agility SDK (`third_party\DirectX-Agility-SDK\1.621.0\`), DirectX Shader Compiler (`third_party\DirectX-Shader-Compiler\v1.10.2611\`), and signed AMD FidelityFX v2.4.0 DX12 runtime DLLs (`third_party\AMD-FidelityFX\v2.4.0\`) unlock DXR 1.2 / Shader Model 6.9 / OMM and AMD FSR Upscaling & Frame Generation support when present; otherwise the build falls back cleanly to system DirectX headers and built-in SMAA/TAA/TAAU.
 
 Additional upstream build notes:
 - [Windows](doc/building_windows.md)
@@ -106,6 +109,7 @@ Additional upstream build notes:
 - **Wildfire / Firestorm / Second Life Viewer source code:** Licensed under **GNU Lesser General Public License v2.1 (LGPL-2.1)**. See [LICENSE](LICENSE), [NOTICE](NOTICE), and [EULA.txt](EULA.txt).
 - **Upstream Viewer UI artwork & skins:** Licensed under **Creative Commons Attribution-ShareAlike 3.0 (CC BY-SA 3.0)** (see [doc/LICENSE-logos.txt](doc/LICENSE-logos.txt)); upstream Firestorm, Starlight, and Linden Lab credits are retained in **Help → About Wildfire**.
 - **Vendored NVIDIA Streamline host interface headers:** Licensed under the **MIT License** (see `indra/newview/third_party/streamline/LICENSE`). No proprietary NVIDIA binaries are included.
+- **Vendored AMD FidelityFX SDK v2.4.0 API headers & optional runtime binaries:** Both the API headers (see `indra/newview/third_party/fidelityfx/LICENSE`) and the three signed prebuilt DX12 runtime DLLs bundled in binary releases (`amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll`, `amd_fidelityfx_framegeneration_dx12.dll`) are licensed under the **MIT License** per upstream AMD FidelityFX SDK v2.4.0 (`AMD_FIDELITYFX_BINARY_LICENSE.txt`). AMD, Radeon, FidelityFX, and AMD FSR are trademarks of Advanced Micro Devices, Inc.
 - **Bundled Microsoft DirectX 12 Agility SDK & DXC binaries (in binary releases):** Subject to Microsoft DirectX / DXC software license terms, LLVM Release License, and MIT License (license files included in releases).
 
 ## Channel, Policy & Security

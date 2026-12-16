@@ -40,6 +40,12 @@ directory and summarized in NOTICE.txt and licenses.txt):
 - DirectX Shader Compiler (dxcompiler.dll, dxil.dll): governed by the
   Microsoft DXC License, LLVM Release License, and MIT License
   (MICROSOFT_DXC_LICENSE.txt, DXC_LICENSE_LLVM.txt, DXC_LICENSE_MIT.txt).
+- AMD FidelityFX SDK v2.4.0 Runtime Binaries (amd_fidelityfx_loader_dx12.dll,
+  amd_fidelityfx_upscaler_dx12.dll, amd_fidelityfx_framegeneration_dx12.dll):
+  licensed under the MIT License per AMD FidelityFX SDK v2.4.0
+  (AMD_FIDELITYFX_BINARY_LICENSE.txt; provided AS-IS without warranty).
+  AMD, Radeon, FidelityFX, and AMD FSR are trademarks of Advanced Micro
+  Devices, Inc.
 - Microsoft Visual C++ Runtime redistributable libraries.
 - Open-source libraries listed in licenses.txt (including OpenAL, Chromium
   Embedded Framework, WebRTC, and MIT-licensed NVIDIA Streamline host

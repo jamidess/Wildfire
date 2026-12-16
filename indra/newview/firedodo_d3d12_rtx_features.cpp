@@ -18,12 +18,41 @@
 #include "firedodo_rr_guide_submission.h"
 #include "firedodo_rr_guide_probe.h"
 #include "firedodo_streamline_runtime.h"
+#include "firedodo_fsr3_runtime.h"
 namespace firedodo_streamline
 {
 void* detachReflexFrameTokenForPresent() noexcept;
 void bindWorkerReflexFrameToken(void* token) noexcept;
 void releaseWorkerReflexFrameToken() noexcept;
 }
+namespace
+{
+ID3D12CommandAllocator* sFsrFgAllocs[3] = {};
+UINT64 sFsrFgSlotFence[3] = {};
+ID3D12GraphicsCommandList* sFsrFgCmdList = nullptr;
+ID3D12Device* sFsrFgDev = nullptr;
+bool sFsr3FgWrapFailedForSession = false;
+
+void releaseFsrFgCmdResources() noexcept
+{
+    if (sFsrFgCmdList)
+    {
+        sFsrFgCmdList->Release();
+        sFsrFgCmdList = nullptr;
+    }
+    for (int i = 0; i < 3; ++i)
+    {
+        if (sFsrFgAllocs[i])
+        {
+            sFsrFgAllocs[i]->Release();
+            sFsrFgAllocs[i] = nullptr;
+        }
+        sFsrFgSlotFence[i] = 0u;
+    }
+    sFsrFgDev = nullptr;
+}
+} // namespace
+
 #include "firedodo_streamline_framegen_delivery.h"
 #include "firedodo_streamline_fg_active_pilot.h"
 #include "firedodo_native_present_observer.h"
@@ -509,10 +538,7 @@ void FiredodoRenderBridge::renderDebugOverlay(S32 screenWidth, S32 screenHeight)
         }
     }
 
-    const F32 renderFPS = static_cast<F32>(LLTrace::get_frame_recording().getPeriodMeanPerSec(LLStatViewer::FPS));
-    const LLColor4 fpsColor = (renderFPS >= 55.0f)
-        ? LLColor4(0.3f, 1.0f, 0.4f, 1.0f)
-        : ((renderFPS >= 30.0f) ? LLColor4(1.0f, 0.85f, 0.2f, 1.0f) : LLColor4(1.0f, 0.35f, 0.35f, 1.0f));
+    const F32 statFPS = static_cast<F32>(LLTrace::get_frame_recording().getPeriodMeanPerSec(LLStatViewer::FPS));
 
     std::vector<std::pair<std::string, LLColor4>> lines;
     lines.reserve(12);
@@ -535,15 +561,74 @@ void FiredodoRenderBridge::renderDebugOverlay(S32 screenWidth, S32 screenHeight)
         lines.push_back({ "[ FIREDODO D3D12 PIPELINE ]", LLColor4(0.7f, 0.7f, 0.7f, 1.0f) });
     }
 
-    char fpsBuf[128];
+    firedodo_fsr3::LiveTelemetry fsrTel{};
+    firedodo_fsr3::queryTelemetry(fsrTel);
+
+    static auto sFsrFpsLastTime = std::chrono::steady_clock::now();
+    static std::uint64_t sFsrGenFpsLastCount = 0u;
+    static std::uint64_t sAppPresentLastCount = 0u;
+    static double sFsrGenFps = 0.0;
+    static double sAppRenderFps = 0.0;
+    {
+        const auto nowTp = std::chrono::steady_clock::now();
+        if (!fsrTel.frameGenActive || fsrTel.generatedFrames < sFsrGenFpsLastCount || mD3D12PresentCount < sAppPresentLastCount)
+        {
+            sFsrGenFps = 0.0;
+            sAppRenderFps = 0.0;
+            sFsrGenFpsLastCount = fsrTel.generatedFrames;
+            sAppPresentLastCount = mD3D12PresentCount;
+            sFsrFpsLastTime = nowTp;
+        }
+        else
+        {
+            const double dtSec = std::chrono::duration<double>(nowTp - sFsrFpsLastTime).count();
+            if (dtSec >= 0.5)
+            {
+                const std::uint64_t deltaGen = fsrTel.generatedFrames - sFsrGenFpsLastCount;
+                const std::uint64_t deltaApp = mD3D12PresentCount - sAppPresentLastCount;
+                const double instGenFps = static_cast<double>(deltaGen) / dtSec;
+                const double instAppFps = static_cast<double>(deltaApp) / dtSec;
+                sFsrGenFps = (sFsrGenFps > 0.1) ? (sFsrGenFps * 0.4 + instGenFps * 0.6) : instGenFps;
+                sAppRenderFps = (sAppRenderFps > 0.1) ? (sAppRenderFps * 0.4 + instAppFps * 0.6) : instAppFps;
+                sFsrGenFpsLastCount = fsrTel.generatedFrames;
+                sAppPresentLastCount = mD3D12PresentCount;
+                sFsrFpsLastTime = nowTp;
+            }
+        }
+    }
+
+    double hudDisplayedFps = static_cast<double>(statFPS);
+    char fpsBuf[160];
     if (firedodo_sl::sRuntime.dlssGActive)
     {
-        snprintf(fpsBuf, sizeof(fpsBuf), "FPS: %.1f [Streamline v2 DLSS-G Active]", renderFPS);
+        snprintf(fpsBuf, sizeof(fpsBuf), "FPS: %.1f [Streamline v2 DLSS-G Active]", statFPS);
+    }
+    else if (fsrTel.frameGenActive && fsrTel.generatedFrames > 0u)
+    {
+        // LLStatViewer::FPS counts 2 per frame while FSR3 FG is active so the status bar
+        // displays true Displayed FPS. Measure real app render FPS from mD3D12PresentCount
+        // delta so the Debug HUD matches the status bar instead of triple-counting.
+        const double appRenderFps = (sAppRenderFps > 0.5)
+            ? sAppRenderFps
+            : (static_cast<double>(statFPS) * 0.5);
+        const double genFps = (sFsrGenFps > 0.5)
+            ? sFsrGenFps
+            : appRenderFps;
+        hudDisplayedFps = appRenderFps + genFps;
+        snprintf(fpsBuf, sizeof(fpsBuf), "FPS: %.1f Displayed (%.1f Render + %.1f Gen) [AMD FSR %s FG]",
+                 hudDisplayedFps, appRenderFps, genFps, fsrTel.frameGenVersion);
+    }
+    else if (fsrTel.frameGenActive)
+    {
+        snprintf(fpsBuf, sizeof(fpsBuf), "FPS: %.1f [AMD FSR %s FG Armed]", statFPS, fsrTel.frameGenVersion);
     }
     else
     {
-        snprintf(fpsBuf, sizeof(fpsBuf), "FPS: %.1f", renderFPS);
+        snprintf(fpsBuf, sizeof(fpsBuf), "FPS: %.1f", statFPS);
     }
+    const LLColor4 fpsColor = (hudDisplayedFps >= 55.0)
+        ? LLColor4(0.3f, 1.0f, 0.4f, 1.0f)
+        : ((hudDisplayedFps >= 30.0) ? LLColor4(1.0f, 0.85f, 0.2f, 1.0f) : LLColor4(1.0f, 0.35f, 0.35f, 1.0f));
     lines.push_back({ fpsBuf, fpsColor });
 
     char gpuBuf[256];
@@ -554,11 +639,28 @@ void FiredodoRenderBridge::renderDebugOverlay(S32 screenWidth, S32 screenHeight)
              static_cast<unsigned long long>(vram >> 20));
     lines.push_back({ gpuBuf, LLColor4(0.9f, 0.95f, 1.0f, 1.0f) });
 
+    static LLCachedControl<U32> fsr3ModeSetting(gSavedSettings, "RenderFSR3Mode", 1u);
+    static const char* const kFsr3ModeNames[] = { "Native AA", "Quality", "Balanced", "Performance", "Ultra Perf" };
+    const char* fsr3ModeName = kFsr3ModeNames[std::min<U32>(fsr3ModeSetting(), 4u)];
+    const bool fsr3Selected = (fsaaType() == 4u);
+    const bool fsr3ActiveOsd = fsr3Selected && fsrTel.upscalerActive;
+
     char srBuf[176];
     if (dlssActive)
     {
         snprintf(srBuf, sizeof(srBuf), "Super Res: NVIDIA DLSS %s [Pre-Tonemap HDR] (%llu frames)",
                  dlssModeStr.c_str(), static_cast<unsigned long long>(mDLSSEvaluationCount));
+    }
+    else if (fsr3ActiveOsd)
+    {
+        snprintf(srBuf, sizeof(srBuf), "Super Res: AMD FSR %s (%s) [Pre-Tonemap HDR]",
+                 fsrTel.upscalerVersion, fsr3ModeName);
+    }
+    else if (fsr3Selected)
+    {
+        snprintf(srBuf, sizeof(srBuf), "Super Res: %s | AMD FSR %s (%s)",
+                 firedodo_rtx::nativeUpscalerName(upscaling), fsr3ModeName,
+                 fsrTel.upscalerAvailable ? "standby" : "runtime unavailable");
     }
     else if (dlssRequested)
     {
@@ -570,7 +672,7 @@ void FiredodoRenderBridge::renderDebugOverlay(S32 screenWidth, S32 screenHeight)
     {
         snprintf(srBuf, sizeof(srBuf), "Super Res: %s", firedodo_rtx::nativeUpscalerName(upscaling));
     }
-    lines.push_back({ srBuf, dlssActive ? LLColor4(0.3f, 0.85f, 1.0f, 1.0f) : LLColor4(0.7f, 0.7f, 0.7f, 1.0f) });
+    lines.push_back({ srBuf, (dlssActive || fsr3ActiveOsd) ? LLColor4(0.3f, 0.85f, 1.0f, 1.0f) : LLColor4(0.7f, 0.7f, 0.7f, 1.0f) });
     if (fsaaType() == 1u || fsaaType() == 2u)
     {
         lines.push_back({ fsaaType() == 1u ? "Anti-aliasing: FXAA selected" : "Anti-aliasing: SMAA selected",
@@ -599,7 +701,25 @@ void FiredodoRenderBridge::renderDebugOverlay(S32 screenWidth, S32 screenHeight)
     firedodo_streamline::LiveFrameGenTelemetry slFg{};
     firedodo_streamline::queryLiveFrameGenTelemetry(slFg);
     static LLCachedControl<bool> fgRequested(gSavedSettings, "RenderDLSSFrameGen", false);
-    if (fgRequested() || (mIsNvidia && (mFrameGenSupported || slFg.runtimeReady || slFg.active)))
+    static LLCachedControl<bool> fsr3FgRequested(gSavedSettings, "RenderFSR3FrameGen", false);
+    if (fsrTel.frameGenActive)
+    {
+        snprintf(fgBuf, sizeof(fgBuf),
+            "Frame Gen: Active (AMD FSR %s | %llu app presents | %llu generated)",
+            fsrTel.frameGenVersion,
+            static_cast<unsigned long long>(mD3D12PresentCount),
+            static_cast<unsigned long long>(fsrTel.generatedFrames));
+        lines.push_back({ fgBuf, LLColor4(0.3f, 1.0f, 0.5f, 1.0f) });
+    }
+    else if (fsr3FgRequested() && fsrTel.frameGenAvailable)
+    {
+        const char* fgStateStr = sFsr3FgWrapFailedForSession
+            ? "swapchain setup failed - see log"
+            : (fsrTel.frameGenSwapWrapped ? "swapchain ready, waiting for world" : "initializing swapchain");
+        snprintf(fgBuf, sizeof(fgBuf), "Frame Gen: AMD FSR %s Requested (%s)", fsrTel.frameGenVersion, fgStateStr);
+        lines.push_back({ fgBuf, LLColor4(0.6f, 0.85f, 0.6f, 1.0f) });
+    }
+    else if (fgRequested() || (mIsNvidia && (mFrameGenSupported || slFg.runtimeReady || slFg.active)))
     {
         if (slFg.active)
         {
@@ -805,20 +925,20 @@ void FiredodoRenderBridge::renderDebugOverlay(S32 screenWidth, S32 screenHeight)
             : ((ptTier == 2u) ? LLColor4(0.45f, 0.90f, 1.0f, 1.0f) : LLColor4(1.0f, 0.85f, 0.35f, 1.0f));
         lines.push_back({ ptBuf, ptCol });
 
-        bool ommSm69 = false, ommEnabled = false, serHw = false;
+        bool ommSm69 = false, ommEnabled = false, serHw = false, serActive = false;
         std::uint32_t ommBlasCount = 0u;
         std::uint64_t ommBytes = 0u;
-        firedodoGetDxrOmmRuntimeTelemetry(&ommSm69, &ommEnabled, &ommBlasCount, &ommBytes, &serHw);
-        char ommBuf[224];
+        firedodoGetDxrOmmRuntimeTelemetry(&ommSm69, &ommEnabled, &ommBlasCount, &ommBytes, &serHw, &serActive);
+        char ommBuf[256];
         snprintf(
             ommBuf,
             sizeof(ommBuf),
-            "DXR 1.2 OMM: %s (SM %s | %u OMM BLAS | %llu KB | SER HW: %s)",
+            "DXR 1.2 OMM: %s (SM %s | %u OMM BLAS | %llu KB | SER: %s)",
             (ommSm69 && ommEnabled) ? "Active" : (ommSm69 ? "Disabled" : "Fallback SM6.6"),
             ommSm69 ? "6.9" : "6.6",
             ommBlasCount,
             static_cast<unsigned long long>(ommBytes >> 10u),
-            serHw ? "Ready" : "No");
+            serActive ? "Active (lib_6_9)" : (serHw ? "Ready (Inline CS)" : "Inline CS"));
         lines.push_back({
             ommBuf,
             (ommSm69 && ommEnabled) ? LLColor4(0.45f, 1.0f, 0.65f, 1.0f) : LLColor4(0.75f, 0.75f, 0.75f, 1.0f) });
@@ -844,9 +964,16 @@ void FiredodoRenderBridge::renderDebugOverlay(S32 screenWidth, S32 screenHeight)
     if (mDLSSRRActive)
     {
         char rrBuf[160];
-        snprintf(rrBuf, sizeof(rrBuf), "Experimental DLSS-RR: Active [RTX Tensor Cores] (%llu evals denoised)",
+        snprintf(rrBuf, sizeof(rrBuf), "DXR Denoiser: DLSS-RR [RTX Tensor Cores] (%llu evals)",
                  static_cast<unsigned long long>(mDLSSRREvaluationCount));
         lines.push_back({ rrBuf, LLColor4(0.3f, 1.0f, 0.4f, 1.0f) });
+    }
+    else if (mDXRActive)
+    {
+        lines.push_back({
+            "DXR Denoiser: Wildfire ReBLUR [Split Spec+Diff Demodulated | All GPUs]",
+            LLColor4(0.4f, 0.92f, 1.0f, 1.0f)
+        });
     }
 
     // Calculate dimensions
@@ -967,7 +1094,81 @@ bool FiredodoRenderBridge::initD3D12SwapChain(void* hwnd, U32 width, U32 height)
         ? DXGI_FORMAT_R10G10B10A2_UNORM
         : DXGI_FORMAT_R8G8B8A8_UNORM;
 
-    // Check if swapchain already exists and needs resize or HDR10 <-> SDR format switch
+    (void)firedodo_fsr3::initialize(dev);
+    const bool wantFsr3FgSwapChain =
+        gSavedSettings.controlExists("RenderFSR3FrameGen") &&
+        gSavedSettings.getBOOL("RenderFSR3FrameGen") &&
+        firedodo_fsr3::isFrameGenAvailable() &&
+        !(gSavedSettings.controlExists("RenderDLSSFrameGen") &&
+          gSavedSettings.getBOOL("RenderDLSSFrameGen") &&
+          mFrameGenSupported);
+    if (!wantFsr3FgSwapChain)
+    {
+        sFsr3FgWrapFailedForSession = false;
+    }
+    const bool wantFsr3WrapNow = wantFsr3FgSwapChain && !sFsr3FgWrapFailedForSession;
+
+    auto releaseSwapChainOnlyForRecreate = [&]() -> bool {
+        if (!firedodo_streamline::frameGenPilotCanChangeSwapChainForTest()) return false;
+        extern bool firedodoPrepareDirectNativeD3D12SwapChainRecreate() noexcept;
+        firedodoFlushRenderThread();
+        firedodo_fsr3::waitForFrameGenPresents();
+        firedodo_streamline::disableLiveFrameGen(true);
+        firedodo_streamline::discardReflexFrame();
+        if (!firedodoPrepareDirectNativeD3D12SwapChainRecreate() ||
+            !firedodo_d3d12_cutover::drainNativeD3D12Queue(
+                dev, queue,
+                reinterpret_cast<ID3D12Fence*>(mD3D12PresentFence),
+                reinterpret_cast<HANDLE>(mD3D12PresentFenceEvent), mD3D12PresentFenceValue,
+                "swapchain-rewrap-present", true) ||
+            !firedodo_d3d12_cutover::drainNativeD3D12Queue(
+                dev, queue,
+                reinterpret_cast<ID3D12Fence*>(mD3D12Fence),
+                reinterpret_cast<HANDLE>(mD3D12FenceEvent), mD3D12FenceValue,
+                "swapchain-rewrap-main", true))
+        {
+            mMainWindowNativePresenterQuarantined = true;
+            return false;
+        }
+        for (int i = 0; i < 3; ++i)
+        {
+            sD3D12PresentAllocatorFenceValues[i] = 0;
+            if (mSwapChainBuffers[i])
+            {
+                reinterpret_cast<ID3D12Resource*>(mSwapChainBuffers[i])->Release();
+                mSwapChainBuffers[i] = nullptr;
+            }
+        }
+        closeSwapChainFrameLatencyWaitableObject();
+        releaseFsrFgCmdResources();
+        firedodo_fsr3::setLastFrameDirectUiResource(nullptr);
+        const bool wasFsr3Wrapped = firedodo_fsr3::isFrameGenSwapChainWrapped();
+        firedodo_fsr3::releaseFrameGenSwapChain();
+        if (mD3D12SwapChain)
+        {
+            if (sReflexPacer.backend == ReflexBackendKind::Streamline)
+            {
+                shutdownReflex();
+            }
+            const ULONG remRefs = reinterpret_cast<IDXGISwapChain3*>(mD3D12SwapChain)->Release();
+            if (wasFsr3Wrapped && remRefs != 0u)
+            {
+                LL_WARNS("Firedodo") << "[FSR3] SwapChain recreate Release() left non-zero refcount=" << remRefs << LL_ENDL;
+            }
+            mD3D12SwapChain = nullptr;
+        }
+        mD3D12SwapChainActive = false;
+        return true;
+    };
+
+    // Check if swapchain already exists and needs resize, HDR10 <-> SDR switch, or FSR3 FG wrap toggle
+    if (mD3D12SwapChain && firedodo_fsr3::isFrameGenSwapChainWrapped() != wantFsr3WrapNow)
+    {
+        if (!releaseSwapChainOnlyForRecreate())
+        {
+            return false;
+        }
+    }
     if (mD3D12SwapChain)
     {
         IDXGISwapChain3* sc3 = reinterpret_cast<IDXGISwapChain3*>(mD3D12SwapChain);
@@ -990,6 +1191,7 @@ bool FiredodoRenderBridge::initD3D12SwapChain(void* hwnd, U32 width, U32 height)
         }
 
         firedodoFlushRenderThread();
+        firedodo_fsr3::waitForFrameGenPresents();
         firedodo_streamline::disableLiveFrameGen(true);
         firedodo_streamline::discardReflexFrame();
         if (!firedodo_d3d12_cutover::drainNativeD3D12Queue(
@@ -1005,6 +1207,10 @@ bool FiredodoRenderBridge::initD3D12SwapChain(void* hwnd, U32 width, U32 height)
             return false;
         }
 
+        if (firedodo_fsr3::isFrameGenSwapChainWrapped())
+        {
+            firedodo_fsr3::destroyFrameGenContext();
+        }
         if (mSwapChainFormat != desiredSwapFormat)
         {
             releaseFrameGenResources();
@@ -1021,7 +1227,7 @@ bool FiredodoRenderBridge::initD3D12SwapChain(void* hwnd, U32 width, U32 height)
         }
 
         const UINT kSwapResizeFlags =
-            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
+            (firedodo_fsr3::isFrameGenSwapChainWrapped() ? 0u : DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) |
             (sSwapChainAllowTearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
         int targetFormat = desiredSwapFormat;
         HRESULT hr = sc3->ResizeBuffers(
@@ -1079,7 +1285,7 @@ bool FiredodoRenderBridge::initD3D12SwapChain(void* hwnd, U32 width, U32 height)
         else
         {
             LL_WARNS("Firedodo") << "D3D12 SwapChain ResizeBuffers failed: 0x" << std::hex << hr << std::dec << LL_ENDL;
-            if (!releaseD3D12SwapChain()) return false;
+            if (!releaseSwapChainOnlyForRecreate()) return false;
         }
     }
 
@@ -1124,9 +1330,7 @@ bool FiredodoRenderBridge::initD3D12SwapChain(void* hwnd, U32 width, U32 height)
         }
     }
     sSwapChainAllowTearingSupported = allowTearingSupported;
-    const UINT kSwapCreateFlags =
-        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
-        (allowTearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
+    const UINT kTearingFlag = allowTearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
     DXGI_SWAP_CHAIN_DESC1 scd = {};
     scd.Width = width;
     scd.Height = height;
@@ -1139,30 +1343,53 @@ bool FiredodoRenderBridge::initD3D12SwapChain(void* hwnd, U32 width, U32 height)
     scd.Scaling = DXGI_SCALING_STRETCH;
     scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-    scd.Flags = kSwapCreateFlags;
 
-    IDXGISwapChain1* sc1 = nullptr;
-    hr = factory4->CreateSwapChainForHwnd(queue, winHwnd, &scd, nullptr, nullptr, &sc1);
-    if (FAILED(hr) || !sc1)
+    IDXGISwapChain3* sc3 = nullptr;
+    UINT activeSwapFlags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | kTearingFlag;
+
+    if (wantFsr3WrapNow)
     {
-        LL_WARNS("Firedodo") << "CreateSwapChainForHwnd failed: 0x" << std::hex << hr << std::dec << LL_ENDL;
-        factory4->Release();
-        releasePresentResources();
-        return false;
+        scd.Flags = kTearingFlag;
+        IDXGISwapChain4* sc4 = nullptr;
+        if (firedodo_fsr3::createSwapChainForHwndFrameGen(
+                dev, factory4, queue, winHwnd, &scd, &sc4) && sc4)
+        {
+            sc3 = sc4;
+            activeSwapFlags = kTearingFlag;
+        }
+        else
+        {
+            sFsr3FgWrapFailedForSession = true;
+            LL_WARNS("Firedodo") << "[FSR3] Falling back to standard DX12 swapchain after FSR3 FG swapchain creation failure." << LL_ENDL;
+        }
+    }
+
+    if (!sc3)
+    {
+        scd.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | kTearingFlag;
+        activeSwapFlags = scd.Flags;
+        IDXGISwapChain1* sc1 = nullptr;
+        hr = factory4->CreateSwapChainForHwnd(queue, winHwnd, &scd, nullptr, nullptr, &sc1);
+        if (FAILED(hr) || !sc1)
+        {
+            LL_WARNS("Firedodo") << "CreateSwapChainForHwnd failed: 0x" << std::hex << hr << std::dec << LL_ENDL;
+            factory4->Release();
+            releasePresentResources();
+            return false;
+        }
+        hr = sc1->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&sc3));
+        sc1->Release();
+        if (FAILED(hr) || !sc3)
+        {
+            LL_WARNS("Firedodo") << "Failed to QI IDXGISwapChain3." << LL_ENDL;
+            factory4->Release();
+            releasePresentResources();
+            return false;
+        }
     }
 
     factory4->MakeWindowAssociation(winHwnd, DXGI_MWA_NO_ALT_ENTER);
     factory4->Release();
-
-    IDXGISwapChain3* sc3 = nullptr;
-    hr = sc1->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&sc3));
-    sc1->Release();
-    if (FAILED(hr) || !sc3)
-    {
-        LL_WARNS("Firedodo") << "Failed to QI IDXGISwapChain3." << LL_ENDL;
-        releasePresentResources();
-        return false;
-    }
 
     mHDRActive = configureSwapChainHdr10ColorSpaceAndMetadata(
         sc3, createHdr10, hdrEnvMode, freshProbe, mDisplayMaxLuminance, mDisplayMinLuminance);
@@ -1170,7 +1397,7 @@ bool FiredodoRenderBridge::initD3D12SwapChain(void* hwnd, U32 width, U32 height)
     {
         mSwapChainFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
         (void)sc3->ResizeBuffers(
-            3, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, kSwapCreateFlags);
+            3, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, activeSwapFlags);
         (void)configureSwapChainHdr10ColorSpaceAndMetadata(
             sc3, false, hdrEnvMode, freshProbe, mDisplayMaxLuminance, mDisplayMinLuminance);
     }
@@ -1190,8 +1417,11 @@ bool FiredodoRenderBridge::initD3D12SwapChain(void* hwnd, U32 width, U32 height)
     }
 
     closeSwapChainFrameLatencyWaitableObject();
-    (void)sc3->SetMaximumFrameLatency((mReflexMode > 0) ? 1u : 2u);
-    sSwapChainFrameLatencyWaitableObject = sc3->GetFrameLatencyWaitableObject();
+    if (!firedodo_fsr3::isFrameGenSwapChainWrapped())
+    {
+        (void)sc3->SetMaximumFrameLatency((mReflexMode > 0) ? 1u : 2u);
+        sSwapChainFrameLatencyWaitableObject = sc3->GetFrameLatencyWaitableObject();
+    }
     sSwapChainLatencyTicketAcquired = false;
     sWaitedSwapChainTicketFrame = ~U64{0u};
 
@@ -1199,7 +1429,12 @@ bool FiredodoRenderBridge::initD3D12SwapChain(void* hwnd, U32 width, U32 height)
     {
         sD3D12PresentAllocatorFenceValues[i] = 0;
         ID3D12Resource* buf = nullptr;
-        sc3->GetBuffer(i, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&buf));
+        const HRESULT bufHr = sc3->GetBuffer(i, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&buf));
+        if (FAILED(bufHr) || !buf)
+        {
+            LL_WARNS("Firedodo") << "SwapChain GetBuffer(" << i << ") failed: 0x"
+                                 << std::hex << bufHr << std::dec << LL_ENDL;
+        }
         mSwapChainBuffers[i] = buf;
     }
 
@@ -1248,6 +1483,8 @@ bool FiredodoRenderBridge::releaseD3D12SwapChain()
     sAsyncDxrCompute.drainAndRelease(true);
     flushBridgeDeferredReleasesAssumedDrained();
     flushDeferredNgxFeatureReleasesAssumedDrained();
+    firedodo_fsr3::waitForFrameGenPresents();
+    firedodo_fsr3::destroyUpscaleContext();
     disableStreamlineFrameGenMode();
     sSlDlssGSessionFailed = false;
     sLiveFrameGenInitDone = false;
@@ -1276,13 +1513,21 @@ bool FiredodoRenderBridge::releaseD3D12SwapChain()
     }
 
     closeSwapChainFrameLatencyWaitableObject();
+    releaseFsrFgCmdResources();
+    firedodo_fsr3::setLastFrameDirectUiResource(nullptr);
+    const bool wasFsr3Wrapped = firedodo_fsr3::isFrameGenSwapChainWrapped();
+    firedodo_fsr3::releaseFrameGenSwapChain();
     if (mD3D12SwapChain)
     {
         if (sReflexPacer.backend == ReflexBackendKind::Streamline)
         {
             shutdownReflex();
         }
-        reinterpret_cast<IDXGISwapChain3*>(mD3D12SwapChain)->Release();
+        const ULONG remRefs = reinterpret_cast<IDXGISwapChain3*>(mD3D12SwapChain)->Release();
+        if (wasFsr3Wrapped && remRefs != 0u)
+        {
+            LL_WARNS("Firedodo") << "[FSR3] FrameGen swapchain Release() left non-zero refcount=" << remRefs << LL_ENDL;
+        }
         mD3D12SwapChain = nullptr;
     }
 
@@ -1870,8 +2115,146 @@ bool FiredodoRenderBridge::presentD3D12()
                 firedodo_streamline::disableLiveFrameGen(false);
             }
         }
+        bool fsr3LiveFgPrepared = false;
+        UINT fsr3SubmittedSlot = 3u;
+        if (firedodo_fsr3::isFrameGenSwapChainWrapped())
+        {
+            ID3D12Resource* const directUiRes = firedodo_fsr3::lastFrameDirectUiResource();
+            IDXGISwapChain4* sc4 = nullptr;
+            if (SUCCEEDED(sc3->QueryInterface(__uuidof(IDXGISwapChain4), reinterpret_cast<void**>(&sc4))) && sc4)
+            {
+                const bool wantFsr3LiveFg =
+                    worldStartedWorker &&
+                    isFullCutoverActiveWorker &&
+                    pkt.settings.renderFsr3FrameGen &&
+                    !liveFgPrepared &&
+                    !activePilot &&
+                    !pkt.camera.snapshot &&
+                    !pkt.camera.cubeSnapshot;
+                if (wantFsr3LiveFg)
+                {
+                    FiredodoFrameGenInputsV2 fgInputs{};
+                    const bool gotFgInputs = firedodoQueryDirectNativeFrameGenInputsV2(&fgInputs);
+                    if (gotFgInputs &&
+                        (directUiRes || fgInputs.hudlessColorResource) && fgInputs.depthResource && fgInputs.motionVectorsResource)
+                    {
+                        auto* d3dDev = reinterpret_cast<ID3D12Device*>(mD3D12Device);
+                        const UINT fgSlot = static_cast<UINT>(mD3D12PresentCount % 3u);
+                        if (sFsrFgDev != d3dDev)
+                        {
+                            releaseFsrFgCmdResources();
+                            sFsrFgDev = d3dDev;
+                        }
+                        if (sFsrFgSlotFence[fgSlot] != 0u && mD3D12PresentFence)
+                        {
+                            auto* pf = reinterpret_cast<ID3D12Fence*>(mD3D12PresentFence);
+                            if (pf->GetCompletedValue() < sFsrFgSlotFence[fgSlot])
+                            {
+                                if (mD3D12PresentFenceEvent &&
+                                    SUCCEEDED(pf->SetEventOnCompletion(sFsrFgSlotFence[fgSlot], mD3D12PresentFenceEvent)))
+                                {
+                                    WaitForSingleObject(mD3D12PresentFenceEvent, 2000u);
+                                }
+                            }
+                        }
+                        if (d3dDev && !sFsrFgAllocs[fgSlot])
+                        {
+                            (void)d3dDev->CreateCommandAllocator(
+                                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                __uuidof(ID3D12CommandAllocator),
+                                reinterpret_cast<void**>(&sFsrFgAllocs[fgSlot]));
+                        }
+                        if (d3dDev && sFsrFgAllocs[fgSlot] && !sFsrFgCmdList)
+                        {
+                            if (SUCCEEDED(d3dDev->CreateCommandList(
+                                    0u, D3D12_COMMAND_LIST_TYPE_DIRECT, sFsrFgAllocs[fgSlot], nullptr,
+                                    __uuidof(ID3D12GraphicsCommandList),
+                                    reinterpret_cast<void**>(&sFsrFgCmdList))) && sFsrFgCmdList)
+                            {
+                                (void)sFsrFgCmdList->Close();
+                            }
+                        }
+                        if (sFsrFgAllocs[fgSlot] && sFsrFgCmdList &&
+                            SUCCEEDED(sFsrFgAllocs[fgSlot]->Reset()) &&
+                            SUCCEEDED(sFsrFgCmdList->Reset(sFsrFgAllocs[fgSlot], nullptr)))
+                        {
+                            static auto sLastFsrFgTime = std::chrono::steady_clock::now();
+                            const auto nowFg = std::chrono::steady_clock::now();
+                            const float fgDeltaMs = std::clamp(
+                                static_cast<float>(std::chrono::duration<double, std::milli>(nowFg - sLastFsrFgTime).count()),
+                                1.0f, 100.0f);
+                            sLastFsrFgTime = nowFg;
+
+                            firedodo_fsr3::FrameGenFrameParams fgP{};
+                            fgP.device = d3dDev;
+                            fgP.cmdList = sFsrFgCmdList;
+                            fgP.swapChain = sc4;
+                            fgP.hudLessColor = fgInputs.hudlessColorResource;
+                            fgP.hudLessColorState = static_cast<D3D12_RESOURCE_STATES>(fgInputs.hudlessColorState);
+                            fgP.uiResource = directUiRes ? directUiRes : fgInputs.uiColorAndAlphaResource;
+                            fgP.uiResourceState = static_cast<D3D12_RESOURCE_STATES>(fgInputs.uiColorAndAlphaState);
+                            fgP.depthInput = fgInputs.depthResource;
+                            fgP.depthInputState = static_cast<D3D12_RESOURCE_STATES>(fgInputs.depthState);
+                            fgP.motionVectorsInput = fgInputs.motionVectorsResource;
+                            fgP.motionVectorsInputState = static_cast<D3D12_RESOURCE_STATES>(fgInputs.motionVectorsState);
+                            fgP.backBufferFormat = static_cast<DXGI_FORMAT>(mSwapChainFormat);
+                            fgP.renderWidth = fgInputs.renderWidth;
+                            fgP.renderHeight = fgInputs.renderHeight;
+                            fgP.displayWidth = fgInputs.width;
+                            fgP.displayHeight = fgInputs.height;
+                            fgP.jitterOffsetPxX = fgInputs.jitterOffsetPxX;
+                            fgP.jitterOffsetPxY = fgInputs.jitterOffsetPxY;
+                            fgP.mvScaleX = fgInputs.motionVecScaleToUvX * static_cast<float>(std::max<uint32_t>(1u, fgInputs.renderWidth));
+                            fgP.mvScaleY = fgInputs.motionVecScaleToUvY * static_cast<float>(std::max<uint32_t>(1u, fgInputs.renderHeight));
+                            fgP.frameTimeDeltaMs = fgDeltaMs;
+                            fgP.cameraNear = std::max(fgInputs.nearZ, 0.08f);
+                            fgP.cameraFar = std::max(fgInputs.farZ, fgP.cameraNear + 1.0f);
+                            fgP.cameraFovYRadians = fgInputs.fovYRadians;
+                            std::memcpy(fgP.cameraPosition, fgInputs.cameraPosWorld, sizeof(fgP.cameraPosition));
+                            std::memcpy(fgP.cameraUp, fgInputs.cameraUp, sizeof(fgP.cameraUp));
+                            std::memcpy(fgP.cameraRight, fgInputs.cameraRight, sizeof(fgP.cameraRight));
+                            std::memcpy(fgP.cameraForward, fgInputs.cameraFwd, sizeof(fgP.cameraForward));
+                            fgP.minLuminanceNits = mDisplayMinLuminance;
+                            fgP.maxLuminanceNits = std::max(mDisplayMaxLuminance, 100.0f);
+                            fgP.hdr10PQ = mHDRActive;
+                            fgP.reverseZ = (fgInputs.reverseZ != 0u);
+                            fgP.resetHistory = (fgInputs.cameraCutReset != 0u);
+                            fgP.useDirectUiResource = (directUiRes != nullptr);
+
+                            fsr3LiveFgPrepared = firedodo_fsr3::prepareFrameGenPresent(fgP);
+                            if (SUCCEEDED(sFsrFgCmdList->Close()) && fsr3LiveFgPrepared)
+                            {
+                                ID3D12CommandList* fgLists[1] = { sFsrFgCmdList };
+                                queue->ExecuteCommandLists(1u, fgLists);
+                                fsr3SubmittedSlot = fgSlot;
+                            }
+                            else if (!fsr3LiveFgPrepared)
+                            {
+                                LL_WARNS_ONCE("Firedodo") << "[FSR3] prepareFrameGenPresent returned false (display="
+                                                          << fgP.displayWidth << "x" << fgP.displayHeight
+                                                          << ", render=" << fgP.renderWidth << "x" << fgP.renderHeight << ")." << LL_ENDL;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        LL_WARNS_ONCE("Firedodo") << "[FSR3] FrameGen inputs unavailable this frame (gotInputs="
+                                                  << (gotFgInputs ? 1 : 0)
+                                                  << ", hudless=" << (fgInputs.hudlessColorResource ? 1 : 0)
+                                                  << ", depth=" << (fgInputs.depthResource ? 1 : 0)
+                                                  << ", mv=" << (fgInputs.motionVectorsResource ? 1 : 0) << ")." << LL_ENDL;
+                    }
+                }
+                if (!fsr3LiveFgPrepared)
+                {
+                    firedodo_fsr3::disableFrameGenForFrame(sc4, directUiRes);
+                }
+                sc4->Release();
+            }
+        }
         const auto beforePacing = std::chrono::steady_clock::now();
-        if (!firedodo_streamline::isLiveFrameGenActive() && !liveFgPrepared)
+        if (!firedodo_streamline::isLiveFrameGenActive() && !liveFgPrepared &&
+            !firedodo_fsr3::isFrameGenActive() && !fsr3LiveFgPrepared)
         {
             waitForSwapChainFrameLatencyTicket(
                 mD3D12SwapChainActive, mD3D12SwapChain, targetW, targetH,
@@ -1918,6 +2301,12 @@ bool FiredodoRenderBridge::presentD3D12()
             firedodo_streamline::queryLiveFrameGenTelemetry(slFg);
             mGeneratedFramesCount = slFg.generatedFrames;
         }
+        else if (fsr3LiveFgPrepared)
+        {
+            firedodo_fsr3::LiveTelemetry fsrTel{};
+            firedodo_fsr3::queryTelemetry(fsrTel);
+            mGeneratedFramesCount = fsrTel.generatedFrames;
+        }
 
         if (FAILED(hr))
         {
@@ -1937,6 +2326,10 @@ bool FiredodoRenderBridge::presentD3D12()
             if (backIdx < 3)
             {
                 sD3D12PresentAllocatorFenceValues[backIdx] = mD3D12PresentFenceValue;
+            }
+            if (fsr3SubmittedSlot < 3u)
+            {
+                sFsrFgSlotFence[fsr3SubmittedSlot] = mD3D12PresentFenceValue;
             }
             sReflexPacer.recordPresentFenceSignal(
                 mD3D12PresentFenceValue,
@@ -2102,10 +2495,33 @@ bool FiredodoRenderBridge::presentD3D12()
                 hdrToggleCheck = (wantFmtNow != mSwapChainFormat);
             }
 
+            const bool wantFsr3FgNow =
+                gSavedSettings.controlExists("RenderFSR3FrameGen") &&
+                gSavedSettings.getBOOL("RenderFSR3FrameGen") &&
+                firedodo_fsr3::isFrameGenAvailable() &&
+                !(gSavedSettings.controlExists("RenderDLSSFrameGen") &&
+                  gSavedSettings.getBOOL("RenderDLSSFrameGen") &&
+                  mFrameGenSupported);
+            if (!wantFsr3FgNow)
+            {
+                sFsr3FgWrapFailedForSession = false;
+            }
+            const bool fsr3FgToggleCheck =
+                mD3D12SwapChainActive &&
+                (firedodo_fsr3::isFrameGenSwapChainWrapped() != wantFsr3FgNow) &&
+                !(wantFsr3FgNow && sFsr3FgWrapFailedForSession);
+            if (fsr3FgToggleCheck)
+            {
+                LL_INFOS("Firedodo") << "[FSR3] Live Frame Generation swapchain toggle -> "
+                                     << (wantFsr3FgNow ? "ON" : "OFF")
+                                     << ", reconfiguring DX12 swapchain." << LL_ENDL;
+            }
+
             if (!mD3D12SwapChainActive || !mD3D12SwapChain ||
                 mSwapChainWidth != static_cast<U32>(winW) ||
                 mSwapChainHeight != static_cast<U32>(winH) ||
-                hdrToggleCheck)
+                hdrToggleCheck ||
+                fsr3FgToggleCheck)
             {
                 if (!initD3D12SwapChain(hwnd, static_cast<U32>(winW), static_cast<U32>(winH)))
                 {

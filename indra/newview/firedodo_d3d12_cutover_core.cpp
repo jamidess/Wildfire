@@ -8,6 +8,8 @@
 #include "firedodo_d3d12_core_present_recorder_internal.h"
 #include "firedodo_d3d12_cutover_internal.h"
 #include "firedodo_streamline_runtime.h"
+#include "firedodo_fsr3_runtime.h"
+#include "firedodo_d3d12_rtx_shared_internal.h"
 #include "firedodo_d3d12_pso_library_internal.h"
 #include "firedodo_d3d12_bcn_disk_cache_internal.h"
 #include "firedodo_d3d12_ui_engine_internal.h"
@@ -672,6 +674,9 @@ bool isPinnedWorldTexKey(U64 texKey) noexcept
     static_assert((kWorldTexKeyEvictBuckets & (kWorldTexKeyEvictBuckets - 1u)) == 0u);
     std::atomic<U64> sAsyncWorldTexGlobalEpoch{1u};
     std::atomic<U64> sAsyncWorldTexTeleportCutoffFrame{0u};
+    std::atomic<U64> sTeleportWorldTexDrainCompletedCutoff{0u};
+    std::atomic<U64> sTeleportWorldTexDrainCompletedFrame{0u};
+    std::atomic<U64> sTeleportWorldTexDrainCompletedBytes{0u};
     std::atomic<bool> sWorldTexHasAllocatableSlotAtomic{true};
     std::array<std::atomic<U64>, kDirectNativeWorldTexSlotCount> sWorldTexSlotGenerationAtomic{};
     std::array<std::atomic<U64>, kWorldTexKeyEvictBuckets> sWorldTexKeyEvictEpoch{};
@@ -684,6 +689,138 @@ bool isPinnedWorldTexKey(U64 texKey) noexcept
     std::array<U32, 3> sWorldTexUploadIdleFrames{};
     std::array<U32, 3> sWorldDynVbIdleFrames{};
     std::array<U32, 3> sWorldDynIbIdleFrames{};
+
+    // Lightweight GDDR6X residency recovery for frame-critical render targets, depth/shadow maps,
+    // G-buffers, transient alias heap, and AMD FSR 3.1 upscale buffers after WDDM VRAM pressure
+    // (e.g. toggling DXR ON -> OFF in a busy club or teleporting back to a quiet region).
+    // Windows WDDM VidMm does NOT automatically migrate demoted D3D12 allocations out of Non-Local
+    // PCIe System RAM back into Dedicated GDDR6X merely because DXR freed 2 GB; draining the GPU
+    // queue, retiring deferred/DXR frees, reaping empty slabs, and cycling Evict + MakeResident
+    // under D3D12_RESIDENCY_PRIORITY_MAXIMUM pulls every core render target straight back into GDDR6X.
+    static bool recoverDirectNativeRenderTargetResidencyLocked(
+        FiredodoD3D12NativeCutoverState& st,
+        const char* reason,
+        bool releaseDxrAuxTargets) noexcept
+    {
+        if (!st.directPresentDevice || !st.directPresentQueue ||
+            sDirectNativeCmdListOpen ||
+            isNativeD3D12DeviceRemoved(st.directPresentDevice, st.directPresentFence))
+        {
+            return false;
+        }
+        if (!drainDirectNativeQueueLocked(st, reason, false))
+        {
+            return false;
+        }
+        retireDirectNativeDeferredResourcesLocked(st, st.directPresentFenceValue);
+        if (releaseDxrAuxTargets)
+        {
+            releaseDirectNativeNextGenTargetsLocked(
+                st,
+                true,
+                DirectNativeNextGenState::kNgGroupRrGuide |
+                    DirectNativeNextGenState::kNgGroupDxrDenoise);
+        }
+        const U64 reapedSlabBytes = textureSlabAllocator().reapEmptySlabs(0u);
+
+        // AMD FSR 3.1 allocates ~458 MB of opaque internal textures inside amd_fidelityfx_upscaler_dx12.dll;
+        // destroying the upscale context while the queue is idle lets evaluateUpscale() recreate it
+        // seamlessly inside Dedicated GDDR6X on this exact frame.
+        bool fsr3Reset = false;
+        if (firedodo_fsr3::hasUpscaleContext())
+        {
+            firedodo_fsr3::destroyUpscaleContext();
+            fsr3Reset = true;
+        }
+
+        ID3D12Device* const dev = st.directPresentDevice;
+        auto& ng = nextGenState();
+        std::vector<ID3D12Pageable*> pageables;
+        pageables.reserve(24u);
+        auto addUnique = [&](ID3D12Pageable* obj) noexcept {
+            if (!obj) return;
+            for (ID3D12Pageable* existing : pageables)
+            {
+                if (existing == obj) return;
+            }
+            pageables.push_back(obj);
+        };
+
+        // Committed core render targets, depth/shadow arrays, G-buffers, and static shadow caches.
+        // NEVER include swapchain backbuffers, shader-visible descriptor heaps, or placed resources.
+        addUnique(st.directPresentTargetD3D12);
+        addUnique(st.directPresentUiLayerD3D12);
+        addUnique(st.directPresentCompositeD3D12);
+        addUnique(st.directPresentWorldHdrD3D12);
+        addUnique(st.directPresentWorldHdrUpscaledD3D12);
+        addUnique(st.directPresentDepthD3D12);
+        addUnique(st.directPresentUiDepthD3D12);
+        addUnique(st.directPresentShadowDepthD3D12);
+        addUnique(sStaticShadowCache.directPresentStaticShadowCacheD3D12);
+        addUnique(sStaticProjectorShadowCache.cacheDepthD3D12);
+        addUnique(ng.directPresentVelocityD3D12);
+        addUnique(ng.directPresentThinGBufferD3D12);
+        addUnique(ng.directPresentPrimaryAlbedoD3D12);
+        addUnique(ng.directPresentHiZPyramidD3D12);
+        addUnique(ng.directPresentPreAlphaHdrD3D12);
+        addUnique(ng.projectorShadowDepthD3D12);
+
+        std::vector<ID3D12Pageable*> transientPageables;
+        ng.directTransientPool.collectResidentPageables(transientPageables);
+        for (ID3D12Pageable* tp : transientPageables)
+        {
+            addUnique(tp);
+        }
+
+        std::vector<ID3D12Pageable*> evicted;
+        evicted.reserve(pageables.size());
+        for (ID3D12Pageable* obj : pageables)
+        {
+            setD3D12PageableResidencyPriorityMaximum(dev, obj);
+            ID3D12Pageable* one[1] = {obj};
+            if (SUCCEEDED(dev->Evict(1u, one)))
+            {
+                evicted.push_back(obj);
+            }
+        }
+
+        std::size_t recoveredCount = 0u;
+        if (!evicted.empty())
+        {
+            if (SUCCEEDED(dev->MakeResident(static_cast<UINT>(evicted.size()), evicted.data())))
+            {
+                recoveredCount = evicted.size();
+            }
+            else
+            {
+                for (ID3D12Pageable* obj : evicted)
+                {
+                    ID3D12Pageable* one[1] = {obj};
+                    if (SUCCEEDED(dev->MakeResident(1u, one)))
+                    {
+                        ++recoveredCount;
+                    }
+                    else
+                    {
+                        LL_WARNS("Firedodo")
+                            << "[VRAM] MakeResident fallback failed during " << reason << LL_ENDL;
+                    }
+                }
+            }
+        }
+
+        sStaticShadowCache.invalidate();
+        sStaticProjectorShadowCache.invalidate();
+
+        LL_INFOS("Firedodo")
+            << "[VRAM] Recovered GDDR6X residency (" << reason << "): targets="
+            << recoveredCount << "/" << pageables.size()
+            << " fsr3Reset=" << (fsr3Reset ? 1 : 0)
+            << " dxrAuxReleased=" << (releaseDxrAuxTargets ? 1 : 0)
+            << " reapedSlabsMiB=" << (reapedSlabBytes / (1024ull * 1024ull))
+            << LL_ENDL;
+        return true;
+    }
 
 
 
@@ -2559,6 +2696,7 @@ namespace firedodo_d3d12_cutover
         float dlssSharpness = 0.0f;
         bool dlssResetHistory = false;
         dlssPreparedThisFrame = false;
+        fsr3PreparedThisFrame = false;
         if (swapChainBackBuffer != nullptr &&
             !frameSnapshotFlag &&
             !frameCubeSnapshotFlag &&
@@ -2589,6 +2727,21 @@ namespace firedodo_d3d12_cutover
                 dlssResetHistory = prepReset;
                 dlssPreparedThisFrame = true;
             }
+            else if (pktSettings.renderFsaaType == 4u &&
+                     firedodo_fsr3::isUpscalerAvailable())
+            {
+                const auto fsrMode = static_cast<firedodo_fsr3::UpscaleQualityMode>(
+                    std::min<std::uint32_t>(pktSettings.renderFsr3Mode, 4u));
+                std::uint32_t fsrW = width;
+                std::uint32_t fsrH = height;
+                if (firedodo_fsr3::queryOptimalRenderSize(width, height, fsrMode, &fsrW, &fsrH) &&
+                    fsrW >= 64u && fsrH >= 64u && fsrW <= width && fsrH <= height)
+                {
+                    renderW = fsrW;
+                    renderH = fsrH;
+                    fsr3PreparedThisFrame = true;
+                }
+            }
         }
         const bool nativeTaaRequestedRaw =
             hdrWorldColor &&
@@ -2598,6 +2751,7 @@ namespace firedodo_d3d12_cutover
             !frameCubeSnapshotFlag &&
             swapChainBackBuffer != nullptr &&
             !dlssPreparedThisFrame &&
+            !fsr3PreparedThisFrame &&
             pktSettings.renderNativeTaa;
         if (nativeTaaRequestedRaw)
         {
@@ -2641,7 +2795,8 @@ namespace firedodo_d3d12_cutover
         // is enabled, because Frame Generation tags world depth with eValidUntilPresent and the UI
         // pass clears UI depth before present.
         const bool wantSharedNativeUiDepth =
-            !scaledWorldRender && (renderW == width) && (renderH == height) && !pktSettings.renderDlssFrameGen;
+            !scaledWorldRender && (renderW == width) && (renderH == height) &&
+            !pktSettings.renderDlssFrameGen && !pktSettings.renderFsr3FrameGen;
         const bool uiDepthIsCurrentlyShared =
             (st.directPresentUiDepthD3D12 != nullptr) &&
             (st.directPresentUiDepthD3D12 == st.directPresentDepthD3D12);
@@ -2652,11 +2807,11 @@ namespace firedodo_d3d12_cutover
             st.directPresentCompositeD3D12->GetDesc().Format != fmt ||
             (hdrWorldColor && !st.directPresentWorldHdrD3D12) ||
             (!hdrWorldColor && st.directPresentWorldHdrD3D12) ||
-            (hdrWorldColor && (dlssPreparedThisFrame || nativeTaaActiveThisFrame) &&
+            (hdrWorldColor && (dlssPreparedThisFrame || fsr3PreparedThisFrame || nativeTaaActiveThisFrame) &&
              (!st.directPresentWorldHdrUpscaledD3D12 ||
               st.directPresentWorldHdrUpscaledWidth != width ||
               st.directPresentWorldHdrUpscaledHeight != height)) ||
-            (hdrWorldColor && !dlssPreparedThisFrame && !scaledWorldRender && !nativeTaaActiveThisFrame &&
+            (hdrWorldColor && !dlssPreparedThisFrame && !fsr3PreparedThisFrame && !scaledWorldRender && !nativeTaaActiveThisFrame &&
              !frameSnapshotFlag && !frameCubeSnapshotFlag && !zeroGlStartupOrDisconnected &&
              st.directPresentWorldStarted && st.directPresentWorldHdrUpscaledD3D12) ||
             (!hdrWorldColor && st.directPresentWorldHdrUpscaledD3D12) ||
@@ -2725,7 +2880,17 @@ namespace firedodo_d3d12_cutover
                 st.directPresentWorldHdrD3D12 = nullptr;
             }
             if (st.directPresentTargetD3D12) { st.directPresentTargetD3D12->Release(); st.directPresentTargetD3D12 = nullptr; }
-            if (st.directPresentUiLayerD3D12) { st.directPresentUiLayerD3D12->Release(); st.directPresentUiLayerD3D12 = nullptr; }
+            if (st.directPresentUiLayerD3D12)
+            {
+                if (firedodo_fsr3::isFrameGenSwapChainWrapped())
+                {
+                    firedodo_fsr3::waitForFrameGenPresents();
+                    firedodo_fsr3::disableFrameGenForFrame(nullptr, nullptr);
+                }
+                firedodo_fsr3::setLastFrameDirectUiResource(nullptr);
+                st.directPresentUiLayerD3D12->Release();
+                st.directPresentUiLayerD3D12 = nullptr;
+            }
             if (st.directPresentCompositeD3D12) { st.directPresentCompositeD3D12->Release(); st.directPresentCompositeD3D12 = nullptr; }
 
             D3D12_HEAP_PROPERTIES heapProps = {};
@@ -2835,7 +3000,7 @@ namespace firedodo_d3d12_cutover
                 (void)worldHdrTex->SetName(L"Firedodo_WorldHdrRT");
                 st.directPresentWorldHdrD3D12 = worldHdrTex;
 
-                if (dlssPreparedThisFrame || scaledWorldRender || nativeTaaActiveThisFrame)
+                if (dlssPreparedThisFrame || fsr3PreparedThisFrame || scaledWorldRender || nativeTaaActiveThisFrame)
                 {
                     // R116 (Punkt 7): Upscaled HDR carries RGB only (glow mask reads native worldHdrTex.a);
                     // R11G11B10_FLOAT halves 4K upscaled HDR VRAM (-29.6 MiB) and is natively supported by
@@ -2926,7 +3091,7 @@ namespace firedodo_d3d12_cutover
             // EXCEPT when DLSS Frame Generation is enabled (FG needs unmodified world depth until Present).
             if (!scaledWorldRender && renderW == width && renderH == height)
             {
-                if (!pktSettings.renderDlssFrameGen)
+                if (!pktSettings.renderDlssFrameGen && !pktSettings.renderFsr3FrameGen)
                 {
                     st.directPresentUiDepthD3D12 = st.directPresentDepthD3D12;
                     st.directPresentUiDepthD3D12->AddRef();
@@ -3006,16 +3171,17 @@ namespace firedodo_d3d12_cutover
                 updateDirectNativeShadowSrvLocked(st);
             }
 
-            // Pin latency-critical RTs, DSVs, active CSM shadow array, and shader-visible SRV heap in
-            // local GDDR6X so WDDM never demotes shadow/depth targets to Non-Local PCIe RAM in clubs.
-            setD3D12PageableResidencyPriorityHigh(st.directPresentDevice, st.directPresentTargetD3D12);
-            setD3D12PageableResidencyPriorityHigh(st.directPresentDevice, st.directPresentUiLayerD3D12);
-            setD3D12PageableResidencyPriorityHigh(st.directPresentDevice, st.directPresentCompositeD3D12);
-            setD3D12PageableResidencyPriorityHigh(st.directPresentDevice, st.directPresentWorldHdrD3D12);
-            setD3D12PageableResidencyPriorityHigh(st.directPresentDevice, st.directPresentWorldHdrUpscaledD3D12);
-            setD3D12PageableResidencyPriorityHigh(st.directPresentDevice, st.directPresentDepthD3D12);
-            setD3D12PageableResidencyPriorityHigh(st.directPresentDevice, st.directPresentUiDepthD3D12);
-            setD3D12PageableResidencyPriorityHigh(st.directPresentDevice, st.directPresentShadowDepthD3D12);
+            // Pin latency-critical RTs, DSVs, and active CSM shadow array at MAXIMUM residency priority
+            // (strictly above HIGH mesh arenas and NORMAL world texture slabs) so WDDM never demotes
+            // frame render targets or shadow/depth buffers to Non-Local PCIe RAM during DXR/club spikes.
+            setD3D12PageableResidencyPriorityMaximum(st.directPresentDevice, st.directPresentTargetD3D12);
+            setD3D12PageableResidencyPriorityMaximum(st.directPresentDevice, st.directPresentUiLayerD3D12);
+            setD3D12PageableResidencyPriorityMaximum(st.directPresentDevice, st.directPresentCompositeD3D12);
+            setD3D12PageableResidencyPriorityMaximum(st.directPresentDevice, st.directPresentWorldHdrD3D12);
+            setD3D12PageableResidencyPriorityMaximum(st.directPresentDevice, st.directPresentWorldHdrUpscaledD3D12);
+            setD3D12PageableResidencyPriorityMaximum(st.directPresentDevice, st.directPresentDepthD3D12);
+            setD3D12PageableResidencyPriorityMaximum(st.directPresentDevice, st.directPresentUiDepthD3D12);
+            setD3D12PageableResidencyPriorityMaximum(st.directPresentDevice, st.directPresentShadowDepthD3D12);
             setD3D12PageableResidencyPriorityHigh(st.directPresentDevice, st.directPresentSrvHeap);
 
             D3D12_DESCRIPTOR_HEAP_DESC dsvHeapDesc = {};
@@ -3294,14 +3460,160 @@ namespace firedodo_d3d12_cutover
         }
         harvestCompletedGpuMipFeedbackLocked(st);
 
-        // Wave 1A Etapp 2.1 + Wave C Etapp 5.1A + R78 (B17): Compute active DLSS/DLAA (-0.35f) or
+        // Reclaim idle DLSS SR/RR or AMD FSR 3.1 upscale VRAM after 4 consecutive normal world frames
+        // (all 3 in-flight GPU frame slots have completed their fences above) so switching between
+        // NVIDIA DLSS and AMD FSR never leaves 1+ GB of dead upscaler VRAM resident.
+        if (!zeroGlStartupOrDisconnected && st.directPresentWorldStarted &&
+            !frameSnapshotFlag && !frameCubeSnapshotFlag && swapChainBackBuffer != nullptr)
+        {
+            static U32 sIdleDlssSrFrames = 0u;
+            static U32 sIdleDlssRrFrames = 0u;
+            static U32 sIdleFsr3UpscaleFrames = 0u;
+
+            const bool dlssRrWanted =
+                dlssPreparedThisFrame &&
+                pktSettings.renderDirectXRaytracing &&
+                pktSettings.renderDlssRayReconstruction &&
+                firedodoIsStagedDlssRrRuntimeAvailable();
+            const bool dlssSrWanted = dlssPreparedThisFrame && !dlssRrWanted;
+
+            sIdleDlssSrFrames = dlssSrWanted ? 0u : (sIdleDlssSrFrames + 1u);
+            sIdleDlssRrFrames = dlssRrWanted ? 0u : (sIdleDlssRrFrames + 1u);
+            sIdleFsr3UpscaleFrames = fsr3PreparedThisFrame ? 0u : (sIdleFsr3UpscaleFrames + 1u);
+
+            if (sIdleDlssSrFrames >= 4u && firedodo_streamline::hasAllocatedDlssSrResources())
+            {
+                firedodo_streamline::disableDlssSr(true);
+                LL_INFOS("Firedodo") << "[VRAM] Released idle NVIDIA DLSS SR resources." << LL_ENDL;
+            }
+            if (sIdleDlssRrFrames >= 4u && firedodo_streamline::hasAllocatedDlssRrResources())
+            {
+                firedodo_streamline::disableDlssRr(true);
+                LL_INFOS("Firedodo") << "[VRAM] Released idle NVIDIA DLSS RR resources." << LL_ENDL;
+            }
+            if (sIdleFsr3UpscaleFrames >= 4u && firedodo_fsr3::hasUpscaleContext())
+            {
+                firedodo_fsr3::destroyUpscaleContext();
+                LL_INFOS("Firedodo") << "[VRAM] Released idle AMD FSR 3.1 upscale context." << LL_ENDL;
+            }
+
+            // Automatic GDDR6X residency recovery after DXR ON -> OFF, post-teleport old-region
+            // texture drain, or transient >=95% VRAM spike recovery so WDDM never leaves core
+            // render targets / shadow maps / G-buffers / FSR 3.1 trapped in System RAM over PCIe.
+            static bool sDxrEverActiveSinceRecovery = false;
+            static U32 sDxrOffSettleFrames = 0u;
+            static U64 sLastTeleportRecoveredCutoff = 0u;
+            static bool sSawSevereVramSpike = false;
+            static U32 sPostSpikeCalmFrames = 0u;
+            static U64 sLastSpikeRecoveryFrame = 0u;
+
+            const U64 curViewerFrameRec = activeViewerFrameCount64();
+            const U64 dxrVramNow = firedodoQueryDxrGpuVramBytes();
+            const bool dxrActiveNow =
+                pktSettings.renderDirectXRaytracing || (dxrVramNow > (16ULL * 1024ULL * 1024ULL));
+            const U64 dxgiBudgetNow = st.lastMemoryStats.dxgiLocalBudgetBytes;
+            const U64 dxgiUsageNow = st.lastMemoryStats.dxgiLocalUsageBytes;
+            const U32 vramGovLevelNow =
+                sUnifiedVramGovernorAtomics.level.load(std::memory_order_relaxed);
+            const bool vramGovDemoteNow =
+                (sUnifiedVramGovernorAtomics.nonLocalDemote.load(std::memory_order_relaxed) != 0u);
+            if (dxgiBudgetNow > 0u)
+            {
+                const U64 spikeTriggerPct = dxrActiveNow ? 90u : 93u;
+                const U64 calmRecoverPct = dxrActiveNow ? 86u : 88u;
+                if (dxgiUsageNow >= (dxgiBudgetNow * spikeTriggerPct) / 100u ||
+                    vramGovLevelNow >= static_cast<U32>(firedodo_d3d12_vram_governor::VramGovernorLevel::Critical) ||
+                    vramGovDemoteNow)
+                {
+                    sSawSevereVramSpike = true;
+                    sPostSpikeCalmFrames = 0u;
+                }
+                else if (sSawSevereVramSpike &&
+                         dxgiUsageNow <= (dxgiBudgetNow * calmRecoverPct) / 100u &&
+                         vramGovLevelNow <= static_cast<U32>(firedodo_d3d12_vram_governor::VramGovernorLevel::Elevated))
+                {
+                    ++sPostSpikeCalmFrames;
+                }
+                else
+                {
+                    sPostSpikeCalmFrames = 0u;
+                }
+            }
+
+            if (dxrActiveNow)
+            {
+                sDxrEverActiveSinceRecovery = true;
+                sDxrOffSettleFrames = 0u;
+            }
+            else if (sDxrEverActiveSinceRecovery)
+            {
+                ++sDxrOffSettleFrames;
+            }
+
+            const U64 completedTpCutoff =
+                sTeleportWorldTexDrainCompletedCutoff.load(std::memory_order_acquire);
+            const U64 completedTpFrame =
+                sTeleportWorldTexDrainCompletedFrame.load(std::memory_order_relaxed);
+            const U64 completedTpBytes =
+                sTeleportWorldTexDrainCompletedBytes.load(std::memory_order_relaxed);
+            const bool teleportRecoveryReady =
+                (completedTpCutoff != 0u) &&
+                (completedTpCutoff != sLastTeleportRecoveredCutoff) &&
+                (curViewerFrameRec >= completedTpFrame + 8u);
+
+            const bool dxrOffRecoveryReady =
+                !dxrActiveNow && sDxrEverActiveSinceRecovery && (sDxrOffSettleFrames >= 4u);
+            const bool spikeRecoveryReady =
+                sSawSevereVramSpike &&
+                (sPostSpikeCalmFrames >= 30u) &&
+                (curViewerFrameRec >= sLastSpikeRecoveryFrame + 900u);
+
+            if (dxrOffRecoveryReady)
+            {
+                sDxrEverActiveSinceRecovery = false;
+                sDxrOffSettleFrames = 0u;
+                sSawSevereVramSpike = false;
+                sPostSpikeCalmFrames = 0u;
+                sLastSpikeRecoveryFrame = curViewerFrameRec;
+                (void)recoverDirectNativeRenderTargetResidencyLocked(
+                    st, "dxr-off-residency-recovery", true);
+            }
+            else if (teleportRecoveryReady)
+            {
+                sLastTeleportRecoveredCutoff = completedTpCutoff;
+                if (completedTpBytes >= (256ULL * 1024ULL * 1024ULL) || sSawSevereVramSpike)
+                {
+                    sSawSevereVramSpike = false;
+                    sPostSpikeCalmFrames = 0u;
+                    sLastSpikeRecoveryFrame = curViewerFrameRec;
+                    (void)recoverDirectNativeRenderTargetResidencyLocked(
+                        st, "post-teleport-residency-recovery", !dxrActiveNow);
+                }
+            }
+            else if (spikeRecoveryReady)
+            {
+                sSawSevereVramSpike = false;
+                sPostSpikeCalmFrames = 0u;
+                sLastSpikeRecoveryFrame = curViewerFrameRec;
+                (void)recoverDirectNativeRenderTargetResidencyLocked(
+                    st, "post-vram-spike-recovery", !dxrActiveNow);
+            }
+        }
+
+        // Wave 1A Etapp 2.1 + Wave C Etapp 5.1A + R78 (B17): Compute active DLSS/DLAA (-0.35f),
+        // AMD FSR 3.1 (-0.50f Native AA / log2(ratio) - 1.0f per AMD FidelityFX spec), or
         // Native TAA/TAAU negative MipLODBias and update ONLY the completed frame slot's bindless
         // sampler bank [slot * 16 .. slot * 16 + 15] so in-flight frames never observe descriptor mutation.
-        const bool dlaaActiveThisFrame = dlssPreparedThisFrame && renderW > 0u && renderW == width && renderH == height;
+        const bool upscalerPrepared = dlssPreparedThisFrame || fsr3PreparedThisFrame;
+        const bool dlaaActiveThisFrame = upscalerPrepared && renderW > 0u && renderW == width && renderH == height;
         const float dlssMipBias = dlaaActiveThisFrame
-            ? -0.35f
-            : ((dlssPreparedThisFrame && renderW > 0u && renderW < width)
-                   ? std::clamp(std::log2(static_cast<float>(renderW) / static_cast<float>(width)) - 0.5f, -3.0f, 0.0f)
+            ? (fsr3PreparedThisFrame ? -0.50f : -0.35f)
+            : ((upscalerPrepared && renderW > 0u && renderW < width)
+                   ? std::clamp(
+                         std::log2(static_cast<float>(renderW) / static_cast<float>(width)) -
+                             (fsr3PreparedThisFrame ? 1.0f : 0.5f),
+                         -3.0f,
+                         0.0f)
                    : ((nativeTaaActiveThisFrame && renderW > 0u && width > 0u)
                           ? std::clamp(std::log2(static_cast<float>(renderW) / static_cast<float>(width)) - 0.3f, -3.0f, 0.0f)
                           : 0.0f));
@@ -4118,6 +4430,7 @@ namespace firedodo_d3d12_cutover
         const bool dxrWantedForPrepass = pktSettings.renderDirectXRaytracing;
         allowCoarsePrepassVrs =
             !dlssPreparedThisFrame &&
+            !fsr3PreparedThisFrame &&
             !nativeTaaActiveThisFrame &&
             !gtaoPassReadyThisFrame &&
             !dxrWantedForPrepass;
@@ -4147,6 +4460,7 @@ namespace firedodo_d3d12_cutover
         // and DXR lighting never overwrites foreground alpha/water/particles and TAA avoids alpha ghosting.
         const bool anyAlphaMaskConsumer =
             dlssPreparedThisFrame ||
+            fsr3PreparedThisFrame ||
             nativeTaaActiveThisFrame ||
             pktSettings.renderDirectXRaytracing ||
             pktSettings.renderScreenSpaceReflections ||
@@ -4416,6 +4730,16 @@ namespace firedodo_d3d12_cutover
             st.directPresentDepthD3D12 != nullptr &&
             prepassTargetsReadyThisFrame &&
             ng.directPresentVelocityD3D12 != nullptr;
+        const bool canRunFsr3HdrThisFrame =
+            fsr3PreparedThisFrame &&
+            !canRunDlssHdrThisFrame &&
+            hdrWorldColor &&
+            !zeroGlStartupOrDisconnected &&
+            st.directPresentWorldHdrD3D12 != nullptr &&
+            st.directPresentWorldHdrUpscaledD3D12 != nullptr &&
+            st.directPresentDepthD3D12 != nullptr &&
+            prepassTargetsReadyThisFrame &&
+            ng.directPresentVelocityD3D12 != nullptr;
         ID3D12Resource* reactiveMaskForDlss = nullptr;
         D3D12_RESOURCE_STATES reactiveMaskStateForDlss = D3D12_RESOURCE_STATE_COMMON;
 
@@ -4427,7 +4751,7 @@ namespace firedodo_d3d12_cutover
             DirectNativeDlssReactiveMaskContext reactCtx{
                 st, ng, perf, epilogueCmdList, preAlphaHdrSnapshotRecorded,
                 reactiveMaskForDlss, reactiveMaskStateForDlss, slot, renderW, renderH,
-                canRunDlssHdrThisFrame, hasSortedAlphaForReactive, wantDlssReactiveMask, ebActiveThisFrame};
+                canRunDlssHdrThisFrame || canRunFsr3HdrThisFrame, hasSortedAlphaForReactive, wantDlssReactiveMask, ebActiveThisFrame};
             recordDirectNativeDlssReactiveMaskLocked(reactCtx);
         }
 
@@ -5000,14 +5324,10 @@ namespace firedodo_d3d12_cutover
             st.directPresentFenceValue < UINT64_MAX - 1u;
         if (wantDxrPrePostSplit)
         {
-            const bool wantPreTonemapRrGuides =
-                canRunDlssHdrThisFrame &&
-                firedodoIsStagedDlssRrRuntimeAvailable() &&
-                pktSettings.renderDlssRayReconstruction;
-            if (wantPreTonemapRrGuides)
-            {
-                (void)ensureDirectNativeRrGuideTargetsLocked(st, renderW, renderH);
-            }
+            // Phase 2 (ReBLUR): Always allocate RR guide buffers (DiffuseAlbedo, SpecularAlbedo,
+            // NormalRoughness, HitDistance) whenever DXR is active so BOTH native vendor-agnostic
+            // ReBLUR denoising and optional BYO DLSS-RR share exact PBR demodulation/remodulation guides.
+            (void)ensureDirectNativeRrGuideTargetsLocked(st, renderW, renderH);
             if (!closeStage1AndSubmitAuxQueues(stage1BcnComputeSigVal, detailedCpuProbe))
             {
                 return false;
@@ -5163,16 +5483,19 @@ namespace firedodo_d3d12_cutover
                     pktSettings.renderDlssRayReconstruction;
                 extern ID3D12Resource* firedodoGetLastDxrShadowHitDistResource() noexcept;
                 extern ID3D12Resource* firedodoGetLastDxrRestirDiResource() noexcept;
+                extern ID3D12Resource* firedodoGetLastDxrDiffuseGiResource() noexcept;
                 ID3D12Resource* const dxrHitDistTex =
                     (dxrReflTex != nullptr) ? firedodoGetLastDxrShadowHitDistResource() : nullptr;
                 ID3D12Resource* const dxrRestirDiTex =
                     (dxrReflTex != nullptr && ng.restirDiOpaqueHandledThisFrame) ? firedodoGetLastDxrRestirDiResource() : nullptr;
+                ID3D12Resource* const dxrDiffGiTex =
+                    (dxrReflTex != nullptr) ? firedodoGetLastDxrDiffuseGiResource() : nullptr;
                 const DirectNativeDxrDenoiseCompositeContext dxrCompCtx{
                     st, ng, perf, epilogueCmdList, dxrReflTex, worldRtv, vpDesc, fullScissor, slot,
                     renderW, renderH, ebActiveThisFrame, prepassTargetsReadyThisFrame, hdrWorldColor,
                     worldTeleportedThisFrame, reverseMainDepthPrepass, hasValidPrevCamRelHistory,
                     frameCamNearZ, frameCamFarZ, skipHandDenoiseForDlssRr, reactiveMaskForDlss,
-                    dxrHitDistTex, dxrRestirDiTex, rasterInvViewProj, prevViewProjForCurrCamRel};
+                    dxrHitDistTex, dxrRestirDiTex, dxrDiffGiTex, rasterInvViewProj, prevViewProjForCurrCamRel};
                 recordDirectNativeDxrDenoiseCompositeLocked(dxrCompCtx);
             }
         }
@@ -5979,6 +6302,98 @@ namespace firedodo_d3d12_cutover
                 }
             }
         }
+        bool fsr3EvaluatedThisFrame = false;
+        if (canRunFsr3HdrThisFrame && !dlssEvaluatedThisFrame)
+        {
+            D3D12ScopedPixEvent pixFsr3(epilogueCmdList, L"Pass_NativeWorldFsr3UpscaleHdr");
+            const auto tEpFsr0 = periodicCollector.active ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            if (st.directPresentTimestampQueryHeap)
+            {
+                epilogueCmdList->EndQuery(
+                    st.directPresentTimestampQueryHeap,
+                    D3D12_QUERY_TYPE_TIMESTAMP,
+                    slot * FiredodoD3D12NativeCutoverState::kDirectPresentTimestampSlotsPerFrame + 22u);
+                noteDirectNativeTimestampMask(st, slot, 1u << 22u);
+            }
+            constexpr D3D12_RESOURCE_STATES kFsrPrepassReadBoth =
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            ID3D12Resource* const engineExposureTexForFsr = nativeWorldPostEngine().currentExposureTexture();
+            const float fsrPreExposure = (pktDisplayPolicyReady && std::isfinite(pktDisplayPolicy.manualExposure) && pktDisplayPolicy.manualExposure > 0.0f)
+                ? std::clamp(pktDisplayPolicy.manualExposure, 0.05f, 16.0f)
+                : 1.0f;
+            const float yScaleFsr = std::fabs(ng.exportedCurrProj[5]);
+            const float fsrFovY = (std::isfinite(yScaleFsr) && yScaleFsr > 1e-4f)
+                ? (2.0f * std::atan(1.0f / yScaleFsr))
+                : 1.04719755f;
+
+            static auto sLastFsrTime = std::chrono::steady_clock::now();
+            const auto nowFsr = std::chrono::steady_clock::now();
+            const float fsrDeltaMs = std::clamp(
+                static_cast<float>(std::chrono::duration<double, std::milli>(nowFsr - sLastFsrTime).count()),
+                1.0f, 100.0f);
+            sLastFsrTime = nowFsr;
+
+            firedodo_fsr3::UpscaleParams fsrP{};
+            fsrP.device = st.directPresentDevice;
+            fsrP.cmdList = epilogueCmdList;
+            fsrP.colorInput = st.directPresentWorldHdrD3D12;
+            fsrP.colorInputState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            fsrP.colorOpaqueOnlyInput =
+                (hasSortedAlphaForReactive &&
+                 preAlphaHdrSnapshotRecorded.load(std::memory_order_relaxed) &&
+                 ng.directPresentPreAlphaHdrD3D12 != nullptr)
+                    ? ng.directPresentPreAlphaHdrD3D12
+                    : nullptr;
+            fsrP.colorOpaqueOnlyInputState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            fsrP.colorOutput = st.directPresentWorldHdrUpscaledD3D12;
+            fsrP.colorOutputStateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            fsrP.colorOutputStateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            fsrP.depthInput = st.directPresentDepthD3D12;
+            fsrP.depthInputState = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+            fsrP.motionVectorsInput = ng.directPresentVelocityD3D12;
+            fsrP.motionVectorsInputState = kFsrPrepassReadBoth;
+            fsrP.reactiveMaskInput = reactiveMaskForDlss;
+            fsrP.reactiveMaskInputState = reactiveMaskStateForDlss;
+            fsrP.exposureInput = engineExposureTexForFsr;
+            fsrP.exposureInputState = D3D12_RESOURCE_STATE_COMMON;
+            fsrP.renderWidth = renderW;
+            fsrP.renderHeight = renderH;
+            fsrP.outputWidth = width;
+            fsrP.outputHeight = height;
+            fsrP.jitterOffsetPxX = frameJitterPixels[0];
+            fsrP.jitterOffsetPxY = frameJitterPixels[1];
+            fsrP.mvScaleX = ng.motionVecScaleX;
+            fsrP.mvScaleY = ng.motionVecScaleY;
+            fsrP.sharpness = std::clamp(pktSettings.renderFsr3Sharpness, 0.0f, 1.0f);
+            fsrP.frameTimeDeltaMs = fsrDeltaMs;
+            fsrP.preExposure = fsrPreExposure;
+            fsrP.cameraNear = std::max(frameCamNearZ, 0.08f);
+            fsrP.cameraFar = std::max(frameCamFarZ, fsrP.cameraNear + 1.0f);
+            fsrP.cameraFovYRadians = fsrFovY;
+            fsrP.reverseZ = reverseMainDepthPrepass;
+            fsrP.resetHistory = dlssResetHistory || !hasValidPrevCamRelHistory;
+
+            fsr3EvaluatedThisFrame = firedodo_fsr3::evaluateUpscale(fsrP);
+            // FFX API mutates root signatures and descriptor heaps on epilogueCmdList.
+            bindUnifiedDescriptorHeaps(epilogueCmdList, st.directPresentSrvHeap, ng.bindlessSamplerHeap, &perf);
+            if (fsr3EvaluatedThisFrame)
+            {
+                dlssEvaluatedThisFrame = true;
+                if (st.directPresentTimestampQueryHeap)
+                {
+                    epilogueCmdList->EndQuery(
+                        st.directPresentTimestampQueryHeap,
+                        D3D12_QUERY_TYPE_TIMESTAMP,
+                        slot * FiredodoD3D12NativeCutoverState::kDirectPresentTimestampSlotsPerFrame + 23u);
+                    noteDirectNativeTimestampMask(st, slot, 1u << 23u);
+                }
+            }
+            if (periodicCollector.active)
+            {
+                perf.cpuEpilogueDlssMs = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tEpFsr0).count();
+            }
+        }
         if (slot < 3u)
         {
             st.directPresentSlotDlssWasRr[slot] = dlssRrEvaluatedThisFrame;
@@ -6016,9 +6431,9 @@ namespace firedodo_d3d12_cutover
                 U32 activeLocalProbeCount) noexcept;
 
             const bool dlssReq = (pktSettings.renderFsaaType == 3u && pktSettings.renderDlssMode > 0u);
-            const bool dlssSrExec = dlssEvaluatedThisFrame && !dlssRrEvaluatedThisFrame;
+            const bool dlssSrExec = dlssEvaluatedThisFrame && !dlssRrEvaluatedThisFrame && !fsr3EvaluatedThisFrame;
             const bool rrReq = pktSettings.renderDirectXRaytracing && pktSettings.renderDlssRayReconstruction;
-            const bool taaReq = pktSettings.renderNativeTaa && !dlssReq;
+            const bool taaReq = pktSettings.renderNativeTaa && !dlssReq && (pktSettings.renderFsaaType != 4u);
             const bool taaExec = nativeTaaActiveThisFrame && ng.nativeTaaHistoryValid && !dlssEvaluatedThisFrame;
             const bool vrsReq = pktSettings.renderNativeVrs;
             const bool dxrReq = pktSettings.renderDirectXRaytracing;

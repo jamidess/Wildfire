@@ -1,6 +1,6 @@
 # Optional NVIDIA DLSS / Streamline Setup Guide (Bring Your Own DLL)
 
-Wildfire ships with built-in Direct3D 12 anti-aliasing and upscaling (**SMAA**, **TAA**, and **TAAU**) that work out of the box on NVIDIA, AMD, and Intel GPUs.
+Wildfire ships with built-in Direct3D 12 anti-aliasing, upscaling, and frame generation (**SMAA**, **TAA**, **TAAU**, **AMD FSR Upscaling**, and **AMD FSR Frame Generation**) that work out of the box on NVIDIA, AMD, and Intel GPUs.
 
 Wildfire does **not** bundle proprietary NVIDIA DLSS or Streamline runtime DLLs. If you have an NVIDIA GeForce RTX GPU and want to enable **DLSS Super Resolution / DLAA**, **DLSS Ray Reconstruction (DLSS-RR)**, **DLSS Frame Generation**, or **NVIDIA Reflex**, you can supply the official NVIDIA-signed DLLs locally.
 
@@ -16,6 +16,14 @@ Wildfire does **not** bundle proprietary NVIDIA DLSS or Streamline runtime DLLs.
    - **DLSS Frame Generation (`nvngx_dlssg.dll`):** included in the NVIDIA Streamline release archive (`bin/x64/`)
 4. Copy the DLLs for the features you want into `%LOCALAPPDATA%\WildfireOS_x64\plugins\streamline\` (see the table below).
 5. Restart Wildfire. Verified features will automatically unlock in **Preferences → Graphics → Enhanced Graphics**.
+
+## Optional Separate Utility (Not Bundled With Wildfire)
+
+If you prefer not to copy and verify the DLLs manually, you can optionally use the separate, MIT-licensed desktop utility [ByoStreamlineManager](https://github.com/jamidess/ByoStreamlineManager).
+
+- **Independent & zero redistribution:** `ByoStreamlineManager` is a separate project, is not bundled with Wildfire, and never hosts or redistributes NVIDIA binaries.
+- **User-initiated only:** It imports verified NVIDIA-signed DLLs from a local folder/ZIP, locally installed games, or directly from NVIDIA's official GitHub release URLs only after you review the URLs and explicitly accept NVIDIA's license terms.
+- **License & trademarks:** Close Wildfire before updating or uninstalling DLLs (Wildfire locks loaded plugin DLLs while running). Any NVIDIA-signed DLLs you obtain remain governed solely by NVIDIA's own license terms; neither Wildfire nor `ByoStreamlineManager` is affiliated with or endorsed by NVIDIA Corporation.
 
 ## Required DLLs per Feature
 

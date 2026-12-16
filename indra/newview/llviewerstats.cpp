@@ -60,6 +60,7 @@
 #include "llmeshrepository.h" //for LLMeshRepository::sBytesReceived
 #include "llperfstats.h"
 #include "firedodo_render_bridge.h"
+#include "firedodo_fsr3_runtime.h"
 #include "llsdserialize.h"
 #include "llsdutil.h"
 #include "llcorehttputil.h"
@@ -545,12 +546,11 @@ void update_statistics()
     {
         sample(LLStatViewer::FPS_SAMPLE, LLTrace::get_frame_recording().getPeriodMeanPerSec(LLStatViewer::FPS));
     }
-    add(LLStatViewer::FPS, 1);
-    // <FS:Firedodo> Account for generated frames in viewer statistics
-    if (FiredodoRenderBridge::getInstance().isFrameGenEnabled())
-    {
-        add(LLStatViewer::FPS, 1);
-    }
+    // <FS:Firedodo> Account for generated frames (NVIDIA DLSS-G or AMD FSR 3.1 FG) in viewer statistics
+    const bool fgActive =
+        FiredodoRenderBridge::getInstance().isFrameGenEnabled() ||
+        firedodo_fsr3::isFrameGenActive();
+    add(LLStatViewer::FPS, fgActive ? 2 : 1);
     // </FS:Firedodo>
 
     F64Bits layer_bits = gVLManager.getLandBits() + gVLManager.getWindBits() + gVLManager.getCloudBits();

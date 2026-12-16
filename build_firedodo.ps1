@@ -51,6 +51,53 @@ function Sync-DirectXAgilityAndDxcRuntime {
         Copy-Item -LiteralPath (Join-Path $dxcBin "dxil.dll") -Destination (Join-Path $releaseDir "dxil.dll") -Force
         Write-Host "Staged retail DXC v1.10.2611 (dxcompiler.dll + dxil.dll) for SM 6.9/6.10." -ForegroundColor Green
     }
+    $ffxRoot = Join-Path $rootDir "third_party\AMD-FidelityFX\v2.4.0"
+    $ffxBin = Join-Path $ffxRoot "bin\x64"
+    if (Test-Path (Join-Path $ffxBin "amd_fidelityfx_loader_dx12.dll")) {
+        foreach ($dll in @("amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_upscaler_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll")) {
+            $srcDll = Join-Path $ffxBin $dll
+            if (Test-Path $srcDll) {
+                Copy-Item -LiteralPath $srcDll -Destination (Join-Path $releaseDir $dll) -Force
+            }
+        }
+        $ffxLic = Join-Path $ffxRoot "AMD_FIDELITYFX_BINARY_LICENSE.txt"
+        if (Test-Path $ffxLic) {
+            Copy-Item -LiteralPath $ffxLic -Destination (Join-Path $releaseDir "AMD_FIDELITYFX_BINARY_LICENSE.txt") -Force
+        }
+        Write-Host "Staged AMD FidelityFX v2.4.0 (AMD FSR) DX12 runtime DLLs and MIT license." -ForegroundColor Green
+    }
+
+    # Sync About Wildfire credits & license files into Release so fastbuild matches packaged builds.
+    $appSettingsDst = Join-Path $releaseDir "app_settings"
+    if (Test-Path $appSettingsDst) {
+        $pkgInfoSrc = Join-Path $rootDir "build-vc170-64\newview\packages-info.txt"
+        if (Test-Path $pkgInfoSrc) {
+            Copy-Item -LiteralPath $pkgInfoSrc -Destination (Join-Path $appSettingsDst "packages-info.txt") -Force
+        }
+        $contribSrc = Join-Path $rootDir "doc\contributions.txt"
+        if (Test-Path $contribSrc) {
+            $rawLines = Get-Content -LiteralPath $contribSrc -Encoding UTF8
+            $pastHeader = $false
+            $names = New-Object System.Collections.Generic.List[string]
+            foreach ($line in $rawLines) {
+                if (-not $pastHeader) {
+                    if ($line -match '^\s*$') { $pastHeader = $true }
+                    continue
+                }
+                if ($line -match '^\S') {
+                    $names.Add($line.TrimEnd())
+                }
+            }
+            if ($names.Count -gt 0) {
+                $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+                [System.IO.File]::WriteAllText((Join-Path $appSettingsDst "contributors.txt"), ($names -join ", "), $utf8NoBom)
+            }
+        }
+    }
+    $licWinSrc = Join-Path $rootDir "indra\newview\licenses-win32.txt"
+    if (Test-Path $licWinSrc) {
+        Copy-Item -LiteralPath $licWinSrc -Destination (Join-Path $releaseDir "licenses.txt") -Force
+    }
 }
 
 # Keep MSBuild and the compiler toolset from the same Visual Studio instance.

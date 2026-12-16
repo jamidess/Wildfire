@@ -66,6 +66,7 @@
 #include "firedodo_render_bridge.h"
 #include "firedodo_rtx_preferences_internal.h"
 #include "firedodo_streamline_runtime.h"
+#include "firedodo_fsr3_runtime.h"
 #if LL_WINDOWS
 #include <shellapi.h>
 #endif
@@ -745,6 +746,27 @@ bool LLFloaterPreference::postBuild()
     bool enable_complexity = gSavedSettings.getS32("RenderAvatarComplexityMode") != LLVOAvatar::AV_RENDER_ONLY_SHOW_FRIENDS;
     getChild<LLSliderCtrl>("IndirectMaxComplexity")->setEnabled(enable_complexity);
 
+    // <FS:Firedodo> Allow selecting Tone Mapper / Mix directly even when a Color Look profile is active
+    // by automatically switching Color Look back to Second Life Default (0) on manual edit.
+    auto onManualTonemapCommit = [this](LLUICtrl*, const LLSD&)
+    {
+        if (gSavedSettings.controlExists("RenderLookProfile") &&
+            gSavedSettings.getU32("RenderLookProfile") > 0u)
+        {
+            gSavedSettings.setU32("RenderLookProfile", 0u);
+            refreshEnabledGraphics();
+        }
+    };
+    if (LLUICtrl* tonemapCtrl = findChild<LLUICtrl>("TonemapType", true))
+    {
+        tonemapCtrl->setCommitCallback(onManualTonemapCommit);
+    }
+    if (LLUICtrl* tonemapMixCtrl = findChild<LLUICtrl>("TonemapMix", true))
+    {
+        tonemapMixCtrl->setCommitCallback(onManualTonemapCommit);
+    }
+    // </FS:Firedodo>
+
     // Hook up and init for filtering
     mFilterEdit = getChild<LLSearchEditor>("search_prefs_edit");
     mFilterEdit->setKeystrokeCallback(boost::bind(&LLFloaterPreference::onUpdateFilterTerm, this, false));
@@ -1368,7 +1390,20 @@ void LLFloaterPreference::onOpen(const LLSD& key)
 
 void LLFloaterPreference::onRenderOptionEnable()
 {
-    // <FS:Firedodo> Synchronize live D3D12 controls & Frame Generation Reflex requirement
+    // <FS:Firedodo> Synchronize live D3D12 controls & Frame Generation mutual exclusion
+    const bool dlssFgOn = gSavedSettings.controlExists("RenderDLSSFrameGen") && gSavedSettings.getBOOL("RenderDLSSFrameGen");
+    const bool fsr3FgOn = gSavedSettings.controlExists("RenderFSR3FrameGen") && gSavedSettings.getBOOL("RenderFSR3FrameGen");
+    if (dlssFgOn && fsr3FgOn)
+    {
+        if (FiredodoRenderBridge::getInstance().isFrameGenSupported())
+        {
+            gSavedSettings.setBOOL("RenderFSR3FrameGen", false);
+        }
+        else
+        {
+            gSavedSettings.setBOOL("RenderDLSSFrameGen", false);
+        }
+    }
     if (gSavedSettings.controlExists("RenderDLSSFrameGen") &&
         gSavedSettings.getBOOL("RenderDLSSFrameGen") &&
         FiredodoRenderBridge::getInstance().isFrameGenSupported() &&
@@ -1413,33 +1448,40 @@ void LLFloaterPreference::onEnhancedAAModeChange()
 
     if (mode == 0) // Off
     {
-        setU32("RenderFSAAType", 0u);
-        setBool("RenderNativeTAA", false);
         setU32("RenderDLSSMode", 0u);
+        setBool("RenderNativeTAA", false);
+        setU32("RenderFSAAType", 0u);
     }
     else if (mode == 1) // FXAA
     {
-        setU32("RenderFSAAType", 1u);
-        setBool("RenderNativeTAA", false);
         setU32("RenderDLSSMode", 0u);
+        setBool("RenderNativeTAA", false);
+        setU32("RenderFSAAType", 1u);
     }
     else if (mode == 2) // SMAA
     {
-        setU32("RenderFSAAType", 2u);
-        setBool("RenderNativeTAA", false);
         setU32("RenderDLSSMode", 0u);
+        setBool("RenderNativeTAA", false);
+        setU32("RenderFSAAType", 2u);
     }
     else if (mode == 3) // Native TAA
     {
-        setU32("RenderFSAAType", 0u);
-        setBool("RenderNativeTAA", true);
         setU32("RenderDLSSMode", 0u);
+        setBool("RenderNativeTAA", true);
+        setU32("RenderFSAAType", 0u);
     }
     else if (mode >= 4 && mode <= 8) // NVIDIA DLSS (Quality..DLAA -> 1..5)
     {
-        setU32("RenderFSAAType", 3u);
         setBool("RenderNativeTAA", false);
         setU32("RenderDLSSMode", static_cast<U32>(mode - 3));
+        setU32("RenderFSAAType", 3u);
+    }
+    else if (mode >= 9 && mode <= 13) // AMD FSR 3.1 (NativeAA..UltraPerf -> 0..4)
+    {
+        setU32("RenderDLSSMode", 0u);
+        setBool("RenderNativeTAA", false);
+        setU32("RenderFSR3Mode", static_cast<U32>(mode - 9));
+        setU32("RenderFSAAType", 4u);
     }
 
     if (LLComboBox* presetCombo = findChild<LLComboBox>("firedodo_rtx_preset", true))
@@ -1611,6 +1653,14 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
             setBool("RenderNativeTAA", false);
             setF32("RenderNativeRenderScale", 1.0f);
         }
+        else if (firedodo_fsr3::isUpscalerAvailable())
+        {
+            setU32("RenderDLSSMode", 0u);
+            setU32("RenderFSAAType", 4u);
+            setU32("RenderFSR3Mode", 3u); // FSR 3.1 Performance
+            setBool("RenderNativeTAA", false);
+            setF32("RenderNativeRenderScale", 1.0f);
+        }
         else
         {
             setU32("RenderDLSSMode", 0u);
@@ -1619,6 +1669,7 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
             setF32("RenderNativeRenderScale", 0.80f);
         }
         setBool("RenderDLSSFrameGen", false);
+        setBool("RenderFSR3FrameGen", false);
         setBool("RenderDirectXRaytracing", false);
         setBool("RenderDLSSRayReconstruction", false);
         setBool("RenderRTXReflections", false);
@@ -1658,6 +1709,13 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
             setU32("RenderFSAAType", 3u);
             setBool("RenderNativeTAA", false);
         }
+        else if (firedodo_fsr3::isUpscalerAvailable())
+        {
+            setU32("RenderDLSSMode", 0u);
+            setU32("RenderFSAAType", 4u);
+            setU32("RenderFSR3Mode", 1u); // FSR 3.1 Quality
+            setBool("RenderNativeTAA", false);
+        }
         else
         {
             setU32("RenderDLSSMode", 0u);
@@ -1666,6 +1724,7 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
         }
         setF32("RenderNativeRenderScale", 1.0f);
         setBool("RenderDLSSFrameGen", false);
+        setBool("RenderFSR3FrameGen", false);
         setBool("RenderDirectXRaytracing", false);
         setBool("RenderDLSSRayReconstruction", false);
         setBool("RenderRTXReflections", false);
@@ -1731,6 +1790,13 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
             setU32("RenderFSAAType", 3u);
             setBool("RenderNativeTAA", false);
         }
+        else if (firedodo_fsr3::isUpscalerAvailable())
+        {
+            setU32("RenderDLSSMode", 0u);
+            setU32("RenderFSAAType", 4u);
+            setU32("RenderFSR3Mode", 1u); // FSR 3.1 Quality
+            setBool("RenderNativeTAA", false);
+        }
         else
         {
             setU32("RenderDLSSMode", 0u);
@@ -1740,6 +1806,7 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
         if (preset == 4)
         {
             setBool("RenderDLSSFrameGen", false);
+            setBool("RenderFSR3FrameGen", false);
             setBool("RenderDLSSRayReconstruction", false);
         }
         if (preset == 5 && canDxr)
@@ -1839,6 +1906,26 @@ void LLFloaterPreference::updateFiredodoRtxLiveStatus()
             aaLabel = std::string(modeName) + " (Pending)";
         }
     }
+    else if (fsaa == 4u)
+    {
+        static constexpr const char* kFsr3Names[] = {"AMD FSR Native AA", "AMD FSR Quality", "AMD FSR Balanced", "AMD FSR Perf", "AMD FSR UltraPerf"};
+        const U32 fsrMode = gSavedSettings.controlExists("RenderFSR3Mode") ? gSavedSettings.getU32("RenderFSR3Mode") : 1u;
+        const char* modeName = kFsr3Names[std::min<U32>(fsrMode, 4u)];
+        firedodo_fsr3::LiveTelemetry fsrTel{};
+        firedodo_fsr3::queryTelemetry(fsrTel);
+        if (fsrTel.upscalerActive)
+        {
+            aaLabel = std::string(modeName);
+        }
+        else if (fsrTel.upscalerAvailable)
+        {
+            aaLabel = std::string(modeName) + " (Pending)";
+        }
+        else
+        {
+            aaLabel = "SMAA (AMD FSR Unavailable)";
+        }
+    }
     else if (taa)
     {
         if ((featFailMask & (1u << 2u)) != 0u)
@@ -1906,14 +1993,25 @@ void LLFloaterPreference::updateFiredodoRtxLiveStatus()
 
     const bool fgWanted = gSavedSettings.controlExists("RenderDLSSFrameGen") &&
                           gSavedSettings.getBOOL("RenderDLSSFrameGen");
+    const bool fsr3FgWanted = gSavedSettings.controlExists("RenderFSR3FrameGen") &&
+                              gSavedSettings.getBOOL("RenderFSR3FrameGen");
     const bool fgActive = firedodoIsNativeD3D12StreamlineFrameGenActive();
+    const bool fsr3FgActive = firedodo_fsr3::isFrameGenActive();
     if (fgActive)
     {
-        line += "  |  Frame Gen: On";
+        line += "  |  Frame Gen: On (DLSS)";
+    }
+    else if (fsr3FgActive)
+    {
+        line += "  |  Frame Gen: On (AMD FSR)";
     }
     else if (fgWanted)
     {
         line += bridge.isFrameGenSupported() ? "  |  Frame Gen: Pending" : "  |  Frame Gen: Unavailable";
+    }
+    else if (fsr3FgWanted)
+    {
+        line += firedodo_fsr3::isFrameGenAvailable() ? "  |  Frame Gen: AMD FSR Pending" : "  |  Frame Gen: Unavailable";
     }
 
     const bool vrsActive = ((featExecMask & (1u << 3u)) != 0u);
@@ -1944,7 +2042,15 @@ void LLFloaterPreference::onFSAATypeChange()
     // <FS:Firedodo> Two-way sync from Hardware Settings RenderFSAAType -> Enhanced Graphics AA/DLSS/TAA
     if (gSavedSettings.controlExists("RenderFSAAType"))
     {
-        const U32 fsaaType = gSavedSettings.getU32("RenderFSAAType");
+        U32 fsaaType = gSavedSettings.getU32("RenderFSAAType");
+        if (LLComboBox* fsaaCombo = findChild<LLComboBox>("fsaa", true))
+        {
+            const S32 selected = fsaaCombo->getValue().asInteger();
+            if (selected >= 0 && selected <= 4)
+            {
+                fsaaType = static_cast<U32>(selected);
+            }
+        }
         if (gSavedSettings.controlExists("RenderNativeTAA"))
         {
             gSavedSettings.setBOOL("RenderNativeTAA", false);
@@ -1960,6 +2066,10 @@ void LLFloaterPreference::onFSAATypeChange()
             {
                 gSavedSettings.setU32("RenderDLSSMode", 0u);
             }
+        }
+        if (gSavedSettings.getU32("RenderFSAAType") != fsaaType)
+        {
+            gSavedSettings.setU32("RenderFSAAType", fsaaType);
         }
     }
     if (LLComboBox* presetCombo = findChild<LLComboBox>("firedodo_rtx_preset", true))
@@ -3037,7 +3147,7 @@ void LLFloaterPreference::disableUnavailableSettings()
     const bool lookProfileOverridesTonemap =
         gSavedSettings.controlExists("RenderLookProfile") &&
         (gSavedSettings.getU32("RenderLookProfile") > 0u);
-    const bool tonemapControlsEnabled = is_not_vintage && !lookProfileOverridesTonemap;
+    const bool tonemapControlsEnabled = is_not_vintage;
 
     tonemapSelect->setEnabled(tonemapControlsEnabled);
     tonemapLabel->setEnabled(tonemapControlsEnabled);
@@ -3045,14 +3155,14 @@ void LLFloaterPreference::disableUnavailableSettings()
     if (lookProfileOverridesTonemap)
     {
         const LLStringExplicit lookTip(
-            "Overridden by Color Look on the Enhanced Graphics tab. Set Color Look to 'Second Life Default' to adjust Tone Mapper manually.");
+            "Currently overridden by Color Look on the Enhanced Graphics tab. Changing Tone Mapper or Mix here automatically switches Color Look to 'Second Life Default'.");
         tonemapSelect->setToolTip(lookTip);
         tonemapLabel->setToolTip(lookTip);
         tonemapMix->setToolTip(lookTip);
     }
     else
     {
-        tonemapSelect->setToolTip(LLStringExplicit("Selects Second Life's base tone mapping curve when Color Look is set to Second Life Default."));
+        tonemapSelect->setToolTip(LLStringExplicit("Selects Second Life's base tone mapping curve (works with all anti-aliasing modes including AMD FSR Upscaling and NVIDIA DLSS)."));
         tonemapLabel->setToolTip(LLStringExplicit(""));
         tonemapMix->setToolTip(LLStringExplicit("Mix between linear and tone mapped colors."));
     }
@@ -3061,6 +3171,7 @@ void LLFloaterPreference::disableUnavailableSettings()
 
     // <FS:Firedodo> Enhanced Graphics (Native D3D12, Upscaling, HDR10, Ray Tracing & Cross-Tab Sync)
     LLCheckBoxCtrl* frameGenCb = findChild<LLCheckBoxCtrl>("RenderDLSSFrameGen", true);
+    LLCheckBoxCtrl* fsr3FrameGenCb = findChild<LLCheckBoxCtrl>("RenderFSR3FrameGen", true);
     LLComboBox* reflexCombo = findChild<LLComboBox>("nvidia_reflex_mode", true);
     LLComboBox* enhancedAaCombo = findChild<LLComboBox>("enhanced_aa_mode", true);
     LLComboBox* enhancedHdrCombo = findChild<LLComboBox>("enhanced_hdr_mode", true);
@@ -3070,15 +3181,21 @@ void LLFloaterPreference::disableUnavailableSettings()
     const auto presentationVendor = bridge.getPresentationGpuVendor();
     const bool isNvidia = presentationVendor == EFiredodoGPUVendor::NVIDIA;
     const bool fgSupported = bridge.isFrameGenSupported();
+    const bool fsr3UpscaleSupported = firedodo_fsr3::isUpscalerAvailable();
+    const bool fsr3FgSupported = firedodo_fsr3::isFrameGenAvailable();
     const bool nativeSwapChain = bridge.isD3D12SwapChainActive() && !bridge.isMainWindowNativePresenterQuarantined();
     const auto superResolution = firedodo_rtx::superResolutionPreference(nativeSwapChain, isNvidia, bridge.isDLSSSupported());
     const bool canDlss = superResolution.canSelect;
+    const bool canFsr3 = nativeSwapChain && fsr3UpscaleSupported;
     const U32 rawFsaaType = gSavedSettings.controlExists("RenderFSAAType") ? gSavedSettings.getU32("RenderFSAAType") : 0u;
     const U32 rawDlssMode = gSavedSettings.controlExists("RenderDLSSMode") ? gSavedSettings.getU32("RenderDLSSMode") : 0u;
+    const U32 rawFsr3Mode = gSavedSettings.controlExists("RenderFSR3Mode") ? gSavedSettings.getU32("RenderFSR3Mode") : 1u;
     const bool dlssRequested = (rawFsaaType == 3u) && (rawDlssMode > 0u) && canDlss;
+    const bool fsr3Requested = (rawFsaaType == 4u) && canFsr3;
     const bool nativeTaaRequested =
         nativeSwapChain &&
         !dlssRequested &&
+        !fsr3Requested &&
         gSavedSettings.controlExists("RenderNativeTAA") &&
         gSavedSettings.getBOOL("RenderNativeTAA");
 
@@ -3088,6 +3205,10 @@ void LLFloaterPreference::disableUnavailableSettings()
         if (dlssRequested && rawDlssMode >= 1u && rawDlssMode <= 5u)
         {
             unifiedVal = static_cast<S32>(rawDlssMode + 3u);
+        }
+        else if (fsr3Requested)
+        {
+            unifiedVal = static_cast<S32>(std::min<U32>(rawFsr3Mode, 4u) + 9u);
         }
         else if (nativeTaaRequested)
         {
@@ -3102,24 +3223,46 @@ void LLFloaterPreference::disableUnavailableSettings()
         {
             enhancedAaCombo->setEnabledByValue(dlssItemVal, canDlss);
         }
+        for (S32 fsrItemVal = 9; fsrItemVal <= 13; ++fsrItemVal)
+        {
+            enhancedAaCombo->setEnabledByValue(fsrItemVal, canFsr3);
+        }
         enhancedAaCombo->setToolTip(LLStringExplicit(
             canDlss
-                ? "Select edge smoothing and upscaling mode. Native TAA works on all GPUs; NVIDIA DLSS / DLAA uses RTX AI upscaling."
-                : "Select edge smoothing and upscaling mode. Native TAA + Render Scale works on all GPUs (for NVIDIA DLSS, place official NVIDIA Streamline & DLSS DLLs via 'DLSS Plugins...' and restart)."));
+                ? "Select edge smoothing and upscaling mode. AMD FSR Upscaling and Native TAA work on all GPUs; NVIDIA DLSS / DLAA uses RTX AI upscaling."
+                : "Select edge smoothing and upscaling mode. AMD FSR Upscaling and Native TAA work out of the box on NVIDIA, AMD, and Intel GPUs (optional NVIDIA DLSS can be added via 'DLSS Plugins...')."));
     }
 
     if (fsaaCombo)
     {
         fsaaCombo->setEnabledByValue(3, canDlss);
+        fsaaCombo->setEnabledByValue(4, canFsr3);
         if (nativeTaaRequested)
         {
             fsaaCombo->setToolTip(LLStringExplicit(
-                "Native TAA is currently selected on the Enhanced Graphics tab. Pick FXAA, SMAA, or NVIDIA DLSS here to switch."));
+                "Native TAA is currently selected on the Enhanced Graphics tab. Pick FXAA, SMAA, AMD FSR, or NVIDIA DLSS here to switch."));
         }
         else if (nativeSwapChain)
         {
             fsaaCombo->setToolTip(LLStringExplicit(
                 "Selects anti-aliasing mode (synchronized with Anti-Aliasing & Upscaling on the Enhanced Graphics tab). Applies immediately."));
+        }
+    }
+
+    if (fsr3FrameGenCb)
+    {
+        const bool canFsr3Fg = nativeSwapChain && fsr3FgSupported;
+        fsr3FrameGenCb->setEnabled(canFsr3Fg);
+        if (!canFsr3Fg)
+        {
+            fsr3FrameGenCb->setValue(false);
+            fsr3FrameGenCb->setToolTip(LLStringExplicit(
+                "AMD FSR Frame Generation requires DirectX 12 and the bundled AMD FidelityFX runtime DLLs."));
+        }
+        else
+        {
+            fsr3FrameGenCb->setToolTip(LLStringExplicit(
+                "Generates interpolated frames on NVIDIA, AMD, and Intel DirectX 12 GPUs using AMD FSR Frame Generation. Mutually exclusive with DLSS Frame Generation."));
         }
     }
 

@@ -142,6 +142,7 @@ public:
     bool                        updateJointLODs();
     void                        updateLODRiggedAttachments(void);
     void                        resumeD3D12Avatar3D(F32 cameraDistance, bool prioritizeRebuild);
+    void                        upgradeNearD3D12CoarseRiggedAttachments(F32 cameraDistance);
     void                        noteD3D12Near3D() { mD3D12Near3DFrame = gFrameCount; mWasD3D12Near3D = true; }
     bool                        isD3D12Near3D() const { return gFrameCount - mD3D12Near3DFrame <= 1u; }
     // <FS:Firedodo> Round 29: viewer frames since the avatar was last near 3D (the generator source

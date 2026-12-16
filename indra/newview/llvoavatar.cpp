@@ -14341,22 +14341,71 @@ void LLVOAvatar::resumeD3D12Avatar3D(F32 cameraDistance, bool prioritizeRebuild)
                 needsInitialGeom = true;
             }
         }
+        const S32 prevLod = volume->getLOD();
         const bool isLoadedMeshAtLod0 =
             volume->isMesh() &&
             volume->getVolume() != nullptr &&
             volume->getVolume()->isMeshAssetLoaded() &&
-            volume->getLOD() == 0 &&
+            prevLod == 0 &&
             cameraDistance <= 18.0f;
         if (volume->getVolume() && (prioritizeRebuild || cameraDistance <= 18.0f || needsInitialGeom))
         {
             volume->updateLOD();
         }
-        if (needsInitialGeom || missingFaceVb || isLoadedMeshAtLod0)
+        const bool lodUpgraded =
+            volume->isMesh() &&
+            volume->getVolume() != nullptr &&
+            volume->getVolume()->isMeshAssetLoaded() &&
+            prevLod < 3 &&
+            volume->getLOD() > prevLod &&
+            cameraDistance <= 18.0f;
+        if (needsInitialGeom || missingFaceVb || isLoadedMeshAtLod0 || lodUpgraded)
         {
             gPipeline.markRebuild(volDraw, LLDrawable::REBUILD_ALL);
             // Round 10: Also dirty & enqueue the spatial group onto mGroupQ1 so
             // LLVolumeGeometryManager::rebuildGeom() actually creates face VBOs on the next
             // frame even when LLVOVolume::updateGeometry() sees mVolumeChanged == false.
+            volume->dirtySpatialGroup();
+            if (LLSpatialGroup* sg = volDraw->getSpatialGroup(); sg && !sg->isDead())
+            {
+                sg->setState(LLSpatialGroup::GEOM_DIRTY);
+                gPipeline.markRebuild(sg);
+            }
+        }
+    }
+}
+
+void LLVOAvatar::upgradeNearD3D12CoarseRiggedAttachments(F32 cameraDistance)
+{
+    if (isSelf() || isUIAvatar() || mDrawable.isNull() || mDrawable->isDead())
+    {
+        return;
+    }
+    std::vector<LLVOVolume*> volumes;
+    getAssociatedVolumes(volumes);
+    for (LLVOVolume* volume : volumes)
+    {
+        if (!volume || volume->isDead() || volume->isHUDAttachment() ||
+            !volume->isMesh() || volume->getVolume() == nullptr ||
+            !volume->getVolume()->isMeshAssetLoaded() ||
+            volume->mDrawable.isNull() || volume->mDrawable->isDead())
+        {
+            continue;
+        }
+        const S32 prevLod = volume->getLOD();
+        if (prevLod >= 3)
+        {
+            continue;
+        }
+        LLDrawable* volDraw = volume->mDrawable.get();
+        if (volDraw->mDistanceWRTCamera <= 0.0f || volDraw->mDistanceWRTCamera > cameraDistance)
+        {
+            volDraw->mDistanceWRTCamera = llmax(0.01f, cameraDistance);
+        }
+        volume->updateLOD();
+        if (volume->getLOD() > prevLod)
+        {
+            gPipeline.markRebuild(volDraw, LLDrawable::REBUILD_ALL);
             volume->dirtySpatialGroup();
             if (LLSpatialGroup* sg = volDraw->getSpatialGroup(); sg && !sg->isDead())
             {

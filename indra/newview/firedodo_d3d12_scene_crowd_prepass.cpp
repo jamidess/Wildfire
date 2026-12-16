@@ -449,6 +449,7 @@ namespace firedodo_d3d12_scene
         U32 nearRepairLogFrame = 0u;
         std::uint64_t nearRepairLogKey = 0u;
         U32 lastProtected3DFrame = 0u;
+        U32 lastCoarseLodUpgradeFrame = 0u;
         U32 nearPromotionSince = 0u;
         // Round 24: first frame of the current near 3D demotion hold (0 = none) and its scene time.
         U32 nearDemoteSince = 0u;
@@ -4066,9 +4067,25 @@ namespace firedodo_d3d12_scene
             if (!wantImpostor && !dec.culledOffFrustum && !avatarp->isControlAvatar() &&
                 (dec.selfProximityFloorExempt || dec.rankDistSq <= kSourceLodNearDistSq))
             {
+                const bool wasNearForSourceLod =
+                    firedodo_d3d12_avatar_generated_lod::nearForSourceLod(avatarp->framesSinceD3D12Near3D());
                 if (dec.selfProximityFloorExempt) side.lastProtected3DFrame = frameNum;
                 if (avatarProfile) ++avatarProfile->near3DSelections;
                 avatarp->noteD3D12Near3D();
+                if (!wasNearForSourceLod && !avatarp->isSelf())
+                {
+                    const bool upgradeDue =
+                        side.lastCoarseLodUpgradeFrame == 0u ||
+                        frameNum < side.lastCoarseLodUpgradeFrame ||
+                        (frameNum - side.lastCoarseLodUpgradeFrame) >= 180u;
+                    if (upgradeDue)
+                    {
+                        side.lastCoarseLodUpgradeFrame = frameNum;
+                        // Upgrade ONLY rigged mesh attachments currently below Creator LOD 3
+                        // (avoids unconditionally rebuilding LOD 3 VBOs and bloating CpuVBOPool).
+                        avatarp->upgradeNearD3D12CoarseRiggedAttachments(dec.distMeters);
+                    }
+                }
                 if (dec.selfProximityFloorExempt || dec.rankDistSq <= kNearCrowdDistanceSq)
                 {
                     dec.throttleFrames = 1u;

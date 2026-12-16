@@ -473,9 +473,15 @@ inline std::uint8_t applyNearAvatarAndAlphaLodGuard(
         const float nearLimit = (currentLevel == 0u)
             ? kNearNoDecimationHysteresisMeters
             : kNearNoDecimationDistMeters;
-        if (avatarDistMeters <= nearLimit && !(avatarL0Tris > kMaxAvatarTriangles))
+        if (avatarDistMeters <= nearLimit)
         {
-            return 0u;
+            if (!(avatarL0Tris > kMaxAvatarTriangles))
+            {
+                return 0u;
+            }
+            // Even for >500k-tri avatars up close, cap at topology-preserving L1 so
+            // coarse L2/L3 meshopt_simplifySloppy never crushes faces, eyes, or hair.
+            return std::min<std::uint8_t>(selectedLevel, 1u);
         }
     }
     return selectedLevel;

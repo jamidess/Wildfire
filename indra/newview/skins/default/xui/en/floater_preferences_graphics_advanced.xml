@@ -433,6 +433,10 @@
           label="NVIDIA DLSS"
           name="DLSS"
           value="3" />
+        <combo_box.item
+          label="AMD FSR"
+          name="FSR3"
+          value="4" />
         <!-- </FS:Firedodo> -->
     </combo_box>
   <text

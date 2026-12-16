@@ -1419,7 +1419,10 @@ namespace firedodo_d3d12_cutover
         oldIbCap = st.directPresentStaticIndexCapBytes;
         const U64 curCombinedCap = static_cast<U64>(oldVbCap) + static_cast<U64>(oldIbCap);
 
-        if (totalVerts == 0u || totalIndices == 0u || !hasDraws)
+        const auto& srcDeltaVerts = pktSlot ? pktSlot->staticArenaDeltaVertices : st.staticArenaDeltaVertices;
+        const auto& srcDeltaIndices = pktSlot ? pktSlot->staticArenaDeltaIndices : st.staticArenaDeltaIndices;
+        if (totalVerts == 0u || totalIndices == 0u ||
+            (!hasDraws && srcDeltaVerts.empty() && srcDeltaIndices.empty()))
         {
             if (totalVerts == 0u && totalIndices == 0u && curCombinedCap >= (kMinShrinkSavingsBytes + 64ull * 1024ull * 1024ull))
             {
@@ -1453,8 +1456,6 @@ namespace firedodo_d3d12_cutover
         preservedIndices = (oldUploadedGeneration == generation && oldIb)
             ? std::min<U32>(oldUploadedIndices, totalIndices)
             : 0u;
-        const auto& srcDeltaVerts = pktSlot ? pktSlot->staticArenaDeltaVertices : st.staticArenaDeltaVertices;
-        const auto& srcDeltaIndices = pktSlot ? pktSlot->staticArenaDeltaIndices : st.staticArenaDeltaIndices;
         deltaVerts = static_cast<U32>(srcDeltaVerts.size());
         deltaIndices = static_cast<U32>(srcDeltaIndices.size());
         deltaVertexData = srcDeltaVerts.data();
@@ -3356,6 +3357,33 @@ namespace firedodo_d3d12_cutover
                 riggedIbv.SizeInBytes = static_cast<UINT>(reqIbBytes);
                 riggedIbv.Format = DXGI_FORMAT_R32_UINT;
             }
+            else if (deltaBindVertCount > 0u || deltaRiggedIndexCount > 0u)
+            {
+                static U32 sRiggedDeltaLayoutRejectLogs = 0u;
+                if (sRiggedDeltaLayoutRejectLogs < 16u || (sRiggedDeltaLayoutRejectLogs % 256u) == 0u)
+                {
+                    LL_WARNS("FiredodoD3D12")
+                        << "[D3D12RiggedDeltaLayoutReject] gen=" << generation
+                        << " oldUploadedGen=" << oldUploadedGen
+                        << " vertLayoutValid=" << (vertLayoutValid ? 1 : 0)
+                        << " idxLayoutValid=" << (idxLayoutValid ? 1 : 0)
+                        << " spansVertOk=" << (spansVertOk ? 1 : 0)
+                        << " spansIdxOk=" << (spansIdxOk ? 1 : 0)
+                        << " deltaVerts=" << deltaBindVertCount
+                        << " totalVerts=" << totalBindVerts
+                        << " preservedVerts=" << preservedBindVerts
+                        << " deltaIdx=" << deltaRiggedIndexCount
+                        << " totalIdx=" << totalRiggedIndices
+                        << " preservedIdx=" << preservedRiggedIndices
+                        << LL_ENDL;
+                }
+                ++sRiggedDeltaLayoutRejectLogs;
+                if (!spansVertOk || !spansIdxOk)
+                {
+                    swappedStagedDeltas = false;
+                }
+                return false;
+            }
         }
 
         if (activeArenaUpload && totalSkinnedOutVerts > 0u)
@@ -4010,6 +4038,7 @@ namespace firedodo_d3d12_cutover
             asyncComputeCmdList != nullptr &&
             vbDeltaBytes == 0u &&
             !newBindVb &&
+            !reservedBindFirstUse &&
             copyCurrResidentBytes == 0u &&
             copyPrevResidentBytes == 0u &&
             currSkinnedState == D3D12_RESOURCE_STATE_COMMON &&
@@ -4255,7 +4284,10 @@ namespace firedodo_d3d12_cutover
 
     void DirectNativeGpuSkinningBatch::commitAfterExecute(FiredodoD3D12NativeCutoverState& st, U64 retireFence) noexcept
     {
-        swappedStagedDeltas = false;
+        if (activeArenaUpload || (deltaBindVertCount == 0u && deltaRiggedIndexCount == 0u))
+        {
+            swappedStagedDeltas = false;
+        }
         auto& ng = nextGenState();
         auto& scratch = gpuSkinStagingScratch();
         U64 retiredCnt = 0u;

@@ -8,6 +8,7 @@
 #include "firedodo_d3d12_animated_avatar_proxy_manager.h"
 #include "firedodo_d3d12_buffer_factory_internal.h"
 #include "firedodo_d3d12_weather_clouds.h"
+#include "firedodo_fsr3_runtime.h"
 
 namespace firedodo_d3d12_cutover
 {
@@ -1493,6 +1494,12 @@ namespace firedodo_d3d12_cutover
         }
         if (st.directPresentUiLayerD3D12)
         {
+            if (firedodo_fsr3::isFrameGenSwapChainWrapped())
+            {
+                firedodo_fsr3::waitForFrameGenPresents();
+                firedodo_fsr3::disableFrameGenForFrame(nullptr, nullptr);
+            }
+            firedodo_fsr3::setLastFrameDirectUiResource(nullptr);
             st.directPresentUiLayerD3D12->Release();
             st.directPresentUiLayerD3D12 = nullptr;
         }

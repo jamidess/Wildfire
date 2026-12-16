@@ -140,6 +140,8 @@ bool queryDlssOptimalSettings(
     std::uint32_t& outRenderHeight,
     float& outSharpness) noexcept;
 std::uint64_t queryDlssVramUsageBytes() noexcept;
+bool hasAllocatedDlssSrResources() noexcept;
+bool hasAllocatedDlssRrResources() noexcept;
 void disableDlssSr(bool freeResources) noexcept;
 void disableDlssRr(bool freeResources) noexcept;
 bool evaluateDlssSr(const DlssSrEvalParams& params) noexcept;

@@ -732,6 +732,9 @@ private:
     void* mRTShadowGL = nullptr;
     void* mRTShadowGLHandle = nullptr;
 
+    // Split Demodulated Diffuse GI Raw Output (Phase 2 ReBLUR)
+    void* mRTDiffuseGiSharedD3D12 = nullptr;
+
     U32   mRTTexWidth = 0;
     U32   mRTTexHeight = 0;
 

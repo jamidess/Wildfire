@@ -5,6 +5,7 @@
 
 #include "llviewerprecompiledheaders.h"
 #include "firedodo_d3d12_pass_post_and_present_internal.h"
+#include "firedodo_fsr3_runtime.h"
 #include "firedodo_d3d12_nextgen_targets_internal.h"
 #include "firedodo_d3d12_world_post_engine_internal.h"
 #include "firedodo_d3d12_dxr_alpha_policy_internal.h"
@@ -92,10 +93,12 @@ namespace firedodo_d3d12_cutover
                     }
                 }
 
-                // R78 (D10) + R79b: When DLSS-RR is active (ctx.skipHandDenoiseForDlssRr), set pad0 bit 0
-                // so glossy/mirror reflections bypass hand-denoising (avoiding double-denoise) while 1-spp
-                // checkerboard indirect diffuse bounce is still temporally + spatially denoised so shadows
-                // never receive raw 1-spp grain.
+                // Phase 2 (ReBLUR / RR-Class Split Demodulated Denoiser):
+                // Independently denoises Specular Reflections and Demodulated Diffuse GI with dual Fast+Main
+                // history anti-lag clamping, firefly suppression, virtual-hit parallax, and 3-pass (step 1/2/4)
+                // hit-distance + lobe-anisotropic variance-guided À-Trous, remodulating by crisp RR guide albedos.
+                ID3D12Resource* compositeDiffGiTex = nullptr;
+                bool compositeDiffGiIsScratch = false;
                 if (prepassTargetsReadyThisFrame &&
                     thinGBufForComp != nullptr &&
                     ng.directPresentVelocityD3D12 != nullptr &&
@@ -104,23 +107,44 @@ namespace firedodo_d3d12_cutover
                     ng.dxrDenoiseRootSig && ng.dxrDenoiseTemporalPso && ng.dxrDenoiseAtrousPso &&
                     st.directPresentSrvHeap && st.directPresentSrvDescriptorSize != 0u &&
                     ng.dxrDenoiseHistoryD3D12[0] && ng.dxrDenoiseHistoryD3D12[1] &&
+                    ng.dxrSpecFastHistD3D12[0] && ng.dxrSpecFastHistD3D12[1] &&
+                    ng.dxrSpecMomentsD3D12[0] && ng.dxrSpecMomentsD3D12[1] &&
+                    ng.dxrDiffHistoryD3D12[0] && ng.dxrDiffHistoryD3D12[1] &&
+                    ng.dxrDiffFastHistD3D12[0] && ng.dxrDiffFastHistD3D12[1] &&
+                    ng.dxrDiffMomentsD3D12[0] && ng.dxrDiffMomentsD3D12[1] &&
+                    ng.dxrDenoiseVarScratchD3D12[0] && ng.dxrDenoiseVarScratchD3D12[1] &&
+                    ng.dxrDiffOutScratch_D3D12 &&
                     ng.dxrDenoiseLinDepthD3D12[0] && ng.dxrDenoiseLinDepthD3D12[1] &&
                     ng.dxrDenoiseScratchA_D3D12 && ng.dxrDenoiseScratchB_D3D12)
                 {
-                    D3D12ScopedPixEvent pixDxrDenoise(epilogueCmdList, L"Pass_DenoiseDxrReflectionAndGi");
+                    D3D12ScopedPixEvent pixDxrDenoise(epilogueCmdList, L"Pass_ReblurSplitDenoiseDxrSpecAndDiffGi");
                     const U32 prevIdx = ng.dxrDenoisePingPongIdx & 1u;
                     const U32 curIdx = prevIdx ^ 1u;
-                    ID3D12Resource* const prevHistTex = ng.dxrDenoiseHistoryD3D12[prevIdx];
-                    ID3D12Resource* const curHistTex = ng.dxrDenoiseHistoryD3D12[curIdx];
+                    ID3D12Resource* const prevSpecHist = ng.dxrDenoiseHistoryD3D12[prevIdx];
+                    ID3D12Resource* const curSpecHist  = ng.dxrDenoiseHistoryD3D12[curIdx];
+                    ID3D12Resource* const prevSpecFast = ng.dxrSpecFastHistD3D12[prevIdx];
+                    ID3D12Resource* const curSpecFast  = ng.dxrSpecFastHistD3D12[curIdx];
+                    ID3D12Resource* const prevSpecMom  = ng.dxrSpecMomentsD3D12[prevIdx];
+                    ID3D12Resource* const curSpecMom   = ng.dxrSpecMomentsD3D12[curIdx];
+                    ID3D12Resource* const prevDiffHist = ng.dxrDiffHistoryD3D12[prevIdx];
+                    ID3D12Resource* const curDiffHist  = ng.dxrDiffHistoryD3D12[curIdx];
+                    ID3D12Resource* const prevDiffFast = ng.dxrDiffFastHistD3D12[prevIdx];
+                    ID3D12Resource* const curDiffFast  = ng.dxrDiffFastHistD3D12[curIdx];
+                    ID3D12Resource* const prevDiffMom  = ng.dxrDiffMomentsD3D12[prevIdx];
+                    ID3D12Resource* const curDiffMom   = ng.dxrDiffMomentsD3D12[curIdx];
+                    ID3D12Resource* const varScratch0  = ng.dxrDenoiseVarScratchD3D12[0];
+                    ID3D12Resource* const varScratch1  = ng.dxrDenoiseVarScratchD3D12[1];
                     ID3D12Resource* const prevLinDepthTex = ng.dxrDenoiseLinDepthD3D12[prevIdx];
-                    ID3D12Resource* const curLinDepthTex = ng.dxrDenoiseLinDepthD3D12[curIdx];
+                    ID3D12Resource* const curLinDepthTex  = ng.dxrDenoiseLinDepthD3D12[curIdx];
+
+                    static constexpr U32 kDnSetStride = 15u; // 11 SRVs (t0..t10) + 4 UAVs (u0..u3)
                     auto dnCpu = [&](U32 setIdx, U32 descIdx) noexcept -> D3D12_CPU_DESCRIPTOR_HANDLE {
                         return unifiedSvCpuHandle(
                             st.directPresentSrvHeap,
                             st.directPresentSrvDescriptorSize,
                             slot,
                             kUnifiedPostPassesBase + kUnifiedDxrDenoiseOffset,
-                            setIdx * 9u + descIdx);
+                            setIdx * kDnSetStride + descIdx);
                     };
                     auto dnGpu = [&](U32 setIdx) noexcept -> D3D12_GPU_DESCRIPTOR_HANDLE {
                         return unifiedSvGpuHandle(
@@ -128,7 +152,7 @@ namespace firedodo_d3d12_cutover
                             st.directPresentSrvDescriptorSize,
                             slot,
                             kUnifiedPostPassesBase + kUnifiedDxrDenoiseOffset,
-                            setIdx * 9u);
+                            setIdx * kDnSetStride);
                     };
 
                     D3D12_SHADER_RESOURCE_VIEW_DESC colorSrv = {};
@@ -137,14 +161,20 @@ namespace firedodo_d3d12_cutover
                     colorSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
                     colorSrv.Texture2D.MipLevels = 1u;
 
-                    D3D12_SHADER_RESOURCE_VIEW_DESC denoiseColorSrv = colorSrv;
-                    denoiseColorSrv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                    D3D12_SHADER_RESOURCE_VIEW_DESC rgba16Srv = colorSrv;
+                    rgba16Srv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
                     D3D12_SHADER_RESOURCE_VIEW_DESC gbufDnSrv = colorSrv;
                     gbufDnSrv.Format = thinCompFmt;
 
                     D3D12_SHADER_RESOURCE_VIEW_DESC r32Srv = colorSrv;
                     r32Srv.Format = DXGI_FORMAT_R32_FLOAT;
+
+                    D3D12_SHADER_RESOURCE_VIEW_DESC r16Srv = colorSrv;
+                    r16Srv.Format = DXGI_FORMAT_R16_FLOAT;
+
+                    D3D12_SHADER_RESOURCE_VIEW_DESC rg16Srv = colorSrv;
+                    rg16Srv.Format = DXGI_FORMAT_R16G16_FLOAT;
 
                     D3D12_SHADER_RESOURCE_VIEW_DESC velSrv = colorSrv;
                     velSrv.Format = DXGI_FORMAT_R16G16_FLOAT;
@@ -167,73 +197,113 @@ namespace firedodo_d3d12_cutover
                         }
                     }
 
-                    D3D12_UNORDERED_ACCESS_VIEW_DESC colorUav = {};
-                    colorUav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-                    colorUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                    ID3D12Resource* validDiffGiTex = nullptr;
+                    if (ctx.dxrDiffGiTex != nullptr)
+                    {
+                        const D3D12_RESOURCE_DESC dgDesc = ctx.dxrDiffGiTex->GetDesc();
+                        if (dgDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                            dgDesc.Width == static_cast<UINT64>(renderW) &&
+                            dgDesc.Height == renderH)
+                        {
+                            validDiffGiTex = ctx.dxrDiffGiTex;
+                        }
+                    }
 
-                    D3D12_UNORDERED_ACCESS_VIEW_DESC r32Uav = colorUav;
+                    const bool hasRrGuides =
+                        ng.rrDiffuseAlbedoD3D12 != nullptr &&
+                        ng.rrSpecularAlbedoD3D12 != nullptr &&
+                        ng.rrGuideTargetsWidth == renderW &&
+                        ng.rrGuideTargetsHeight == renderH;
+                    ID3D12Resource* const rrSpecGuide = hasRrGuides ? ng.rrSpecularAlbedoD3D12 : nullptr;
+                    ID3D12Resource* const rrDiffGuide = hasRrGuides ? ng.rrDiffuseAlbedoD3D12 : nullptr;
+                    ID3D12Resource* const rrHitDistR16 =
+                        (hasRrGuides && ng.rrHitDistanceD3D12 != nullptr) ? ng.rrHitDistanceD3D12 : nullptr;
+
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC rgba16Uav = {};
+                    rgba16Uav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                    rgba16Uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC r32Uav = rgba16Uav;
                     r32Uav.Format = DXGI_FORMAT_R32_FLOAT;
 
-                    // Set 0: CSDxrDenoiseTemporalMain (7 SRVs t0..t6 + 2 UAVs u0..u1)
-                    st.directPresentDevice->CreateShaderResourceView(dxrReflTex, &colorSrv, dnCpu(0u, 0u));
-                    st.directPresentDevice->CreateShaderResourceView(thinGBufForComp, &gbufDnSrv, dnCpu(0u, 1u));
-                    st.directPresentDevice->CreateShaderResourceView(st.directPresentDepthD3D12, &r32Srv, dnCpu(0u, 2u));
-                    st.directPresentDevice->CreateShaderResourceView(ng.directPresentVelocityD3D12, &velSrv, dnCpu(0u, 3u));
-                    st.directPresentDevice->CreateShaderResourceView(prevHistTex, &denoiseColorSrv, dnCpu(0u, 4u));
-                    st.directPresentDevice->CreateShaderResourceView(prevLinDepthTex, &r32Srv, dnCpu(0u, 5u));
-                    st.directPresentDevice->CreateShaderResourceView(validHitDistTex, &hitDistSrv, dnCpu(0u, 6u));
-                    st.directPresentDevice->CreateUnorderedAccessView(curHistTex, nullptr, &colorUav, dnCpu(0u, 7u));
-                    st.directPresentDevice->CreateUnorderedAccessView(curLinDepthTex, nullptr, &r32Uav, dnCpu(0u, 8u));
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC rg16Uav = rgba16Uav;
+                    rg16Uav.Format = DXGI_FORMAT_R16G16_FLOAT;
 
-                    // Set 1: CSDxrDenoiseAtrousMain step=2 (curHist -> scratchA)
-                    st.directPresentDevice->CreateShaderResourceView(curHistTex, &denoiseColorSrv, dnCpu(1u, 0u));
-                    st.directPresentDevice->CreateShaderResourceView(thinGBufForComp, &gbufDnSrv, dnCpu(1u, 1u));
-                    st.directPresentDevice->CreateShaderResourceView(curLinDepthTex, &r32Srv, dnCpu(1u, 2u));
-                    st.directPresentDevice->CreateShaderResourceView(nullptr, &velSrv, dnCpu(1u, 3u));
-                    st.directPresentDevice->CreateShaderResourceView(nullptr, &denoiseColorSrv, dnCpu(1u, 4u));
-                    st.directPresentDevice->CreateShaderResourceView(nullptr, &r32Srv, dnCpu(1u, 5u));
-                    st.directPresentDevice->CreateShaderResourceView(nullptr, &hitDistSrv, dnCpu(1u, 6u));
-                    st.directPresentDevice->CreateUnorderedAccessView(ng.dxrDenoiseScratchA_D3D12, nullptr, &colorUav, dnCpu(1u, 7u));
-                    st.directPresentDevice->CreateUnorderedAccessView(nullptr, nullptr, &r32Uav, dnCpu(1u, 8u));
-
-                    // Set 2: CSDxrDenoiseAtrousMain step=4 (scratchA -> scratchB)
-                    st.directPresentDevice->CreateShaderResourceView(ng.dxrDenoiseScratchA_D3D12, &denoiseColorSrv, dnCpu(2u, 0u));
-                    st.directPresentDevice->CreateShaderResourceView(thinGBufForComp, &gbufDnSrv, dnCpu(2u, 1u));
-                    st.directPresentDevice->CreateShaderResourceView(curLinDepthTex, &r32Srv, dnCpu(2u, 2u));
-                    st.directPresentDevice->CreateShaderResourceView(nullptr, &velSrv, dnCpu(2u, 3u));
-                    st.directPresentDevice->CreateShaderResourceView(nullptr, &denoiseColorSrv, dnCpu(2u, 4u));
-                    st.directPresentDevice->CreateShaderResourceView(nullptr, &r32Srv, dnCpu(2u, 5u));
-                    st.directPresentDevice->CreateShaderResourceView(nullptr, &hitDistSrv, dnCpu(2u, 6u));
-                    st.directPresentDevice->CreateUnorderedAccessView(ng.dxrDenoiseScratchB_D3D12, nullptr, &colorUav, dnCpu(2u, 7u));
-                    st.directPresentDevice->CreateUnorderedAccessView(nullptr, nullptr, &r32Uav, dnCpu(2u, 8u));
-
-                    D3D12_RESOURCE_BARRIER preTemp[5] = {};
-                    UINT preTempCount = 4u;
-                    preTemp[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    preTemp[0].Transition = {
-                        dxrReflTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
-                    preTemp[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    preTemp[1].Transition = {
-                        st.directPresentDepthD3D12, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
-                    preTemp[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    preTemp[2].Transition = {
-                        curHistTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
-                    preTemp[3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    preTemp[3].Transition = {
-                        curLinDepthTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
-                    if (validHitDistTex != nullptr)
+                    auto writeDnSet = [&](
+                        U32 setIdx,
+                        ID3D12Resource* s0, const D3D12_SHADER_RESOURCE_VIEW_DESC& s0Desc,
+                        ID3D12Resource* s1, ID3D12Resource* s2, ID3D12Resource* s3,
+                        ID3D12Resource* s4, ID3D12Resource* s5, ID3D12Resource* s6,
+                        ID3D12Resource* s7, ID3D12Resource* s8, ID3D12Resource* s9, ID3D12Resource* s10,
+                        ID3D12Resource* u0, ID3D12Resource* u1, ID3D12Resource* u2, ID3D12Resource* u3) noexcept
                     {
-                        preTemp[4].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                        preTemp[4].Transition = {
-                            validHitDistTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
-                        preTempCount = 5u;
+                        st.directPresentDevice->CreateShaderResourceView(s0, &s0Desc, dnCpu(setIdx, 0u));
+                        st.directPresentDevice->CreateShaderResourceView(s1, &gbufDnSrv, dnCpu(setIdx, 1u));
+                        st.directPresentDevice->CreateShaderResourceView(s2, &r32Srv, dnCpu(setIdx, 2u));
+                        st.directPresentDevice->CreateShaderResourceView(s3, &velSrv, dnCpu(setIdx, 3u));
+                        st.directPresentDevice->CreateShaderResourceView(s4, &rgba16Srv, dnCpu(setIdx, 4u));
+                        st.directPresentDevice->CreateShaderResourceView(s5, &r32Srv, dnCpu(setIdx, 5u));
+                        st.directPresentDevice->CreateShaderResourceView(s6, &hitDistSrv, dnCpu(setIdx, 6u));
+                        st.directPresentDevice->CreateShaderResourceView(s7, &rgba16Srv, dnCpu(setIdx, 7u));
+                        st.directPresentDevice->CreateShaderResourceView(s8, &rg16Srv, dnCpu(setIdx, 8u));
+                        st.directPresentDevice->CreateShaderResourceView(s9, &rgba16Srv, dnCpu(setIdx, 9u));
+                        st.directPresentDevice->CreateShaderResourceView(s10, &r16Srv, dnCpu(setIdx, 10u));
+                        st.directPresentDevice->CreateUnorderedAccessView(u0, nullptr, &rgba16Uav, dnCpu(setIdx, 11u));
+                        st.directPresentDevice->CreateUnorderedAccessView(u1, nullptr, &r32Uav, dnCpu(setIdx, 12u));
+                        st.directPresentDevice->CreateUnorderedAccessView(u2, nullptr, &rgba16Uav, dnCpu(setIdx, 13u));
+                        st.directPresentDevice->CreateUnorderedAccessView(u3, nullptr, &rg16Uav, dnCpu(setIdx, 14u));
+                    };
+
+                    // Set 0: Specular Temporal (dxrReflTex -> curSpecHist, curLinDepth, curSpecFast, curSpecMom)
+                    writeDnSet(0u,
+                        dxrReflTex, colorSrv, thinGBufForComp, st.directPresentDepthD3D12, ng.directPresentVelocityD3D12,
+                        prevSpecHist, prevLinDepthTex, validHitDistTex, prevSpecFast, prevSpecMom, rrSpecGuide, rrHitDistR16,
+                        curSpecHist, curLinDepthTex, curSpecFast, curSpecMom);
+
+                    // Set 1: Specular Atrous step=1 (curSpecHist -> ScratchA, curSpecMom -> varScratch0)
+                    writeDnSet(1u,
+                        curSpecHist, rgba16Srv, thinGBufForComp, curLinDepthTex, nullptr,
+                        nullptr, nullptr, validHitDistTex, curSpecFast, curSpecMom, nullptr, rrHitDistR16,
+                        ng.dxrDenoiseScratchA_D3D12, nullptr, nullptr, varScratch0);
+
+                    // Set 2: Specular Atrous step=2 (ScratchA -> ScratchB, varScratch0 -> varScratch1)
+                    writeDnSet(2u,
+                        ng.dxrDenoiseScratchA_D3D12, rgba16Srv, thinGBufForComp, curLinDepthTex, nullptr,
+                        nullptr, nullptr, validHitDistTex, curSpecFast, varScratch0, nullptr, rrHitDistR16,
+                        ng.dxrDenoiseScratchB_D3D12, nullptr, nullptr, varScratch1);
+
+                    // Set 3: Specular Atrous step=4 + Remodulate (ScratchB -> ScratchA, reads varScratch1 & rrSpecGuide)
+                    writeDnSet(3u,
+                        ng.dxrDenoiseScratchB_D3D12, rgba16Srv, thinGBufForComp, curLinDepthTex, nullptr,
+                        nullptr, nullptr, validHitDistTex, curSpecFast, varScratch1, rrSpecGuide, rrHitDistR16,
+                        ng.dxrDenoiseScratchA_D3D12, nullptr, nullptr, nullptr);
+
+                    if (validDiffGiTex != nullptr)
+                    {
+                        // Set 4: Diffuse GI Temporal (validDiffGiTex -> curDiffHist, curDiffFast, curDiffMom)
+                        writeDnSet(4u,
+                            validDiffGiTex, rgba16Srv, thinGBufForComp, st.directPresentDepthD3D12, ng.directPresentVelocityD3D12,
+                            prevDiffHist, prevLinDepthTex, nullptr, prevDiffFast, prevDiffMom, rrDiffGuide, nullptr,
+                            curDiffHist, nullptr, curDiffFast, curDiffMom);
+
+                        // Set 5: Diffuse GI Atrous step=1 (curDiffHist -> dxrDiffOutScratch, curDiffMom -> varScratch0)
+                        writeDnSet(5u,
+                            curDiffHist, rgba16Srv, thinGBufForComp, curLinDepthTex, nullptr,
+                            nullptr, nullptr, nullptr, curDiffFast, curDiffMom, nullptr, nullptr,
+                            ng.dxrDiffOutScratch_D3D12, nullptr, nullptr, varScratch0);
+
+                        // Set 6: Diffuse GI Atrous step=2 (dxrDiffOutScratch -> ScratchB, varScratch0 -> varScratch1)
+                        writeDnSet(6u,
+                            ng.dxrDiffOutScratch_D3D12, rgba16Srv, thinGBufForComp, curLinDepthTex, nullptr,
+                            nullptr, nullptr, nullptr, curDiffFast, varScratch0, nullptr, nullptr,
+                            ng.dxrDenoiseScratchB_D3D12, nullptr, nullptr, varScratch1);
+
+                        // Set 7: Diffuse GI Atrous step=4 + Remodulate (ScratchB -> dxrDiffOutScratch, reads varScratch1 & rrDiffGuide)
+                        writeDnSet(7u,
+                            ng.dxrDenoiseScratchB_D3D12, rgba16Srv, thinGBufForComp, curLinDepthTex, nullptr,
+                            nullptr, nullptr, nullptr, curDiffFast, varScratch1, rrDiffGuide, nullptr,
+                            ng.dxrDiffOutScratch_D3D12, nullptr, nullptr, nullptr);
                     }
-                    epilogueCmdList->ResourceBarrier(preTempCount, preTemp);
 
                     struct DxrDenoiseConsts
                     {
@@ -253,16 +323,22 @@ namespace firedodo_d3d12_cutover
                         std::array<float, 16> prevViewProjForCurrCamRel;
                     };
                     static_assert(sizeof(DxrDenoiseConsts) == 44u * 4u, "DxrDenoiseConsts must be 44 DWORDs");
-                    const U32 denoiseFlags =
+                    const U32 specBaseFlags =
                         (ctx.skipHandDenoiseForDlssRr ? 1u : 0u) |
-                        (validHitDistTex != nullptr ? 2u : 0u);
+                        (validHitDistTex != nullptr ? 2u : 0u) |
+                        (rrSpecGuide != nullptr ? 8u : 0u) |
+                        (rrHitDistR16 != nullptr ? 32u : 0u);
+                    const U32 diffBaseFlags =
+                        4u |
+                        (rrDiffGuide != nullptr ? 8u : 0u);
+
                     DxrDenoiseConsts dnConsts = {
                         renderW,
                         renderH,
                         reverseMainDepthPrepass ? 1u : 0u,
                         (ng.dxrDenoiseHistoryValid && hasValidPrevCamRelHistory) ? 1u : 0u,
                         1u,
-                        denoiseFlags,
+                        specBaseFlags,
                         frameCamNearZ,
                         frameCamFarZ,
                         ng.motionVecScaleX / static_cast<float>(std::max<U32>(1u, renderW)),
@@ -272,40 +348,75 @@ namespace firedodo_d3d12_cutover
                         ctx.invViewProj,
                         ctx.prevViewProjForCurrCamRel};
 
-                    epilogueCmdList->SetComputeRootSignature(ng.dxrDenoiseRootSig);
-                    epilogueCmdList->SetComputeRoot32BitConstants(0u, 44u, &dnConsts, 0u);
-                    epilogueCmdList->SetPipelineState(ng.dxrDenoiseTemporalPso);
-                    epilogueCmdList->SetComputeRootDescriptorTable(1u, dnGpu(0u));
-                    epilogueCmdList->Dispatch((renderW + 7u) / 8u, (renderH + 7u) / 8u, 1u);
+                    const UINT groupsX = (renderW + 7u) / 8u;
+                    const UINT groupsY = (renderH + 7u) / 8u;
 
-                    D3D12_RESOURCE_BARRIER preAtr1[5] = {};
-                    UINT preAtr1Count = 4u;
-                    preAtr1[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    preAtr1[0].Transition = {
-                        dxrReflTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON};
-                    preAtr1[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    preAtr1[1].Transition = {
-                        st.directPresentDepthD3D12, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE};
-                    preAtr1[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    preAtr1[2].Transition = {
-                        curHistTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
-                    preAtr1[3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    preAtr1[3].Transition = {
-                        curLinDepthTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                    // Pre-Temporal barriers (both Specular and Diffuse Temporal read HW depth once).
+                    D3D12_RESOURCE_BARRIER preTemp[12] = {};
+                    UINT preTempCount = 0u;
+                    auto addT = [&](D3D12_RESOURCE_BARRIER* arr, UINT& cnt, ID3D12Resource* res,
+                                    D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) noexcept {
+                        arr[cnt].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        arr[cnt].Transition = {res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+                        ++cnt;
+                    };
+                    addT(preTemp, preTempCount, dxrReflTex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    addT(preTemp, preTempCount, st.directPresentDepthD3D12, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    addT(preTemp, preTempCount, curSpecHist, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    addT(preTemp, preTempCount, curSpecFast, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    addT(preTemp, preTempCount, curSpecMom,  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    addT(preTemp, preTempCount, curLinDepthTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                     if (validHitDistTex != nullptr)
                     {
-                        preAtr1[4].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                        preAtr1[4].Transition = {
-                            validHitDistTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON};
-                        preAtr1Count = 5u;
+                        addT(preTemp, preTempCount, validHitDistTex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                     }
-                    epilogueCmdList->ResourceBarrier(preAtr1Count, preAtr1);
+                    if (validDiffGiTex != nullptr)
+                    {
+                        addT(preTemp, preTempCount, validDiffGiTex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                        addT(preTemp, preTempCount, curDiffHist, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        addT(preTemp, preTempCount, curDiffFast, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        addT(preTemp, preTempCount, curDiffMom,  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    }
+                    epilogueCmdList->ResourceBarrier(preTempCount, preTemp);
+                    ++perf.resourceBarrierCalls;
+                    perf.resourceTransitionsCount += preTempCount;
 
+                    epilogueCmdList->SetComputeRootSignature(ng.dxrDenoiseRootSig);
+                    epilogueCmdList->SetPipelineState(ng.dxrDenoiseTemporalPso);
+                    epilogueCmdList->SetComputeRoot32BitConstants(0u, 44u, &dnConsts, 0u);
+                    epilogueCmdList->SetComputeRootDescriptorTable(1u, dnGpu(0u));
+                    epilogueCmdList->Dispatch(groupsX, groupsY, 1u);
+
+                    if (validDiffGiTex != nullptr)
+                    {
+                        dnConsts.pad0 = diffBaseFlags;
+                        epilogueCmdList->SetComputeRoot32BitConstants(0u, 44u, &dnConsts, 0u);
+                        epilogueCmdList->SetComputeRootDescriptorTable(1u, dnGpu(4u));
+                        epilogueCmdList->Dispatch(groupsX, groupsY, 1u);
+                    }
+
+                    // Post-Temporal barriers: restore raw inputs & HW depth, transition history/moments to SRV, varScratch0 to UAV.
+                    D3D12_RESOURCE_BARRIER postTemp[12] = {};
+                    UINT postTempCount = 0u;
+                    addT(postTemp, postTempCount, dxrReflTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+                    addT(postTemp, postTempCount, st.directPresentDepthD3D12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                    addT(postTemp, postTempCount, curSpecHist, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    addT(postTemp, postTempCount, curSpecFast, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    addT(postTemp, postTempCount, curSpecMom,  D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    addT(postTemp, postTempCount, curLinDepthTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    addT(postTemp, postTempCount, varScratch0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    if (validDiffGiTex != nullptr)
+                    {
+                        addT(postTemp, postTempCount, validDiffGiTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+                        addT(postTemp, postTempCount, curDiffHist, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                        addT(postTemp, postTempCount, curDiffFast, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                        addT(postTemp, postTempCount, curDiffMom,  D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    }
+                    epilogueCmdList->ResourceBarrier(postTempCount, postTemp);
+                    ++perf.resourceBarrierCalls;
+                    perf.resourceTransitionsCount += postTempCount;
+
+                    // --- Specular 3-Pass Variance-Guided À-Trous (step=1 -> ScratchA, step=2 -> ScratchB, step=4+remod -> ScratchA) ---
                     ng.directTransientPool.activateForPass(
                         epilogueCmdList,
                         firedodo_d3d12_render_graph::RgTransientSlot::DxrScratchA,
@@ -315,11 +426,12 @@ namespace firedodo_d3d12_cutover
                         &perf.resourceBarrierCalls,
                         &perf.resourceTransitionsCount);
 
-                    dnConsts.stepSize = 2u;
-                    epilogueCmdList->SetComputeRoot32BitConstants(0u, 44u, &dnConsts, 0u);
                     epilogueCmdList->SetPipelineState(ng.dxrDenoiseAtrousPso);
+                    dnConsts.stepSize = 1u;
+                    dnConsts.pad0 = specBaseFlags;
+                    epilogueCmdList->SetComputeRoot32BitConstants(0u, 44u, &dnConsts, 0u);
                     epilogueCmdList->SetComputeRootDescriptorTable(1u, dnGpu(1u));
-                    epilogueCmdList->Dispatch((renderW + 7u) / 8u, (renderH + 7u) / 8u, 1u);
+                    epilogueCmdList->Dispatch(groupsX, groupsY, 1u);
 
                     ng.directTransientPool.transitionSlot(
                         epilogueCmdList,
@@ -337,33 +449,151 @@ namespace firedodo_d3d12_cutover
                         ebActiveThisFrame,
                         &perf.resourceBarrierCalls,
                         &perf.resourceTransitionsCount);
+                    {
+                        D3D12_RESOURCE_BARRIER vSwap[2] = {};
+                        UINT vCnt = 0u;
+                        addT(vSwap, vCnt, varScratch0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                        addT(vSwap, vCnt, varScratch1, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        epilogueCmdList->ResourceBarrier(vCnt, vSwap);
+                        ++perf.resourceBarrierCalls;
+                        perf.resourceTransitionsCount += vCnt;
+                    }
 
-                    dnConsts.stepSize = 4u;
+                    dnConsts.stepSize = 2u;
+                    dnConsts.pad0 = specBaseFlags;
                     epilogueCmdList->SetComputeRoot32BitConstants(0u, 44u, &dnConsts, 0u);
                     epilogueCmdList->SetComputeRootDescriptorTable(1u, dnGpu(2u));
-                    epilogueCmdList->Dispatch((renderW + 7u) / 8u, (renderH + 7u) / 8u, 1u);
+                    epilogueCmdList->Dispatch(groupsX, groupsY, 1u);
 
                     ng.directTransientPool.transitionSlot(
                         epilogueCmdList,
+                        firedodo_d3d12_render_graph::RgTransientSlot::DxrScratchB,
+                        firedodo_d3d12_render_graph::RgResourceAccess::ShaderReadCS,
+                        firedodo_d3d12_render_graph::RgQueueKind::Direct,
+                        ebActiveThisFrame,
+                        &perf.resourceBarrierCalls,
+                        &perf.resourceTransitionsCount);
+                    ng.directTransientPool.transitionSlot(
+                        epilogueCmdList,
                         firedodo_d3d12_render_graph::RgTransientSlot::DxrScratchA,
+                        firedodo_d3d12_render_graph::RgResourceAccess::UnorderedAccess,
+                        firedodo_d3d12_render_graph::RgQueueKind::Direct,
+                        ebActiveThisFrame,
+                        &perf.resourceBarrierCalls,
+                        &perf.resourceTransitionsCount);
+                    {
+                        D3D12_RESOURCE_BARRIER vDone[1] = {};
+                        UINT vCnt = 0u;
+                        addT(vDone, vCnt, varScratch1, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                        epilogueCmdList->ResourceBarrier(vCnt, vDone);
+                        ++perf.resourceBarrierCalls;
+                        perf.resourceTransitionsCount += vCnt;
+                    }
+
+                    dnConsts.stepSize = 4u;
+                    dnConsts.pad0 = specBaseFlags | 16u; // remodulate by crisp rrSpecularAlbedo
+                    epilogueCmdList->SetComputeRoot32BitConstants(0u, 44u, &dnConsts, 0u);
+                    epilogueCmdList->SetComputeRootDescriptorTable(1u, dnGpu(3u));
+                    epilogueCmdList->Dispatch(groupsX, groupsY, 1u);
+
+                    if (validHitDistTex != nullptr)
+                    {
+                        D3D12_RESOURCE_BARRIER hdRest[1] = {};
+                        UINT hdCnt = 0u;
+                        addT(hdRest, hdCnt, validHitDistTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+                        epilogueCmdList->ResourceBarrier(hdCnt, hdRest);
+                        ++perf.resourceBarrierCalls;
+                        perf.resourceTransitionsCount += hdCnt;
+                    }
+
+                    // --- Diffuse GI 3-Pass Variance-Guided À-Trous (step=1 -> diffOut, step=2 -> ScratchB, step=4+remod -> diffOut) ---
+                    if (validDiffGiTex != nullptr)
+                    {
+                        {
+                            D3D12_RESOURCE_BARRIER dPre1[2] = {};
+                            UINT dCnt = 0u;
+                            addT(dPre1, dCnt, ng.dxrDiffOutScratch_D3D12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                            addT(dPre1, dCnt, varScratch0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                            epilogueCmdList->ResourceBarrier(dCnt, dPre1);
+                            ++perf.resourceBarrierCalls;
+                            perf.resourceTransitionsCount += dCnt;
+                        }
+                        dnConsts.stepSize = 1u;
+                        dnConsts.pad0 = diffBaseFlags;
+                        epilogueCmdList->SetComputeRoot32BitConstants(0u, 44u, &dnConsts, 0u);
+                        epilogueCmdList->SetComputeRootDescriptorTable(1u, dnGpu(5u));
+                        epilogueCmdList->Dispatch(groupsX, groupsY, 1u);
+
+                        ng.directTransientPool.transitionSlot(
+                            epilogueCmdList,
+                            firedodo_d3d12_render_graph::RgTransientSlot::DxrScratchB,
+                            firedodo_d3d12_render_graph::RgResourceAccess::UnorderedAccess,
+                            firedodo_d3d12_render_graph::RgQueueKind::Direct,
+                            ebActiveThisFrame,
+                            &perf.resourceBarrierCalls,
+                            &perf.resourceTransitionsCount);
+                        {
+                            D3D12_RESOURCE_BARRIER dPre2[3] = {};
+                            UINT dCnt = 0u;
+                            addT(dPre2, dCnt, ng.dxrDiffOutScratch_D3D12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                            addT(dPre2, dCnt, varScratch0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                            addT(dPre2, dCnt, varScratch1, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                            epilogueCmdList->ResourceBarrier(dCnt, dPre2);
+                            ++perf.resourceBarrierCalls;
+                            perf.resourceTransitionsCount += dCnt;
+                        }
+                        dnConsts.stepSize = 2u;
+                        dnConsts.pad0 = diffBaseFlags;
+                        epilogueCmdList->SetComputeRoot32BitConstants(0u, 44u, &dnConsts, 0u);
+                        epilogueCmdList->SetComputeRootDescriptorTable(1u, dnGpu(6u));
+                        epilogueCmdList->Dispatch(groupsX, groupsY, 1u);
+
+                        ng.directTransientPool.transitionSlot(
+                            epilogueCmdList,
+                            firedodo_d3d12_render_graph::RgTransientSlot::DxrScratchB,
+                            firedodo_d3d12_render_graph::RgResourceAccess::ShaderReadCS,
+                            firedodo_d3d12_render_graph::RgQueueKind::Direct,
+                            ebActiveThisFrame,
+                            &perf.resourceBarrierCalls,
+                            &perf.resourceTransitionsCount);
+                        {
+                            D3D12_RESOURCE_BARRIER dPre3[2] = {};
+                            UINT dCnt = 0u;
+                            addT(dPre3, dCnt, ng.dxrDiffOutScratch_D3D12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                            addT(dPre3, dCnt, varScratch1, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                            epilogueCmdList->ResourceBarrier(dCnt, dPre3);
+                            ++perf.resourceBarrierCalls;
+                            perf.resourceTransitionsCount += dCnt;
+                        }
+                        dnConsts.stepSize = 4u;
+                        dnConsts.pad0 = diffBaseFlags | 16u; // remodulate by crisp rrDiffuseAlbedo
+                        epilogueCmdList->SetComputeRoot32BitConstants(0u, 44u, &dnConsts, 0u);
+                        epilogueCmdList->SetComputeRootDescriptorTable(1u, dnGpu(7u));
+                        epilogueCmdList->Dispatch(groupsX, groupsY, 1u);
+
+                        compositeDiffGiTex = ng.dxrDiffOutScratch_D3D12;
+                        compositeDiffGiIsScratch = true;
+                    }
+
+                    ng.directTransientPool.transitionSlot(
+                        epilogueCmdList,
+                        firedodo_d3d12_render_graph::RgTransientSlot::DxrScratchB,
                         firedodo_d3d12_render_graph::RgResourceAccess::Common,
                         firedodo_d3d12_render_graph::RgQueueKind::Direct,
                         ebActiveThisFrame,
                         &perf.resourceBarrierCalls,
                         &perf.resourceTransitionsCount);
 
-                    perf.resourceBarrierCalls += 2u;
-                    perf.resourceTransitionsCount += preTempCount + preAtr1Count;
                     ng.dxrDenoisePingPongIdx = curIdx;
                     ng.dxrDenoiseHistoryValid = true;
-                    compositeSrcTex = ng.dxrDenoiseScratchB_D3D12;
+                    compositeSrcTex = ng.dxrDenoiseScratchA_D3D12;
                     compositeSrcRestState = D3D12_RESOURCE_STATE_COMMON;
                 }
 
                 D3D12ScopedPixEvent pixDxrComp(epilogueCmdList, L"Pass_CompositeDxrReflectionIntoHdr");
-                const bool dxrCompositeUsedPoolScratchB = (compositeSrcTex == ng.dxrDenoiseScratchB_D3D12);
+                const bool dxrCompositeUsedPoolScratchA = (compositeSrcTex == ng.dxrDenoiseScratchA_D3D12);
                 D3D12_SHADER_RESOURCE_VIEW_DESC reflSrv = {};
-                reflSrv.Format = dxrCompositeUsedPoolScratchB
+                reflSrv.Format = dxrCompositeUsedPoolScratchA
                     ? DXGI_FORMAT_R16G16B16A16_FLOAT
                     : reflFmt;
                 reflSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -434,6 +664,27 @@ namespace firedodo_d3d12_cutover
                     3u);
                 st.directPresentDevice->CreateShaderResourceView(validRestirDiTex, &restirSrv, cpuH3);
 
+                // Phase 2 (ReBLUR): Bind denoised & remodulated Diffuse GI at t4 (null SRV when inactive).
+                const D3D12_CPU_DESCRIPTOR_HANDLE cpuH4 = unifiedSvCpuHandle(
+                    st.directPresentSrvHeap,
+                    st.directPresentSrvDescriptorSize,
+                    slot,
+                    kUnifiedPostPassesBase + kUnifiedDxrCompositeOffset,
+                    4u);
+                st.directPresentDevice->CreateShaderResourceView(compositeDiffGiTex, &restirSrv, cpuH4);
+
+                if (compositeDiffGiTex != nullptr && compositeDiffGiIsScratch)
+                {
+                    D3D12_RESOURCE_BARRIER diffToPs = {};
+                    diffToPs.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    diffToPs.Transition = {
+                        compositeDiffGiTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                    epilogueCmdList->ResourceBarrier(1u, &diffToPs);
+                    ++perf.resourceBarrierCalls;
+                    ++perf.resourceTransitionsCount;
+                }
+
                 if (validRestirDiTex != nullptr)
                 {
                     D3D12_RESOURCE_BARRIER restirToPs = {};
@@ -458,11 +709,11 @@ namespace firedodo_d3d12_cutover
                     ++perf.resourceTransitionsCount;
                 }
 
-                if (dxrCompositeUsedPoolScratchB)
+                if (dxrCompositeUsedPoolScratchA)
                 {
                     ng.directTransientPool.transitionSlot(
                         epilogueCmdList,
-                        firedodo_d3d12_render_graph::RgTransientSlot::DxrScratchB,
+                        firedodo_d3d12_render_graph::RgTransientSlot::DxrScratchA,
                         firedodo_d3d12_render_graph::RgResourceAccess::ShaderReadPS,
                         firedodo_d3d12_render_graph::RgQueueKind::Direct,
                         ebActiveThisFrame,
@@ -497,11 +748,11 @@ namespace firedodo_d3d12_cutover
                 epilogueCmdList->SetGraphicsRootDescriptorTable(0u, gpuH);
                 epilogueCmdList->DrawInstanced(3u, 1u, 0u, 0u);
 
-                if (dxrCompositeUsedPoolScratchB)
+                if (dxrCompositeUsedPoolScratchA)
                 {
                     ng.directTransientPool.transitionSlot(
                         epilogueCmdList,
-                        firedodo_d3d12_render_graph::RgTransientSlot::DxrScratchB,
+                        firedodo_d3d12_render_graph::RgTransientSlot::DxrScratchA,
                         firedodo_d3d12_render_graph::RgResourceAccess::Common,
                         firedodo_d3d12_render_graph::RgQueueKind::Direct,
                         ebActiveThisFrame,
@@ -519,6 +770,18 @@ namespace firedodo_d3d12_cutover
                     epilogueCmdList->ResourceBarrier(1u, &toRest);
                     perf.resourceBarrierCalls += 1u;
                     perf.resourceTransitionsCount += 1u;
+                }
+
+                if (compositeDiffGiTex != nullptr && compositeDiffGiIsScratch)
+                {
+                    D3D12_RESOURCE_BARRIER diffToSrv = {};
+                    diffToSrv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    diffToSrv.Transition = {
+                        compositeDiffGiTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                    epilogueCmdList->ResourceBarrier(1u, &diffToSrv);
+                    ++perf.resourceBarrierCalls;
+                    ++perf.resourceTransitionsCount;
                 }
 
                 if (validRestirDiTex != nullptr)
@@ -1110,12 +1373,12 @@ namespace firedodo_d3d12_cutover
             {
                 effectivePostPolicy.fsaaMode = pktFsaaMode;
             }
-            // R79 (C1): If DLSS was requested (FSAA=3) but did not evaluate (unsupported/init failure)
+            // R79 (C1): If DLSS (FSAA=3) or AMD FSR 3.1 (FSAA=4) was requested but did not evaluate
             // and Native TAA did not run, fall back cleanly to SMAA instead of leaving the image with no AA.
             if (effectivePostPolicy.fsaaMode == 0u &&
                 !dlssEvaluatedThisFrame &&
-                pktSettings.renderFsaaType == 3u &&
-                pktSettings.renderDlssMode > 0u)
+                ((pktSettings.renderFsaaType == 3u && pktSettings.renderDlssMode > 0u) ||
+                 pktSettings.renderFsaaType == 4u))
             {
                 effectivePostPolicy.fsaaMode = 2u;
             }
@@ -1197,13 +1460,39 @@ namespace firedodo_d3d12_cutover
         const bool sdrWorldColor = ctx.sdrWorldColor;
         const float effectiveHdrPaperWhiteNits = ctx.effectiveHdrPaperWhiteNits;
 
+        bool fsr3DirectUiComposition = false;
+        if (swapChainBackBuffer != nullptr &&
+            firedodo_fsr3::isFrameGenSwapChainWrapped() &&
+            !firedodoIsNativeD3D12StreamlineFrameGenActive() &&
+            !hdr10ActiveThisFrame &&
+            !sdrWorldColor &&
+            !frameSnapshotFlag &&
+            !frameCubeSnapshotFlag &&
+            st.directPresentWorldStarted &&
+            st.directPresentTargetD3D12 != nullptr &&
+            st.directPresentUiLayerD3D12 != nullptr &&
+            scBackBufferFmt == fmt)
+        {
+            const D3D12_RESOURCE_DESC scDesc = swapChainBackBuffer->GetDesc();
+            const D3D12_RESOURCE_DESC worldDesc = st.directPresentTargetD3D12->GetDesc();
+            fsr3DirectUiComposition =
+                (scDesc.Width == worldDesc.Width &&
+                 scDesc.Height == worldDesc.Height &&
+                 scDesc.Format == worldDesc.Format);
+        }
+        firedodo_fsr3::setLastFrameDirectUiResource(
+            fsr3DirectUiComposition ? st.directPresentUiLayerD3D12 : nullptr);
+
         const bool directSwapChainComposite =
             (swapChainBackBuffer != nullptr &&
+             !fsr3DirectUiComposition &&
              !firedodoIsNativeD3D12StreamlineFrameGenActive() &&
+             !firedodo_fsr3::isFrameGenSwapChainWrapped() &&
              !frameSnapshotFlag &&
              !frameCubeSnapshotFlag &&
              scBackBufferFmt == fmt);
-        sLastFrameDirectSwapChainComposite.store(directSwapChainComposite, std::memory_order_relaxed);
+        sLastFrameDirectSwapChainComposite.store(
+            directSwapChainComposite || fsr3DirectUiComposition, std::memory_order_relaxed);
 
         // 3. Display Composite: HUD-less st.directPresentTargetD3D12 + Premult UI st.directPresentUiLayerD3D12
         //    -> Directly into swapChainBackBuffer when eligible, else st.directPresentCompositeD3D12
@@ -1260,6 +1549,11 @@ namespace firedodo_d3d12_cutover
             cl->CopyResource(swapChainBackBuffer, st.directPresentCompositeD3D12);
         };
 
+        auto runHudlessSwapCopyPass = [&](ID3D12GraphicsCommandList* cl) {
+            D3D12ScopedPixEvent pixCopyScope(cl, L"Pass_Fsr3HudlessSwapChainCopy");
+            cl->CopyResource(swapChainBackBuffer, st.directPresentTargetD3D12);
+        };
+
         if (firedodo_d3d12_dxr_alpha_and_rg::mainRenderGraphPassesEnabled())
         {
             using namespace firedodo_d3d12_render_graph;
@@ -1290,9 +1584,31 @@ namespace firedodo_d3d12_cutover
             auto tCopy = +[](void* raw, ID3D12GraphicsCommandList* cl) {
                 (*static_cast<decltype(&runSwapChainCopyPass)>(raw))(cl);
             };
+            auto tHudlessCopy = +[](void* raw, ID3D12GraphicsCommandList* cl) {
+                (*static_cast<decltype(&runHudlessSwapCopyPass)>(raw))(cl);
+            };
 
             std::uint64_t rgPassCount = 2u;
-            if (directSwapChainComposite)
+            if (fsr3DirectUiComposition)
+            {
+                const std::uint32_t rBack = declTex(
+                    "DisplaySwapChainBack", swapChainBackBuffer,
+                    RgResourceAccess::Present, RgResourceAccess::Present);
+                const RgPassAccess copyAcc[3] = {
+                    {rBack, RgResourceAccess::CopyDst},
+                    {rWorld, RgResourceAccess::CopySrc},
+                    {rUi, RgResourceAccess::ShaderReadAll}};
+                const RgPassAccess finAcc[3] = {
+                    {rBack, RgResourceAccess::Present},
+                    {rWorld, RgResourceAccess::Common},
+                    {rUi, RgResourceAccess::ShaderReadAll}};
+                const std::uint32_t pCopy = sDispCompRg.addPass(
+                    "Main_Fsr3HudlessSwapCopy", RgQueueKind::Direct, copyAcc, 3u, tHudlessCopy, &runHudlessSwapCopyPass);
+                const std::uint32_t pFin = sDispCompRg.addPass(
+                    "Main_DisplayFinalize", RgQueueKind::Direct, finAcc, 3u, nullptr, nullptr);
+                sDispCompRg.addDependency(pCopy, pFin);
+            }
+            else if (directSwapChainComposite)
             {
                 const std::uint32_t rBack = declTex(
                     "DisplaySwapChainBack", swapChainBackBuffer,
@@ -1367,6 +1683,45 @@ namespace firedodo_d3d12_cutover
                 firedodo_d3d12_dxr_alpha_and_rg::sR56Telemetry.mainRgPostPresExec.fetch_add(1u, std::memory_order_relaxed);
                 firedodo_d3d12_dxr_alpha_and_rg::sR56Telemetry.mainRgPassesExecuted.fetch_add(rgPassCount, std::memory_order_relaxed);
             }
+        }
+        else if (fsr3DirectUiComposition)
+        {
+            D3D12_RESOURCE_BARRIER hudlessInBars[3] = {};
+            hudlessInBars[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            hudlessInBars[0].Transition.pResource = swapChainBackBuffer;
+            hudlessInBars[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            hudlessInBars[0].Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+            hudlessInBars[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+
+            hudlessInBars[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            hudlessInBars[1].Transition.pResource = st.directPresentTargetD3D12;
+            hudlessInBars[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            hudlessInBars[1].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            hudlessInBars[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+
+            hudlessInBars[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            hudlessInBars[2].Transition.pResource = st.directPresentUiLayerD3D12;
+            hudlessInBars[2].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            hudlessInBars[2].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            hudlessInBars[2].Transition.StateAfter =
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+
+            epilogueCmdList->ResourceBarrier(3u, hudlessInBars);
+            perf.resourceBarrierCalls += 1u;
+            perf.resourceTransitionsCount += 3u;
+
+            runHudlessSwapCopyPass(epilogueCmdList);
+
+            D3D12_RESOURCE_BARRIER hudlessDoneBars[2] = {};
+            hudlessDoneBars[0] = hudlessInBars[0];
+            hudlessDoneBars[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            hudlessDoneBars[0].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+            hudlessDoneBars[1] = hudlessInBars[1];
+            hudlessDoneBars[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            hudlessDoneBars[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+            epilogueCmdList->ResourceBarrier(2u, hudlessDoneBars);
+            ++perf.resourceBarrierCalls;
+            perf.resourceTransitionsCount += 2u;
         }
         else
         {

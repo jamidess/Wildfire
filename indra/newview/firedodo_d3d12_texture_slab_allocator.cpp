@@ -56,6 +56,38 @@ void setD3D12PageableResidencyPriorityHigh(
     }
 }
 
+void setD3D12PageableResidencyPriorityMaximum(
+    ID3D12Device* dev,
+    ID3D12Pageable* pageable) noexcept
+{
+    if (!dev || !pageable) return;
+    // D3D12 contract: Shader-visible ID3D12DescriptorHeaps are kernel-pinned in local VRAM by D3D12/WDDM
+    // and must NEVER be passed to ID3D12Device1::SetResidencyPriority (#999 SETRESIDENCYPRIORITY_INVALID_PAGEABLE).
+    ID3D12DescriptorHeap* descHeap = nullptr;
+    if (SUCCEEDED(pageable->QueryInterface(__uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&descHeap))) && descHeap)
+    {
+        if ((descHeap->GetDesc().Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0)
+        {
+            const std::uint8_t marker = 1u;
+            (void)descHeap->SetPrivateData(kPinnedHighResidencyGuid, sizeof(marker), &marker);
+        }
+        descHeap->Release();
+        return;
+    }
+    ID3D12Device1* dev1 = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12Device1), reinterpret_cast<void**>(&dev1))) && dev1)
+    {
+        const D3D12_RESIDENCY_PRIORITY prio = D3D12_RESIDENCY_PRIORITY_MAXIMUM;
+        ID3D12Pageable* objs[1] = {pageable};
+        if (SUCCEEDED(dev1->SetResidencyPriority(1u, objs, &prio)))
+        {
+            const std::uint8_t marker = 1u;
+            (void)pageable->SetPrivateData(kPinnedHighResidencyGuid, sizeof(marker), &marker);
+        }
+        dev1->Release();
+    }
+}
+
 bool isD3D12PageablePinnedHighResidency(ID3D12Pageable* pageable) noexcept
 {
     if (!pageable) return false;

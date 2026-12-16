@@ -125,7 +125,11 @@ if any(pkgs for pkgs in list(dups.values())):
     sys.exit(1)
 
 print("%s %s" % (args.channel, args.version))
-print(viewer_copyright)
+print("Copyright (C) 2026 Wildfire contributors (GNU LGPL v2.1).")
+print("Derived from Firestorm Viewer and Second Life Viewer:")
+print(viewer_copyright.rstrip())
+print("Copyright (C) Linden Research, Inc.")
+print()
 version = list(info['versions'].items())
 version.sort()
 for pkg, pkg_version in version:
@@ -135,3 +139,66 @@ for pkg, pkg_version in version:
     except KeyError:
         sys.exit("No copyright for %s" % pkg)
     print()
+
+wildfire_components = [
+    (
+        "AMD FidelityFX SDK",
+        "2.4.0 (AMD FSR Upscaling & Frame Generation)",
+        "Copyright (C) Advanced Micro Devices, Inc. All rights reserved. "
+        "MIT License (API headers and signed DX12 runtime binaries: "
+        "amd_fidelityfx_loader_dx12.dll, amd_fidelityfx_upscaler_dx12.dll, "
+        "amd_fidelityfx_framegeneration_dx12.dll). "
+        "AMD, the AMD Arrow logo, Radeon, FidelityFX, and AMD FSR are trademarks "
+        "of Advanced Micro Devices, Inc.",
+    ),
+    (
+        "AMD FidelityFX CAS",
+        "1.x (Contrast Adaptive Sharpening)",
+        "Copyright (C) 2017-2019 Advanced Micro Devices, Inc. MIT License.",
+    ),
+    (
+        "Microsoft DirectX 12 Agility SDK",
+        "1.621.0",
+        "Copyright (C) Microsoft Corporation. Microsoft DirectX Software License Terms "
+        "(see MICROSOFT_DIRECTX_AGILITY_SDK_LICENSE.txt).",
+    ),
+    (
+        "Microsoft DirectX Shader Compiler (DXC)",
+        "1.10.2611",
+        "Copyright (C) Microsoft Corporation / LLVM Project. Microsoft DXC, LLVM Release, "
+        "and MIT Licenses (see MICROSOFT_DXC_LICENSE.txt, DXC_LICENSE_LLVM.txt, DXC_LICENSE_MIT.txt).",
+    ),
+    (
+        "NVIDIA Streamline Host Interface Headers",
+        "2.14.16 (MIT headers only)",
+        "Copyright (C) 2022-2026 NVIDIA Corporation. MIT License (API headers only; "
+        "no proprietary NVIDIA DLSS or Streamline runtime binaries are bundled).",
+    ),
+    (
+        "Intel XeGTAO",
+        "1.0",
+        "Copyright (C) 2021 Intel Corporation. MIT License.",
+    ),
+    (
+        "Khronos PBR Neutral Tone Mapping",
+        "1.0",
+        "Copyright (C) The Khronos Group Inc. Apache License 2.0.",
+    ),
+    (
+        "Dave Hoskins Hash without Sine",
+        "1.0",
+        "Copyright (C) 2014 David Hoskins. MIT License.",
+    ),
+]
+for comp_name, comp_ver, comp_copy in wildfire_components:
+    print("%s: %s" % (comp_name, comp_ver))
+    print(comp_copy)
+    print()
+
+print(
+    "Second Life(TM) Viewer Artwork Copyright (C) 2008 Linden Research, Inc., "
+    "licensed under Creative Commons Attribution-ShareAlike 3.0 (CC BY-SA 3.0); "
+    "see LICENSE-logos.txt. Wildfire replaces Second Life and Firestorm logos "
+    "with independent Wildfire artwork."
+)
+print("See licenses.txt, NOTICE.txt, and EULA.txt in the installation folder for full texts.")

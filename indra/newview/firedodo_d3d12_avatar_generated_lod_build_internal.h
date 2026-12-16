@@ -20,10 +20,11 @@
 
 namespace firedodo_d3d12_avatar_generated_lod
 {
-// Round 61 (Gap G3): Controlled meshopt_simplifySloppy fallback on coarse levels (L2/L3) when
+// Round 61 (Gap G3): Controlled meshopt_simplifySloppy fallback on distant L3 only when
 // topology-preserving meshopt_simplify hits seam/non-manifold lock (<10% reduction -> NoReduction).
+// Keep L1 and L2 strictly topology-preserving so mid-range/close-up faces and hair never deform.
 inline constexpr std::uint32_t kMinSloppyFallbackTriangles = kMinGeneratedSliceTriangles;
-inline constexpr std::uint8_t kMinSloppyFallbackLevel = 2u;
+inline constexpr std::uint8_t kMinSloppyFallbackLevel = 3u;
 inline constexpr float kSloppyMaxRelativeError = 0.25f;
 inline constexpr double kSloppyMaxAreaShare = 1.10;
 

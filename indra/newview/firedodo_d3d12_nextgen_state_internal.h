@@ -472,6 +472,13 @@ namespace firedodo_d3d12_cutover
         ID3D12PipelineState* dxrCompositePso = nullptr;
         bool dxrCompositeInitFailed = false;
         ID3D12Resource* dxrDenoiseHistoryD3D12[2] = {nullptr, nullptr};
+        ID3D12Resource* dxrSpecFastHistD3D12[2] = {nullptr, nullptr};
+        ID3D12Resource* dxrSpecMomentsD3D12[2] = {nullptr, nullptr};
+        ID3D12Resource* dxrDiffHistoryD3D12[2] = {nullptr, nullptr};
+        ID3D12Resource* dxrDiffFastHistD3D12[2] = {nullptr, nullptr};
+        ID3D12Resource* dxrDiffMomentsD3D12[2] = {nullptr, nullptr};
+        ID3D12Resource* dxrDenoiseVarScratchD3D12[2] = {nullptr, nullptr};
+        ID3D12Resource* dxrDiffOutScratch_D3D12 = nullptr;
         ID3D12Resource* dxrDenoiseLinDepthD3D12[2] = {nullptr, nullptr};
         ID3D12Resource* dxrDenoiseScratchA_D3D12 = nullptr;
         ID3D12Resource* dxrDenoiseScratchB_D3D12 = nullptr;

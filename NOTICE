@@ -42,6 +42,19 @@ Intel XeGTAO (Ground Truth Ambient Occlusion)
 - Copyright (C) 2021 Intel Corporation
 - License: MIT License
 
+AMD FidelityFX SDK v2.4.0 (AMD FSR Upscaling & Frame Generation API Headers & Runtime Binaries)
+- API Header Files: indra/newview/third_party/fidelityfx/** (MIT License)
+- Prebuilt Runtime DLLs (in binary releases): amd_fidelityfx_loader_dx12.dll,
+  amd_fidelityfx_upscaler_dx12.dll, amd_fidelityfx_framegeneration_dx12.dll
+  (explicitly listed under the MIT License in upstream AMD FidelityFX SDK v2.4.0
+  Kits/FidelityFX/docs/license.md and docs/license.md)
+- Copyright (C) Advanced Micro Devices, Inc. All rights reserved.
+- Licenses: MIT License (AMD_FIDELITYFX_HEADERS_MIT_LICENSE.txt and
+  AMD_FIDELITYFX_BINARY_LICENSE.txt).
+- Trademarks: AMD, the AMD Arrow logo, Radeon, FidelityFX, and AMD FSR are
+  trademarks of Advanced Micro Devices, Inc. Wildfire is an independent project
+  and is not affiliated with or endorsed by AMD.
+
 AMD FidelityFX Contrast Adaptive Sharpening (CAS)
 - Referenced in: indra/newview/firedodo_d3d12_world_post_engine.cpp and
   indra/newview/app_settings/shaders/d3d12/tonemap_aces_pbr.hlsl

@@ -664,6 +664,18 @@ class Windows_x86_64_Manifest(ViewerManifest):
             self.path_optional(src='DLSS_BYO_GUIDE.md', dst='DLSS_BYO_GUIDE.md')
         with self.prefix(src=os.path.join(self.args['source'], 'third_party', 'streamline')):
             self.path_optional(src='LICENSE', dst='NVIDIA_STREAMLINE_HEADERS_MIT_LICENSE.txt')
+        with self.prefix(src=os.path.join(self.args['source'], 'third_party', 'fidelityfx')):
+            self.path_optional(src='LICENSE', dst='AMD_FIDELITYFX_HEADERS_MIT_LICENSE.txt')
+
+        # AMD FidelityFX SDK v2.4.0 (AMD FSR Upscaling & Frame Generation) — MIT-licensed signed runtime DLLs
+        ffx_root = os.path.normpath(os.path.join(
+            repo_root, 'third_party', 'AMD-FidelityFX', 'v2.4.0'))
+        with self.prefix(src=os.path.join(ffx_root, 'bin', 'x64')):
+            self.path_optional('amd_fidelityfx_loader_dx12.dll')
+            self.path_optional('amd_fidelityfx_upscaler_dx12.dll')
+            self.path_optional('amd_fidelityfx_framegeneration_dx12.dll')
+        with self.prefix(src=ffx_root):
+            self.path_optional(src='AMD_FIDELITYFX_BINARY_LICENSE.txt', dst='AMD_FIDELITYFX_BINARY_LICENSE.txt')
 
         # Proprietary NVIDIA DLSS / Streamline runtime DLLs are intentionally NOT bundled;
         # users optionally supply signed official NVIDIA binaries via the BYO plugin folder.

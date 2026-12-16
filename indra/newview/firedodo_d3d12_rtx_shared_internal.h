@@ -57,8 +57,8 @@ extern bool firedodoQueryDirectNativeDxrReflectionsEnabled() noexcept;
 extern bool firedodoQueryDirectNativeDxrRestirDiEnabled() noexcept;
 extern bool firedodoQueryDirectNativeDxrMultiBounceGiEnabled() noexcept;
 extern bool firedodoQueryDirectNativeDxrOpacityMicromapsEnabled() noexcept;
-extern void firedodoSetDxrOmmRuntimeTelemetry(bool sm69Active, bool ommEnabled, std::uint32_t ommBlasCount, std::uint64_t ommBytes, bool serSupported) noexcept;
-extern void firedodoGetDxrOmmRuntimeTelemetry(bool* outSm69Active, bool* outOmmEnabled, std::uint32_t* outOmmBlasCount, std::uint64_t* outOmmBytes, bool* outSerSupported) noexcept;
+extern void firedodoSetDxrOmmRuntimeTelemetry(bool sm69Active, bool ommEnabled, std::uint32_t ommBlasCount, std::uint64_t ommBytes, bool serSupported, bool serDispatchActive = false) noexcept;
+extern void firedodoGetDxrOmmRuntimeTelemetry(bool* outSm69Active, bool* outOmmEnabled, std::uint32_t* outOmmBlasCount, std::uint64_t* outOmmBytes, bool* outSerSupported, bool* outSerDispatchActive = nullptr) noexcept;
 extern std::uint32_t firedodoGetActiveDxrQualityTier() noexcept;
 extern std::uint32_t firedodoGetActiveDxrSkinnedPartCap() noexcept;
 extern void firedodoGetActiveDxrQualitySnapshot(
@@ -68,6 +68,7 @@ extern void firedodoGetActiveDxrQualitySnapshot(
     double* outEmaDxrMs,
     std::uint32_t* outAvatars) noexcept;
 extern ID3D12Resource* firedodoGetLastDxrRestirDiResource() noexcept;
+extern ID3D12Resource* firedodoGetLastDxrDiffuseGiResource() noexcept;
 extern void firedodoQueryDirectNativeDxrSunRadianceRgb(float outRgb[3]) noexcept;
 extern void firedodoQueryDirectNativeDxrWaterParams(float outWaterParams[4], float outWaterFogColor[4]) noexcept;
 extern U32 firedodoQueryDirectNativeDxrDrawTexMatrixCount() noexcept;

@@ -241,24 +241,25 @@ Adam Frisby, Alexandrea Fride, DarkAgent Baphomet, David Rowe, Digital Scribe, D
        width="489"
        word_wrap="true">
 3Dconnexion SDK Copyright (C) 1992-2009 3Dconnexion
+AMD FidelityFX SDK v2.4.0 (AMD FSR Upscaling &amp; Frame Generation) Copyright (C) Advanced Micro Devices, Inc. All rights reserved. MIT License.
+AMD FidelityFX Contrast Adaptive Sharpening (CAS) Copyright (C) 2017-2019 Advanced Micro Devices, Inc. MIT License.
 APR Copyright (C) 2011 The Apache Software Foundation
 Collada DOM Copyright 2006 Sony Computer Entertainment Inc.
 cURL Copyright (C) 1996-2010, Daniel Stenberg, (daniel@haxx.se)
-DBus/dbus-glib Copyright (C) 2002, 2003 CodeFactory AB / Copyright (C) 2003, 2004 Red Hat, Inc.
 expat Copyright (C) 1998, 1999, 2000 Thai Open Source Software Center Ltd.
-FMOD Sound System, Copyright (C) Firelight Technologies Pty, Ltd., 1994-2020
 FreeType Copyright (C) 1996-2002, 2006 David Turner, Robert Wilhelm, and Werner Lemberg.
-GL Copyright (C) 1999-2004 Brian Paul.
 GLOD Copyright (C) 2003-04 Jonathan Cohen, Nat Duca, Chris Niski, Johns Hopkins University and David Luebke, Brenden Schubert, University of Virginia.
-Havok.com(TM) Copyright (C) 1999-2001, Telekinesys Research Limited.
-HACD Copyright (C) 2011, Khaled Mamou (kmamou@gmail.com)
-jpeg2000 Copyright (C) 2001, David Taubman, The University of New South Wales (UNSW)
+HACD / V-HACD Copyright (C) 2011, Khaled Mamou (kmamou@gmail.com)
+Intel XeGTAO Copyright (C) 2021 Intel Corporation. MIT License.
 jpeglib Copyright (C) 1991-1998, Thomas G. Lane.
+Khronos PBR Neutral Tone Mapping Copyright (C) The Khronos Group Inc. Apache License 2.0.
 meshoptimizer Copyright (c) 2016-2021 Arseny Kapoulkine
-ogg/vorbis Copyright (C) 2002, Xiphophorus
+Microsoft DirectX 12 Agility SDK &amp; DirectX Shader Compiler (DXC) Copyright (C) Microsoft Corporation.
+NVIDIA Streamline Host Interface Headers v2.14.16 Copyright (C) 2022-2026 NVIDIA Corporation. MIT License (headers only; no proprietary NVIDIA binaries are bundled).
+ogg/vorbis Copyright (C) 2002, Xiph.org Foundation
+OpenAL Soft Copyright (C) 1999-2007 by authors (LGPL).
+OpenJPEG Copyright (C) 2002-2012 UCL / OpenJPEG contributors.
 OpenSSL Copyright (C) 1998-2008 The OpenSSL Project.
-PCRE Copyright (c) 1997-2012 University of Cambridge
-SDL Copyright (C) 1997, 1998, 1999, 2000, 2001, 2002 Sam Lantinga
 SSLeay Copyright (C) 1995-1998 Eric Young (eay@cryptsoft.com)
 xxHash Copyright (C) 2012-2020 Yann Collet.
 zlib Copyright (C) 1995-2012 Jean-loup Gailly and Mark Adler.
@@ -266,13 +267,11 @@ Some icons by Joseph Wain / glyphish.com (CC BY 3.0).
 
 Second Life(TM) Viewer Artwork Copyright (C) 2008 Linden Research, Inc., licensed under Creative Commons Attribution-ShareAlike 3.0 (CC BY-SA 3.0); see LICENSE-logos.txt. Wildfire replaces Second Life and Firestorm logos and branding with independent Wildfire artwork.
 
-Second Life Viewer uses Havok (TM) Physics. (c)Copyright 1999-2010 Havok.com Inc. (and its Licensors). All Rights Reserved. See www.havok.com for details.
-
-This software contains source code provided by NVIDIA Corporation.
-
-All rights reserved. See licenses.txt for details.
+AMD, the AMD Arrow logo, Radeon, FidelityFX, and AMD FSR are trademarks of Advanced Micro Devices, Inc.
 
 Voice chat Audio coding: Polycom(R) Siren14(TM) (ITU-T Rec. G.722.1 Annex C)
+
+All rights reserved. See licenses.txt, NOTICE.txt, and EULA.txt for full license texts.
       </text_editor>
       </panel>
     </tab_container>

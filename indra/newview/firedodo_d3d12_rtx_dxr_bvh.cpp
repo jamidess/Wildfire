@@ -70,12 +70,15 @@ ID3D12PipelineState*          sDxrRestirDenoisePso = nullptr;
 ID3D12PipelineState*          sDxrRadCacheResolvePso = nullptr;
 ID3D12RootSignature*          sDxrOmmBakeRootSig = nullptr;
 ID3D12PipelineState*          sDxrOmmBakePso = nullptr;
+ID3D12StateObject*            sDxrSerRtPso = nullptr;
+ID3D12Resource*               sDxrSerSbtUpload = nullptr;
 ID3D12Resource*               sDxrOmmBakeStagingRaw[3] = {};
 UINT64                        sDxrOmmBakeStagingRawCap[3] = {};
 ID3D12Resource*               sDxrOmmBakeStagingDescs[3] = {};
 UINT64                        sDxrOmmBakeStagingDescsCap[3] = {};
 bool                          sDxrSm69OmmPsoActive = false;
 bool                          sDxrSerActuallyReorders = false;
+bool                          sDxrSerRtPsoActive = false;
 ID3D12Resource*               sDxrBindlessCbUpload = nullptr;
 uint8_t*                      sDxrBindlessCbMapped = nullptr;
 ID3D12Resource*               sDxrFallbackMetaUpload = nullptr;
@@ -1321,6 +1324,16 @@ void releaseDxrBindlessResourcesAssumedDrained(bool releasePipeline) noexcept
             sDxrBindlessRootSig->Release();
             sDxrBindlessRootSig = nullptr;
         }
+        if (sDxrSerRtPso)
+        {
+            sDxrSerRtPso->Release();
+            sDxrSerRtPso = nullptr;
+        }
+        if (sDxrSerSbtUpload)
+        {
+            sDxrSerSbtUpload->Release();
+            sDxrSerSbtUpload = nullptr;
+        }
         if (sDxrOmmBakePso)
         {
             sDxrOmmBakePso->Release();
@@ -1333,6 +1346,7 @@ void releaseDxrBindlessResourcesAssumedDrained(bool releasePipeline) noexcept
         }
         sDxrSm69OmmPsoActive = false;
         sDxrSerActuallyReorders = false;
+        sDxrSerRtPsoActive = false;
         sDxrBindlessCompileAttempted = false;
     }
 }
@@ -1443,7 +1457,7 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
     {
         if (firedodoCompileD3D12Sm69BindlessBytecode(
                 nativeDevice.get(),
-                "dxr_bindless_inline_trace_cs69_omm_v6",
+                "dxr_bindless_inline_trace_cs69_omm_v8",
                 hlslSrc,
                 std::strlen(hlslSrc),
                 "CSDxrBindlessTraceMain",
@@ -1468,7 +1482,7 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
     {
         if (!firedodoCompileD3D12Sm66BindlessBytecode(
                 nativeDevice.get(),
-                "dxr_bindless_inline_trace_cs66_v17",
+                "dxr_bindless_inline_trace_cs66_v19",
                 hlslSrc,
                 std::strlen(hlslSrc),
                 "CSDxrBindlessTraceMain",
@@ -1533,8 +1547,8 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
     HRESULT hrPso = firedodoLoadOrCreateComputePso(
         dev5,
         useSm69OmmPath
-            ? L"dxr_sm69_bindless_inline_rayquery_omm_cs_v4"
-            : L"dxr_sm66_bindless_inline_rayquery_cs_v14",
+            ? L"dxr_sm69_bindless_inline_rayquery_omm_cs_v6"
+            : L"dxr_sm66_bindless_inline_rayquery_cs_v16",
         psoDesc,
         &pso);
     if ((FAILED(hrPso) || !pso) && useSm69OmmPath)
@@ -1546,7 +1560,7 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
         compileErr.clear();
         if (firedodoCompileD3D12Sm66BindlessBytecode(
                 nativeDevice.get(),
-                "dxr_bindless_inline_trace_cs66_v17",
+                "dxr_bindless_inline_trace_cs66_v19",
                 hlslSrc,
                 std::strlen(hlslSrc),
                 "CSDxrBindlessTraceMain",
@@ -1560,7 +1574,7 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
             psoDesc.CS.BytecodeLength = csBytecode.size();
             hrPso = firedodoLoadOrCreateComputePso(
                 dev5,
-                L"dxr_sm66_bindless_inline_rayquery_cs_v14",
+                L"dxr_sm66_bindless_inline_rayquery_cs_v16",
                 psoDesc,
                 &pso);
         }
@@ -1620,7 +1634,7 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
     };
     buildRestirPso("dxr_restir_di_temporal_cs66_v5", "dxr_restir_di_temporal_cs69_omm_v3", "CSRestirDiTemporalMain", L"dxr_sm66_restir_di_temporal_cs_v5", L"dxr_sm69_restir_di_temporal_omm_cs_v3", true, sDxrRestirTemporalPso);
     buildRestirPso("dxr_restir_di_spatial_shade_cs66_v6", "dxr_restir_di_spatial_shade_cs69_omm_v3", "CSRestirDiSpatialShadeMain", L"dxr_sm66_restir_di_spatial_shade_cs_v6", L"dxr_sm69_restir_di_spatial_shade_omm_cs_v3", true, sDxrRestirSpatialShadePso);
-    buildRestirPso("dxr_restir_di_denoise_cs66_v1", nullptr, "CSRestirDiDenoiseMain", L"dxr_sm66_restir_di_denoise_cs_v1", nullptr, false, sDxrRestirDenoisePso);
+    buildRestirPso("dxr_restir_di_denoise_cs66_v2", nullptr, "CSRestirDiDenoiseMain", L"dxr_sm66_restir_di_denoise_cs_v2", nullptr, false, sDxrRestirDenoisePso);
     buildRestirPso("dxr_rad_cache_resolve_cs66_v1", nullptr, "CSDxrRadCacheResolveMain", L"dxr_sm66_rad_cache_resolve_cs_v1", nullptr, false, sDxrRadCacheResolvePso);
 
     // Wildfire R157: Build GPU OMM baker compute pipeline (CSDxrOmmBakeMain) only when SM 6.9 OMM path is active.
@@ -1633,7 +1647,7 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
         if (ommBakeHlsl && ommBakeHlsl[0] != '\0' &&
             firedodoCompileD3D12Sm66BindlessBytecode(
                 nativeDevice.get(),
-                "dxr_omm_bake_cs66_v1",
+                "dxr_omm_bake_cs66_v2",
                 ommBakeHlsl,
                 std::strlen(ommBakeHlsl),
                 "CSDxrOmmBakeMain",
@@ -1677,7 +1691,7 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
                 ommPsoDesc.pRootSignature = ommRs;
                 ommPsoDesc.CS = { ommBin.data(), ommBin.size() };
                 ID3D12PipelineState* ommPso = nullptr;
-                if (SUCCEEDED(firedodoLoadOrCreateComputePso(dev5, L"dxr_sm66_omm_bake_cs_v1", ommPsoDesc, &ommPso)) && ommPso)
+                if (SUCCEEDED(firedodoLoadOrCreateComputePso(dev5, L"dxr_sm66_omm_bake_cs_v2", ommPsoDesc, &ommPso)) && ommPso)
                 {
                     sDxrOmmBakeRootSig = ommRs;
                     sDxrOmmBakePso = ommPso;
@@ -1695,12 +1709,157 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
         }
     }
 
+    // Wildfire Phase 3B (DXR 1.2 Hardware SER): When GPU driver reports serActuallyReorders && SM 6.9 OMM,
+    // compile our shared bindless raytracer as lib_6_9 (dx::HitObject::TraceRay + dx::MaybeReorderThread)
+    // into a minimal ID3D12StateObject + 256B SBT sharing sDxrBindlessRootSig. Falls back seamlessly to
+    // sDxrBindlessCsPso inline RayQuery if creation fails or on GPUs without hardware SER.
+    sDxrSerRtPsoActive = false;
+#if defined(D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_BYTE_ALIGNMENT)
+    if (useSm69OmmPath && sDxrSerActuallyReorders)
+    {
+        static const D3D_SHADER_MACRO kDxrSerDefines[3] = {
+            { "FIREDODO_DXR_ENABLE_OMM", "1" },
+            { "FIREDODO_DXR_ENABLE_SER", "1" },
+            { nullptr, nullptr },
+        };
+        std::vector<uint8_t> serLibBin;
+        std::string serErr;
+        if (firedodoCompileD3D12Sm69BindlessBytecode(
+                nativeDevice.get(),
+                "dxr_bindless_ser_lib69_v1",
+                hlslSrc,
+                std::strlen(hlslSrc),
+                "",
+                "lib_6_9",
+                kDxrSerDefines,
+                serLibBin,
+                &serErr) &&
+            !serLibBin.empty())
+        {
+            D3D12_EXPORT_DESC exports[4] = {};
+            exports[0].Name = L"RGDxrBindlessSerMain";
+            exports[1].Name = L"AHDxrSerAlphaTest";
+            exports[2].Name = L"CHDxrSerNoOp";
+            exports[3].Name = L"MissDxrSerNoOp";
+
+            D3D12_DXIL_LIBRARY_DESC libDesc = {};
+            libDesc.DXILLibrary.pShaderBytecode = serLibBin.data();
+            libDesc.DXILLibrary.BytecodeLength = serLibBin.size();
+            libDesc.NumExports = 4u;
+            libDesc.pExports = exports;
+
+            D3D12_HIT_GROUP_DESC hitGroupDesc = {};
+            hitGroupDesc.HitGroupExport = L"HG_DxrSer";
+            hitGroupDesc.Type = D3D12_HIT_GROUP_TYPE_TRIANGLES;
+            hitGroupDesc.AnyHitShaderImport = L"AHDxrSerAlphaTest";
+            hitGroupDesc.ClosestHitShaderImport = L"CHDxrSerNoOp";
+
+            D3D12_RAYTRACING_SHADER_CONFIG shaderCfg = {};
+            shaderCfg.MaxPayloadSizeInBytes = 16u; // DxrSerPayload (12 bytes aligned to 16)
+            shaderCfg.MaxAttributeSizeInBytes = 8u; // float2 barycentrics
+
+            D3D12_GLOBAL_ROOT_SIGNATURE globalRs = {};
+            globalRs.pGlobalRootSignature = rs;
+
+            D3D12_RAYTRACING_PIPELINE_CONFIG1 pipeCfg = {};
+            pipeCfg.MaxTraceRecursionDepth = 1u;
+            pipeCfg.Flags = D3D12_RAYTRACING_PIPELINE_FLAG_ALLOW_OPACITY_MICROMAPS;
+
+            D3D12_STATE_SUBOBJECT subobjects[5] = {};
+            subobjects[0].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+            subobjects[0].pDesc = &libDesc;
+            subobjects[1].Type = D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP;
+            subobjects[1].pDesc = &hitGroupDesc;
+            subobjects[2].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG;
+            subobjects[2].pDesc = &shaderCfg;
+            subobjects[3].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+            subobjects[3].pDesc = &globalRs;
+            subobjects[4].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG1;
+            subobjects[4].pDesc = &pipeCfg;
+
+            D3D12_STATE_OBJECT_DESC soDesc = {};
+            soDesc.Type = D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE;
+            soDesc.NumSubobjects = 5u;
+            soDesc.pSubobjects = subobjects;
+
+            ID3D12StateObject* rtSo = nullptr;
+            const HRESULT hrSo = dev5->CreateStateObject(&soDesc, __uuidof(ID3D12StateObject), reinterpret_cast<void**>(&rtSo));
+            if (SUCCEEDED(hrSo) && rtSo)
+            {
+                ID3D12StateObjectProperties* props = nullptr;
+                if (SUCCEEDED(rtSo->QueryInterface(__uuidof(ID3D12StateObjectProperties), reinterpret_cast<void**>(&props))) && props)
+                {
+                    const void* rgId = props->GetShaderIdentifier(L"RGDxrBindlessSerMain");
+                    const void* missId = props->GetShaderIdentifier(L"MissDxrSerNoOp");
+                    const void* hgId = props->GetShaderIdentifier(L"HG_DxrSer");
+                    if (rgId && missId && hgId)
+                    {
+                        D3D12_HEAP_PROPERTIES upHeap = {};
+                        upHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+                        D3D12_RESOURCE_DESC sbtDesc = {};
+                        sbtDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                        sbtDesc.Width = 256ULL; // [0]=RG(64B), [64]=Miss(64B), [128]=HG(64B)
+                        sbtDesc.Height = 1u;
+                        sbtDesc.DepthOrArraySize = 1u;
+                        sbtDesc.MipLevels = 1u;
+                        sbtDesc.SampleDesc.Count = 1u;
+                        sbtDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                        ID3D12Resource* sbtBuf = nullptr;
+                        if (SUCCEEDED(dev5->CreateCommittedResource(
+                                &upHeap, D3D12_HEAP_FLAG_NONE, &sbtDesc,
+                                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                __uuidof(ID3D12Resource), reinterpret_cast<void**>(&sbtBuf))) && sbtBuf)
+                        {
+                            uint8_t* sbtMap = nullptr;
+                            D3D12_RANGE zeroRead = { 0u, 0u };
+                            if (SUCCEEDED(sbtBuf->Map(0u, &zeroRead, reinterpret_cast<void**>(&sbtMap))) && sbtMap)
+                            {
+                                std::memset(sbtMap, 0, 256u);
+                                std::memcpy(sbtMap + 0u,   rgId,   D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES);
+                                std::memcpy(sbtMap + 64u,  missId, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES);
+                                std::memcpy(sbtMap + 128u, hgId,   D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES);
+                                sbtBuf->Unmap(0u, nullptr);
+                                (void)sbtBuf->SetName(L"Firedodo_DxrSerSbtUpload");
+                                sDxrSerRtPso = rtSo;
+                                sDxrSerSbtUpload = sbtBuf;
+                                sDxrSerRtPsoActive = true;
+                            }
+                            else
+                            {
+                                sbtBuf->Release();
+                            }
+                        }
+                    }
+                    props->Release();
+                }
+                if (!sDxrSerRtPsoActive)
+                {
+                    rtSo->Release();
+                }
+            }
+            else
+            {
+                LL_WARNS("Firedodo") << "[DxrSer] lib_6_9 CreateStateObject failed (0x"
+                                     << std::hex << hrSo << std::dec << "), falling back to Inline RayQuery CS." << LL_ENDL;
+            }
+        }
+        else
+        {
+            LL_WARNS("Firedodo") << "[DxrSer] lib_6_9 compile failed, falling back to Inline RayQuery CS: "
+                                 << serErr << LL_ENDL;
+        }
+    }
+#endif
+
     LL_INFOS("Firedodo") << "DXR " << (sDxrSm69OmmPsoActive ? "SM 6.9 (DXR 1.2 OMM)" : "SM 6.6")
-                         << " Bindless Inline-RayQuery Compute PSO ready (ReSTIR DI="
+                         << " Bindless Pipeline ready (Mode="
+                         << (sDxrSerRtPsoActive ? "SER lib_6_9 DispatchRays" : "Inline-RayQuery CS")
+                         << ", ReSTIR DI="
                          << ((sDxrRestirTemporalPso && sDxrRestirSpatialShadePso) ? 1 : 0)
                          << ", RadCache=" << (sDxrRadCacheResolvePso ? 1 : 0)
                          << ", OMM=" << (sDxrSm69OmmPsoActive ? 1 : 0)
-                         << ", SER_HW=" << (sDxrSerActuallyReorders ? 1 : 0) << ")." << LL_ENDL;
+                         << ", SER_HW=" << (sDxrSerActuallyReorders ? 1 : 0)
+                         << ", SER_RTPSO=" << (sDxrSerRtPsoActive ? 1 : 0) << ")." << LL_ENDL;
     return (sDxrBindlessCbUpload != nullptr && sDxrBindlessCbMapped != nullptr &&
             sDxrFallbackMetaUpload != nullptr && sDxrFallbackMetaMapped != nullptr);
 }
@@ -1719,7 +1878,7 @@ bool isDxrPartEligibleForStaticOmm(const FiredodoDxrStaticPartV1& part) noexcept
     if ((m.normalHeapIdx & 0x80000000u) != 0u) return false; // animated UV matrix
     if (m.baseColorHeapIdx < 6u || m.baseColorHeapIdx >= 32768u) return false;
     const std::uint32_t triCount = part.range.indexCount / 3u;
-    if (triCount == 0u || triCount > 4096u) return false;
+    if (triCount == 0u || triCount > 16384u) return false;
     return true;
 #else
     (void)part;
@@ -3063,8 +3222,8 @@ bool prepareMultiPartStaticBLASResources(
                     std::uint32_t coldBuildsScheduled = 0u;
                     std::uint32_t coldTrisScheduled = 0u;
                     std::uint32_t coldOmmBuildsScheduled = 0u;
-                    constexpr std::uint32_t kMaxColdOmmBuildsPerFrame = 8u;
-                    constexpr UINT64 kStaticOmmSoftCapBytes = 32ULL * 1024ULL * 1024ULL;
+                    constexpr std::uint32_t kMaxColdOmmBuildsPerFrame = 12u;
+                    constexpr UINT64 kStaticOmmSoftCapBytes = 48ULL * 1024ULL * 1024ULL;
                     const bool ommEnabledThisFrame = firedodoQueryDirectNativeDxrOpacityMicromapsEnabled();
                     for (const ColdCandidate& cc : sColdCandidates)
                     {
@@ -3128,20 +3287,22 @@ bool prepareMultiPartStaticBLASResources(
                         UINT64 ommScratchBytes = 0u;
                         std::uint64_t newOmmMatKey = 0u;
                         std::uint32_t newOmmTriCount = 0u;
+                        std::uint8_t newOmmSubdivLevel = 3u;
                         bool buildWithOmm = false;
 #if defined(D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_BYTE_ALIGNMENT)
                         D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC ommBaseTriDesc = geomDesc.Triangles;
                         D3D12_RAYTRACING_GEOMETRY_OMM_LINKAGE_DESC ommLinkDesc = {};
                         if (ommEnabledThisFrame &&
                             coldOmmBuildsScheduled < kMaxColdOmmBuildsPerFrame &&
-                            sColdCandidates.size() <= 16u &&
+                            sColdCandidates.size() <= 24u &&
                             sStaticOmmSlabPool.totalUsedBytes() < kStaticOmmSoftCapBytes &&
                             isDxrPartEligibleForStaticOmm(part))
                         {
                             const std::uint32_t triCount = part.range.indexCount / 3u;
+                            const std::uint8_t subdivLevel = (triCount <= 4096u) ? 3u : 2u;
                             D3D12_RAYTRACING_OPACITY_MICROMAP_HISTOGRAM_ENTRY hist = {};
                             hist.Count = triCount;
-                            hist.SubdivisionLevel = 3u;
+                            hist.SubdivisionLevel = subdivLevel;
                             hist.Format = D3D12_RAYTRACING_OPACITY_MICROMAP_FORMAT_OC1_4_STATE;
                             D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_DESC ommArrDesc = {};
                             ommArrDesc.NumOmmHistogramEntries = 1u;
@@ -3173,6 +3334,7 @@ bool prepareMultiPartStaticBLASResources(
                                 ommScratchBytes = needOmmScratch;
                                 newOmmMatKey = computeDxrPartOmmMaterialKey(part);
                                 newOmmTriCount = triCount;
+                                newOmmSubdivLevel = subdivLevel;
                                 buildWithOmm = true;
                             }
                         }
@@ -3278,6 +3440,7 @@ bool prepareMultiPartStaticBLASResources(
                             entry.ommScratchCap = ommScratchBytes;
                             entry.ommMaterialKey = newOmmMatKey;
                             entry.ommTriCount = newOmmTriCount;
+                            entry.ommSubdivLevel = newOmmSubdivLevel;
                             entry.hasOmm = buildWithOmm;
                             entry.ommBuilt = false;
                             entry.lastSubmittedFence = 0u;
@@ -3300,6 +3463,7 @@ bool prepareMultiPartStaticBLASResources(
                             entry.ommScratchCap = ommScratchBytes;
                             entry.ommMaterialKey = newOmmMatKey;
                             entry.ommTriCount = newOmmTriCount;
+                            entry.ommSubdivLevel = newOmmSubdivLevel;
                             entry.hasOmm = buildWithOmm;
                             entry.ommBuilt = false;
                             entry.lastSubmittedFence = 0u;

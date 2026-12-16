@@ -1849,18 +1849,55 @@ void LLPipeline::refreshCachedSettings()
     RenderLitParticles = gSavedSettings.getBOOL("RenderLitParticles");
     if (gSavedSettings.controlExists("RenderDLSSMode"))
     {
+        static bool sAaSyncInitialized = false;
+        static U32 sPrevFsaaType = 0u;
+        static U32 sPrevDlssMode = 0u;
+
         U32 dlssMode = gSavedSettings.getU32("RenderDLSSMode");
+        const bool fsaaChangedAwayFromDlss =
+            sAaSyncInitialized && (sPrevFsaaType == 3u) && (RenderFSAAType != 3u) && (dlssMode == sPrevDlssMode);
+        const bool fsaaChangedToDlss =
+            sAaSyncInitialized && (sPrevFsaaType != 3u) && (RenderFSAAType == 3u) && (dlssMode == 0u);
+
+        if (fsaaChangedAwayFromDlss && dlssMode > 0u)
+        {
+            // User switched RenderFSAAType away from DLSS (e.g. to AMD FSR 3.1, SMAA, FXAA, or Off).
+            // Clear RenderDLSSMode instead of forcing RenderFSAAType back to DLSS.
+            dlssMode = 0u;
+            sPrevFsaaType = RenderFSAAType;
+            sPrevDlssMode = 0u;
+            gSavedSettings.setU32("RenderDLSSMode", 0u);
+        }
+        else if (fsaaChangedToDlss)
+        {
+            dlssMode = 1u;
+            sPrevFsaaType = 3u;
+            sPrevDlssMode = 1u;
+            gSavedSettings.setU32("RenderDLSSMode", 1u);
+        }
+
         FiredodoRenderBridge::getInstance().setDLSSMode(static_cast<EFiredodoDLSSMode>(dlssMode));
-        if (dlssMode > 0 && RenderFSAAType != 3)
+
+        if (dlssMode > 0u && RenderFSAAType != 3u)
         {
-            gSavedSettings.setU32("RenderFSAAType", 3);
-            RenderFSAAType = 3;
+            sPrevFsaaType = 3u;
+            sPrevDlssMode = dlssMode;
+            gSavedSettings.setU32("RenderFSAAType", 3u);
+            RenderFSAAType = 3u;
         }
-        else if (dlssMode == 0 && RenderFSAAType == 3)
+        else if (dlssMode == 0u && RenderFSAAType == 3u)
         {
-            gSavedSettings.setU32("RenderFSAAType", 0);
-            RenderFSAAType = 0;
+            sPrevFsaaType = 0u;
+            sPrevDlssMode = 0u;
+            gSavedSettings.setU32("RenderFSAAType", 0u);
+            RenderFSAAType = 0u;
         }
+        else
+        {
+            sPrevFsaaType = RenderFSAAType;
+            sPrevDlssMode = dlssMode;
+        }
+        sAaSyncInitialized = true;
     }
 
     sReflectionProbesEnabled = LLFeatureManager::getInstance()->isFeatureAvailable("RenderReflectionsEnabled") && gSavedSettings.getBOOL("RenderReflectionsEnabled");

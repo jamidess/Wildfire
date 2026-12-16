@@ -57,6 +57,9 @@ struct FiredodoRenderSettingsSnapshot
     bool renderDlssRayReconstruction = false;
     std::uint32_t renderDlssMode = 0u;
     bool renderDlssFrameGen = false;
+    std::uint32_t renderFsr3Mode = 1u;
+    float renderFsr3Sharpness = 0.25f;
+    bool renderFsr3FrameGen = false;
 
     bool renderContactShadows = false;
     bool renderUseSsgi = false;

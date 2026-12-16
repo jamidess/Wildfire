@@ -496,8 +496,16 @@ LLDrawable* LLVOTree::createDrawable(LLPipeline *pipeline)
 
 
 // Yes, I know this is bad.  I'll clean this up soon. - djs 04/02/02
+#if LL_WINDOWS
+// Wildfire D3D12 renders all alpha-mask foliage passes and DXR BLAS with CULL_MODE_NONE /
+// TRIANGLE_CULL_DISABLE. Coplanar duplicate back quads cause distant Forward-Z Z-fighting,
+// R158 normal flipping, and DXR coplanar self-intersection, so emit one quad per crossed leaf plane.
+const S32 LEAF_INDICES = 12;
+const S32 LEAF_VERTICES = 8;
+#else
 const S32 LEAF_INDICES = 24;
 const S32 LEAF_VERTICES = 16;
+#endif
 
 bool LLVOTree::updateGeometry(LLDrawable *drawable)
 {
@@ -608,6 +616,7 @@ bool LLVOTree::updateGeometry(LLDrawable *drawable)
         *(indicesp++) = 1;
         index_count++;
 
+#if !LL_WINDOWS
         // Same leaf, inverse winding/normals (negate all 3 components so D3D12 CULL_NONE two-sided flip matches front quad)
         *(normals++) =      LLVector3(SRR2, SRR2, 0.f);
         *(tex_coords++) =   LLVector2(LEAF_LEFT, LEAF_BOTTOM);
@@ -646,9 +655,11 @@ bool LLVOTree::updateGeometry(LLDrawable *drawable)
         index_count++;
         *(indicesp++) = 7;
         index_count++;
+#endif
 
 
         // next leaf
+        const U16 second_leaf_base = static_cast<U16>(vertex_count);
         *(normals++) =      LLVector3(SRR2, -SRR2, 0.f);
         *(tex_coords++) =   LLVector2(LEAF_LEFT, LEAF_BOTTOM);
         *(vertices++) =     LLVector3(0.f, -0.5f*LEAF_WIDTH, 0.f);
@@ -673,21 +684,22 @@ bool LLVOTree::updateGeometry(LLDrawable *drawable)
         *(colors++) =       LLColor4U::white;
         vertex_count++;
 
-        *(indicesp++) = 8;
+        *(indicesp++) = second_leaf_base + 0;
         index_count++;
-        *(indicesp++) = 9;
+        *(indicesp++) = second_leaf_base + 1;
         index_count++;
-        *(indicesp++) = 10;
-        index_count++;
-
-        *(indicesp++) = 8;
-        index_count++;
-        *(indicesp++) = 11;
-        index_count++;
-        *(indicesp++) = 9;
+        *(indicesp++) = second_leaf_base + 2;
         index_count++;
 
+        *(indicesp++) = second_leaf_base + 0;
+        index_count++;
+        *(indicesp++) = second_leaf_base + 3;
+        index_count++;
+        *(indicesp++) = second_leaf_base + 1;
+        index_count++;
 
+
+#if !LL_WINDOWS
         // other side of same leaf (negate all 3 components so D3D12 CULL_NONE two-sided flip matches front quad)
         *(normals++) =      LLVector3(-SRR2, SRR2, 0.f);
         *(tex_coords++) =   LLVector2(LEAF_LEFT, LEAF_BOTTOM);
@@ -726,6 +738,7 @@ bool LLVOTree::updateGeometry(LLDrawable *drawable)
         index_count++;
         *(indicesp++) = 15;
         index_count++;
+#endif
 
         // Generate geometry for the cylinders
 

@@ -2032,11 +2032,26 @@ namespace firedodo_d3d12_scene
                             auto itOldEpoch = staticVboSliceCache.find(itLin->second.lastSliceKey);
                             if (itOldEpoch != staticVboSliceCache.end())
                             {
+                                const std::uint64_t deadSliceVboSerial = itOldEpoch->second.vboSerial;
                                 noteStaticArenaSliceDead(itOldEpoch->second);
                                 sSliceKeyToMultiLodMap.erase(itOldEpoch->first);
                                 retainSliceBuffersIfQueuedThisFrame(itOldEpoch->second);
                                 releaseStaticSliceHeapBytes(itOldEpoch->second);
                                 staticVboSliceCache.erase(itOldEpoch);
+                                if (deadSliceVboSerial != 0u && !sRetainedSpatialGroupCache.empty())
+                                {
+                                    std::lock_guard<std::mutex> rgLock(sRetainedSpatialGroupMutex);
+                                    auto itRetV = sVboSerialToRetainedSgs.find(deadSliceVboSerial);
+                                    if (itRetV != sVboSerialToRetainedSgs.end())
+                                    {
+                                        for (const LLSpatialGroup* invSg : itRetV->second)
+                                        {
+                                            sRetainedGroupRejectCooldown.erase(invSg);
+                                            sRetainedGroupTexMatCache.erase(invSg);
+                                            sRetainedSpatialGroupCache.erase(invSg);
+                                        }
+                                    }
+                                }
                                 itCache = staticVboSliceCache.find(sliceCacheKey);
                             }
                         }
@@ -2416,10 +2431,26 @@ namespace firedodo_d3d12_scene
                 }
                 if (itCache != staticVboSliceCache.end())
                 {
+                    const std::uint64_t deadSliceVboSerial =
+                        (itCache->second.vboSerial != 0u) ? itCache->second.vboSerial : vboSerial;
                     noteStaticArenaSliceDead(itCache->second);
                     sSliceKeyToMultiLodMap.erase(itCache->first);
                     retainSliceBuffersIfQueuedThisFrame(itCache->second);
                     releaseStaticSliceHeapBytes(itCache->second);
+                    if (deadSliceVboSerial != 0u && !sRetainedSpatialGroupCache.empty())
+                    {
+                        std::lock_guard<std::mutex> rgLock(sRetainedSpatialGroupMutex);
+                        auto itRetV = sVboSerialToRetainedSgs.find(deadSliceVboSerial);
+                        if (itRetV != sVboSerialToRetainedSgs.end())
+                        {
+                            for (const LLSpatialGroup* invSg : itRetV->second)
+                            {
+                                sRetainedGroupRejectCooldown.erase(invSg);
+                                sRetainedGroupTexMatCache.erase(invSg);
+                                sRetainedSpatialGroupCache.erase(invSg);
+                            }
+                        }
+                    }
                 }
                 itCache = staticVboSliceCache.insert_or_assign(sliceCacheKey, std::move(newSlice)).first;
                 if (activeStep2aProfile) ++activeStep2aProfile->staticSlicesBuilt;
@@ -4336,7 +4367,8 @@ namespace firedodo_d3d12_scene
                     genLodLevel = genLook.view.level;
                     genLodView = genLook.view;
                 }
-                if (genHasPin && genPinnedLevel != genLodLevel)
+                if (genHasPin && genPinnedLevel != genLodLevel &&
+                    !(genDesiredLevel == 0u && genPinnedLevel > 0u))
                 {
                     if (genPinnedLevel == 0u)
                     {
@@ -5916,12 +5948,23 @@ namespace firedodo_d3d12_scene
                             noteFirstBakeIncompleteSubReason("unready-tex-rig");
                             return;
                         }
+                        else if (primaryTex->isMissingAsset())
+                        {
+                            // Permanently missing/404 asset will never upload an SRV; render neutral
+                            // fallback instead of permanently dropping avatar hair/clothing faces.
+                            preResolvedTexSlot = 0u;
+                            effectiveDrawMode = (baseCol[3] < 0.99f) ? 2u : 0u;
+                            resolvedAlphaCutoff = 0.0f;
+                            rSlice.usedUnreadyTexFallback = true;
+                        }
                         else
                         {
-                            // Unready/evicted/non-SRV remote rigged alpha/mask face: already boosted above;
+                            // Unready/evicted/non-SRV remote rigged alpha/mask face: keep registered as
+                            // wanted by visible alpha/mask and boosted so it cannot thrash out of VRAM;
                             // mark VB range handled this frame so Step-2b attMs does not re-run appendDrawInfoBatch
                             // a second time on the exact same frame, and set sLastRiggedDrawDroppedByArenaOrBudget
                             // so evicted avatar textures never get locked into a 12-45 frame skip-cache blackout.
+                            markAndBoostVisibleAlphaOrMaskTex(primaryTex, 0u, preResolvedTexSlot);
                             sLastRiggedDrawDroppedByArenaOrBudget = true;
                             noteIncompleteRiggedDraw();
                             markVbRangeRendered(vb, vStart, info->mEnd, 0u);

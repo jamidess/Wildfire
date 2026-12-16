@@ -3182,7 +3182,7 @@ namespace firedodo_d3d12_cutover
     static constexpr U32 kUnifiedResolveDepthOffset = kUnifiedGtaoOffset + kUnifiedGtaoCount;
     static constexpr U32 kUnifiedResolveDepthCount = 1u;
     static constexpr U32 kUnifiedDxrCompositeOffset = kUnifiedResolveDepthOffset + kUnifiedResolveDepthCount;
-    static constexpr U32 kUnifiedDxrCompositeCount = 4u;
+    static constexpr U32 kUnifiedDxrCompositeCount = 5u;
     static constexpr U32 kUnifiedDlssReactiveOffset = kUnifiedDxrCompositeOffset + kUnifiedDxrCompositeCount;
     static constexpr U32 kUnifiedDlssReactiveCount = 4u;
     static constexpr U32 kUnifiedVrsOffset = kUnifiedDlssReactiveOffset + kUnifiedDlssReactiveCount;
@@ -3194,7 +3194,7 @@ namespace firedodo_d3d12_cutover
     static constexpr U32 kUnifiedSsgiOffset = kUnifiedVolRaysOffset + kUnifiedVolRaysCount;
     static constexpr U32 kUnifiedSsgiCount = 32u;
     static constexpr U32 kUnifiedDxrDenoiseOffset = kUnifiedSsgiOffset + kUnifiedSsgiCount;
-    static constexpr U32 kUnifiedDxrDenoiseCount = 27u;
+    static constexpr U32 kUnifiedDxrDenoiseCount = 120u;
     static constexpr U32 kUnifiedSsrOffset = kUnifiedDxrDenoiseOffset + kUnifiedDxrDenoiseCount;
     static constexpr U32 kUnifiedSsrCount = 32u;
     static constexpr U32 kUnifiedContactShadowsOffset = kUnifiedSsrOffset + kUnifiedSsrCount;
@@ -3216,7 +3216,7 @@ namespace firedodo_d3d12_cutover
     static constexpr U32 kUnifiedWeatherCloudBakeCount = 2u;
     static constexpr U32 kUnifiedWeatherVolCloudsOffset = kUnifiedWeatherCloudBakeOffset + kUnifiedWeatherCloudBakeCount;
     static constexpr U32 kUnifiedWeatherVolCloudsCount = 10u;
-    static constexpr U32 kUnifiedUiPoolBase = 25024u;
+    static constexpr U32 kUnifiedUiPoolBase = 25152u;
     static constexpr U32 kUnifiedUiPoolCount = kDirectNativeSrvHeapDescriptors - kUnifiedUiPoolBase;
 
     static_assert(kUnifiedWorldSyncEnd == 24646u);
@@ -3568,6 +3568,10 @@ namespace firedodo_d3d12_cutover
     static constexpr U32 kDirectNativeWaterTerrainHeightSrvSlot       = 8255u;
     // Region Water AAA Foam: 512x512 mipmapped R8_UNORM tileable sea-foam texture (weather_water_foam.png).
     static constexpr U32 kDirectNativeWaterFoamSrvSlot                = 8220u;
+    // Wildfire Phase 2 (ReBLUR): Dedicated demodulated Diffuse GI raw output UAV (R16G16B16A16_FLOAT).
+    static constexpr U32 kDirectNativeDxrDiffGiUavSlot                = 8221u;
+    static_assert(kDirectNativeDxrDiffGiUavSlot >= kDirectNativeWorldTexLowSlotLimit &&
+                  kDirectNativeDxrDiffGiUavSlot < kDirectNativeWorldTexHighBaseSlot);
     static_assert(kDirectNativeVolFogFroxelSrvSlot != 8235u &&
                   kDirectNativeVolFogFroxelSrvSlot != 8236u &&
                   kDirectNativeVolFogFroxelSrvSlot != 8237u &&

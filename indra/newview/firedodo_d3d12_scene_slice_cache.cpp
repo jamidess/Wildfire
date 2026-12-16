@@ -3733,8 +3733,10 @@ namespace firedodo_d3d12_scene
 
     void SceneGBufferRecorder::retireStaticArenaRawSpan(S32 baseVert, U32 vertCount, U32 firstIdx, U32 idxCount, U32 retiredAtFrame) noexcept
     {
+        bool retiredAny = false;
         if (vertCount > 0u && baseVert >= 0)
         {
+            retiredAny = true;
             sStaticArenaDeadVerts = std::min<U32>(sStaticArenaTotalVerts, sStaticArenaDeadVerts + vertCount);
             if (firedodo_d3d12_cpu_c6::pushOrCoalesceRetiredSpan(
                     sStaticArenaRetiredVertSpans,
@@ -3748,6 +3750,7 @@ namespace firedodo_d3d12_scene
         }
         if (idxCount > 0u)
         {
+            retiredAny = true;
             sStaticArenaDeadIndices = std::min<U32>(sStaticArenaTotalIndices, sStaticArenaDeadIndices + idxCount);
             if (firedodo_d3d12_cpu_c6::pushOrCoalesceRetiredSpan(
                     sStaticArenaRetiredIdxSpans,
@@ -3757,6 +3760,13 @@ namespace firedodo_d3d12_scene
             {
                 firedodo_d3d12_cpu_c6::sCpuC6Telemetry.retiredSpanTailCoalesces.fetch_add(
                     1u, std::memory_order_relaxed);
+            }
+        }
+        if (retiredAny)
+        {
+            if (++sStaticArenaRetireSerial == 0u)
+            {
+                ++sStaticArenaRetireSerial;
             }
         }
         if (auto* observer = firedodo_dxr_arena_lifetime::sArenaLifetimeObserver)
@@ -4268,6 +4278,7 @@ namespace firedodo_d3d12_scene
                         for (const LLSpatialGroup* invSg : itRetV->second)
                         {
                             sRetainedGroupRejectCooldown.erase(invSg);
+                            sRetainedGroupTexMatCache.erase(invSg);
                             sRetainedSpatialGroupCache.erase(invSg);
                         }
                     }
@@ -4297,6 +4308,10 @@ namespace firedodo_d3d12_scene
                         sStaticArenaDeltaIndices.clear();
                         sStaticArenaRetiredVertSpans.clear();
                         sStaticArenaRetiredIdxSpans.clear();
+                        if (++sStaticArenaRetireSerial == 0u)
+                        {
+                            ++sStaticArenaRetireSerial;
+                        }
                         sStaticArenaCopyVertSpans.clear();
                         sStaticArenaCopyIdxSpans.clear();
                         ++sStaticArenaGeneration;
@@ -4308,6 +4323,7 @@ namespace firedodo_d3d12_scene
                         {
                             std::lock_guard<std::mutex> rgLock(sRetainedSpatialGroupMutex);
                             sRetainedSpatialGroupCache.clear();
+                            sRetainedGroupTexMatCache.clear();
                             sRetainedSceneDiag.retainedGroupCacheEntries.store(0u, std::memory_order_relaxed);
                         }
                         clearAllDrawInfoCacheShards();
@@ -5140,6 +5156,10 @@ namespace firedodo_d3d12_scene
         sStaticArenaDeadIndices = 0u;
         sStaticArenaRetiredVertSpans.clear();
         sStaticArenaRetiredIdxSpans.clear();
+        if (++sStaticArenaRetireSerial == 0u)
+        {
+            ++sStaticArenaRetireSerial;
+        }
         sPendingStaticArenaCompaction = false;
         ++sStaticArenaGeneration;
         if (sStaticArenaGeneration == 0u)
@@ -5335,6 +5355,17 @@ namespace firedodo_d3d12_scene
                                     itDead->second.arenaFirstIdx,
                                     itDead->second.emittedIndexCount,
                                     frameNum);
+                                if (itDead->second.arenaShadowIdxCount >= 3u)
+                                {
+                                    retireStaticArenaRawSpan(
+                                        -1,
+                                        0u,
+                                        itDead->second.arenaShadowFirstIdx,
+                                        itDead->second.arenaShadowIdxCount,
+                                        frameNum);
+                                    itDead->second.arenaShadowFirstIdx = 0u;
+                                    itDead->second.arenaShadowIdxCount = 0u;
+                                }
                             }
                             if (itDead->second.volumeObjKey64 != 0u)
                             {
@@ -5386,6 +5417,17 @@ namespace firedodo_d3d12_scene
                                 itDead->second.arenaFirstIdx,
                                 itDead->second.emittedIndexCount,
                                 frameNum);
+                            if (itDead->second.arenaShadowIdxCount >= 3u)
+                            {
+                                retireStaticArenaRawSpan(
+                                    -1,
+                                    0u,
+                                    itDead->second.arenaShadowFirstIdx,
+                                    itDead->second.arenaShadowIdxCount,
+                                    frameNum);
+                                itDead->second.arenaShadowFirstIdx = 0u;
+                                itDead->second.arenaShadowIdxCount = 0u;
+                            }
                         }
                         if (itDead->second.volumeObjKey64 != 0u)
                         {
@@ -5401,7 +5443,10 @@ namespace firedodo_d3d12_scene
         }
         {
             const auto& stTrimCheck = nativeCutoverState();
-            if (stTrimCheck.staticArenaDeltaVertices.empty() && stTrimCheck.staticArenaDeltaIndices.empty())
+            if (stTrimCheck.staticArenaDeltaVertices.empty() &&
+                stTrimCheck.staticArenaDeltaIndices.empty() &&
+                sStaticArenaDeltaVerts.empty() &&
+                sStaticArenaDeltaIndices.empty())
             {
                 const U32 prevStaticTotalVertsBeforeTrim = sStaticArenaTotalVerts;
                 const U32 prevStaticTotalIdxBeforeTrim = sStaticArenaTotalIndices;
@@ -6240,6 +6285,15 @@ namespace firedodo_d3d12_scene
                 sStaticArenaDeadIndices = 0u;
                 sStaticArenaRetiredVertSpans.clear();
                 sStaticArenaRetiredIdxSpans.clear();
+                if (++sStaticArenaRetireSerial == 0u)
+                {
+                    ++sStaticArenaRetireSerial;
+                }
+                const U64 postCompactRetiredSig = firedodo_step2a_cache::makeStaticArenaRetiredSig(
+                    sStaticArenaDeadVerts,
+                    sStaticArenaDeadIndices,
+                    sStaticArenaRetiredVertSpans.size(),
+                    sStaticArenaRetiredIdxSpans.size());
                 sPendingStaticArenaCompaction = false;
                 sStaticArenaGeneration = newGen;
                 clearMultiLodCachesAndRegistry();
@@ -6281,6 +6335,8 @@ namespace firedodo_d3d12_scene
                         {
                             entry.arenaGeneration = newGen;
                             entry.epochSnap.arenaGeneration = newGen;
+                            entry.validatedStaticArenaRetireSerial = sStaticArenaRetireSerial;
+                            entry.validatedStaticArenaRetiredSig = postCompactRetiredSig;
                             auto itSide = sRetainedGroupTexMatCache.find(itRg->first);
                             if (itSide != sRetainedGroupTexMatCache.end())
                             {
@@ -6387,12 +6443,17 @@ namespace firedodo_d3d12_scene
             sStaticArenaDeadIndices = 0u;
             sStaticArenaRetiredVertSpans.clear();
             sStaticArenaRetiredIdxSpans.clear();
+            if (++sStaticArenaRetireSerial == 0u)
+            {
+                ++sStaticArenaRetireSerial;
+            }
             sPendingStaticArenaCompaction = false;
             sStaticArenaGeneration = newGen;
             clearMultiLodCachesAndRegistry();
             {
                 std::lock_guard<std::mutex> rgLock(sRetainedSpatialGroupMutex);
                 sRetainedSpatialGroupCache.clear();
+                sRetainedGroupTexMatCache.clear();
                 sRetainedSceneDiag.retainedGroupCacheEntries.store(0u, std::memory_order_relaxed);
             }
             clearAllDrawInfoCacheShards();
@@ -7798,6 +7859,7 @@ namespace firedodo_d3d12_scene
                 for (const LLSpatialGroup* invSg : itRetV->second)
                 {
                     sRetainedGroupRejectCooldown.erase(invSg);
+                    sRetainedGroupTexMatCache.erase(invSg);
                     sRetainedSpatialGroupCache.erase(invSg);
                 }
             }

@@ -2453,6 +2453,7 @@ if (WINDOWS)
         firedodo_d3d12_static_vbo_eviction.cpp
         firedodo_d3d12_backend_interop.cpp
         firedodo_streamline_runtime.cpp
+        firedodo_fsr3_runtime.cpp
         firedodo_d3d12_streaming_session.cpp
         firedodo_d3d12_rtx_shared.cpp
         firedodo_d3d12_rtx_dlss_and_reflex.cpp
@@ -2534,6 +2535,16 @@ if (WINDOWS)
             COMPILE_DEFINITIONS FIREDODO_STREAMLINE_SDK_2_14_16=1
             INCLUDE_DIRECTORIES "${FIREDODO_STREAMLINE_HEADERS_DIR}")
         message(STATUS "Wildfire Streamline BYO-DLL host headers enabled (MIT): ${FIREDODO_STREAMLINE_HEADERS_DIR}")
+    endif ()
+    # Wildfire vendor-agnostic AMD FidelityFX SDK v2.4.0 (FSR 3.1/4 Upscaler + Frame Generation)
+    # uses vendored MIT-licensed API headers and dynamically loads the AMD runtime DLLs when staged.
+    set(FIREDODO_FIDELITYFX_HEADERS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fidelityfx")
+    if (EXISTS "${FIREDODO_FIDELITYFX_HEADERS_DIR}/api/include/ffx_api.h")
+        file(GLOB_RECURSE firedodo_fidelityfx_headers CONFIGURE_DEPENDS "${FIREDODO_FIDELITYFX_HEADERS_DIR}/*.h")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${firedodo_fidelityfx_headers})
+        set_source_files_properties(firedodo_fsr3_runtime.cpp PROPERTIES
+            INCLUDE_DIRECTORIES "${FIREDODO_FIDELITYFX_HEADERS_DIR}")
+        message(STATUS "Wildfire AMD FidelityFX v2.4.0 API headers enabled (MIT): ${FIREDODO_FIDELITYFX_HEADERS_DIR}")
     endif ()
 else ()
     list(APPEND viewer_SOURCE_FILES
@@ -2988,6 +2999,27 @@ if (WINDOWS)
             COMMENT "Staging retail DXC v1.10.2611 (SM 6.9/6.10) alongside viewer binary"
         )
         message(STATUS "Wildfire retail DXC v1.10.2611 (SM 6.9/6.10) runtime staging enabled")
+    endif ()
+    set(FIREDODO_FIDELITYFX_SDK_ROOT
+        "${CMAKE_SOURCE_DIR}/../third_party/AMD-FidelityFX/v2.4.0")
+    if (EXISTS "${FIREDODO_FIDELITYFX_SDK_ROOT}/bin/x64/amd_fidelityfx_loader_dx12.dll" AND
+        EXISTS "${FIREDODO_FIDELITYFX_SDK_ROOT}/bin/x64/amd_fidelityfx_upscaler_dx12.dll")
+        add_custom_command(TARGET ${VIEWER_BINARY_NAME} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${FIREDODO_FIDELITYFX_SDK_ROOT}/bin/x64/amd_fidelityfx_loader_dx12.dll"
+                $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/amd_fidelityfx_loader_dx12.dll
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${FIREDODO_FIDELITYFX_SDK_ROOT}/bin/x64/amd_fidelityfx_upscaler_dx12.dll"
+                $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/amd_fidelityfx_upscaler_dx12.dll
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${FIREDODO_FIDELITYFX_SDK_ROOT}/bin/x64/amd_fidelityfx_framegeneration_dx12.dll"
+                $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/amd_fidelityfx_framegeneration_dx12.dll
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${FIREDODO_FIDELITYFX_SDK_ROOT}/AMD_FIDELITYFX_BINARY_LICENSE.txt"
+                $<TARGET_FILE_DIR:${VIEWER_BINARY_NAME}>/AMD_FIDELITYFX_BINARY_LICENSE.txt
+            COMMENT "Staging AMD FidelityFX v2.4.0 (AMD FSR) DX12 runtime and MIT license alongside viewer binary"
+        )
+        message(STATUS "Wildfire AMD FidelityFX v2.4.0 (AMD FSR) runtime staging enabled")
     endif ()
 endif (WINDOWS)
 

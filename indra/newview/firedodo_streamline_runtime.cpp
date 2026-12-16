@@ -117,6 +117,7 @@ struct Runtime
     bool dlssGAdapterSupported = false;
     bool reflexAdapterSupported = false;
     bool dlssSrActive = false;
+    bool dlssSrResourcesAllocated = false;
     bool dlssSrFailed = false;
     int dlssSrMode = 0;
     std::uint32_t dlssSrOutputWidth = 0u;
@@ -125,6 +126,7 @@ struct Runtime
     bool dlssSrUseAutoExposure = true;
     float dlssSrExposureScale = 1.0f;
     bool dlssRrActive = false;
+    bool dlssRrResourcesAllocated = false;
     bool dlssRrFailed = false;
     std::uint32_t dlssGMinDimension = 0u;
     bool liveFgEnabled = false;
@@ -1419,20 +1421,31 @@ std::uint64_t queryDlssVramUsageBytes() noexcept
     return sStreamlineDlssVramBytes.load(std::memory_order_relaxed);
 }
 
+bool hasAllocatedDlssSrResources() noexcept
+{
+    return runtime.dlssSrResourcesAllocated || runtime.dlssSrActive;
+}
+
+bool hasAllocatedDlssRrResources() noexcept
+{
+    return runtime.dlssRrResourcesAllocated || runtime.dlssRrActive;
+}
+
 void disableDlssSr(bool freeResources) noexcept
 {
 #if defined(FIREDODO_STREAMLINE_SDK_2_14_16)
     const sl::ViewportHandle viewport{0u};
-    if (runtime.initialized && runtime.setDlssOptions && runtime.dlssSrActive)
+    if (runtime.initialized && runtime.setDlssOptions && (runtime.dlssSrActive || runtime.dlssSrResourcesAllocated))
     {
         sl::DLSSOptions opts{};
         opts.mode = sl::DLSSMode::eOff;
         (void)runtime.setDlssOptions(viewport, opts);
     }
     if (freeResources && runtime.initialized && runtime.freeFeatureResources &&
-        (runtime.dlssSrActive || runtime.dlssSrOutputWidth != 0u))
+        (runtime.dlssSrActive || runtime.dlssSrResourcesAllocated || runtime.dlssSrOutputWidth != 0u))
     {
         (void)runtime.freeFeatureResources(sl::kFeatureDLSS, viewport);
+        runtime.dlssSrResourcesAllocated = false;
     }
     runtime.dlssSrActive = false;
     runtime.dlssSrMode = 0;
@@ -1448,15 +1461,17 @@ void disableDlssRr(bool freeResources) noexcept
 {
 #if defined(FIREDODO_STREAMLINE_SDK_2_14_16)
     const sl::ViewportHandle viewport{0u};
-    if (runtime.initialized && runtime.setDlssDOptions && runtime.dlssRrActive)
+    if (runtime.initialized && runtime.setDlssDOptions && (runtime.dlssRrActive || runtime.dlssRrResourcesAllocated))
     {
         sl::DLSSDOptions opts{};
         opts.mode = sl::DLSSMode::eOff;
         (void)runtime.setDlssDOptions(viewport, opts);
     }
-    if (freeResources && runtime.initialized && runtime.freeFeatureResources && runtime.dlssRrActive)
+    if (freeResources && runtime.initialized && runtime.freeFeatureResources &&
+        (runtime.dlssRrActive || runtime.dlssRrResourcesAllocated))
     {
         (void)runtime.freeFeatureResources(sl::kFeatureDLSS_RR, viewport);
+        runtime.dlssRrResourcesAllocated = false;
     }
     runtime.dlssRrActive = false;
     refreshDlssVramUsageLocked();
@@ -1531,6 +1546,7 @@ bool evaluateDlssSr(const DlssSrEvalParams& params) noexcept
             return false;
         }
         runtime.dlssSrActive = true;
+        runtime.dlssSrResourcesAllocated = true;
         runtime.dlssSrMode = params.dlssMode;
         runtime.dlssSrOutputWidth = params.outputWidth;
         runtime.dlssSrOutputHeight = params.outputHeight;
@@ -1738,6 +1754,7 @@ bool evaluateDlssRr(const DlssRrEvalParams& params) noexcept
     }
     const bool rrWasActive = runtime.dlssRrActive;
     runtime.dlssRrActive = true;
+    runtime.dlssRrResourcesAllocated = true;
     if (!rrWasActive)
     {
         refreshDlssVramUsageLocked();

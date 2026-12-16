@@ -1749,6 +1749,16 @@ namespace firedodo_d3d12_render_graph
                     return;
                 }
                 (void)mHeap->SetName(L"Firedodo_RG_TransientAliasHeap");
+                {
+                    ID3D12Device1* dev1 = nullptr;
+                    if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12Device1), reinterpret_cast<void**>(&dev1))) && dev1)
+                    {
+                        const D3D12_RESIDENCY_PRIORITY prio = D3D12_RESIDENCY_PRIORITY_MAXIMUM;
+                        ID3D12Pageable* objs[1] = {mHeap};
+                        (void)dev1->SetResidencyPriority(1u, objs, &prio);
+                        dev1->Release();
+                    }
+                }
                 mHeapCapacityBytes = allocHeapBytes;
                 mHeapFlags = wantHeapFlags;
             }
@@ -2276,6 +2286,21 @@ namespace firedodo_d3d12_render_graph
         }
 
         const RgTransientPackStats& lastPackStats() const noexcept { return mLastPackStats; }
+
+        void collectResidentPageables(std::vector<ID3D12Pageable*>& out) const noexcept
+        {
+            if (mHeap != nullptr)
+            {
+                out.push_back(mHeap);
+            }
+            for (const auto& entry : mSlots)
+            {
+                if (entry.resource != nullptr && !entry.placedInHeap)
+                {
+                    out.push_back(entry.resource);
+                }
+            }
+        }
         std::uint64_t heapCapacityBytes() const noexcept { return mHeapCapacityBytes; }
         std::uint64_t totalAllocatedBytes() const noexcept
         {
@@ -2368,6 +2393,16 @@ namespace firedodo_d3d12_render_graph
                 return;
             }
             (void)newRes->SetName(transientSlotDebugName(req.slot));
+            {
+                ID3D12Device1* dev1 = nullptr;
+                if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12Device1), reinterpret_cast<void**>(&dev1))) && dev1)
+                {
+                    const D3D12_RESIDENCY_PRIORITY prio = D3D12_RESIDENCY_PRIORITY_MAXIMUM;
+                    ID3D12Pageable* objs[1] = {newRes};
+                    (void)dev1->SetResidencyPriority(1u, objs, &prio);
+                    dev1->Release();
+                }
+            }
 
             entry.resource = newRes;
             entry.ownerHeap = nullptr;

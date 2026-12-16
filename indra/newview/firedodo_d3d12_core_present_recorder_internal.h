@@ -394,6 +394,9 @@ namespace firedodo_d3d12_cutover
         snap.renderDlssRayReconstruction = getBool("RenderDLSSRayReconstruction", false);
         snap.renderDlssMode = getU32("RenderDLSSMode", 0u);
         snap.renderDlssFrameGen = getBool("RenderDLSSFrameGen", false);
+        snap.renderFsr3Mode = getU32("RenderFSR3Mode", 1u);
+        snap.renderFsr3Sharpness = getF32("RenderFSR3Sharpness", 0.25f);
+        snap.renderFsr3FrameGen = getBool("RenderFSR3FrameGen", false);
 
         snap.renderContactShadows = getBool("RenderContactShadows", false);
         snap.renderUseSsgi = getBool("RenderUseSSGI", false);
@@ -1098,6 +1101,7 @@ namespace firedodo_d3d12_cutover
         U32 renderW = 0u;
         U32 renderH = 0u;
         bool dlssPreparedThisFrame = false;
+        bool fsr3PreparedThisFrame = false;
         bool nativeTaaActiveThisFrame = false;
         U32 slot = 0u;
         U32 activeSamplerBankBase = 0u;

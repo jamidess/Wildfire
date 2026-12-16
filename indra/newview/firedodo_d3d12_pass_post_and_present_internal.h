@@ -38,6 +38,7 @@ namespace firedodo_d3d12_cutover
         ID3D12Resource* reactiveMaskTex = nullptr;
         ID3D12Resource* dxrHitDistTex = nullptr;
         ID3D12Resource* dxrRestirDiTex = nullptr;
+        ID3D12Resource* dxrDiffGiTex = nullptr;
         const std::array<float, 16>& invViewProj;
         const std::array<float, 16>& prevViewProjForCurrCamRel;
     };

@@ -1984,6 +1984,211 @@ namespace
         return *sRenderThread;
     }
 
+    bool spansFitDeltaAndTotal(
+        const std::vector<::FiredodoRiggedBindCopySpan>& spans,
+        std::size_t deltaCount,
+        U32 totalCount) noexcept
+    {
+        for (const auto& sp : spans)
+        {
+            if (sp.elementCount == 0u) continue;
+            if (static_cast<U64>(sp.srcDeltaOffset) + static_cast<U64>(sp.elementCount) >
+                    static_cast<U64>(deltaCount) ||
+                static_cast<U64>(sp.dstBaseOffset) + static_cast<U64>(sp.elementCount) >
+                    static_cast<U64>(totalCount))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void restoreUnconsumedCutoverSlotDeltas(
+        firedodo_d3d12_cutover::CutoverScenePacketSlot& slot) noexcept
+    {
+        using namespace firedodo_d3d12_cutover;
+        const bool hasStaticDeltas =
+            !slot.staticArenaDeltaVertices.empty() ||
+            !slot.staticArenaDeltaIndices.empty() ||
+            !slot.staticArenaStagedVertSpans.empty() ||
+            !slot.staticArenaStagedIdxSpans.empty() ||
+            slot.staticArenaForceShrinkOrReset;
+        if (hasStaticDeltas)
+        {
+            try
+            {
+                auto& st = nativeCutoverState();
+                std::lock_guard<std::mutex> stLock(st.mutex);
+                if (st.staticArenaGeneration == slot.staticArenaGeneration)
+                {
+                    auto& spanSt = staticArenaCopySpanState();
+                    const bool vertOk = spansFitDeltaAndTotal(
+                        slot.staticArenaStagedVertSpans,
+                        slot.staticArenaDeltaVertices.size(),
+                        slot.staticArenaTotalVerts);
+                    const bool idxOk = spansFitDeltaAndTotal(
+                        slot.staticArenaStagedIdxSpans,
+                        slot.staticArenaDeltaIndices.size(),
+                        slot.staticArenaTotalIndices);
+                    if (vertOk && !slot.staticArenaDeltaVertices.empty())
+                    {
+                        if (st.staticArenaDeltaVertices.empty() && spanSt.stagedVertSpans.empty())
+                        {
+                            st.staticArenaDeltaVertices.swap(slot.staticArenaDeltaVertices);
+                            spanSt.stagedVertSpans.swap(slot.staticArenaStagedVertSpans);
+                            spanSt.generation = slot.staticArenaGeneration;
+                        }
+                        else if (spanSt.generation == slot.staticArenaGeneration)
+                        {
+                            const U32 restoredCount = static_cast<U32>(slot.staticArenaDeltaVertices.size());
+                            st.staticArenaDeltaVertices.insert(
+                                st.staticArenaDeltaVertices.begin(),
+                                slot.staticArenaDeltaVertices.begin(),
+                                slot.staticArenaDeltaVertices.end());
+                            for (auto& sp : spanSt.stagedVertSpans)
+                            {
+                                sp.srcDeltaOffset += restoredCount;
+                            }
+                            if (!slot.staticArenaStagedVertSpans.empty())
+                            {
+                                spanSt.stagedVertSpans.insert(
+                                    spanSt.stagedVertSpans.begin(),
+                                    slot.staticArenaStagedVertSpans.begin(),
+                                    slot.staticArenaStagedVertSpans.end());
+                            }
+                        }
+                    }
+                    if (idxOk && !slot.staticArenaDeltaIndices.empty())
+                    {
+                        if (st.staticArenaDeltaIndices.empty() && spanSt.stagedIdxSpans.empty())
+                        {
+                            st.staticArenaDeltaIndices.swap(slot.staticArenaDeltaIndices);
+                            spanSt.stagedIdxSpans.swap(slot.staticArenaStagedIdxSpans);
+                            spanSt.generation = slot.staticArenaGeneration;
+                        }
+                        else if (spanSt.generation == slot.staticArenaGeneration)
+                        {
+                            const U32 restoredCount = static_cast<U32>(slot.staticArenaDeltaIndices.size());
+                            st.staticArenaDeltaIndices.insert(
+                                st.staticArenaDeltaIndices.begin(),
+                                slot.staticArenaDeltaIndices.begin(),
+                                slot.staticArenaDeltaIndices.end());
+                            for (auto& sp : spanSt.stagedIdxSpans)
+                            {
+                                sp.srcDeltaOffset += restoredCount;
+                            }
+                            if (!slot.staticArenaStagedIdxSpans.empty())
+                            {
+                                spanSt.stagedIdxSpans.insert(
+                                    spanSt.stagedIdxSpans.begin(),
+                                    slot.staticArenaStagedIdxSpans.begin(),
+                                    slot.staticArenaStagedIdxSpans.end());
+                            }
+                        }
+                    }
+                    if (slot.staticArenaForceShrinkOrReset)
+                    {
+                        st.staticArenaForceShrinkOrReset = true;
+                    }
+                }
+            }
+            catch (...)
+            {
+            }
+            slot.staticArenaDeltaVertices.clear();
+            slot.staticArenaDeltaIndices.clear();
+            slot.staticArenaStagedVertSpans.clear();
+            slot.staticArenaStagedIdxSpans.clear();
+            slot.staticArenaForceShrinkOrReset = false;
+        }
+
+        const bool hasRiggedDeltas =
+            !slot.riggedDeltaBindVerts.empty() ||
+            !slot.riggedDeltaRiggedIndices.empty() ||
+            !slot.riggedBindVertSpans.empty() ||
+            !slot.riggedIdxSpans.empty();
+        if (hasRiggedDeltas)
+        {
+            try
+            {
+                auto& ng = nextGenState();
+                std::lock_guard<std::mutex> pktLock(ng.packetMutex);
+                if (ng.stagedRiggedGen == slot.stagedRiggedGen)
+                {
+                    const bool vertOk = spansFitDeltaAndTotal(
+                        slot.riggedBindVertSpans,
+                        slot.riggedDeltaBindVerts.size(),
+                        slot.stagedTotalBindVerts);
+                    const bool idxOk = spansFitDeltaAndTotal(
+                        slot.riggedIdxSpans,
+                        slot.riggedDeltaRiggedIndices.size(),
+                        slot.stagedTotalRiggedIndices);
+                    if (vertOk && idxOk)
+                    {
+                        if (ng.stagedDeltaBindVerts.empty() && ng.stagedDeltaRiggedIndices.empty() &&
+                            ng.stagedBindVertSpans.empty() && ng.stagedRiggedIdxSpans.empty())
+                        {
+                            ng.stagedDeltaBindVerts.swap(slot.riggedDeltaBindVerts);
+                            ng.stagedDeltaRiggedIndices.swap(slot.riggedDeltaRiggedIndices);
+                            ng.stagedBindVertSpans.swap(slot.riggedBindVertSpans);
+                            ng.stagedRiggedIdxSpans.swap(slot.riggedIdxSpans);
+                        }
+                        else
+                        {
+                            if (!slot.riggedDeltaBindVerts.empty())
+                            {
+                                const U32 restoredVerts = static_cast<U32>(slot.riggedDeltaBindVerts.size());
+                                ng.stagedDeltaBindVerts.insert(
+                                    ng.stagedDeltaBindVerts.begin(),
+                                    slot.riggedDeltaBindVerts.begin(),
+                                    slot.riggedDeltaBindVerts.end());
+                                ng.stagedLastBatchVertBase += restoredVerts;
+                                for (auto& sp : ng.stagedBindVertSpans)
+                                {
+                                    sp.srcDeltaOffset += restoredVerts;
+                                }
+                            }
+                            if (!slot.riggedBindVertSpans.empty())
+                            {
+                                ng.stagedBindVertSpans.insert(
+                                    ng.stagedBindVertSpans.begin(),
+                                    slot.riggedBindVertSpans.begin(),
+                                    slot.riggedBindVertSpans.end());
+                            }
+                            if (!slot.riggedDeltaRiggedIndices.empty())
+                            {
+                                const U32 restoredIdx = static_cast<U32>(slot.riggedDeltaRiggedIndices.size());
+                                ng.stagedDeltaRiggedIndices.insert(
+                                    ng.stagedDeltaRiggedIndices.begin(),
+                                    slot.riggedDeltaRiggedIndices.begin(),
+                                    slot.riggedDeltaRiggedIndices.end());
+                                ng.stagedLastBatchIdxBase += restoredIdx;
+                                for (auto& sp : ng.stagedRiggedIdxSpans)
+                                {
+                                    sp.srcDeltaOffset += restoredIdx;
+                                }
+                            }
+                            if (!slot.riggedIdxSpans.empty())
+                            {
+                                ng.stagedRiggedIdxSpans.insert(
+                                    ng.stagedRiggedIdxSpans.begin(),
+                                    slot.riggedIdxSpans.begin(),
+                                    slot.riggedIdxSpans.end());
+                            }
+                        }
+                    }
+                }
+            }
+            catch (...)
+            {
+            }
+            slot.riggedDeltaBindVerts.clear();
+            slot.riggedDeltaRiggedIndices.clear();
+            slot.riggedBindVertSpans.clear();
+            slot.riggedIdxSpans.clear();
+        }
+    }
+
     bool executePacketWithThreadLocalGuard(FiredodoRenderFramePacket& pkt) noexcept
     {
         ScopedActiveRenderPacketGuard guard(&pkt);
@@ -1992,8 +2197,17 @@ namespace
         const bool ok = fn ? fn(pkt) : false;
         if (pkt.opaqueCutoverPayload != nullptr)
         {
-            static_cast<firedodo_d3d12_cutover::CutoverScenePacketSlot*>(
-                pkt.opaqueCutoverPayload)->active = false;
+            auto* slot = static_cast<firedodo_d3d12_cutover::CutoverScenePacketSlot*>(
+                pkt.opaqueCutoverPayload);
+            if (!ok ||
+                !slot->staticArenaDeltaVertices.empty() ||
+                !slot->staticArenaDeltaIndices.empty() ||
+                !slot->riggedDeltaBindVerts.empty() ||
+                !slot->riggedDeltaRiggedIndices.empty())
+            {
+                restoreUnconsumedCutoverSlotDeltas(*slot);
+            }
+            slot->active = false;
         }
         return ok;
     }
@@ -2408,6 +2622,45 @@ void firedodoBindDirectNativeD3D12UiOverlay(
             st.selectionScaleHandleTriangles = 0u;
         }
     }
+}
+
+bool firedodoPrepareDirectNativeD3D12SwapChainRecreate() noexcept
+{
+    firedodoFlushRenderThread();
+    auto& st = nativeCutoverState();
+    std::lock_guard<std::recursive_mutex> renderLock(renderFrameMutex());
+    if (!st.directPresentDevice || !st.directPresentQueue)
+    {
+        return true;
+    }
+    if (!drainDirectNativeQueueLocked(st, "swapchain-recreate", true))
+    {
+        return false;
+    }
+    if (sDirectNativeCmdListOpen && st.directPresentCmdList)
+    {
+        (void)st.directPresentCmdList->Close();
+        sDirectNativeCmdListOpen = false;
+    }
+    // Reset direct/worker command allocators so any internal D3D12 runtime COM references
+    // to the old swapchain backbuffers are released before IDXGISwapChain::Release(),
+    // while keeping ALL UI font/texture caches, world textures, arenas, PSOs, and DXR caches intact.
+    for (U32 i = 0u; i < 3u; ++i)
+    {
+        st.directPresentSlotFenceValues[i] = 0u;
+        if (st.directPresentCmdAlloc[i])
+        {
+            (void)st.directPresentCmdAlloc[i]->Reset();
+        }
+        for (U32 wk = 0u; wk < FiredodoD3D12NativeCutoverState::kMaxSceneCmdLists; ++wk)
+        {
+            if (st.directPresentWorkerCmdAlloc[i][wk])
+            {
+                (void)st.directPresentWorkerCmdAlloc[i][wk]->Reset();
+            }
+        }
+    }
+    return true;
 }
 
 bool firedodoReleaseDirectNativeD3D12PresentResources() noexcept

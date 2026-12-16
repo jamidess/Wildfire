@@ -209,9 +209,13 @@ namespace firedodo_d3d12_cutover
         const U32 slotMaxDim = std::max<U32>(
             st.directPresentWorldTexWidth[wi],
             st.directPresentWorldTexHeight[wi]);
-        if ((lastSub == 0u || slotMaxDim <= 1024u) &&
-            firedodoIsD3D12TextureWantedByVisibleAlphaOrMask(
-                texKey, static_cast<std::uint32_t>(curViewerFrame), 180u))
+        // Protect <=1024px visible alpha/mask textures for 180 frames during normal sweeps.
+        // For 2048px textures or under emergency VRAM pressure, protect only actively on-screen
+        // textures (12 frames) so off-screen 2K textures cannot starve the budget sweeper into WDDM paging.
+        const std::uint32_t alphaProtectWindow =
+            (allowEmergencyTier || (lastSub != 0u && slotMaxDim > 1024u)) ? 12u : 180u;
+        if (firedodoIsD3D12TextureWantedByVisibleAlphaOrMask(
+                texKey, static_cast<std::uint32_t>(curViewerFrame), alphaProtectWindow))
         {
             sFas19Telemetry.visibleAlphaMaskEvictionProtectedHitsTotal.fetch_add(
                 1u, std::memory_order_relaxed);

@@ -753,6 +753,16 @@ namespace firedodo_d3d12_scene
             {
                 return false;
             }
+            if (fs.vb != nullptr && fs.expectedVbSerial != 0u)
+            {
+                std::uint64_t liveVbSerial = 0u;
+                std::uint32_t liveVbEpoch = 0u;
+                queryVboSerialAndEpochCached(fs.vb, liveVbSerial, liveVbEpoch);
+                if (liveVbSerial != fs.expectedVbSerial || liveVbEpoch != fs.expectedVbEpoch)
+                {
+                    return false;
+                }
+            }
             const LLMeshSkinInfo* liveSkin = rf->mSkinInfo.notNull()
                 ? rf->mSkinInfo.get()
                 : objSkinInfo;
@@ -5562,22 +5572,48 @@ namespace firedodo_d3d12_scene
         const U64 curWorldTexEvictionEpoch = stRetCheck.worldGpuBudgetEvictionsTotal;
         const std::uint64_t curLiveGltfEpoch = liveGltfMatMutationEpoch();
         const uint64_t curStep2aGlobalVboEpoch = firedodoGetGlobalVboEpoch();
-        const U64 curStep2aStaticArenaRetiredSig = firedodo_step2a_cache::makeStaticArenaRetiredSig(
-            sStaticArenaDeadVerts,
-            sStaticArenaDeadIndices,
-            sStaticArenaRetiredVertSpans.size(),
-            sStaticArenaRetiredIdxSpans.size());
-        static thread_local uint64_t sLastObservedStep2aGlobalVboEpoch = 0u;
-        static thread_local U64 sLastObservedStep2aStaticArenaRetiredSig = 0u;
-        const bool step2aStaticArenaRetiredChanged =
-            (sLastObservedStep2aStaticArenaRetiredSig == 0u) ||
-            (curStep2aStaticArenaRetiredSig != sLastObservedStep2aStaticArenaRetiredSig);
-        const bool step2aGlobalVboOrArenaChanged =
-            (sLastObservedStep2aGlobalVboEpoch == 0u) ||
-            (curStep2aGlobalVboEpoch != sLastObservedStep2aGlobalVboEpoch) ||
-            step2aStaticArenaRetiredChanged;
         const bool frameHasHiddenIntervals = !hiddenVbIntervalNodes.empty();
         const bool frameHasGlowIntervals = !glowVbIntervalNodes.empty();
+        auto retainedGroupTemplateDrawsAreLive = [&](const RetainedSpatialGroupCacheEntry& retEnt) noexcept -> bool {
+            for (const RetainedSpatialGroupTemplateDraw& td : retEnt.templateDraws)
+            {
+                if (!td.drawTemplate.useStaticArena)
+                {
+                    continue;
+                }
+                if (td.sliceCacheKey == 0u)
+                {
+                    return false;
+                }
+                const auto itSl = staticVboSliceCache.find(td.sliceCacheKey);
+                if (itSl == staticVboSliceCache.end())
+                {
+                    return false;
+                }
+                const StaticVboSlice& sl = itSl->second;
+                if (sl.arenaGeneration != sStaticArenaGeneration ||
+                    sl.dxrRangeRevision != td.drawTemplate.dxrSliceRevision ||
+                    sl.arenaBaseVert != td.drawTemplate.baseVertex ||
+                    td.drawTemplate.firstIndex < sl.arenaFirstIdx)
+                {
+                    return false;
+                }
+                const std::uint64_t relIdx =
+                    static_cast<std::uint64_t>(td.drawTemplate.firstIndex - sl.arenaFirstIdx);
+                if (relIdx + static_cast<std::uint64_t>(td.drawTemplate.indexCount) >
+                    static_cast<std::uint64_t>(sl.emittedIndexCount))
+                {
+                    return false;
+                }
+                if (td.drawTemplate.shadowIndexCount > 0u &&
+                    (sl.arenaShadowIdxCount != td.drawTemplate.shadowIndexCount ||
+                     sl.arenaShadowFirstIdx != td.drawTemplate.shadowFirstIndex))
+                {
+                    return false;
+                }
+            }
+            return true;
+        };
         bool retRebuiltTexKeyTable = false;
         auto isRetainedSlotUnchangedAndFull = [&](U32 cachedSlot, U64 expectedKey, U32 targetExt, bool isNorm) noexcept -> bool {
             if (expectedKey == 0u) return true;
@@ -5817,6 +5853,67 @@ namespace firedodo_d3d12_scene
                             sVboSerialToRetainedSgs.erase(itRV);
                         }
                     }
+                    if (!sVboSerialToSliceKeys.empty() && !staticVboSliceCache.empty())
+                    {
+                        auto itVs = sVboSerialToSliceKeys.find(lateInv.vboSerial);
+                        if (itVs != sVboSerialToSliceKeys.end())
+                        {
+                            std::vector<std::uint64_t>& keysVec = itVs->second;
+                            std::size_t keepWrite = 0u;
+                            for (std::uint64_t sKey : keysVec)
+                            {
+                                auto itDead = staticVboSliceCache.find(sKey);
+                                if (itDead == staticVboSliceCache.end())
+                                {
+                                    continue;
+                                }
+                                if (lateInv.newEpochOrZero == 0u || itDead->second.vboEpoch != lateInv.newEpochOrZero)
+                                {
+                                    if (itDead->second.arenaGeneration == sStaticArenaGeneration)
+                                    {
+                                        retireStaticArenaRawSpan(
+                                            itDead->second.arenaBaseVert,
+                                            itDead->second.vCount,
+                                            itDead->second.arenaFirstIdx,
+                                            itDead->second.emittedIndexCount,
+                                            frameNum);
+                                        if (itDead->second.arenaShadowIdxCount >= 3u)
+                                        {
+                                            retireStaticArenaRawSpan(
+                                                -1,
+                                                0u,
+                                                itDead->second.arenaShadowFirstIdx,
+                                                itDead->second.arenaShadowIdxCount,
+                                                frameNum);
+                                            itDead->second.arenaShadowFirstIdx = 0u;
+                                            itDead->second.arenaShadowIdxCount = 0u;
+                                        }
+                                    }
+                                    if (itDead->second.volumeObjKey64 != 0u)
+                                    {
+                                        firedodo_d3d12_gpu_scene::unownPersistentVolumeLod(itDead->second.volumeObjKey64);
+                                        firedodo_d3d12_gpu_scene::markPersistentVolumeLodDirty(itDead->second.volumeObjKey64);
+                                    }
+                                    sSliceKeyToMultiLodMap.erase(itDead->first);
+                                    retainSliceBuffersIfQueuedThisFrame(itDead->second);
+                                    releaseStaticSliceHeapBytes(itDead->second);
+                                    staticVboSliceCache.erase(itDead);
+                                }
+                                else
+                                {
+                                    keysVec[keepWrite++] = sKey;
+                                }
+                            }
+                            if (lateInv.newEpochOrZero == 0u || keepWrite == 0u)
+                            {
+                                sVboSerialToSliceKeys.erase(itVs);
+                            }
+                            else
+                            {
+                                keysVec.resize(keepWrite);
+                            }
+                        }
+                    }
                 }
                 if (!sStep2bFastReplayCache.empty())
                 {
@@ -5833,6 +5930,12 @@ namespace firedodo_d3d12_scene
                 retireInvalidatedRiggedVboSerials(sPendingInvalidatedVboSerials);
                 sPendingInvalidatedVboSerials.clear();
             }
+            const std::uint64_t curStep2aStaticArenaRetireSerial = sStaticArenaRetireSerial;
+            const U64 curStep2aStaticArenaRetiredSig = firedodo_step2a_cache::makeStaticArenaRetiredSig(
+                sStaticArenaDeadVerts,
+                sStaticArenaDeadIndices,
+                sStaticArenaRetiredVertSpans.size(),
+                sStaticArenaRetiredIdxSpans.size());
             for (LLSpatialGroup* sg : finalGroups.visible)
             {
                 noteFinalGroupVisit(FiredodoFinalWorldGroupsStage::Retained, true, sg);
@@ -6019,6 +6122,12 @@ namespace firedodo_d3d12_scene
                     groupTexSlotChanged};
                 const U32 groupFastEpochCadence =
                     48u + (static_cast<U32>(reinterpret_cast<std::uintptr_t>(sg) >> 6u) & 15u);
+                const bool step2aStaticArenaRetiredChanged =
+                    (entry.validatedStaticArenaRetireSerial != curStep2aStaticArenaRetireSerial) ||
+                    (entry.validatedStaticArenaRetiredSig != curStep2aStaticArenaRetiredSig);
+                const bool step2aGlobalVboOrArenaChanged =
+                    (entry.validatedGlobalVboEpoch != curStep2aGlobalVboEpoch) ||
+                    step2aStaticArenaRetiredChanged;
                 const bool useFastEpochPath = groupValid &&
                     (entry.cachedRenderTypeMask == curRetainedRenderTypeMask) &&
                     firedodo_step2a_cache::canUseRetainedGroupEpochFastPath(entry.epochSnap, liveEpoch, groupFastEpochCadence);
@@ -6185,8 +6294,15 @@ namespace firedodo_d3d12_scene
                             }
                         }
                     }
+                    if (groupValid && step2aStaticArenaRetiredChanged && !retainedGroupTemplateDrawsAreLive(entry))
+                    {
+                        groupValid = false;
+                    }
                     if (groupValid)
                     {
+                        entry.validatedGlobalVboEpoch = curStep2aGlobalVboEpoch;
+                        entry.validatedStaticArenaRetireSerial = curStep2aStaticArenaRetireSerial;
+                        entry.validatedStaticArenaRetiredSig = curStep2aStaticArenaRetiredSig;
                         if (needGroupTexVerify)
                         {
                             if (!hasPendingSlotOrGoal)
@@ -6562,8 +6678,15 @@ namespace firedodo_d3d12_scene
                         }
                     }
 
+                    if (groupValid && !retainedGroupTemplateDrawsAreLive(entry))
+                    {
+                        groupValid = false;
+                    }
                     if (groupValid)
                     {
+                        entry.validatedGlobalVboEpoch = curStep2aGlobalVboEpoch;
+                        entry.validatedStaticArenaRetireSerial = curStep2aStaticArenaRetireSerial;
+                        entry.validatedStaticArenaRetiredSig = curStep2aStaticArenaRetiredSig;
                         bool anyExpGlowOverlap = false;
                         for (RetainedSpatialGroupDrawEntry& rdGlow : entry.draws)
                         {
@@ -6627,8 +6750,6 @@ namespace firedodo_d3d12_scene
                     ((sg->mDistance + sg->mRadius > 32.0f) || (groupDistSq > 32.0f * 32.0f));
                 sActiveRetainedGroups.push_back(ActiveRetainedGroupRef{sg, &entry, groupDistSq, checkSubPixel});
             }
-            sLastObservedStep2aGlobalVboEpoch = curStep2aGlobalVboEpoch;
-            sLastObservedStep2aStaticArenaRetiredSig = curStep2aStaticArenaRetiredSig;
             sRetainedSceneDiag.retainedGroupCacheEntries.store(
                 static_cast<std::uint32_t>(sRetainedSpatialGroupCache.size()),
                 std::memory_order_relaxed);
@@ -10813,7 +10934,14 @@ namespace firedodo_d3d12_scene
                         bool allCapsStaticArena = true;
                         for (const CapturedCandidateDrawItem& capChk : itCap->second)
                         {
-                            if (!mergedDraws[capChk.drawIndex].useStaticArena)
+                            const auto& capDraw = mergedDraws[capChk.drawIndex];
+                            if (!capDraw.useStaticArena ||
+                                capDraw.baseVertex != desc->arenaBaseVert ||
+                                capDraw.dxrSliceRevision != desc->dxrRangeRevision ||
+                                capDraw.firstIndex < desc->arenaFirstIdx ||
+                                (static_cast<std::uint64_t>(capDraw.firstIndex - desc->arenaFirstIdx) +
+                                 static_cast<std::uint64_t>(capDraw.indexCount)) >
+                                    static_cast<std::uint64_t>(desc->emittedIndexCount))
                             {
                                 allCapsStaticArena = false;
                                 break;
@@ -11252,6 +11380,13 @@ namespace firedodo_d3d12_scene
                             addUniqueTexRef(td.emissiveTex, td.emissiveKey, td.drawTemplate.emissiveTextureSlot, td.emTargetExt, td.screenGoalDim, td.secondaryMinVsize, false, false);
                         }
                     }
+                    newEntry.validatedGlobalVboEpoch = firedodoGetGlobalVboEpoch();
+                    newEntry.validatedStaticArenaRetireSerial = sStaticArenaRetireSerial;
+                    newEntry.validatedStaticArenaRetiredSig = firedodo_step2a_cache::makeStaticArenaRetiredSig(
+                        sStaticArenaDeadVerts,
+                        sStaticArenaDeadIndices,
+                        sStaticArenaRetiredVertSpans.size(),
+                        sStaticArenaRetiredIdxSpans.size());
                     newEntry.cachedRenderTypeMask = curRetainedRenderTypeMask;
                     newEntry.epochSnap.arenaGeneration = sStaticArenaGeneration;
                     newEntry.epochSnap.worldTexCommitEpoch = curRetCaptureTexEpoch;
@@ -11427,28 +11562,71 @@ namespace firedodo_d3d12_scene
             FrameAvatarSkinPaletteEntry* entry = nullptr;
             LLVOAvatar* avPtr = nullptr;
         };
+        struct PendingParallelSkinBuild
+        {
+            FrameAvatarSkinPaletteEntry* entry = nullptr;
+            LLVOAvatar* avPtr = nullptr;
+            LLVOAvatar::MatrixPaletteCache* mpc = nullptr;
+            U64 skinHash = 0u;
+            U32 jointCount = 0u;
+        };
         static thread_local std::vector<PreppedSkinPalJob> sPreppedSkinPalEntries;
         sPreppedSkinPalEntries.clear();
         sPreppedSkinPalEntries.reserve(256u);
-        auto ensureAvatarSkeletonWorldMatsCleanMainThread = [&](LLVOAvatar* avPtr) noexcept {
-            if (!avPtr || sUpdatedRiggedSkeletonAvs.contains(avPtr)) return;
-            sUpdatedRiggedSkeletonAvs.insert(avPtr);
-            const auto& skel = avPtr->getSkeleton();
-            const S32 nBones = llmin(avPtr->mNumBones, static_cast<S32>(skel.size()));
-            for (S32 bi = 0; bi < nBones; ++bi)
+        static thread_local std::vector<PendingParallelSkinBuild> sPendingParallelSkinBuilds;
+        sPendingParallelSkinBuilds.clear();
+        sPendingParallelSkinBuilds.reserve(256u);
+        auto findPendingParallelMpc = [&](const LLVOAvatar* avPtr, U64 skinHash) noexcept -> const PendingParallelSkinBuild* {
+            if (!avPtr || skinHash == 0u) return nullptr;
+            for (const PendingParallelSkinBuild& b : sPendingParallelSkinBuilds)
             {
-                if (LLJoint* j = skel[bi]; j && (j->mDirtyFlags & LLJoint::MATRIX_DIRTY) != 0)
+                if (b.avPtr == avPtr && b.skinHash == skinHash)
                 {
-                    j->updateWorldMatrixParent();
+                    return &b;
                 }
             }
-            if (avPtr->mCollisionVolumes)
+            return nullptr;
+        };
+        auto ensureAvatarSkeletonWorldMatsCleanMainThread = [&](LLVOAvatar* avPtr, const LLMeshSkinInfo* skinInfoPtr) noexcept {
+            if (!avPtr) return;
+            if (!sUpdatedRiggedSkeletonAvs.contains(avPtr))
             {
-                for (S32 ci = 0; ci < avPtr->mNumCollisionVolumes; ++ci)
+                sUpdatedRiggedSkeletonAvs.insert(avPtr);
+                if (avPtr->mRoot && (avPtr->mRoot->mDirtyFlags & LLJoint::MATRIX_DIRTY) != 0)
                 {
-                    if ((avPtr->mCollisionVolumes[ci].mDirtyFlags & LLJoint::MATRIX_DIRTY) != 0)
+                    avPtr->mRoot->updateWorldMatrixParent();
+                }
+                const auto& skel = avPtr->getSkeleton();
+                for (LLJoint* j : skel)
+                {
+                    if (j && (j->mDirtyFlags & LLJoint::MATRIX_DIRTY) != 0)
                     {
-                        avPtr->mCollisionVolumes[ci].updateWorldMatrixParent();
+                        j->updateWorldMatrixParent();
+                    }
+                }
+                if (avPtr->mCollisionVolumes)
+                {
+                    for (S32 ci = 0; ci < avPtr->mNumCollisionVolumes; ++ci)
+                    {
+                        if ((avPtr->mCollisionVolumes[ci].mDirtyFlags & LLJoint::MATRIX_DIRTY) != 0)
+                        {
+                            avPtr->mCollisionVolumes[ci].updateWorldMatrixParent();
+                        }
+                    }
+                }
+            }
+            if (skinInfoPtr && skinInfoPtr->mJointNumsInitialized && !skinInfoPtr->mJointNums.empty())
+            {
+                const std::size_t skelCount = avPtr->getSkeletonJointCount();
+                for (S32 jNum : skinInfoPtr->mJointNums)
+                {
+                    if (jNum >= 0 && static_cast<std::size_t>(jNum) < skelCount)
+                    {
+                        if (LLJoint* j = avPtr->getSkeletonJoint(jNum);
+                            j && (j->mDirtyFlags & LLJoint::MATRIX_DIRTY) != 0)
+                        {
+                            j->updateWorldMatrixParent();
+                        }
                     }
                 }
             }
@@ -11522,14 +11700,17 @@ namespace firedodo_d3d12_scene
                     fallbackCadence, frameNum,
                     skin::avatarStagger(reinterpret_cast<std::uintptr_t>(avPtr), static_cast<U32>(avPtr->getLocalID())));
             }
+            const U32 meshJointCount = LLSkinningUtil::getMeshJointCount(skinInfoPtr);
             const U32* lastLiveFrm = sAvatarLastLiveRiggedFrame.findPtr(avPtr);
             const bool hasRecentLivePose =
                 (lastLiveFrm != nullptr && *lastLiveFrm < frameNum && (frameNum - *lastLiveFrm) <= 4u);
-            if (!allowPrepRefresh && hasRecentLivePose)
+            if (!allowPrepRefresh && hasRecentLivePose &&
+                meshJointCount > 0u &&
+                findPendingParallelMpc(avPtr, skinInfoPtr->mHash) == nullptr)
             {
                 auto itCachedMpc = avPtr->mMatrixPaletteCache.find(skinInfoPtr->mHash);
                 if (itCachedMpc != avPtr->mMatrixPaletteCache.end() &&
-                    !itCachedMpc->second.mMatrixPalette.empty())
+                    itCachedMpc->second.mMatrixPalette.size() == meshJointCount)
                 {
                     entry->palettePtr = itCachedMpc->second.mMatrixPalette.data();
                     entry->paletteJointCount = static_cast<U32>(itCachedMpc->second.mMatrixPalette.size());
@@ -11538,6 +11719,10 @@ namespace firedodo_d3d12_scene
                     if (sBakeRedirect.active ||
                         !tryReuseUnchangedThrottledSkinPaletteMainThread(*entry, avPtr))
                     {
+                        // Worker threads in Phase 2 read avPtr->mRoot and skJoint->getWorldMatrix().
+                        // LLJoint::updateWorldMatrix() is non-thread-safe and clears mDirtyFlags=0
+                        // even on a data race, leaving corrupted joint matrices stuck across frames.
+                        ensureAvatarSkeletonWorldMatsCleanMainThread(avPtr, skinInfoPtr);
                         entry->prepackedRowsOffset = totalPrepackedBoneFloats;
                         entry->prepackedRowsFloatCount = entry->paletteJointCount * 12u;
                         totalPrepackedBoneFloats += entry->prepackedRowsFloatCount;
@@ -11546,10 +11731,29 @@ namespace firedodo_d3d12_scene
                     return;
                 }
             }
-            ensureAvatarSkeletonWorldMatsCleanMainThread(avPtr);
-            const U32 meshJointCount = LLSkinningUtil::getMeshJointCount(skinInfoPtr);
+            ensureAvatarSkeletonWorldMatsCleanMainThread(avPtr, skinInfoPtr);
+            if (skinInfoPtr->mHash != 0u && meshJointCount > 0u)
+            {
+                if (const PendingParallelSkinBuild* pendingBuild = findPendingParallelMpc(avPtr, skinInfoPtr->mHash))
+                {
+                    if (pendingBuild->jointCount == meshJointCount && pendingBuild->mpc != nullptr)
+                    {
+                        entry->palettePtr = pendingBuild->mpc->mMatrixPalette.data();
+                        entry->paletteJointCount = meshJointCount;
+                        entry->needsParallelSkinPaletteBuild = false;
+                        entry->skinHash = skinInfoPtr->mHash;
+                        seedSkinPaletteHistoryBoundsMainThread(*entry, avPtr);
+                        entry->prepackedRowsOffset = totalPrepackedBoneFloats;
+                        entry->prepackedRowsFloatCount = entry->paletteJointCount * 12u;
+                        totalPrepackedBoneFloats += entry->prepackedRowsFloatCount;
+                        sPreppedSkinPalEntries.push_back(PreppedSkinPalJob{entry, avPtr});
+                    }
+                    return;
+                }
+            }
             bool canParallelSkin =
                 !sTestEagerSkinPack &&
+                skinInfoPtr->mHash != 0u &&
                 meshJointCount > 0u &&
                 skinInfoPtr->mJointNumsInitialized &&
                 skinInfoPtr->mInvBindMatrix.size() >= meshJointCount &&
@@ -11587,7 +11791,9 @@ namespace firedodo_d3d12_scene
                 }
                 if (mpc.mGLMp.empty())
                 {
-                    mpc.mFrame = gFrameCount;
+                    // Defer mpc.mFrame = gFrameCount until Phase 1 finishes writing mpc.mMatrixPalette
+                    // so sibling attachments sharing (avPtr, mHash) never read uninitialized/torn
+                    // bone matrices concurrently with initSkinningMatrixPalette().
                     mpc.mMatrixPalette.resize(meshJointCount);
                     entry->mutablePaletteOut = mpc.mMatrixPalette.data();
                     entry->palettePtr = mpc.mMatrixPalette.data();
@@ -11598,6 +11804,8 @@ namespace firedodo_d3d12_scene
                     entry->prepackedRowsOffset = totalPrepackedBoneFloats;
                     entry->prepackedRowsFloatCount = entry->paletteJointCount * 12u;
                     totalPrepackedBoneFloats += entry->prepackedRowsFloatCount;
+                    sPendingParallelSkinBuilds.push_back(PendingParallelSkinBuild{
+                        entry, avPtr, &mpc, skinInfoPtr->mHash, meshJointCount});
                     sPreppedSkinPalEntries.push_back(PreppedSkinPalJob{entry, avPtr});
                     return;
                 }
@@ -11688,18 +11896,52 @@ namespace firedodo_d3d12_scene
         }
         sFramePrepackedBoneRows.resize(totalPrepackedBoneFloats);
         float* const prepackedBoneRowsPtr = (totalPrepackedBoneFloats > 0u) ? sFramePrepackedBoneRows.data() : nullptr;
-        auto runPrepSkinPalJob = [this, prepackedBoneRowsPtr](const PreppedSkinPalJob& job) noexcept {
-            if (!job.entry || !job.avPtr) return;
-            FrameAvatarSkinPaletteEntry& e = *job.entry;
+        // Phase 1: build every unique pending (avPtr, skinHash) matrix palette with no concurrent readers.
+        auto runBuildSkinPalJob = [](const PendingParallelSkinBuild& build) noexcept {
+            if (!build.entry || !build.avPtr) return;
+            FrameAvatarSkinPaletteEntry& e = *build.entry;
             if (e.needsParallelSkinPaletteBuild && e.mutablePaletteOut && e.skinInfoPtr && e.paletteJointCount > 0u)
             {
                 LLSkinningUtil::initSkinningMatrixPalette(
                     e.mutablePaletteOut,
                     static_cast<S32>(e.paletteJointCount),
                     e.skinInfoPtr,
-                    job.avPtr);
-                e.needsParallelSkinPaletteBuild = false;
+                    build.avPtr);
             }
+        };
+        const std::size_t pendingBuildCount = sPendingParallelSkinBuilds.size();
+        if (pendingBuildCount >= 4u)
+        {
+            const PendingParallelSkinBuild* const buildJobsPtr = sPendingParallelSkinBuilds.data();
+            sD3D12MultiCoreWorkerCount = FiredodoD3D12MultiCorePool::instance().workerCount();
+            FiredodoD3D12MultiCorePool::instance().parallelFor(
+                pendingBuildCount,
+                [&runBuildSkinPalJob, buildJobsPtr](std::size_t bi) {
+                    runBuildSkinPalJob(buildJobsPtr[bi]);
+                });
+        }
+        else
+        {
+            for (const PendingParallelSkinBuild& build : sPendingParallelSkinBuilds)
+            {
+                runBuildSkinPalJob(build);
+            }
+        }
+        for (const PendingParallelSkinBuild& build : sPendingParallelSkinBuilds)
+        {
+            if (build.mpc)
+            {
+                build.mpc->mFrame = gFrameCount;
+            }
+            if (build.entry)
+            {
+                build.entry->needsParallelSkinPaletteBuild = false;
+            }
+        }
+        // Phase 2: all matrix palettes and avatar joint world matrices are immutable; hash/bounds/pack in parallel.
+        auto runPrepSkinPalJob = [this, prepackedBoneRowsPtr](const PreppedSkinPalJob& job) noexcept {
+            if (!job.entry || !job.avPtr) return;
+            FrameAvatarSkinPaletteEntry& e = *job.entry;
             computeSkinPalettePoseAndBoundsWorkerSafe(e, job.avPtr);
             if (prepackedBoneRowsPtr && e.palettePtr && e.paletteJointCount > 0u &&
                 e.prepackedRowsFloatCount == e.paletteJointCount * 12u)

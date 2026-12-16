@@ -340,6 +340,12 @@ namespace firedodo_d3d12_scene
                     foundSafeFallback = true;
                 }
             }
+            if (!foundSafeFallback)
+            {
+                // Every probed slot holds an active parallel-build pointer queued in
+                // sPreppedSkinPalEntries; never clobber it in place (caller falls back to sync).
+                return nullptr;
+            }
             FrameAvatarSkinPaletteEntry& fallback = slots[safeFallbackIdx];
             fallback = FrameAvatarSkinPaletteEntry{};
             fallback.avatarPtr = av;

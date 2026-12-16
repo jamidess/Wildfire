@@ -178,6 +178,7 @@ namespace firedodo_d3d12_rtx
         UINT64 ommScratchCap = 0u;
         std::uint64_t ommMaterialKey = 0u;
         std::uint32_t ommTriCount = 0u;
+        std::uint8_t ommSubdivLevel = 3u;
         U64 lastSubmittedFence = 0u;
         U64 lastAsyncDxrFence = 0u;
         std::uint64_t lastUsedFrame = 0u;
@@ -332,12 +333,15 @@ namespace firedodo_d3d12_rtx
     extern ID3D12PipelineState*          sDxrRadCacheResolvePso;
     extern ID3D12RootSignature*          sDxrOmmBakeRootSig;
     extern ID3D12PipelineState*          sDxrOmmBakePso;
+    extern ID3D12StateObject*            sDxrSerRtPso;
+    extern ID3D12Resource*               sDxrSerSbtUpload;
     extern ID3D12Resource*               sDxrOmmBakeStagingRaw[3];
     extern UINT64                        sDxrOmmBakeStagingRawCap[3];
     extern ID3D12Resource*               sDxrOmmBakeStagingDescs[3];
     extern UINT64                        sDxrOmmBakeStagingDescsCap[3];
     extern bool                          sDxrSm69OmmPsoActive;
     extern bool                          sDxrSerActuallyReorders;
+    extern bool                          sDxrSerRtPsoActive;
     extern ID3D12Resource*               sDxrBindlessCbUpload;
     extern uint8_t*                      sDxrBindlessCbMapped;
     extern ID3D12Resource*               sDxrFallbackMetaUpload;

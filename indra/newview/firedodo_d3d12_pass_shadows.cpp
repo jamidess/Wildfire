@@ -149,7 +149,7 @@ namespace firedodo_d3d12_cutover
             prCacheTex)
         {
             (void)prCacheTex->SetName(L"Firedodo_StaticProjectorShadowCache");
-            setD3D12PageableResidencyPriorityHigh(st.directPresentDevice, prCacheTex);
+            setD3D12PageableResidencyPriorityMaximum(st.directPresentDevice, prCacheTex);
             sStaticProjectorShadowCache.boundDevice = st.directPresentDevice;
             sStaticProjectorShadowCache.cacheDepthD3D12 = prCacheTex;
         }
@@ -220,7 +220,7 @@ namespace firedodo_d3d12_cutover
                     hDsv.ptr += static_cast<SIZE_T>(ci) * shDsvStride;
                     st.directPresentDevice->CreateDepthStencilView(cacheTex, &shDsvDesc, hDsv);
                 }
-                setD3D12PageableResidencyPriorityHigh(st.directPresentDevice, cacheTex);
+                setD3D12PageableResidencyPriorityMaximum(st.directPresentDevice, cacheTex);
                 sStaticShadowCache.directPresentStaticShadowCacheD3D12 = cacheTex;
                 sStaticShadowCache.dsvHeap = shDsvHeap;
             }
@@ -282,7 +282,7 @@ namespace firedodo_d3d12_cutover
 
     jitterNdcX = 0.0f;
     jitterNdcY = 0.0f;
-    if (dlssPreparedThisFrame && pktSettings.renderCameraJitter)
+    if ((dlssPreparedThisFrame || fsr3PreparedThisFrame) && pktSettings.renderCameraJitter)
     {
         const double scaleX = static_cast<double>(width) / static_cast<double>(std::max<U32>(1u, renderW));
         const double scaleY = static_cast<double>(height) / static_cast<double>(std::max<U32>(1u, renderH));
@@ -1169,7 +1169,7 @@ namespace firedodo_d3d12_cutover
                     staticPosVbvLocal = staticArenaBatchStorage->posVbv;
                     staticPosVbvPtr = &staticPosVbvLocal;
                 }
-                else if (ng.directPresentStaticPosVertexDefault && staticVbv.SizeInBytes > 0u)
+                else if (!staticArenaBatchStorage && ng.directPresentStaticPosVertexDefault && staticVbv.SizeInBytes > 0u)
                 {
                     const U32 reqPosBytes =
                         (staticVbv.SizeInBytes / static_cast<U32>(sizeof(D3D12NativeSceneVertex))) *
@@ -3172,7 +3172,7 @@ namespace firedodo_d3d12_cutover
             ls.planarMirrorRendered = 1u;
         }
 
-        if (!freshWorkerCmdList && boundBindlessOnList)
+        if (!freshWorkerCmdList)
         {
             initSceneGraphicsCmdListState(recList, ls, false, lastPbrEmissiveRgb);
         }

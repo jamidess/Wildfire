@@ -316,6 +316,8 @@ class TestWildfireTpvIsolation(unittest.TestCase):
         self.assertTrue((NEWVIEW / "third_party" / "streamline" / "sl.h").is_file())
         self.assertFalse((NEWVIEW / "third_party" / "streamline" / "sl_nvperf.h").exists())
         self.assertFalse((NEWVIEW / "firedodo_ngx_d3d12_shim.cpp").exists())
+        self.assertTrue((NEWVIEW / "third_party" / "fidelityfx" / "api" / "include" / "ffx_api.h").is_file())
+        self.assertTrue((NEWVIEW / "third_party" / "fidelityfx" / "LICENSE").is_file())
 
         vman = read_text_lf(NEWVIEW / "viewer_manifest.py")
         for forbidden in ("firedodo_ngx_d3d12_shim.dll", "nvngx_dlss.dll", "nvngx_dlssd.dll", "nvngx_dlssg.dll", "sl.interposer.dll", "d3d12SDKLayers.dll"):
@@ -342,6 +344,73 @@ class TestWildfireTpvIsolation(unittest.TestCase):
         # B1 & B7: Compliance and documentation files present
         for doc_rel in ("PRIVACY.md", "EULA.txt", "NOTICE", "SECURITY.md", "doc/DLSS_BYO_GUIDE.md"):
             self.assertTrue((REPO_ROOT / doc_rel).is_file(), f"Missing required compliance file: {doc_rel}")
+
+    def test_09_amd_fsr_mit_license_trademark_and_ui_naming(self) -> None:
+        # AMD FidelityFX SDK v2.4.0 lists amd_fidelityfx_{loader,upscaler,framegeneration}_dx12.dll
+        # under the MIT License; legal notices must accurately reflect MIT and include AMD trademark attribution.
+        for doc_path in (
+            REPO_ROOT / "EULA.txt",
+            REPO_ROOT / "NOTICE",
+            NEWVIEW / "licenses-win32.txt",
+        ):
+            txt = read_text_lf(doc_path)
+            flat = re.sub(r"\s+", " ", txt)
+            self.assertIn("MIT License", flat, f"Expected MIT License mention in {doc_path}")
+            self.assertIn(
+                "Advanced Micro Devices, Inc.",
+                flat,
+                f"Expected AMD copyright/trademark attribution in {doc_path}",
+            )
+            self.assertIn("AMD FSR", flat, f"Expected AMD FSR trademark attribution in {doc_path}")
+            self.assertNotIn(
+                "no reverse engineering",
+                flat.lower(),
+                f"Stale non-MIT binary restriction in {doc_path}",
+            )
+
+        local_bin_lic = REPO_ROOT / "third_party" / "AMD-FidelityFX" / "v2.4.0" / "AMD_FIDELITYFX_BINARY_LICENSE.txt"
+        if local_bin_lic.is_file():
+            bin_lic = read_text_lf(local_bin_lic)
+            self.assertIn("Permission is hereby granted, free of charge", bin_lic)
+            self.assertIn("to deal\nin the Software without restriction", bin_lic)
+            self.assertIn("Copyright (C) Advanced Micro Devices, Inc. All rights reserved.", bin_lic)
+            self.assertIn("trademarks of\nAdvanced Micro Devices, Inc.", bin_lic)
+            self.assertNotIn("No reverse engineering", bin_lic)
+            self.assertNotIn("US$10", bin_lic)
+
+        # User-facing menus follow AMD's versionless "AMD FSR" / "AMD FSR Upscaling" / "AMD FSR Frame Generation" naming.
+        prefs_xml = read_text_lf(NEWVIEW / "skins" / "default" / "xui" / "en" / "panel_preferences_graphics1.xml")
+        adv_xml = read_text_lf(NEWVIEW / "skins" / "default" / "xui" / "en" / "floater_preferences_graphics_advanced.xml")
+        prefs_cpp = read_text_lf(NEWVIEW / "llfloaterpreference.cpp")
+        rtx_cpp = read_text_lf(NEWVIEW / "firedodo_d3d12_rtx_features.cpp")
+
+        self.assertIn('label="AMD FSR"', prefs_xml)
+        self.assertIn('label="AMD FSR"', adv_xml)
+        self.assertIn('label="AMD FSR Upscaling - Quality"', prefs_xml)
+        self.assertIn('label="AMD FSR Frame Generation"', prefs_xml)
+        self.assertNotIn("AMD FSR 3.1", prefs_xml)
+        self.assertNotIn("AMD FSR 3.1", adv_xml)
+        self.assertNotIn('"FSR 3.1', prefs_cpp)
+        self.assertNotIn("AMD FSR 3.1", rtx_cpp)
+
+        # About Wildfire (packages-formatter.py, floater_about.xml, and build_firedodo.ps1) must include
+        # AMD FidelityFX MIT + trademarks, omit unused FMOD/Havok, and sync contributors.txt + packages-info.txt.
+        pkg_fmt = read_text_lf(REPO_ROOT / "scripts" / "packages-formatter.py")
+        about_xml = read_text_lf(NEWVIEW / "skins" / "default" / "xui" / "en" / "floater_about.xml")
+        build_ps1 = read_text_lf(REPO_ROOT / "build_firedodo.ps1")
+
+        self.assertIn("AMD FidelityFX SDK", pkg_fmt)
+        self.assertIn("AMD FSR are trademarks", pkg_fmt)
+        self.assertIn("Microsoft DirectX 12 Agility SDK", pkg_fmt)
+        self.assertIn("no proprietary NVIDIA DLSS or Streamline runtime binaries are bundled", pkg_fmt)
+
+        self.assertIn("AMD FidelityFX SDK v2.4.0", about_xml)
+        self.assertIn("AMD FSR are trademarks of Advanced Micro Devices, Inc.", about_xml)
+        self.assertNotIn("FMOD Sound System", about_xml)
+        self.assertNotIn("Havok", about_xml)
+
+        self.assertIn("contributors.txt", build_ps1)
+        self.assertIn("packages-info.txt", build_ps1)
 
 
 if __name__ == "__main__":

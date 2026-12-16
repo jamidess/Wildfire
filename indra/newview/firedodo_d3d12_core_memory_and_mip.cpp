@@ -23,6 +23,7 @@
 #include "firedodo_d3d12_pass_epilogue_compute_internal.h"
 #include "firedodo_d3d12_buffer_factory_internal.h"
 #include "firedodo_d3d12_rtx_shared_internal.h"
+#include "firedodo_fsr3_runtime.h"
 
 namespace firedodo_d3d12_cutover
 {
@@ -136,9 +137,15 @@ namespace firedodo_d3d12_cutover
     {
         U64 targetBudget = directNativeWorldTexBudgetBytes(dxgiBudget, dxgiUsage, worldResidentBytes);
         constexpr U64 kLargeGpuThresholdBytes = 11ULL * 1024ULL * 1024ULL * 1024ULL;
-        constexpr U64 kLargeGpuSafetyHeadroomBytes = 1152ULL * 1024ULL * 1024ULL;
-        constexpr U64 kLargeGpuPressureTriggerHeadroomBytes = 1280ULL * 1024ULL * 1024ULL;
+        const bool fsr3FgActiveOrWrapped = firedodo_fsr3::isFrameGenSwapChainWrapped();
+        const bool dxrActive = (firedodoQueryDxrGpuVramBytes() > (16ULL * 1024ULL * 1024ULL));
+        const U64 safetyHeadroomMiB =
+            1536ULL + (fsr3FgActiveOrWrapped ? 256ULL : 0ULL) + (dxrActive ? 512ULL : 0ULL);
+        const U64 kLargeGpuSafetyHeadroomBytes = safetyHeadroomMiB * 1024ULL * 1024ULL;
+        const U64 kLargeGpuPressureTriggerHeadroomBytes = (safetyHeadroomMiB + 128ULL) * 1024ULL * 1024ULL;
         constexpr U64 kEmergencyHeadroomBytes = 640ULL * 1024ULL * 1024ULL;
+        const U64 effectiveEmergencyHeadroomBytes =
+            dxrActive ? (1024ULL * 1024ULL * 1024ULL) : kEmergencyHeadroomBytes;
         constexpr U64 kDeadbandBytes = 256ULL * 1024ULL * 1024ULL;
         constexpr U64 kMaxDropStepBytes = 256ULL * 1024ULL * 1024ULL;
         constexpr U64 kMinBudgetBytes = 1024ULL * 1024ULL * 1024ULL;
@@ -152,8 +159,9 @@ namespace firedodo_d3d12_cutover
             const U64 reservedBytes = nonWorldBytes + kLargeGpuSafetyHeadroomBytes;
             const U64 strictHeadroomCap =
                 (dxgiBudget > reservedBytes) ? (dxgiBudget - reservedBytes) : kMinBudgetBytes;
+            const U64 usagePctTrigger = (dxrActive || fsr3FgActiveOrWrapped) ? 86u : 89u;
             const bool pressured =
-                (dxgiUsage >= (dxgiBudget * 94u) / 100u) ||
+                (dxgiUsage >= (dxgiBudget * usagePctTrigger) / 100u) ||
                 (dxgiHeadroom < kLargeGpuPressureTriggerHeadroomBytes);
             if (pressured)
             {
@@ -208,7 +216,7 @@ namespace firedodo_d3d12_cutover
             return sSmoothedBudget;
         }
         const U64 dropDelta = sSmoothedBudget - targetBudget;
-        if (dxgiBudget > 0u && dxgiHeadroom < kEmergencyHeadroomBytes)
+        if (dxgiBudget > 0u && dxgiHeadroom < effectiveEmergencyHeadroomBytes)
         {
             sSmoothedBudget = targetBudget;
             sLastDropStepAt = nowStep;
@@ -1071,6 +1079,13 @@ namespace firedodo_d3d12_cutover
         for (ID3D12Resource* dnRes : {
                  ngMem.dxrDenoiseHistoryD3D12[0],
                  ngMem.dxrDenoiseHistoryD3D12[1],
+                 ngMem.dxrSpecFastHistD3D12[0],
+                 ngMem.dxrSpecFastHistD3D12[1],
+                 ngMem.dxrDiffHistoryD3D12[0],
+                 ngMem.dxrDiffHistoryD3D12[1],
+                 ngMem.dxrDiffFastHistD3D12[0],
+                 ngMem.dxrDiffFastHistD3D12[1],
+                 ngMem.dxrDiffOutScratch_D3D12,
                  ngMem.dxrDenoiseScratchA_D3D12,
                  ngMem.dxrDenoiseScratchB_D3D12})
         {
@@ -1080,9 +1095,17 @@ namespace firedodo_d3d12_cutover
                 ++rtDepthCount;
             }
         }
-        for (ID3D12Resource* dnDepthRes : ngMem.dxrDenoiseLinDepthD3D12)
+        for (ID3D12Resource* dn4Res : {
+                 ngMem.dxrDenoiseLinDepthD3D12[0],
+                 ngMem.dxrDenoiseLinDepthD3D12[1],
+                 ngMem.dxrSpecMomentsD3D12[0],
+                 ngMem.dxrSpecMomentsD3D12[1],
+                 ngMem.dxrDiffMomentsD3D12[0],
+                 ngMem.dxrDiffMomentsD3D12[1],
+                 ngMem.dxrDenoiseVarScratchD3D12[0],
+                 ngMem.dxrDenoiseVarScratchD3D12[1]})
         {
-            if (dnDepthRes)
+            if (dn4Res)
             {
                 rtDepthBytes += static_cast<U64>(ngMem.dxrDenoiseWidth) * ngMem.dxrDenoiseHeight * 4u;
                 ++rtDepthCount;

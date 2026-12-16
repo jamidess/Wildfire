@@ -209,9 +209,23 @@ namespace firedodo_d3d12_cutover
         if ((groupMask & DirectNativeNextGenState::kNgGroupDxrDenoise) != 0u)
         {
             const U64 dxrDenoiseColorBytes = static_cast<U64>(ng.dxrDenoiseWidth) * ng.dxrDenoiseHeight * 8u;
+            const U64 dxrDenoiseMomentsBytes = static_cast<U64>(ng.dxrDenoiseWidth) * ng.dxrDenoiseHeight * 4u;
             const U64 dxrDenoiseDepthBytes = static_cast<U64>(ng.dxrDenoiseWidth) * ng.dxrDenoiseHeight * 4u;
             retireOrRelease(ng.dxrDenoiseHistoryD3D12[0], dxrDenoiseColorBytes);
             retireOrRelease(ng.dxrDenoiseHistoryD3D12[1], dxrDenoiseColorBytes);
+            retireOrRelease(ng.dxrSpecFastHistD3D12[0], dxrDenoiseColorBytes);
+            retireOrRelease(ng.dxrSpecFastHistD3D12[1], dxrDenoiseColorBytes);
+            retireOrRelease(ng.dxrSpecMomentsD3D12[0], dxrDenoiseMomentsBytes);
+            retireOrRelease(ng.dxrSpecMomentsD3D12[1], dxrDenoiseMomentsBytes);
+            retireOrRelease(ng.dxrDiffHistoryD3D12[0], dxrDenoiseColorBytes);
+            retireOrRelease(ng.dxrDiffHistoryD3D12[1], dxrDenoiseColorBytes);
+            retireOrRelease(ng.dxrDiffFastHistD3D12[0], dxrDenoiseColorBytes);
+            retireOrRelease(ng.dxrDiffFastHistD3D12[1], dxrDenoiseColorBytes);
+            retireOrRelease(ng.dxrDiffMomentsD3D12[0], dxrDenoiseMomentsBytes);
+            retireOrRelease(ng.dxrDiffMomentsD3D12[1], dxrDenoiseMomentsBytes);
+            retireOrRelease(ng.dxrDenoiseVarScratchD3D12[0], dxrDenoiseMomentsBytes);
+            retireOrRelease(ng.dxrDenoiseVarScratchD3D12[1], dxrDenoiseMomentsBytes);
+            retireOrRelease(ng.dxrDiffOutScratch_D3D12, dxrDenoiseColorBytes);
             retireOrRelease(ng.dxrDenoiseLinDepthD3D12[0], dxrDenoiseDepthBytes);
             retireOrRelease(ng.dxrDenoiseLinDepthD3D12[1], dxrDenoiseDepthBytes);
             retirePoolSlot(
@@ -420,6 +434,8 @@ namespace firedodo_d3d12_cutover
             ng.ssgiPrevHdrD3D12 != nullptr || ng.ssgiRawD3D12 != nullptr ||
                 ng.ssgiHistoryD3D12[0] != nullptr || ng.ssgiHistoryD3D12[1] != nullptr,
             ng.dxrDenoiseHistoryD3D12[0] != nullptr || ng.dxrDenoiseHistoryD3D12[1] != nullptr ||
+                ng.dxrSpecFastHistD3D12[0] != nullptr || ng.dxrDiffHistoryD3D12[0] != nullptr ||
+                ng.dxrDiffOutScratch_D3D12 != nullptr ||
                 ng.dxrDenoiseLinDepthD3D12[0] != nullptr || ng.dxrDenoiseLinDepthD3D12[1] != nullptr ||
                 ng.dxrDenoiseScratchA_D3D12 != nullptr || ng.dxrDenoiseScratchB_D3D12 != nullptr,
             ng.ssrHalfResD3D12 != nullptr || ng.ssrHistoryD3D12[0] != nullptr ||
@@ -521,6 +537,7 @@ namespace firedodo_d3d12_cutover
                 dev->CreateDepthStencilView(ng.projectorShadowDepthD3D12, &dsvView, hDsv);
             }
             setD3D12PageableResidencyPriorityHigh(dev, ng.projectorShadowDepthD3D12);
+            setD3D12PageableResidencyPriorityMaximum(dev, ng.projectorShadowDepthD3D12);
             ng.lastBoundProjectorShadowSrvHeap = nullptr;
         }
 
@@ -1758,7 +1775,7 @@ float PSResolveDepthRevZ(float4 p : SV_Position) : SV_Depth
         {
             D3D12_DESCRIPTOR_RANGE srvRange = {};
             srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-            srvRange.NumDescriptors = 4u;
+            srvRange.NumDescriptors = 5u;
             srvRange.BaseShaderRegister = 0u;
             srvRange.OffsetInDescriptorsFromTableStart = 0u;
 
@@ -1791,7 +1808,7 @@ float PSResolveDepthRevZ(float4 p : SV_Position) : SV_Depth
                 !firedodoCompileD3D12HlslBytecode(
                     dev, "dxr_hdr_refl_comp_vs_v1", hlsl, hlslLen, "VSDxrHdrCompositeFullScreen", "vs", true, compVs) ||
                 !firedodoCompileD3D12HlslBytecode(
-                    dev, "dxr_hdr_refl_comp_ps_v8", hlsl, hlslLen, "PSDxrHdrComposite", "ps", true, compPs))
+                    dev, "dxr_hdr_refl_comp_ps_v9", hlsl, hlslLen, "PSDxrHdrComposite", "ps", true, compPs))
             {
                 ng.dxrCompositeInitFailed = true;
                 return false;
@@ -1818,7 +1835,7 @@ float PSResolveDepthRevZ(float4 p : SV_Position) : SV_Depth
             psoDesc.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
             psoDesc.SampleDesc.Count = 1u;
             if (FAILED(::firedodoLoadOrCreateGraphicsPso(
-                    dev, L"ng_dxr_composite_pso_v6", psoDesc, &ng.dxrCompositePso)) ||
+                    dev, L"ng_dxr_composite_pso_v7", psoDesc, &ng.dxrCompositePso)) ||
                 !ng.dxrCompositePso)
             {
                 ng.dxrCompositeInitFailed = true;
@@ -2366,6 +2383,7 @@ float4 PSMeshOutlineMain(VSMeshOutlineOut pin) : SV_Target
                 return false;
             }
             (void)ng.directPresentVelocityD3D12->SetName(L"Firedodo_VelocityRT");
+            setD3D12PageableResidencyPriorityMaximum(dev, ng.directPresentVelocityD3D12);
             D3D12_CPU_DESCRIPTOR_HANDLE rtv0 = ng.prepassRtvHeap->GetCPUDescriptorHandleForHeapStart();
             dev->CreateRenderTargetView(ng.directPresentVelocityD3D12, nullptr, rtv0);
         }
@@ -2395,6 +2413,7 @@ float4 PSMeshOutlineMain(VSMeshOutlineOut pin) : SV_Target
                 return false;
             }
             (void)ng.directPresentThinGBufferD3D12->SetName(L"Firedodo_ThinGBufferRT");
+            setD3D12PageableResidencyPriorityMaximum(dev, ng.directPresentThinGBufferD3D12);
             D3D12_CPU_DESCRIPTOR_HANDLE rtv1 = ng.prepassRtvHeap->GetCPUDescriptorHandleForHeapStart();
             rtv1.ptr += static_cast<SIZE_T>(ng.prepassRtvStride);
             dev->CreateRenderTargetView(ng.directPresentThinGBufferD3D12, nullptr, rtv1);
@@ -2426,6 +2445,7 @@ float4 PSMeshOutlineMain(VSMeshOutlineOut pin) : SV_Target
                 return false;
             }
             (void)ng.directPresentPrimaryAlbedoD3D12->SetName(L"Firedodo_PrimaryAlbedoGBufferRT");
+            setD3D12PageableResidencyPriorityMaximum(dev, ng.directPresentPrimaryAlbedoD3D12);
             D3D12_CPU_DESCRIPTOR_HANDLE rtv2 = ng.prepassRtvHeap->GetCPUDescriptorHandleForHeapStart();
             rtv2.ptr += static_cast<SIZE_T>(2u) * static_cast<SIZE_T>(ng.prepassRtvStride);
             dev->CreateRenderTargetView(ng.directPresentPrimaryAlbedoD3D12, nullptr, rtv2);
@@ -2456,6 +2476,7 @@ float4 PSMeshOutlineMain(VSMeshOutlineOut pin) : SV_Target
                 return false;
             }
             (void)ng.directPresentHiZPyramidD3D12->SetName(L"Firedodo_HiZDepthPyramid");
+            setD3D12PageableResidencyPriorityMaximum(dev, ng.directPresentHiZPyramidD3D12);
             ng.hiZMipCount = mips;
             for (U32 s = 0u; s < 3u; ++s)
             {
@@ -2718,6 +2739,7 @@ float4 PSMeshOutlineMain(VSMeshOutlineOut pin) : SV_Target
                 return false;
             }
             (void)ng.directPresentPreAlphaHdrD3D12->SetName(L"Firedodo_PreAlphaHdrSnapshot");
+            setD3D12PageableResidencyPriorityMaximum(dev, ng.directPresentPreAlphaHdrD3D12);
         }
 
         D3D12_RESOURCE_DESC maskDesc = {};
@@ -3448,12 +3470,12 @@ float2 PSSkyVelocityMain(VSSkyVelOut pin) : SV_Target0
         {
             const char* denoiseHlsl = firedodoGetDxrDenoiseHlsl();
             if (!createNativeComputeRootSigLocked(
-                    dev, 44u, 7u, 2u, true, ng.dxrDenoiseRootSig) ||
+                    dev, 44u, 11u, 4u, true, ng.dxrDenoiseRootSig) ||
                 !compileAndCreateNativeComputePsoLocked(
-                    dev, ng.dxrDenoiseRootSig, "dxr_denoise_temporal_cs_v4", denoiseHlsl,
+                    dev, ng.dxrDenoiseRootSig, "dxr_denoise_temporal_cs_v5", denoiseHlsl,
                     "CSDxrDenoiseTemporalMain", ng.dxrDenoiseTemporalPso) ||
                 !compileAndCreateNativeComputePsoLocked(
-                    dev, ng.dxrDenoiseRootSig, "dxr_denoise_atrous_cs_v4", denoiseHlsl,
+                    dev, ng.dxrDenoiseRootSig, "dxr_denoise_atrous_cs_v5", denoiseHlsl,
                     "CSDxrDenoiseAtrousMain", ng.dxrDenoiseAtrousPso))
             {
                 LL_WARNS("Firedodo") << "[FiredodoDxrDenoise] Init failed: compute root signature or PSO creation failed." << LL_ENDL;
@@ -3484,9 +3506,17 @@ float2 PSSkyVelocityMain(VSSkyVelOut pin) : SV_Target0
 
         if (ng.dxrDenoiseWidth != width || ng.dxrDenoiseHeight != height ||
             !ng.dxrDenoiseHistoryD3D12[0] || !ng.dxrDenoiseHistoryD3D12[1] ||
+            !ng.dxrSpecFastHistD3D12[0] || !ng.dxrSpecFastHistD3D12[1] ||
+            !ng.dxrSpecMomentsD3D12[0] || !ng.dxrSpecMomentsD3D12[1] ||
+            !ng.dxrDiffHistoryD3D12[0] || !ng.dxrDiffHistoryD3D12[1] ||
+            !ng.dxrDiffFastHistD3D12[0] || !ng.dxrDiffFastHistD3D12[1] ||
+            !ng.dxrDiffMomentsD3D12[0] || !ng.dxrDiffMomentsD3D12[1] ||
+            !ng.dxrDenoiseVarScratchD3D12[0] || !ng.dxrDenoiseVarScratchD3D12[1] ||
+            !ng.dxrDiffOutScratch_D3D12 ||
             !ng.dxrDenoiseLinDepthD3D12[0] || !ng.dxrDenoiseLinDepthD3D12[1])
         {
             const U64 oldColorBytes = static_cast<U64>(ng.dxrDenoiseWidth) * ng.dxrDenoiseHeight * 8u;
+            const U64 oldMomentsBytes = static_cast<U64>(ng.dxrDenoiseWidth) * ng.dxrDenoiseHeight * 4u;
             const U64 oldDepthBytes = static_cast<U64>(ng.dxrDenoiseWidth) * ng.dxrDenoiseHeight * 4u;
             const U64 retireFence = st.directPresentFenceValue + 1u;
             auto retireRes = [&](ID3D12Resource*& res, U64 bytes) noexcept {
@@ -3497,6 +3527,19 @@ float2 PSSkyVelocityMain(VSSkyVelOut pin) : SV_Target0
             };
             retireRes(ng.dxrDenoiseHistoryD3D12[0], oldColorBytes);
             retireRes(ng.dxrDenoiseHistoryD3D12[1], oldColorBytes);
+            retireRes(ng.dxrSpecFastHistD3D12[0], oldColorBytes);
+            retireRes(ng.dxrSpecFastHistD3D12[1], oldColorBytes);
+            retireRes(ng.dxrSpecMomentsD3D12[0], oldMomentsBytes);
+            retireRes(ng.dxrSpecMomentsD3D12[1], oldMomentsBytes);
+            retireRes(ng.dxrDiffHistoryD3D12[0], oldColorBytes);
+            retireRes(ng.dxrDiffHistoryD3D12[1], oldColorBytes);
+            retireRes(ng.dxrDiffFastHistD3D12[0], oldColorBytes);
+            retireRes(ng.dxrDiffFastHistD3D12[1], oldColorBytes);
+            retireRes(ng.dxrDiffMomentsD3D12[0], oldMomentsBytes);
+            retireRes(ng.dxrDiffMomentsD3D12[1], oldMomentsBytes);
+            retireRes(ng.dxrDenoiseVarScratchD3D12[0], oldMomentsBytes);
+            retireRes(ng.dxrDenoiseVarScratchD3D12[1], oldMomentsBytes);
+            retireRes(ng.dxrDiffOutScratch_D3D12, oldColorBytes);
             retireRes(ng.dxrDenoiseLinDepthD3D12[0], oldDepthBytes);
             retireRes(ng.dxrDenoiseLinDepthD3D12[1], oldDepthBytes);
             ng.dxrDenoiseWidth = 0u;
@@ -3512,30 +3555,40 @@ float2 PSSkyVelocityMain(VSSkyVelOut pin) : SV_Target0
 
             D3D12_RESOURCE_DESC depthDesc = colorDesc;
             depthDesc.Format = DXGI_FORMAT_R32_FLOAT;
+            D3D12_RESOURCE_DESC momentsDesc = colorDesc;
+            momentsDesc.Format = DXGI_FORMAT_R16G16_FLOAT;
 
-            if (FAILED(dev->CreateCommittedResource(
-                    &defHeap, D3D12_HEAP_FLAG_NONE, &colorDesc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&ng.dxrDenoiseHistoryD3D12[0]))) ||
-                !ng.dxrDenoiseHistoryD3D12[0] ||
-                FAILED(dev->CreateCommittedResource(
-                    &defHeap, D3D12_HEAP_FLAG_NONE, &colorDesc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&ng.dxrDenoiseHistoryD3D12[1]))) ||
-                !ng.dxrDenoiseHistoryD3D12[1] ||
-                FAILED(dev->CreateCommittedResource(
-                    &defHeap, D3D12_HEAP_FLAG_NONE, &depthDesc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&ng.dxrDenoiseLinDepthD3D12[0]))) ||
-                !ng.dxrDenoiseLinDepthD3D12[0] ||
-                FAILED(dev->CreateCommittedResource(
-                    &defHeap, D3D12_HEAP_FLAG_NONE, &depthDesc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&ng.dxrDenoiseLinDepthD3D12[1]))) ||
-                !ng.dxrDenoiseLinDepthD3D12[1])
+            auto allocTex = [&](const D3D12_RESOURCE_DESC& desc, ID3D12Resource*& outRes, const wchar_t* dbgName) noexcept -> bool {
+                if (FAILED(dev->CreateCommittedResource(
+                        &defHeap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&outRes))) || !outRes)
+                {
+                    return false;
+                }
+                if (dbgName) (void)outRes->SetName(dbgName);
+                return true;
+            };
+
+            if (!allocTex(colorDesc,   ng.dxrDenoiseHistoryD3D12[0],   L"Firedodo_DxrReblurSpecHist0") ||
+                !allocTex(colorDesc,   ng.dxrDenoiseHistoryD3D12[1],   L"Firedodo_DxrReblurSpecHist1") ||
+                !allocTex(colorDesc,   ng.dxrSpecFastHistD3D12[0],     L"Firedodo_DxrReblurSpecFast0") ||
+                !allocTex(colorDesc,   ng.dxrSpecFastHistD3D12[1],     L"Firedodo_DxrReblurSpecFast1") ||
+                !allocTex(momentsDesc, ng.dxrSpecMomentsD3D12[0],      L"Firedodo_DxrReblurSpecMoments0") ||
+                !allocTex(momentsDesc, ng.dxrSpecMomentsD3D12[1],      L"Firedodo_DxrReblurSpecMoments1") ||
+                !allocTex(colorDesc,   ng.dxrDiffHistoryD3D12[0],      L"Firedodo_DxrReblurDiffHist0") ||
+                !allocTex(colorDesc,   ng.dxrDiffHistoryD3D12[1],      L"Firedodo_DxrReblurDiffHist1") ||
+                !allocTex(colorDesc,   ng.dxrDiffFastHistD3D12[0],     L"Firedodo_DxrReblurDiffFast0") ||
+                !allocTex(colorDesc,   ng.dxrDiffFastHistD3D12[1],     L"Firedodo_DxrReblurDiffFast1") ||
+                !allocTex(momentsDesc, ng.dxrDiffMomentsD3D12[0],      L"Firedodo_DxrReblurDiffMoments0") ||
+                !allocTex(momentsDesc, ng.dxrDiffMomentsD3D12[1],      L"Firedodo_DxrReblurDiffMoments1") ||
+                !allocTex(momentsDesc, ng.dxrDenoiseVarScratchD3D12[0],L"Firedodo_DxrReblurVarScratch0") ||
+                !allocTex(momentsDesc, ng.dxrDenoiseVarScratchD3D12[1],L"Firedodo_DxrReblurVarScratch1") ||
+                !allocTex(colorDesc,   ng.dxrDiffOutScratch_D3D12,     L"Firedodo_DxrReblurDiffOut") ||
+                !allocTex(depthDesc,   ng.dxrDenoiseLinDepthD3D12[0],  L"Firedodo_DxrDenoiseLinDepth0") ||
+                !allocTex(depthDesc,   ng.dxrDenoiseLinDepthD3D12[1],  L"Firedodo_DxrDenoiseLinDepth1"))
             {
                 return false;
             }
-            (void)ng.dxrDenoiseHistoryD3D12[0]->SetName(L"Firedodo_DxrDenoiseHistory0");
-            (void)ng.dxrDenoiseHistoryD3D12[1]->SetName(L"Firedodo_DxrDenoiseHistory1");
-            (void)ng.dxrDenoiseLinDepthD3D12[0]->SetName(L"Firedodo_DxrDenoiseLinDepth0");
-            (void)ng.dxrDenoiseLinDepthD3D12[1]->SetName(L"Firedodo_DxrDenoiseLinDepth1");
             ng.dxrDenoiseWidth = width;
             ng.dxrDenoiseHeight = height;
         }

@@ -15,6 +15,7 @@
 #include "firedodo_rr_guide_submission.h"
 #include "firedodo_rr_guide_probe.h"
 #include "firedodo_streamline_runtime.h"
+#include "firedodo_fsr3_runtime.h"
 #include "firedodo_streamline_framegen_delivery.h"
 #include "firedodo_streamline_fg_active_pilot.h"
 #include "firedodo_native_present_observer.h"
@@ -2176,7 +2177,9 @@ bool firedodoEvaluateNativeD3D12DlssRrPreTonemap(
 
 std::uint64_t firedodoQueryNgxDlssGpuVramBytes() noexcept
 {
-    return firedodo_streamline::queryDlssVramUsageBytes();
+    firedodo_fsr3::LiveTelemetry fsrTel{};
+    firedodo_fsr3::queryTelemetry(fsrTel);
+    return firedodo_streamline::queryDlssVramUsageBytes() + fsrTel.gpuMemoryBytes;
 }
 
 std::uint64_t firedodoQuerySwapChainGpuVramBytes() noexcept

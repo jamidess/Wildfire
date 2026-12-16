@@ -396,6 +396,12 @@ namespace firedodo_d3d12_cutover
                 const U64 evictionsBefore = st.worldGpuBudgetEvictionsTotal;
                 U64 retiredBytes = 0u;
                 std::size_t candIdx = 0u;
+                constexpr U32 kMaxProbationMarksPerSweep = 256u;
+                U32 probationMarksThisSweep = 0u;
+                const U32 govLevelNow =
+                    sUnifiedVramGovernorAtomics.level.load(std::memory_order_relaxed);
+                const bool govSevereOrHigher =
+                    (govLevelNow >= static_cast<U32>(firedodo_d3d12_vram_governor::VramGovernorLevel::Severe));
                 const U64 slabExcessFloorBytes = (targetResidentBytes * 85u) / 100u;
                 auto sweepStillOverTarget = [&]() noexcept -> bool {
                     if (st.residentWorldTexGpuBytes > targetResidentBytes) return true;
@@ -422,7 +428,8 @@ namespace firedodo_d3d12_cutover
                         // Allow one oversized resource so it cannot block the cursor indefinitely.
                         if (pacedBudgetSweep && retiredBytes != 0u && physBytes > kPacedWorldBudgetMaxBytes - retiredBytes) break;
                         // R93 (Gap G9): Pre-eviction probation grace window rescues re-drawn textures before eviction
-                        // (bypassed immediately under DXGI vramPressureTier so emergency reclamation never stalls).
+                        // (bypassed immediately under DXGI vramPressureTier or Governor Severe/Critical so reclamation
+                        // never stalls, and capped per sweep so large candidate sets cannot thrash the probation table).
                         const U64 candSubFrame = (st.worldTexLastSubmittedFrame[wi] > 0u)
                             ? (st.worldTexLastSubmittedFrame[wi] - 1u)
                             : 0u;
@@ -434,9 +441,14 @@ namespace firedodo_d3d12_cutover
                             curTexCheckFrame,
                             candLastActive,
                             physBytes,
-                            vramPressureTier);
+                            govSevereOrHigher || vramPressureTier);
                         if (probDecision != firedodo_d3d12_vram_governor::EvictionProbationTracker::Decision::AllowEvict)
                         {
+                            if (probDecision == firedodo_d3d12_vram_governor::EvictionProbationTracker::Decision::MarkProbation &&
+                                ++probationMarksThisSweep >= kMaxProbationMarksPerSweep)
+                            {
+                                break;
+                            }
                             continue;
                         }
                         retireCleanWorldTexSlotLocked(wi, srvDescFallback, physBytes, slotBytes, allocBytes);
@@ -452,7 +464,8 @@ namespace firedodo_d3d12_cutover
                 sWorldBudgetSweepPeakRetiredBytes = std::max(sWorldBudgetSweepPeakRetiredBytes, retiredBytes);
                 if (pacedBudgetSweep)
                 {
-                    sWorldBudgetSweepNextSlot = (sweepStillOverTarget() && candIdx < sSweepCandidates.size())
+                    const bool madeEvictionProgress = (st.worldGpuBudgetEvictionsTotal > evictionsBefore);
+                    sWorldBudgetSweepNextSlot = (madeEvictionProgress && sweepStillOverTarget() && candIdx < sSweepCandidates.size())
                         ? 0u : kDirectNativeWorldTexSlotCount;
                 }
             }
@@ -574,6 +587,11 @@ namespace firedodo_d3d12_cutover
                     });
                 U32 proactiveEvicted = 0u;
                 U64 proactiveBytes = 0u;
+                constexpr U32 kMaxProactiveProbationMarksPerSweep = 128u;
+                U32 proactiveProbationMarksThisSweep = 0u;
+                const bool proactiveGovSevere =
+                    (sUnifiedVramGovernorAtomics.level.load(std::memory_order_relaxed) >=
+                     static_cast<U32>(firedodo_d3d12_vram_governor::VramGovernorLevel::Severe));
                 for (std::size_t ci = 0u;
                      ci < sProactiveColdCandidates.size() &&
                      proactiveEvicted < proactiveMaxEvictionsPerSweep &&
@@ -598,7 +616,7 @@ namespace firedodo_d3d12_cutover
                         break;
                     }
                     // R93 (Gap G9): Pre-eviction probation grace window rescues proactive cold candidates
-                    // that get drawn again before retirement (bypassed when dxgiHeadroomLow is active).
+                    // that get drawn again before retirement (bypassed when Governor Severe/Critical or dxgiHeadroomLow).
                     const U64 pSubFrame = (st.worldTexLastSubmittedFrame[wi] > 0u)
                         ? (st.worldTexLastSubmittedFrame[wi] - 1u)
                         : 0u;
@@ -610,9 +628,14 @@ namespace firedodo_d3d12_cutover
                         curTexCheckFrame,
                         pLastActive,
                         physBytes,
-                        dxgiHeadroomLow);
+                        proactiveGovSevere || dxgiHeadroomLow);
                     if (pProbDecision != firedodo_d3d12_vram_governor::EvictionProbationTracker::Decision::AllowEvict)
                     {
+                        if (pProbDecision == firedodo_d3d12_vram_governor::EvictionProbationTracker::Decision::MarkProbation &&
+                            ++proactiveProbationMarksThisSweep >= kMaxProactiveProbationMarksPerSweep)
+                        {
+                            break;
+                        }
                         continue;
                     }
                     retireCleanWorldTexSlotLocked(wi, srvDescFallback, physBytes, slotBytes, allocBytes);
@@ -1845,6 +1868,117 @@ namespace firedodo_d3d12_cutover
                         retireCleanWorldTexSlotLocked(wi, srvDescFallback, physBytes, slotBytes, allocBytes);
                         idleEvictedBytes += physBytes;
                         ++idleEvicted;
+                    }
+                }
+            }
+        }
+        // Post-teleport fast old-region texture drain:
+        // After a region change or large teleport (>= 128 m), sAsyncWorldTexTeleportCutoffFrame marks
+        // the pre-teleport frame. Waiting 60 frames lets the new region and avatar attachments stamp
+        // live textures with lastActiveFrame > teleportCutoff; anything still <= teleportCutoff and
+        // not pinned / in the active scene packet / wanted by visible alpha is dead old-region data.
+        // Draining up to 256 slots / 256 MiB every 4th frame clears 5+ GB of club textures in ~2 s
+        // instead of waiting kIdleStaleAgeFrames (3600 frames = ~5.5 min at 11 FPS).
+        if (st.directPresentWorldStarted && (budgetSweepSerial & 3u) == 2u)
+        {
+            const U64 teleportCutoff = sAsyncWorldTexTeleportCutoffFrame.load(std::memory_order_acquire);
+            const U64 curTexCheckFrame = activeViewerFrameCount64();
+            static U64 sActiveTeleportDrainCutoff = 0u;
+            static U64 sCompletedTeleportDrainCutoff = 0u;
+            static std::size_t sTeleportDrainWordCursor = 0u;
+            static U32 sTeleportDrainTotalEvicted = 0u;
+            static U64 sTeleportDrainTotalBytes = 0u;
+
+            if (teleportCutoff != 0u &&
+                teleportCutoff != sCompletedTeleportDrainCutoff &&
+                curTexCheckFrame >= teleportCutoff + 60u)
+            {
+                if (sActiveTeleportDrainCutoff != teleportCutoff)
+                {
+                    sActiveTeleportDrainCutoff = teleportCutoff;
+                    sTeleportDrainWordCursor = 0u;
+                    sTeleportDrainTotalEvicted = 0u;
+                    sTeleportDrainTotalBytes = 0u;
+                }
+                WorldTexRegistryLockGuard regLock(st);
+                D3D12_SHADER_RESOURCE_VIEW_DESC srvDescFallback = {};
+                srvDescFallback.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                srvDescFallback.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                srvDescFallback.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                srvDescFallback.Texture2D.MostDetailedMip = 0u;
+                srvDescFallback.Texture2D.MipLevels = 1u;
+
+                constexpr U32 kMaxTeleportDrainSlotsPerSweep = 256u;
+                constexpr U64 kMaxTeleportDrainBytesPerSweep = 256ull * 1024ull * 1024ull;
+                U32 sweptSlots = 0u;
+                U64 sweptBytes = 0u;
+                std::size_t wordIdx = sTeleportDrainWordCursor;
+                for (; wordIdx < st.occupiedWorldTexSlotBits.size() &&
+                       sweptSlots < kMaxTeleportDrainSlotsPerSweep &&
+                       sweptBytes < kMaxTeleportDrainBytesPerSweep;
+                     ++wordIdx)
+                {
+                    U64 occWord = st.occupiedWorldTexSlotBits[wordIdx];
+                    while (occWord != 0u)
+                    {
+                        unsigned long bit = 0ul;
+                        _BitScanForward64(&bit, occWord);
+                        occWord &= (occWord - 1ull);
+                        const U32 wi = static_cast<U32>(wordIdx * 64u + bit);
+                        if (wi >= kDirectNativeWorldTexSlotCount ||
+                            !st.directPresentWorldTexD3D12[wi] ||
+                            st.directPresentWorldTexDirty[wi])
+                        {
+                            continue;
+                        }
+                        const U64 key = st.directPresentWorldTexKey[wi];
+                        if (key == 0u ||
+                            isPinnedWorldTexKey(key) ||
+                            pktSceneTexPacket.matchesWorldSlotKey(firedodoWorldTexPoolIdxToSrvSlot(wi), key))
+                        {
+                            continue;
+                        }
+                        const U64 lastActiveFrame = std::max(
+                            st.directPresentWorldTexLastUsedFrame[wi],
+                            std::max(st.worldTexLastSubmittedFrame[wi], st.worldTexUploadedFrame[wi]));
+                        if (lastActiveFrame > teleportCutoff)
+                        {
+                            continue;
+                        }
+                        if (firedodoIsD3D12TextureWantedByVisibleAlphaOrMask(
+                                key, static_cast<std::uint32_t>(curTexCheckFrame), 60u))
+                        {
+                            continue;
+                        }
+                        const U32 tw = st.directPresentWorldTexWidth[wi] ? static_cast<U32>(st.directPresentWorldTexWidth[wi]) : 256u;
+                        const U32 th = st.directPresentWorldTexHeight[wi] ? static_cast<U32>(st.directPresentWorldTexHeight[wi]) : 256u;
+                        const U64 slotBytes = st.directPresentWorldTexGpuBytes[wi]
+                            ? static_cast<U64>(st.directPresentWorldTexGpuBytes[wi])
+                            : (static_cast<U64>(tw) * th * 4u);
+                        const U64 allocBytes = st.directPresentWorldTexAllocationBytes[wi];
+                        const U64 physBytes = (allocBytes != 0u && allocBytes != UINT64_MAX) ? allocBytes : slotBytes;
+                        retireCleanWorldTexSlotLocked(wi, srvDescFallback, physBytes, slotBytes, allocBytes);
+                        sweptBytes += physBytes;
+                        ++sweptSlots;
+                    }
+                }
+                sTeleportDrainWordCursor = wordIdx;
+                sTeleportDrainTotalEvicted += sweptSlots;
+                sTeleportDrainTotalBytes += sweptBytes;
+
+                if (sTeleportDrainWordCursor >= st.occupiedWorldTexSlotBits.size())
+                {
+                    sCompletedTeleportDrainCutoff = teleportCutoff;
+                    sTeleportDrainWordCursor = 0u;
+                    sTeleportWorldTexDrainCompletedBytes.store(sTeleportDrainTotalBytes, std::memory_order_relaxed);
+                    sTeleportWorldTexDrainCompletedFrame.store(curTexCheckFrame, std::memory_order_relaxed);
+                    sTeleportWorldTexDrainCompletedCutoff.store(teleportCutoff, std::memory_order_release);
+                    if (sTeleportDrainTotalEvicted > 0u)
+                    {
+                        LL_INFOS("Firedodo")
+                            << "[VRAM] Post-teleport old-region texture drain complete: evicted="
+                            << sTeleportDrainTotalEvicted << " slots ("
+                            << (sTeleportDrainTotalBytes / (1024ull * 1024ull)) << " MiB)" << LL_ENDL;
                     }
                 }
             }
@@ -3864,7 +3998,7 @@ namespace firedodo_d3d12_cutover
                     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                     5u, 6u, true, 0.0f, 0.0f);
             }
-            const bool postSrcScaled = (pktSettings.renderDlssMode != 0) || pktSettings.renderNativeTaa;
+            const bool postSrcScaled = (pktSettings.renderDlssMode != 0) || (pktSettings.renderFsaaType == 4u) || pktSettings.renderNativeTaa;
             const U32 postW = postSrcScaled ? width : renderW;
             const U32 postH = postSrcScaled ? height : renderH;
             if (!pktNoPost && !pktDisplayPolicy.noPost && (pktDisplayPolicy.dofEnabled || pktDofEnabled))

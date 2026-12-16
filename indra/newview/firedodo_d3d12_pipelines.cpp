@@ -2662,10 +2662,10 @@ namespace firedodo_d3d12_cutover
         dev->CreateShaderResourceView(nullptr, &bufNull, cpuAt(kDirectNativeMultiProbeMetaSrvSlot));
         firedodoCoreMarkMasterSrvDescriptorDirtyLocked(kDirectNativeMultiProbeMetaSrvSlot);
 
-        // Keep unused legacy probe gap slots (8221, 8223, 8224) valid null cubemaps
-        // (8220u is kDirectNativeWaterFoamSrvSlot initialized above as Texture2D R8_UNORM null SRV;
+        // Keep unused legacy probe gap slots (8223, 8224) valid null cubemaps
+        // (8220u is kDirectNativeWaterFoamSrvSlot; 8221u is kDirectNativeDxrDiffGiUavSlot;
         //  8225u is kDirectNativeVolFogFroxelSrvSlot initialized above as Texture3D null SRV).
-        for (U32 unusedSlot : {8221u, 8223u, 8224u})
+        for (U32 unusedSlot : {8223u, 8224u})
         {
             dev->CreateShaderResourceView(nullptr, &nullCubeDesc, cpuAt(unusedSlot));
             firedodoCoreMarkMasterSrvDescriptorDirtyLocked(unusedSlot);

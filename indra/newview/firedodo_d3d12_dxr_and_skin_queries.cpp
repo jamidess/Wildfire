@@ -879,6 +879,7 @@ namespace
     std::atomic<std::uint32_t> sDxrOmmBlasCountAtomic{0u};
     std::atomic<std::uint64_t> sDxrOmmBytesAtomic{0u};
     std::atomic<std::uint32_t> sDxrSerSupportedAtomic{0u};
+    std::atomic<std::uint32_t> sDxrSerDispatchActiveAtomic{0u};
 }
 
 void firedodoSetDxrOmmRuntimeTelemetry(
@@ -886,13 +887,15 @@ void firedodoSetDxrOmmRuntimeTelemetry(
     bool ommEnabled,
     std::uint32_t ommBlasCount,
     std::uint64_t ommBytes,
-    bool serSupported) noexcept
+    bool serSupported,
+    bool serDispatchActive) noexcept
 {
     sDxrOmmSm69ActiveAtomic.store(sm69Active ? 1u : 0u, std::memory_order_relaxed);
     sDxrOmmEnabledAtomic.store(ommEnabled ? 1u : 0u, std::memory_order_relaxed);
     sDxrOmmBlasCountAtomic.store(ommBlasCount, std::memory_order_relaxed);
     sDxrOmmBytesAtomic.store(ommBytes, std::memory_order_relaxed);
     sDxrSerSupportedAtomic.store(serSupported ? 1u : 0u, std::memory_order_relaxed);
+    sDxrSerDispatchActiveAtomic.store(serDispatchActive ? 1u : 0u, std::memory_order_relaxed);
 }
 
 void firedodoGetDxrOmmRuntimeTelemetry(
@@ -900,13 +903,15 @@ void firedodoGetDxrOmmRuntimeTelemetry(
     bool* outOmmEnabled,
     std::uint32_t* outOmmBlasCount,
     std::uint64_t* outOmmBytes,
-    bool* outSerSupported) noexcept
+    bool* outSerSupported,
+    bool* outSerDispatchActive) noexcept
 {
     if (outSm69Active) *outSm69Active = (sDxrOmmSm69ActiveAtomic.load(std::memory_order_relaxed) != 0u);
     if (outOmmEnabled) *outOmmEnabled = (sDxrOmmEnabledAtomic.load(std::memory_order_relaxed) != 0u);
     if (outOmmBlasCount) *outOmmBlasCount = sDxrOmmBlasCountAtomic.load(std::memory_order_relaxed);
     if (outOmmBytes) *outOmmBytes = sDxrOmmBytesAtomic.load(std::memory_order_relaxed);
     if (outSerSupported) *outSerSupported = (sDxrSerSupportedAtomic.load(std::memory_order_relaxed) != 0u);
+    if (outSerDispatchActive) *outSerDispatchActive = (sDxrSerDispatchActiveAtomic.load(std::memory_order_relaxed) != 0u);
 }
 
 namespace

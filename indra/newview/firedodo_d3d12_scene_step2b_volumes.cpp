@@ -956,6 +956,7 @@ namespace firedodo_d3d12_scene
             U64 worldTexEvictionEpoch = 0u;
             U64 gltfMatMutationEpoch = 0u;
             U64 verifiedTexCommitEpoch = 0u;
+            U64 verifiedGlobalVboEpoch = 0u;
             std::array<float, 3> posAgent{0.0f, 0.0f, 0.0f};
             bool hasAnyGltfMat = false;
         };
@@ -1034,11 +1035,15 @@ namespace firedodo_d3d12_scene
             sStaticWorldRetainedInvalidationsTotal.load(std::memory_order_relaxed);
         const U64 curStep2bLateVboInvEpochTop = firedodo_step2a_cache::lateVboInvalidationEpoch();
         const uint64_t curStep2bGlobalVboEpochTop = firedodoGetGlobalVboEpoch();
-        const U64 curStep2bStaticArenaRetiredSigTop = firedodo_step2a_cache::makeStaticArenaRetiredSig(
-            sStaticArenaDeadVerts,
-            sStaticArenaDeadIndices,
-            sStaticArenaRetiredVertSpans.size(),
-            sStaticArenaRetiredIdxSpans.size());
+        const U64 curStep2bStaticArenaRetiredSigRaw =
+            firedodo_step2a_cache::makeStaticArenaRetiredSig(
+                sStaticArenaDeadVerts,
+                sStaticArenaDeadIndices,
+                sStaticArenaRetiredVertSpans.size(),
+                sStaticArenaRetiredIdxSpans.size()) ^
+            (sStaticArenaRetireSerial * 0x9E3779B97F4A7C15ULL);
+        const U64 curStep2bStaticArenaRetiredSigTop =
+            (curStep2bStaticArenaRetiredSigRaw == 0u) ? 1u : curStep2bStaticArenaRetiredSigRaw;
         static thread_local U64 sLastObservedStep2bLateVboInvEpoch = 0u;
         static thread_local uint64_t sLastObservedStep2bGlobalVboEpoch = 0u;
         static thread_local U64 sLastObservedStep2bStaticArenaRetiredSig = 0u;
@@ -2328,6 +2333,7 @@ namespace firedodo_d3d12_scene
                 bool fromFastReplayCache = false;
                 bool hadDeferredBoost = false;
                 bool refreshedTexCommitEpoch = false;
+                bool refreshedGlobalVboEpoch = false;
             };
             struct Step2bParChunkBucket
             {
@@ -2651,7 +2657,9 @@ namespace firedodo_d3d12_scene
                                             meta.hasAnyGltfMat ||
                                             (meta.gltfMatMutationEpoch != curStep2bLiveGltfEpoch);
                                         needVboSerialAudit =
-                                            roStep2bHasLateVboInv || (((frameNum + localId) & 63u) == 0u);
+                                            roStep2bHasLateVboInv ||
+                                            (meta.verifiedGlobalVboEpoch != curStep2bGlobalVboEpochTop) ||
+                                            (((frameNum + localId) & 63u) == 0u);
                                     }
                                     bool gltfStampMatches = posOk;
                                     if (gltfStampMatches && needGltfAudit)
@@ -2779,6 +2787,7 @@ namespace firedodo_d3d12_scene
                                         outObj.vbCount = static_cast<U32>(bk.vbMarks.size()) - fVbStart;
                                         outObj.fromFastReplayCache = true;
                                         outObj.refreshedTexCommitEpoch = verifiedNewTexEpoch;
+                                        outObj.refreshedGlobalVboEpoch = needVboSerialAudit;
                                         ++bk.fastReplayHits;
                                         bk.objs.push_back(outObj);
                                         continue;
@@ -3559,7 +3568,7 @@ namespace firedodo_d3d12_scene
                             const Step2bFastReplayCacheEntry* feCapPtr = nullptr;
                             const RetainedStep2bOctObjMeta* metaCapPtr = nullptr;
                             if (oRes.fromFastReplayCache &&
-                                (oRes.refreshedTexCommitEpoch || touchStagger ||
+                                (oRes.refreshedTexCommitEpoch || oRes.refreshedGlobalVboEpoch || touchStagger ||
                                  (canCaptureRetainedStep2bOctBatch && !oRes.hadDeferredBoost)))
                             {
                                 if (auto itFastMut = sStep2bFastReplayCache.find(oRes.objKey64);
@@ -3575,7 +3584,7 @@ namespace firedodo_d3d12_scene
                                     }
                                     feCapPtr = &itFastMut->second;
                                 }
-                                if (oRes.refreshedTexCommitEpoch ||
+                                if (oRes.refreshedTexCommitEpoch || oRes.refreshedGlobalVboEpoch ||
                                     (canCaptureRetainedStep2bOctBatch && !oRes.hadDeferredBoost))
                                 {
                                     if (auto itMetaMut = sRetainedStep2bOctObjMeta.find(oRes.objKey64);
@@ -3585,6 +3594,10 @@ namespace firedodo_d3d12_scene
                                         {
                                             itMetaMut->second.verifiedTexCommitEpoch = curStep2bTexCommitEpochTop;
                                             itMetaMut->second.worldTexEvictionEpoch = curStep2bTexEvictionEpochTop;
+                                        }
+                                        if (oRes.refreshedGlobalVboEpoch)
+                                        {
+                                            itMetaMut->second.verifiedGlobalVboEpoch = curStep2bGlobalVboEpochTop;
                                         }
                                         metaCapPtr = &itMetaMut->second;
                                     }
@@ -3793,6 +3806,7 @@ namespace firedodo_d3d12_scene
                                     newMeta.worldTexEvictionEpoch = curStep2bTexEvictionEpochTop;
                                     newMeta.gltfMatMutationEpoch = curStep2bGltfMatEpochTop;
                                     newMeta.verifiedTexCommitEpoch = curStep2bTexCommitEpochTop;
+                                    newMeta.verifiedGlobalVboEpoch = curStep2bGlobalVboEpochTop;
                                     newMeta.posAgent = {cPos.mV[0], cPos.mV[1], cPos.mV[2]};
                                     newMeta.hasAnyGltfMat = hasAnyGltf;
                                     const auto [itInsFe, feInserted] =
@@ -3968,7 +3982,13 @@ namespace firedodo_d3d12_scene
                         sRetainedStep2bOctObjMeta.erase(oRes.objKey64);
                     }
                     const bool isMirrorOnlyCold = mirrorOnlyCold(entry);
-                    if (!coldBudget.allows(entry.distSq, isMirrorOnlyCold))
+                    const LLPCode coldPcode = entry.obj ? entry.obj->getPCode() : 0;
+                    const bool isLegacyTreeOrGrassCold =
+                        (coldPcode == LL_PCODE_LEGACY_TREE || coldPcode == LL_PCODE_LEGACY_GRASS);
+                    // Classic Linden trees/grass bypass Step 2a and Step 2b fast replay; deferring
+                    // them past 16 m causes distant trees to blink in/out between frames.
+                    if (!(!isMirrorOnlyCold && isLegacyTreeOrGrassCold) &&
+                        !coldBudget.allows(entry.distSq, isMirrorOnlyCold))
                     {
                         // This object must be reconsidered before retaining the batch.
                         any2bOctColdMissDeferred = true;
@@ -4000,7 +4020,8 @@ namespace firedodo_d3d12_scene
                     continue;
                 }
                 const bool isMirrorOnlyCold = mirrorOnlyCold(entry);
-                if (!coldBudget.allows(entry.distSq, isMirrorOnlyCold))
+                if (!(!isMirrorOnlyCold && isLegacyTreeOrGrassObj) &&
+                    !coldBudget.allows(entry.distSq, isMirrorOnlyCold))
                 {
                     any2bOctColdMissDeferred = true;
                     ++coldDeferred;
@@ -4076,11 +4097,15 @@ namespace firedodo_d3d12_scene
             snap.retainedInvalidationsTotal =
                 sStaticWorldRetainedInvalidationsTotal.load(std::memory_order_relaxed);
             snap.lateVboInvEpoch = firedodo_step2a_cache::lateVboInvalidationEpoch();
-            snap.staticArenaRetiredSig = firedodo_step2a_cache::makeStaticArenaRetiredSig(
-                sStaticArenaDeadVerts,
-                sStaticArenaDeadIndices,
-                sStaticArenaRetiredVertSpans.size(),
-                sStaticArenaRetiredIdxSpans.size());
+            const U64 snapStaticArenaRetiredSigRaw =
+                firedodo_step2a_cache::makeStaticArenaRetiredSig(
+                    sStaticArenaDeadVerts,
+                    sStaticArenaDeadIndices,
+                    sStaticArenaRetiredVertSpans.size(),
+                    sStaticArenaRetiredIdxSpans.size()) ^
+                (sStaticArenaRetireSerial * 0x9E3779B97F4A7C15ULL);
+            snap.staticArenaRetiredSig =
+                (snapStaticArenaRetiredSigRaw == 0u) ? 1u : snapStaticArenaRetiredSigRaw;
             snap.retainedStampedGroupsHash = frameRetainedStampedGroupsHash;
             snap.totalObjects = static_cast<std::size_t>(std::max<S32>(0, totalObjs));
             snap.deadObjectCount = curStep2bDeadObjs;

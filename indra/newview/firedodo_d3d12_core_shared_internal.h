@@ -718,6 +718,9 @@ namespace firedodo_d3d12_cutover
     extern std::atomic<bool> sNativeDeviceLiveForDeferredRelease;
     extern std::atomic<U64> sAsyncWorldTexGlobalEpoch;
     extern std::atomic<U64> sAsyncWorldTexTeleportCutoffFrame;
+    extern std::atomic<U64> sTeleportWorldTexDrainCompletedCutoff;
+    extern std::atomic<U64> sTeleportWorldTexDrainCompletedFrame;
+    extern std::atomic<U64> sTeleportWorldTexDrainCompletedBytes;
     extern std::atomic<bool> sWorldTexHasAllocatableSlotAtomic;
     extern std::array<std::atomic<U64>, kDirectNativeWorldTexSlotCount> sWorldTexSlotGenerationAtomic;
     extern std::array<std::atomic<U64>, kWorldTexKeyEvictBuckets> sWorldTexKeyEvictEpoch;

@@ -1040,6 +1040,10 @@
              label="NVIDIA DLSS"
              name="DLSS"
              value="3" />
+            <combo_box.item
+             label="AMD FSR"
+             name="FSR3"
+             value="4" />
             <!-- </FS:Firedodo> -->
         </combo_box>
         <combo_box
@@ -1431,6 +1435,26 @@ If you do not understand the distinction then leave this control alone."
            label="NVIDIA DLAA (Native AI AA)"
            name="AADLSSDLAA"
            value="8" />
+          <combo_box.item
+           label="AMD FSR Upscaling - Native AA"
+           name="AAFSR3NativeAA"
+           value="9" />
+          <combo_box.item
+           label="AMD FSR Upscaling - Quality"
+           name="AAFSR3Quality"
+           value="10" />
+          <combo_box.item
+           label="AMD FSR Upscaling - Balanced"
+           name="AAFSR3Balanced"
+           value="11" />
+          <combo_box.item
+           label="AMD FSR Upscaling - Performance"
+           name="AAFSR3Perf"
+           value="12" />
+          <combo_box.item
+           label="AMD FSR Upscaling - Ultra Perf"
+           name="AAFSR3UltraPerf"
+           value="13" />
         </combo_box>
 
         <slider
@@ -1486,6 +1510,21 @@ If you do not understand the distinction then leave this control alone."
          top_pad="7"
          name="RenderDLSSFrameGen"
          tool_tip="Generates AI interpolated frames for smoother motion on NVIDIA RTX 40/50 series GPUs. Automatically enables NVIDIA Reflex."
+         width="242">
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+
+        <check_box
+         control_name="RenderFSR3FrameGen"
+         follows="left|top"
+         height="16"
+         label="AMD FSR Frame Generation"
+         layout="topleft"
+         left="10"
+         top_pad="5"
+         name="RenderFSR3FrameGen"
+         tool_tip="Generates interpolated frames for smoother motion on NVIDIA, AMD, and Intel DirectX 12 GPUs using AMD FSR Frame Generation."
          width="242">
           <check_box.commit_callback
            function="Pref.RenderOptionUpdate" />

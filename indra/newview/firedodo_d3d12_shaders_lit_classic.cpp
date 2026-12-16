@@ -6482,7 +6482,7 @@ float4 PSWaterMain(VS3DOut input) : SV_Target0
 )") + std::string(R"(
             float3 ssrColorLin = envReflLin;
             float ssrWeight = 0.0f;
-            if (!isUnderwaterView && dist < 180.0f && R.z > 0.0f && R.z < 0.72f)
+            if (!isUnderwaterView && dist < 180.0f && R.z > 0.0f && R.z < 0.76f)
             {
                 const float3 rayStart = input.worldCamRel + float3(0.0f, 0.0f, 0.02f);
                 const float maxRayDist = clamp(dist * 1.25f + 12.0f, 14.0f, 88.0f);
@@ -6566,8 +6566,10 @@ float4 PSWaterMain(VS3DOut input) : SV_Target0
                                 const float edgeVig = smoothstep(0.004f, 0.095f, edgeDist);
                                 const float travelFade = 1.0f - smoothstep(0.72f, 1.0f, hiT / maxRayDist);
                                 const float backFade = 1.0f - smoothstep(0.55f, 0.90f, dot(R, V));
+                                const float elevFade = smoothstep(0.0f, 0.04f, R.z) * (1.0f - smoothstep(0.60f, 0.76f, R.z));
+                                const float distFade = 1.0f - smoothstep(150.0f, 180.0f, dist);
                                 ssrColorLin = max(preAlphaTex.SampleLevel(sClampUnbiased, hitUv, 0.0f).rgb, 0.0f);
-                                ssrWeight = saturate(edgeVig * travelFade * backFade);
+                                ssrWeight = saturate(edgeVig * travelFade * backFade * elevFade * distFade);
                                 break;
                             }
                         }
@@ -6748,7 +6750,8 @@ float4 PSWaterMain(VS3DOut input) : SV_Target0
                 }
                 if (dist > 8.0f)
                 {
-                    const float airFog = saturate(1.0f - exp(-dist * 0.0014f * clamp(uEepSkyHorizonAndHaze.w, 0.25f, 2.5f)));
+                    const float airFogDist = max(dist - 8.0f, 0.0f);
+                    const float airFog = saturate(1.0f - exp(-airFogDist * 0.0014f * clamp(uEepSkyHorizonAndHaze.w, 0.25f, 2.5f)));
                     const float3 airHazeLin = firedodoSrgbToLinearRgb(clamp(uEepSkyHorizonAndHaze.xyz, 0.0f, 5.0f)) * waterSkyHdrScale;
                     hdrOut = lerp(hdrOut, airHazeLin, airFog * 0.42f * shoreFade);
                 }
@@ -6797,7 +6800,8 @@ float4 PSWaterMain(VS3DOut input) : SV_Target0
         hdrFallback = lerp(waterBodyLin, skyReflLin, reflectionWeight) + sunGlintLinFb + punctualWaterLin;
         if (dist > 8.0f)
         {
-            float airFogFactor = saturate(1.0f - exp(-dist * 0.0014f * clamp(uEepSkyHorizonAndHaze.w, 0.25f, 2.5f)));
+            const float airFogDist = max(dist - 8.0f, 0.0f);
+            float airFogFactor = saturate(1.0f - exp(-airFogDist * 0.0014f * clamp(uEepSkyHorizonAndHaze.w, 0.25f, 2.5f)));
             float3 airHazeLin = firedodoSrgbToLinearRgb(clamp(uEepSkyHorizonAndHaze.xyz, 0.0f, 5.0f)) * waterSkyHdrScale;
             hdrFallback = lerp(hdrFallback, airHazeLin, airFogFactor * 0.42f);
         }

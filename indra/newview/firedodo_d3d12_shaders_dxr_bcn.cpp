@@ -951,8 +951,151 @@ void dxrRadCacheAccumulate(float3 worldPos, float3 worldN, float3 camOrigin, flo
 }
 )") + std::string(R"(
 
-[numthreads(8, 8, 1)]
-void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
+#ifdef FIREDODO_DXR_ENABLE_SER
+// Wildfire Phase 3B (DXR 1.2 Hardware SER): Minimal 12-byte payload for alpha-cutout AnyHit.
+// Hardware OMM triangles in OPAQUE/TRANSPARENT state bypass AHDxrSerAlphaTest completely.
+struct [raypayload] DxrSerPayload
+{
+    float stochU   : read(anyhit) : write(caller);
+    uint  steps    : read(anyhit) : write(caller, anyhit);
+    uint  maxSteps : read(anyhit) : write(caller);
+};
+
+[shader("anyhit")]
+void AHDxrSerAlphaTest(inout DxrSerPayload p, in BuiltInTriangleIntersectionAttributes attr)
+{
+    if (p.steps >= p.maxSteps)
+    {
+        return;
+    }
+    p.steps += 1u;
+    if (!evaluateDxrCandidateAlphaPassed(
+            InstanceID(),
+            PrimitiveIndex(),
+            attr.barycentrics,
+            ObjectToWorld3x4(),
+            frac(p.stochU + float(p.steps) * 0.61803399f)))
+    {
+        IgnoreHit();
+    }
+}
+
+[shader("closesthit")]
+void CHDxrSerNoOp(inout DxrSerPayload p, in BuiltInTriangleIntersectionAttributes attr)
+{
+}
+
+[shader("miss")]
+void MissDxrSerNoOp(inout DxrSerPayload p)
+{
+}
+
+bool dxrTraceShadedHit(
+    RayDesc ray,
+    uint rayFlags,
+    uint instanceMask,
+    uint maxAlphaSteps,
+    float stochU,
+    out uint outInstId,
+    out uint outPrimIdx,
+    out float outRayT,
+    out float2 outBary,
+    out float3x4 outO2W)
+{
+    outInstId = 0u;
+    outPrimIdx = 0u;
+    outRayT = ray.TMax;
+    outBary = float2(0.0f, 0.0f);
+    outO2W = (float3x4)0;
+
+    DxrSerPayload payload;
+    payload.stochU = stochU;
+    payload.steps = 0u;
+    payload.maxSteps = maxAlphaSteps;
+
+    dx::HitObject hit = dx::HitObject::TraceRay(
+        gSceneTlas, rayFlags, instanceMask, 0u, 0u, 0u, ray, payload);
+
+    uint coherenceHint = 0u;
+    if (hit.IsHit())
+    {
+        const uint hInst = hit.GetInstanceID();
+        uint texBucket = 0u;
+        uint matBits = 0u;
+        if (hInst < uInstanceCount)
+        {
+            texBucket = gInstanceMeta[hInst].baseColorHeapIdx & 0x7Fu;
+            matBits = gInstanceMeta[hInst].materialFlags & 3u;
+        }
+        coherenceHint = (1u << 9u) | (texBucket << 2u) | matBits;
+    }
+    dx::MaybeReorderThread(hit, coherenceHint, 10u);
+
+    if (hit.IsHit())
+    {
+        BuiltInTriangleIntersectionAttributes attr;
+        hit.GetAttributes(attr);
+        outInstId = hit.GetInstanceID();
+        outPrimIdx = hit.GetPrimitiveIndex();
+        outRayT = hit.GetRayTCurrent();
+        outBary = attr.barycentrics;
+        outO2W = hit.GetObjectToWorld3x4();
+        return true;
+    }
+    return false;
+}
+#else
+bool dxrTraceShadedHit(
+    RayDesc ray,
+    uint rayFlags,
+    uint instanceMask,
+    uint maxAlphaSteps,
+    float stochU,
+    out uint outInstId,
+    out uint outPrimIdx,
+    out float outRayT,
+    out float2 outBary,
+    out float3x4 outO2W)
+{
+    outInstId = 0u;
+    outPrimIdx = 0u;
+    outRayT = ray.TMax;
+    outBary = float2(0.0f, 0.0f);
+    outO2W = (float3x4)0;
+
+    FIREDODO_RAYQUERY rq;
+    rq.TraceRayInline(gSceneTlas, rayFlags, instanceMask, ray);
+    uint steps = 0u;
+    while (rq.Proceed() && steps < maxAlphaSteps)
+    {
+        ++steps;
+        if (rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            if (evaluateDxrCandidateAlphaPassed(
+                    rq.CandidateInstanceID(),
+                    rq.CandidatePrimitiveIndex(),
+                    rq.CandidateTriangleBarycentrics(),
+                    rq.CandidateObjectToWorld3x4(),
+                    frac(stochU + float(steps) * 0.61803399f)))
+            {
+                rq.CommitNonOpaqueTriangleHit();
+            }
+        }
+    }
+    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+    {
+        outInstId = rq.CommittedInstanceID();
+        outPrimIdx = rq.CommittedPrimitiveIndex();
+        outRayT = rq.CommittedRayT();
+        outBary = rq.CommittedTriangleBarycentrics();
+        outO2W = rq.CommittedObjectToWorld3x4();
+        return true;
+    }
+    return false;
+}
+#endif
+
+void dxrTracePixelBody(uint2 dtid)
 {
     const uint reflSlot   = (uReflUavSlot != 0u)   ? min(uReflUavSlot, 32767u)   : 8206u;
     const uint shadowSlot = (uShadowUavSlot != 0u) ? min(uShadowUavSlot, 32767u) : 8207u;
@@ -984,6 +1127,7 @@ void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
     const bool writeRrHitDist = writeRrGuides && ((uDxrRadCacheParams.z & 1u) != 0u);
     const bool radCacheActive = ((uDxrRadCacheParams.z & 2u) != 0u) && (uDxrRadCacheParams.x > 0u);
     const bool multiBounceActive = (uDxrMultiBounceParams.x > 0.5f) && ((uDxrRadCacheParams.z & 4u) != 0u);
+    const bool splitDiffGiActive = ((uDxrRadCacheParams.z & 8u) != 0u);
     // Round 56 (ARCH C12): unpack configurable alpha-candidate step caps from uDxrFlags.x[8..31].
     // Zero bits preserve legacy caps (12/8/6).
     const uint dxrAlphaCapPrimaryRaw   = (uDxrFlags.x >> 8u)  & 0xFFu;
@@ -998,6 +1142,11 @@ void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
     {
         uShadowOut[dtid.xy] = float4(1.0f, 0.0f, 0.0f, 0.0f);
         uReflOut[dtid.xy]   = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (splitDiffGiActive)
+        {
+            RWTexture2D<float4> uDiffGiOut = ResourceDescriptorHeap[uSrvHeapFrameBase + 8221u];
+            uDiffGiOut[dtid.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
         if (writeRrGuides)
         {
             RWTexture2D<float4> uRrDiff = ResourceDescriptorHeap[uSrvHeapFrameBase + 8235u];
@@ -1334,31 +1483,23 @@ void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
         reflRay.TMin = 0.015f;
         reflRay.TMax = maxShadowDist;
 
-        FIREDODO_RAYQUERY rqRefl;
-        rqRefl.TraceRayInline(
-            gSceneTlas,
+        uint reflHitInstId = 0u;
+        uint reflHitPrimIdx = 0u;
+        float reflHitRayT = maxShadowDist;
+        float2 reflHitBary = float2(0.0f, 0.0f);
+        float3x4 reflHitO2W = (float3x4)0;
+        const float reflStochU = dxrSampleOwenSobol2D(dtid.xy, uDxrFlags.w, 6u).x;
+        const bool reflGeomHit = dxrTraceShadedHit(
+            reflRay,
             RAY_FLAG_NONE,
             0x01u,
-            reflRay);
-
-        uint reflSteps = 0u;
-        const float reflStochU = dxrSampleOwenSobol2D(dtid.xy, uDxrFlags.w, 6u).x;
-        while (rqRefl.Proceed() && reflSteps < maxShadowReflSteps)
-        {
-            ++reflSteps;
-            if (rqRefl.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
-            {
-                if (evaluateDxrCandidateAlphaPassed(
-                        rqRefl.CandidateInstanceID(),
-                        rqRefl.CandidatePrimitiveIndex(),
-                        rqRefl.CandidateTriangleBarycentrics(),
-                        rqRefl.CandidateObjectToWorld3x4(),
-                        frac(reflStochU + float(reflSteps) * 0.61803399f)))
-                {
-                    rqRefl.CommitNonOpaqueTriangleHit();
-                }
-            }
-        }
+            maxShadowReflSteps,
+            reflStochU,
+            reflHitInstId,
+            reflHitPrimIdx,
+            reflHitRayT,
+            reflHitBary,
+            reflHitO2W);
 
         const float linGloss = saturate(1.0f - max(roughness - 0.02f, 0.0f) / max(effRoughCut - 0.02f, 1e-3f));
         const float roughAtten = 1.0f - 0.55f * smoothstep(0.08f, max(effRoughCut, 0.12f), roughness);
@@ -1369,8 +1510,7 @@ void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
         const float nonMirrorAlpha = saturate(dot(nonMirrorSpecRgb, float3(0.2126f, 0.7152f, 0.0722f)));
         const uint dxrSamplerBankBase = min(uSrvHeapFrameBase >> 15u, 2u) * 16u;
         SamplerState sClampUnbiased = SamplerDescriptorHeap[dxrSamplerBankBase + 8u];
-        const bool reflGeomHit = (rqRefl.CommittedStatus() == COMMITTED_TRIANGLE_HIT);
-        const float reflGeomHitT = reflGeomHit ? max(rqRefl.CommittedRayT(), 0.0f) : maxShadowDist;
+        const float reflGeomHitT = reflGeomHit ? max(reflHitRayT, 0.0f) : maxShadowDist;
         // R84 (DXR 6.1): Analytic region water-plane hit so lakes/oceans appear in building/mirror reflections
         // even though dynamic animated water surfaces are excluded from static BLAS.
         bool reflHitWaterPlane = false;
@@ -1421,8 +1561,8 @@ void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
             float hitRough = 0.5f;
             float hitOrmMetalScale = 1.0f;
             float3 hitEmTexRgb = float3(1.0f, 1.0f, 1.0f);
-            const uint hitInstId = rqRefl.CommittedInstanceID();
-            const float hitT = rqRefl.CommittedRayT();
+            const uint hitInstId = reflHitInstId;
+            const float hitT = reflHitRayT;
             reflHitDist = max(hitT, 0.0f);
             reflHitDistValid = true;
             const float3 reflHitPos = rayOrigin + reflDir * hitT;
@@ -1430,9 +1570,9 @@ void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
             const float reflMipLod = clamp(log2(max(1.0f, hitT * (0.035f + roughness * 0.55f) * 6.0f)), 0.0f, 6.0f);
             const float4 hitAlbedo = sampleDxrHitAlbedoAndNormal(
                 hitInstId,
-                rqRefl.CommittedPrimitiveIndex(),
-                rqRefl.CommittedTriangleBarycentrics(),
-                rqRefl.CommittedObjectToWorld3x4(),
+                reflHitPrimIdx,
+                reflHitBary,
+                reflHitO2W,
                 reflMipLod,
                 hitN,
                 hitRough,
@@ -1600,11 +1740,19 @@ void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
         uRrNorm[dtid.xy] = float4(worldN, roughness);
     }
 )") + std::string(R"(
-    // 3. 1-Bounce Indirect Diffuse Lighting (1-ray checkerboard-stratified cosine-hemisphere + 6-step shadow)
-    // R79b + R108: Skip 1-spp stochastic bounce on rigged avatar meshes (primIsRiggedSurface / primIsRiggedCutout)
-    // so curved animated skin and stacked hair strands do not develop blotchy 1-spp GI mottling under DLSS-RR.
-    if (uDxrIndirectParams.x > 0.0f && !actAsPlanarMirrorPx && sharedPrimHit && !primIsRiggedSurface && !primIsRiggedCutout && abs(reflColor.a) < 0.90f)
+    // 3. 1-Bounce Indirect Diffuse Lighting (1-ray Owen-Sobol cosine-hemisphere + 6-step shadow)
+    // Phase 2 (ReBLUR): When splitDiffGiActive is enabled, write PURE demodulated diffuse irradiance
+    // into uDiffGiOut (slot 8221u) so glossy floors get BOTH denoised specular reflections AND
+    // albedo-preserving demodulated diffuse GI simultaneously.
+    float4 diffGiOut = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float diffGiReflCut = splitDiffGiActive ? 0.94f : 0.90f;
+    if (uDxrIndirectParams.x > 0.0f && !actAsPlanarMirrorPx && sharedPrimHit && !primIsRiggedSurface && !primIsRiggedCutout && abs(reflColor.a) < diffGiReflCut)
     {
+        if (splitDiffGiActive)
+        {
+            // Mark valid traced diffuse sample (0 irradiance on sky miss averages accurately with hits).
+            diffGiOut = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        }
         const float3 baseRawAlb = sharedPrimRawAlbedo;
         const float3 primaryAlbedo = baseRawAlb * (1.0f - sharedPrimMetallic);
 
@@ -1633,31 +1781,24 @@ void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
         bounceRay.TMin = 0.015f;
         bounceRay.TMax = bounceMaxDist;
 
-        FIREDODO_RAYQUERY rqBounce;
-        rqBounce.TraceRayInline(gSceneTlas, FIREDODO_RAY_FLAG_SEC_OMM, 0x01u, bounceRay);
-        uint bSteps = 0u;
+        uint bInstId = 0u;
+        uint bPrimIdx = 0u;
+        float bHitT = bounceMaxDist;
+        float2 bBary = float2(0.0f, 0.0f);
+        float3x4 bO2W = (float3x4)0;
         const float b1StochU = dxrSampleOwenSobol2D(dtid.xy, uDxrFlags.w, 7u).x;
-        while (rqBounce.Proceed() && bSteps < maxBounceSteps)
+        if (dxrTraceShadedHit(
+                bounceRay,
+                FIREDODO_RAY_FLAG_SEC_OMM,
+                0x01u,
+                maxBounceSteps,
+                b1StochU,
+                bInstId,
+                bPrimIdx,
+                bHitT,
+                bBary,
+                bO2W))
         {
-            ++bSteps;
-            if (rqBounce.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
-            {
-                if (evaluateDxrCandidateAlphaPassed(
-                        rqBounce.CandidateInstanceID(),
-                        rqBounce.CandidatePrimitiveIndex(),
-                        rqBounce.CandidateTriangleBarycentrics(),
-                        rqBounce.CandidateObjectToWorld3x4(),
-                        frac(b1StochU + float(bSteps) * 0.61803399f)))
-                {
-                    rqBounce.CommitNonOpaqueTriangleHit();
-                }
-            }
-        }
-
-        if (rqBounce.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-        {
-            const uint bInstId = rqBounce.CommittedInstanceID();
-            const float bHitT = rqBounce.CommittedRayT();
             const float3 bHitPos = rayOrigin + bounceDir * bHitT;
             float3 bHitN = float3(0.0f, 0.0f, 1.0f);
             float bHitRough = 0.5f;
@@ -1666,9 +1807,9 @@ void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
             const float bounceMipLod = clamp(log2(max(1.0f, bHitT * 2.5f)), 1.0f, 6.0f);
             const float4 bAlbedo = sampleDxrHitAlbedoAndNormal(
                 bInstId,
-                rqBounce.CommittedPrimitiveIndex(),
-                rqBounce.CommittedTriangleBarycentrics(),
-                rqBounce.CommittedObjectToWorld3x4(),
+                bPrimIdx,
+                bBary,
+                bO2W,
                 bounceMipLod,
                 bHitN,
                 bHitRough,
@@ -1756,31 +1897,25 @@ void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
                 b2Ray.TMin = 0.020f;
                 b2Ray.TMax = min(bounceMaxDist, 16.0f);
 
-                FIREDODO_RAYQUERY rqB2;
-                rqB2.TraceRayInline(gSceneTlas, FIREDODO_RAY_FLAG_SEC_OMM, 0x01u, b2Ray);
-                uint b2Steps = 0u;
+                uint b2InstId = 0u;
+                uint b2PrimIdx = 0u;
+                float b2HitT = b2Ray.TMax;
+                float2 b2Bary = float2(0.0f, 0.0f);
+                float3x4 b2O2W = (float3x4)0;
                 const uint maxB2Steps = min(maxBounceSteps, 4u);
                 const float b2StochU = dxrSampleOwenSobol2D(dtid.xy, uDxrFlags.w, 8u).x;
-                while (rqB2.Proceed() && b2Steps < maxB2Steps)
+                if (dxrTraceShadedHit(
+                        b2Ray,
+                        FIREDODO_RAY_FLAG_SEC_OMM,
+                        0x01u,
+                        maxB2Steps,
+                        b2StochU,
+                        b2InstId,
+                        b2PrimIdx,
+                        b2HitT,
+                        b2Bary,
+                        b2O2W))
                 {
-                    ++b2Steps;
-                    if (rqB2.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
-                    {
-                        if (evaluateDxrCandidateAlphaPassed(
-                                rqB2.CandidateInstanceID(),
-                                rqB2.CandidatePrimitiveIndex(),
-                                rqB2.CandidateTriangleBarycentrics(),
-                                rqB2.CandidateObjectToWorld3x4(),
-                                frac(b2StochU + float(b2Steps) * 0.61803399f)))
-                        {
-                            rqB2.CommitNonOpaqueTriangleHit();
-                        }
-                    }
-                }
-                if (rqB2.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                {
-                    const uint b2InstId = rqB2.CommittedInstanceID();
-                    const float b2HitT = rqB2.CommittedRayT();
                     const float3 b2HitPos = b2Ray.Origin + b2Dir * b2HitT;
                     float3 b2HitN = float3(0.0f, 0.0f, 1.0f);
                     float b2HitRough = 0.5f;
@@ -1789,9 +1924,9 @@ void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
                     const float b2MipLod = clamp(log2(max(1.0f, b2HitT * 3.5f)), 2.0f, 6.0f);
                     const float4 b2Albedo = sampleDxrHitAlbedoAndNormal(
                         b2InstId,
-                        rqB2.CommittedPrimitiveIndex(),
-                        rqB2.CommittedTriangleBarycentrics(),
-                        rqB2.CommittedObjectToWorld3x4(),
+                        b2PrimIdx,
+                        b2Bary,
+                        b2O2W,
                         b2MipLod,
                         b2HitN,
                         b2HitRough,
@@ -1857,8 +1992,15 @@ void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
             const float3 bounceRad = (bDiffuse * bTotalIrrad + bEmissive) * distAtten;
             const float bounceLuma = dot(bounceRad, float3(0.2126f, 0.7152f, 0.0722f));
             const float3 clampedBounceRad = (bounceLuma > 3.5f) ? (bounceRad * (3.5f / bounceLuma)) : bounceRad;
-            const float3 indirectRgb = primaryAlbedo * clampedBounceRad;
-            reflColor.rgb += indirectRgb * (1.0f - saturate(abs(reflColor.a)));
+            if (splitDiffGiActive)
+            {
+                diffGiOut = float4(clampedBounceRad, 1.0f);
+            }
+            else
+            {
+                const float3 indirectRgb = primaryAlbedo * clampedBounceRad;
+                reflColor.rgb += indirectRgb * (1.0f - saturate(abs(reflColor.a)));
+            }
         }
         else if (uDxrWaterParams.y > 0.5f && rayOrigin.z > (uDxrWaterParams.x + 0.02f) && bounceDir.z < -0.02f)
         {
@@ -1869,7 +2011,14 @@ void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
                 const float distAttenW = 1.0f / (1.0f + 0.045f * bWaterT * bWaterT);
                 const float3 waterSun = max(uDxrIndirectParams.yzw, float3(0.0f, 0.0f, 0.0f)) * max(sunDir.z, 0.0f);
                 const float3 waterRad = max(uDxrWaterFogColor.rgb, float3(0.008f, 0.03f, 0.05f)) * (waterSun * 0.65f + float3(0.06f, 0.09f, 0.12f)) * distAttenW;
-                reflColor.rgb += primaryAlbedo * min(waterRad, float3(1.5f, 1.5f, 1.5f)) * (1.0f - saturate(abs(reflColor.a)));
+                if (splitDiffGiActive)
+                {
+                    diffGiOut = float4(min(waterRad, float3(1.5f, 1.5f, 1.5f)), 1.0f);
+                }
+                else
+                {
+                    reflColor.rgb += primaryAlbedo * min(waterRad, float3(1.5f, 1.5f, 1.5f)) * (1.0f - saturate(abs(reflColor.a)));
+                }
             }
         }
     }
@@ -1904,9 +2053,29 @@ void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
         }
         uRrHitDist[dtid.xy] = outHitDist;
     }
+    if (splitDiffGiActive)
+    {
+        RWTexture2D<float4> uDiffGiOut = ResourceDescriptorHeap[uSrvHeapFrameBase + 8221u];
+        uDiffGiOut[dtid.xy] = diffGiOut;
+    }
     uReflOut[dtid.xy] = reflColor;
 }
+
+#ifdef FIREDODO_DXR_ENABLE_SER
+[shader("raygeneration")]
+void RGDxrBindlessSerMain()
+{
+    dxrTracePixelBody(DispatchRaysIndex().xy);
+}
+#else
+[numthreads(8, 8, 1)]
+void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
+{
+    dxrTracePixelBody(dtid.xy);
+}
+#endif
 )") + std::string(R"(
+#ifndef FIREDODO_DXR_ENABLE_SER
 // ============================================================================
 // Wildfire R154 (Path Tracing Steg 2): Spatiotemporal ReSTIR DI (Bitterli et al. 2020)
 // Exact SL point light / spotlight / projector cookie BRDF + hardware DXR shadow rays
@@ -2839,6 +3008,8 @@ void CSRestirDiDenoiseMain(uint3 dtid : SV_DispatchThreadID)
     Texture2D<float4>   tThin    = ResourceDescriptorHeap[uSrvHeapFrameBase + thinSlot];
     Texture2D<float4>   tRawDi   = ResourceDescriptorHeap[uSrvHeapFrameBase + 8244u];
     RWTexture2D<float4> uOutDi   = ResourceDescriptorHeap[uSrvHeapFrameBase + 8246u];
+    const bool hasPrimAlb = ((uDxrFlags.z & 2u) != 0u);
+    Texture2D<float4>   tPrimAlb = ResourceDescriptorHeap[uSrvHeapFrameBase + 8238u];
 
     uint vpW = uViewportWidth;
     uint vpH = uViewportHeight;
@@ -2859,8 +3030,48 @@ void CSRestirDiDenoiseMain(uint3 dtid : SV_DispatchThreadID)
     const float4 cThin = tThin.Load(int3(px, 0));
     const float3 cN = decodeOctahedralNormal(cThin.rg);
     const float cRough = saturate(cThin.b);
+    const float3 cAlb = hasPrimAlb
+        ? max(dxrSrgbToLinearRgb(saturate(tPrimAlb.Load(int3(px, 0)).rgb)), float3(0.06f, 0.06f, 0.06f))
+        : float3(1.0f, 1.0f, 1.0f);
+    const float3 cDemod = all(isfinite(cSample)) ? min(max(cSample.rgb, 0.0f) / cAlb, float3(40.0f, 40.0f, 40.0f)) : float3(0.0f, 0.0f, 0.0f);
+    const float3 lumaW = float3(0.2126f, 0.7152f, 0.0722f);
+
+    // Phase 2 (ReBLUR): 3x3 demodulated neighborhood moments for firefly clamp & variance-guided edge stopping.
+    float m1L = 0.0f;
+    float m2L = 0.0f;
+    float mW  = 0.0f;
+    [unroll]
+    for (int fy = -1; fy <= 1; ++fy)
+    {
+        [unroll]
+        for (int fx = -1; fx <= 1; ++fx)
+        {
+            const int2 nb = clamp(px + int2(fx, fy), int2(0, 0), maxC);
+            const float nbD = tDepth.Load(int3(nb, 0));
+            if (reverseZ ? (nbD <= 1e-6f) : (nbD >= 0.999999f)) { continue; }
+            const float depthDiff = abs(nbD - rawD) / max(abs(rawD), 1e-4f);
+            if (depthDiff > 0.035f) { continue; }
+            const float4 nbCol = tRawDi.Load(int3(nb, 0));
+            if (!all(isfinite(nbCol))) { continue; }
+            const float3 nbAlb = hasPrimAlb
+                ? max(dxrSrgbToLinearRgb(saturate(tPrimAlb.Load(int3(nb, 0)).rgb)), float3(0.06f, 0.06f, 0.06f))
+                : float3(1.0f, 1.0f, 1.0f);
+            const float3 nbDemod = min(max(nbCol.rgb, 0.0f) / nbAlb, float3(40.0f, 40.0f, 40.0f));
+            const float l = dot(nbDemod, lumaW);
+            m1L += l;
+            m2L += l * l;
+            mW += 1.0f;
+        }
+    }
+    const float meanL = (mW > 0.5f) ? (m1L / mW) : dot(cDemod, lumaW);
+    const float stdL  = sqrt(max((mW > 0.5f) ? (m2L / mW - meanL * meanL) : 0.0f, 0.0f));
+    const float fireflyCap = max(meanL + 3.0f * stdL, 0.35f);
+    const float cLuma = dot(cDemod, lumaW);
+    const float3 cClamped = (cLuma > fireflyCap) ? (cDemod * (fireflyCap / cLuma)) : cDemod;
+    const float sigmaL = 2.4f * stdL + 0.06f;
+
     const float k[5] = { 0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f };
-    float3 sumRgb = float3(0.0f, 0.0f, 0.0f);
+    float3 sumDemod = float3(0.0f, 0.0f, 0.0f);
     float sumW = 0.0f;
 
     [unroll]
@@ -2877,23 +3088,28 @@ void CSRestirDiDenoiseMain(uint3 dtid : SV_DispatchThreadID)
             if (depthDiff > 0.035f) { continue; }
             const float4 nbThin = tThin.Load(int3(nb, 0));
             const float3 nbN = decodeOctahedralNormal(nbThin.rg);
-            const float wN = pow(saturate(dot(nbN, cN)), 24.0f);
-            const float wR = exp(-abs(saturate(nbThin.b) - cRough) * 6.0f);
-            const float wD = exp(-depthDiff * 60.0f);
-            const float w = k[dx + 2] * ky * wN * wR * wD;
+            const float wN = pow(saturate(dot(nbN, cN)), 28.0f);
+            const float wR = exp(-abs(saturate(nbThin.b) - cRough) * 6.5f);
+            const float wD = exp(-depthDiff * 65.0f);
+            const float4 nbCol = tRawDi.Load(int3(nb, 0));
+            if (!all(isfinite(nbCol))) { continue; }
+            const float3 nbAlb = hasPrimAlb
+                ? max(dxrSrgbToLinearRgb(saturate(tPrimAlb.Load(int3(nb, 0)).rgb)), float3(0.06f, 0.06f, 0.06f))
+                : float3(1.0f, 1.0f, 1.0f);
+            float3 nbDemod = min(max(nbCol.rgb, 0.0f) / nbAlb, float3(40.0f, 40.0f, 40.0f));
+            const float nbL = dot(nbDemod, lumaW);
+            if (nbL > fireflyCap) { nbDemod *= (fireflyCap / nbL); }
+            const float wL = exp(-abs(min(nbL, fireflyCap) - min(cLuma, fireflyCap)) / sigmaL);
+            const float w = k[dx + 2] * ky * wN * wR * wD * wL;
             if (w > 1e-6f)
             {
-                const float4 nbCol = tRawDi.Load(int3(nb, 0));
-                if (all(isfinite(nbCol)))
-                {
-                    sumRgb += max(nbCol.rgb, 0.0f) * w;
-                    sumW += w;
-                }
+                sumDemod += nbDemod * w;
+                sumW += w;
             }
         }
     }
-    const float3 outRgb = (sumW > 1e-5f) ? (sumRgb / sumW) : max(cSample.rgb, 0.0f);
-    uOutDi[px] = float4(outRgb, cSample.a);
+    const float3 outDemod = (sumW > 1e-5f) ? (sumDemod / sumW) : cClamped;
+    uOutDi[px] = float4(outDemod * cAlb, cSample.a);
 }
 )") + std::string(R"(
 // ============================================================================
@@ -2951,6 +3167,7 @@ void CSDxrRadCacheResolveMain(uint3 dtid : SV_DispatchThreadID)
         }
     }
 }
+#endif
 )");
     return kBindlessDxrRaytracingHlsl.c_str();
 }
@@ -2962,6 +3179,7 @@ Texture2D<float4> tDxrRefl : register(t0);
 Texture2D<float4> tThinGBuf : register(t1);
 Texture2D<float>  tAlphaOverlayMask : register(t2);
 Texture2D<float4> tRestirDi : register(t3);
+Texture2D<float4> tDxrDiffGi : register(t4);
 
 float4 VSDxrHdrCompositeFullScreen(uint vid : SV_VertexID) : SV_Position
 {
@@ -2974,12 +3192,18 @@ float4 PSDxrHdrComposite(float4 pos : SV_Position) : SV_Target0
     const int2 center = int2(pos.xy);
     const float4 refl = tDxrRefl.Load(int3(center, 0));
     const float4 restirRaw = tRestirDi.Load(int3(center, 0));
+    const float4 diffGiRaw = tDxrDiffGi.Load(int3(center, 0));
     const bool reflFinite = all(isfinite(refl));
     const float3 restirRgb = (all(isfinite(restirRaw)) && restirRaw.a > 0.5f)
         ? max(restirRaw.rgb, float3(0.0f, 0.0f, 0.0f))
         : float3(0.0f, 0.0f, 0.0f);
     const bool hasRestir = dot(restirRgb, float3(1.0f, 1.0f, 1.0f)) > 1e-6f;
-    if (!reflFinite && !hasRestir)
+    const bool hasSplitDiffGi = (all(isfinite(diffGiRaw)) && diffGiRaw.a > 0.01f);
+    const float3 splitDiffRgb = hasSplitDiffGi
+        ? max(diffGiRaw.rgb, float3(0.0f, 0.0f, 0.0f))
+        : float3(0.0f, 0.0f, 0.0f);
+    const bool hasSplitDiffEnergy = dot(splitDiffRgb, float3(1.0f, 1.0f, 1.0f)) > 1e-6f;
+    if (!reflFinite && !hasRestir && !hasSplitDiffEnergy)
     {
         discard;
     }
@@ -2987,7 +3211,6 @@ float4 PSDxrHdrComposite(float4 pos : SV_Position) : SV_Target0
     const float4 thinG = tThinGBuf.Load(int3(center, 0));
     // R81 (DXR 6.3) + Wildfire R159f: Always preserve foreground alpha overlays (including PBR patina/aged-glass
     // overlays on top of mirrors, windows, and water) from being overwritten by background opaque DXR reflections!
-    // Clean opaque mirrors without alpha overlays have alphaOverlay == 0 -> opaqueKeep == 1.0 (full crisp DXR mirror).
     const float alphaOverlay = saturate(tAlphaOverlayMask.Load(int3(center, 0)));
     const float opaqueKeep = saturate(1.0f - alphaOverlay);
     const float restirKeep = lerp(1.0f, 0.35f, smoothstep(0.65f, 0.99f, alphaOverlay));
@@ -2995,11 +3218,12 @@ float4 PSDxrHdrComposite(float4 pos : SV_Position) : SV_Target0
     {
         discard;
     }
+    const float3 splitBounceRgb = min(splitDiffRgb * opaqueKeep, float3(3.0f, 3.0f, 3.0f));
     if (safeRefl.a < 0.0f)
     {
         const float bypassA = saturate(-safeRefl.a) * opaqueKeep;
         const float3 bypassRgb = max(safeRefl.rgb, float3(0.0f, 0.0f, 0.0f)) * opaqueKeep +
-            restirRgb * (restirKeep * (1.0f - bypassA));
+            (splitBounceRgb + restirRgb * restirKeep) * (1.0f - bypassA);
         if (bypassA <= 2e-4f && dot(bypassRgb, bypassRgb) <= 1e-8f)
         {
             discard;
@@ -3013,13 +3237,15 @@ float4 PSDxrHdrComposite(float4 pos : SV_Position) : SV_Target0
         if (centerRough <= 0.08f)
         {
             const float effA = saturate(safeRefl.a * opaqueKeep);
-            return float4(centerRgb * opaqueKeep + restirRgb * (restirKeep * (1.0f - effA)), effA);
+            return float4(centerRgb * opaqueKeep + (splitBounceRgb + restirRgb * restirKeep) * (1.0f - effA), effA);
         }
         const float roughAtten = (1.0f - 0.30f * smoothstep(0.10f, 0.35f, centerRough)) * opaqueKeep;
         const float effA = saturate(safeRefl.a * roughAtten);
-        return float4(centerRgb * roughAtten + restirRgb * (restirKeep * (1.0f - effA)), effA);
+        return float4(centerRgb * roughAtten + (splitBounceRgb + restirRgb * restirKeep) * (1.0f - effA), effA);
     }
-    const float3 bounceRgb = min(max(safeRefl.rgb, float3(0.0f, 0.0f, 0.0f)) * opaqueKeep, float3(3.0f, 3.0f, 3.0f));
+    const float3 bounceRgb = hasSplitDiffGi
+        ? splitBounceRgb
+        : min(max(safeRefl.rgb, float3(0.0f, 0.0f, 0.0f)) * opaqueKeep, float3(3.0f, 3.0f, 3.0f));
     const float3 outRgb = bounceRgb + restirRgb * restirKeep;
     const float outA = saturate(safeRefl.a * opaqueKeep);
     if (outA <= 1e-4f && dot(outRgb, outRgb) <= 1e-8f)
@@ -3039,6 +3265,14 @@ float4 PSDxrHdrComposite(float4 pos : SV_Position) : SV_Target0
 const char* firedodoGetDxrDenoiseHlsl() noexcept
 {
     static const std::string kDxrDenoiseHlsl = std::string(R"(
+// Wildfire Phase 2: ReBLUR / RR-Class Vendor-Agnostic Split Demodulated D3D12 Denoiser
+// Supports independent Specular Reflection and Diffuse GI channels with:
+//   - Albedo/Specular demodulation before filtering & crisp remodulation on final pass
+//   - 3x3 bilateral firefly soft-clamp prior to temporal accumulation
+//   - 2x2 per-tap plane-distance disocclusion + virtual-hit reflection parallax
+//   - Per-pixel historyLength (1/N ramp) + Dual Fast+Main ReBLUR anti-lag history clamp
+//   - Hit-distance contact-hardening & grazing reflection-lobe anisotropy
+//   - 3-pass (step 1, 2, 4) variance-guided luminance + plane-distance À-Trous filter
 cbuffer DxrDenoiseCB : register(b0)
 {
     uint  uWidth;
@@ -3046,7 +3280,7 @@ cbuffer DxrDenoiseCB : register(b0)
     uint  uReverseZ;
     uint  uHistoryValid;
     uint  uStepSize;
-    uint  uPad0;
+    uint  uPad0; // bit0=rrBypassSpec, bit1=hasHitDist, bit2=isDiffuse, bit3=hasGuide, bit4=remodulate, bit5=hasLinearHitDistR16
     float uNearZ;
     float uFarZ;
     float uMotionScaleX;
@@ -3057,16 +3291,27 @@ cbuffer DxrDenoiseCB : register(b0)
     row_major float4x4 uPrevViewProjForCurrCamRel;
 };
 
-Texture2D<float4>   tSrc0      : register(t0);
-Texture2D<float4>   tThinGBuf  : register(t1);
-Texture2D<float>    tDepth0    : register(t2);
-Texture2D<float2>   tVelocity  : register(t3);
-Texture2D<float4>   tPrevHist  : register(t4);
-Texture2D<float>    tPrevDepth : register(t5);
-Texture2D<float4>   tHitDist   : register(t6);
-SamplerState        gLinClamp  : register(s0);
-RWTexture2D<float4> uOut0      : register(u0);
-RWTexture2D<float>  uOutDepth  : register(u1);
+Texture2D<float4>   tSrc0         : register(t0);
+Texture2D<float4>   tThinGBuf     : register(t1);
+Texture2D<float>    tDepth0       : register(t2);
+Texture2D<float2>   tVelocity     : register(t3);
+Texture2D<float4>   tPrevHist     : register(t4);
+Texture2D<float>    tPrevDepth    : register(t5);
+Texture2D<float4>   tHitDist      : register(t6);
+Texture2D<float4>   tPrevFastHist : register(t7);
+Texture2D<float2>   tPrevMoments  : register(t8);
+Texture2D<float4>   tGuide        : register(t9);
+Texture2D<float>    tRrHitDist    : register(t10);
+SamplerState        gLinClamp     : register(s0);
+RWTexture2D<float4> uOut0         : register(u0);
+RWTexture2D<float>  uOutDepth     : register(u1);
+RWTexture2D<float4> uOutFastHist  : register(u2);
+RWTexture2D<float2> uOutMoments   : register(u3);
+
+float dxrLuma(float3 c)
+{
+    return dot(max(c, 0.0f), float3(0.2126f, 0.7152f, 0.0722f));
+}
 
 float3 dxrDenoiseReconstructCamRel(float2 uv, float rawD)
 {
@@ -3074,6 +3319,18 @@ float3 dxrDenoiseReconstructCamRel(float2 uv, float rawD)
     const float4 h = mul(uInvViewProj, float4(ndc, rawD, 1.0f));
     const float invW = (abs(h.w) > 1e-7f) ? (1.0f / h.w) : 1e7f;
     return h.xyz * invW;
+}
+
+float3 dxrDenoiseCamRelFromLinZ(float2 uv, float linZ)
+{
+    const float nz = max(uNearZ, 0.01f);
+    const float fz = max(uFarZ, nz + 1.0f);
+    const float zSafe = max(linZ, nz);
+    const float invSpan = rcp(max(fz - nz, 1.0f));
+    const float rawD = (uReverseZ != 0u)
+        ? saturate(((nz * fz) / zSafe - nz) * invSpan)
+        : saturate((fz - (nz * fz) / zSafe) * invSpan);
+    return dxrDenoiseReconstructCamRel(uv, rawD);
 }
 
 bool dxrDenoiseProjectPrevUv(float3 posCamRel, out float2 outPrevUv)
@@ -3124,6 +3381,44 @@ float4 dxrSanitizeColor(float4 c)
     return (all(isfinite(c))) ? c : float4(0.0f, 0.0f, 0.0f, 0.0f);
 }
 
+float dxrLoadLinearHitDist(int2 px, out bool outValid)
+{
+    outValid = false;
+    if ((uPad0 & 32u) != 0u)
+    {
+        const float hd = tRrHitDist.Load(int3(px, 0));
+        if (isfinite(hd) && hd > 1e-4f)
+        {
+            outValid = true;
+            return hd;
+        }
+    }
+    if ((uPad0 & 2u) != 0u)
+    {
+        const float4 hdPack = tHitDist.Load(int3(px, 0));
+        if (hdPack.a > 0.5f)
+        {
+            const uint loByte = min(uint(hdPack.g * 255.0f + 0.5f), 255u);
+            const uint hiByte = min(uint(hdPack.b * 255.0f + 0.5f), 255u);
+            const float hitNorm = float(loByte | (hiByte << 8u)) * (1.0f / 65535.0f);
+            outValid = true;
+            return max(exp2(hitNorm * 8.0f) - 1.0f, 0.0f);
+        }
+    }
+    return 0.0f;
+}
+
+float3 dxrDemodSpec(float3 rgb, int2 px, bool hasGuide)
+{
+    const float3 clean = max(rgb, 0.0f);
+    if (!hasGuide)
+    {
+        return min(clean, float3(40.0f, 40.0f, 40.0f));
+    }
+    const float3 g = max(tGuide.Load(int3(px, 0)).rgb, float3(0.04f, 0.04f, 0.04f));
+    return min(clean / g, float3(40.0f, 40.0f, 40.0f));
+}
+)") + std::string(R"(
 [numthreads(8, 8, 1)]
 void CSDxrDenoiseTemporalMain(uint3 dtid : SV_DispatchThreadID)
 {
@@ -3134,36 +3429,76 @@ void CSDxrDenoiseTemporalMain(uint3 dtid : SV_DispatchThreadID)
 
     const int2 px = int2(dtid.xy);
     const int2 maxCoord = int2(max(int(uWidth) - 1, 0), max(int(uHeight) - 1, 0));
+    const bool rrBypassSpecular = ((uPad0 & 1u) != 0u);
+    const bool isDiffuse        = ((uPad0 & 4u) != 0u);
+    const bool hasGuide         = ((uPad0 & 8u) != 0u);
+
     const float rawD = tDepth0.Load(int3(px, 0));
     if (dxrDenoiseIsSkyDepth(rawD))
     {
-        uOutDepth[px] = 1e6f;
+        if (!isDiffuse)
+        {
+            uOutDepth[px] = 1e6f;
+        }
         uOut0[px] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        uOutFastHist[px] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        uOutMoments[px] = float2(0.0f, 0.0f);
         return;
     }
 
     const float linZ = dxrLinearizeDepth(rawD);
-    uOutDepth[px] = linZ;
+    if (!isDiffuse)
+    {
+        uOutDepth[px] = linZ;
+    }
 
     const float4 raw = dxrSanitizeColor(tSrc0.Load(int3(px, 0)));
     const float4 gbuf = tThinGBuf.Load(int3(px, 0));
     const float rough = saturate(gbuf.b);
-    // R78 + R79b: Match trace mirror roughness threshold (0.08f) in temporal denoiser bypass, and when
-    // DLSS-RR is active (uPad0 bit 0) bypass hand-denoising on glossy/mirror reflections (raw.a >= 0.05f)
-    // while keeping 1-spp checkerboard indirect diffuse bounce (0.0f <= raw.a < 0.05f) cleanly denoised.
-    const bool rrBypassSpecular = ((uPad0 & 1u) != 0u);
-    if (raw.a < 0.0f || (raw.a >= 0.05f && (rrBypassSpecular || rough <= 0.08f)))
+
+    if (isDiffuse)
     {
-        uOut0[px] = raw;
-        return;
+        if (raw.a <= 0.01f)
+        {
+            uOut0[px] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+            uOutFastHist[px] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+            uOutMoments[px] = float2(0.0f, 0.0f);
+            return;
+        }
+    }
+    else
+    {
+        // Bypass sharp mirrors and DLSS-RR specular pixels untouched.
+        if (raw.a < 0.0f || (raw.a >= 0.05f && (rrBypassSpecular || rough <= 0.08f)))
+        {
+            uOut0[px] = raw;
+            uOutFastHist[px] = float4(0.0f, 0.0f, 0.0f, 32.0f);
+            uOutMoments[px] = float2(0.0f, 0.0f);
+            return;
+        }
+        if (raw.a < 0.01f && dot(max(raw.rgb, 0.0f), float3(1.0f, 1.0f, 1.0f)) <= 1e-6f)
+        {
+            uOut0[px] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+            uOutFastHist[px] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+            uOutMoments[px] = float2(0.0f, 0.0f);
+            return;
+        }
     }
 
-    const bool isRefl = (raw.a >= 0.05f);
+    const bool isRefl = (!isDiffuse && raw.a >= 0.05f);
     const float3 worldN = dxrDenoiseDecodeNormal(gbuf.xy);
+    const float2 uv = (float2(px) + 0.5f) * float2(uInvWidth, uInvHeight);
+    const float3 surfPosCamRel = dxrDenoiseReconstructCamRel(uv, rawD);
 
-    // 3x3 normal + depth bilateral moments for variance-guided clamping (no luminance rejection!)
+    const float3 centerDemodRaw = isDiffuse
+        ? min(max(raw.rgb, 0.0f), float3(40.0f, 40.0f, 40.0f))
+        : (isRefl ? dxrDemodSpec(raw.rgb, px, hasGuide) : max(raw.rgb, 0.0f));
+
+    // 3x3 bilateral neighborhood moments in demodulated space for firefly clamping & ReBLUR anti-lag box.
     float3 m1 = float3(0.0f, 0.0f, 0.0f);
     float3 m2 = float3(0.0f, 0.0f, 0.0f);
+    float lumaM1 = 0.0f;
+    float lumaM2 = 0.0f;
     float sumW = 0.0f;
     [unroll]
     for (int dy = -1; dy <= 1; ++dy)
@@ -3178,116 +3513,197 @@ void CSDxrDenoiseTemporalMain(uint3 dtid : SV_DispatchThreadID)
                 continue;
             }
             const float4 nb = dxrSanitizeColor(tSrc0.Load(int3(nbPx, 0)));
-            if (nb.a < 0.0f)
+            if (isDiffuse)
             {
-                continue;
+                if (nb.a <= 0.01f) { continue; }
             }
-            const bool nbIsRefl = (nb.a >= 0.05f);
-            if (nbIsRefl != isRefl)
+            else
             {
-                continue;
+                if (nb.a < 0.0f) { continue; }
+                const bool nbIsRefl = (nb.a >= 0.05f);
+                if (nbIsRefl != isRefl) { continue; }
             }
             const float nbLinZ = dxrLinearizeDepth(nbRawD);
             const float4 nbGbuf = tThinGBuf.Load(int3(nbPx, 0));
             const float3 nbN = dxrDenoiseDecodeNormal(nbGbuf.xy);
             const float wDepth = exp(-abs(nbLinZ - linZ) / max(linZ * 0.05f, 0.03f));
             const float wNorm = pow(saturate(dot(nbN, worldN)), 16.0f);
+            const float wRough = isRefl ? exp(-abs(saturate(nbGbuf.b) - rough) * 8.0f) : 1.0f;
             const float wSpatial = (dx == 0 && dy == 0) ? 1.5f : 1.0f;
-            const float w = wSpatial * wDepth * max(wNorm, (dx == 0 && dy == 0) ? 1.0f : 0.0f);
+            const float w = wSpatial * wDepth * max(wNorm * wRough, (dx == 0 && dy == 0) ? 1.0f : 0.0f);
             if (w <= 1e-5f)
             {
                 continue;
             }
-            const float3 nbRgb = max(nb.rgb, 0.0f);
+            const float3 nbRgb = isDiffuse
+                ? min(max(nb.rgb, 0.0f), float3(40.0f, 40.0f, 40.0f))
+                : (isRefl ? dxrDemodSpec(nb.rgb, nbPx, hasGuide) : max(nb.rgb, 0.0f));
+            const float nbL = dxrLuma(nbRgb);
             m1 += nbRgb * w;
             m2 += (nbRgb * nbRgb) * w;
+            lumaM1 += nbL * w;
+            lumaM2 += (nbL * nbL) * w;
             sumW += w;
         }
     }
 
-    const float3 centerRgb = max(raw.rgb, 0.0f);
-    const float3 meanCol = (sumW > 1e-5f) ? (m1 / sumW) : centerRgb;
-    const float3 secondMoment = (sumW > 1e-5f) ? (m2 / sumW) : (centerRgb * centerRgb);
+    const float3 meanCol = (sumW > 1e-5f) ? (m1 / sumW) : centerDemodRaw;
+    const float3 secondMoment = (sumW > 1e-5f) ? (m2 / sumW) : (centerDemodRaw * centerDemodRaw);
     const float3 stdCol = sqrt(max(secondMoment - meanCol * meanCol, 0.0f));
+    const float meanL = (sumW > 1e-5f) ? (lumaM1 / sumW) : dxrLuma(centerDemodRaw);
+    const float varSpatialL = max((sumW > 1e-5f) ? (lumaM2 / sumW - meanL * meanL) : 0.0f, 0.0f);
+    const float stdL = sqrt(varSpatialL);
 
-    // tVelocity is already in pixel units; multiply by (motionScaleX, motionScaleY) which divides by resolution
+    // Pre-accumulation firefly clamp (ReBLUR soft luminance cap).
+    const float centerRawL = dxrLuma(centerDemodRaw);
+    const float fireflyCap = max(meanL + (isDiffuse ? 2.6f : 2.8f) * stdL, isDiffuse ? 0.25f : 0.35f);
+    const float3 centerRgb = (centerRawL > fireflyCap && centerRawL > 1e-5f)
+        ? (centerDemodRaw * (fireflyCap / centerRawL))
+        : centerDemodRaw;
+    const float centerL = min(centerRawL, fireflyCap);
+
+    // Motion vector reprojection + virtual-hit specular parallax.
     const float2 velPx = tVelocity.Load(int3(px, 0));
-    const float2 uv = (float2(px) + 0.5f) * float2(uInvWidth, uInvHeight);
     const float2 surfPrevUv = uv + velPx * float2(uMotionScaleX, uMotionScaleY);
-
-    // R82 (DXR 6.4): Virtual-hit specular reprojection using hit distance unpacked from tHitDist (.g/.b/.a)
-    // so glossy reflections follow reflection parallax rather than smearing across floors during camera pan.
     float2 chosenPrevUv = surfPrevUv;
     bool usingVirtualParallax = false;
-    if (uHistoryValid != 0u && isRefl && ((uPad0 & 2u) != 0u))
+    if (uHistoryValid != 0u && isRefl)
     {
-        const float4 hdPack = tHitDist.Load(int3(px, 0));
-        if (hdPack.a > 0.5f)
+        bool hitValid = false;
+        const float hitDist = dxrLoadLinearHitDist(px, hitValid);
+        const float surfDistSq = dot(surfPosCamRel, surfPosCamRel);
+        if (hitValid && isfinite(surfDistSq) && surfDistSq > 1e-6f && hitDist > 0.02f)
         {
-            const uint loByte = min(uint(hdPack.g * 255.0f + 0.5f), 255u);
-            const uint hiByte = min(uint(hdPack.b * 255.0f + 0.5f), 255u);
-            const float hitNorm = float(loByte | (hiByte << 8u)) * (1.0f / 65535.0f);
-            const float hitDist = max(exp2(hitNorm * 8.0f) - 1.0f, 0.0f);
-            const float3 surfPosCamRel = dxrDenoiseReconstructCamRel(uv, rawD);
-            const float surfDistSq = dot(surfPosCamRel, surfPosCamRel);
-            if (isfinite(surfDistSq) && surfDistSq > 1e-6f && hitDist > 0.02f)
+            const float3 virtPosCamRel = surfPosCamRel + (surfPosCamRel * rsqrt(surfDistSq)) * hitDist;
+            float2 virtPrevUv = surfPrevUv;
+            if (dxrDenoiseProjectPrevUv(virtPosCamRel, virtPrevUv))
             {
-                const float3 virtPosCamRel = surfPosCamRel + (surfPosCamRel * rsqrt(surfDistSq)) * hitDist;
-                float2 virtPrevUv = surfPrevUv;
-                if (dxrDenoiseProjectPrevUv(virtPosCamRel, virtPrevUv))
+                const float parallaxWeight = 1.0f - smoothstep(0.10f, 0.48f, rough);
+                const float2 blendedPrevUv = lerp(surfPrevUv, virtPrevUv, parallaxWeight);
+                const float virtPrevLinZ = tPrevDepth.SampleLevel(gLinClamp, blendedPrevUv, 0.0f);
+                if (isfinite(virtPrevLinZ) && virtPrevLinZ < 1e5f &&
+                    abs(virtPrevLinZ - linZ) <= max(linZ * 0.14f, 0.14f))
                 {
-                    const float parallaxWeight = 1.0f - smoothstep(0.12f, 0.45f, rough);
-                    const float2 blendedPrevUv = lerp(surfPrevUv, virtPrevUv, parallaxWeight);
-                    const float virtPrevLinZ = tPrevDepth.SampleLevel(gLinClamp, blendedPrevUv, 0.0f);
-                    if (isfinite(virtPrevLinZ) && virtPrevLinZ < 1e5f &&
-                        abs(virtPrevLinZ - linZ) <= max(linZ * 0.14f, 0.14f))
-                    {
-                        chosenPrevUv = blendedPrevUv;
-                        usingVirtualParallax = (parallaxWeight > 0.05f);
-                    }
+                    chosenPrevUv = blendedPrevUv;
+                    usingVirtualParallax = (parallaxWeight > 0.05f);
                 }
             }
         }
     }
 
-    float4 outCol = float4(meanCol, saturate(raw.a));
+    float4 outMain = float4(centerRgb, isDiffuse ? 1.0f : saturate(raw.a));
+    float4 outFast = float4(centerRgb, 1.0f);
+    float2 outMom  = float2(centerL, centerL * centerL + varSpatialL);
+
+    // 2x2 bilinear footprint sampling with per-tap depth & class disocclusion rejection.
     if (uHistoryValid != 0u &&
         !any(isnan(chosenPrevUv)) && !any(isinf(chosenPrevUv)) &&
         chosenPrevUv.x >= 0.0005f && chosenPrevUv.x <= 0.9995f &&
         chosenPrevUv.y >= 0.0005f && chosenPrevUv.y <= 0.9995f)
     {
-        const float prevLinZ = tPrevDepth.SampleLevel(gLinClamp, chosenPrevUv, 0.0f);
-        const float depthTol = usingVirtualParallax ? max(linZ * 0.14f, 0.14f) : max(linZ * 0.08f, 0.08f);
-        if (isfinite(prevLinZ) && prevLinZ < 1e5f &&
-            abs(prevLinZ - linZ) <= depthTol)
+        const float2 prevPosF = chosenPrevUv * float2(float(uWidth), float(uHeight)) - 0.5f;
+        const int2 p00 = int2(floor(prevPosF));
+        const float2 fracP = saturate(prevPosF - float2(p00));
+        const float tapBilin[4] = {
+            (1.0f - fracP.x) * (1.0f - fracP.y),
+            fracP.x * (1.0f - fracP.y),
+            (1.0f - fracP.x) * fracP.y,
+            fracP.x * fracP.y
+        };
+        const int2 tapOff[4] = { int2(0, 0), int2(1, 0), int2(0, 1), int2(1, 1) };
+        const float depthTol = usingVirtualParallax ? max(linZ * 0.14f, 0.14f) : max(linZ * 0.07f, 0.06f);
+
+        float4 accMain = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 accFast = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float2 accMom  = float2(0.0f, 0.0f);
+        float  accW    = 0.0f;
+
+        [unroll]
+        for (int ti = 0; ti < 4; ++ti)
         {
-            const float4 prevSample = tPrevHist.SampleLevel(gLinClamp, chosenPrevUv, 0.0f);
-            const bool histClassOk = isRefl
-                ? (prevSample.a >= 0.03f)
-                : (prevSample.a >= 0.0f && prevSample.a < 0.05f);
-            if (all(isfinite(prevSample)) && histClassOk)
+            const int2 tp = clamp(p00 + tapOff[ti], int2(0, 0), maxCoord);
+            const float prevZ = tPrevDepth.Load(int3(tp, 0));
+            if (!isfinite(prevZ) || prevZ > 1e5f || abs(prevZ - linZ) > depthTol)
             {
-                const float reflMotionPx = length((chosenPrevUv - uv) * float2(float(uWidth), float(uHeight)));
-                const float effMotionPx = max(length(velPx), reflMotionPx);
-                const float kSig = isRefl
-                    ? lerp(1.30f, 1.65f, saturate(rough * 2.5f))
-                    : 1.85f;
-                const float3 clipMin = max(float3(0.0f, 0.0f, 0.0f), meanCol - kSig * stdCol);
-                const float3 clipMax = meanCol + kSig * stdCol;
-                const float3 clampedPrev = clamp(max(prevSample.rgb, 0.0f), clipMin, clipMax);
-                const float baseAlpha = isRefl ? lerp(0.18f, 0.11f, saturate(rough * 2.5f)) : 0.09f;
-                const float alpha = lerp(baseAlpha, 0.38f, saturate(effMotionPx * (1.0f / 14.0f)));
-                outCol = float4(
-                    lerp(clampedPrev, centerRgb, alpha),
-                    saturate(lerp(prevSample.a, raw.a, alpha)));
+                continue;
             }
+            const float4 pm = tPrevHist.Load(int3(tp, 0));
+            const float4 pf = tPrevFastHist.Load(int3(tp, 0));
+            const float2 mo = tPrevMoments.Load(int3(tp, 0));
+            if (!all(isfinite(pm)) || !all(isfinite(pf)) || !all(isfinite(mo)))
+            {
+                continue;
+            }
+            const bool tapClassOk = isDiffuse
+                ? (pm.a > 0.01f && pf.a > 0.5f)
+                : (isRefl ? (pm.a >= 0.03f && pf.a > 0.5f) : (pm.a >= 0.0f && pm.a < 0.05f && pf.a > 0.5f));
+            if (!tapClassOk)
+            {
+                continue;
+            }
+            const float w = tapBilin[ti];
+            accMain += pm * w;
+            accFast += pf * w;
+            accMom  += mo * w;
+            accW    += w;
+        }
+
+        if (accW > 0.10f)
+        {
+            const float invW = 1.0f / accW;
+            const float4 prevMain = accMain * invW;
+            const float4 prevFast = accFast * invW;
+            const float2 prevMom  = accMom  * invW;
+
+            const float reflMotionPx = length((chosenPrevUv - uv) * float2(float(uWidth), float(uHeight)));
+            const float effMotionPx = max(length(velPx), reflMotionPx);
+
+            // Per-pixel historyLength (1/N ramp) with motion-responsive cap on low-roughness specular.
+            const float maxMainLen = isDiffuse
+                ? 28.0f
+                : lerp(12.0f, 28.0f, saturate(rough * 2.2f));
+            const float motionDecay = lerp(1.0f, isDiffuse ? 0.80f : 0.55f, saturate(effMotionPx * (1.0f / 14.0f)));
+            const float prevLen = clamp(prevFast.a, 0.0f, maxMainLen) * motionDecay;
+            const float newLen = min(prevLen + 1.0f, maxMainLen);
+            const float mainAlpha = max(1.0f / max(newLen, 1.0f), 1.0f / maxMainLen);
+
+            // ReBLUR Fast History (maxN = 5) drives responsive anti-lag clamping of Main History!
+            const float fastLen = min(prevLen + 1.0f, 5.0f);
+            const float fastAlpha = 1.0f / max(fastLen, 1.0f);
+            const float3 newFastRgb = lerp(max(prevFast.rgb, 0.0f), centerRgb, fastAlpha);
+
+            // Dynamic anti-lag variance box centered around Fast History blended with spatial mean.
+            const float3 lagAnchor = lerp(meanCol, newFastRgb, saturate((fastLen - 1.0f) * 0.30f));
+            const float kSig = isDiffuse ? 2.15f : lerp(1.35f, 1.85f, saturate(rough * 2.4f));
+            const float3 fastDelta = abs(newFastRgb - max(prevMain.rgb, 0.0f));
+            const float3 boxHalf = max(kSig * stdCol, float3(0.025f, 0.025f, 0.025f)) + fastDelta * 0.25f;
+            const float3 clampedPrevMain = clamp(max(prevMain.rgb, 0.0f), max(lagAnchor - boxHalf, 0.0f), lagAnchor + boxHalf);
+
+            // Pull main slightly faster if Fast History diverges sharply from Main History (light toggle / shadow edge).
+            const float fastMainDiff = dxrLuma(abs(newFastRgb - clampedPrevMain));
+            const float lagBoost = saturate(fastMainDiff / max(dxrLuma(lagAnchor) + 0.12f, 0.12f));
+            const float effMainAlpha = saturate(lerp(mainAlpha, max(mainAlpha, 0.35f), lagBoost * 0.75f));
+
+            const float3 newMainRgb = lerp(clampedPrevMain, centerRgb, effMainAlpha);
+            const float outA = isDiffuse ? 1.0f : saturate(lerp(prevMain.a, raw.a, effMainAlpha));
+
+            const float momAlpha = max(effMainAlpha, 0.12f);
+            const float newM1 = lerp(max(prevMom.x, 0.0f), centerL, momAlpha);
+            const float newM2 = lerp(max(prevMom.y, 0.0f), centerL * centerL, momAlpha);
+            // Boost variance during early disocclusion ramp (< 4 frames) so Atrous smooths freshly revealed pixels cleanly.
+            const float disoccVarBoost = (newLen < 4.0f) ? (varSpatialL * saturate((4.0f - newLen) * 0.35f)) : 0.0f;
+
+            outMain = float4(newMainRgb, outA);
+            outFast = float4(newFastRgb, newLen);
+            outMom  = float2(newM1, max(newM2, newM1 * newM1) + disoccVarBoost);
         }
     }
 
-    uOut0[px] = outCol;
+    uOut0[px] = outMain;
+    uOutFastHist[px] = outFast;
+    uOutMoments[px] = outMom;
 }
 )") + std::string(R"(
-
 [numthreads(8, 8, 1)]
 void CSDxrDenoiseAtrousMain(uint3 dtid : SV_DispatchThreadID)
 {
@@ -3298,32 +3714,113 @@ void CSDxrDenoiseAtrousMain(uint3 dtid : SV_DispatchThreadID)
 
     const int2 px = int2(dtid.xy);
     const int2 maxCoord = int2(max(int(uWidth) - 1, 0), max(int(uHeight) - 1, 0));
+    const bool rrBypassSpecular = ((uPad0 & 1u) != 0u);
+    const bool isDiffuse        = ((uPad0 & 4u) != 0u);
+    const bool hasGuide         = ((uPad0 & 8u) != 0u);
+    const bool remodulateOut    = ((uPad0 & 16u) != 0u);
+
     const float linZ = tDepth0.Load(int3(px, 0));
     const float4 center = dxrSanitizeColor(tSrc0.Load(int3(px, 0)));
     const float4 gbuf = tThinGBuf.Load(int3(px, 0));
     const float rough = saturate(gbuf.b);
 
-    // R78 + R79b: Match trace mirror roughness threshold (0.08f) in atrous bypass, and under DLSS-RR
-    // (uPad0 bit 0) bypass spatial atrous on glossy/mirror reflections while smoothing 1-spp diffuse bounce.
-    const bool rrBypassSpecular = ((uPad0 & 1u) != 0u);
-    if (linZ > 5e5f || center.a < 0.0f || (center.a >= 0.05f && (rrBypassSpecular || rough <= 0.08f)))
+    if (linZ > 5e5f)
     {
-        uOut0[px] = center;
+        uOut0[px] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (!remodulateOut) { uOutMoments[px] = float2(0.0f, 0.0f); }
         return;
     }
 
-    const bool isRefl = (center.a >= 0.05f);
+    if (isDiffuse)
+    {
+        if (center.a <= 0.01f)
+        {
+            uOut0[px] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (!remodulateOut) { uOutMoments[px] = float2(0.0f, 0.0f); }
+            return;
+        }
+    }
+    else
+    {
+        if (center.a < 0.0f || (center.a >= 0.05f && (rrBypassSpecular || rough <= 0.08f)))
+        {
+            uOut0[px] = center;
+            if (!remodulateOut) { uOutMoments[px] = float2(0.0f, 0.0f); }
+            return;
+        }
+        if (center.a < 0.01f && dot(max(center.rgb, 0.0f), float3(1.0f, 1.0f, 1.0f)) <= 1e-6f)
+        {
+            uOut0[px] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (!remodulateOut) { uOutMoments[px] = float2(0.0f, 0.0f); }
+            return;
+        }
+    }
+
+    const bool isRefl = (!isDiffuse && center.a >= 0.05f);
     const float3 worldN = dxrDenoiseDecodeNormal(gbuf.xy);
+    const float2 uv = (float2(px) + 0.5f) * float2(uInvWidth, uInvHeight);
+    const float3 centerPos = dxrDenoiseCamRelFromLinZ(uv, linZ);
+    const float3 viewDir = normalize(-centerPos + float3(0.0f, 0.0f, 1e-6f));
+    const float ndotv = saturate(abs(dot(worldN, viewDir)));
+
+    // 3x3 Gaussian variance pre-filter (SVGF / ReBLUR standard to stabilize variance edge-stopping).
+    const bool fromMoments = (uStepSize <= 1u);
+    float gaussVar = 0.0f;
+    float gaussVarW = 0.0f;
+    const float gk[3] = { 0.25f, 0.5f, 0.25f };
+    [unroll]
+    for (int vy = -1; vy <= 1; ++vy)
+    {
+        [unroll]
+        for (int vx = -1; vx <= 1; ++vx)
+        {
+            const int2 vp = clamp(px + int2(vx, vy), int2(0, 0), maxCoord);
+            const float2 vm = tPrevMoments.Load(int3(vp, 0));
+            const float v = fromMoments ? max(vm.y - vm.x * vm.x, 0.0f) : max(vm.x, 0.0f);
+            const float gw = gk[vx + 1] * gk[vy + 1];
+            gaussVar += (isfinite(v) ? v : 0.0f) * gw;
+            gaussVarW += gw;
+        }
+    }
+    gaussVar = (gaussVarW > 1e-5f) ? (gaussVar / gaussVarW) : 0.0f;
+
+    const float histLen = clamp(tPrevFastHist.Load(int3(px, 0)).a, 1.0f, 32.0f);
+    const float varBoost = lerp(2.4f, 1.0f, saturate((histLen - 1.0f) * 0.25f));
+    const float centerLuma = dxrLuma(center.rgb);
+    const float phiLuma = isDiffuse ? 2.8f : lerp(1.6f, 2.5f, saturate(rough * 2.2f));
+    const float sigmaLuma = phiLuma * sqrt(max(gaussVar * varBoost, 0.0f)) + (isDiffuse ? 0.03f : 0.025f);
+
+    // ReBLUR contact-hardening & lobe-anisotropic footprint for specular reflections.
+    float specKernelAtten = 1.0f;
+    float2 anisoAxis = float2(1.0f, 0.0f);
+    float anisoStrength = 0.0f;
+    if (isRefl)
+    {
+        bool hdOk = false;
+        const float hitDist = dxrLoadLinearHitDist(px, hdOk);
+        const float hitFactor = hdOk ? saturate(hitDist / max(linZ + hitDist, 0.15f)) : 0.55f;
+        // Contact reflections (hitDist -> 0) stay sharp; far rough reflections smooth generously.
+        specKernelAtten = lerp(0.18f, 1.0f, saturate(rough * (0.30f + 1.45f * hitFactor)));
+        // Grazing view-normal anisotropy: compress filter perpendicular to projected surface normal.
+        const float2 nProj = worldN.xy;
+        const float nProjLenSq = dot(nProj, nProj);
+        if (nProjLenSq > 1e-4f)
+        {
+            anisoAxis = nProj * rsqrt(nProjLenSq);
+            anisoStrength = (1.0f - ndotv) * (1.0f - smoothstep(0.15f, 0.60f, rough)) * 0.70f;
+        }
+    }
+
     const int stepPx = int(max(uStepSize, 1u));
-    // R108: Tighter depth edge-stopping + hard silhouette jump rejection prevents 1-bounce GI from
-    // bleeding an aura around foreground avatars at ~2m while softening curved diffuse GI blotches.
-    const float depthDenom = max(linZ * 0.020f * float(stepPx), 0.015f);
-    const float maxDepthJump = max(linZ * 0.08f, 0.12f);
+    const float planeDenom = max(linZ * (isDiffuse ? 0.018f : 0.014f) * float(stepPx), 0.015f);
+    const float maxDepthJump = max(linZ * 0.12f, 0.16f);
     const float k[5] = { 0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f };
 
     float3 sumRgb = float3(0.0f, 0.0f, 0.0f);
-    float sumA = 0.0f;
-    float sumW = 0.0f;
+    float  sumA   = 0.0f;
+    float  sumW   = 0.0f;
+    float  sumVarW2 = 0.0f;
+
     [unroll]
     for (int dy = -2; dy <= 2; ++dy)
     {
@@ -3331,6 +3828,7 @@ void CSDxrDenoiseAtrousMain(uint3 dtid : SV_DispatchThreadID)
         [unroll]
         for (int dx = -2; dx <= 2; ++dx)
         {
+            const bool isCenterTap = (dx == 0 && dy == 0);
             const int2 nbPx = clamp(px + int2(dx, dy) * stepPx, int2(0, 0), maxCoord);
             const float nbLinZ = tDepth0.Load(int3(nbPx, 0));
             if (nbLinZ > 5e5f || abs(nbLinZ - linZ) > maxDepthJump)
@@ -3338,41 +3836,83 @@ void CSDxrDenoiseAtrousMain(uint3 dtid : SV_DispatchThreadID)
                 continue;
             }
             const float4 nb = dxrSanitizeColor(tSrc0.Load(int3(nbPx, 0)));
-            if (nb.a < 0.0f)
+            if (isDiffuse)
             {
-                continue;
+                if (nb.a <= 0.01f) { continue; }
             }
-            const bool nbMatch = isRefl ? (nb.a >= 0.04f) : (nb.a >= 0.0f && nb.a < 0.05f);
-            if (!nbMatch)
+            else
             {
-                continue;
+                if (nb.a < 0.0f) { continue; }
+                const bool nbMatch = isRefl ? (nb.a >= 0.04f) : (nb.a >= 0.0f && nb.a < 0.05f);
+                if (!nbMatch) { continue; }
             }
-            const float4 nbGbuf = tThinGBuf.Load(int3(nbPx, 0));
-            const float3 nbN = dxrDenoiseDecodeNormal(nbGbuf.xy);
-            const float nbRough = saturate(nbGbuf.b);
-            const float wKernel = k[dx + 2] * ky *
-                ((isRefl && (dx != 0 || dy != 0)) ? lerp(0.55f, 1.0f, smoothstep(0.08f, 0.24f, rough)) : 1.0f);
-            const float wDepth = exp(-abs(nbLinZ - linZ) / depthDenom);
-            const float wNorm = pow(saturate(dot(nbN, worldN)), isRefl ? 32.0f : 12.0f);
-            const float roughSigma = lerp(0.06f, 0.16f, saturate(rough * 2.5f));
-            const float wRough = isRefl ? exp(-abs(nbRough - rough) / roughSigma) : 1.0f;
-            const float w = wKernel * wDepth * wNorm * wRough;
+
+            float w = k[dx + 2] * ky;
+            if (!isCenterTap)
+            {
+                const float4 nbGbuf = tThinGBuf.Load(int3(nbPx, 0));
+                const float3 nbN = dxrDenoiseDecodeNormal(nbGbuf.xy);
+                const float nbRough = saturate(nbGbuf.b);
+                const float2 nbUv = (float2(nbPx) + 0.5f) * float2(uInvWidth, uInvHeight);
+                const float3 nbPos = dxrDenoiseCamRelFromLinZ(nbUv, nbLinZ);
+                const float planeDist = abs(dot(nbPos - centerPos, worldN));
+
+                const float wDepth = exp(-planeDist / planeDenom);
+                const float wNorm = pow(saturate(dot(nbN, worldN)), isRefl ? 42.0f : 16.0f);
+                const float roughSigma = lerp(0.05f, 0.14f, saturate(rough * 2.5f));
+                const float wRough = isRefl ? exp(-abs(nbRough - rough) / roughSigma) : 1.0f;
+                const float nbLuma = dxrLuma(nb.rgb);
+                const float wLuma = exp(-abs(nbLuma - centerLuma) / sigmaLuma);
+
+                float wAniso = 1.0f;
+                if (isRefl && anisoStrength > 0.01f)
+                {
+                    const float2 dir2 = normalize(float2(float(dx), float(dy)));
+                    const float alignN = abs(dot(dir2, anisoAxis));
+                    wAniso = lerp(1.0f, 1.0f - anisoStrength, alignN * alignN);
+                }
+
+                w *= (isRefl ? specKernelAtten : 1.0f) * wAniso * wDepth * wNorm * wRough * wLuma;
+            }
+
             if (w > 1e-6f)
             {
                 sumRgb += max(nb.rgb, 0.0f) * w;
                 sumA += saturate(nb.a) * w;
                 sumW += w;
+                if (!remodulateOut)
+                {
+                    const float2 nbM = tPrevMoments.Load(int3(nbPx, 0));
+                    const float nbV = fromMoments ? max(nbM.y - nbM.x * nbM.x, 0.0f) : max(nbM.x, 0.0f);
+                    sumVarW2 += (isfinite(nbV) ? nbV : 0.0f) * (w * w);
+                }
             }
         }
     }
 
-    if (sumW > 1e-5f)
+    float3 outRgb = (sumW > 1e-5f) ? (sumRgb / sumW) : max(center.rgb, 0.0f);
+    const float outA = isDiffuse
+        ? 1.0f
+        : (isRefl ? ((sumW > 1e-5f) ? saturate(sumA / sumW) : saturate(center.a)) : saturate(center.a));
+
+    if (remodulateOut && hasGuide)
     {
-        uOut0[px] = float4(sumRgb / sumW, isRefl ? saturate(sumA / sumW) : saturate(center.a));
+        const float3 guideRgb = max(tGuide.Load(int3(px, 0)).rgb, float3(0.0f, 0.0f, 0.0f));
+        if (isDiffuse)
+        {
+            outRgb *= guideRgb;
+        }
+        else if (isRefl)
+        {
+            outRgb *= max(guideRgb, float3(0.04f, 0.04f, 0.04f));
+        }
     }
-    else
+
+    uOut0[px] = float4(outRgb, outA);
+    if (!remodulateOut)
     {
-        uOut0[px] = center;
+        const float outVar = (sumW > 1e-5f) ? (sumVarW2 / (sumW * sumW)) : gaussVar;
+        uOutMoments[px] = float2(outVar, 0.0f);
     }
 }
 )");
@@ -4935,121 +5475,129 @@ void CSDxrOmmBakeMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const float a1 = ignoreVertAlpha ? 1.0f : (float((gStaticVb.Load(idx.y * 36u + 32u) >> 24u) & 0xFFu) * (1.0f / 255.0f));
     const float a2 = ignoreVertAlpha ? 1.0f : (float((gStaticVb.Load(idx.z * 36u + 32u) >> 24u) & 0xFFu) * (1.0f / 255.0f));
 
-    // Bijection from 8x8 lane grid (0..63) to all 64 level-3 micro-triangles (36 upward + 28 downward).
-    const uint gx = lane & 7u;
-    const uint gy = lane >> 3u;
-    const bool isDown = ((gx + gy) >= 8u);
-    const uint iu = isDown ? (7u - gx) : gx;
-    const uint iv = isDown ? (7u - gy) : gy;
-    const float invN = 0.125f;
-    float2 b0;
-    float2 b1;
-    float2 b2;
-    if (!isDown)
+    // Wildfire Phase 3A: Adaptive subdivision level (level 2 = 16 micro-tris / 4B per tri for 4K..16K tri meshes;
+    // level 3 = 64 micro-tris / 16B per tri for <= 4K tri meshes).
+    const uint subdivLevel = clamp((uSamplerAndFlags >> 4u) & 0xFu, 2u, 3u);
+    const bool isLevel2 = (subdivLevel == 2u);
+    const uint activeLanes = isLevel2 ? 16u : 64u;
+    const uint wordsPerTri = isLevel2 ? 1u : 4u;
+    const uint bytesPerTri = wordsPerTri * 4u;
+
+    if (lane < activeLanes)
     {
-        b0 = float2(float(iu) * invN,      float(iv) * invN);
-        b1 = float2(float(iu + 1u) * invN, float(iv) * invN);
-        b2 = float2(float(iu) * invN,      float(iv + 1u) * invN);
-    }
-    else
-    {
-        b0 = float2(float(iu + 1u) * invN, float(iv) * invN);
-        b1 = float2(float(iu + 1u) * invN, float(iv + 1u) * invN);
-        b2 = float2(float(iu) * invN,      float(iv + 1u) * invN);
-    }
-    const float2 bC = (b0 + b1 + b2) * (1.0f / 3.0f);
-
-    const uint dxrSamplerBankBase = min(uSrvHeapFrameBase >> 15u, 2u) * 16u;
-    Texture2D<float4> albedoTex = ResourceDescriptorHeap[NonUniformResourceIndex(uSrvHeapFrameBase + min(uTexSlot, 32767u))];
-    SamplerState samp = SamplerDescriptorHeap[NonUniformResourceIndex(dxrSamplerBankBase + (uSamplerAndFlags & 7u))];
-
-    uint texW = 1u;
-    uint texH = 1u;
-    uint texLevels = 1u;
-    albedoTex.GetDimensions(0u, texW, texH, texLevels);
-
-    const float2 pUv0 = uv0 * (1.0f - b0.x - b0.y) + uv1 * b0.x + uv2 * b0.y;
-    const float2 pUv1 = uv0 * (1.0f - b1.x - b1.y) + uv1 * b1.x + uv2 * b1.y;
-    const float2 pUv2 = uv0 * (1.0f - b2.x - b2.y) + uv1 * b2.x + uv2 * b2.y;
-    const float2 pUvC = (pUv0 + pUv1 + pUv2) * (1.0f / 3.0f);
-
-    const float2 uvSpan = max(abs(pUv1 - pUv0), max(abs(pUv2 - pUv0), abs(pUv2 - pUv1))) * float2(float(texW), float(texH));
-    const float maxSpanTexels = max(uvSpan.x, uvSpan.y);
-
-    float minA = 1e9f;
-    float maxA = -1e9f;
-    float cenA = 1.0f;
-    // 15-point uniform barycentric lattice (a/4, b/4, a+b<=4) + centroid covers every texel up to 8-texel micro-tris
-    // under bilinear filtering even on single-mip textures.
-    [unroll]
-    for (uint ka = 0u; ka <= 4u; ++ka)
-    {
-        for (uint kb = 0u; kb <= (4u - ka); ++kb)
+        const uint gridN = isLevel2 ? 4u : 8u;
+        const uint gx = isLevel2 ? (lane & 3u) : (lane & 7u);
+        const uint gy = isLevel2 ? (lane >> 2u) : (lane >> 3u);
+        const bool isDown = ((gx + gy) >= gridN);
+        const uint iu = isDown ? (gridN - 1u - gx) : gx;
+        const uint iv = isDown ? (gridN - 1u - gy) : gy;
+        const float invN = isLevel2 ? 0.25f : 0.125f;
+        float2 b0;
+        float2 b1;
+        float2 b2;
+        if (!isDown)
         {
-            const float f1 = float(ka) * 0.25f;
-            const float f2 = float(kb) * 0.25f;
-            const float f0 = 1.0f - f1 - f2;
-            const float2 bP = b0 * f0 + b1 * f1 + b2 * f2;
-            const float w1 = bP.x;
-            const float w2 = bP.y;
-            const float w0 = 1.0f - w1 - w2;
-            const float2 sUv = uv0 * w0 + uv1 * w1 + uv2 * w2;
-            const float vA = a0 * w0 + a1 * w1 + a2 * w2;
-            const float effA = albedoTex.SampleLevel(samp, sUv, 0.0f).a * uBaseAlpha * vA;
-            minA = min(minA, effA);
-            maxA = max(maxA, effA);
+            b0 = float2(float(iu) * invN,      float(iv) * invN);
+            b1 = float2(float(iu + 1u) * invN, float(iv) * invN);
+            b2 = float2(float(iu) * invN,      float(iv + 1u) * invN);
         }
-    }
-    {
-        const float w1 = bC.x;
-        const float w2 = bC.y;
-        const float w0 = 1.0f - w1 - w2;
-        const float vA = a0 * w0 + a1 * w1 + a2 * w2;
-        cenA = albedoTex.SampleLevel(samp, pUvC, 0.0f).a * uBaseAlpha * vA;
-        minA = min(minA, cenA);
-        maxA = max(maxA, cenA);
-    }
+        else
+        {
+            b0 = float2(float(iu + 1u) * invN, float(iv) * invN);
+            b1 = float2(float(iu + 1u) * invN, float(iv + 1u) * invN);
+            b2 = float2(float(iu) * invN,      float(iv + 1u) * invN);
+        }
+        const float2 bC = (b0 + b1 + b2) * (1.0f / 3.0f);
 
-    // Coarse-mip safety guard: prevents large/tiled prims (> 8 texels/micro-tri) from missing thin leaves or holes.
-    bool coarseSafeTransparent = (maxSpanTexels <= 8.5f);
-    bool coarseSafeOpaque = (maxSpanTexels <= 8.5f);
-    if (!coarseSafeTransparent && texLevels > 1u)
-    {
-        const float maxMip = float(texLevels - 1u);
-        const float coarseLod = clamp(log2(max(maxSpanTexels * 0.5f, 1.0f)), 0.0f, maxMip);
-        const float c0 = albedoTex.SampleLevel(samp, pUv0, coarseLod).a;
-        const float c1 = albedoTex.SampleLevel(samp, pUv1, coarseLod).a;
-        const float c2 = albedoTex.SampleLevel(samp, pUv2, coarseLod).a;
-        const float cC = albedoTex.SampleLevel(samp, pUvC, coarseLod).a;
-        const float maxCoarseTexA = max(max(c0, c1), max(c2, cC));
-        const float minCoarseTexA = min(min(c0, c1), min(c2, cC));
-        coarseSafeTransparent = (maxCoarseTexA <= 0.02f);
-        coarseSafeOpaque = (minCoarseTexA >= 0.98f);
-    }
+        const uint dxrSamplerBankBase = min(uSrvHeapFrameBase >> 15u, 2u) * 16u;
+        Texture2D<float4> albedoTex = ResourceDescriptorHeap[NonUniformResourceIndex(uSrvHeapFrameBase + min(uTexSlot, 32767u))];
+        SamplerState samp = SamplerDescriptorHeap[NonUniformResourceIndex(dxrSamplerBankBase + (uSamplerAndFlags & 7u))];
 
-    const float deadband = 0.04f;
-    uint state = (cenA < uCutoff) ? 2u : 3u;
-    if (maxA <= (uCutoff - deadband) && coarseSafeTransparent)
-    {
-        state = 0u; // TRANSPARENT
-    }
-    else if (minA >= (uCutoff + deadband) && coarseSafeOpaque)
-    {
-        state = 1u; // OPAQUE
-    }
+        uint texW = 1u;
+        uint texH = 1u;
+        uint texLevels = 1u;
+        albedoTex.GetDimensions(0u, texW, texH, texLevels);
 
-    const uint curveIdx = ommBaryToCurveIdx(bC.x, bC.y, 3u);
-    InterlockedOr(gsOmmWords[curveIdx >> 4u], state << ((curveIdx & 15u) * 2u));
+        const float2 pUv0 = uv0 * (1.0f - b0.x - b0.y) + uv1 * b0.x + uv2 * b0.y;
+        const float2 pUv1 = uv0 * (1.0f - b1.x - b1.y) + uv1 * b1.x + uv2 * b1.y;
+        const float2 pUv2 = uv0 * (1.0f - b2.x - b2.y) + uv1 * b2.x + uv2 * b2.y;
+        const float2 pUvC = (pUv0 + pUv1 + pUv2) * (1.0f / 3.0f);
+
+        const float2 uvSpan = max(abs(pUv1 - pUv0), max(abs(pUv2 - pUv0), abs(pUv2 - pUv1))) * float2(float(texW), float(texH));
+        const float maxSpanTexels = max(uvSpan.x, uvSpan.y);
+
+        float minA = 1e9f;
+        float maxA = -1e9f;
+        float cenA = 1.0f;
+        [unroll]
+        for (uint ka = 0u; ka <= 4u; ++ka)
+        {
+            for (uint kb = 0u; kb <= (4u - ka); ++kb)
+            {
+                const float f1 = float(ka) * 0.25f;
+                const float f2 = float(kb) * 0.25f;
+                const float f0 = 1.0f - f1 - f2;
+                const float2 bP = b0 * f0 + b1 * f1 + b2 * f2;
+                const float w1 = bP.x;
+                const float w2 = bP.y;
+                const float w0 = 1.0f - w1 - w2;
+                const float2 sUv = uv0 * w0 + uv1 * w1 + uv2 * w2;
+                const float vA = a0 * w0 + a1 * w1 + a2 * w2;
+                const float effA = albedoTex.SampleLevel(samp, sUv, 0.0f).a * uBaseAlpha * vA;
+                minA = min(minA, effA);
+                maxA = max(maxA, effA);
+            }
+        }
+        {
+            const float w1 = bC.x;
+            const float w2 = bC.y;
+            const float w0 = 1.0f - w1 - w2;
+            const float vA = a0 * w0 + a1 * w1 + a2 * w2;
+            cenA = albedoTex.SampleLevel(samp, pUvC, 0.0f).a * uBaseAlpha * vA;
+            minA = min(minA, cenA);
+            maxA = max(maxA, cenA);
+        }
+
+        bool coarseSafeTransparent = (maxSpanTexels <= 8.5f);
+        bool coarseSafeOpaque = (maxSpanTexels <= 8.5f);
+        if (!coarseSafeTransparent && texLevels > 1u)
+        {
+            const float maxMip = float(texLevels - 1u);
+            const float coarseLod = clamp(log2(max(maxSpanTexels * 0.5f, 1.0f)), 0.0f, maxMip);
+            const float c0 = albedoTex.SampleLevel(samp, pUv0, coarseLod).a;
+            const float c1 = albedoTex.SampleLevel(samp, pUv1, coarseLod).a;
+            const float c2 = albedoTex.SampleLevel(samp, pUv2, coarseLod).a;
+            const float cC = albedoTex.SampleLevel(samp, pUvC, coarseLod).a;
+            const float maxCoarseTexA = max(max(c0, c1), max(c2, cC));
+            const float minCoarseTexA = min(min(c0, c1), min(c2, cC));
+            coarseSafeTransparent = (maxCoarseTexA <= 0.02f);
+            coarseSafeOpaque = (minCoarseTexA >= 0.98f);
+        }
+
+        const float deadband = 0.04f;
+        uint state = (cenA < uCutoff) ? 2u : 3u;
+        if (maxA <= (uCutoff - deadband) && coarseSafeTransparent)
+        {
+            state = 0u; // TRANSPARENT
+        }
+        else if (minA >= (uCutoff + deadband) && coarseSafeOpaque)
+        {
+            state = 1u; // OPAQUE
+        }
+
+        const uint curveIdx = ommBaryToCurveIdx(bC.x, bC.y, subdivLevel);
+        InterlockedOr(gsOmmWords[curveIdx >> 4u], state << ((curveIdx & 15u) * 2u));
+    }
     GroupMemoryBarrierWithGroupSync();
 
-    if (lane < 4u)
+    if (lane < wordsPerTri)
     {
-        gOmmRawOut.Store(uRawOutByteOffset + triIdx * 16u + lane * 4u, gsOmmWords[lane]);
+        gOmmRawOut.Store(uRawOutByteOffset + triIdx * bytesPerTri + lane * 4u, gsOmmWords[lane]);
     }
     if (lane == 0u)
     {
-        // D3D12_RAYTRACING_OPACITY_MICROMAP_DESC: { UINT ByteOffset; UINT16 SubdivisionLevel(3); UINT16 Format(OC1_4_STATE=2); }
-        gOmmDescOut.Store2((uDescOutItemOffset + triIdx) * 8u, uint2(triIdx * 16u, 3u | (2u << 16u)));
+        // D3D12_RAYTRACING_OPACITY_MICROMAP_DESC: { UINT ByteOffset; UINT16 SubdivisionLevel; UINT16 Format(OC1_4_STATE=2); }
+        gOmmDescOut.Store2((uDescOutItemOffset + triIdx) * 8u, uint2(triIdx * bytesPerTri, subdivLevel | (2u << 16u)));
     }
 }
 )";

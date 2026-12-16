@@ -1149,6 +1149,9 @@ namespace firedodo_d3d12_scene
     struct RetainedSpatialGroupCacheEntry
     {
         std::uint64_t arenaGeneration = 0u;
+        std::uint64_t validatedGlobalVboEpoch = 0u;
+        std::uint64_t validatedStaticArenaRetireSerial = 0u;
+        std::uint64_t validatedStaticArenaRetiredSig = 0u;
         U64 cachedTexCommitEpoch = 0u;
         U32 lastUsedFrame = 0u;
         const LLViewerRegion* regionPtr = nullptr;
@@ -1357,6 +1360,7 @@ namespace firedodo_d3d12_scene
         std::vector<RetiredRiggedArenaSpan> sStaticArenaRetiredIdxSpans;
         U32 sStaticArenaDeadVerts = 0u;
         U32 sStaticArenaDeadIndices = 0u;
+        std::uint64_t sStaticArenaRetireSerial = 1u;
         std::vector<GpuRiggedBindVertex64> sRiggedBindArenaDeltaVerts;
         std::vector<U32> sRiggedBindArenaDeltaIndices;
         std::vector<GpuRiggedBindVertex64> sBuildSliceBindVertsScratch;
@@ -1585,6 +1589,7 @@ namespace firedodo_d3d12_scene
         std::vector<RetiredRiggedArenaSpan>& sStaticArenaRetiredIdxSpans = tls.sStaticArenaRetiredIdxSpans;
         U32& sStaticArenaDeadVerts = tls.sStaticArenaDeadVerts;
         U32& sStaticArenaDeadIndices = tls.sStaticArenaDeadIndices;
+        std::uint64_t& sStaticArenaRetireSerial = tls.sStaticArenaRetireSerial;
         std::vector<GpuRiggedBindVertex64>& sRiggedBindArenaDeltaVerts = tls.sRiggedBindArenaDeltaVerts;
         std::vector<U32>& sRiggedBindArenaDeltaIndices = tls.sRiggedBindArenaDeltaIndices;
         std::vector<GpuRiggedBindVertex64>& sBuildSliceBindVertsScratch = tls.sBuildSliceBindVertsScratch;

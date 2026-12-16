@@ -7,6 +7,7 @@
 #include "firedodo_d3d12_dxr_support_internal.h"
 #include "firedodo_d3d12_caps_internal.h"
 #include "firedodo_streamline_runtime.h"
+#include "firedodo_fsr3_runtime.h"
 
 #include <atomic>
 #include <d3d12sdklayers.h>
@@ -55,6 +56,12 @@ void FiredodoRenderBridge::setDLSSMode(EFiredodoDLSSMode mode)
     {
         gSavedSettings.setU32("RenderDLSSMode", static_cast<U32>(sanitizedMode));
     }
+
+    if (mDLSSMode == sanitizedMode)
+    {
+        return;
+    }
+
     if (gSavedSettings.controlExists("RenderFSAAType"))
     {
         const U32 curFsaa = gSavedSettings.getU32("RenderFSAAType");
@@ -66,11 +73,6 @@ void FiredodoRenderBridge::setDLSSMode(EFiredodoDLSSMode mode)
         {
             gSavedSettings.setU32("RenderFSAAType", 0u);
         }
-    }
-
-    if (mDLSSMode == sanitizedMode)
-    {
-        return;
     }
 
     // An explicit Off/On permits one fresh feature after a returned SDK error.
@@ -961,6 +963,7 @@ bool FiredodoRenderBridge::initD3D12Backend()
         return false;
     }
     mD3D12Device = dev;
+    (void)firedodo_fsr3::initialize(dev);
 
     // Paket A (ARCH C9): unified D3D12Caps snapshot queried once per device and logged on one line.
     firedodo_d3d12_caps::resetCachedD3D12Caps();
@@ -1211,6 +1214,7 @@ void FiredodoRenderBridge::shutdownD3D12Backend()
     unregisterGpuBudgetChangeNotification();
     shutdownNGX();
     if (mNGXCleanupFailed) return;
+    firedodo_fsr3::shutdown();
     firedodo_streamline::stop();
 
     if (mD3D12PresentFenceEvent)

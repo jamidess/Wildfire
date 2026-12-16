@@ -88,6 +88,7 @@
 #include "llslurl.h"
 #include "llstartup.h"
 #include "llperfstats.h"
+#include "firedodo_viewer_d3d12_scopes_internal.h"
 // [RLVa:KB] - Checked: 2015-12-27 (RLVa-1.5.0)
 #include "llvisualeffect.h"
 #include "rlvactions.h"
@@ -375,6 +376,17 @@ static bool handleReleaseGLBufferChanged(const LLSD& newvalue)
         }
     }
     return true;
+}
+
+static bool handleRenderFSAATypeChanged(const LLSD& newvalue)
+{
+    // In Native D3D12 Full Cutover, AA/DLSS/FSR3 render targets are managed natively by D3D12.
+    // Releasing/recreating legacy GL buffers on every AA dropdown switch causes visible window blinking.
+    if (firedodoIsNativeD3D12FullCutoverActive())
+    {
+        return true;
+    }
+    return handleReleaseGLBufferChanged(newvalue);
 }
 
 static bool handleEnableEmissiveChanged(const LLSD& newvalue)
@@ -1373,7 +1385,7 @@ void settings_setup_listeners()
     setting_setup_signal_listener(gSavedSettings, "RenderMaxTextureIndex", handleSetShaderChanged);
     setting_setup_signal_listener(gSavedSettings, "RenderUIBuffer", handleWindowResized);
     setting_setup_signal_listener(gSavedSettings, "RenderDepthOfField", handleReleaseGLBufferChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderFSAAType", handleReleaseGLBufferChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderFSAAType", handleRenderFSAATypeChanged);
     setting_setup_signal_listener(gSavedSettings, "RenderSpecularResX", handleLUTBufferChanged);
     setting_setup_signal_listener(gSavedSettings, "RenderSpecularResY", handleLUTBufferChanged);
     setting_setup_signal_listener(gSavedSettings, "RenderSpecularExponent", handleLUTBufferChanged);

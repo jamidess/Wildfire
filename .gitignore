@@ -34,6 +34,7 @@ indra/packages/*
 build-vc*/
 third_party/NVIDIA-DLSS/
 third_party/NVIDIA-Streamline/
+third_party/AMD-FidelityFX/
 third_party/DirectX-Agility-SDK/
 third_party/DirectX-Shader-Compiler/
 indra/CMakeFiles

@@ -6,6 +6,10 @@ void setD3D12PageableResidencyPriorityHigh(
     ID3D12Device* dev,
     ID3D12Pageable* pageable) noexcept;
 
+void setD3D12PageableResidencyPriorityMaximum(
+    ID3D12Device* dev,
+    ID3D12Pageable* pageable) noexcept;
+
 bool isD3D12PageablePinnedHighResidency(ID3D12Pageable* pageable) noexcept;
 
 class D3D12TextureSlabAllocator
