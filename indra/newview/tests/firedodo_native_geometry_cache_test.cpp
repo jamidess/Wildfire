@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Standalone reusable geometry cache: actual DEFAULT indexed geometry and
 // immutable logical versions. No viewer, bridge, manual launcher or profile.
 #define FIREDODO_GEOMETRY_COPY_TEST_HOOKS

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual source POST_BUMP is a forward destination-multiply pass, distinct
 // from the deferred bump material producer. No rendered viewer image is used.
 #ifndef NOMINMAX

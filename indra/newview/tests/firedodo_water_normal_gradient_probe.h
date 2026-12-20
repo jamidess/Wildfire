@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 // TEST ONLY: literal captured gradients, not an original raster/implicit-LOD replay.
 // Caller owns command submission and must retire its fence before copy/destruction.

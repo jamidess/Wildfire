@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #include "../firedodo_native_display_policy.h"
 #include <cstdlib>
 #include <initializer_list>

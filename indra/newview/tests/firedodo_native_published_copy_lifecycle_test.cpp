@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Narrow real-source lifecycle proofs. Baseline functions remain compiled but
 // its entry is renamed; only the five lifecycle families below execute.
 #define FIREDODO_PUBLISHED_COPY_ONCE_ENTRY firedodo_published_once_reference_entry

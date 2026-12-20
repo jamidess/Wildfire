@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_rtx_shared_internal.h
  * @brief Shared bridge/DXR/DLSS state, TLS packet guards, deferred release ring, allocator ring, and barrier helpers (M5).
@@ -69,7 +71,26 @@ extern void firedodoGetActiveDxrQualitySnapshot(
     std::uint32_t* outAvatars) noexcept;
 extern ID3D12Resource* firedodoGetLastDxrRestirDiResource() noexcept;
 extern ID3D12Resource* firedodoGetLastDxrDiffuseGiResource() noexcept;
+extern void firedodoSetCurrentFrameDlssRrEvalDecision(bool willEvaluate) noexcept;
+extern bool firedodoQueryCurrentFrameDlssRrEvalDecision() noexcept;
+extern void firedodoSetCurrentFrameSkipHandDenoiseForRr(bool skipHandDenoise) noexcept;
+extern bool firedodoQueryCurrentFrameSkipHandDenoiseForRr() noexcept;
+extern void firedodoSetCurrentFramePtReplaceIndirectActive(bool active) noexcept;
+extern bool firedodoQueryCurrentFramePtReplaceIndirectActive() noexcept;
+extern void firedodoSetCurrentFrameIndirectSplitValid(bool active) noexcept;
+extern bool firedodoQueryCurrentFrameIndirectSplitValid() noexcept;
+extern void firedodoSetCurrentFrameWaterRtHalfValid(bool active) noexcept;
+extern bool firedodoQueryCurrentFrameWaterRtHalfValid() noexcept;
+extern bool firedodoIsDxrRestirDiReadyForFrame(std::uint32_t renderWidth, std::uint32_t renderHeight) noexcept;
+extern void firedodoPublishDxrActivePunctualLightCount(std::uint32_t activeCount) noexcept;
+extern std::uint32_t firedodoQueryDxrActivePunctualLightCount() noexcept;
+extern void firedodoPublishDxrLightSlotSpan(std::uint32_t slotSpan) noexcept;
+extern std::uint32_t firedodoQueryDxrLightSlotSpan() noexcept;
+extern void firedodoPublishDxrOmmCoverageCounts(std::uint32_t hasOmm, std::uint32_t eligible) noexcept;
+extern void firedodoQueryDxrOmmCoverageCounts(std::uint32_t* outHasOmm, std::uint32_t* outEligible) noexcept;
+extern std::uint64_t firedodoQueryWorldTexHeapSlotOmmVersion(std::uint32_t srvSlot) noexcept;
 extern void firedodoQueryDirectNativeDxrSunRadianceRgb(float outRgb[3]) noexcept;
+extern float firedodoQueryDirectNativeDxrProbeAmbScale() noexcept;
 extern void firedodoQueryDirectNativeDxrWaterParams(float outWaterParams[4], float outWaterFogColor[4]) noexcept;
 extern U32 firedodoQueryDirectNativeDxrDrawTexMatrixCount() noexcept;
 

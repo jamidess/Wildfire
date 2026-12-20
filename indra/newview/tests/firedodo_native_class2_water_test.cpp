@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Complete original stock water main + class2 reflection provider against the
 // actual native world recorder. Only independently authored CPU assets enter
 // either renderer; no GL scene/probe/depth pixels are inputs to native code.

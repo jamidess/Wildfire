@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Idle memo ownership trim under injected policy samples; no OS exhaustion.
 // The inherited reference entry is compiled only, never called by this test.
 #define FIREDODO_PUBLISHED_COPY_ONCE_ENTRY firedodo_pressure_reference_entry

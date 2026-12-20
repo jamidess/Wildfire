@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #include "../firedodo_gl_impostor_material_capture.h"
 #include <cstdlib>
 #include <functional>

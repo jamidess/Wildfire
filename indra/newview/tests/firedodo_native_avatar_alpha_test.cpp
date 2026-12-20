@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Complete stock alphaV/avatarSkinV/alphaF terminal, including the real
 // chronological transparent system-avatar passes. No opaque/material routing.
 #ifndef FIREDODO_AVATAR_ALPHA_TEST_REUSE_OPAQUE

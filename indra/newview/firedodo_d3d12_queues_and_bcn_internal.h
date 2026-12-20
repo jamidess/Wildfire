@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_queues_and_bcn_internal.h
  * @brief Command queue sync, async copy/scene compute, GPU-BCn pipeline, and login warmup (M3a).

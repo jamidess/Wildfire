@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_world_post_engine.cpp
  * @brief NativeD3D12WorldPostEngine implementation extracted from firedodo_d3d12_cutover_core.cpp (M2e).
@@ -2100,7 +2102,9 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
 
             const bool ebActive = firedodoWorldPostIsEnhancedBarriersActive(dev);
             const bool readyDof = wantDof && ensureDofTarget(dev, slotIdx, effSrcW, effSrcH);
-            if (readyDof)
+            const bool expUsesDepth = runExposurePass && (worldDepthTex != nullptr);
+            const bool needDepthSrv = (readyDof || expUsesDepth) && (worldDepthTex != nullptr);
+            if (needDepthSrv)
             {
                 const U32 depthSrvIdx = kDofDepthSrvBase + slotIdx;
                 if (mBoundDepthTex[slotIdx] != worldDepthTex)
@@ -2183,6 +2187,7 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
                 bool bloomRan = false;
                 bool hasGlowMaskChannel = false;
                 bool runExposurePass = false;
+                bool expUsesDepth = false;
                 bool runFxaaSmaa = false;
             };
 
@@ -2222,6 +2227,7 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
             postCtx.bloomRan = readyBloom;
             postCtx.hasGlowMaskChannel = hasGlowMaskChannel;
             postCtx.runExposurePass = runExposurePass;
+            postCtx.expUsesDepth = expUsesDepth;
             postCtx.runFxaaSmaa = runFxaaSmaa;
 
             // Legacy-to-Enhanced boundary: ensure worldHdrTex / worldDepthTex / glowMaskSourceTex enter RenderGraph at COMMON.
@@ -2234,7 +2240,7 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
                     worldHdrTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                     D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON};
                 ++enterN;
-                if (readyDof && worldDepthTex)
+                if (needDepthSrv && worldDepthTex)
                 {
                     enterBars[enterN].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                     enterBars[enterN].Transition = {
@@ -2285,7 +2291,7 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
             }
 
             std::uint32_t rgWorldDepth = UINT32_MAX;
-            if (readyDof && worldDepthTex)
+            if (needDepthSrv && worldDepthTex)
             {
                 RgResourceDesc depthDesc{};
                 depthDesc.name = "PostWorldDepth";
@@ -2379,14 +2385,28 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
 
             auto execExpReduce = [](void* rawCtx, ID3D12GraphicsCommandList* cl) {
                 auto* ctx = static_cast<PostGraphCtx*>(rawCtx);
+                PostConstants rcb = ctx->cb;
+                if (ctx->expUsesDepth)
+                {
+                    rcb.flags |= 8u;
+                }
+                if (ctx->reverseZ)
+                {
+                    rcb.flags |= 16u;
+                }
                 cl->SetComputeRootSignature(ctx->self->mComputeRootSig);
-                cl->SetComputeRoot32BitConstants(0u, 16u, &ctx->cb, 0u);
+                cl->SetComputeRoot32BitConstants(0u, 16u, &rcb, 0u);
                 cl->SetPipelineState(ctx->self->mReduceLogLumCsPso);
                 cl->SetComputeRootDescriptorTable(1u, ctx->self->srvGpuHandle(ctx->slotIdx, ctx->activeSceneSrvIdx));
+                cl->SetComputeRootDescriptorTable(
+                    2u,
+                    ctx->self->srvGpuHandle(
+                        ctx->slotIdx,
+                        ctx->expUsesDepth ? (kDofDepthSrvBase + ctx->slotIdx) : kBlackFallbackSrvSlot));
                 cl->SetComputeRootDescriptorTable(3u, ctx->self->srvGpuHandle(ctx->slotIdx, kTileLumUavSlot));
                 cl->Dispatch(ctx->groupsX, ctx->groupsY, 1u);
                 ++ctx->perf->psoSwitchCount;
-                ctx->perf->rootDescTableCalls += 2u;
+                ctx->perf->rootDescTableCalls += 3u;
             };
 
             auto execExpAdapt = [](void* rawCtx, ID3D12GraphicsCommandList* cl) {
@@ -2671,11 +2691,15 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
             std::uint32_t expAdaptPassId = UINT32_MAX;
             if (runExposurePass)
             {
-                RgPassAccess redAcc[2] = {};
+                RgPassAccess redAcc[3] = {};
                 std::uint32_t redN = 0u;
                 if (!readyDof)
                 {
                     redAcc[redN++] = {rgWorldHdr, RgResourceAccess::ShaderReadAll};
+                }
+                if (expUsesDepth && rgWorldDepth != UINT32_MAX)
+                {
+                    redAcc[redN++] = {rgWorldDepth, RgResourceAccess::ShaderReadAll};
                 }
                 redAcc[redN++] = {rgTileLum, RgResourceAccess::UnorderedAccess};
                 expReducePassId = rg.addPass(
@@ -2750,7 +2774,7 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
             {
                 finAcc[finN++] = {rgGlowMask, ebActive ? RgResourceAccess::Common : RgResourceAccess::RenderTarget};
             }
-            if (readyDof && rgWorldDepth != UINT32_MAX)
+            if (needDepthSrv && rgWorldDepth != UINT32_MAX)
             {
                 finAcc[finN++] = {rgWorldDepth, ebActive ? RgResourceAccess::Common : RgResourceAccess::DepthWrite};
             }
@@ -2783,7 +2807,7 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
                     worldHdrTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                     D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET};
                 ++exitN;
-                if (readyDof && worldDepthTex)
+                if (needDepthSrv && worldDepthTex)
                 {
                     exitBars[exitN].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                     exitBars[exitN].Transition = {
@@ -3041,6 +3065,11 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
     {
         static NativeD3D12WorldPostEngine sFacade;
         return sFacade;
+    }
+
+    void NativeD3D12WorldPostEngine::resetHistory() noexcept
+    {
+        worldPostImpl().resetHistory();
     }
 
     void NativeD3D12WorldPostEngine::commitSubmittedState() noexcept

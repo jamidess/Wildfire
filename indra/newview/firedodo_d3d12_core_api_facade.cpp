@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_core_api_facade.cpp
  * @brief Native D3D12 public API facade, upload/present/telemetry entrypoints, and Zero-GL delayload hook (M3g).
@@ -1184,6 +1186,11 @@ namespace firedodo_d3d12_cutover
         return wboitTrialEnabled();
     }
 
+    bool firedodoCoreRiggedAlphaWboitEnabled() noexcept
+    {
+        return riggedAlphaWboitEnabled();
+    }
+
     bool firedodoCoreGpuBc7Enabled() noexcept
     {
         return gpuBc7Enabled();
@@ -1340,7 +1347,11 @@ S32 firedodoWorldTextureMipRestoreDiscard(U64 key, U32 width, U32 height,
 void firedodoWorldTextureMipRestoreFetchState(U64 key, bool fetching) noexcept
 {
     using namespace firedodo_d3d12_cutover;
-    if (key == 0u || key != sWorldTextureMipRestoreKey.load(std::memory_order_relaxed)) return;
+    if (key == 0u || isNativeCutoverStateDestroyed() ||
+        key != sWorldTextureMipRestoreKey.load(std::memory_order_relaxed))
+    {
+        return;
+    }
     auto& st = nativeCutoverState();
     WorldTexRegistryLockGuard regLock(st);
     auto* demand = activeWorldTextureMipRestoreLocked(key);
@@ -1353,6 +1364,7 @@ void firedodoWorldTextureMipRestoreFetchState(U64 key, bool fetching) noexcept
 void firedodoCancelWorldTextureMipRestore(U64 key) noexcept
 {
     using namespace firedodo_d3d12_cutover;
+    if (key == 0u || isNativeCutoverStateDestroyed()) return;
     auto& st = nativeCutoverState();
     bool logForbidden = false;
     {

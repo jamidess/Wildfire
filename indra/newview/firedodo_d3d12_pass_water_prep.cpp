@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_pass_water_prep.cpp
  * @brief Pre-alpha HDR snapshot, Wave B water prepass/exclusion mask, and opaque shore depth copy (M3c).
@@ -467,6 +469,7 @@ namespace firedodo_d3d12_cutover
 
         recList->OMSetRenderTargets(
             1u, zeroGlStartupOrDisconnected ? &rtv : &worldRtv, FALSE, &dsv);
+        st.waterOpaqueShoreDepthValidThisFrame = true;
         ls.shoreDepthSaved = true;
     }
 } // namespace firedodo_d3d12_cutover

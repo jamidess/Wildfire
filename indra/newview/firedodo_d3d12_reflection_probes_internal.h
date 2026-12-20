@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_reflection_probes_internal.h
  * @brief Local & Multi Reflection Probe Runtime Management (M3b).
@@ -156,6 +158,7 @@ namespace firedodo_d3d12_cutover
 
     void clearCutoverProbeFailureRecordLocked(U64 probeKey) noexcept;
     void releaseMultiProbesLocked() noexcept;
+    void invalidateReflectionProbeCachesOnTeleportLocked(FiredodoD3D12NativeCutoverState& st) noexcept;
     void updateLocalProbeLocked(
         FiredodoD3D12NativeCutoverState& st, const NativeSceneCpuProbe* cpuProbe) noexcept;
     void updateMultiProbesLocked(

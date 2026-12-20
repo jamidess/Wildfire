@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Standalone metadata-policy regression. No graphics API, GPU or viewer.
 #define FIREDODO_GEOMETRY_CACHE_POLICY_TEST_HOOKS
 #include "../firedodo_native_geometry_cache_policy.h"

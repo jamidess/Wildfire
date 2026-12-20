@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_shaders_lit_bindless.cpp
  * @brief Specialized and bindless native D3D12 3D lit HLSL sources (split from firedodo_d3d12_shaders.cpp in M6a)
@@ -142,6 +144,11 @@ cbuffer NativeD3D12FrameConstants : register(b1, space0)
     float4 uWeatherVolCloudAndLightningParams;
     float4 uWaterDenseGridParams;
     float4 uWaterTerrainHeightParams;
+    float4 uDxrPhase2Params;
+    float4 uWaterWaveSpectralParams;
+    float4 uWaterWaveMotionParams;
+    float4 uWaterGlintAndFftParams;
+    float4 uWaterFoamSimParams;
 };
 
 cbuffer BindlessPassFrameCB : register(b2, space0)
@@ -271,10 +278,10 @@ void bindlessResolveFlagsAndCutoff(FiredodoGpuDrawPacket pkt, out uint outMatFla
         : (((uint)(pkt.texCoordScaleBias.w + 0.5f)) & 0x007FFFFFu);
     if (passMode == 5u)
     {
-        // R109: Raise 2-pass rigged alpha Core depth-write cutoff from 0.55 to 0.90 so semi-transparent
-        // outer hair strands (0.55..0.89) never write depth and occlude solid inner hair behind them
-        // (eliminates wavy skin contour lines & scalp slivers along hairlines).
-        outAlphaCutoff = 0.90f;
+        // Paket 9: Keep 2-pass rigged alpha Depth-Only Core strictly for genuinely opaque hair cores
+        // (>= 0.97f, no mip relaxation) so semi-transparent sheer clothing folds (e.g. organza/silk tops)
+        // never write depth and occlude overlapping folds behind them.
+        outAlphaCutoff = 0.97f;
         outMatFlags = (rawFlags | 256u) & ~512u;
     }
     else if (passMode == 6u)
@@ -499,9 +506,10 @@ RoleUvTransform firedodoLoadRoleUvTransform(uint idx)
     return roleBuf[idx];
 }
 
-float firedodoSampleScreenGtao(float2 svPosXy)
+float firedodoSampleScreenGtao(float2 svPosXy, float allowAlphaWeight = 0.0f)
 {
-    if (((uPassModeAndFlags & 262144u) != 0u) || ((uPassModeAndFlags & 0xFFu) >= 4u))
+    const bool isAlphaPass = ((uPassModeAndFlags & 0xFFu) >= 4u);
+    if (((uPassModeAndFlags & 262144u) != 0u) || (isAlphaPass && allowAlphaWeight <= 1e-4f))
     {
         return 1.0f;
     }
@@ -533,7 +541,46 @@ float firedodoSampleScreenGtao(float2 svPosXy)
     const float2 uv = clamp(svPosXy * invSize, halfTexel, 1.0f - halfTexel);
     SamplerState sClampUnbiased = SamplerDescriptorHeap[firedodoSamplerBankBase() + 8u];
     const float rawGtao = saturate(gtaoTex.SampleLevel(sClampUnbiased, uv, 0.0f).r);
-    return lerp(1.0f, rawGtao, effect);
+    const float ao = lerp(1.0f, rawGtao, effect);
+    return isAlphaPass ? lerp(1.0f, ao, saturate(allowAlphaWeight)) : ao;
+}
+
+float firedodoComputeCoplanarOpaqueOverlayWeight(float2 svPosXy, float3 fragWorldCamRel, out float outShadowOverlayW)
+{
+    outShadowOverlayW = 0.0f;
+    if (((uPassModeAndFlags & 262144u) != 0u) || ((uPassModeAndFlags & 0xFFu) < 4u))
+    {
+        return 0.0f;
+    }
+    if (((uEepCelestialAndWaterFlags.w & 16u) == 0u) && ((uPunctualAndWaveBCounts.w & 2048u) == 0u))
+    {
+        return 0.0f;
+    }
+    Texture2D<float> opaqueDepthTex = ResourceDescriptorHeap[uSrvHeapFrameBase + 8227u];
+    uint dw = 0u, dh = 0u;
+    opaqueDepthTex.GetDimensions(dw, dh);
+    if (dw == 0u || dh == 0u)
+    {
+        return 0.0f;
+    }
+    const int2 px = clamp(int2(svPosXy), int2(0, 0), int2(int(dw) - 1, int(dh) - 1));
+    const float rawD = opaqueDepthTex.Load(int3(px, 0));
+    const bool revZ = isMainReverseZActive();
+    if (revZ ? (rawD <= 1e-6f) : (rawD >= 0.999999f))
+    {
+        return 0.0f;
+    }
+    const float2 uv = (float2(px) + 0.5f) / float2(float(dw), float(dh));
+    const float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
+    const float4 h = mul(uMainInvViewProj, float4(ndc, rawD, 1.0f));
+    if (!isfinite(h.w) || abs(h.w) <= 1e-7f)
+    {
+        return 0.0f;
+    }
+    const float3 opaquePosCamRel = h.xyz / h.w;
+    const float sep = length(opaquePosCamRel - fragWorldCamRel);
+    outShadowOverlayW = 1.0f - smoothstep(0.020f, 0.140f, sep);
+    return 1.0f - smoothstep(0.004f, 0.010f, sep);
 }
 
 // R83 (B11): Sample XeGTAO world-space bent normal packed in .gba of slot 8226 for IBL irradiance & specular occlusion.
@@ -696,6 +743,11 @@ cbuffer NativeD3D12FrameConstants : register(b1)
     float4 uWeatherVolCloudAndLightningParams;
     float4 uWaterDenseGridParams;
     float4 uWaterTerrainHeightParams;
+    float4 uDxrPhase2Params;
+    float4 uWaterWaveSpectralParams;
+    float4 uWaterWaveMotionParams;
+    float4 uWaterGlintAndFftParams;
+    float4 uWaterFoamSimParams;
 };
 
 Texture2D<float4>      tAlbedoMap : register(t0);
@@ -711,11 +763,9 @@ cbuffer PbrEmissiveConstants : register(b2)
     float4 uPbrEmissiveRgb;
 };
 #endif
-#if (FIREDODO_SPEC_KIND != 1)
 TextureCube<float4> tReflectionProbeCube : register(t5);
 #ifdef FIREDODO_PBR_CAPTURED_IBL
 TextureCube<float4> tIrradianceProbeCube : register(t8);
-#endif
 #endif
 #if defined(FIREDODO_PBR_CAPTURED_IBL) && (FIREDODO_SPEC_KIND == 0 || FIREDODO_SPEC_KIND == 1 || FIREDODO_SPEC_KIND == 3)
 Texture2D<float2> tBrdfLut : register(t6);
@@ -758,17 +808,18 @@ float  firedodoLoadShadowTexel(int2 xy, int cascadeIdx) { return tShadowMap.Load
 #if (FIREDODO_SPEC_KIND != 1)
 float4 firedodoSampleOrmWrap(float2 uv, float2 ddxUv, float2 ddyUv) { return tOrmMap.SampleGrad(sLinearWrap, uv, ddxUv, ddyUv); }
 float4 firedodoSampleEmissiveWrap(float2 uv, float2 ddxUv, float2 ddyUv) { return tEmissiveMap.SampleGrad(sLinearWrap, uv, ddxUv, ddyUv); }
+#else
+float4 firedodoSampleEmissiveWrap(float2 uv, float2 ddxUv, float2 ddyUv) { return float4(0.0f, 0.0f, 0.0f, 0.0f); }
+#endif
 float4 firedodoSampleReflProbeCubeLevel(float3 dir, float lod) { return tReflectionProbeCube.SampleLevel(sLinearClamp, dir, lod); }
 #ifdef FIREDODO_PBR_CAPTURED_IBL
 float4 firedodoSampleIrrProbeCubeLevel(float3 dir, float lod) { return tIrradianceProbeCube.SampleLevel(sLinearClamp, dir, lod); }
 #endif
-#else
-float4 firedodoSampleEmissiveWrap(float2 uv, float2 ddxUv, float2 ddyUv) { return float4(0.0f, 0.0f, 0.0f, 0.0f); }
-#endif
 #if defined(FIREDODO_PBR_CAPTURED_IBL) && (FIREDODO_SPEC_KIND == 0 || FIREDODO_SPEC_KIND == 1 || FIREDODO_SPEC_KIND == 3)
 float2 firedodoSampleBrdfLutLevel(float2 uv) { return tBrdfLut.SampleLevel(sLinearClamp, uv, 0.0f).rg; }
 #endif
-float firedodoSampleScreenGtao(float2 svPosXy) { return 1.0f; }
+float firedodoSampleScreenGtao(float2 svPosXy, float allowAlphaWeight = 0.0f) { return 1.0f; }
+float firedodoComputeCoplanarOpaqueOverlayWeight(float2 svPosXy, float3 fragWorldCamRel, out float outShadowOverlayW) { outShadowOverlayW = 0.0f; return 0.0f; }
 float3 firedodoSampleScreenGtaoBentNormal(float2 svPosXy, float3 fallbackN, out float outBentConf) { outBentConf = 0.0f; return fallbackN; }
 uint  firedodoGetDebugAlphaMetaFlags() { return 0u; }
 
@@ -1315,7 +1366,7 @@ float3 firedodoEvalSubsurfaceScattering(
         return float3(0.0f, 0.0f, 0.0f);
     }
     const float litShadow = saturate(shadowVis);
-    if (litShadow <= 1e-3f)
+    if (litShadow <= 1e-3f && !isAvatarOrRigged)
     {
         return float3(0.0f, 0.0f, 0.0f);
     }
@@ -1411,6 +1462,108 @@ float3 firedodoEvalLitParticleSurface(
     const float mieHalo = pow(forwardDot, 3.5f) * 0.40f;
     const float3 incoming = ambLin + (halfLambert + mieHalo) * shadowVis * sunlitLin;
     return max(float3(0.0f, 0.0f, 0.0f), incoming * diffuseLin);
+}
+)") + std::string(R"(
+// Paket 3: Stock Second Life OpenGL Blinn-Phong direct specular (softenLightF.glsl:961-980 + pipeline.cpp:2231-2239 mLightFunc)
+float3 firedodoEvalLegacyBlinnSpec(
+    float3 N,
+    float3 V,
+    float3 L,
+    float legacyGloss,
+    float shadowVis,
+    float3 sunSpecCol,
+    float3 bpSpecTint)
+{
+    if (legacyGloss <= 1e-4f || shadowVis <= 1e-4f)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+    const float nl = dot(N, L);
+    if (nl <= 1e-4f)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+    const float3 H = normalize(L + V);
+    const float nh = saturate(dot(N, H));
+    if (nh <= 1e-4f)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+    const float nv = max(abs(dot(N, V)), 1e-3f);
+    const float vh = max(dot(V, H), 1e-3f);
+    const float litGate = min(nl * 6.0f, 1.0f);
+    const float fres = pow(1.0f - vh, 5.0f) * 0.4f + 0.5f;
+    const float gt = max(0.0f, min((2.0f * nh * nv) / vh, (2.0f * nh * nl) / vh));
+    const float n = legacyGloss * legacyGloss * 368.0f;
+    const float lf = pow(nh, n) * ((n + 2.0f) * (n + 4.0f)) / (8.0f * 3.14159265f * (exp2(-n * 0.5f) + n));
+    const float specFactor = min(litGate * shadowVis * fres * lf * (gt / max(nh * nl, 1e-4f)), 64.0f);
+    return max(0.0f, specFactor * sunSpecCol * bpSpecTint);
+}
+
+// Paket 3: Stock SL applyGlossEnv + DIFFUSE_ALPHA_MODE_EMISSIVE mix + applyLegacyEnv + cornea glare alpha lift
+void firedodoApplyLegacyGlossAndEnv(
+    inout float3 lit,
+    float3 albedo,
+    float3 bpSpec,
+    float3 iblRadiance,
+    float3 legacyEnvRad,
+    float3 bpSpecTint,
+    float legacyGloss,
+    float envMask,
+    float legacyEmissiveMask,
+    float NdotV,
+    float bpSpecAo,
+    float bpMirrorBoost,
+    float bpEnvGain,
+    float envShadowAtten,
+    float3 emissiveTexRgb,
+    bool allowAlphaGlare,
+    float vertexAlpha,
+    inout float outAlpha)
+{
+    lit = max(0.0f, lit + bpSpec);
+    float3 bpGlossEnv = float3(0.0f, 0.0f, 0.0f);
+    if (legacyGloss > 1e-4f)
+    {
+        float3 gEnv = min(iblRadiance, float3(10.0f, 10.0f, 10.0f)) * 0.5f;
+        float gFres = clamp(1.0f - NdotV, 0.3f, 1.0f);
+        gFres = gFres * gFres * legacyGloss;
+        gEnv *= bpSpecTint * gFres * bpSpecAo * envShadowAtten;
+        gEnv *= saturate(1.0f - lit);
+        bpGlossEnv = max(0.0f, gEnv * 0.5f);
+        lit += bpGlossEnv;
+    }
+    if (legacyEmissiveMask > 1e-4f)
+    {
+        lit = lerp(lit, albedo, saturate(legacyEmissiveMask));
+    }
+    if (bpMirrorBoost > 0.05f)
+    {
+        float3 bpMirrorEnv = legacyEnvRad * bpSpecTint * (envMask * bpEnvGain * bpSpecAo * envShadowAtten);
+        lit = lit * (1.0f - 0.96f * bpMirrorBoost) + bpMirrorEnv;
+    }
+    else if (envMask > 1e-4f)
+    {
+        float legFres = 1.0f - NdotV;
+        legFres = min(legFres * legFres + envMask, 1.0f);
+        float3 reflectedColor = legacyEnvRad * (envMask * legFres * bpSpecAo * envShadowAtten);
+        lit = lerp(lit, reflectedColor * 0.5f, envMask);
+    }
+    lit = max(0.0f, lit + emissiveTexRgb);
+    if (allowAlphaGlare)
+    {
+        float curGlare = max(bpSpec.r, max(bpSpec.g, bpSpec.b));
+        if (envMask > 1e-4f)
+        {
+            curGlare += saturate(max(legacyEnvRad.r, max(legacyEnvRad.g, legacyEnvRad.b))) * envMask * envShadowAtten;
+        }
+        if (legacyGloss > 1e-4f)
+        {
+            curGlare += saturate(max(bpGlossEnv.r, max(bpGlossEnv.g, bpGlossEnv.b))) * saturate(outAlpha * 4.0f);
+        }
+        curGlare = saturate(curGlare * (1.0f - saturate(legacyEmissiveMask)));
+        outAlpha = saturate(max(outAlpha, curGlare * vertexAlpha));
+    }
 }
 )") + std::string(R"(
 float firedodoResolveWaterHeightAtWorldXY(float2 worldXY)
@@ -1724,10 +1877,7 @@ VS3DOut VSLitMeshMain(VS3DIn input)
     float twoSidedFoliageCard = (!isGltfPbr && (matFlags & 128u) == 0u && (((matFlags & (16u | 16384u)) != 0u) || effAlphaCutoff > 0.001f))
         ? 1.0f
         : 0.0f;
-    bool isRiggedTwoSidedCard = ((matFlags & 128u) != 0u) && (((matFlags & (16u | 16384u)) != 0u) || effAlphaCutoff > 0.001f || usesAuthoredPbrMask(matFlags));
-    float3 shadowSamplePos = worldPos + (isRiggedTwoSidedCard
-        ? (L_vs * 0.065f)
-        : lerp(sunFacingN * 0.025f + L_vs * 0.015f, L_vs * 0.020f, twoSidedFoliageCard));
+    float3 shadowSamplePos = worldPos + lerp(sunFacingN * 0.025f + L_vs * 0.015f, L_vs * 0.020f, twoSidedFoliageCard);
     o.shadowPosCS = mul((float3x4)uShadowViewProj, float4(shadowSamplePos, 1.0f));
     return o;
 #else
@@ -1785,10 +1935,7 @@ VS3DOut VSLitMeshMain(VS3DIn input)
     float twoSidedFoliageCard = (!isGltfPbr && (matFlags & 128u) == 0u && (((matFlags & 16u) != 0u) || uTexCoordScaleBias.z > 0.001f))
         ? 1.0f
         : 0.0f;
-    bool isRiggedTwoSidedCard = ((matFlags & 128u) != 0u) && (((matFlags & 16u) != 0u) || uTexCoordScaleBias.z > 0.001f || usesAuthoredPbrMask(matFlags));
-    float3 shadowSamplePos = worldPos + (isRiggedTwoSidedCard
-        ? (L_vs * 0.065f)
-        : lerp(sunFacingN * 0.025f + L_vs * 0.015f, L_vs * 0.020f, twoSidedFoliageCard));
+    float3 shadowSamplePos = worldPos + lerp(sunFacingN * 0.025f + L_vs * 0.015f, L_vs * 0.020f, twoSidedFoliageCard);
     o.shadowPosCS = mul((float3x4)uShadowViewProj, float4(shadowSamplePos, 1.0f));
     return o;
 #endif
@@ -2042,11 +2189,11 @@ float firedodoSampleShadowCascadePcf(
 
 float computeDirectionalShadowFactor(float3 proj, float NdotL, float extraReceiverBias = 0.0f, float2 screenPosXy = float2(0.0f, 0.0f))
 {
-    if (NdotL <= 1e-4f || uShadowParams.x < 0.5f)
+    if (uShadowParams.x < 0.5f)
     {
         return 1.0f;
     }
-    return firedodoSampleShadowCascadePcf(proj, 0, NdotL, extraReceiverBias, firedodoResolveShadowMapDim(), true, screenPosXy);
+    return firedodoSampleShadowCascadePcf(proj, 0, max(NdotL, 0.12f), extraReceiverBias, firedodoResolveShadowMapDim(), true, screenPosXy);
 }
 
 float computeDirectionalShadowFactorCsm(
@@ -2058,10 +2205,11 @@ float computeDirectionalShadowFactorCsm(
     float2 screenPosXy = float2(0.0f, 0.0f),
     bool allowScreenShadowMask = false)
 {
-    if (NdotL <= 1e-4f || uShadowParams.x < 0.5f)
+    if (uShadowParams.x < 0.5f)
     {
         return 1.0f;
     }
+    const float effNdotL = max(NdotL, 0.12f);
 #if defined(FIREDODO_SM66_BINDLESS) && defined(FIREDODO_LIT_ZERO_WRITE)
     // R85 (DXR 6.2 + Screen-Space 16-tap PCSS): Zero-write prepass-matched opaque/masked pixels
     // read the unified full-res sun shadow visibility mask directly from slot 8230u (1 Load vs 16-32 taps).
@@ -2076,7 +2224,7 @@ float computeDirectionalShadowFactorCsm(
 #endif
     if ((uPunctualAndWaveBCounts.w & 1u) == 0u)
     {
-        return computeDirectionalShadowFactor(legacyProj, NdotL, extraReceiverBias, screenPosXy);
+        return computeDirectionalShadowFactor(legacyProj, effNdotL, extraReceiverBias, screenPosXy);
     }
     const float maxShadowDist = (uCsmSplits.w > 20.0f) ? uCsmSplits.w : 220.0f;
     const float camDist = length(worldCamRel);
@@ -2117,7 +2265,7 @@ float computeDirectionalShadowFactorCsm(
     float vis = firedodoSampleShadowCascadePcf(
         csmProjs[sel],
         sel,
-        NdotL,
+        effNdotL,
         extraReceiverBias + cascadeExtraBiases[sel],
         shadowDim,
         (sel == 3),
@@ -2130,7 +2278,7 @@ float computeDirectionalShadowFactorCsm(
             float visNext = firedodoSampleShadowCascadePcf(
                 csmProjs[nextIdx],
                 nextIdx,
-                NdotL,
+                effNdotL,
                 extraReceiverBias + cascadeExtraBiases[nextIdx],
                 shadowDim,
                 (nextIdx == 3),
@@ -2338,7 +2486,9 @@ bool firedodoSamplePlanarHeroMirror(
     outMirrorLinearRgb = float3(0.0f, 0.0f, 0.0f);
     outMirrorBlend = 0.0f;
     const bool mirrorActive = ((uPassModeAndFlags & 262144u) == 0u) && ((uPlanarMirrorParams.x > 0.5f) || ((uPunctualAndWaveBCounts.w & 16u) != 0u));
-    if (!mirrorActive || isTerrainMat)
+    // When DXR reflections are active, never render a second Planar Hero Mirror reflection onto opaque
+    // mirror surfaces underneath DXR composite (eliminates offset double-image mirror ghosting).
+    if (!mirrorActive || isTerrainMat || (((uPunctualAndWaveBCounts.w & 1073741824u) != 0u) && ((matFlags & 16u) == 0u)))
     {
         return false;
     }
@@ -2414,7 +2564,8 @@ float3 firedodoEvaluateBindlessPunctualLights(
     bool useGltfPbrBrdf,
     bool isTwoSidedCard,
     bool sssAllowSkin = false,
-    bool sssAllowFoliage = false)
+    bool sssAllowFoliage = false,
+    bool sssAndBackfaceOnly = false)
 {
     const uint lightCount = min(uPunctualAndWaveBCounts.x, 128u);
     if (lightCount == 0u)
@@ -2643,44 +2794,48 @@ float3 firedodoEvaluateBindlessPunctualLights(
         }
 
         const float rawNdotL = unnormNdotL * invDist;
+        const bool skipDirectForRestir = sssAndBackfaceOnly && !(isTwoSidedCard && rawNdotL <= 0.0f);
         const float effNdotL = isTwoSidedCard ? lerp(0.30f, 1.0f, abs(rawNdotL)) : saturate(rawNdotL);
-        if (useGltfPbrBrdf)
+        if (!skipDirectForRestir)
         {
-            if (effNdotL > 1e-4f)
+            if (useGltfPbrBrdf)
             {
-                float nlP = 0.001f;
-                float3 diffP = float3(0.0f, 0.0f, 0.0f);
-                float3 specP = float3(0.0f, 0.0f, 0.0f);
-                const float3 evalN = (isTwoSidedCard && rawNdotL < 0.0f) ? -N : N;
-                firedodoPbrPunctual(dc, sc, roughness, evalN, V, L_p, nlP, diffP, specP);
-                totalLit += clamp((isTwoSidedCard ? effNdotL : nlP) * (diffP + specP), 0.0f, 12.0f) * baseRad * 3.0f;
-            }
-            if (projAmbiance > 1e-4f)
-            {
-                totalLit += dc * baseRad * (projAmbiance * 0.55f);
-            }
-        }
-        else
-        {
-            if (effNdotL > 1e-4f)
-            {
-                float3 diffTerm = linearAlbedo * effNdotL;
-                float3 specTerm = float3(0.0f, 0.0f, 0.0f);
-                if (bpGloss > 1e-4f)
+                if (effNdotL > 1e-4f)
                 {
+                    float nlP = 0.001f;
+                    float3 diffP = float3(0.0f, 0.0f, 0.0f);
+                    float3 specP = float3(0.0f, 0.0f, 0.0f);
                     const float3 evalN = (isTwoSidedCard && rawNdotL < 0.0f) ? -N : N;
-                    const float3 H_p = normalize(L_p + V);
-                    const float NdotH_p = saturate(dot(evalN, H_p));
-                    if (NdotH_p > 1e-4f)
-                    {
-                        specTerm = linearSpecTint * ((bpSpecPow + 2.0f) * 0.028f * bpGloss) * pow(NdotH_p, bpSpecPow) * effNdotL;
-                    }
+                    firedodoPbrPunctual(dc, sc, roughness, evalN, V, L_p, nlP, diffP, specP);
+                    totalLit += clamp((isTwoSidedCard ? effNdotL : nlP) * (diffP + specP), 0.0f, 12.0f) * baseRad * 3.0f;
                 }
-                totalLit += (diffTerm + specTerm) * baseRad;
+                if (!sssAndBackfaceOnly && projAmbiance > 1e-4f)
+                {
+                    totalLit += dc * baseRad * (projAmbiance * 0.55f);
+                }
             }
-            if (projAmbiance > 1e-4f)
+            else
             {
-                totalLit += linearAlbedo * baseRad * (projAmbiance * 0.55f);
+                if (effNdotL > 1e-4f)
+                {
+                    float3 diffTerm = linearAlbedo * effNdotL;
+                    float3 specTerm = float3(0.0f, 0.0f, 0.0f);
+                    if (bpGloss > 1e-4f)
+                    {
+                        const float3 evalN = (isTwoSidedCard && rawNdotL < 0.0f) ? -N : N;
+                        const float3 H_p = normalize(L_p + V);
+                        const float NdotH_p = saturate(dot(evalN, H_p));
+                        if (NdotH_p > 1e-4f)
+                        {
+                            specTerm = linearSpecTint * ((bpSpecPow + 2.0f) * 0.028f * bpGloss) * pow(NdotH_p, bpSpecPow) * effNdotL;
+                        }
+                    }
+                    totalLit += (diffTerm + specTerm) * baseRad;
+                }
+                if (!sssAndBackfaceOnly && projAmbiance > 1e-4f)
+                {
+                    totalLit += linearAlbedo * baseRad * (projAmbiance * 0.55f);
+                }
             }
         }
         // R81 (B12): Evaluate dermal & foliage SSS for local point/spot lights (essential in dark clubs/interiors).
@@ -2926,6 +3081,8 @@ float4 shadeLitMeshCommonWithGlow(
     out float outHdrGlowMask)
 {
     outHdrGlowMask = 0.0f;
+    float3 splitDiffAmb = float3(0.0f, 0.0f, 0.0f);
+    float3 splitSpecIbl = float3(0.0f, 0.0f, 0.0f);
     const bool hasGlowMaskOutput = writeHdrGlowToAlpha || emitDualSrcGlow;
     const float3 dSurfPosDx = ddx(input.worldCamRel);
     const float3 dSurfPosDy = ddy(input.worldCamRel);
@@ -2998,7 +3155,8 @@ float4 shadeLitMeshCommonWithGlow(
 )") + std::string(R"(
     // kMatFlagUnlitFullbright (1u << 20 = 0x00100000u) or kMatFlagImpostorSolidJellyDoll (1u << 21 = 0x00200000u):
     // Zero dependence on input.normalWS, NdotL, specular, env reflection, or CSM shadow map.
-    if ((matFlags & 0x00300000u) != 0u)
+    // Paket 3: Allow legacy Fullbright+Shiny (uMaterialParams.y > 0) through the legacy path so applyLegacyEnv still runs.
+    if ((matFlags & 0x00200000u) != 0u || ((matFlags & 0x00100000u) != 0u && (isGltfPbr || uMaterialParams.y <= 1e-4f)))
     {
         float3 lit = albedo;
         const float camDistSq = dot(input.worldCamRel, input.worldCamRel);
@@ -3214,8 +3372,11 @@ float4 shadeLitMeshCommonWithGlow(
 #if (FIREDODO_SPEC_KIND == 1)
     const bool isRiggedTwoSidedCard = false;
 #else
+    // Only alpha-blend / 2-pass hair / hashed-alpha rigged cards use two-sided card lighting & CSM fallback.
+    // Solid BoM alpha-masked rigged bodies (e.g. eBODY Reborn with alpha cuts under addons) must shade
+    // identically to opaque addons and receive full-resolution DXR ray-traced shadows, GTAO, and skin SSS.
     const bool isRiggedTwoSidedCard = ((matFlags & 128u) != 0u) &&
-        (((matFlags & (16u | 256u | 512u | 16384u)) != 0u) || resolvedAlphaCutoff > 0.001f || usesAuthoredPbrMask(matFlags));
+        ((matFlags & (16u | 256u | 512u | 16384u)) != 0u);
 #endif
     float3 geomN = normalize(input.normalWS);
     float3 N = geomN;
@@ -3332,25 +3493,31 @@ float4 shadeLitMeshCommonWithGlow(
     }
 #endif
 
+#if defined(FIREDODO_SM66_BINDLESS) || (defined(FIREDODO_PBR_EMISSIVE_RGB) && (FIREDODO_SPEC_KIND == 0 || FIREDODO_SPEC_KIND == 3))
+    const float3 legacySpecColor = (!isGltfPbr && uPbrEmissiveRgb.w < -0.5f)
+        ? saturate(uPbrEmissiveRgb.rgb)
+        : float3(1.0f, 1.0f, 1.0f);
+#else
+    const float3 legacySpecColor = float3(1.0f, 1.0f, 1.0f);
+#endif
 #if (FIREDODO_SPEC_KIND == 1)
     if (!hasTerrainSplat4)
     {
-        specTint = float3(1.0f, 1.0f, 1.0f);
+        specTint = legacySpecColor;
         metallic = 0.0f;
     }
 #elif (FIREDODO_SPEC_KIND == 2)
     if ((matFlags & 8u) != 0u)
     {
         float4 specSample = firedodoSampleOrmWrap(detailUv, dDetailUvDx, dDetailUvDy);
-        specTint = specSample.rgb * uBaseColorFactor.rgb;
-        legacyGloss = saturate(legacyGloss * specSample.a);
+        // Paket 3: OpenGL materialF.glsl:272,360: spec.rgb *= specular_color.rgb; env = env_intensity * spec.a (never glossiness!).
+        specTint = specSample.rgb * legacySpecColor;
         legacyEnvIntensity = saturate(legacyEnvIntensity * specSample.a);
-        roughness = clamp(1.0f - legacyGloss * 0.88f, 0.08f, 1.0f);
         metallic = 0.0f;
     }
     else
     {
-        specTint = float3(1.0f, 1.0f, 1.0f);
+        specTint = legacySpecColor;
         metallic = 0.0f;
     }
 #elif (FIREDODO_SPEC_KIND == 3)
@@ -3405,25 +3572,30 @@ float4 shadeLitMeshCommonWithGlow(
         else if ((matFlags & 8u) != 0u)
         {
             float4 specSample = firedodoSampleOrmWrap(detailUv, dDetailUvDx, dDetailUvDy);
-            specTint = specSample.rgb * uBaseColorFactor.rgb;
-            legacyGloss = saturate(legacyGloss * specSample.a);
+            // Paket 3: OpenGL materialF.glsl:272,360: spec.rgb *= specular_color.rgb; env = env_intensity * spec.a (never glossiness!).
+            specTint = specSample.rgb * legacySpecColor;
             legacyEnvIntensity = saturate(legacyEnvIntensity * specSample.a);
-            roughness = clamp(1.0f - legacyGloss * 0.88f, 0.08f, 1.0f);
             metallic = 0.0f;
         }
         else if (!isPbrMat)
         {
-            specTint = float3(1.0f, 1.0f, 1.0f);
+            specTint = legacySpecColor;
             metallic = 0.0f;
         }
     }
 #endif
 )") + std::string(R"(
     const float matAoFactor = aoFactor;
-    // R79c: Exclude rigged two-sided alpha/cutout hair & lash cards from single-layer screen-space GTAO
-    // (two-pass alpha hair is absent from prepass depth so scalp/background AO bleeds through, and thin
-    // alpha-mask hair cards reject bilateral blur causing 4x4 Bayer GTAO shimmer under Halton jitter).
-    const float gtaoAo = isRiggedTwoSidedCard ? 1.0f : firedodoSampleScreenGtao(input.positionCS.xy);
+    // Coplanar alpha-blend avatar overlays (HD eyeshadow, HD lipgloss, eyeliner, blush, tattoos,
+    // corneas) hug opaque face/body skin within ~4 mm and inherit its exact XeGTAO and DXR+CSM
+    // shadow visibility; billowing sheer cloth & floating hair (> 10 mm from body) stay excluded.
+    float shadowOverlayW = 0.0f;
+    const float coplanarOpaqueW = firedodoComputeCoplanarOpaqueOverlayWeight(input.positionCS.xy, input.worldCamRel, shadowOverlayW);
+    const bool isNonRiggedWorldOverlayAo = ((matFlags & 128u) == 0u) && !isRiggedTwoSidedCard && !isParticle;
+    const float effGtaoOverlayW = isNonRiggedWorldOverlayAo ? max(coplanarOpaqueW, shadowOverlayW) : coplanarOpaqueW;
+    const float gtaoAo = (effGtaoOverlayW > 1e-4f)
+        ? firedodoSampleScreenGtao(input.positionCS.xy, effGtaoOverlayW)
+        : (isRiggedTwoSidedCard ? 1.0f : firedodoSampleScreenGtao(input.positionCS.xy));
     aoFactor = matAoFactor * gtaoAo;
 
     float smoothness = saturate(1.0f - roughness);
@@ -3433,7 +3605,15 @@ float4 shadeLitMeshCommonWithGlow(
     if (!hasTerrainSplat4 && (matFlags & 1u) != 0u)
     {
         const bool hasAuthoredTextureAnimation = (matFlags & 8192u) != 0u;
-        float2 normSampleXY = firedodoSampleNormalWrap(normUv, dNormUvDx, dNormUvDy).xy * 2.0f - 1.0f;
+        const float4 normSample = firedodoSampleNormalWrap(normUv, dNormUvDx, dNormUvDy);
+        float2 normSampleXY = normSample.xy * 2.0f - 1.0f;
+        if (!isGltfPbr)
+        {
+            // Paket 3: SL legacy Blinn-Phong normal maps carry glossiness in alpha (materialF.glsl:249).
+            legacyGloss = saturate(legacyGloss * normSample.a);
+            roughness = clamp(1.0f - legacyGloss, 0.04f, 1.0f);
+            smoothness = saturate(1.0f - roughness);
+        }
         if ((uPunctualAndWaveBCounts.w & 262144u) != 0u &&
 #ifdef FIREDODO_SM66_BINDLESS
             (uPassModeAndFlags & 262144u) == 0u &&
@@ -3569,6 +3749,7 @@ float4 shadeLitMeshCommonWithGlow(
 #endif
     float3 emissiveTexRgb = float3(0.0f, 0.0f, 0.0f);
     float hdrGlowMask = 0.0f;
+    float legacyEmissiveMask = (!isGltfPbr && ((matFlags & 0x00100000u) != 0u)) ? 1.0f : 0.0f;
 #if (FIREDODO_SPEC_KIND == 1)
     if (emissiveBoost > 0.0f && (!hasLiveA4Sky || emissiveBoost <= 0.5f))
     {
@@ -3591,6 +3772,15 @@ float4 shadeLitMeshCommonWithGlow(
             emissiveTexRgb = albedo * glowHdrGain;
             hdrGlowMask = max(hdrGlowMask, firedodoPerceptualGlowMask(glowStr * 0.95f));
         }
+        else if ((matFlags & 0x00100000u) != 0u && emissiveBoost > 0.551f)
+        {
+            const float excessGlow = emissiveBoost - 0.55f;
+            const float glowHdrGain = hasGlowMaskOutput
+                ? (excessGlow * 0.45f)
+                : min(excessGlow * (2.15f + min(excessGlow, 2.5f) * 0.75f), 6.0f);
+            emissiveTexRgb = albedo * glowHdrGain;
+            hdrGlowMask = max(hdrGlowMask, firedodoPerceptualGlowMask(excessGlow * 0.95f));
+        }
         else if (!hasLiveA4Sky || emissiveBoost <= 0.5f)
         {
             emissiveTexRgb = albedo * emissiveBoost;
@@ -3598,18 +3788,17 @@ float4 shadeLitMeshCommonWithGlow(
     }
     else if (uMaterialParams.z < -1.001f && (matFlags & 1024u) != 0u)
     {
-        // Wildfire R159 + R159c: SL Blinn-Phong DIFFUSE_ALPHA_MODE_EMISSIVE + Prim Glow (texAlpha masks both).
+        legacyEmissiveMask = max(legacyEmissiveMask, saturate(texAlpha));
         const float glowStr = (-uMaterialParams.z - 1.0f) * saturate(texAlpha);
         const float glowHdrGain = hasGlowMaskOutput
             ? (glowStr * 0.45f)
             : min(glowStr * (2.15f + min(glowStr, 2.5f) * 0.75f), 6.0f);
-        emissiveTexRgb = albedo * (saturate(texAlpha) * 0.85f + glowHdrGain);
+        emissiveTexRgb = albedo * glowHdrGain;
         hdrGlowMask = max(hdrGlowMask, firedodoPerceptualGlowMask(glowStr * 0.95f));
     }
     else if (uMaterialParams.z < -1e-4f && (matFlags & 1024u) != 0u)
     {
-        // R108: SL Blinn-Phong DIFFUSE_ALPHA_MODE_EMISSIVE without Prim Glow self-lights albedo with 0 glow halo.
-        emissiveTexRgb = albedo * (saturate(texAlpha) * min(-uMaterialParams.z, 1.0f));
+        legacyEmissiveMask = max(legacyEmissiveMask, saturate(texAlpha) * min(-uMaterialParams.z, 1.0f));
     }
 #elif (FIREDODO_SPEC_KIND == 3)
 #if defined(FIREDODO_PBR_EMISSIVE_RGB) || defined(FIREDODO_SM66_BINDLESS)
@@ -3729,6 +3918,15 @@ float4 shadeLitMeshCommonWithGlow(
             emissiveTexRgb = albedo * glowHdrGain;
             hdrGlowMask = max(hdrGlowMask, firedodoPerceptualGlowMask(glowStr * 0.95f));
         }
+        else if ((matFlags & 0x00100000u) != 0u && emissiveBoost > 0.551f)
+        {
+            const float excessGlow = emissiveBoost - 0.55f;
+            const float glowHdrGain = hasGlowMaskOutput
+                ? (excessGlow * 0.45f)
+                : min(excessGlow * (2.15f + min(excessGlow, 2.5f) * 0.75f), 6.0f);
+            emissiveTexRgb = albedo * glowHdrGain;
+            hdrGlowMask = max(hdrGlowMask, firedodoPerceptualGlowMask(excessGlow * 0.95f));
+        }
         else if (!hasLiveA4Sky || emissiveBoost <= 0.5f)
         {
             emissiveTexRgb = albedo * emissiveBoost;
@@ -3736,18 +3934,20 @@ float4 shadeLitMeshCommonWithGlow(
     }
     else if (uMaterialParams.z < -1.001f && (matFlags & 1024u) != 0u)
     {
-        // Wildfire R159 + R159c: SL Blinn-Phong DIFFUSE_ALPHA_MODE_EMISSIVE + Prim Glow (texAlpha masks both).
+        // Paket 3: DIFFUSE_ALPHA_MODE_EMISSIVE blends lit -> albedo via mix() (softenLightF.glsl:987);
+        // only extra Prim Glow above self-lit baseline is additive.
+        legacyEmissiveMask = max(legacyEmissiveMask, saturate(texAlpha));
         const float glowStr = (-uMaterialParams.z - 1.0f) * saturate(texAlpha);
         const float glowHdrGain = hasGlowMaskOutput
             ? (glowStr * 0.45f)
             : min(glowStr * (2.15f + min(glowStr, 2.5f) * 0.75f), 6.0f);
-        emissiveTexRgb = albedo * (saturate(texAlpha) * 0.85f + glowHdrGain);
+        emissiveTexRgb = albedo * glowHdrGain;
         hdrGlowMask = max(hdrGlowMask, firedodoPerceptualGlowMask(glowStr * 0.95f));
     }
     else if (uMaterialParams.z < -1e-4f && (matFlags & 1024u) != 0u)
     {
-        // R108: SL Blinn-Phong DIFFUSE_ALPHA_MODE_EMISSIVE without Prim Glow self-lights albedo with 0 glow halo.
-        emissiveTexRgb = albedo * (saturate(texAlpha) * min(-uMaterialParams.z, 1.0f));
+        // Paket 3: SL Blinn-Phong DIFFUSE_ALPHA_MODE_EMISSIVE without Prim Glow uses mix(lit, albedo, mask), 0 additive boost.
+        legacyEmissiveMask = max(legacyEmissiveMask, saturate(texAlpha) * min(-uMaterialParams.z, 1.0f));
     }
 #endif
     const float emPeak = max(emissiveTexRgb.r, max(emissiveTexRgb.g, emissiveTexRgb.b));
@@ -3777,6 +3977,9 @@ float4 shadeLitMeshCommonWithGlow(
 #else
     const bool isPbrCutoutFoliage = isGltfPbr && !isTerrainMat && ((matFlags & 128u) == 0u) && (resolvedAlphaCutoff >= 0.02f || usesAuthoredPbrMask(matFlags));
 #endif
+    // Match Stock SL alphaF.glsl & pbralphaF.glsl: firedodoOrientLitNormal already flips back-facing
+    // triangle normals toward the camera (gl_FrontFacing ? 1 : -1), so rigged alpha-blend clothing,
+    // makeup, and hair use true camera-oriented frontLitNdotL & N (no fake backlit absNdotL rim wrap).
     float absNdotL = abs(dot(N, L));
     float absGeomNdotL = abs(dot(geomN, L));
     float frontLitNdotL = saturate(dot(N, L));
@@ -3785,30 +3988,60 @@ float4 shadeLitMeshCommonWithGlow(
         ? (((matFlags & 1u) != 0u)
             ? max(absNdotL * 0.85f, absGeomNdotL * 0.65f)
             : (lerp(0.55f, 1.0f, absGeomNdotL) * max(absGeomNdotL, 0.35f)))
-        : (isRiggedTwoSidedCard
-            ? lerp(0.38f, 1.0f, absNdotL)
-            : frontLitNdotL);
+        : frontLitNdotL;
     float specNdotL = isTwoSidedBlinnFoliage ? frontLitNdotL : NdotL;
-    float NdotV = isRiggedTwoSidedCard ? max(abs(dot(N, V)), 1e-4f) : max(dot(N, V), 1e-4f);
+    float NdotV = max(dot(N, V), 1e-4f);
 
-    float extraReceiverBias = isRiggedTwoSidedCard
-        ? 0.00090f
-        : (isTwoSidedBlinnFoliage
-            ? 0.00028f
-            : (((matFlags & 16u) != 0u) ? 0.00025f : ((resolvedAlphaCutoff > 0.0f || usesAuthoredPbrMask(matFlags)) ? 0.00025f : 0.0f)));
-    float shadowNdotL = (isTwoSidedBlinnFoliage || isPbrCutoutFoliage || isRiggedTwoSidedCard || litParticleActive)
+    // Alpha-blend draws do not cast into the CSM depth map and must not add 8-11 cm of Cascade-0 NDC bias
+    // (0.00025..0.00035 on 320m zSpan) that punches straight through avatar arms/torso/roof shadows.
+    float extraReceiverBias = isTwoSidedBlinnFoliage
+        ? 0.00028f
+        : ((((matFlags & (128u | 16u)) == 0u) && (resolvedAlphaCutoff > 0.0f || usesAuthoredPbrMask(matFlags))) ? 0.00025f : 0.0f);
+    const float rawGeomNdotL = dot(geomN, L);
+    float shadowNdotL = (isTwoSidedBlinnFoliage || isPbrCutoutFoliage || litParticleActive)
         ? max(absGeomNdotL, 0.35f)
-        : ((NdotL > 1e-4f) ? max(min(NdotL, saturate(dot(geomN, L))), 1e-3f) : 0.0f);
-    float3 shadowSunFacingN = (dot(geomN, L) >= 0.0f) ? geomN : -geomN;
+        : max((rawGeomNdotL > 0.0f) ? min(NdotL, rawGeomNdotL) : absGeomNdotL, 0.20f);
+    const float smoothShadowSunFace = saturate(rawGeomNdotL * 4.0f);
     float twoSidedFoliageCardOff = (!isGltfPbr && (matFlags & 128u) == 0u && (((matFlags & 16u) != 0u) || resolvedAlphaCutoff > 0.001f))
         ? 1.0f
         : 0.0f;
-    float3 baseShadowOffsetWS = isRiggedTwoSidedCard
-        ? (L * 0.065f)
-        : lerp(shadowSunFacingN * 0.025f + L * 0.015f, L * 0.020f, twoSidedFoliageCardOff);
-    const bool allowScreenShadow = !isTwoSidedBlinnFoliage && !isPbrCutoutFoliage && !isRiggedTwoSidedCard && !litParticleActive;
-    float shadowVis = computeDirectionalShadowFactorCsm(
-        input.worldCamRel, baseShadowOffsetWS, input.shadowPosCS, shadowNdotL, extraReceiverBias, input.positionCS.xy, allowScreenShadow);
+    const float3 surfaceShadowOffsetWS = lerp(
+        geomN * (0.025f * smoothShadowSunFace) + L * (0.015f + 0.012f * (1.0f - smoothShadowSunFace)),
+        L * 0.020f,
+        twoSidedFoliageCardOff);
+    float3 baseShadowOffsetWS = surfaceShadowOffsetWS;
+    const bool allowScreenShadow = !isRiggedTwoSidedCard && !litParticleActive;
+    float shadowVis = 1.0f;
+#ifdef FIREDODO_SM66_BINDLESS
+    const bool isNonRiggedWorldOverlay = ((matFlags & 128u) == 0u) && !isRiggedTwoSidedCard;
+    const float effSsShadowW = isNonRiggedWorldOverlay ? max(coplanarOpaqueW, shadowOverlayW) : coplanarOpaqueW;
+    const bool useCoplanarSsShadow =
+        !isTwoSidedBlinnFoliage && !isPbrCutoutFoliage && !litParticleActive &&
+        (effSsShadowW > 1e-4f) &&
+        ((uPunctualAndWaveBCounts.w & 8388608u) != 0u) &&
+        ((uPassModeAndFlags & 262144u) == 0u) &&
+        ((uPassModeAndFlags & 0xFFu) >= 4u);
+    if (useCoplanarSsShadow)
+    {
+        Texture2D<float> ssShadowMaskTex = ResourceDescriptorHeap[uSrvHeapFrameBase + 8230u];
+        const float ssVis = saturate(ssShadowMaskTex.Load(int3(int2(input.positionCS.xy), 0)));
+        if (effSsShadowW >= 0.999f)
+        {
+            shadowVis = ssVis;
+        }
+        else
+        {
+            const float csmVis = computeDirectionalShadowFactorCsm(
+                input.worldCamRel, baseShadowOffsetWS, input.shadowPosCS, shadowNdotL, extraReceiverBias, input.positionCS.xy, false);
+            shadowVis = lerp(csmVis, ssVis, effSsShadowW);
+        }
+    }
+    else
+#endif
+    {
+        shadowVis = computeDirectionalShadowFactorCsm(
+            input.worldCamRel, baseShadowOffsetWS, input.shadowPosCS, shadowNdotL, extraReceiverBias, input.positionCS.xy, allowScreenShadow);
+    }
     shadowVis *= firedodoEvalCloudShadowFactor(input.worldCamRel, L);
 
     float3 sssSunLin = float3(0.0f, 0.0f, 0.0f);
@@ -3860,6 +4093,7 @@ float4 shadeLitMeshCommonWithGlow(
         float3 iblRadiance = (R_ibl.z >= 0.0f)
             ? lerp(linearSkyHorizon, linearSkyZenith, smoothstep(0.0f, 0.85f, R_ibl.z))
             : lerp(linearSkyHorizon, linearSkyGround, saturate(-R_ibl.z * 2.5f));
+        float3 legacyEnvRad = iblRadiance;
         if (specAaEnvFilter > 0.0f)
         {
             float3 iblPrefiltered = lerp(lerp(linearSkyGround, linearSkyZenith, 0.55f), linearSkyHorizon, 0.42f);
@@ -3878,6 +4112,7 @@ float4 shadeLitMeshCommonWithGlow(
             float sunNorm = (specAaEnvFilter > 0.0f) ? ((sunPow + 2.0f) / max(preSunPow + 2.0f, 6.0f)) : 1.0f;
             const float foliageSheenAtten = (isTwoSidedBlinnFoliage || isPbrCutoutFoliage) ? (1.0f - 0.65f * specAaEnvFilter) : 1.0f;
             iblRadiance += linSunSky * pow(rDotSun, sunPow) * sunNorm * (0.15f + 0.85f * sunGloss * sunGloss) * shadowVis * foliageSheenAtten;
+            legacyEnvRad += linSunSky * pow(rDotSun, 96.0f) * shadowVis * foliageSheenAtten;
         }
 
         float probeAmbScale = max(0.0f, uReflectionProbeParams.w);
@@ -3914,17 +4149,27 @@ float4 shadeLitMeshCommonWithGlow(
             float skyDomeSrgb2x = clamp(lerp(aboveCloudSrgb, belowCloudSrgb, 1.0f - sqrt(sqrt(transSky))) * 2.0f, 0.0f, 5.0f);
             float skyDomeLinear = firedodoSrgbToLinearChannel(skyDomeSrgb2x) * skyHdrScale;
 
-            float3 groundBounceLin = sunlit * 0.16f + skyDomeLinear.xxx * 0.22f;
-            float hemiUp = (isTwoSidedBlinnFoliage || isPbrCutoutFoliage || isRiggedTwoSidedCard) ? 0.62f : saturate(N.z * 0.5f + 0.5f);
-            float3 probe0Irr = lerp(groundBounceLin, skyDomeLinear.xxx, 0.35f + 0.65f * hemiUp);
-            irradiance = lerp(amblit, probe0Irr * probeAmbScale, min(probeAmbScale, 1.0f));
-
             float3 skyZenLin = firedodoSrgbToLinearRgb(clamp(uEepSkyZenithAndMoon.xyz, 0.0f, 5.0f)) * skyHdrScale;
             float3 skyHorLin = firedodoSrgbToLinearRgb(clamp(uEepSkyHorizonAndHaze.xyz, 0.0f, 5.0f)) * skyHdrScale;
             a4LinearHorizonFog = skyHorLin;
+            // Paket 3: Preserve subtle sky color temperature in probe0 sky irradiance so skin tones stay natural.
+            float3 rawSkyAvg = lerp(skyHorLin, skyZenLin, 0.45f);
+            float rawSkyLuma = dot(rawSkyAvg, float3(0.2126f, 0.7152f, 0.0722f));
+            float3 skyTintLin = (rawSkyLuma > 1e-4f)
+                ? lerp(skyDomeLinear.xxx, rawSkyAvg * (skyDomeLinear / rawSkyLuma), 0.45f)
+                : skyDomeLinear.xxx;
+
+            float3 groundBounceLin = sunlit * 0.16f + skyTintLin * 0.22f;
+            float hemiUp = (isTwoSidedBlinnFoliage || isPbrCutoutFoliage)
+                ? 0.62f
+                : saturate(N.z * 0.5f + 0.5f);
+            float3 probe0Irr = lerp(groundBounceLin, skyTintLin, 0.35f + 0.65f * hemiUp);
+            irradiance = lerp(amblit, probe0Irr * probeAmbScale, min(probeAmbScale, 1.0f));
+
             float3 skyRefl = (R_ibl.z >= 0.0f)
                 ? lerp(skyHorLin, skyZenLin, pow(saturate(R_ibl.z), 0.55f))
                 : lerp(skyHorLin, groundBounceLin, saturate(-R_ibl.z * 2.5f));
+            float3 sharpSkyRefl = skyRefl;
             if (specAaEnvFilter > 0.0f)
             {
                 float3 skyPrefiltered = lerp(lerp(groundBounceLin, skyZenLin, 0.55f), skyHorLin, 0.42f);
@@ -3942,14 +4187,19 @@ float4 shadeLitMeshCommonWithGlow(
                 float sunNorm = (specAaEnvFilter > 0.0f) ? ((sunPow + 2.0f) / max(preSunPow + 2.0f, 6.0f)) : 1.0f;
                 const float foliageSheenAtten = (isTwoSidedBlinnFoliage || isPbrCutoutFoliage) ? (1.0f - 0.65f * specAaEnvFilter) : 1.0f;
                 skyRefl += sunlit * pow(rDotSun, sunPow) * sunNorm * (0.15f + 0.85f * sunGloss * sunGloss) * shadowVis * foliageSheenAtten;
+                sharpSkyRefl += sunlit * pow(rDotSun, 96.0f) * shadowVis * foliageSheenAtten;
             }
             iblRadiance = lerp(iblRadiance, skyRefl, min(probeAmbScale, 1.0f));
+            legacyEnvRad = lerp(legacyEnvRad, sharpSkyRefl, min(probeAmbScale, 1.0f));
         }
 )") + std::string(R"(
         float gtaoBentConf = 0.0f;
-        const float3 gtaoBentN = isRiggedTwoSidedCard
-            ? sunN
+        // Paket 3: Disable GTAO bent-normal downward tilt on legacy & rigged avatar surfaces so eye sockets/sclera stay bright.
+        const bool skipGtaoBentNormal = isRiggedTwoSidedCard || (!isGltfPbr && !isTerrainMat) || ((matFlags & 128u) != 0u);
+        const float3 gtaoBentN = skipGtaoBentNormal
+            ? N
             : firedodoSampleScreenGtaoBentNormal(input.positionCS.xy, N, gtaoBentConf);
+        const float probeRadRoughness = (!isGltfPbr && legacyGloss <= 1e-4f && legacyEnvIntensity > 1e-4f) ? 0.0f : roughness;
         float capturedRadWeight = 0.0f;
 #if defined(FIREDODO_PBR_CAPTURED_IBL) || defined(FIREDODO_SM66_BINDLESS)
 #ifdef FIREDODO_SM66_BINDLESS
@@ -3957,25 +4207,28 @@ float4 shadeLitMeshCommonWithGlow(
 #else
         const bool capturedIblActive = true;
 #endif
-#if (FIREDODO_SPEC_KIND != 1)
 #ifdef FIREDODO_SM66_BINDLESS
         const bool isPlanarMirrorIblSkip = ((uPassModeAndFlags & 262144u) != 0u);
         const uint activeMultiProbeCount = min(uPunctualAndWaveBCounts.z, 16u);
         float mpRadW = 0.0f;
-        if (!isTerrainMat && activeMultiProbeCount > 0u && !isPlanarMirrorIblSkip)
+        if (activeMultiProbeCount > 0u && !isPlanarMirrorIblSkip)
         {
-            float3 irrDirN = isRiggedTwoSidedCard ? sunN : gtaoBentN;
+            float3 irrDirN = gtaoBentN;
             mpRadW = firedodoEvaluateBindlessMultiProbes(
                 input.worldCamRel,
                 R_ibl,
                 irrDirN,
-                roughness,
+                probeRadRoughness,
                 probeAmbScale,
                 !a4ClassicMode,
                 amblit,
                 iblRadiance,
                 irradiance);
             capturedRadWeight = max(capturedRadWeight, mpRadW);
+            if (!isGltfPbr && mpRadW > 1e-4f)
+            {
+                legacyEnvRad = lerp(legacyEnvRad, iblRadiance, mpRadW);
+            }
         }
 #else
         const bool isPlanarMirrorIblSkip = false;
@@ -3984,7 +4237,7 @@ float4 shadeLitMeshCommonWithGlow(
         {
             const float capturedProbeRadius = uReflectionProbePosRadius.w;
             if (!isPlanarMirrorIblSkip && mpRadW < 0.99f &&
-                capturedIblActive && !isTerrainMat && capturedProbeRadius > 0.0f && isfinite(capturedProbeRadius) &&
+                capturedIblActive && capturedProbeRadius > 0.0f && isfinite(capturedProbeRadius) &&
                 (uReflectionProbeParams.z > 0.5f || (!a4ClassicMode && uReflectionProbeParams.y > 0.5f)))
             {
                 float3 probeOffset = (input.worldCamRel - uReflectionProbePosRadius.xyz) / capturedProbeRadius;
@@ -3999,14 +4252,21 @@ float4 shadeLitMeshCommonWithGlow(
                         float projected = dot(probeOffset, ray);
                         float sphereExit = sqrt(max(0.0f, projected * projected + 1.0f - probeOffsetSq)) - projected;
                         float3 probeDir = probeOffset + sphereExit * ray;
-                        float probeLod = roughness * max(0.0f, uReflectionProbeParams.x);
+                        float probeLod = probeRadRoughness * max(0.0f, uReflectionProbeParams.x);
                         float3 capturedRad = max(0.0f, firedodoSampleReflProbeCubeLevel(probeDir, probeLod).rgb);
                         iblRadiance = lerp(iblRadiance, capturedRad, probeWeight);
+                        if (!isGltfPbr && legacyEnvIntensity > 1e-4f)
+                        {
+                            float3 sharpCapRad = (probeLod > 0.05f)
+                                ? max(0.0f, firedodoSampleReflProbeCubeLevel(probeDir, 0.0f).rgb)
+                                : capturedRad;
+                            legacyEnvRad = lerp(legacyEnvRad, sharpCapRad, probeWeight);
+                        }
                         capturedRadWeight = max(capturedRadWeight, probeWeight);
                     }
                     if (!a4ClassicMode && uReflectionProbeParams.y > 0.5f)
                     {
-                        float3 irrN = isRiggedTwoSidedCard ? sunN : gtaoBentN;
+                        float3 irrN = gtaoBentN;
                         float projN = dot(probeOffset, irrN);
                         float exitN = sqrt(max(0.0f, projN * projN + 1.0f - probeOffsetSq)) - projN;
                         float3 probeNormDir = probeOffset + exitN * irrN;
@@ -4018,18 +4278,18 @@ float4 shadeLitMeshCommonWithGlow(
             }
         }
         float mirrorBlend = 0.0f;
-#ifdef FIREDODO_SM66_BINDLESS
+#if (FIREDODO_SPEC_KIND != 1) && defined(FIREDODO_SM66_BINDLESS)
         float3 mirrorLinRgb = float3(0.0f, 0.0f, 0.0f);
         if (firedodoSamplePlanarHeroMirror(input.worldCamRel, geomN, N, planarSampleRoughness, matFlags, isTerrainMat, mirrorLinRgb, mirrorBlend))
         {
             const float radianceWeight = legacyPlanarEnvWeight > 0.0f ? mirrorBlend * legacyPlanarEnvWeight : mirrorBlend;
             iblRadiance = lerp(iblRadiance, mirrorLinRgb, radianceWeight);
+            legacyEnvRad = lerp(legacyEnvRad, mirrorLinRgb, radianceWeight);
         }
 #endif
 #endif
         sssSunLin = a4ClassicMode ? (linSunSky * 1.35f) : max(sunlit, 0.0f);
         sssAmbLin = a4ClassicMode ? (firedodoSrgbToLinearRgb(max(irradiance * 0.9f, 0.0f)) * aoFactor) : max(irradiance * aoFactor, 0.0f);
-#endif
 )") + std::string(R"(
 #if (FIREDODO_SPEC_KIND == 3)
         {
@@ -4096,7 +4356,7 @@ float4 shadeLitMeshCommonWithGlow(
 
             float2 brdfSplit;
 #if defined(FIREDODO_PBR_CAPTURED_IBL) || defined(FIREDODO_SM66_BINDLESS)
-            if (capturedIblActive && (matFlags & 131072u) != 0u)
+            if (capturedIblActive)
             {
                 brdfSplit = firedodoSampleBrdfLutLevel(float2(nv, 1.0f - roughness));
             }
@@ -4116,13 +4376,9 @@ float4 shadeLitMeshCommonWithGlow(
             float nlPunctual = 0.001f;
             float3 diffPunctual = float3(0.0f, 0.0f, 0.0f);
             float3 specPunctual = float3(0.0f, 0.0f, 0.0f);
-            float3 pbrPunctualN = (isRiggedTwoSidedCard || isPbrFoliageCard) ? sunN : specAaFilteredN;
+            float3 pbrPunctualN = isPbrFoliageCard ? sunN : specAaFilteredN;
             firedodoPbrPunctual(dc, sc, roughness, pbrPunctualN, V, L, nlPunctual, diffPunctual, specPunctual);
-            if (isRiggedTwoSidedCard)
-            {
-                nlPunctual = lerp(0.32f, 1.0f, absNdotL);
-            }
-            else if (isPbrFoliageCard && dot(N, L) <= 0.0f)
+            if (isPbrFoliageCard && dot(N, L) <= 0.0f)
             {
                 nlPunctual = lerp(0.22f, 0.55f, absNdotL);
                 specPunctual *= 0.10f;
@@ -4135,24 +4391,26 @@ float4 shadeLitMeshCommonWithGlow(
                 float3 sunTerm = firedodoSrgbToLinearRgb(
                     firedodoLinearToSrgbRgb(min(pow(nlPunctual, 1.2f), shadowVis).xxx) * sunlit * 0.7f) * 3.141592653589793f;
                 float3 finalSun = clamp(sunTerm * ((diffPunctual + specPunctual) * shadowVis), 0.0f, 10.0f);
+                const float3 finalSunSrgb = firedodoLinearToSrgbRgb(finalSun) * 1.1f;
                 pbrColor = firedodoSrgbToLinearRgb(
-                    firedodoLinearToSrgbRgb(finalAmbient) + firedodoLinearToSrgbRgb(finalSun) * 1.1f);
+                    firedodoLinearToSrgbRgb(finalAmbient) + finalSunSrgb);
+                splitDiffAmb = max(pbrColor - firedodoSrgbToLinearRgb(finalSunSrgb), 0.0f);
             }
             else
             {
+                splitDiffAmb = max(pbrColor, 0.0f);
                 pbrColor += clamp(nlPunctual * (diffPunctual + specPunctual), 0.0f, 10.0f) * sunlit * 3.0f * shadowVis;
             }
+            splitSpecIbl = max(iblSpec, 0.0f);
             lit = max(0.0f, pbrColor + iblSpec + emissiveTexRgb);
         }
 #elif (FIREDODO_SPEC_KIND == 2)
         {
-            float3 bpSpecTint = ((matFlags & 8u) != 0u)
-                ? firedodoSrgbToLinearRgb(max(specTint, 0.0f))
-                : float3(1.0f, 1.0f, 1.0f);
-            const float shinyMirrorHint = (!isTwoSidedBlinnFoliage && legacyGloss >= 0.65f && legacyEnvIntensity >= 0.25f)
-                ? smoothstep(0.65f, 0.88f, legacyGloss)
+            float3 bpSpecTint = firedodoSrgbToLinearRgb(max(specTint, 0.0f));
+            const float shinyMirrorHint = (!isTwoSidedBlinnFoliage && legacyEnvIntensity >= 0.25f && (legacyGloss >= 0.65f || legacyEnvIntensity >= 0.70f))
+                ? max(smoothstep(0.65f, 0.88f, legacyGloss), smoothstep(0.60f, 0.75f, legacyEnvIntensity))
                 : 0.0f;
-            float envMask = saturate(max(legacyEnvIntensity, shinyMirrorHint * 0.72f) * (0.25f + 0.75f * legacyGloss));
+            float envMask = saturate(legacyEnvIntensity);
             if (isTwoSidedBlinnFoliage)
             {
                 envMask *= lerp(1.0f, 0.25f, saturate(specAaEnvFilter + saturate(1.0f - NdotV) * 0.5f));
@@ -4163,11 +4421,11 @@ float4 shadeLitMeshCommonWithGlow(
 #if defined(FIREDODO_PBR_CAPTURED_IBL) || defined(FIREDODO_SM66_BINDLESS)
 #if !defined(FIREDODO_SPEC_KIND) || (FIREDODO_SPEC_KIND != 1)
 #ifdef FIREDODO_SM66_BINDLESS
-            const float explicitBpMirror = (isExplicitMirrorFrag && legacyGloss > 0.45f)
-                ? smoothstep(0.45f, 0.78f, legacyGloss)
+            const float explicitBpMirror = (isExplicitMirrorFrag && (legacyGloss > 0.45f || legacyEnvIntensity >= 0.70f))
+                ? max(smoothstep(0.45f, 0.78f, legacyGloss), smoothstep(0.60f, 0.75f, legacyEnvIntensity))
                 : 0.0f;
             const float bpMirrorFactor = saturate(max(mirrorBlend, explicitBpMirror));
-            const float glossyMirrorBoost = bpMirrorFactor * smoothstep(0.45f, 0.75f, legacyGloss);
+            const float glossyMirrorBoost = bpMirrorFactor * max(smoothstep(0.45f, 0.75f, legacyGloss), smoothstep(0.60f, 0.75f, legacyEnvIntensity));
             bpMirrorBoost = max(glossyMirrorBoost, mirrorBlend * legacyPlanarEnvWeight);
             const float bpMaxAlb = max(albedo.r, max(albedo.g, albedo.b));
             bpPatinaVis = (!isTerrainMat && outAlpha < 0.98f)
@@ -4183,14 +4441,14 @@ float4 shadeLitMeshCommonWithGlow(
 #endif
 #endif
 #endif
-            float3 kD_bp = saturate(1.0f - bpSpecTint * (envMask * 0.35f)) * (1.0f - 0.96f * bpMirrorBoost);
+            float3 kD_bp = (1.0f - 0.96f * bpMirrorBoost).xxx;
             if (!isTerrainMat && bpMirrorBoost > 0.05f && outAlpha < 0.98f && legacyEnvIntensity >= 0.25f)
             {
                 kD_bp *= lerp(outAlpha, 1.0f, bpPatinaVis);
                 float targetBpMirAlpha = bpMirrorBoost * 0.75f;
 #if !defined(FIREDODO_SPEC_KIND) || (FIREDODO_SPEC_KIND != 1)
 #ifdef FIREDODO_SM66_BINDLESS
-                targetBpMirAlpha = lerp(targetBpMirAlpha, 0.985f, saturate(mirrorBlend * smoothstep(0.45f, 0.78f, legacyGloss)));
+                targetBpMirAlpha = lerp(targetBpMirAlpha, 0.985f, saturate(mirrorBlend * max(smoothstep(0.45f, 0.78f, legacyGloss), smoothstep(0.60f, 0.75f, legacyEnvIntensity))));
 #endif
 #endif
                 outAlpha = max(outAlpha, saturate(targetBpMirAlpha));
@@ -4201,37 +4459,38 @@ float4 shadeLitMeshCommonWithGlow(
             float3 bpDiffuse;
             if (a4ClassicMode)
             {
-                float3 clsAmb = firedodoSrgbToLinearRgb(irradiance * 0.9f) * bpEffGtao;
-                float3 clsSun = firedodoSrgbToLinearRgb(sunlit * (NdotL * shadowVis * 0.72f));
+                // I8: Keep original sRGB-domain ambient+sun sum and derive splitDiffAmb by subtraction.
+                float daCls = pow(NdotL, 1.2f);
+                float3 sunContribCls = min(daCls, shadowVis).xxx;
+                const float3 bpSunTerm = firedodoLinearToSrgbRgb(sunContribCls) * sunlit * 0.7f;
+                const float3 bpScale = albedo * kD_bp * matAoFactor;
                 bpDiffuse = firedodoSrgbToLinearRgb(
-                    firedodoLinearToSrgbRgb(clsAmb) + firedodoLinearToSrgbRgb(clsSun) * 1.1f) * (albedo * kD_bp * matAoFactor);
+                    irradiance * (0.9f * bpEffGtao) + bpSunTerm) * bpScale;
+                const float3 bpSunOnlyLin = firedodoSrgbToLinearRgb(bpSunTerm) * bpScale;
+                splitDiffAmb = max(bpDiffuse - bpSunOnlyLin, 0.0f);
             }
             else
             {
-                bpDiffuse = albedo * kD_bp * (irradiance * bpEffAoFactor + sunlit * (NdotL * shadowVis * 0.92f));
+                splitDiffAmb = max(albedo * kD_bp * irradiance * bpEffAoFactor, 0.0f);
+                bpDiffuse = albedo * kD_bp * (irradiance * bpEffAoFactor + sunlit * (NdotL * shadowVis));
             }
-            float3 bpSpec = float3(0.0f, 0.0f, 0.0f);
-            if (legacyGloss > 1e-4f && specNdotL > 0.0f && shadowVis > 1e-4f)
-            {
-                float3 H_bp = normalize(L + V);
-                float3 bpSpecN = isRiggedTwoSidedCard ? sunN : specAaFilteredN;
-                float NdotH_bp = saturate(dot(bpSpecN, H_bp));
-                if (NdotH_bp > 1e-4f)
-                {
-                    float specPow = exp2(7.5f * legacyGloss + 1.0f);
-                    float3 sunSpecCol = a4ClassicMode ? firedodoSrgbToLinearRgb(max(sunlit, 0.0f)) : sunlit;
-                    bpSpec = bpSpecTint * ((specPow + 2.0f) * 0.025f * legacyGloss) * pow(NdotH_bp, specPow) * (specNdotL * shadowVis) * sunSpecCol;
-                }
-            }
+            float3 sunSpecCol = a4ClassicMode ? firedodoSrgbToLinearRgb(max(sunlit, 0.0f)) : sunlit;
+            float3 bpSpecN = specAaFilteredN;
+            float3 bpSpec = firedodoEvalLegacyBlinnSpec(bpSpecN, V, L, legacyGloss, shadowVis, sunSpecCol, bpSpecTint);
             float envShadowAtten = lerp(lerp(0.35f, 1.0f, shadowVis), 1.0f, max(bpMirrorBoost, capturedRadWeight * shinyMirrorHint));
             const float bpSpecAo = matAoFactor * computeSpecularAO(NdotV, bpEffGtao, roughness, uPunctualAndWaveBCounts.w);
-            float3 bpEnv = (envMask > 1e-4f)
-                ? (iblRadiance * bpSpecTint * (envMask * bpEnvGain * bpSpecAo * envShadowAtten))
-                : float3(0.0f, 0.0f, 0.0f);
-            lit = max(0.0f, bpDiffuse + bpSpec + bpEnv + emissiveTexRgb);
-            if (emissiveBoost > 0.5f && (matFlags & 1024u) == 0u && (matFlags & 4u) == 0u)
+            lit = bpDiffuse;
+            const bool allowBpGlare = ((matFlags & 16u) != 0u) && (((matFlags & 256u) == 0u) || ((matFlags & 512u) != 0u));
+            firedodoApplyLegacyGlossAndEnv(
+                lit, albedo, bpSpec, iblRadiance, legacyEnvRad, bpSpecTint, legacyGloss, envMask,
+                legacyEmissiveMask, NdotV, bpSpecAo, bpMirrorBoost, bpEnvGain, envShadowAtten,
+                emissiveTexRgb, allowBpGlare, input.color.a, outAlpha);
+            splitSpecIbl = max(lit - bpDiffuse - bpSpec - emissiveTexRgb, 0.0f);
+            if (emissiveBoost > 0.5f && (matFlags & 1024u) == 0u && (matFlags & 4u) == 0u && (matFlags & 0x00100000u) == 0u)
             {
                 lit = max(lit, albedo * (a4ClassicMode ? 1.0f : 1.25f));
+                splitDiffAmb = float3(0.0f, 0.0f, 0.0f);
+                splitSpecIbl = float3(0.0f, 0.0f, 0.0f);
             }
         }
 )") + std::string(R"(
@@ -4301,7 +4560,7 @@ float4 shadeLitMeshCommonWithGlow(
 
             float2 brdfSplit;
 #if defined(FIREDODO_PBR_CAPTURED_IBL) || defined(FIREDODO_SM66_BINDLESS)
-            if (capturedIblActive && (matFlags & 131072u) != 0u)
+            if (capturedIblActive)
             {
                 brdfSplit = firedodoSampleBrdfLutLevel(float2(nv, 1.0f - roughness));
             }
@@ -4321,13 +4580,9 @@ float4 shadeLitMeshCommonWithGlow(
             float nlPunctual = 0.001f;
             float3 diffPunctual = float3(0.0f, 0.0f, 0.0f);
             float3 specPunctual = float3(0.0f, 0.0f, 0.0f);
-            float3 pbrPunctualN = (isRiggedTwoSidedCard || isPbrFoliageCard) ? sunN : specAaFilteredN;
+            float3 pbrPunctualN = isPbrFoliageCard ? sunN : specAaFilteredN;
             firedodoPbrPunctual(dc, sc, roughness, pbrPunctualN, V, L, nlPunctual, diffPunctual, specPunctual);
-            if (isRiggedTwoSidedCard)
-            {
-                nlPunctual = lerp(0.32f, 1.0f, absNdotL);
-            }
-            else if (isPbrFoliageCard && dot(N, L) <= 0.0f)
+            if (isPbrFoliageCard && dot(N, L) <= 0.0f)
             {
                 nlPunctual = lerp(0.22f, 0.55f, absNdotL);
                 specPunctual *= 0.10f;
@@ -4340,24 +4595,26 @@ float4 shadeLitMeshCommonWithGlow(
                 float3 sunTerm = firedodoSrgbToLinearRgb(
                     firedodoLinearToSrgbRgb(min(pow(nlPunctual, 1.2f), shadowVis).xxx) * sunlit * 0.7f) * 3.141592653589793f;
                 float3 finalSun = clamp(sunTerm * ((diffPunctual + specPunctual) * shadowVis), 0.0f, 10.0f);
+                const float3 finalSunSrgb = firedodoLinearToSrgbRgb(finalSun) * 1.1f;
                 pbrColor = firedodoSrgbToLinearRgb(
-                    firedodoLinearToSrgbRgb(finalAmbient) + firedodoLinearToSrgbRgb(finalSun) * 1.1f);
+                    firedodoLinearToSrgbRgb(finalAmbient) + finalSunSrgb);
+                splitDiffAmb = max(pbrColor - firedodoSrgbToLinearRgb(finalSunSrgb), 0.0f);
             }
             else
             {
+                splitDiffAmb = max(pbrColor, 0.0f);
                 pbrColor += clamp(nlPunctual * (diffPunctual + specPunctual), 0.0f, 10.0f) * sunlit * 3.0f * shadowVis;
             }
+            splitSpecIbl = max(iblSpec, 0.0f);
             lit = max(0.0f, pbrColor + iblSpec + emissiveTexRgb);
         }
         else
         {
-            float3 bpSpecTint = ((matFlags & 8u) != 0u)
-                ? firedodoSrgbToLinearRgb(max(specTint, 0.0f))
-                : float3(1.0f, 1.0f, 1.0f);
-            const float shinyMirrorHint = (!isTwoSidedBlinnFoliage && legacyGloss >= 0.65f && legacyEnvIntensity >= 0.25f)
-                ? smoothstep(0.65f, 0.88f, legacyGloss)
+            float3 bpSpecTint = firedodoSrgbToLinearRgb(max(specTint, 0.0f));
+            const float shinyMirrorHint = (!isTwoSidedBlinnFoliage && legacyEnvIntensity >= 0.25f && (legacyGloss >= 0.65f || legacyEnvIntensity >= 0.70f))
+                ? max(smoothstep(0.65f, 0.88f, legacyGloss), smoothstep(0.60f, 0.75f, legacyEnvIntensity))
                 : 0.0f;
-            float envMask = saturate(max(legacyEnvIntensity, shinyMirrorHint * 0.72f) * (0.25f + 0.75f * legacyGloss));
+            float envMask = saturate(legacyEnvIntensity);
             if (isTwoSidedBlinnFoliage)
             {
                 envMask *= lerp(1.0f, 0.25f, saturate(specAaEnvFilter + saturate(1.0f - NdotV) * 0.5f));
@@ -4368,11 +4625,11 @@ float4 shadeLitMeshCommonWithGlow(
 #if defined(FIREDODO_PBR_CAPTURED_IBL) || defined(FIREDODO_SM66_BINDLESS)
 #if !defined(FIREDODO_SPEC_KIND) || (FIREDODO_SPEC_KIND != 1)
 #ifdef FIREDODO_SM66_BINDLESS
-            const float explicitBpMirror = (isExplicitMirrorFrag && legacyGloss > 0.45f)
-                ? smoothstep(0.45f, 0.78f, legacyGloss)
+            const float explicitBpMirror = (isExplicitMirrorFrag && (legacyGloss > 0.45f || legacyEnvIntensity >= 0.70f))
+                ? max(smoothstep(0.45f, 0.78f, legacyGloss), smoothstep(0.60f, 0.75f, legacyEnvIntensity))
                 : 0.0f;
             const float bpMirrorFactor = saturate(max(mirrorBlend, explicitBpMirror));
-            const float glossyMirrorBoost = bpMirrorFactor * smoothstep(0.45f, 0.75f, legacyGloss);
+            const float glossyMirrorBoost = bpMirrorFactor * max(smoothstep(0.45f, 0.75f, legacyGloss), smoothstep(0.60f, 0.75f, legacyEnvIntensity));
             bpMirrorBoost = max(glossyMirrorBoost, mirrorBlend * legacyPlanarEnvWeight);
             const float bpMaxAlb = max(albedo.r, max(albedo.g, albedo.b));
             bpPatinaVis = (!isTerrainMat && outAlpha < 0.98f)
@@ -4388,14 +4645,15 @@ float4 shadeLitMeshCommonWithGlow(
 #endif
 #endif
 #endif
-            float3 kD_bp = saturate(1.0f - bpSpecTint * (envMask * 0.35f)) * (1.0f - 0.96f * bpMirrorBoost);
+            const bool useTerrainDielectricIbl = isTerrainMat && hasTerrainSplat4 && (legacyEnvIntensity <= 1e-4f) && (emissiveBoost <= 1e-4f);
+            float3 kD_bp = ((useTerrainDielectricIbl ? 0.96f : 1.0f) * (1.0f - 0.96f * bpMirrorBoost)).xxx;
             if (!isTerrainMat && bpMirrorBoost > 0.05f && outAlpha < 0.98f && legacyEnvIntensity >= 0.25f)
             {
                 kD_bp *= lerp(outAlpha, 1.0f, bpPatinaVis);
                 float targetBpMirAlpha = bpMirrorBoost * 0.75f;
 #if !defined(FIREDODO_SPEC_KIND) || (FIREDODO_SPEC_KIND != 1)
 #ifdef FIREDODO_SM66_BINDLESS
-                targetBpMirAlpha = lerp(targetBpMirAlpha, 0.985f, saturate(mirrorBlend * smoothstep(0.45f, 0.78f, legacyGloss)));
+                targetBpMirAlpha = lerp(targetBpMirAlpha, 0.985f, saturate(mirrorBlend * max(smoothstep(0.45f, 0.78f, legacyGloss), smoothstep(0.60f, 0.75f, legacyEnvIntensity))));
 #endif
 #endif
                 outAlpha = max(outAlpha, saturate(targetBpMirAlpha));
@@ -4406,37 +4664,68 @@ float4 shadeLitMeshCommonWithGlow(
             float3 bpDiffuse;
             if (a4ClassicMode)
             {
-                float3 clsAmb = firedodoSrgbToLinearRgb(irradiance * 0.9f) * bpEffGtao;
-                float3 clsSun = firedodoSrgbToLinearRgb(sunlit * (NdotL * shadowVis * 0.72f));
+                // I8: Keep original sRGB-domain ambient+sun sum and derive splitDiffAmb by subtraction.
+                float daCls = pow(NdotL, 1.2f);
+                float3 sunContribCls = min(daCls, shadowVis).xxx;
+                const float3 bpSunTerm = firedodoLinearToSrgbRgb(sunContribCls) * sunlit * 0.7f;
+                const float3 bpScale = albedo * kD_bp * matAoFactor;
                 bpDiffuse = firedodoSrgbToLinearRgb(
-                    firedodoLinearToSrgbRgb(clsAmb) + firedodoLinearToSrgbRgb(clsSun) * 1.1f) * (albedo * kD_bp * matAoFactor);
+                    irradiance * (0.9f * bpEffGtao) + bpSunTerm) * bpScale;
+                const float3 bpSunOnlyLin = firedodoSrgbToLinearRgb(bpSunTerm) * bpScale;
+                splitDiffAmb = max(bpDiffuse - bpSunOnlyLin, 0.0f);
             }
             else
             {
-                bpDiffuse = albedo * kD_bp * (irradiance * bpEffAoFactor + sunlit * (NdotL * shadowVis * 0.92f));
+                splitDiffAmb = max(albedo * kD_bp * irradiance * bpEffAoFactor, 0.0f);
+                bpDiffuse = albedo * kD_bp * (irradiance * bpEffAoFactor + sunlit * (NdotL * shadowVis));
             }
-            float3 bpSpec = float3(0.0f, 0.0f, 0.0f);
-            if (legacyGloss > 1e-4f && specNdotL > 0.0f && shadowVis > 1e-4f)
+            float3 sunSpecCol = a4ClassicMode ? firedodoSrgbToLinearRgb(max(sunlit, 0.0f)) : sunlit;
+            float3 bpSpecN = specAaFilteredN;
+            float3 bpSpec = firedodoEvalLegacyBlinnSpec(bpSpecN, V, L, legacyGloss, shadowVis, sunSpecCol, bpSpecTint);
+            if (useTerrainDielectricIbl)
             {
-                float3 H_bp = normalize(L + V);
-                float3 bpSpecN = isRiggedTwoSidedCard ? sunN : specAaFilteredN;
-                float NdotH_bp = saturate(dot(bpSpecN, H_bp));
-                if (NdotH_bp > 1e-4f)
+                float nvT = clamp(abs(dot(N, V)), 0.001f, 1.0f);
+                float soT = saturate(pow(nvT + matAoFactor, 2.0f) - 1.0f + matAoFactor);
+                float3 terrIblRad = iblRadiance * lerp(soT, 1.0f, clamp((1.0f - roughness) * 0.75f, 0.0f, 0.85f));
+                float gtaoSpecOccT = computeSpecularAO(nvT, bpEffGtao, roughness, uPunctualAndWaveBCounts.w);
+                if (gtaoBentConf > 0.01f)
                 {
-                    float specPow = exp2(7.5f * legacyGloss + 1.0f);
-                    float3 sunSpecCol = a4ClassicMode ? firedodoSrgbToLinearRgb(max(sunlit, 0.0f)) : sunlit;
-                    bpSpec = bpSpecTint * ((specPow + 2.0f) * 0.025f * legacyGloss) * pow(NdotH_bp, specPow) * (specNdotL * shadowVis) * sunSpecCol;
+                    const float bentSpecVisT = smoothstep(-0.18f, 0.32f, dot(R_ibl, gtaoBentN));
+                    gtaoSpecOccT *= lerp(1.0f, bentSpecVisT, gtaoBentConf * (1.0f - roughness * 0.55f));
                 }
+                float2 brdfSplitT;
+#if defined(FIREDODO_PBR_CAPTURED_IBL) || defined(FIREDODO_SM66_BINDLESS)
+                if (capturedIblActive)
+                {
+                    brdfSplitT = firedodoSampleBrdfLutLevel(float2(nvT, 1.0f - roughness));
+                }
+                else
+#endif
+                {
+                    float oneMinusNvT = 1.0f - nvT;
+                    brdfSplitT = float2(1.0f - roughness * 0.25f, pow(oneMinusNvT, 5.0f) * (1.0f - roughness));
+                }
+                float3 iblSpecT = terrIblRad * (0.04f * brdfSplitT.x + brdfSplitT.y) * (matAoFactor * gtaoSpecOccT);
+                lit = max(0.0f, bpDiffuse + bpSpec + iblSpecT + emissiveTexRgb);
+                splitSpecIbl = max(iblSpecT, 0.0f);
             }
-            float envShadowAtten = lerp(lerp(0.35f, 1.0f, shadowVis), 1.0f, max(bpMirrorBoost, capturedRadWeight * shinyMirrorHint));
-            const float bpSpecAo = matAoFactor * computeSpecularAO(NdotV, bpEffGtao, roughness, uPunctualAndWaveBCounts.w);
-            float3 bpEnv = (envMask > 1e-4f)
-                ? (iblRadiance * bpSpecTint * (envMask * bpEnvGain * bpSpecAo * envShadowAtten))
-                : float3(0.0f, 0.0f, 0.0f);
-            lit = max(0.0f, bpDiffuse + bpSpec + bpEnv + emissiveTexRgb);
-            if (emissiveBoost > 0.5f && (matFlags & 1024u) == 0u && (matFlags & 4u) == 0u)
+            else
+            {
+                float envShadowAtten = lerp(lerp(0.35f, 1.0f, shadowVis), 1.0f, max(bpMirrorBoost, capturedRadWeight * shinyMirrorHint));
+                const float bpSpecAo = matAoFactor * computeSpecularAO(NdotV, bpEffGtao, roughness, uPunctualAndWaveBCounts.w);
+                lit = bpDiffuse;
+                const bool allowBpGlare = ((matFlags & 16u) != 0u) && (((matFlags & 256u) == 0u) || ((matFlags & 512u) != 0u));
+                firedodoApplyLegacyGlossAndEnv(
+                    lit, albedo, bpSpec, iblRadiance, legacyEnvRad, bpSpecTint, legacyGloss, envMask,
+                    legacyEmissiveMask, NdotV, bpSpecAo, bpMirrorBoost, bpEnvGain, envShadowAtten,
+                    emissiveTexRgb, allowBpGlare, input.color.a, outAlpha);
+                splitSpecIbl = max(lit - bpDiffuse - bpSpec - emissiveTexRgb, 0.0f);
+            }
+            if (emissiveBoost > 0.5f && (matFlags & 1024u) == 0u && (matFlags & 4u) == 0u && (matFlags & 0x00100000u) == 0u)
             {
                 lit = max(lit, albedo * (a4ClassicMode ? 1.0f : 1.25f));
+                splitDiffAmb = float3(0.0f, 0.0f, 0.0f);
+                splitSpecIbl = float3(0.0f, 0.0f, 0.0f);
             }
         }
 #endif
@@ -4462,7 +4751,7 @@ float4 shadeLitMeshCommonWithGlow(
         if (specNdotL > 0.0f)
         {
             float3 H = normalize(L + V);
-            float3 specN = isRiggedTwoSidedCard ? sunN : specAaFilteredN;
+            float3 specN = specAaFilteredN;
             float NdotH = saturate(dot(specN, H));
             if (NdotH > 1e-4f)
             {
@@ -4694,7 +4983,7 @@ float4 shadeLitMeshCommonWithGlow(
             ? (envSky * F * envSmoothMask * specAo * pbrReflBoost * envShadowAtten)
             : float3(0.0f, 0.0f, 0.0f);
 
-        float hemi = isRiggedTwoSidedCard ? 0.62f : (isPbrMat ? saturate(N.z * 0.5f + 0.5f) : saturate(geomN.z * 0.5f + 0.5f));
+        float hemi = isPbrMat ? saturate(N.z * 0.5f + 0.5f) : saturate(geomN.z * 0.5f + 0.5f);
         float3 skyAmbient = uEepAmbientColorAndProbeAmb.xyz;
         float3 groundAmbient = skyAmbient * float3(0.82f, 0.79f, 0.75f);
         float3 skyAmb = (lerp(groundAmbient, skyAmbient, hemi) + (isPbrMat ? localProbeAmbBoost : (localProbeAmbBoost * 0.35f))) * aoFactor;
@@ -4753,7 +5042,7 @@ float4 shadeLitMeshCommonWithGlow(
                     const float mpFallbackW = firedodoEvaluateBindlessMultiProbes(
                         input.worldCamRel,
                         R,
-                        isRiggedTwoSidedCard ? sunN : N,
+                        N,
                         roughness,
                         fallbackProbeAmb,
                         true,
@@ -4857,7 +5146,7 @@ float4 shadeLitMeshCommonWithGlow(
             sssSunLin,
             shadowVis,
             isGltfPbr ? metallic : 0.0f,
-            roughness,
+            isGltfPbr ? roughness : 0.5f,
             isTwoSidedBlinnFoliage || isPbrCutoutFoliage,
             (matFlags & 128u) != 0u);
         if (useLinearMeshAlbedo)
@@ -4871,23 +5160,41 @@ float4 shadeLitMeshCommonWithGlow(
     }
 
 #ifdef FIREDODO_SM66_BINDLESS
-    // Wildfire R154 (PT Steg 2): When ReSTIR DI handles opaque local lights with hardware DXR shadows,
-    // skip unshadowed raster punctual lights on opaque/masked primary surfaces to prevent double-counting
-    // and wall light leakage, while keeping raster punctual lights for transparent alpha, particles,
-    // two-pass alpha hair (passMode 6), and planar mirror passes.
+    // Wildfire R154 (PT Steg 2) + I7: When ReSTIR DI handles opaque local lights with hardware DXR shadows,
+    // skip unshadowed raster direct punctual lights on dry opaque/masked primary surfaces, while keeping
+    // skin SSS / two-sided foliage backface and submerged pool bottoms viewed from above water.
+    const float3 puncWorldPos = input.worldCamRel + uCameraOriginAndTime.xyz;
+    const float puncWaterZ = firedodoResolveWaterHeightAtWorldXY(puncWorldPos.xy);
+    const bool puncCamInDryExcl = isCameraInWaterExclusion();
+    const bool puncCamUnderwater = !puncCamInDryExcl &&
+        ((((uEepCelestialAndWaterFlags.w & 1u) != 0u) && (uEepCelestialAndWaterFlags.z != 0u)) ||
+         (uCameraOriginAndTime.z < puncWaterZ));
+    const float puncSubmergedDepth = (!puncCamUnderwater && !puncCamInDryExcl)
+        ? max(0.0f, puncWaterZ - puncWorldPos.z)
+        : 0.0f;
+    const float puncSubmergedRasterW = (puncSubmergedDepth > 0.02f)
+        ? smoothstep(0.0f, 0.35f, puncSubmergedDepth)
+        : 0.0f;
     const bool restirDiHandlesOpaquePunctual =
         ((uPunctualAndWaveBCounts.w & 33554432u) != 0u) &&
         ((matFlags & 16u) == 0u) &&
         !isParticle &&
         ((uPassModeAndFlags & 262144u) == 0u) &&
-        ((uPassModeAndFlags & 0xFFu) != 6u);
-    if (hasPunctualLights && !restirDiHandlesOpaquePunctual)
+        ((uPassModeAndFlags & 0xFFu) != 6u) &&
+        (puncSubmergedRasterW < 0.999f);
+    const bool punctualAllowSkin = !isParticle && !isRiggedTwoSidedCard && ((matFlags & 128u) != 0u);
+    const bool punctualAllowFoliage = !isParticle && (isTwoSidedBlinnFoliage || isPbrCutoutFoliage);
+    const bool needRestirSssOrBackface =
+        restirDiHandlesOpaquePunctual && (punctualAllowSkin || punctualAllowFoliage);
+    const bool partialSubmergedDirect =
+        restirDiHandlesOpaquePunctual && (puncSubmergedRasterW > 0.001f);
+    if (hasPunctualLights && (!restirDiHandlesOpaquePunctual || needRestirSssOrBackface || partialSubmergedDirect))
     {
         const float3 linAlbForPunctual = useLinearMeshAlbedo ? albedo : firedodoSrgbToLinearRgb(max(albedo, 0.0f));
-        const float3 linSpecTintForPunctual = (!isGltfPbr && ((matFlags & 8u) != 0u))
+        const float3 linSpecTintForPunctual = !isGltfPbr
             ? firedodoSrgbToLinearRgb(max(specTint, 0.0f))
             : float3(1.0f, 1.0f, 1.0f);
-        const float3 punctualHdr = firedodoEvaluateBindlessPunctualLights(
+        float3 punctualHdr = firedodoEvaluateBindlessPunctualLights(
             input.worldCamRel,
             N,
             V,
@@ -4896,9 +5203,14 @@ float4 shadeLitMeshCommonWithGlow(
             roughness,
             isGltfPbr ? metallic : 0.0f,
             isGltfPbr,
-            isTwoSidedBlinnFoliage || isRiggedTwoSidedCard || litParticleActive,
-            !isParticle && !isRiggedTwoSidedCard && ((matFlags & 128u) != 0u),
-            !isParticle && (isTwoSidedBlinnFoliage || isPbrCutoutFoliage));
+            isTwoSidedBlinnFoliage || litParticleActive,
+            punctualAllowSkin,
+            punctualAllowFoliage,
+            restirDiHandlesOpaquePunctual && !partialSubmergedDirect);
+        if (partialSubmergedDirect)
+        {
+            punctualHdr *= needRestirSssOrBackface ? max(puncSubmergedRasterW, 0.5f) : puncSubmergedRasterW;
+        }
         if (useLinearMeshAlbedo)
         {
             lit += punctualHdr;
@@ -4913,6 +5225,8 @@ float4 shadeLitMeshCommonWithGlow(
     if (useCoherentA4Pbr && a4ClassicMode)
     {
         lit *= 1.1f;
+        splitDiffAmb *= 1.1f;
+        splitSpecIbl *= 1.1f;
     }
 
     float camWorldZ = uCameraOriginAndTime.z;
@@ -5005,9 +5319,23 @@ float4 shadeLitMeshCommonWithGlow(
             ? a4LinearHorizonFog
             : (useLinearMeshAlbedo ? firedodoSrgbToLinearRgb(saturate(uEepSkyHorizonAndHaze.xyz)) : uEepSkyHorizonAndHaze.xyz);
         lit = lerp(lit, hazeRgb, fogFactor * 0.14f);
+        splitDiffAmb *= (1.0f - fogFactor * 0.14f);
+        splitSpecIbl *= (1.0f - fogFactor * 0.14f);
     }
 
 #ifdef FIREDODO_HDR_WORLD_RTV
+#ifdef FIREDODO_SM66_BINDLESS
+    // I16: Never write main-view indirect split targets during planar mirror pass (bit 262144u).
+    if (!emitDualSrcGlow && writeHdrGlowToAlpha && uDxrPhase2Params.x > 0.5f && useLinearMeshAlbedo && !applyUwHere &&
+        ((uPassModeAndFlags & 262144u) == 0u))
+    {
+        RWTexture2D<float4> uSplitDiff = ResourceDescriptorHeap[uSrvHeapFrameBase + 8208u];
+        RWTexture2D<float4> uSplitSpec = ResourceDescriptorHeap[uSrvHeapFrameBase + 8209u];
+        const uint2 splitPx = uint2(input.positionCS.xy);
+        uSplitDiff[splitPx] = float4(max(splitDiffAmb, 0.0f), 1.0f);
+        uSplitSpec[splitPx] = float4(max(splitSpecIbl, 0.0f), 1.0f);
+    }
+#endif
     outHdrGlowMask = saturate(hdrGlowMask);
     const float finalHdrAlpha = writeHdrGlowToAlpha ? outHdrGlowMask : outAlpha;
     if (useLinearMeshAlbedo)
@@ -5177,6 +5505,7 @@ float4 PSLitMeshMain(VS3DOut input, bool isFrontFace : SV_IsFrontFace) : SV_Targ
     return PSLitOpaqueMain(input, isFrontFace);
 }
 #else
+)") + std::string(R"(
 float4 PSLitMeshCommonWithGlow(VS3DOut input, bool isFrontFace, bool emitDualSrcGlow, out float outGlowMask)
 {
     outGlowMask = 0.0f;
@@ -5314,7 +5643,15 @@ float4 PSLitMeshCommonWithGlow(VS3DOut input, bool isFrontFace, bool emitDualSrc
     else if (alphaCutoff > 0.0f)
 #endif
     {
-        float effCutoff = (isPbrAlphaBlend && ((matFlags & (128u | 256u | 512u)) == 0u) && alphaCutoff < 0.02f) ? (1.0f / 1024.0f) : alphaCutoff;
+        // Paket 3: Do not clip nearly-clear glossy/shiny legacy translucent faces (corneas / glass)
+        // so catchlights survive glare alpha lift (materialF.glsl:479-481).
+        const bool isLegacyGlareAlpha = ((matFlags & (32u | 16u)) == 16u) &&
+            (((matFlags & 256u) == 0u) || ((matFlags & 512u) != 0u)) &&
+            (alphaCutoff < 0.02f) &&
+            (((1.0f - uMaterialParams.x) > 0.05f) || (uMaterialParams.y > 0.05f));
+        float effCutoff = isLegacyGlareAlpha
+            ? 0.0f
+            : ((isPbrAlphaBlend && ((matFlags & (128u | 256u | 512u)) == 0u) && alphaCutoff < 0.02f) ? (1.0f / 1024.0f) : alphaCutoff);
         if (alphaCutoff >= 0.02f && (matFlags & (256u | 512u)) == 0u)
         {
             effCutoff = firedodoRelaxCutoutCutoffForMip(
@@ -5325,10 +5662,6 @@ float4 PSLitMeshCommonWithGlow(VS3DOut input, bool isFrontFace, bool emitDualSrc
                 length(input.worldCamRel));
         }
         clip(baseAlpha - effCutoff);
-    }
-    if ((matFlags & 512u) != 0u && baseAlpha >= 0.90f)
-    {
-        discard;
     }
     float3 baseRgb = texColor.rgb * input.color.rgb * uBaseColorFactor.rgb;
     const bool isRiggedHairCorePass = ((matFlags & 256u) != 0u) && ((matFlags & 512u) == 0u);
@@ -5358,6 +5691,12 @@ float4 PSLitMeshCommonWithGlow(VS3DOut input, bool isFrontFace, bool emitDualSrc
     clip(outAlpha - 0.25f);
     return float4(0.0f, 0.0f, 0.0f, outAlpha);
 #endif
+    // Paket 4: Pass 5 Hair Core PSO is depth-only (RenderTargetWriteMask = 0); Pass 6 Fringe shades full [0.004..1.0].
+    if (isRiggedHairCorePass)
+    {
+        outGlowMask = 0.0f;
+        return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
 #ifdef FIREDODO_SM66_BINDLESS
     const bool isParticleDraw = ((pkt.metaPacked.x & 2048u) != 0u);
     const bool writeGlowToHdrAlpha = ((uPassModeAndFlags & 0xFFu) < 4u);
@@ -5412,6 +5751,11 @@ PSLitDualSrcOut PSLitAlphaDualSrcBindlessMain(VS3DOut input, bool isFrontFace : 
     o.glow = float4(0.0f, 0.0f, 0.0f, 0.0f);
 #endif
     return o;
+}
+[earlydepthstencil]
+PSLitDualSrcOut PSLitAlphaDualSrcEarlyZBindlessMain(VS3DOut input, bool isFrontFace : SV_IsFrontFace)
+{
+    return PSLitAlphaDualSrcBindlessMain(input, isFrontFace);
 }
 #endif
 #endif

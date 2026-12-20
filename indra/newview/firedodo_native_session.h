@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Explicit single-threaded owner for a native device/queue/NGX session.
 // Call close before destruction. On timeout/failure retain this entire owner;
 // its destructor is not a GPU drain or a device-loss recovery mechanism.

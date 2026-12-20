@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Reuse the independently exercised legacy viewer ownership fixture; the
 // renamed entry point is not run by this executable.
 #define main firedodoLegacyCompanionProofMain

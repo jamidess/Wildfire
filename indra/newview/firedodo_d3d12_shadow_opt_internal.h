@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 // Paket C (ARCH C4 + Gap G11/G13):
 // 1. Position-only shadow index buffer welding via meshopt_generateShadowIndexBuffer
@@ -11,6 +13,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -25,6 +29,9 @@ namespace firedodo_d3d12_shadow_opt
     // to <= 12288 indices (4096 tris); larger meshes keep full position welding without stalling
     // Step2a arenaMs for 11-16 ms on static burst frames.
     inline constexpr std::uint32_t kMaxStaticShadowIbVcacheOptIndices = 12288u;
+    // Skip Forsyth vertex-cache optimization when a welded hub vertex exceeds this triangle valence
+    // (degenerate/polar SL meshes can trigger multi-millisecond stalls inside optimizeVertexCache).
+    inline constexpr std::uint32_t kMaxShadowIbValenceForVcache = 64u;
     // Require >= 15% unique vertex reduction from position welding before allocating an extra shadow IB span.
     inline constexpr std::uint32_t kStaticShadowIbMaxUniqueRatioPct = 85u;
     // Require coarser rigged shadow LOD to cut at least 20% of triangles vs main L0 draw.
@@ -164,7 +171,8 @@ namespace firedodo_d3d12_shadow_opt
         std::uint32_t uniqueShadowVerts = 0u;
     };
 
-    // Builds a position-only shadow index buffer via meshopt_generateShadowIndexBuffer.
+    // Builds a position-only shadow index buffer via zero-alloc O(N) position welding
+    // (equivalent to meshopt_generateShadowIndexBuffer on the 12-byte float3 position).
     // Returns beneficial=true only when welding eliminates >= 15% of unique shaded vertices.
     inline StaticShadowIbResult buildPositionOnlyShadowIndexBuffer(
         const void* vertices,
@@ -172,10 +180,14 @@ namespace firedodo_d3d12_shadow_opt
         std::size_t vertexStrideBytes,
         const std::uint32_t* srcIndices,
         std::size_t indexCount,
-        std::vector<std::uint32_t>& outShadowIndices)
+        std::vector<std::uint32_t>& outShadowIndices,
+        double* outWeldMs = nullptr,
+        double* outVcacheMs = nullptr)
     {
         StaticShadowIbResult res{};
         outShadowIndices.clear();
+        if (outWeldMs) *outWeldMs = 0.0;
+        if (outVcacheMs) *outVcacheMs = 0.0;
         if (!vertices || !srcIndices ||
             vertexCount < kMinStaticShadowIbVertices ||
             indexCount < kMinStaticShadowIbIndices ||
@@ -184,60 +196,126 @@ namespace firedodo_d3d12_shadow_opt
         {
             return res;
         }
-        for (std::size_t i = 0u; i < indexCount; ++i)
-        {
-            if (srcIndices[i] >= vertexCount)
-            {
-                return res;
-            }
-        }
-
+        const auto tWeld0 = outWeldMs ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         outShadowIndices.resize(indexCount);
-        meshopt_generateShadowIndexBuffer(
-            outShadowIndices.data(),
-            srcIndices,
-            indexCount,
-            vertices,
-            vertexCount,
-            12u, // float3 position at offset 0
-            vertexStrideBytes);
 
-        // Count distinct referenced vertices before vs after welding (reuse thread_local scratch).
-        static thread_local std::vector<std::uint8_t> sSeenMain;
-        static thread_local std::vector<std::uint8_t> sSeenShadow;
-        sSeenMain.assign(vertexCount, 0u);
-        sSeenShadow.assign(vertexCount, 0u);
+        struct WeldSlot
+        {
+            std::uint32_t stamp = 0u;
+            std::uint32_t mappedIdx = 0u;
+            std::uint32_t x = 0u;
+            std::uint32_t y = 0u;
+            std::uint32_t z = 0u;
+        };
+        static thread_local std::vector<WeldSlot> sWeldTable;
+        static thread_local std::vector<std::uint32_t> sRemap;
+        static thread_local std::vector<std::uint32_t> sRemapStamp;
+        static thread_local std::uint32_t sCurStamp = 0u;
+
+        std::size_t tableCap = 64u;
+        while (tableCap < vertexCount * 2u)
+        {
+            tableCap <<= 1u;
+        }
+        if (sWeldTable.size() < tableCap)
+        {
+            sWeldTable.resize(tableCap);
+            sCurStamp = 0xFFFFFFFFu;
+        }
+        // Use power-of-2 capacity matching allocated table size (capped to needed mask for L1/L2 locality).
+        const std::size_t tableMask = tableCap - 1u;
+        if (sRemap.size() < vertexCount)
+        {
+            sRemap.resize(vertexCount);
+            sRemapStamp.resize(vertexCount, 0u);
+        }
+        ++sCurStamp;
+        if (sCurStamp == 0u)
+        {
+            sCurStamp = 1u;
+            std::fill(sWeldTable.begin(), sWeldTable.end(), WeldSlot{});
+            std::fill(sRemapStamp.begin(), sRemapStamp.end(), 0u);
+        }
+        const std::uint32_t stamp = sCurStamp;
+        const std::uint8_t* const vBytes = static_cast<const std::uint8_t*>(vertices);
+
         std::uint32_t uMain = 0u;
         std::uint32_t uShadow = 0u;
         for (std::size_t i = 0u; i < indexCount; ++i)
         {
-            const std::uint32_t mv = srcIndices[i];
-            if (!sSeenMain[mv])
+            const std::uint32_t vi = srcIndices[i];
+            if (vi >= vertexCount)
             {
-                sSeenMain[mv] = 1u;
+                outShadowIndices.clear();
+                return res;
+            }
+            std::uint32_t mapped = 0u;
+            if (sRemapStamp[vi] == stamp)
+            {
+                mapped = sRemap[vi];
+            }
+            else
+            {
                 ++uMain;
+                std::uint32_t px = 0u, py = 0u, pz = 0u;
+                const std::uint8_t* const pSrc = vBytes + static_cast<std::size_t>(vi) * vertexStrideBytes;
+                std::memcpy(&px, pSrc + 0u, 4u);
+                std::memcpy(&py, pSrc + 4u, 4u);
+                std::memcpy(&pz, pSrc + 8u, 4u);
+                if (px == 0x80000000u) px = 0u;
+                if (py == 0x80000000u) py = 0u;
+                if (pz == 0x80000000u) pz = 0u;
+
+                std::uint64_t h = (static_cast<std::uint64_t>(px) * 0x9E3779B97F4A7C15ull) ^
+                                  (static_cast<std::uint64_t>(py) * 0xBF58476D1CE4E5B9ull) ^
+                                  (static_cast<std::uint64_t>(pz) * 0x94D049BB133111EBull);
+                h ^= (h >> 30u);
+                h *= 0xBF58476D1CE4E5B9ull;
+                h ^= (h >> 27u);
+                std::size_t slotIdx = static_cast<std::size_t>(h) & tableMask;
+                for (;;)
+                {
+                    WeldSlot& slot = sWeldTable[slotIdx];
+                    if (slot.stamp != stamp)
+                    {
+                        slot.stamp = stamp;
+                        slot.mappedIdx = vi;
+                        slot.x = px;
+                        slot.y = py;
+                        slot.z = pz;
+                        mapped = vi;
+                        ++uShadow;
+                        break;
+                    }
+                    if (slot.x == px && slot.y == py && slot.z == pz)
+                    {
+                        mapped = slot.mappedIdx;
+                        break;
+                    }
+                    slotIdx = (slotIdx + 1u) & tableMask;
+                }
+                sRemap[vi] = mapped;
+                sRemapStamp[vi] = stamp;
             }
-            const std::uint32_t sv = outShadowIndices[i];
-            if (sv < vertexCount && !sSeenShadow[sv])
-            {
-                sSeenShadow[sv] = 1u;
-                ++uShadow;
-            }
+            outShadowIndices[i] = mapped;
+        }
+        if (outWeldMs)
+        {
+            *outWeldMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tWeld0).count();
         }
         res.uniqueMainVerts = uMain;
         res.uniqueShadowVerts = uShadow;
         if (uMain > 0u && (static_cast<std::uint64_t>(uShadow) * 100ull) <=
                           (static_cast<std::uint64_t>(uMain) * kStaticShadowIbMaxUniqueRatioPct))
         {
-            if (indexCount <= kMaxStaticShadowIbVcacheOptIndices)
-            {
-                meshopt_optimizeVertexCache(
-                    outShadowIndices.data(), outShadowIndices.data(), indexCount, vertexCount);
-            }
-            else
+            if (indexCount > kMaxStaticShadowIbVcacheOptIndices)
             {
                 sShadowOptTelemetry.staticShadowIbVcacheSkippedLarge.fetch_add(1u, std::memory_order_relaxed);
             }
+            // Keep welded source triangle order: both meshopt_optimizeVertexCache and
+            // meshopt_optimizeVertexCacheFifo(..., 16u) still spent 2.17-3.50 ms on 1.8k-2.7k tri
+            // meshes during live club bursts, while shadow depth passes are VS-only and SL source
+            // meshes already arrive in reasonable draw order.
             res.beneficial = true;
         }
         else
@@ -320,9 +398,24 @@ namespace firedodo_d3d12_shadow_opt
         return true;
     }
 
-    // LL parity rule for opaque back-face culling (Gap Analysis Rang 4 / ARCH C4):
-    // Double-sided GLTF materials, negative-determinant mirrored transforms, and rigged
-    // avatar meshes must stay CULL_MODE_NONE when FIREDODO_D3D12_OPAQUE_BACK_CULL=1.
+    // Returns true when the 3x3 linear part of a 4x4 column-major or row-major matrix
+    // has positive determinant (det(M^T) == det(M), so winding is preserved).
+    inline bool hasPositiveModelMatrixDet(const float* m) noexcept
+    {
+        if (!m)
+        {
+            return true;
+        }
+        const float det3x3 =
+            m[0] * (m[5] * m[10] - m[6] * m[9]) -
+            m[1] * (m[4] * m[10] - m[6] * m[8]) +
+            m[2] * (m[4] * m[9] - m[5] * m[8]);
+        return std::isfinite(det3x3) && det3x3 > 0.0f;
+    }
+
+    // LL parity rule for back-face culling (Gap Analysis Rang 4 / ARCH C4):
+    // Double-sided GLTF materials, single-quad Linden trees, negative-determinant mirrored
+    // transforms, and rigged avatar meshes must stay CULL_MODE_NONE when FIREDODO_D3D12_OPAQUE_BACK_CULL=1.
     inline bool isOpaqueDrawDoubleSidedOrMirrored(
         bool gltfDoubleSided,
         bool hasPositiveModelScale,

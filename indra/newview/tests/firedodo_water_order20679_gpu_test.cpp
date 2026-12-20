@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Private classification: all six vertex orders, unchanged clips and varyings.
 // No desired gradient, texture result, per-pixel correction or viewer change.
 #define FIREDODO_WATER_RASTER_HELPERS_ONLY

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // ============================================================================
 // Firedodo Native D3D12 — 3D Clustered Punctual Lights (16 x 9 x 24 Frustum Grid)
 // Evaluates up to 256 Point, Spot, and Projector Local Lights in a Single Pass

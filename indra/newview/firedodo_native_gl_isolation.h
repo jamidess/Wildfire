@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // GL dependency instrumentation, strict native-frontend isolation guard, and
 // direct-GL call inventory outside LLRender/LLVertexBuffer/LLRenderTarget.
 #pragma once

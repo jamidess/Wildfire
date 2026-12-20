@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_weather_director.cpp
  * @brief Local client-side Weather Director implementation and viewer settings bridge.
@@ -64,45 +66,81 @@ namespace firedodo_weather
             return cur + ((diff > 0.0f) ? maxDelta : -maxDelta);
         }
 
-        // Datadriven weather preset table matching doc/firedodo_vadersystem_plan_2026-12-12.md (Section 2).
+        // Datadriven weather preset table matching doc/firedodo_vadersystem_plan_2026-12-12.md (Section 2 & 9B+).
+        // Trailing 8 fields per preset:
+        //   waveLengthScale, waveSpeedScale, waveSteepness, waveCrossSwell,
+        //   waveGroupStrength, waveSpreadExp, waveSwellTarget, waveEnergyFloor
         constexpr std::array<WeatherPresetParams, static_cast<std::size_t>(WeatherPresetId::Count)> kWeatherPresets = {{
-            // Clear
+            // Clear — calm, gentle rolling swell with clean spacing
             {WeatherPresetId::Clear, "clear", "Clear",
-             0.10f, 0.00f, 1.0f, 0.05f, 0.00f, 0.75f, 0.00f, 0.00f, 0.0f, 24.0f, 2.0f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f},
+             0.10f, 0.00f, 1.0f, 0.05f, 0.00f, 0.75f, 0.00f, 0.00f, 0.0f, 24.0f, 2.0f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f,
+             1.30f, 0.80f, 0.45f, 0.08f, 0.30f, 10.5f, 0.35f, 0.00f},
             // Partly Cloudy
             {WeatherPresetId::PartlyCloudy, "partly_cloudy", "Partly Cloudy",
-             0.45f, 0.10f, 2.5f, 0.15f, 0.00f, 0.75f, 0.00f, 0.00f, 1200.0f, 40.0f, 2.0f, 0.00f, 0.00f, 0.00f, 0.15f, 0.06f},
+             0.45f, 0.10f, 2.5f, 0.15f, 0.00f, 0.75f, 0.00f, 0.00f, 1200.0f, 40.0f, 2.0f, 0.00f, 0.00f, 0.00f, 0.15f, 0.06f,
+             1.15f, 0.90f, 0.58f, 0.14f, 0.38f, 9.5f, 0.48f, 0.00f},
             // Overcast
             {WeatherPresetId::Overcast, "overcast", "Overcast",
-             0.90f, 0.38f, 3.5f, 0.20f, 0.00f, 0.75f, 0.00f, 0.00f, 420.0f, 48.0f, 2.0f, 0.00f, 0.00f, 0.00f, 0.52f, 0.18f},
-            // Morning Fog
+             0.90f, 0.38f, 3.5f, 0.20f, 0.00f, 0.75f, 0.00f, 0.00f, 420.0f, 48.0f, 2.0f, 0.00f, 0.00f, 0.00f, 0.52f, 0.18f,
+             1.05f, 0.95f, 0.72f, 0.25f, 0.45f, 7.5f, 0.65f, 0.00f},
+            // Morning Fog — near-glassy slow long swell with wide calm intervals
             {WeatherPresetId::Fog, "fog", "Morning Fog",
-             0.65f, 0.22f, 0.5f, 0.05f, 0.00f, 0.75f, 0.00f, 0.00f, 75.0f, 14.0f, 2.0f, 0.25f, 0.00f, 0.00f, 0.34f, 0.14f},
+             0.65f, 0.22f, 0.5f, 0.05f, 0.00f, 0.75f, 0.00f, 0.00f, 75.0f, 14.0f, 2.0f, 0.25f, 0.00f, 0.00f, 0.34f, 0.14f,
+             1.55f, 0.52f, 0.30f, 0.04f, 0.18f, 11.5f, 0.18f, 0.00f},
             // Drizzle
             {WeatherPresetId::Drizzle, "drizzle", "Drizzle",
-             0.80f, 0.42f, 2.0f, 0.15f, 0.25f, 0.65f, 0.00f, 0.00f, 260.0f, 44.0f, 2.0f, 0.45f, 0.00f, 0.00f, 0.48f, 0.16f},
-            // Rain
+             0.80f, 0.42f, 2.0f, 0.15f, 0.25f, 0.65f, 0.00f, 0.00f, 260.0f, 44.0f, 2.0f, 0.45f, 0.00f, 0.00f, 0.48f, 0.16f,
+             0.88f, 0.92f, 0.60f, 0.20f, 0.28f, 8.0f, 0.42f, 0.00f},
+            // Rain — shorter, tighter wind-chop intervals
             {WeatherPresetId::Rain, "rain", "Rain",
-             0.95f, 0.58f, 5.0f, 0.35f, 0.65f, 1.00f, 0.00f, 0.00f, 165.0f, 56.0f, 2.0f, 0.85f, 0.00f, 0.00f, 0.68f, 0.20f},
-            // Storm
+             0.95f, 0.58f, 5.0f, 0.35f, 0.65f, 1.00f, 0.00f, 0.00f, 165.0f, 56.0f, 2.0f, 0.85f, 0.00f, 0.00f, 0.68f, 0.20f,
+             0.80f, 1.10f, 0.88f, 0.38f, 0.45f, 6.0f, 0.72f, 0.00f},
+            // Storm — heavy rolling seas with strong crossing swell & wave sets
             {WeatherPresetId::Storm, "storm", "Storm",
-             1.00f, 0.78f, 14.0f, 0.80f, 1.00f, 1.35f, 0.00f, 0.00f, 95.0f, 68.0f, 2.0f, 1.00f, 0.00f, 0.85f, 0.82f, 0.16f},
+             1.00f, 0.78f, 14.0f, 0.80f, 1.00f, 1.35f, 0.00f, 0.00f, 95.0f, 68.0f, 2.0f, 1.00f, 0.00f, 0.85f, 0.82f, 0.16f,
+             1.18f, 1.25f, 1.18f, 0.72f, 0.78f, 4.2f, 1.18f, 0.85f},
             // Sleet
             {WeatherPresetId::Sleet, "sleet", "Sleet",
-             0.95f, 0.55f, 7.0f, 0.45f, 0.40f, 0.90f, 0.35f, 0.45f, 140.0f, 50.0f, 2.0f, 0.75f, 0.25f, 0.00f, 0.65f, 0.18f},
+             0.95f, 0.55f, 7.0f, 0.45f, 0.40f, 0.90f, 0.35f, 0.45f, 140.0f, 50.0f, 2.0f, 0.75f, 0.25f, 0.00f, 0.65f, 0.18f,
+             0.82f, 0.96f, 0.78f, 0.34f, 0.42f, 6.5f, 0.62f, 0.00f},
             // Light Snow
             {WeatherPresetId::LightSnow, "light_snow", "Light Snow",
-             0.80f, 0.25f, 1.5f, 0.15f, 0.00f, 0.75f, 0.28f, 0.80f, 360.0f, 45.0f, 2.0f, 0.00f, 0.25f, 0.00f, 0.40f, 0.22f},
+             0.80f, 0.25f, 1.5f, 0.15f, 0.00f, 0.75f, 0.28f, 0.80f, 360.0f, 45.0f, 2.0f, 0.00f, 0.25f, 0.00f, 0.40f, 0.22f,
+             1.08f, 0.75f, 0.48f, 0.12f, 0.26f, 9.0f, 0.35f, 0.00f},
             // Heavy Snow
             {WeatherPresetId::HeavySnow, "heavy_snow", "Heavy Snow",
-             0.98f, 0.38f, 4.5f, 0.35f, 0.00f, 0.75f, 0.75f, 0.65f, 125.0f, 52.0f, 2.0f, 0.00f, 0.85f, 0.00f, 0.62f, 0.25f},
-            // Blizzard (intense snowstorm & whiteout gusts — no thunder/lightning in snow!)
+             0.98f, 0.38f, 4.5f, 0.35f, 0.00f, 0.75f, 0.75f, 0.65f, 125.0f, 52.0f, 2.0f, 0.00f, 0.85f, 0.00f, 0.62f, 0.25f,
+             0.84f, 0.98f, 0.82f, 0.38f, 0.50f, 5.8f, 0.72f, 0.00f},
+            // Blizzard (intense snowstorm & whiteout gusts — whipping short chop, no thunder/lightning in snow!)
             {WeatherPresetId::Blizzard, "blizzard", "Blizzard",
-             1.00f, 0.52f, 16.0f, 0.90f, 0.00f, 0.75f, 1.00f, 0.95f, 55.0f, 40.0f, 2.0f, 0.00f, 1.00f, 0.00f, 0.76f, 0.20f},
-            // Thunderstorm (heavy storm clouds, frequent close lightning & rolling thunder, heavy rain, strong gusts)
+             1.00f, 0.52f, 16.0f, 0.90f, 0.00f, 0.75f, 1.00f, 0.95f, 55.0f, 40.0f, 2.0f, 0.00f, 1.00f, 0.00f, 0.76f, 0.20f,
+             0.72f, 1.32f, 1.16f, 0.78f, 0.72f, 3.8f, 1.08f, 0.90f},
+            // Thunderstorm (chaotic steep crossing sea, rapid intervals, strong wave sets)
             {WeatherPresetId::Thunderstorm, "thunderstorm", "Thunderstorm",
-             1.00f, 0.86f, 15.0f, 0.85f, 1.00f, 1.45f, 0.00f, 0.00f, 85.0f, 72.0f, 2.0f, 1.00f, 0.00f, 1.00f, 0.88f, 0.14f},
+             1.00f, 0.86f, 15.0f, 0.85f, 1.00f, 1.45f, 0.00f, 0.00f, 85.0f, 72.0f, 2.0f, 1.00f, 0.00f, 1.00f, 0.88f, 0.14f,
+             0.96f, 1.36f, 1.28f, 0.88f, 0.85f, 3.6f, 1.30f, 1.10f},
         }};
+
+        inline void computeWaveBandWeights(
+            float effLengthScale,
+            float swellEnergy,
+            float windEnergy,
+            float& outLongW,
+            float& outMidW,
+            float& outChopW) noexcept
+        {
+            const float lenClamped = sanitizeRange(effLengthScale, 0.40f, 2.50f, 1.0f);
+            const float logLen = std::log2(lenClamped);
+            const float t = clamp01((logLen + 1.0f) * 0.5f);
+            const float swellBoost = std::clamp(0.60f + 0.65f * clamp01(swellEnergy * 0.85f), 0.55f, 1.35f);
+            const float chopWindBoost = std::clamp(0.65f + 0.70f * clamp01(windEnergy), 0.60f, 1.45f);
+            const float longBase = 0.12f + (1.60f - 0.12f) * (t * t * 0.65f + t * 0.35f);
+            const float midBase = std::clamp(1.10f - 0.36f * std::fabs(logLen), 0.45f, 1.15f);
+            const float chopBase = 1.55f + (0.24f - 1.55f) * t;
+            outLongW = std::clamp(longBase * swellBoost, 0.0f, 2.0f);
+            outMidW = std::clamp(midBase * (0.85f + 0.30f * clamp01(swellEnergy * 0.7f)), 0.0f, 2.0f);
+            outChopW = std::clamp(chopBase * chopWindBoost, 0.0f, 2.0f);
+        }
 
         std::mutex gGlobalWeatherSnapshotMutex;
         FiredodoWeatherFrameSnapshot gGlobalWeatherSnapshot{};
@@ -118,6 +156,14 @@ namespace firedodo_weather
                std::isfinite(weatherTimeSec) &&
                finiteRange(enhancedEepStrength, 0.0f, 2.0f) &&
                finiteRange(waterWaveStrength, 0.0f, 2.0f) &&
+               finiteRange(waterWaveLongWeight, 0.0f, 2.5f) &&
+               finiteRange(waterWaveMidWeight, 0.0f, 2.5f) &&
+               finiteRange(waterWaveChopWeight, 0.0f, 2.5f) &&
+               finiteRange(waterWaveSteepness, 0.05f, 2.0f) &&
+               std::isfinite(waterWavePhaseTimeSec) &&
+               finiteRange(waterWaveGroupStrength, 0.0f, 1.0f) &&
+               finiteRange(waterWaveCrossSwell, 0.0f, 1.0f) &&
+               finiteRange(waterWaveSpreadExp, 1.0f, 20.0f) &&
                finiteRange(sunlightScale, 0.05f, 2.0f) &&
                finiteRange(ambientScale, 0.1f, 3.0f) &&
                finiteRange(cloudCoverage, 0.0f, 1.0f) &&
@@ -619,6 +665,8 @@ namespace firedodo_weather
         mPrecipFactor = 0.0f;
         mWetness = 0.0f;
         mSnowCover = 0.0f;
+        mSwellEnergy = 0.35f;
+        mAccumWavePhaseTimeSec = 0.0;
         mCoastalFrontElapsedSec = 0.0f;
         mCurCloudCoverage = 0.10f;
         mCurCloudDarkness = 0.0f;
@@ -632,6 +680,13 @@ namespace firedodo_weather
         mCurSnowRate = 0.0f;
         mCurSnowSwirl = 0.0f;
         mCurThunderRate = 0.0f;
+        mCurWaveLengthScale = 1.30f;
+        mCurWaveSpeedScale = 0.80f;
+        mCurWaveSteepness = 0.45f;
+        mCurWaveCrossSwell = 0.08f;
+        mCurWaveGroupStrength = 0.30f;
+        mCurWaveSpreadExp = 10.5f;
+        mCurWaveEnergyFloor = 0.0f;
         mLightningCooldownSec = 6.0f;
         mLightningFlashAgeSec = 10.0f;
         mManualLightningPending = false;
@@ -715,7 +770,8 @@ namespace firedodo_weather
         float windY,
         float waveletScale,
         float waveStrength,
-        float geoWaveScale) noexcept
+        float geoWaveScale,
+        const RegionWaterWaveParams* waveParams) noexcept
     {
         const float effStrength = sanitizeRange(waveStrength, 0.0f, 1.5f, 0.0f);
         const float effGeo = sanitizeRange(geoWaveScale, 0.0f, 1.5f, 0.0f);
@@ -725,10 +781,21 @@ namespace firedodo_weather
             return 0.0f;
         }
 
+        const RegionWaterWaveParams defP{};
+        const RegionWaterWaveParams& wp = waveParams ? *waveParams : defP;
+        const float longW = sanitizeRange(wp.longWeight, 0.0f, 2.0f, 0.55f);
+        const float midW = sanitizeRange(wp.midWeight, 0.0f, 2.0f, 1.05f);
+        const float chopW = sanitizeRange(wp.chopWeight, 0.0f, 2.0f, 0.90f);
+        const float steepMul = sanitizeRange(wp.steepness, 0.1f, 1.4f, 0.65f);
+        const float groupStr = clamp01(wp.groupStrength);
+        const float crossSwell = clamp01(wp.crossSwell);
+        const float spreadExp = sanitizeRange(wp.spreadExp, 2.0f, 14.0f, 8.0f);
+        (void)steepMul; // vertical height matches Gerstner sin(phase); steepness shapes horizontal pinch & slope
+
         const float w1x = sanitizeRange(wave1DirX, -20.0f, 20.0f, 1.05f);
         const float w1y = sanitizeRange(wave1DirY, -20.0f, 20.0f, -0.42f);
-        (void)wave2DirX;
-        (void)wave2DirY;
+        const float w2x = sanitizeRange(wave2DirX, -20.0f, 20.0f, 1.11f);
+        const float w2y = sanitizeRange(wave2DirY, -20.0f, 20.0f, -1.16f);
         const float wx = sanitizeRange(windX, -30.0f, 30.0f, 0.0f);
         const float wy = sanitizeRange(windY, -30.0f, 30.0f, 0.0f);
 
@@ -736,20 +803,96 @@ namespace firedodo_weather
         const float pRawY = w1y + wy * 0.45f;
         const float pLen = std::sqrt(pRawX * pRawX + pRawY * pRawY);
         const float primaryEnergy = std::clamp(pLen, 0.15f, 7.0f);
-        const float domDirX = (pLen > 1e-4f) ? (pRawX / pLen) : 0.85f;
-        const float domDirY = (pLen > 1e-4f) ? (pRawY / pLen) : -0.52f;
+        const float domDir1X = (pLen > 1e-4f) ? (pRawX / pLen) : 0.85f;
+        const float domDir1Y = (pLen > 1e-4f) ? (pRawY / pLen) : -0.52f;
 
-        const float scaleMod = std::clamp(2.0f / std::max(waveletScale, 0.25f), 0.65f, 1.50f);
-        const float windEnergy = clamp01(std::sqrt(wx * wx + wy * wy) * 0.065f);
-        const float swellBoost = 0.82f + (1.18f - 0.82f) * clamp01(primaryEnergy * 0.25f);
-        const float chopBoost = 0.80f + (1.45f - 0.80f) * windEnergy;
-        constexpr float kBase = 6.28318530718f / 256.0f;
-        constexpr float kIntX[12] = { 11.0f, 22.0f,  7.0f,  0.0f, -10.0f, -33.0f, -13.0f, -25.0f,  -8.0f,   0.0f,  11.0f,  37.0f };
-        constexpr float kIntY[12] = {  0.0f, 13.0f, 12.0f, 31.0f,  17.0f,  19.0f,   0.0f, -14.0f, -14.0f, -35.0f, -19.0f, -21.0f };
-
-        float totalH = 0.0f;
-        for (int i = 0; i < 12; ++i)
+        // Secondary cross-swell direction from EEP w2Dir (biases smoothly to ~52 deg if nearly parallel).
+        float domDir2X = w2x;
+        float domDir2Y = w2y;
+        const float d2Len = std::sqrt(domDir2X * domDir2X + domDir2Y * domDir2Y);
+        if (d2Len > 1e-4f)
         {
+            domDir2X /= d2Len;
+            domDir2Y /= d2Len;
+        }
+        else
+        {
+            domDir2X = domDir1X * 0.5736f - domDir1Y * 0.8192f;
+            domDir2Y = domDir1X * 0.8192f + domDir1Y * 0.5736f;
+        }
+        const float d12Abs = std::fabs(domDir2X * domDir1X + domDir2Y * domDir1Y);
+        if (d12Abs > 0.86f)
+        {
+            const float rotX = domDir1X * 0.6157f - domDir1Y * 0.7880f;
+            const float rotY = domDir1X * 0.7880f + domDir1Y * 0.6157f;
+            const float blend = smoothstep01(0.86f, 0.99f, d12Abs);
+            domDir2X = domDir2X + (rotX - domDir2X) * blend;
+            domDir2Y = domDir2Y + (rotY - domDir2Y) * blend;
+            const float rLen = std::sqrt(domDir2X * domDir2X + domDir2Y * domDir2Y);
+            if (rLen > 1e-4f)
+            {
+                domDir2X /= rLen;
+                domDir2Y /= rLen;
+            }
+        }
+
+        const float scaleMod = std::clamp(2.0f / std::max(waveletScale, 0.25f), 0.72f, 1.35f);
+        const float windEnergy = clamp01(std::sqrt(wx * wx + wy * wy) * 0.065f);
+        const float swellBoost = 0.84f + (1.16f - 0.84f) * clamp01(primaryEnergy * 0.25f);
+        const float chopBoost = 0.82f + (1.42f - 0.82f) * windEnergy;
+        constexpr float kBase = 6.28318530718f / 256.0f;
+
+        // C1-continuous 256m-periodic travelling wave-set envelope (matches GPU firedodoEvalRegionWaterGerstner).
+        float groupEnv = 1.0f;
+        if (groupStr > 1e-3f)
+        {
+            constexpr float kInvSqrt5 = 0.4472135955f;
+            constexpr float kG0x = 2.0f * kBase;
+            constexpr float kG0y = 1.0f * kBase;
+            constexpr float kG1x = -1.0f * kBase;
+            constexpr float kG1y = 2.0f * kBase;
+            const float kGMag = 2.2360679775f * kBase;
+            const float omegaG = 0.5f * std::sqrt(9.81f * kGMag);
+            const float align0 = domDir1X * (2.0f * kInvSqrt5) + domDir1Y * (1.0f * kInvSqrt5);
+            const float align1 = domDir1X * (-1.0f * kInvSqrt5) + domDir1Y * (2.0f * kInvSqrt5);
+            const float s0 = (align0 >= 0.0f) ? 1.0f : -1.0f;
+            const float s1 = (align1 >= 0.0f) ? 1.0f : -1.0f;
+            const float gBeat0 = std::sin(s0 * (kG0x * worldX + kG0y * worldY) - omegaG * timeSec + 0.37f);
+            const float gBeat1 = std::sin(s1 * (kG1x * worldX + kG1y * worldY) - omegaG * timeSec + 1.91f);
+            const float groupWave = (align0 * align0) * gBeat0 + (align1 * align1) * gBeat1;
+            const float rawEnv = std::clamp(0.55f + 0.65f * groupWave, 0.28f, 1.32f);
+            groupEnv = 1.0f + (rawEnv - 1.0f) * groupStr;
+        }
+
+        // Exact mirror of GPU 3-band (8 + 8 + 8 = 24) 256m-periodic integer wave vectors.
+        constexpr float kIntX[24] = {
+            // Band 0: Long Swell (~32.8..62.1 m)
+              4.0f,   5.0f,   1.0f,  -5.0f,  -6.0f,  -5.0f,  -1.0f,   5.0f,
+            // Band 1: Mid Wind-Waves (~12.5..23.3 m)
+             11.0f,  12.0f,   2.0f, -14.0f, -13.0f, -11.0f,   1.0f,  10.0f,
+            // Band 2: Short Chop (~6.0..9.3 m)
+             27.0f,  24.0f,  -3.0f, -22.0f, -37.0f, -19.0f,   5.0f,  31.0f
+        };
+        constexpr float kIntY[24] = {
+            // Band 0: Long Swell
+              1.0f,   4.0f,   5.0f,   6.0f,   1.0f,  -3.0f,  -7.0f,  -6.0f,
+            // Band 1: Mid Wind-Waves
+              0.0f,  11.0f,  13.0f,  15.0f,  -2.0f, -13.0f, -19.0f, -10.0f,
+            // Band 2: Short Chop
+              5.0f,  23.0f,  41.0f,  21.0f,  -6.0f, -20.0f, -33.0f, -29.0f
+        };
+
+        const float bandWeights[3] = {longW, midW, chopW};
+        const float crossExp = std::max(spreadExp * 0.85f, 2.5f);
+        float totalH = 0.0f;
+        for (int i = 0; i < 24; ++i)
+        {
+            const int band = i >> 3;
+            const float bandW = bandWeights[band];
+            if (bandW <= 1e-3f)
+            {
+                continue;
+            }
             const float kx = kIntX[i] * kBase;
             const float ky = kIntY[i] * kBase;
             const float kMag = std::sqrt(kx * kx + ky * ky);
@@ -757,19 +900,24 @@ namespace firedodo_weather
             const float kDirX = kx * invK;
             const float kDirY = ky * invK;
 
-            const float cosHalf = clamp01((kDirX * domDirX + kDirY * domDirY) * 0.5f + 0.5f);
-            const float c2 = cosHalf * cosHalf;
-            const float c4 = c2 * c2;
-            const float spread = std::max(0.0f, c4 * c4 - 0.025f) * (1.0f / 0.975f);
+            const float cosHalf1 = clamp01((kDirX * domDir1X + kDirY * domDir1Y) * 0.5f + 0.5f);
+            float spread = std::max(0.0f, std::pow(cosHalf1, spreadExp) - 0.025f) * (1.0f / 0.975f);
+            if (crossSwell > 1e-3f)
+            {
+                const float cosHalf2 = clamp01((kDirX * domDir2X + kDirY * domDir2Y) * 0.5f + 0.5f);
+                const float spread2 = std::max(0.0f, std::pow(cosHalf2, crossExp) - 0.025f) * (1.0f / 0.975f);
+                spread = std::max(spread, spread2 * crossSwell * 0.85f);
+            }
             if (spread <= 1e-4f)
             {
                 continue;
             }
 
-            const bool isChop = ((i & 1) != 0);
+            const bool isChop = (band == 2);
             const float omega = std::sqrt(9.81f * kMag);
-            const float baseA = 0.082f / std::pow(std::max(kMag, 0.08f), 1.08f);
-            const float amp = baseA * spread * effStrength * scaleMod * (isChop ? chopBoost : swellBoost);
+            const float baseA = 0.068f / std::pow(std::max(kMag, 0.11f), 0.90f);
+            const float envW = isChop ? (0.85f + 0.15f * groupEnv) : groupEnv;
+            const float amp = baseA * bandW * spread * effStrength * scaleMod * envW * (isChop ? chopBoost : swellBoost);
             const float phase = (kx * worldX + ky * worldY) - omega * timeSec + static_cast<float>(i) * 1.618f;
             totalH += amp * std::sin(phase);
         }
@@ -846,6 +994,50 @@ namespace firedodo_weather
         out.waterWaveStrength = sanitizeRange(cfg.waterWaveStrength, 0.0f, 1.5f, 0.50f);
         out.waterGeoWaveScale = sanitizeRange(cfg.waterGeoWaveScale, 0.0f, 1.5f, 0.75f);
         out.waterShoreFoamStrength = sanitizeRange(cfg.waterShoreFoamStrength, 0.0f, 1.5f, 0.85f);
+
+        // Enhanced EEP drives wave length, pace, and cross-swell from active LLSettingsWater + region wind + user controls.
+        const float eepWavelet = sanitizeRange(cfg.eepWaveletScale, 0.25f, 8.0f, 2.0f);
+        const float eepW1Spd = sanitizeRange(cfg.eepWave1Speed, 0.0f, 20.0f, 1.13f);
+        const float eepW2Spd = sanitizeRange(cfg.eepWave2Speed, 0.0f, 20.0f, 1.61f);
+        const float enhWindMag = std::sqrt(effEnhWindXY[0] * effEnhWindXY[0] + effEnhWindXY[1] * effEnhWindXY[1]);
+        const float enhWindEnergy = clamp01(enhWindMag * 0.065f);
+        const float userLenMul = sanitizeRange(cfg.waterWaveLengthScale, 0.40f, 2.50f, 1.0f);
+        const float userSpdMul = sanitizeRange(cfg.waterWaveSpeedScale, 0.25f, 2.50f, 1.0f);
+        const float userSteepMul = sanitizeRange(cfg.waterWaveSteepnessScale, 0.20f, 2.00f, 1.0f);
+        const float eepLenAuto = std::clamp(eepWavelet * 0.5f, 0.60f, 1.65f);
+        const float eepSpdAuto = std::clamp(0.75f + 0.22f * eepW1Spd, 0.65f, 1.45f);
+        const float eepCrossAuto = std::clamp((eepW2Spd / std::max(eepW1Spd + 0.45f, 0.50f)) * 0.52f, 0.08f, 0.85f);
+        const float effLen = std::clamp(eepLenAuto * userLenMul, 0.40f, 2.50f);
+        const float effSpd = std::clamp(eepSpdAuto * userSpdMul, 0.20f, 3.00f);
+        const float effSteep = std::clamp((0.48f + 0.62f * enhWindEnergy) * userSteepMul, 0.15f, 1.40f);
+        const float effCross = (std::isfinite(cfg.waterWaveCrossSwell) && cfg.waterWaveCrossSwell >= 0.0f)
+            ? clamp01(cfg.waterWaveCrossSwell)
+            : eepCrossAuto;
+        const float effGroups = (std::isfinite(cfg.waterWaveGroupStrength) && cfg.waterWaveGroupStrength >= 0.0f)
+            ? clamp01(cfg.waterWaveGroupStrength)
+            : std::clamp(0.28f + 0.42f * enhWindEnergy, 0.15f, 0.80f);
+        const float effSpread = std::clamp(10.0f - 5.0f * enhWindEnergy, 3.5f, 12.0f);
+        if (dt > 0.0f)
+        {
+            const float swellTarget = std::clamp(0.28f + 0.85f * enhWindEnergy, 0.20f, 1.25f);
+            const float swellRate = (swellTarget >= mSwellEnergy) ? (dt / 12.0f) : (dt / 45.0f);
+            mSwellEnergy = approachLinear(mSwellEnergy, swellTarget, swellRate);
+            mAccumWavePhaseTimeSec += static_cast<double>(dt) * static_cast<double>(effSpd);
+        }
+        float longW = 0.55f, midW = 1.05f, chopW = 0.90f;
+        computeWaveBandWeights(effLen, mSwellEnergy, enhWindEnergy, longW, midW, chopW);
+        out.waterWaveLongWeight = longW;
+        out.waterWaveMidWeight = midW;
+        out.waterWaveChopWeight = chopW;
+        out.waterWaveSteepness = effSteep;
+        out.waterWavePhaseTimeSec = static_cast<float>(mAccumWavePhaseTimeSec);
+        out.waterWaveGroupStrength = effGroups;
+        out.waterWaveCrossSwell = effCross;
+        out.waterWaveSpreadExp = effSpread;
+        out.waterWaveSwellEnergy = mSwellEnergy;
+        out.waterWaveEffLengthScale = effLen;
+        out.waterWaveEffSpeedScale = effSpd;
+
         out.volumetricCloudsEnabled = cfg.volumetricCloudsEnabled;
         out.weatherAudioEnabled = false; // Enhanced EEP never triggers precipitation or storm audio.
         out.weatherAudioVolume = sanitizeRange(cfg.weatherAudioVolume, 0.0f, 1.5f, 0.75f);
@@ -864,15 +1056,9 @@ namespace firedodo_weather
         ioSnap.shelterOcclusionEnabled = cfg.shelterOcclusionEnabled;
         ioSnap.avatarWeatherEnabled = cfg.avatarWeatherEnabled;
         float effWaveStr = sanitizeRange(cfg.waterWaveStrength, 0.0f, 1.5f, 0.0f);
-        if (effWaveStr > 0.01f &&
-            (ioSnap.targetPreset == WeatherPresetId::Storm ||
-             ioSnap.targetPreset == WeatherPresetId::Thunderstorm ||
-             ioSnap.targetPreset == WeatherPresetId::Blizzard))
+        if (effWaveStr > 0.01f && mCurWaveEnergyFloor > 0.01f)
         {
-            const float stormFloor = (ioSnap.targetPreset == WeatherPresetId::Thunderstorm)
-                ? 1.10f
-                : ((ioSnap.targetPreset == WeatherPresetId::Blizzard) ? 0.90f : 0.85f);
-            effWaveStr = std::max(effWaveStr, stormFloor * std::clamp(ioSnap.cloudBlendWeight, 0.35f, 1.0f));
+            effWaveStr = std::max(effWaveStr, mCurWaveEnergyFloor * std::clamp(ioSnap.cloudBlendWeight, 0.35f, 1.0f));
         }
         ioSnap.waterWaveStrength = effWaveStr;
         ioSnap.waterGeoWaveScale = sanitizeRange(cfg.waterGeoWaveScale, 0.0f, 1.5f, 0.75f);
@@ -881,8 +1067,14 @@ namespace firedodo_weather
         ioSnap.weatherAudioEnabled = cfg.weatherAudioEnabled;
         ioSnap.weatherAudioVolume = sanitizeRange(cfg.weatherAudioVolume, 0.0f, 1.5f, 0.75f);
 
-        // Local climate profiles modulate cloud/wind/fog variation reproducibly from localSeed + time.
+        // Local climate profiles modulate cloud/wind/fog variation AND coastal vs lake wave character.
         // Per plan Section 2, they NEVER auto-start rain or snow; precipitation stays manually chosen.
+        float profileLenMul = 1.0f;
+        float profileSpdMul = 1.0f;
+        float profileSteepMul = 1.0f;
+        float profileCrossAdd = 0.0f;
+        float profileGroupAdd = 0.0f;
+        float profileSwellMul = 1.0f;
         if (cfg.climateProfile != WeatherClimateProfile::Manual)
         {
             const float seedPhase = static_cast<float>(cfg.localSeed % 4096u) * 0.0173f;
@@ -894,6 +1086,10 @@ namespace firedodo_weather
                 ioSnap.cloudBlendWeight = std::max(ioSnap.cloudBlendWeight, 0.45f + 0.35f * slowWave);
                 ioSnap.windXY[0] *= (1.15f + 0.35f * medWave);
                 ioSnap.windXY[1] *= (1.15f + 0.35f * medWave);
+                profileLenMul = 1.22f;
+                profileCrossAdd = 0.14f;
+                profileGroupAdd = 0.12f;
+                profileSwellMul = 1.15f;
                 if (ioSnap.targetPreset != WeatherPresetId::Clear)
                 {
                     ioSnap.fogExtinction = std::clamp(ioSnap.fogExtinction + 0.0025f * slowWave, 0.0f, 0.5f);
@@ -905,6 +1101,8 @@ namespace firedodo_weather
                 ioSnap.cloudBlendWeight = std::max(ioSnap.cloudBlendWeight, 0.25f + 0.35f * slowWave);
                 ioSnap.windXY[0] *= (0.95f + 0.25f * medWave);
                 ioSnap.windXY[1] *= (0.95f + 0.25f * medWave);
+                profileLenMul = 0.88f;
+                profileSteepMul = 0.92f;
             }
             else if (cfg.climateProfile == WeatherClimateProfile::AlpineWinter)
             {
@@ -912,8 +1110,42 @@ namespace firedodo_weather
                 ioSnap.cloudBlendWeight = std::max(ioSnap.cloudBlendWeight, 0.50f + 0.35f * slowWave);
                 ioSnap.windXY[0] *= (1.25f + 0.45f * medWave);
                 ioSnap.windXY[1] *= (1.25f + 0.45f * medWave);
+                profileLenMul = 0.74f;
+                profileSpdMul = 1.06f;
+                profileSteepMul = 1.08f;
             }
         }
+
+        // Compute final spectral wave parameters from preset + slow swell memory + climate profile + user controls.
+        const float windMag = std::sqrt(ioSnap.windXY[0] * ioSnap.windXY[0] + ioSnap.windXY[1] * ioSnap.windXY[1]);
+        const float windEnergy = clamp01(windMag * 0.065f);
+        const float userLenMul = sanitizeRange(cfg.waterWaveLengthScale, 0.40f, 2.50f, 1.0f);
+        const float userSpdMul = sanitizeRange(cfg.waterWaveSpeedScale, 0.25f, 2.50f, 1.0f);
+        const float userSteepMul = sanitizeRange(cfg.waterWaveSteepnessScale, 0.20f, 2.00f, 1.0f);
+        const float effLen = std::clamp(mCurWaveLengthScale * profileLenMul * userLenMul, 0.40f, 2.50f);
+        const float effSpd = std::clamp(mCurWaveSpeedScale * profileSpdMul * userSpdMul, 0.20f, 3.00f);
+        const float effSteep = std::clamp(mCurWaveSteepness * profileSteepMul * userSteepMul, 0.15f, 1.40f);
+        const float effCross = (std::isfinite(cfg.waterWaveCrossSwell) && cfg.waterWaveCrossSwell >= 0.0f)
+            ? clamp01(cfg.waterWaveCrossSwell)
+            : clamp01(mCurWaveCrossSwell + profileCrossAdd);
+        const float effGroups = (std::isfinite(cfg.waterWaveGroupStrength) && cfg.waterWaveGroupStrength >= 0.0f)
+            ? clamp01(cfg.waterWaveGroupStrength)
+            : clamp01(mCurWaveGroupStrength + profileGroupAdd);
+        const float effSwell = std::clamp(mSwellEnergy * profileSwellMul, 0.0f, 1.50f);
+        float longW = 0.55f, midW = 1.05f, chopW = 0.90f;
+        computeWaveBandWeights(effLen, effSwell, windEnergy, longW, midW, chopW);
+        ioSnap.waterWaveLongWeight = longW;
+        ioSnap.waterWaveMidWeight = midW;
+        ioSnap.waterWaveChopWeight = chopW;
+        ioSnap.waterWaveSteepness = effSteep;
+        ioSnap.waterWaveGroupStrength = effGroups;
+        ioSnap.waterWaveCrossSwell = effCross;
+        ioSnap.waterWaveSpreadExp = sanitizeRange(mCurWaveSpreadExp, 2.0f, 14.0f, 8.5f);
+        ioSnap.waterWaveSwellEnergy = effSwell;
+        ioSnap.waterWaveEffLengthScale = effLen;
+        ioSnap.waterWaveEffSpeedScale = effSpd;
+        // Photo Preview deterministically uses evalTimeSec * effSpd; live mode overwrites with mAccumWavePhaseTimeSec.
+        ioSnap.waterWavePhaseTimeSec = evalTimeSec * effSpd;
 
         // Local OBB Fog Bank (Section 3 & 5C: works anywhere including skyboxes).
         if (cfg.fogBankEnabled)
@@ -1135,6 +1367,13 @@ namespace firedodo_weather
         mCurSnowRate = preset.snowRate;
         mCurSnowSwirl = preset.snowSwirl;
         mCurThunderRate = preset.thunderRate;
+        mCurWaveLengthScale = preset.waveLengthScale;
+        mCurWaveSpeedScale = preset.waveSpeedScale;
+        mCurWaveSteepness = preset.waveSteepness;
+        mCurWaveCrossSwell = preset.waveCrossSwell;
+        mCurWaveGroupStrength = preset.waveGroupStrength;
+        mCurWaveSpreadExp = preset.waveSpreadExp;
+        mCurWaveEnergyFloor = preset.waveEnergyFloor;
         mLightningFlashAgeSec = 10.0f;
 
         const float targetVis = (preset.id == WeatherPresetId::Clear)
@@ -1149,6 +1388,7 @@ namespace firedodo_weather
             mPrecipFactor = 0.0f;
             mWetness = 0.0f;
             mSnowCover = 0.0f;
+            mSwellEnergy = preset.waveSwellTarget;
             return buildSnapshotFromFactors(
                 cfg, preset, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
                 WeatherPhase::Clear, t, t * 180.0f);
@@ -1215,6 +1455,10 @@ namespace firedodo_weather
             phaseProgress = (t - 0.84f) / 0.16f;
         }
 
+        // Swell energy lags behind the wind peak and persists into Clearing / Drying.
+        const float swellRise = smoothstep01(0.18f, 0.48f, t);
+        const float swellFall = 1.0f - smoothstep01(0.76f, 1.00f, t);
+        mSwellEnergy = 0.25f + (preset.waveSwellTarget - 0.25f) * swellRise * swellFall;
         mCloudWindFactor = cloudWind;
         mFogFactor = fog;
         mPrecipFactor = precip;
@@ -1301,6 +1545,14 @@ namespace firedodo_weather
             mCurSnowRate = preset.snowRate;
             mCurSnowSwirl = preset.snowSwirl;
             mCurThunderRate = preset.thunderRate;
+            mCurWaveLengthScale = preset.waveLengthScale;
+            mCurWaveSpeedScale = preset.waveSpeedScale;
+            mCurWaveSteepness = preset.waveSteepness;
+            mCurWaveCrossSwell = preset.waveCrossSwell;
+            mCurWaveGroupStrength = preset.waveGroupStrength;
+            mCurWaveSpreadExp = preset.waveSpreadExp;
+            mCurWaveEnergyFloor = preset.waveEnergyFloor;
+            mSwellEnergy = preset.waveSwellTarget;
 
             mCloudWindFactor = targetHasCloudWind ? 1.0f : 0.0f;
             mFogFactor = targetHasFog ? 1.0f : 0.0f;
@@ -1323,6 +1575,20 @@ namespace firedodo_weather
             mCurSnowRate = approachLinear(mCurSnowRate, preset.snowRate, paramRate);
             mCurSnowSwirl = approachLinear(mCurSnowSwirl, preset.snowSwirl, paramRate);
             mCurThunderRate = approachLinear(mCurThunderRate, preset.thunderRate, paramRate);
+            mCurWaveLengthScale = approachLinear(mCurWaveLengthScale, preset.waveLengthScale, paramRate * 1.4f);
+            mCurWaveSpeedScale = approachLinear(mCurWaveSpeedScale, preset.waveSpeedScale, paramRate * 1.2f);
+            mCurWaveSteepness = approachLinear(mCurWaveSteepness, preset.waveSteepness, paramRate * 1.2f);
+            mCurWaveCrossSwell = approachLinear(mCurWaveCrossSwell, preset.waveCrossSwell, paramRate);
+            mCurWaveGroupStrength = approachLinear(mCurWaveGroupStrength, preset.waveGroupStrength, paramRate);
+            mCurWaveSpreadExp = approachLinear(mCurWaveSpreadExp, preset.waveSpreadExp, paramRate * 10.0f);
+            mCurWaveEnergyFloor = approachLinear(mCurWaveEnergyFloor, preset.waveEnergyFloor, paramRate * 1.4f);
+
+            // Real ocean swell builds moderately during storms and decays much more slowly after skies clear.
+            const float swellTarget = preset.waveSwellTarget;
+            const float swellRate = (swellTarget >= mSwellEnergy)
+                ? (dt / std::max(transSec * 1.15f, 3.0f))
+                : (dt / std::max(transSec * 4.50f, 20.0f));
+            mSwellEnergy = approachLinear(mSwellEnergy, swellTarget, swellRate * 1.35f);
 
             // Causal hysteresis:
             const float cwRate = dt / std::max(transSec * 0.60f, 0.5f);
@@ -1612,7 +1878,10 @@ namespace firedodo_weather
             mAccumSnowFallOffsetM += snowSpeed * dt;
             if (mAccumRainFallOffsetM > 65536.0f) mAccumRainFallOffsetM -= 65536.0f;
             if (mAccumSnowFallOffsetM > 65536.0f) mAccumSnowFallOffsetM -= 65536.0f;
+            // Integrate monotonic wave phase clock using effective pace/interval scale so slider changes never jump!
+            mAccumWavePhaseTimeSec += static_cast<double>(dt) * static_cast<double>(out.waterWaveEffSpeedScale);
         }
+        out.waterWavePhaseTimeSec = static_cast<float>(mAccumWavePhaseTimeSec);
         out.cloudDriftXY = mAccumCloudDriftXY;
         out.precipWindDriftXY = mAccumPrecipWindDriftXY;
         out.precipRainFallOffsetM = mAccumRainFallOffsetM;
@@ -2120,6 +2389,11 @@ namespace firedodo_weather
         static LLCachedControl<F32> waterWaveCtrl(gSavedSettings, "WildfireWaterWaveStrength", 0.50f);
         static LLCachedControl<F32> waterGeoWaveCtrl(gSavedSettings, "WildfireWaterGeoWaveScale", 0.75f);
         static LLCachedControl<F32> waterFoamCtrl(gSavedSettings, "WildfireWaterShoreFoamStrength", 0.85f);
+        static LLCachedControl<F32> waterLenCtrl(gSavedSettings, "WildfireWaterWaveLengthScale", 1.0f);
+        static LLCachedControl<F32> waterSpdCtrl(gSavedSettings, "WildfireWaterWaveSpeedScale", 1.0f);
+        static LLCachedControl<F32> waterSteepCtrl(gSavedSettings, "WildfireWaterWaveSteepnessScale", 1.0f);
+        static LLCachedControl<F32> waterCrossCtrl(gSavedSettings, "WildfireWaterWaveCrossSwell", -1.0f);
+        static LLCachedControl<F32> waterGroupCtrl(gSavedSettings, "WildfireWaterWaveGroupStrength", -1.0f);
         static LLCachedControl<bool> volCloudsCtrl(gSavedSettings, "WildfireWeatherVolumetricClouds", true);
         static LLCachedControl<bool> weatherAudioCtrl(gSavedSettings, "WildfireWeatherAudioEnabled", true);
         static LLCachedControl<F32> weatherAudioVolCtrl(gSavedSettings, "WildfireWeatherAudioVolume", 0.75f);
@@ -2197,6 +2471,25 @@ namespace firedodo_weather
         cfg.waterWaveStrength = static_cast<float>(waterWaveCtrl);
         cfg.waterGeoWaveScale = static_cast<float>(waterGeoWaveCtrl);
         cfg.waterShoreFoamStrength = static_cast<float>(waterFoamCtrl);
+        cfg.waterWaveLengthScale = static_cast<float>(waterLenCtrl);
+        cfg.waterWaveSpeedScale = static_cast<float>(waterSpdCtrl);
+        cfg.waterWaveSteepnessScale = static_cast<float>(waterSteepCtrl);
+        cfg.waterWaveCrossSwell = static_cast<float>(waterCrossCtrl);
+        cfg.waterWaveGroupStrength = static_cast<float>(waterGroupCtrl);
+        if (LLEnvironment::instanceExists())
+        {
+            if (LLSettingsWater::ptr_t pwater = LLEnvironment::instance().getCurrentWater())
+            {
+                const LLVector2 w1 = pwater->getWave1Dir();
+                const LLVector2 w2 = pwater->getWave2Dir();
+                const LLVector3 ns = pwater->getNormalScale();
+                cfg.eepWaveletScale = std::isfinite(ns.mV[VX]) ? ns.mV[VX] : 2.0f;
+                const float w1Len = static_cast<float>(w1.length());
+                const float w2Len = static_cast<float>(w2.length());
+                cfg.eepWave1Speed = std::isfinite(w1Len) ? w1Len : 1.13f;
+                cfg.eepWave2Speed = std::isfinite(w2Len) ? w2Len : 1.61f;
+            }
+        }
         cfg.volumetricCloudsEnabled = static_cast<bool>(volCloudsCtrl);
         cfg.weatherAudioEnabled = static_cast<bool>(weatherAudioCtrl);
         cfg.weatherAudioVolume = static_cast<float>(weatherAudioVolCtrl);

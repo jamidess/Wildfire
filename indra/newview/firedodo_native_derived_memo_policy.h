@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Portable exact scalar key. Physical identity is supplied only by the cache's
 // authenticated current publication; this metadata grants no GPU permission.
 #pragma once

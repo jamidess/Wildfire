@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Render-thread-only retained CPU source + exact early texture leases + one
 // geometry COPY packet. Renderer/readbacks remain with the caller. Caller owns
 // at most ONE instance globally and retains it/cache/inbox through all renderer

@@ -138,6 +138,8 @@
 #include "llhudobject.h"
 #include "llhudview.h"
 #include "llapr.h"
+
+extern void firedodoNotifyUiKeyboardActivity() noexcept;
 #include "llfile.h"
 #include "llimage.h"
 #include "llimagej2c.h"
@@ -4085,6 +4087,7 @@ bool LLViewerWindow::handleKeyUp(KEY key, MASK mask)
         // We have keyboard focus, and it's not an accelerator
         if (keyboard_focus && keyboard_focus->wantsKeyUpKeyDown())
         {
+            firedodoNotifyUiKeyboardActivity();
             return keyboard_focus->handleKeyUp(key, mask, false);
         }
         else if (key < 0x80)
@@ -4096,6 +4099,7 @@ bool LLViewerWindow::handleKeyUp(KEY key, MASK mask)
 
     if (keyboard_focus)
     {
+        firedodoNotifyUiKeyboardActivity();
         if (keyboard_focus->handleKeyUp(key, mask, false))
         {
             LL_DEBUGS() << "LLviewerWindow::handleKeyUp - in 'traverse up' - no loops seen... just called keyboard_focus->handleKeyUp an it returned true" << LL_ENDL;
@@ -4202,6 +4206,7 @@ bool LLViewerWindow::handleKey(KEY key, MASK mask)
                 // We have keyboard focus, and it's not an accelerator
                 if (keyboard_focus && keyboard_focus->wantsKeyUpKeyDown())
                 {
+                    firedodoNotifyUiKeyboardActivity();
                     return keyboard_focus->handleKey(key, mask, false);
                 }
                 else if (key < 0x80)
@@ -4218,6 +4223,7 @@ bool LLViewerWindow::handleKey(KEY key, MASK mask)
         ||(gLoginMenuBarView && gLoginMenuBarView->handleKey(key, mask, true))
         ||(gMenuHolder && gMenuHolder->handleKey(key, mask, true)))
     {
+        firedodoNotifyUiKeyboardActivity();
         LL_DEBUGS() << "LLviewerWindow::handleKey handle nav keys for nav" << LL_ENDL;
         LLViewerEventRecorder::instance().logKeyEvent(key,mask);
         return true;
@@ -4233,6 +4239,7 @@ bool LLViewerWindow::handleKey(KEY key, MASK mask)
             && keyboard_focus
             && keyboard_focus->handleKey(key,mask,false))
         {
+            firedodoNotifyUiKeyboardActivity();
             LLViewerEventRecorder::instance().logKeyEvent(key,mask);
             return true;
         }
@@ -4279,6 +4286,7 @@ bool LLViewerWindow::handleKey(KEY key, MASK mask)
     // hidden edit menu for cut/copy/paste
     if (gEditMenu && gEditMenu->handleAcceleratorKey(key, mask))
     {
+        firedodoNotifyUiKeyboardActivity();
         LLViewerEventRecorder::instance().logKeyEvent(key,mask);
         return true;
     }
@@ -4350,6 +4358,7 @@ bool LLViewerWindow::handleKey(KEY key, MASK mask)
 
         if (keyboard_focus->handleKey(key, mask, false))
         {
+            firedodoNotifyUiKeyboardActivity();
 
             LL_DEBUGS() << "LLviewerWindow::handleKey - in 'traverse up' - no loops seen... just called keyboard_focus->handleKey an it returned true" << LL_ENDL;
             LLViewerEventRecorder::instance().logKeyEvent(key,mask);
@@ -4477,6 +4486,7 @@ bool LLViewerWindow::handleUnicodeChar(llwchar uni_char, MASK mask)
     // let menus handle navigation (jump) keys
     if (gMenuBarView && gMenuBarView->handleUnicodeChar(uni_char, true))
     {
+        firedodoNotifyUiKeyboardActivity();
         return true;
     }
 
@@ -4484,6 +4494,7 @@ bool LLViewerWindow::handleUnicodeChar(llwchar uni_char, MASK mask)
     LLFocusableElement* keyboard_focus = gFocusMgr.getKeyboardFocus();
     if( keyboard_focus )
     {
+        firedodoNotifyUiKeyboardActivity();
         if (keyboard_focus->handleUnicodeChar(uni_char, false))
         {
             return true;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Explicitly owned default-only probe volume: no local texels, no fake cube.
 // Reuse immutable native scene/haze fixtures and their scalar GLSL oracles.
 #define NOMINMAX

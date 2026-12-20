@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 // Private original-color diagnostic only. Lazily compiled, never presented.
 // Viewer uses compact planes; the rejected large payload remains test-only.

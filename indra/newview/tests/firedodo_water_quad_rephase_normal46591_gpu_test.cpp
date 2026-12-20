@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Two-stage private replay: gradients computed on admitted captured geometry,
 // then literal sampling of canonical original texture bytes in both APIs.
 // NOT original implicit raster/full water RGB replay or viewer activation.

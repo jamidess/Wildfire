@@ -265,6 +265,7 @@ protected:
     bool mEnabledStands;
     bool mInMouselook;
     bool mUnderWater;
+    bool mAOFolderCreationPending;
 
     LLUUID mAOFolder;
     LLUUID mLastMotion;

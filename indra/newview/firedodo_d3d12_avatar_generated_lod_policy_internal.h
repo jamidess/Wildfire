@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_avatar_generated_lod_policy_internal.h
  * @brief Round 28: pure rules for generated avatar LODs (levels, screen error, triangle limits, selection,
@@ -33,6 +35,10 @@ inline constexpr std::uint8_t kNoLevel = 0xFFu;
 // buffers hold bind-shape-transformed positions, so vertex buffer units are meters.
 inline constexpr std::array<float, kLevelCount> kLevelTriangleShare{1.0f, 0.25f, 0.0625f, 0.015625f};
 inline constexpr std::array<float, kLevelCount> kLevelMaxErrorMeters{0.0f, 0.005f, 0.015f, 0.04f};
+// Tighter L1 mesh-builder geometric error cap (2 mm vs 5 mm screen-error selection bound) so L1
+// meshes never poke tight boots/clothing through underlying body skin while keeping L1 trigger
+// distance conservative.
+inline constexpr std::array<float, kLevelCount> kLevelBuildMaxErrorMeters{0.0f, 0.002f, 0.015f, 0.04f};
 
 // Weight of the vertex normal against normalized position error. Small, so the error limit stays
 // close to a geometric error while shading breaks ties between collapses.
@@ -442,6 +448,9 @@ inline constexpr std::uint32_t kSourceLodNearDwellFrames = 900u;
 // Creator LOD 2/3 switches in close-to-mid club viewing distances.
 inline constexpr float kNearNoDecimationDistMeters = 10.0f;
 inline constexpr float kNearNoDecimationHysteresisMeters = 11.0f;
+inline constexpr float kCloseInspectionNoDecimationDistMeters = 4.5f;
+inline constexpr float kCloseInspectionNoDecimationHysteresisMeters = 5.0f;
+inline constexpr float kCloseInspectionMaxAvatarTriangles = 1200000.0f;
 inline constexpr float kAlphaHairNoDecimationDistMeters = 16.0f;
 inline constexpr float kSourceLodNearDistMeters = 12.0f;
 
@@ -470,6 +479,13 @@ inline std::uint8_t applyNearAvatarAndAlphaLodGuard(
     }
     if (avatarDistMeters > 0.0f && std::isfinite(avatarDistMeters))
     {
+        const float closeLimit = (currentLevel == 0u)
+            ? kCloseInspectionNoDecimationHysteresisMeters
+            : kCloseInspectionNoDecimationDistMeters;
+        if (avatarDistMeters <= closeLimit && !(avatarL0Tris > kCloseInspectionMaxAvatarTriangles))
+        {
+            return 0u;
+        }
         const float nearLimit = (currentLevel == 0u)
             ? kNearNoDecimationHysteresisMeters
             : kNearNoDecimationDistMeters;
@@ -479,8 +495,8 @@ inline std::uint8_t applyNearAvatarAndAlphaLodGuard(
             {
                 return 0u;
             }
-            // Even for >500k-tri avatars up close, cap at topology-preserving L1 so
-            // coarse L2/L3 meshopt_simplifySloppy never crushes faces, eyes, or hair.
+            // Even for >500k-tri avatars up close, cap at topology-preserving L1 (2 mm error) so
+            // coarse L2/L3 meshopt_simplifySloppy never crushes faces, eyes, or tight boots.
             return std::min<std::uint8_t>(selectedLevel, 1u);
         }
     }

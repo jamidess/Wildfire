@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Included inside probe_water_checkpoint_test, after the independent GL source.
 // Sampling-only GPU regression: actual native helper text versus independent GL
 // texture operations. It does not certify the complete class3 water program.

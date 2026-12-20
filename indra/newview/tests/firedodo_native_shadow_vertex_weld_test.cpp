@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // The unchanged directional fixture supplies the independent analytic stock
 // caster oracle. It never consumes our remapped vertices or native depth maps.
 #define main weldFrozenDirectionalMain

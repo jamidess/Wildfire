@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Bounded offscreen measurement. This never launches or modifies the viewer.
 #pragma push_macro("main")
 #undef main

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 """Compute a numeric Firedodo source identifier for CMake (standard library only)."""
 import argparse
 import hashlib

@@ -13927,6 +13927,42 @@ Restore complete! Please restart your viewer now.
      name="okbutton"
      yestext="Quit"/>
   </notification>
+
+  <notification
+   icon="alertmodal.tga"
+   name="WildfireFirestormImportDone"
+   type="alertmodal">
+Import from Firestorm complete!
+
+[SUMMARY]
+    <usetemplate
+     name="okbutton"
+     yestext="OK"/>
+  </notification>
+
+  <notification
+   icon="alertmodal.tga"
+   name="WildfireFirestormImportRestartRequired"
+   type="alertmodal">
+Import from Firestorm complete! Please restart Wildfire so the imported local settings take effect.
+
+[SUMMARY]
+    <usetemplate
+     name="okbutton"
+     yestext="Quit"/>
+  </notification>
+
+  <notification
+   icon="alertmodal.tga"
+   name="WildfireFirestormImportFailed"
+   type="alertmodal">
+Import from Firestorm could not be completed:
+
+[ERROR]
+    <usetemplate
+     name="okbutton"
+     yestext="OK"/>
+  </notification>
   <!-- </FS:Zi> -->
 
   <notification

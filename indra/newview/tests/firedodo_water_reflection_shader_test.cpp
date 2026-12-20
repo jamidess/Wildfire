@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #include "../firedodo_native_water_pipeline.h"
 #include <iostream>
 #pragma comment(lib,"d3dcompiler.lib")

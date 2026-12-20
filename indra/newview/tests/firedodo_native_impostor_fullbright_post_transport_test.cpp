@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual stock FULLBRIGHT/MASK source post sweeps, followed by the real native
 // producer, cache and both consumers. GL output is reference data only.
 #pragma push_macro("main")

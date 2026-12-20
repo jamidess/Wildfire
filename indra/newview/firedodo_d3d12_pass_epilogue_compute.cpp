@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_pass_epilogue_compute.cpp
  * @brief Direct/Async Epilogue Compute passes (Contact Shadows, SSGI, SSR, VolRays, VolFog)
@@ -201,10 +203,20 @@ namespace firedodo_d3d12_cutover
             reactSrv.Format = DXGI_FORMAT_R8_UNORM;
             ctx.st.directPresentDevice->CreateShaderResourceView(ctx.reactiveMaskTex, &reactSrv, csCpu(2u));
 
+            // Paket 3: Bind PrimaryAlbedo (flags8 in .a, bit 4 = isRiggedSurf) at t3 so contact shadows
+            // never darken avatar eyes/eyelids/faces.
+            const bool hasPrimaryAlbedoTex = (ctx.ng.directPresentPrimaryAlbedoD3D12 != nullptr);
+            D3D12_SHADER_RESOURCE_VIEW_DESC albSrv = depthSrv;
+            albSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            ctx.st.directPresentDevice->CreateShaderResourceView(
+                hasPrimaryAlbedoTex ? ctx.ng.directPresentPrimaryAlbedoD3D12 : nullptr,
+                &albSrv,
+                csCpu(3u));
+
             D3D12_UNORDERED_ACCESS_VIEW_DESC hdrUav = {};
             hdrUav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
             hdrUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-            ctx.st.directPresentDevice->CreateUnorderedAccessView(ctx.st.directPresentWorldHdrD3D12, nullptr, &hdrUav, csCpu(3u));
+            ctx.st.directPresentDevice->CreateUnorderedAccessView(ctx.st.directPresentWorldHdrD3D12, nullptr, &hdrUav, csCpu(4u));
 
             execState.csConsts = {
                 ctx.rasterInvViewProj,
@@ -215,7 +227,7 @@ namespace firedodo_d3d12_cutover
                 0.85f,
                 ctx.renderW,
                 ctx.renderH,
-                ctx.reverseMainDepthPrepass ? 1u : 0u,
+                (ctx.reverseMainDepthPrepass ? 1u : 0u) | (hasPrimaryAlbedoTex ? 2u : 0u),
                 static_cast<U32>(ctx.st.directPresentFrameSerial & 0xFFFFFFFFu)};
         }
 

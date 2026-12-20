@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // An authored hardware proof for ONE physical indexed invocation spanning
 // multiple owned nodes. Stock GL source images are references, never inputs.
 #pragma push_macro("main")

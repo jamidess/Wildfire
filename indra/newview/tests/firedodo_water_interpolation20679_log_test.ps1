@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 param(
     [string]$OrderArchive=(Join-Path $PSScriptRoot '../../../doc/firedodo_water_order20679_gpu_20261005.log'),
     [string]$QuotientArchive=(Join-Path $PSScriptRoot '../../../doc/firedodo_water_quotient20679_gpu_20261005.log'),

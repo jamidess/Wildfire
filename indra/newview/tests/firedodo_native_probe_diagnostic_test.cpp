@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // CPU-only regressions for the production terrain diagnostic and original
 // source ownership. Reuse the actual texture-readback fake, not a GL context.
 #define main inheritedSkyTextureCaptureMain

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 param([string]$NormalLog=(Join-Path $PSScriptRoot '../../../doc/firedodo_water_quad_rephase_normal46591_gpu_20261008.log'))
 $ErrorActionPreference='Stop';Set-StrictMode -Version Latest
 $normalPath=$NormalLog

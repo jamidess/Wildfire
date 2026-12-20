@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Native admission for an immutable source-camera completed probe selection.
 // This freezes handles/metadata only, without GPU allocation or recording.
 #pragma once

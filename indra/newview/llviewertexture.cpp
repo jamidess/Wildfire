@@ -4692,8 +4692,9 @@ firedodo_d3d12_bc5::RawRole firedodoClassifyWorldBc5FaceUse(const LLViewerTextur
     const auto& fetched = static_cast<const LLViewerFetchedTexture&>(tex);
     if (fetched.getFTType() != FTT_DEFAULT || !fetched.getUrl().empty()) return RawRole::Unknown;
 
-    const S32 normalFaces = static_cast<S32>(tex.getNumFaces(LLRender::GLTF_NORMAL_MAP)) +
-                            static_cast<S32>(tex.getNumFaces(LLRender::NORMAL_MAP));
+    // Paket 3: Only glTF PBR normal maps are 2-channel XY; SL legacy Blinn-Phong NORMAL_MAP packs
+    // glossiness in its alpha channel and must stay 4-channel (never BC5).
+    const S32 normalFaces = static_cast<S32>(tex.getNumFaces(LLRender::GLTF_NORMAL_MAP));
     return classifyFaceUse(normalFaces, static_cast<S32>(tex.getTotalNumFaces()),
         tex.getNumVolumes(LLRender::SCULPT_TEX) > 0 || tex.getNumVolumes(LLRender::LIGHT_TEX) > 0);
 }

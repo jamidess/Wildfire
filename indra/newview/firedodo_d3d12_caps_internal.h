@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 // Unified D3D12 hardware capability snapshot (ARCH C9), queue clock calibration
 // math (ARCH C10), and one-shot Auto-DRED marker persistence after device loss.

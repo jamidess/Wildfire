@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_pass_gtao_and_hiz_internal.h
  * @brief Pass_WaveCGtao and Pass_HiZPyramidAndCullCompute render-pass recorders (M3c).
@@ -55,6 +57,7 @@ namespace firedodo_d3d12_cutover
         bool rtxReplaceShadowsActive = false;
         bool allowPcss = true;
         ID3D12Resource* prevDxrShadowTex = nullptr;
+        ID3D12Resource* curLinDepthTex = nullptr;
         bool prevLinDepthValid = false;
     };
 

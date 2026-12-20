@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Bounded repeated local-source updates. Actual native dependencies are
 // mandatory; an incomplete live scene never becomes an ordinary publication.
 #pragma once

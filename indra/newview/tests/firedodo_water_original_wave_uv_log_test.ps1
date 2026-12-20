@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 param(
     [string]$RejectedPath=(Join-Path $PSScriptRoot '../../../doc/firedodo_water_original_wave_uv_gpu_20261006.log'),
     [string]$CompactPath=(Join-Path $PSScriptRoot '../../../doc/firedodo_water_original_wave_uv_compact_gpu_20261006.log')

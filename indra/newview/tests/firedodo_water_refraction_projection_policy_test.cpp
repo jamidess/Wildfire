@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #include "../firedodo_water_refraction_projection_probe.h"
 #include "../firedodo_water_shared_depth_probe.h"
 #include <cstdlib>

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_crowd_budget_policy_internal.h
  * @brief Round 46 (Gap analysis Rang 1): Closed-loop GPU+CPU crowd budget regulator.

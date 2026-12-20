@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // ============================================================================
 // Firedodo Native D3D12 — Deferred Direct Sun/Moon Lighting + 4-Cascade CSM
 // 16-tap Vogel Disk Poisson PCF + Cook-Torrance GGX Microfacet BRDF

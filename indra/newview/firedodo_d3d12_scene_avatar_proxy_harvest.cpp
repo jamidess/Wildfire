@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_scene_avatar_proxy_harvest.cpp
  * @brief Round 128 (Step 2B): Live runtime harvest, snapshot capture, GPU arena upload,
@@ -11,6 +13,7 @@
 #include "firedodo_d3d12_split_crowd_regulator_internal.h"
 #include "firedodo_d3d12_compact_rigged_vb_internal.h"
 #include "firedodo_d3d12_avatar_skin_cadence_internal.h"
+#include "llappviewer.h"
 #include "llavatarappearancedefines.h"
 #include "llfetchedgltfmaterial.h"
 #include "llmaterial.h"
@@ -19,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -481,7 +485,16 @@ namespace firedodo_d3d12_scene
                 if (!attPt) continue;
                 for (const LLPointer<LLViewerObject>& attRoot : attPt->mAttachedObjects)
                 {
-                    if (attRoot.isNull() || attRoot->isDead() || attRoot->isHUDAttachment()) continue;
+                    if (attRoot.isNull() || attRoot->isDead() || attRoot->isHUDAttachment() ||
+                        attRoot->isAnimatedObject())
+                    {
+                        continue;
+                    }
+                    if (attRoot->getPCode() == LL_PCODE_VOLUME &&
+                        static_cast<const LLVOVolume*>(attRoot.get())->getControlAvatar() != nullptr)
+                    {
+                        continue;
+                    }
                     oh.mixU32(static_cast<U32>(attRoot->getLocalID()));
                     oh.mixU32(static_cast<U32>(attRoot->getChildren().size()));
                 }
@@ -501,23 +514,66 @@ namespace firedodo_d3d12_scene
             (entry->readyProxy == nullptr) &&
             !entry->buildInFlight &&
             (entry->lastCaptureAttemptFrame == 0u || frameNum >= entry->lastCaptureAttemptFrame + 15u);
-        // R146/R147: Automatically upgrade proxies built from partial/cold VBOs once remaining
-        // mesh attachments finish loading/building instead of locking them incomplete forever.
+        // R146/R147 + Paket E: Automatically upgrade proxies built from partial/cold VBOs once remaining
+        // mesh attachments finish loading/building instead of locking them incomplete forever,
+        // but defer upgrades while the camera is actively moving so walking never triggers 40 ms
+        // main-thread geometry rebuild captures on already-visible proxies.
         const bool needIncompleteUpgrade =
             (entry->readyProxy != nullptr) &&
             entry->builtWithIncompleteVbos &&
             !entry->buildInFlight &&
+            !isCameraMovingForBudget &&
             (frameNum >= entry->lastCaptureAttemptFrame + 25u);
+        // Paket C: Fast-track outfit rebuilds when late SL attachments actually arrive (rootCount grew),
+        // and wake/upgrade proxies that were captured from Creator LOD < 3 once zoomed within 9 m.
+        const bool lateAttachmentsArrived =
+            (static_cast<U32>(attachments.rootCount) > entry->lastCapturedRootCount);
+        const U32 outfitChangedCooldown = lateAttachmentsArrived ? 25u : 180u;
         const bool outfitChanged =
             (entry->readyProxy != nullptr) &&
             !entry->buildInFlight &&
             (entry->lastCapturedOutfitSig != 0u) &&
             (outfitSig != entry->lastCapturedOutfitSig) &&
-            (frameNum >= entry->lastCaptureAttemptFrame + 180u);
-        U32 matRefreshInterval = 300u;
+            (frameNum >= entry->lastCaptureAttemptFrame + outfitChangedCooldown);
+        // Paket D/E: Cap proxy coarse-LOD attachment wakes to 1 avatar/frame AND only wake/upgrade
+        // when the camera is settled (!isCameraMovingForBudget) and avatar is staying on proxy
+        // (!dec.proxyDiscoveryHold) within 9 m. Prevents walking past a crowd from triggering
+        // 200+ LOD 3 proxy rebuilds (140 MB RiggedBindArena bloat and 35-48 ms crw stalls).
+        static thread_local U32 sLastProxyCoarseWakeFrame = 0xFFFFFFFFu;
+        if (entry->readyProxy != nullptr &&
+            entry->builtWithCoarseSourceLod &&
+            !entry->buildInFlight &&
+            !isCameraMovingForBudget &&
+            !dec.proxyDiscoveryHold &&
+            dec.distMeters <= 11.0f &&
+            sLastProxyCoarseWakeFrame != frameNum &&
+            (entry->lastCoarseSourceUpgradeWakeFrame == 0u ||
+             frameNum < entry->lastCoarseSourceUpgradeWakeFrame ||
+             (frameNum - entry->lastCoarseSourceUpgradeWakeFrame) >= 120u))
+        {
+            sLastProxyCoarseWakeFrame = frameNum;
+            entry->lastCoarseSourceUpgradeWakeFrame = frameNum;
+            avatarp->noteD3D12Near3D();
+            avatarp->upgradeNearD3D12CoarseRiggedAttachments(dec.distMeters);
+        }
+        const bool coarseLodWakeSettled =
+            (entry->lastCoarseSourceUpgradeWakeFrame == 0u) ||
+            (frameNum < entry->lastCoarseSourceUpgradeWakeFrame) ||
+            ((frameNum - entry->lastCoarseSourceUpgradeWakeFrame) >= 8u);
+        const bool needCoarseLodUpgrade =
+            (entry->readyProxy != nullptr) &&
+            entry->builtWithCoarseSourceLod &&
+            !entry->buildInFlight &&
+            !isCameraMovingForBudget &&
+            !dec.proxyDiscoveryHold &&
+            (dec.distMeters <= 11.0f) &&
+            coarseLodWakeSettled &&
+            (entry->coarseLodUpgradeRetries < 2u) &&
+            (frameNum >= entry->lastCaptureAttemptFrame + 60u);
+        U32 matRefreshInterval = 600u;
         if (entry->hasUnreadyOrStaleTex)
         {
-            static constexpr std::array<U32, 5> kUnreadyBackoffIntervals{15u, 30u, 60u, 120u, 300u};
+            static constexpr std::array<U32, 5> kUnreadyBackoffIntervals{30u, 60u, 120u, 240u, 600u};
             const std::size_t bi = std::min<std::size_t>(
                 static_cast<std::size_t>(entry->consecutiveUnreadyMatRefreshes),
                 kUnreadyBackoffIntervals.size() - 1u);
@@ -544,7 +600,7 @@ namespace firedodo_d3d12_scene
             ((frameNum - entry->lastMatRefreshFrame) >= matRefreshInterval);
         const bool needMatRefresh =
             matCountMismatch ||
-            ((matDirtyEpochChanged || matPeriodicDue) && sProxyMatRefreshesThisFrame < 2u);
+            ((matDirtyEpochChanged || matPeriodicDue) && sProxyMatRefreshesThisFrame < 1u);
         if (needMatRefresh && !matCountMismatch)
         {
             ++sProxyMatRefreshesThisFrame;
@@ -562,14 +618,29 @@ namespace firedodo_d3d12_scene
             }
         };
 
+        auto isBakedBodySkinUuid = [](const LLUUID& id) noexcept -> bool {
+            if (id.isNull() ||
+                !LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::isBakedImageId(id))
+            {
+                return false;
+            }
+            const auto bakedIdx =
+                LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::assetIdToBakedTextureIndex(id);
+            return bakedIdx != LLAvatarAppearanceDefines::BAKED_EYES &&
+                   bakedIdx != LLAvatarAppearanceDefines::BAKED_HAIR &&
+                   bakedIdx != LLAvatarAppearanceDefines::BAKED_NUM_INDICES;
+        };
+
         auto extractAttachmentFaceMaterial = [&](
             const LLViewerObject* obj,
             const LLFace* face,
             S32 faceIdx,
             std::uint64_t sourceFaceId,
             ProxyFaceMaterialDesc& outDesc,
-            ProxyCachedMatSlot& outSlot) -> bool
+            ProxyCachedMatSlot& outSlot,
+            bool& outIsBodySkin) -> bool
         {
+            outIsBodySkin = false;
             const LLTextureEntry* te = face ? face->getTextureEntry() : nullptr;
             if (!te && obj != nullptr)
             {
@@ -670,6 +741,18 @@ namespace firedodo_d3d12_scene
                 return slot;
             };
 
+            static LLCachedControl<bool> proxyRenderGlowCtrl(gSavedSettings, "RenderGlow", true);
+            const bool proxyGlowFeatureEnabled =
+                static_cast<bool>(proxyRenderGlowCtrl) && LLPipeline::sRenderGlow;
+            const float proxyGlow01 =
+                (proxyGlowFeatureEnabled && te != nullptr && std::isfinite(te->getGlow()))
+                    ? std::clamp(te->getGlow(), 0.0f, 1.0f)
+                    : 0.0f;
+            const bool proxyHasGlow = (proxyGlow01 > 1e-4f);
+            const float proxyHdrGlowEmissive = proxyHasGlow
+                ? (proxyGlow01 * (1.20f + proxyGlow01 * 1.80f))
+                : 0.0f;
+
             if (rawGm != nullptr)
             {
                 outDraw.materialFlags |= 32u; // PBR glTF flag
@@ -685,6 +768,7 @@ namespace firedodo_d3d12_scene
                 const bool isBlend = (rawGm->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_BLEND);
 
                 outSlot.wantsBaseColorTex = rawGm->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR].notNull();
+                outIsBodySkin = isBakedBodySkinUuid(rawGm->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR]);
                 outDesc.baseColorSlot = resolveGltfTexByRole(
                     fetchedGm ? &fetchedGm->mBaseColorTexture : nullptr,
                     LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR,
@@ -703,20 +787,99 @@ namespace firedodo_d3d12_scene
                     false, false, 0u, outDesc.emissiveTexKey);
 
                 if (outDesc.normalSlot != 0u) outDraw.materialFlags |= 1u;
-                if (outDesc.ormSlot != 0u) outDraw.materialFlags |= (2u | 4096u);
+                // Paket H: Do NOT set bit 4096u on PBR ORM draws — if boundOrmSlot clears during
+                // streaming, bit 4096u without bit 2u forces metallic=0 and kills glossy reflectivity!
+                if (outDesc.ormSlot != 0u) outDraw.materialFlags |= 2u;
                 if (outDesc.emissiveSlot != 0u) outDraw.materialFlags |= 4u;
 
                 outDesc.baseColorFactor = {
                     rawGm->mBaseColor.mV[0], rawGm->mBaseColor.mV[1],
-                    rawGm->mBaseColor.mV[2], rawGm->mBaseColor.mV[3]};
+                    rawGm->mBaseColor.mV[2],
+                    (!isMask && !isBlend) ? 1.0f : std::clamp(rawGm->mBaseColor.mV[3], 0.0f, 1.0f)};
+
+                const float em0 = std::isfinite(rawGm->mEmissiveColor.mV[0])
+                    ? std::clamp(rawGm->mEmissiveColor.mV[0], 0.0f, 64.0f) : 0.0f;
+                const float em1 = std::isfinite(rawGm->mEmissiveColor.mV[1])
+                    ? std::clamp(rawGm->mEmissiveColor.mV[1], 0.0f, 64.0f) : 0.0f;
+                const float em2 = std::isfinite(rawGm->mEmissiveColor.mV[2])
+                    ? std::clamp(rawGm->mEmissiveColor.mV[2], 0.0f, 64.0f) : 0.0f;
+                const bool hasAuthoredEmissiveTex =
+                    (fetchedGm && fetchedGm->mEmissiveTexture.notNull()) ||
+                    rawGm->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_EMISSIVE].notNull();
+                float pbrEmissiveParam = std::max({em0, em1, em2});
+                // Paket H: Match Full-3D pbrEmissiveRgb.w semantics (2.0f = multiply by emissive texture,
+                // 1.0f = uniform factor only when NO emissive texture is authored). Hardcoding 1.0f
+                // caused glossy black PBR outfits with mEmissiveColor=(1,1,1) + dark emissive map to
+                // blow out to solid pure white (#FFFFFF) the instant they switched to an Animated Proxy!
+                if (pbrEmissiveParam > 1e-4f || hasAuthoredEmissiveTex)
+                {
+                    outDesc.pbrEmissiveRgb = {em0, em1, em2, hasAuthoredEmissiveTex ? 2.0f : 1.0f};
+                    if (proxyHasGlow)
+                    {
+                        pbrEmissiveParam = std::max(pbrEmissiveParam, proxyHdrGlowEmissive);
+                        outDraw.materialFlags |= 1024u;
+                    }
+                }
+                else if (proxyHasGlow)
+                {
+                    const bool hasBaseTex =
+                        (fetchedGm && fetchedGm->mBaseColorTexture.notNull()) ||
+                        rawGm->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR].notNull();
+                    const float br = std::isfinite(rawGm->mBaseColor.mV[0]) ? std::clamp(rawGm->mBaseColor.mV[0], 0.08f, 4.0f) : 1.0f;
+                    const float bg = std::isfinite(rawGm->mBaseColor.mV[1]) ? std::clamp(rawGm->mBaseColor.mV[1], 0.08f, 4.0f) : 1.0f;
+                    const float bb = std::isfinite(rawGm->mBaseColor.mV[2]) ? std::clamp(rawGm->mBaseColor.mV[2], 0.08f, 4.0f) : 1.0f;
+                    pbrEmissiveParam = proxyHdrGlowEmissive;
+                    outDesc.pbrEmissiveRgb = {
+                        br * proxyHdrGlowEmissive,
+                        bg * proxyHdrGlowEmissive,
+                        bb * proxyHdrGlowEmissive,
+                        hasBaseTex ? 3.0f : 4.0f};
+                    outDraw.materialFlags |= 1024u;
+                }
+                else
+                {
+                    outDesc.pbrEmissiveRgb = {0.0f, 0.0f, 0.0f, 0.0f};
+                }
+
                 outDesc.materialParams = {
-                    std::clamp(rawGm->mRoughnessFactor, 0.04f, 1.0f),
+                    std::clamp(rawGm->mRoughnessFactor, 0.0f, 1.0f),
                     std::clamp(rawGm->mMetallicFactor, 0.0f, 1.0f),
-                    0.0f, 0.0f};
-                const float emMax = std::max({rawGm->mEmissiveColor.mV[0], rawGm->mEmissiveColor.mV[1], rawGm->mEmissiveColor.mV[2]});
-                outDesc.pbrEmissiveRgb = {
-                    rawGm->mEmissiveColor.mV[0], rawGm->mEmissiveColor.mV[1],
-                    rawGm->mEmissiveColor.mV[2], (emMax > 1e-4f) ? 1.0f : 0.0f};
+                    pbrEmissiveParam,
+                    0.0f};
+
+                // Preserve non-identity glTF UV texture transform / face texture matrix for tiled PBR fabrics
+                const U32 primaryTfCh =
+                    rawGm->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR].notNull()
+                        ? LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR
+                        : (rawGm->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_NORMAL].notNull()
+                               ? LLGLTFMaterial::GLTF_TEXTURE_INFO_NORMAL
+                               : (rawGm->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_METALLIC_ROUGHNESS].notNull()
+                                      ? LLGLTFMaterial::GLTF_TEXTURE_INFO_METALLIC_ROUGHNESS
+                                      : LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR));
+                const auto& baseTf = rawGm->mTextureTransform[primaryTfCh];
+                const bool hasGltfUvTf =
+                    std::fabs(baseTf.mRotation) > 1e-5f ||
+                    std::fabs(baseTf.mScale.mV[0] - 1.0f) > 1e-5f ||
+                    std::fabs(baseTf.mScale.mV[1] - 1.0f) > 1e-5f ||
+                    std::fabs(baseTf.mOffset.mV[0]) > 1e-5f ||
+                    std::fabs(baseTf.mOffset.mV[1]) > 1e-5f;
+                const F32* faceTexMatPtr = (face && face->mTextureMatrix)
+                    ? &face->mTextureMatrix->mMatrix[0][0]
+                    : nullptr;
+                if (hasGltfUvTf || faceTexMatPtr != nullptr)
+                {
+                    outDesc.texMatrix2x3 = extractGpuTexMatrix2x3(
+                        faceTexMatPtr,
+                        hasGltfUvTf,
+                        baseTf.mScale.mV[0],
+                        baseTf.mScale.mV[1],
+                        baseTf.mRotation,
+                        baseTf.mOffset.mV[0],
+                        baseTf.mOffset.mV[1]);
+                    outDesc.hasTexMatrix2x3 = true;
+                    outDraw.materialFlags |= kMatFlagHasTexMatrix2x3;
+                }
+
                 if (isMask)
                 {
                     outDesc.bucket = ProxyDrawBucket::AlphaMaskOrHashedHair;
@@ -750,6 +913,7 @@ namespace firedodo_d3d12_scene
                     LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::isBakedImageId(te->getID()));
                 if (teHasBakedId)
                 {
+                    outIsBodySkin = isBakedBodySkinUuid(te->getID());
                     diffTex = avatarp->getBakedTexture(
                         LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::assetIdToBakedTextureIndex(te->getID()));
                 }
@@ -792,7 +956,10 @@ namespace firedodo_d3d12_scene
                 if (diffTex != nullptr)
                 {
                     diffSlot = resolveWorldTextureSrvSlot(
-                        diffTex, 2u, false, proxyTexGoalDim, false, isMask || isBlend || diffAlphaMode == LLMaterial::DIFFUSE_ALPHA_MODE_DEFAULT);
+                        diffTex, 2u, false, proxyTexGoalDim, false,
+                        isMask || isBlend ||
+                        diffAlphaMode == LLMaterial::DIFFUSE_ALPHA_MODE_DEFAULT ||
+                        diffAlphaMode == LLMaterial::DIFFUSE_ALPHA_MODE_EMISSIVE);
                     diffKey = worldTextureKeyForTex(diffTex);
                     refreshWorldTextureStats(diffTex, proxyMinVsize, diffSlot, false);
                     if (firedodoIsWorldTexSrvSlot(diffSlot) && diffKey != 0u)
@@ -837,12 +1004,81 @@ namespace firedodo_d3d12_scene
                     }
                 }
 
+                if (legacyMat && legacyMat->getSpecularID().notNull())
+                {
+                    LLPointer<LLViewerFetchedTexture> specFetchedHold = LLViewerTextureManager::getFetchedTexture(
+                        legacyMat->getSpecularID(), FTT_DEFAULT, true, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE);
+                    if (LLViewerTexture* sTex = specFetchedHold.get())
+                    {
+                        outDesc.ormSlot = resolveWorldTextureSrvSlot(sTex, 0u, false, proxyTexGoalDim, false, true);
+                        outDesc.ormTexKey = worldTextureKeyForTex(sTex);
+                        refreshWorldTextureStats(sTex, proxyMinVsize, outDesc.ormSlot, false);
+                        if (firedodoIsWorldTexSrvSlot(outDesc.ormSlot) && outDesc.ormTexKey != 0u)
+                        {
+                            outDraw.materialFlags |= 8u;
+                            harvestedTextureKeys.note(outDesc.ormSlot, outDesc.ormTexKey);
+                            noteWorldTexSrvSlotDemand(nativeCutoverState(), outDesc.ormSlot, kWorldTexOwnerBitOtherAvatar, proxyTexGoalDim);
+                        }
+                        else
+                        {
+                            outDesc.ormSlot = 0u;
+                        }
+                    }
+                }
+
+                // Paket H: Full-3D legacy Blinn-Phong shiny/specular/environment/emissive parity!
+                static constexpr float kProxyShinyToEnv[4] = {0.0f, 0.25f, 0.50f, 0.75f};
+                const U8 shinyVal = te ? te->getShiny() : 0u;
+                const float shinySpec = kProxyShinyToEnv[std::min<U8>(shinyVal, static_cast<U8>(3u))];
+                float legacyGloss = shinySpec;
+                float legacyEnv = shinySpec;
+                if (legacyMat != nullptr && legacyMat->getSpecularID().notNull())
+                {
+                    legacyGloss = std::clamp(static_cast<float>(legacyMat->getSpecularLightExponent()) * (1.0f / 255.0f), 0.0f, 1.0f);
+                    legacyEnv = std::clamp(static_cast<float>(legacyMat->getEnvironmentIntensity()) * (1.0f / 255.0f), 0.0f, 1.0f);
+                    const LLColor4U& spCol = legacyMat->getSpecularLightColor();
+                    outDesc.pbrEmissiveRgb = {
+                        static_cast<float>(spCol.mV[0]) * (1.0f / 255.0f),
+                        static_cast<float>(spCol.mV[1]) * (1.0f / 255.0f),
+                        static_cast<float>(spCol.mV[2]) * (1.0f / 255.0f),
+                        -1.0f};
+                }
+                else
+                {
+                    outDesc.pbrEmissiveRgb = {shinySpec, shinySpec, shinySpec, -1.0f};
+                }
+                float legacyEmissive = 0.0f;
+                if (fullbright)
+                {
+                    legacyEmissive = proxyHasGlow ? (0.55f + proxyHdrGlowEmissive) : 0.55f;
+                }
+                else if (diffAlphaMode == LLMaterial::DIFFUSE_ALPHA_MODE_EMISSIVE)
+                {
+                    outDraw.materialFlags |= 1024u;
+                    legacyEmissive = proxyHasGlow ? (-1.0f - proxyHdrGlowEmissive) : -1.0f;
+                }
+                else if (proxyHasGlow)
+                {
+                    outDraw.materialFlags |= 1024u;
+                    legacyEmissive = proxyHdrGlowEmissive;
+                }
+
                 outDesc.baseColorFactor = {c.mV[0], c.mV[1], c.mV[2], c.mV[3]};
-                outDesc.materialParams = {0.55f, 0.04f, 0.0f, 0.0f};
+                outDesc.materialParams = {
+                    std::clamp(1.0f - legacyGloss, 0.04f, 1.0f),
+                    std::clamp(legacyEnv, 0.0f, 1.0f),
+                    legacyEmissive,
+                    0.0f};
                 if (computeLegacyTexMatrix2x3(te, outDesc.texMatrix2x3))
                 {
                     outDesc.hasTexMatrix2x3 = true;
                     outDraw.materialFlags |= kMatFlagHasTexMatrix2x3;
+                }
+
+                if (diffAlphaMode == LLMaterial::DIFFUSE_ALPHA_MODE_EMISSIVE && c.mV[3] >= 0.99f)
+                {
+                    isMask = false;
+                    isBlend = false;
                 }
 
                 if (isMask)
@@ -900,12 +1136,39 @@ namespace firedodo_d3d12_scene
         // Capture geometry + materials if needed (R147: allow up to 8 initial arrival builds/frame,
         // keep <= 4/frame for steady outfit changes / incomplete upgrades).
         const U32 proxyCaptureBudgetThisFrame = needInitialBuild ? 8u : 4u;
+        // Paket D: Pace synchronous main-thread proxy geometry harvests so walking into a
+        // proxy cluster never triggers 4-8 x ~20 ms attachment walks (73-108 ms stalls) in one frame.
+        // Non-initial upgrades/outfit rebuilds are capped to 1/frame; initial arrival builds always
+        // allow >= 1/frame and stop adding more once main-thread wall time reaches 3.5 ms.
+        static thread_local U32 sProxyCaptureTimeFrame = 0xFFFFFFFFu;
+        static thread_local double sProxyCaptureWallMsThisFrame = 0.0;
+        static thread_local U32 sProxyUpgradeCapturesThisFrame = 0u;
+        if (sProxyCaptureTimeFrame != frameNum)
+        {
+            sProxyCaptureTimeFrame = frameNum;
+            sProxyCaptureWallMsThisFrame = 0.0;
+            sProxyUpgradeCapturesThisFrame = 0u;
+        }
+        constexpr double kMaxProxyInitialCaptureWallMsPerFrame = 3.5;
+        const bool nonInitialUpgradeCapture =
+            !needInitialBuild && (outfitChanged || needIncompleteUpgrade || needCoarseLodUpgrade);
+        const bool withinProxyCapturePacing =
+            (proxyCapturesThisFrame == 0u) ||
+            (!nonInitialUpgradeCapture &&
+             sProxyCaptureWallMsThisFrame < kMaxProxyInitialCaptureWallMsPerFrame);
+        const bool upgradeSlotAvailable =
+            !nonInitialUpgradeCapture || (sProxyUpgradeCapturesThisFrame == 0u);
         const bool wantGeometryFaces =
-            (needInitialBuild || outfitChanged || needIncompleteUpgrade) &&
-            proxyCapturesThisFrame < proxyCaptureBudgetThisFrame;
+            (needInitialBuild || outfitChanged || needIncompleteUpgrade || needCoarseLodUpgrade) &&
+            proxyCapturesThisFrame < proxyCaptureBudgetThisFrame &&
+            withinProxyCapturePacing &&
+            upgradeSlotAvailable;
         const bool doCaptureThisFrame = wantGeometryFaces || needMatRefresh;
         if (doCaptureThisFrame)
         {
+            const auto tProxyCaptureStart = (wantGeometryFaces || sample2bAvClock)
+                ? std::chrono::steady_clock::now()
+                : std::chrono::steady_clock::time_point{};
             ensureJointsGathered(wantGeometryFaces);
 
             std::vector<ProxySourceFace> capturedFaces;
@@ -919,6 +1182,8 @@ namespace firedodo_d3d12_scene
             }
 
             bool anyMissingVbo = wantGeometryFaces && avatarp->hasPendingAttachedMeshes();
+            bool anyCoarseSourceLod = false;
+            U32 capturedLod3MeshObjCount = 0u;
             U32 capturedAttachmentFaceCount = 0u;
             std::uint16_t nextMatIdx = 0u;
 
@@ -933,25 +1198,41 @@ namespace firedodo_d3d12_scene
 
                 for (const LLPointer<LLViewerObject>& attRoot : attPt->mAttachedObjects)
                 {
-                    if (attRoot.isNull() || attRoot->isDead() || attRoot->isHUDAttachment()) continue;
+                    if (attRoot.isNull() || attRoot->isDead() || attRoot->isHUDAttachment() ||
+                        attRoot->isAnimatedObject())
+                    {
+                        continue;
+                    }
+                    if (attRoot->getPCode() == LL_PCODE_VOLUME &&
+                        static_cast<const LLVOVolume*>(attRoot.get())->getControlAvatar() != nullptr)
+                    {
+                        continue;
+                    }
+                    const U32 attRootLocalId = static_cast<U32>(attRoot->getLocalID());
                     sAttWalkStack.clear();
                     sAttWalkStack.push_back(attRoot.get());
                     while (!sAttWalkStack.empty())
                     {
                         LLViewerObject* curObj = sAttWalkStack.back();
                         sAttWalkStack.pop_back();
-                        if (!curObj || curObj->isDead() || curObj->isHUDAttachment()) continue;
+                        if (!curObj || curObj->isDead() || curObj->isHUDAttachment() ||
+                            curObj->isAnimatedObject())
+                        {
+                            continue;
+                        }
 
                         for (const LLPointer<LLViewerObject>& childObj : curObj->getChildren())
                         {
-                            if (childObj.notNull() && !childObj->isDead() && !childObj->isHUDAttachment())
+                            if (childObj.notNull() && !childObj->isDead() && !childObj->isHUDAttachment() &&
+                                !childObj->isAnimatedObject())
                             {
                                 sAttWalkStack.push_back(childObj.get());
                             }
                         }
 
                         LLVOVolume* vol = fastAsVolume(curObj);
-                        if (!vol || vol->isFlexibleFast() || curObj->isParticleSource() || vol->getIsLightFast())
+                        if (!vol || vol->isAnimatedObject() || vol->getControlAvatar() != nullptr ||
+                            vol->isFlexibleFast() || curObj->isParticleSource() || vol->getIsLightFast())
                         {
                             continue;
                         }
@@ -982,6 +1263,17 @@ namespace firedodo_d3d12_scene
                                 anyMissingVbo = true;
                             }
                             continue;
+                        }
+                        if (wantGeometryFaces && vol->isMesh())
+                        {
+                            if (vol->getLOD() < 3)
+                            {
+                                anyCoarseSourceLod = true;
+                            }
+                            else
+                            {
+                                ++capturedLod3MeshObjCount;
+                            }
                         }
 
                         const LLMeshSkinInfo* skinInfo = vol->getSkinInfo();
@@ -1021,7 +1313,8 @@ namespace firedodo_d3d12_scene
 
                             ProxyFaceMaterialDesc matDesc{};
                             ProxyCachedMatSlot matSlot{};
-                            if (!extractAttachmentFaceMaterial(curObj, face, fi, srcFaceId, matDesc, matSlot))
+                            bool faceIsBodySkin = false;
+                            if (!extractAttachmentFaceMaterial(curObj, face, fi, srcFaceId, matDesc, matSlot, faceIsBodySkin))
                             {
                                 continue; // Hidden face stripped cleanly
                             }
@@ -1088,9 +1381,11 @@ namespace firedodo_d3d12_scene
 
                             ProxySourceFace sf{};
                             sf.sourceFaceId = srcFaceId;
+                            sf.ownerAttachmentId = (attRootLocalId != 0u) ? attRootLocalId : objLocalId;
                             sf.materialIndex = assignedMatIdx;
                             sf.bucket = matDesc.bucket;
                             sf.isHairOrFineAlpha = (matDesc.bucket != ProxyDrawBucket::Opaque);
+                            sf.isBodySkin = faceIsBodySkin;
                             sf.isRigidAttachment = !hasWeight4;
                             sf.rigidAttachJointIdx = attachJointIdx;
                             sf.bindShapeMatrix = hasWeight4 ? Mat3x4::identity() : rigidLocalMat;
@@ -1309,9 +1604,11 @@ namespace firedodo_d3d12_scene
                         {
                             ProxySourceFace sf{};
                             sf.sourceFaceId = srcFaceId;
+                            sf.ownerAttachmentId = 0u;
                             sf.materialIndex = assignedMatIdx;
                             sf.bucket = matDesc.bucket;
                             sf.isHairOrFineAlpha = isTrans;
+                            sf.isBodySkin = (meshId == 1 || meshId == 3 || meshId == 4);
 
                             const U32 numJ = (refMesh && weights)
                                 ? std::min<U32>(static_cast<U32>(refMesh->mJointRenderData.size()), 64u)
@@ -1460,7 +1757,7 @@ namespace firedodo_d3d12_scene
                 {
                     avatarProxyTelemetry().proxyMatOnlyUpdatesTotal.fetch_add(1u, std::memory_order_relaxed);
                 }
-                if (matChanged || !entry->hasUnreadyOrStaleTex)
+                if (!entry->hasUnreadyOrStaleTex)
                 {
                     entry->consecutiveUnreadyMatRefreshes = 0u;
                 }
@@ -1495,11 +1792,17 @@ namespace firedodo_d3d12_scene
                     needIncompleteUpgrade &&
                     !capturedFaces.empty() &&
                     (!anyMissingVbo || capturedAttachmentFaceCount > entry->lastCapturedAttachmentFaceCount);
+                const bool coarseLodUpgradeImproved =
+                    needCoarseLodUpgrade &&
+                    !capturedFaces.empty() &&
+                    (!anyCoarseSourceLod || capturedLod3MeshObjCount > entry->lastCapturedLod3ObjCount);
                 const bool shouldEnqueueBuild =
                     !capturedFaces.empty() &&
-                    (needIncompleteUpgrade
-                         ? incompleteUpgradeImproved
-                         : (!anyMissingVbo || outfitChanged || canAcceptPartialVboFallback));
+                    ((needInitialBuild || outfitChanged)
+                         ? (!anyMissingVbo || outfitChanged || canAcceptPartialVboFallback)
+                         : (needIncompleteUpgrade
+                                ? (incompleteUpgradeImproved || coarseLodUpgradeImproved)
+                                : coarseLodUpgradeImproved));
                 if (shouldEnqueueBuild)
                 {
                     if (!anyMissingVbo)
@@ -1507,28 +1810,62 @@ namespace firedodo_d3d12_scene
                         entry->incompleteVboCaptureAttempts = 0u;
                         entry->incompleteRebuildRetries = 0u;
                     }
-                    else if (needIncompleteUpgrade)
+                    else if (needIncompleteUpgrade || outfitChanged)
                     {
                         entry->incompleteRebuildRetries = 0u;
                     }
+                    if (!anyCoarseSourceLod || outfitChanged || coarseLodUpgradeImproved)
+                    {
+                        entry->coarseLodUpgradeRetries = 0u;
+                    }
                     entry->builtWithIncompleteVbos = anyMissingVbo;
+                    entry->builtWithCoarseSourceLod = anyCoarseSourceLod;
                     entry->lastCapturedAttachmentFaceCount = capturedAttachmentFaceCount;
+                    entry->lastCapturedRootCount = static_cast<U32>(attachments.rootCount);
+                    entry->lastCapturedLod3ObjCount = capturedLod3MeshObjCount;
                     entry->lastCapturedOutfitSig = outfitSig;
                     const std::uint64_t geomHash = computeProxyGeometryHash(capturedFaces);
-                    mgr.enqueueBuildMainThread(dec.avLocalId, geomHash, std::move(capturedFaces), frameNum);
+                    mgr.enqueueBuildMainThread(dec.avLocalId, geomHash, std::move(capturedFaces), frameNum, sJointWorlds);
                 }
-                else if (needIncompleteUpgrade)
+                else
                 {
-                    if (entry->incompleteRebuildRetries < 255u)
+                    if (needIncompleteUpgrade)
                     {
-                        ++entry->incompleteRebuildRetries;
+                        if (entry->incompleteRebuildRetries < 255u)
+                        {
+                            ++entry->incompleteRebuildRetries;
+                        }
+                        if (!anyMissingVbo ||
+                            (entry->incompleteRebuildRetries >= 8u && !avatarp->hasPendingAttachedMeshes()))
+                        {
+                            entry->builtWithIncompleteVbos = false;
+                        }
                     }
-                    if (!anyMissingVbo ||
-                        (entry->incompleteRebuildRetries >= 8u && !avatarp->hasPendingAttachedMeshes()))
+                    if (needCoarseLodUpgrade)
                     {
-                        entry->builtWithIncompleteVbos = false;
+                        if (entry->coarseLodUpgradeRetries < 255u)
+                        {
+                            ++entry->coarseLodUpgradeRetries;
+                        }
+                        if (!anyCoarseSourceLod || entry->coarseLodUpgradeRetries >= 2u)
+                        {
+                            entry->builtWithCoarseSourceLod = false;
+                        }
                     }
                 }
+                if (nonInitialUpgradeCapture)
+                {
+                    ++sProxyUpgradeCapturesThisFrame;
+                }
+                sProxyCaptureWallMsThisFrame += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tProxyCaptureStart).count();
+            }
+            if (sample2bAvClock)
+            {
+                const double capMs = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tProxyCaptureStart).count();
+                if (wantGeometryFaces) clubAvatarLoop.proxyCapMs += capMs;
+                else clubAvatarLoop.proxyMatMs += capMs;
             }
         }
 
@@ -1617,7 +1954,16 @@ namespace firedodo_d3d12_scene
             screenHeightPx = firedodo_d3d12_split_crowd_regulator::applyProxyLodBiasToScreenHeight(
                 screenHeightPx, lodBias);
         }
-        const ProxyLodTier desiredLodTier = selectProxyLodTierByScreenHeight(screenHeightPx, entry->activeLodTier);
+        ProxyLodTier desiredLodTier = selectProxyLodTierByScreenHeight(screenHeightPx, entry->activeLodTier);
+        // Paket E/F/G/I: High tier preserves lock-border geometry (with permissive fallback on >2x UV stalls)
+        // for close-up inspection up to 8.5 m (9.5 m hysteresis if already on High); idle High
+        // spans retire after 180 frames while mid-range proxies beyond 8.5 m use sloppy-free
+        // permissive Medium (~11k tris) with covered-skin inset protection.
+        const float highTierMaxDist = (entry->activeLodTier == ProxyLodTier::High) ? 9.5f : 8.5f;
+        if (desiredLodTier == ProxyLodTier::High && dec.distMeters > highTierMaxDist)
+        {
+            desiredLodTier = ProxyLodTier::Medium;
+        }
         std::size_t tierIdx = std::min<std::size_t>(
             static_cast<std::size_t>(desiredLodTier), kProxyLodTierCount - 1u);
 
@@ -1659,18 +2005,20 @@ namespace firedodo_d3d12_scene
         constexpr U32 kProxyUploadBudgetBonusVerts = 131072u;
         constexpr U32 kProxyLowEmergencyVerts = 32768u;
         constexpr U32 kProxyDedicatedLowEmergencyPerFrameVerts = 131072u;
-        constexpr U32 kProxyDedicatedLowMaxSingleVerts = 16384u;
+        constexpr U32 kProxyDedicatedLowMaxSingleVerts = 32768u;
         constexpr std::size_t kLowLodTierIdx = kProxyLodTierCount - 1u;
         const U32 proxyUploadVertCap = kMaxRiggedBindUploadVertsPerFrame + kProxyUploadBudgetBonusVerts;
         static thread_local U32 sProxyEmergencyLowUploadFrame = 0xFFFFFFFFu;
         static thread_local U32 sProxyEmergencyLowUploadVerts = 0u;
+        static thread_local U32 sProxyHighTierUploadsThisFrame = 0u;
         if (sProxyEmergencyLowUploadFrame != frameNum)
         {
             sProxyEmergencyLowUploadFrame = frameNum;
             sProxyEmergencyLowUploadVerts = 0u;
+            sProxyHighTierUploadsThisFrame = 0u;
         }
 
-        auto tryUploadProxyLodTier = [&](std::size_t candTi, bool allowEmergencyBudget) noexcept -> bool {
+        auto tryUploadProxyLodTier = [&](std::size_t candTi, bool allowEmergencyBudget, bool hasVisibleFallbackTier, bool allowCloseHighBypass) noexcept -> bool {
             if (candTi >= kProxyLodTierCount) return false;
             const auto& candMesh = proxy.lods[candTi];
             if (candMesh.vertices.empty() || candMesh.indices.size() < 3u || candMesh.skinChunks.empty())
@@ -1685,6 +2033,32 @@ namespace firedodo_d3d12_scene
             }
             const U32 candV = static_cast<U32>(candMesh.vertices.size());
             const U32 candI = static_cast<U32>(candMesh.indices.size());
+            // Paket E/J: Pace interactive non-Low (High/Medium) proxy uploads inside the 24 MiB / 393k vert
+            // warm upload ring once at least one upload has occurred this frame (and pace High-tier
+            // upgrades to 1/frame when a visible fallback tier is already on screen) so crowd arrivals
+            // and post-compaction re-uploads never trigger 40-265 ms GpuSkinPrepare stalls. Compact
+            // Low-tier emergency uploads remain uncapped by this guard so avatars never vanish.
+            const bool bypassInteractiveCap =
+                allowCloseHighBypass && candTi == 0u && sProxyHighTierUploadsThisFrame == 0u;
+            if (!gHeadlessClient && (hasVisibleFallbackTier || candTi < kLowLodTierIdx))
+            {
+                if (hasVisibleFallbackTier && candTi == 0u && sProxyHighTierUploadsThisFrame >= 1u)
+                {
+                    return false;
+                }
+                constexpr U32 kInteractiveProxyUpgradeVertCap = 393216u;
+                constexpr U64 kInteractiveProxyUpgradeByteCap = 24ull * 1024ull * 1024ull;
+                const U64 candBytes =
+                    static_cast<U64>(candV) * firedodo_d3d12_compact_rigged_vb::activeRiggedBindStrideBytes() +
+                    static_cast<U64>(candI) * sizeof(U32);
+                if (!bypassInteractiveCap &&
+                    sFrameRiggedBindUploadVerts > 0u &&
+                    (sFrameRiggedBindUploadVerts + candV > kInteractiveProxyUpgradeVertCap ||
+                     sFrameRiggedBindUploadBytes + candBytes > kInteractiveProxyUpgradeByteCap))
+                {
+                    return false;
+                }
+            }
             const U32 effUploadCap = allowEmergencyBudget
                 ? (proxyUploadVertCap + kProxyLowEmergencyVerts)
                 : proxyUploadVertCap;
@@ -1698,12 +2072,14 @@ namespace firedodo_d3d12_scene
             {
                 return false;
             }
-            const U32 othersVertCap = (kMaxRiggedBindArenaVerts > kSelfRiggedBindReserveVerts)
-                ? (kMaxRiggedBindArenaVerts - kSelfRiggedBindReserveVerts)
-                : kMaxRiggedBindArenaVerts;
-            const U32 othersIdxCap = (kMaxRiggedBindArenaIndices > kSelfRiggedBindReserveIndices)
-                ? (kMaxRiggedBindArenaIndices - kSelfRiggedBindReserveIndices)
-                : kMaxRiggedBindArenaIndices;
+            const U32 effBindVertCap = riggedArenaEffectiveVertCap();
+            const U32 effBindIdxCap = riggedArenaEffectiveIndexCap();
+            const U32 othersVertCap = (effBindVertCap > kSelfRiggedBindReserveVerts)
+                ? (effBindVertCap - kSelfRiggedBindReserveVerts)
+                : effBindVertCap;
+            const U32 othersIdxCap = (effBindIdxCap > kSelfRiggedBindReserveIndices)
+                ? (effBindIdxCap - kSelfRiggedBindReserveIndices)
+                : effBindIdxCap;
 
             U32 bindBaseVert = 0u;
             U32 bindFirstIdx = 0u;
@@ -1757,6 +2133,10 @@ namespace firedodo_d3d12_scene
             {
                 sProxyEmergencyLowUploadVerts += candV;
             }
+            if (candTi == 0u)
+            {
+                ++sProxyHighTierUploadsThisFrame;
+            }
             sFrameRiggedBindUploadVerts += candV;
             sFrameRiggedBindUploadBytes +=
                 static_cast<U64>(candV) * firedodo_d3d12_compact_rigged_vb::activeRiggedBindStrideBytes() +
@@ -1770,6 +2150,7 @@ namespace firedodo_d3d12_scene
             candLg.persistentSkinnedBaseVert = 0xFFFFFFFFu;
             candLg.persistentSkinnedVertCap = 0u;
             candLg.lastGpuSkinnedFrame = 0u;
+            candLg.lastDrawnFrame = frameNum;
             candLg.lastPoseHash = 0u;
             candLg.prevChunkPalettes.assign(candMesh.skinChunks.size(), {});
             candLg.uploaded = true;
@@ -1779,14 +2160,16 @@ namespace firedodo_d3d12_scene
         if (!isTierUploadedAndReady(tierIdx))
         {
             const std::size_t preFallbackTi = findUploadedFallbackTier(tierIdx);
-            const bool allowEmergencyDesired = (preFallbackTi >= kProxyLodTierCount) && (tierIdx == kLowLodTierIdx);
-            if (!tryUploadProxyLodTier(tierIdx, allowEmergencyDesired))
+            const bool closeHighUpgrade = (tierIdx == 0u && dec.distMeters <= 8.0f);
+            const bool allowEmergencyDesired =
+                ((preFallbackTi >= kProxyLodTierCount) && (tierIdx == kLowLodTierIdx)) || closeHighUpgrade;
+            if (!tryUploadProxyLodTier(tierIdx, allowEmergencyDesired, preFallbackTi < kProxyLodTierCount, closeHighUpgrade))
             {
                 if (preFallbackTi < kProxyLodTierCount)
                 {
                     tierIdx = preFallbackTi;
                 }
-                else if (tierIdx != kLowLodTierIdx && tryUploadProxyLodTier(kLowLodTierIdx, true))
+                else if (tierIdx != kLowLodTierIdx && tryUploadProxyLodTier(kLowLodTierIdx, true, false, false))
                 {
                     tierIdx = kLowLodTierIdx;
                 }
@@ -1812,16 +2195,17 @@ namespace firedodo_d3d12_scene
             {
                 return true;
             }
+            const U32 effSkinnedCap = riggedArenaEffectiveSkinnedCap();
             U32 skinnedBaseVert = 0u;
             bool okSk = allocRetiredRiggedArenaSpanOrBumpImpl(
-                sSkinnedOutputFreeSpans, sSkinnedOutputArenaTotalVerts, kMaxGpuSkinnedOutputVerts,
+                sSkinnedOutputFreeSpans, sSkinnedOutputArenaTotalVerts, effSkinnedCap,
                 tierVerts, skinnedBaseVert, sSkinnedOutputArenaDeadVerts, frameNum);
             if (!okSk)
             {
                 evictIdleRiggedSlicesForArenaSpace(
                     nullptr, RiggedBindPressure::SkinnedOutputArena, 0u, 0u, tierVerts);
                 okSk = allocRetiredRiggedArenaSpanOrBumpImpl(
-                    sSkinnedOutputFreeSpans, sSkinnedOutputArenaTotalVerts, kMaxGpuSkinnedOutputVerts,
+                    sSkinnedOutputFreeSpans, sSkinnedOutputArenaTotalVerts, effSkinnedCap,
                     tierVerts, skinnedBaseVert, sSkinnedOutputArenaDeadVerts, frameNum);
             }
             if (!okSk)
@@ -1872,6 +2256,65 @@ namespace firedodo_d3d12_scene
             return false;
         }
         entry->activeLodTier = static_cast<ProxyLodTier>(tierIdx);
+        if (tierIdx > 0u && (dec.distMeters <= 8.5f || tierIdx > static_cast<std::size_t>(desiredLodTier)))
+        {
+            struct ProxyHeldState
+            {
+                U32 startFrame = 0u;
+                U32 lastSeenFrame = 0u;
+                U32 lastLogFrame = 0u;
+            };
+            static thread_local std::unordered_map<U32, ProxyHeldState> sProxyHeld;
+            if (sProxyHeld.size() > 256u)
+            {
+                for (auto it = sProxyHeld.begin(); it != sProxyHeld.end(); )
+                {
+                    if (frameNum > it->second.lastSeenFrame + 600u)
+                    {
+                        it = sProxyHeld.erase(it);
+                    }
+                    else
+                    {
+                        ++it;
+                    }
+                }
+            }
+            ProxyHeldState& hs = sProxyHeld[dec.avLocalId];
+            if (hs.startFrame == 0u || frameNum > hs.lastSeenFrame + 60u)
+            {
+                hs.startFrame = frameNum;
+            }
+            hs.lastSeenFrame = frameNum;
+            if (frameNum >= hs.startFrame + 120u &&
+                (hs.lastLogFrame == 0u || frameNum >= hs.lastLogFrame + 600u))
+            {
+                hs.lastLogFrame = frameNum;
+                std::string user = avatarp ? avatarp->getFullname() : std::string();
+                LLAvatarName avName;
+                std::string display = (avatarp && LLAvatarNameCache::get(avatarp->getID(), &avName))
+                    ? avName.getDisplayName()
+                    : std::string();
+                const auto& highMesh = proxy.lods[0];
+                const bool hasHigh =
+                    !highMesh.vertices.empty() && highMesh.indices.size() >= 3u && !highMesh.skinChunks.empty();
+                const bool highUploaded = isTierUploadedAndReady(0u);
+                LL_INFOS("Firedodo") << "[D3D12ProxyLodHeld] frame=" << frameNum
+                                     << " av=" << dec.avLocalId
+                                     << " user=\"" << user << "\""
+                                     << " display=\"" << display << "\""
+                                     << " distM=" << dec.distMeters
+                                     << " hPx=" << screenHeightPx
+                                     << " tier=" << tierIdx
+                                     << " wantTier=" << static_cast<std::size_t>(desiredLodTier)
+                                     << " heldFrames=" << (frameNum - hs.startFrame)
+                                     << " hasHigh=" << (hasHigh ? 1 : 0)
+                                     << " highUploaded=" << (highUploaded ? 1 : 0)
+                                     << " highV=" << highMesh.vertices.size()
+                                     << " upV=" << sFrameRiggedBindUploadVerts
+                                     << " capV=" << proxyUploadVertCap
+                                     << LL_ENDL;
+            }
+        }
 
         // Dispatch batched GPU skinning for each <=256-bone chunk (respecting dec.skinCadence).
         const bool firstSkin = (lg.lastGpuSkinnedFrame == 0u);
@@ -2248,6 +2691,52 @@ namespace firedodo_d3d12_scene
 
         if (emittedBuckets > 0u)
         {
+            lg.lastDrawnFrame = frameNum;
+            // Paket F: Retire abandoned High-tier (tier 0, 50k-200k verts) proxy GPU spans back into
+            // RiggedBindArena / SkinnedOutputArena once this avatar has moved out and drawn on
+            // Medium/Low for >= 180 frames (~3 s). Stops 209 MB of stale High-tier proxy spans from
+            // accumulating in VRAM and triggering 35-68 ms GpuSkinPrepare heap growth stalls.
+            if (tierIdx != 0u)
+            {
+                ProxyLodGpuUploadState& hiLg = entry->lodGpu[0];
+                if (hiLg.uploaded &&
+                    hiLg.arenaGeneration == sRiggedBindArenaGeneration &&
+                    (hiLg.lastDrawnFrame == 0u ||
+                     frameNum < hiLg.lastDrawnFrame ||
+                     (frameNum - hiLg.lastDrawnFrame) >= 180u))
+                {
+                    if (hiLg.arenaVertCount > 0u)
+                    {
+                        sRiggedBindFreeVertSpans.push_back(
+                            RetiredRiggedArenaSpan{hiLg.arenaBaseVert, hiLg.arenaVertCount, frameNum});
+                        sRiggedBindArenaDeadVerts += hiLg.arenaVertCount;
+                    }
+                    if (hiLg.arenaIdxCount > 0u)
+                    {
+                        sRiggedBindFreeIdxSpans.push_back(
+                            RetiredRiggedArenaSpan{hiLg.arenaFirstIdx, hiLg.arenaIdxCount, frameNum});
+                        sRiggedBindArenaDeadIndices += hiLg.arenaIdxCount;
+                    }
+                    if (hiLg.persistentSkinnedBaseVert != 0xFFFFFFFFu && hiLg.persistentSkinnedVertCap > 0u)
+                    {
+                        sSkinnedOutputFreeSpans.push_back(
+                            RetiredRiggedArenaSpan{hiLg.persistentSkinnedBaseVert, hiLg.persistentSkinnedVertCap, frameNum});
+                        sSkinnedOutputArenaDeadVerts += hiLg.persistentSkinnedVertCap;
+                    }
+                    hiLg.uploaded = false;
+                    hiLg.arenaGeneration = 0u;
+                    hiLg.arenaBaseVert = 0u;
+                    hiLg.arenaFirstIdx = 0u;
+                    hiLg.arenaVertCount = 0u;
+                    hiLg.arenaIdxCount = 0u;
+                    hiLg.persistentSkinnedBaseVert = 0xFFFFFFFFu;
+                    hiLg.persistentSkinnedVertCap = 0u;
+                    hiLg.lastGpuSkinnedFrame = 0u;
+                    hiLg.lastDrawnFrame = 0u;
+                    hiLg.lastPoseHash = 0u;
+                    hiLg.prevChunkPalettes.clear();
+                }
+            }
             frameProxyDraws += emittedBuckets;
             frameProxyVerts += lg.arenaVertCount;
             frameProxyTris += emittedTris;

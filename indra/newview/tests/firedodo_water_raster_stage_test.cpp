@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Private, hidden-window-free shader ABI/raster control. Synthetic geometry and
 // normal maps, NOT the live frame-17224 water color/optics admission test.
 #define NOMINMAX

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual GL source-over draws sampling D3D-written imported textures. This
 // deliberately isolates ownership/order, not the production lighting shaders.
 class CommonReturnImage

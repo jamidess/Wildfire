@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // CPU-only fixed hypotheses for separately exported noperspective basis.
 // No driver weights, original implicit internals, pixel offsets or fits inferred.
 #define FIREDODO_SETUP_REFERENCE_HELPERS_ONLY

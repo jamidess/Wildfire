@@ -122,6 +122,8 @@ private:
     LLCheckBoxCtrl*     mCtrlUseSSAO;
     LLCheckBoxCtrl*     mCtrlUseDoF;
     LLComboBox*         mCtrlShadowDetail;
+    LLComboBox*         mCtrlAaType = nullptr;
+    std::vector<boost::signals2::connection> mPhototoolsAaConnections;
 
     // Vignette UI controls
     LLSpinCtrl*         mSpinnerVignetteX;
@@ -177,6 +179,7 @@ private:
     void onChangeRenderSSAOEffectSlider();
     void onChangeRenderSSAOEffectSpinner();
     void onClickResetRenderSSAOEffectX();
+    void onChangePhototoolsAAMode();
 
     // Restore Quickprefs Defaults
     void onClickRestoreDefaults();

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_render_bridge_stub.cpp
  * @brief Non-Windows implementation of the Firedodo rendering bridge API.

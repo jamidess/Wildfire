@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // CPU-only fixture. The driver supplies exact production excerpts as .inc
 // files beside its frozen private copy; do not compile this template directly.
 #include "firedodo_native_completion.h"

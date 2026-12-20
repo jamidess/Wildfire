@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Render-owner service for two diagnostic packet families, not a world cache.
 #pragma once
 #include "firedodo_native_grass.h"

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_native_scene_cpu_probe_internal.h
  * @brief CPU timing probe shared by the cutover renderer and native probe helpers.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_pass_alpha_water_ui.cpp
  * @brief DirectNativePresentRecorder water/alpha indirect planning & passes, DXR snapshot, and Direct UI layer (M3f).
@@ -390,6 +392,7 @@ namespace firedodo_d3d12_cutover
         sceneDrawViews.waterDrawIndicesPtr != nullptr &&
         sceneDrawViews.waterDrawIndicesCount > 0u &&
         (bindlessActiveThisFrame ? (ng.bindlessWaterPso != nullptr) : (st.directPresentWaterPso != nullptr));
+    ng.waterRtDrawnThisFrame = hasWaterDrawsThisFrame && bindlessActiveThisFrame;
     runWaveBWaterPrePasses =
         waterTargetsReadyThisFrame &&
         hasWaterDrawsThisFrame &&
@@ -446,7 +449,13 @@ namespace firedodo_d3d12_cutover
         }
     }
     bool alphaVrsSupportedThisFrame = false;
-    if (ng.vrsSupported && !frameSnapshotFlag && !frameCubeSnapshotFlag && cmdList)
+    if (ng.vrsSupported &&
+        pktSettings.renderNativeVrs &&
+        !pktSettings.renderDirectXRaytracing &&
+        !pktSettings.renderDlssRayReconstruction &&
+        !frameSnapshotFlag &&
+        !frameCubeSnapshotFlag &&
+        cmdList)
     {
         Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList5> cl5Check;
         alphaVrsSupportedThisFrame =
@@ -465,7 +474,9 @@ namespace firedodo_d3d12_cutover
             U32 wantPassMode,
             U32 extraPassFlags,
             ID3D12PipelineState* wantPso,
-            bool vrsCoarse) noexcept -> bool
+            bool vrsCoarse,
+            bool isWboitRun = false,
+            const D3D12_RECT* wboitScissor = nullptr) noexcept -> bool
         {
             if (!wantPso || di >= activeDrawsTotalCount) return false;
             const U32 pktIdx = (sceneDrawViews.drawToPacketIdxPtr && di < sceneDrawViews.drawToPacketIdxCount)
@@ -488,6 +499,10 @@ namespace firedodo_d3d12_cutover
                 draw.firstIndex,
                 draw.baseVertex,
                 0u});
+            const bool hasValidSc =
+                isWboitRun && wboitScissor != nullptr &&
+                wboitScissor->left < wboitScissor->right &&
+                wboitScissor->top < wboitScissor->bottom;
             if (!sAlphaIndirectRuns.empty())
             {
                 auto& prevRun = sAlphaIndirectRuns.back();
@@ -495,20 +510,37 @@ namespace firedodo_d3d12_cutover
                     prevRun.pso == wantPso &&
                     prevRun.arena == wantArena &&
                     prevRun.modeFlags == wantModeFlags &&
-                    prevRun.vrsCoarse == vrsCoarse)
+                    prevRun.vrsCoarse == vrsCoarse &&
+                    prevRun.isWboitRun == isWboitRun)
                 {
                     ++prevRun.cmdCount;
+                    if (isWboitRun)
+                    {
+                        if (prevRun.hasWboitScissor && hasValidSc)
+                        {
+                            prevRun.wboitScissor.left = std::min(prevRun.wboitScissor.left, wboitScissor->left);
+                            prevRun.wboitScissor.top = std::min(prevRun.wboitScissor.top, wboitScissor->top);
+                            prevRun.wboitScissor.right = std::max(prevRun.wboitScissor.right, wboitScissor->right);
+                            prevRun.wboitScissor.bottom = std::max(prevRun.wboitScissor.bottom, wboitScissor->bottom);
+                        }
+                        else
+                        {
+                            prevRun.hasWboitScissor = false;
+                        }
+                    }
                 }
                 else
                 {
-                    sAlphaIndirectRuns.push_back(
-                        AlphaIndirectRun{subPass, cmdIdx, 1u, wantPso, wantArena, wantModeFlags, vrsCoarse});
+                    sAlphaIndirectRuns.push_back(AlphaIndirectRun{
+                        subPass, cmdIdx, 1u, wantPso, wantArena, wantModeFlags, vrsCoarse, isWboitRun,
+                        hasValidSc, hasValidSc ? *wboitScissor : D3D12_RECT{0, 0, 0, 0}});
                 }
             }
             else
             {
-                sAlphaIndirectRuns.push_back(
-                    AlphaIndirectRun{subPass, cmdIdx, 1u, wantPso, wantArena, wantModeFlags, vrsCoarse});
+                sAlphaIndirectRuns.push_back(AlphaIndirectRun{
+                    subPass, cmdIdx, 1u, wantPso, wantArena, wantModeFlags, vrsCoarse, isWboitRun,
+                    hasValidSc, hasValidSc ? *wboitScissor : D3D12_RECT{0, 0, 0, 0}});
             }
             if (vrsCoarse) ++alphaIndPlan.vrs2x2Draws;
             if (draw.useStaticArena || isGpuSkinnedItem) ++alphaIndPlan.staticArenaDraws;
@@ -526,6 +558,7 @@ namespace firedodo_d3d12_cutover
             const bool riggedAlphaOrdered = riggedAlphaOrderedTrialEnabled();
             const bool canRunTwoPassRiggedHair =
                 (ng.bindlessRiggedAlphaCorePso != nullptr || ng.bindlessAlphaDepthPrepassPso != nullptr);
+            U32 riggedWboitBatches = 0u;
             for (std::size_t ai = 0u; ai < nAlpha;)
             {
                 const auto& entry = alphaSlicePtr[ai];
@@ -542,9 +575,14 @@ namespace firedodo_d3d12_cutover
                     ++ai;
                     continue;
                 }
+                const bool isParticleOrCustomBlendAlpha =
+                    (alphaDraw.blendMode != kFiredodoBlendAlphaInvSrcAlpha) ||
+                    ((alphaDraw.materialFlags & (kClassicMatFlagParticleDraw | kMatFlagParticleDraw)) != 0u);
                 const bool wantVrsCoarse =
                     alphaVrsSupportedThisFrame &&
-                    (entry.distSq > 144.0f) &&
+                    ((entry.distSq > 144.0f) ||
+                     (alphaDraw.isProxyPerVertexMaterial && entry.distSq > 25.0f) ||
+                     (isParticleOrCustomBlendAlpha && entry.distSq > 25.0f)) &&
                     !alphaDraw.isWater &&
                     !isMirrorGlassAlpha;
 
@@ -571,6 +609,68 @@ namespace firedodo_d3d12_cutover
                         ++alphaIndPlan.additiveAlphaDraws;
                     }
                     ++ai;
+                    continue;
+                }
+
+                if (riggedAlphaWboitActiveThisFrame &&
+                    ng.bindlessWboitPso != nullptr &&
+                    firedodoIsEligibleScopedRiggedWboitDraw(
+                        alphaDraw, isMirrorGlassAlpha, entry.distSq, riggedWboitBatches))
+                {
+                    static std::array<std::vector<U32>, 3> sScopedRiggedWboitArenaDis;
+                    static std::vector<U32> sScopedRiggedWboitBracketDis;
+                    for (auto& bucket : sScopedRiggedWboitArenaDis) bucket.clear();
+                    sScopedRiggedWboitBracketDis.clear();
+                    std::size_t groupEnd = ai;
+                    while (groupEnd < nAlpha)
+                    {
+                        const auto& gEntry = alphaSlicePtr[groupEnd];
+                        if (gEntry.di >= activeDrawsTotalCount)
+                        {
+                            ++groupEnd;
+                            continue;
+                        }
+                        const auto& gDraw = activeDrawsRef[gEntry.di];
+                        const U32 gCleanFlags = gDraw.materialFlags & ~kFiredodoInternalDrawFlagsMask;
+                        const bool gIsMirror = isEligibleMirrorGlassAlphaDraw(gDraw, gCleanFlags);
+                        if (!firedodoIsEligibleScopedRiggedWboitDraw(
+                                gDraw, gIsMirror, gEntry.distSq, riggedWboitBatches))
+                        {
+                            break;
+                        }
+                        const bool gIsGpuSkinned = (gDraw.materialFlags & kFiredodoGpuSkinnedArenaFlag) != 0u;
+                        const int gArena = gIsGpuSkinned ? 2 : (gDraw.useStaticArena ? 1 : 0);
+                        sScopedRiggedWboitArenaDis[static_cast<std::size_t>(gArena)].push_back(gEntry.di);
+                        sScopedRiggedWboitBracketDis.push_back(gEntry.di);
+                        ++groupEnd;
+                    }
+                    const D3D12_RECT bracketScissor = firedodoComputeScopedWboitScissorRect(
+                        activeDrawsRef.data(),
+                        activeDrawsTotalCount,
+                        sScopedRiggedWboitBracketDis.data(),
+                        sScopedRiggedWboitBracketDis.size(),
+                        pktViewProjMatrix,
+                        vpDesc,
+                        fullScissor);
+                    static constexpr int kRiggedWboitArenaOrder[3] = {2, 1, 0};
+                    bool pushedAny = false;
+                    for (int arenaIdx : kRiggedWboitArenaOrder)
+                    {
+                        for (U32 gDi : sScopedRiggedWboitArenaDis[static_cast<std::size_t>(arenaIdx)])
+                        {
+                            if (pushAlphaIndirectDraw(
+                                    subPass, gDi, 4u, extraPassFlags, ng.bindlessWboitPso, false, true, &bracketScissor))
+                            {
+                                ++alphaIndPlan.riggedAlphaWboitDraws;
+                                pushedAny = true;
+                            }
+                        }
+                    }
+                    if (pushedAny)
+                    {
+                        ++riggedWboitBatches;
+                    }
+                    ai = groupEnd;
                     continue;
                 }
 
@@ -645,6 +745,10 @@ namespace firedodo_d3d12_cutover
                         for (std::size_t gi = ai; gi < groupEnd; ++gi)
                         {
                             const auto& gEntry = alphaSlicePtr[gi];
+                            if (activeDrawsRef[gEntry.di].baseColor[3] < 0.97f)
+                            {
+                                continue;
+                            }
                             const bool gVrs = alphaVrsSupportedThisFrame &&
                                 (gEntry.distSq > 144.0f) &&
                                 !activeDrawsRef[gEntry.di].isWater;
@@ -670,9 +774,21 @@ namespace firedodo_d3d12_cutover
                 const bool geomAlpha = ng.bindlessPbrGeometricAlphaPso &&
                     alphaDraw.pipelineKind == 2u &&
                     (cleanFlags & (32u | 128u)) == 32u;
+                const bool isParticleOrDebugOverlay =
+                    (alphaDraw.materialFlags & (kClassicMatFlagParticleDraw | kMatFlagParticleDraw |
+                                                kMatFlagDebugAlphaRed | kMatFlagDebugAlphaBlue | kMatFlagWorldHighlight)) != 0u;
+                const bool pbrSidedAlpha =
+                    (cleanFlags & (32u | 128u | kPbrSingleSidedBlend)) == (32u | kPbrSingleSidedBlend);
+                const bool legacyStaticSidedAlpha =
+                    ng.opaqueBackCullActive &&
+                    alphaDraw.useStaticArena &&
+                    !alphaDraw.isWater &&
+                    !alphaDraw.opaqueDoubleSidedOrMirrored &&
+                    !isParticleOrDebugOverlay &&
+                    (cleanFlags & (32u | 128u)) == 0u;
                 const bool sidedAlpha = ng.bindlessPbrAlphaBackCullPso &&
                     alphaDraw.pipelineKind == 2u &&
-                    (cleanFlags & (32u | 128u | kPbrSingleSidedBlend)) == (32u | kPbrSingleSidedBlend);
+                    (pbrSidedAlpha || legacyStaticSidedAlpha);
                 ID3D12PipelineState* alphaPso = isMirrorGlassAlpha
                     ? ng.bindlessMirrorGlassAlphaPso
                     : (sidedAlpha
@@ -681,7 +797,7 @@ namespace firedodo_d3d12_cutover
                 if (pushAlphaIndirectDraw(subPass, entry.di, 4u, extraPassFlags, alphaPso, wantVrsCoarse))
                 {
                     if (geomAlpha) ++alphaIndPlan.pbrGeometricAlphaDraws;
-                    if (sidedAlpha) ++alphaIndPlan.pbrAlphaSidednessDraws;
+                    if (pbrSidedAlpha && sidedAlpha) ++alphaIndPlan.pbrAlphaSidednessDraws;
                 }
                 ++ai;
             }
@@ -1008,15 +1124,151 @@ namespace firedodo_d3d12_cutover
 
             bindBindlessGraphicsSceneState(recList, 4u, true);
 
-            auto emitAlphaIndirectSubPass = [&](AlphaIndirectSubPass subPass) noexcept {
-                const std::size_t spIdx = static_cast<std::size_t>(subPass);
-                const U32 runBeg = alphaIndPlan.subPassRunBegin[spIdx];
-                const U32 runEnd = alphaIndPlan.subPassRunEnd[spIdx];
-                if (runBeg >= runEnd || !ng.bindlessIndirectCmdSig || !ng.alphaIndirectArgsDefault)
+            auto runScopedWboitBracket = [&](
+                const wchar_t* pixLabel,
+                const D3D12_RECT* scissorPtr,
+                auto&& emitGatherDraws) noexcept {
+                if (!ng.bindlessWboitPso || !ng.wboitResolveRootSig || !ng.wboitResolvePso ||
+                    !ng.wboitAccumD3D12 || !ng.wboitRevealD3D12 || !ng.wboitRtvHeap)
                 {
                     return;
                 }
-                for (U32 ri = runBeg; ri < runEnd; ++ri)
+                D3D12ScopedPixEvent pixWboit(recList, pixLabel);
+                setAlphaVrsRate(false);
+                const D3D12_RECT& wboitSc =
+                    (scissorPtr &&
+                     scissorPtr->left >= fullScissor.left &&
+                     scissorPtr->top >= fullScissor.top &&
+                     scissorPtr->right <= fullScissor.right &&
+                     scissorPtr->bottom <= fullScissor.bottom &&
+                     scissorPtr->left < scissorPtr->right &&
+                     scissorPtr->top < scissorPtr->bottom)
+                        ? *scissorPtr
+                        : fullScissor;
+                const bool useTightScissor =
+                    (wboitSc.left != fullScissor.left || wboitSc.top != fullScissor.top ||
+                     wboitSc.right != fullScissor.right || wboitSc.bottom != fullScissor.bottom);
+
+                D3D12_RESOURCE_BARRIER depthReadBar = makeBufTransition(
+                    st.directPresentDepthD3D12,
+                    D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                    D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                recList->ResourceBarrier(1u, &depthReadBar);
+                ++ls.resourceBarrierCalls;
+                ++ls.resourceTransitionsCount;
+                ng.directTransientPool.activateForPass(
+                    recList,
+                    firedodo_d3d12_render_graph::RgTransientSlot::WboitAccum,
+                    firedodo_d3d12_render_graph::RgResourceAccess::RenderTarget,
+                    firedodo_d3d12_render_graph::RgQueueKind::Direct,
+                    ebActiveThisFrame,
+                    &ls.resourceBarrierCalls,
+                    &ls.resourceTransitionsCount);
+                ng.directTransientPool.activateForPass(
+                    recList,
+                    firedodo_d3d12_render_graph::RgTransientSlot::WboitReveal,
+                    firedodo_d3d12_render_graph::RgResourceAccess::RenderTarget,
+                    firedodo_d3d12_render_graph::RgQueueKind::Direct,
+                    ebActiveThisFrame,
+                    &ls.resourceBarrierCalls,
+                    &ls.resourceTransitionsCount);
+
+                D3D12_CPU_DESCRIPTOR_HANDLE wboitRtvs[2] = {};
+                const D3D12_CPU_DESCRIPTOR_HANDLE rtvBase =
+                    ng.wboitRtvHeap->GetCPUDescriptorHandleForHeapStart();
+                wboitRtvs[0] = rtvBase;
+                wboitRtvs[1].ptr = rtvBase.ptr + static_cast<SIZE_T>(ng.wboitRtvStride);
+                static constexpr float kZeroAccumClear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                static constexpr float kOneRevealClear[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                recList->ClearRenderTargetView(
+                    wboitRtvs[0], kZeroAccumClear, useTightScissor ? 1u : 0u, useTightScissor ? &wboitSc : nullptr);
+                recList->ClearRenderTargetView(
+                    wboitRtvs[1], kOneRevealClear, useTightScissor ? 1u : 0u, useTightScissor ? &wboitSc : nullptr);
+
+                D3D12_CPU_DESCRIPTOR_HANDLE roDsv = dsv;
+                roDsv.ptr += static_cast<SIZE_T>(6u) * st.directPresentDsvDescriptorSize;
+                recList->OMSetRenderTargets(2u, wboitRtvs, FALSE, &roDsv);
+                recList->RSSetViewports(1u, &vpDesc);
+                recList->RSSetScissorRects(1u, &wboitSc);
+
+                emitGatherDraws();
+                setAlphaVrsRate(false);
+
+                D3D12_RESOURCE_BARRIER depthWriteBar = makeBufTransition(
+                    st.directPresentDepthD3D12,
+                    D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                recList->ResourceBarrier(1u, &depthWriteBar);
+                ++ls.resourceBarrierCalls;
+                ++ls.resourceTransitionsCount;
+                ng.directTransientPool.transitionSlot(
+                    recList,
+                    firedodo_d3d12_render_graph::RgTransientSlot::WboitAccum,
+                    firedodo_d3d12_render_graph::RgResourceAccess::ShaderReadPS,
+                    firedodo_d3d12_render_graph::RgQueueKind::Direct,
+                    ebActiveThisFrame,
+                    &ls.resourceBarrierCalls,
+                    &ls.resourceTransitionsCount);
+                ng.directTransientPool.transitionSlot(
+                    recList,
+                    firedodo_d3d12_render_graph::RgTransientSlot::WboitReveal,
+                    firedodo_d3d12_render_graph::RgResourceAccess::ShaderReadPS,
+                    firedodo_d3d12_render_graph::RgQueueKind::Direct,
+                    ebActiveThisFrame,
+                    &ls.resourceBarrierCalls,
+                    &ls.resourceTransitionsCount);
+
+                D3D12_CPU_DESCRIPTOR_HANDLE targetHdrRtv = zeroGlStartupOrDisconnected ? rtv : worldRtv;
+                recList->OMSetRenderTargets(1u, &targetHdrRtv, FALSE, nullptr);
+                recList->RSSetViewports(1u, &vpDesc);
+                recList->RSSetScissorRects(1u, &wboitSc);
+                recList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                recList->SetGraphicsRootSignature(ng.wboitResolveRootSig);
+                recList->SetPipelineState(ng.wboitResolvePso);
+                ++ls.psoSwitchCount;
+                const D3D12_GPU_DESCRIPTOR_HANDLE resolveSrvTable = unifiedSvGpuHandle(
+                    st.directPresentSrvHeap,
+                    st.directPresentSrvDescriptorSize,
+                    slot,
+                    kUnifiedPostPassesBase + kWboitResolveSrvOffset,
+                    0u);
+                recList->SetGraphicsRootDescriptorTable(0u, resolveSrvTable);
+                const U32 optDepthSlot = slot * kDirectNativeSrvHeapDescriptors + kDirectNativeAlphaOpticalDepthUavSlot;
+                D3D12_GPU_DESCRIPTOR_HANDLE optDepthGpu = st.directPresentSrvHeap->GetGPUDescriptorHandleForHeapStart();
+                optDepthGpu.ptr += static_cast<UINT64>(optDepthSlot) * st.directPresentSrvDescriptorSize;
+                recList->SetGraphicsRootDescriptorTable(1u, optDepthGpu);
+                const U32 enableOptDepth = ng.alphaOpticalDepthValidThisFrame ? 1u : 0u;
+                recList->SetGraphicsRoot32BitConstants(2u, 1u, &enableOptDepth, 0u);
+                recList->DrawInstanced(3u, 1u, 0u, 0u);
+                ++ls.threeDDrawCalls;
+                ng.directTransientPool.transitionSlot(
+                    recList,
+                    firedodo_d3d12_render_graph::RgTransientSlot::WboitAccum,
+                    firedodo_d3d12_render_graph::RgResourceAccess::Common,
+                    firedodo_d3d12_render_graph::RgQueueKind::Direct,
+                    ebActiveThisFrame,
+                    &ls.resourceBarrierCalls,
+                    &ls.resourceTransitionsCount);
+                ng.directTransientPool.transitionSlot(
+                    recList,
+                    firedodo_d3d12_render_graph::RgTransientSlot::WboitReveal,
+                    firedodo_d3d12_render_graph::RgResourceAccess::Common,
+                    firedodo_d3d12_render_graph::RgQueueKind::Direct,
+                    ebActiveThisFrame,
+                    &ls.resourceBarrierCalls,
+                    &ls.resourceTransitionsCount);
+
+                bindBindlessGraphicsSceneState(recList, 4u, true);
+                recList->OMSetRenderTargets(1u, &targetHdrRtv, FALSE, &dsv);
+                recList->RSSetViewports(1u, &vpDesc);
+                recList->RSSetScissorRects(1u, &fullScissor);
+                curModeFlags = makeBindlessPassModeFlags(4u);
+                curBlPso = nullptr;
+                curBlArena = -1;
+            };
+
+            auto emitAlphaIndirectRunRange = [&](U32 rangeBeg, U32 rangeEnd) noexcept {
+                for (U32 ri = rangeBeg; ri < rangeEnd; ++ri)
                 {
                     const auto& run = sAlphaIndirectRuns[ri];
                     if (!run.pso || run.cmdCount == 0u) continue;
@@ -1061,6 +1313,55 @@ namespace firedodo_d3d12_cutover
                     ++ls.indirectBucketsDrawn;
                     ls.drawIndexedCount += run.cmdCount;
                     ls.threeDDrawCalls += run.cmdCount;
+                }
+            };
+
+            auto emitAlphaIndirectSubPass = [&](AlphaIndirectSubPass subPass) noexcept {
+                const std::size_t spIdx = static_cast<std::size_t>(subPass);
+                const U32 runBeg = alphaIndPlan.subPassRunBegin[spIdx];
+                const U32 runEnd = alphaIndPlan.subPassRunEnd[spIdx];
+                if (runBeg >= runEnd || !ng.bindlessIndirectCmdSig || !ng.alphaIndirectArgsDefault)
+                {
+                    return;
+                }
+                for (U32 ri = runBeg; ri < runEnd;)
+                {
+                    if (sAlphaIndirectRuns[ri].isWboitRun)
+                    {
+                        U32 wboitEnd = ri + 1u;
+                        bool allHaveSc = sAlphaIndirectRuns[ri].hasWboitScissor;
+                        D3D12_RECT mergedSc = sAlphaIndirectRuns[ri].wboitScissor;
+                        while (wboitEnd < runEnd && sAlphaIndirectRuns[wboitEnd].isWboitRun)
+                        {
+                            if (allHaveSc && sAlphaIndirectRuns[wboitEnd].hasWboitScissor)
+                            {
+                                mergedSc.left = std::min(mergedSc.left, sAlphaIndirectRuns[wboitEnd].wboitScissor.left);
+                                mergedSc.top = std::min(mergedSc.top, sAlphaIndirectRuns[wboitEnd].wboitScissor.top);
+                                mergedSc.right = std::max(mergedSc.right, sAlphaIndirectRuns[wboitEnd].wboitScissor.right);
+                                mergedSc.bottom = std::max(mergedSc.bottom, sAlphaIndirectRuns[wboitEnd].wboitScissor.bottom);
+                            }
+                            else
+                            {
+                                allHaveSc = false;
+                            }
+                            ++wboitEnd;
+                        }
+                        runScopedWboitBracket(
+                            L"Pass_RiggedAlphaWboit",
+                            allHaveSc ? &mergedSc : nullptr,
+                            [&]() noexcept {
+                                emitAlphaIndirectRunRange(ri, wboitEnd);
+                            });
+                        ri = wboitEnd;
+                        continue;
+                    }
+                    U32 normalEnd = ri + 1u;
+                    while (normalEnd < runEnd && !sAlphaIndirectRuns[normalEnd].isWboitRun)
+                    {
+                        ++normalEnd;
+                    }
+                    emitAlphaIndirectRunRange(ri, normalEnd);
+                    ri = normalEnd;
                 }
             };
 
@@ -1133,6 +1434,7 @@ namespace firedodo_d3d12_cutover
                 const bool canRunTwoPassRiggedHair =
                     (ng.bindlessRiggedAlphaCorePso != nullptr || ng.bindlessAlphaDepthPrepassPso != nullptr);
                 const float twoPassCutoffDistSq = alphaIndirectEnabledThisFrame ? 196.0f : 256.0f;
+                U32 riggedWboitBatches = 0u;
                 for (std::size_t ai = 0u; ai < nAlpha;)
                 {
                     const auto& entry = alphaSlicePtr[ai];
@@ -1170,6 +1472,54 @@ namespace firedodo_d3d12_cutover
                         ++ls.additiveAlphaDraws;
                         emitBindlessWaterOrAlpha(entry.di, 4u, extraPassFlags, customBlendPso, 0u);
                         ++ai;
+                        continue;
+                    }
+                    if (riggedAlphaWboitActiveThisFrame &&
+                        ng.bindlessWboitPso != nullptr &&
+                        firedodoIsEligibleScopedRiggedWboitDraw(
+                            alphaDraw, isMirrorGlassAlpha, entry.distSq, riggedWboitBatches))
+                    {
+                        static std::vector<U32> sDirectWboitBracketDis;
+                        sDirectWboitBracketDis.clear();
+                        std::size_t groupEnd = ai;
+                        while (groupEnd < nAlpha)
+                        {
+                            const auto& gEntry = alphaSlicePtr[groupEnd];
+                            if (gEntry.di >= activeDrawsTotalCount)
+                            {
+                                ++groupEnd;
+                                continue;
+                            }
+                            const auto& gDraw = activeDrawsRef[gEntry.di];
+                            const U32 gCleanFlags = gDraw.materialFlags & ~kFiredodoInternalDrawFlagsMask;
+                            const bool gIsMirror = isEligibleMirrorGlassAlphaDraw(gDraw, gCleanFlags);
+                            if (!firedodoIsEligibleScopedRiggedWboitDraw(
+                                    gDraw, gIsMirror, gEntry.distSq, riggedWboitBatches))
+                            {
+                                break;
+                            }
+                            sDirectWboitBracketDis.push_back(gEntry.di);
+                            ++groupEnd;
+                        }
+                        const D3D12_RECT directBracketSc = firedodoComputeScopedWboitScissorRect(
+                            activeDrawsRef.data(),
+                            activeDrawsTotalCount,
+                            sDirectWboitBracketDis.data(),
+                            sDirectWboitBracketDis.size(),
+                            pktViewProjMatrix,
+                            vpDesc,
+                            fullScissor);
+                        runScopedWboitBracket(L"Pass_RiggedAlphaWboit", &directBracketSc, [&]() noexcept {
+                            for (std::size_t gi = ai; gi < groupEnd; ++gi)
+                            {
+                                const auto& gEntry = alphaSlicePtr[gi];
+                                if (gEntry.di >= activeDrawsTotalCount) continue;
+                                ++ls.riggedAlphaWboitDraws;
+                                emitBindlessWaterOrAlpha(gEntry.di, 4u, extraPassFlags, ng.bindlessWboitPso, 0u);
+                            }
+                        });
+                        ++riggedWboitBatches;
+                        ai = groupEnd;
                         continue;
                     }
                     if (canRunTwoPassRiggedHair && (alphaDraw.materialFlags & 128u) != 0u && entry.distSq <= twoPassCutoffDistSq)
@@ -1237,6 +1587,10 @@ namespace firedodo_d3d12_cutover
                             : ng.bindlessAlphaPso;
                         for (std::size_t gi = ai; gi < groupEnd; ++gi)
                         {
+                            if (activeDrawsRef[alphaSlicePtr[gi].di].baseColor[3] < 0.97f)
+                            {
+                                continue;
+                            }
                             ++ls.riggedAlphaTwoPassDraws;
                             emitBindlessWaterOrAlpha(alphaSlicePtr[gi].di, 5u, extraPassFlags, corePso, 1u);
                         }
@@ -1251,9 +1605,21 @@ namespace firedodo_d3d12_cutover
                         const bool geomAlpha = ng.bindlessPbrGeometricAlphaPso &&
                             alphaDraw.pipelineKind == 2u &&
                             (cleanFlags & (32u | 128u)) == 32u;
+                        const bool isParticleOrDebugOverlay =
+                            (alphaDraw.materialFlags & (kClassicMatFlagParticleDraw | kMatFlagParticleDraw |
+                                                        kMatFlagDebugAlphaRed | kMatFlagDebugAlphaBlue | kMatFlagWorldHighlight)) != 0u;
+                        const bool pbrSidedAlpha =
+                            (cleanFlags & (32u | 128u | kPbrSingleSidedBlend)) == (32u | kPbrSingleSidedBlend);
+                        const bool legacyStaticSidedAlpha =
+                            ng.opaqueBackCullActive &&
+                            alphaDraw.useStaticArena &&
+                            !alphaDraw.isWater &&
+                            !alphaDraw.opaqueDoubleSidedOrMirrored &&
+                            !isParticleOrDebugOverlay &&
+                            (cleanFlags & (32u | 128u)) == 0u;
                         const bool sidedAlpha = ng.bindlessPbrAlphaBackCullPso &&
                             alphaDraw.pipelineKind == 2u &&
-                            (cleanFlags & (32u | 128u | kPbrSingleSidedBlend)) == (32u | kPbrSingleSidedBlend);
+                            (pbrSidedAlpha || legacyStaticSidedAlpha);
                         // The mirror blend state expects premultiplied input. World AABB overlap alone
                         // also includes unrelated straight-alpha layers such as the animated ground fog.
                         const bool useMirrorGlassAlphaPso = isMirrorGlassAlpha;
@@ -1263,7 +1629,7 @@ namespace firedodo_d3d12_cutover
                                 ? ng.bindlessPbrAlphaBackCullPso
                                 : (geomAlpha ? ng.bindlessPbrGeometricAlphaPso : ng.bindlessAlphaPso));
                         if (geomAlpha) ++ls.pbrGeometricAlphaDraws;
-                        if (sidedAlpha) ++ls.pbrAlphaSidednessDraws;
+                        if (pbrSidedAlpha && sidedAlpha) ++ls.pbrAlphaSidednessDraws;
                         emitBindlessWaterOrAlpha(entry.di, 4u, extraPassFlags, alphaPso, 0u);
                         ++ai;
                     }
@@ -1309,135 +1675,27 @@ namespace firedodo_d3d12_cutover
                     return;
                 }
 
-                D3D12ScopedPixEvent pixWboit(recList, pixLabel);
-                setAlphaVrsRate(false);
-
-                D3D12_RESOURCE_BARRIER depthReadBar = makeBufTransition(
-                    st.directPresentDepthD3D12,
-                    D3D12_RESOURCE_STATE_DEPTH_WRITE,
-                    D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-                recList->ResourceBarrier(1u, &depthReadBar);
-                ++ls.resourceBarrierCalls;
-                ++ls.resourceTransitionsCount;
-                ng.directTransientPool.activateForPass(
-                    recList,
-                    firedodo_d3d12_render_graph::RgTransientSlot::WboitAccum,
-                    firedodo_d3d12_render_graph::RgResourceAccess::RenderTarget,
-                    firedodo_d3d12_render_graph::RgQueueKind::Direct,
-                    ebActiveThisFrame,
-                    &ls.resourceBarrierCalls,
-                    &ls.resourceTransitionsCount);
-                ng.directTransientPool.activateForPass(
-                    recList,
-                    firedodo_d3d12_render_graph::RgTransientSlot::WboitReveal,
-                    firedodo_d3d12_render_graph::RgResourceAccess::RenderTarget,
-                    firedodo_d3d12_render_graph::RgQueueKind::Direct,
-                    ebActiveThisFrame,
-                    &ls.resourceBarrierCalls,
-                    &ls.resourceTransitionsCount);
-
-                D3D12_CPU_DESCRIPTOR_HANDLE wboitRtvs[2] = {};
-                const D3D12_CPU_DESCRIPTOR_HANDLE rtvBase =
-                    ng.wboitRtvHeap->GetCPUDescriptorHandleForHeapStart();
-                wboitRtvs[0] = rtvBase;
-                wboitRtvs[1].ptr = rtvBase.ptr + static_cast<SIZE_T>(ng.wboitRtvStride);
-                static constexpr float kZeroAccumClear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                static constexpr float kOneRevealClear[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-                recList->ClearRenderTargetView(wboitRtvs[0], kZeroAccumClear, 0u, nullptr);
-                recList->ClearRenderTargetView(wboitRtvs[1], kOneRevealClear, 0u, nullptr);
-
-                D3D12_CPU_DESCRIPTOR_HANDLE roDsv = dsv;
-                roDsv.ptr += static_cast<SIZE_T>(6u) * st.directPresentDsvDescriptorSize;
-                recList->OMSetRenderTargets(2u, wboitRtvs, FALSE, &roDsv);
-                recList->RSSetViewports(1u, &vpDesc);
-                recList->RSSetScissorRects(1u, &fullScissor);
-
-                if (useAlphaIndirectNow)
-                {
-                    emitAlphaIndirectSubPass(wboitSubPass);
-                    setAlphaVrsRate(false);
-                }
-                else
-                {
-                    for (std::size_t ai = 0u; ai < nAlpha; ++ai)
+                runScopedWboitBracket(pixLabel, nullptr, [&]() noexcept {
+                    if (useAlphaIndirectNow)
                     {
-                        const auto& e = alphaSlicePtr[ai];
-                        if (e.di >= activeDrawsTotalCount) continue;
-                        const auto& d = activeDrawsRef[e.di];
-                        const U32 cf = d.materialFlags & ~kFiredodoInternalDrawFlagsMask;
-                        if (!firedodoIsEligibleWboitDraw(d, isEligibleMirrorGlassAlphaDraw(d, cf)))
-                        {
-                            continue;
-                        }
-                        emitBindlessWaterOrAlpha(e.di, 4u, extraPassFlags, ng.bindlessWboitPso, 0u);
+                        emitAlphaIndirectSubPass(wboitSubPass);
                     }
-                }
-
-                D3D12_RESOURCE_BARRIER depthWriteBar = makeBufTransition(
-                    st.directPresentDepthD3D12,
-                    D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                    D3D12_RESOURCE_STATE_DEPTH_WRITE);
-                recList->ResourceBarrier(1u, &depthWriteBar);
-                ++ls.resourceBarrierCalls;
-                ++ls.resourceTransitionsCount;
-                ng.directTransientPool.transitionSlot(
-                    recList,
-                    firedodo_d3d12_render_graph::RgTransientSlot::WboitAccum,
-                    firedodo_d3d12_render_graph::RgResourceAccess::ShaderReadPS,
-                    firedodo_d3d12_render_graph::RgQueueKind::Direct,
-                    ebActiveThisFrame,
-                    &ls.resourceBarrierCalls,
-                    &ls.resourceTransitionsCount);
-                ng.directTransientPool.transitionSlot(
-                    recList,
-                    firedodo_d3d12_render_graph::RgTransientSlot::WboitReveal,
-                    firedodo_d3d12_render_graph::RgResourceAccess::ShaderReadPS,
-                    firedodo_d3d12_render_graph::RgQueueKind::Direct,
-                    ebActiveThisFrame,
-                    &ls.resourceBarrierCalls,
-                    &ls.resourceTransitionsCount);
-
-                D3D12_CPU_DESCRIPTOR_HANDLE targetHdrRtv = zeroGlStartupOrDisconnected ? rtv : worldRtv;
-                recList->OMSetRenderTargets(1u, &targetHdrRtv, FALSE, nullptr);
-                recList->RSSetViewports(1u, &vpDesc);
-                recList->RSSetScissorRects(1u, &fullScissor);
-                recList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                recList->SetGraphicsRootSignature(ng.wboitResolveRootSig);
-                recList->SetPipelineState(ng.wboitResolvePso);
-                ++ls.psoSwitchCount;
-                const D3D12_GPU_DESCRIPTOR_HANDLE resolveSrvTable = unifiedSvGpuHandle(
-                    st.directPresentSrvHeap,
-                    st.directPresentSrvDescriptorSize,
-                    slot,
-                    kUnifiedPostPassesBase + kWboitResolveSrvOffset,
-                    0u);
-                recList->SetGraphicsRootDescriptorTable(0u, resolveSrvTable);
-                recList->DrawInstanced(3u, 1u, 0u, 0u);
-                ++ls.threeDDrawCalls;
-                ng.directTransientPool.transitionSlot(
-                    recList,
-                    firedodo_d3d12_render_graph::RgTransientSlot::WboitAccum,
-                    firedodo_d3d12_render_graph::RgResourceAccess::Common,
-                    firedodo_d3d12_render_graph::RgQueueKind::Direct,
-                    ebActiveThisFrame,
-                    &ls.resourceBarrierCalls,
-                    &ls.resourceTransitionsCount);
-                ng.directTransientPool.transitionSlot(
-                    recList,
-                    firedodo_d3d12_render_graph::RgTransientSlot::WboitReveal,
-                    firedodo_d3d12_render_graph::RgResourceAccess::Common,
-                    firedodo_d3d12_render_graph::RgQueueKind::Direct,
-                    ebActiveThisFrame,
-                    &ls.resourceBarrierCalls,
-                    &ls.resourceTransitionsCount);
-
-                bindBindlessGraphicsSceneState(recList, 4u, true);
-                recList->OMSetRenderTargets(1u, &targetHdrRtv, FALSE, &dsv);
-                recList->RSSetViewports(1u, &vpDesc);
-                recList->RSSetScissorRects(1u, &fullScissor);
-                curModeFlags = makeBindlessPassModeFlags(4u);
-                curBlPso = nullptr;
-                curBlArena = -1;
+                    else
+                    {
+                        for (std::size_t ai = 0u; ai < nAlpha; ++ai)
+                        {
+                            const auto& e = alphaSlicePtr[ai];
+                            if (e.di >= activeDrawsTotalCount) continue;
+                            const auto& d = activeDrawsRef[e.di];
+                            const U32 cf = d.materialFlags & ~kFiredodoInternalDrawFlagsMask;
+                            if (!firedodoIsEligibleWboitDraw(d, isEligibleMirrorGlassAlphaDraw(d, cf)))
+                            {
+                                continue;
+                            }
+                            emitBindlessWaterOrAlpha(e.di, 4u, extraPassFlags, ng.bindlessWboitPso, 0u);
+                        }
+                    }
+                });
             };
 
             if (runWaveBWaterPrePasses)
@@ -1604,8 +1862,13 @@ namespace firedodo_d3d12_cutover
                         st.directPresentTimestampQueryHeap, D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 3u);
                     noteDirectNativeTimestampMask(st, slot, (1u << 12u) | (1u << 3u));
                 }
-                if (ng.bindlessAlphaPso && sceneDrawViews.postWaterAlphaCount > 0u)
+                if (ng.bindlessAlphaPso &&
+                    (sceneDrawViews.postWaterAlphaCount > 0u || sceneDrawViews.sortedAlphaCount > 0u))
                 {
+                    if (waterTargetsReadyThisFrame && st.waterOpaqueShoreDepthD3D12)
+                    {
+                        recordOpaqueShoreDepthSnapshotOnList(recList, ls);
+                    }
                     recordPreAlphaHdrSnapshotIfNeeded(recList, ls);
                 }
                 recordWboitGatherAndResolveOnList(
@@ -1640,6 +1903,7 @@ namespace firedodo_d3d12_cutover
                 ls.preWaterBodyDepthDraws += alphaIndPlan.preWaterBodyDepthDraws;
                 ls.riggedAlphaOrderedDraws += alphaIndPlan.riggedAlphaOrderedDraws;
                 ls.riggedAlphaTwoPassDraws += alphaIndPlan.riggedAlphaTwoPassDraws;
+                ls.riggedAlphaWboitDraws += alphaIndPlan.riggedAlphaWboitDraws;
                 ls.riggedPbrGeometricAlphaDraws += alphaIndPlan.riggedPbrGeometricAlphaDraws;
                 ls.pbrGeometricAlphaDraws += alphaIndPlan.pbrGeometricAlphaDraws;
                 ls.pbrAlphaSidednessDraws += alphaIndPlan.pbrAlphaSidednessDraws;
@@ -1780,6 +2044,11 @@ namespace firedodo_d3d12_cutover
                     }
                     for (std::size_t gi = ai; gi < groupEnd; ++gi)
                     {
+                        const auto& gCoreDraw = activeDrawsRef[alphaSlicePtr[gi].di];
+                        if (gCoreDraw.baseColor[3] < 0.97f)
+                        {
+                            continue;
+                        }
                         ++ls.riggedAlphaTwoPassDraws;
                         emitMeshDrawItemOnList(
                             recList,
@@ -1787,7 +2056,7 @@ namespace firedodo_d3d12_cutover
                             bs,
                             2u,
                             st.directPresentAlphaPso,
-                            activeDrawsRef[alphaSlicePtr[gi].di],
+                            gCoreDraw,
                             1u,
                             0u);
                     }
@@ -1916,8 +2185,13 @@ namespace firedodo_d3d12_cutover
                     st.directPresentTimestampQueryHeap, D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 3u);
                 noteDirectNativeTimestampMask(st, slot, (1u << 12u) | (1u << 3u));
             }
-            if (st.directPresentAlphaPso && sceneDrawViews.postWaterAlphaCount > 0u)
+            if (st.directPresentAlphaPso &&
+                (sceneDrawViews.postWaterAlphaCount > 0u || sceneDrawViews.sortedAlphaCount > 0u))
             {
+                if (waterTargetsReadyThisFrame && st.waterOpaqueShoreDepthD3D12)
+                {
+                    recordOpaqueShoreDepthSnapshotOnList(recList, ls);
+                }
                 recordPreAlphaHdrSnapshotIfNeeded(recList, ls);
             }
             emitDirectAlphaSlice(
@@ -1989,6 +2263,7 @@ namespace firedodo_d3d12_cutover
         sPbrRoleUvDraws += ls.pbrRoleUvDraws;
         sRiggedAlphaOrderedDraws += ls.riggedAlphaOrderedDraws;
         sRiggedAlphaTwoPassDraws += ls.riggedAlphaTwoPassDraws;
+        sRiggedAlphaWboitDraws += ls.riggedAlphaWboitDraws;
         sRiggedPbrGeometricAlphaDraws += ls.riggedPbrGeometricAlphaDraws;
 
         for (std::size_t ti = 0u; ti < tracedWorldDrawSlots.size(); ++ti)
@@ -2199,6 +2474,69 @@ namespace firedodo_d3d12_cutover
                     cl->DrawIndexedInstanced(
                         draw.indexCount, 1u, draw.firstIndex, draw.baseVertex, 0u);
                     ++perf.drawIndexedCount;
+                }
+
+                // Phase 2 (F2): Mirror the mirror-glass receiver plane depth into waterOpaqueShoreDepthD3D12
+                // so DLSS-RR, DXR trace, ReSTIR DI, and denoiser keep mirror-plane depth matching mirror guides.
+                if (st.waterOpaqueShoreDepthValidThisFrame &&
+                    st.waterOpaqueShoreDepthD3D12 != nullptr &&
+                    ng.waterOpaqueShoreDepthDsvHeap != nullptr &&
+                    st.bindlessPreWaterAlphaDepthPso != nullptr)
+                {
+                    D3D12_RESOURCE_BARRIER toDw = {};
+                    toDw.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    toDw.Transition = {
+                        st.waterOpaqueShoreDepthD3D12, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE};
+                    cl->ResourceBarrier(1u, &toDw);
+                    ++perf.resourceBarrierCalls;
+                    ++perf.resourceTransitionsCount;
+
+                    const D3D12_CPU_DESCRIPTOR_HANDLE shoreDsv =
+                        ng.waterOpaqueShoreDepthDsvHeap->GetCPUDescriptorHandleForHeapStart();
+                    cl->OMSetRenderTargets(0u, nullptr, FALSE, &shoreDsv);
+                    cl->SetPipelineState(st.bindlessPreWaterAlphaDepthPso);
+                    ++perf.psoSwitchCount;
+                    // I16: Mark shore-depth mirror stamp depth-only so PSLitMeshBindlessMain returns
+                    // immediately without executing full lighting or overwriting main-view split UAVs.
+                    const U32 mirShoreDepthFlags = makeBindlessPassModeFlags(1u) | kBindlessPassFlagDepthOnlyNoClip;
+                    cl->SetGraphicsRoot32BitConstants(0u, 1u, &mirShoreDepthFlags, 2u);
+                    int curMirShoreArena = -1;
+                    for (const auto& entry : sSortedAlphaDraws)
+                    {
+                        int wantArena = 0;
+                        U32 pktIdx = 0u;
+                        if (!isMirrorReceiverAlphaDraw(entry.di, wantArena, pktIdx))
+                        {
+                            continue;
+                        }
+                        const auto& draw = activeDrawsRef[entry.di];
+                        if (curMirShoreArena != wantArena)
+                        {
+                            const D3D12_VERTEX_BUFFER_VIEW* preVbv = (wantArena == 2)
+                                ? &gpuSkinnedVbv
+                                : (wantArena == 1 ? &staticVbv : &dynamicVbv);
+                            const D3D12_INDEX_BUFFER_VIEW* preIbv = (wantArena == 2)
+                                ? &gpuRiggedIbv
+                                : (wantArena == 1 ? &staticIbv : &dynamicIbv);
+                            cl->IASetVertexBuffers(0u, 1u, preVbv);
+                            cl->IASetIndexBuffer(preIbv);
+                            curMirShoreArena = wantArena;
+                        }
+                        cl->SetGraphicsRoot32BitConstants(0u, 1u, &pktIdx, 0u);
+                        cl->DrawIndexedInstanced(
+                            draw.indexCount, 1u, draw.firstIndex, draw.baseVertex, 0u);
+                        ++perf.drawIndexedCount;
+                    }
+                    const U32 restoreMirrorFlags = makeBindlessPassModeFlags(1u);
+                    cl->SetGraphicsRoot32BitConstants(0u, 1u, &restoreMirrorFlags, 2u);
+
+                    D3D12_RESOURCE_BARRIER toPsr = toDw;
+                    toPsr.Transition.StateBefore = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+                    toPsr.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                    cl->ResourceBarrier(1u, &toPsr);
+                    ++perf.resourceBarrierCalls;
+                    ++perf.resourceTransitionsCount;
                 }
             };
 
@@ -2494,6 +2832,7 @@ namespace firedodo_d3d12_cutover
                     : ((draw.pipelineKind == 2u) ? 0.001f : 0.0f);
                 meta.uvScaleAndCutoff[3] = std::clamp(pkt.materialParams[0], 0.001f, 1.0f);
                 const bool isPbr = (meta.materialFlags & 32u) != 0u;
+                bool legacyEmissiveActive = false;
                 if (pkt.pbrEmissiveRgb[3] > 0.0f)
                 {
                     hdrExtras[0] = std::max(0.0f, pkt.pbrEmissiveRgb[0]);
@@ -2509,6 +2848,17 @@ namespace firedodo_d3d12_cutover
                     hdrExtras[0] = std::max(0.0f, pkt.baseColorFactor[0]) * emStrength;
                     hdrExtras[1] = std::max(0.0f, pkt.baseColorFactor[1]) * emStrength;
                     hdrExtras[2] = std::max(0.0f, pkt.baseColorFactor[2]) * emStrength;
+                    legacyEmissiveActive = (emStrength > 0.0f);
+                }
+                else if (!isPbr && (draw.materialFlags & kMatFlagUnlitFullbright) != 0u &&
+                         pkt.materialParams[2] > 0.56f)
+                {
+                    // Legacy SL Fullbright+Glow stores 0.55f + hdrGlowEmissive without bit 1024u.
+                    const float emStrength = pkt.materialParams[2] - 0.55f;
+                    hdrExtras[0] = std::max(0.0f, pkt.baseColorFactor[0]) * emStrength;
+                    hdrExtras[1] = std::max(0.0f, pkt.baseColorFactor[1]) * emStrength;
+                    hdrExtras[2] = std::max(0.0f, pkt.baseColorFactor[2]) * emStrength;
+                    legacyEmissiveActive = true;
                 }
                 hdrExtras[3] = isPbr ? std::clamp(pkt.materialParams[1], 0.0f, 1.0f) : 0.0f;
                 // Wildfire R153 (PT Steg 1B): Pack secondary-hit normal-map flag and emissive texture slot into
@@ -2522,7 +2872,7 @@ namespace firedodo_d3d12_cutover
                         ? pkt.srvHeapIndices[3]
                         : 0u;
                     const bool hasEmTex = (emSlot >= 6u) && (pkt.pbrEmissiveRgb[3] > 1.5f) && (pkt.pbrEmissiveRgb[3] < 2.5f);
-                    const bool emModBase = (pkt.pbrEmissiveRgb[3] >= 2.5f);
+                    const bool emModBase = (pkt.pbrEmissiveRgb[3] >= 2.5f) || legacyEmissiveActive;
                     meta.samplerHeapIdx =
                         sampBits |
                         (hasEmTex ? 8u : 0u) |
@@ -2567,11 +2917,32 @@ namespace firedodo_d3d12_cutover
                     : ((draw.pipelineKind == 2u) ? 0.001f : 0.0f);
                 meta.uvScaleAndCutoff[3] = std::clamp(draw.materialParams[0], 0.001f, 1.0f);
                 const bool isPbr = (meta.materialFlags & 32u) != 0u;
+                bool legacyEmissiveActive = false;
                 if (draw.pbrEmissiveRgb[3] > 0.0f)
                 {
                     hdrExtras[0] = std::max(0.0f, draw.pbrEmissiveRgb[0]);
                     hdrExtras[1] = std::max(0.0f, draw.pbrEmissiveRgb[1]);
                     hdrExtras[2] = std::max(0.0f, draw.pbrEmissiveRgb[2]);
+                }
+                else if (!isPbr && (meta.materialFlags & 1024u) != 0u &&
+                         (draw.materialParams[2] > 0.0f || draw.materialParams[2] < -1.001f))
+                {
+                    const float emStrength = (draw.materialParams[2] > 0.0f)
+                        ? draw.materialParams[2]
+                        : (-draw.materialParams[2] - 1.0f);
+                    hdrExtras[0] = std::max(0.0f, draw.baseColor[0]) * emStrength;
+                    hdrExtras[1] = std::max(0.0f, draw.baseColor[1]) * emStrength;
+                    hdrExtras[2] = std::max(0.0f, draw.baseColor[2]) * emStrength;
+                    legacyEmissiveActive = (emStrength > 0.0f);
+                }
+                else if (!isPbr && (draw.materialFlags & kMatFlagUnlitFullbright) != 0u &&
+                         draw.materialParams[2] > 0.56f)
+                {
+                    const float emStrength = draw.materialParams[2] - 0.55f;
+                    hdrExtras[0] = std::max(0.0f, draw.baseColor[0]) * emStrength;
+                    hdrExtras[1] = std::max(0.0f, draw.baseColor[1]) * emStrength;
+                    hdrExtras[2] = std::max(0.0f, draw.baseColor[2]) * emStrength;
+                    legacyEmissiveActive = true;
                 }
                 hdrExtras[3] = isPbr ? std::clamp(draw.materialParams[1], 0.0f, 1.0f) : 0.0f;
                 {
@@ -2581,7 +2952,7 @@ namespace firedodo_d3d12_cutover
                         ? resolveReadyWorldTexSlotLocal(draw.emissiveTextureSlot, 0u, true, bindlessPrepStats)
                         : 0u;
                     const bool hasEmTex = (emSlot >= 6u && emSlot < 32768u);
-                    const bool emModBase = (draw.pbrEmissiveRgb[3] >= 2.5f);
+                    const bool emModBase = (draw.pbrEmissiveRgb[3] >= 2.5f) || legacyEmissiveActive;
                     meta.samplerHeapIdx =
                         (meta.samplerHeapIdx & 7u) |
                         (hasEmTex ? 8u : 0u) |
@@ -2749,7 +3120,7 @@ namespace firedodo_d3d12_cutover
                         ((draw.materialFlags & kMatFlagUnlitFullbright) == 0u);
                     if (!draw.useStaticArena || (draw.isTerrain && draw.dxrSliceVertexCount == 0u) ||
                         draw.isWater || draw.isWaterExclusion ||
-                        draw.isParticle || draw.isHudAttachment || draw.hideInMainCameraView ||
+                        draw.isParticle || draw.isHudAttachment ||
                         (draw.pipelineKind != 0u && draw.pipelineKind != 1u && !isDxrStaticBlendCand) ||
                         draw.riggedAvatarId != 0u ||
                         (draw.ditherCoverage255 != 0u && draw.ditherCoverage255 != 255u))
@@ -2779,6 +3150,22 @@ namespace firedodo_d3d12_cutover
                             (static_cast<U64>(pkt.srvHeapIndices[0]) << 32u) |
                             ((pkt.srvHeapIndices[1] & 0xFFFFu) << 16u) |
                             (pkt.srvHeapIndices[2] & 0xFFFFu));
+                    }
+                    else
+                    {
+                        auto slotStateBits = [&](U32 rawSlot) noexcept -> U64 {
+                            const U32 wi = firedodoWorldTexSrvSlotToPoolIdx(rawSlot);
+                            if (wi >= kDirectNativeWorldTexSlotCount) return 0u;
+                            return (testWorldSlotBit(slotPacketValidBits, wi) ? 1u : 0u) |
+                                   (testWorldSlotBit(slotExtentReadyBits, wi) ? 2u : 0u) |
+                                   (testWorldSlotBit(slotNonBc5BindableBits, wi) ? 4u : 0u);
+                        };
+                        const U64 texReadyMask =
+                            slotStateBits(draw.textureSlot) |
+                            (slotStateBits(draw.normalTextureSlot) << 4u) |
+                            (slotStateBits(draw.ormTextureSlot) << 8u) |
+                            (slotStateBits(draw.emissiveTextureSlot) << 12u);
+                        dh = mixSnapDigest(dh, texReadyMask);
                     }
                     dh = mixSnapDigest(
                         dh,
@@ -2970,6 +3357,7 @@ namespace firedodo_d3d12_cutover
                     std::size_t drawIndex = 0u;
                     float camRelDist = 0.0f;
                     float centerDist = 0.0f;
+                    float worldBoundRadius = 0.0f;
                     firedodo_dxr_static::GeometryRange range{};
                     std::array<float, 12> worldXform{};
                     std::array<float, 3> worldCenter{};
@@ -2992,7 +3380,7 @@ namespace firedodo_d3d12_cutover
                         ((draw.materialFlags & kMatFlagUnlitFullbright) == 0u);
                     if (!draw.useStaticArena || (draw.isTerrain && draw.dxrSliceVertexCount == 0u) ||
                         draw.isWater || draw.isWaterExclusion ||
-                        draw.isParticle || draw.isHudAttachment || draw.hideInMainCameraView ||
+                        draw.isParticle || draw.isHudAttachment ||
                         (draw.pipelineKind != 0u && draw.pipelineKind != 1u && !isDxrStaticBlendCand) ||
                         draw.riggedAvatarId != 0u ||
                         (draw.ditherCoverage255 != 0u && draw.ditherCoverage255 != 255u))
@@ -3045,7 +3433,9 @@ namespace firedodo_d3d12_cutover
                         continue;
                     }
                     DxrStaticCandidate cand{
-                        di, camRelDist, safeCenterDist, range, partWorldXform,
+                        di, camRelDist, safeCenterDist,
+                        std::isfinite(extRad) ? extRad : 0.0f,
+                        range, partWorldXform,
                         {cx + pktCamOrigin[0], cy + pktCamOrigin[1], cz + pktCamOrigin[2]},
                         isDxrStaticBlendCand};
                     if (isDxrStaticBlendCand)
@@ -3085,7 +3475,7 @@ namespace firedodo_d3d12_cutover
                         sDxrStaticBlendCandidates.begin(),
                         sDxrStaticBlendCandidates.end());
                 }
-                const std::size_t stickyReservedSlots = sStickyDxrStaticCache.entries.empty() ? 0u : 512u;
+                const std::size_t stickyReservedSlots = 512u;
                 const std::size_t maxVisibleStaticParts = kMaxDxrStaticParts - stickyReservedSlots;
                 if (sDxrStaticCandidates.size() > maxVisibleStaticParts)
                 {
@@ -3150,6 +3540,13 @@ namespace firedodo_d3d12_cutover
                     part.worldCenter[1] = cand.worldCenter[1];
                     part.worldCenter[2] = cand.worldCenter[2];
                     part.hasWorldCenter = true;
+                    // I11 & I3a: Propagate true world AABB diameter from draw.worldHalfExtents because
+                    // LLDrawable transforms carry unit scale (1,1,1), which otherwise collapses every
+                    // static part radius to ~0.87 m in distant-foliage edge distance and emissive sizing.
+                    if (cand.worldBoundRadius > 0.0f && std::isfinite(cand.worldBoundRadius))
+                    {
+                        part.skinnedAabbExtent = std::clamp(cand.worldBoundRadius * 2.0f, 0.001f, 1048.575f);
+                    }
                     FiredodoGpuInstanceMetaV1 meta{};
                     meta.vbArenaKind = 1u;
                     meta.firstIndex = draw.firstIndex;
@@ -3194,7 +3591,10 @@ namespace firedodo_d3d12_cutover
                     part.instanceMeta = meta;
                     ng.submittedDxrStaticParts.push_back(part);
 
-                    if (!draw.isTerrain && !cand.isAlphaBlend && !draw.isDynamicShadowCaster && !part.noShadowCaster)
+                    // Retain opaque/alpha-masked walls, furniture, and emissive lamps (noShadowCaster)
+                    // in sticky DXR TLAS cache, but exclude alpha-blend glass/foliage and terrain so
+                    // non-opaque ANYHIT traversal never bloats dxrGpu.trace.
+                    if (!draw.isTerrain && !cand.isAlphaBlend && !draw.isDynamicShadowCaster)
                     {
                         const StickyDxrStaticKey skey{
                             cand.range.firstIndex, cand.range.baseVertex, cand.range.indexCount,
@@ -3291,8 +3691,8 @@ namespace firedodo_d3d12_cutover
                     prepareLiveSpanIndex(sLiveVertSpans, sLiveVertMaxEnd);
                     prepareLiveSpanIndex(sLiveIdxSpans, sLiveIdxMaxEnd);
 
-                    constexpr float kStickyRetainMaxDistSq = 72.0f * 72.0f;
-                    constexpr U64 kStickyRetainTtlFrames = 900u;
+                    constexpr float kStickyRetainMaxDistSq = 56.0f * 56.0f;
+                    constexpr U64 kStickyRetainTtlFrames = 1800u;
                     constexpr std::size_t kStickyMaxInjectPerFrame = 1024u;
                     struct OffFrustumCand
                     {
@@ -3323,6 +3723,11 @@ namespace firedodo_d3d12_cutover
                         {
                             it = sStickyDxrStaticCache.entries.erase(it);
                             continue;
+                        }
+                        if (dSq <= (24.0f * 24.0f))
+                        {
+                            // Keep nearby room walls/lamps behind the camera warm for mirrors without pinning distant sims.
+                            entry.lastSeenSerial = curStickySerial;
                         }
                         if (sVisibleStickyKeys.find(it->first) == sVisibleStickyKeys.end())
                         {
@@ -3664,6 +4069,101 @@ namespace firedodo_d3d12_cutover
         {
             st.submittedDxrStaticWorldFence = worldFenceVal;
             st.submittedDxrStaticSceneSerial = targetSerial;
+        }
+        if (!ng.submittedDxrStaticParts.empty() || !ng.submittedDxrSkinnedParts.empty())
+        {
+            // Keep world textures referenced by DXR reflections/shadows (including off-frustum
+            // pktIdx==0xFFFFFFFF draws and sticky mirror-room parts) marked live every frame so
+            // the VRAM budget sweeper does not evict & re-upload them into fallback tex=2.
+            static thread_local WorldSlotBitset sDxrUsedOtherBits{};
+            static thread_local WorldSlotBitset sDxrUsedNormalBits{};
+            sDxrUsedOtherBits.fill(0u);
+            sDxrUsedNormalBits.fill(0u);
+            auto noteDxrPartTextures = [](const std::vector<FiredodoDxrStaticPartV1>& parts) noexcept {
+                for (const auto& part : parts)
+                {
+                    const auto& meta = part.instanceMeta;
+                    auto markSlot = [](U32 rawSlot, WorldSlotBitset& dstBits) noexcept {
+                        if (rawSlot >= kDirectNativeWorldTexBaseSlot)
+                        {
+                            const U32 wi = firedodoWorldTexSrvSlotToPoolIdx(rawSlot);
+                            if (wi < kDirectNativeWorldTexSlotCount)
+                            {
+                                setWorldSlotBit(dstBits, wi);
+                            }
+                        }
+                    };
+                    markSlot(meta.baseColorHeapIdx, sDxrUsedOtherBits);
+                    if ((meta.materialFlags & 1u) != 0u)
+                    {
+                        markSlot(meta.normalHeapIdx & 0xFFFFu, sDxrUsedNormalBits);
+                    }
+                    if ((meta.materialFlags & (2u | 8u)) != 0u)
+                    {
+                        markSlot(meta.ormHeapIdx, sDxrUsedOtherBits);
+                    }
+                    if ((meta.samplerHeapIdx & 8u) != 0u)
+                    {
+                        markSlot((meta.samplerHeapIdx >> 16u) & 0x7FFFu, sDxrUsedOtherBits);
+                    }
+                }
+            };
+            noteDxrPartTextures(ng.submittedDxrStaticParts);
+            noteDxrPartTextures(ng.submittedDxrSkinnedParts);
+            const U64 curDxrTexFrame = activeViewerFrameCount64();
+            {
+                WorldTexRegistryLockGuard regLock(st);
+                for (std::size_t wordIdx = 0u; wordIdx < kWorldBitWords; ++wordIdx)
+                {
+                    U64 w = sDxrUsedOtherBits[wordIdx] | sDxrUsedNormalBits[wordIdx];
+                    while (w != 0u)
+                    {
+                        unsigned long bit = 0ul;
+                        _BitScanForward64(&bit, w);
+                        w &= (w - 1ull);
+                        const U32 wi = static_cast<U32>(wordIdx * 64u + bit);
+                        if (wi < kDirectNativeWorldTexSlotCount &&
+                            st.directPresentWorldTexKey[wi] != 0u &&
+                            st.directPresentWorldTexLastUsedFrame[wi] != curDxrTexFrame)
+                        {
+                            st.directPresentWorldTexLastUsedFrame[wi] = curDxrTexFrame;
+                            st.directPresentWorldTexLru[wi] = ++st.directPresentWorldTexLruClock;
+                        }
+                    }
+                }
+            }
+            if (submittedWorldTextures)
+            {
+                for (std::size_t wordIdx = 0u; wordIdx < kWorldBitWords; ++wordIdx)
+                {
+                    U64 wn = sDxrUsedNormalBits[wordIdx];
+                    while (wn != 0u)
+                    {
+                        unsigned long bit = 0ul;
+                        _BitScanForward64(&bit, wn);
+                        wn &= (wn - 1ull);
+                        const U32 wi = static_cast<U32>(wordIdx * 64u + bit);
+                        if (wi < kDirectNativeWorldTexSlotCount)
+                        {
+                            submittedWorldTextures->note(
+                                firedodoWorldTexPoolIdxToSrvSlot(wi), D3D12WorldTextureUseSample::Normal);
+                        }
+                    }
+                    U64 wo = sDxrUsedOtherBits[wordIdx];
+                    while (wo != 0u)
+                    {
+                        unsigned long bit = 0ul;
+                        _BitScanForward64(&bit, wo);
+                        wo &= (wo - 1ull);
+                        const U32 wi = static_cast<U32>(wordIdx * 64u + bit);
+                        if (wi < kDirectNativeWorldTexSlotCount)
+                        {
+                            submittedWorldTextures->note(
+                                firedodoWorldTexPoolIdxToSrvSlot(wi), D3D12WorldTextureUseSample::Other);
+                        }
+                    }
+                }
+            }
         }
     }
 

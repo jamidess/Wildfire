@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Real cached geometry -> retained Once Job -> GrassRenderer, with independent
 // UPLOAD MRT/depth controls. Test gates/drains are not production-path waits.
 #define FIREDODO_GEOMETRY_COPY_TEST_HOOKS

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Standalone CPU contract regression. No viewer, graphics API or GPU fixture.
 #include "../firedodo_native_completion.h"
 

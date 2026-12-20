@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual inbox -> dedicated finalized stream -> internal typed cache -> DIRECT oracle.
 // No viewer, bridge activation, runtime package or unsafe GPU mutant.
 #define main firedodo_mip_stream_reference_fixture_main

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // ============================================================================
 // Firedodo Native D3D12 — G-Buffer PBR + Legacy Blinn-Phong Uber-Shader
 // Shader Model 6.6 / 5.0 compatible (DXC & D3DCompile)

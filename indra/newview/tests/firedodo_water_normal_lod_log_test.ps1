@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 param([string]$Archive = (Join-Path $PSScriptRoot '../../../doc/firedodo_water_normal_lod_frame32748.log'))
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'firedodo_water_normal_lod_report.ps1')

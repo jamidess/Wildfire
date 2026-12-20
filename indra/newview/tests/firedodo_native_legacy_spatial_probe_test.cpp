@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Bounded legacy MATERIAL/BLEND spatial probes, using complete unchanged GL
 // providers/materialV/F and the accepted frozen terminal equations.
 #pragma push_macro("main")

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual class2 LLMaterial/PBR BLEND source calls. Only original authored CPU
 // geometry, procedural sky bytes and analytic lookup bytes enter native code.
 #pragma push_macro("main")

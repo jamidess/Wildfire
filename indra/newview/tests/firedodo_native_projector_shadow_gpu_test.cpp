@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Bounded native two-projector caster -> merged geometry -> selected-slot
 // visibility -> two red-kernel blur -> common lighting proof. Diagnostic GL
 // images are observers only; they never feed a production native resource.

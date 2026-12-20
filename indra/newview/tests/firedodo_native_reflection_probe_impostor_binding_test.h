@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 
 // Runtime source-cache coverage. The actual source has RGBA8/RGBA8/RGBA16 UNORM

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Submission-backed native scene queue.
 //
 // One exclusive, unused Submission epoch owns the reservation sequence for

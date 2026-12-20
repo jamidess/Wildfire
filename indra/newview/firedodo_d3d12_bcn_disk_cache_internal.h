@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 
 #include "firedodo_d3d12_cutover_internal.h"
@@ -114,6 +116,7 @@ namespace firedodo_d3d12_cutover
         static_cast<U16>(kFiredodoDiskBcnCacheEncoderRevision + 1u);
     inline constexpr U8 kFiredodoBcnMetaFlagAlphaClassKnown = 0x08u;
     inline constexpr U8 kFiredodoBcnMetaFlagPreserveBc7Material = 0x10u;
+    inline constexpr U8 kFiredodoBcnMetaFlagZeroAlphaRgbPreserved = 0x20u;
 
     #pragma pack(push, 1)
     struct D3D12BcnCacheHeader
@@ -203,6 +206,7 @@ namespace firedodo_d3d12_cutover
         std::uint8_t* outComponents = nullptr,
         bool* outIsAlphaMask = nullptr) noexcept;
     bool enqueuePendingWorldTexStaging(PendingWorldTexStagingItem&& item) noexcept;
+    bool firedodoIsWorldTexStagingNearCapacity() noexcept;
     U64 firedodoLoadAsyncWorldTexGlobalEpoch() noexcept;
 
     class FiredodoD3D12DiskBcnCache

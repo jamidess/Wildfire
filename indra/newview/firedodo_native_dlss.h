@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Public NGX SuperSampling adapter, single thread / single DIRECT queue.
 // Explicit close only: never implicitly release potentially in-flight history.
 // The caller owns NGX initialization exclusively for this device, records valid

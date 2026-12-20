@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Private counterfactual: whole-primitive integer UV translation, not an LOD
 // bias, per-pixel gradient fit, or viewer shader replacement.
 #define FIREDODO_WATER_RASTER_HELPERS_ONLY

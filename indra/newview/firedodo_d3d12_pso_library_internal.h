@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 
 #include "firedodo_d3d12_cutover_internal.h"
@@ -29,6 +31,13 @@ namespace firedodo_d3d12_cutover
         const std::string& cacheFilePath,
         std::size_t entriesBefore) noexcept;
     void firedodoShutdownDriverPsoLibrary() noexcept;
+
+    // Lightweight native Win32 startup overlay shown only on cold shader/PSO cache misses (>= 400 ms)
+    // before the first swapchain Present. Zero overhead on warm cache hits.
+    void firedodoNotifyShaderCompileProgress(const char* stageLabel) noexcept;
+    void firedodoNotifyShaderCompileProgressW(const wchar_t* stageLabel) noexcept;
+    void firedodoHideShaderCompileOverlay() noexcept;
+    void firedodoShutdownShaderCompileOverlay() noexcept;
 
     // Round 64 + Round 66 (ARCH C10 / Gap G10): Driver PSO compilation, cache-hit & parallel batch telemetry.
     struct FiredodoDriverPsoTelemetrySnapshot

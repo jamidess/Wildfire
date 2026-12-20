@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Portable, value-only witnesses for actual manager source and UBO selection.
 // No process address, transient influence row or cube slot is a source identity.
 #pragma once

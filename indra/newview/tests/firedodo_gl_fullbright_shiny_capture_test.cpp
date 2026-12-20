@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // CPU-only effective GL state observations; no GL context or GPU is created.
 #include "../firedodo_gl_fullbright_shiny_capture.h"
 

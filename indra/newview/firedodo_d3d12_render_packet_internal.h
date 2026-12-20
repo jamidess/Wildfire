@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 
 #include <array>
@@ -10,7 +12,7 @@ struct FiredodoRenderSettingsSnapshot
     bool renderD3D12RenderThread = true;
     bool renderD3D12AsyncCompute = false;
     bool renderD3D12AlphaIndirect = false;
-    bool renderD3D12HashedHairAlpha = true;
+    bool renderD3D12HashedHairAlpha = false;
     bool renderD3D12Wboit = false;
     bool renderD3D12PersistentGpuScene = true;
     bool renderD3D12EnhancedBarriers = true;
@@ -26,6 +28,7 @@ struct FiredodoRenderSettingsSnapshot
     bool renderDxrRestirDi = true;
     bool renderDxrMultiBounceGi = true;
     bool renderDxrOpacityMicromaps = true;
+    bool renderRtxSkipHandDenoiseForRr = false; // TODO(I1-cleanup): diagnostic A/B toggle for RR-only denoising
     std::int32_t renderDxrPathTracingQuality = 0; // 0=Auto, 1=Hybrid, 2=PT Direct, 3=PT Full
     float renderRtxShadowPenumbra = 1.0f;
     float renderRtxShadowClarity = 0.5f;
@@ -38,6 +41,9 @@ struct FiredodoRenderSettingsSnapshot
     bool renderWaterCaustics = false;
     float renderWaterCausticsIntensity = 0.45f;
     bool renderWaterPbrFresnel = false;
+    bool renderWaterSunGlint = false;
+    float renderWaterSunGlintIntensity = 1.0f;
+    float renderWaterMoonGlintIntensity = 0.75f;
 
     bool renderClusteredForwardLights = false;
     bool renderSpecularAa = false;

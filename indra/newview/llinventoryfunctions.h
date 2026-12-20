@@ -42,6 +42,12 @@ const S32 COMPUTE_STOCK_NOT_EVALUATED = -2;
 #define ROOT_FIRESTORM_FOLDER   "#Wildfire"
 // </FS:TT>
 
+// Coalesced lookup/creation of ROOT_FIRESTORM_FOLDER and its direct subfolders (#AO, #LSL Bridge,
+// #Wearable Favorites, etc.) so concurrent async createNewCategory calls never create duplicates.
+void get_or_create_viewer_root_folder(inventory_func_type callback = nullptr);
+void get_or_create_viewer_subfolder(const std::string& subfolder_name, inventory_func_type callback = nullptr);
+void reset_viewer_folder_creation_state();
+
 /********************************************************************************
  **                                                                            **
  **                    MISCELLANEOUS GLOBAL FUNCTIONS

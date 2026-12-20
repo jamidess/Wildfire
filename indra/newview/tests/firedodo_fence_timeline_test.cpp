@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual registry only. Pointer tags are canonical identities, never COM objects.
 #include "../firedodo_native_fence_timeline.h"
 #include <condition_variable>

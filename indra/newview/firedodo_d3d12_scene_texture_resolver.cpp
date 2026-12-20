@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_scene_texture_resolver.cpp
  * @brief World texture SRV slot resolution, upload budgeting, and alpha/mask classification (M4c).
@@ -938,14 +940,19 @@ namespace firedodo_d3d12_scene
             // camera moves, while retaining the arrival budget at rest.
             const bool interactiveMotion = isCameraMovingForBudget && !gSnapshot && !gCubeSnapshot && !gHeadlessClient;
             const bool allowWarmupBurst = inInitialWarmupWindow && !interactiveMotion;
+            const bool postTeleportArrivalBoost = inInitialWarmupWindow && interactiveMotion;
             const bool steadyInteractiveTexBudget = !allowWarmupBurst && !gSnapshot && !gHeadlessClient;
-            const bool enforceMovingTexColdBudget = isCameraMovingForBudget && steadyInteractiveTexBudget;
-            const double upgradeWallLimitMs = enforceMovingTexColdBudget
-                ? (isPriorityAvatarTex ? 1.6 : 1.0)
-                : (isPriorityAvatarTex ? 2.8 : 2.0);
-            const double coldMissWallLimitMs = enforceMovingTexColdBudget
-                ? (isPriorityAvatarTex ? 3.5 : 2.0)
-                : (isPriorityAvatarTex ? 6.0 : 4.0);
+            const bool enforceMovingTexColdBudget = isCameraMovingForBudget && steadyInteractiveTexBudget && !postTeleportArrivalBoost;
+            const double upgradeWallLimitMs = postTeleportArrivalBoost
+                ? (isPriorityAvatarTex ? 3.5 : 2.5)
+                : (enforceMovingTexColdBudget
+                    ? (isPriorityAvatarTex ? 2.0 : 1.2)
+                    : (isPriorityAvatarTex ? 3.2 : 2.4));
+            const double coldMissWallLimitMs = postTeleportArrivalBoost
+                ? (isPriorityAvatarTex ? 7.0 : 5.0)
+                : (enforceMovingTexColdBudget
+                    ? (isPriorityAvatarTex ? 4.0 : 2.5)
+                    : (isPriorityAvatarTex ? 6.5 : 4.5));
             if (cachedSlot == 0u && !persistMissBackoffHit && !bc5RoleConflictDetected)
             {
                 if (steadyInteractiveTexBudget && frameTexResolveWallMs >= coldMissWallLimitMs)
@@ -1143,9 +1150,11 @@ namespace firedodo_d3d12_scene
             bool warmBcnLoadRequested = false;
             const U32 maxWarmBcnReqs = (allowWarmupBurst || gSnapshot || gHeadlessClient)
                 ? 0xFFFFFFFFu
-                : (enforceMovingTexColdBudget
-                    ? (isPriorityAvatarTex ? 8u : 4u)
-                    : (isPriorityAvatarTex ? 32u : 16u));
+                : (postTeleportArrivalBoost
+                    ? (isPriorityAvatarTex ? 64u : 32u)
+                    : (enforceMovingTexColdBudget
+                        ? (isPriorityAvatarTex ? 16u : 12u)
+                        : (isPriorityAvatarTex ? 48u : 32u)));
             if (!gSnapshot &&
                 warmBcnRequestsThisFrame < maxWarmBcnReqs &&
                 fetchedTex != nullptr &&
@@ -1175,8 +1184,8 @@ namespace firedodo_d3d12_scene
                  ((mIsZoomOrOrbitInspect && requestedGoalDim >= 256u) ||
                   (mCamZoomFactor > 1.15f && requestedGoalDim >= 512u)));
             if (enforceMovingTexColdBudget &&
-                ((!isPriorityAvatarTex && movingTexColdResolveMs >= 1.25) ||
-                 (isPriorityAvatarTex && cachedSlot != 0u && movingTexColdResolveMs >= 1.75)))
+                ((!isPriorityAvatarTex && movingTexColdResolveMs >= 2.0) ||
+                 (isPriorityAvatarTex && cachedSlot != 0u && movingTexColdResolveMs >= 2.5)))
             {
                 const U32 deferWi = (cachedSlot != 0u) ? firedodoWorldTexSrvSlotToPoolIdx(cachedSlot) : 0xFFFFFFFFu;
                 const U32 persistIdx = (deferWi < kDirectNativeWorldTexSlotCount) ? deferWi : 0xFFFFFFFFu;
@@ -1209,13 +1218,15 @@ namespace firedodo_d3d12_scene
                     }
                 }
             } movingTexColdScope(enforceMovingTexColdBudget, &movingTexColdResolveMs);
-            const U32 maxUploadsAllowed = enforceMovingTexColdBudget
-                ? (isPriorityAvatarTex ? 16u : 8u)
-                : (steadyInteractiveTexBudget
-                    ? (isPriorityAvatarTex ? 24u : (usesReservedMaskParticleZoomQuota ? 20u : 12u))
-                    : (isPriorityAvatarTex
-                        ? (mMaxTextureUploadsPerFrame + 16u)
-                        : (usesReservedMaskParticleZoomQuota ? mMaxTextureUploadsPerFrame : kBaseOpaqueUploadsPerFrame)));
+            const U32 maxUploadsAllowed = postTeleportArrivalBoost
+                ? (isPriorityAvatarTex ? 48u : 32u)
+                : (enforceMovingTexColdBudget
+                    ? (isPriorityAvatarTex ? 24u : 16u)
+                    : (steadyInteractiveTexBudget
+                        ? (isPriorityAvatarTex ? 32u : (usesReservedMaskParticleZoomQuota ? 28u : 24u))
+                        : (isPriorityAvatarTex
+                            ? (mMaxTextureUploadsPerFrame + 16u)
+                            : (usesReservedMaskParticleZoomQuota ? mMaxTextureUploadsPerFrame : kBaseOpaqueUploadsPerFrame))));
             const U32 maxPollsAllowed = enforceMovingTexColdBudget
                 ? (isPriorityAvatarTex ? 1536u : 512u)
                 : (isPriorityAvatarTex

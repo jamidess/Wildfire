@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // <FS:Firedodo>
 // firedodo_render_bridge_interop_scopes_internal.h
 // D3D12 interop helpers, RTT 3D preview scopes, and Streamline runtime split from firedodo_render_bridge_internal.h (ARCH C7).
@@ -234,6 +236,11 @@ struct FiredodoDxrBindlessSceneV1
     float camNearZ;
     float camFarZ;
     uint32_t restirLightSlotChangedMask[4];
+    float rtxShadowPenumbra;
+    bool depthIsPixelShaderResource;
+    bool waterRtActive;
+    ID3D12Resource* waterRtSurfResource;
+    ID3D12Resource* waterRtHalfReflResource;
 };
 #endif
 

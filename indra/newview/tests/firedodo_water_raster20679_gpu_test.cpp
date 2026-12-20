@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Test-only original captured triangle. Reuse the private, fenced GPU runners;
 // never call the historical fixture suite or change viewer/shader settings.
 #define FIREDODO_WATER_LOD_TRIANGLE_FOCUSED_TEST

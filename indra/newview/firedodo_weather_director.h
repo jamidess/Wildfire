@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_weather_director.h
  * @brief Local client-side Weather Director, Enhanced EEP mode, parametric weather presets,
@@ -122,6 +124,15 @@ namespace firedodo_weather
         float thunderRate = 0.0f;        // [0..1]
         float sunlightDim = 0.0f;        // [0..1] fraction of direct sunlight attenuated
         float ambientBoost = 0.0f;       // [0..1] fraction of ambient boost under overcast sky
+        // Per-weather wave profile (Section 9B+ spectral bands, intervals, steepness & swell memory)
+        float waveLengthScale = 1.0f;    // [0.4..2.5] shifts energy across long swell / mid / chop bands
+        float waveSpeedScale = 1.0f;     // [0.25..2.5] pace/interval multiplier on deep-water omega
+        float waveSteepness = 0.60f;     // [0.2..1.4] Gerstner crest pinch / choppiness
+        float waveCrossSwell = 0.12f;    // [0..1] secondary cross-swell train weight (uses EEP w2Dir)
+        float waveGroupStrength = 0.32f; // [0..1] slow wave-set / calm-interval envelope strength
+        float waveSpreadExp = 8.5f;      // [2..14] directional cone sharpness (lower = wider storm sea)
+        float waveSwellTarget = 0.35f;   // [0..1.5] slow-decaying swell memory target
+        float waveEnergyFloor = 0.0f;    // [0..1.5] min effective wave strength in severe storms
     };
 
     struct WeatherDirectorConfig
@@ -132,10 +143,18 @@ namespace firedodo_weather
         std::uint32_t localSeed = 4815u;
 
         // Enhanced EEP & Region Water waves (Section 5B & 9B/9C/9E)
-        float enhancedEepStrength = 0.75f;     // [0..1.5]
-        float waterWaveStrength = 0.0f;        // [0..1.5], 0 = exact flat water (normal slope)
-        float waterGeoWaveScale = 0.75f;       // [0..1.5], 0 = exact flat water (geometric displacement)
-        float waterShoreFoamStrength = 0.85f;  // [0..1.5], depth-driven shoreline foam
+        float enhancedEepStrength = 0.75f;      // [0..1.5]
+        float waterWaveStrength = 0.0f;         // [0..1.5], 0 = exact flat water (normal slope)
+        float waterGeoWaveScale = 0.75f;        // [0..1.5], 0 = exact flat water (geometric displacement)
+        float waterShoreFoamStrength = 0.85f;   // [0..1.5], depth-driven shoreline foam
+        float waterWaveLengthScale = 1.0f;      // [0.4..2.5], multiplier around weather/EEP wavelength
+        float waterWaveSpeedScale = 1.0f;       // [0.25..2.5], multiplier on wave pace/interval
+        float waterWaveSteepnessScale = 1.0f;   // [0.2..2.0], multiplier on crest sharpness/choppiness
+        float waterWaveCrossSwell = -1.0f;      // < 0 = auto (weather/EEP w2Dir), [0..1] = manual override
+        float waterWaveGroupStrength = -1.0f;   // < 0 = auto (weather preset), [0..1] = manual wave-set override
+        float eepWaveletScale = 2.0f;           // EEP LLSettingsWater normalScale.x hint
+        float eepWave1Speed = 1.13f;            // EEP |wave1_dir| speed/energy hint
+        float eepWave2Speed = 1.61f;            // EEP |wave2_dir| cross-swell hint
 
         // Phase 4: Volumetric 3D Clouds & LGPL Hybrid Weather Audio
         bool volumetricCloudsEnabled = true;   // quarter-res 3D Perlin-Worley clouds + 2D cloud map
@@ -202,6 +221,17 @@ namespace firedodo_weather
         float waterWaveStrength = 0.0f;        // [0..1.5], 0 = exact flat water (normal slope)
         float waterGeoWaveScale = 0.0f;        // [0..1.5], 0 = exact flat water (vertex displacement)
         float waterShoreFoamStrength = 0.0f;   // [0..1.5], depth-driven shoreline foam
+        float waterWaveLongWeight = 0.55f;     // [0..2.0], ~32-62m long swell band weight
+        float waterWaveMidWeight = 1.05f;      // [0..2.0], ~12-23m mid wind-wave band weight
+        float waterWaveChopWeight = 0.90f;     // [0..2.0], ~6-9.5m short chop band weight
+        float waterWaveSteepness = 0.65f;      // [0.1..1.4], Gerstner crest sharpness
+        float waterWavePhaseTimeSec = 0.0f;    // monotonically integrated phase clock (frozen in Photo Preview)
+        float waterWaveGroupStrength = 0.32f;  // [0..1.0], travelling wave-set / calm-interval envelope
+        float waterWaveCrossSwell = 0.12f;     // [0..1.0], secondary crossing swell weight (EEP w2Dir)
+        float waterWaveSpreadExp = 8.5f;       // [2.0..14.0], directional cone sharpness
+        float waterWaveSwellEnergy = 0.35f;    // [0..1.5], lagged post-storm swell memory (telemetry)
+        float waterWaveEffLengthScale = 1.0f;  // effective wavelength scale after preset/EEP/profile/user
+        float waterWaveEffSpeedScale = 1.0f;   // effective pace/interval scale after preset/EEP/profile/user
         bool volumetricCloudsEnabled = false;  // Phase 4 quarter-res volumetric 3D clouds
         bool weatherAudioEnabled = false;      // Phase 4 local hybrid weather audio
         float weatherAudioVolume = 0.75f;      // [0..1.5] weather audio gain multiplier
@@ -293,8 +323,32 @@ namespace firedodo_weather
         float evalCoastalFrontSurfaceWakeAtXY(float worldX, float worldY) const noexcept;
     };
 
-    // Section 9B/9E: Exact CPU mirror of the 256m-periodic deep-water 4-wave function
-    // (omega = sqrt(g * |k|)) used by VSWaterMain / PSWaterMain and the Section 9E waterline audio/view transition.
+    // Section 9B/9E: Exact CPU mirror of the 256m-periodic 3-band 24-wave Gerstner ocean solver
+    // (omega = sqrt(g * |k|)) used by VSWaterMain / PSWaterMain and Section 9E waterline audio/view transition.
+    struct RegionWaterWaveParams
+    {
+        float longWeight = 0.55f;
+        float midWeight = 1.05f;
+        float chopWeight = 0.90f;
+        float steepness = 0.65f;
+        float groupStrength = 0.0f;
+        float crossSwell = 0.0f;
+        float spreadExp = 8.0f;
+    };
+
+    inline RegionWaterWaveParams makeRegionWaterWaveParams(const FiredodoWeatherFrameSnapshot& snap) noexcept
+    {
+        RegionWaterWaveParams p{};
+        p.longWeight = snap.waterWaveLongWeight;
+        p.midWeight = snap.waterWaveMidWeight;
+        p.chopWeight = snap.waterWaveChopWeight;
+        p.steepness = snap.waterWaveSteepness;
+        p.groupStrength = snap.waterWaveGroupStrength;
+        p.crossSwell = snap.waterWaveCrossSwell;
+        p.spreadExp = snap.waterWaveSpreadExp;
+        return p;
+    }
+
     float evalRegionWaterWaveHeightCpu(
         float worldX,
         float worldY,
@@ -307,7 +361,8 @@ namespace firedodo_weather
         float windY,
         float waveletScale,
         float waveStrength,
-        float geoWaveScale) noexcept;
+        float geoWaveScale,
+        const RegionWaterWaveParams* waveParams = nullptr) noexcept;
 
     const WeatherPresetParams& getWeatherPresetParams(WeatherPresetId id) noexcept;
     WeatherPresetId parseWeatherPresetKey(std::string_view key) noexcept;
@@ -411,7 +466,9 @@ namespace firedodo_weather
         float mPrecipFactor = 0.0f;
         float mWetness = 0.0f;
         float mSnowCover = 0.0f;
+        float mSwellEnergy = 0.35f; // slow-decaying ocean swell memory after storms
         float mLiveTimeSec = 0.0f;
+        double mAccumWavePhaseTimeSec = 0.0; // monotonic phase clock preventing jumps on speed/interval changes
         float mCoastalFrontElapsedSec = 0.0f;
 
         // Monotonically integrated advection accumulators (m)
@@ -433,6 +490,13 @@ namespace firedodo_weather
         float mCurSnowRate = 0.0f;
         float mCurSnowSwirl = 0.0f;
         float mCurThunderRate = 0.0f;
+        float mCurWaveLengthScale = 1.30f;
+        float mCurWaveSpeedScale = 0.80f;
+        float mCurWaveSteepness = 0.45f;
+        float mCurWaveCrossSwell = 0.08f;
+        float mCurWaveGroupStrength = 0.30f;
+        float mCurWaveSpreadExp = 10.5f;
+        float mCurWaveEnergyFloor = 0.0f;
 
         // Phase 4: Client-private Poisson/cluster lightning trigger, 3D world strike coords & flash decay
         float mLightningCooldownSec = 6.0f;

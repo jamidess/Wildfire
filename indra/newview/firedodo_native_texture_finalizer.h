@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Bounded COPY -> COMPUTE texture producer. No viewer or implicit GPU waits.
 // The source COPY lease remains READ-only; conversion writes a distinct UAV.
 #pragma once

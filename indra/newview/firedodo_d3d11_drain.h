@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Bounded retirement proof for commands already submitted to a D3D11
 // immediate context.  The event query is ordered after prior context work;
 // success therefore proves that work has retired before NGX state is released.

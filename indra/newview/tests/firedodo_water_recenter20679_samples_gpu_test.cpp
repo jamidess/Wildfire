@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Samples only the original six mip levels. Candidate UV/gradients are fresh
 // private raster observations from the separately executed integer-origin test.
 #define FIREDODO_ORIGINAL_NORMAL_GRADIENT_TEST

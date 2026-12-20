@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #define main unusedOriginalCpuSkyBindingTest
 #include "firedodo_impostor_cpu_sky_binding_test.cpp"
 #undef main

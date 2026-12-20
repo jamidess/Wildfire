@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 // Test-owned inputs and raw readbacks. No GL context or rendered input image.
 namespace opaque_source_test

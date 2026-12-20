@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Include the platform OpenGL declarations before this header.
 #pragma once
 #include "../llrender/llglviewport.h"

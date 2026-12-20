@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual COPY -> COMPUTE conversion -> opaque completed token -> resident asset.
 // No viewer, normal-renderer activation, CPU-pixel mirror or GPU-unsafe mutant.
 #ifndef NOMINMAX

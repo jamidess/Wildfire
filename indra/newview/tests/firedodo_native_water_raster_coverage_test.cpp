@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Reproduce optical-depth coverage disagreeing with stock same-pixel raster depth.
 // Keep the old optical repro, then prove native same-pixel water composition.
 #define NOMINMAX

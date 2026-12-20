@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_residency_guard_internal.h
  * @brief Round 63 (ARCH C1 / Gap G7): Explicit VRAM Residency Guard using

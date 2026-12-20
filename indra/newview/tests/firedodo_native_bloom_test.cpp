@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Native target/readback boilerplate shared; extraction, sampling, stock
 // kernel, per-pass strength and transfer expectations are independent scalars.
 #define main firedodo_bloom_legacy_harness_main

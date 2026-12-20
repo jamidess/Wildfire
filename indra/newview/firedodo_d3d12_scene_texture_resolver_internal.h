@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_scene_texture_resolver_internal.h
  * @brief World texture SRV slot resolution, upload budgeting, and alpha/mask classification (M4c).

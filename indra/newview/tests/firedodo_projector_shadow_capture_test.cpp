@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #include "../firedodo_gl_projector_shadow_capture.h"
 // Reuse the existing fake GL entrypoints, not its AO assertions or main.
 // No window, GL context, GPU resource or image readback is created here.

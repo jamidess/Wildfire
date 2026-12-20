@@ -55,6 +55,7 @@ AOEngine::AOEngine() :
     mEnabledStands(false),
     mInMouselook(false),
     mUnderWater(false),
+    mAOFolderCreationPending(false),
     mImportSet(nullptr),
     mAOFolder(LLUUID::null),
     mLastMotion(ANIM_AGENT_STAND),
@@ -3404,42 +3405,38 @@ void AOEngine::tick()
     }
     // </FS:ND>
 
-    const LLUUID categoryID = gInventory.findCategoryByName(ROOT_FIRESTORM_FOLDER);
-
-    if (categoryID.isNull())
+    if (!gInventory.isInventoryUsable())
     {
-        LL_WARNS("AOEngine") << "no " << ROOT_FIRESTORM_FOLDER << " folder yet. Creating ..." << LL_ENDL;
-        gInventory.createNewCategory(gInventory.getRootFolderID(), LLFolderType::FT_NONE, ROOT_FIRESTORM_FOLDER);
-        mAOFolder.setNull();
+        return;
     }
-    else
+
+    if (mAOFolderCreationPending)
     {
-        LLInventoryModel::cat_array_t* categories;
-        LLInventoryModel::item_array_t* items;
-        gInventory.getDirectDescendentsOf(categoryID, categories, items);
-        LL_DEBUGS("AOEngine") << "cat " << categories->size() << " items " << items->size() << LL_ENDL;
-
-        for (const auto& cat : *categories)
-        {
-            const std::string& catName = cat->getName();
-            if (catName.compare(ROOT_AO_FOLDER) == 0)
-            {
-                mAOFolder = cat->getUUID();
-                break;
-            }
-        }
-
-        if (mAOFolder.isNull())
-        {
-            LL_WARNS("AOEngine") << "no " << ROOT_AO_FOLDER << " folder yet. Creating ..." << LL_ENDL;
-            gInventory.createNewCategory(categoryID, LLFolderType::FT_NONE, ROOT_AO_FOLDER);
-        }
-        else
-        {
-            LL_INFOS("AOEngine") << "AO basic folder structure intact." << LL_ENDL;
-            update();
-        }
+        LL_DEBUGS("AOEngine") << "Waiting for " << ROOT_FIRESTORM_FOLDER << "/" << ROOT_AO_FOLDER << " folder creation." << LL_ENDL;
+        return;
     }
+
+    mAOFolderCreationPending = true;
+    get_or_create_viewer_subfolder(ROOT_AO_FOLDER, [this](const LLUUID& ao_folder_id)
+    {
+        mAOFolderCreationPending = false;
+
+        if (ao_folder_id.isNull())
+        {
+            LL_WARNS("AOEngine") << "Failed to resolve or create " << ROOT_FIRESTORM_FOLDER << "/" << ROOT_AO_FOLDER << " folder; will retry on next tick." << LL_ENDL;
+            mAOFolder.setNull();
+            return;
+        }
+
+        mAOFolder = ao_folder_id;
+        if (!isAgentAvatarValid())
+        {
+            return;
+        }
+
+        LL_INFOS("AOEngine") << "AO basic folder structure intact." << LL_ENDL;
+        update();
+    });
 }
 
 bool AOEngine::importNotecard(const LLInventoryItem* item)

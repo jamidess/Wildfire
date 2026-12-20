@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Owned immutable vertex bytes and R32 indices. No GL, device or Windows types.
 // Capture borrows readable/stable source ranges only for the duration of the call.
 // This contract validates payload bounds, not vertex attributes or topology.

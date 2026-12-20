@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Headless mechanism control using literal post-VS clip positions from
 // frame30083. Not a replay of its water VS/PS, optics, GL raster or lighting.
 // Stages 5/6/7/8 decompose arithmetic: unsnapped viewport round-trip,

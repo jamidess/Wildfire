@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Standalone CPU producer/owner handoff tests. No viewer, GL, D3D or profile I/O.
 #include "../firedodo_viewer_texture_inbox.h"
 #include <array>

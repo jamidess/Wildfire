@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 param([string]$Path=(Join-Path $PSScriptRoot '../../../doc/firedodo_water_product_first_gpu_20261006.log'),
       [string]$Guards=(Join-Path $PSScriptRoot '../../../doc/firedodo_water_viewport_guards_20261006.log'))
 $ErrorActionPreference='Stop'

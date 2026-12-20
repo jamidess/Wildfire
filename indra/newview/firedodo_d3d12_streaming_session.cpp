@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // <FS:Firedodo>
 // firedodo_d3d12_streaming_session.cpp
 // D3D12 Native Texture/Geometry Streaming, Continuous World Session, and pure D3D12 frame orchestration.

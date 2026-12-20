@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Portable completion evidence. This contract owns no GPU objects and performs
 // no waits. Its owner must supply observations from the exact registered fence.
 #pragma once

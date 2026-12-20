@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Portable output topology for the opt-in linear-float texture producer.
 // This metadata limit does not enlarge the COPY source's existing input limits.
 #pragma once

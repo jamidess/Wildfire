@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual producer integration of the source-only raster orientation path.
 // Saved GL pixels are independent observations; no rendered image is a native input.
 #define FIREDODO_IMPOSTOR_EDGE_RULE_PROBE_NO_MAIN 1

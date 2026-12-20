@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual non-shiny SIMPLE still consumes modern probe irradiance in soften.
 // Compare linear HDR before presentation; preserve the earlier shiny suite.
 #pragma push_macro("main")

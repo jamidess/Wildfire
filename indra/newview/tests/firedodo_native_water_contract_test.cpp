@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /** Standalone default native-water contract. No viewer, D3D11 or OpenGL. */
 #ifndef NOMINMAX
 #define NOMINMAX

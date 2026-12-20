@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Standalone scheduling prototype, not the viewer's lighting/material pipeline.
 class ThreeAcquireImage
 {

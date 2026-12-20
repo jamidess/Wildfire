@@ -820,8 +820,11 @@ void LLSettingsVOSky::applySpecial(void *ptarget, bool force)
     static LLCachedControl<F32> ambient_scale(gSavedSettings, "RenderSkyAmbientScale", 1.5f);
     static LLCachedControl<F32> tonemap_mix_setting(gSavedSettings, "RenderTonemapMix", 1.f);
 
-    // sky is a "classic" sky following pre SL 7.0 shading
-    bool classic_mode = psky->canAutoAdjust() && !should_auto_adjust();
+    // sky is a "classic" sky following pre SL 7.0 shading (also keep DayTransition mid-blends
+    // with probe_ambiance > 0 aligned with the PBR tonemapper so world & post never desync)
+    const bool autoAdjustActive = should_auto_adjust();
+    const F32 effectiveProbeAmbiance = psky->getReflectionProbeAmbiance(autoAdjustActive);
+    bool classic_mode = psky->canAutoAdjust() && !autoAdjustActive && (effectiveProbeAmbiance <= 1e-4f);
 
     if (!classic_mode)
     {

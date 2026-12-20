@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Firedodo Native D3D12 Phase F4b — Full Native World and DLSS Input Path Contract.
 //
 // Connects the complete main-scene world (sky/HDRI, water above and underwater, caustics,

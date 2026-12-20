@@ -1442,45 +1442,57 @@ void LLMeshRepoThread::loadMeshLOD(const LLVolumeParams& mesh_params, S32 lod)
 
 void LLMeshRepoThread::loadMeshLOD(const LLUUID& mesh_id, const LLVolumeParams& mesh_params, S32 lod)
 {
-    if (hasHeader(mesh_id))
-    { //if we have the header, request LOD byte range
-
-        LODRequest req(mesh_params, lod);
-        {
-            LLMutexLock lock(mMutex);
-            mLODReqQ.push(req);
-            LLMeshRepository::sLODProcessing++;
-        }
-    }
-    else
+    bool haveHeader = false;
+    bool pushHeaderReq = false;
     {
-        LLMutexLock lock(mPendingMutex);
-        HeaderRequest req(mesh_params);
-        pending_lod_map::iterator pending = mPendingLOD.find(mesh_id);
-
-        if (pending != mPendingLOD.end())
+        // Acquire mHeaderMutex -> mPendingMutex atomically (matching headerReceived)
+        // so a concurrent header arrival can never strand a LOD request in mPendingLOD.
+        LLMutexLock headerLock(mHeaderMutex);
+        haveHeader = (mMeshHeader.find(mesh_id) != mMeshHeader.end());
+        if (!haveHeader)
         {
-            //append this lod request to existing header request
-            if (lod < LLModel::NUM_LODS && lod >= 0)
+            LLMutexLock pendingLock(mPendingMutex);
+            pending_lod_map::iterator pending = mPendingLOD.find(mesh_id);
+
+            if (pending != mPendingLOD.end())
             {
-                pending->second[lod]++;
+                //append this lod request to existing header request
+                if (lod < LLModel::NUM_LODS && lod >= 0)
+                {
+                    pending->second[lod]++;
+                }
+                else
+                {
+                    LL_WARNS(LOG_MESH) << "Invalid LOD request: " << lod << "for mesh" << mesh_id << LL_ENDL;
+                }
+                llassert_msg(lod < LLModel::NUM_LODS, "Requested lod is out of bounds");
             }
             else
             {
-                LL_WARNS(LOG_MESH) << "Invalid LOD request: " << lod << "for mesh" << mesh_id << LL_ENDL;
+                //if no header request is pending, fetch header
+                auto& array = mPendingLOD[mesh_id];
+                std::fill(array.begin(), array.end(), 0);
+                if (lod < LLModel::NUM_LODS && lod >= 0)
+                {
+                    array[lod]++;
+                }
+                pushHeaderReq = true;
             }
-            llassert_msg(lod < LLModel::NUM_LODS, "Requested lod is out of bounds");
         }
-        else
-        {
-            //if no header request is pending, fetch header
-            auto& array = mPendingLOD[mesh_id];
-            std::fill(array.begin(), array.end(), 0);
-            array[lod]++;
+    }
 
-            LLMutexLock lock(mMutex);
-            mHeaderReqQ.push(req);
-        }
+    if (haveHeader)
+    { //if we have the header, request LOD byte range
+        LODRequest req(mesh_params, lod);
+        LLMutexLock lock(mMutex);
+        mLODReqQ.push(req);
+        LLMeshRepository::sLODProcessing++;
+    }
+    else if (pushHeaderReq)
+    {
+        HeaderRequest req(mesh_params);
+        LLMutexLock lock(mMutex);
+        mHeaderReqQ.push(req);
     }
 }
 
@@ -2472,10 +2484,20 @@ EMeshProcessingResult LLMeshRepoThread::headerReceived(const LLVolumeParams& mes
 
     {
 
+        std::array<S32, LLModel::NUM_LODS> pending_lods{};
+        bool has_pending_lods = false;
         {
             LLMutexLock lock(mHeaderMutex);
             mMeshHeader[mesh_id] = header;
             LLMeshRepository::sCacheBytesHeaders += (U32)header_size;
+            LLMutexLock pendingLock(mPendingMutex); // atomic with mMeshHeader publish (matches loadMeshLOD lock order)
+            pending_lod_map::iterator iter = mPendingLOD.find(mesh_id);
+            if (iter != mPendingLOD.end())
+            {
+                pending_lods = iter->second;
+                mPendingLOD.erase(iter);
+                has_pending_lods = true;
+            }
         }
 
         // immediately request SkinInfo since we'll need it before we can render any LoD if it is present
@@ -2503,19 +2525,6 @@ EMeshProcessingResult LLMeshRepoThread::headerReceived(const LLVolumeParams& mes
             }
         }
 
-        std::array<S32, LLModel::NUM_LODS> pending_lods;
-        bool has_pending_lods = false;
-        {
-            LLMutexLock lock(mPendingMutex); // make sure only one thread access mPendingLOD at the same time.
-            pending_lod_map::iterator iter = mPendingLOD.find(mesh_id);
-            if (iter != mPendingLOD.end())
-            {
-                pending_lods = iter->second;
-                mPendingLOD.erase(iter);
-                has_pending_lods = true;
-            }
-        }
-
         //check for pending requests
         if (has_pending_lods)
         {
@@ -2534,22 +2543,32 @@ EMeshProcessingResult LLMeshRepoThread::headerReceived(const LLVolumeParams& mes
                     LL_INFOS(LOG_MESH) << "Multiple dupplicate requests for mesd ID:  " << mesh_id << " LOD: " << i
                         << LL_ENDL;
                 }
-                if (pending_lods[i] > 0 && lod_size[i] > 0)
+                if (pending_lods[i] > 0)
                 {
-                    // try to load from data we just received
-                    bool request_lod = true;
-                    S32 offset = (S32)header_size + lod_offset[i];
-                    if (offset + lod_size[i] <= data_size)
+                    if (lod_size[i] > 0 && !header.m404)
                     {
-                        // initial request is 4096 bytes, it's big enough to fit this lod
-                        request_lod = lodReceived(mesh_params, i, data + offset, lod_size[i]) != MESH_OK;
+                        // try to load from data we just received
+                        bool request_lod = true;
+                        S32 offset = (S32)header_size + lod_offset[i];
+                        if (offset + lod_size[i] <= data_size)
+                        {
+                            // initial request is 4096 bytes, it's big enough to fit this lod
+                            request_lod = lodReceived(mesh_params, i, data + offset, lod_size[i]) != MESH_OK;
+                        }
+                        if (request_lod)
+                        {
+                            LLMutexLock lock(mMutex);
+                            LODRequest req(mesh_params, i);
+                            mLODReqQ.push(req);
+                            LLMeshRepository::sLODProcessing++;
+                        }
                     }
-                    if (request_lod)
+                    else
                     {
-                        LLMutexLock lock(mMutex);
-                        LODRequest req(mesh_params, i);
-                        mLODReqQ.push(req);
-                        LLMeshRepository::sLODProcessing++;
+                        // Header has no data for this LOD (or asset is 404); notify waiting volumes
+                        // so mLoadingMeshes[i] is cleared and fallback-LOD objects upgrade to best available LOD.
+                        LLMutexLock lock(mLoadedMutex);
+                        mUnavailableQ.push_back(LODRequest(mesh_params, i));
                     }
                 }
             }
@@ -5195,11 +5214,23 @@ void LLMeshRepository::notifyMeshUnavailable(const LLVolumeParams& mesh_params, 
             {
                 LLVolume* obj_volume = vobj->getVolume();
 
-                if (obj_volume &&
-                    obj_volume->getDetail() == detail &&
-                    obj_volume->getParams() == mesh_params)
-                { //should force volume to find most appropriate LOD
-                    vobj->setVolume(obj_volume->getParams(), volume_lod);
+                if (obj_volume && obj_volume->getParams() == mesh_params)
+                {
+                    if (obj_volume->getDetail() == detail)
+                    { //should force volume to find most appropriate LOD
+                        vobj->setVolume(obj_volume->getParams(), volume_lod);
+                    }
+                    else
+                    {
+                        // Volume may be temporarily displaying a lower fallback available_lod while awaiting request_lod;
+                        // if the mesh header now redirects to a different valid best LOD, wake the volume to upgrade.
+                        const S32 cur_actual = LLVolumeLODGroup::getVolumeDetailFromScale(obj_volume->getDetail());
+                        const S32 best_lod = getActualMeshLOD(mesh_params, vobj->getLOD());
+                        if (best_lod >= 0 && best_lod != request_lod && best_lod != cur_actual)
+                        {
+                            vobj->notifyMeshLoaded();
+                        }
+                    }
                 }
             }
         }
@@ -5211,6 +5242,21 @@ void LLMeshRepository::notifyMeshUnavailable(const LLVolumeParams& mesh_params, 
 S32 LLMeshRepository::getActualMeshLOD(const LLVolumeParams& mesh_params, S32 lod)
 {
     return mThread->getActualMeshLOD(mesh_params, lod);
+}
+
+bool LLMeshRepository::isVolumeAwaitingMeshLOD(const LLVOVolume* volume, const LLUUID& mesh_id, S32 lod) const
+{
+    if (!volume || mesh_id.isNull() || lod < 0 || lod >= LLVolumeLODGroup::NUM_LODS)
+    {
+        return false;
+    }
+    LLMutexLock lock(mMeshMutex);
+    const mesh_load_map::const_iterator iter = mLoadingMeshes[lod].find(mesh_id);
+    if (iter == mLoadingMeshes[lod].end())
+    {
+        return false;
+    }
+    return iter->second.mVolumes.find(const_cast<LLVOVolume*>(volume)) != iter->second.mVolumes.end();
 }
 
 const LLMeshSkinInfo* LLMeshRepository::getSkinInfo(const LLUUID& mesh_id, LLVOVolume* requesting_obj)

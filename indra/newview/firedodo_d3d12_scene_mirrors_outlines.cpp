@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_scene_mirrors_outlines.cpp
  * @brief Step 2C water/sky/lights, planar mirror candidate selection, local probes, and editor outlines (M4e).
@@ -9,6 +11,8 @@
 #include "firedodo_d3d12_rigged_async_pack_internal.h"
 #include "firedodo_d3d12_avatar_part_dropout_internal.h"
 #include "hbxxh.h"
+
+extern bool firedodoHasDirectNativeDxrInitFailed() noexcept;
 
 namespace firedodo_d3d12_scene
 {
@@ -42,10 +46,13 @@ namespace firedodo_d3d12_scene
             U64 regionHandle = 0, outfitIdentity = 0;
             U64 rigGeneration = 0, staticGeneration = 0;
             U32 seenFrame = 0;
+            U32 holdStartFrame = 0;
             U32 ownerDraws = 0, expectedDraws = 0, identifiedDraws = 0;
             bool replaying = false;
             bool complete = false;
+            bool hasAvatarPos = false;
             std::array<float, 3> camera{};
+            std::array<float, 3> avatarPos{};
             std::vector<HeldAvatarDraw> draws;
             std::vector<PbrRoleUvPair> uv;
             // Only packet-local geometry is copied. Ordinary rigged and static
@@ -518,6 +525,24 @@ namespace firedodo_d3d12_scene
             });
         }
 
+        bool selfMeshHoldAllowed(const HeldAvatarMesh& mesh, const FrameAvatarDecisionEntry& d, U32 frame) noexcept
+        {
+            if (!mesh.hasAvatarPos) return false;
+            const float dx = d.renderCenterWorld[0] - mesh.avatarPos[0];
+            const float dy = d.renderCenterWorld[1] - mesh.avatarPos[1];
+            const float dz = d.renderCenterWorld[2] - mesh.avatarPos[2];
+            const float moveSq = dx * dx + dy * dy + dz * dz;
+            // Never freeze the local player's entire outfit at an old world position while moving
+            // or for more than a tiny transient gap (post-teleport face-VBO rebuilds can take 2-3s).
+            if (!std::isfinite(moveSq) || moveSq > (0.08f * 0.08f)) return false;
+            if (mesh.replaying && mesh.holdStartFrame != 0u && frame >= mesh.holdStartFrame &&
+                (frame - mesh.holdStartFrame) >= 4u)
+            {
+                return false;
+            }
+            return true;
+        }
+
         void replayHeldAvatar(SceneGBufferRecorder& scene, HeldAvatarMesh& mesh,
                               const FrameAvatarDecisionEntry& decision, bool async, const char* reason = nullptr)
         {
@@ -559,10 +584,14 @@ namespace firedodo_d3d12_scene
                 d.usePreviousSkinnedPosition = false;
                 scene.pushMergedDraw(d, 0u, false, true);
             }
-            if (!mesh.replaying && (decision.isSelf || scene.profileClubScene))
-                LL_INFOS("Firedodo") << "[D3D12AvatarMeshHold] begin frame=" << scene.frameNum << " local=" << decision.avLocalId
-                    << " draws=" << mesh.draws.size() << " async=" << async << " self=" << decision.isSelf
-                    << " reason=" << (reason ? reason : "remote-reload") << LL_ENDL;
+            if (!mesh.replaying)
+            {
+                mesh.holdStartFrame = scene.frameNum;
+                if (decision.isSelf || scene.profileClubScene)
+                    LL_INFOS("Firedodo") << "[D3D12AvatarMeshHold] begin frame=" << scene.frameNum << " local=" << decision.avLocalId
+                        << " draws=" << mesh.draws.size() << " async=" << async << " self=" << decision.isSelf
+                        << " reason=" << (reason ? reason : "remote-reload") << LL_ENDL;
+            }
             mesh.seenFrame = scene.frameNum;
             mesh.replaying = true;
         }
@@ -699,6 +728,7 @@ namespace firedodo_d3d12_scene
                 if (mesh.replaying && (d.isSelf || scene.profileClubScene))
                     LL_INFOS("Firedodo") << "[D3D12AvatarMeshHold] end frame=" << scene.frameNum << " local=" << d.avLocalId
                         << " self=" << d.isSelf << LL_ENDL;
+                mesh.holdStartFrame = 0u;
                 if (!d.avatarp->getRegion()) continue;
                 const U64 region = d.avatarp->getRegion()->getHandle();
                 if (d.isSelf)
@@ -720,6 +750,8 @@ namespace firedodo_d3d12_scene
                 mesh.rigGeneration = scene.sRiggedBindArenaGeneration;
                 mesh.staticGeneration = scene.sStaticArenaGeneration;
                 mesh.camera = scene.camOriginArr;
+                mesh.avatarPos = d.renderCenterWorld;
+                mesh.hasAvatarPos = true;
                 mesh.seenFrame = scene.frameNum;
                 mesh.ownerDraws = mesh.expectedDraws = d.emitted3DDrawCount;
                 mesh.identifiedDraws = 0u;
@@ -982,7 +1014,9 @@ namespace firedodo_d3d12_scene
                     if (!canShowHeldAvatar(d)) continue;
                     if (d.isSelf)
                     {
-                        if (selfHoldView && (d.emitted3DDrawCount < mesh.ownerDraws || mesh.replaying))
+                        if (selfHoldView &&
+                            selfMeshHoldAllowed(mesh, d, frameNum) &&
+                            (d.emitted3DDrawCount < mesh.ownerDraws || mesh.replaying))
                         {
                             for (const auto& priorFace : mesh.selfFaces)
                             {
@@ -1061,7 +1095,8 @@ namespace firedodo_d3d12_scene
                                 << LL_ENDL;
                         }
                     }
-                    if (replayReady)
+                    const bool allowHoldNow = !d.isSelf || selfMeshHoldAllowed(it->second, d, frameNum);
+                    if (replayReady && allowHoldNow)
                     {
                         // Publish first. Current partial draws can now be safely removed
                         // even if other avatars consume the remaining frame capacity.
@@ -1314,13 +1349,22 @@ namespace firedodo_d3d12_scene
             return std::array{planeDist, projHalfExt};
         };
         bool mirrorReceiverFullScan = false;
-        // Wave B (3.6) + Fas 19 (P0.4a): Tag visible Planar Hero Mirror receiver draw(s) via sPlanarMirrorCandidateIndices (0 linear scan of mergedDraws!)
-        if (planarMirrorActive && !mergedDraws.empty())
+        const bool dxrMultiMirrorTagActive =
+            !sMatchedPlanarMirrors.empty() &&
+            !::firedodoIsNativeRtxBudgetSuppressed() &&
+            !::firedodoHasDirectNativeDxrInitFailed() &&
+            gSavedSettings.controlExists("RenderDirectXRaytracing") &&
+            gSavedSettings.getBOOL("RenderDirectXRaytracing") &&
+            FiredodoRenderBridge::getInstance().isDXRSupported();
+        // Wave B (3.6) + Fas 19 (P0.4a) + Paket 5: Tag visible mirror receiver draw(s) across all matched
+        // in-frustum mirror probes when DXR is active (eliminating single-plane angle flicker between mirrors).
+        if ((planarMirrorActive || dxrMultiMirrorTagActive) && !mergedDraws.empty())
         {
             const float mox = planarMirrorOriginWorld[0];
             const float moy = planarMirrorOriginWorld[1];
             const float moz = planarMirrorOriginWorld[2];
             bool anySmoothReceiverTagged = false;
+            bool anyStandaloneAlphaMirrorTagged = false;
 
             auto evaluateMirrorReceiverDraw = [&](std::size_t di) {
                 if (di >= mergedDraws.size()) return;
@@ -1332,13 +1376,20 @@ namespace firedodo_d3d12_scene
                 const float dhz = std::max(0.05f, d.worldHalfExtents[2]);
                 const float maxExt = std::max({dhx, dhy, dhz, 0.25f});
                 bool nearMirrorAnchor = false;
-                if (!sCoplanarMirrorAnchors.empty())
+                bool matchedWinningPlanar = false;
+                float bestPlaneDist = 1e9f;
+                float bestProjHalfExt = 0.0f;
+                const auto& activeAnchors = dxrMultiMirrorTagActive
+                    ? sMatchedPlanarMirrors
+                    : sCoplanarMirrorAnchors;
+                if (!activeAnchors.empty())
                 {
-                    for (const PlanarMirrorCandAnchor& anchor : sCoplanarMirrorAnchors)
+                    for (const PlanarMirrorCandAnchor& anchor : activeAnchors)
                     {
                         const float dxM = wx - anchor.origin[0];
                         const float dyM = wy - anchor.origin[1];
                         const float dzM = wz - anchor.origin[2];
+                        bool insideLat = false;
                         if (anchor.halfLatA > 0.0f && anchor.halfLatB > 0.0f)
                         {
                             const float projA =
@@ -1351,35 +1402,64 @@ namespace firedodo_d3d12_scene
                                 std::fabs(anchor.axisB[2]) * dhz;
                             const float distA = std::fabs(dxM * anchor.axisA[0] + dyM * anchor.axisA[1] + dzM * anchor.axisA[2]);
                             const float distB = std::fabs(dxM * anchor.axisB[0] + dyM * anchor.axisB[1] + dzM * anchor.axisB[2]);
-                            if (distA <= anchor.halfLatA + projA + 0.18f &&
-                                distB <= anchor.halfLatB + projB + 0.18f)
-                            {
-                                nearMirrorAnchor = true;
-                                break;
-                            }
+                            insideLat = (distA <= anchor.halfLatA + projA + 0.18f &&
+                                         distB <= anchor.halfLatB + projB + 0.18f);
                         }
                         else
                         {
                             const float maxOriginSpan = anchor.radius + maxExt + 0.18f;
-                            if ((dxM * dxM + dyM * dyM + dzM * dzM) <= maxOriginSpan * maxOriginSpan)
+                            insideLat = ((dxM * dxM + dyM * dyM + dzM * dzM) <= maxOriginSpan * maxOriginSpan);
+                        }
+                        if (!insideLat) continue;
+                        const float aPlaneDist = std::fabs(anchor.nx * wx + anchor.ny * wy + anchor.nz * wz + anchor.dWorld);
+                        const float aProjHalf = std::fabs(anchor.nx) * d.worldHalfExtents[0] +
+                                                std::fabs(anchor.ny) * d.worldHalfExtents[1] +
+                                                std::fabs(anchor.nz) * d.worldHalfExtents[2];
+                        if (std::max(0.0f, aPlaneDist - aProjHalf) <= 0.24f)
+                        {
+                            nearMirrorAnchor = true;
+                            if (aPlaneDist < bestPlaneDist)
                             {
-                                nearMirrorAnchor = true;
-                                break;
+                                bestPlaneDist = aPlaneDist;
+                                bestProjHalfExt = aProjHalf;
+                            }
+                            if (planarMirrorActive)
+                            {
+                                const float winDot =
+                                    anchor.nx * planarMirrorPlaneWorld[0] +
+                                    anchor.ny * planarMirrorPlaneWorld[1] +
+                                    anchor.nz * planarMirrorPlaneWorld[2];
+                                if (winDot >= 0.96f &&
+                                    std::fabs(anchor.dWorld - planarMirrorPlaneWorld[3]) <= 0.25f)
+                                {
+                                    matchedWinningPlanar = true;
+                                }
                             }
                         }
                     }
                 }
-                else
+                else if (planarMirrorActive)
                 {
                     const float dxM = wx - mox;
                     const float dyM = wy - moy;
                     const float dzM = wz - moz;
                     const float maxOriginSpan = planarMirrorRadius + maxExt + 0.18f;
-                    nearMirrorAnchor = ((dxM * dxM + dyM * dyM + dzM * dzM) <= maxOriginSpan * maxOriginSpan);
+                    if ((dxM * dxM + dyM * dyM + dzM * dzM) <= maxOriginSpan * maxOriginSpan)
+                    {
+                        const auto [pd, phe] = measureMirrorDrawPlane(d, {wx, wy, wz});
+                        if (std::max(0.0f, pd - phe) <= 0.24f)
+                        {
+                            nearMirrorAnchor = true;
+                            matchedWinningPlanar = true;
+                            bestPlaneDist = pd;
+                            bestProjHalfExt = phe;
+                        }
+                    }
                 }
                 if (!nearMirrorAnchor) return;
 
-                const auto [planeDist, projHalfExt] = measureMirrorDrawPlane(d, {wx, wy, wz});
+                const float planeDist = bestPlaneDist;
+                const float projHalfExt = bestProjHalfExt;
                 const float intervalPlaneDist = std::max(0.0f, planeDist - projHalfExt);
                 if (intervalPlaneDist > 0.24f) return;
 
@@ -1390,11 +1470,6 @@ namespace firedodo_d3d12_scene
                     (d.pipelineKind == 2u) && firedodoIsLegacySolidAlphaMirrorDraw(d, d.materialFlags);
                 if (isPbrDraw)
                 {
-                    // Never hijack translucent PBR metallic glass (e.g. picture frame glass Alpha=0.39,
-                    // Metallic=0.80, Roughness=0.00) or patina overlays into solid opaque mirrors!
-                    // Only genuine legacy .dae low-alpha dark-glass ORM mirror sheets qualify for solid
-                    // alpha-mirror treatment; metallic blend surfaces strictly on the mirror plane (<= 12cm)
-                    // may sample planar reflection radiance while keeping Stock SL SRC_ALPHA blending.
                     if (d.pipelineKind == 2u)
                     {
                         const bool isCoplanarMetallicBlendMirror =
@@ -1408,8 +1483,6 @@ namespace firedodo_d3d12_scene
                     }
                     else
                     {
-                        // Reject opaque colored/textured PBR dielectrics (even when they carry an ORM map!)
-                        // so painted walls, wood, ceramics, and furniture near mirrors are never falsely tagged.
                         const bool isMetallicOpaqueMirror = (d.materialParams[1] >= 0.50f && (d.materialParams[0] <= 0.30f || hasOrmMap));
                         const bool isDarkGlassOpaqueMirror = (maxBaseRgb <= 0.16f && (d.materialParams[0] <= 0.20f || hasOrmMap));
                         if (!isMetallicOpaqueMirror && !isDarkGlassOpaqueMirror)
@@ -1432,9 +1505,14 @@ namespace firedodo_d3d12_scene
                 {
                     d.materialFlags |= kMatFlagPlanarMirrorReceiver;
                     anySmoothReceiverTagged = true;
+                    if (isLegacySolidAlphaMirror)
+                    {
+                        anyStandaloneAlphaMirrorTagged = true;
+                    }
                     // Only thin opaque mirror panels or legacy .dae solid-alpha mirror sheets (projHalfExt <= 0.48m)
-                    // hide the whole draw in Pass_PlanarHeroMirror; authored translucent PBR glass stays visible!
-                    if ((d.pipelineKind != 2u || isLegacySolidAlphaMirror) &&
+                    // on the winning planar mirror plane hide in Pass_PlanarHeroMirror; authored translucent PBR glass stays visible!
+                    if (matchedWinningPlanar &&
+                        (d.pipelineKind != 2u || isLegacySolidAlphaMirror) &&
                         projHalfExt <= 0.48f && planeDist <= 0.35f)
                     {
                         d.isPlanarMirrorReceiver = true;
@@ -1454,7 +1532,9 @@ namespace firedodo_d3d12_scene
                     evaluateMirrorReceiverDraw(di);
                 }
             }
-            if (!anySmoothReceiverTagged)
+            // When DXR handles opaque mirrors, skip Pass_PlanarHeroMirror unless a standalone
+            // legacy solid-alpha mirror sheet needs it (eliminates double-exposure ghosting + 4-12 ms GPU cost).
+            if (!anySmoothReceiverTagged || (dxrMultiMirrorTagActive && !anyStandaloneAlphaMirrorTagged))
             {
                 planarMirrorActive = false;
                 firedodoResetFramePlanarMirrorPortal();
@@ -2584,19 +2664,52 @@ namespace firedodo_d3d12_scene
                 std::vector<FiredodoRiggedBindCopySpan>().swap(sRiggedBindCopyIdxSpans);
             }
 
+            // Paket K: Keep delta staging buffers warm (up to 1M verts / 3M indices in RAM)
+            // with 300-frame idle dwell before shrinking so consecutive heavy avatar arrivals
+            // avoid 38-59 ms VirtualAlloc/page-fault storms inside 2bAv.map; still freed
+            // immediately on region unload (sRiggedBindArenaTotalVerts == 0).
+            static thread_local U32 sRigDeltaVertHighIdleFrames = 0u;
+            static thread_local U32 sRigDeltaIdxHighIdleFrames = 0u;
+            constexpr std::size_t kKeepWarmRigDeltaVertCap = 1048576u;
+            constexpr std::size_t kKeepWarmRigDeltaIdxCap = 3145728u;
+            constexpr U32 kRigDeltaShrinkDwellFrames = 300u;
+            const std::size_t usedDeltaVerts = sRiggedBindArenaDeltaVerts.size();
+            const std::size_t usedDeltaIdx = sRiggedBindArenaDeltaIndices.size();
             sRiggedBindArenaDeltaVerts.clear();
             sRiggedBindArenaDeltaIndices.clear();
-            if (sRiggedBindArenaDeltaVerts.capacity() > 524288u)
+            if (sRiggedBindArenaDeltaVerts.capacity() > kKeepWarmRigDeltaVertCap &&
+                usedDeltaVerts <= (kKeepWarmRigDeltaVertCap / 2u))
             {
-                std::vector<GpuRiggedBindVertex64>().swap(sRiggedBindArenaDeltaVerts);
+                if (++sRigDeltaVertHighIdleFrames >= kRigDeltaShrinkDwellFrames)
+                {
+                    std::vector<GpuRiggedBindVertex64>().swap(sRiggedBindArenaDeltaVerts);
+                    sRigDeltaVertHighIdleFrames = 0u;
+                }
             }
-            if (sRiggedBindArenaDeltaIndices.capacity() > 1048576u)
+            else
             {
-                std::vector<U32>().swap(sRiggedBindArenaDeltaIndices);
+                sRigDeltaVertHighIdleFrames = 0u;
+            }
+            if (sRiggedBindArenaDeltaIndices.capacity() > kKeepWarmRigDeltaIdxCap &&
+                usedDeltaIdx <= (kKeepWarmRigDeltaIdxCap / 2u))
+            {
+                if (++sRigDeltaIdxHighIdleFrames >= kRigDeltaShrinkDwellFrames)
+                {
+                    std::vector<U32>().swap(sRiggedBindArenaDeltaIndices);
+                    sRigDeltaIdxHighIdleFrames = 0u;
+                }
+            }
+            else
+            {
+                sRigDeltaIdxHighIdleFrames = 0u;
             }
             if (sRiggedBindArenaTotalVerts == 0u)
             {
                 sRiggedArrivalBurstFrames = 0u;
+                sRigDeltaVertHighIdleFrames = 0u;
+                sRigDeltaIdxHighIdleFrames = 0u;
+                std::vector<GpuRiggedBindVertex64>().swap(sRiggedBindArenaDeltaVerts);
+                std::vector<U32>().swap(sRiggedBindArenaDeltaIndices);
                 std::vector<GpuRiggedBindVertex64>().swap(sBuildSliceBindVertsScratch);
                 std::vector<U32>().swap(sBuildSliceLocalIndicesScratch);
             }
@@ -2875,12 +2988,29 @@ namespace firedodo_d3d12_scene
             const float camJumpSq = dxCam * dxCam + dyCam * dyCam + dzCam * dzCam;
             const bool regionChanged = (probeRegionHandle != 0u && st.lastExposureEpochRegion != probeRegionHandle);
             const bool cameraCut = !st.hasLastExposureEpochCam || !std::isfinite(camJumpSq) || camJumpSq > (32.0f * 32.0f);
-            if (regionChanged || cameraCut)
+            const U64 curSkyEnvRev = LLEnvironment::instanceExists()
+                ? LLEnvironment::instance().getSkyLightingUniformRevision()
+                : 0u;
+            const bool skyEnvChanged =
+                (curSkyEnvRev != 0u && st.lastExposureEpochSkyRev != 0u && curSkyEnvRev != st.lastExposureEpochSkyRev);
+            const bool transferModeChanged =
+                (st.lastExposureEpochTransfer != 0xFFFFFFFFu) &&
+                (st.lastExposureEpochTransfer != displayAndExposurePolicy.transfer ||
+                 st.lastExposureEpochLegacy != displayAndExposurePolicy.legacy ||
+                 st.lastExposureEpochNoPost != displayAndExposurePolicy.noPost);
+            if (regionChanged || cameraCut || skyEnvChanged || transferModeChanged)
             {
                 ++nextEpoch;
                 st.lastExposureEpochRegion = probeRegionHandle;
                 st.hasLastExposureEpochCam = true;
             }
+            if (curSkyEnvRev != 0u)
+            {
+                st.lastExposureEpochSkyRev = curSkyEnvRev;
+            }
+            st.lastExposureEpochTransfer = displayAndExposurePolicy.transfer;
+            st.lastExposureEpochLegacy = displayAndExposurePolicy.legacy;
+            st.lastExposureEpochNoPost = displayAndExposurePolicy.noPost;
             st.lastExposureEpochCamOrigin = camOriginArr;
             displayAndExposurePolicy.epoch = nextEpoch;
             st.displayAndExposurePolicy = displayAndExposurePolicy;

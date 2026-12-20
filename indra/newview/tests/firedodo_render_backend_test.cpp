@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Standalone CPU capability/registration behavior. No device or viewer fixture.
 #include "../firedodo_render_backend.h"
 

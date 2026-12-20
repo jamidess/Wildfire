@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Resolve boundary for one native D3D12 whole-frame recording.
 //
 // The caller presents color, depth and motion in NON_PIXEL_SHADER_RESOURCE and

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Ordinary static cutout attachments: independent stock GLSL source, real
 // indexed CPU meshes, actual native cache/atlas, then planar/depth consumers.
 #define FIREDODO_IMPOSTOR_ORIENTATION_GPU_NO_MAIN 1

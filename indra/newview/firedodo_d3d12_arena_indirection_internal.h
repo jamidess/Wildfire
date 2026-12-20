@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_arena_indirection_internal.h
  * @brief Paket D1 (ARCH C3 + R50 CPU follow-up): static arena compaction in-place draw/cache

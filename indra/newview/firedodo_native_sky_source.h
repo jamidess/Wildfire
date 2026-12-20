@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // CPU mirror at buffer construction, not a certificate of a visible draw.
 #pragma once
 #include "firedodo_native_sky_geometry.h"

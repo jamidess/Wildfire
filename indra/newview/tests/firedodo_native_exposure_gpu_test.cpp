@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Frozen-frame native exposure proof: prior glow is zero, exposure has no
 // history. Stock luminanceF/exposureF are compiled unchanged; no GL framebuffer
 // is used by a production native owner. Test-only GL inputs are known fixtures.

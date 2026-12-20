@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #define main firedodoLegacyAlphaCompanionProofMain
 #include "firedodo_impostor_material_legacy_attachment_proof_test.cpp"
 #undef main

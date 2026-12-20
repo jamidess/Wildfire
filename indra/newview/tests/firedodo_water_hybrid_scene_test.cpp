@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Focused hardware regression for pre-water OpenGL + native water composition.
 #define NOMINMAX
 #include <windows.h>

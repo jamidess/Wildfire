@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Whole world class2 reflection fallback. Only original CPU images, authored
 // geometry and linked GL state enter native producers. GL pixels are witnesses.
 #pragma push_macro("main")

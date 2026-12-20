@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual owned native casters -> four D32 maps -> unchanged stock water PCF/direct optics.
 // Reuse only existing fixture utilities; the water scalar oracle below is independent of production HLSL.
 #define NOMINMAX

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Process-local D3DBlob bytecode cache for deterministic HLSL compilations.
 #pragma once
 #include "firedodo_native_pso_cache.h"

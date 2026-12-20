@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Prepared, single-use descriptor borrows from a finalized texture stream.
 // The stream outlives this packet AND its adopting renderer. The caller owns
 // ONE ordered actual DIRECT fence domain, reserves before create, and signals

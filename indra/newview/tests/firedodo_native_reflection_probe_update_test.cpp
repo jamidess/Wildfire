@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #define FIREDODO_NATIVE_PROBE_UPDATE_TEST
 #include "../firedodo_native_reflection_probe_update.h"
 #include <iostream>

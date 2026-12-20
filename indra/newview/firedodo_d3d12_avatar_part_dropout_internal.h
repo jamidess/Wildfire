@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_avatar_part_dropout_internal.h
  * @brief Round 29: reasons of 3D avatar part dropouts (pure rules).

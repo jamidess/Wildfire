@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #ifndef FIREDODO_NATIVE_LOCAL_BANK_FIXTURE
 #error The script supplies the entrypoint-renamed native bank fixture.
 #endif

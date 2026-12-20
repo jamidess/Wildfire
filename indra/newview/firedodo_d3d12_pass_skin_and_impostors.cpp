@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_pass_skin_and_impostors.cpp
  * @brief DirectNativePresentRecorder GPU skinning batch, bindless packet/tex-matrix staging, and Tier 2 avatar impostors (M3e).
@@ -382,6 +384,7 @@ namespace firedodo_d3d12_cutover
     // R85 (DXR 6.2 + Screen-Space 16-tap PCSS): Prepare unified screen-space sun shadow mask descriptors & CB.
     screenShadowPassReadyThisFrame = false;
     screenShadowPrevDxrTexThisFrame = nullptr;
+    screenShadowCurLinDepthTexThisFrame = nullptr;
     screenShadowPrevLinDepthValidThisFrame = false;
     if (screenShadowTargetsReadyThisFrame &&
         prepassTargetsReadyThisFrame &&
@@ -390,6 +393,8 @@ namespace firedodo_d3d12_cutover
         ng.directPresentThinGBufferD3D12 != nullptr &&
         ng.directPresentVelocityD3D12 != nullptr &&
         ng.screenShadowMaskTex != nullptr &&
+        ng.screenShadowLinDepthTex[0] != nullptr &&
+        ng.screenShadowLinDepthTex[1] != nullptr &&
         ng.screenShadowRootSig != nullptr &&
         ng.screenShadowPso != nullptr &&
         ng.screenShadowCbUpload[slot] != nullptr &&
@@ -432,12 +437,19 @@ namespace firedodo_d3d12_cutover
             std::memcpy(ssData.csmSplits, mappedCb->csmSplits.data(), sizeof(ssData.csmSplits));
             std::memcpy(ssData.shadowParams, mappedCb->shadowParams.data(), sizeof(ssData.shadowParams));
             ssData.rtxShadowParams[0] = std::clamp(pktSettings.renderRtxShadowClarity, 0.5f, 4.0f);
-            ssData.rtxShadowParams[1] = 1.0f;
+            ssData.rtxShadowParams[1] = std::isfinite(pktSettings.renderRtxShadowPenumbra)
+                ? std::clamp(pktSettings.renderRtxShadowPenumbra, 0.0f, 2.5f)
+                : 1.0f;
             // Wildfire R150: Extend DXR shadow fusion reach to 64m (CSDxrBindlessTraceMain already traces
             // full-res shadowVis out to 256m) so mid-distance shadows stay crisp ray-traced instead of falling
-            // back early to coarse CSM cascades.
+            // back early to coarse CSM cascades, and fuse at full 1.0 weight when confident so 1-frame CSM
+            // double-shadow outlines never leak over moving or static DXR shadows.
             ssData.rtxShadowParams[2] = 64.0f;
-            ssData.rtxShadowParams[3] = 0.92f;
+            ssData.rtxShadowParams[3] = 1.0f;
+            ssData.camNearFar[0] = frameCamNearZ;
+            ssData.camNearFar[1] = frameCamFarZ;
+            ssData.camNearFar[2] = 0.0f;
+            ssData.camNearFar[3] = 0.0f;
             std::memcpy(ng.screenShadowCbMapped[slot], &ssData, sizeof(ssData));
 
             extern ID3D12Resource* firedodoGetPrevFrameDxrShadowMaskResource() noexcept;
@@ -459,13 +471,18 @@ namespace firedodo_d3d12_cutover
                 }
             }
             screenShadowPrevDxrTexThisFrame = validPrevDxrShadow;
+            // Dedicated DLSS-RR-independent linear-depth ping-pong so 2x2 depth-validated DXR shadow
+            // reprojection remains active when Pass_ReblurSplitDenoiseDxrSpecAndDiffGi is bypassed.
+            const U32 prevLinIdx = ng.screenShadowLinDepthPingPongIdx & 1u;
+            const U32 curLinIdx = prevLinIdx ^ 1u;
+            ID3D12Resource* const curLinDepthTex = ng.screenShadowLinDepthTex[curLinIdx];
             ID3D12Resource* validPrevLinDepth = nullptr;
             if (validPrevDxrShadow != nullptr &&
-                ng.dxrDenoiseHistoryValid &&
-                ng.dxrDenoiseWidth == renderW &&
-                ng.dxrDenoiseHeight == renderH)
+                ng.screenShadowLinDepthValid &&
+                ng.screenShadowMaskW == renderW &&
+                ng.screenShadowMaskH == renderH)
             {
-                ID3D12Resource* const candPrevDepth = ng.dxrDenoiseLinDepthD3D12[ng.dxrDenoisePingPongIdx & 1u];
+                ID3D12Resource* const candPrevDepth = ng.screenShadowLinDepthTex[prevLinIdx];
                 if (candPrevDepth != nullptr)
                 {
                     const D3D12_RESOURCE_DESC pdDesc = candPrevDepth->GetDesc();
@@ -477,6 +494,7 @@ namespace firedodo_d3d12_cutover
                     }
                 }
             }
+            screenShadowCurLinDepthTexThisFrame = curLinDepthTex;
             screenShadowPrevLinDepthValidThisFrame = (validPrevLinDepth != nullptr);
 
             auto ssCpu = [&](U32 idx) noexcept -> D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -508,7 +526,12 @@ namespace firedodo_d3d12_cutover
             st.directPresentDevice->CreateShaderResourceView(st.directPresentShadowDepthD3D12, &csmSrv, ssCpu(2u));
 
             D3D12_SHADER_RESOURCE_VIEW_DESC dxrSrv = dSrv;
-            dxrSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            const DXGI_FORMAT prevDxrFmt = (validPrevDxrShadow != nullptr)
+                ? validPrevDxrShadow->GetDesc().Format
+                : DXGI_FORMAT_R16G16B16A16_FLOAT;
+            dxrSrv.Format = (prevDxrFmt != DXGI_FORMAT_UNKNOWN && prevDxrFmt != DXGI_FORMAT_R8G8B8A8_TYPELESS)
+                ? prevDxrFmt
+                : DXGI_FORMAT_R16G16B16A16_FLOAT;
             st.directPresentDevice->CreateShaderResourceView(validPrevDxrShadow, &dxrSrv, ssCpu(3u));
 
             D3D12_SHADER_RESOURCE_VIEW_DESC velSrv = dSrv;
@@ -533,8 +556,17 @@ namespace firedodo_d3d12_cutover
             maskUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
             st.directPresentDevice->CreateUnorderedAccessView(ng.screenShadowMaskTex, nullptr, &maskUav, ssCpu(7u));
 
+            D3D12_UNORDERED_ACCESS_VIEW_DESC linDepthUav = {};
+            linDepthUav.Format = DXGI_FORMAT_R32_FLOAT;
+            linDepthUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            st.directPresentDevice->CreateUnorderedAccessView(curLinDepthTex, nullptr, &linDepthUav, ssCpu(8u));
+
             screenShadowPassReadyThisFrame = true;
         }
+    }
+    if (!screenShadowPassReadyThisFrame)
+    {
+        ng.screenShadowLinDepthValid = false;
     }
     if (!screenShadowPassReadyThisFrame && screenShadowTargetsReadyThisFrame && st.directPresentFrameCbvMapped[slot])
     {
@@ -1309,7 +1341,9 @@ namespace firedodo_d3d12_cutover
                                   : 0.01f)
                            : draw.texCoordScaleBias[2]);
                 pkt.texCoordScaleBias[3] = static_cast<float>(effectiveMatFlags);
-                if (usePbrEmissiveRgb)
+                const bool useLegacySpecRgb = !isPbrCore && (effectiveMatFlags & 2048u) == 0u &&
+                    draw.pipelineKind <= 2u && draw.pbrEmissiveRgb[3] < -0.5f;
+                if (usePbrEmissiveRgb || useLegacySpecRgb)
                 {
                     std::memcpy(pkt.pbrEmissiveRgb, draw.pbrEmissiveRgb.data(), 4u * sizeof(float));
                 }
@@ -1607,7 +1641,7 @@ namespace firedodo_d3d12_cutover
                         pkt.worldRow2[3] += pktCamOrigin[2];
                     }
                 }
-                if (hasPrevWorldOverride)
+                if (hasPrevWorldOverride && !isGpuSkinnedItem)
                 {
                     std::memcpy(pkt.prevWorldRow0, &prevWorldMat[0], 4u * sizeof(float));
                     std::memcpy(pkt.prevWorldRow1, &prevWorldMat[4], 4u * sizeof(float));
@@ -1646,7 +1680,9 @@ namespace firedodo_d3d12_cutover
                                   : 0.01f)
                            : draw.texCoordScaleBias[2]);
                 pkt.texCoordScaleBias[3] = static_cast<float>(effectiveMatFlags);
-                if (usePbrEmissiveRgb)
+                const bool useLegacySpecRgb = ((effectiveMatFlags & (32u | 2048u)) == 0u) &&
+                    draw.pipelineKind <= 2u && draw.pbrEmissiveRgb[3] < -0.5f;
+                if (usePbrEmissiveRgb || useLegacySpecRgb)
                 {
                     std::memcpy(pkt.pbrEmissiveRgb, draw.pbrEmissiveRgb.data(), 4u * sizeof(float));
                 }
@@ -2056,18 +2092,26 @@ namespace firedodo_d3d12_cutover
         }
 
         indirectDoubleSidedStaticOis.clear();
+        indirectDoubleSidedStaticMaskOis.clear();
         if (ng.opaqueBackCullActive && indirectWantThisFrame && stagedCullBoundsPtr && sortedOpaquePtr)
         {
             for (std::size_t oi = 0u; oi < totalPrepassDraws; ++oi)
             {
                 const auto& entry = sortedOpaquePtr[oi];
-                if (entry.arenaMode == 1u && entry.pipelineKind == 0u &&
-                    prepassDrawModePtr && prepassDrawModePtr[oi] == 1u &&
+                if (entry.arenaMode == 1u &&
                     entry.di < activeDrawsTotalCount &&
                     drawsDataPtr[entry.di].opaqueDoubleSidedOrMirrored)
                 {
-                    stagedCullBoundsPtr[oi].cullFlags |= firedodo_d3d12_gpu_scene::kCullFlagSkipMainIndirect;
-                    indirectDoubleSidedStaticOis.push_back(static_cast<U32>(oi));
+                    if (entry.pipelineKind == 0u && prepassDrawModePtr && prepassDrawModePtr[oi] == 1u)
+                    {
+                        stagedCullBoundsPtr[oi].cullFlags |= firedodo_d3d12_gpu_scene::kCullFlagSkipMainIndirect;
+                        indirectDoubleSidedStaticOis.push_back(static_cast<U32>(oi));
+                    }
+                    else if (entry.pipelineKind == 1u && prepassDrawModePtr && prepassDrawModePtr[oi] == 2u)
+                    {
+                        stagedCullBoundsPtr[oi].cullFlags |= firedodo_d3d12_gpu_scene::kCullFlagSkipMainIndirect;
+                        indirectDoubleSidedStaticMaskOis.push_back(static_cast<U32>(oi));
+                    }
                 }
             }
         }
@@ -2100,6 +2144,20 @@ namespace firedodo_d3d12_cutover
             static thread_local std::vector<U32> sJobDstSlot;
             sJobDstSlot.assign(totalJobs, 0xFFFFFFFFu);
             sDrawToStagedPacketIdx = sDrawToPacketIdx;
+            // Shadow-only packets (effKind 3=opaque, 4=masked) hardcode albedo=2u or omit PBR/normal/ORM/emissive.
+            // Never let DXR reflections/GI read them via sDrawToStagedPacketIdx.
+            for (std::size_t ji = 0u; ji < totalJobs; ++ji)
+            {
+                const U8 scKind = static_cast<U8>(jobsPtr[ji].kind & 0x7Fu);
+                if (scKind == 3u || scKind == 4u)
+                {
+                    const U32 shDi = jobsPtr[ji].di;
+                    if (shDi < sDrawToStagedPacketIdx.size())
+                    {
+                        sDrawToStagedPacketIdx[shDi] = 0xFFFFFFFFu;
+                    }
+                }
+            }
 
             auto buildSceneRecordFromJob = [&](
                 std::size_t ji,
@@ -2235,6 +2293,22 @@ namespace firedodo_d3d12_cutover
             if (persistentBufsReadyThisFrame)
             {
                 effectiveCullCount32 = totalActiveSlots;
+            }
+        }
+        else if (!directWritePacketsToUpload)
+        {
+            sDrawToStagedPacketIdx = sDrawToPacketIdx;
+            for (std::size_t ji = 0u; ji < totalJobs; ++ji)
+            {
+                const U8 scKind = static_cast<U8>(jobsPtr[ji].kind & 0x7Fu);
+                if (scKind == 3u || scKind == 4u)
+                {
+                    const U32 shDi = jobsPtr[ji].di;
+                    if (shDi < sDrawToStagedPacketIdx.size())
+                    {
+                        sDrawToStagedPacketIdx[shDi] = 0xFFFFFFFFu;
+                    }
+                }
             }
         }
 
@@ -3382,7 +3456,9 @@ namespace firedodo_d3d12_cutover
                     ? 0.0f
                     : (bd.pipelineKind == 2u ? -1.0f : bd.texCoordScaleBias[2]);
                 pkt.texCoordScaleBias[3] = static_cast<float>(effFlags);
-                if ((effFlags & kPbrEmissiveRgb) != 0u)
+                const bool useBakeLegacySpecRgb = ((effFlags & (32u | 2048u)) == 0u) &&
+                    bd.pipelineKind <= 2u && bd.pbrEmissiveRgb[3] < -0.5f;
+                if ((effFlags & kPbrEmissiveRgb) != 0u || useBakeLegacySpecRgb)
                 {
                     std::memcpy(pkt.pbrEmissiveRgb, bd.pbrEmissiveRgb.data(), 4u * sizeof(float));
                 }

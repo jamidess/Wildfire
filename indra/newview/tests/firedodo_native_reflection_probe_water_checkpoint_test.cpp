@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Stock CopyDepth checkpoint oracle and a separate native source-water smoke.
 // Every sampled scene image is independently drawn on its own API's GPU.
 #ifndef NOMINMAX

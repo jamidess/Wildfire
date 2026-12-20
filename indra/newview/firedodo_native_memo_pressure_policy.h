@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Scoped CPU-only process-LOCAL pressure evidence for optional memo retention.
 // This is not a texture allocator budget and grants no GPU completion rights.
 #pragma once

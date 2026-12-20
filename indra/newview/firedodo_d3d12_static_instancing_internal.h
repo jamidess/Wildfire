@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 // Round 55 (Gap G14): Static GPU Instancing for Duplicate Meshes.
 // Coalesces consecutive identical static arena draws (same indexCount, firstIndex, baseVertex,

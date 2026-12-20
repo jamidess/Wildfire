@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_scene_crowd_prepass.cpp
  * @brief Pre-Step-2a crowd impostor evaluation, attachment owner hash table, and parallel pose prep (M4d).
@@ -141,6 +143,8 @@ using namespace firedodo_d3d12_scene;
 #include "firedodo_d3d12_scene_crowd_prepass_internal.h"
 
 extern bool gHeadlessClient;
+extern bool firedodoIsNativeRtxBudgetSuppressed() noexcept;
+extern bool firedodoHasDirectNativeDxrInitFailed() noexcept;
 extern void firedodoQueryVertexBufferSerialAndEpoch(
     const LLVertexBuffer* vb,
     uint64_t& outSerial,
@@ -240,7 +244,7 @@ namespace firedodo_d3d12_scene
     constexpr U32 kMaxNearRepairWakeIntervalFrames = 1800u;
     constexpr U32 kMaxNearRepairBackoffLevel = 6u; // 45 << 6 = 2880, capped at 1800
     constexpr U32 kNearRepairCleanResetFrames = 600u;
-    constexpr U32 kMaxNearRepairTrackedParts = 16u;
+    constexpr U32 kMaxNearRepairTrackedParts = 64u;
 
     enum class NearRepairKind : U32
     {
@@ -328,7 +332,13 @@ namespace firedodo_d3d12_scene
     // framesSinceWake: frames since the owner's last repair wake (0xFFFFFFFF = none).
     bool nearRepairWakeDue(const NearRepairFlags& flags, const NearRepairState& state, U32 framesSinceWake) noexcept
     {
-        if (hasUnwokenNearRepairPart(flags, state)) return framesSinceWake >= kNearRepairWakeIntervalFrames;
+        if (hasUnwokenNearRepairPart(flags, state))
+        {
+            const U32 newPartInterval = (state.backoffLevel == 0u)
+                ? kNearRepairWakeIntervalFrames
+                : nearRepairWakeIntervalFrames(std::min(state.backoffLevel, 2u));
+            return framesSinceWake >= newPartInterval;
+        }
         return flags.missingParts > 0u && framesSinceWake >= nearRepairWakeIntervalFrames(state.backoffLevel);
     }
 
@@ -450,6 +460,7 @@ namespace firedodo_d3d12_scene
         std::uint64_t nearRepairLogKey = 0u;
         U32 lastProtected3DFrame = 0u;
         U32 lastCoarseLodUpgradeFrame = 0u;
+        bool pendingCoarseLodUpgrade = false;
         U32 nearPromotionSince = 0u;
         // Round 24: first frame of the current near 3D demotion hold (0 = none) and its scene time.
         U32 nearDemoteSince = 0u;
@@ -1873,7 +1884,8 @@ namespace firedodo_d3d12_scene
                         bool keepForPlanarMirror = false;
                         if (planarMirrorActive)
                         {
-                            const float avMirMaxDistSq = (sCrowdCamSteadyFrames < 4u) ? 484.0f : 2304.0f;
+                            // Keep steady 32m mirror avatar reach during camera turns without pulling distant off-screen crowds.
+                            const float avMirMaxDistSq = 1024.0f;
                             if (distSq <= avMirMaxDistSq)
                             {
                                 extern bool firedodoGetFramePlanarMirrorPlaneWorld(float outPlane[4]) noexcept;
@@ -1901,7 +1913,16 @@ namespace firedodo_d3d12_scene
                                 }
                             }
                         }
-                        if (!keepForAvSunShadow && !keepForPlanarMirror)
+                        // Keep nearby avatars (<=16m) behind camera in DXR TLAS only when a mirror probe is active.
+                        const bool keepForDxrOmniAvatar =
+                            planarMirrorActive &&
+                            (distSq <= 256.0f) &&
+                            !::firedodoIsNativeRtxBudgetSuppressed() &&
+                            !::firedodoHasDirectNativeDxrInitFailed() &&
+                            gSavedSettings.controlExists("RenderDirectXRaytracing") &&
+                            gSavedSettings.getBOOL("RenderDirectXRaytracing") &&
+                            FiredodoRenderBridge::getInstance().isDXRSupported();
+                        if (!keepForAvSunShadow && !keepForPlanarMirror && !keepForDxrOmniAvatar)
                         {
                             culledOffFrustum = true;
                         }
@@ -1950,6 +1971,21 @@ namespace firedodo_d3d12_scene
                 camToSelfDistSq,
                 gAgentCamera.getFocusOnAvatar(),
                 selfBehindCam);
+            // Protect camera-framed close-up inspection targets (<= 8 m, centered in view)
+            // ahead of peripheral/behind-camera crowd avatars so zooming onto an avatar's
+            // outfit/boots grants a Full-3D seat instead of demoting it to a simplified proxy.
+            if (!isSelf && !culledOffFrustum && distSq <= 64.0f && dec.distMeters > 0.05f)
+            {
+                const float invDist = 1.0f / dec.distMeters;
+                const float avCamDot =
+                    ((renderPos.mV[0] - camOriginArr[0]) * camFwdArr[0] +
+                     (renderPos.mV[1] - camOriginArr[1]) * camFwdArr[1] +
+                     (renderPos.mV[2] - camOriginArr[2]) * camFwdArr[2]) * invDist;
+                if (std::isfinite(avCamDot) && avCamDot >= 0.90f)
+                {
+                    dec.rankDistSq = std::min(dec.rankDistSq, distSq * 0.35f);
+                }
+            }
             dec.throttleFrames = throttleFrames;
             dec.isSelf = isSelf;
             dec.isInvisible = isInvisible;
@@ -3055,6 +3091,8 @@ namespace firedodo_d3d12_scene
                 if (trackPolicySubTimers) policySigDur += ClubClock::now() - tParSig0;
             }
         }
+        U32 frameNearCoarseLodUpgrades = 0u;
+        constexpr U32 kMaxNearCoarseLodUpgradesPerFrame = 2u;
         for (std::size_t di = 1u; di < sRoFrameAvatarDecisions.size(); ++di)
         {
             auto& dec = sRoFrameAvatarDecisions[di];
@@ -4072,23 +4110,66 @@ namespace firedodo_d3d12_scene
                 if (dec.selfProximityFloorExempt) side.lastProtected3DFrame = frameNum;
                 if (avatarProfile) ++avatarProfile->near3DSelections;
                 avatarp->noteD3D12Near3D();
-                if (!wasNearForSourceLod && !avatarp->isSelf())
+                if (!avatarp->isSelf())
                 {
+                    // Paket C: Do not limit Creator LOD 2->3 upgrade to the one-shot !wasNearForSourceLod
+                    // transition. Late-arriving SL attachments (e.g. roots=0 -> 25 while already within
+                    // 12 m) or meshes still downloading on first entry would otherwise stay stuck on
+                    // Creator LOD 1/2 forever because framesSinceD3D12Near3D() stays within 900f dwell.
+                    const bool firstNearTransition = !wasNearForSourceLod;
+                    const bool closePeriodicCheck =
+                        dec.distSq <= (10.0f * 10.0f) &&
+                        (((frameNum + dec.avLocalId) & 7u) == 0u);
+                    const U32 upgradeCooldown = attOrBakedSigChanged ? 30u : (firstNearTransition ? 180u : 120u);
                     const bool upgradeDue =
                         side.lastCoarseLodUpgradeFrame == 0u ||
                         frameNum < side.lastCoarseLodUpgradeFrame ||
-                        (frameNum - side.lastCoarseLodUpgradeFrame) >= 180u;
-                    if (upgradeDue)
+                        (frameNum - side.lastCoarseLodUpgradeFrame) >= upgradeCooldown;
+                    if ((side.pendingCoarseLodUpgrade || firstNearTransition || attOrBakedSigChanged || closePeriodicCheck) &&
+                        upgradeDue)
                     {
-                        side.lastCoarseLodUpgradeFrame = frameNum;
-                        // Upgrade ONLY rigged mesh attachments currently below Creator LOD 3
-                        // (avoids unconditionally rebuilding LOD 3 VBOs and bloating CpuVBOPool).
-                        avatarp->upgradeNearD3D12CoarseRiggedAttachments(dec.distMeters);
+                        if (frameNearCoarseLodUpgrades < kMaxNearCoarseLodUpgradesPerFrame)
+                        {
+                            side.lastCoarseLodUpgradeFrame = frameNum;
+                            side.pendingCoarseLodUpgrade = false;
+                            ++frameNearCoarseLodUpgrades;
+                            // Upgrade ONLY rigged mesh attachments currently below Creator LOD 3
+                            // (avoids unconditionally rebuilding LOD 3 VBOs and bloating CpuVBOPool).
+                            avatarp->upgradeNearD3D12CoarseRiggedAttachments(dec.distMeters);
+                        }
+                        else
+                        {
+                            // Paket D: Spread simultaneous near-avatar LOD 2->3 upgrades across frames
+                            // so walking into a cluster does not spike main-thread geometry rebuilds.
+                            side.pendingCoarseLodUpgrade = true;
+                        }
                     }
                 }
                 if (dec.selfProximityFloorExempt || dec.rankDistSq <= kNearCrowdDistanceSq)
                 {
                     dec.throttleFrames = 1u;
+                }
+            }
+            else if (!wantImpostor && !dec.culledOffFrustum && avatarp->isControlAvatar())
+            {
+                LLControlAvatar* ctrlAv = dynamic_cast<LLControlAvatar*>(avatarp);
+                LLVOAvatar* ctrlOwner = ctrlAv ? ctrlAv->getAttachedAvatar() : nullptr;
+                const bool nearAnimesh =
+                    (ctrlOwner && (ctrlOwner->isSelf() || ctrlOwner->isD3D12Near3D())) ||
+                    dec.distSq <= kSourceLodNearDistSq;
+                if (nearAnimesh && frameNearCoarseLodUpgrades < kMaxNearCoarseLodUpgradesPerFrame)
+                {
+                    const U32 upgradeCooldown = attOrBakedSigChanged ? 30u : 120u;
+                    const bool upgradeDue =
+                        side.lastCoarseLodUpgradeFrame == 0u ||
+                        frameNum < side.lastCoarseLodUpgradeFrame ||
+                        (frameNum - side.lastCoarseLodUpgradeFrame) >= upgradeCooldown;
+                    if (upgradeDue)
+                    {
+                        side.lastCoarseLodUpgradeFrame = frameNum;
+                        ++frameNearCoarseLodUpgrades;
+                        avatarp->upgradeNearD3D12CoarseRiggedAttachments(dec.distMeters);
+                    }
                 }
             }
             if (!rec.hasImpostorModeHistory || rec.wasImpostorMode != wantImpostor)
@@ -5233,6 +5314,7 @@ namespace firedodo_d3d12_scene
             U32 plannedCommitVerts = 0u;
             U32 plannedCommitIndices = 0u;
             U64 plannedCommitBytes = 0u;
+            U32 frameRigDiscoveryStarts = 0u;
             auto evaluatePreStep2aAsyncHold = [&](std::size_t di) {
                 auto& dec = sRoFrameAvatarDecisions[di];
                 if (dec.isSelf || dec.isInvisible || dec.isJellyDoll || dec.isCloudUnready ||
@@ -5511,8 +5593,19 @@ namespace firedodo_d3d12_scene
                             dec.avLocalId, sRiggedBindArenaGeneration, frameNum, true);
                         holdOnImpostorPreStep2a(true, "rig-rebuild", false);
                     }
+                    else if (!gHeadlessClient && frameRigDiscoveryStarts >= 1u)
+                    {
+                        // Paket E: Pace simultaneous Proxy/Impostor -> 3D discovery snapshots to
+                        // 1 avatar/frame in interactive mode so walking into a 67-avatar cluster
+                        // does not copy 50-100 MB of raw VBO slabs on the main thread in one frame
+                        // (holds remaining avatars seamlessly on their live Animated Proxy/Impostor).
+                        asyncPackerPre.beginImpostorTransition(
+                            dec.avLocalId, sRiggedBindArenaGeneration, frameNum, true);
+                        holdOnImpostorPreStep2a(true, "rig-discovery-paced", false);
+                    }
                     else
                     {
+                        ++frameRigDiscoveryStarts;
                         // Suppress Step-2a unrigged draws on discovery frame; Step-2bAv runs rigged
                         // discovery and lockstep compaction keeps ONLY the 2D impostor or live Animated Proxy visible.
                         holdOnImpostorPreStep2a(false, "rig-discovery", true);
@@ -5942,11 +6035,11 @@ namespace firedodo_d3d12_scene
                 {
                     const FrameAvatarDecisionEntry& ownerDec = *ownerDecPtr;
                     const bool ownerSuppressed =
-                        ownerDec.suppress3DInMainView ||
                         ownerDec.isInvisible ||
                         ownerDec.isJellyDoll ||
                         ownerDec.isCloudUnready ||
-                        ownerDec.culledOffFrustum;
+                        ownerDec.culledOffFrustum ||
+                        (ownerDec.suppress3DInMainView && !ownerDec.useAnimatedProxy);
                     if (ownerSuppressed)
                     {
                         dec.suppress3DInMainView = true;

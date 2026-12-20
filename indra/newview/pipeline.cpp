@@ -992,6 +992,7 @@ void LLPipeline::cleanup()
     sDeferredSuppressedBuildQ1.clear();
     sD3D12PriorityRebuildScheduler.reset();
     sUrgentSelfBuildQ.clear();
+    LLVOVolume::clearZeroGlPendingMeshLodGroups();
 
     for(pool_set_t::iterator iter = mPools.begin();
         iter != mPools.end(); )
@@ -2631,6 +2632,88 @@ void LLPipeline::allocDrawable(LLViewerObject *vobj)
 }
 
 
+void LLPipeline::unlinkRegionDrawablesBeforeTeardown(LLViewerRegion* regionp)
+{
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
+    if (!regionp || !mInitialized)
+    {
+        return;
+    }
+
+    // Paket L: Strip all drawables belonging to a dying region in a single linear pass
+    // before killObjects() marks thousands of objects dead, eliminating O(N*M) linear
+    // std::find + vector::erase loops on mMovedList and repeated mLights/mNearbyLights lookups.
+    if (!mMovedList.empty())
+    {
+        std::size_t writeIdx = 0u;
+        for (std::size_t i = 0u; i < mMovedList.size(); ++i)
+        {
+            LLPointer<LLDrawable>& d = mMovedList[i];
+            LLViewerObject* vo = d.notNull() ? d->getVObj().get() : nullptr;
+            if (vo && vo->getRegion() == regionp)
+            {
+                d->clearState(LLDrawable::ON_MOVE_LIST);
+                continue;
+            }
+            if (writeIdx != i)
+            {
+                mMovedList[writeIdx] = std::move(d);
+            }
+            ++writeIdx;
+        }
+        mMovedList.resize(writeIdx);
+    }
+
+    for (auto it = mLights.begin(); it != mLights.end(); )
+    {
+        LLDrawable* d = it->get();
+        LLViewerObject* vo = d ? d->getVObj().get() : nullptr;
+        if (vo && vo->getRegion() == regionp)
+        {
+            d->clearState(LLDrawable::LIGHT);
+            it = mLights.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+
+    for (auto it = mNearbyLights.begin(); it != mNearbyLights.end(); )
+    {
+        LLDrawable* d = it->drawable.get();
+        LLViewerObject* vo = d ? d->getVObj().get() : nullptr;
+        if (vo && vo->getRegion() == regionp)
+        {
+            it = mNearbyLights.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+
+    for (U32 i = 0u; i < 2u; ++i)
+    {
+        if (mShadowSpotLight[i].notNull())
+        {
+            LLViewerObject* vo = mShadowSpotLight[i]->getVObj().get();
+            if (vo && vo->getRegion() == regionp)
+            {
+                mShadowSpotLight[i] = NULL;
+            }
+        }
+        if (mTargetShadowSpotLight[i].notNull())
+        {
+            LLViewerObject* vo = mTargetShadowSpotLight[i]->getVObj().get();
+            if (vo && vo->getRegion() == regionp)
+            {
+                mTargetShadowSpotLight[i] = NULL;
+            }
+        }
+    }
+}
+
 void LLPipeline::unlinkDrawable(LLDrawable *drawable)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
@@ -2645,8 +2728,13 @@ void LLPipeline::unlinkDrawable(LLDrawable *drawable)
         LLDrawable::drawable_vector_t::iterator iter = std::find(mMovedList.begin(), mMovedList.end(), drawablep);
         if (iter != mMovedList.end())
         {
-            mMovedList.erase(iter);
+            if (iter + 1 != mMovedList.end())
+            {
+                *iter = std::move(mMovedList.back());
+            }
+            mMovedList.pop_back();
         }
+        drawablep->clearState(LLDrawable::ON_MOVE_LIST);
     }
 
     if (drawablep->getSpatialGroup())
@@ -2661,7 +2749,11 @@ void LLPipeline::unlinkDrawable(LLDrawable *drawable)
         }
     }
 
-    mLights.erase(drawablep);
+    if (drawablep->isState(LLDrawable::LIGHT))
+    {
+        mLights.erase(drawablep);
+        drawablep->clearState(LLDrawable::LIGHT);
+    }
 
     for (light_set_t::iterator iter = mNearbyLights.begin();
                 iter != mNearbyLights.end(); iter++)
@@ -4197,6 +4289,7 @@ void LLPipeline::clearRebuildGroups()
     }
     sDeferredSuppressedQ1.clear();
     sD3D12PriorityRebuildScheduler.reset();
+    LLVOVolume::clearZeroGlPendingMeshLodGroups();
 
     // Copy the saved HUD groups back in
     mGroupQ1.assign(hudGroups.begin(), hudGroups.end());
@@ -6973,12 +7066,29 @@ void LLPipeline::stateSort(LLSpatialBridge* bridge, LLCamera& camera, bool fov_c
             }
             return;
         }
-        const F32 slopRatio = sg->getSpatialPartition() ? sg->getSpatialPartition()->mSlopRatio : 0.0f;
-        const bool slopMoved = (slopRatio > 0.0f) &&
-            (fabsf((sg->mDistance - sg->mLastUpdateDistance) / llmax(sg->mLastUpdateDistance, sg->mRadius)) >= slopRatio);
-        if (slopMoved || sg->needsUpdate())
+        LLDrawable* bridgeRootD = bridge->mDrawable;
+        LLViewerObject* bridgeRootVObj = bridgeRootD ? bridgeRootD->getVObj() : nullptr;
+        const bool selectedOrLodDebug =
+            (bridgeRootVObj != nullptr && (bridgeRootVObj->isSelected() || bridgeRootVObj->isAnySelected())) ||
+            gPipeline.hasRenderDebugMask(LLPipeline::RENDER_DEBUG_LOD_INFO | LLPipeline::RENDER_DEBUG_TRIANGLE_COUNT);
+        if (selectedOrLodDebug)
         {
-            LLDrawable* bridgeRootD = bridge->mDrawable;
+            bridge->updateDistance(camera, false);
+            return;
+        }
+        const F32 slopRatio = sg->getSpatialPartition() ? sg->getSpatialPartition()->mSlopRatio : 0.0f;
+        const bool uninitializedDist = (sg->mLastUpdateDistance < 0.0f);
+        const bool slopMoved = uninitializedDist ||
+            ((slopRatio > 0.0f) &&
+             (fabsf((sg->mDistance - sg->mLastUpdateDistance) / llmax(sg->mLastUpdateDistance, sg->mRadius)) >= slopRatio ||
+              (sg->mDistance <= sg->mRadius &&
+               fabsf(sg->mDistance - sg->mLastUpdateDistance) >= llmax(0.25f, sg->mDistance * slopRatio))));
+        // Break the LLBridgePartition mLODPeriod=16 thundering herd across 16 frames without
+        // nesting inside sg->needsUpdate() (whose independent mLODHash mod-16 phase otherwise
+        // deadlocked 15/16 stationary bridges from ever updating LOD).
+        const bool periodicBridgeTick = (((curFrame + bridgeHash) & 15u) == 0u);
+        if (slopMoved || periodicBridgeTick)
+        {
             LLVOAvatar* bridgeAv = resolvedBridgeAv;
             const bool suppressedOrImpostorBridge =
                 (bridgeAv != nullptr)
@@ -6996,22 +7106,21 @@ void LLPipeline::stateSort(LLSpatialBridge* bridge, LLCamera& camera, bool fov_c
             if (distantOrSuppressedBridge)
             {
                 // Distant (>24m) or suppressed/impostor bridges stagger over 16 frames to cut stateSort CPU churn.
-                if (((curFrame + bridgeHash) & 15u) == 0u)
+                if (periodicBridgeTick || (!suppressedOrImpostorBridge && uninitializedDist))
                 {
                     bridge->updateDistance(camera, false);
                 }
             }
             else if (slopMoved)
             {
-                // Near bridges update immediately; mid moving bridges stagger over 4 frames to stop walk/camera-move FPS cliffs.
-                if (sg->mDistance <= 12.0f || ((curFrame + bridgeHash) & 3u) == 0u)
+                // Uninitialized or near bridges update immediately; mid moving bridges stagger over 4 frames to stop walk/camera-move FPS cliffs.
+                if (uninitializedDist || sg->mDistance <= 12.0f || ((curFrame + bridgeHash) & 3u) == 0u)
                 {
                     bridge->updateDistance(camera, false);
                 }
             }
-            else if (((curFrame + bridgeHash) & 15u) == 0u)
+            else if (periodicBridgeTick)
             {
-                // Break the LLBridgePartition mLODPeriod=16 thundering herd across 16 frames instead of 1 giant 23ms spike.
                 bridge->updateDistance(camera, false);
             }
         }

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Pure whole-frame admission policy wired into NativeMainWindowPresenter (M7).
 // Coverage is supplied by the frame/epoch-bound PoolInventory and pass certification,
 // never inferred from successful rendering of a partial subset.

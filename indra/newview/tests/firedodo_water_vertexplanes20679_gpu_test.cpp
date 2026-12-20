@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Private same-VS exports. Neither exported one-hot basis nor this ideal model
 // is a certificate of hardware's hidden interpolation weights/instructions.
 #define FIREDODO_WATER_VERTEX_PLANE_EXPORT_TEST

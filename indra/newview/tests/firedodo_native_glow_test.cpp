@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Share only native target, fence and readback boilerplate. Glow expectations
 // independently transcribe unchanged emissiveF/pbrglowV/F stock equations.
 #define main firedodo_glow_legacy_harness_main

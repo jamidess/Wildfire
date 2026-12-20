@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_scene_gbuffer_recorder_internal.h
  * @brief SceneGBufferTlsState, SceneGBufferRecorder, and phase entry points for firedodo_d3d12_cutover_scene (M4e).
@@ -381,6 +383,8 @@ namespace firedodo_d3d12_scene
         const LLSpatialGroup* sg = nullptr;
         U32 drawableState = 0u;
         S32 numFaces = 0;
+        F32 volumeDetail = -1.0f;
+        S32 volumeLod = -1;
         std::uint64_t arenaGeneration = 0u;
         U64 worldTexCommitEpoch = 0u;
         std::uint64_t gltfMatContentStamp = 0u;
@@ -654,6 +658,7 @@ namespace firedodo_d3d12_scene
         bool canPromoteBlinnAlpha = false;
         bool canAutoPromoteMask = false;
         bool canDemoteOpaqueBc1Alpha = false;
+        bool doubleSidedMaterialOrTree = false;
         bool hasUniformVertColor = false;
         std::array<U8, 4> uniformVertColor{255u, 255u, 255u, 255u};
         U32 ownerAvatarLocalId = 0u;
@@ -720,7 +725,11 @@ namespace firedodo_d3d12_scene
         const LLViewerTexture* rawSpecTex = nullptr;
         const LLTextureEntry* rawTePtr = nullptr;
         const LLViewerTexture* rawTeImage = nullptr;
+        U64 rawTex0WorldKey = 0u;
         const LLMaterial* rawLegacyMat = nullptr;
+        U8 legacyDiffAlphaMode = 0u;
+        U8 legacyAlphaMaskCutoff = 0u;
+        bool hasLegacyMat = false;
         const LLGLTFMaterial* rawGltfRenderMat = nullptr;
         const LLGLTFMaterial* rawGltfBaseMat = nullptr;
         LLUUID teTexId;
@@ -806,6 +815,9 @@ namespace firedodo_d3d12_scene
         std::uint64_t verifiedGltfEpoch = 0u;
         std::vector<CachedRiggedLiveFaceStamp> liveFaceStamps;
         std::vector<CachedRiggedObjFaceDesc> faces;
+        U32 verifiedTexSlotsCommitSerial = 0u;
+        U64 verifiedTexSlotsEvictEpoch = 0u;
+        bool verifiedTexSlotsValid = false;
     };
 
     struct RetainedGroupRejectCooldown
@@ -1037,6 +1049,7 @@ namespace firedodo_d3d12_scene
         U32 drawableState = 0u;
         S32 numFaces = 0;
         bool hadTextureAnim = false;
+        F32 volumeDetail = -1.0f;
         std::uint64_t objKey64 = 0u;
         float posAgent[3]{0.0f, 0.0f, 0.0f};
         firedodo_d3d12_cutover::D3D12PickableObjectRecord pickTemplate{};
@@ -1204,6 +1217,9 @@ namespace firedodo_d3d12_scene
             // replay record, attRigReplayHitPrims the ones fully replayed, attRigEmitFaces the faces
             // emitted by phase B.
             double attRigValidateMs = 0.0, attRigEmitMs = 0.0;
+            double attRigTexCheckMs = 0.0, attRigBoundsMs = 0.0;
+            double attRigGenLodMs = 0.0, attRigStampMs = 0.0, attRigPalMs = 0.0;
+            double proxyMs = 0.0, proxyCapMs = 0.0, proxyMatMs = 0.0;
             U32 attRigReplayPrims = 0u, attRigReplayHitPrims = 0u, attRigEmitFaces = 0u;
             // Round 33: parts of bodyTime, measured on the same frames and avatars through
             // SceneGBufferRecorder::bodyStageProfile. bodyTexMs is the part texture check, bodyMorphHashMs
@@ -1295,6 +1311,9 @@ namespace firedodo_d3d12_scene
         std::uint64_t riggedBindArenaGen = 0u;
         U32 lastUsedFrame = 0u;
         U32 lastTexCheckCommitSerial = 0u;
+        U32 verifiedTexSlotsCommitSerial = 0u;
+        U64 verifiedTexSlotsEvictEpoch = 0u;
+        bool verifiedTexSlotsValid = false;
         U32 subCount = 0u;
         // Round 48: cache multi-texture rigged batches (mTextureList.size() <= 8) so SL mesh
         // bodies/clothing batched across multiple textures hit sFastRiggedMapDraws instead of
@@ -1356,8 +1375,8 @@ namespace firedodo_d3d12_scene
         S32 sLastStep2bObjCount = -1;
         U32 sLastStep2bDeadCount = 0u;
         U32 sLastStep2bNewCount = 0u;
-        std::vector<RetiredRiggedArenaSpan> sStaticArenaRetiredVertSpans;
-        std::vector<RetiredRiggedArenaSpan> sStaticArenaRetiredIdxSpans;
+        StaticArenaBucketedFreeSpans sStaticArenaRetiredVertSpans;
+        StaticArenaBucketedFreeSpans sStaticArenaRetiredIdxSpans;
         U32 sStaticArenaDeadVerts = 0u;
         U32 sStaticArenaDeadIndices = 0u;
         std::uint64_t sStaticArenaRetireSerial = 1u;
@@ -1585,8 +1604,8 @@ namespace firedodo_d3d12_scene
         S32& sLastStep2bObjCount = tls.sLastStep2bObjCount;
         U32& sLastStep2bDeadCount = tls.sLastStep2bDeadCount;
         U32& sLastStep2bNewCount = tls.sLastStep2bNewCount;
-        std::vector<RetiredRiggedArenaSpan>& sStaticArenaRetiredVertSpans = tls.sStaticArenaRetiredVertSpans;
-        std::vector<RetiredRiggedArenaSpan>& sStaticArenaRetiredIdxSpans = tls.sStaticArenaRetiredIdxSpans;
+        StaticArenaBucketedFreeSpans& sStaticArenaRetiredVertSpans = tls.sStaticArenaRetiredVertSpans;
+        StaticArenaBucketedFreeSpans& sStaticArenaRetiredIdxSpans = tls.sStaticArenaRetiredIdxSpans;
         U32& sStaticArenaDeadVerts = tls.sStaticArenaDeadVerts;
         U32& sStaticArenaDeadIndices = tls.sStaticArenaDeadIndices;
         std::uint64_t& sStaticArenaRetireSerial = tls.sStaticArenaRetireSerial;

@@ -294,18 +294,37 @@ void LLGLTFMaterialList::applyOverrideMessage(LLMessageSystem* msg, const std::s
             auto count = llmin(tes.size(), MAX_TES);
             for (size_t i = 0; i < count; ++i)
             {
-                LLGLTFMaterial* mat = new LLGLTFMaterial(); // setTEGLTFMaterialOverride and cache will take ownership
+                LLPointer<LLGLTFMaterial> mat = new LLGLTFMaterial(); // setTEGLTFMaterialOverride and cache will take ownership
                 mat->applyOverrideLLSD(od[i]);
 
                 S32 te = tes[i].asInteger();
+                LLGLTFMaterial* eff_mat = mat.get();
+                bool unchanged_override = false;
+                if (obj)
+                {
+                    if (LLTextureEntry* tep = obj->getTE(te))
+                    {
+                        if (LLGLTFMaterial* existing = tep->getGLTFMaterialOverride())
+                        {
+                            const bool same_val =
+                                (*existing == *mat) &&
+                                (existing->mLocalTexDataDigest == mat->mLocalTexDataDigest);
+                            if (same_val)
+                            {
+                                eff_mat = existing;
+                                unchanged_override = true;
+                            }
+                        }
+                    }
+                }
 
                 has_te[te] = true;
                 cache.mSides[te] = od[i];
-                cache.mGLTFMaterial[te] = mat;
+                cache.mGLTFMaterial[te] = eff_mat;
 
-                if (obj)
+                if (obj && !unchanged_override)
                 {
-                    obj->setTEGLTFMaterialOverride(te, mat);
+                    obj->setTEGLTFMaterialOverride(te, eff_mat);
                     if (obj->getTE(te) && obj->getTE(te)->isSelected())
                     {
                         handle_gltf_override_message.doSelectionCallbacks(id, te);
@@ -780,6 +799,20 @@ void LLGLTFMaterialList::removeMaterial(const LLUUID& id)
 {
     clearFailedGltfAssetId(id);
     mList.erase(id);
+}
+
+void LLGLTFMaterialList::cleanup()
+{
+    {
+        std::lock_guard<std::mutex> lock(gFailedGltfRetryMutex);
+        gFailedGltfRetryMap.clear();
+    }
+    mList.clear();
+    mQueuedOverrides.clear();
+    mLastUpdateKey.setNull();
+    sModifyQueue.clear();
+    sApplyQueue.clear();
+    sUpdates.clear();
 }
 
 void LLGLTFMaterialList::flushMaterials()

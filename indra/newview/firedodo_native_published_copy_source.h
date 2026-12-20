@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Exact published COPY source, minted only by its logical cache. A neutral pin
 // protects lifetime; only promote() can grant exclusive GPU read permission.
 // Cache/queue outlive this packet and every adopting finalizer job. Destruction

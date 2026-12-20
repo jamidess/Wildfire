@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // No window/viewer/login. CPU admission negatives plus resource-bearing D3D12
 // renderer integration; live captured scene/color admission remains separate.
 #define NOMINMAX

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Advisory metadata only. This owns no image, texture, queue or other resource.
 #pragma once
 #include "firedodo_texture_prepare_reason.h"

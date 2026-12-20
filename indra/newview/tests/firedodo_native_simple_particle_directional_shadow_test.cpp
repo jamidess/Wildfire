@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Reuse the established forward-material inputs and owned HDR/D32 readback.
 // The shadow oracle below is independently transcribed from stock shadowUtil.
 #define main simpleParticleFixtureMain

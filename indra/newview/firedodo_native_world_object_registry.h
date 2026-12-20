@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Persistent viewer-to-native world object, LOD geometry, slice, pose, skinning,
 // and material identity registry. Separates logical geometry/LOD/content
 // revisions from draw/instance IDs, model matrices, and rigging palettes,

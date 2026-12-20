@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 // Test-only replay of frame 17224's five unclipped and two clipped observed triangles. No viewer
 // source, matrix, texture, lighting, or production shader is changed by this test.

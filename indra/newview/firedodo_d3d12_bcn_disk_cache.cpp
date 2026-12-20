@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_bcn_disk_cache.cpp
  * @brief Native D3D12 Asynchronous BCn Disk Cache Implementation (M2b)
@@ -38,7 +40,7 @@ namespace firedodo_d3d12_cutover
         static constexpr U16 kCacheVersion = 1u;
         static constexpr U16 kEncoderRevision = kFiredodoEffectiveBcnEncoderRevision;
         static constexpr U64 kDefaultMaxCacheBytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
-        static constexpr std::size_t kReaderThreadCount = 6u;
+        static constexpr std::size_t kReaderThreadCount = 8u;
 
         using TelemetrySnapshot = FiredodoD3D12DiskBcnCache::TelemetrySnapshot;
 
@@ -473,6 +475,7 @@ namespace firedodo_d3d12_cutover
                 static_cast<U8>(layout.mipCount),
                 static_cast<U8>(
                     kFiredodoBcnMetaFlagAlphaClassKnown |
+                    kFiredodoBcnMetaFlagZeroAlphaRgbPreserved |
                     (payload.hasAlphaMaskPixels ? kFiredodoBcnMetaFlagHasAlphaMaskPixels : 0u) |
                     (payload.isFullyTransparentTex ? kFiredodoBcnMetaFlagIsFullyTransparentTex : 0u) |
                     (payload.hasSemiTransparentPixels ? kFiredodoBcnMetaFlagHasSemiTransparentPixels : 0u)),
@@ -627,6 +630,7 @@ namespace firedodo_d3d12_cutover
             job.mipCount = static_cast<U8>(layout.mipCount);
             job.metaFlags = static_cast<U8>(
                 kFiredodoBcnMetaFlagAlphaClassKnown |
+                kFiredodoBcnMetaFlagZeroAlphaRgbPreserved |
                 (payload.hasAlphaMaskPixels ? kFiredodoBcnMetaFlagHasAlphaMaskPixels : 0u) |
                 (payload.isFullyTransparentTex ? kFiredodoBcnMetaFlagIsFullyTransparentTex : 0u) |
                 (payload.hasSemiTransparentPixels ? kFiredodoBcnMetaFlagHasSemiTransparentPixels : 0u));
@@ -686,6 +690,11 @@ namespace firedodo_d3d12_cutover
                         if (knownFullW > 0u && knownFullH > 0u)
                         {
                             fullCapDim = worldTextureTargetDimension(std::max<U32>(knownFullW, knownFullH));
+                        }
+                        else if (mirrorInfo.warmFullW > 0u && mirrorInfo.warmFullH > 0u)
+                        {
+                            fullCapDim = worldTextureTargetDimension(
+                                std::max<U32>(mirrorInfo.warmFullW, mirrorInfo.warmFullH));
                         }
                         else
                         {
@@ -1852,6 +1861,17 @@ namespace firedodo_d3d12_cutover
                 kFiredodoBcnMetaFlagHasSemiTransparentPixels |
                 kFiredodoBcnMetaFlagHasAlphaMaskPixels |
                 kFiredodoBcnMetaFlagIsFullyTransparentTex;
+            // Re-encode previously cached alpha textures (e.g. BoM BAKED_UPPER) created before
+            // zero-alpha RGB preservation so BoM body addons using DIFFUSE_ALPHA_MODE_NONE never
+            // read stale pitch-black zero-alpha texels from disk cache; opaque entries stay warm.
+            if ((hdr.metaFlags & kFiredodoBcnMetaAnyAlphaMask) != 0u &&
+                (hdr.metaFlags & kFiredodoBcnMetaFlagZeroAlphaRgbPreserved) == 0u)
+            {
+                ::CloseHandle(hFile);
+                (void)firedodoDeleteFileExtendedW(extPath);
+                removeEntryByUuidAndPath(expectedUuid, extPath);
+                return ReadResult::Missing;
+            }
             const bool keepBc7Material =
                 ((hdr.metaFlags & kFiredodoBcnMetaFlagPreserveBc7Material) != 0u) ||
                 firedodoBcnCacheWantsBc7MaterialQuality(textureKey);
@@ -2004,6 +2024,13 @@ namespace firedodo_d3d12_cutover
                     }
                     if (!mReadQueue.empty())
                     {
+                        if (firedodoIsWorldTexStagingNearCapacity())
+                        {
+                            // Pause disk reads briefly while main-thread drain catches up so reader
+                            // threads never thrash SSD and drop read payloads in a retry storm.
+                            mReadCv.wait_for(lock, std::chrono::milliseconds(8));
+                            continue;
+                        }
                         job = std::move(mReadQueue.front());
                         mReadQueue.pop_front();
                         ++mReadQueueHeadSeq;
@@ -2042,6 +2069,16 @@ namespace firedodo_d3d12_cutover
                     continue;
                 }
 
+                const U32 pressureCap = mPressureMaxDim.load(std::memory_order_relaxed);
+                const U32 goalCap = (job.goalDim > 0u)
+                    ? std::clamp<U32>(job.goalDim, 256u, kDirectNativeWorldTexDim)
+                    : kDirectNativeWorldTexDim;
+                const U32 sliceTarget = std::clamp<U32>(
+                    std::min<U32>(goalCap, pressureCap), 256u, kDirectNativeWorldTexDim);
+                const U32 preReadSkipExtent = (job.goalDim > 0u)
+                    ? std::min<U32>(job.goalDim, sliceTarget)
+                    : sliceTarget;
+
                 U32 currentResidentExtent = 0u;
                 {
                     WorldTexStagedMirrorInfo mirrorInfo{};
@@ -2051,7 +2088,7 @@ namespace firedodo_d3d12_cutover
                         if (curIsBc5 == job.wantBc5 && mirrorInfo.srcExtent > 0u)
                         {
                             currentResidentExtent = std::max(mirrorInfo.maxDim, mirrorInfo.srcExtent);
-                            if (currentResidentExtent >= job.goalDim)
+                            if (currentResidentExtent >= preReadSkipExtent)
                             {
                                 std::lock_guard<std::mutex> lock(mMutex);
                                 mActiveWarmHolds.erase(job.textureKey);
@@ -2136,12 +2173,6 @@ namespace firedodo_d3d12_cutover
                 // by losslessly slicing top mip(s) from oversized cached BCn payloads directly on disk
                 // load (e.g. 1024/2048 -> 512 for impostors or 256/512 for distant objects/avatars)
                 // instead of inflating VRAM first and trimming afterward.
-                const U32 pressureCap = mPressureMaxDim.load(std::memory_order_relaxed);
-                const U32 goalCap = (job.goalDim > 0u)
-                    ? std::clamp<U32>(job.goalDim, 256u, kDirectNativeWorldTexDim)
-                    : kDirectNativeWorldTexDim;
-                const U32 sliceTarget = std::clamp<U32>(
-                    std::min<U32>(goalCap, pressureCap), 256u, kDirectNativeWorldTexDim);
                 if (sliceTarget < kDirectNativeWorldTexDim)
                 {
                     if (currentResidentExtent >= sliceTarget)
@@ -2191,7 +2222,11 @@ namespace firedodo_d3d12_cutover
                         }
                         else
                         {
-                            mActiveWarmHolds.erase(itHold);
+                            // Staging queue transiently rejected the warm payload: hold briefly so
+                            // main-thread frames do not immediately re-enqueue a 60 Hz SSD retry storm.
+                            itHold->second.inFlight = false;
+                            itHold->second.failed = true;
+                            itHold->second.expiresAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
                         }
                     }
                 }

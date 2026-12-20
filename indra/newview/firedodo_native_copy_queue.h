@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Bounded, single-threaded immutable 2D texture upload owner. No viewer/GL/NGX
 // integration, geometry upload, GPU mip generation, rendering or presentation.
 // enqueueTexture copies CPU bytes into owned persistent staging; submitPending

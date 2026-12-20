@@ -796,6 +796,7 @@ extern void firedodoRegisterLluiAfterChildDrawHook(
     void (*afterChildDrawFn)(const LLView* child) noexcept) noexcept;
 extern bool firedodoIsStatusBarDynamicLeaf(const LLView* v) noexcept;
 extern std::uint64_t firedodoQueryLluiTreeMutationEpoch() noexcept;
+extern void firedodoBumpLluiTreeMutationEpoch() noexcept;
 extern bool firedodoCanFastSkipNativeD3D12UiSubpass1(U32 mainWidth, U32 mainHeight) noexcept;
 extern void firedodoMarkNativeD3D12UiSubpass1FastSkipped() noexcept;
 extern std::uint32_t firedodoGetNativeD3D12UiRecordedCommandCount() noexcept;
@@ -842,6 +843,16 @@ namespace
     S32 sLastObservedMouseX = 0;
     S32 sLastObservedMouseY = 0;
     U32 sUiInteractiveSettleFrames = 0u;
+}
+
+void firedodoNotifyUiKeyboardActivity() noexcept
+{
+    firedodoBumpLluiTreeMutationEpoch();
+    sUiInteractiveSettleFrames = std::max<U32>(sUiInteractiveSettleFrames, 4u);
+}
+
+namespace
+{
 
     inline void syncEffectiveDynamicUiSubpass() noexcept
     {

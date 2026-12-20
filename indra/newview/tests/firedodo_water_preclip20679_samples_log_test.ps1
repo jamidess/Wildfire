@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 param([string]$SamplesArchive=(Join-Path $PSScriptRoot '../../../doc/firedodo_water_preclip20679_samples_gpu_20261006.log'))
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'firedodo_water_raster20679_log_test.ps1')

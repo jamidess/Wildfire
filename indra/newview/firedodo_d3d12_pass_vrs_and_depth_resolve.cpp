@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_pass_vrs_and_depth_resolve.cpp
  * @brief Native VRS build, MipFeedback clear, DLSS Reactive Mask, and World-Depth-to-UI DSV resolve passes (M3c).
@@ -267,22 +269,85 @@ namespace firedodo_d3d12_cutover
                 st.directPresentDevice->CreateShaderResourceView(
                     st.directPresentWorldHdrD3D12, &hdrSrv, svCpu(1u));
 
+                D3D12_SHADER_RESOURCE_VIEW_DESC optDepthSrv = {};
+                optDepthSrv.Format = DXGI_FORMAT_R32_UINT;
+                optDepthSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                optDepthSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                optDepthSrv.Texture2D.MostDetailedMip = 0u;
+                optDepthSrv.Texture2D.MipLevels = 1u;
+                ID3D12Resource* const optDepthRes =
+                    (ng.alphaOpticalDepthValidThisFrame && ng.alphaOpticalDepthD3D12 != nullptr)
+                        ? ng.alphaOpticalDepthD3D12
+                        : nullptr;
+                ID3D12Resource* const transHintRes =
+                    (ng.directPresentDlssTransparencyHintD3D12 != nullptr &&
+                     ng.dlssReactiveTargetsWidth == renderW &&
+                     ng.dlssReactiveTargetsHeight == renderH)
+                        ? ng.directPresentDlssTransparencyHintD3D12
+                        : nullptr;
+                const bool useOptDepth = (optDepthRes != nullptr);
+                const bool writeTransHint = (transHintRes != nullptr);
+                st.directPresentDevice->CreateShaderResourceView(
+                    optDepthRes, &optDepthSrv, svCpu(2u));
+
                 D3D12_UNORDERED_ACCESS_VIEW_DESC maskUav = {};
                 maskUav.Format = DXGI_FORMAT_R8_UNORM;
                 maskUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
                 maskUav.Texture2D.MipSlice = 0u;
                 st.directPresentDevice->CreateUnorderedAccessView(
-                    ng.directPresentDlssReactiveMaskD3D12, nullptr, &maskUav, svCpu(2u));
+                    ng.directPresentDlssReactiveMaskD3D12, nullptr, &maskUav, svCpu(3u));
+                st.directPresentDevice->CreateUnorderedAccessView(
+                    transHintRes, nullptr, &maskUav, svCpu(4u));
 
                 struct ReactiveCbConsts
                 {
                     U32 width;
                     U32 height;
                     float scale;
-                    float pad;
+                    U32 flags;
                 };
-                const ReactiveCbConsts reactiveCb = {renderW, renderH, hasAlphaDiffSnapshot ? 1.75f : 0.0f, 0.0f};
+                const U32 reactiveFlags = (useOptDepth ? 1u : 0u) | (writeTransHint ? 2u : 0u);
+                const ReactiveCbConsts reactiveCb = {renderW, renderH, hasAlphaDiffSnapshot ? 1.75f : 0.0f, reactiveFlags};
                 const D3D12_GPU_DESCRIPTOR_HANDLE reactiveGpuBase = svGpuBase();
+                auto transitionTransHintAndOpt = [](
+                    ID3D12GraphicsCommandList* cl,
+                    ID3D12Resource* optTex,
+                    ID3D12Resource* hintTex,
+                    bool toDispatch,
+                    D3D12FramePerfStats* pStats) noexcept
+                {
+                    D3D12_RESOURCE_BARRIER bars[2] = {};
+                    UINT barCount = 0u;
+                    if (optTex)
+                    {
+                        bars[barCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        bars[barCount].Transition = {
+                            optTex,
+                            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            toDispatch ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            toDispatch ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                        ++barCount;
+                    }
+                    if (hintTex)
+                    {
+                        bars[barCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        bars[barCount].Transition = {
+                            hintTex,
+                            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            toDispatch ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            toDispatch ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                        ++barCount;
+                    }
+                    if (barCount > 0u)
+                    {
+                        cl->ResourceBarrier(barCount, bars);
+                        if (pStats)
+                        {
+                            ++pStats->resourceBarrierCalls;
+                            pStats->resourceTransitionsCount += barCount;
+                        }
+                    }
+                };
 
                 if (firedodo_d3d12_dxr_alpha_and_rg::mainRenderGraphPassesEnabled())
                 {
@@ -303,12 +368,15 @@ namespace firedodo_d3d12_cutover
                     {
                         DirectNativeNextGenState* ngPtr = nullptr;
                         D3D12FramePerfStats* perfPtr = nullptr;
+                        ID3D12Resource* optDepthTex = nullptr;
+                        ID3D12Resource* transHintTex = nullptr;
+                        decltype(transitionTransHintAndOpt) transFn;
                         ReactiveCbConsts cb{};
                         D3D12_GPU_DESCRIPTOR_HANDLE gpuBase{};
                         U32 w = 0u;
                         U32 h = 0u;
                         bool ebActive = false;
-                    } payload{&ng, &perf, reactiveCb, reactiveGpuBase, renderW, renderH, ebActiveThisFrame};
+                    } payload{&ng, &perf, optDepthRes, transHintRes, transitionTransHintAndOpt, reactiveCb, reactiveGpuBase, renderW, renderH, ebActiveThisFrame};
 
                     auto execReactive = [](void* raw, ID3D12GraphicsCommandList* cl) {
                         auto& p = *static_cast<ReactivePayload*>(raw);
@@ -320,11 +388,13 @@ namespace firedodo_d3d12_cutover
                             p.ebActive,
                             &p.perfPtr->resourceBarrierCalls,
                             &p.perfPtr->resourceTransitionsCount);
+                        p.transFn(cl, p.optDepthTex, p.transHintTex, true, p.perfPtr);
                         cl->SetComputeRootSignature(p.ngPtr->dlssReactiveCsRootSig);
                         cl->SetPipelineState(p.ngPtr->dlssReactiveCsPso);
                         cl->SetComputeRoot32BitConstants(0u, 4u, &p.cb, 0u);
                         cl->SetComputeRootDescriptorTable(1u, p.gpuBase);
                         cl->Dispatch((p.w + 7u) / 8u, (p.h + 7u) / 8u, 1u);
+                        p.transFn(cl, p.optDepthTex, p.transHintTex, false, p.perfPtr);
                         p.ngPtr->directTransientPool.transitionSlot(
                             cl,
                             RgTransientSlot::DlssReactiveMask,
@@ -375,11 +445,13 @@ namespace firedodo_d3d12_cutover
                         &perf.resourceBarrierCalls,
                         &perf.resourceTransitionsCount);
 
+                    transitionTransHintAndOpt(epilogueCmdList, optDepthRes, transHintRes, true, &perf);
                     epilogueCmdList->SetComputeRootSignature(ng.dlssReactiveCsRootSig);
                     epilogueCmdList->SetPipelineState(ng.dlssReactiveCsPso);
                     epilogueCmdList->SetComputeRoot32BitConstants(0u, 4u, &reactiveCb, 0u);
                     epilogueCmdList->SetComputeRootDescriptorTable(1u, reactiveGpuBase);
                     epilogueCmdList->Dispatch((renderW + 7u) / 8u, (renderH + 7u) / 8u, 1u);
+                    transitionTransHintAndOpt(epilogueCmdList, optDepthRes, transHintRes, false, &perf);
 
                     ng.directTransientPool.transitionSlot(
                         epilogueCmdList,

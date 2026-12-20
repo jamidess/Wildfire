@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Hidden WGL regression test for viewport preservation at a hybrid draw boundary.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX

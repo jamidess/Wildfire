@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Real GL query coverage for the production observer; no scene draw or image.
 #define NOMINMAX
 #include <windows.h>

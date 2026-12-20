@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Bounded, observational edge-rule/FP32 probe. No numerical failure is hidden,
 // accepted, cropped or imported into the native renderer.
 #define FIREDODO_IMPOSTOR_DEPTH_ONLY_GPU_NO_MAIN 1

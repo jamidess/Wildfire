@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Pure effective GL observations for the ordinary fullbright base pass.
 #include "../firedodo_gl_fullbright_capture.h"
 #pragma push_macro("main")

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Real public inbox/COPY-cache -> retained Once -> private mip session -> raster.
 // Public inbox has one COPY-cache consumer. Extra private COPY is intentional.
 #define FIREDODO_GEOMETRY_COPY_TEST_HOOKS

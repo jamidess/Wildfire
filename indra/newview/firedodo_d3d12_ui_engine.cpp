@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_ui_engine.cpp
  * @brief Native D3D12 Retained UI Engine, HUD/RTT Replay, and Resident World Media Paints (M2c)
@@ -651,6 +653,7 @@ namespace
         U32 y = 0u;
         U32 w = 0u;
         U32 h = 0u;
+        U64 serial = 0u;
         std::vector<U8> rgba;
     };
 
@@ -977,6 +980,7 @@ namespace
             D3D12_RESOURCE_STATES prevGpuState = D3D12_RESOURCE_STATE_COMMON;
             bool uploadedFullImage = false;
             std::size_t uploadedSubRectCount = 0u;
+            U64 uploadedMaxSubRectSerial = 0u;
             U64 uploadedRevision = 0u;
         };
         struct PendingReplayRttMutation
@@ -1016,6 +1020,11 @@ namespace
         U64 uiCacheBypassed = 0u;
         bool uiCacheLastFrameHit = false;
         bool frameSubpass1FastSkipped = false;
+        U64 uiSubpass1SealedFullEpoch = 0u;
+        U64 uiSubpass1CommittedFullEpoch = 0u;
+        U64 activeReplaySubpass1FullEpoch = 0u;
+        U64 pendingReplaySubpass1FullEpoch = 0u;
+        U64 nextPendingSubRectSerial = 1u;
         U32 lastCommittedSubpass1Demotions = 0u;
         std::vector<U32> lastCommittedDemotedCmdIndices;
 
@@ -1099,6 +1108,7 @@ namespace
         bool rttGltfActive = false;
         FiredodoNativeRttGltfPreviewMaterialDesc rttGltfDesc{};
         bool frameSubpass1FastSkipped = false;
+        U64 subpass1FullEpoch = 0u;
         bool valid = false;
     };
 
@@ -2029,7 +2039,7 @@ namespace
         entry.stagedFrame = static_cast<U64>(LLFrameTimer::getFrameCount());
         entry.pendingUploadFence = 0u;
         entry.pendingUploadFenceRev = 0u;
-        if ((subW < tw || subH < th) &&
+        if ((hadValidContentBefore || subW < tw || subH < th) &&
             !entry.isRttCopyTarget &&
             entry.worldKey == 0u &&
             !entry.hasNonUiWorldRole &&
@@ -2102,11 +2112,12 @@ namespace
                         formatType,
                         components);
                 }
+                targetRect->serial = eng.nextPendingSubRectSerial++;
                 entry.hasValidContent = true;
                 advanceNativeUiTextureRevision(entry);
                 ++entry.contentOverwriteRevision;
                 ++eng.counters.stagedSubImageUpdates;
-                if (entry.lastUiDrawFrame > 0u && !LLView::sIsDrawing)
+                if (entry.lastUiDrawFrame > 0u)
                 {
                     firedodoBumpLluiTreeMutationEpoch();
                 }
@@ -2212,6 +2223,10 @@ namespace
                     rowByteLen);
             }
         }
+        if (subUploadRect)
+        {
+            subUploadRect->serial = eng.nextPendingSubRectSerial++;
+        }
         entry.hasValidContent = true;
         if (!subUploadRect)
         {
@@ -2226,7 +2241,7 @@ namespace
             ++entry.contentOverwriteRevision;
         }
         ++eng.counters.stagedSubImageUpdates;
-        if (entry.lastUiDrawFrame > 0u && !LLView::sIsDrawing)
+        if (entry.lastUiDrawFrame > 0u)
         {
             firedodoBumpLluiTreeMutationEpoch();
         }
@@ -4174,6 +4189,10 @@ namespace
             eng.uiCachedLayerState = D3D12_RESOURCE_STATE_COMMON;
             eng.uiCachedLayerValid = false;
             eng.cachedSubpass1Digest = 0u;
+            eng.uiSubpass1SealedFullEpoch = 0u;
+            eng.uiSubpass1CommittedFullEpoch = 0u;
+            eng.activeReplaySubpass1FullEpoch = 0u;
+            eng.pendingReplaySubpass1FullEpoch = 0u;
             eng.lastCommittedSubpass1Demotions = 0u;
             eng.lastCommittedDemotedCmdIndices.clear();
             eng.boundDevice = device;
@@ -5971,6 +5990,7 @@ float4 ps_3d_main(Ps3DIn pin, bool isFrontFace : SV_IsFrontFace) : SV_TARGET
                         gcCands.push_back({key, &entry});
                     }
                     else if (hasReloadBacking &&
+                             !(eng.uiCachedLayerValid && eng.uiCacheLastFrameHit) &&
                              gcViewerFrame > entry.lastUiDrawFrame + 900u &&
                              gcViewerFrame > entry.stagedFrame + 900u)
                     {
@@ -6160,6 +6180,15 @@ float4 ps_3d_main(Ps3DIn pin, bool isFrontFace : SV_IsFrontFace) : SV_TARGET
         uiSlot.rttGltfActive = eng.rttGltfActive;
         uiSlot.rttGltfDesc = eng.rttGltfDesc;
         uiSlot.frameSubpass1FastSkipped = eng.frameSubpass1FastSkipped;
+        if (!eng.frameSubpass1FastSkipped && !uiSlot.frameCommands.empty())
+        {
+            ++eng.uiSubpass1SealedFullEpoch;
+            uiSlot.subpass1FullEpoch = eng.uiSubpass1SealedFullEpoch;
+        }
+        else
+        {
+            uiSlot.subpass1FullEpoch = 0u;
+        }
         uiSlot.valid = true;
 
         eng.frameSubpass1FastSkipped = false;
@@ -6257,6 +6286,7 @@ namespace
         {
             eng.uiCachedLayerValid = false;
             eng.cachedSubpass1Digest = 0u;
+            eng.pendingReplaySubpass1FullEpoch = 0u;
             eng.lastCommittedSubpass1Demotions = 0u;
             eng.lastCommittedDemotedCmdIndices.clear();
             updateUiUploadBufferIdleShrinkLocked(
@@ -6288,16 +6318,18 @@ namespace
         eng.pendingReplayTouchedUiCache = false;
         eng.pendingReplayUiCacheValidAfter = false;
         eng.pendingReplayUiCacheDigestAfter = 0u;
+        eng.pendingReplaySubpass1FullEpoch = 0u;
         eng.hasUnsubmittedReplay = false;
         eng.pendingReplayCanDropCpuBytes = canDrainCpuBytes;
 
-        auto snapshotTexBeforeTransition = [&](NativeUiTextureEntry& e, bool fullUploaded, std::size_t subRectsUploaded) noexcept {
+        auto snapshotTexBeforeTransition = [&](NativeUiTextureEntry& e, bool fullUploaded, std::size_t subRectsUploaded, U64 maxSubRectSerial = 0u) noexcept {
             for (auto& m : eng.pendingReplayTexMutations)
             {
                 if (m.texName == e.texName)
                 {
                     if (fullUploaded) m.uploadedFullImage = true;
                     if (subRectsUploaded > m.uploadedSubRectCount) m.uploadedSubRectCount = subRectsUploaded;
+                    if (maxSubRectSerial > m.uploadedMaxSubRectSerial) m.uploadedMaxSubRectSerial = maxSubRectSerial;
                     m.uploadedRevision = e.revision;
                     return;
                 }
@@ -6310,6 +6342,7 @@ namespace
                 m.prevGpuState = e.gpuState;
                 m.uploadedFullImage = fullUploaded;
                 m.uploadedSubRectCount = subRectsUploaded;
+                m.uploadedMaxSubRectSerial = maxSubRectSerial;
                 m.uploadedRevision = e.revision;
                 eng.pendingReplayTexMutations.push_back(m);
             }
@@ -6342,6 +6375,7 @@ namespace
         struct PlannedSubRectUpload
         {
             std::size_t subIdx = 0u;
+            U64 serial = 0u;
             U32 dstX = 0u;
             U32 dstY = 0u;
             U32 w = 0u;
@@ -6433,6 +6467,7 @@ namespace
                         subDesc.SampleDesc.Count = 1u;
                         PlannedSubRectUpload sp{};
                         sp.subIdx = si;
+                        sp.serial = sub.serial;
                         sp.dstX = sub.x;
                         sp.dstY = sub.y;
                         sp.w = sub.w;
@@ -7574,6 +7609,7 @@ namespace
         }
 
         eng.hasUnsubmittedReplay = true;
+        eng.pendingReplaySubpass1FullEpoch = eng.activeReplaySubpass1FullEpoch;
 
         // 3. Execute batched CPU -> UPLOAD -> DEFAULT texture copies (full images + dirty sub-rects).
         if (!uploadPlans.empty())
@@ -7635,7 +7671,25 @@ namespace
                     for (const auto& plan : uploadPlans)
                     {
                         auto& entry = *plan.entry;
-                        snapshotTexBeforeTransition(entry, plan.uploadFullImage, entry.pendingSubRects.size());
+                        U64 maxSubRectSerial = 0u;
+                        for (const auto& sp : plan.subRects)
+                        {
+                            if (sp.serial > maxSubRectSerial)
+                            {
+                                maxSubRectSerial = sp.serial;
+                            }
+                        }
+                        if (plan.uploadFullImage)
+                        {
+                            for (const auto& sub : entry.pendingSubRects)
+                            {
+                                if (sub.serial > maxSubRectSerial)
+                                {
+                                    maxSubRectSerial = sub.serial;
+                                }
+                            }
+                        }
+                        snapshotTexBeforeTransition(entry, plan.uploadFullImage, plan.subRects.size(), maxSubRectSerial);
                         transitionResourceIfNeeded(cmdList, entry.gpuTex, entry.gpuState, D3D12_RESOURCE_STATE_COPY_DEST);
                         D3D12_TEXTURE_COPY_LOCATION dstLoc{};
                         dstLoc.pResource = entry.gpuTex;
@@ -8011,6 +8065,7 @@ namespace
             eng.pendingReplayUiCacheValidAfter = false;
             eng.pendingReplayUiCacheDigestAfter = 0u;
             eng.hasUnsubmittedReplay = true;
+        eng.pendingReplaySubpass1FullEpoch = eng.activeReplaySubpass1FullEpoch;
         }
 
         bool fastSkippedCompositeEmitted = false;
@@ -9268,6 +9323,10 @@ namespace
             eng.uiCachedLayerState = D3D12_RESOURCE_STATE_COMMON;
             eng.uiCachedLayerValid = false;
             eng.cachedSubpass1Digest = 0u;
+            eng.uiSubpass1SealedFullEpoch = 0u;
+            eng.uiSubpass1CommittedFullEpoch = 0u;
+            eng.activeReplaySubpass1FullEpoch = 0u;
+            eng.pendingReplaySubpass1FullEpoch = 0u;
             eng.lastCommittedSubpass1Demotions = 0u;
             eng.lastCommittedDemotedCmdIndices.clear();
             eng.pendingReplayTouchedUiCache = false;
@@ -9376,6 +9435,7 @@ namespace
         eng.currentBoundRtt = nullptr;
         eng.pendingReplayTexMutations.clear();
         eng.pendingReplayRttMutations.clear();
+        eng.pendingReplaySubpass1FullEpoch = 0u;
         eng.hasUnsubmittedReplay = false;
         eng.pendingReplayCanDropCpuBytes = false;
         eng.hasPendingCpuDrops = false;
@@ -9507,6 +9567,7 @@ namespace
         }
         eng.pendingReplayTexMutations.clear();
         eng.pendingReplayRttMutations.clear();
+        eng.pendingReplaySubpass1FullEpoch = 0u;
         eng.hasUnsubmittedReplay = false;
         eng.pendingReplayCanDropCpuBytes = false;
     }
@@ -9547,6 +9608,7 @@ namespace
             bool savedGltfActive = false;
             FiredodoNativeRttGltfPreviewMaterialDesc savedGltfDesc{};
             bool savedSubpass1FastSkipped = false;
+            U64 savedSubpass1FullEpoch = 0u;
 
             explicit ScopedUiSlotSwap(NativeD3D12UiEngine& engine) noexcept
                 : e(engine)
@@ -9575,6 +9637,7 @@ namespace
                         savedGltfActive = e.rttGltfActive;
                         savedGltfDesc = e.rttGltfDesc;
                         savedSubpass1FastSkipped = e.frameSubpass1FastSkipped;
+                        savedSubpass1FullEpoch = e.activeReplaySubpass1FullEpoch;
 
                         e.frameVertices.swap(uiSlot->frameVertices);
                         e.frameCommands.swap(uiSlot->frameCommands);
@@ -9593,6 +9656,7 @@ namespace
                         e.rttGltfActive = uiSlot->rttGltfActive;
                         e.rttGltfDesc = uiSlot->rttGltfDesc;
                         e.frameSubpass1FastSkipped = uiSlot->frameSubpass1FastSkipped;
+                        e.activeReplaySubpass1FullEpoch = uiSlot->subpass1FullEpoch;
                     }
                 }
             }
@@ -9629,6 +9693,7 @@ namespace
                     e.rttGltfActive = savedGltfActive;
                     e.rttGltfDesc = savedGltfDesc;
                     e.frameSubpass1FastSkipped = savedSubpass1FastSkipped;
+                    e.activeReplaySubpass1FullEpoch = savedSubpass1FullEpoch;
                 }
             }
         } const uiSlotGuard{eng};
@@ -9661,17 +9726,26 @@ namespace
                 eng.cachedSubpass1Digest = eng.pendingReplayUiCacheDigestAfter;
                 eng.pendingReplayTouchedUiCache = false;
             }
+            if (eng.pendingReplaySubpass1FullEpoch > eng.uiSubpass1CommittedFullEpoch)
+            {
+                eng.uiSubpass1CommittedFullEpoch = eng.pendingReplaySubpass1FullEpoch;
+            }
+            eng.pendingReplaySubpass1FullEpoch = 0u;
             for (const auto& mut : eng.pendingReplayTexMutations)
             {
                 const auto it = eng.texMap.find(mut.texName);
                 if (it == eng.texMap.end() || it->second.gpuTex != mut.gpuTex) continue;
                 auto& entry = it->second;
-                if (mut.uploadedSubRectCount > 0u && !entry.pendingSubRects.empty())
+                if (mut.uploadedMaxSubRectSerial > 0u && !entry.pendingSubRects.empty())
                 {
-                    const std::size_t eraseCount = std::min<std::size_t>(mut.uploadedSubRectCount, entry.pendingSubRects.size());
                     entry.pendingSubRects.erase(
-                        entry.pendingSubRects.begin(),
-                        entry.pendingSubRects.begin() + static_cast<std::ptrdiff_t>(eraseCount));
+                        std::remove_if(
+                            entry.pendingSubRects.begin(),
+                            entry.pendingSubRects.end(),
+                            [&](const PendingUiSubRect& r) noexcept {
+                                return r.serial <= mut.uploadedMaxSubRectSerial;
+                            }),
+                        entry.pendingSubRects.end());
                     if (entry.pendingSubRects.empty())
                     {
                         std::vector<PendingUiSubRect>().swap(entry.pendingSubRects);
@@ -9825,7 +9899,8 @@ bool firedodoCanFastSkipNativeD3D12UiSubpass1(U32 mainWidth, U32 mainHeight) noe
            eng.uiCachedLayerValid &&
            eng.uiCachedLayerTex != nullptr &&
            eng.uiCachedLayerWidth == mainWidth &&
-           eng.uiCachedLayerHeight == mainHeight;
+           eng.uiCachedLayerHeight == mainHeight &&
+           eng.uiSubpass1CommittedFullEpoch == eng.uiSubpass1SealedFullEpoch;
 }
 
 std::uint32_t firedodoGetNativeD3D12UiRecordedCommandCount() noexcept

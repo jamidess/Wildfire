@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 // Executes the production velocity fragment shader; encode signed output only
 // for readback from the hidden window's UNORM backbuffer.

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 param([string]$Archive = (Join-Path $PSScriptRoot '../../../doc/firedodo_water_gl_ownership_frame34667.log'))
 # Retired observations only. Private clones are not original shader execution.
 $ErrorActionPreference = 'Stop'

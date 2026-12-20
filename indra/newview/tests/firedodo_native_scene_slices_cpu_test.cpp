@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Driver stages the exact production M4 binder as the generated .inc below.
 // Only CPU metadata/fakes are compiled; no device or native lease is fabricated.
 #include "../firedodo_native_index_range.h"

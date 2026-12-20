@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_scene_avatar_census.cpp
  * @brief Round 27: avatar mesh LOD census (telemetry only, changes no rendering).

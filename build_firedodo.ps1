@@ -5,6 +5,8 @@
     Sets up the build environment for Wildfire (native Direct3D 12 viewer forked from Firestorm)
     and allows building or opening the Visual Studio 2022 solution.
 #>
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 param (
     [Parameter(Position=0)]
     [ValidateSet('build', 'fastbuild', 'rebuild', 'sync', 'run', 'configure', 'open', 'clean', 'test')]

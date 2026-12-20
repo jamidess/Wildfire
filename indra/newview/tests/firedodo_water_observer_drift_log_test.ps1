@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 param([string]$LogPath,[long]$Frame=-1,[switch]$Gpu,[switch]$SelfTest,[switch]$Detached,[switch]$Buffered)
 $ErrorActionPreference='Stop'
 if($Detached -and $Buffered){throw 'Choose exactly one observer model.'}

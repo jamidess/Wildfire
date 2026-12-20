@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Native static/rigged simple/fullbright forward alpha. The shader expressions below
 // are derived from Linden Research's viewer LGPL 2.1 alphaV/alphaF/fullbrightF,
 // atmosphericsFuncs/atmosphericsF and waterFogF GLSL sources (2007-2022).

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual implicit lower-mip raster sampling through the retained Once path.
 // Captured Linear source/cache identity stays immutable; draw policy is local.
 // Public COPY remains sole inbox consumer; the private extra COPY is intentional.

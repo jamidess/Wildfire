@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual main opaque SSCS: independent stock GL geometry/sunLight/shadowUtil
 // versus native separate opaque producers -> nearest-depth merge -> visibility.
 // No observed GL depth/normal/shadow/color pixel is a native production input.

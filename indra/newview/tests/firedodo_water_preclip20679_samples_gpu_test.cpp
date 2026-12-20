@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Original texture only, all preclip roots retained. Unit-W UV is deliberately
 // ineligible because that geometry intervention changes perspective UV meaning.
 #define FIREDODO_NORMAL_REPLAY_HELPERS_ONLY

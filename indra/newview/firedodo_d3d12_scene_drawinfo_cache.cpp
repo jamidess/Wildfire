@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_scene_drawinfo_cache.cpp
  * @brief Sharded DrawInfo extents & FastDrawInfoSliceDesc cache and public registration entrypoints (M4a).
@@ -383,7 +385,6 @@ void firedodoUnregisterDrawInfoExtents(const LLDrawInfo* info) noexcept
     const std::size_t shardIdx = static_cast<std::size_t>(h & (kDrawInfoCacheShardCount - 1u));
     const std::size_t setIdx = static_cast<std::size_t>((h >> 6u) & (kDrawInfoBoundsSetsPerShard - 1u));
     const std::size_t fastSetIdx = static_cast<std::size_t>((h >> 6u) & (kDrawInfoFastDescSetsPerShard - 1u));
-    std::uint64_t retiredSliceKey = 0u;
     {
         auto& shard = drawInfoCacheShards()[shardIdx];
         std::lock_guard<std::mutex> lock(shard.mutex);
@@ -401,15 +402,15 @@ void firedodoUnregisterDrawInfoExtents(const LLDrawInfo* info) noexcept
         {
             if (way.info == info)
             {
-                if (way.sliceCacheKey != 0u)
-                {
-                    retiredSliceKey = way.sliceCacheKey;
-                }
+                // Do not retire way.sliceCacheKey here: staticVboSliceCache is keyed by VBO
+                // identity/epoch, not LLDrawInfo*. llvovolume.cpp:6769/7471 and ~LLDrawInfo()
+                // unregister still-live draw infos, which caused massive StaticArena churn,
+                // periodic GPU compactions, and DXR BLAS wipes. Mutated/destroyed VBOs are
+                // retired by onVboSerialInvalidatedHook; idle slices by pruneStaticAndRiggedSliceCaches().
                 way.info = nullptr;
             }
         }
     }
-    firedodoSceneQueueRetiredStaticSliceKey(retiredSliceKey);
 }
 
 extern uint64_t firedodoGetDrawInfoBoundsVboShardEpoch(const LLVertexBuffer* vb) noexcept;

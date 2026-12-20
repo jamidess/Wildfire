@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_pass_vrs_and_depth_resolve_internal.h
  * @brief Native VRS build, MipFeedback clear, DLSS Reactive Mask, and World-Depth-to-UI DSV resolve passes (M3c).

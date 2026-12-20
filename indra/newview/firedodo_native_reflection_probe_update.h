@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Native probe lifecycle with explicit source domains. This portable policy owns immutable native
 // leases; it never reads GL pixels, creates devices, submits work or waits.
 #pragma once

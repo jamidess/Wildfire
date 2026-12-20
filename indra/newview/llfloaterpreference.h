@@ -148,11 +148,13 @@ protected:
     void setHardwareDefaults();
     void setRecommended();
     // callback for when client modifies a render option
-    void onRenderOptionEnable();
+    void onRenderOptionEnable(const LLSD& userdata = LLSD());
     void onFiredodoRtxPresetApply();
     void onOpenDlssPluginFolder();
+    void onOpenPersonalWeather();
     void updateFiredodoRtxLiveStatus();
     void onEnhancedAAModeChange();
+    void onEnhancedSharpnessChange();
     void onEnhancedHdrModeChange();
     void onToggleEnhancedAdvanced();
     void setEnhancedAdvancedExpanded(bool expanded, bool scrollIntoView = false);
@@ -579,6 +581,7 @@ protected:
     void onClickDeselectAll();
     void onClickBackupSettings();
     void onClickRestoreSettings();
+    void onClickImportFromFirestorm();
 
     void doSelect(bool all);                                                // calls applySelection for each list
     void applySelection(LLScrollListCtrl* control, bool all);               // selects or deselects all items in a scroll list

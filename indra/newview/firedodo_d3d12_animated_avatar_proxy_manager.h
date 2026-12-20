@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 /**
  * @file firedodo_d3d12_animated_avatar_proxy_manager.h
@@ -34,6 +36,7 @@ namespace firedodo_d3d12_avatar_proxy
         std::uint32_t persistentSkinnedBaseVert = 0xFFFFFFFFu;
         std::uint32_t persistentSkinnedVertCap = 0u;
         std::uint32_t lastGpuSkinnedFrame = 0u;
+        std::uint32_t lastDrawnFrame = 0u;
         std::uint64_t lastPoseHash = 0u;
         bool          uploaded = false;
         std::vector<std::vector<float>> prevChunkPalettes;
@@ -101,10 +104,15 @@ namespace firedodo_d3d12_avatar_proxy
         bool          hasUnreadyOrStaleTex = false;
         bool          cachedAnyMissingPrimaryTex = false;
         bool          builtWithIncompleteVbos = false;
+        bool          builtWithCoarseSourceLod = false;
         std::uint8_t  incompleteVboCaptureAttempts = 0u;
         std::uint8_t  incompleteRebuildRetries = 0u;
+        std::uint8_t  coarseLodUpgradeRetries = 0u;
         std::uint8_t  consecutiveUnreadyMatRefreshes = 0u;
         std::uint32_t lastCapturedAttachmentFaceCount = 0u;
+        std::uint32_t lastCapturedRootCount = 0u;
+        std::uint32_t lastCapturedLod3ObjCount = 0u;
+        std::uint32_t lastCoarseSourceUpgradeWakeFrame = 0u;
         std::uint32_t lastWakeAttemptFrame = 0u;
         std::unordered_map<std::uint64_t, ProxyCachedMatSlot> liveMatByFaceId;
         std::vector<ProxyCachedMatSlot> cachedMatDraws;
@@ -138,7 +146,8 @@ namespace firedodo_d3d12_avatar_proxy
             std::uint32_t avatarLocalId,
             std::uint64_t geomHash,
             std::vector<ProxySourceFace>&& faces,
-            std::uint32_t frameNum);
+            std::uint32_t frameNum,
+            std::vector<Mat3x4> canonicalJointWorlds = {});
 
         // Evicts entries not touched within maxIdleFrames and updates telemetry counts.
         void pruneStaleEntriesMainThread(
@@ -194,6 +203,7 @@ namespace firedodo_d3d12_avatar_proxy
             std::uint32_t avatarLocalId = 0u;
             std::uint64_t geomHash = 0u;
             std::vector<ProxySourceFace> faces;
+            std::vector<Mat3x4> canonicalJointWorlds;
         };
 
         struct CompletedBuild

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // ============================================================================
 // Firedodo Native D3D12 — GPU Avatar Skinning & Dual-Frame Velocity Compute
 // Supports 110 joints (3x4 affine matrices), morph deltas & exact velocity

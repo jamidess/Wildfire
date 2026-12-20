@@ -12420,6 +12420,17 @@ Change of this parameter will affect the layout of buttons in notification toast
       <key>Value</key>
       <boolean>0</boolean>
     </map>
+    <key>RenderVisualPreset</key>
+    <map>
+      <key>Comment</key>
+      <string>Selected Wildfire Enhanced Graphics Visual Preset (0 = Custom, 1 = Classic Second Life, 2 = High FPS / Clubs, 3 = Balanced, 4 = Cinematic, 5 = Ray Tracing Ultra)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>U32</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
     <key>RenderFiredodoDebugOverlay</key>
     <map>
       <key>Comment</key>
@@ -12662,6 +12673,17 @@ Change of this parameter will affect the layout of buttons in notification toast
       <key>Value</key>
       <boolean>0</boolean>
     </map>
+    <key>RenderRTXSkipHandDenoiseForRR</key>
+    <map>
+      <key>Comment</key>
+      <string>Diagnostic A/B toggle (I1): skip hand-tuned ReBLUR and ReSTIR denoisers when DLSS Ray Reconstruction evaluates so raw 1-spp RT/ReSTIR feeds RR directly. Default 0 (keep hand denoise active). TODO(I1-cleanup): remove after visual A/B decision.</string>
+      <key>Persist</key>
+      <integer>0</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
     <key>RenderRTXReflections</key>
     <map>
       <key>Comment</key>
@@ -12672,28 +12694,6 @@ Change of this parameter will affect the layout of buttons in notification toast
       <string>Boolean</string>
       <key>Value</key>
       <boolean>0</boolean>
-    </map>
-    <key>RenderRTXDirectIllumination</key>
-    <map>
-      <key>Comment</key>
-      <string>Enable NVIDIA RTXDI (RTX Direct Illumination / ReSTIR) for massive dynamic lights with hardware ray-traced shadows</string>
-      <key>Persist</key>
-      <integer>1</integer>
-      <key>Type</key>
-      <string>Boolean</string>
-      <key>Value</key>
-      <boolean>0</boolean>
-    </map>
-    <key>RenderRTXDIMaxLights</key>
-    <map>
-      <key>Comment</key>
-      <string>Maximum number of local lights handled by RTXDI ReSTIR acceleration (up to 1024)</string>
-      <key>Persist</key>
-      <integer>1</integer>
-      <key>Type</key>
-      <string>U32</string>
-      <key>Value</key>
-      <integer>512</integer>
     </map>
     <key>RenderRTXVideoSuperResolution</key>
     <map>
@@ -13067,7 +13067,7 @@ Change of this parameter will affect the layout of buttons in notification toast
       <key>Type</key>
       <string>Boolean</string>
       <key>Value</key>
-      <boolean>1</boolean>
+      <boolean>0</boolean>
     </map>
     <key>RenderD3D12Wboit</key>
     <map>
@@ -13200,6 +13200,39 @@ Change of this parameter will affect the layout of buttons in notification toast
       <string>Boolean</string>
       <key>Value</key>
       <boolean>0</boolean>
+    </map>
+    <key>RenderWaterSunGlint</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable physically based GGX sun and moon water glitter path with water Fresnel optics and Specular AA</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderWaterSunGlintIntensity</key>
+    <map>
+      <key>Comment</key>
+      <string>Brightness multiplier for realistic sunlight water glint and glitter path</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>RenderWaterMoonGlintIntensity</key>
+    <map>
+      <key>Comment</key>
+      <string>Brightness multiplier for realistic moonlight water shimmer and moon path at night</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>0.75</real>
     </map>
     <key>RenderCloudShadows</key>
     <map>
@@ -28829,6 +28862,61 @@ Change of this parameter will affect the layout of buttons in notification toast
       <string>F32</string>
       <key>Value</key>
       <real>0.85</real>
+    </map>
+    <key>WildfireWaterWaveLengthScale</key>
+    <map>
+      <key>Comment</key>
+      <string>SL region water wave length scale multiplier (0.40..2.50; 1.0 = active weather/EEP default, lower = short chop, higher = long ocean swell).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>WildfireWaterWaveSpeedScale</key>
+    <map>
+      <key>Comment</key>
+      <string>SL region water wave pace/interval multiplier (0.25..2.50; lower = longer calm intervals, higher = tighter faster waves; integrated monotonically without phase jumps).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>WildfireWaterWaveSteepnessScale</key>
+    <map>
+      <key>Comment</key>
+      <string>SL region water wave crest sharpness / choppiness multiplier (0.20..2.00; 1.0 = active weather/EEP default).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>WildfireWaterWaveCrossSwell</key>
+    <map>
+      <key>Comment</key>
+      <string>SL region water secondary cross-swell train weight (-1 = auto from weather preset / EEP wave2_dir; 0..1 = manual override).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>-1.0</real>
+    </map>
+    <key>WildfireWaterWaveGroupStrength</key>
+    <map>
+      <key>Comment</key>
+      <string>SL region water travelling wave-set / calm-interval envelope strength (-1 = auto from weather preset; 0..1 = manual override).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>-1.0</real>
     </map>
     <key>WildfireWeatherVolumetricClouds</key>
     <map>

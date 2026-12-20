@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Pure controlled observations for rigid and45-row system-avatar source draws.
 #include "../firedodo_gl_avatar_capture.h"
 #pragma push_macro("main")

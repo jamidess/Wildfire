@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Stock system-avatar shadow vertex/fragment sources are the numerical oracle.
 // Reuse only the established GL context and native receiver/PCF/HDR fixtures;
 // their old entry points are never run and their tolerances are unchanged.

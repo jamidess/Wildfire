@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual bounded geometry COPY and passive lookups. No raster or viewer.
 #define FIREDODO_GEOMETRY_CACHE_TEST_HOOKS
 #define FIREDODO_PUBLISHED_COPY_ONCE_ENTRY firedodo_geometry_frame_reference_entry

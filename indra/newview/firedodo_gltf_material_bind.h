@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Included once after LLFetchedGLTFMaterial and the viewer rendering APIs are
 // declared. Keeping this actual method body shared lets standalone CPU/GPU
 // adapters exercise production binding without the asset-fetching subsystem.

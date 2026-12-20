@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_scene_step2a_static.cpp
  * @brief Step 2A static/retained group harvest, rigged map inputs, and harvestUnrenderedDrawableFaces (M4f).
@@ -527,9 +529,9 @@ namespace firedodo_d3d12_scene
             subTpl.firstIndexInSlice = emitted.firstIndex - sliceRef.riggedArenaFirstIdx;
             subTpl.capturedSliceEmittedIndexCount = sliceRef.emittedIndexCount;
             const bool primUnreadyFallback = (drawCount == 1u)
-                ? isUnreadyFallbackRealTex(liveFaceTex, emitted.textureSlot)
+                ? (isUnreadyFallbackRealTex(liveFaceTex, emitted.textureSlot) || sliceRef.usedUnreadyTexFallback)
                 : (emitted.textureSlot == 2u || sliceRef.usedUnreadyTexFallback);
-            if (primUnreadyFallback && emitted.pipelineKind != 0u)
+            if (primUnreadyFallback)
             {
                 return false;
             }
@@ -659,6 +661,8 @@ namespace firedodo_d3d12_scene
             {
                 fs.rawTeImage = obj->getTEImage(teIdx);
             }
+            const LLViewerTexture* primKeyTex = fs.rawTex0 ? fs.rawTex0 : fs.rawTeImage;
+            fs.rawTex0WorldKey = primKeyTex ? worldTextureKeyForTex(primKeyTex) : 0u;
         }
         if (te)
         {
@@ -669,6 +673,12 @@ namespace firedodo_d3d12_scene
             fs.teShiny = te->getShiny();
             fs.teBump = te->getBumpmap();
             fs.rawLegacyMat = te->getMaterialParams().get();
+            if (fs.rawLegacyMat)
+            {
+                fs.hasLegacyMat = true;
+                fs.legacyDiffAlphaMode = fs.rawLegacyMat->getDiffuseAlphaMode();
+                fs.legacyAlphaMaskCutoff = fs.rawLegacyMat->getAlphaMaskCutoff();
+            }
             fs.rawGltfRenderMat = gm;
             fs.rawGltfBaseMat = baseGm;
             if (gm)
@@ -727,6 +737,9 @@ namespace firedodo_d3d12_scene
         const LLMeshSkinInfo* objSkinInfo = vovol->getSkinInfo();
         const LLMeshSkinInfo* lastVerifiedSkin = nullptr;
         const LLGLTFMaterial* prevVerifiedGm = nullptr;
+        const LLVertexBuffer* lastVerifiedVb = nullptr;
+        std::uint64_t lastVerifiedVbSerial = 0u;
+        std::uint32_t lastVerifiedVbEpoch = 0u;
         for (S32 fi = 0; fi < numFaces; ++fi)
         {
             const CachedRiggedLiveFaceStamp& fs = rec.liveFaceStamps[static_cast<std::size_t>(fi)];
@@ -757,7 +770,18 @@ namespace firedodo_d3d12_scene
             {
                 std::uint64_t liveVbSerial = 0u;
                 std::uint32_t liveVbEpoch = 0u;
-                queryVboSerialAndEpochCached(fs.vb, liveVbSerial, liveVbEpoch);
+                if (fs.vb == lastVerifiedVb)
+                {
+                    liveVbSerial = lastVerifiedVbSerial;
+                    liveVbEpoch = lastVerifiedVbEpoch;
+                }
+                else
+                {
+                    queryVboSerialAndEpochCached(fs.vb, liveVbSerial, liveVbEpoch);
+                    lastVerifiedVb = fs.vb;
+                    lastVerifiedVbSerial = liveVbSerial;
+                    lastVerifiedVbEpoch = liveVbEpoch;
+                }
                 if (liveVbSerial != fs.expectedVbSerial || liveVbEpoch != fs.expectedVbEpoch)
                 {
                     return false;
@@ -820,16 +844,26 @@ namespace firedodo_d3d12_scene
                 {
                     return false;
                 }
+                const LLViewerTexture* livePrimKeyTex = fs.rawTex0 ? fs.rawTex0 : fs.rawTeImage;
+                if ((livePrimKeyTex ? worldTextureKeyForTex(livePrimKeyTex) : 0u) != fs.rawTex0WorldKey)
+                {
+                    return false;
+                }
             }
             if (te)
             {
+                const LLMaterial* liveLegacyMat = te->getMaterialParams().get();
                 if ((!fs.hasPbrMaterial && te->getID() != fs.teTexId) ||
                     te->getColor() != fs.teColor ||
                     te->getGlow() != fs.teGlow ||
                     te->getFullbright() != fs.teFullbright ||
                     te->getShiny() != fs.teShiny ||
                     te->getBumpmap() != fs.teBump ||
-                    te->getMaterialParams().get() != fs.rawLegacyMat)
+                    liveLegacyMat != fs.rawLegacyMat ||
+                    (liveLegacyMat != nullptr) != fs.hasLegacyMat ||
+                    (liveLegacyMat != nullptr &&
+                     (liveLegacyMat->getDiffuseAlphaMode() != fs.legacyDiffAlphaMode ||
+                      liveLegacyMat->getAlphaMaskCutoff() != fs.legacyAlphaMaskCutoff)))
                 {
                     return false;
                 }
@@ -1006,8 +1040,16 @@ namespace firedodo_d3d12_scene
         bool anyRigAlreadyRendered = false;
         bool anyNeedsSlowHarvest = false;
         std::size_t pendingSubDrawCount = 0u;
+        auto& stRigReplayDemand = nativeCutoverState();
         const U32 curReplayTexCommitSerial =
-            nativeCutoverState().worldTexCommitSerialAtomic.load(std::memory_order_acquire);
+            stRigReplayDemand.worldTexCommitSerialAtomic.load(std::memory_order_acquire);
+        const U64 curReplayEvictEpoch = stRigReplayDemand.worldGpuBudgetEvictionsTotal;
+        const bool fastSkipTexSlotVerify =
+            rec.verifiedTexSlotsValid &&
+            rec.verifiedTexSlotsCommitSerial == curReplayTexCommitSerial &&
+            rec.verifiedTexSlotsEvictEpoch == curReplayEvictEpoch &&
+            !pollRiggedStampThisFrame &&
+            (((frameNum + objLocalId) & 15u) != 0u);
         bool rebuiltTexKeyTable = false;
         auto rebuildRoWorldTexKeyToSlotBudgeted = [&](
             const firedodo_d3d12_cutover::FiredodoD3D12NativeCutoverState& st,
@@ -1042,13 +1084,12 @@ namespace firedodo_d3d12_scene
                 {
                     return false;
                 }
-                auto& stReloc = nativeCutoverState();
-                U32 relocatedSlot = sRoWorldTexKeyToSlot.findSrvSlot(stReloc, expectedKey, isNorm);
+                U32 relocatedSlot = sRoWorldTexKeyToSlot.findSrvSlot(stRigReplayDemand, expectedKey, isNorm);
                 if (!firedodoIsWorldTexSrvSlot(relocatedSlot) && !rebuiltTexKeyTable)
                 {
-                    rebuildRoWorldTexKeyToSlotBudgeted(stReloc, 2u);
+                    rebuildRoWorldTexKeyToSlotBudgeted(stRigReplayDemand, 2u);
                     rebuiltTexKeyTable = true;
-                    relocatedSlot = sRoWorldTexKeyToSlot.findSrvSlot(stReloc, expectedKey, isNorm);
+                    relocatedSlot = sRoWorldTexKeyToSlot.findSrvSlot(stRigReplayDemand, expectedKey, isNorm);
                 }
                 if (!firedodoIsWorldTexSrvSlot(relocatedSlot))
                 {
@@ -1094,7 +1135,6 @@ namespace firedodo_d3d12_scene
                    : firedodo_d3d12_cutover::kWorldTexOwnerBitOtherAvatar);
         const U32 rigReplayGoalDim = firedodo_d3d12_cutover::firedodoComputeFastReplayAvatarGoalDim(
             isSelfRigReplay, sBakeRedirect.active, rigReplayDistSq);
-        auto& stRigReplayDemand = nativeCutoverState();
 
         auto markFaceHandled = [&](S32 faceIndex) noexcept {
             if (outHandledFaceFlags != nullptr &&
@@ -1164,15 +1204,24 @@ namespace firedodo_d3d12_scene
                 }
                 return nullptr;
             }
-            if (!verifyOrRelocateTexSlot(tpl.textureSlot, subTpl.expectedPrimKey, false, verifiedPrimSlot, verifiedPrimKey) ||
-                !verifyOrRelocateTexSlot(tpl.normalTextureSlot, subTpl.expectedNormKey, true, verifiedNormSlot, verifiedNormKey) ||
-                !verifyOrRelocateTexSlot(tpl.ormTextureSlot, subTpl.expectedOrmKey, false, verifiedOrmSlot, verifiedOrmKey) ||
-                !verifyOrRelocateTexSlot(tpl.emissiveTextureSlot, subTpl.expectedEmKey, false, verifiedEmSlot, verifiedEmKey))
+            if (!fastSkipTexSlotVerify)
             {
-                return nullptr;
+                Step2aCpuScope attRigTexScope(attStageProfile ? &attStageProfile->attRigTexCheckMs : nullptr);
+                if (!verifyOrRelocateTexSlot(tpl.textureSlot, subTpl.expectedPrimKey, false, verifiedPrimSlot, verifiedPrimKey) ||
+                    !verifyOrRelocateTexSlot(tpl.normalTextureSlot, subTpl.expectedNormKey, true, verifiedNormSlot, verifiedNormKey) ||
+                    !verifyOrRelocateTexSlot(tpl.ormTextureSlot, subTpl.expectedOrmKey, false, verifiedOrmSlot, verifiedOrmKey) ||
+                    !verifyOrRelocateTexSlot(tpl.emissiveTextureSlot, subTpl.expectedEmKey, false, verifiedEmSlot, verifiedEmKey))
+                {
+                    return nullptr;
+                }
             }
-            if (pollRiggedStampThisFrame || (curReplayTexCommitSerial != rec.lastTexCheckCommitSerial))
+            // Paket K: Stagger shrunk-slot upgrade & opaque->alpha promotion checks to pollRiggedStampThisFrame
+            // (every frame for self, 1-in-32 staggered for remote avatars) instead of scanning all ~1,267
+            // replayed rigged faces every single frame whenever any unrelated region texture commits.
+            // Slot relocation (verifyOrRelocateTexSlot above) still runs every frame for zero visual glitches.
+            if (pollRiggedStampThisFrame)
             {
+                Step2aCpuScope attRigStampScope(attStageProfile ? &attStageProfile->attRigStampMs : nullptr);
                 auto needsShrunkSlotUpgrade = [&](U32 slot, U32 observedExt) noexcept -> bool {
                     if (!firedodoIsWorldTexSrvSlot(slot) || observedExt <= 64u) return false;
                     const U32 curExt = readWorldTexSlotSrcExtent(slot);
@@ -1185,6 +1234,24 @@ namespace firedodo_d3d12_scene
                     needsShrunkSlotUpgrade(tpl.emissiveTextureSlot, subTpl.observedEmExtent))
                 {
                     return nullptr;
+                }
+                if (tpl.pipelineKind == 0u &&
+                    (tpl.materialFlags & 32u) == 0u &&
+                    firedodoIsWorldTexSrvSlot(tpl.textureSlot) &&
+                    (SceneWorldTexResolver::texSlotIsMaskedByKey(tpl.textureSlot, subTpl.expectedPrimKey) ||
+                     SceneWorldTexResolver::texSlotHasAlphaChannelByKey(tpl.textureSlot, subTpl.expectedPrimKey, nullptr)))
+                {
+                    const LLTextureEntry* lteAlpha = liveFace->getTextureEntry()
+                        ? liveFace->getTextureEntry()
+                        : obj->getTE(fd.teIdx);
+                    const LLMaterial* legacyAlphaMat = lteAlpha ? lteAlpha->getMaterialParams().get() : nullptr;
+                    const bool faceForbidsAlpha = (legacyAlphaMat != nullptr) &&
+                        (legacyAlphaMat->getDiffuseAlphaMode() == LLMaterial::DIFFUSE_ALPHA_MODE_NONE ||
+                         legacyAlphaMat->getDiffuseAlphaMode() == LLMaterial::DIFFUSE_ALPHA_MODE_EMISSIVE);
+                    if (!faceForbidsAlpha)
+                    {
+                        return nullptr;
+                    }
                 }
             }
             if (!subTpl.allTexAtFullRes &&
@@ -1366,6 +1433,7 @@ namespace firedodo_d3d12_scene
             }
             else
             {
+                Step2aCpuScope attRigPalScope(attStageProfile ? &attStageProfile->attRigPalMs : nullptr);
                 if (cachedObjSkinInfo != liveSkin)
                 {
                     // Round 144: Frame-scoped micro-cache across consecutive attachment prims of the
@@ -1428,6 +1496,13 @@ namespace firedodo_d3d12_scene
                     if (fullPalHash == 0u) fullPalHash = 1ULL;
                 }
                 auto refreshSliceBoundsAndPose = [&](D3D12CachedRiggedSlice& targetSlice) noexcept -> std::uint64_t {
+                    if (!allowPoseRefreshThisFrame &&
+                        targetSlice.hasValidBounds &&
+                        targetSlice.skinPaletteHash != 0u &&
+                        targetSlice.lastGpuSkinnedPoseHash != 0u)
+                    {
+                        return targetSlice.skinPaletteHash;
+                    }
                     std::uint64_t computedSliceHash = fullPalHash;
                     if (fullPalHash != 0u &&
                         targetSlice.lastVerifiedFullPalHash == fullPalHash &&
@@ -1532,13 +1607,16 @@ namespace firedodo_d3d12_scene
                     }
                     return computedSliceHash;
                 };
-                slicePalHash = refreshSliceBoundsAndPose(rSlice);
-                for (std::size_t si = 1u; si < subCount; ++si)
                 {
-                    D3D12CachedRiggedSlice* extraSlicePtr = fd.subTemplateAt(si).cachedSlicePtr;
-                    if (extraSlicePtr && extraSlicePtr != primarySlicePtr)
+                    Step2aCpuScope attRigBndScope(attStageProfile ? &attStageProfile->attRigBoundsMs : nullptr);
+                    slicePalHash = refreshSliceBoundsAndPose(rSlice);
+                    for (std::size_t si = 1u; si < subCount; ++si)
                     {
-                        (void)refreshSliceBoundsAndPose(*extraSlicePtr);
+                        D3D12CachedRiggedSlice* extraSlicePtr = fd.subTemplateAt(si).cachedSlicePtr;
+                        if (extraSlicePtr && extraSlicePtr != primarySlicePtr)
+                        {
+                            (void)refreshSliceBoundsAndPose(*extraSlicePtr);
+                        }
                     }
                 }
             }
@@ -1571,6 +1649,12 @@ namespace firedodo_d3d12_scene
             if (pollRiggedStampThisFrame)
             {
                 rec.lastTexCheckCommitSerial = curReplayTexCommitSerial;
+            }
+            if (!anyNeedsSlowHarvest && !fastSkipTexSlotVerify)
+            {
+                rec.verifiedTexSlotsCommitSerial = curReplayTexCommitSerial;
+                rec.verifiedTexSlotsEvictEpoch = curReplayEvictEpoch;
+                rec.verifiedTexSlotsValid = true;
             }
         }
         const std::array<float, 16> riggedWorldMatCamRel = {
@@ -2114,8 +2198,11 @@ namespace firedodo_d3d12_scene
                         objKey64 != 0u &&
                         firedodo_d3d12_gpu_scene::isVolumeOwnedWithResidentLods(objKey64))
                     {
-                        bool allFastSlicesHaveLod3 = true;
-                        for (S32 fi = 0; fi < numFaces; ++fi)
+                        LLVOVolume* fastVov = static_cast<LLVOVolume*>(obj);
+                        bool allFastSlicesHaveLod3 =
+                            (!fastVov->isMesh() ||
+                             (fastVov->isMeshAtTargetLod() && !fastVov->hasStaleMeshFaceGeometry()));
+                        for (S32 fi = 0; allFastSlicesHaveLod3 && fi < numFaces; ++fi)
                         {
                             LLFace* face = drawable->getFace(fi);
                             if (!face) continue;
@@ -2156,6 +2243,7 @@ namespace firedodo_d3d12_scene
                         if (!allFastSlicesHaveLod3)
                         {
                             firedodo_d3d12_gpu_scene::unownPersistentVolumeLod(objKey64);
+                            firedodo_d3d12_gpu_scene::markPersistentVolumeLodDirty(objKey64);
                         }
                     }
                     markObjKey64Rendered(objKey64);
@@ -2301,7 +2389,8 @@ namespace firedodo_d3d12_scene
             vovol->getVolume() != nullptr &&
             (!vovol->isMesh() ||
              (vovol->getVolume()->isMeshAssetLoaded() &&
-              curActualVolLod == std::clamp(vovol->getLOD(), 0, 3)));
+              vovol->isMeshAtTargetLod() &&
+              !vovol->hasStaleMeshFaceGeometry()));
         if (sBakeRedirect.active && vovol != nullptr && vovol->isMesh() && !isMeshLodLoaded)
         {
             sBakeRedirect.hasIncompleteBake = true;
@@ -2451,6 +2540,20 @@ namespace firedodo_d3d12_scene
         bool anyRenderableFace = false;
         bool allRenderableFacesRendered = true;
         bool emittedClassicTreeDrawForObj = false;
+        LLSpatialGroup* objSgForMultiLod = drawable->getSpatialGroup();
+        const bool objMeshCleanLod3ForOwnership =
+            vovol != nullptr &&
+            (!vovol->isMesh() ||
+             (vovol->getLOD() == 3 &&
+              curActualVolLod == 3 &&
+              vovol->getVolume() != nullptr &&
+              vovol->getVolume()->isMeshAssetLoaded() &&
+              vovol->isMeshAtTargetLod() &&
+              !vovol->hasStaleMeshFaceGeometry()));
+        const bool objDrawableCleanForOwnership =
+            !drawable->isState(LLDrawable::REBUILD_ALL | LLDrawable::IN_REBUILD_Q) &&
+            (objSgForMultiLod == nullptr ||
+             !objSgForMultiLod->hasState(LLSpatialGroup::GEOM_DIRTY | LLSpatialGroup::MESH_DIRTY | LLSpatialGroup::NEW_DRAWINFO));
         const bool objCandidateForMultiLodOwnership =
             persistentGpuSceneWant &&
             !sBakeRedirect.active &&
@@ -2464,7 +2567,15 @@ namespace firedodo_d3d12_scene
             !vovol->isFlexible() &&
             !vovol->isAttachment() &&
             objKey64 != 0u;
-        bool objMultiLodComplete = objCandidateForMultiLodOwnership;
+        bool objMultiLodComplete =
+            objCandidateForMultiLodOwnership &&
+            objMeshCleanLod3ForOwnership &&
+            objDrawableCleanForOwnership;
+        if (objCandidateForMultiLodOwnership && !objMultiLodComplete)
+        {
+            sFrameIncompleteMultiLodVols.insert(objKey64);
+            firedodo_d3d12_gpu_scene::unownPersistentVolumeLod(objKey64);
+        }
         U32 objMultiLodCoveredFaceCount = 0u;
         U32 objMultiLodCombinedMask = 0u;
         std::uint64_t objMultiLodCoveredTeMask = 0u;
@@ -3216,11 +3327,43 @@ namespace firedodo_d3d12_scene
                 const S32 actualVolLod = (curVol != nullptr)
                     ? std::clamp(LLVolumeLODGroup::getVolumeDetailFromScale(curVol->getDetail()), 0, 3)
                     : 0;
+                const U32 faceIdx = static_cast<U32>(std::max<S32>(0, face->getTEOffset()));
+                bool meshFaceMatchesCurVol = true;
+                if (vovol->isMesh())
+                {
+                    meshFaceMatchesCurVol = false;
+                    if (curVol != nullptr &&
+                        curVol->isMeshAssetLoaded() &&
+                        vovol->isMeshAtTargetLod() &&
+                        !vovol->hasStaleMeshFaceGeometry() &&
+                        objDrawableCleanForOwnership &&
+                        faceIdx < static_cast<U32>(curVol->getNumVolumeFaces()))
+                    {
+                        const LLVolumeFace& curVf = curVol->getVolumeFace(static_cast<S32>(faceIdx));
+                        if (curVf.mNumVertices >= 3 && curVf.mNumIndices >= 3)
+                        {
+                            const U16 expectedFaceVerts = static_cast<U16>((curVf.mNumVertices + 0x3) & ~0x3);
+                            const U32 expectedFaceIndices = static_cast<U32>(curVf.mNumIndices);
+                            meshFaceMatchesCurVol =
+                                (face->getGeomCount() == expectedFaceVerts &&
+                                 face->getIndicesCount() == expectedFaceIndices);
+                        }
+                    }
+                }
                 if (dOut.pipelineKind > 1u ||
                     dOut.opaqueDoubleSidedOrMirrored ||
                     dOut.isDynamicShadowCaster ||
-                    (vovol->isMesh() && (vovol->getLOD() < 3 || actualVolLod < 3)))
+                    (vovol->isMesh() && (vovol->getLOD() < 3 || actualVolLod < 3 || !meshFaceMatchesCurVol)))
                 {
+                    if (vovol->isMesh() && !meshFaceMatchesCurVol)
+                    {
+                        sSliceKeyToMultiLodMap.erase(lastAppendedStaticSliceKey);
+                        const std::uint64_t staleVolFaceWords[2] = {objKey64, static_cast<std::uint64_t>(faceIdx)};
+                        const std::uint64_t staleVolFaceKey = firedodo_d3d12_gpu_scene::hashWordsFnv1a64(
+                            staleVolFaceWords, sizeof(staleVolFaceWords), 0x517CC1B727220A95ull);
+                        sCachedVolFaceMultiLodMap.erase(staleVolFaceKey);
+                        firedodo_d3d12_gpu_scene::markPersistentVolumeLodDirty(objKey64);
+                    }
                     markObjMultiLodIncomplete();
                 }
                 else if (dOut.useStaticArena &&
@@ -3230,13 +3373,12 @@ namespace firedodo_d3d12_scene
                     dOut.pipelineKind <= 1u &&
                     curVol != nullptr &&
                     volMgr != nullptr &&
-                    (!vovol->isSculpted() || (vovol->isMesh() && curVol->isMeshAssetLoaded() && actualVolLod == 3)) &&
+                    (!vovol->isSculpted() || (vovol->isMesh() && curVol->isMeshAssetLoaded() && actualVolLod == 3 && meshFaceMatchesCurVol)) &&
                     itBaseSlice != staticVboSliceCache.end() &&
                     itBaseSlice->second.subBatches.empty() &&
                     itBaseSlice->second.cachedUvXformHash == 0u &&
                     lodVertColorOk)
                 {
-                    const U32 faceIdx = static_cast<U32>(std::max<S32>(0, face->getTEOffset()));
                     const LLVolumeParams& volParams = curVol->getParams();
                     const LLUUID& sculptId = volParams.getSculptID();
                     std::uint64_t sculptOrParamsSig = firedodo_d3d12_gpu_scene::hashWordsFnv1a64(
@@ -3505,10 +3647,15 @@ namespace firedodo_d3d12_scene
                                     const float ldz = std::max(0.0f, lodMax[2] - lodMin[2]);
                                     const float lodDiag = std::sqrt(ldx * ldx + ldy * ldy + ldz * ldz);
                                     const float refDiag = (lod3Diag > 0.0f) ? lod3Diag : curLodDiag;
+                                    const U32 emitIndices = static_cast<U32>(sLodTmpIndices.size());
+                                    const U32 lod3IdxCount = lodEntry.lodIndexCount[3];
+                                    const bool stubImpostorLowLod =
+                                        vovol->isMesh() && lod < 3u &&
+                                        ((lod3IdxCount >= 180u && emitIndices <= 12u) ||
+                                         (lod3IdxCount >= 600u && emitIndices <= 24u));
                                     const bool degenerateMeshLowLod =
                                         vovol->isMesh() && lod < 3u &&
-                                        (lodAreaSum <= 1e-6 || (refDiag > 0.05f && lodDiag < refDiag * 0.05f));
-                                    const U32 emitIndices = static_cast<U32>(sLodTmpIndices.size());
+                                        (lodAreaSum <= 1e-6 || (refDiag > 0.05f && lodDiag < refDiag * 0.05f) || stubImpostorLowLod);
                                     if (!degenerateMeshLowLod && emitIndices >= 3u)
                                     {
                                         S32 allocBaseV = 0;
@@ -5375,7 +5522,11 @@ namespace firedodo_d3d12_scene
             LLViewerObject* obj = drawable->getVObj();
             if (!obj || obj != ds.vobj || obj->isDead() || obj->isAttachment()) return false;
             const LLVOVolume* vov = fastAsVolume(obj);
+            const F32 curVolDetail = (vov != nullptr && vov->getVolume() != nullptr) ? vov->getVolume()->getDetail() : -1.0f;
             if ((vov != nullptr && vov->mTextureAnimp != nullptr) != ds.hadTextureAnim ||
+                curVolDetail != ds.volumeDetail ||
+                (vov != nullptr && vov->isMesh() &&
+                 (!vov->isMeshAtTargetLod() || vov->hasStaleMeshFaceGeometry())) ||
                 isProbeProxy(obj) != ds.pickTemplate.isReflectionProbe ||
                 (ds.pickTemplate.isReflectionProbe && !probeGeometryIsSuppressed(drawable, makeObjKey64(obj))))
             {
@@ -8665,6 +8816,11 @@ namespace firedodo_d3d12_scene
                                 d.firstIndex = desc->arenaFirstIdx + fsub.firstIndexInSlice;
                                 d.indexCount = fsub.indexCount;
                                 d.baseVertex = desc->arenaBaseVert;
+                                d.opaqueDoubleSidedOrMirrored =
+                                    firedodo_d3d12_shadow_opt::isOpaqueDrawDoubleSidedOrMirrored(
+                                        desc->doubleSidedMaterialOrTree || (effPassPoolType == LLDrawPool::POOL_TREE),
+                                        positiveDet,
+                                        false);
                                 d.dxrSliceSourceVbo = desc->vboSerial;
                                 d.dxrSliceRevision = desc->dxrRangeRevision;
                                 d.dxrSliceVertexCount = desc->vCount;
@@ -9086,6 +9242,11 @@ namespace firedodo_d3d12_scene
                         d.firstIndex = desc->arenaFirstIdx;
                         d.indexCount = desc->emittedIndexCount;
                         d.baseVertex = desc->arenaBaseVert;
+                        d.opaqueDoubleSidedOrMirrored =
+                            firedodo_d3d12_shadow_opt::isOpaqueDrawDoubleSidedOrMirrored(
+                                desc->doubleSidedMaterialOrTree || (effPassPoolType == LLDrawPool::POOL_TREE),
+                                positiveDet,
+                                false);
                         d.dxrSliceSourceVbo = desc->vboSerial;
                         d.dxrSliceRevision = desc->dxrRangeRevision;
                         d.dxrSliceVertexCount = desc->vCount;
@@ -9340,6 +9501,11 @@ namespace firedodo_d3d12_scene
                                 d.firstIndex = s.arenaFirstIdx;
                                 d.indexCount = s.emittedIndexCount;
                                 d.baseVertex = s.arenaBaseVert;
+                                d.opaqueDoubleSidedOrMirrored =
+                                    firedodo_d3d12_shadow_opt::isOpaqueDrawDoubleSidedOrMirrored(
+                                        s.doubleSidedMaterialOrTree || (effPassPoolType == LLDrawPool::POOL_TREE),
+                                        positiveDet,
+                                        false);
                                 d.dxrSliceSourceVbo = s.vboSerial;
                                 d.dxrSliceRevision = s.dxrRangeRevision;
                                 d.dxrSliceVertexCount = s.vCount;
@@ -10209,8 +10375,11 @@ namespace firedodo_d3d12_scene
                 {
                     return;
                 }
-                bool allFacesHaveLod3 = (numF > 0);
-                for (S32 fi = 0; fi < numF; ++fi)
+                bool allFacesHaveLod3 =
+                    (numF > 0) &&
+                    (!vov || !vov->isMesh() ||
+                     (vov->isMeshAtTargetLod() && !vov->hasStaleMeshFaceGeometry()));
+                for (S32 fi = 0; allFacesHaveLod3 && fi < numF; ++fi)
                 {
                     LLFace* f = d->getFace(fi);
                     if (!f || !f->hasGeometry())
@@ -10251,6 +10420,7 @@ namespace firedodo_d3d12_scene
                 if (!allFacesHaveLod3)
                 {
                     firedodo_d3d12_gpu_scene::unownPersistentVolumeLod(objKey64);
+                    firedodo_d3d12_gpu_scene::markPersistentVolumeLodDirty(objKey64);
                 }
             };
             bool stampSlotMatched = false;
@@ -10548,7 +10718,8 @@ namespace firedodo_d3d12_scene
                                 }
                             }
                         }
-                        if (!sliceKeys.empty())
+                        if (!sliceKeys.empty() &&
+                            (!vov || (vov->isMeshAtTargetLod() && !vov->hasStaleMeshFaceGeometry())))
                         {
                             lastObjectSliceKeys[objKey64] = CachedObjectSliceRecord{
                                 vobj->getID(),
@@ -11198,7 +11369,8 @@ namespace firedodo_d3d12_scene
                     const std::uint64_t objKey64 = makeObjKey64(vobj);
                     const bool proxy = isProbeProxy(vobj);
                     if ((proxy ? !probeGeometryIsSuppressed(d, objKey64) : numF <= 0) ||
-                        (vov && (vov->isRiggedMesh() || vov->isAnimatedObject())))
+                        (vov && (vov->isRiggedMesh() || vov->isAnimatedObject() ||
+                                 (vov->isMesh() && (!vov->isMeshAtTargetLod() || vov->hasStaleMeshFaceGeometry())))))
                     {
                         canRetain = false;
                         break;
@@ -11244,6 +11416,7 @@ namespace firedodo_d3d12_scene
                     ds.drawableState = d->getState();
                     ds.numFaces = numF;
                     ds.hadTextureAnim = (vov != nullptr && vov->mTextureAnimp != nullptr);
+                    ds.volumeDetail = (vov != nullptr && vov->getVolume() != nullptr) ? vov->getVolume()->getDetail() : -1.0f;
                     ds.objKey64 = objKey64;
                     ds.posAgent[0] = centerAgent.mV[0];
                     ds.posAgent[1] = centerAgent.mV[1];
@@ -12786,6 +12959,13 @@ namespace firedodo_d3d12_scene
             if (fullPalHash == 0u) fullPalHash = 1ULL;
         }
         auto refreshMapSliceBoundsAndPose = [&](D3D12CachedRiggedSlice& targetSlice) noexcept -> std::uint64_t {
+            if (!allowPoseRefreshThisFrame &&
+                targetSlice.hasValidBounds &&
+                targetSlice.skinPaletteHash != 0u &&
+                targetSlice.lastGpuSkinnedPoseHash != 0u)
+            {
+                return targetSlice.skinPaletteHash;
+            }
             std::uint64_t computedSliceHash = fullPalHash;
             if (fullPalHash != 0u &&
                 targetSlice.lastVerifiedFullPalHash == fullPalHash &&

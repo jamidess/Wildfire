@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_core_present_recorder_internal.h
  * @brief DirectNativePresentRecorder shared frame state, TLS pools, and pass declarations (M3e).
@@ -263,12 +265,12 @@ namespace firedodo_d3d12_cutover
         }
         {
             bool explicitEnv = false;
-            const bool envVal = readEnvBoolFlag("FIREDODO_D3D12_HASHED_HAIR_ALPHA", true, &explicitEnv);
+            const bool envVal = readEnvBoolFlag("FIREDODO_D3D12_HASHED_HAIR_ALPHA", false, &explicitEnv);
             snap.renderD3D12HashedHairAlpha = explicitEnv
                 ? envVal
                 : (gSavedSettings.controlExists("RenderD3D12HashedHairAlpha")
                     ? static_cast<bool>(gSavedSettings.getBOOL("RenderD3D12HashedHairAlpha"))
-                    : true);
+                    : false);
         }
         {
             bool explicitEnv = false;
@@ -363,6 +365,7 @@ namespace firedodo_d3d12_cutover
         snap.renderDxrRestirDi = getBool("RenderDXRRestirDi", true);
         snap.renderDxrMultiBounceGi = getBool("RenderDXRMultiBounceGi", true);
         snap.renderDxrOpacityMicromaps = getBool("RenderDXROpacityMicromaps", true);
+        snap.renderRtxSkipHandDenoiseForRr = getBool("RenderRTXSkipHandDenoiseForRR", false);
         snap.renderDxrPathTracingQuality = getS32("RenderDXRPathTracingQuality", 0);
         snap.renderRtxShadowPenumbra = getF32("RenderRTXShadowPenumbra", 1.0f);
         snap.renderRtxShadowClarity = getF32("RenderRTXShadowClarity", 0.5f);
@@ -375,6 +378,9 @@ namespace firedodo_d3d12_cutover
         snap.renderWaterCaustics = getBool("RenderWaterCaustics", false);
         snap.renderWaterCausticsIntensity = getF32("RenderWaterCausticsIntensity", 0.45f);
         snap.renderWaterPbrFresnel = getBool("RenderWaterPBRFresnel", false);
+        snap.renderWaterSunGlint = getBool("RenderWaterSunGlint", false);
+        snap.renderWaterSunGlintIntensity = getF32("RenderWaterSunGlintIntensity", 1.0f);
+        snap.renderWaterMoonGlintIntensity = getF32("RenderWaterMoonGlintIntensity", 0.75f);
 
         snap.renderClusteredForwardLights = getBool("RenderClusteredForwardLights", false);
         snap.renderSpecularAa = getBool("RenderSpecularAA", false);
@@ -534,6 +540,7 @@ namespace firedodo_d3d12_cutover
     bool pbrOpaqueMapOrderEnabled() noexcept;
     bool alphaGroupOrderTrialEnabled() noexcept;
     bool riggedAlphaOrderedTrialEnabled() noexcept;
+    bool riggedAlphaWboitEnabled() noexcept;
     bool pbrGeometricAlphaTrialEnabled() noexcept;
     bool pbrAlphaSidednessTrialEnabled() noexcept;
     bool wboitTrialEnabled() noexcept;
@@ -832,6 +839,9 @@ namespace firedodo_d3d12_cutover
         int arena = -1;
         U32 modeFlags = 0u;
         bool vrsCoarse = false;
+        bool isWboitRun = false;
+        bool hasWboitScissor = false;
+        D3D12_RECT wboitScissor{0, 0, 0, 0};
     };
     struct AlphaIndirectFramePlan
     {
@@ -845,6 +855,7 @@ namespace firedodo_d3d12_cutover
         U32 preWaterBodyDepthDraws = 0u;
         U64 riggedAlphaOrderedDraws = 0u;
         U64 riggedAlphaTwoPassDraws = 0u;
+        U64 riggedAlphaWboitDraws = 0u;
         U64 riggedPbrGeometricAlphaDraws = 0u;
         U64 pbrGeometricAlphaDraws = 0u;
         U64 pbrAlphaSidednessDraws = 0u;
@@ -1135,6 +1146,7 @@ namespace firedodo_d3d12_cutover
         bool screenShadowTargetsReadyThisFrame = false;
         bool screenShadowPassReadyThisFrame = false;
         ID3D12Resource* screenShadowPrevDxrTexThisFrame = nullptr;
+        ID3D12Resource* screenShadowCurLinDepthTexThisFrame = nullptr;
         bool screenShadowPrevLinDepthValidThisFrame = false;
         U64 dxrStaticTexMatrixDigestThisFrame = 0u;
         U32 drawTexMatrixCountThisFrame = 0u;
@@ -1304,6 +1316,7 @@ namespace firedodo_d3d12_cutover
         std::size_t rankedOpaqueDrawCount = 0u;
         std::size_t rankedAlphaDrawCount = 0u;
         bool wboitActiveThisFrame = false;
+        bool riggedAlphaWboitActiveThisFrame = false;
         bool hasNonWboitAlphaDrawsThisFrame = false;
         bool frameCamUnderwater = false;
         float frameSunAndCamConsts[8]{};
@@ -1384,8 +1397,9 @@ namespace firedodo_d3d12_cutover
         U32 clampedPunctualLightCount = 0u;
         bool boundWatchedPrimaryProbe = false;
         bool useMultiCl = false;
-        // Paket C: rare static opaque draws requiring CULL_MODE_NONE when FIREDODO_D3D12_OPAQUE_BACK_CULL=1.
+        // Paket C: rare static opaque/mask draws requiring CULL_MODE_NONE when FIREDODO_D3D12_OPAQUE_BACK_CULL=1.
         std::vector<U32> indirectDoubleSidedStaticOis;
+        std::vector<U32> indirectDoubleSidedStaticMaskOis;
 
         bool wasWorldTexUploadRecorded(U32 wi) noexcept;
         void noteWorldTexUploadReferencedForAsyncSync(U32 wi) noexcept;

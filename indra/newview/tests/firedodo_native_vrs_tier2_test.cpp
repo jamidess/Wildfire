@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Positive Tier 2 proof of the native frontend component on actual D3D12 hardware.
 #define main firedodo_m3_reference_main
 #include "firedodo_native_m3_scene_profiles_test.cpp"

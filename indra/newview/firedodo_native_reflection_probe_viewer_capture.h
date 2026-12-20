@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Render-thread CPU collector shared by the actual cube source hooks. The
 // manager/display/bridge own request and publication lifecycle explicitly.
 #pragma once

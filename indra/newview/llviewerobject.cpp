@@ -510,7 +510,7 @@ void LLViewerObject::markDead()
 
         // Mark itself as dead
         mDead = true;
-        if(mRegionp)
+        if (mRegionp && !mRegionp->isDead())
         {
             mRegionp->removeFromCreatedList(getLocalID());
         }

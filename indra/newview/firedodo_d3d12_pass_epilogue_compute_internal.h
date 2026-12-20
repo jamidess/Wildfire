@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_pass_epilogue_compute_internal.h
  * @brief Direct/Async Epilogue Compute passes (Contact Shadows, SSGI, SSR, VolRays, VolFog) (M3a).

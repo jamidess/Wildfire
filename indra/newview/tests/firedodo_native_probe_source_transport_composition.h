@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Included after the transport harness defines probe_filter_test::GPU and
 // includes local_source_test::Read. These are native G-buffer controls only;
 // they do not execute a viewer capture or certify complete scene coverage.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Portable backend capability metadata. Registration and a Supported result are
 // not completion evidence, ownership, resource admission or permission to draw.
 #pragma once

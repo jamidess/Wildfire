@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 param([string]$Path=(Join-Path $PSScriptRoot '../../../doc/firedodo_water_reflection41534_live_20261006.log'))
 $ErrorActionPreference='Stop'; Set-StrictMode -Version Latest
 # Capture-specific evidence regression, not a general parity certificate.

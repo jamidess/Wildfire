@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Private actual native VS/PS/root/raster replay with original frame46591
 // normal texture bytes, but deliberately synthetic geometry/basic optics.
 // Compiler controls are active-PS-only. No production admission or viewer edit.

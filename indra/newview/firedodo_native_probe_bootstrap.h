@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // A GPU-cleared neutral start pair for source feedback, never a completed scene.
 #pragma once
 #include "firedodo_native_reflection_probe_producer.h"

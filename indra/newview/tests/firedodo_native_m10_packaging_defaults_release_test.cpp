@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Firedodo Native D3D12 Pipeline — Milestone 10 (M10) Verification & Release Gate Harness:
 // Packaging, Packaged Defaults Audit, Composite Shader/PSO Disk Cache & 5-Way Invalidation,
 // CI Status Discipline, Unassisted Normal Viewer Loop, Explicit Backend Fallback & Rollout Gate

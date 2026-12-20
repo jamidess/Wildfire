@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Owned, CPU-only geometry for one sky draw. No GL objects or native submission.
 #pragma once
 #include "firedodo_native_frame.h"

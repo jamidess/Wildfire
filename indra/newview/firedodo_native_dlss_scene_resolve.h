@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Native whole-frame SceneResolver backed only by public D3D12 DLSS.
 // Ownership of the Dlss adapter and Submission epoch remains with the caller.
 #pragma once

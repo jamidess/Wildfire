@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Included inside firedodo_mixed_test after HiddenGL/GL and check/entry helpers.
 // Real imported textures and shared fences, not CPU-transfer image fixtures.
 inline void testPairAcquireInterop(ID3D12Device* device, ID3D12CommandQueue* queue,

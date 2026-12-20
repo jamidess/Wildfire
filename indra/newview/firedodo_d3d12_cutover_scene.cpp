@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_cutover_scene.cpp
  * @brief Native D3D12 Cutover 3D Scene, Terrain, Water, Avatar, and PBR/Legacy Pass Recorder
@@ -1212,7 +1214,8 @@ namespace firedodo_d3d12_scene
                     {
                         const bool allNotSent = (notSent >= simCount);
                         const auto bodySample = body::sampleBody(av, true);
-                        if (allNotSent && body::sampleBody(av, true).roots == 0u)
+                        const bool isZeroRoot = allNotSent && body::sampleBody(av, true).roots == 0u;
+                        if (isZeroRoot)
                         {
                             ++nakedZeroRootAvatars;
                         }
@@ -1231,6 +1234,23 @@ namespace firedodo_d3d12_scene
                                 if (eligibleKeyCount < eligibleKeys.size())
                                 {
                                     eligibleKeys[eligibleKeyCount++] = avKey;
+                                }
+                            }
+                            else if (isZeroRoot && !d.culledOffFrustum && d.distMeters <= 12.0f && ageSec >= 60.0f)
+                            {
+                                // Paket C: If a completely zero-root avatar spent its initial arrival quota
+                                // while far away/off-frustum during the club storm and is still naked once
+                                // zoomed within 12 m in view, allow bounded close-range recovery attempts
+                                // while the camera actually points at them (gated by 75s cooldown + cap 24).
+                                std::uint64_t nearKey = avKey ^ 0x4E4541525F524543ull;
+                                if (nearKey == 0u) nearKey = 2u;
+                                if (sAvatarQuota.isAvatarEligible(nearKey))
+                                {
+                                    ++eligibleNewNakedAvatars;
+                                    if (eligibleKeyCount < eligibleKeys.size())
+                                    {
+                                        eligibleKeys[eligibleKeyCount++] = nearKey;
+                                    }
                                 }
                             }
                         }
@@ -1703,6 +1723,18 @@ namespace firedodo_d3d12_scene
     std::unordered_set<const LLSpatialGroup*> sInvalidatedSpatialGroupsSinceLastFrame;
     std::vector<std::uint64_t> sPendingRetiredStaticSliceKeys;
     std::vector<PendingInvalidatedVboSerial> sPendingInvalidatedVboSerials;
+    // Paket F: Guaranteed by C++ reverse-order TU destruction to run BEFORE
+    // sInvalidatedSpatialGroupsSinceLastFrame / sRetainedSpatialGroupCache / sRetainedSpatialGroupMutex
+    // are torn down during process exit, preventing late ~LLSpatialGroup() shutdown crashes.
+    std::atomic<bool> sRetainedSpatialGroupGlobalsDestroyed{false};
+    struct RetainedSpatialGroupGlobalsLifetimeGuard
+    {
+        ~RetainedSpatialGroupGlobalsLifetimeGuard() noexcept
+        {
+            sRetainedSpatialGroupGlobalsDestroyed.store(true, std::memory_order_release);
+        }
+    };
+    RetainedSpatialGroupGlobalsLifetimeGuard sRetainedSpatialGroupGlobalsLifetimeGuard{};
 } // namespace firedodo_d3d12_scene
 
 namespace
@@ -1943,7 +1975,7 @@ bool firedodoTestSphereInFramePlanarMirrorPortal(const float posCamRel[3], float
 
 void firedodoInvalidateRetainedSpatialGroup(const LLSpatialGroup* group) noexcept
 {
-    if (!group)
+    if (!group || firedodo_d3d12_scene::sRetainedSpatialGroupGlobalsDestroyed.load(std::memory_order_acquire))
     {
         return;
     }
@@ -3707,9 +3739,13 @@ namespace firedodo_d3d12_scene
             ? std::clamp(LLPipeline::RenderSSAOFactor, 0.01f, 100.0f)
             : 1.0f;
         const float rawSsaoEffectX = LLPipeline::RenderSSAOEffect.mV[0];
-        frameSsaoEffect = std::isfinite(rawSsaoEffectX)
-            ? std::clamp(rawSsaoEffectX, 0.0f, 4.0f)
+        // Paket 3: Stock SL RenderSSAOEffect.x (default 0.80) is the occluded brightness floor
+        // (1.0 = no darkening, 0.80 = keep 80% ambient / max 20% darkening). Convert to darkening
+        // strength (1 - floor) for firedodoSampleScreenGtao's lerp(1.0, rawGtao, effect).
+        const float ssaoKeepFloor = std::isfinite(rawSsaoEffectX)
+            ? std::clamp(rawSsaoEffectX, 0.0f, 1.0f)
             : 0.8f;
+        frameSsaoEffect = std::clamp(1.0f - ssaoKeepFloor, 0.0f, 1.0f);
         const float configuredGtaoRadius = LLPipeline::RenderGTAORadius;
         frameGtaoRadiusMeters = std::isfinite(configuredGtaoRadius)
             ? std::clamp(configuredGtaoRadius, 0.25f, 3.5f)
@@ -5719,6 +5755,7 @@ namespace firedodo_d3d12_scene
         // outside the record reads them.
         restoreUnriggedAttachmentPoses();
         auto& st = nativeCutoverState();
+        std::unique_lock<std::mutex> stPublishLock(st.mutex);
         auto& plannedMultiProbes = localProbesOut.plannedMultiProbes;
         // Wave B (Etapp 3) + Fas 19 zero-copy publication under st.mutex:
         const U32 activeWaterRegionCount = static_cast<U32>(sFrameRegionWaterEntries.size());
@@ -5865,11 +5902,13 @@ namespace firedodo_d3d12_scene
         }
         st.staticArenaTotalVerts = sStaticArenaTotalVerts;
         st.staticArenaTotalIndices = sStaticArenaTotalIndices;
-        if (sStaticArenaDeltaVerts.capacity() > 65536u)
+        // Retain up to ~18 MB vertices + ~8 MB indices across frames so club burst uploads do not
+        // free/realloc/zero-fault staging vectors every frame (2-4.6 ms allocMs spikes).
+        if (sStaticArenaDeltaVerts.capacity() > 524288u)
         {
             std::vector<D3D12NativeSceneVertex>().swap(sStaticArenaDeltaVerts);
         }
-        if (sStaticArenaDeltaIndices.capacity() > 262144u)
+        if (sStaticArenaDeltaIndices.capacity() > 4194304u)
         {
             std::vector<U32>().swap(sStaticArenaDeltaIndices);
         }
@@ -6071,6 +6110,13 @@ namespace firedodo_d3d12_scene
             !LLPipeline::sRenderingHUDs && !gPipeline.mHeroProbeManager.isRenderingPlanarMirror();
         const U32 loadingMarkers = captureAvatarRepresentations(frameNum, isMainWorldPass,
             st.sceneDraws, st.impostorBillboards);
+        const U64 publishedGbufferPasses = ++st.gbufferPassesRecorded;
+        const U64 publishedFrameSerial = st.directPresentFrameSerial;
+        const std::size_t publishedImpBbCount = st.impostorBillboards.size();
+        const std::size_t publishedImpBakeJobs = st.impostorBakeJobs.size();
+        const D3D12FramePerfStats publishedPerfStats = st.lastFramePerfStats;
+        const auto publishedPbrSkyLighting = st.pbrSkyLighting;
+        stPublishLock.unlock();
         // R152: Lightweight self-avatar animation freeze watchdog. Silent during normal animation;
         // logs once per 300 frames (and on recovery) if self is paused, has 0 active motions, or
         // hits 100% GPU skin pose cache for >=60 consecutive main-view frames outside teleport.
@@ -6173,25 +6219,25 @@ namespace firedodo_d3d12_scene
                 return std::chrono::duration<double, std::milli>(d).count();
             };
             LL_INFOS("Firedodo")
-                << "[D3D12ClubBreakdown] frame=" << (st.directPresentFrameSerial + 1u)
+                << "[D3D12ClubBreakdown] frame=" << (publishedFrameSerial + 1u)
                 << " avDec=" << (sRoFrameAvatarDecisions.size() - 1u)
                 << " live3D=" << curLive3DAvatarCount
-                << " impBB=" << (st.impostorBillboards.size() - loadingMarkers)
+                << " impBB=" << (publishedImpBbCount - loadingMarkers)
                 << " loading=" << loadingMarkers
                 << " gpuBB=" << sFas17SceneTelemetry.activeNormalImpostorsCount.load(std::memory_order_relaxed)
                 << " jellyBB=" << sFas17SceneTelemetry.activeJellyDollImpostorsCount.load(std::memory_order_relaxed)
-                << " bakes=" << st.impostorBakeJobs.size()
+                << " bakes=" << publishedImpBakeJobs
                 << " replayHits=" << frameStep2bRiggedFastReplayHits
                 << " replayMiss=" << frameStep2bRiggedFastReplayMisses
                 << " rigSlices=" << sRiggedSliceCache.size()
-                << " crwMs=" << st.lastFramePerfStats.cpuStep2bAvCrowdMs
+                << " crwMs=" << publishedPerfStats.cpuStep2bAvCrowdMs
                 << " prewarmMs=" << clubDurationMs(clubAvatarLoop.prewarmTime)
                 << " bodyMs=" << clubDurationMs(clubAvatarLoop.bodyTime)
                 << " attMs=" << clubDurationMs(clubAvatarLoop.attachmentTime)
                 << " bakeMs=" << clubDurationMs(clubAvatarLoop.bakeTime)
-                << " mapMs=" << st.lastFramePerfStats.cpuStep2bAvRiggedMapMs
-                << " candMs=" << st.lastFramePerfStats.cpuStep2aCandidateCollectionMs
-                << " pickRetMs=" << st.lastFramePerfStats.cpuStep2aPickAndRetainedMs
+                << " mapMs=" << publishedPerfStats.cpuStep2bAvRiggedMapMs
+                << " candMs=" << publishedPerfStats.cpuStep2aCandidateCollectionMs
+                << " pickRetMs=" << publishedPerfStats.cpuStep2aPickAndRetainedMs
                 // Round 30: the parts of attMs (ClubAvatarLoopProfile). attWalkMs is the attachment
                 // walk and the per-prim checks outside the face harvest; attOtherMs is the face harvest
                 // outside the fast replays and the batches (texture entries, synthetic drawinfos,
@@ -6214,6 +6260,14 @@ namespace firedodo_d3d12_scene
                 // Round 32: parts of attRigReplayMs and the replayed prims and faces.
                 << " attRigValidateMs=" << clubAvatarLoop.attRigValidateMs
                 << " attRigEmitMs=" << clubAvatarLoop.attRigEmitMs
+                << " attRigTexMs=" << clubAvatarLoop.attRigTexCheckMs
+                << " attRigBndMs=" << clubAvatarLoop.attRigBoundsMs
+                << " attRigGenLodMs=" << clubAvatarLoop.attRigGenLodMs
+                << " attRigStampMs=" << clubAvatarLoop.attRigStampMs
+                << " attRigPalMs=" << clubAvatarLoop.attRigPalMs
+                << " proxyMs=" << clubAvatarLoop.proxyMs
+                << " proxyCapMs=" << clubAvatarLoop.proxyCapMs
+                << " proxyMatMs=" << clubAvatarLoop.proxyMatMs
                 << " attRigReplayPrims=" << clubAvatarLoop.attRigReplayPrims
                 << " attRigReplayHitPrims=" << clubAvatarLoop.attRigReplayHitPrims
                 << " attRigEmitFaces=" << clubAvatarLoop.attRigEmitFaces
@@ -6229,29 +6283,28 @@ namespace firedodo_d3d12_scene
                 << " bodyHashReuses=" << clubAvatarLoop.bodyHashReuses
                 << LL_ENDL;
         }
-        ++st.gbufferPassesRecorded;
         if (drawInputProof && drawInputProof == eepRouteProof && pbrSkyLightingReady)
         {
-            drawInputProof->eepLightingHarvest = st.gbufferPassesRecorded;
+            drawInputProof->eepLightingHarvest = publishedGbufferPasses;
             drawInputProof->typedEepLightingRevision = typedEepRevision;
         }
         if ((eepProof || eepLightingReadProof) && pbrSkyLightingReady)
         {
-            const auto& v = st.pbrSkyLighting;
+            const auto& v = publishedPbrSkyLighting;
             const auto words = worldEepLightingWords<27>(v.lightDirection, v.sunlight, v.ambient, v.lightNorm, v.blueDensity,
                 v.preExposure, v.classicMode, v.skyAmbientScale, v.skySunlightScale, v.cloudShadow, v.hazeDensity,
                 v.densityMultiplier, v.maxY, v.ssaoIrradianceScale, v.ssaoIrradianceMax,
                 v.ssaoEffectValue, v.ssaoEffectSaturation);
             if (eepLightingReadProof)
             {
-                eepLightingReadProof->harvest = st.gbufferPassesRecorded;
+                eepLightingReadProof->harvest = publishedGbufferPasses;
                 eepLightingReadProof->published = words;
                 eepLightingReadProof->ready = true;
             }
             if (eepProof)
             {
                 LL_INFOS("Firedodo") << "D3D12WorldEepLighting v=2 viewerFrame=" << frameNum
-                    << " gbuffer=" << st.gbufferPassesRecorded << " revision=" << eepProof->revision
+                    << " gbuffer=" << publishedGbufferPasses << " revision=" << eepProof->revision
                     << " offered=" << eepProof->offered << " supplied=" << static_cast<U32>(eepProof->supplied)
                     << " typed=" << static_cast<U32>(eepProof->typed)
                     << " legacyReady=" << static_cast<U32>(eepProof->legacyReady)
@@ -6285,12 +6338,12 @@ namespace firedodo_d3d12_scene
                 return std::chrono::duration<double, std::milli>(duration).count();
             };
             samples[sampleCount++] = {frameNum, sRoFrameAvatarDecisions.size() - 1u, frameNormalImpostors,
-                st.lastFramePerfStats.cpuStep2aMs, ms(tOwnerObjectList - tOwnerHierarchy),
+                publishedPerfStats.cpuStep2aMs, ms(tOwnerObjectList - tOwnerHierarchy),
                 ms(tOwnerBridge - tOwnerObjectList), ms(tOwnerEnd - tOwnerBridge),
-                st.lastFramePerfStats.cpuStep2aDrawResolutionMs, st.lastFramePerfStats.cpuStep2bAvatarMs,
+                publishedPerfStats.cpuStep2aDrawResolutionMs, publishedPerfStats.cpuStep2bAvatarMs,
                 ms(tRiggedMapEnd - tStep2aEnd), ms(tCrowdLoopEnd - tCrowdLoop), ms(tStep2bAvatarEnd - tCrowdLoopEnd),
                 clubAvatarLoop, clubAttachmentOwners, clubOwnerFaceValidation, bakeBindMisses, bakeBindPressure,
-                st.impostorBakeJobs.size(), sRetainedImpostorBindBytesAtSweep,
+                publishedImpBakeJobs, sRetainedImpostorBindBytesAtSweep,
                 sRetainedImpostorBindSlicesAtSweep,
                 sFas19Telemetry.riggedArenaGpuCapBytesLastFrame.load(std::memory_order_relaxed)};
             if (sampleCount == samples.size())

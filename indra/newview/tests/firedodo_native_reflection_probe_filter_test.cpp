@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Native GPU source -> stock-format Gaussian/mips -> irradiance/radiance.
 // GL renders its own original source and unchanged stock filtering shaders.
 // No GL-generated image is ever an input to a native resource.

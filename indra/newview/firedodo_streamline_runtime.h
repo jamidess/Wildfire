@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 
 #include <array>
@@ -106,6 +108,8 @@ struct DlssRrEvalParams
     ID3D12Resource* hitDistanceGuide = nullptr;
     ID3D12Resource* reactiveMaskInput = nullptr;
     D3D12_RESOURCE_STATES reactiveMaskInputState = D3D12_RESOURCE_STATE_COMMON;
+    ID3D12Resource* transparencyHintInput = nullptr;
+    D3D12_RESOURCE_STATES transparencyHintInputState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     ID3D12Resource* exposureInput = nullptr;
     D3D12_RESOURCE_STATES exposureInputState = D3D12_RESOURCE_STATE_COMMON;
     float exposureScale = 1.0f;

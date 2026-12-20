@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // CPU-owned original assets only. The inherited fake performs no GL calls.
 #define main inheritedSkyTextureCaptureMain
 #include "firedodo_gl_sky_texture_capture_test.cpp"

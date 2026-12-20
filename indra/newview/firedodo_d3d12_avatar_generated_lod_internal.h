@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_avatar_generated_lod_internal.h
  * @brief Round 28: generated avatar LODs: slice level cache, per-avatar levels and telemetry.

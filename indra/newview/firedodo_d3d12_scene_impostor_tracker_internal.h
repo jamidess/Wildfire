@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_scene_impostor_tracker_internal.h
  * @brief World-tex slot table, crowd avatar impostor tracker, suppressed snapshot, and static hash helpers (M4a).

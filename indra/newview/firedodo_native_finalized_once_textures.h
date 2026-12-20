@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Controlled per-Once finalization of the EXACT already captured CPU textures.
 // The public ViewerTextureInbox remains owned solely by the existing COPY cache.
 // FrozenCpu uploads again; PublishedCopy borrows the existing exact source.

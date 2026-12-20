@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Bounded opaque-water absorption proof. The linked GL program extracts the
 // absorption block verbatim from softenLightF; it is not a whole-soften link.
 // Actual native terrain/Simple/PBR/legacy producers supply every G-buffer.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Owner-thread metadata for one deferred cache close. No GPU/OS dependencies,
 // allocation, callbacks at destruction, automatic recovery or backend teardown.
 #pragma once

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Real optional-self source feedback: no fabricated row, analytic seed or GL image.
 #ifndef FIREDODO_NATIVE_OPTIONAL_SELF_DEFAULT_FIXTURE
 #error Driver supplies the entrypoint-only renamed genuine default update fixture.

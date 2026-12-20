@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_avatar_generated_lod_build_internal.h
  * @brief Round 28: builds the simplified levels of one rigged slice (pure, runs on worker threads).
@@ -149,7 +151,7 @@ inline BuildResult buildGeneratedLevels(const BuildInput& in)
     {
         BuiltLevel& out = result.levels[level];
         const std::size_t target = levelTargetIndexCount(in.indexCount, level);
-        const float stepLimit = kLevelMaxErrorMeters[level] - accumulatedError;
+        const float stepLimit = kLevelBuildMaxErrorMeters[level] - accumulatedError;
         if (current.size() <= target || !(stepLimit > 0.0f))
         {
             out.sameAs = lastOwnLevel;

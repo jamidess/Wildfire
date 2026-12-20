@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Portable draw-policy contract only; real sampler descriptors/draws are GPU-tested.
 #include "../firedodo_native_finalized_sampling_policy.h"
 #include <array>

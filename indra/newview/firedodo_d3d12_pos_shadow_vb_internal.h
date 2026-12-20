@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 // Round 58 (Gap G13 + Gap G12 / ARCH C4):
 //   - Gap G13: Dedicated 12-byte position-only static shadow vertex stream (float3 pos[3],

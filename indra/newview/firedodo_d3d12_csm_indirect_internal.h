@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_csm_indirect_internal.h
  * @brief GPU-driven ExecuteIndirect pipeline for Pass_ShadowCSM (Wave C, Rank 2).

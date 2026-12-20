@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // One real AvatarRenderer, changing raster mode, extent and original CPU inputs.
 // GL reference pixels are observations only and never enter the native producer.
 #define FIREDODO_IMPOSTOR_ORIENTATION_GPU_NO_MAIN 1

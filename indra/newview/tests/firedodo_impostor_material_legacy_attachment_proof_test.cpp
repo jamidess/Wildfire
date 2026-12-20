@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #include "firedodo_impostor_material_legacy_viewer_mock.h"
 #define LL_LLSPATIALPARTITION_H
 #define LL_LLMODEL_H

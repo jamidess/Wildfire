@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Three modes share one compiled diagnostic PS; production rendering unchanged.
 #define FIREDODO_IMPOSTOR_QUAD_REPHASE_REPLAY_NO_MAIN 1
 #include "firedodo_impostor_quad_rephase_replay_test.cpp"

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_scene_impostor_tracker.cpp
  * @brief Impostor tracker globals, BC5 recovery table, and avatar 3D suppression query (M4a).

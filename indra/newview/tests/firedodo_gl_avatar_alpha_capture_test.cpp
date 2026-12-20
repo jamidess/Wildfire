@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Controlled CPU-only observations of the actual transparent system-avatar
 // linked shader, scalar source array and independent physical raster passes.
 #include "../firedodo_gl_avatar_alpha_capture.h"

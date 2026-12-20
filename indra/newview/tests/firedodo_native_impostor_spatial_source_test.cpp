@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Full stock source alpha/skin/reflection shaders rasterize independent GL
 // atlases. Native source probes are owned metadata and authored cube assets;
 // no observed GL material, depth, irradiance result or atlas enters D3D.

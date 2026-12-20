@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 // Arithmetic port of class1/deferred/cloudsF.glsl (Linden Research,
 // LGPL-2.1-or-later, see source shader for full license). Resource sampling,

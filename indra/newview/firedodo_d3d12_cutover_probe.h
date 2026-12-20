@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Bounded source and scheduler for a native cutover local reflection probe.
 #pragma once
 
@@ -536,31 +538,38 @@ public:
         return mProducer.create(device, queue, identity, config, true, layout, cacheRetiredCommands);
     }
 
-    HRESULT begin(Id generation, const CutoverProbeScene& scene)
+    HRESULT begin(Id generation, const CutoverProbeScene& scene, const char** outFailReason = nullptr)
     {
-        if (!mProducer.created() || mProducer.poisoned()) return E_UNEXPECTED;
-        if (scene.probeKey != mProducer.policy().identity().defaultProbe || !cutover_probe_detail::validScene(scene))
-            return E_INVALIDARG;
-        if (!idle()) return E_PENDING;
+        auto fail = [outFailReason](HRESULT hr, const char* reason) noexcept -> HRESULT {
+            if (outFailReason) *outFailReason = reason;
+            return hr;
+        };
+        if (!mProducer.created() || mProducer.poisoned()) return fail(E_UNEXPECTED, "not_created_or_poisoned");
+        if (scene.probeKey != mProducer.policy().identity().defaultProbe) return fail(E_INVALIDARG, "probe_key_mismatch");
+        if (!cutover_probe_detail::validScene(scene)) return fail(E_INVALIDARG, "invalid_scene");
+        if (!idle()) return fail(E_PENDING, "not_idle");
         if (!mProducer.retired())
         {
             const HRESULT progress = mProducer.poll();
-            if (FAILED(progress)) return progress;
-            if (!mProducer.retired()) return E_PENDING;
+            if (FAILED(progress)) return fail(progress, "poll_failed");
+            if (!mProducer.retired()) return fail(E_PENDING, "not_retired");
         }
+        if (generation == 0 || generation == invalidCompletion || generation <= mProducer.policy().lastGeneration())
+            return fail(E_INVALIDARG, "stale_generation");
 
         auto source = std::make_shared<cutover_probe_detail::SourceDraw>();
         const HRESULT prepared = source->create(mDevice.Get(), mPipeline, scene, mProducer.policy().config().sourceExtent().width);
-        if (FAILED(prepared)) return prepared;
+        if (FAILED(prepared)) return fail(prepared, "source_create_failed");
         cutover_probe_detail::CpuScope beginCpu(cutover_probe_detail::activeNativeSceneCpuProbeForTest(),
                                                cutover_probe_detail::CpuPhase::ProbeGenerationBegin);
         const HRESULT started = mProducer.begin(generation);
         beginCpu.finish();
-        if (FAILED(started)) return started;
+        if (FAILED(started)) return fail(started, "producer_begin_failed");
         mSource = std::move(source);
         mOrigin = scene.origin;
         mNearClip = scene.nearClip;
         mFarClip = scene.farClip;
+        if (outFailReason) *outFailReason = nullptr;
         return S_OK;
     }
 
@@ -597,6 +606,7 @@ public:
 
     bool idle() const { return mProducer.policy().stage() == ReflectionProbeUpdateStage::Idle; }
     bool poisoned() const { return mProducer.poisoned(); }
+    Id lastGeneration() const { return mProducer.policy().lastGeneration(); }
     ReflectionProbeUpdateStage stage() const { return mProducer.policy().stage(); }
     ReflectionProbeNativeGeneration published() const { return mProducer.published(); }
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_rtx_dxr_bvh_internal.h
  * @brief DXR BLAS slab pool, compaction ring, and multi-part BVH cache state & helpers (M6b).
@@ -28,7 +30,7 @@ namespace firedodo_d3d12_rtx
         uint32_t uDxrRestirSlotChangedMask[4]; // 128-bit mask: bit s set iff punctual light slot s changed owner
         float    uDxrMultiBounceParams[4];   // x=multiBounceEnabled, y=baseCellMeters, z=radCacheReset, w=bounce2Intensity
         uint32_t uDxrRadCacheParams[4];      // x=cacheCapacity, y=maxAgeFrames, z=flags(1=rrHitDist,2=radCache,4=bounce2), w=frameIdx
-        uint8_t  pad[16];
+        float    uDxrSoftShadowParams[4];    // Paket 5: x=penumbraScale, y=tan(sunHalfAngleRad), z=activeLightCount, w=probeAmbScale (<0 if invalid/classic)
     };
     static_assert(sizeof(DxrBindlessFrameCBData) == 256, "DxrBindlessFrameCBData must be 256B");
 
@@ -65,6 +67,7 @@ namespace firedodo_d3d12_rtx
             UINT64 capacityBytes = 0u;
             UINT64 liveBytes = 0u;
             std::uint32_t liveAllocCount = 0u;
+            std::uint32_t idleReclaimCalls = 0u;
             std::vector<FreeRange> freeRanges;
         };
 
@@ -81,10 +84,17 @@ namespace firedodo_d3d12_rtx
         std::vector<DeferredFree> deferredFrees;
         UINT64 totalSuballocatedBytes = 0u;
         UINT64 totalDedicatedBytes = 0u;
+        std::size_t warmSlabsToKeep = 1u;
+        std::uint64_t createdResourceCount = 0u;
+        std::uint64_t asyncSpareAdoptedCount = 0u;
 
         static void coalesceFreeRange(std::vector<FreeRange>& ranges, UINT64 offset, UINT64 size);
         bool hasAnyResources() const noexcept;
         UINT64 totalUsedBytes() const noexcept;
+        UINT64 totalFreeBytes() const noexcept;
+        bool hasRoomInExistingSlabs(UINT64 reqBytes) const noexcept;
+        bool hasRoomOrReadySpare(ID3D12Device5* dev5, UINT64 reqBytes) const noexcept;
+        void prefetchSpareSlabIfNeeded(ID3D12Device5* dev5, UINT64 freeHeadroomThresholdBytes = kSlabBytes) noexcept;
         void reclaimCompletedFrees(
             std::uint64_t completedBridgeFence,
             void* devicePtr,
@@ -97,7 +107,11 @@ namespace firedodo_d3d12_rtx
             U64& presentFenceValue,
             U64 presentCount,
             const char* reason) noexcept;
-        bool allocate(ID3D12Device5* dev5, UINT64 reqBytes, DxrBlasAllocation& outAlloc) noexcept;
+        bool allocate(
+            ID3D12Device5* dev5,
+            UINT64 reqBytes,
+            DxrBlasAllocation& outAlloc,
+            bool allowSyncSlabCreate = true) noexcept;
         bool freeAllocation(
             DxrBlasAllocation& ioAlloc,
             U64 lastSubmittedFence,
@@ -141,7 +155,12 @@ namespace firedodo_d3d12_rtx
         std::uint64_t poseHash = 0u;
         std::uint64_t pendingPoseHash = 0u;
         DxrBlasAllocation alloc{};
+        DxrBlasAllocation ommAlloc{};
         UINT64 scratchCap = 256ULL;
+        UINT64 ommScratchCap = 0u;
+        std::uint64_t ommMaterialKey = 0u;
+        std::uint32_t ommTriCount = 0u;
+        std::uint8_t ommSubdivLevel = 3u;
         U64 lastSubmittedFence = 0u;
         U64 lastAsyncDxrFence = 0u;
         std::uint64_t lastRefitFrame = 0u;
@@ -149,6 +168,8 @@ namespace firedodo_d3d12_rtx
         U32 refitCount = 0u;
         float initialAabbExtent = 0.0f;
         float prevAabbExtent = 0.0f;
+        bool hasOmm = false;
+        bool ommBuilt = false;
         bool built = false;
         bool usedThisFrame = false;
     };
@@ -331,6 +352,7 @@ namespace firedodo_d3d12_rtx
     extern ID3D12PipelineState*          sDxrRestirSpatialShadePso;
     extern ID3D12PipelineState*          sDxrRestirDenoisePso;
     extern ID3D12PipelineState*          sDxrRadCacheResolvePso;
+    extern ID3D12PipelineState*          sDxrWaterReflPso;
     extern ID3D12RootSignature*          sDxrOmmBakeRootSig;
     extern ID3D12PipelineState*          sDxrOmmBakePso;
     extern ID3D12StateObject*            sDxrSerRtPso;
@@ -403,6 +425,16 @@ namespace firedodo_d3d12_rtx
         float camX,
         float camY,
         float camZ) noexcept;
+    float extractStaticPartEdgeDistSq(
+        const FiredodoDxrStaticPartV1& part,
+        float camX,
+        float camY,
+        float camZ) noexcept;
+    bool shouldForceDistantFoliageOpaque(
+        const FiredodoDxrStaticPartV1& part,
+        float camX,
+        float camY,
+        float camZ) noexcept;
     float extractSkinnedPartAabbExtent(const FiredodoDxrStaticPartV1& part) noexcept;
     void releaseDynamicSkinnedBLASResourcesAssumedDrained() noexcept;
 
@@ -431,6 +463,10 @@ namespace firedodo_d3d12_rtx
         const FiredodoDxrStaticPartV1& part,
         const MultiPartStaticBlasEntry* entry,
         bool forceDistantFoliageOpaque,
+        bool ommEnabledThisFrame) noexcept;
+    UINT computeDxrSkinnedInstanceFlags(
+        const FiredodoDxrStaticPartV1& part,
+        const DynamicSkinnedSliceBlasEntry* entry,
         bool ommEnabledThisFrame) noexcept;
     bool ensureDxrOmmBakeStagingSlice(
         ID3D12Device5* dev5,

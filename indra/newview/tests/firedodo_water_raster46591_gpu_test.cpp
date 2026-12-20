@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Independent odd-height capture. No original water shader, texture or LOD bias.
 #define FIREDODO_WATER_LOD_TRIANGLE_FOCUSED_TEST
 #define FIREDODO_WATER_LOD_TRIANGLE_FRAME46591

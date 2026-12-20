@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_scene_local_probes_internal.h
  * @brief Local reflection probe selection, scene capture cache, and multi-probe planner (M4b).

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 // Port of class1/deferred/cloudsV.glsl, Linden Research, LGPL-2.1-or-later.
 // Clip-position transformation is separate; this computes pre-raster varyings.

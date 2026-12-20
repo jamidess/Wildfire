@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 param([string]$ReferenceArchive=(Join-Path $PSScriptRoot '../../../doc/firedodo_water_perspective20679_reference_20261005.log'))
 $ErrorActionPreference='Stop'
 # Validate original source float bits and independent raster packets first.

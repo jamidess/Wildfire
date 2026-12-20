@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Separate fixed-input coarse-derivative/query crossfeed. Production unchanged.
 #define FIREDODO_IMPOSTOR_SAMPLING_REPLAY_NO_MAIN 1
 #include "firedodo_impostor_sampling_replay_test.cpp"

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Render-thread scheduling policy for the bounded native local-source owners.
 // Counts are observations of actual owners/fences supplied by the caller;
 // this policy never invents GPU completion or a completed probe publication.

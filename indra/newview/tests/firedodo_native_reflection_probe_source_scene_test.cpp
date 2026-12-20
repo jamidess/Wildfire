@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Authored source geometry/assets -> actual caller-list source recorder.
 // Original GLSL geometry + complete soften main are independent witnesses.
 // RGB is the probe dependency domain; all source alpha is saved separately.

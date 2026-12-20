@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Targeted native source ownership proof. The optional raster-provenance MRT
 // must follow the actual D24 winner, independently of canonical material masks.
 // This suite observes native resources only; it creates no GL context or image.

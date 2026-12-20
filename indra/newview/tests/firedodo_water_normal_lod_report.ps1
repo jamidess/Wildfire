@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 # Observation-only analysis of bounded, retired normal controls. No viewer,
 # texture sampling, production input injection or implicit-footprint oracle.
 Set-StrictMode -Version Latest

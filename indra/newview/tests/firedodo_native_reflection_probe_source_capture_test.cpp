@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #include "../firedodo_native_reflection_probe_source_capture.h"
 #include "../firedodo_native_reflection_probe_viewer_capture.h"
 #include "../firedodo_gl_water_underwater_capture.h"

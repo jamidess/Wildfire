@@ -644,6 +644,11 @@ void FSLSLBridge::recreateBridge()
 
     setupFSCategory([](const LLUUID& bridge_folder_id)
         {
+            if (bridge_folder_id.isNull())
+            {
+                LL_WARNS("FSLSLBridge") << "Failed to initialize LSL bridge inventory folder for recreation." << LL_ENDL;
+                return;
+            }
             FSLSLBridgeInventoryPreCreationCleanupObserver* bridgeInventoryObserver = new FSLSLBridgeInventoryPreCreationCleanupObserver(bridge_folder_id);
             bridgeInventoryObserver->startFetch();
             if (bridgeInventoryObserver->isFinished())
@@ -746,6 +751,11 @@ void FSLSLBridge::initBridge()
 
     setupFSCategory([this](const LLUUID& bridge_folder_id)
         {
+            if (bridge_folder_id.isNull())
+            {
+                LL_WARNS("FSLSLBridge") << "Failed to initialize LSL bridge inventory folder." << LL_ENDL;
+                return;
+            }
             LLUUID libCatID = findFSBridgeContainerCategory();
 
             //check for inventory load
@@ -789,6 +799,11 @@ void FSLSLBridge::startCreation()
     //if bridge object doesn't exist - create and attach it, update script.
     setupFSCategory([this](const LLUUID& bridge_folder_id)
         {
+            if (bridge_folder_id.isNull())
+            {
+                LL_WARNS("FSLSLBridge") << "Failed to resolve LSL bridge inventory folder before creation." << LL_ENDL;
+                return;
+            }
             LLViewerInventoryItem* fsBridge = findInvObject(mCurrentFullName, bridge_folder_id);
 
             //detach everything else
@@ -1488,41 +1503,14 @@ bool FSLSLBridge::isItemAttached(const LLUUID& iID)
 
 void FSLSLBridge::setupFSCategory(inventory_func_type callback)
 {
-    if (LLUUID fsCatID = gInventory.findCategoryByName(ROOT_FIRESTORM_FOLDER); !fsCatID.isNull())
-    {
-        LLInventoryModel::item_array_t* items;
-        LLInventoryModel::cat_array_t* cats;
-        gInventory.getDirectDescendentsOf(fsCatID, cats, items);
-        if (cats)
+    get_or_create_viewer_subfolder(FS_BRIDGE_FOLDER, [this, callback](const LLUUID& new_cat_id)
         {
-            for (const auto& cat : *cats)
+            mBridgeFolderID = new_cat_id;
+            if (callback)
             {
-                if (cat->getName() == FS_BRIDGE_FOLDER)
-                {
-                    mBridgeFolderID = cat->getUUID();
-                    callback(mBridgeFolderID);
-                    return;
-                }
-            }
-        }
-
-        gInventory.createNewCategory(fsCatID, LLFolderType::FT_NONE, FS_BRIDGE_FOLDER, [this, callback](const LLUUID& new_cat_id)
-            {
-                mBridgeFolderID = new_cat_id;
                 callback(mBridgeFolderID);
-            });
-    }
-    else
-    {
-        gInventory.createNewCategory(gInventory.getRootFolderID(), LLFolderType::FT_NONE, ROOT_FIRESTORM_FOLDER, [this, callback](const LLUUID& new_cat_id)
-            {
-                gInventory.createNewCategory(new_cat_id, LLFolderType::FT_NONE, FS_BRIDGE_FOLDER, [this, callback](const LLUUID& new_cat_id)
-                    {
-                        mBridgeFolderID = new_cat_id;
-                        callback(mBridgeFolderID);
-                    });
-            });
-    }
+            }
+        });
 }
 
 // This used to be the place where the bridge folder was also created before it got moved to setupFSCategory.

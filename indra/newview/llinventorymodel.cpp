@@ -491,6 +491,7 @@ LLInventoryModel::~LLInventoryModel()
 
 void LLInventoryModel::cleanupInventory()
 {
+    reset_viewer_folder_creation_state();
     empty();
     // Deleting one observer might erase others from the list, so always pop off the front
     while (!mObservers.empty())

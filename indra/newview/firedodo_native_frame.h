@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Pure planning contract for the first D3D12-only offscreen slice.
 // Owns no GPU resources and issues no barriers, submissions, signals or waits.
 #pragma once

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #include "../firedodo_gl_ambient_occlusion_capture.h"
 #include "../firedodo_native_directional_shadow_filter_parameters.h"
 #include <algorithm>

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_scene_avatar_harvest.cpp
  * @brief Step 2B system avatar mesh harvest and crowd avatar impostor/3D loop (M4f).
@@ -1033,9 +1035,9 @@ namespace firedodo_d3d12_scene
         const auto mostlyOccupied = [](U32 total, U32 dead, U32 limit) {
             return total - std::min(total, dead) >= (limit / 100u) * 85u;
         };
-        return mostlyOccupied(arena.sRiggedBindArenaTotalVerts, arena.sRiggedBindArenaDeadVerts, kMaxRiggedBindArenaVerts) ||
-            mostlyOccupied(arena.sRiggedBindArenaTotalIndices, arena.sRiggedBindArenaDeadIndices, kMaxRiggedBindArenaIndices) ||
-            mostlyOccupied(arena.sSkinnedOutputArenaTotalVerts, arena.sSkinnedOutputArenaDeadVerts, kMaxGpuSkinnedOutputVerts);
+        return mostlyOccupied(arena.sRiggedBindArenaTotalVerts, arena.sRiggedBindArenaDeadVerts, riggedArenaEffectiveVertCap()) ||
+            mostlyOccupied(arena.sRiggedBindArenaTotalIndices, arena.sRiggedBindArenaDeadIndices, riggedArenaEffectiveIndexCap()) ||
+            mostlyOccupied(arena.sSkinnedOutputArenaTotalVerts, arena.sSkinnedOutputArenaDeadVerts, riggedArenaEffectiveSkinnedCap());
     }
 
     // A cold crowd slot may have no geometry yet. Respect intentional alpha
@@ -1409,6 +1411,13 @@ namespace firedodo_d3d12_scene
                         }
                         else
                         {
+                            const U64 partTexKey = worldTextureKeyForTex(partTex);
+                            if (isPriorityClassicAvTex && partTexKey != 0u)
+                            {
+                                // Keep close/self baked avatar skin in 8-bit BC7 instead of 4-bpp RGB565 BC1
+                                // to avoid green/pink contour banding on smooth skin gradients (notably under FSR RCAS).
+                                firedodo_d3d12_cutover::noteWorldTexBc7MaterialQuality(partTexKey);
+                            }
                             const U32 savedClassicGoal = texResolverPtr->activeDrawScreenGoalDim;
                             const std::uint8_t savedClassicOwner = texResolverPtr->activeDrawOwnerBit;
                             texResolverPtr->activeDrawScreenGoalDim = classicAvGoalDim;
@@ -1416,7 +1425,7 @@ namespace firedodo_d3d12_scene
                             partTexSlot = resolveWorldTextureSrvSlot(partTex, 0u, isPriorityClassicAvTex, classicAvGoalDim, false, true);
                             texResolverPtr->activeDrawOwnerBit = savedClassicOwner;
                             texResolverPtr->activeDrawScreenGoalDim = savedClassicGoal;
-                            avTexCache.keys[static_cast<std::size_t>(meshId)] = worldTextureKeyForTex(partTex);
+                            avTexCache.keys[static_cast<std::size_t>(meshId)] = partTexKey;
                         }
                         avTexCache.slots[static_cast<std::size_t>(meshId)] = partTexSlot;
                     }
@@ -2101,9 +2110,7 @@ namespace firedodo_d3d12_scene
                         0.0f, 0.0f, 1.0f, -camOriginArr[2],
                         0.0f, 0.0f, 0.0f,  1.0f};
                     draw.baseColor = isJellyDoll ? jellyColor : std::array<float, 4>{1.0f, 1.0f, 1.0f, 1.0f};
-                    draw.materialParams = isJellyDoll
-                        ? std::array<float, 4>{1.0f, 0.0f, 0.0f, 0.0f}
-                        : std::array<float, 4>{0.52f, 0.04f, 0.0f, 0.0f};
+                    draw.materialParams = std::array<float, 4>{1.0f, 0.0f, 0.0f, 0.0f};
                     draw.texCoordScaleBias = {
                         1.0f,
                         1.0f,
@@ -2502,9 +2509,7 @@ namespace firedodo_d3d12_scene
                     0.0f, 0.0f, 1.0f, -camOriginArr[2],
                     0.0f, 0.0f, 0.0f,  1.0f};
                 draw.baseColor = isJellyDoll ? jellyColor : std::array<float, 4>{1.0f, 1.0f, 1.0f, 1.0f};
-                draw.materialParams = isJellyDoll
-                    ? std::array<float, 4>{1.0f, 0.0f, 0.0f, 0.0f}
-                    : std::array<float, 4>{0.52f, 0.04f, 0.0f, 0.0f};
+                draw.materialParams = std::array<float, 4>{1.0f, 0.0f, 0.0f, 0.0f};
                 draw.texCoordScaleBias = {
                     1.0f,
                     1.0f,
@@ -3322,8 +3327,13 @@ namespace firedodo_d3d12_scene
         // (unless dec.proxyDiscoveryHold is active, where proxy draws stay on screen while Step 2b discovers cold 3D slices).
         if (dec.useAnimatedProxy)
         {
+            const auto tProxyCall = sample2bAvClock ? ClubClock::now() : ClubClock::time_point{};
             const bool proxyEmitted = tryHarvestOrScheduleAnimatedAvatarProxy(
                 dec, attachments, proxyCapturesThisFrame, frameProxyDraws, frameProxyVerts, frameProxyTris);
+            if (sample2bAvClock)
+            {
+                clubAvatarLoop.proxyMs += std::chrono::duration<double, std::milli>(ClubClock::now() - tProxyCall).count();
+            }
             if (proxyEmitted && !dec.proxyDiscoveryHold)
             {
                 // R145: Step 2bOct rejects ready Animated Proxy attachments in O(1) via
@@ -5732,8 +5742,13 @@ namespace firedodo_d3d12_scene
                 const std::uint16_t savedActiveHarvestDecIdx = activeHarvestAvatarDecIdx;
                 activeHarvestAvatarDecIdx = 0u;
                 dec.useAnimatedProxy = true;
+                const auto tProxyFbCall = sample2bAvClock ? ClubClock::now() : ClubClock::time_point{};
                 const bool proxyFallbackEmitted = tryHarvestOrScheduleAnimatedAvatarProxy(
                     dec, attachments, proxyCapturesThisFrame, frameProxyDraws, frameProxyVerts, frameProxyTris);
+                if (sample2bAvClock)
+                {
+                    clubAvatarLoop.proxyMs += std::chrono::duration<double, std::milli>(ClubClock::now() - tProxyFbCall).count();
+                }
                 activeHarvestAvatarDecIdx = savedActiveHarvestDecIdx;
                 if (proxyFallbackEmitted)
                 {

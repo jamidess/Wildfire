@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual fullbrightShinyV/F is the independent forward material oracle.
 // The native fixture never imports a GL-rendered scene image.
 #define NOMINMAX

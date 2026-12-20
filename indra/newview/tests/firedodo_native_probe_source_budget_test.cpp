@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Reuse authored original source-scene data only; neither inherited entrypoint
 // runs. No GL context, device, image readback or memory query is performed.
 #ifndef FIREDODO_NATIVE_ADAPTIVE_SOURCE_FIXTURE

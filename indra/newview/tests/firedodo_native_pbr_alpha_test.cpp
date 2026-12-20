@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Native target/readback boilerplate is shared with the forward legacy tests.
 // All PBR color/UV/visibility expectations below use independent scalar stock
 // pbralphaV/F + deferredUtil equations, not production shader/string helpers.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /** One-shot, local-only inspection of replacement alpha composition.
  * Raw RGBA float32 preserves HDR and alpha; no tone mapping or quantization.
  */

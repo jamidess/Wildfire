@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Real GrassRenderer/GrassResourceSet geometry branch; no viewer activation.
 // The renamed reference main is never called. Test waits are bounded oracles.
 #define FIREDODO_GEOMETRY_COPY_TEST_HOOKS

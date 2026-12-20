@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Original texture sampler helpers; no earlier recenter candidate is executed.
 #define FIREDODO_NORMAL_REPLAY_HELPERS_ONLY
 #include "firedodo_water_recenter20679_samples_gpu_test.cpp"

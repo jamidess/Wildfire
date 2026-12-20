@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Reuse the established hidden WGL context and GL entry-point loader only.
 // The fixture's old main is compiled but never executed by this regression.
 #pragma warning(push)

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_shaders_dxr_bcn.cpp
  * @brief Embedded HLSL shader sources for DXR raytracing, denoise, HDR reflection composite, and GPU BCn compression (M1 split)
@@ -43,6 +45,7 @@ cbuffer DxrBindlessFrameCB : register(b1, space0)
     uint4  uDxrRestirSlotChangedMask;
     float4 uDxrMultiBounceParams;
     uint4  uDxrRadCacheParams;
+    float4 uDxrSoftShadowParams;
 };
 
 struct FiredodoGpuInstanceMetaV1
@@ -66,6 +69,13 @@ struct DxrGpuPunctualLight
     float4 spotDirAndCosCutoff;
     float4 projParams;
     row_major float4x4 worldCamRelToProjUvClip;
+};
+
+struct DxrGpuEmissiveLight
+{
+    float4 posCamRelAndRadius;
+    float4 colorAndClearance;
+    uint4  texSlotAndFlags;
 };
 
 struct FiredodoGpuDrawTexMatrix2x3
@@ -524,7 +534,15 @@ float restirComputeEmitterClearance(DxrGpuPunctualLight lt, float3 L, float ligh
 // Wildfire R154 + R154c + R159f (PT Steg 2): Hardware DXR shadow ray helper for local point lights, spotlights,
 // and projectors using InstanceMask 0x04u (local-light shadow casters only — fullbright bulbs/lenses with 0x01u
 // and compact light-enclosing lamp housings with 0x03u cast crisp sun shadows without self-shadowing their own light).
-float traceDxrPunctualShadowVis(float3 origin, float3 dir, float lightDist, float emitterClearance, uint maxAlphaSteps)
+float traceDxrPunctualShadowVis(
+    float3 origin,
+    float3 dir,
+    float lightDist,
+    float emitterClearance,
+    uint maxAlphaSteps,
+    float2 jitterXi = float2(0.5f, 0.5f),
+    float emitterRadiusM = 0.0f,
+    bool useSecOmm = false)
 {
     const float backoff = (emitterClearance > 0.01f)
         ? emitterClearance
@@ -533,14 +551,36 @@ float traceDxrPunctualShadowVis(float3 origin, float3 dir, float lightDist, floa
     {
         return 1.0f;
     }
+    float3 rayDir = dir;
+    float rayMaxT = max(lightDist - backoff, 0.02f);
+    // Paket 5: Perturb punctual shadow ray across finite emitter disk radius for physically soft area shadows.
+    if (emitterRadiusM > 1e-3f && lightDist > 0.25f)
+    {
+        const float effRad = min(emitterRadiusM, lightDist * 0.18f);
+        const float3 upRef = (abs(dir.z) < 0.99f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
+        const float3 tAxis = normalize(cross(upRef, dir));
+        const float3 bAxis = cross(dir, tAxis);
+        const float diskR = sqrt(saturate(jitterXi.x)) * effRad;
+        const float diskPhi = jitterXi.y * 6.2831853f;
+        const float3 jitterTarget = dir * lightDist + tAxis * (cos(diskPhi) * diskR) + bAxis * (sin(diskPhi) * diskR);
+        const float jLen = length(jitterTarget);
+        if (jLen > 1e-4f)
+        {
+            rayDir = jitterTarget / jLen;
+            rayMaxT = max(jLen - backoff, 0.02f);
+        }
+    }
     RayDesc ray;
     ray.Origin = origin;
-    ray.Direction = dir;
+    ray.Direction = rayDir;
     ray.TMin = 0.015f;
-    ray.TMax = max(lightDist - backoff, 0.02f);
+    ray.TMax = rayMaxT;
 
     FIREDODO_RAYQUERY rq;
-    rq.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x04u, ray);
+    const uint punctualRayFlags =
+        RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH |
+        (useSecOmm ? FIREDODO_RAY_FLAG_SEC_OMM : RAY_FLAG_NONE);
+    rq.TraceRayInline(gSceneTlas, punctualRayFlags, 0x04u, ray);
     float trans = 1.0f;
     uint steps = 0u;
     uint emptySkips = 0u;
@@ -596,20 +636,23 @@ float3 evaluateDxrPunctualLightsAtHit(
     uint pLightCount = 0u;
     uint pLightStride = 0u;
     gDxrPunctualLights.GetDimensions(pLightCount, pLightStride);
-    const uint activeCount = (uDxrRestirParams0.x > 0.5f)
+    const uint lightSpan = (uDxrRestirParams0.x > 0.5f)
         ? min(pLightCount, min(uint(uDxrRestirParams0.x + 0.5f), 128u))
         : min(pLightCount, maxLights);
-    if (activeCount == 0u)
+    if (lightSpan == 0u)
     {
         return float3(0.0f, 0.0f, 0.0f);
     }
+    const uint activeCount = (uDxrSoftShadowParams.z > 0.5f)
+        ? min(uint(uDxrSoftShadowParams.z + 0.5f), lightSpan)
+        : lightSpan;
 
     const bool traceSecShadow = ((uDxrFlags.z & 4u) != 0u);
     const float3 hitCamRel = hitWorldPos - uDxrCameraOriginAndRoughCut.xyz;
     if (!traceSecShadow)
     {
         float3 accum = float3(0.0f, 0.0f, 0.0f);
-        const uint pLoopCount = min(activeCount, maxLights);
+        const uint pLoopCount = min(lightSpan, maxLights);
         [loop]
         for (uint li = 0u; li < pLoopCount; ++li)
         {
@@ -641,10 +684,12 @@ float3 evaluateDxrPunctualLightsAtHit(
         return accum;
     }
 
-    // Shadowed RIS across ALL active lights (up to 128): deterministic scan when <= 32, stratified 32-candidate RIS otherwise.
-    const bool fullScan = (activeCount <= 32u);
-    const uint candCount = fullScan ? activeCount : 32u;
-    const float invSourceScale = fullScan ? 1.0f : (float(activeCount) / 32.0f);
+    // I12c: Shadowed RIS across ALL active lights (up to 128): scan exhaustively when <=32 active
+    // lights sit in a compact span (<=48 slots, avoiding unnecessary RIS variance from empty slot holes),
+    // otherwise stratified 32-candidate RIS across lightSpan.
+    const bool fullScan = (lightSpan <= 32u) || (activeCount <= 32u && lightSpan <= 48u);
+    const uint candCount = fullScan ? lightSpan : 32u;
+    const float invSourceScale = fullScan ? 1.0f : (float(lightSpan) / 32.0f);
     uint rng = (px.x * 1973u) ^ (px.y * 9277u) ^ (frameIdx * 26699u) ^ (dimSalt * 747796405u) ^ 0x9E3779B9u;
     float wSum = 0.0f;
     float winPdf = 0.0f;
@@ -661,7 +706,7 @@ float3 evaluateDxrPunctualLightsAtHit(
         const uint rOut = (rh >> 22u) ^ rh;
         const uint li = fullScan
             ? ci
-            : min((ci * activeCount + (rOut % activeCount)) / candCount, activeCount - 1u);
+            : min((ci * lightSpan + (rOut % lightSpan)) / candCount, lightSpan - 1u);
 
         const DxrGpuPunctualLight ltSec = gDxrPunctualLights[li];
         const float4 posRad = ltSec.posCamRelAndRadius;
@@ -716,13 +761,19 @@ float3 evaluateDxrPunctualLightsAtHit(
     {
         return float3(0.0f, 0.0f, 0.0f);
     }
-    const float vis = traceDxrPunctualShadowVis(hitWorldPos + hitN * 0.02f, winDir, winDist, winClear, 4u);
+    const float vis = traceDxrPunctualShadowVis(hitWorldPos + hitN * 0.02f, winDir, winDist, winClear, 4u, float2(0.5f, 0.5f), 0.0f, true);
     if (vis <= 0.01f)
     {
         return float3(0.0f, 0.0f, 0.0f);
     }
-    const float risW = min(wSum / winPdf, 16.0f);
-    return winRad * (vis * risW);
+    const float risW = min(wSum / max(winPdf, 1e-6f), 512.0f);
+    float3 risRad = winRad * (vis * risW);
+    const float risLuma = dot(risRad, float3(0.2126f, 0.7152f, 0.0722f));
+    if (risLuma > 12.0f)
+    {
+        risRad *= (12.0f / risLuma);
+    }
+    return risRad;
 }
 )") + std::string(R"(
 
@@ -731,16 +782,27 @@ float3 unprojectDxrPoint(float2 ndcXy, float depthVal)
     const float4 h = mul(uDxrInvViewProj, float4(ndcXy, depthVal, 1.0f));
     const float invW = (abs(h.w) > 1e-7f) ? (1.0f / h.w) : 1.0f;
     float3 p = h.xyz * invW;
-    if (uDxrFlags.y != 0u)
+    if ((uDxrFlags.y & 1u) != 0u)
     {
         p += uDxrCameraOriginAndRoughCut.xyz;
     }
     return p;
 }
 
-// Wildfire R153 (PT Steg 1C): Spatiotemporal Owen-scrambled 2D Sobol sampler (Burley 2020 + 4x4 Bayer stratification).
-// Every 4x4 pixel tile forms a complete 16-sample (0,2)-net in a single frame AND every individual pixel visits
-// all 16/64/4096 strata cleanly across frames, yielding crisp high-frequency error for DLSS-RR and Atrous denoising.
+// Wildfire R153 (PT Steg 1C): Per-pixel Owen-scrambled 2D Sobol sampler (Burley 2020).
+// Uses a full-avalanche per-pixel seed so adjacent pixels are completely decorrelated (zero
+// 4x4/8x8 diagonal parity waves under DLSS-RR/ReBLUR) while each pixel visits all 16/64/4096
+// (0,2)-net strata cleanly across frames.
+uint dxrSobolHash32(uint h)
+{
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= h >> 15u;
+    h *= 0x846ca68bu;
+    h ^= h >> 16u;
+    return h;
+}
+
 uint dxrLaineKarrasPermute(uint x, uint seed)
 {
     x += seed;
@@ -758,12 +820,11 @@ uint dxrOwenHash(uint x, uint seed)
 
 float2 dxrSampleOwenSobol2D(uint2 px, uint frameIdx, uint dimSalt)
 {
-    const uint tx = px.x & 3u;
-    const uint ty = px.y & 3u;
-    const uint bayer4 = (((tx ^ ty) & 1u) << 3u) | ((ty & 1u) << 2u) |
-                        ((((tx ^ ty) >> 1u) & 1u) << 1u) | ((ty >> 1u) & 1u);
-    const uint sampleIdx = (((frameIdx & 15u) ^ bayer4) | (((frameIdx >> 4u) & 255u) << 4u));
-    const uint tileSeed = ((px.x >> 2u) * 1973u) ^ ((px.y >> 2u) * 9277u) ^ (dimSalt * 26699u);
+    const uint sampleIdx = frameIdx & 4095u;
+    const uint seed0 = dxrSobolHash32(
+        (px.x * 0x9E3779B9u) ^
+        dxrSobolHash32((px.y * 0x85EBCA6Bu) ^ (dimSalt * 0xC2B2AE35u)));
+    const uint seed1 = dxrSobolHash32(seed0 ^ 0x63D83595u);
     const uint s0 = reversebits(sampleIdx);
     uint s1 = 0u;
     uint v = 0x80000000u;
@@ -778,14 +839,15 @@ float2 dxrSampleOwenSobol2D(uint2 px, uint frameIdx, uint dimSalt)
         v ^= (v >> 1u);
         idx >>= 1u;
     }
-    const uint o0 = dxrOwenHash(s0, tileSeed ^ 0xA511E9B3u);
-    const uint o1 = dxrOwenHash(s1, tileSeed ^ 0x63D83595u);
+    const uint o0 = dxrOwenHash(s0, seed0);
+    const uint o1 = dxrOwenHash(s1, seed1);
     return float2(
         float(o0 >> 8u) * (1.0f / 16777216.0f),
         float(o1 >> 8u) * (1.0f / 16777216.0f));
 }
 
-// R82 (DXR 6.4) + R153 (PT Steg 1C): Roughness-driven GGX importance-sampled reflection ray generator.
+// R82 (DXR 6.4) + R153 + Fas 3 S6: Dupuy & Benyoub (2023) Spherical-Cap GGX VNDF reflection ray generator.
+// Samples only microfacet normals visible from V (zero wasted rays below horizon at grazing angles).
 float3 sampleDxrGgxReflectionDir(float3 worldN, float3 incidentDir, float roughness, uint2 px, uint frameIdx)
 {
     const float3 mirrorDir = normalize(reflect(incidentDir, worldN));
@@ -794,23 +856,28 @@ float3 sampleDxrGgxReflectionDir(float3 worldN, float3 incidentDir, float roughn
         return mirrorDir;
     }
     const float2 xi = dxrSampleOwenSobol2D(px, frameIdx, 0u);
-    // Clamp upper tail of GGX distribution (0.82) to suppress grazing 1-spp fireflies while preserving glossy lobe width.
-    const float u1 = clamp(xi.x * 0.82f, 0.0005f, 0.82f);
-    const float u2 = xi.y;
-    const float a = clamp(roughness * roughness, 0.004f, 0.55f);
-    const float a2 = a * a;
-    const float cosTheta = sqrt(saturate((1.0f - u1) / max(1.0f + (a2 - 1.0f) * u1, 1e-5f)));
-    const float sinTheta = sqrt(max(1.0f - cosTheta * cosTheta, 0.0f));
-    const float phi = 6.2831853f * u2;
+    // Mild upper-tail cap (0.90) tames extreme 1-spp grazing outliers while preserving visible lobe width.
+    const float u1 = clamp(xi.x * 0.90f, 0.0005f, 0.90f);
+    const float phi = 6.2831853f * xi.y;
     float sPhi = 0.0f;
     float cPhi = 1.0f;
     sincos(phi, sPhi, cPhi);
+
+    const float a = clamp(roughness * roughness, 0.004f, 0.55f);
     const float3 upRef = (abs(worldN.z) < 0.999f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
     const float3 T = normalize(cross(upRef, worldN));
     const float3 B = cross(worldN, T);
-    const float3 H = normalize(T * (sinTheta * cPhi) + B * (sinTheta * sPhi) + worldN * cosTheta);
+    const float3 V = -incidentDir;
+    const float3 vL = float3(dot(V, T), dot(V, B), max(dot(V, worldN), 1e-4f));
+    const float3 vH = normalize(float3(a * vL.x, a * vL.y, vL.z));
+    const float z = (1.0f - u1) * (1.0f + vH.z) - vH.z;
+    const float sinT = sqrt(saturate(1.0f - z * z));
+    const float3 c = float3(sinT * cPhi, sinT * sPhi, z);
+    const float3 hHem = c + vH;
+    const float3 hLocal = normalize(float3(a * hHem.x, a * hHem.y, max(hHem.z, 1e-5f)));
+    const float3 H = normalize(T * hLocal.x + B * hLocal.y + worldN * hLocal.z);
     const float3 ggxDir = normalize(reflect(incidentDir, H));
-    return (dot(ggxDir, worldN) > 0.02f) ? ggxDir : mirrorDir;
+    return (dot(ggxDir, worldN) > 0.005f) ? ggxDir : mirrorDir;
 }
 )") + std::string(R"(
 // ============================================================================
@@ -974,7 +1041,7 @@ void AHDxrSerAlphaTest(inout DxrSerPayload p, in BuiltInTriangleIntersectionAttr
             PrimitiveIndex(),
             attr.barycentrics,
             ObjectToWorld3x4(),
-            frac(p.stochU + float(p.steps) * 0.61803399f)))
+            (p.stochU < 0.0f) ? 0.5f : frac(p.stochU + float(p.steps) * 0.61803399f)))
     {
         IgnoreHit();
     }
@@ -1066,17 +1133,24 @@ bool dxrTraceShadedHit(
     FIREDODO_RAYQUERY rq;
     rq.TraceRayInline(gSceneTlas, rayFlags, instanceMask, ray);
     uint steps = 0u;
-    while (rq.Proceed() && steps < maxAlphaSteps)
+    // Phase 1 (F10): Match SER AHDxrSerAlphaTest — after maxAlphaSteps, commit without alpha test
+    // and continue calling Proceed() so closer opaque triangles still win instead of leaking sky/light.
+    while (rq.Proceed())
     {
-        ++steps;
         if (rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
         {
+            if (steps >= maxAlphaSteps)
+            {
+                rq.CommitNonOpaqueTriangleHit();
+                continue;
+            }
+            ++steps;
             if (evaluateDxrCandidateAlphaPassed(
                     rq.CandidateInstanceID(),
                     rq.CandidatePrimitiveIndex(),
                     rq.CandidateTriangleBarycentrics(),
                     rq.CandidateObjectToWorld3x4(),
-                    frac(stochU + float(steps) * 0.61803399f)))
+                    (stochU < 0.0f) ? 0.5f : frac(stochU + float(steps) * 0.61803399f)))
             {
                 rq.CommitNonOpaqueTriangleHit();
             }
@@ -1094,7 +1168,214 @@ bool dxrTraceShadedHit(
     return false;
 }
 #endif
+)") + std::string(R"(
+// Deterministic mirror base ray: skips alpha-blend overlays (kMatFlagDxrAlphaBlend = 524288u)
+// so BVH traversal order can never hard-cut sheer curtains or AO decals into flickering black slabs.
+bool dxrTraceMirrorOpaqueHit(
+    RayDesc ray,
+    uint instanceMask,
+    uint maxAlphaSteps,
+    out uint outInstId,
+    out uint outPrimIdx,
+    out float outRayT,
+    out float2 outBary,
+    out float3x4 outO2W)
+{
+    outInstId = 0u;
+    outPrimIdx = 0u;
+    outRayT = ray.TMax;
+    outBary = float2(0.0f, 0.0f);
+    outO2W = (float3x4)0;
 
+    FIREDODO_RAYQUERY rq;
+    rq.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, instanceMask, ray);
+    uint steps = 0u;
+    const uint effMaxSteps = max(maxAlphaSteps, 48u);
+    while (rq.Proceed())
+    {
+        if (rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            const uint cInst = rq.CandidateInstanceID();
+            if (cInst < uInstanceCount && (gInstanceMeta[cInst].materialFlags & 524288u) != 0u)
+            {
+                continue;
+            }
+            if (steps >= effMaxSteps)
+            {
+                rq.CommitNonOpaqueTriangleHit();
+                continue;
+            }
+            ++steps;
+            if (evaluateDxrCandidateAlphaPassed(
+                    cInst,
+                    rq.CandidatePrimitiveIndex(),
+                    rq.CandidateTriangleBarycentrics(),
+                    rq.CandidateObjectToWorld3x4(),
+                    0.5f))
+            {
+                rq.CommitNonOpaqueTriangleHit();
+            }
+        }
+    }
+    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+    {
+        outInstId = rq.CommittedInstanceID();
+        outPrimIdx = rq.CommittedPrimitiveIndex();
+        outRayT = rq.CommittedRayT();
+        outBary = rq.CommittedTriangleBarycentrics();
+        outO2W = rq.CommittedObjectToWorld3x4();
+        return true;
+    }
+    return false;
+}
+
+// Smooth, order-independent back-to-front compositing of up to 4 nearest alpha-blend overlays
+// (sheer curtains, glass, AO decals) in front of the opaque mirror reflection hit.
+float3 dxrCompositeMirrorAlphaOverlays(
+    RayDesc baseRay,
+    float maxOverlayT,
+    float3 baseColorRgb,
+    float3 sunDir,
+    uint vpH,
+    float viewDist)
+{
+    RayDesc blendRay = baseRay;
+    blendRay.TMax = max(maxOverlayT, blendRay.TMin + 0.002f);
+
+    float bT[4] = { 1e30f, 1e30f, 1e30f, 1e30f };
+    uint bInst[4] = { 0u, 0u, 0u, 0u };
+    uint bPrim[4] = { 0u, 0u, 0u, 0u };
+    float2 bBary[4] = { float2(0.0f, 0.0f), float2(0.0f, 0.0f), float2(0.0f, 0.0f), float2(0.0f, 0.0f) };
+    float3x4 bO2W[4] = { (float3x4)0, (float3x4)0, (float3x4)0, (float3x4)0 };
+    uint bCount = 0u;
+
+    FIREDODO_RAYQUERY rq;
+    rq.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x01u, blendRay);
+    uint guard = 0u;
+    while (rq.Proceed() && guard < 48u)
+    {
+        if (rq.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            continue;
+        }
+        const uint cInst = rq.CandidateInstanceID();
+        if (cInst >= uInstanceCount || (gInstanceMeta[cInst].materialFlags & 524288u) == 0u)
+        {
+            continue;
+        }
+        ++guard;
+        const float cT = rq.CandidateTriangleRayT();
+        if (cT > maxOverlayT || (bCount == 4u && cT >= bT[3]))
+        {
+            continue;
+        }
+        const uint cPrim = rq.CandidatePrimitiveIndex();
+        bool dup = false;
+        [unroll]
+        for (uint dk = 0u; dk < 4u; ++dk)
+        {
+            if (dk < bCount && bInst[dk] == cInst && bPrim[dk] == cPrim && abs(bT[dk] - cT) < 1e-4f)
+            {
+                dup = true;
+            }
+        }
+        if (dup)
+        {
+            continue;
+        }
+        const float2 cBary = rq.CandidateTriangleBarycentrics();
+        float cAlpha = 1.0f;
+        float cCutoff = 0.0f;
+        if (!sampleDxrCandidateAlphaAndCutoff(cInst, cPrim, cBary, 0.0f, cAlpha, cCutoff))
+        {
+            cAlpha = 1.0f;
+        }
+        if (cAlpha < 0.02f)
+        {
+            continue;
+        }
+        uint insPos = (bCount < 4u) ? bCount : 3u;
+        [unroll]
+        for (uint ik = 0u; ik < 4u; ++ik)
+        {
+            if (ik < bCount && cT < bT[ik])
+            {
+                insPos = ik;
+                break;
+            }
+        }
+        [unroll]
+        for (int mk = 3; mk > 0; --mk)
+        {
+            if (uint(mk) > insPos)
+            {
+                bT[mk] = bT[mk - 1];
+                bInst[mk] = bInst[mk - 1];
+                bPrim[mk] = bPrim[mk - 1];
+                bBary[mk] = bBary[mk - 1];
+                bO2W[mk] = bO2W[mk - 1];
+            }
+        }
+        bT[insPos] = cT;
+        bInst[insPos] = cInst;
+        bPrim[insPos] = cPrim;
+        bBary[insPos] = cBary;
+        bO2W[insPos] = rq.CandidateObjectToWorld3x4();
+        if (bCount < 4u)
+        {
+            ++bCount;
+        }
+    }
+
+    if (bCount == 0u)
+    {
+        return baseColorRgb;
+    }
+
+    const uint dxrSamplerBankBase = min(uSrvHeapFrameBase >> 15u, 2u) * 16u;
+    SamplerState sClampOv = SamplerDescriptorHeap[dxrSamplerBankBase + 8u];
+    TextureCube<float4> irrProbeOv = ResourceDescriptorHeap[uSrvHeapFrameBase + 8205u];
+    TextureCube<float4> reflProbeOv = ResourceDescriptorHeap[uSrvHeapFrameBase + 8198u];
+    const float hitIrrScaleOv = (uDxrSoftShadowParams.w >= 0.0f) ? min(uDxrSoftShadowParams.w, 2.0f) : 0.5f;
+    const float3 hitSunRadOv = max(uDxrIndirectParams.yzw, float3(0.0f, 0.0f, 0.0f));
+    const float sunDayScaleOv = saturate(max(hitSunRadOv.r, max(hitSunRadOv.g, hitSunRadOv.b)));
+    const float primFootOv = (2.0f / max(float(vpH), 360.0f)) * max(viewDist, 0.25f);
+    float3 outRgb = baseColorRgb;
+
+    for (int oi = int(bCount) - 1; oi >= 0; --oi)
+    {
+        float3 oN = float3(0.0f, 0.0f, 1.0f);
+        float oRough = 0.5f;
+        float oOrmMetal = 1.0f;
+        float3 oEmTex = float3(1.0f, 1.0f, 1.0f);
+        const float oConeW = primFootOv + max(bT[oi], 0.0f) * 0.012f;
+        const float oMipLod = clamp(log2(max(1.0f, oConeW * 20.0f)), 0.0f, 5.0f);
+        const float4 oAlb = sampleDxrHitAlbedoAndNormal(
+            bInst[oi], bPrim[oi], bBary[oi], bO2W[oi], oMipLod, oN, oRough, oOrmMetal, oEmTex);
+        if (dot(oN, baseRay.Direction) > 0.0f)
+        {
+            oN = -oN;
+        }
+        float4 oExtras = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if ((uDxrFlags.z & 1u) != 0u && bInst[oi] < uInstanceCount)
+        {
+            StructuredBuffer<float4> gInstExtrasOv = ResourceDescriptorHeap[uSrvHeapFrameBase + 8231u];
+            oExtras = gInstExtrasOv[bInst[oi]];
+        }
+        const float3 oProbeIrr = max(irrProbeOv.SampleLevel(sClampOv, oN, 0.0f).rgb * hitIrrScaleOv, float3(0.0f, 0.0f, 0.0f));
+        const float3 oProbeBounce = max(reflProbeOv.SampleLevel(sClampOv, oN, 4.0f).rgb, float3(0.0f, 0.0f, 0.0f));
+        const float oSky = ((oN.z * 0.5f + 0.5f) * 0.22f + 0.08f) * sunDayScaleOv;
+        const float3 oAmbient = max(oSky.xxx, max(oProbeIrr, oProbeBounce * 0.65f) * 0.85f + oSky.xxx * 0.35f);
+        const float3 oSunRgb = hitSunRadOv * (max(dot(oN, sunDir), 0.0f) * 0.50f);
+        const float oMetal = saturate(oExtras.w * oOrmMetal);
+        const float3 oEmissive = max(oExtras.xyz, float3(0.0f, 0.0f, 0.0f)) * oEmTex;
+        const float3 oDiffuse = max(oAlb.rgb, float3(0.0f, 0.0f, 0.0f)) * (1.0f - oMetal * 0.85f);
+        const float3 oShaded = oDiffuse * (oSunRgb + oAmbient) + oEmissive;
+        outRgb = lerp(outRgb, oShaded, saturate(oAlb.a));
+    }
+    return outRgb;
+}
+)") + std::string(R"(
 void dxrTracePixelBody(uint2 dtid)
 {
     const uint reflSlot   = (uReflUavSlot != 0u)   ? min(uReflUavSlot, 32767u)   : 8206u;
@@ -1128,6 +1409,9 @@ void dxrTracePixelBody(uint2 dtid)
     const bool radCacheActive = ((uDxrRadCacheParams.z & 2u) != 0u) && (uDxrRadCacheParams.x > 0u);
     const bool multiBounceActive = (uDxrMultiBounceParams.x > 0.5f) && ((uDxrRadCacheParams.z & 4u) != 0u);
     const bool splitDiffGiActive = ((uDxrRadCacheParams.z & 8u) != 0u);
+    const bool rrBypassDiffModulate = splitDiffGiActive && ((uDxrRadCacheParams.z & 16u) != 0u);
+    const bool ptReplaceIndirect = ((uDxrRadCacheParams.z & 32u) != 0u);
+    const bool replaceSpecIndirect = ptReplaceIndirect || ((uDxrRadCacheParams.z & 64u) != 0u);
     // Round 56 (ARCH C12): unpack configurable alpha-candidate step caps from uDxrFlags.x[8..31].
     // Zero bits preserve legacy caps (12/8/6).
     const uint dxrAlphaCapPrimaryRaw   = (uDxrFlags.x >> 8u)  & 0xFFu;
@@ -1152,13 +1436,13 @@ void dxrTracePixelBody(uint2 dtid)
             RWTexture2D<float4> uRrDiff = ResourceDescriptorHeap[uSrvHeapFrameBase + 8235u];
             RWTexture2D<float4> uRrSpec = ResourceDescriptorHeap[uSrvHeapFrameBase + 8236u];
             RWTexture2D<float4> uRrNorm = ResourceDescriptorHeap[uSrvHeapFrameBase + 8237u];
-            uRrDiff[dtid.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
-            uRrSpec[dtid.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
-            uRrNorm[dtid.xy] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+            uRrDiff[dtid.xy] = float4(0.5f, 0.5f, 0.5f, 1.0f);
+            uRrSpec[dtid.xy] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+            uRrNorm[dtid.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
             if (writeRrHitDist)
             {
                 RWTexture2D<float> uRrHitDist = ResourceDescriptorHeap[uSrvHeapFrameBase + 8247u];
-                uRrHitDist[dtid.xy] = 0.0f;
+                uRrHitDist[dtid.xy] = 65504.0f;
             }
         }
         return;
@@ -1205,6 +1489,8 @@ void dxrTracePixelBody(uint2 dtid)
     const float maxShadowDist = (uDxrSunDirAndMaxDist.w > 0.1f) ? uDxrSunDirAndMaxDist.w : 256.0f;
 
     float shadowVis = 1.0f;
+    float shadowHitT = 0.0f;
+    bool shadowHitRigged = false;
     if (traceSunShadows)
     {
         const float nDotL = dot(worldN, sunDir);
@@ -1221,13 +1507,18 @@ void dxrTracePixelBody(uint2 dtid)
             const float3 shadowOrigin = hitWorldPos +
                 worldN * shNormBias +
                 sunDir * (0.010f * grazingSun);
+            // Keep sun shadow rays deterministic along sunDir so 1-spp Owen-Sobol cone jitter does not strobe
+            // dense alpha-cutout foliage (e.g. cherry blossom canopies). Soft contact-hardening penumbra is
+            // already applied deterministically in CSScreenSpaceSunShadowMaskMain via blockerHitT.
+            const float3 shadowRayDir = sunDir;
             RayDesc shadowRay;
             shadowRay.Origin = shadowOrigin;
-            shadowRay.Direction = sunDir;
+            shadowRay.Direction = shadowRayDir;
             shadowRay.TMin = 0.015f;
             shadowRay.TMax = maxShadowDist;
 
             float shadowTrans = 1.0f;
+            float minAlphaHitT = 1e9f;
             FIREDODO_RAYQUERY rqShadow;
             rqShadow.TraceRayInline(
                 gSceneTlas,
@@ -1237,7 +1528,7 @@ void dxrTracePixelBody(uint2 dtid)
 
             uint shadowSteps = 0u;
             uint emptyAlphaSkips = 0u;
-            const uint shadowMaxSteps = max(maxShadowReflSteps, 32u);
+            const uint shadowMaxSteps = max(maxShadowReflSteps, 96u);
             while (rqShadow.Proceed() && shadowSteps < shadowMaxSteps)
             {
                 if (rqShadow.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
@@ -1252,12 +1543,21 @@ void dxrTracePixelBody(uint2 dtid)
                         rqShadow.CandidatePrimitiveIndex(),
                         rqShadow.CandidateTriangleBarycentrics(),
                         shMipLod);
-                    if (cov <= 0.01f && emptyAlphaSkips < 64u)
+                    if (cov <= 0.01f && emptyAlphaSkips < 160u)
                     {
                         ++emptyAlphaSkips;
                         continue;
                     }
                     ++shadowSteps;
+                    if (cov > 0.15f)
+                    {
+                        if (candT < minAlphaHitT)
+                        {
+                            minAlphaHitT = candT;
+                            const uint candInstId = rqShadow.CandidateInstanceID();
+                            shadowHitRigged = (candInstId < uInstanceCount) && (gInstanceMeta[candInstId].vbArenaKind == 2u);
+                        }
+                    }
                     if (cov >= 0.98f)
                     {
                         shadowTrans = 0.0f;
@@ -1282,10 +1582,21 @@ void dxrTracePixelBody(uint2 dtid)
             if (rqShadow.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
             {
                 shadowVis = 0.0f;
+                shadowHitT = max(rqShadow.CommittedRayT(), 0.01f);
+                const uint hitInstId = rqShadow.CommittedInstanceID();
+                shadowHitRigged = (hitInstId < uInstanceCount) && (gInstanceMeta[hitInstId].vbArenaKind == 2u);
             }
             else
             {
                 shadowVis = saturate(shadowTrans);
+                if (shadowVis < 0.98f && minAlphaHitT < 1e8f)
+                {
+                    shadowHitT = minAlphaHitT;
+                }
+                else
+                {
+                    shadowHitRigged = false;
+                }
             }
         }
     }
@@ -1488,24 +1799,41 @@ void dxrTracePixelBody(uint2 dtid)
         float reflHitRayT = maxShadowDist;
         float2 reflHitBary = float2(0.0f, 0.0f);
         float3x4 reflHitO2W = (float3x4)0;
-        const float reflStochU = dxrSampleOwenSobol2D(dtid.xy, uDxrFlags.w, 6u).x;
-        const bool reflGeomHit = dxrTraceShadedHit(
-            reflRay,
-            RAY_FLAG_NONE,
-            0x01u,
-            maxShadowReflSteps,
-            reflStochU,
-            reflHitInstId,
-            reflHitPrimIdx,
-            reflHitRayT,
-            reflHitBary,
-            reflHitO2W);
+        const bool detMirrorReflAlpha = actAsPlanarMirrorPx && isSmoothMirrorPx;
+        const float reflStochU = detMirrorReflAlpha ? -1.0f : dxrSampleOwenSobol2D(dtid.xy, uDxrFlags.w, 6u).x;
+        const bool reflGeomHit = detMirrorReflAlpha
+            ? dxrTraceMirrorOpaqueHit(
+                reflRay,
+                0x01u,
+                maxShadowReflSteps,
+                reflHitInstId,
+                reflHitPrimIdx,
+                reflHitRayT,
+                reflHitBary,
+                reflHitO2W)
+            : dxrTraceShadedHit(
+                reflRay,
+                RAY_FLAG_NONE,
+                0x01u,
+                maxShadowReflSteps,
+                reflStochU,
+                reflHitInstId,
+                reflHitPrimIdx,
+                reflHitRayT,
+                reflHitBary,
+                reflHitO2W);
 
-        const float linGloss = saturate(1.0f - max(roughness - 0.02f, 0.0f) / max(effRoughCut - 0.02f, 1e-3f));
-        const float roughAtten = 1.0f - 0.55f * smoothstep(0.08f, max(effRoughCut, 0.12f), roughness);
+        const float linGloss = replaceSpecIndirect
+            ? 1.0f
+            : saturate(1.0f - max(roughness - 0.02f, 0.0f) / max(effRoughCut - 0.02f, 1e-3f));
+        const float roughAtten = replaceSpecIndirect
+            ? 1.0f
+            : (1.0f - 0.55f * smoothstep(0.08f, max(effRoughCut, 0.12f), roughness));
         const float glossWeight = linGloss * roughAtten;
         const float mirrorScalarF0 = lerp(0.04f, 0.96f, max(effMirrorMetallic, 0.85f));
         const float mirrorScalarFresnel = mirrorScalarF0 + (1.0f - mirrorScalarF0) * fresnelPow5;
+        // I6: Omit uncompensated multi-scatter boost until Smith G2/G1 single-scatter masking-shadowing
+        // is included in the reflection weight (otherwise multiplying Fresnel by >1 only adds energy).
         const float3 nonMirrorSpecRgb = saturate(glossWeight * nonMirrorFresnelRgb);
         const float nonMirrorAlpha = saturate(dot(nonMirrorSpecRgb, float3(0.2126f, 0.7152f, 0.0722f)));
         const uint dxrSamplerBankBase = min(uSrvHeapFrameBase >> 15u, 2u) * 16u;
@@ -1531,9 +1859,89 @@ void dxrTracePixelBody(uint2 dtid)
             const float3 waterN = float3(0.0f, 0.0f, 1.0f);
             const float3 waterReflDir = reflect(reflDir, waterN);
             TextureCube<float4> reflProbeW = ResourceDescriptorHeap[uSrvHeapFrameBase + 8198u];
-            const float3 waterSkyCol = max(reflProbeW.SampleLevel(sClampUnbiased, waterReflDir, 0.5f).rgb, float3(0.0f, 0.0f, 0.0f));
+            float3 waterSkyCol = max(reflProbeW.SampleLevel(sClampUnbiased, waterReflDir, 0.5f).rgb, float3(0.0f, 0.0f, 0.0f));
             const float3 hitSunRadW = max(uDxrIndirectParams.yzw, float3(0.0f, 0.0f, 0.0f));
-            const float sunGlint = pow(saturate(dot(waterReflDir, sunDir)), 48.0f) * max(sunDir.z, 0.0f);
+            float waterSunVis = 1.0f;
+            // Fas 3 S4: 1-bounce RT reflection on analytic water plane hits seen in mirrors/glass/glossy decks.
+            if (actAsPlanarMirrorPx || roughness < 0.22f)
+            {
+                const float wMaxDist = min(maxShadowDist, 128.0f);
+                RayDesc wReflRay;
+                wReflRay.Origin = rayOrigin + reflDir * reflWaterHitT + float3(0.0f, 0.0f, 0.03f);
+                wReflRay.Direction = waterReflDir;
+                wReflRay.TMin = 0.02f;
+                wReflRay.TMax = wMaxDist;
+
+                uint wHitInstId = 0u;
+                uint wHitPrimIdx = 0u;
+                float wHitRayT = wMaxDist;
+                float2 wHitBary = float2(0.0f, 0.0f);
+                float3x4 wHitO2W = (float3x4)0;
+                const float wStochU = detMirrorReflAlpha ? -1.0f : dxrSampleOwenSobol2D(dtid.xy, uDxrFlags.w, 10u).x;
+                if (dxrTraceShadedHit(
+                        wReflRay,
+                        RAY_FLAG_NONE,
+                        0x01u,
+                        maxSecondarySteps,
+                        wStochU,
+                        wHitInstId,
+                        wHitPrimIdx,
+                        wHitRayT,
+                        wHitBary,
+                        wHitO2W))
+                {
+                    float3 wHitN = float3(0.0f, 0.0f, 1.0f);
+                    float wHitRough = 0.5f;
+                    float wHitOrmMetal = 1.0f;
+                    float3 wHitEmTexRgb = float3(1.0f, 1.0f, 1.0f);
+                    const float wTotT = reflWaterHitT + wHitRayT;
+                    const float wPrimFoot = (2.0f / max(float(vpH), 360.0f)) * max(viewDist, 0.25f);
+                    const float wConeW = wPrimFoot + wTotT * (0.015f + roughness * roughness * 0.85f);
+                    const float wMipLod = clamp(log2(max(1.0f, wConeW * 20.0f)), 0.0f, 5.0f);
+                    const float4 wHitAlb = sampleDxrHitAlbedoAndNormal(
+                        wHitInstId,
+                        wHitPrimIdx,
+                        wHitBary,
+                        wHitO2W,
+                        wMipLod,
+                        wHitN,
+                        wHitRough,
+                        wHitOrmMetal,
+                        wHitEmTexRgb);
+                    if (dot(wHitN, waterReflDir) > 0.0f)
+                    {
+                        wHitN = -wHitN;
+                    }
+                    float4 wHitExtras = float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    if ((uDxrFlags.z & 1u) != 0u && wHitInstId < uInstanceCount)
+                    {
+                        StructuredBuffer<float4> gInstanceHdrExtrasW = ResourceDescriptorHeap[uSrvHeapFrameBase + 8231u];
+                        wHitExtras = gInstanceHdrExtrasW[wHitInstId];
+                    }
+                    TextureCube<float4> irrProbeW = ResourceDescriptorHeap[uSrvHeapFrameBase + 8205u];
+                    const float wIrrScale = (uDxrSoftShadowParams.w >= 0.0f) ? min(uDxrSoftShadowParams.w, 2.0f) : 0.5f;
+                    const float3 wProbeIrr = max(irrProbeW.SampleLevel(sClampUnbiased, wHitN, 0.0f).rgb * wIrrScale, float3(0.0f, 0.0f, 0.0f));
+                    const float3 wProbeBounce = max(reflProbeW.SampleLevel(sClampUnbiased, wHitN, 4.0f).rgb, float3(0.0f, 0.0f, 0.0f));
+                    const float wDayScale = saturate(max(hitSunRadW.r, max(hitSunRadW.g, hitSunRadW.b)));
+                    const float wSkyFill = (wHitN.z * 0.5f + 0.5f) * 0.22f * wDayScale;
+                    const float3 wAmbient = max(wSkyFill.xxx, max(wProbeIrr, wProbeBounce * 0.65f) * 0.65f);
+                    const float3 wSunRgb = hitSunRadW * (max(dot(wHitN, sunDir), 0.0f) * 0.75f);
+                    const float wMetal = saturate(wHitExtras.w * wHitOrmMetal);
+                    const float3 wEmissive = max(wHitExtras.xyz, float3(0.0f, 0.0f, 0.0f)) * wHitEmTexRgb;
+                    const float3 wDiffuse = max(wHitAlb.rgb, float3(0.0f, 0.0f, 0.0f)) * (1.0f - wMetal * 0.85f);
+                    float3 wShaded = wDiffuse * (wSunRgb + wAmbient) + wEmissive;
+                    const float wRegCap = actAsPlanarMirrorPx ? 16.0f : lerp(12.0f, 3.5f, smoothstep(0.12f, 0.55f, roughness));
+                    const float wLuma = dot(wShaded, float3(0.2126f, 0.7152f, 0.0722f));
+                    if (wLuma > wRegCap)
+                    {
+                        wShaded *= (wRegCap / wLuma);
+                    }
+                    const float wDistFade = 1.0f - smoothstep(wMaxDist * 0.75f, wMaxDist, wHitRayT);
+                    waterSkyCol = lerp(waterSkyCol, wShaded, wDistFade);
+                    waterSunVis = 1.0f - wDistFade;
+                }
+            }
+            const float sunGlint = pow(saturate(dot(waterReflDir, sunDir)), 48.0f) * max(sunDir.z, 0.0f) * waterSunVis;
             const float wCos = saturate(-reflDir.z);
             const float wFresnel = 0.02f + 0.98f * pow(1.0f - wCos, 5.0f);
             const float3 waterDeep = max(uDxrWaterFogColor.rgb, float3(0.005f, 0.02f, 0.035f)) *
@@ -1542,7 +1950,7 @@ void dxrTracePixelBody(uint2 dtid)
             const float mirrorSmoothW = 1.0f - smoothstep(0.06f, 0.12f, roughness);
             if (actAsPlanarMirrorPx)
             {
-                const float baseMirW = max(saturate(glossWeight * mirrorScalarFresnel), 0.88f * mirrorSmoothW);
+                const float baseMirW = max(saturate(glossWeight * mirrorScalarFresnel), 0.98f * mirrorSmoothW);
                 const float reflWeight = isMetallicTexturedMirrorPx ? saturate(baseMirW * mirTexturedTintPeak) : baseMirW;
                 const float3 reflTint = isMetallicTexturedMirrorPx ? (baseMirW * mirTexturedTintRgb) : reflWeight.xxx;
                 const float encodedAlpha = (isSmoothMirrorPx && reflWeight < 0.05f) ? -max(reflWeight, 1e-4f) : reflWeight;
@@ -1566,8 +1974,10 @@ void dxrTracePixelBody(uint2 dtid)
             reflHitDist = max(hitT, 0.0f);
             reflHitDistValid = true;
             const float3 reflHitPos = rayOrigin + reflDir * hitT;
-            // R82 (DXR 6.4): Cone-spread / distance mip selection eliminates distant reflection texture aliasing.
-            const float reflMipLod = clamp(log2(max(1.0f, hitT * (0.035f + roughness * 0.55f) * 6.0f)), 0.0f, 6.0f);
+            // R82 + Fas 3 S6: Analytic ray-cone footprint mip selection (primary spread + roughness cone).
+            const float primaryFootprint = (2.0f / max(float(vpH), 360.0f)) * max(viewDist, 0.25f);
+            const float reflConeW = primaryFootprint + hitT * (0.012f + roughness * roughness * 0.85f);
+            const float reflMipLod = clamp(log2(max(1.0f, reflConeW * 20.0f)), 0.0f, 5.0f);
             const float4 hitAlbedo = sampleDxrHitAlbedoAndNormal(
                 hitInstId,
                 reflHitPrimIdx,
@@ -1607,18 +2017,22 @@ void dxrTracePixelBody(uint2 dtid)
                     0x02u,
                     reflShadowRay);
                 uint rsSteps = 0u;
-                const float rsStochU = dxrSampleOwenSobol2D(dtid.xy, uDxrFlags.w, 9u).x;
+                // Paket 5: Use deterministic 0.50 alpha cutoff on crisp mirror secondary sun shadows
+                // (mirrors bypass ReBLUR, so 1-spp stochastic leaf noise otherwise flickers directly in mirrors).
+                const bool detMirrorAlpha = actAsPlanarMirrorPx && isSmoothMirrorPx;
+                const float rsStochU = detMirrorAlpha ? 0.5f : dxrSampleOwenSobol2D(dtid.xy, uDxrFlags.w, 9u).x;
                 while (rqReflShadow.Proceed() && rsSteps < maxSecondarySteps)
                 {
                     ++rsSteps;
                     if (rqReflShadow.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
                     {
+                        const float alphaThresh = detMirrorAlpha ? 0.5f : frac(rsStochU + float(rsSteps) * 0.61803399f);
                         if (evaluateDxrCandidateAlphaPassed(
                                 rqReflShadow.CandidateInstanceID(),
                                 rqReflShadow.CandidatePrimitiveIndex(),
                                 rqReflShadow.CandidateTriangleBarycentrics(),
                                 rqReflShadow.CandidateObjectToWorld3x4(),
-                                frac(rsStochU + float(rsSteps) * 0.61803399f)))
+                                alphaThresh))
                         {
                             rqReflShadow.CommitNonOpaqueTriangleHit();
                         }
@@ -1632,7 +2046,8 @@ void dxrTracePixelBody(uint2 dtid)
             const float3 hitPunctual = evaluateDxrPunctualLightsAtHit(reflHitPos, hitN, 24u, dtid.xy, uDxrFlags.w, 2u);
             TextureCube<float4> irrProbe = ResourceDescriptorHeap[uSrvHeapFrameBase + 8205u];
             TextureCube<float4> reflProbeHit = ResourceDescriptorHeap[uSrvHeapFrameBase + 8198u];
-            const float3 hitProbeIrr = max(irrProbe.SampleLevel(sClampUnbiased, hitN, 0.0f).rgb, float3(0.0f, 0.0f, 0.0f));
+            const float hitIrrScale = (uDxrSoftShadowParams.w >= 0.0f) ? min(uDxrSoftShadowParams.w, 2.0f) : 0.5f;
+            const float3 hitProbeIrr = max(irrProbe.SampleLevel(sClampUnbiased, hitN, 0.0f).rgb * hitIrrScale, float3(0.0f, 0.0f, 0.0f));
             const float3 hitProbeBounce = max(reflProbeHit.SampleLevel(sClampUnbiased, hitN, 4.0f).rgb, float3(0.0f, 0.0f, 0.0f));
             const float3 hitProbeAmbient = max(hitProbeIrr, hitProbeBounce * 0.65f);
             // R78 (D5): Shade DXR reflection hits with live EEP sun radiance instead of fixed white,
@@ -1656,15 +2071,28 @@ void dxrTracePixelBody(uint2 dtid)
             const float hitMetallic = saturate(hitExtras.w * hitOrmMetalScale);
             const float3 hitEmissive = max(hitExtras.xyz, float3(0.0f, 0.0f, 0.0f)) * hitEmTexRgb;
             const float3 hitDiffuse = max(hitAlbedo.rgb, float3(0.0f, 0.0f, 0.0f)) * (1.0f - hitMetallic * 0.85f);
-            const float3 shadedHit = hitDiffuse * (hitSunRgb + hitAmbient + hitPunctual) + hitEmissive;
+            float3 shadedHit = hitDiffuse * (hitSunRgb + hitAmbient + hitPunctual) + hitEmissive;
+            // Fas 3 S6: Roughness-gated path regularization tames 1-spp glossy reflection fireflies while keeping mirrors HDR sharp.
+            if (!actAsPlanarMirrorPx && roughness > 0.12f)
+            {
+                const float regCap = lerp(12.0f, 3.5f, smoothstep(0.12f, 0.55f, roughness));
+                const float shLuma = dot(shadedHit, float3(0.2126f, 0.7152f, 0.0722f));
+                if (shLuma > regCap)
+                {
+                    shadedHit *= (regCap / shLuma);
+                }
+            }
             const float mirrorSmoothW = 1.0f - smoothstep(0.06f, 0.12f, roughness);
             if (actAsPlanarMirrorPx)
             {
-                const float baseMirW = max(saturate(glossWeight * mirrorScalarFresnel), 0.88f * mirrorSmoothW);
+                const float3 finalMirRgb = detMirrorReflAlpha
+                    ? dxrCompositeMirrorAlphaOverlays(reflRay, hitT + 0.001f, shadedHit, sunDir, vpH, viewDist)
+                    : shadedHit;
+                const float baseMirW = max(saturate(glossWeight * mirrorScalarFresnel), 0.98f * mirrorSmoothW);
                 const float reflWeight = isMetallicTexturedMirrorPx ? saturate(baseMirW * mirTexturedTintPeak) : baseMirW;
                 const float3 reflTint = isMetallicTexturedMirrorPx ? (baseMirW * mirTexturedTintRgb) : reflWeight.xxx;
                 const float encodedAlpha = (isSmoothMirrorPx && reflWeight < 0.05f) ? -max(reflWeight, 1e-4f) : reflWeight;
-                reflColor = float4(shadedHit * reflTint, encodedAlpha);
+                reflColor = float4(finalMirRgb * reflTint, encodedAlpha);
             }
             else
             {
@@ -1677,16 +2105,31 @@ void dxrTracePixelBody(uint2 dtid)
         {
             TextureCube<float4> reflProbe = ResourceDescriptorHeap[uSrvHeapFrameBase + 8198u];
             const float3 envCol = max(reflProbe.SampleLevel(sClampUnbiased, reflDir, roughness * 5.0f).rgb, float3(0.0f, 0.0f, 0.0f));
-            const float missScale = isSmoothMirrorPx ? ((dot(envCol, envCol) > 1e-5f) ? 0.10f : 0.0f) : 0.25f;
+            // Paket 5: On DXR ray miss for active mirrors, reflect clean sky/probe cubemap at full weight (0.92)
+            // instead of 0.10 fall-through that leaked mismatched raster planar mirrors when turning the camera.
+            const bool hasMissEnv = (dot(envCol, envCol) > 1e-5f);
+            const float missScale = actAsPlanarMirrorPx
+                ? 0.98f
+                : (replaceSpecIndirect
+                    ? (hasMissEnv ? 1.0f : 0.0f)
+                    : (isSmoothMirrorPx ? (hasMissEnv ? 0.10f : 0.0f) : 0.25f));
             if (actAsPlanarMirrorPx)
             {
+                const float3 finalEnvRgb = detMirrorReflAlpha
+                    ? dxrCompositeMirrorAlphaOverlays(reflRay, maxShadowDist, envCol, sunDir, vpH, viewDist)
+                    : envCol;
                 const float baseEnvW = saturate(missScale * glossWeight * mirrorScalarFresnel);
                 const float envWeight = isMetallicTexturedMirrorPx ? saturate(baseEnvW * mirTexturedTintPeak) : baseEnvW;
                 const float3 envTint = isMetallicTexturedMirrorPx ? (baseEnvW * mirTexturedTintRgb) : envWeight.xxx;
                 const float encodedAlpha = isSmoothMirrorPx
                     ? ((envWeight < 0.05f) ? -max(envWeight, 1e-4f) : envWeight)
                     : envWeight;
-                reflColor = float4(envCol * envTint, encodedAlpha);
+                reflColor = float4(finalEnvRgb * envTint, encodedAlpha);
+            }
+            else if (replaceSpecIndirect && !hasMissEnv)
+            {
+                // Preserve raster specular IBL when no reflection probe cubemap is bound.
+                reflColor = float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
             else
             {
@@ -1746,7 +2189,7 @@ void dxrTracePixelBody(uint2 dtid)
     // albedo-preserving demodulated diffuse GI simultaneously.
     float4 diffGiOut = float4(0.0f, 0.0f, 0.0f, 0.0f);
     const float diffGiReflCut = splitDiffGiActive ? 0.94f : 0.90f;
-    if (uDxrIndirectParams.x > 0.0f && !actAsPlanarMirrorPx && sharedPrimHit && !primIsRiggedSurface && !primIsRiggedCutout && abs(reflColor.a) < diffGiReflCut)
+    if (uDxrIndirectParams.x > 0.0f && !actAsPlanarMirrorPx && sharedPrimHit && abs(reflColor.a) < diffGiReflCut)
     {
         if (splitDiffGiActive)
         {
@@ -1775,10 +2218,13 @@ void dxrTracePixelBody(uint2 dtid)
         const float zCos = sqrt(max(1.0f - u1, 0.0f));
         const float3 bounceDir = normalize(tangent * (r * cPhi) + bitangent * (r * sPhi) + worldN * zCos);
 
+        const float3 bounceOrig = primIsRiggedSurface
+            ? (hitWorldPos + worldN * max(normalBias, primIsRiggedCutout ? 0.06f : 0.045f))
+            : rayOrigin;
         RayDesc bounceRay;
-        bounceRay.Origin = rayOrigin;
+        bounceRay.Origin = bounceOrig;
         bounceRay.Direction = bounceDir;
-        bounceRay.TMin = 0.015f;
+        bounceRay.TMin = primIsRiggedSurface ? (primIsRiggedCutout ? 0.04f : 0.03f) : 0.015f;
         bounceRay.TMax = bounceMaxDist;
 
         uint bInstId = 0u;
@@ -1799,7 +2245,7 @@ void dxrTracePixelBody(uint2 dtid)
                 bBary,
                 bO2W))
         {
-            const float3 bHitPos = rayOrigin + bounceDir * bHitT;
+            const float3 bHitPos = bounceOrig + bounceDir * bHitT;
             float3 bHitN = float3(0.0f, 0.0f, 1.0f);
             float bHitRough = 0.5f;
             float bOrmMetalScale = 1.0f;
@@ -1826,10 +2272,12 @@ void dxrTracePixelBody(uint2 dtid)
                 bExtras = gInstanceHdrExtras[bInstId];
             }
             const float3 bDiffuse = max(bAlbedo.rgb, 0.0f) * (1.0f - saturate(bExtras.w * bOrmMetalScale) * 0.85f);
-            // R152 + R153: Lift the legacy 0.30 emissive ceiling to 2.25 (firefly-clamped below at luma 3.5),
-            // modulate by sampled emissive texture (bEmTexRgb), and include up to 24 local punctual lights on diffuse bounce hits.
-            const float3 bEmissive = min(max(bExtras.xyz, 0.0f) * bEmTexRgb, float3(2.25f, 2.25f, 2.25f));
-            const float distAtten = 1.0f / (1.0f + 0.045f * bHitT * bHitT);
+            // Option A (club blowout fix): Keep regular diffuse bounce unattenuated under ptReplaceIndirect,
+            // but locally damp and cap emissive bounce so decorative SL glow / LED walls / dance floors
+            // give colored nearby spill without flooding an entire interior with washed-out white light.
+            const float3 bEmissive = min(max(bExtras.xyz, 0.0f) * bEmTexRgb, float3(0.55f, 0.55f, 0.55f));
+            const float bEmDistAtten = ptReplaceIndirect ? rcp(1.0f + 0.12f * bHitT * bHitT) : 1.0f;
+            const float distAtten = ptReplaceIndirect ? 1.0f : (1.0f / (1.0f + 0.045f * bHitT * bHitT));
             const float bNdotL = max(dot(bHitN, sunDir), 0.0f);
             const bool bHasDiffuse = dot(bDiffuse, bDiffuse) > 1e-4f;
             float bShadowVis = 0.0f;
@@ -1876,6 +2324,7 @@ void dxrTracePixelBody(uint2 dtid)
                 : float3(0.0f, 0.0f, 0.0f);
             const float3 bDirectIrrad = uDxrIndirectParams.yzw * (bNdotL * bShadowVis) + bPunctual * 0.85f;
             float3 bIndirect2 = float3(0.0f, 0.0f, 0.0f);
+)") + std::string(R"(
             if (multiBounceActive && bHasDiffuse)
             {
                 const float3 bUp = (abs(bHitN.z) < 0.999f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
@@ -1946,23 +2395,29 @@ void dxrTracePixelBody(uint2 dtid)
                     const float3 b2Diffuse = min(
                         max(b2Albedo.rgb, 0.0f) * (1.0f - saturate(b2Extras.w * b2OrmMetalScale) * 0.85f),
                         float3(0.82f, 0.82f, 0.82f));
-                    const float3 b2Emissive = min(max(b2Extras.xyz, 0.0f) * b2EmTexRgb, float3(2.0f, 2.0f, 2.0f));
+                    const float3 b2Emissive = min(max(b2Extras.xyz, 0.0f) * b2EmTexRgb, float3(0.35f, 0.35f, 0.35f));
                     const float4 b2Cache = radCacheActive
                         ? dxrRadCacheLookup(b2HitPos, b2HitN, uDxrCameraOriginAndRoughCut.xyz)
                         : float4(0.0f, 0.0f, 0.0f, 0.0f);
                     float3 b2Irrad = b2Cache.rgb;
                     if (b2Cache.a < 0.99f)
                     {
-                        const float b2SunDot = max(dot(b2HitN, sunDir), 0.0f);
-                        float3 b2Bootstrap = uDxrIndirectParams.yzw * (b2SunDot * 0.40f);
+                        // Phase 2 (F15): Bootstrap cold radiance cache from probe irradiance instead of
+                        // unshadowed sun * 0.40 so dark interiors do not leak daylight after teleport.
+                        const uint b2ColdSamplerBank = min(uSrvHeapFrameBase >> 15u, 2u) * 16u;
+                        SamplerState sB2ColdClamp = SamplerDescriptorHeap[b2ColdSamplerBank + 8u];
+                        TextureCube<float4> irrProbeB2Cold = ResourceDescriptorHeap[uSrvHeapFrameBase + 8205u];
+                        const float b2ProbeScale = (uDxrSoftShadowParams.w > 0.001f) ? uDxrSoftShadowParams.w : 0.0f;
+                        float3 b2Bootstrap = min(max(irrProbeB2Cold.SampleLevel(sB2ColdClamp, b2HitN, 0.0f).rgb * b2ProbeScale, float3(0.0f, 0.0f, 0.0f)), float3(1.5f, 1.5f, 1.5f));
                         if (b2Cache.a < 0.25f && uDxrRestirParams0.x > 0.5f)
                         {
                             b2Bootstrap += evaluateDxrPunctualLightsAtHit(b2HitPos, b2HitN, 8u, dtid.xy, uDxrFlags.w, 5u) * 0.75f;
                         }
                         b2Irrad = lerp(b2Bootstrap, b2Cache.rgb, saturate(b2Cache.a));
                     }
-                    const float b2DistAtten = 1.0f / (1.0f + 0.006f * b2HitT * b2HitT);
-                    float3 b2Rad = (b2Diffuse * b2Irrad + b2Emissive) * b2DistAtten;
+                    const float b2EmDistAtten = ptReplaceIndirect ? rcp(1.0f + 0.18f * b2HitT * b2HitT) : 1.0f;
+                    const float b2DistAtten = ptReplaceIndirect ? 1.0f : (1.0f / (1.0f + 0.006f * b2HitT * b2HitT));
+                    float3 b2Rad = (b2Diffuse * b2Irrad + b2Emissive * b2EmDistAtten) * b2DistAtten;
                     const float b2Luma = dot(b2Rad, float3(0.2126f, 0.7152f, 0.0722f));
                     if (b2Luma > 2.5f)
                     {
@@ -1975,8 +2430,29 @@ void dxrTracePixelBody(uint2 dtid)
                     const uint b2SamplerBank = min(uSrvHeapFrameBase >> 15u, 2u) * 16u;
                     SamplerState sB2Clamp = SamplerDescriptorHeap[b2SamplerBank + 8u];
                     TextureCube<float4> irrProbeB2 = ResourceDescriptorHeap[uSrvHeapFrameBase + 8205u];
-                    const float3 b2Sky = max(irrProbeB2.SampleLevel(sB2Clamp, b2Dir, 0.0f).rgb, float3(0.0f, 0.0f, 0.0f));
-                    bIndirect2 = min(b2Sky * 0.35f, float3(1.5f, 1.5f, 1.5f));
+                    const float b2SkyScale = (uDxrSoftShadowParams.w > 0.001f) ? uDxrSoftShadowParams.w : 0.0f;
+                    const float3 b2Sky = max(irrProbeB2.SampleLevel(sB2Clamp, b2Dir, 0.0f).rgb * b2SkyScale, float3(0.0f, 0.0f, 0.0f));
+                    bIndirect2 = min(b2Sky * 0.85f, float3(1.8f, 1.8f, 1.8f));
+                }
+            }
+            else if (ptReplaceIndirect && bHasDiffuse)
+            {
+                // I13: In Tier 2 (PT Direct, 1-bounce) where bounce-2 tracing is disabled, approximate
+                // multi-bounce fill at the bounce-1 hit from the irradiance/reflection probe so dark
+                // interiors without direct light do not collapse to the ambient floor.
+                const uint b1SamplerBank = min(uSrvHeapFrameBase >> 15u, 2u) * 16u;
+                SamplerState sB1Clamp = SamplerDescriptorHeap[b1SamplerBank + 8u];
+                const float b1ProbeScale = uDxrSoftShadowParams.w;
+                if (b1ProbeScale > 0.001f)
+                {
+                    TextureCube<float4> irrProbeB1 = ResourceDescriptorHeap[uSrvHeapFrameBase + 8205u];
+                    bIndirect2 = min(max(irrProbeB1.SampleLevel(sB1Clamp, bHitN, 0.0f).rgb * b1ProbeScale, float3(0.0f, 0.0f, 0.0f)), float3(1.5f, 1.5f, 1.5f));
+                }
+                else
+                {
+                    TextureCube<float4> reflProbeB1 = ResourceDescriptorHeap[uSrvHeapFrameBase + 8198u];
+                    const float3 reflAmbB1 = max(reflProbeB1.SampleLevel(sB1Clamp, bHitN, 4.0f).rgb * 0.65f, float3(0.0f, 0.0f, 0.0f));
+                    bIndirect2 = min(reflAmbB1, float3(1.5f, 1.5f, 1.5f));
                 }
             }
             const float mbScale = clamp(uDxrMultiBounceParams.w, 0.0f, 1.5f);
@@ -1989,12 +2465,12 @@ void dxrTracePixelBody(uint2 dtid)
                     dxrRadCacheAccumulate(bHitPos, bHitN, uDxrCameraOriginAndRoughCut.xyz, bTotalIrrad);
                 }
             }
-            const float3 bounceRad = (bDiffuse * bTotalIrrad + bEmissive) * distAtten;
+            const float3 bounceRad = (bDiffuse * bTotalIrrad + bEmissive * bEmDistAtten) * distAtten;
             const float bounceLuma = dot(bounceRad, float3(0.2126f, 0.7152f, 0.0722f));
             const float3 clampedBounceRad = (bounceLuma > 3.5f) ? (bounceRad * (3.5f / bounceLuma)) : bounceRad;
             if (splitDiffGiActive)
             {
-                diffGiOut = float4(clampedBounceRad, 1.0f);
+                diffGiOut = float4(rrBypassDiffModulate ? (primaryAlbedo * clampedBounceRad) : clampedBounceRad, 1.0f);
             }
             else
             {
@@ -2002,43 +2478,70 @@ void dxrTracePixelBody(uint2 dtid)
                 reflColor.rgb += indirectRgb * (1.0f - saturate(abs(reflColor.a)));
             }
         }
-        else if (uDxrWaterParams.y > 0.5f && rayOrigin.z > (uDxrWaterParams.x + 0.02f) && bounceDir.z < -0.02f)
+        else
         {
-            // R84 (DXR 6.1): Analytic water-plane indirect bounce for docks, bridges, and lakeside surfaces.
-            const float bWaterT = (uDxrWaterParams.x - rayOrigin.z) / bounceDir.z;
-            if (bWaterT > 0.05f && bWaterT < bounceMaxDist)
+            bool hitAnalyticWater = false;
+            if (uDxrWaterParams.y > 0.5f && bounceOrig.z > (uDxrWaterParams.x + 0.02f) && bounceDir.z < -0.02f)
             {
-                const float distAttenW = 1.0f / (1.0f + 0.045f * bWaterT * bWaterT);
-                const float3 waterSun = max(uDxrIndirectParams.yzw, float3(0.0f, 0.0f, 0.0f)) * max(sunDir.z, 0.0f);
-                const float3 waterRad = max(uDxrWaterFogColor.rgb, float3(0.008f, 0.03f, 0.05f)) * (waterSun * 0.65f + float3(0.06f, 0.09f, 0.12f)) * distAttenW;
-                if (splitDiffGiActive)
+                // R84 (DXR 6.1): Analytic water-plane indirect bounce for docks, bridges, and lakeside surfaces.
+                const float bWaterT = (uDxrWaterParams.x - bounceOrig.z) / bounceDir.z;
+                if (bWaterT > 0.05f && bWaterT < bounceMaxDist)
                 {
-                    diffGiOut = float4(min(waterRad, float3(1.5f, 1.5f, 1.5f)), 1.0f);
+                    hitAnalyticWater = true;
+                    const float distAttenW = ptReplaceIndirect ? 1.0f : (1.0f / (1.0f + 0.045f * bWaterT * bWaterT));
+                    const float3 waterSun = max(uDxrIndirectParams.yzw, float3(0.0f, 0.0f, 0.0f)) * max(sunDir.z, 0.0f);
+                    const float3 waterRad = max(uDxrWaterFogColor.rgb, float3(0.008f, 0.03f, 0.05f)) * (waterSun * 0.65f + float3(0.06f, 0.09f, 0.12f)) * distAttenW;
+                    if (splitDiffGiActive)
+                    {
+                        const float3 waterBounceRgb = min(waterRad, float3(1.5f, 1.5f, 1.5f));
+                        diffGiOut = float4(rrBypassDiffModulate ? (primaryAlbedo * waterBounceRgb) : waterBounceRgb, 1.0f);
+                    }
+                    else
+                    {
+                        reflColor.rgb += primaryAlbedo * min(waterRad, float3(1.5f, 1.5f, 1.5f)) * (1.0f - saturate(abs(reflColor.a)));
+                    }
+                }
+            }
+)") + std::string(R"(
+            // I4: Downward misses above water whose analytic plane hit exceeds bounceMaxDist
+            // (e.g. skyboxes and elevated platforms) must fall through to the probe/sky miss branch.
+            if (!hitAnalyticWater && ptReplaceIndirect && splitDiffGiActive)
+            {
+                // Phase 2 (F1) + I14: Bounce-1 sky miss fetches probe irradiance scaled by probeAmbScale
+                // when a valid irradiance probe is bound; when no probe is bound (e.g. classic sky / teleport),
+                // fall back to EEP ambient color instead of marking a=0 so denoiser temporal history never resets.
+                const float bmProbeScale = uDxrSoftShadowParams.w;
+                const uint bmSamplerBank = min(uSrvHeapFrameBase >> 15u, 2u) * 16u;
+                SamplerState sBmClamp = SamplerDescriptorHeap[bmSamplerBank + 8u];
+                if (bmProbeScale > 0.001f)
+                {
+                    TextureCube<float4> irrProbeBm = ResourceDescriptorHeap[uSrvHeapFrameBase + 8205u];
+                    const float3 skyMissRad = min(max(irrProbeBm.SampleLevel(sBmClamp, bounceDir, 0.0f).rgb * bmProbeScale, float3(0.0f, 0.0f, 0.0f)), float3(2.5f, 2.5f, 2.5f));
+                    diffGiOut = float4(rrBypassDiffModulate ? (primaryAlbedo * skyMissRad) : skyMissRad, 1.0f);
                 }
                 else
                 {
-                    reflColor.rgb += primaryAlbedo * min(waterRad, float3(1.5f, 1.5f, 1.5f)) * (1.0f - saturate(abs(reflColor.a)));
+                    // I14: Fallback to reflection probe low mip (or live sun fill) with a=1.0 so alternating
+                    // hit/miss pixels never wipe temporal denoiser history under classic sky or login warmup.
+                    TextureCube<float4> reflProbeBm = ResourceDescriptorHeap[uSrvHeapFrameBase + 8198u];
+                    const float3 reflSkyMiss = max(reflProbeBm.SampleLevel(sBmClamp, bounceDir, 4.0f).rgb * 0.65f, float3(0.0f, 0.0f, 0.0f));
+                    const float3 fallbackSkyRad = (dot(reflSkyMiss, reflSkyMiss) > 1e-6f)
+                        ? min(reflSkyMiss, float3(2.0f, 2.0f, 2.0f))
+                        : min(max(uDxrIndirectParams.yzw * 0.18f, float3(0.0f, 0.0f, 0.0f)), float3(0.80f, 0.80f, 0.80f));
+                    diffGiOut = float4(rrBypassDiffModulate ? (primaryAlbedo * fallbackSkyRad) : fallbackSkyRad, 1.0f);
                 }
             }
         }
     }
 
-    // R82 (DXR 6.4): Pack sun shadow visibility (.r) + 16-bit log2 reflection hit distance (.g/.b) + hit valid (.a)
-    // for virtual-hit specular temporal reprojection in CSDxrDenoiseTemporalMain.
-    if (reflHitDistValid)
-    {
-        const float hitNorm = saturate(log2(1.0f + reflHitDist) * (1.0f / 8.0f));
-        const uint hitQ16 = min(uint(hitNorm * 65535.0f + 0.5f), 65535u);
-        uShadowOut[dtid.xy] = float4(
-            shadowVis,
-            float(hitQ16 & 255u) * (1.0f / 255.0f),
-            float((hitQ16 >> 8u) & 255u) * (1.0f / 255.0f),
-            1.0f);
-    }
-    else
-    {
-        uShadowOut[dtid.xy] = float4(shadowVis, 0.0f, 0.0f, 0.0f);
-    }
+    // Paket 5 + Moving-Avatar Shadow Anti-Ghosting: FP16 RGBA uShadowOut carries
+    // (shadowVis, signedShadowHitT, reflHitDist, reflValid); negative .g sign bit marks rigged-avatar casters.
+    const float encodedShadowHitT = clamp(shadowHitT, 0.0f, 256.0f) * (shadowHitRigged ? -1.0f : 1.0f);
+    uShadowOut[dtid.xy] = float4(
+        shadowVis,
+        encodedShadowHitT,
+        reflHitDistValid ? clamp(reflHitDist, 0.0f, 65000.0f) : 0.0f,
+        reflHitDistValid ? 1.0f : 0.0f);
     if (writeRrHitDist)
     {
         RWTexture2D<float> uRrHitDist = ResourceDescriptorHeap[uSrvHeapFrameBase + 8247u];
@@ -2210,7 +2713,7 @@ float3 evalRestirLightContribution(
         }
         else if (lt.spotDirAndCosCutoff.w > -0.99f)
         {
-            const float cosTheta = dot(-outL, normalize(lt.spotDirAndCosCutoff.xyz));
+            const float cosTheta = dot(-outL, spotDirN);
             if (cosTheta <= lt.spotDirAndCosCutoff.w)
             {
                 return float3(0.0f, 0.0f, 0.0f);
@@ -2432,21 +2935,27 @@ bool restirSameTop4Set(uint a, uint b)
            restirInTop4((a >> 24u) & 0xFFu, b);
 }
 
-// Wildfire R154c: Exact frustum + cone + cookie aware Top-4 deterministic scan for dense (>32 light) scenes,
-// preventing circular cosOuter projector switching contours across overlapping club spotlights.
+// Wildfire R154c + Fas 3 S2: Exact frustum + cone + cookie aware Top-4 deterministic scan over
+// the pixel's 16x9x24 cluster light list when clustered forward is active (eliminating O(128) scans).
 uint restirFindDeterministicTop4Lights(
     uint lightCount,
+    bool useClustered,
+    uint clusterOffset,
+    uint effCount,
     float3 posCamRel,
     float3 N)
 {
     uint  topIds[4] = { 0xFFu, 0xFFu, 0xFFu, 0xFFu };
     float topSc[4]  = { 0.0f, 0.0f, 0.0f, 0.0f };
     StructuredBuffer<DxrGpuPunctualLight> gLights = ResourceDescriptorHeap[uSrvHeapFrameBase + 8212u];
+    StructuredBuffer<uint> gClusterLightIndex = ResourceDescriptorHeap[uSrvHeapFrameBase + 8234u];
     const uint dxrSamplerBankBase = min(uSrvHeapFrameBase >> 15u, 2u) * 16u;
     SamplerState sClampUnbiased = SamplerDescriptorHeap[dxrSamplerBankBase + 8u];
     [loop]
-    for (uint li = 0u; li < lightCount; ++li)
+    for (uint idx = 0u; idx < effCount; ++idx)
     {
+        const uint li = useClustered ? gClusterLightIndex[clusterOffset + idx] : idx;
+        if (li >= lightCount) { continue; }
         const DxrGpuPunctualLight lt = gLights[li];
         const float radius = lt.posCamRelAndRadius.w;
         if (radius <= 1e-4f) { continue; }
@@ -2462,6 +2971,14 @@ uint restirFindDeterministicTop4Lights(
         const float invD = rsqrt(max(distSq, 1e-6f));
         const float dist = distSq * invD;
         const float3 L = toL * invD;
+        const float normD2 = saturate(distSq * rcp(max(radSq, 1e-8f)));
+        const float edgeWin = 1.0f - normD2;
+        const float dAtten = (edgeWin * edgeWin) * rcp(1.0f + clamp(lt.colorLinearAndFalloff.w, 0.0f, 4.0f) * normD2 * 2.75f);
+        const float baseLuma = dot(max(lt.colorLinearAndFalloff.rgb, 0.0f), float3(0.2126f, 0.7152f, 0.0722f));
+        const float baseScore = baseLuma * dAtten * max(saturate(unnormNdotL * invD), projAmb * 0.55f);
+        // Exact upper-bound cull: coneAtten <= 1 and saturated cookieRgb <= 1, so skip
+        // projector matrix math and divergent cookie texture fetches when already beaten by top 4.
+        if (baseScore <= topSc[3]) { continue; }
         float coneAtten = 1.0f;
         float3 cookieRgb = float3(1.0f, 1.0f, 1.0f);
         if (isProjector)
@@ -2483,7 +3000,7 @@ uint restirFindDeterministicTop4Lights(
             }
             else if (lt.spotDirAndCosCutoff.w > -0.99f)
             {
-                const float cosTheta = dot(-L, normalize(lt.spotDirAndCosCutoff.xyz));
+                const float cosTheta = dot(-L, spotDirN);
                 if (cosTheta <= lt.spotDirAndCosCutoff.w) { continue; }
                 const float softSpan = max(0.02f, (1.0f - lt.spotDirAndCosCutoff.w) * clamp(0.35f - lt.projParams.z * 0.05f, 0.06f, 0.45f));
                 coneAtten *= smoothstep(lt.spotDirAndCosCutoff.w, min(1.0f, lt.spotDirAndCosCutoff.w + softSpan), cosTheta);
@@ -2496,9 +3013,6 @@ uint restirFindDeterministicTop4Lights(
             const float softSpan = max(0.025f, (1.0f - lt.spotDirAndCosCutoff.w) * 0.28f);
             coneAtten = smoothstep(lt.spotDirAndCosCutoff.w, min(1.0f, lt.spotDirAndCosCutoff.w + softSpan), cosTheta);
         }
-        const float normD2 = saturate(distSq * rcp(max(radSq, 1e-8f)));
-        const float edgeWin = 1.0f - normD2;
-        const float dAtten = (edgeWin * edgeWin) * rcp(1.0f + clamp(lt.colorLinearAndFalloff.w, 0.0f, 4.0f) * normD2 * 2.75f);
         const float3 effCol = max(lt.colorLinearAndFalloff.rgb, 0.0f) * cookieRgb * (dAtten * coneAtten);
         const float score = dot(effCol, float3(0.2126f, 0.7152f, 0.0722f)) * max(saturate(unnormNdotL * invD), projAmb * 0.55f);
         if (score > topSc[3])
@@ -2546,6 +3060,9 @@ void CSRestirDiTemporalMain(uint3 dtid : SV_DispatchThreadID)
     if (dtid.x >= vpW || dtid.y >= vpH || vpW == 0u || vpH == 0u) { return; }
 
     const uint lightCount = min(uint(max(uDxrRestirParams0.x, 0.0f) + 0.5f), 128u);
+    const uint activeLightCount = (uDxrSoftShadowParams.z > 0.5f)
+        ? min(uint(uDxrSoftShadowParams.z + 0.5f), lightCount)
+        : lightCount;
     float3 hitWorldPos, hitCamRel, worldN, viewDir, baseAlbedo;
     float viewDist, roughness, metallic;
     bool isPbr, isRigged;
@@ -2572,8 +3089,38 @@ void CSRestirDiTemporalMain(uint3 dtid : SV_DispatchThreadID)
     float initDist = 0.0f;
     float initClear = 0.0f;
 
-    const bool fullEnum = (lightCount <= 32u);
-    if (fullEnum)
+    const bool useClustered = ((uDxrFlags.z & 8u) != 0u);
+    uint clusterOffset = 0u;
+    uint effCount = lightCount;
+    if (useClustered)
+    {
+        const float2 cUv = (float2(dtid.xy) + 0.5f) / float2(vpW, vpH);
+        const uint tx = min(uint(max(floor(saturate(cUv.x) * 16.0f), 0.0f)), 15u);
+        const uint ty = min(uint(max(floor(saturate(cUv.y) * 9.0f), 0.0f)), 8u);
+        const bool reverseZCl = ((uDxrFlags.x & 1u) != 0u);
+        const float3 camAxisNear = unprojectDxrPoint(float2(0.0f, 0.0f), reverseZCl ? 1.0f : 0.0f);
+        const float3 camAxisMid  = unprojectDxrPoint(float2(0.0f, 0.0f), 0.5f);
+        const float3 camFwd      = normalize(camAxisMid - camAxisNear);
+        const float viewZ        = max(dot(hitCamRel, camFwd), 0.0f);
+        const float cNear = clamp(uDxrRestirParams0.z, 0.05f, 16.0f);
+        const float cFar  = max(uDxrRestirParams0.w, 512.0f);
+        const float logZ  = log2(max(viewZ, cNear) / cNear) / max(log2(cFar / cNear), 1e-4f);
+        const uint tz = min(uint(max(floor(saturate(logZ) * 24.0f), 0.0f)), 23u);
+        const uint clusterIdx = (tz * 9u + ty) * 16u + tx;
+        StructuredBuffer<uint2> gClusterLightGrid = ResourceDescriptorHeap[uSrvHeapFrameBase + 8233u];
+        const uint2 gridEntry = gClusterLightGrid[clusterIdx];
+        clusterOffset = gridEntry.x;
+        effCount = min(gridEntry.y, 128u);
+        if (effCount == 0u)
+        {
+            uRestirTemp[dtid.xy] = uint4(0x000000FFu, 0xFFFFFFFFu, 0u, geoHint);
+            return;
+        }
+    }
+    StructuredBuffer<uint> gClusterLightIndex = ResourceDescriptorHeap[uSrvHeapFrameBase + 8234u];
+
+    const bool exactEnum = useClustered ? (effCount <= 32u) : (activeLightCount <= 32u);
+    if (exactEnum)
     {
         uint   topIds[4]   = { 0xFFu, 0xFFu, 0xFFu, 0xFFu };
         float  topPdfs[4]  = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -2582,8 +3129,10 @@ void CSRestirDiTemporalMain(uint3 dtid : SV_DispatchThreadID)
         float  topClrs[4]  = { 0.0f, 0.0f, 0.0f, 0.0f };
 
         [loop]
-        for (uint li = 0u; li < lightCount; ++li)
+        for (uint idx = 0u; idx < effCount; ++idx)
         {
+            const uint li = useClustered ? gClusterLightIndex[clusterOffset + idx] : idx;
+            if (li >= lightCount) { continue; }
             float3 cL;
             float cDist, cClear, cPdf;
             (void)evalRestirLightContribution(
@@ -2647,15 +3196,16 @@ void CSRestirDiTemporalMain(uint3 dtid : SV_DispatchThreadID)
     }
     else
     {
-        packedTop4 = restirFindDeterministicTop4Lights(lightCount, hitCamRel, worldN);
+        packedTop4 = restirFindDeterministicTop4Lights(lightCount, useClustered, clusterOffset, effCount, hitCamRel, worldN);
         if (((packedTop4 >> 24u) & 0xFFu) != 0xFFu)
         {
-            const float invSourceScale = float(lightCount) / 16.0f;
+            const float invSourceScale = float(effCount) / 16.0f;
             [loop]
             for (uint ci = 0u; ci < 16u; ++ci)
             {
-                const uint li = min((ci * lightCount + (restirNextRand(rng) % lightCount)) / 16u, lightCount - 1u);
-                if (restirInTop4(li, packedTop4)) { continue; }
+                const uint idx = min((ci * effCount + (restirNextRand(rng) % effCount)) / 16u, effCount - 1u);
+                const uint li = useClustered ? gClusterLightIndex[clusterOffset + idx] : idx;
+                if (li >= lightCount || restirInTop4(li, packedTop4)) { continue; }
                 float3 cL;
                 float cDist, cClear, cPdf;
                 (void)evalRestirLightContribution(
@@ -2676,17 +3226,22 @@ void CSRestirDiTemporalMain(uint3 dtid : SV_DispatchThreadID)
         }
     }
 
-    // Exact physical upper bound for residual unshadowed luminance (prevents ANY overexposure).
-    const float resMaxWSum = fullEnum ? initWSum : (initWSum * 1.25f);
-    float initW = (initLight != 0xFFu && initTargetPdf > 1e-7f)
-        ? min(initWSum / initTargetPdf, 16.0f)
+)") + std::string(R"(
+    // Phase 1 (F4): Exact residual sum in exactEnum mode (global <=32 or cluster <=32);
+    // in RIS mode keep a high defensive cap of 512.0 to prevent f16 poisoning in uRestirTemp/uRestirHist.
+    const float resMaxWSum = exactEnum ? initWSum : 0.0f;
+    float initW = (initLight != 0xFFu && initTargetPdf > 1e-6f)
+        ? min(initWSum / initTargetPdf, 512.0f)
         : 0.0f;
 
     // 2. Initial residual visibility check: discard occluded candidates before reservoir sharing.
     if (initLight != 0xFFu && initW > 0.0f)
     {
         const float3 shOrig = restirShadowRayOrigin(hitWorldPos, worldN, viewDir, initL, viewDist, isRigged);
-        const float initVis = traceDxrPunctualShadowVis(shOrig, initL, initDist, initClear, 12u);
+        const float initEmitRad = clamp((initClear > 0.01f ? initClear * 0.45f : 0.06f) * uDxrSoftShadowParams.x, 0.0f, 0.22f);
+        const float initVis = traceDxrPunctualShadowVis(
+            shOrig, initL, initDist, initClear, 12u,
+            dxrSampleOwenSobol2D(dtid.xy, uDxrFlags.w, 11u), initEmitRad);
         if (initVis <= 0.02f)
         {
             initW = 0.0f;
@@ -2699,7 +3254,7 @@ void CSRestirDiTemporalMain(uint3 dtid : SV_DispatchThreadID)
     float combWSum = (initLight != 0xFFu) ? (initTargetPdf * initW) : 0.0f;
     uint outM = 1u;
 
-    if (uDxrRestirParams0.y > 0.5f && resMaxWSum > 1e-6f)
+    if (uDxrRestirParams0.y > 0.5f && (!exactEnum || resMaxWSum > 1e-6f))
     {
         Texture2D<float2> tVelocity = ResourceDescriptorHeap[uSrvHeapFrameBase + 8239u];
         Texture2D<uint4>  tPrevHist = ResourceDescriptorHeap[uSrvHeapFrameBase + 8240u];
@@ -2723,42 +3278,58 @@ void CSRestirDiTemporalMain(uint3 dtid : SV_DispatchThreadID)
                 isfinite(prevDist) && prevDist > 1e-4f &&
                 abs(prevDist - viewDist) <= max(viewDist * 0.08f, 0.08f) &&
                 dot(prevN, worldN) >= 0.88f;
-            if (geoOk && prevMRaw > 0u && prevLight < lightCount &&
-                !restirInTop4(prevLight, packedTop4) &&
-                !restirIsSlotChanged(prevLight) &&
-                isfinite(prevW) && prevW >= 0.0f)
+            if (geoOk && prevMRaw > 0u)
             {
                 const uint prevM = min(prevMRaw, 8u);
-                float3 pL;
-                float pDist, pClear, pCurrPdf;
-                (void)evalRestirLightContribution(
-                    prevLight, hitCamRel, worldN, viewDir, baseAlbedo, roughness, metallic, isPbr,
-                    pL, pDist, pClear, pCurrPdf);
-                const bool pdfStable = (prevStoredPdf > 1e-5f) &&
-                    (pCurrPdf <= prevStoredPdf * 2.0f + 0.05f) &&
-                    (prevStoredPdf <= pCurrPdf * 4.0f + 0.05f);
-                if (pdfStable)
+                if (prevLight >= lightCount)
                 {
-                    const float wPrev = pCurrPdf * prevW * float(prevM);
-                    combWSum += wPrev;
+                    // I12a: Empty temporal reservoir represents valid zero-weight RIS trials;
+                    // count prevM in outM so RIS estimation does not bias upward.
                     outM += prevM;
-                    if (wPrev > 0.0f && restirRand01(rng) * combWSum < wPrev)
+                }
+                else if (!restirInTop4(prevLight, packedTop4) &&
+                         !restirIsSlotChanged(prevLight) &&
+                         isfinite(prevW) && prevW >= 0.0f)
+                {
+                    float3 pL;
+                    float pDist, pClear, pCurrPdf;
+                    (void)evalRestirLightContribution(
+                        prevLight, hitCamRel, worldN, viewDir, baseAlbedo, roughness, metallic, isPbr,
+                        pL, pDist, pClear, pCurrPdf);
+                    // Guard against upward firefly spikes while keeping legitimate PDF drops (including to 0)
+                    // so prevM is properly accounted for without upward bias (I12a).
+                    const bool pdfSpikeSafe = (prevStoredPdf > 1e-5f) &&
+                        (pCurrPdf <= prevStoredPdf * 2.0f + 0.05f);
+                    if (pdfSpikeSafe)
                     {
-                        outLight = prevLight;
-                        outPdf = pCurrPdf;
+                        const float wPrev = pCurrPdf * prevW * float(prevM);
+                        combWSum += wPrev;
+                        outM += prevM;
+                        if (wPrev > 0.0f && restirRand01(rng) * combWSum < wPrev)
+                        {
+                            outLight = prevLight;
+                            outPdf = pCurrPdf;
+                        }
                     }
                 }
             }
         }
     }
 
-    float outW = (outLight < lightCount && outPdf > 1e-7f && outM > 0u)
+    float outW = (outLight < lightCount && outPdf > 1e-6f && outM > 0u)
         ? (combWSum / (outPdf * float(outM)))
         : 0.0f;
-    const float maxPhysW = (outPdf > 1e-7f && resMaxWSum > 0.0f)
-        ? min(resMaxWSum / outPdf, 16.0f)
-        : 0.0f;
-    outW = min(outW, maxPhysW);
+    if (exactEnum)
+    {
+        const float maxPhysW = (outPdf > 1e-6f && resMaxWSum > 0.0f)
+            ? min(resMaxWSum / outPdf, 512.0f)
+            : 0.0f;
+        outW = min(outW, maxPhysW);
+    }
+    else
+    {
+        outW = min(outW, 512.0f);
+    }
 
     const uint packedX =
         (outLight & 0xFFu) |
@@ -2785,6 +3356,10 @@ void CSRestirDiSpatialShadeMain(uint3 dtid : SV_DispatchThreadID)
     if (dtid.x >= vpW || dtid.y >= vpH || vpW == 0u || vpH == 0u) { return; }
 
     const uint lightCount = min(uint(max(uDxrRestirParams0.x, 0.0f) + 0.5f), 128u);
+    const uint activeLightCount = (uDxrSoftShadowParams.z > 0.5f)
+        ? min(uint(uDxrSoftShadowParams.z + 0.5f), lightCount)
+        : lightCount;
+    const bool fullEnum = (activeLightCount <= 32u);
     float3 hitWorldPos, hitCamRel, worldN, viewDir, baseAlbedo;
     float viewDist, roughness, metallic;
     bool isPbr, isRigged;
@@ -2825,7 +3400,10 @@ void CSRestirDiSpatialShadeMain(uint3 dtid : SV_DispatchThreadID)
         if (tPdf > 1e-7f)
         {
             const float3 shOrig = restirShadowRayOrigin(hitWorldPos, worldN, viewDir, tL, viewDist, isRigged);
-            const float tVis = traceDxrPunctualShadowVis(shOrig, tL, tDist, tClear, 16u);
+            const float tEmitRad = clamp((tClear > 0.01f ? tClear * 0.45f : 0.06f) * uDxrSoftShadowParams.x, 0.0f, 0.22f);
+            const float tVis = traceDxrPunctualShadowVis(
+                shOrig, tL, tDist, tClear, 16u,
+                dxrSampleOwenSobol2D(dtid.xy, uDxrFlags.w, 12u + ti), tEmitRad);
             if (tVis > 0.01f)
             {
                 outHdr += tRgb * tVis;
@@ -2839,19 +3417,26 @@ void CSRestirDiSpatialShadeMain(uint3 dtid : SV_DispatchThreadID)
     float finalW = 0.0f;
     uint totalM = cM;
 
-    if (cMaxWSum > 1e-6f)
+    // I12b: In RIS mode (>32 active lights), allow pixels with an empty center reservoir to borrow
+    // valid residual lights from neighbors whenever Top-4 is full (residual lights #5+ can exist).
+    const bool hasFullTop4 = ((cTop4 >> 24u) & 0xFFu) < lightCount;
+    if (cMaxWSum > 1e-6f || (!fullEnum && (hasFullTop4 || cLight < lightCount)))
     {
         uint rng = (dtid.x * 374761393u) ^ (dtid.y * 668265263u) ^ (uDxrFlags.w * 2246822519u) ^ 0x63D83595u;
-        const float2 xiDisk = dxrSampleOwenSobol2D(dtid.xy, uDxrFlags.w, 4u);
+        const float2 xiDisk = dxrSampleOwenSobol2D(dtid.xy, uDxrFlags.w, 16u);
         const float baseAngle = xiDisk.y * 6.2831853f;
         const float baseRad = lerp(2.0f, 8.0f, xiDisk.x);
         Texture2D<float4> tThinGBuf = ResourceDescriptorHeap[uSrvHeapFrameBase + thinSlot];
         Texture2D<float>  tDepthNb  = ResourceDescriptorHeap[uSrvHeapFrameBase + depthSlot];
+        const bool hasPrimAlbNb = ((uDxrFlags.z & 2u) != 0u);
+        Texture2D<float4> tPrimAlbNb = ResourceDescriptorHeap[uSrvHeapFrameBase + 8238u];
 
+        int2   nbCoords[4];
         uint   nbLights[4];
         uint   nbMs[4];
         float  nbWs[4];
         float  nbStoredPdfs[4];
+        float  nbRoughs[4];
         float3 nbCamRels[4];
         float3 nbNormals[4];
         uint   nbValidCount = 0u;
@@ -2891,10 +3476,12 @@ void CSRestirDiSpatialShadeMain(uint3 dtid : SV_DispatchThreadID)
             const float2 nbNdc = float2(nbUv.x * 2.0f - 1.0f, 1.0f - nbUv.y * 2.0f);
             const float nbRawD = tDepthNb.Load(int3(nbPx, 0));
             const float3 nbWorldPos = unprojectDxrPoint(nbNdc, nbRawD);
+            nbCoords[nbValidCount] = nbPx;
             nbLights[nbValidCount] = nbLight;
             nbMs[nbValidCount] = nbM;
             nbWs[nbValidCount] = nbW;
             nbStoredPdfs[nbValidCount] = nbStoredPdf;
+            nbRoughs[nbValidCount] = nbRough;
             nbCamRels[nbValidCount] = nbWorldPos - uDxrCameraOriginAndRoughCut.xyz;
             nbNormals[nbValidCount] = nbN;
             ++nbValidCount;
@@ -2936,12 +3523,30 @@ void CSRestirDiSpatialShadeMain(uint3 dtid : SV_DispatchThreadID)
 
             if (centerHasCand)
             {
+                // Phase 1 (F12): Evaluate pairwise MIS neighbor target PDF with the neighbor's actual material.
+                const float nbVLenSq = dot(nbCamRels[vi], nbCamRels[vi]);
+                const float3 nbViewDir = (nbVLenSq > 1e-8f) ? (-nbCamRels[vi] * rsqrt(nbVLenSq)) : viewDir;
+                float3 nbAlbedo = float3(0.18f, 0.18f, 0.18f);
+                float nbMetallic = 0.0f;
+                bool nbIsPbr = false;
+                if (hasPrimAlbNb)
+                {
+                    const float4 nbPrim = tPrimAlbNb.Load(int3(nbCoords[vi], 0));
+                    const uint nbFlags8 = uint(nbPrim.a * 255.0f + 0.5f);
+                    if ((nbFlags8 & 1u) != 0u)
+                    {
+                        nbAlbedo = dxrSrgbToLinearRgb(nbPrim.rgb);
+                        nbIsPbr = (nbFlags8 & 2u) != 0u;
+                        const float nbMetalQ = float((nbFlags8 >> 6u) & 3u) * (1.0f / 3.0f);
+                        nbMetallic = nbIsPbr ? nbMetalQ : 0.0f;
+                    }
+                }
                 float3 cNbL;
                 float cNbDist, cNbClear, cPdfAtNb;
                 (void)evalRestirLightContribution(
-                    cLight, nbCamRels[vi], nbNormals[vi], viewDir, baseAlbedo, roughness, metallic, isPbr,
+                    cLight, nbCamRels[vi], nbNormals[vi], nbViewDir, nbAlbedo, nbRoughs[vi], nbMetallic, nbIsPbr,
                     cNbL, cNbDist, cNbClear, cPdfAtNb);
-                centerMisW += invK * (float(cM) * cPdf) / max(float(cM) * cPdf + float(nbM) * cPdfAtNb, 1e-7f);
+                centerMisW += invK * (float(cM) * cPdf) / max(float(cM) * cPdf + float(nbM) * cPdfAtNb, 1e-6f);
             }
         }
 
@@ -2956,10 +3561,17 @@ void CSRestirDiSpatialShadeMain(uint3 dtid : SV_DispatchThreadID)
             }
         }
 
-        if (winLight < lightCount && winPdf > 1e-7f)
+        if (winLight < lightCount && winPdf > 1e-6f)
         {
-            const float maxPhysW = min(cMaxWSum / winPdf, 16.0f);
-            finalW = min(combWSum / winPdf, maxPhysW);
+            if (cMaxWSum > 1e-6f)
+            {
+                const float maxPhysW = min(cMaxWSum / winPdf, 512.0f);
+                finalW = min(combWSum / winPdf, maxPhysW);
+            }
+            else
+            {
+                finalW = min(combWSum / winPdf, 512.0f);
+            }
         }
 
         if (winLight < lightCount && finalW > 0.0f)
@@ -2969,13 +3581,22 @@ void CSRestirDiSpatialShadeMain(uint3 dtid : SV_DispatchThreadID)
             const float3 shadeRgb = evalRestirLightContribution(
                 winLight, hitCamRel, worldN, viewDir, baseAlbedo, roughness, metallic, isPbr,
                 winL, winDist, winClear, winShadePdf);
-            if (winShadePdf > 1e-7f)
+            if (winShadePdf > 1e-6f)
             {
                 const float3 shOrig = restirShadowRayOrigin(hitWorldPos, worldN, viewDir, winL, viewDist, isRigged);
-                const float vis = traceDxrPunctualShadowVis(shOrig, winL, winDist, winClear, 16u);
+                const float winEmitRad = clamp((winClear > 0.01f ? winClear * 0.45f : 0.06f) * uDxrSoftShadowParams.x, 0.0f, 0.22f);
+                const float vis = traceDxrPunctualShadowVis(
+                    shOrig, winL, winDist, winClear, 16u,
+                    dxrSampleOwenSobol2D(dtid.xy, uDxrFlags.w, 18u), winEmitRad);
                 if (vis > 0.01f)
                 {
-                    outHdr += shadeRgb * (vis * finalW);
+                    float3 resRgb = shadeRgb * (vis * finalW);
+                    const float resLuma = dot(resRgb, float3(0.2126f, 0.7152f, 0.0722f));
+                    if (resLuma > 12.0f)
+                    {
+                        resRgb *= (12.0f / resLuma);
+                    }
+                    outHdr += resRgb;
                 }
                 else
                 {
@@ -2984,11 +3605,111 @@ void CSRestirDiSpatialShadeMain(uint3 dtid : SV_DispatchThreadID)
             }
         }
     }
-
-    const float totalLuma = dot(outHdr, float3(0.2126f, 0.7152f, 0.0722f));
-    if (totalLuma > 12.0f)
+)") + std::string(R"(
+    // Fas 3 S1: Emissive surfaces as shadowed area-light proxies (1-sample RIS over top 32 emitters).
+    const uint emCount = min(uint(max(uDxrWaterParams.w, 0.0f) + 0.5f), 32u);
+    if (emCount > 0u)
     {
-        outHdr *= (12.0f / totalLuma);
+        StructuredBuffer<DxrGpuEmissiveLight> gEmissiveLights = ResourceDescriptorHeap[uSrvHeapFrameBase + 8197u];
+        const uint dxrSamplerBankBaseEm = min(uSrvHeapFrameBase >> 15u, 2u) * 16u;
+        SamplerState sClampEm = SamplerDescriptorHeap[dxrSamplerBankBaseEm + 8u];
+        uint emRng = dxrSobolHash32(dtid.x ^ (dtid.y * 1973u) ^ (uDxrFlags.w * 9277u) ^ 0x51A7u);
+
+        float emWeightSum = 0.0f;
+        float emWinTarget = 0.0f;
+        float3 emWinRgb = float3(0.0f, 0.0f, 0.0f);
+        float3 emWinL = float3(0.0f, 0.0f, 1.0f);
+        float emWinDist = 0.0f;
+        float emWinClear = 0.0f;
+
+        for (uint ei = 0u; ei < emCount; ++ei)
+        {
+            const DxrGpuEmissiveLight em = gEmissiveLights[ei];
+            const float eRad = em.posCamRelAndRadius.w;
+            const float eClear = em.colorAndClearance.w;
+            if (eRad <= 1e-3f) { continue; }
+            const float3 toEm = em.posCamRelAndRadius.xyz - hitCamRel;
+            const float dSq = dot(toEm, toEm);
+            const float minDist = eClear + 0.08f;
+            if (dSq <= minDist * minDist || dSq >= eRad * eRad) { continue; }
+            const float invD = rsqrt(dSq);
+            const float3 eL = toEm * invD;
+            const float ndl = dot(worldN, eL);
+            if (ndl <= 1e-4f) { continue; }
+
+            float3 eCol = max(em.colorAndClearance.rgb, 0.0f);
+            const uint eTexSlot = em.texSlotAndFlags.x;
+            if (eTexSlot >= 6u && eTexSlot < 32768u)
+            {
+                Texture2D<float4> emTex = ResourceDescriptorHeap[NonUniformResourceIndex(uSrvHeapFrameBase + eTexSlot)];
+                const float4 emS = emTex.SampleLevel(sClampEm, float2(0.5f, 0.5f), 9.0f);
+                const float3 emLin = dxrSrgbToLinearRgb(saturate(emS.rgb));
+                const float emMask = ((em.texSlotAndFlags.y & 1u) != 0u) ? 1.0f : saturate(emS.a);
+                eCol *= emLin * emMask;
+            }
+            const float normD2 = saturate(dSq * rcp(max(eRad * eRad, 1e-6f)));
+            const float edgeWin = 1.0f - normD2;
+            const float dAtten = (edgeWin * edgeWin) * rcp(1.0f + dSq * 0.45f);
+            const float areaScale = clamp(0.90f * eClear, 0.12f, 2.0f);
+            const float3 eRadEff = eCol * (dAtten * areaScale);
+            if (dot(eRadEff, float3(1.0f, 1.0f, 1.0f)) <= 1e-5f) { continue; }
+
+            float3 eLit = float3(0.0f, 0.0f, 0.0f);
+            if (isPbr)
+            {
+                const float3 dc = baseAlbedo * 0.96f * (1.0f - metallic);
+                const float3 sc = lerp(float3(0.04f, 0.04f, 0.04f), baseAlbedo, metallic);
+                const float NdotV = max(dot(worldN, viewDir), 1e-4f);
+                const float3 H = normalize(eL + viewDir);
+                const float NdotH = saturate(dot(worldN, H));
+                const float VdotH = saturate(dot(viewDir, H));
+                const float a = max(roughness * roughness, 0.002f);
+                const float a2 = a * a;
+                const float dDenom = NdotH * NdotH * (a2 - 1.0f) + 1.0f;
+                const float D = a2 / max(3.14159265f * dDenom * dDenom, 1e-6f);
+                const float visV = ndl * sqrt(NdotV * NdotV * (1.0f - a2) + a2);
+                const float visL = NdotV * sqrt(ndl * ndl * (1.0f - a2) + a2);
+                const float Vis = 0.5f / max(visV + visL, 1e-5f);
+                const float3 F = sc + (1.0f - sc) * pow(1.0f - VdotH, 5.0f);
+                eLit = clamp(ndl * (dc * (1.0f / 3.14159265f) * (1.0f - F) + F * (D * Vis)), 0.0f, 8.0f) * eRadEff;
+            }
+            else
+            {
+                eLit = (baseAlbedo * (ndl * 0.35f)) * eRadEff;
+            }
+            const float targetPdf = dot(eLit, float3(0.2126f, 0.7152f, 0.0722f));
+            if (targetPdf <= 1e-5f) { continue; }
+            emWeightSum += targetPdf;
+            if (restirRand01(emRng) * emWeightSum < targetPdf)
+            {
+                emWinTarget = targetPdf;
+                emWinRgb = eLit;
+                emWinL = eL;
+                emWinDist = dSq * invD;
+                emWinClear = eClear;
+            }
+        }
+
+        if (emWinTarget > 1e-5f && emWeightSum > 0.0f)
+        {
+            const float3 shOrigEm = restirShadowRayOrigin(hitWorldPos, worldN, viewDir, emWinL, viewDist, isRigged);
+            const float eBackoff = max(emWinClear + 0.05f, 0.08f);
+            const float eSoftRad = clamp(emWinClear * 0.45f, 0.08f, 0.65f);
+            const float eVis = traceDxrPunctualShadowVis(
+                shOrigEm, emWinL, emWinDist, eBackoff, 12u,
+                dxrSampleOwenSobol2D(dtid.xy, uDxrFlags.w, 17u), eSoftRad, true);
+            if (eVis > 0.01f)
+            {
+                const float risW = min(emWeightSum / emWinTarget, 16.0f);
+                float3 emHdr = emWinRgb * (eVis * risW);
+                const float emLumaOut = dot(emHdr, float3(0.2126f, 0.7152f, 0.0722f));
+                if (emLumaOut > 3.5f)
+                {
+                    emHdr *= (3.5f / emLumaOut);
+                }
+                outHdr += emHdr;
+            }
+        }
     }
 
     uRestirHist[dtid.xy] = uint4(
@@ -2998,7 +3719,7 @@ void CSRestirDiSpatialShadeMain(uint3 dtid : SV_DispatchThreadID)
         geoHint);
     uRestirOut[dtid.xy] = float4(outHdr, 1.0f);
 }
-
+)") + std::string(R"(
 [numthreads(8, 8, 1)]
 void CSRestirDiDenoiseMain(uint3 dtid : SV_DispatchThreadID)
 {
@@ -3168,6 +3889,221 @@ void CSDxrRadCacheResolveMain(uint3 dtid : SV_DispatchThreadID)
     }
 }
 #endif
+)") + std::string(R"(
+#ifndef FIREDODO_DXR_ENABLE_SER
+// ============================================================================
+// Alternativ A: Half-Resolution Hardware DXR Water Reflection Trace
+// Runs post-Stage-1 inside dispatchRayTracing (zero Stage 1 split, preserves allowDxrUiOverlap).
+// Uses deterministic 0.50 alpha cutoff so boats/piers/trees reflected on water never strobe.
+// ============================================================================
+[numthreads(8, 8, 1)]
+void CSDxrWaterReflMain(uint3 dtid : SV_DispatchThreadID)
+{
+    uint vpW = uViewportWidth;
+    uint vpH = uViewportHeight;
+    if (vpW == 0u || vpH == 0u)
+    {
+        return;
+    }
+    const uint halfW = (vpW + 1u) / 2u;
+    const uint halfH = (vpH + 1u) / 2u;
+    if (dtid.x >= halfW || dtid.y >= halfH)
+    {
+        return;
+    }
+
+    Texture2D<float4> tWaterSurf = ResourceDescriptorHeap[uSrvHeapFrameBase + 8194u];
+    RWTexture2D<float4> uWaterHalfOut = ResourceDescriptorHeap[uSrvHeapFrameBase + 8195u];
+
+    float4 bestSurf = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    uint2 bestPx = uint2(0u, 0u);
+    bool foundWater = false;
+    [unroll]
+    for (uint oy = 0u; oy < 2u; ++oy)
+    {
+        [unroll]
+        for (uint ox = 0u; ox < 2u; ++ox)
+        {
+            const uint2 px = min(dtid.xy * 2u + uint2(ox, oy), uint2(vpW - 1u, vpH - 1u));
+            const float4 s = tWaterSurf.Load(int3(px, 0));
+            if (s.a > 0.0f && s.b > 0.01f && all(isfinite(s)))
+            {
+                if (!foundWater || s.b > bestSurf.b + 0.01f || (abs(s.b - bestSurf.b) <= 0.01f && s.a < bestSurf.a))
+                {
+                    foundWater = true;
+                    bestSurf = s;
+                    bestPx = px;
+                }
+            }
+        }
+    }
+    if (!foundWater)
+    {
+        uWaterHalfOut[dtid.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+
+    const bool reverseZ = ((uDxrFlags.x & 1u) != 0u);
+    const float2 uv = (float2(bestPx) + 0.5f) / float2(vpW, vpH);
+    const float2 ndcXy = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
+    const float3 nearWorldPos = unprojectDxrPoint(ndcXy, reverseZ ? 1.0f : 0.0f);
+    const float3 midWorldPos = unprojectDxrPoint(ndcXy, 0.5f);
+    const float3 rayVec = midWorldPos - nearWorldPos;
+    const float rayLenSq = dot(rayVec, rayVec);
+    if (rayLenSq <= 1e-10f || !isfinite(rayLenSq))
+    {
+        uWaterHalfOut[dtid.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+    const float3 incidentDir = rayVec * rsqrt(rayLenSq);
+    const float waterDist = clamp(bestSurf.a, 0.05f, 512.0f);
+    float3 waterN = decodeOctahedralNormal(bestSurf.rg);
+    if (waterN.z < 0.05f)
+    {
+        waterN.z = 0.05f;
+        waterN = normalize(waterN);
+    }
+    float3 reflDir = reflect(incidentDir, waterN);
+    if (reflDir.z < 0.0f)
+    {
+        reflDir.z = abs(reflDir.z) * 0.25f + 0.01f;
+    }
+    reflDir = normalize(reflDir);
+
+    const float maxShadowDist = (uDxrSunDirAndMaxDist.w > 0.1f) ? uDxrSunDirAndMaxDist.w : 256.0f;
+    const float wMaxDist = min(maxShadowDist, 192.0f);
+    const uint dxrAlphaCapPrimaryRaw = (uDxrFlags.x >> 8u) & 0xFFu;
+    const uint dxrAlphaCapSecondaryRaw = (uDxrFlags.x >> 16u) & 0xFFu;
+    const uint maxReflSteps = (dxrAlphaCapPrimaryRaw >= 6u) ? min(dxrAlphaCapPrimaryRaw, 48u) : 12u;
+    const uint maxSecSteps = (dxrAlphaCapSecondaryRaw >= 4u) ? min(dxrAlphaCapSecondaryRaw, 24u) : 8u;
+
+    RayDesc wRay;
+    wRay.Origin = uDxrCameraOriginAndRoughCut.xyz + incidentDir * waterDist + waterN * 0.05f;
+    wRay.Direction = reflDir;
+    wRay.TMin = 0.04f;
+    wRay.TMax = wMaxDist;
+
+    uint hitInstId = 0u;
+    uint hitPrimIdx = 0u;
+    float hitT = wMaxDist;
+    float2 hitBary = float2(0.0f, 0.0f);
+    float3x4 hitO2W = (float3x4)0;
+    if (!dxrTraceShadedHit(
+            wRay,
+            RAY_FLAG_NONE,
+            0x01u,
+            maxReflSteps,
+            0.5f,
+            hitInstId,
+            hitPrimIdx,
+            hitT,
+            hitBary,
+            hitO2W))
+    {
+        uWaterHalfOut[dtid.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+
+    const float3 hitPos = wRay.Origin + reflDir * hitT;
+    float3 hitN = float3(0.0f, 0.0f, 1.0f);
+    float hitRough = 0.5f;
+    float hitOrmMetal = 1.0f;
+    float3 hitEmTexRgb = float3(1.0f, 1.0f, 1.0f);
+    const float primFoot = (2.0f / max(float(vpH), 360.0f)) * max(waterDist, 0.25f);
+    const float coneW = primFoot + hitT * 0.015f;
+    const float mipLod = clamp(log2(max(1.0f, coneW * 20.0f)), 0.0f, 5.0f);
+    const float4 hitAlb = sampleDxrHitAlbedoAndNormal(
+        hitInstId, hitPrimIdx, hitBary, hitO2W, mipLod,
+        hitN, hitRough, hitOrmMetal, hitEmTexRgb);
+    if (dot(hitN, reflDir) > 0.0f)
+    {
+        hitN = -hitN;
+    }
+
+    float4 hitExtras = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if ((uDxrFlags.z & 1u) != 0u && hitInstId < uInstanceCount)
+    {
+        StructuredBuffer<float4> gExtras = ResourceDescriptorHeap[uSrvHeapFrameBase + 8231u];
+        hitExtras = gExtras[hitInstId];
+    }
+
+    float3 sunDir = uDxrSunDirAndMaxDist.xyz;
+    const float sunLenSq = dot(sunDir, sunDir);
+    sunDir = (sunLenSq > 1e-8f) ? (sunDir * rsqrt(sunLenSq)) : float3(0.0f, 0.0f, 1.0f);
+    const float hitNdotL = max(dot(hitN, sunDir), 0.0f);
+    float hitSunVis = 0.0f;
+    if (hitNdotL > 0.0f && (uDxrFlags.x & 32u) != 0u)
+    {
+        hitSunVis = 1.0f;
+        RayDesc sRay;
+        sRay.Origin = hitPos + hitN * max(0.02f, 0.003f * hitT);
+        sRay.Direction = sunDir;
+        sRay.TMin = 0.015f;
+        sRay.TMax = maxShadowDist;
+
+        FIREDODO_RAYQUERY rqS;
+        rqS.TraceRayInline(gSceneTlas, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | FIREDODO_RAY_FLAG_SEC_OMM, 0x02u, sRay);
+        uint sSteps = 0u;
+        while (rqS.Proceed() && sSteps < maxSecSteps)
+        {
+            ++sSteps;
+            if (rqS.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+            {
+                if (evaluateDxrCandidateAlphaPassed(
+                        rqS.CandidateInstanceID(),
+                        rqS.CandidatePrimitiveIndex(),
+                        rqS.CandidateTriangleBarycentrics(),
+                        rqS.CandidateObjectToWorld3x4(),
+                        0.5f))
+                {
+                    rqS.CommitNonOpaqueTriangleHit();
+                }
+            }
+        }
+        if (rqS.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        {
+            hitSunVis = 0.0f;
+        }
+    }
+
+    const uint dxrSamplerBankBase = min(uSrvHeapFrameBase >> 15u, 2u) * 16u;
+    SamplerState sClamp = SamplerDescriptorHeap[dxrSamplerBankBase + 8u];
+    TextureCube<float4> irrProbe = ResourceDescriptorHeap[uSrvHeapFrameBase + 8205u];
+    TextureCube<float4> reflProbe = ResourceDescriptorHeap[uSrvHeapFrameBase + 8198u];
+    const float irrScale = (uDxrSoftShadowParams.w >= 0.0f) ? min(uDxrSoftShadowParams.w, 2.0f) : 0.5f;
+    const float3 probeIrr = max(irrProbe.SampleLevel(sClamp, hitN, 0.0f).rgb * irrScale, float3(0.0f, 0.0f, 0.0f));
+    const float3 probeBounce = max(reflProbe.SampleLevel(sClamp, hitN, 4.0f).rgb, float3(0.0f, 0.0f, 0.0f));
+    const float3 probeAmb = max(probeIrr, probeBounce * 0.65f);
+    const float3 sunRad = max(uDxrIndirectParams.yzw, float3(0.0f, 0.0f, 0.0f));
+    const float3 sunRgb = sunRad * (hitNdotL * hitSunVis * 0.75f);
+    const float dayScale = saturate(max(sunRad.r, max(sunRad.g, sunRad.b)));
+    const float skyFill = (hitN.z * 0.5f + 0.5f) * 0.22f * dayScale;
+    float3 amb = (hitSunVis < 0.01f)
+        ? max(skyFill.xxx, probeAmb * 0.85f + skyFill.xxx * 0.55f)
+        : (skyFill.xxx + probeAmb * 0.25f);
+    const float3 hitPunctual = evaluateDxrPunctualLightsAtHit(hitPos, hitN, 12u, bestPx, uDxrFlags.w, 11u);
+    if (((uDxrRadCacheParams.z & 2u) != 0u) && (uDxrRadCacheParams.x > 0u))
+    {
+        const float4 rC = dxrRadCacheLookup(hitPos, hitN, uDxrCameraOriginAndRoughCut.xyz);
+        if (rC.a > 0.01f)
+        {
+            const float3 rInd = max(rC.rgb - (sunRgb + hitPunctual), float3(0.0f, 0.0f, 0.0f)) * rC.a;
+            amb = max(amb, amb * 0.50f + rInd * 0.85f);
+        }
+    }
+    const float hitMetal = saturate(hitExtras.w * hitOrmMetal);
+    const float3 hitEmissive = max(hitExtras.xyz, float3(0.0f, 0.0f, 0.0f)) * hitEmTexRgb;
+    const float3 hitDiff = max(hitAlb.rgb, float3(0.0f, 0.0f, 0.0f)) * (1.0f - hitMetal * 0.85f);
+    float3 shaded = hitDiff * (sunRgb + amb + hitPunctual) + hitEmissive;
+    const float shLuma = dot(shaded, float3(0.2126f, 0.7152f, 0.0722f));
+    if (shLuma > 12.0f)
+    {
+        shaded *= (12.0f / shLuma);
+    }
+    const float hitFade = 1.0f - smoothstep(wMaxDist * 0.72f, wMaxDist, hitT);
+    uWaterHalfOut[dtid.xy] = float4(all(isfinite(shaded)) ? max(shaded, 0.0f) : float3(0.0f, 0.0f, 0.0f), hitFade);
+}
+#endif
 )");
     return kBindlessDxrRaytracingHlsl.c_str();
 }
@@ -3180,6 +4116,16 @@ Texture2D<float4> tThinGBuf : register(t1);
 Texture2D<float>  tAlphaOverlayMask : register(t2);
 Texture2D<float4> tRestirDi : register(t3);
 Texture2D<float4> tDxrDiffGi : register(t4);
+Texture2D<uint>   tAlphaOptDepth : register(t5);
+Texture2D<float4> tRasterDiffAmb : register(t6);
+Texture2D<float4> tRasterSpecIbl : register(t7);
+Texture2D<float4> tWaterRtHalf : register(t8);
+Texture2D<float4> tWaterRtSurf : register(t9);
+Texture2D<float4> tWaterRtPrevRefl : register(t10);
+cbuffer DxrCompositeCB : register(b0)
+{
+    uint4 uCompConsts; // x: flags (1=ptReplaceIndirect, 2=hasOptDepth, 4=hasRasterSplit, 8=rawDiffGi, 16=hasWaterRt, 16..23=minDiffRatioQ8), y: w, z: h, w: hasDiffGi
+};
 
 float4 VSDxrHdrCompositeFullScreen(uint vid : SV_VertexID) : SV_Position
 {
@@ -3190,73 +4136,252 @@ float4 VSDxrHdrCompositeFullScreen(uint vid : SV_VertexID) : SV_Position
 float4 PSDxrHdrComposite(float4 pos : SV_Position) : SV_Target0
 {
     const int2 center = int2(pos.xy);
+    const bool ptReplaceIndirect = ((uCompConsts.x & 1u) != 0u);
+    const bool hasOptDepth = ((uCompConsts.x & 2u) != 0u);
+    const bool hasRasterSplit = ((uCompConsts.x & 4u) != 0u);
+    const bool isRawDiffGi = ((uCompConsts.x & 8u) != 0u);
+    const bool hasWaterRt = ((uCompConsts.x & 16u) != 0u);
+    const uint minDiffRatioQ8 = (uCompConsts.x >> 16u) & 0xFFu;
+    const float minDiffRatio = (minDiffRatioQ8 > 0u) ? (float(minDiffRatioQ8) * (1.0f / 255.0f)) : 0.20f;
+    const bool hasDiffGiTex = (uCompConsts.w != 0u);
+
+    // Alternativ A: Joint-upsampled half-res DXR water reflection exact delta (rtRefl - prevRefl) * wRefl.
+    // Evaluated BEFORE optical-depth transmittance discard so water pixels replace SSR/env cleanly
+    // while keeping seabed DXR deltas suppressed underneath.
+    float3 waterRtDelta = float3(0.0f, 0.0f, 0.0f);
+    bool hasWaterRtDelta = false;
+    if (hasWaterRt)
+    {
+        const float4 wSurf = tWaterRtSurf.Load(int3(center, 0));
+        if (wSurf.a > 0.0f && wSurf.b > 0.01f && all(isfinite(wSurf)))
+        {
+            const float fullDist = wSurf.a;
+            const float wRefl = saturate(wSurf.b);
+            const int2 halfMax = int2(max((int(uCompConsts.y) + 1) / 2 - 1, 0), max((int(uCompConsts.z) + 1) / 2 - 1, 0));
+            const int2 fullMax = int2(max(int(uCompConsts.y) - 1, 0), max(int(uCompConsts.z) - 1, 0));
+            const int2 baseH = center / 2;
+            const float2 fracH = (float2(center) + 0.5f) * 0.5f - (float2(baseH) + 0.5f);
+            const int2 off0 = int2(fracH.x >= 0.0f ? 1 : -1, fracH.y >= 0.0f ? 1 : -1);
+            const float wx1 = abs(fracH.x);
+            const float wy1 = abs(fracH.y);
+            float3 rtSum = float3(0.0f, 0.0f, 0.0f);
+            float fadeSum = 0.0f;
+            float wSum = 0.0f;
+            const float distSigma = max(0.45f, fullDist * 0.05f);
+            [unroll]
+            for (uint ti = 0u; ti < 4u; ++ti)
+            {
+                const int2 hOff = int2((ti & 1u) != 0u ? off0.x : 0, (ti & 2u) != 0u ? off0.y : 0);
+                const int2 hC = clamp(baseH + hOff, int2(0, 0), halfMax);
+                const float bilinearW = (((ti & 1u) != 0u) ? wx1 : (1.0f - wx1)) * (((ti & 2u) != 0u) ? wy1 : (1.0f - wy1));
+                const float4 hSample = tWaterRtHalf.Load(int3(hC, 0));
+                const float4 hSurf = tWaterRtSurf.Load(int3(clamp(hC * 2, int2(0, 0), fullMax), 0));
+                const float distW = (hSurf.a > 0.0f) ? exp(-abs(hSurf.a - fullDist) / distSigma) : 0.25f;
+                const float w = bilinearW * distW;
+                if (w > 1e-5f && all(isfinite(hSample)))
+                {
+                    if (hSample.a > 0.001f)
+                    {
+                        rtSum += max(hSample.rgb, 0.0f) * (w * hSample.a);
+                        fadeSum += w * hSample.a;
+                    }
+                    wSum += w;
+                }
+            }
+            if (fadeSum > 0.001f && wSum > 1e-5f)
+            {
+                const float3 rtRefl = rtSum / fadeSum;
+                const float hitFade = saturate(fadeSum / wSum);
+                const float3 prevRefl = max(tWaterRtPrevRefl.Load(int3(center, 0)).rgb, 0.0f);
+                if (all(isfinite(rtRefl)) && all(isfinite(prevRefl)))
+                {
+                    waterRtDelta = (rtRefl - prevRefl) * (wRefl * hitFade);
+                    hasWaterRtDelta = true;
+                }
+            }
+        }
+    }
+
     const float4 refl = tDxrRefl.Load(int3(center, 0));
     const float4 restirRaw = tRestirDi.Load(int3(center, 0));
-    const float4 diffGiRaw = tDxrDiffGi.Load(int3(center, 0));
+    const float4 diffGiRaw = hasDiffGiTex ? tDxrDiffGi.Load(int3(center, 0)) : float4(0.0f, 0.0f, 0.0f, 0.0f);
     const bool reflFinite = all(isfinite(refl));
     const float3 restirRgb = (all(isfinite(restirRaw)) && restirRaw.a > 0.5f)
         ? max(restirRaw.rgb, float3(0.0f, 0.0f, 0.0f))
         : float3(0.0f, 0.0f, 0.0f);
     const bool hasRestir = dot(restirRgb, float3(1.0f, 1.0f, 1.0f)) > 1e-6f;
-    const bool hasSplitDiffGi = (all(isfinite(diffGiRaw)) && diffGiRaw.a > 0.01f);
+    const bool hasSplitDiffGi = hasDiffGiTex && all(isfinite(diffGiRaw)) && (diffGiRaw.a > 0.01f);
     const float3 splitDiffRgb = hasSplitDiffGi
         ? max(diffGiRaw.rgb, float3(0.0f, 0.0f, 0.0f))
         : float3(0.0f, 0.0f, 0.0f);
     const bool hasSplitDiffEnergy = dot(splitDiffRgb, float3(1.0f, 1.0f, 1.0f)) > 1e-6f;
-    if (!reflFinite && !hasRestir && !hasSplitDiffEnergy)
+    if (!reflFinite && !hasRestir && !hasSplitDiffGi && !hasSplitDiffEnergy && !hasWaterRtDelta)
     {
         discard;
     }
+
+    // Phase 2 (F7): Exact physical transmittance from unified log-domain optical depth buffer
+    // (fallback to TAA reactive mask only if optical depth is unavailable).
+    float transmittance = 1.0f;
+    if (hasOptDepth)
+    {
+        const uint tauQ = tAlphaOptDepth.Load(int3(center, 0));
+        transmittance = (tauQ > 0u) ? exp(-float(tauQ) * (1.0f / 4096.0f)) : 1.0f;
+    }
+    else
+    {
+        transmittance = saturate(1.0f - saturate(tAlphaOverlayMask.Load(int3(center, 0))));
+    }
+    if (transmittance <= 0.005f)
+    {
+        if (hasWaterRtDelta)
+        {
+            return float4(waterRtDelta, 0.0f);
+        }
+        discard;
+    }
+
     const float4 safeRefl = reflFinite ? refl : float4(0.0f, 0.0f, 0.0f, 0.0f);
-    const float4 thinG = tThinGBuf.Load(int3(center, 0));
-    // R81 (DXR 6.3) + Wildfire R159f: Always preserve foreground alpha overlays (including PBR patina/aged-glass
-    // overlays on top of mirrors, windows, and water) from being overwritten by background opaque DXR reflections!
-    const float alphaOverlay = saturate(tAlphaOverlayMask.Load(int3(center, 0)));
-    const float opaqueKeep = saturate(1.0f - alphaOverlay);
-    const float restirKeep = lerp(1.0f, 0.35f, smoothstep(0.65f, 0.99f, alphaOverlay));
-    if (opaqueKeep <= 0.02f && (!hasRestir || restirKeep <= 0.02f))
+    if (ptReplaceIndirect)
+    {
+        // Phase 2 (F1): Per-pixel independent diffuse GI & specular IBL replacement via signed additive HDR delta.
+        // Untraced pixels (sky, mirrors, rough specular) keep exact raster indirect terms (delta = 0).
+        float3 deltaDiff = float3(0.0f, 0.0f, 0.0f);
+        if (hasSplitDiffGi)
+        {
+            float3 rtDiff = min(splitDiffRgb, float3(3.5f, 3.5f, 3.5f));
+            if (isRawDiffGi)
+            {
+                // Reject isolated 1-2 px raw 1-spp sky/leaf fireflies (e.g. cyan sky-gap dots in deep canopy shadow)
+                // without blurring genuine multi-pixel shadow edges or bounced light patches.
+                const int2 maxC = int2(int(uCompConsts.y) - 1, int(uCompConsts.z) - 1);
+                const float4 n0 = tDxrDiffGi.Load(int3(clamp(center + int2(-1,  0), int2(0, 0), maxC), 0));
+                const float4 n1 = tDxrDiffGi.Load(int3(clamp(center + int2( 1,  0), int2(0, 0), maxC), 0));
+                const float4 n2 = tDxrDiffGi.Load(int3(clamp(center + int2( 0, -1), int2(0, 0), maxC), 0));
+                const float4 n3 = tDxrDiffGi.Load(int3(clamp(center + int2( 0,  1), int2(0, 0), maxC), 0));
+                const bool v0 = (n0.a > 0.01f) && all(isfinite(n0.rgb));
+                const bool v1 = (n1.a > 0.01f) && all(isfinite(n1.rgb));
+                const bool v2 = (n2.a > 0.01f) && all(isfinite(n2.rgb));
+                const bool v3 = (n3.a > 0.01f) && all(isfinite(n3.rgb));
+                const uint validNb = uint(v0) + uint(v1) + uint(v2) + uint(v3);
+                if (validNb >= 3u)
+                {
+                    const float3 lw = float3(0.2126f, 0.7152f, 0.0722f);
+                    const float l0 = v0 ? dot(max(n0.rgb, 0.0f), lw) : -1.0f;
+                    const float l1 = v1 ? dot(max(n1.rgb, 0.0f), lw) : -1.0f;
+                    const float l2 = v2 ? dot(max(n2.rgb, 0.0f), lw) : -1.0f;
+                    const float l3 = v3 ? dot(max(n3.rgb, 0.0f), lw) : -1.0f;
+                    const float aHi = max(l0, l1);
+                    const float aLo = min(l0, l1);
+                    const float bHi = max(l2, l3);
+                    const float bLo = min(l2, l3);
+                    const float hi1 = max(aHi, bHi);
+                    const float hi2 = max(min(aHi, bHi), max(aLo, bLo));
+                    const float lo1 = min(
+                        min(v0 ? l0 : hi1, v1 ? l1 : hi1),
+                        min(v2 ? l2 : hi1, v3 ? l3 : hi1));
+                    const float rtLuma = dot(rtDiff, lw);
+                    const float maxAllowed = max(hi2 * 1.40f + 0.004f, lo1);
+                    if (rtLuma > maxAllowed && rtLuma > 1e-5f)
+                    {
+                        rtDiff *= (maxAllowed / rtLuma);
+                    }
+                }
+            }
+            const float4 rasterDiffSample = hasRasterSplit
+                ? tRasterDiffAmb.Load(int3(center, 0))
+                : float4(0.0f, 0.0f, 0.0f, 0.0f);
+            // I15: Honor split validity (.a > 0.5) so unlit fullbright, jelly-doll, underwater, and
+            // impostor pixels (which never wrote split targets) do not get RT GI double-added on top.
+            if (!hasRasterSplit || rasterDiffSample.a > 0.5f)
+            {
+                const float3 rasterDiff = max(rasterDiffSample.rgb, float3(0.0f, 0.0f, 0.0f));
+                // Daylight-aware multi-bounce ambient floor (0.20 night/clubs, 0.52 full sun) matching
+                // lit_classic.cpp overlayIndirectOcc so foliage canopies stay natural and alpha-blend
+                // terrain/sand overlays match opaque shadows seamlessly across polygon edges.
+                deltaDiff = max(rtDiff, rasterDiff * minDiffRatio) - rasterDiff;
+            }
+        }
+        float3 deltaSpec = float3(0.0f, 0.0f, 0.0f);
+        const bool reflValid = (safeRefl.a < 0.0f) || (safeRefl.a >= 0.005f);
+        if (reflValid)
+        {
+            const float3 rtSpec = max(safeRefl.rgb, float3(0.0f, 0.0f, 0.0f));
+            const float4 rasterSpecSample = hasRasterSplit
+                ? tRasterSpecIbl.Load(int3(center, 0))
+                : float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (!hasRasterSplit)
+            {
+                deltaSpec = rtSpec;
+            }
+            else if (rasterSpecSample.a > 0.5f)
+            {
+                deltaSpec = rtSpec - max(rasterSpecSample.rgb, float3(0.0f, 0.0f, 0.0f));
+            }
+            else if (safeRefl.a < 0.0f)
+            {
+                // Transparent mirror-glass receiver over sky/unsplit background still receives mirror reflection.
+                deltaSpec = rtSpec;
+            }
+        }
+        const float3 outDelta = (deltaDiff + deltaSpec + restirRgb) * transmittance + waterRtDelta;
+        return float4(outDelta, 0.0f);
+    }
+
+    // I2: Unified composite model for Hybrid (Tier 1) and bounce-off PT: when raster split targets are
+    // valid, replace specular IBL via exact signed delta (rtSpec - rasterSpec) just like PT tiers so
+    // mirrors/chrome never double-reflect and Auto tier transitions have zero specular brightness jump.
+    float3 deltaSpecHyb = float3(0.0f, 0.0f, 0.0f);
+    if (hasRasterSplit)
+    {
+        const bool reflValidHyb = (safeRefl.a < 0.0f) || (safeRefl.a >= 0.005f);
+        if (reflValidHyb)
+        {
+            const float3 rtSpecHyb = max(safeRefl.rgb, float3(0.0f, 0.0f, 0.0f));
+            const float4 rasterSpecSampleHyb = tRasterSpecIbl.Load(int3(center, 0));
+            if (rasterSpecSampleHyb.a > 0.5f)
+            {
+                deltaSpecHyb = rtSpecHyb - max(rasterSpecSampleHyb.rgb, float3(0.0f, 0.0f, 0.0f));
+            }
+            else if (safeRefl.a < 0.0f)
+            {
+                deltaSpecHyb = rtSpecHyb;
+            }
+        }
+    }
+    else
+    {
+        const float4 thinG = tThinGBuf.Load(int3(center, 0));
+        const float centerRough = saturate(thinG.b);
+        if (safeRefl.a < 0.0f)
+        {
+            deltaSpecHyb = max(safeRefl.rgb, float3(0.0f, 0.0f, 0.0f));
+        }
+        else if (safeRefl.a >= 0.05f)
+        {
+            const float roughAtten = (centerRough <= 0.08f)
+                ? 1.0f
+                : (1.0f - 0.30f * smoothstep(0.10f, 0.35f, centerRough));
+            deltaSpecHyb = max(safeRefl.rgb, float3(0.0f, 0.0f, 0.0f)) * roughAtten;
+        }
+    }
+    const float4 rasterDiffSampleHyb = hasRasterSplit
+        ? tRasterDiffAmb.Load(int3(center, 0))
+        : float4(0.0f, 0.0f, 0.0f, 1.0f);
+    const bool allowHybridBounce = !hasRasterSplit || (rasterDiffSampleHyb.a > 0.5f);
+    const float3 bounceRgb = allowHybridBounce
+        ? (hasSplitDiffGi
+            ? min(splitDiffRgb, float3(3.0f, 3.0f, 3.0f))
+            : ((safeRefl.a >= 0.0f && safeRefl.a < 0.05f)
+                ? min(max(safeRefl.rgb, float3(0.0f, 0.0f, 0.0f)), float3(3.0f, 3.0f, 3.0f))
+                : float3(0.0f, 0.0f, 0.0f)))
+        : float3(0.0f, 0.0f, 0.0f);
+    const float3 outRgb = (deltaSpecHyb + bounceRgb + restirRgb) * transmittance + waterRtDelta;
+    if (dot(outRgb, outRgb) <= 1e-8f && !hasWaterRtDelta)
     {
         discard;
     }
-    const float3 splitBounceRgb = min(splitDiffRgb * opaqueKeep, float3(3.0f, 3.0f, 3.0f));
-    if (safeRefl.a < 0.0f)
-    {
-        const float bypassA = saturate(-safeRefl.a) * opaqueKeep;
-        const float3 bypassRgb = max(safeRefl.rgb, float3(0.0f, 0.0f, 0.0f)) * opaqueKeep +
-            (splitBounceRgb + restirRgb * restirKeep) * (1.0f - bypassA);
-        if (bypassA <= 2e-4f && dot(bypassRgb, bypassRgb) <= 1e-8f)
-        {
-            discard;
-        }
-        return float4(bypassRgb, bypassA);
-    }
-    const float centerRough = saturate(thinG.b);
-    if (safeRefl.a >= 0.05f)
-    {
-        const float3 centerRgb = max(safeRefl.rgb, float3(0.0f, 0.0f, 0.0f));
-        if (centerRough <= 0.08f)
-        {
-            const float effA = saturate(safeRefl.a * opaqueKeep);
-            return float4(centerRgb * opaqueKeep + (splitBounceRgb + restirRgb * restirKeep) * (1.0f - effA), effA);
-        }
-        const float roughAtten = (1.0f - 0.30f * smoothstep(0.10f, 0.35f, centerRough)) * opaqueKeep;
-        const float effA = saturate(safeRefl.a * roughAtten);
-        return float4(centerRgb * roughAtten + (splitBounceRgb + restirRgb * restirKeep) * (1.0f - effA), effA);
-    }
-    const float3 bounceRgb = hasSplitDiffGi
-        ? splitBounceRgb
-        : min(max(safeRefl.rgb, float3(0.0f, 0.0f, 0.0f)) * opaqueKeep, float3(3.0f, 3.0f, 3.0f));
-    const float3 outRgb = bounceRgb + restirRgb * restirKeep;
-    const float outA = saturate(safeRefl.a * opaqueKeep);
-    if (outA <= 1e-4f && dot(outRgb, outRgb) <= 1e-8f)
-    {
-        discard;
-    }
-    // R84 (DXR 6.5): Softly damp static probe ambient in HDR destination where DXR diffuse bounce
-    // contributes strong indirect irradiance (SrcBlend=ONE, DestBlend=INV_SRC_ALPHA), preventing double-counting.
-    const float bounceLuma = dot(bounceRgb, float3(0.2126f, 0.7152f, 0.0722f));
-    const float ambientReplaceA = saturate(bounceLuma * 0.42f) * 0.24f * opaqueKeep;
-    return float4(outRgb, max(outA, ambientReplaceA));
+    return float4(outRgb, 0.0f);
 }
 )";
     return kDxrHdrReflectionCompositeHlsl;
@@ -3398,11 +4523,8 @@ float dxrLoadLinearHitDist(int2 px, out bool outValid)
         const float4 hdPack = tHitDist.Load(int3(px, 0));
         if (hdPack.a > 0.5f)
         {
-            const uint loByte = min(uint(hdPack.g * 255.0f + 0.5f), 255u);
-            const uint hiByte = min(uint(hdPack.b * 255.0f + 0.5f), 255u);
-            const float hitNorm = float(loByte | (hiByte << 8u)) * (1.0f / 65535.0f);
             outValid = true;
-            return max(exp2(hitNorm * 8.0f) - 1.0f, 0.0f);
+            return max(hdPack.b, 0.0f);
         }
     }
     return 0.0f;
@@ -3595,12 +4717,14 @@ void CSDxrDenoiseTemporalMain(uint3 dtid : SV_DispatchThreadID)
     float4 outFast = float4(centerRgb, 1.0f);
     float2 outMom  = float2(centerL, centerL * centerL + varSpatialL);
 
-    // 2x2 bilinear footprint sampling with per-tap depth & class disocclusion rejection.
+    // 2x2 bilinear footprint sampling with camera-motion-corrected depth & class disocclusion rejection.
     if (uHistoryValid != 0u &&
         !any(isnan(chosenPrevUv)) && !any(isinf(chosenPrevUv)) &&
         chosenPrevUv.x >= 0.0005f && chosenPrevUv.x <= 0.9995f &&
         chosenPrevUv.y >= 0.0005f && chosenPrevUv.y <= 0.9995f)
     {
+        const float4 prevSurfClip = mul(uPrevViewProjForCurrCamRel, float4(surfPosCamRel, 1.0f));
+        const float expectedPrevZ = (isfinite(prevSurfClip.w) && prevSurfClip.w > 1e-3f) ? prevSurfClip.w : linZ;
         const float2 prevPosF = chosenPrevUv * float2(float(uWidth), float(uHeight)) - 0.5f;
         const int2 p00 = int2(floor(prevPosF));
         const float2 fracP = saturate(prevPosF - float2(p00));
@@ -3611,7 +4735,7 @@ void CSDxrDenoiseTemporalMain(uint3 dtid : SV_DispatchThreadID)
             fracP.x * fracP.y
         };
         const int2 tapOff[4] = { int2(0, 0), int2(1, 0), int2(0, 1), int2(1, 1) };
-        const float depthTol = usingVirtualParallax ? max(linZ * 0.14f, 0.14f) : max(linZ * 0.07f, 0.06f);
+        const float depthTol = usingVirtualParallax ? max(expectedPrevZ * 0.14f, 0.14f) : max(expectedPrevZ * 0.07f, 0.06f);
 
         float4 accMain = float4(0.0f, 0.0f, 0.0f, 0.0f);
         float4 accFast = float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -3623,7 +4747,7 @@ void CSDxrDenoiseTemporalMain(uint3 dtid : SV_DispatchThreadID)
         {
             const int2 tp = clamp(p00 + tapOff[ti], int2(0, 0), maxCoord);
             const float prevZ = tPrevDepth.Load(int3(tp, 0));
-            if (!isfinite(prevZ) || prevZ > 1e5f || abs(prevZ - linZ) > depthTol)
+            if (!isfinite(prevZ) || prevZ > 1e5f || abs(prevZ - expectedPrevZ) > depthTol)
             {
                 continue;
             }
@@ -3636,7 +4760,7 @@ void CSDxrDenoiseTemporalMain(uint3 dtid : SV_DispatchThreadID)
             }
             const bool tapClassOk = isDiffuse
                 ? (pm.a > 0.01f && pf.a > 0.5f)
-                : (isRefl ? (pm.a >= 0.03f && pf.a > 0.5f) : (pm.a >= 0.0f && pm.a < 0.05f && pf.a > 0.5f));
+                : (isRefl ? (pm.a >= 0.05f && pf.a > 0.5f) : (pm.a >= 0.0f && pm.a < 0.05f && pf.a > 0.5f));
             if (!tapClassOk)
             {
                 continue;
@@ -3813,7 +4937,8 @@ void CSDxrDenoiseAtrousMain(uint3 dtid : SV_DispatchThreadID)
 
     const int stepPx = int(max(uStepSize, 1u));
     const float planeDenom = max(linZ * (isDiffuse ? 0.018f : 0.014f) * float(stepPx), 0.015f);
-    const float maxDepthJump = max(linZ * 0.12f, 0.16f);
+    const float maxDepthJump = max(linZ * 0.055f, 0.06f);
+    const float depthContDenom = max(linZ * 0.035f, 0.04f);
     const float k[5] = { 0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f };
 
     float3 sumRgb = float3(0.0f, 0.0f, 0.0f);
@@ -3843,7 +4968,7 @@ void CSDxrDenoiseAtrousMain(uint3 dtid : SV_DispatchThreadID)
             else
             {
                 if (nb.a < 0.0f) { continue; }
-                const bool nbMatch = isRefl ? (nb.a >= 0.04f) : (nb.a >= 0.0f && nb.a < 0.05f);
+                const bool nbMatch = isRefl ? (nb.a >= 0.05f) : (nb.a >= 0.0f && nb.a < 0.05f);
                 if (!nbMatch) { continue; }
             }
 
@@ -3857,7 +4982,7 @@ void CSDxrDenoiseAtrousMain(uint3 dtid : SV_DispatchThreadID)
                 const float3 nbPos = dxrDenoiseCamRelFromLinZ(nbUv, nbLinZ);
                 const float planeDist = abs(dot(nbPos - centerPos, worldN));
 
-                const float wDepth = exp(-planeDist / planeDenom);
+                const float wDepth = exp(-planeDist / planeDenom) * exp(-abs(nbLinZ - linZ) / depthContDenom);
                 const float wNorm = pow(saturate(dot(nbN, worldN)), isRefl ? 42.0f : 16.0f);
                 const float roughSigma = lerp(0.05f, 0.14f, saturate(rough * 2.5f));
                 const float wRough = isRefl ? exp(-abs(nbRough - rough) / roughSigma) : 1.0f;
@@ -4069,10 +5194,19 @@ void CSUnpackBaseMip0Main(uint3 dtid : SV_DispatchThreadID)
     if (gSrcWidth == gDstWidth && gSrcHeight == gDstHeight)
     {
         outRgba = loadRawTexelRgba8(dtid.x, dtid.y, gSrcWidth, gSrcHeight, comp, srcRowPitch);
-        if (cutoutAlphaBleed && outRgba.a == 0u)
+        // Paket 4 + Reborn BoM addon fix: Bleed solid neighbor RGB ONLY into blank black/white matte
+        // transparent texels (a < 16 with near-black or near-white RGB) so hair strands stay halo-free
+        // while real painted RGB under a == 0 (BoM skin reused by DIFFUSE_ALPHA_MODE_NONE body addons)
+        // is NEVER erased to pitch black!
+        const bool isBlankMatteTexel =
+            (max(max(outRgba.r, outRgba.g), outRgba.b) <= 16u) ||
+            (min(min(outRgba.r, outRgba.g), outRgba.b) >= 240u);
+        if (cutoutAlphaBleed && outRgba.a < 16u && isBlankMatteTexel)
         {
-            float3 bleedRgb = float3(0.0f, 0.0f, 0.0f);
-            float bleedW = 0.0f;
+            float3 solidBleedRgb = float3(0.0f, 0.0f, 0.0f);
+            float solidBleedW = 0.0f;
+            float3 softBleedRgb = float3(0.0f, 0.0f, 0.0f);
+            float softBleedW = 0.0f;
             [unroll]
             for (int oy = -1; oy <= 1; ++oy)
             {
@@ -4083,17 +5217,29 @@ void CSUnpackBaseMip0Main(uint3 dtid : SV_DispatchThreadID)
                     if (ox == 0 && oy == 0) { continue; }
                     const uint sx = uint(clamp(int(dtid.x) + ox, 0, int(gSrcWidth) - 1));
                     const uint4 nb = loadRawTexelRgba8(sx, sy, gSrcWidth, gSrcHeight, comp, srcRowPitch);
-                    if (nb.a > 0u)
+                    const float dirW = (ox == 0 || oy == 0) ? 1.5f : 1.0f;
+                    if (nb.a >= 16u)
                     {
-                        const float nbW = float(nb.a) * ((ox == 0 || oy == 0) ? 1.5f : 1.0f);
-                        bleedRgb += float3(nb.rgb) * nbW;
-                        bleedW += nbW;
+                        const float nbW = float(nb.a) * dirW;
+                        solidBleedRgb += float3(nb.rgb) * nbW;
+                        solidBleedW += nbW;
+                    }
+                    else if (nb.a > outRgba.a)
+                    {
+                        const float nbW = float(nb.a) * dirW;
+                        softBleedRgb += float3(nb.rgb) * nbW;
+                        softBleedW += nbW;
                     }
                 }
             }
-            outRgba.rgb = (bleedW > 0.0f)
-                ? uint3(clamp(bleedRgb / bleedW + 0.5f, 0.0f, 255.0f))
-                : uint3(0u, 0u, 0u);
+            if (solidBleedW > 0.0f)
+            {
+                outRgba.rgb = uint3(clamp(solidBleedRgb / solidBleedW + 0.5f, 0.0f, 255.0f));
+            }
+            else if (softBleedW > 0.0f)
+            {
+                outRgba.rgb = uint3(clamp(softBleedRgb / softBleedW + 0.5f, 0.0f, 255.0f));
+            }
         }
     }
     else if (gSrcWidth >= gDstWidth && gSrcHeight >= gDstHeight &&
@@ -4135,10 +5281,14 @@ void CSUnpackBaseMip0Main(uint3 dtid : SV_DispatchThreadID)
         }
 
         const bool effAlphaWeighted = alphaWeighted && !preserveZeroAlphaRgb;
+        const float3 plainRgb = sumPlainRgb / max(tapCount, 1.0f);
         float3 avgRgb = (effAlphaWeighted && sumW > 1e-4f)
             ? (sumRgb / sumW)
-            : (sumPlainRgb / max(tapCount, 1.0f));
-        if (effAlphaWeighted && sumW <= 1e-4f)
+            : plainRgb;
+        const bool plainIsBlankMatte =
+            (max(max(plainRgb.r, plainRgb.g), plainRgb.b) <= 16.0f) ||
+            (min(min(plainRgb.r, plainRgb.g), plainRgb.b) >= 240.0f);
+        if (effAlphaWeighted && sumW <= 1e-4f && plainIsBlankMatte)
         {
             float3 bleedRgb = float3(0.0f, 0.0f, 0.0f);
             float bleedW = 0.0f;
@@ -4161,7 +5311,10 @@ void CSUnpackBaseMip0Main(uint3 dtid : SV_DispatchThreadID)
                     }
                 }
             }
-            avgRgb = (bleedW > 0.0f) ? (bleedRgb / bleedW) : float3(0.0f, 0.0f, 0.0f);
+            if (bleedW > 0.0f)
+            {
+                avgRgb = bleedRgb / bleedW;
+            }
         }
         float avgA = sumA / max(tapCount, 1.0f);
         if ((gModeFlags & 0x08u) != 0u)
@@ -4195,9 +5348,10 @@ void CSUnpackBaseMip0Main(uint3 dtid : SV_DispatchThreadID)
             const float w01 = (1.0f - fx) * fy * (p01.a * (1.0f / 255.0f));
             const float w11 = fx * fy * (p11.a * (1.0f / 255.0f));
             const float sumAW = w00 + w10 + w01 + w11;
-            interpRgb = (sumAW > 1e-4f)
-                ? ((p00.rgb * w00 + p10.rgb * w10 + p01.rgb * w01 + p11.rgb * w11) / sumAW)
-                : float3(0.0f, 0.0f, 0.0f);
+            if (sumAW > 1e-4f)
+            {
+                interpRgb = (p00.rgb * w00 + p10.rgb * w10 + p01.rgb * w01 + p11.rgb * w11) / sumAW;
+            }
         }
         outRgba = uint4(clamp(float4(interpRgb, interp.a) + 0.5f, 0.0f, 255.0f));
     }
@@ -4367,16 +5521,9 @@ void CSDownsampleMipPyramidMain(uint3 dtid : SV_DispatchThreadID)
         // Alpha-weight RGB unless 0x40u explicitly preserves zero-alpha non-black RGB (emissive/none modes).
         const bool effAlphaWeighted = (alphaWeighted || preserveCov) && !preserveZeroAlphaRgb;
         float3 outRgb01 = sumPlainRgb * invW;
-        if (effAlphaWeighted)
+        if (effAlphaWeighted && sumAlphaW > 1e-5f)
         {
-            if (sumAlphaW > 1e-5f)
-            {
-                outRgb01 = (sumAlphaW < (sumW * 0.996f)) ? (sumAlphaRgb / sumAlphaW) : (sumPlainRgb * invW);
-            }
-            else
-            {
-                outRgb01 = float3(0.0f, 0.0f, 0.0f);
-            }
+            outRgb01 = (sumAlphaW < (sumW * 0.996f)) ? (sumAlphaRgb / sumAlphaW) : (sumPlainRgb * invW);
         }
         if (srgbGamma)
         {
@@ -5574,13 +6721,16 @@ void CSDxrOmmBakeMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             coarseSafeOpaque = (minCoarseTexA >= 0.98f);
         }
 
-        const float deadband = 0.04f;
+        // Phase 2 (OMM): Match baker deadband to evaluateDxrCandidateAlphaCoverage's soft band [0.72c, 1.28c]
+        // so soft-edge micro-triangles stay UNKNOWN instead of being hard-baked to 0/1.
+        const float softLo = uCutoff * 0.72f;
+        const float softHi = max(min(uCutoff * 1.28f, 0.98f), softLo + 0.04f);
         uint state = (cenA < uCutoff) ? 2u : 3u;
-        if (maxA <= (uCutoff - deadband) && coarseSafeTransparent)
+        if (maxA <= softLo && coarseSafeTransparent)
         {
             state = 0u; // TRANSPARENT
         }
-        else if (minA >= (uCutoff + deadband) && coarseSafeOpaque)
+        else if (minA >= softHi && coarseSafeOpaque)
         {
             state = 1u; // OPAQUE
         }

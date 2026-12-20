@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Deterministic frame-wall A/B/A + B/A/B scheduler; no graphics calls.
 #pragma once
 #include <algorithm>

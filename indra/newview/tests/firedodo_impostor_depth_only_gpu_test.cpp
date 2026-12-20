@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Authored clipping regressions for the production source-only late-Z branch.
 // Every input is freshly encoded CPU data. No rendered image enters D3D12.
 #define FIREDODO_IMPOSTOR_MATERIAL_REPLAY_NO_MAIN 1

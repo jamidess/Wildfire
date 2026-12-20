@@ -125,7 +125,7 @@ if any(pkgs for pkgs in list(dups.values())):
     sys.exit(1)
 
 print("%s %s" % (args.channel, args.version))
-print("Copyright (C) 2026 Wildfire contributors (GNU LGPL v2.1).")
+print("Copyright (C) 2025-2026 Wildfire contributors (Creators: Jamidess, Jasmine Ocean) (GNU LGPL v2.1).")
 print("Derived from Firestorm Viewer and Second Life Viewer:")
 print(viewer_copyright.rstrip())
 print("Copyright (C) Linden Research, Inc.")
@@ -199,6 +199,8 @@ print(
     "Second Life(TM) Viewer Artwork Copyright (C) 2008 Linden Research, Inc., "
     "licensed under Creative Commons Attribution-ShareAlike 3.0 (CC BY-SA 3.0); "
     "see LICENSE-logos.txt. Wildfire replaces Second Life and Firestorm logos "
-    "with independent Wildfire artwork."
+    "with independent Wildfire artwork. The Wildfire name, logos, icons, and "
+    "login hero artwork are reserved branding of the Wildfire project "
+    "(All rights reserved; see NOTICE.txt and EULA.txt)."
 )
 print("See licenses.txt, NOTICE.txt, and EULA.txt in the installation folder for full texts.")

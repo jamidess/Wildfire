@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Optional immutable geometry owner for the real Grass/Simple resource path.
 // One packet, one stable logical resource/revision, no world cache or viewer
 // activation. Materials, draw metadata, textures and pose stay with the caller.

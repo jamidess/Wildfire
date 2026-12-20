@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Reuse the unchanged stock reflectionProbeF observer and frozen terminal
 // oracle from the opaque suite. Every source rendered by this executable is
 // an actual TerrainSnapshot/TerrainRenderer generation, never a mesh fixture.

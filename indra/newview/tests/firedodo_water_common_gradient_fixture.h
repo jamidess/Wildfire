@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 // Included inside firedodo_literal_test, after Vertex/Detail declarations.
 // Offline candidate only: derive a rational plane from the three saved vertices.

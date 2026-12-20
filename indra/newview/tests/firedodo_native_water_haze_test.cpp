@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual native opaque water haze, followed by the existing native optical
 // checkpoint. The haze L/D oracle below is independent of the production
 // shader; the optical continuation keeps the existing terminal optics oracle.

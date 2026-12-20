@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #include "firedodo_d3d12_static_vbo_eviction_internal.h"
 
 #include <algorithm>

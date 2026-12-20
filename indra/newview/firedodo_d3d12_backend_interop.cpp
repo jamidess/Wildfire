@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // <FS:Firedodo>
 // firedodo_d3d12_backend_interop.cpp
 // D3D12 Device/Queue initialization, DXGI VRAM budget monitoring, and native NGX session management.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Legacy SSR has its own dual-environment caller, not the PBR outer fade.
 // Complete unchanged stock providers/materialV/F and frozen legacy equations
 // observe actual native material/history resources with their original bounds.

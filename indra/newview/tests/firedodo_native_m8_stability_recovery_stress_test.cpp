@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Firedodo Native D3D12 Pipeline — Milestone 8 (M8) Verification & Stress Harness:
 // Stability, Recovery, Fault Injection, Quarantine Safety & End-to-End Multi-Cycle Stress
 

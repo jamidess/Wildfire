@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Ordinary opaque fullbright is an independently observed forward base pass.
 // It does not require a shiny byte, a reflection provider or scene lighting.
 #ifndef NOMINMAX

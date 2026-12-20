@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_hybrid_impostor_policy_internal.h
  * @brief Round 51: Hybrid Generated-LOD (near/mid) + Distant Impostor Billboard policy.

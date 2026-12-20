@@ -1,3 +1,27 @@
+Wildfire Viewer source code & modifications
+===========================================
+Wildfire Viewer is Copyright (C) 2025-2026 Wildfire contributors (Creators:
+Jamidess, Jasmine Ocean), derived from Firestorm Viewer (Copyright (C) The
+Phoenix Firestorm Project, Inc.) and Second Life Viewer (Copyright (C) Linden
+Research, Inc.).
+
+Unless explicitly noted otherwise in an individual file (for example,
+MIT-licensed third-party headers under indra/newview/third_party/), all
+Wildfire-authored source files and modifications in this repository are
+licensed under the GNU Lesser General Public License, version 2.1 only
+(SPDX-License-Identifier: LGPL-2.1-only); see the top-level LICENSE and
+NOTICE files.
+
+The "Wildfire" project name, Wildfire logos, application/installer icons,
+and login hero artwork are reserved branding of the Wildfire creators
+(Jamidess, Jasmine Ocean; All rights reserved — see NOTICE and EULA.txt).
+Third-party forks or modified builds must replace Wildfire branding so as
+not to imply official affiliation or endorsement, without restricting any
+rights granted under GNU LGPL v2.1 for the source code.
+
+Upstream Second Life Viewer notice (retained verbatim)
+======================================================
+
 Source code
 ========
 The license for the source code in this distribution should be clearly

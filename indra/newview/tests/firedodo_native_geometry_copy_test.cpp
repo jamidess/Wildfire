@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Standalone immutable VB/R32-IB COPY ownership and indexed-draw oracle.
 // Reuse only the headless fixture helpers; its renamed main is never invoked.
 #define FIREDODO_GEOMETRY_COPY_TEST_HOOKS

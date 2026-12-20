@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Original default-source post-pass observations; no rendered image payloads.
 #pragma once
 #include "firedodo_native_alpha_blend.h"

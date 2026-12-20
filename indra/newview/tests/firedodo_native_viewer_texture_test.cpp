@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Headless viewer-texture cache -> actual GrassRenderer shader consumer.
 // Shares the bounded fixture pattern of the first COPY test, not its main.
 // CPU waits are bounded test-oracle drains, never normal streaming operations.

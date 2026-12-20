@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_bridge_testable.h
  * @brief Extracted testable logic for the Firedodo OpenGL<->DirectX 12 render bridge.

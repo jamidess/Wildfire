@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Evaluate actual cloth-deformed hair before fitting its source frustum. The
 // independent GL shader remains the position/depth oracle, including the
 // AVATAR_CLOTH-defined-zero permutation and the absence of an upper sx clamp.

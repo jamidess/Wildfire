@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Diagnostic translation unit only. The original source geometry, matrices,
 // texture bytes and cutoff are unchanged. A scoped shader-factory override
 // bypasses cutout only to observe pre-cutoff GPU interpolants in a float MRT.

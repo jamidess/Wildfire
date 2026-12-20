@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Scheduling experiment only: real GL-signaled fences and D3D12 buffer copies.
 // No shared textures or viewer alpha composition are modeled here.
 inline void testDelayedReturnQueueChain(ID3D12Device* device, ID3D12CommandQueue* queue)

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 """
 Wildfire TPV Isolation & Rebranding Regression Test.
 
@@ -192,8 +194,25 @@ class TestWildfireTpvIsolation(unittest.TestCase):
     def test_05_lsl_bridge_and_inventory_folder_isolation(self) -> None:
         inv_h = read_text_lf(NEWVIEW / "llinventoryfunctions.h")
         self.assertIn('#define ROOT_FIRESTORM_FOLDER   "#Wildfire"', inv_h)
+        self.assertIn("get_or_create_viewer_root_folder(", inv_h)
+        self.assertIn("get_or_create_viewer_subfolder(", inv_h)
         bridge_h = read_text_lf(NEWVIEW / "fslslbridge.h")
         self.assertIn('const std::string FS_BRIDGE_NAME = "#Wildfire LSL Bridge v";', bridge_h)
+
+        # Ensure all callers creating #Wildfire or its standard subfolders go through the coalesced helper
+        # so startup races (Bridge + Wearable Favorites + AOEngine) cannot create duplicate #Wildfire folders.
+        for caller_rel, expected_call in (
+            ("fslslbridge.cpp", "get_or_create_viewer_subfolder("),
+            ("fsfloaterwearablefavorites.cpp", "get_or_create_viewer_subfolder("),
+            ("aoengine.cpp", "get_or_create_viewer_subfolder("),
+            ("particleeditor.cpp", "get_or_create_viewer_root_folder("),
+        ):
+            caller_txt = read_text_lf(NEWVIEW / caller_rel)
+            self.assertIn(expected_call, caller_txt, f"Expected coalesced viewer folder helper in {caller_rel}")
+            self.assertIsNone(
+                re.search(r"createNewCategory\s*\([^;]*ROOT_FIRESTORM_FOLDER", caller_txt),
+                f"Direct uncoalesced createNewCategory(..., ROOT_FIRESTORM_FOLDER) found in {caller_rel}",
+            )
 
     def test_06_branded_ui_assets_and_artwork_license_notices(self) -> None:
         # Verify CC BY-SA 3.0 artwork license notices are present in About and release scripts
@@ -411,6 +430,54 @@ class TestWildfireTpvIsolation(unittest.TestCase):
 
         self.assertIn("contributors.txt", build_ps1)
         self.assertIn("packages-info.txt", build_ps1)
+
+    def test_10_wildfire_own_license_credits_and_branding(self) -> None:
+        # Wildfire Credits tab in About must credit Jamidess and Jasmine Ocean
+        about_xml = read_text_lf(NEWVIEW / "skins" / "default" / "xui" / "en" / "floater_about.xml")
+        self.assertIn('label="Wildfire Credits"', about_xml)
+        self.assertIn('name="wildfire_credits_panel"', about_xml)
+        self.assertIn("Jamidess, Jasmine Ocean", about_xml)
+        self.assertIn("Copyright (C) 2025-2026 Wildfire contributors", about_xml)
+        self.assertIn("reserved branding of the Wildfire project", about_xml)
+
+        # Harmonized 2025-2026 copyright, creators, and branding/trademark notice across legal docs & metadata
+        for doc_rel in ("NOTICE", "EULA.txt", "README.md", "doc/LICENSE-source.txt", "WILDFIRE-SOURCE_LICENSE_HEADER.txt"):
+            txt = read_text_lf(REPO_ROOT / doc_rel)
+            self.assertIn("2025-2026", txt, f"Expected 2025-2026 copyright year in {doc_rel}")
+            self.assertIn("Jamidess", txt, f"Expected Jamidess credit in {doc_rel}")
+            self.assertIn("Jasmine Ocean", txt, f"Expected Jasmine Ocean credit in {doc_rel}")
+
+        for brand_doc in ("NOTICE", "EULA.txt", "README.md", "doc/LICENSE-source.txt"):
+            txt = re.sub(r"\s+", " ", read_text_lf(REPO_ROOT / brand_doc)).lower()
+            self.assertTrue(
+                ("reserved branding" in txt) or ("reserved brand assets" in txt),
+                f"Expected branding clause in {brand_doc}",
+            )
+            self.assertTrue(
+                ("does not restrict" in txt) or ("without restricting" in txt),
+                f"Expected LGPL non-restriction note in {brand_doc}",
+            )
+
+        rc = read_text_lf(NEWVIEW / "res" / "viewerRes.rc")
+        self.assertIn("Copyright \\251 2025-2026 Wildfire contributors", rc)
+
+        pkg_fmt = read_text_lf(REPO_ROOT / "scripts" / "packages-formatter.py")
+        self.assertIn("Copyright (C) 2025-2026 Wildfire contributors (Creators: Jamidess, Jasmine Ocean) (GNU LGPL v2.1).", pkg_fmt)
+        self.assertIn("reserved branding of the Wildfire project", pkg_fmt)
+
+        # Representative Wildfire-authored source files carry SPDX LGPL-2.1-only + Wildfire copyright
+        for src_rel in (
+            "build_firedodo.ps1",
+            "scripts/firedodo_source_id.py",
+            "scripts/generate_weather_snowflake_atlas.py",
+            "indra/newview/llfloaterpersonalweather.h",
+            "indra/newview/llfloaterpersonalweather.cpp",
+            "indra/newview/app_settings/shaders_hlsl/post/tonemap_aces_pbr.hlsl",
+            "indra/newview/firedodo_weather_director.h",
+        ):
+            head = read_text_lf(REPO_ROOT / src_rel)[:500]
+            self.assertIn("SPDX-License-Identifier: LGPL-2.1-only", head, f"Missing SPDX header in {src_rel}")
+            self.assertIn("Copyright (C) 2025-2026 Wildfire contributors", head, f"Missing copyright header in {src_rel}")
 
 
 if __name__ == "__main__":

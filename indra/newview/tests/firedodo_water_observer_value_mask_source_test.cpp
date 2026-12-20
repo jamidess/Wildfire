@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #define NOMINMAX
 #include "../firedodo_native_water_pipeline.h"
 #include "../firedodo_water_refraction_stage_buffer.h"

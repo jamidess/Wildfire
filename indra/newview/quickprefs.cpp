@@ -32,6 +32,9 @@
 
 #include "quickprefs.h"
 
+#include "firedodo_fsr3_runtime.h"
+#include "firedodo_render_bridge.h"
+#include "firedodo_rtx_preferences_internal.h"
 #include "fscommon.h"
 #include "llagent.h"
 #include "llappviewer.h"
@@ -135,6 +138,15 @@ FloaterQuickPrefs::~FloaterQuickPrefs()
         mEnvChangedConnection.disconnect();
     }
 
+    for (auto& conn : mPhototoolsAaConnections)
+    {
+        if (conn.connected())
+        {
+            conn.disconnect();
+        }
+    }
+    mPhototoolsAaConnections.clear();
+
     if (!getIsPhototools() && !FSCommon::isLegacySkin())
     {
         LLTransientFloaterMgr::getInstance()->removeControlView(this);
@@ -220,6 +232,20 @@ void FloaterQuickPrefs::initCallbacks()
         gSavedSettings.getControl("RenderShadowSplitExponent")->getSignal()->connect(boost::bind(&FloaterQuickPrefs::refreshSettings, this));
         gSavedSettings.getControl("RenderShadowGaussian")->getSignal()->connect(boost::bind(&FloaterQuickPrefs::refreshSettings, this));
         gSavedSettings.getControl("RenderSSAOEffect")->getSignal()->connect(boost::bind(&FloaterQuickPrefs::refreshSettings, this));
+
+        for (const char* key : {"RenderFSAAType", "RenderDLSSMode", "RenderNativeTAA", "RenderFSR3Mode"})
+        {
+            if (gSavedSettings.controlExists(key))
+            {
+                mPhototoolsAaConnections.push_back(
+                    gSavedSettings.getControl(key)->getSignal()->connect(
+                        boost::bind(&FloaterQuickPrefs::refreshSettings, this)));
+            }
+        }
+        if (mCtrlAaType)
+        {
+            mCtrlAaType->setCommitCallback(boost::bind(&FloaterQuickPrefs::onChangePhototoolsAAMode, this));
+        }
 
         // Vignette UI controls
         getChild<LLSpinCtrl>("VignetteSpinnerX")->setCommitCallback(boost::bind(&FloaterQuickPrefs::onChangeVignetteSpinnerX, this));
@@ -586,6 +612,7 @@ bool FloaterQuickPrefs::postBuild()
         mCtrlUseSSAO = getChild<LLCheckBoxCtrl>("UseSSAO");
         mCtrlUseDoF = getChild<LLCheckBoxCtrl>("UseDepthofField");
         mCtrlShadowDetail = getChild<LLComboBox>("ShadowDetail");
+        mCtrlAaType = findChild<LLComboBox>("CB_Antialiasing_Type", true);
 
         // Vignette UI controls
         mSpinnerVignetteX = getChild<LLSpinCtrl>("VignetteSpinnerX");
@@ -1092,8 +1119,90 @@ void FloaterQuickPrefs::refreshSettings()
         LLVector3 renderSSAOEffect = gSavedSettings.getVector3("RenderSSAOEffect");
         mSpinnerRenderSSAOEffectX->setValue(renderSSAOEffect.mV[VX]);
         mSliderRenderSSAOEffectX->setValue(renderSSAOEffect.mV[VX]);
+
+        if (mCtrlAaType)
+        {
+            auto& bridge = FiredodoRenderBridge::getInstance();
+            const bool isNvidia = bridge.getPresentationGpuVendor() == EFiredodoGPUVendor::NVIDIA;
+            const bool nativeSwapChain = bridge.isD3D12SwapChainActive() && !bridge.isMainWindowNativePresenterQuarantined();
+            const bool canDlss = firedodo_rtx::superResolutionPreference(nativeSwapChain, isNvidia, bridge.isDLSSSupported()).canSelect;
+            const bool canFsr3 = nativeSwapChain && firedodo_fsr3::isUpscalerAvailable();
+            const U32 rawFsaaType = gSavedSettings.controlExists("RenderFSAAType") ? gSavedSettings.getU32("RenderFSAAType") : 0u;
+            const U32 rawDlssMode = gSavedSettings.controlExists("RenderDLSSMode") ? gSavedSettings.getU32("RenderDLSSMode") : 0u;
+            const bool nativeTaa = gSavedSettings.controlExists("RenderNativeTAA") && gSavedSettings.getBOOL("RenderNativeTAA");
+            S32 uiVal = 0;
+            if (rawFsaaType == 3u && rawDlssMode > 0u && canDlss)
+            {
+                uiVal = 4;
+            }
+            else if (rawFsaaType == 4u && canFsr3)
+            {
+                uiVal = 5;
+            }
+            else if (nativeSwapChain && nativeTaa)
+            {
+                uiVal = 3;
+            }
+            else if (rawFsaaType == 1u || rawFsaaType == 2u)
+            {
+                uiVal = static_cast<S32>(rawFsaaType);
+            }
+            mCtrlAaType->setValue(uiVal);
+            mCtrlAaType->setEnabledByValue(4, canDlss);
+            mCtrlAaType->setEnabledByValue(5, canFsr3);
+        }
     }
     // </FS:CR>
+}
+
+void FloaterQuickPrefs::onChangePhototoolsAAMode()
+{
+    if (!mCtrlAaType)
+    {
+        return;
+    }
+    const S32 mode = mCtrlAaType->getValue().asInteger();
+    auto setU32 = [](const char* key, U32 val) {
+        if (gSavedSettings.controlExists(key))
+        {
+            gSavedSettings.setU32(key, val);
+        }
+    };
+    auto setBool = [](const char* key, bool val) {
+        if (gSavedSettings.controlExists(key))
+        {
+            gSavedSettings.setBOOL(key, val);
+        }
+    };
+
+    if (mode == 0 || mode == 1 || mode == 2)
+    {
+        setU32("RenderDLSSMode", 0u);
+        setBool("RenderNativeTAA", false);
+        setU32("RenderFSAAType", static_cast<U32>(mode));
+    }
+    else if (mode == 3) // Native TAA
+    {
+        setU32("RenderDLSSMode", 0u);
+        setBool("RenderNativeTAA", true);
+        setU32("RenderFSAAType", 0u);
+    }
+    else if (mode == 4) // NVIDIA DLSS
+    {
+        setBool("RenderNativeTAA", false);
+        const U32 curDlss = gSavedSettings.controlExists("RenderDLSSMode") ? gSavedSettings.getU32("RenderDLSSMode") : 0u;
+        setU32("RenderDLSSMode", curDlss > 0u ? curDlss : 1u);
+        setU32("RenderFSAAType", 3u);
+    }
+    else if (mode == 5) // AMD FSR
+    {
+        setU32("RenderDLSSMode", 0u);
+        setBool("RenderNativeTAA", false);
+        setU32("RenderFSAAType", 4u);
+    }
+    setU32("RenderVisualPreset", 0u);
+    LLFloaterPreference::refreshEnabledGraphics();
+    refreshSettings();
 }
 
 void FloaterQuickPrefs::updateRlvRestrictions(ERlvBehaviour behavior, ERlvParamType type)

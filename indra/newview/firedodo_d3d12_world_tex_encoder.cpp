@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_world_tex_encoder.cpp
  * @brief CPU BCn / RGBA World Texture Upload Layout, Census, and Payload Encoder (M3b).
@@ -771,6 +773,7 @@ namespace firedodo_d3d12_cutover
         U32 opaqueAlphaSamples = 0u;
         U32 midAlphaSamples = 0u;
         U32 whiteTransparentMatteSamples = 0u;
+        U32 zeroAlphaColoredSamples = 0u;
         const bool srcHasAlphaChannel =
             (srcComponents == 4u) ||
             (srcComponents == 2u) ||
@@ -802,12 +805,21 @@ namespace firedodo_d3d12_cutover
                     if (a < 64u)
                     {
                         ++transparentAlphaSamples;
-                        if (srcHasRgbChannels && a < 16u &&
-                            srcRgbaPixels[pxBase + 0u] >= 225u &&
-                            srcRgbaPixels[pxBase + 1u] >= 225u &&
-                            srcRgbaPixels[pxBase + 2u] >= 225u)
+                        if (srcHasRgbChannels && a < 16u)
                         {
-                            ++whiteTransparentMatteSamples;
+                            const std::uint8_t pr = srcRgbaPixels[pxBase + 0u];
+                            const std::uint8_t pg = srcRgbaPixels[pxBase + 1u];
+                            const std::uint8_t pb = srcRgbaPixels[pxBase + 2u];
+                            const std::uint8_t maxRgb = std::max(std::max(pr, pg), pb);
+                            const std::uint8_t minRgb = std::min(std::min(pr, pg), pb);
+                            if (minRgb >= 225u)
+                            {
+                                ++whiteTransparentMatteSamples;
+                            }
+                            else if (maxRgb > 16u && minRgb < 240u && (maxRgb - minRgb) > 8u)
+                            {
+                                ++zeroAlphaColoredSamples;
+                            }
                         }
                     }
                     else if (a > 210u)
@@ -827,11 +839,18 @@ namespace firedodo_d3d12_cutover
             opaqueAlphaSamples = 1u;
         }
         const U32 totalAlphaSamples = transparentAlphaSamples + opaqueAlphaSamples + midAlphaSamples;
+        const bool hasEnoughMaskHoles =
+            (transparentAlphaSamples * 100u >= totalAlphaSamples) ||
+            (transparentAlphaSamples >= 16u && (midAlphaSamples * 4u <= transparentAlphaSamples));
         const bool hasAlphaMaskPixels =
             (totalAlphaSamples > 0u) &&
             (opaqueAlphaSamples * 20u >= totalAlphaSamples) &&
-            (transparentAlphaSamples * 100u >= totalAlphaSamples) &&
+            hasEnoughMaskHoles &&
             (midAlphaSamples * 3u <= (transparentAlphaSamples + opaqueAlphaSamples));
+        const bool hasZeroAlphaColoredArtwork =
+            srcHasRgbChannels && transparentAlphaSamples > 0u &&
+            (zeroAlphaColoredSamples * 4u >= transparentAlphaSamples);
+        const bool preserveZeroAlphaRgb = preserveLegacyEmissiveRgb || hasZeroAlphaColoredArtwork;
         const bool hasWhiteTransparentMatte =
             srcHasRgbChannels &&
             (opaqueAlphaSamples > 0u) &&
@@ -871,7 +890,8 @@ namespace firedodo_d3d12_cutover
         const bool blockCompatible =
             (targetW >= 64u && targetH >= 64u && (targetW & 3u) == 0u && (targetH & 3u) == 0u);
         DXGI_FORMAT chosenFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
-        if (blockCompatible && srcHasRgbChannels && (srcComponents == 3u || srcComponents == 4u) &&
+        if (blockCompatible && srcHasRgbChannels &&
+            (srcComponents == 3u || (srcComponents == 4u && !hasSemiTransparentPixels)) &&
             !isAlphaOnlyFormat && firedodoCoreWorldBc5TrialWantsNormal(textureKey))
         {
             chosenFormat = DXGI_FORMAT_BC5_UNORM;
@@ -1071,7 +1091,7 @@ namespace firedodo_d3d12_cutover
             mip0RgbaPtr = sMipScratchA.data();
         }
 
-        if (!preserveLegacyEmissiveRgb && cutoutOrWhiteMatte && hasSemiTransparentPixels && srcHasRgbChannels)
+        if (!preserveZeroAlphaRgb && cutoutOrWhiteMatte && hasSemiTransparentPixels && srcHasRgbChannels)
         {
             if (mip0RgbaPtr == srcRgbaPixels)
             {
@@ -1092,6 +1112,10 @@ namespace firedodo_d3d12_cutover
                 {
                     const std::size_t cOff = (static_cast<std::size_t>(y) * targetW + x) * 4u;
                     if (srcBleed[cOff + 3u] >= zeroBleedThresh) continue;
+                    const std::uint8_t cr = srcBleed[cOff + 0u];
+                    const std::uint8_t cg = srcBleed[cOff + 1u];
+                    const std::uint8_t cb = srcBleed[cOff + 2u];
+                    if (std::max(std::max(cr, cg), cb) > 16u && std::min(std::min(cr, cg), cb) < 240u) continue;
                     const U32 x0 = (x > 0u) ? (x - 1u) : 0u;
                     const U32 x1 = std::min<U32>(x + 1u, targetW - 1u);
                     U32 sumR16 = 0u, sumG16 = 0u, sumB16 = 0u, sumW16 = 0u;
@@ -1136,7 +1160,7 @@ namespace firedodo_d3d12_cutover
             mip0RgbaPtr = sMipScratchA.data();
         }
 
-        const bool weightBc3ByAlpha = !preserveLegacyEmissiveRgb && cutoutOrWhiteMatte &&
+        const bool weightBc3ByAlpha = !preserveZeroAlphaRgb && cutoutOrWhiteMatte &&
             (chosenFormat == DXGI_FORMAT_BC3_UNORM);
         outPayload.encodedBytes.resize(layout.totalUploadBytes);
         encodeMipLevelIntoUploadSlice(
@@ -1161,7 +1185,7 @@ namespace firedodo_d3d12_cutover
                 curInfo.width,
                 curInfo.height,
                 hasAlphaMaskPixels,
-                preserveLegacyEmissiveRgb || !cutoutOrWhiteMatte);
+                preserveZeroAlphaRgb || !cutoutOrWhiteMatte);
             encodeMipLevelIntoUploadSlice(
                 dstMipBuf.data(),
                 curInfo,

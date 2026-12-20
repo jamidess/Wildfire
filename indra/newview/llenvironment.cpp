@@ -1232,6 +1232,8 @@ void LLEnvironment::onRegionChange()
 //     // for now environmental experiences do not survive region crossings
     clearExperienceEnvironment(LLUUID::null, TRANSITION_DEFAULT);
 //     }
+    // Clear stale parcel EEP from the departed region before requesting the new region's environment.
+    clearEnvironment(ENV_PARCEL);
 
     LLViewerRegion* cur_region = gAgent.getRegion();
     if (!cur_region)

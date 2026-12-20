@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Standalone reusable immutable geometry cache. One render-owner thread only.
 // Logical generations are distinct from the fixed physical queue slot IDs.
 // No viewer/GL integration, CPU waits, capability changes or implicit fallback.

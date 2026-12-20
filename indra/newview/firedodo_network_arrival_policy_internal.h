@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_network_arrival_policy_internal.h
  * @brief Round 40: teleport arrival network budget lift and bounded one-shot InterestList recovery.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Read-only observation of the actual linked probe UBO binding. No buffer
 // binding, allocation, payload read, texture access or GL dependency is needed.
 #pragma once

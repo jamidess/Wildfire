@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Reuse the immutable fixture owners and byte oracle, not its entry point.
 // This new entry tests actual cache policy; no viewer or GL context is used.
 #define main firedodo_reference_texture_fixture_main

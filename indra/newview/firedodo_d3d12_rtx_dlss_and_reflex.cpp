@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_rtx_dlss_and_reflex.cpp
  * @brief DLSS SR, DLSS 3.5 Ray Reconstruction, Streamline Frame Generation, NVIDIA Reflex, and neural material methods (M5).
@@ -84,6 +86,7 @@ U32    sPreTonemapRrAllocSlot = 0u;
 
 struct NativeDlssRrPreTonemapRequest
 {
+    ID3D12GraphicsCommandList* cmdList = nullptr;
     ID3D12Resource* worldHdrInput = nullptr;
     D3D12_RESOURCE_STATES worldHdrInputState = D3D12_RESOURCE_STATE_RENDER_TARGET;
     ID3D12Resource* worldHdrOutput = nullptr;
@@ -114,6 +117,8 @@ struct NativeDlssRrPreTonemapRequest
     float exposureScale = 1.0f;
     ID3D12Resource* reactiveMaskInput = nullptr;
     D3D12_RESOURCE_STATES reactiveMaskInputState = D3D12_RESOURCE_STATE_COMMON;
+    ID3D12Resource* transparencyHintInput = nullptr;
+    D3D12_RESOURCE_STATES transparencyHintInputState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 };
 
 static thread_local const NativeDlssRrPreTonemapRequest* tNativeDlssRrPreTonemapReq = nullptr;
@@ -1964,57 +1969,65 @@ bool FiredodoRenderBridge::evaluateDLSSRR(const Firedodo3DGuidancePack& pack)
     ID3D12CommandQueue* queue12 = reinterpret_cast<ID3D12CommandQueue*>(mD3D12Queue);
     ID3D12Fence* fence12 = reinterpret_cast<ID3D12Fence*>(mD3D12Fence);
 
-    const U32 evalSlot = sPreTonemapRrAllocSlot;
-    if (!sPreTonemapRrCmdAlloc[evalSlot])
+    // Phase 1 (Punkt 9): Record DLSS-RR directly on the caller's epilogue command list when provided
+    // (matching DLSS-SR), eliminating the mid-epilogue ExecuteCommandLists split and GPU bubble.
+    const bool useExternalCmdList = (rrReq->cmdList != nullptr);
+    U32 evalSlot = sPreTonemapRrAllocSlot;
+    ID3D12GraphicsCommandList* rrCmdList = rrReq->cmdList;
+    if (!useExternalCmdList)
     {
-        if (FAILED(dev12->CreateCommandAllocator(
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                __uuidof(ID3D12CommandAllocator),
-                reinterpret_cast<void**>(&sPreTonemapRrCmdAlloc[evalSlot]))) ||
-            !sPreTonemapRrCmdAlloc[evalSlot])
+        if (!sPreTonemapRrCmdAlloc[evalSlot])
+        {
+            if (FAILED(dev12->CreateCommandAllocator(
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    __uuidof(ID3D12CommandAllocator),
+                    reinterpret_cast<void**>(&sPreTonemapRrCmdAlloc[evalSlot]))) ||
+                !sPreTonemapRrCmdAlloc[evalSlot])
+            {
+                return false;
+            }
+        }
+        const U64 waitFence = sPreTonemapRrAllocFence[evalSlot];
+        if (waitFence > 0u)
+        {
+            const U64 completed = fence12->GetCompletedValue();
+            if (completed == UINT64_MAX)
+            {
+                return false;
+            }
+            if (completed < waitFence)
+            {
+                fence12->SetEventOnCompletion(waitFence, mD3D12FenceEvent);
+                WaitForSingleObject(mD3D12FenceEvent, 5000u);
+            }
+        }
+        if (FAILED(sPreTonemapRrCmdAlloc[evalSlot]->Reset()))
         {
             return false;
         }
-    }
-    const U64 waitFence = sPreTonemapRrAllocFence[evalSlot];
-    if (waitFence > 0u)
-    {
-        const U64 completed = fence12->GetCompletedValue();
-        if (completed == UINT64_MAX)
+        if (!sPreTonemapRrCmdList)
+        {
+            if (FAILED(dev12->CreateCommandList(
+                    0u,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    sPreTonemapRrCmdAlloc[evalSlot],
+                    nullptr,
+                    __uuidof(ID3D12GraphicsCommandList),
+                    reinterpret_cast<void**>(&sPreTonemapRrCmdList))) ||
+                !sPreTonemapRrCmdList)
+            {
+                return false;
+            }
+        }
+        else if (FAILED(sPreTonemapRrCmdList->Reset(sPreTonemapRrCmdAlloc[evalSlot], nullptr)))
         {
             return false;
         }
-        if (completed < waitFence)
-        {
-            fence12->SetEventOnCompletion(waitFence, mD3D12FenceEvent);
-            WaitForSingleObject(mD3D12FenceEvent, 5000u);
-        }
-    }
-    if (FAILED(sPreTonemapRrCmdAlloc[evalSlot]->Reset()))
-    {
-        return false;
-    }
-    if (!sPreTonemapRrCmdList)
-    {
-        if (FAILED(dev12->CreateCommandList(
-                0u,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                sPreTonemapRrCmdAlloc[evalSlot],
-                nullptr,
-                __uuidof(ID3D12GraphicsCommandList),
-                reinterpret_cast<void**>(&sPreTonemapRrCmdList))) ||
-            !sPreTonemapRrCmdList)
-        {
-            return false;
-        }
-    }
-    else if (FAILED(sPreTonemapRrCmdList->Reset(sPreTonemapRrCmdAlloc[evalSlot], nullptr)))
-    {
-        return false;
+        rrCmdList = sPreTonemapRrCmdList;
     }
 
     firedodo_streamline::DlssRrEvalParams slRr{};
-    slRr.cmdList = sPreTonemapRrCmdList;
+    slRr.cmdList = rrCmdList;
     slRr.worldHdrInput = rrReq->worldHdrInput;
     slRr.worldHdrInputState = rrReq->worldHdrInputState;
     slRr.worldHdrOutput = rrReq->worldHdrOutput;
@@ -2030,6 +2043,8 @@ bool FiredodoRenderBridge::evaluateDLSSRR(const Firedodo3DGuidancePack& pack)
     slRr.hitDistanceGuide = rrReq->hitDistanceGuide;
     slRr.reactiveMaskInput = rrReq->reactiveMaskInput;
     slRr.reactiveMaskInputState = rrReq->reactiveMaskInputState;
+    slRr.transparencyHintInput = rrReq->transparencyHintInput;
+    slRr.transparencyHintInputState = rrReq->transparencyHintInputState;
     slRr.exposureInput = rrReq->exposureInput;
     slRr.exposureInputState = rrReq->exposureInputState;
     slRr.exposureScale = rrReq->exposureScale;
@@ -2054,25 +2069,36 @@ bool FiredodoRenderBridge::evaluateDLSSRR(const Firedodo3DGuidancePack& pack)
     slRr.camera.resetHistory = rrReq->resetHistory || sNativeCutoverDlssOwner.resetPending;
 
     const bool evalOk = firedodo_streamline::evaluateDlssRr(slRr);
-    if (!evalOk || FAILED(sPreTonemapRrCmdList->Close()))
+    if (useExternalCmdList)
     {
         if (!evalOk)
         {
-            (void)sPreTonemapRrCmdList->Close();
+            mDLSSRRActive = false;
+            return false;
         }
-        mDLSSRRActive = false;
-        return false;
     }
-
-    ID3D12CommandList* evalLists[1] = { sPreTonemapRrCmdList };
-    queue12->ExecuteCommandLists(1u, evalLists);
-    if (mD3D12FenceValue < UINT64_MAX - 1u)
+    else
     {
-        ++mD3D12FenceValue;
-        (void)queue12->Signal(fence12, mD3D12FenceValue);
-        sPreTonemapRrAllocFence[evalSlot] = mD3D12FenceValue;
+        if (!evalOk || FAILED(sPreTonemapRrCmdList->Close()))
+        {
+            if (!evalOk)
+            {
+                (void)sPreTonemapRrCmdList->Close();
+            }
+            mDLSSRRActive = false;
+            return false;
+        }
+
+        ID3D12CommandList* evalLists[1] = { sPreTonemapRrCmdList };
+        queue12->ExecuteCommandLists(1u, evalLists);
+        if (mD3D12FenceValue < UINT64_MAX - 1u)
+        {
+            ++mD3D12FenceValue;
+            (void)queue12->Signal(fence12, mD3D12FenceValue);
+            sPreTonemapRrAllocFence[evalSlot] = mD3D12FenceValue;
+        }
+        sPreTonemapRrAllocSlot = (evalSlot + 1u) % 4u;
     }
-    sPreTonemapRrAllocSlot = (evalSlot + 1u) % 4u;
     sPreTonemapRrRenderW = rrReq->renderWidth;
     sPreTonemapRrRenderH = rrReq->renderHeight;
     sPreTonemapRrOutputW = rrReq->outputWidth;
@@ -2114,7 +2140,10 @@ bool firedodoEvaluateNativeD3D12DlssRrPreTonemap(
     float exposureScale,
     ID3D12Resource* reactiveMaskInput,
     D3D12_RESOURCE_STATES reactiveMaskInputState,
-    ID3D12Resource* hitDistanceGuide) noexcept
+    ID3D12Resource* hitDistanceGuide,
+    ID3D12GraphicsCommandList* cmdList,
+    ID3D12Resource* transparencyHintInput,
+    D3D12_RESOURCE_STATES transparencyHintInputState) noexcept
 {
     FiredodoRenderBridge* bridge = FiredodoRenderBridge::getExistingInstance();
     if (!bridge)
@@ -2122,6 +2151,7 @@ bool firedodoEvaluateNativeD3D12DlssRrPreTonemap(
         return false;
     }
     NativeDlssRrPreTonemapRequest req{};
+    req.cmdList = cmdList;
     req.worldHdrInput = worldHdrInput;
     req.worldHdrInputState = worldHdrInputState;
     req.worldHdrOutput = worldHdrOutput;
@@ -2140,6 +2170,8 @@ bool firedodoEvaluateNativeD3D12DlssRrPreTonemap(
     req.exposureScale = exposureScale;
     req.reactiveMaskInput = reactiveMaskInput;
     req.reactiveMaskInputState = reactiveMaskInputState;
+    req.transparencyHintInput = transparencyHintInput;
+    req.transparencyHintInputState = transparencyHintInputState;
     req.renderWidth = renderWidth;
     req.renderHeight = renderHeight;
     req.outputWidth = outputWidth;

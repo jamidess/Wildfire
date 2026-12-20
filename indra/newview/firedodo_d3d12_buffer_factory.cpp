@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_buffer_factory.cpp
  * @brief Round 38: DEFAULT-heap arena buffers created ahead of need on a worker thread.

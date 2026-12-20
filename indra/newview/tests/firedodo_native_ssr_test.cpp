@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Complete unchanged stock GLSL SSR/probe providers are the oracle. Existing
 // actual mesh/terrain producers and frozen terminal lighting bounds are reused.
 #pragma push_macro("main")

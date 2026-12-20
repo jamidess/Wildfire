@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_scene_material_and_trace_internal.h
  * @brief glTF material sanitization/hashing, PBR role UV transforms, and world/mirror trace helpers (M4a).

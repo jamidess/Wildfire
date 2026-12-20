@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // M3 scene and source camera profile contracts, 26-feature profile matrix,
 // physical draw/material/stage census, and strict zero-silent-fallback admission.
 #pragma once

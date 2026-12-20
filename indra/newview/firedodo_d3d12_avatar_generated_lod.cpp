@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_avatar_generated_lod.cpp
  * @brief Round 28: generated avatar LODs: worker-thread simplification, RAM cache, per-avatar levels.
@@ -84,6 +86,9 @@ namespace firedodo_d3d12_avatar_generated_lod
             std::array<bool, kLevelCount> minRedRejected{}; // Round 50 telemetry
             std::array<bool, kLevelCount> sloppyFallbackUsed{}; // Round 61 telemetry
             std::array<std::uint32_t, kLevelCount> sloppyTrisSaved{};
+            std::array<std::uint8_t, kLevelCount> cachedResolved{};
+            std::array<float, kLevelCount> cachedLevelTris{};
+            bool cachedReady = false;
             std::size_t bytes = kEntryOverheadBytes;
         };
 
@@ -327,7 +332,16 @@ namespace firedodo_d3d12_avatar_generated_lod
             std::atomic<std::uint32_t> sourceNearDwellHolds{0u};
 
             // Render thread.
+            struct LookupCacheSlot
+            {
+                std::uint64_t key = 0u;
+                std::uint64_t rev = 0u;
+                Entry* entry = nullptr;
+            };
+            static constexpr std::size_t kLookupCacheSlots = 16384u;
             std::unordered_map<std::uint64_t, Entry> entries;
+            std::uint64_t entriesRevision = 1u;
+            std::array<LookupCacheSlot, kLookupCacheSlots> lookupCache{};
             std::size_t cacheBytes = 0u;
             std::uint32_t pending = 0u;
             std::uint32_t frame = 0u;
@@ -457,6 +471,8 @@ namespace firedodo_d3d12_avatar_generated_lod
                     queuedBytes = 0u;
                 }
                 entries.clear();
+                ++entriesRevision;
+                if (entriesRevision == 0u) entriesRevision = 1u;
                 cacheBytes = 0u;
                 pending = 0u;
                 avatars.clear();
@@ -488,13 +504,27 @@ namespace firedodo_d3d12_avatar_generated_lod
                     if (r.ok)
                     {
                         ++window.completed;
-                        const Entry& e = r.entry;
+                        Entry& e = r.entry;
+                        e.cachedReady = (e.state == EntryState::Ready);
+                        if (e.cachedReady)
+                        {
+                            for (std::uint8_t level = 0u; level < kLevelCount; ++level)
+                            {
+                                const std::uint8_t resolved = resolveBuiltLevel(e.sameAs, level);
+                                e.cachedResolved[level] = resolved;
+                                e.cachedLevelTris[level] = static_cast<float>(
+                                    resolved == 0u ? e.sourceTriangles : e.levels[resolved].indexCount / 3u);
+                            }
+                        }
                         window.builtSourceTris += e.sourceTriangles;
                         for (std::uint8_t level = 1u; level < kLevelCount; ++level)
                         {
-                            const std::uint8_t resolved = resolveBuiltLevel(e.sameAs, level);
-                            window.builtLevelTris[level] +=
-                                resolved == 0u ? e.sourceTriangles : e.levels[resolved].indexCount / 3u;
+                            window.builtLevelTris[level] += e.cachedReady
+                                ? static_cast<double>(e.cachedLevelTris[level])
+                                : static_cast<double>(
+                                      resolveBuiltLevel(e.sameAs, level) == 0u
+                                          ? e.sourceTriangles
+                                          : e.levels[resolveBuiltLevel(e.sameAs, level)].indexCount / 3u);
                             if (e.sameAs[level] == kNoLevel)
                             {
                                 const double errMm = 1000.0 * e.levels[level].errorMeters;
@@ -558,6 +588,8 @@ namespace firedodo_d3d12_avatar_generated_lod
                     if (it == entries.end()) continue;
                     cacheBytes -= std::min(cacheBytes, it->second.bytes);
                     entries.erase(it);
+                    ++entriesRevision;
+                    if (entriesRevision == 0u) entriesRevision = 1u;
                     ++window.evicted;
                 }
             }
@@ -864,14 +896,30 @@ namespace firedodo_d3d12_avatar_generated_lod
                             std::uint32_t frameNum) noexcept
     {
         SliceLookup out;
-        out.levelTriangles = estimatedLevelTriangles(sourceTriangles);
-        GeneratedLods& g = GeneratedLods::instance();
-        const auto it = (key != 0u) ? g.entries.find(key) : g.entries.end();
-        if (it == g.entries.end())
+        if (key == 0u)
         {
+            out.levelTriangles = estimatedLevelTriangles(sourceTriangles);
             return out;
         }
-        Entry& e = it->second;
+        GeneratedLods& g = GeneratedLods::instance();
+        GeneratedLods::LookupCacheSlot& slot = g.lookupCache[key & (GeneratedLods::kLookupCacheSlots - 1u)];
+        Entry* entryPtr = nullptr;
+        if (slot.rev == g.entriesRevision && slot.key == key)
+        {
+            entryPtr = slot.entry;
+        }
+        else
+        {
+            const auto it = g.entries.find(key);
+            entryPtr = (it == g.entries.end()) ? nullptr : &it->second;
+            slot = GeneratedLods::LookupCacheSlot{key, g.entriesRevision, entryPtr};
+        }
+        if (!entryPtr)
+        {
+            out.levelTriangles = estimatedLevelTriangles(sourceTriangles);
+            return out;
+        }
+        Entry& e = *entryPtr;
         e.lastUsedFrame = frameNum;
         out.state = e.state;
         if (e.state == EntryState::Failed)
@@ -881,15 +929,27 @@ namespace firedodo_d3d12_avatar_generated_lod
         }
         if (e.state != EntryState::Ready)
         {
+            out.levelTriangles = estimatedLevelTriangles(sourceTriangles);
             return out;
         }
-        for (std::uint8_t level = 0u; level < kLevelCount; ++level)
+        const std::uint8_t clampedDesired =
+            std::min<std::uint8_t>(desiredLevel, static_cast<std::uint8_t>(kLevelCount - 1u));
+        std::uint8_t resolved = 0u;
+        if (e.cachedReady)
         {
-            const std::uint8_t resolved = resolveBuiltLevel(e.sameAs, level);
-            out.levelTriangles[level] = static_cast<float>(
-                resolved == 0u ? e.sourceTriangles : e.levels[resolved].indexCount / 3u);
+            out.levelTriangles = e.cachedLevelTris;
+            resolved = e.cachedResolved[clampedDesired];
         }
-        const std::uint8_t resolved = resolveBuiltLevel(e.sameAs, desiredLevel);
+        else
+        {
+            for (std::uint8_t level = 0u; level < kLevelCount; ++level)
+            {
+                const std::uint8_t r = resolveBuiltLevel(e.sameAs, level);
+                out.levelTriangles[level] = static_cast<float>(
+                    r == 0u ? e.sourceTriangles : e.levels[r].indexCount / 3u);
+            }
+            resolved = resolveBuiltLevel(e.sameAs, desiredLevel);
+        }
         out.view.level = resolved;
         if (resolved != 0u)
         {
@@ -975,6 +1035,8 @@ namespace firedodo_d3d12_avatar_generated_lod
                 }
             }
             Entry& entry = g.entries[key];
+            ++g.entriesRevision;
+            if (g.entriesRevision == 0u) g.entriesRevision = 1u;
             entry = Entry{};
             entry.lastUsedFrame = frameNum;
             g.frameSnapshotBytes += bytes;

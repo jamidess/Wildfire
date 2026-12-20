@@ -520,21 +520,14 @@ void ParticleEditor::onCopyButtonClicked()
 
 void ParticleEditor::onInjectButtonClicked()
 {
-    // first try to find the #Firestorm folder
-    LLUUID categoryID = gInventory.findCategoryByName(ROOT_FIRESTORM_FOLDER);
-
-    // if no #Firestorm folder was found, create one
-    if (categoryID.isNull())
-    {
-        gInventory.createNewCategory(gInventory.getRootFolderID(), LLFolderType::FT_NONE, ROOT_FIRESTORM_FOLDER, [this](const LLUUID& new_cat_id)
+    LLHandle<LLFloater> handle = getHandle();
+    get_or_create_viewer_root_folder([handle](const LLUUID& category_id)
+        {
+            if (auto* self = dynamic_cast<ParticleEditor*>(handle.get()))
             {
-                createScriptInventoryItem(new_cat_id);
-            });
-    }
-    else
-    {
-        createScriptInventoryItem(categoryID);
-    }
+                self->createScriptInventoryItem(category_id);
+            }
+        });
 }
 
 void ParticleEditor::createScriptInventoryItem(LLUUID categoryID)

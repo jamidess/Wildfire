@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Ordinary opaque SIMPLE shiny: actual diffuseV/F and the source-extracted
 // soften legacy branch observe independently owned native typed producers.
 #pragma push_macro("main")

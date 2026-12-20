@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Standalone observational experiment. Existing main/source tests are compiled
 // unchanged but never invoked by this diagnostic entry point.
 #pragma push_macro("main")

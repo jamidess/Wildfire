@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_animated_avatar_proxy_manager.cpp
  * @brief Round 128 (Step 2B): Async worker-thread manager & disk cache for Animated Merged 3D Avatar Proxies.
@@ -199,7 +201,7 @@ namespace firedodo_d3d12_avatar_proxy
             }
             else
             {
-                *built = buildMergedAnimatedAvatarProxy(job.faces);
+                *built = buildMergedAnimatedAvatarProxy(job.faces, job.canonicalJointWorlds);
                 built->geomHash = job.geomHash;
                 if (animatedAvatarProxyDiskCacheEnabled() && !built->lods[0].vertices.empty())
                 {
@@ -326,7 +328,8 @@ namespace firedodo_d3d12_avatar_proxy
         std::uint32_t avatarLocalId,
         std::uint64_t geomHash,
         std::vector<ProxySourceFace>&& faces,
-        std::uint32_t frameNum)
+        std::uint32_t frameNum,
+        std::vector<Mat3x4> canonicalJointWorlds)
     {
         if (avatarLocalId == 0u || geomHash == 0u || faces.empty())
         {
@@ -354,7 +357,8 @@ namespace firedodo_d3d12_avatar_proxy
             entry->buildInFlight = true;
             entry->pendingGeomHash = geomHash;
             entry->lastCaptureAttemptFrame = frameNum;
-            mPendingJobs.push_back(BuildJob{avatarLocalId, geomHash, std::move(faces)});
+            mPendingJobs.push_back(BuildJob{
+                avatarLocalId, geomHash, std::move(faces), std::move(canonicalJointWorlds)});
         }
         mQueueCv.notify_one();
         return true;

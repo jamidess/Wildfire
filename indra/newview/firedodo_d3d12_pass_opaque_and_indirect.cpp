@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_pass_opaque_and_indirect.cpp
  * @brief DirectNativePresentRecorder draw-list preparation, sort, prepass, HiZ, GTAO, sky, and opaque/indirect passes (M3f).
@@ -594,14 +596,18 @@ namespace firedodo_d3d12_cutover
             nativeTaaActiveThisFrame,
             dlssPreparedThisFrame ? pktSettings.renderDlssMode : 0u,
             dlssPreparedThisFrame && pktSettings.renderDlssRayReconstruction);
-    wboitActiveThisFrame =
+    const bool wantGlobalWboit = wboitTrialEnabled();
+    const bool wantRiggedAlphaWboit = !wantGlobalWboit && riggedAlphaWboitEnabled();
+    const bool wboitTargetsReady =
         bindlessSceneReadyForW6 &&
         hdrWorldColor &&
-        wboitTrialEnabled() &&
+        (wantGlobalWboit || wantRiggedAlphaWboit) &&
         ng.bindlessWboitPso != nullptr &&
         st.directPresentWorldHdrD3D12 != nullptr &&
         st.directPresentDepthD3D12 != nullptr &&
         ensureDirectNativeWboitReadyLocked(st, renderW, renderH, slot);
+    wboitActiveThisFrame = wantGlobalWboit && wboitTargetsReady;
+    riggedAlphaWboitActiveThisFrame = wantRiggedAlphaWboit && wboitTargetsReady;
     hasNonWboitAlphaDrawsThisFrame = false;
 
     if (sceneBuffersReady)
@@ -1591,7 +1597,7 @@ namespace firedodo_d3d12_cutover
                             }
                             mirDistSq = mcx * mcx + mcy * mcy + mcz * mcz;
                         }
-                        if (mirDistSq <= (48.0f * 48.0f))
+                        if (mirDistSq <= (128.0f * 128.0f))
                         {
                             const float ex = draw.hasLocalCenter ? std::max(0.0f, draw.worldHalfExtents[0]) : 1.5f;
                             const float ey = draw.hasLocalCenter ? std::max(0.0f, draw.worldHalfExtents[1]) : 1.5f;
@@ -1602,7 +1608,7 @@ namespace firedodo_d3d12_cutover
                             const float planeExtent =
                                 mirAbsN[0] * ex + mirAbsN[1] * ey + mirAbsN[2] * ez;
                             bool inMirrorFrustum =
-                                (!draw.hasLocalCenter || mirDistSq <= (20.0f * 20.0f) || maxMirExt >= 0.35f) &&
+                                (!draw.hasLocalCenter || mirDistSq <= (64.0f * 64.0f) || maxMirExt >= 0.35f) &&
                                 (!hasValidMirrorPlane || (planeSigned + planeExtent > 0.02f));
                             if (inMirrorFrustum && hasValidMirrorFrustumPlanes)
                             {
@@ -1818,7 +1824,7 @@ namespace firedodo_d3d12_cutover
                         }
                         const bool isMirrorHashedHair =
                             hashedHairAlphaActiveThisFrame && firedodoIsEligibleHashedAlphaDraw(draw);
-                        const float maxMirDistSq = isMirrorHashedHair ? (96.0f * 96.0f) : (36.0f * 36.0f);
+                        const float maxMirDistSq = isMirrorHashedHair ? (128.0f * 128.0f) : (96.0f * 96.0f);
                         if (mirDistSq <= maxMirDistSq)
                         {
                             const float ex = draw.hasLocalCenter ? std::max(0.0f, draw.worldHalfExtents[0]) : 1.5f;
@@ -1831,7 +1837,7 @@ namespace firedodo_d3d12_cutover
                             bool inMirrorFrustum = !hasValidMirrorPlane ||
                                 (isMirrorHashedHair
                                      ? (planeSigned + planeExtent > 0.02f)
-                                     : (planeSigned + planeExtent > 0.02f && planeSigned - planeExtent <= 20.0f));
+                                     : (planeSigned + planeExtent > 0.02f && planeSigned - planeExtent <= 64.0f));
                             if (inMirrorFrustum && hasValidMirrorFrustumPlanes)
                             {
                                 const float mhx = ex + 2.0f;
@@ -2503,31 +2509,31 @@ namespace firedodo_d3d12_cutover
             nextGenState().waterPreAlphaHdrD3D12 != nullptr &&
             nextGenState().waterExclusionMaskD3D12 != nullptr &&
             nextGenState().waterExclusionRtvHeap != nullptr;
+        const bool opaqueShoreDepthWillBeSnapshotted =
+            waterTargetsReadyThisFrame &&
+            st.waterOpaqueShoreDepthD3D12 != nullptr &&
+            st.directPresentDepthD3D12 != nullptr &&
+            (waterPassActiveWithTargets || !sSortedAlphaDraws.empty());
         if (!waterPassActiveWithTargets)
         {
             mappedCb->punctualAndWaveBCounts[3] &=
                 ~(kWaveBFlagWaterRefractionSsrActive |
-                  kWaveBFlagWaterExclusionActive |
-                  kFas19FlagOpaqueShoreDepthActive);
-            mappedCb->eepCelestialAndWaterFlags[3] &= ~kFas19WaterFlagOpaqueShoreDepthValid;
+                  kWaveBFlagWaterExclusionActive);
+        }
+        else if (nextGenState().waterExclusionPso != nullptr &&
+                 (!pktWaterExclDraws.empty() || !sWaterExclusionDrawIndices.empty()))
+        {
+            mappedCb->punctualAndWaveBCounts[3] |= kWaveBFlagWaterExclusionActive;
+        }
+        if (opaqueShoreDepthWillBeSnapshotted)
+        {
+            mappedCb->punctualAndWaveBCounts[3] |= kFas19FlagOpaqueShoreDepthActive;
+            mappedCb->eepCelestialAndWaterFlags[3] |= kFas19WaterFlagOpaqueShoreDepthValid;
         }
         else
         {
-            if (nextGenState().waterExclusionPso != nullptr &&
-                (!pktWaterExclDraws.empty() || !sWaterExclusionDrawIndices.empty()))
-            {
-                mappedCb->punctualAndWaveBCounts[3] |= kWaveBFlagWaterExclusionActive;
-            }
-            if (st.waterOpaqueShoreDepthD3D12 != nullptr)
-            {
-                mappedCb->punctualAndWaveBCounts[3] |= kFas19FlagOpaqueShoreDepthActive;
-                mappedCb->eepCelestialAndWaterFlags[3] |= kFas19WaterFlagOpaqueShoreDepthValid;
-            }
-            else
-            {
-                mappedCb->punctualAndWaveBCounts[3] &= ~kFas19FlagOpaqueShoreDepthActive;
-                mappedCb->eepCelestialAndWaterFlags[3] &= ~kFas19WaterFlagOpaqueShoreDepthValid;
-            }
+            mappedCb->punctualAndWaveBCounts[3] &= ~kFas19FlagOpaqueShoreDepthActive;
+            mappedCb->eepCelestialAndWaterFlags[3] &= ~kFas19WaterFlagOpaqueShoreDepthValid;
         }
     }
     if (st.directPresentTimestampQueryHeap)
@@ -3424,7 +3430,11 @@ namespace firedodo_d3d12_cutover
                 if (wantPreArena == 0 && !dynamicBuffersReady) continue;
 
                 ID3D12PipelineState* wantPrePso = (preMode == 2u)
-                    ? ng.bindlessPrepassMaskPso
+                    ? ((ng.opaqueBackCullActive &&
+                        (draw.opaqueDoubleSidedOrMirrored || wantPreArena == 2 || wantPreArena == 0) &&
+                        ng.bindlessPrepassMaskDoubleSidedPso)
+                           ? ng.bindlessPrepassMaskDoubleSidedPso
+                           : ng.bindlessPrepassMaskPso)
                     : ((ng.opaqueBackCullActive &&
                         (draw.opaqueDoubleSidedOrMirrored || wantPreArena == 2) &&
                         ng.bindlessPrepassOpaqueDoubleSidedPso)
@@ -3473,7 +3483,11 @@ namespace firedodo_d3d12_cutover
                             : 0xFFFFFFFFu;
                         const auto& nxtDraw = activeDrawsRef[nxtEntry.di];
                         ID3D12PipelineState* nxtPrePso = (nxtPreMode == 2u)
-                            ? ng.bindlessPrepassMaskPso
+                            ? ((ng.opaqueBackCullActive &&
+                                nxtDraw.opaqueDoubleSidedOrMirrored &&
+                                ng.bindlessPrepassMaskDoubleSidedPso)
+                                   ? ng.bindlessPrepassMaskDoubleSidedPso
+                                   : ng.bindlessPrepassMaskPso)
                             : ((ng.opaqueBackCullActive &&
                                 nxtDraw.opaqueDoubleSidedOrMirrored &&
                                 ng.bindlessPrepassOpaqueDoubleSidedPso)
@@ -3822,7 +3836,7 @@ namespace firedodo_d3d12_cutover
         const DirectNativeScreenShadowContext ssCtx{
             st, ng, slot, renderW, renderH, pktFrameIndex, activeShadowDim,
             screenShadowPassReadyThisFrame, reverseMainDepthPrepass, rtxReplaceShadowsActive,
-            true, screenShadowPrevDxrTexThisFrame, screenShadowPrevLinDepthValidThisFrame};
+            true, screenShadowPrevDxrTexThisFrame, screenShadowCurLinDepthTexThisFrame, screenShadowPrevLinDepthValidThisFrame};
         recordDirectNativeWaveCGtaoLocked(gtaoCtx, recList, ls);
         recordDirectNativeScreenShadowMaskLocked(ssCtx, recList, ls);
     }
@@ -3883,7 +3897,7 @@ namespace firedodo_d3d12_cutover
         const DirectNativeScreenShadowContext ssCtx{
             st, ng, slot, renderW, renderH, pktFrameIndex, activeShadowDim,
             screenShadowPassReadyThisFrame, reverseMainDepthPrepass, rtxReplaceShadowsActive,
-            true, screenShadowPrevDxrTexThisFrame, screenShadowPrevLinDepthValidThisFrame};
+            true, screenShadowPrevDxrTexThisFrame, screenShadowCurLinDepthTexThisFrame, screenShadowPrevLinDepthValidThisFrame};
         const DirectNativeHiZContext hizCtx{
             st, ng, rasterViewProj, slot, renderW, renderH,
             pureOpaqueDrawCount, hiZPredicationReady, reverseMainDepthPrepass};
@@ -4158,7 +4172,7 @@ namespace firedodo_d3d12_cutover
         }
         else if (draw.pipelineKind == 2u)
         {
-            if (alphaSubPass == 1u) matConsts[10] = 0.90f;
+            if (alphaSubPass == 1u) matConsts[10] = 0.97f;
             else if (alphaSubPass == 2u) matConsts[10] = 0.004f;
             else if (draw.blendMode == kFiredodoBlendAdditiveOneOne ||
                      draw.blendMode == kFiredodoBlendModulateDestColor)
@@ -4248,14 +4262,25 @@ namespace firedodo_d3d12_cutover
         const bool usePbrEmissiveRgb = pbrEmissiveRgb && draw.pbrEmissiveRgb[3] > 0.0f &&
             (effectiveMatFlags & (32u | 2048u)) == 32u &&
             draw.pipelineKind <= 2u;
+        const bool useLegacySpecRgb = ((effectiveMatFlags & (32u | 2048u)) == 0u) &&
+            draw.pipelineKind <= 2u && draw.pbrEmissiveRgb[3] < -0.5f;
         if (usePbrEmissiveRgb)
         {
             effectiveMatFlags |= kPbrEmissiveRgb;
+        }
+        if (usePbrEmissiveRgb || useLegacySpecRgb)
+        {
             if (draw.pbrEmissiveRgb != bs.lastEmissiveRgb)
             {
                 recList->SetGraphicsRoot32BitConstants(8u, 4u, draw.pbrEmissiveRgb.data(), 0u);
                 bs.lastEmissiveRgb = draw.pbrEmissiveRgb;
             }
+        }
+        else if (bs.lastEmissiveRgb[3] < -0.5f)
+        {
+            static constexpr std::array<float, 4> kZeroEmissiveRgb = {0.0f, 0.0f, 0.0f, 0.0f};
+            recList->SetGraphicsRoot32BitConstants(8u, 4u, kZeroEmissiveRgb.data(), 0u);
+            bs.lastEmissiveRgb = kZeroEmissiveRgb;
         }
         if (draw.pipelineKind == 2u)
         {
@@ -4756,7 +4781,10 @@ namespace firedodo_d3d12_cutover
                         ng.bindlessPrepassOpaqueDoubleSidedPso)
                            ? ng.bindlessPrepassOpaqueDoubleSidedPso
                            : ng.bindlessPrepassOpaquePso)
-                    : ng.bindlessPrepassMaskPso;
+                    : ((ng.opaqueBackCullActive && (wantArena == 2 || wantArena == 0) &&
+                        ng.bindlessPrepassMaskDoubleSidedPso)
+                           ? ng.bindlessPrepassMaskDoubleSidedPso
+                           : ng.bindlessPrepassMaskPso);
                 if (!wantPso) continue;
 
                 const bool wantCoarse = vrsReadyForOpaqueDraws && allowCoarsePrepassVrs && (b < 3u);
@@ -4840,6 +4868,57 @@ namespace firedodo_d3d12_cutover
                                instCount < firedodo_d3d12_static_instancing::kMaxStaticInstanceRunCpu)
                         {
                             const U32 nxtOi = indirectDoubleSidedStaticOis[dsi + instCount];
+                            if (nxtOi >= sceneDrawViews.sortedOpaqueCount) break;
+                            const U32 nxtDi = sceneDrawViews.sortedOpaquePtr[nxtOi].di;
+                            if (nxtDi >= activeDrawsTotalCount || nxtDi >= sceneDrawViews.drawToPacketIdxCount) break;
+                            const U32 nxtPkt = sceneDrawViews.drawToPacketIdxPtr[nxtDi];
+                            const auto& nxtDraw = activeDrawsRef[nxtDi];
+                            if (!firedodo_d3d12_static_instancing::canExtendDirectStaticRun(
+                                    pktIdx, instCount, draw.indexCount, draw.firstIndex, draw.baseVertex,
+                                    nxtPkt, nxtDraw.indexCount, nxtDraw.firstIndex, nxtDraw.baseVertex))
+                            {
+                                break;
+                            }
+                            ++instCount;
+                        }
+                        if (instCount > 1u)
+                        {
+                            firedodo_d3d12_static_instancing::sStaticInstancingTelemetry.instancedRunsEmitted.fetch_add(1u, std::memory_order_relaxed);
+                            firedodo_d3d12_static_instancing::sStaticInstancingTelemetry.prepassDirectMergedDraws.fetch_add(instCount - 1u, std::memory_order_relaxed);
+                            dsi += static_cast<std::size_t>(instCount - 1u);
+                        }
+                    }
+                    recList->SetGraphicsRoot32BitConstants(0u, 1u, &pktIdx, 0u);
+                    recList->DrawIndexedInstanced(draw.indexCount, instCount, draw.firstIndex, draw.baseVertex, 0u);
+                    ++ls.drawIndexedCount;
+                }
+            }
+            if (ng.opaqueBackCullActive && !indirectDoubleSidedStaticMaskOis.empty() &&
+                ng.bindlessPrepassMaskDoubleSidedPso && staticBuffersReady &&
+                sceneDrawViews.sortedOpaquePtr && sceneDrawViews.drawToPacketIdxPtr)
+            {
+                recList->SetPipelineState(ng.bindlessPrepassMaskDoubleSidedPso);
+                recList->IASetVertexBuffers(0u, 1u, &staticVbv);
+                recList->IASetIndexBuffer(&staticIbv);
+                ++ls.psoSwitchCount;
+                const std::size_t dsMaskCount = indirectDoubleSidedStaticMaskOis.size();
+                const bool dsMaskInstOn = firedodo_d3d12_static_instancing::staticInstancingEnabled();
+                for (std::size_t dsi = 0u; dsi < dsMaskCount; ++dsi)
+                {
+                    const U32 oi = indirectDoubleSidedStaticMaskOis[dsi];
+                    if (oi >= sceneDrawViews.sortedOpaqueCount) continue;
+                    const U32 di = sceneDrawViews.sortedOpaquePtr[oi].di;
+                    if (di >= activeDrawsTotalCount || di >= sceneDrawViews.drawToPacketIdxCount) continue;
+                    const U32 pktIdx = sceneDrawViews.drawToPacketIdxPtr[di];
+                    if (pktIdx == 0xFFFFFFFFu) continue;
+                    const auto& draw = activeDrawsRef[di];
+                    U32 instCount = 1u;
+                    if (dsMaskInstOn)
+                    {
+                        while (dsi + instCount < dsMaskCount &&
+                               instCount < firedodo_d3d12_static_instancing::kMaxStaticInstanceRunCpu)
+                        {
+                            const U32 nxtOi = indirectDoubleSidedStaticMaskOis[dsi + instCount];
                             if (nxtOi >= sceneDrawViews.sortedOpaqueCount) break;
                             const U32 nxtDi = sceneDrawViews.sortedOpaquePtr[nxtOi].di;
                             if (nxtDi >= activeDrawsTotalCount || nxtDi >= sceneDrawViews.drawToPacketIdxCount) break;
@@ -5329,13 +5408,23 @@ namespace firedodo_d3d12_cutover
                 }
                 else
                 {
-                    wantPso = ng.bindlessAlphaMaskZeroWritePso
-                        ? ng.bindlessAlphaMaskZeroWritePso
-                        : ng.bindlessAlphaMaskDepthWritePso;
+                    if (ng.opaqueBackCullActive && (wantArena == 2 || wantArena == 0) &&
+                        (ng.bindlessAlphaMaskZeroWriteDoubleSidedPso || ng.bindlessAlphaMaskDepthWriteDoubleSidedPso))
+                    {
+                        wantPso = ng.bindlessAlphaMaskZeroWriteDoubleSidedPso
+                            ? ng.bindlessAlphaMaskZeroWriteDoubleSidedPso
+                            : ng.bindlessAlphaMaskDepthWriteDoubleSidedPso;
+                    }
+                    else
+                    {
+                        wantPso = ng.bindlessAlphaMaskZeroWritePso
+                            ? ng.bindlessAlphaMaskZeroWritePso
+                            : ng.bindlessAlphaMaskDepthWritePso;
+                    }
                 }
                 if (!wantPso) continue;
 
-                const bool wantCoarseVrs = vrsReadyForOpaqueDraws && (litB < 12u);
+                const bool wantCoarseVrs = vrsReadyForOpaqueDraws && !ng.indirectSplitValidThisFrame && (litB < 12u);
                 if (wantCoarseVrs != vrsCoarseActive)
                 {
                     applyNativeVrsOnList(recList, wantCoarseVrs);
@@ -5440,6 +5529,67 @@ namespace firedodo_d3d12_cutover
                     recList->SetGraphicsRoot32BitConstants(0u, 1u, &pktIdx, 0u);
                     recList->DrawIndexedInstanced(draw.indexCount, instCount, draw.firstIndex, draw.baseVertex, 0u);
                     ++ls.drawIndexedCount;
+                }
+            }
+            if (ng.opaqueBackCullActive && !indirectDoubleSidedStaticMaskOis.empty() &&
+                staticBuffersReady && sceneDrawViews.sortedOpaquePtr && sceneDrawViews.drawToPacketIdxPtr)
+            {
+                ID3D12PipelineState* dsMaskLitPso = ng.bindlessAlphaMaskZeroWriteDoubleSidedPso
+                    ? ng.bindlessAlphaMaskZeroWriteDoubleSidedPso
+                    : ng.bindlessAlphaMaskDepthWriteDoubleSidedPso;
+                if (dsMaskLitPso)
+                {
+                    if (vrsCoarseActive)
+                    {
+                        applyNativeVrsOnList(recList, false);
+                        vrsCoarseActive = false;
+                    }
+                    recList->SetPipelineState(dsMaskLitPso);
+                    recList->IASetVertexBuffers(0u, 1u, &staticVbv);
+                    recList->IASetIndexBuffer(&staticIbv);
+                    ++ls.psoSwitchCount;
+                    const std::size_t dsMaskLitCount = indirectDoubleSidedStaticMaskOis.size();
+                    const bool dsMaskLitInstOn = firedodo_d3d12_static_instancing::staticInstancingEnabled();
+                    for (std::size_t dsi = 0u; dsi < dsMaskLitCount; ++dsi)
+                    {
+                        const U32 oi = indirectDoubleSidedStaticMaskOis[dsi];
+                        if (oi >= sceneDrawViews.sortedOpaqueCount) continue;
+                        const auto& entry = sceneDrawViews.sortedOpaquePtr[oi];
+                        if (entry.di >= activeDrawsTotalCount || entry.di >= sceneDrawViews.drawToPacketIdxCount) continue;
+                        const U32 pktIdx = sceneDrawViews.drawToPacketIdxPtr[entry.di];
+                        if (pktIdx == 0xFFFFFFFFu) continue;
+                        const auto& draw = activeDrawsRef[entry.di];
+                        U32 instCount = 1u;
+                        if (dsMaskLitInstOn)
+                        {
+                            while (dsi + instCount < dsMaskLitCount &&
+                                   instCount < firedodo_d3d12_static_instancing::kMaxStaticInstanceRunCpu)
+                            {
+                                const U32 nxtOi = indirectDoubleSidedStaticMaskOis[dsi + instCount];
+                                if (nxtOi >= sceneDrawViews.sortedOpaqueCount) break;
+                                const auto& nxtEntry = sceneDrawViews.sortedOpaquePtr[nxtOi];
+                                if (nxtEntry.di >= activeDrawsTotalCount || nxtEntry.di >= sceneDrawViews.drawToPacketIdxCount) break;
+                                const U32 nxtPkt = sceneDrawViews.drawToPacketIdxPtr[nxtEntry.di];
+                                const auto& nxtDraw = activeDrawsRef[nxtEntry.di];
+                                if (!firedodo_d3d12_static_instancing::canExtendDirectStaticRun(
+                                        pktIdx, instCount, draw.indexCount, draw.firstIndex, draw.baseVertex,
+                                        nxtPkt, nxtDraw.indexCount, nxtDraw.firstIndex, nxtDraw.baseVertex))
+                                {
+                                    break;
+                                }
+                                ++instCount;
+                            }
+                            if (instCount > 1u)
+                            {
+                                firedodo_d3d12_static_instancing::sStaticInstancingTelemetry.instancedRunsEmitted.fetch_add(1u, std::memory_order_relaxed);
+                                firedodo_d3d12_static_instancing::sStaticInstancingTelemetry.litDirectMergedDraws.fetch_add(instCount - 1u, std::memory_order_relaxed);
+                                dsi += static_cast<std::size_t>(instCount - 1u);
+                            }
+                        }
+                        recList->SetGraphicsRoot32BitConstants(0u, 1u, &pktIdx, 0u);
+                        recList->DrawIndexedInstanced(draw.indexCount, instCount, draw.firstIndex, draw.baseVertex, 0u);
+                        ++ls.drawIndexedCount;
+                    }
                 }
             }
             if (pipeStatsLit)
@@ -5625,9 +5775,20 @@ namespace firedodo_d3d12_cutover
                     ID3D12PipelineState* wantPso = nullptr;
                     if (entry.pipelineKind == 1u)
                     {
-                        wantPso = prepassRanDraws
-                            ? ng.bindlessAlphaMaskZeroWritePso
-                            : ng.bindlessAlphaMaskDepthWritePso;
+                        const bool useMaskDs = ng.opaqueBackCullActive &&
+                            (draw.opaqueDoubleSidedOrMirrored || wantArena == 2 || wantArena == 0);
+                        if (prepassRanDraws)
+                        {
+                            wantPso = (useMaskDs && ng.bindlessAlphaMaskZeroWriteDoubleSidedPso)
+                                ? ng.bindlessAlphaMaskZeroWriteDoubleSidedPso
+                                : ng.bindlessAlphaMaskZeroWritePso;
+                        }
+                        else
+                        {
+                            wantPso = (useMaskDs && ng.bindlessAlphaMaskDepthWriteDoubleSidedPso)
+                                ? ng.bindlessAlphaMaskDepthWriteDoubleSidedPso
+                                : ng.bindlessAlphaMaskDepthWritePso;
+                        }
                     }
                     else if (prepassRanDraws)
                     {
@@ -5767,7 +5928,7 @@ namespace firedodo_d3d12_cutover
             {
                 const auto& entry = sceneDrawViews.sortedOpaquePtr[oi];
                 if (entry.di >= activeDrawsTotalCount) continue;
-                const bool wantCoarseVrs = vrsReadyForOpaqueDraws && (entry.pipelineKind == 0u);
+                const bool wantCoarseVrs = vrsReadyForOpaqueDraws && !ng.indirectSplitValidThisFrame && (entry.pipelineKind == 0u);
                 if (wantCoarseVrs != vrsCoarseActive)
                 {
                     applyNativeVrsOnList(recList, wantCoarseVrs);

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual published COPY resource -> exclusive COMPUTE -> mip-sampled Once raster.
 // Captured Linear source/cache identity stays immutable; draw policy is local.
 // Public COPY remains sole inbox consumer; borrowed mode makes no private COPY.

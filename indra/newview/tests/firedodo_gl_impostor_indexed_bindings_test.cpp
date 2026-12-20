@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // This fixture executes the production indexed selector/sampler observer. It
 // does not substitute for the LL-dependent ownership, matrix or raster proof.
 #define NOMINMAX

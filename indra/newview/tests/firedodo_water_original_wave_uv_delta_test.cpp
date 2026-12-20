@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Production-default headers first: the candidate is a runtime selector,
 // not an alternate renderer/class definition hidden behind a test macro.
 #define NOMINMAX

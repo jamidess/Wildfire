@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 """
 LGPL v2.1 original procedural 256x256 2x2 snowflake texture atlas generator for Wildfire.
 

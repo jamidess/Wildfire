@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_shaders_post.cpp
  * @brief Embedded HLSL shader sources for auto-exposure, DLSS mask, WBOIT, VRS, TAA, volumetric/SSGI/SSR/contact shadows (M1 split)
@@ -34,8 +36,9 @@ cbuffer AutoExposureCB : register(b0)
     uint  gGroupsX;
 };
 
-Texture2D<float4>         gWorldHdr : register(t0);
-RWStructuredBuffer<float> gTileLum  : register(u0);
+Texture2D<float4>         gWorldHdr   : register(t0);
+Texture2D<float>          gWorldDepth : register(t1);
+RWStructuredBuffer<float> gTileLum    : register(u0);
 
 groupshared float sTileLogLum[256];
 
@@ -51,8 +54,9 @@ void CSReduceLogLuminanceMain(
         gWorldHdr.GetDimensions(srcDim.x, srcDim.y);
     }
 
-    // Stock Second Life exposureF.glsl arithmetic luminance reduction (finite clamp avoids HDR firefly spikes
-    // while preventing log-mean dark-sky boosting that washes out moody EEP presets).
+    // Stock Second Life luminanceF.glsl arithmetic luminance reduction: apply diffuseLuminanceScale
+    // to world geometry (identified via depth buffer rather than worldHdr.a which now stores glowMask)
+    // and leave sky unscaled so bright skies do not underexpose world scenes.
     float weightedLum = 0.0f;
     if (dispatchTid.x < srcDim.x && dispatchTid.y < srcDim.y)
     {
@@ -61,7 +65,22 @@ void CSReduceLogLuminanceMain(
             ? float3(0.0f, 0.0f, 0.0f)
             : max(rgba.rgb, 0.0f);
         const float diffScale = (gDiffuseScale > 0.0f) ? gDiffuseScale : 1.0f;
-        c *= lerp(1.0f, diffScale, saturate(rgba.a));
+        bool isWorldGeom = (rgba.a > 0.5f);
+        if ((gFlags & 8u) != 0u)
+        {
+            uint2 depthDim = uint2(0u, 0u);
+            gWorldDepth.GetDimensions(depthDim.x, depthDim.y);
+            if (depthDim.x > 0u && depthDim.y > 0u)
+            {
+                const int2 depthPx = min(
+                    int2((dispatchTid.xy * depthDim) / max(srcDim, uint2(1u, 1u))),
+                    int2(depthDim) - int2(1, 1));
+                const float rawD = gWorldDepth.Load(int3(depthPx, 0));
+                const bool isReverseZ = ((gFlags & 16u) != 0u);
+                isWorldGeom = isReverseZ ? (rawD > 1e-6f) : (rawD < (1.0f - 1e-6f));
+            }
+        }
+        c *= isWorldGeom ? diffScale : 1.0f;
         const float lum = dot(c, float3(0.2126f, 0.7152f, 0.0722f));
         weightedLum = clamp(lum, 0.0f, 32.0f);
     }
@@ -240,16 +259,22 @@ cbuffer ReactiveCB : register(b0)
 {
     uint2 gExtent;
     float gScale;
-    float gPad;
+    uint gFlags; // bit 0: hasAlphaOptDepth, bit 1: writeTransparencyHint
 };
 
-Texture2D<float4>        gPreAlphaHdr     : register(t0);
-Texture2D<float4>        gPostAlphaHdr    : register(t1);
-RWTexture2D<unorm float> gReactiveMaskOut : register(u0);
+Texture2D<float4>        gPreAlphaHdr          : register(t0);
+Texture2D<float4>        gPostAlphaHdr         : register(t1);
+Texture2D<uint>          gAlphaOptDepth        : register(t2);
+RWTexture2D<unorm float> gReactiveMaskOut      : register(u0);
+RWTexture2D<unorm float> gTransparencyHintOut  : register(u1);
 
-groupshared float sRawReact[10][10];
+groupshared float sBrightReact[10][10];
+groupshared float sDarkReact[10][10];
 
-float evalParticleReactivityAt(int2 coord, int2 maxCoord, float scale)
+// Paket 4: Separate brightening alpha overlays (particles/sparks/water glints -> full reactivity + 3x3 dilation)
+// from darkening alpha coverage (dark hair strands over bright skin/sky -> gentle center-only cap <= 0.20, no 3x3 dilation)
+// so DLSS / FSR / Native TAA smoothly anti-alias thin hair strands instead of rejecting temporal AA.
+float2 evalParticleReactivityAt(int2 coord, int2 maxCoord, float scale)
 {
     const int2 c = clamp(coord, int2(0, 0), maxCoord);
     float3 pre = gPreAlphaHdr.Load(int3(c, 0)).rgb;
@@ -257,17 +282,23 @@ float evalParticleReactivityAt(int2 coord, int2 maxCoord, float scale)
     pre = (any(isnan(pre)) || any(isinf(pre))) ? float3(0.0f, 0.0f, 0.0f) : max(pre, 0.0f);
     post = (any(isnan(post)) || any(isinf(post))) ? float3(0.0f, 0.0f, 0.0f) : max(post, 0.0f);
 
-    const float3 rawDelta = abs(post - pre);
-    const float3 relDelta = rawDelta / max(max(pre, post), float3(0.08f, 0.08f, 0.08f));
     const float3 preRein = pre / (1.0f + pre);
     const float3 postRein = post / (1.0f + post);
-    const float3 percDelta = abs(postRein - preRein);
 
-    const float maxRaw = max(rawDelta.r, max(rawDelta.g, rawDelta.b));
-    const float maxRel = max(relDelta.r, max(relDelta.g, relDelta.b));
-    const float maxPerc = max(percDelta.r, max(percDelta.g, percDelta.b));
-    const float combined = max(maxRel, max(maxPerc * 7.5f, maxRaw * 1.8f));
-    return saturate(combined * scale);
+    const float3 brightAdd = max(post - pre, float3(0.0f, 0.0f, 0.0f));
+    const float3 brightRel = brightAdd / max(max(pre, post), float3(0.08f, 0.08f, 0.08f));
+    const float3 brightPerc = max(postRein - preRein, float3(0.0f, 0.0f, 0.0f));
+    const float maxBrightRaw = max(brightAdd.r, max(brightAdd.g, brightAdd.b));
+    const float maxBrightRel = max(brightRel.r, max(brightRel.g, brightRel.b));
+    const float maxBrightPerc = max(brightPerc.r, max(brightPerc.g, brightPerc.b));
+    const float brightReact = saturate(max(maxBrightRel, max(maxBrightPerc * 7.5f, maxBrightRaw * 1.8f)) * scale);
+
+    const float3 darkCover = max(pre - post, float3(0.0f, 0.0f, 0.0f));
+    const float3 darkPerc = max(preRein - postRein, float3(0.0f, 0.0f, 0.0f));
+    const float maxDarkPerc = max(darkPerc.r, max(darkPerc.g, darkPerc.b));
+    const float maxDarkRaw = max(darkCover.r, max(darkCover.g, darkCover.b));
+    const float darkReact = min(saturate(max(maxDarkPerc * 0.65f, maxDarkRaw * 0.18f) * scale), 0.20f);
+    return float2(brightReact, darkReact);
 }
 
 [numthreads(8, 8, 1)]
@@ -286,21 +317,25 @@ void CSBuildDlssReactiveMask(
     const int2 tileOrigin = int2(groupId.xy * 8u) - int2(1, 1);
     const uint flatTid = gtid.y * 8u + gtid.x;
 
-    // Cooperatively populate 10x10 apron so 3x3 max-dilation protects 1-2px sparks/particles across Halton(2,3) jitter shifts
+    // Cooperatively populate 10x10 apron so 3x3 max-dilation protects 1-2px bright sparks/particles across Halton(2,3) jitter shifts
     {
         const uint sx0 = flatTid % 10u;
         const uint sy0 = flatTid / 10u;
-        sRawReact[sy0][sx0] = (ext.x > 0u && ext.y > 0u)
+        const float2 r0 = (ext.x > 0u && ext.y > 0u)
             ? evalParticleReactivityAt(tileOrigin + int2(int(sx0), int(sy0)), maxCoord, scale)
-            : 0.0f;
+            : float2(0.0f, 0.0f);
+        sBrightReact[sy0][sx0] = r0.x;
+        sDarkReact[sy0][sx0] = r0.y;
         const uint idx1 = flatTid + 64u;
         if (idx1 < 100u)
         {
             const uint sx1 = idx1 % 10u;
             const uint sy1 = idx1 / 10u;
-            sRawReact[sy1][sx1] = (ext.x > 0u && ext.y > 0u)
+            const float2 r1 = (ext.x > 0u && ext.y > 0u)
                 ? evalParticleReactivityAt(tileOrigin + int2(int(sx1), int(sy1)), maxCoord, scale)
-                : 0.0f;
+                : float2(0.0f, 0.0f);
+            sBrightReact[sy1][sx1] = r1.x;
+            sDarkReact[sy1][sx1] = r1.y;
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -310,18 +345,33 @@ void CSBuildDlssReactiveMask(
         return;
     }
 
-    float neighborMax = 0.0f;
+    float brightNeighborMax = 0.0f;
     [unroll]
     for (uint dy = 0u; dy < 3u; ++dy)
     {
         [unroll]
         for (uint dx = 0u; dx < 3u; ++dx)
         {
-            neighborMax = max(neighborMax, sRawReact[gtid.y + dy][gtid.x + dx]);
+            brightNeighborMax = max(brightNeighborMax, sBrightReact[gtid.y + dy][gtid.x + dx]);
         }
     }
-    const float centerR = sRawReact[gtid.y + 1u][gtid.x + 1u];
-    gReactiveMaskOut[dtid.xy] = saturate(max(centerR, neighborMax * 0.90f));
+    const float centerBright = sBrightReact[gtid.y + 1u][gtid.x + 1u];
+    const float centerDark = sDarkReact[gtid.y + 1u][gtid.x + 1u];
+    gReactiveMaskOut[dtid.xy] = saturate(max(max(centerBright, brightNeighborMax * 0.90f), centerDark));
+    // Fas 3 S4: Export exact physical water/glass/alpha coverage (1 - T) from unified optical depth to DLSS-RR TransparencyHint.
+    if ((gFlags & 2u) != 0u)
+    {
+        float transHint = 0.0f;
+        if ((gFlags & 1u) != 0u)
+        {
+            const uint tauQ = gAlphaOptDepth.Load(int3(dtid.xy, 0));
+            if (tauQ > 0u)
+            {
+                transHint = saturate(1.0f - exp(-float(tauQ) * (1.0f / 4096.0f)));
+            }
+        }
+        gTransparencyHintOut[dtid.xy] = transHint;
+    }
 }
 )";
     return kDlssReactiveMaskComputeHlsl;
@@ -332,6 +382,11 @@ const char* firedodoGetWboitResolveHlsl() noexcept
     static const char* const kWboitResolveHlsl = R"(
 Texture2D<float4> tWboitAccum  : register(t0);
 Texture2D<float>  tWboitReveal : register(t1);
+RWTexture2D<uint> uAlphaOptDepth : register(u0);
+cbuffer WboitResolveCB : register(b0)
+{
+    uint uEnableOptDepth;
+};
 
 float4 VSWboitResolveFullScreen(uint vid : SV_VertexID) : SV_Position
 {
@@ -351,6 +406,14 @@ float4 PSWboitResolve(float4 pos : SV_Position) : SV_Target0
     if (!all(isfinite(accum)) || accum.a <= 1e-5f)
     {
         discard;
+    }
+    if (uEnableOptDepth != 0u && reveal < 0.9995f)
+    {
+        const uint tauQ = min(uint(-log(max(reveal, 1e-4f)) * 4096.0f + 0.5f), 40960u);
+        if (tauQ > 0u)
+        {
+            InterlockedAdd(uAlphaOptDepth[uint2(center)], tauQ);
+        }
     }
     const float3 avgColor = max(accum.rgb / max(accum.a, 1e-5f), float3(0.0f, 0.0f, 0.0f));
     const float outAlpha = saturate(1.0f - reveal);
@@ -783,12 +846,12 @@ void CSVolumetricRaysComposite(uint3 dtid : SV_DispatchThreadID)
     const float4 s11 = gVolRaysHalfSrv.Load(int3(h11.x, h11.y, 0));
     const float2 f = saturate(halfPos - float2(h00));
     const float targetSky = centerIsSky ? 1.0f : 0.0f;
-    // R108: Strict sky/foreground bilateral separation prevents half-res sky sun-shafts
-    // from leaking a bright silhouette aura onto foreground avatars at ~2m distance.
-    const float w00 = (1.0f - f.x) * (1.0f - f.y) * lerp(0.02f, 1.0f, 1.0f - abs(s00.a - targetSky));
-    const float w10 = f.x * (1.0f - f.y) * lerp(0.02f, 1.0f, 1.0f - abs(s10.a - targetSky));
-    const float w01 = (1.0f - f.x) * f.y * lerp(0.02f, 1.0f, 1.0f - abs(s01.a - targetSky));
-    const float w11 = f.x * f.y * lerp(0.02f, 1.0f, 1.0f - abs(s11.a - targetSky));
+    // R108 + Silhouette Anti-Aura: Strict zero sky/foreground weight prevents half-res sky sun-shafts
+    // from leaking a bright translucent aura onto foreground avatar silhouettes even when all 4 taps are sky.
+    const float w00 = (1.0f - f.x) * (1.0f - f.y) * saturate(1.0f - abs(s00.a - targetSky) * 2.0f);
+    const float w10 = f.x * (1.0f - f.y) * saturate(1.0f - abs(s10.a - targetSky) * 2.0f);
+    const float w01 = (1.0f - f.x) * f.y * saturate(1.0f - abs(s01.a - targetSky) * 2.0f);
+    const float w11 = f.x * f.y * saturate(1.0f - abs(s11.a - targetSky) * 2.0f);
     const float wSum = w00 + w10 + w01 + w11;
     const float3 bilatShaft = (wSum > 1e-4f)
         ? ((s00.rgb * w00 + s10.rgb * w10 + s01.rgb * w01 + s11.rgb * w11) / wSum)
@@ -1702,11 +1765,14 @@ void CSSsrTemporalResolve(uint3 dtid : SV_DispatchThreadID)
     const float centerDist = length(ssrReconstructCamRel(uv, rawD));
     const float depthTol = max(0.35f, centerDist * 0.08f);
 
+    const float2 velPx = gVelocity.Load(int3(fullPx, 0)).xy;
     float3 m1 = currRgb;
     float3 m2 = currRgb * currRgb;
     float minConf = currConf;
     float maxConf = currConf;
     float wSum = 1.0f;
+    float velDiffMax = 0.0f;
+    uint depthRejectedNbs = 0u;
     [unroll]
     for (int oy = -1; oy <= 1; ++oy)
     {
@@ -1720,14 +1786,18 @@ void CSSsrTemporalResolve(uint3 dtid : SV_DispatchThreadID)
             const int2 nHalf = clamp(halfPx + int2(ox, oy), int2(0, 0), maxHalf);
             const float2 nUv = (float2(nHalf) + 0.5f) / float2(max(uHalfWidth, 1u), max(uHalfHeight, 1u));
             const int2 nFull = clamp(int2(nUv * float2(uFullWidth, uFullHeight)), int2(0, 0), maxFull);
+            const float2 nVel = gVelocity.Load(int3(nFull, 0)).xy;
+            velDiffMax = max(velDiffMax, length(nVel - velPx));
             const float nRawD = gDepth.Load(int3(nFull, 0));
             if (isSsrSkyDepth(nRawD))
             {
+                ++depthRejectedNbs;
                 continue;
             }
             const float nDist = length(ssrReconstructCamRel(nUv, nRawD));
             if (abs(nDist - centerDist) > depthTol)
             {
+                ++depthRejectedNbs;
                 continue;
             }
             const float4 nSample = gSsrHalfSrv.Load(int3(nHalf, 0));
@@ -1741,7 +1811,6 @@ void CSSsrTemporalResolve(uint3 dtid : SV_DispatchThreadID)
         }
     }
 
-    const float2 velPx = gVelocity.Load(int3(fullPx, 0)).xy;
     const float2 prevUv = uv + velPx * float2(uMotionScaleX, uMotionScaleY);
     if (any(isnan(prevUv)) || any(isinf(prevUv)) ||
         prevUv.x <= 0.002f || prevUv.x >= 0.998f || prevUv.y <= 0.002f || prevUv.y >= 0.998f)
@@ -1768,15 +1837,25 @@ void CSSsrTemporalResolve(uint3 dtid : SV_DispatchThreadID)
     const float clampedPrevConf = clamp(prevConfRaw, minConf * 0.5f, maxConf);
 
     const float motionPx = length(velPx);
+    // Reject stale SSR reflection history across moving foreground/background silhouettes so walking avatars
+    // never leave or wear a translucent reflection aura around their perimeter.
+    float silHistoryKeep = 1.0f - smoothstep(2.0f, 7.0f, velDiffMax);
+    if (depthRejectedNbs > 0u && motionPx > 1.0f)
+    {
+        silHistoryKeep *= saturate(1.0f - float(depthRejectedNbs) * 0.25f);
+    }
     const float motionBoost = smoothstep(0.75f, 10.0f, motionPx) * 0.52f;
     const float baseAlpha = lerp(0.26f, 0.12f, saturate(roughness * 2.5f));
-    const float alpha = clamp(baseAlpha + motionBoost, 0.10f, 0.82f);
+    const float alpha = lerp(1.0f, clamp(baseAlpha + motionBoost, 0.10f, 0.82f), silHistoryKeep);
 
-    // Preserve chroma cleanly if current ray missed while history still had valid confidence.
+    // Preserve chroma cleanly when static, but never resurrect stale previous reflections on moving silhouettes.
+    const float missKeep = silHistoryKeep * (1.0f - smoothstep(1.0f, 4.0f, motionPx));
     const float3 outRgb = (currConf <= 1e-3f)
-        ? clampedPrevRgb
+        ? (clampedPrevRgb * missKeep)
         : lerp(clampedPrevRgb, currRgb, alpha);
-    const float outConf = lerp(clampedPrevConf, currConf, alpha);
+    const float outConf = (currConf <= 1e-3f)
+        ? (clampedPrevConf * missKeep)
+        : lerp(clampedPrevConf, currConf, alpha);
     gSsrHalfUav[halfPx] = float4(min(outRgb, float3(6.0f, 6.0f, 6.0f)), saturate(outConf));
 }
 
@@ -1794,7 +1873,53 @@ void CSSsrComposite(uint3 dtid : SV_DispatchThreadID)
         return;
     }
     const float2 uv = (float2(fullPx) + 0.5f) / float2(max(uFullWidth, 1u), max(uFullHeight, 1u));
-    const float4 ssrSample = gSsrHalfSrv.SampleLevel(gLinearClamp, uv, 0.0f);
+    // Depth-aware 2x2 bilateral upsample prevents half-res background SSR from bleeding a translucent halo
+    // onto foreground walking avatars (and vice versa).
+    const float centerDist = length(ssrReconstructCamRel(uv, rawD));
+    const float depthTol = max(0.28f, centerDist * 0.075f);
+    const int2 maxHalf = int2(max(int(uHalfWidth) - 1, 0), max(int(uHalfHeight) - 1, 0));
+    const int2 maxFull = int2(max(int(uFullWidth) - 1, 0), max(int(uFullHeight) - 1, 0));
+    const float2 halfPos = uv * float2(max(uHalfWidth, 1u), max(uHalfHeight, 1u)) - 0.5f;
+    const int2 h00 = clamp(int2(floor(halfPos)), int2(0, 0), maxHalf);
+    const float2 hf = saturate(halfPos - float2(h00));
+    float4 bilatSum = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float bilatWSum = 0.0f;
+    [unroll]
+    for (int hy = 0; hy <= 1; ++hy)
+    {
+        const float wy = (hy == 0) ? (1.0f - hf.y) : hf.y;
+        [unroll]
+        for (int hx = 0; hx <= 1; ++hx)
+        {
+            const float wx = (hx == 0) ? (1.0f - hf.x) : hf.x;
+            const int2 hp = clamp(h00 + int2(hx, hy), int2(0, 0), maxHalf);
+            const float2 hUv = (float2(hp) + 0.5f) / float2(max(uHalfWidth, 1u), max(uHalfHeight, 1u));
+            const int2 hFullPx = clamp(int2(hUv * float2(uFullWidth, uFullHeight)), int2(0, 0), maxFull);
+            const float hRawD = gDepth.Load(int3(hFullPx, 0));
+            if (isSsrSkyDepth(hRawD))
+            {
+                continue;
+            }
+            const float hDist = length(ssrReconstructCamRel(hUv, hRawD));
+            const float dErr = abs(hDist - centerDist);
+            if (dErr > depthTol)
+            {
+                continue;
+            }
+            const float dW = 1.0f - smoothstep(depthTol * 0.35f, depthTol, dErr);
+            const float wTap = wx * wy * dW;
+            if (wTap > 1e-4f)
+            {
+                bilatSum += gSsrHalfSrv.Load(int3(hp, 0)) * wTap;
+                bilatWSum += wTap;
+            }
+        }
+    }
+    if (bilatWSum <= 1e-4f)
+    {
+        return;
+    }
+    const float4 ssrSample = bilatSum / bilatWSum;
     // R81 (B6) + R83 (B8): Preserve foreground transparent alpha/water/particles (t2), preserve diffuse/sun
     // illumination on non-metals, and tint metallic reflections (gold/copper) instead of neutralizing them.
     const float alphaOverlay = saturate(gWorldHdrSrv.Load(int3(fullPx, 0)).r);
@@ -1847,14 +1972,15 @@ cbuffer ContactShadowsCB : register(b0)
     uint   uFrameIndex;
 };
 
-Texture2D<float>    gDepth       : register(t0);
-Texture2D<float4>   gThinGBuffer : register(t1);
-Texture2D<float>    gAlphaMask   : register(t2);
-RWTexture2D<float4> gWorldHdrUav : register(u0);
+Texture2D<float>    gDepth         : register(t0);
+Texture2D<float4>   gThinGBuffer   : register(t1);
+Texture2D<float>    gAlphaMask     : register(t2);
+Texture2D<float4>   gPrimaryAlbedo : register(t3);
+RWTexture2D<float4> gWorldHdrUav   : register(u0);
 
 bool isCsSkyDepth(float rawD)
 {
-    return (uReverseZ != 0u) ? (rawD <= 1e-5f) : (rawD >= 0.9999f);
+    return ((uReverseZ & 1u) != 0u) ? (rawD <= 1e-5f) : (rawD >= 0.9999f);
 }
 
 float3 csDecodeOctahedral(float2 enc)
@@ -1893,6 +2019,16 @@ void CSContactShadowsMain(uint3 dtid : SV_DispatchThreadID)
     if (isCsSkyDepth(rawD))
     {
         return;
+    }
+    // Paket 3: Skip rigged avatar geometry (bit 4 in PrimaryAlbedo.a flags8) so screen-space
+    // contact shadows never crush eyes/eyelids/faces below OpenGL parity.
+    if ((uReverseZ & 2u) != 0u)
+    {
+        const uint albFlags8 = uint(gPrimaryAlbedo.Load(int3(px, 0)).a * 255.0f + 0.5f);
+        if ((albFlags8 & 4u) != 0u)
+        {
+            return;
+        }
     }
 
     const float4 gbuf = gThinGBuffer.Load(int3(px, 0));
@@ -2822,7 +2958,7 @@ cbuffer ScreenShadowRootCB : register(b0)
     uint  uWidth;
     uint  uHeight;
     uint  uReverseZ;
-    uint  uFlags;        // bit0=csmActive, bit1=rtxReplaceMode, bit2=dxrShadowValid, bit3=pcssEnabled, bit4=prevLinDepthValid
+    uint  uFlags;        // bit0=csmActive, bit1=rtxReplaceMode, bit2=dxrShadowValid, bit3=pcssEnabled, bit4=prevLinDepthValid, bit5=writeCurLinDepth
     float uShadowDim;
     float uMotionScaleX;
     float uMotionScaleY;
@@ -2838,6 +2974,7 @@ struct ScreenShadowFrameData
     float4   csmSplits;         // w=maxDist
     float4   shadowParams;      // x=enabled, y=bias, z=softness, w=shadowDim
     float4   rtxShadowParams;   // x=clarity, y=penumbraScale, z=dxrMaxDist, w=dxrBlendWeight
+    float4   camNearFar;        // x=nearZ, y=farZ
 };
 
 Texture2D<float>                       gDepth            : register(t0);
@@ -2848,6 +2985,7 @@ Texture2D<float2>                      gVelocity         : register(t4);
 StructuredBuffer<ScreenShadowFrameData> gShadowData      : register(t5);
 Texture2D<float>                       gPrevLinDepth     : register(t6);
 RWTexture2D<float>                     gOutShadowMask    : register(u0);
+RWTexture2D<float>                     gOutCurLinDepth   : register(u1);
 
 SamplerState                           sLinearClamp      : register(s0);
 SamplerComparisonState                 sShadowCmp        : register(s1);
@@ -2855,6 +2993,16 @@ SamplerComparisonState                 sShadowCmp        : register(s1);
 bool ssIsSkyDepth(float rawD)
 {
     return (uReverseZ != 0u) ? (rawD <= 1e-6f) : (rawD >= 0.999999f);
+}
+
+float ssLinearizeDepth(float rawD, float nearZ, float farZ)
+{
+    const float nz = max(nearZ, 0.01f);
+    const float fz = max(farZ, nz + 1.0f);
+    const float denom = (uReverseZ != 0u)
+        ? (rawD * (fz - nz) + nz)
+        : (fz - rawD * (fz - nz));
+    return (nz * fz) / max(denom, 1e-6f);
 }
 
 float3 ssDecodeOctahedral(float2 enc)
@@ -2891,6 +3039,7 @@ float2 ssVogelDisk(uint idx, uint count, float phi)
 
 float ssSampleCascadePcss(
     float3 proj,
+    row_major float4x4 csmVp,
     int cascadeIdx,
     float NdotL,
     float extraBias,
@@ -2908,9 +3057,18 @@ float ssSampleCascadePcss(
         return 1.0f;
     }
 
-    const float slopeTerm = clamp(sqrt(max(1.0f - NdotL * NdotL, 0.0f)) / max(NdotL, 0.12f), 0.0f, 5.0f);
-    const float baseBias = (0.00018f + 0.00034f * slopeTerm) * (2048.0f * invDim);
+    // World-meter texel-scaled bias derived directly from the active cascade matrix so grazing
+    // vertical faces (stair risers, curved rims) stay free of moire acne stripes and texel cubes
+    // at any RenderShadowResolutionScale (no 2048/shadowDim halving bug).
+    const float cascadeInvRad = max(length(csmVp[0].xyz), 1e-4f);
+    const float texelMeters = (2.0f * rcp(cascadeInvRad)) * invDim;
+    const float zScaleNdcPerMeter = max(length(csmVp[2].xyz), 1e-6f);
+    const float sinTheta = sqrt(max(1.0f - NdotL * NdotL, 0.0f));
+    const float slopeFactor = min(sinTheta / max(NdotL, 0.16f), 4.0f);
+    const float biasMeters = max(texelMeters * (2.50f + 4.50f * slopeFactor) + 0.015f, 0.025f);
+    const float baseBias = clamp(biasMeters * zScaleNdcPerMeter, 0.00004f, 0.0045f);
     const float cmpZ = saturate(proj.z - (baseBias + extraBias));
+    const float blockerEps = max(baseBias * 0.65f, 0.00025f);
     const float clarityInv = clamp(rcp(max(clarityScale, 0.5f)), 0.35f, 1.5f);
 
     float filterTexels = (cascadeIdx == 0) ? 2.15f : ((cascadeIdx == 1) ? 1.85f : ((cascadeIdx == 2) ? 1.55f : 1.35f));
@@ -2927,7 +3085,7 @@ float ssSampleCascadePcss(
         float blockerCount = 0.0f;
         const int2 centerPx = clamp(int2(uv * shadowDim), int2(0, 0), int2(maxTexelB, maxTexelB));
         const float centerOccD = gCsmArray.Load(int4(centerPx, cascadeIdx, 0));
-        if (centerOccD < cmpZ - 0.00025f)
+        if (centerOccD < cmpZ - blockerEps)
         {
             blockerSum += centerOccD;
             blockerCount += 1.0f;
@@ -2939,7 +3097,7 @@ float ssSampleCascadePcss(
             const float2 bUv = clamp(uv + bOff, float2(margin, margin), float2(1.0f - margin, 1.0f - margin));
             const int2 bPx = clamp(int2(bUv * shadowDim), int2(0, 0), int2(maxTexelB, maxTexelB));
             const float occD = gCsmArray.Load(int4(bPx, cascadeIdx, 0));
-            if (occD < cmpZ - 0.00025f)
+            if (occD < cmpZ - blockerEps)
             {
                 blockerSum += occD;
                 blockerCount += 1.0f;
@@ -2995,14 +3153,19 @@ void CSScreenSpaceSunShadowMaskMain(uint3 dtid : SV_DispatchThreadID)
         return;
     }
     const int2 px = int2(dtid.xy);
+    const ScreenShadowFrameData fd = gShadowData[0];
     const float rawD = gDepth.Load(int3(px, 0));
-    if (ssIsSkyDepth(rawD))
+    const bool isSky = ssIsSkyDepth(rawD);
+    if ((uFlags & 32u) != 0u)
+    {
+        gOutCurLinDepth[px] = isSky ? 1e6f : ssLinearizeDepth(rawD, fd.camNearFar.x, fd.camNearFar.y);
+    }
+    if (isSky)
     {
         gOutShadowMask[px] = 1.0f;
         return;
     }
 
-    const ScreenShadowFrameData fd = gShadowData[0];
     if (fd.shadowParams.x < 0.5f || (uFlags & 1u) == 0u)
     {
         gOutShadowMask[px] = 1.0f;
@@ -3023,14 +3186,15 @@ void CSScreenSpaceSunShadowMaskMain(uint3 dtid : SV_DispatchThreadID)
     const float4 gbuf = gThinGBuf.Load(int3(px, 0));
     const float3 N = ssDecodeOctahedral(gbuf.xy);
     const float3 L = fd.sunDirAndMaxDist.xyz;
-    const float NdotL = saturate(dot(N, L));
-    if (NdotL <= 1e-4f)
-    {
-        gOutShadowMask[px] = 1.0f;
-        return;
-    }
-
-    const float3 baseOffsetWS = N * 0.025f + L * 0.015f;
+    const float rawNdotL = dot(N, L);
+    const float NdotL = saturate(rawNdotL);
+    // Keep shadow visibility continuous across the dot(N, L) == 0 terminator in full shadow:
+    // returning 1.0f for back-facing pixels injects fake unshadowed sunlight into skin SSS wrap,
+    // envShadowAtten, IBL sun specular, and normal-mapped crevices. Evaluate smooth CSM across
+    // rawNdotL == 0 with a C1-continuous world offset while terminatorConf fades DXR cleanly to 0.
+    const float csmNdotL = max(abs(rawNdotL), 0.20f);
+    const float smoothSunFace = saturate(rawNdotL * 4.0f);
+    const float3 baseOffsetWS = N * (0.040f * smoothSunFace) + L * (0.022f + 0.016f * (1.0f - smoothSunFace));
     const float offsetScales[4] = { 0.85f, 1.15f, 2.40f, 4.00f };
     const float cascadeExtraBiases[4] = { 0.0f, 0.00016f, 0.00055f, 0.00110f };
     float3 csmProjs[4];
@@ -3069,14 +3233,14 @@ void CSScreenSpaceSunShadowMaskMain(uint3 dtid : SV_DispatchThreadID)
     const bool allowPcss = ((uFlags & 8u) != 0u);
 
     float vis = ssSampleCascadePcss(
-        csmProjs[sel], sel, NdotL, cascadeExtraBiases[sel], shadowDim, float2(px), clarityScale, allowPcss);
+        csmProjs[sel], fd.csmViewProj[sel], sel, csmNdotL, cascadeExtraBiases[sel], shadowDim, float2(px), clarityScale, allowPcss);
     if (sel < 3 && csmMaxHalf[sel] > 0.432f)
     {
         const int nextIdx = sel + 1;
         if (csmMaxHalf[nextIdx] < 0.495f && csmProjs[nextIdx].z > 0.001f && csmProjs[nextIdx].z < 0.999f)
         {
             const float visNext = ssSampleCascadePcss(
-                csmProjs[nextIdx], nextIdx, NdotL, cascadeExtraBiases[nextIdx], shadowDim, float2(px), clarityScale, allowPcss);
+                csmProjs[nextIdx], fd.csmViewProj[nextIdx], nextIdx, csmNdotL, cascadeExtraBiases[nextIdx], shadowDim, float2(px), clarityScale, allowPcss);
             const float blendT = smoothstep(0.432f, 0.480f, csmMaxHalf[sel]);
             vis = lerp(vis, visNext, blendT);
         }
@@ -3106,7 +3270,11 @@ void CSScreenSpaceSunShadowMaskMain(uint3 dtid : SV_DispatchThreadID)
             float zTolLo = 0.09f;
             float zTolHi = 0.28f;
             float depthDisoccStab = 1.0f;
+            const int2 prevPtPx = clamp(int2(prevUv * dimsF), int2(0, 0), maxPx);
+            const float2 prevPtRG = gPrevDxrShadow.Load(int3(prevPtPx, 0)).rg;
             float dxrCenter = saturate(gPrevDxrShadow.SampleLevel(sLinearClamp, prevUv, 0.0f).r);
+            float centerHitT = abs(prevPtRG.g);
+            bool prevHitWasRiggedAvatar = (prevPtRG.g < -0.005f);
             bool prevDepthReady = false;
             if (hasPrevLinDepth)
             {
@@ -3122,8 +3290,13 @@ void CSScreenSpaceSunShadowMaskMain(uint3 dtid : SV_DispatchThreadID)
                     zTolHi = max(expectedPrevLinZ * 0.145f, 0.28f);
                     float bestZErr = 1e9f;
                     float bestCornerVis = dxrCenter;
+                    float bestCornerHitT = centerHitT;
+                    bool bestCornerRigged = prevHitWasRiggedAvatar;
+                    bool anyCornerRigged = false;
                     float bilinSum = 0.0f;
                     float bilinWSum = 0.0f;
+                    float hitTSum = 0.0f;
+                    float hitTWSum = 0.0f;
                     bool anyValidPrevZ = false;
                     [unroll]
                     for (int dy = 0; dy <= 1; ++dy)
@@ -3138,17 +3311,31 @@ void CSScreenSpaceSunShadowMaskMain(uint3 dtid : SV_DispatchThreadID)
                             if (isfinite(pz) && pz > 1e-3f && pz < 1e5f)
                             {
                                 const float zErr = abs(pz - expectedPrevLinZ);
-                                const float cornerVis = saturate(gPrevDxrShadow.Load(int3(sp, 0)).r);
+                                const float2 cornerRG = gPrevDxrShadow.Load(int3(sp, 0)).rg;
+                                const float cornerVis = saturate(cornerRG.r);
+                                const float cornerHitT = abs(cornerRG.g);
+                                const bool cornerRigged = (cornerRG.g < -0.005f);
                                 if (zErr < bestZErr)
                                 {
                                     bestZErr = zErr;
                                     bestCornerVis = cornerVis;
+                                    bestCornerHitT = cornerHitT;
+                                    bestCornerRigged = cornerRigged;
                                 }
                                 anyValidPrevZ = true;
                                 const float zMatchW = 1.0f - smoothstep(zTolLo, zTolHi, zErr);
                                 const float wCorner = wx * wy * zMatchW;
                                 bilinSum += cornerVis * wCorner;
                                 bilinWSum += wCorner;
+                                if (cornerRigged && zMatchW > 0.05f)
+                                {
+                                    anyCornerRigged = true;
+                                }
+                                if (cornerHitT > 0.01f)
+                                {
+                                    hitTSum += cornerHitT * wCorner;
+                                    hitTWSum += wCorner;
+                                }
                             }
                         }
                     }
@@ -3162,10 +3349,14 @@ void CSScreenSpaceSunShadowMaskMain(uint3 dtid : SV_DispatchThreadID)
                         if (bilinWSum > 1e-4f)
                         {
                             dxrCenter = saturate(bilinSum / bilinWSum);
+                            centerHitT = (hitTWSum > 1e-4f) ? (hitTSum / hitTWSum) : 0.0f;
+                            prevHitWasRiggedAvatar = anyCornerRigged;
                         }
                         else if (bestZErr < zTolHi)
                         {
                             dxrCenter = bestCornerVis;
+                            centerHitT = bestCornerHitT;
+                            prevHitWasRiggedAvatar = bestCornerRigged;
                         }
                         prevDepthReady = true;
                     }
@@ -3182,6 +3373,8 @@ R"(
             float dxrMin = dxrCenter;
             float dxrMax = dxrCenter;
             float velDiffMax = 0.0f;
+            float blockerHitTSum = (centerHitT > 0.01f) ? (centerHitT * 2.0f) : 0.0f;
+            float blockerHitTWSum = (centerHitT > 0.01f) ? 2.0f : 0.0f;
             uint depthRejectedNbCount = 0u;
             [unroll]
             for (int oy = -1; oy <= 1; ++oy)
@@ -3194,8 +3387,6 @@ R"(
                         continue;
                     }
                     const int2 nbPx = clamp(px + int2(ox, oy), int2(0, 0), maxPx);
-                    const float2 nbVelPx = gVelocity.Load(int3(nbPx, 0));
-                    velDiffMax = max(velDiffMax, length(nbVelPx - velPx));
                     const float nbRawD = gDepth.Load(int3(nbPx, 0));
                     if (ssIsSkyDepth(nbRawD))
                     {
@@ -3210,6 +3401,10 @@ R"(
                         ++depthRejectedNbCount;
                         continue;
                     }
+                    // Accumulate neighbor velocity contrast only on depth-continuous same-surface neighbors
+                    // so a walking avatar silhouette never inherits background scroll velocity 8m behind it.
+                    const float2 nbVelPx = gVelocity.Load(int3(nbPx, 0));
+                    velDiffMax = max(velDiffMax, length(nbVelPx - velPx));
                     // Wildfire R159f: Do not count normal-map bump variations on continuous floors/cobblestones
                     // as geometric silhouette disocclusions (which collapsed silEdgeStab & dxrW close to the camera).
                     const float3 nbN = ssDecodeOctahedral(gThinGBuf.Load(int3(nbPx, 0)).xy);
@@ -3219,6 +3414,7 @@ R"(
                         continue;
                     }
                     float nbVis = dxrCenter;
+                    float nbHitT = 0.0f;
                     float nbPrevDepthW = 1.0f;
                     if (prevDepthReady)
                     {
@@ -3230,6 +3426,8 @@ R"(
                         const float nbZTolHi = zTolHi + nbDepthDelta * 1.75f;
                         float nbBilinSum = 0.0f;
                         float nbBilinWSum = 0.0f;
+                        float nbHitSum = 0.0f;
+                        float nbHitWSum = 0.0f;
                         [unroll]
                         for (int cdy = 0; cdy <= 1; ++cdy)
                         {
@@ -3251,8 +3449,19 @@ R"(
                                 }
                                 const float cDepthW = 1.0f - smoothstep(nbZTolLo, nbZTolHi, nbPrevErr);
                                 const float cW = cwx * cwy * cDepthW;
-                                nbBilinSum += saturate(gPrevDxrShadow.Load(int3(nbPrevPx, 0)).r) * cW;
+                                const float2 nbRG = gPrevDxrShadow.Load(int3(nbPrevPx, 0)).rg;
+                                const float nbAbsHitT = abs(nbRG.g);
+                                nbBilinSum += saturate(nbRG.r) * cW;
                                 nbBilinWSum += cW;
+                                if (nbRG.g < -0.005f && cDepthW > 0.10f)
+                                {
+                                    prevHitWasRiggedAvatar = true;
+                                }
+                                if (nbAbsHitT > 0.01f)
+                                {
+                                    nbHitSum += nbAbsHitT * cW;
+                                    nbHitWSum += cW;
+                                }
                             }
                         }
                         if (nbBilinWSum <= 1e-4f)
@@ -3260,12 +3469,20 @@ R"(
                             continue;
                         }
                         nbVis = saturate(nbBilinSum / nbBilinWSum);
+                        nbHitT = (nbHitWSum > 1e-4f) ? (nbHitSum / nbHitWSum) : 0.0f;
                         nbPrevDepthW = saturate(nbBilinWSum);
                     }
                     else
                     {
                         const float2 nbPrevUv = clamp(prevUv + float2(float(ox), float(oy)) * invDims, 0.001f, 0.999f);
+                        const int2 nbPrevPtPx = clamp(int2(nbPrevUv * dimsF), int2(0, 0), maxPx);
+                        const float2 nbPtRG = gPrevDxrShadow.Load(int3(nbPrevPtPx, 0)).rg;
                         nbVis = saturate(gPrevDxrShadow.SampleLevel(sLinearClamp, nbPrevUv, 0.0f).r);
+                        nbHitT = abs(nbPtRG.g);
+                        if (nbPtRG.g < -0.005f)
+                        {
+                            prevHitWasRiggedAvatar = true;
+                        }
                     }
                     const float wSp = ((ox == 0) || (oy == 0)) ? 1.0f : 0.70f;
                     const float wNb = wSp * nbPrevDepthW * saturate((nAlign - 0.56f) * 2.27f);
@@ -3275,12 +3492,19 @@ R"(
                     }
                     nbSum += nbVis * wNb;
                     nbWSum += wNb;
+                    if (nbHitT > 0.01f)
+                    {
+                        blockerHitTSum += nbHitT * wNb;
+                        blockerHitTWSum += wNb;
+                    }
                     nbMin = min(nbMin, nbVis);
                     nbMax = max(nbMax, nbVis);
                     dxrMin = min(dxrMin, nbVis);
                     dxrMax = max(dxrMax, nbVis);
                 }
             }
+)"
+R"(
             // Wildfire R151 + BUG-08: Structure-preserving outlier-envelope & pinhole despiker eliminates
             // isolated 1-pixel Halton/foliage strobes while keeping straight architectural shadow edges razor-sharp.
             float effCenter = dxrCenter;
@@ -3301,30 +3525,194 @@ R"(
             }
             const float dxrSum = effCenter * 2.0f + nbSum;
             const float dxrWSum = 2.0f + nbWSum;
-            const float dxrVis = saturate(dxrSum / max(dxrWSum, 1e-4f));
+            float dxrVis = saturate(dxrSum / max(dxrWSum, 1e-4f));
+            // Paket 5 + Physical Solar Penumbra Tuning: Contact-hardening SIGMA / Ray-Traced PCSS spatial
+            // penumbra filter driven by RenderRTXShadowPenumbra (fd.rtxShadowParams.y) and per-pixel blocker
+            // distance (abs(gPrevDxrShadow.g)), using true physical 0.27 deg solar half-angle + IGN disk rotation.
+            const float penumbraScale = clamp(fd.rtxShadowParams.y, 0.0f, 2.5f);
+            const float localPenSpread = saturate(dxrMax - dxrMin);
+            if (penumbraScale > 0.05f && (dxrVis < 0.995f || localPenSpread > 0.005f || blockerHitTWSum > 1e-4f))
+            {
+                float blockerHitT = (blockerHitTWSum > 1e-4f) ? (blockerHitTSum / blockerHitTWSum) : 0.0f;
+                if (blockerHitT <= 0.01f)
+                {
+                    // Probe 8 isotropic directions (cardinal + diagonal) so the lit side of a penumbra
+                    // detects nearby blockers smoothly without a +-3px cardinal jump.
+                    static const int2 kPenProbes[8] = {
+                        int2(3, 0), int2(-3, 0), int2(0, 3), int2(0, -3),
+                        int2(2, 2), int2(-2, 2), int2(2, -2), int2(-2, -2)
+                    };
+                    [unroll]
+                    for (uint pi = 0u; pi < 8u; ++pi)
+                    {
+                        const int2 pPx = clamp(px + kPenProbes[pi], int2(0, 0), maxPx);
+                        const float pRawD = gDepth.Load(int3(pPx, 0));
+                        if (!ssIsSkyDepth(pRawD))
+                        {
+                            const float pDist = length(ssReconstructCamRel((float2(pPx) + 0.5f) * invDims, pRawD, fd.invViewProj));
+                            if (abs(pDist - camDist) <= depthTol * 2.0f)
+                            {
+                                const int2 pPrev = clamp(prevBasePx + kPenProbes[pi], int2(0, 0), maxPx);
+                                const float pRawG = gPrevDxrShadow.Load(int3(pPrev, 0)).g;
+                                const float pHitT = abs(pRawG);
+                                if (pRawG < -0.005f)
+                                {
+                                    prevHitWasRiggedAvatar = true;
+                                }
+                                if (pHitT > blockerHitT)
+                                {
+                                    blockerHitT = pHitT;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (blockerHitT > 0.04f)
+                {
+                    // Slightly fuller contact-hardening solar penumbra (0.45 deg * penumbraScale,
+                    // ~0.34 deg at default 0.75) keeps close contacts crisp while softening elevated
+                    // foliage canopies smoothly with deterministic shadowRayDir (zero 1-spp grain/flicker).
+                    const float sunTanHalfAngle = tan(0.45f * penumbraScale * 0.01745329f);
+                    const float3 posRight = ssReconstructCamRel(uv + float2(invDims.x, 0.0f), rawD, fd.invViewProj);
+                    const float pxWorldSize = max(length(posRight - worldCamRel), 1e-4f);
+                    const float blurPx = clamp((blockerHitT * sunTanHalfAngle) / pxWorldSize, 0.0f, 8.0f);
+                    if (blurPx > 0.35f)
+                    {
+                        const float penRot = frac(52.9829189f * frac(dot(float2(px), float2(0.06711056f, 0.00583715f)))) * 6.2831853f;
+                        float penSum = dxrVis * 1.15f;
+                        float penWSum = 1.15f;
+                        const float wideDepthTol = max(depthTol * 2.0f, camDist * 0.05f);
+                        [unroll]
+                        for (uint ti = 0u; ti < 12u; ++ti)
+                        {
+                            const float2 vOff = ssVogelDisk(ti, 12u, penRot);
+                            const float2 pxOff = vOff * blurPx;
+                            const int2 tapPx = clamp(px + int2(round(pxOff)), int2(0, 0), maxPx);
+                            const float tapRawD = gDepth.Load(int3(tapPx, 0));
+                            if (ssIsSkyDepth(tapRawD))
+                            {
+                                continue;
+                            }
+                            const float tapDist = length(ssReconstructCamRel((float2(tapPx) + 0.5f) * invDims, tapRawD, fd.invViewProj));
+                            const float tapDepthErr = abs(tapDist - camDist);
+                            if (tapDepthErr > wideDepthTol)
+                            {
+                                continue;
+                            }
+                            const float3 tapN = ssDecodeOctahedral(gThinGBuf.Load(int3(tapPx, 0)).xy);
+                            const float tapNAlign = dot(tapN, N);
+                            if (tapNAlign < 0.62f)
+                            {
+                                continue;
+                            }
+                            const float2 tapPrevUv = clamp(prevUv + pxOff * invDims, 0.002f, 0.998f);
+                            float tapVis = 0.0f;
+                            if (prevDepthReady)
+                            {
+                                const float2 tapPrevPos = tapPrevUv * dimsF - 0.5f;
+                                const int2 tapBasePx = int2(floor(tapPrevPos));
+                                const float2 tapFrac = saturate(tapPrevPos - float2(tapBasePx));
+                                const float tapExpZ = max(expectedPrevLinZ + (tapDist - camDist), 1e-3f);
+                                const float tapZTol = zTolHi * 1.6f;
+                                float tbSum = 0.0f;
+                                float tbWSum = 0.0f;
+                                [unroll]
+                                for (int tdy = 0; tdy <= 1; ++tdy)
+                                {
+                                    const float twy = (tdy == 0) ? (1.0f - tapFrac.y) : tapFrac.y;
+                                    [unroll]
+                                    for (int tdx = 0; tdx <= 1; ++tdx)
+                                    {
+                                        const float twx = (tdx == 0) ? (1.0f - tapFrac.x) : tapFrac.x;
+                                        const int2 tsp = clamp(tapBasePx + int2(tdx, tdy), int2(0, 0), maxPx);
+                                        const float tspZ = gPrevLinDepth.Load(int3(tsp, 0));
+                                        if (isfinite(tspZ) && abs(tspZ - tapExpZ) <= tapZTol)
+                                        {
+                                            const float tw = twx * twy;
+                                            tbSum += saturate(gPrevDxrShadow.Load(int3(tsp, 0)).r) * tw;
+                                            tbWSum += tw;
+                                        }
+                                    }
+                                }
+                                if (tbWSum <= 1e-4f)
+                                {
+                                    continue;
+                                }
+                                tapVis = saturate(tbSum / tbWSum);
+                            }
+                            else
+                            {
+                                tapVis = saturate(gPrevDxrShadow.SampleLevel(sLinearClamp, tapPrevUv, 0.0f).r);
+                            }
+                            const float r2 = dot(vOff, vOff);
+                            const float wTap = exp(-1.6f * r2) * (1.0f - smoothstep(wideDepthTol * 0.4f, wideDepthTol, tapDepthErr)) * saturate((tapNAlign - 0.62f) * 2.63f);
+                            penSum += tapVis * wTap;
+                            penWSum += wTap;
+                        }
+                        const float softVis = saturate(penSum / max(penWSum, 1e-4f));
+                        dxrVis = lerp(dxrVis, softVis, smoothstep(0.35f, 1.6f, blurPx));
+                    }
+                }
+            }
             const float motionPx = length(velPx);
+            // Scale pixel motion thresholds by render width relative to 1080p so 4K camera turns
+            // keep DXR shadow fusion active across the same angular velocity range as 1080p.
+            const float resScale = max(float(uWidth) / 1920.0f, 1.0f);
+            const float motionNormPx = motionPx / resScale;
             const float edgeMargin = min(min(prevUv.x, 1.0f - prevUv.x), min(prevUv.y, 1.0f - prevUv.y));
             const float borderFade = smoothstep(0.002f, 0.025f, edgeMargin);
             const float motionConf = hasPrevLinDepth
-                ? (1.0f - smoothstep(260.0f, 560.0f, motionPx))
-                : (1.0f - smoothstep(12.0f, 36.0f, motionPx));
-            const float velDiffLo = hasPrevLinDepth ? max(3.5f, motionPx * 0.14f) : 1.5f;
-            const float velDiffHi = hasPrevLinDepth ? max(10.0f, motionPx * 0.35f) : 4.5f;
+                ? (1.0f - smoothstep(260.0f, 560.0f, motionNormPx))
+                : (1.0f - smoothstep(12.0f, 36.0f, motionNormPx));
+            const float velDiffLo = hasPrevLinDepth ? max(3.5f * resScale, motionPx * 0.14f) : 1.5f * resScale;
+            const float velDiffHi = hasPrevLinDepth ? max(10.0f * resScale, motionPx * 0.35f) : 4.5f * resScale;
             const float velEdgeStab = 1.0f - smoothstep(velDiffLo, velDiffHi, velDiffMax);
             const float silEdgeStab = hasPrevLinDepth
-                ? (1.0f - smoothstep(18.0f, 64.0f, motionPx) * saturate(float(depthRejectedNbCount) * 0.08f))
-                : (1.0f - smoothstep(1.5f, 6.0f, motionPx) * saturate(float(depthRejectedNbCount) * 0.25f));
+                ? (1.0f - smoothstep(18.0f, 64.0f, motionNormPx) * saturate(float(depthRejectedNbCount) * 0.08f))
+                : (1.0f - smoothstep(1.5f, 6.0f, motionNormPx) * saturate(float(depthRejectedNbCount) * 0.25f));
             const float distFade = 1.0f - smoothstep(dxrMaxDist * 0.78f, dxrMaxDist, camDist);
             const float terminatorConf = smoothstep(0.02f, 0.14f, NdotL);
             // Wildfire R150 + R159c + R159f: With depth-validated 2x2 center reprojection (prevDepthReady),
             // never collapse dxrW on bumpy close-range surfaces just because bump-map neighbors disagree.
             const float dxrSpread = saturate(dxrMax - dxrMin);
-            const float foliageSpeckleFloor = prevDepthReady ? 0.90f : 0.68f;
+            const float foliageSpeckleFloor = prevDepthReady ? 0.98f : 0.68f;
             const float foliageSpeckleStab = lerp(1.0f, foliageSpeckleFloor, smoothstep(0.45f, 0.95f, dxrSpread));
             const float thinIsoStab = prevDepthReady
                 ? 1.0f
                 : smoothstep(1.8f, 4.2f, dxrWSum);
-            const float dxrW = saturate(distFade * borderFade * depthDisoccStab * motionConf * velEdgeStab * silEdgeStab * terminatorConf * foliageSpeckleStab * thinIsoStab * clamp(fd.rtxShadowParams.w, 0.0f, 1.0f));
+            // Moving-Avatar Shadow Anti-Ghosting: gPrevDxrShadow lags dynamic avatars by 1 frame while CSM `vis`
+            // is current-frame. Detect rigged-avatar shadow casters via negative gPrevDxrShadow.g sign bit and
+            // reject stale DXR history cleanly on leading/trailing motion edges (0 impact on static trees/buildings).
+            float riggedMotionStab = 1.0f;
+            const float csmDxrDelta = abs(vis - dxrVis);
+            if (csmDxrDelta > 0.45f && camDist < 28.0f)
+            {
+                bool nearRiggedShadow = prevHitWasRiggedAvatar;
+                if (!nearRiggedShadow)
+                {
+                    static const int2 kRiggedProbes[8] = {
+                        int2(6, 0), int2(-6, 0), int2(0, 6), int2(0, -6),
+                        int2(14, 0), int2(-14, 0), int2(0, 14), int2(0, -14)
+                    };
+                    [unroll]
+                    for (uint ri = 0u; ri < 8u; ++ri)
+                    {
+                        const int2 rp = clamp(prevBasePx + kRiggedProbes[ri], int2(0, 0), maxPx);
+                        if (gPrevDxrShadow.Load(int3(rp, 0)).g < -0.005f)
+                        {
+                            nearRiggedShadow = true;
+                            break;
+                        }
+                    }
+                }
+                if (nearRiggedShadow)
+                {
+                    // Never snap dxrW -> 0 on static non-rigged foliage where CSM bias differs slightly from DXR
+                    // (old fastMoverLeading fired on static leaves at vis<0.15 && dxrVis>0.82, creating a double outline).
+                    riggedMotionStab = 1.0f - smoothstep(0.45f, 0.92f, csmDxrDelta);
+                }
+            }
+            const float dxrW = saturate(distFade * borderFade * depthDisoccStab * motionConf * velEdgeStab * silEdgeStab * terminatorConf * foliageSpeckleStab * thinIsoStab * riggedMotionStab * clamp(fd.rtxShadowParams.w, 0.0f, 1.0f));
             vis = lerp(vis, dxrVis, dxrW);
         }
     }

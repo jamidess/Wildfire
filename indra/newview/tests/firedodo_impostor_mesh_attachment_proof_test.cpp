@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Reuse the real preflight mock and execute its complete CPU cases too.
 #define main firedodoMeshAttachmentPolicyCpuMain
 #include "firedodo_impostor_mesh_attachment_viewer_policy_test.cpp"

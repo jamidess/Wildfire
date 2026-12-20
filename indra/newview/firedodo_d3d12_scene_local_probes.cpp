@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_scene_local_probes.cpp
  * @brief Local reflection probe selection, scene capture cache, and multi-probe planner (M4b).
@@ -1307,8 +1309,15 @@ namespace firedodo_d3d12_scene
                         terrDraw.baseColor = {terrTint[0], terrTint[1], terrTint[2], 1.0f};
                         scene->draws.push_back(terrDraw);
 
-                        if (waterHeight > minTerrZ - 0.05f && scene->origin[2] >= waterHeight - 0.25f)
+                        if (waterHeight > minTerrZ - 0.05f &&
+                            scene->origin[2] >= waterHeight - 0.25f &&
+                            scene->origin[2] <= waterHeight + 48.0f)
                         {
+                            const auto srgbToLinProbe = [](float v) noexcept -> float {
+                                if (!std::isfinite(v) || v <= 0.0f) return 0.0f;
+                                const float c = std::clamp(v, 0.0f, 1.0f);
+                                return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+                            };
                             const std::size_t firstWaterV = scene->vertices.size();
                             const std::size_t firstWaterI = scene->indices.size();
                             const float x0 = scene->origin[0] - span;
@@ -1324,10 +1333,12 @@ namespace firedodo_d3d12_scene
                             wDraw.firstIndex = static_cast<U32>(firstWaterI);
                             wDraw.indexCount = 6u;
                             wDraw.baseVertex = static_cast<S32>(firstWaterV);
+                            // CutoverProbeRuntime shades in linear space; convert sRGB EEP water fog
+                            // without additive neon bias so legacy glass never picks up a bright cyan/green tint.
                             wDraw.baseColor = {
-                                std::clamp(sCachedWaterFogColor[0] * 1.15f + 0.04f, 0.02f, 0.85f),
-                                std::clamp(sCachedWaterFogColor[1] * 1.15f + 0.06f, 0.03f, 0.88f),
-                                std::clamp(sCachedWaterFogColor[2] * 1.15f + 0.08f, 0.04f, 0.92f),
+                                std::clamp(srgbToLinProbe(sCachedWaterFogColor[0]) * 0.65f, 0.002f, 0.25f),
+                                std::clamp(srgbToLinProbe(sCachedWaterFogColor[1]) * 0.65f, 0.004f, 0.25f),
+                                std::clamp(srgbToLinProbe(sCachedWaterFogColor[2]) * 0.65f, 0.006f, 0.28f),
                                 1.0f};
                             scene->draws.push_back(wDraw);
                         }

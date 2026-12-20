@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_scene_rigged_helpers_internal.h
  * @brief Rigged bind diagnostics, arena span coalescing, bone palette hashes, and Phase 14/Fas 17 helpers (M4a).
@@ -58,6 +60,12 @@ namespace firedodo_d3d12_scene
     inline const U32 kMaxRiggedBindArenaVerts = 10000000u / riggedArenaCapDivisor();
     inline const U32 kMaxRiggedBindArenaIndices = 56000000u / riggedArenaCapDivisor();
     inline const U32 kMaxGpuSkinnedOutputVerts = 10000000u / riggedArenaCapDivisor();
+    // Paket C: Runtime VRAM-adaptive rigged arena ceilings (16M verts / 76M indices / 16M skinned
+    // on >=12 GB GPUs; keeps 10M / 56M / 10M on 8 GB GPUs and whenever CAP_DIVISOR is active).
+    // Reserved D3D12 arenas commit 16-32 MiB tiles on demand, so lighter scenes use zero extra VRAM.
+    U32 riggedArenaEffectiveVertCap() noexcept;
+    U32 riggedArenaEffectiveIndexCap() noexcept;
+    U32 riggedArenaEffectiveSkinnedCap() noexcept;
     // Round 38: the top of the bind arena that only the own avatar's slices may use. In the R37
     // club others filled the arena to its cap and took the space freed by compactions first, so
     // the own avatar could not place a 42,832-vertex slice for about 8 minutes.
@@ -698,6 +706,210 @@ namespace firedodo_d3d12_scene
         }
         return false;
     }
+
+    // Paket E: 12-bucket power-of-2 segregated free-span pool for StaticArena.
+    // Gives O(1) tight-fit reuse for every mesh size regardless of how many small holes sit
+    // in lower buckets, avoiding both O(N) linear scans and bump-allocation VRAM bloat.
+    struct StaticArenaBucketedFreeSpans
+    {
+        static constexpr std::size_t kBucketCount = 12u;
+
+        std::array<std::vector<RetiredRiggedArenaSpan>, kBucketCount> buckets{};
+        std::size_t totalSpans = 0u;
+
+        static constexpr std::size_t bucketForCount(U32 count) noexcept
+        {
+            if (count < 64u)    return 0u;
+            if (count < 128u)   return 1u;
+            if (count < 256u)   return 2u;
+            if (count < 512u)   return 3u;
+            if (count < 1024u)  return 4u;
+            if (count < 2048u)  return 5u;
+            if (count < 4096u)  return 6u;
+            if (count < 8192u)  return 7u;
+            if (count < 16384u) return 8u;
+            if (count < 32768u) return 9u;
+            if (count < 65536u) return 10u;
+            return 11u;
+        }
+
+        static constexpr U32 bucketMinCount(std::size_t b) noexcept
+        {
+            return (b == 0u) ? 1u : (32u << b);
+        }
+
+        std::size_t size() const noexcept { return totalSpans; }
+        bool empty() const noexcept { return totalSpans == 0u; }
+
+        void clear() noexcept
+        {
+            for (auto& b : buckets)
+            {
+                b.clear();
+            }
+            totalSpans = 0u;
+        }
+
+        std::vector<RetiredRiggedArenaSpan>& bucketVec(std::size_t b) noexcept
+        {
+            return buckets[b < kBucketCount ? b : (kBucketCount - 1u)];
+        }
+
+        void pushRaw(const RetiredRiggedArenaSpan& sp)
+        {
+            if (sp.count == 0u) return;
+            buckets[bucketForCount(sp.count)].push_back(sp);
+            ++totalSpans;
+        }
+
+        // Call immediately after firedodo_d3d12_cpu_c6::pushOrCoalesceRetiredSpan(bucketVec(b), ...).
+        // Re-buckets any recently coalesced span that crossed its bucket's upper bound.
+        void notePushOrCoalesceResult(std::size_t b, bool coalesced)
+        {
+            if (b >= kBucketCount) return;
+            if (!coalesced)
+            {
+                ++totalSpans;
+                return;
+            }
+            auto& vec = buckets[b];
+            const std::size_t n = vec.size();
+            const std::size_t start = (n > 8u) ? (n - 8u) : 0u;
+            for (std::size_t i = n; i-- > start;)
+            {
+                const std::size_t targetB = bucketForCount(vec[i].count);
+                if (targetB != b)
+                {
+                    const RetiredRiggedArenaSpan moved = vec[i];
+                    vec[i] = vec.back();
+                    vec.pop_back();
+                    buckets[targetB].push_back(moved);
+                }
+            }
+        }
+
+        bool allocOrBump(
+            U32& bumpTotal,
+            U32 maxCap,
+            U32 wantCount,
+            U32& outOffset,
+            U32& deadCounter,
+            U32 frameNum,
+            U32 maxCandidateSpanCount = 0u)
+        {
+            if (wantCount == 0u || wantCount > maxCap)
+            {
+                return false;
+            }
+            const std::size_t b0 = bucketForCount(wantCount);
+            const U32 goodEnoughCount =
+                (wantCount <= 0xC0000000u) ? (wantCount + (wantCount >> 2u)) : wantCount;
+
+            auto searchBuckets = [&](U32 spanCap, std::size_t probeLimit, std::size_t& outB, std::size_t& outIdx) noexcept -> bool {
+                outB = kBucketCount;
+                outIdx = 0u;
+                U32 bestCount = 0xFFFFFFFFu;
+                for (std::size_t b = b0; b < kBucketCount; ++b)
+                {
+                    if (spanCap != 0u && bucketMinCount(b) > spanCap)
+                    {
+                        break;
+                    }
+                    const auto& vec = buckets[b];
+                    if (vec.empty())
+                    {
+                        continue;
+                    }
+                    const std::size_t effLimit = (probeLimit == 0u)
+                        ? vec.size()
+                        : std::min<std::size_t>(
+                              vec.size(),
+                              (b + 1u == kBucketCount) ? std::max<std::size_t>(probeLimit, 256u) : probeLimit);
+                    for (std::size_t si = 0u; si < effLimit; ++si)
+                    {
+                        const RetiredRiggedArenaSpan& sp = vec[si];
+                        if (frameNum >= sp.retiredFrame + kRetiredArenaSpanSafeDelayFrames &&
+                            sp.count >= wantCount &&
+                            (spanCap == 0u || sp.count <= spanCap) &&
+                            sp.count < bestCount)
+                        {
+                            outB = b;
+                            outIdx = si;
+                            bestCount = sp.count;
+                            if (bestCount <= goodEnoughCount)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    if (outB == b)
+                    {
+                        return true;
+                    }
+                }
+                return outB < kBucketCount;
+            };
+
+            std::size_t bestB = kBucketCount;
+            std::size_t bestIdx = 0u;
+            bool found = searchBuckets(maxCandidateSpanCount, 64u, bestB, bestIdx);
+            if (!found &&
+                static_cast<U64>(bumpTotal) + static_cast<U64>(wantCount) > static_cast<U64>(maxCap))
+            {
+                found = searchBuckets(0u, 0u, bestB, bestIdx);
+            }
+            if (found)
+            {
+                auto& vec = buckets[bestB];
+                const RetiredRiggedArenaSpan sp = vec[bestIdx];
+                vec[bestIdx] = vec.back();
+                vec.pop_back();
+                if (totalSpans > 0u) --totalSpans;
+                outOffset = sp.offset;
+                deadCounter = (deadCounter >= wantCount) ? (deadCounter - wantCount) : 0u;
+                if (sp.count > wantCount)
+                {
+                    const RetiredRiggedArenaSpan rem{sp.offset + wantCount, sp.count - wantCount, sp.retiredFrame};
+                    buckets[bucketForCount(rem.count)].push_back(rem);
+                    ++totalSpans;
+                }
+                return true;
+            }
+            if (static_cast<U64>(bumpTotal) + static_cast<U64>(wantCount) <= static_cast<U64>(maxCap))
+            {
+                outOffset = bumpTotal;
+                bumpTotal += wantCount;
+                return true;
+            }
+            return false;
+        }
+
+        void trimTrailing(U32& ioTotal, U32& ioDead, U32 frameNum)
+        {
+            if (totalSpans == 0u || ioTotal == 0u)
+            {
+                return;
+            }
+            static thread_local std::vector<RetiredRiggedArenaSpan> sFlatScratch;
+            sFlatScratch.clear();
+            sFlatScratch.reserve(totalSpans);
+            for (auto& vec : buckets)
+            {
+                sFlatScratch.insert(sFlatScratch.end(), vec.begin(), vec.end());
+                vec.clear();
+            }
+            totalSpans = 0u;
+            trimTrailingFreeRiggedArenaSpansImpl(sFlatScratch, ioTotal, ioDead, frameNum);
+            for (const RetiredRiggedArenaSpan& sp : sFlatScratch)
+            {
+                if (sp.count > 0u)
+                {
+                    buckets[bucketForCount(sp.count)].push_back(sp);
+                    ++totalSpans;
+                }
+            }
+        }
+    };
 
     inline void appendCoalescedRiggedCopySpanImpl(
         std::vector<FiredodoRiggedBindCopySpan>& copySpans,

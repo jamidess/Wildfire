@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // CPU-only exact-rational reference; mathematical accuracy is NOT driver parity.
 #define FIREDODO_WATER_RASTER_HELPERS_ONLY
 #include "firedodo_water_raster20679_gpu_test.cpp"

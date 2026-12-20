@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 param([string]$VertexArchive=(Join-Path $PSScriptRoot '../../../doc/firedodo_water_vertexplanes20679_gpu_20261005.log'))
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'firedodo_water_perspective20679_log_test.ps1')

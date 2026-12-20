@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Single-threaded, single-DIRECT-queue D3D12 submission/retirement primitives.
 // No GL, D3D11, NGX, viewer globals or test assertions. Caller must drain all
 // consumers before destroying these owners; poisoning never authorizes release.

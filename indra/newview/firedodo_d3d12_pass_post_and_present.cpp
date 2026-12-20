@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_pass_post_and_present.cpp
  * @brief DXR Denoise/Composite, VRS Luma Downsample, Native TAA, World Post, and Display Composite / SwapChain Copy (M3b).
@@ -15,6 +17,8 @@
 #include <chrono>
 
 extern bool firedodoIsNativeD3D12StreamlineFrameGenActive() noexcept;
+extern void firedodoQueryDirectNativeDxrSunRadianceRgb(float outRgb[3]) noexcept;
+extern bool firedodoQueryCurrentFrameWaterRtHalfValid() noexcept;
 
 namespace firedodo_d3d12_cutover
 {
@@ -93,13 +97,46 @@ namespace firedodo_d3d12_cutover
                     }
                 }
 
-                // Phase 2 (ReBLUR / RR-Class Split Demodulated Denoiser):
-                // Independently denoises Specular Reflections and Demodulated Diffuse GI with dual Fast+Main
-                // history anti-lag clamping, firefly suppression, virtual-hit parallax, and 3-pass (step 1/2/4)
-                // hit-distance + lobe-anisotropic variance-guided À-Trous, remodulating by crisp RR guide albedos.
+                // Phase 1 (F3): Single unified RR decision — when DLSS-RR runs, skip ALL 8 hand-denoiser
+                // passes (specular + diffuse) and feed raw reflection + pre-modulated diffuse GI directly
+                // into PSDxrHdrComposite. Reset hand-denoiser history so falling back starts clean.
                 ID3D12Resource* compositeDiffGiTex = nullptr;
                 bool compositeDiffGiIsScratch = false;
-                if (prepassTargetsReadyThisFrame &&
+                ID3D12Resource* validRawDiffGiTex = nullptr;
+                if (ctx.dxrDiffGiTex != nullptr)
+                {
+                    const D3D12_RESOURCE_DESC dgDesc = ctx.dxrDiffGiTex->GetDesc();
+                    if (dgDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                        dgDesc.Width == static_cast<UINT64>(renderW) &&
+                        dgDesc.Height == renderH)
+                    {
+                        validRawDiffGiTex = ctx.dxrDiffGiTex;
+                    }
+                }
+                const U32 activeTierForHist = firedodoGetActiveDxrQualityTier();
+                const bool hasDiffGiNow = (validRawDiffGiTex != nullptr);
+                if (ctx.skipHandDenoiseForDlssRr)
+                {
+                    ng.dxrDenoiseHistoryValid = false;
+                    ng.dxrDenoiseLastHadDiffGi = false;
+                    ng.dxrDenoiseLastQualityTier = activeTierForHist;
+                    compositeSrcTex = dxrReflTex;
+                    compositeSrcRestState = D3D12_RESOURCE_STATE_COMMON;
+                    compositeDiffGiTex = validRawDiffGiTex;
+                    compositeDiffGiIsScratch = false;
+                }
+                else
+                {
+                    if (ng.dxrDenoiseLastHadDiffGi != hasDiffGiNow ||
+                        ng.dxrDenoiseLastQualityTier != activeTierForHist)
+                    {
+                        ng.dxrDenoiseHistoryValid = false;
+                    }
+                    ng.dxrDenoiseLastHadDiffGi = hasDiffGiNow;
+                    ng.dxrDenoiseLastQualityTier = activeTierForHist;
+                }
+                if (!ctx.skipHandDenoiseForDlssRr &&
+                    prepassTargetsReadyThisFrame &&
                     thinGBufForComp != nullptr &&
                     ng.directPresentVelocityD3D12 != nullptr &&
                     st.directPresentDepthD3D12 != nullptr &&
@@ -118,6 +155,14 @@ namespace firedodo_d3d12_cutover
                     ng.dxrDenoiseScratchA_D3D12 && ng.dxrDenoiseScratchB_D3D12)
                 {
                     D3D12ScopedPixEvent pixDxrDenoise(epilogueCmdList, L"Pass_ReblurSplitDenoiseDxrSpecAndDiffGi");
+                    if (st.directPresentTimestampQueryHeap)
+                    {
+                        epilogueCmdList->EndQuery(
+                            st.directPresentTimestampQueryHeap,
+                            D3D12_QUERY_TYPE_TIMESTAMP,
+                            slot * FiredodoD3D12NativeCutoverState::kDirectPresentTimestampSlotsPerFrame + 24u);
+                        noteDirectNativeTimestampMask(st, slot, 1u << 24u);
+                    }
                     const U32 prevIdx = ng.dxrDenoisePingPongIdx & 1u;
                     const U32 curIdx = prevIdx ^ 1u;
                     ID3D12Resource* const prevSpecHist = ng.dxrDenoiseHistoryD3D12[prevIdx];
@@ -254,9 +299,21 @@ namespace firedodo_d3d12_cutover
                         st.directPresentDevice->CreateUnorderedAccessView(u3, nullptr, &rg16Uav, dnCpu(setIdx, 14u));
                     };
 
+                    // Phase 2 (F2): Use pre-alpha opaque(+mirror-glass) depth snapshot whenever valid.
+                    const bool useOpaqueDepthForDenoise =
+                        st.waterOpaqueShoreDepthValidThisFrame &&
+                        (st.waterOpaqueShoreDepthD3D12 != nullptr) &&
+                        (st.waterOpaqueShoreDepthWidth == renderW) &&
+                        (st.waterOpaqueShoreDepthHeight == renderH);
+                    ID3D12Resource* const denoiseDepthRes = useOpaqueDepthForDenoise
+                        ? st.waterOpaqueShoreDepthD3D12
+                        : st.directPresentDepthD3D12;
+                    const D3D12_RESOURCE_STATES denoiseDepthSteady = useOpaqueDepthForDenoise
+                        ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                        : D3D12_RESOURCE_STATE_DEPTH_WRITE;
                     // Set 0: Specular Temporal (dxrReflTex -> curSpecHist, curLinDepth, curSpecFast, curSpecMom)
                     writeDnSet(0u,
-                        dxrReflTex, colorSrv, thinGBufForComp, st.directPresentDepthD3D12, ng.directPresentVelocityD3D12,
+                        dxrReflTex, colorSrv, thinGBufForComp, denoiseDepthRes, ng.directPresentVelocityD3D12,
                         prevSpecHist, prevLinDepthTex, validHitDistTex, prevSpecFast, prevSpecMom, rrSpecGuide, rrHitDistR16,
                         curSpecHist, curLinDepthTex, curSpecFast, curSpecMom);
 
@@ -282,7 +339,7 @@ namespace firedodo_d3d12_cutover
                     {
                         // Set 4: Diffuse GI Temporal (validDiffGiTex -> curDiffHist, curDiffFast, curDiffMom)
                         writeDnSet(4u,
-                            validDiffGiTex, rgba16Srv, thinGBufForComp, st.directPresentDepthD3D12, ng.directPresentVelocityD3D12,
+                            validDiffGiTex, rgba16Srv, thinGBufForComp, denoiseDepthRes, ng.directPresentVelocityD3D12,
                             prevDiffHist, prevLinDepthTex, nullptr, prevDiffFast, prevDiffMom, rrDiffGuide, nullptr,
                             curDiffHist, nullptr, curDiffFast, curDiffMom);
 
@@ -361,7 +418,7 @@ namespace firedodo_d3d12_cutover
                         ++cnt;
                     };
                     addT(preTemp, preTempCount, dxrReflTex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                    addT(preTemp, preTempCount, st.directPresentDepthD3D12, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    addT(preTemp, preTempCount, denoiseDepthRes, denoiseDepthSteady, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                     addT(preTemp, preTempCount, curSpecHist, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                     addT(preTemp, preTempCount, curSpecFast, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                     addT(preTemp, preTempCount, curSpecMom,  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -399,7 +456,7 @@ namespace firedodo_d3d12_cutover
                     D3D12_RESOURCE_BARRIER postTemp[12] = {};
                     UINT postTempCount = 0u;
                     addT(postTemp, postTempCount, dxrReflTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-                    addT(postTemp, postTempCount, st.directPresentDepthD3D12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                    addT(postTemp, postTempCount, denoiseDepthRes, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, denoiseDepthSteady);
                     addT(postTemp, postTempCount, curSpecHist, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                     addT(postTemp, postTempCount, curSpecFast, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                     addT(postTemp, postTempCount, curSpecMom,  D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -588,9 +645,25 @@ namespace firedodo_d3d12_cutover
                     ng.dxrDenoiseHistoryValid = true;
                     compositeSrcTex = ng.dxrDenoiseScratchA_D3D12;
                     compositeSrcRestState = D3D12_RESOURCE_STATE_COMMON;
+                    if (st.directPresentTimestampQueryHeap)
+                    {
+                        epilogueCmdList->EndQuery(
+                            st.directPresentTimestampQueryHeap,
+                            D3D12_QUERY_TYPE_TIMESTAMP,
+                            slot * FiredodoD3D12NativeCutoverState::kDirectPresentTimestampSlotsPerFrame + 25u);
+                        noteDirectNativeTimestampMask(st, slot, 1u << 25u);
+                    }
                 }
 
                 D3D12ScopedPixEvent pixDxrComp(epilogueCmdList, L"Pass_CompositeDxrReflectionIntoHdr");
+                if (st.directPresentTimestampQueryHeap)
+                {
+                    epilogueCmdList->EndQuery(
+                        st.directPresentTimestampQueryHeap,
+                        D3D12_QUERY_TYPE_TIMESTAMP,
+                        slot * FiredodoD3D12NativeCutoverState::kDirectPresentTimestampSlotsPerFrame + 26u);
+                    noteDirectNativeTimestampMask(st, slot, 1u << 26u);
+                }
                 const bool dxrCompositeUsedPoolScratchA = (compositeSrcTex == ng.dxrDenoiseScratchA_D3D12);
                 D3D12_SHADER_RESOURCE_VIEW_DESC reflSrv = {};
                 reflSrv.Format = dxrCompositeUsedPoolScratchA
@@ -673,13 +746,86 @@ namespace firedodo_d3d12_cutover
                     4u);
                 st.directPresentDevice->CreateShaderResourceView(compositeDiffGiTex, &restirSrv, cpuH4);
 
-                if (compositeDiffGiTex != nullptr && compositeDiffGiIsScratch)
+                // Phase 2 (F7): Bind unified log-domain optical-depth buffer at t5 (R32_UINT).
+                ID3D12Resource* validOptDepthTex =
+                    (ng.alphaOpticalDepthValidThisFrame &&
+                     ng.alphaOpticalDepthD3D12 != nullptr &&
+                     ng.phase2TargetsWidth == renderW &&
+                     ng.phase2TargetsHeight == renderH)
+                        ? ng.alphaOpticalDepthD3D12
+                        : nullptr;
+                D3D12_SHADER_RESOURCE_VIEW_DESC optSrv = {};
+                optSrv.Format = DXGI_FORMAT_R32_UINT;
+                optSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                optSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                optSrv.Texture2D.MostDetailedMip = 0u;
+                optSrv.Texture2D.MipLevels = 1u;
+                st.directPresentDevice->CreateShaderResourceView(
+                    validOptDepthTex, &optSrv,
+                    unifiedSvCpuHandle(st.directPresentSrvHeap, st.directPresentSrvDescriptorSize,
+                        slot, kUnifiedPostPassesBase + kUnifiedDxrCompositeOffset, 5u));
+
+                // Phase 2 (F1): Bind raster indirect split targets at t6 (diffuse ambient) and t7 (specular IBL).
+                const bool validSplitTargets =
+                    ng.indirectSplitValidThisFrame &&
+                    ng.rasterDiffAmbD3D12 != nullptr &&
+                    ng.rasterSpecIblD3D12 != nullptr &&
+                    ng.phase2TargetsWidth == renderW &&
+                    ng.phase2TargetsHeight == renderH;
+                st.directPresentDevice->CreateShaderResourceView(
+                    validSplitTargets ? ng.rasterDiffAmbD3D12 : nullptr, &restirSrv,
+                    unifiedSvCpuHandle(st.directPresentSrvHeap, st.directPresentSrvDescriptorSize,
+                        slot, kUnifiedPostPassesBase + kUnifiedDxrCompositeOffset, 6u));
+                st.directPresentDevice->CreateShaderResourceView(
+                    validSplitTargets ? ng.rasterSpecIblD3D12 : nullptr, &restirSrv,
+                    unifiedSvCpuHandle(st.directPresentSrvHeap, st.directPresentSrvDescriptorSize,
+                        slot, kUnifiedPostPassesBase + kUnifiedDxrCompositeOffset, 7u));
+
+                // Alternativ A: Bind half-res RT water reflection (t8), water RT surface (t9), and PSWaterMain prevRefl (t10).
+                const bool validWaterRtTargets =
+                    firedodoQueryCurrentFrameWaterRtHalfValid() &&
+                    ng.waterRtTargetsValidThisFrame &&
+                    ng.waterRtHalfReflD3D12 != nullptr &&
+                    ng.waterRtSurfD3D12 != nullptr &&
+                    ng.waterRtPrevReflD3D12 != nullptr &&
+                    ng.phase2TargetsWidth == renderW &&
+                    ng.phase2TargetsHeight == renderH &&
+                    ng.waterRtHalfWidth == (renderW + 1u) / 2u &&
+                    ng.waterRtHalfHeight == (renderH + 1u) / 2u;
+                st.directPresentDevice->CreateShaderResourceView(
+                    validWaterRtTargets ? ng.waterRtHalfReflD3D12 : nullptr, &restirSrv,
+                    unifiedSvCpuHandle(st.directPresentSrvHeap, st.directPresentSrvDescriptorSize,
+                        slot, kUnifiedPostPassesBase + kUnifiedDxrCompositeOffset, 8u));
+                st.directPresentDevice->CreateShaderResourceView(
+                    validWaterRtTargets ? ng.waterRtSurfD3D12 : nullptr, &restirSrv,
+                    unifiedSvCpuHandle(st.directPresentSrvHeap, st.directPresentSrvDescriptorSize,
+                        slot, kUnifiedPostPassesBase + kUnifiedDxrCompositeOffset, 9u));
+                st.directPresentDevice->CreateShaderResourceView(
+                    validWaterRtTargets ? ng.waterRtPrevReflD3D12 : nullptr, &restirSrv,
+                    unifiedSvCpuHandle(st.directPresentSrvHeap, st.directPresentSrvDescriptorSize,
+                        slot, kUnifiedPostPassesBase + kUnifiedDxrCompositeOffset, 10u));
+                if (validWaterRtTargets)
+                {
+                    D3D12_RESOURCE_BARRIER wrToPs = {};
+                    wrToPs.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    wrToPs.Transition = {
+                        ng.waterRtHalfReflD3D12, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                    epilogueCmdList->ResourceBarrier(1u, &wrToPs);
+                    ++perf.resourceBarrierCalls;
+                    ++perf.resourceTransitionsCount;
+                }
+
+                if (compositeDiffGiTex != nullptr)
                 {
                     D3D12_RESOURCE_BARRIER diffToPs = {};
                     diffToPs.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                     diffToPs.Transition = {
                         compositeDiffGiTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                        compositeDiffGiIsScratch
+                            ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                            : D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
                     epilogueCmdList->ResourceBarrier(1u, &diffToPs);
                     ++perf.resourceBarrierCalls;
                     ++perf.resourceTransitionsCount;
@@ -745,9 +891,41 @@ namespace firedodo_d3d12_cutover
                     slot,
                     kUnifiedPostPassesBase + kUnifiedDxrCompositeOffset,
                     0u);
+                float compSunRgb[3] = { 0.0f, 0.0f, 0.0f };
+                firedodoQueryDirectNativeDxrSunRadianceRgb(compSunRgb);
+                const float maxCompSun = std::max(compSunRgb[0], std::max(compSunRgb[1], compSunRgb[2]));
+                const float sunT = std::clamp((maxCompSun - 0.05f) / 0.20f, 0.0f, 1.0f);
+                const float compSunPresence = sunT * sunT * (3.0f - 2.0f * sunT);
+                const float minDiffRatio = 0.20f + 0.32f * compSunPresence;
+                const uint32_t minDiffRatioQ8 =
+                    static_cast<uint32_t>(std::clamp(static_cast<int>(minDiffRatio * 255.0f + 0.5f), 1, 255));
+                const uint32_t compFlags =
+                    ((ng.ptReplaceIndirectActiveThisFrame && validSplitTargets) ? 1u : 0u) |
+                    ((validOptDepthTex != nullptr) ? 2u : 0u) |
+                    (validSplitTargets ? 4u : 0u) |
+                    (ctx.skipHandDenoiseForDlssRr ? 8u : 0u) |
+                    (validWaterRtTargets ? 16u : 0u) |
+                    (minDiffRatioQ8 << 16u);
+                const uint32_t compConsts[4] = {
+                    compFlags,
+                    renderW,
+                    renderH,
+                    (compositeDiffGiTex != nullptr) ? 1u : 0u};
                 epilogueCmdList->SetGraphicsRootDescriptorTable(0u, gpuH);
+                epilogueCmdList->SetGraphicsRoot32BitConstants(1u, 4u, compConsts, 0u);
                 epilogueCmdList->DrawInstanced(3u, 1u, 0u, 0u);
 
+                if (validWaterRtTargets)
+                {
+                    D3D12_RESOURCE_BARRIER wrToCommon = {};
+                    wrToCommon.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    wrToCommon.Transition = {
+                        ng.waterRtHalfReflD3D12, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON};
+                    epilogueCmdList->ResourceBarrier(1u, &wrToCommon);
+                    ++perf.resourceBarrierCalls;
+                    ++perf.resourceTransitionsCount;
+                }
                 if (dxrCompositeUsedPoolScratchA)
                 {
                     ng.directTransientPool.transitionSlot(
@@ -772,14 +950,17 @@ namespace firedodo_d3d12_cutover
                     perf.resourceTransitionsCount += 1u;
                 }
 
-                if (compositeDiffGiTex != nullptr && compositeDiffGiIsScratch)
+                if (compositeDiffGiTex != nullptr)
                 {
-                    D3D12_RESOURCE_BARRIER diffToSrv = {};
-                    diffToSrv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    diffToSrv.Transition = {
+                    D3D12_RESOURCE_BARRIER diffToRest = {};
+                    diffToRest.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    diffToRest.Transition = {
                         compositeDiffGiTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
-                    epilogueCmdList->ResourceBarrier(1u, &diffToSrv);
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        compositeDiffGiIsScratch
+                            ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                            : D3D12_RESOURCE_STATE_COMMON};
+                    epilogueCmdList->ResourceBarrier(1u, &diffToRest);
                     ++perf.resourceBarrierCalls;
                     ++perf.resourceTransitionsCount;
                 }
@@ -1377,10 +1558,16 @@ namespace firedodo_d3d12_cutover
             // and Native TAA did not run, fall back cleanly to SMAA instead of leaving the image with no AA.
             if (effectivePostPolicy.fsaaMode == 0u &&
                 !dlssEvaluatedThisFrame &&
-                ((pktSettings.renderFsaaType == 3u && pktSettings.renderDlssMode > 0u) ||
+                (pktSettings.renderFsaaType == 3u ||
                  pktSettings.renderFsaaType == 4u))
             {
                 effectivePostPolicy.fsaaMode = 2u;
+            }
+            // F7: AMD FSR already runs its built-in RCAS sharpening pass; skip post-tonemap CAS
+            // when FSR evaluated this frame to avoid double-sharpening.
+            if (ctx.fsr3EvaluatedThisFrame)
+            {
+                effectivePostPolicy.casSharpness = 0.0f;
             }
             // R78 (A1): Keep user/preset CAS sharpness active after DLSS SR/RR; world_post_engine already
             // sets appliedFsaaMode=0 when DLSS evaluated so only CAS runs on the tonemapped upscaled image.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_reserved_compact_internal.h
  * @brief Round 69 (ARCH C2 / ETW club finding): Chunked in-place GPU compaction for reserved

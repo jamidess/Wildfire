@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_pass_shadows.cpp
  * @brief DirectNativePresentRecorder shadow pass, bindless cmdList setup, and static shadow cache evaluation (M3e).
@@ -286,8 +288,15 @@ namespace firedodo_d3d12_cutover
     {
         const double scaleX = static_cast<double>(width) / static_cast<double>(std::max<U32>(1u, renderW));
         const double scaleY = static_cast<double>(height) / static_cast<double>(std::max<U32>(1u, renderH));
+        // Phase 1 (F13): NVIDIA DLSS-RR Integration Guide recommends >= 32 jitter phases when RR is active.
+        const bool rrJitterActive =
+            dlssPreparedThisFrame &&
+            pktSettings.renderDirectXRaytracing &&
+            pktSettings.renderDlssRayReconstruction &&
+            firedodoIsStagedDlssRrRuntimeAvailable();
+        const long minJitterPhases = rrJitterActive ? 32l : 16l;
         const U32 phaseCount = static_cast<U32>(
-            std::clamp<long>(std::lround(8.0 * scaleX * scaleY), 16l, 64l));
+            std::clamp<long>(std::lround(8.0 * scaleX * scaleY), minJitterPhases, 64l));
         const U32 jitterPhaseIndex = static_cast<U32>((st.directPresentFrameSerial % phaseCount) + 1u);
         frameJitterPixels = computeHalton23SubpixelJitterDirectPhase(jitterPhaseIndex);
         jitterNdcX = (2.0f * frameJitterPixels[0]) / static_cast<float>(std::max<U32>(1u, renderW));
@@ -2695,10 +2704,10 @@ namespace firedodo_d3d12_cutover
             }
             sLastMirPassCam = pktCamOrigin;
             sHasLastMirPassCam = true;
-            const float mirOpaqueMaxDistSq = mirPassCamMoving ? (32.0f * 32.0f) : (48.0f * 48.0f);
-            const float mirSmallPropDistSq = mirPassCamMoving ? (16.0f * 16.0f) : (20.0f * 20.0f);
-            const float mirAlphaMaxDistSq = mirPassCamMoving ? (22.0f * 22.0f) : (36.0f * 36.0f);
-            const float mirAlphaMaxPlaneDist = mirPassCamMoving ? 14.0f : 20.0f;
+            const float mirOpaqueMaxDistSq = mirPassCamMoving ? (96.0f * 96.0f) : (128.0f * 128.0f);
+            const float mirSmallPropDistSq = mirPassCamMoving ? (48.0f * 48.0f) : (64.0f * 64.0f);
+            const float mirAlphaMaxDistSq = mirPassCamMoving ? (64.0f * 64.0f) : (96.0f * 96.0f);
+            const float mirAlphaMaxPlaneDist = mirPassCamMoving ? 48.0f : 64.0f;
 
             constexpr UINT64 kPassCbStrideMir =
                 static_cast<UINT64>((sizeof(FiredodoBindlessPassFrameCB) + 255u) & ~std::size_t{255u});
@@ -2763,16 +2772,17 @@ namespace firedodo_d3d12_cutover
                 }
                 return true;
             };
-            // R80 (A12): Bound rigged avatar cost in planar mirror pass (max 8 unique avatars / 160 rigged draws).
-            constexpr U32 kMaxMirrorRiggedAvatars = 8u;
-            constexpr U32 kMaxMirrorRiggedDraws = 160u;
+            // Bound remote rigged avatar cost in planar mirror pass while keeping mirror-only
+            // mouselook self head/hair/lashes exempt so they are never starved out.
+            constexpr U32 kMaxMirrorRiggedAvatars = 16u;
+            constexpr U32 kMaxMirrorRiggedDraws = 1024u;
             U32 mirrorRiggedAvatarIds[kMaxMirrorRiggedAvatars] = {};
             U32 mirrorRiggedAvatarCount = 0u;
             U32 mirrorRiggedDrawCount = 0u;
-            auto allowMirrorRiggedDraw = [&](const D3D12NativeMeshDrawItem& d) noexcept -> bool {
+            auto allowMirrorRiggedDraw = [&](const D3D12NativeMeshDrawItem& d, bool exemptSelfCap) noexcept -> bool {
                 const bool isRigged = ((d.materialFlags & kFiredodoGpuSkinnedArenaFlag) != 0u) ||
                     (d.riggedAvatarId != 0u) || ((d.materialFlags & 128u) != 0u);
-                if (!isRigged) return true;
+                if (!isRigged || exemptSelfCap) return true;
                 if (mirrorRiggedDrawCount >= kMaxMirrorRiggedDraws) return false;
                 if (d.riggedAvatarId != 0u)
                 {
@@ -2809,7 +2819,7 @@ namespace firedodo_d3d12_cutover
 
                 ID3D12PipelineState* curMirPso = nullptr;
                 int curMirArena = -1;
-                auto emitPlanarMirrorOpaqueSlice = [&](const OpaqueSortEntry* slicePtr, std::size_t sliceCount, bool testFrustum) noexcept {
+                auto emitPlanarMirrorOpaqueSlice = [&](const OpaqueSortEntry* slicePtr, std::size_t sliceCount, bool testFrustum, bool exemptSelfCap) noexcept {
                     if (!slicePtr) return;
                     for (std::size_t oi = 0u; oi < sliceCount; ++oi)
                     {
@@ -2851,7 +2861,7 @@ namespace firedodo_d3d12_cutover
                             }
                             if (testFrustum && !overlapsMirFrustum(mcx, mcy, mcz, ex, ey, ez)) continue;
                         }
-                        if (!allowMirrorRiggedDraw(draw)) continue;
+                        if (!allowMirrorRiggedDraw(draw, exemptSelfCap)) continue;
                         const U32 pktIdx = (sceneDrawViews.drawToPacketIdxPtr && entry.di < sceneDrawViews.drawToPacketIdxCount)
                             ? sceneDrawViews.drawToPacketIdxPtr[entry.di]
                             : 0xFFFFFFFFu;
@@ -2891,8 +2901,8 @@ namespace firedodo_d3d12_cutover
                         ++ls.drawIndexedCount;
                     }
                 };
-                emitPlanarMirrorOpaqueSlice(sceneDrawViews.sortedOpaquePtr, sceneDrawViews.sortedOpaqueCount, true);
-                emitPlanarMirrorOpaqueSlice(sceneDrawViews.mirrorOnlyOpaquePtr, sceneDrawViews.mirrorOnlyOpaqueCount, false);
+                emitPlanarMirrorOpaqueSlice(sceneDrawViews.mirrorOnlyOpaquePtr, sceneDrawViews.mirrorOnlyOpaqueCount, false, true);
+                emitPlanarMirrorOpaqueSlice(sceneDrawViews.sortedOpaquePtr, sceneDrawViews.sortedOpaqueCount, true, false);
                 const U32 clearPassModeFlags = makeBindlessPassModeFlags(0u);
                 recList->SetGraphicsRoot32BitConstants(0u, 1u, &clearPassModeFlags, 2u);
                 recList->SetGraphicsRootConstantBufferView(
@@ -2987,7 +2997,7 @@ namespace firedodo_d3d12_cutover
                 const float mirCamX = checkMirPlaneFront ? (-2.0f * mPlaneDCam * mPlaneNx) : 0.0f;
                 const float mirCamY = checkMirPlaneFront ? (-2.0f * mPlaneDCam * mPlaneNy) : 0.0f;
                 const float mirCamZ = checkMirPlaneFront ? (-2.0f * mPlaneDCam * mPlaneNz) : 0.0f;
-                auto collectMirrorAlphaSlice = [&](const AlphaSortEntry* slicePtr, std::size_t sliceCount, bool testFrustum) noexcept {
+                auto collectMirrorAlphaSlice = [&](const AlphaSortEntry* slicePtr, std::size_t sliceCount, bool testFrustum, bool exemptSelfCap) noexcept {
                     if (!slicePtr) return;
                     for (std::size_t ai = 0u; ai < sliceCount; ++ai)
                     {
@@ -3044,7 +3054,7 @@ namespace firedodo_d3d12_cutover
                             continue;
                         }
                         if (testFrustum && !overlapsMirFrustum(mcx, mcy, mcz, ex, ey, ez)) continue;
-                        if (!allowMirrorRiggedDraw(draw)) continue;
+                        if (!allowMirrorRiggedDraw(draw, exemptSelfCap)) continue;
                         const U32 pktIdx = (sceneDrawViews.drawToPacketIdxPtr && entry.di < sceneDrawViews.drawToPacketIdxCount)
                             ? sceneDrawViews.drawToPacketIdxPtr[entry.di]
                             : 0xFFFFFFFFu;
@@ -3062,8 +3072,8 @@ namespace firedodo_d3d12_cutover
                             pktIdx});
                     }
                 };
-                collectMirrorAlphaSlice(sceneDrawViews.sortedAlphaPtr, sceneDrawViews.sortedAlphaCount, true);
-                collectMirrorAlphaSlice(sceneDrawViews.mirrorOnlyAlphaPtr, sceneDrawViews.mirrorOnlyAlphaCount, false);
+                collectMirrorAlphaSlice(sceneDrawViews.mirrorOnlyAlphaPtr, sceneDrawViews.mirrorOnlyAlphaCount, false, true);
+                collectMirrorAlphaSlice(sceneDrawViews.sortedAlphaPtr, sceneDrawViews.sortedAlphaCount, true, false);
                 if (!sMirAlphaEmitItems.empty())
                 {
                     if (sMirAlphaEmitItems.size() > 1u)
@@ -3288,6 +3298,20 @@ namespace firedodo_d3d12_cutover
                     csmCurOpaqueStaticCount, csmCurMaskedStaticCount,
                     sFas19Telemetry.csmStaticCacheCascadeHitsTotal, sFas19Telemetry.csmStaticCacheCascadeBakesTotal);
 
+                static std::array<U32, kDirectNativeCsmStaticCacheCascadeCount> sStaticCasterDropStreak{};
+                static std::array<U32, kDirectNativeCsmStaticCacheCascadeCount> sPrevBakedMovedStaticCount{};
+                if (worldTeleportedThisFrame)
+                {
+                    sStaticCasterDropStreak.fill(0u);
+                    sPrevBakedMovedStaticCount.fill(0u);
+                }
+                for (U32 ci = 0u; ci < kDirectNativeCsmStaticCacheCascadeCount; ++ci)
+                {
+                    if (csmSliceCacheHit[ci])
+                    {
+                        sStaticCasterDropStreak[ci] = 0u;
+                    }
+                }
                 if (csmNumCacheMissSlices > 0u)
                 {
                     U32 keptMissCount = 0u;
@@ -3296,10 +3320,12 @@ namespace firedodo_d3d12_cutover
                         const U32 ci = csmMissCascades[mi];
                         if (ci >= kDirectNativeCsmStaticCacheCascadeCount) continue;
                         const auto& sliceMeta = sStaticShadowCache.cascades[ci];
-                        // Keep non-reanchored static shadows valid across camera rotation / sub-roam
-                        // movement even when camera-frustum-culled st.sceneDraws alters csmGpuDigest
-                        // or when already-separated dynamic static-arena casters remain unchanged.
-                        const bool keepOnCamRotate =
+                        const U32 prevStaticTotal = sliceMeta.opaqueCasterCount + sliceMeta.maskedCasterCount;
+                        const U32 curStaticTotal = csmCurOpaqueStaticCount[ci] + csmCurMaskedStaticCount[ci];
+                        const U32 curMovedCount = csmGpuDigest.hasPerCascadeStats
+                            ? csmGpuDigest.cascadeMovedStaticCount[ci]
+                            : csmGpuDigest.movedStaticCount;
+                        const bool sameAnchorBase =
                             sharedCacheResourceMatches &&
                             !worldTeleportedThisFrame &&
                             sliceMeta.valid &&
@@ -3308,13 +3334,29 @@ namespace firedodo_d3d12_cutover
                             sliceMeta.quantizedSunDir == curQuantizedSunDir &&
                             csmNonTranslationEquals(sliceMeta.cachedViewProj, st.csmViewProj[ci]) &&
                             sliceMeta.staticArenaUploadedGen == curStaticShadowArenaGen &&
+                            sStaticShadowCache.sliceStaticRecycleEpoch[ci] == curStaticShadowRecycleEpoch &&
+                            prevStaticTotal > 0u;
+                        // Keep non-reanchored static shadows valid across camera rotation / sub-roam
+                        // movement even when camera-frustum-culled st.sceneDraws alters csmGpuDigest
+                        // or when already-separated dynamic static-arena casters remain unchanged.
+                        const bool keepOnCamRotate =
+                            sameAnchorBase &&
                             sStaticShadowCache.sliceStaticUploadedVerts[ci] == st.staticArenaGpuUploadedVerts &&
                             sStaticShadowCache.sliceStaticUploadedIndices[ci] == st.staticArenaGpuUploadedIndices &&
-                            sStaticShadowCache.sliceStaticRecycleEpoch[ci] == curStaticShadowRecycleEpoch &&
-                            (sliceMeta.opaqueCasterCount + sliceMeta.maskedCasterCount) > 0u &&
                             (pendingStaticShadowMovedMask[ci] == sliceMeta.movedStaticCasterMask);
-                        if (keepOnCamRotate)
+                        // Hold a valid anchored slice across brief (<=3 frame) caster-count drops caused
+                        // by transient occlusion culling so C0/C1 never punch 1-frame holes in foliage shadows.
+                        const bool holdTransientCasterDrop =
+                            !keepOnCamRotate &&
+                            sameAnchorBase &&
+                            (curStaticTotal < prevStaticTotal) &&
+                            (curMovedCount <= sPrevBakedMovedStaticCount[ci]) &&
+                            (sStaticCasterDropStreak[ci] < 3u);
+                        if (keepOnCamRotate || holdTransientCasterDrop)
                         {
+                            sStaticCasterDropStreak[ci] = holdTransientCasterDrop
+                                ? (sStaticCasterDropStreak[ci] + 1u)
+                                : 0u;
                             csmSliceCacheHit[ci] = true;
                             pendingStaticShadowSliceCommit[ci] = false;
                             csmSliceHitMask |= static_cast<U32>(1u << ci);
@@ -3326,6 +3368,8 @@ namespace firedodo_d3d12_cutover
                         }
                         else
                         {
+                            sStaticCasterDropStreak[ci] = 0u;
+                            sPrevBakedMovedStaticCount[ci] = curMovedCount;
                             csmMissCascades[keptMissCount++] = ci;
                         }
                     }

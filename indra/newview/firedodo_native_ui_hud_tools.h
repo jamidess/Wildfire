@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Firedodo Native D3D12 M6 — UI, HUD, World Overlays, GPU Picking, RTT Previews & Snapshots.
 // Provides the complete zero-GL native D3D12 UI/HUD/tools architecture built on top of
 // M2 (NativeFrontendState, NativeAssetCache, NativeResourceArena, NativePipelineCache, NativeGlIsolation),

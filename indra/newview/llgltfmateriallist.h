@@ -49,6 +49,7 @@ public:
     void removeMaterial(const LLUUID& id);
 
     void flushMaterials();
+    void cleanup();
 
     // Queue an modification of a material that we want to send to the simulator.  Call "flushUpdates" to flush pending updates.
     //  id - ID of object to modify

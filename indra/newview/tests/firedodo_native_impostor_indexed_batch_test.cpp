@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Portable indexed attachment transaction only. Older source/consumer fixtures
 // are compiled unchanged, and their test entry points are not invoked.
 #define FIREDODO_MASK_ATTACHMENT_GPU_NO_MAIN 1

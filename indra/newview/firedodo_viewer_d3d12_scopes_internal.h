@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // <FS:Firedodo>
 // firedodo_viewer_d3d12_scopes_internal.h
 // Lean, header-only viewer-facing D3D12 UI/RTT/snapshot RAII scopes and extern queries (ARCH C7).

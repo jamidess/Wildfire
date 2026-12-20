@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // ============================================================================
 // Firedodo Native D3D12 — Dual-Kawase HDR Bloom Downsample (13-Tap Karis) &
 // 9-Tap Tent Filter Upsample Compute Shader

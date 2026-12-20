@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Native main capture excludes an attachment already present in its retained
 // self atlas. Every GL draw still executes; its independent reference images
 // are never uploaded to native source, lighting or composition resources.

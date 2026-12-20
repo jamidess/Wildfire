@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 param([string]$LivePath='')
 $ErrorActionPreference='Stop';Set-StrictMode -Version Latest
 # Offline decomposition only. Parent validators retain every original nine-plane,

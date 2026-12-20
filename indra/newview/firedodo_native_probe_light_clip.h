@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Portable conservative no-fragment proof for actual deferred light-volume draws.
 #pragma once
 #include "firedodo_native_frame.h"

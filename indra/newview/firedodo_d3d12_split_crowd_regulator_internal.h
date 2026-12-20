@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 /**
  * @file firedodo_d3d12_split_crowd_regulator_internal.h
@@ -138,13 +140,25 @@ namespace firedodo_d3d12_split_crowd_regulator
     }
 
     // Scales effective screen height before proxy LOD tier selection based on GPU LOD bias.
+    // Close-up large proxies (>= 420 px screen height) stay above the High-tier threshold (280 px)
+    // so an avatar right in front of the camera never drops to coarse sloppy Medium/Low tiers.
+    inline constexpr float kProxyLodBiasCloseProtectScreenHeightPx = 420.0f;
+    inline constexpr float kProxyLodBiasCloseProtectFloorPx = 285.0f;
+
     constexpr float applyProxyLodBiasToScreenHeight(
         float screenHeightPx,
         std::uint8_t gpuProxyLodBias) noexcept
     {
         if (gpuProxyLodBias == 0u) return screenHeightPx;
-        if (gpuProxyLodBias == 1u) return screenHeightPx * 0.74f;
-        return screenHeightPx * 0.56f;
+        const float scaled = (gpuProxyLodBias == 1u)
+            ? (screenHeightPx * 0.74f)
+            : (screenHeightPx * 0.56f);
+        if (screenHeightPx >= kProxyLodBiasCloseProtectScreenHeightPx &&
+            scaled < kProxyLodBiasCloseProtectFloorPx)
+        {
+            return kProxyLodBiasCloseProtectFloorPx;
+        }
+        return scaled;
     }
 
     // Applies the CPU controller's cadence pressure level without ever penalizing self,

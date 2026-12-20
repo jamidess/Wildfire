@@ -2197,18 +2197,40 @@ void LLViewerObjectList::killObjects(LLViewerRegion *regionp)
 {
     LL_PROFILE_ZONE_SCOPED;
     const auto tStart = std::chrono::steady_clock::now();
-    S32 killed_count = 0;
+    S32 roots_killed = 0;
+    S32 orphans_killed = 0;
     LLViewerObject *objectp;
+
+    // Paket L: Strip this region's drawables from gPipeline's flat moved/light lists in a
+    // single linear pass before marking thousands of objects dead.
+    gPipeline.unlinkRegionDrawablesBeforeTeardown(regionp);
+    const auto tAfterStrip = std::chrono::steady_clock::now();
+
+    // Paket L: Kill root objects (including avatars and linkset roots) BEFORE children so
+    // LLViewerObject::markDead() tears down all attachments/children top-down via
+    // setParent(NULL) + pop_back() instead of hitting O(K) removeChild() + LLVOAvatar::detachObject()
+    // 55-point linear scans on scrambled mObjects order.
+    for (vobj_list_t::iterator iter = mObjects.begin(); iter != mObjects.end(); ++iter)
+    {
+        objectp = *iter;
+        if (objectp && !objectp->isDead() && objectp->mRegionp == regionp && objectp->getParent() == nullptr)
+        {
+            if (killObject(objectp))
+            {
+                ++roots_killed;
+            }
+        }
+    }
+    const auto tAfterRoots = std::chrono::steady_clock::now();
 
     for (vobj_list_t::iterator iter = mObjects.begin(); iter != mObjects.end(); ++iter)
     {
         objectp = *iter;
-
-        if (objectp->mRegionp == regionp)
+        if (objectp && !objectp->isDead() && objectp->mRegionp == regionp)
         {
             if (killObject(objectp))
             {
-                ++killed_count;
+                ++orphans_killed;
             }
         }
     }
@@ -2221,15 +2243,23 @@ void LLViewerObjectList::killObjects(LLViewerRegion *regionp)
 
     const auto tEnd = std::chrono::steady_clock::now();
     const double totalMs = std::chrono::duration<double, std::milli>(tEnd - tStart).count();
-    if (totalMs >= 250.0)
+    if (totalMs >= 50.0)
     {
+        const double stripMs = std::chrono::duration<double, std::milli>(tAfterStrip - tStart).count();
+        const double rootsMs = std::chrono::duration<double, std::milli>(tAfterRoots - tAfterStrip).count();
+        const double orphansMs = std::chrono::duration<double, std::milli>(tAfterMark - tAfterRoots).count();
         const double markMs = std::chrono::duration<double, std::milli>(tAfterMark - tStart).count();
         const double cleanMs = std::chrono::duration<double, std::milli>(tEnd - tAfterMark).count();
         LL_WARNS() << "[D3D12RegionTeardownSlow]"
                    << " totalMs=" << totalMs
                    << " markDeadMs=" << markMs
+                   << " stripMs=" << stripMs
+                   << " rootsMs=" << rootsMs
+                   << " orphansMs=" << orphansMs
                    << " cleanMs=" << cleanMs
-                   << " killed=" << killed_count
+                   << " killed=" << (roots_killed + orphans_killed)
+                   << " rootsKilled=" << roots_killed
+                   << " orphansKilled=" << orphans_killed
                    << " deadRemaining=" << mNumDeadObjects
                    << " totalObjects=" << mObjects.size()
                    << LL_ENDL;
@@ -2696,38 +2726,60 @@ bool LLViewerObjectList::hasMapObjectInRegion(LLViewerRegion* regionp)
 //make sure the region is cleaned up.
 void LLViewerObjectList::clearAllMapObjectsInRegion(LLViewerRegion* regionp)
 {
-    std::set<LLViewerObject*> dead_object_list ;
-    std::set<LLViewerObject*> region_object_list ;
-    for (vobj_list_t::iterator iter = mMapObjects.begin(); iter != mMapObjects.end(); ++iter)
+    // Paket L: Compact mMapObjects in a single linear pass and clear mOnMap before calling
+    // cleanupReferences()/markDead() so removing thousands of map objects on region teardown
+    // never runs O(N^2) std::find scans inside removeFromMap().
+    gPipeline.unlinkRegionDrawablesBeforeTeardown(regionp);
+    std::vector<LLPointer<LLViewerObject>> dead_object_list;
+    std::vector<LLPointer<LLViewerObject>> region_object_list;
+    std::size_t writeIdx = 0u;
+    for (std::size_t i = 0u; i < mMapObjects.size(); ++i)
     {
-        LLViewerObject* objectp = *iter;
-
-        if(objectp->isDead())
+        LLPointer<LLViewerObject>& entry = mMapObjects[i];
+        LLViewerObject* objectp = entry.get();
+        if (!objectp)
         {
-            dead_object_list.insert(objectp) ;
+            continue;
         }
-        else if(objectp->getRegion() == regionp)
+        if (objectp->isDead())
         {
-            region_object_list.insert(objectp) ;
+            objectp->mOnMap = false;
+            dead_object_list.push_back(std::move(entry));
+            continue;
         }
+        if (objectp->getRegion() == regionp)
+        {
+            objectp->mOnMap = false;
+            region_object_list.push_back(std::move(entry));
+            continue;
+        }
+        if (writeIdx != i)
+        {
+            mMapObjects[writeIdx] = std::move(entry);
+        }
+        ++writeIdx;
     }
+    mMapObjects.resize(writeIdx);
 
-    if(dead_object_list.size() > 0)
+    if (!dead_object_list.empty())
     {
         LL_WARNS() << "There are " << dead_object_list.size() << " dead objects on the map!" << LL_ENDL ;
 
-        for(std::set<LLViewerObject*>::iterator iter = dead_object_list.begin(); iter != dead_object_list.end(); ++iter)
+        for (auto& obj : dead_object_list)
         {
-            cleanupReferences(*iter) ;
+            cleanupReferences(obj.get());
         }
     }
-    if(region_object_list.size() > 0)
+    if (!region_object_list.empty())
     {
         LL_WARNS() << "There are " << region_object_list.size() << " objects not removed from the deleted region!" << LL_ENDL ;
 
-        for(std::set<LLViewerObject*>::iterator iter = region_object_list.begin(); iter != region_object_list.end(); ++iter)
+        for (auto& obj : region_object_list)
         {
-            (*iter)->markDead() ;
+            if (obj.notNull() && !obj->isDead())
+            {
+                obj->markDead();
+            }
         }
     }
 }

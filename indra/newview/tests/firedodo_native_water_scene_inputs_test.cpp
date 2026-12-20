@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Native pre-water checkpoint -> optics -> depth-aware composition, on one list.
 // Point cases have a scalar GLSL refraction/fade/reconstruction oracle using
 // checked native source pixels and independently constructed exclusion bytes.

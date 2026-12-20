@@ -3433,13 +3433,12 @@
 				 name="T_Antialiasing_Type"
 				 top_pad="5"
 				 width="185"
-				 tool_tip="Selects the type of antialiasing used to smooth jagged edges on objects. FXAA (Fast Approximate Antialiasing) is a fast method with moderate quality. SMAA (Subpixel Morphological Antialiasing) offers better edge smoothing with slightly higher performance cost. Changes to this setting may require a viewer restart to take effect on some hardware.">
-				  Antialiasing Type (Restart)
+				 tool_tip="Selects anti-aliasing or upscaling mode (synchronized with Preferences → Graphics). Applies immediately on DirectX 12.">
+				  Antialiasing &amp; Upscaling
 				</text>
 					<combo_box
-					 control_name="RenderFSAAType"
 					 height="20"
-					 initial_value="false"
+					 initial_value="0"
 					 follows="left|top"
 					 layout="topleft"
 					 left_pad="0"
@@ -3460,9 +3459,17 @@
 						 value="2" />
 						<!-- <FS:Firedodo> -->
 						<combo_box.item
+						 label="Native TAA (All GPUs)"
+						 name="NativeTAA"
+						 value="3" />
+						<combo_box.item
 						 label="NVIDIA DLSS"
 						 name="DLSS"
-						 value="3" />
+						 value="4" />
+						<combo_box.item
+						 label="AMD FSR"
+						 name="FSR3"
+						 value="5" />
 						<!-- </FS:Firedodo> -->
 					</combo_box>
 			 	<text

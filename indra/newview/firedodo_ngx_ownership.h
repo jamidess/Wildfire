@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Pure ownership state for mutually exclusive NGX API backends.
 //
 // This object does not initialize NGX and does not prove GPU retirement. The

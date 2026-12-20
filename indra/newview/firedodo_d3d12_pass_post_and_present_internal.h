@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_pass_post_and_present_internal.h
  * @brief DXR Denoise/Composite, VRS Luma Downsample, Native TAA, World Post, and Display Composite / SwapChain Copy (M3b).
@@ -100,6 +102,7 @@ namespace firedodo_d3d12_cutover
         const std::array<float, 4>& pktEepHorizonHaze;
         U64 pktFrameIndex = 0u;
         bool frameCubeSnapshotFlag = false;
+        bool fsr3EvaluatedThisFrame = false;
     };
 
     void recordDirectNativeVrsTaaAndPostTonemapLocked(

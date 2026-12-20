@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual offscreen Grass/Simple Once stages. No viewer/GL/present activation,
 // CPU fence waits, sleeps, recapture or implicit request replacement.
 #pragma once

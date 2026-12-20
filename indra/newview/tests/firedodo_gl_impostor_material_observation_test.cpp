@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Portable CPU mocks only. The helper intentionally needs no GL/Windows API.
 #include "../firedodo_gl_impostor_material_observation.h"
 #include <array>

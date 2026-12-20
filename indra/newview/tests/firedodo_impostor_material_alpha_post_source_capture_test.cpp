@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #define main firedodoFullbrightCompanionCaptureMain
 #include "firedodo_impostor_material_fullbright_post_source_capture_test.cpp"
 #undef main

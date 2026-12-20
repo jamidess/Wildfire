@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 # Firedodo's build number identifies source contents, including local edits.
 # Keep it within 60 bits so it is safe in the viewer's U64 and CMake arithmetic.
 set(FIREDODO_SOURCE_ID_SCRIPT "${CMAKE_CURRENT_LIST_DIR}/../../scripts/firedodo_source_id.py")

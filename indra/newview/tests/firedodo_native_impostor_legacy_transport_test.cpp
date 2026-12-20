@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Legacy OPAQUE/MASK extension of the independently observed Material profile.
 // Every GL image is a reference, never an input to a native source or cache.
 #pragma push_macro("main")

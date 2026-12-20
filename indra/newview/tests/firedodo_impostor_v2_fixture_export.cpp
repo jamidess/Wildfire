@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // CPU-only synthetic v2 input export. Included GL/D3D implementation is never
 // called here; this executable constructs owned values and encodes two files.
 #define wmain firedodoUnusedVertexReplayEntry

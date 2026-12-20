@@ -1268,7 +1268,7 @@ If you do not understand the distinction then leave this control alone."
         <panel
          border="false"
          follows="top|left|right"
-         height="654"
+         height="730"
          layout="topleft"
          left="0"
          top="0"
@@ -1293,6 +1293,7 @@ If you do not understand the distinction then leave this control alone."
           Visual Preset:
         </text>
         <combo_box
+         control_name="RenderVisualPreset"
          height="22"
          initial_value="0"
          follows="left|top"
@@ -1479,12 +1480,11 @@ If you do not understand the distinction then leave this control alone."
         </slider>
 
         <slider
-         control_name="RenderCASSharpness"
          decimal_digits="2"
          follows="left|top"
          height="16"
          increment="0.05"
-         initial_value="0.0"
+         initial_value="0.4"
          min_val="0.0"
          max_val="1.0"
          label="Image Sharpening"
@@ -1494,10 +1494,10 @@ If you do not understand the distinction then leave this control alone."
          name="RenderSharpness"
          show_text="true"
          top_pad="5"
-         tool_tip="Adds subtle post-process sharpening (0.0 = Off, 0.25 = recommended with TAA or DLSS, 1.0 = maximum)."
+         tool_tip="Adds subtle sharpening (automatically controls AMD FSR RCAS when FSR is active, or post-process CAS otherwise)."
          width="242">
           <slider.commit_callback
-           function="Pref.RenderOptionUpdate" />
+           function="Pref.EnhancedSharpnessUpdate" />
         </slider>
 
         <check_box
@@ -1512,7 +1512,8 @@ If you do not understand the distinction then leave this control alone."
          tool_tip="Generates AI interpolated frames for smoother motion on NVIDIA RTX 40/50 series GPUs. Automatically enables NVIDIA Reflex."
          width="242">
           <check_box.commit_callback
-           function="Pref.RenderOptionUpdate" />
+           function="Pref.RenderOptionUpdate"
+           parameter="dlss_fg" />
         </check_box>
 
         <check_box
@@ -1527,7 +1528,8 @@ If you do not understand the distinction then leave this control alone."
          tool_tip="Generates interpolated frames for smoother motion on NVIDIA, AMD, and Intel DirectX 12 GPUs using AMD FSR Frame Generation."
          width="242">
           <check_box.commit_callback
-           function="Pref.RenderOptionUpdate" />
+           function="Pref.RenderOptionUpdate"
+           parameter="fsr3_fg" />
         </check_box>
 
         <text
@@ -1580,7 +1582,7 @@ If you do not understand the distinction then leave this control alone."
          top_pad="6"
          width="242"
          tool_tip="Enables 10-bit HDR10 display output when Windows HDR is active on your monitor.">
-          HDR Display (HDR10):
+          HDR Display Output (HDR10):
         </text>
         <combo_box
          height="22"
@@ -1843,6 +1845,62 @@ If you do not understand the distinction then leave this control alone."
           <slider.commit_callback
            function="Pref.RenderOptionUpdate" />
         </slider>
+        <check_box
+         control_name="RenderWaterSunGlint"
+         follows="left|top"
+         height="16"
+         label="Realistic Sun &amp; Moon Water Glint"
+         layout="topleft"
+         left="10"
+         top_pad="6"
+         name="RenderWaterSunGlint"
+         tool_tip="Uses physically based GGX wave-facet reflection and water Fresnel to render a realistic sparkling sun path by day and silvery moon path by night."
+         width="242">
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+        <slider
+         control_name="RenderWaterSunGlintIntensity"
+         enabled_control="RenderWaterSunGlint"
+         follows="left|top"
+         height="16"
+         increment="0.05"
+         initial_value="1.0"
+         min_val="0.0"
+         max_val="2.5"
+         label="Sun Glint Brightness"
+         label_width="130"
+         layout="topleft"
+         left="10"
+         name="RenderWaterSunGlintIntensity"
+         show_text="true"
+         top_pad="5"
+         tool_tip="Adjusts the brightness of sunlit sparkle and glitter path on waves."
+         width="242">
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+        <slider
+         control_name="RenderWaterMoonGlintIntensity"
+         enabled_control="RenderWaterSunGlint"
+         follows="left|top"
+         height="16"
+         increment="0.05"
+         initial_value="0.75"
+         min_val="0.0"
+         max_val="2.5"
+         label="Moon Glint Brightness"
+         label_width="130"
+         layout="topleft"
+         left="10"
+         name="RenderWaterMoonGlintIntensity"
+         show_text="true"
+         top_pad="5"
+         tool_tip="Adjusts the brightness of silvery moonlight reflection and shimmer on water at night (set to 0.0 to disable moon glint)."
+         width="242">
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
 
         <!-- ============================================================= -->
         <!-- COLUMN 2: SHADOWS & LIGHTING, ATMOSPHERE & SKY, COLOR LOOK    -->
@@ -2049,9 +2107,22 @@ If you do not understand the distinction then leave this control alone."
          left="264"
          name="lighting_section_header"
          top_pad="12"
-         width="242">
+         width="120">
           Atmosphere &amp; Sky:
         </text>
+        <button
+         follows="left|top"
+         height="18"
+         label="Personal Weather..."
+         layout="topleft"
+         left="386"
+         name="open_personal_weather_btn"
+         top_delta="-2"
+         width="120"
+         tool_tip="Opens Personal Weather &amp; Enhanced EEP (weather presets, snow, schedule, zones, water waves, and foam).">
+          <button.commit_callback
+           function="Pref.OpenPersonalWeather" />
+        </button>
 
         <check_box
          control_name="RenderVolumetricRays"
@@ -2060,7 +2131,7 @@ If you do not understand the distinction then leave this control alone."
          label="Sunbeams (God Rays)"
          layout="topleft"
          left="264"
-         top_pad="6"
+         top_pad="4"
          name="RenderVolumetricRays"
          tool_tip="Adds glowing sun shafts streaming through trees, windows, and buildings when looking toward the sun."
          width="242">
@@ -2298,7 +2369,7 @@ If you do not understand the distinction then leave this control alone."
          left="10"
          name="enhanced_graphics_advanced_toggle"
          tool_tip="Expand or collapse expert rendering options, fine-tuning sliders, and performance diagnostics."
-         top="618"
+         top="694"
          width="496">
           <button.commit_callback
            function="Pref.ToggleEnhancedAdvanced" />
@@ -2311,7 +2382,7 @@ If you do not understand the distinction then leave this control alone."
          layout="topleft"
          left="10"
          name="enhanced_graphics_advanced_panel"
-         top="648"
+         top="724"
          visible="false"
          width="496">
 
@@ -2553,7 +2624,7 @@ If you do not understand the distinction then leave this control alone."
            top_pad="12"
            width="232"
            word_wrap="true">
-            Tip: Master switches for Shadows, Mirrors, Reflections, and Ambient Occlusion are on the General tab.
+            Tip: Master switches for Shadows, Mirrors, and Ambient Occlusion are on the General tab.
           </text>
         </panel>
 
@@ -2748,13 +2819,13 @@ If you do not understand the distinction then leave this control alone."
          control_name="RenderDisableVintageMode"
          height="16"
          initial_value="false"
-         label="HDR and Emissive"
-         tool_tip="Enables Second Life's modern PBR internal lighting range and emissive glow pipeline (separate from HDR10 monitor output in Enhanced Graphics)."
+         label="HDR Rendering (lighting &amp; tone mapping)"
+         tool_tip="Enables Second Life's modern PBR internal lighting range and tone mapping pipeline (separate from HDR Display Output (HDR10) in Enhanced Graphics)."
          layout="topleft"
          left="20"
          name="VintageMode"
          top_pad="6"
-         width="256">
+         width="330">
          <check_box.commit_callback
            function="Pref.RenderOptionUpdate" />
         </check_box>
@@ -3285,6 +3356,42 @@ are saved in a preset file and properly restored on Cancel. -->
     layout="topleft"
     left="0"
     name="RenderDirectXHDRModeDummy"
+    top_delta="0"
+    width="0">
+  </check_box>
+
+  <check_box
+    control_name="RenderFSR3Mode"
+    visible="false"
+    height="0"
+    label="RenderFSR3Mode"
+    layout="topleft"
+    left="0"
+    name="RenderFSR3ModeDummy"
+    top_delta="0"
+    width="0">
+  </check_box>
+
+  <check_box
+    control_name="RenderFSR3Sharpness"
+    visible="false"
+    height="0"
+    label="RenderFSR3Sharpness"
+    layout="topleft"
+    left="0"
+    name="RenderFSR3SharpnessDummy"
+    top_delta="0"
+    width="0">
+  </check_box>
+
+  <check_box
+    control_name="RenderCASSharpness"
+    visible="false"
+    height="0"
+    label="RenderCASSharpness"
+    layout="topleft"
+    left="0"
+    name="RenderCASSharpnessDummy"
     top_delta="0"
     width="0">
   </check_box>

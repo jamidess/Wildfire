@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Owned native sky and depth-gated background for a bounded local probe source.
 #pragma once
 #include "firedodo_native_probe_environment.h"

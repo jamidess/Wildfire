@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 
 #include <cstdint>
@@ -98,18 +100,47 @@ struct FrameGenFrameParams
     bool                       useDirectUiResource       = false;
 };
 
+struct RayRegenEvalParams
+{
+    ID3D12Device*              device                    = nullptr;
+    ID3D12GraphicsCommandList* cmdList                   = nullptr;
+    ID3D12Resource*            colorInput                = nullptr;
+    ID3D12Resource*            albedoInput               = nullptr;
+    ID3D12Resource*            normalRoughnessInput      = nullptr;
+    ID3D12Resource*            depthInput                = nullptr;
+    ID3D12Resource*            motionVectorsInput        = nullptr;
+    ID3D12Resource*            colorOutput               = nullptr;
+    std::uint32_t              renderWidth               = 0u;
+    std::uint32_t              renderHeight              = 0u;
+    float                      jitterOffsetPxX           = 0.0f;
+    float                      jitterOffsetPxY           = 0.0f;
+    float                      mvScaleX                  = 1.0f;
+    float                      mvScaleY                  = 1.0f;
+    float                      frameTimeDeltaMs          = 16.6667f;
+    float                      cameraNear                = 0.1f;
+    float                      cameraFar                 = 512.0f;
+    float                      cameraFovYRadians         = 1.04719755f;
+    bool                       reverseZ                  = true;
+    bool                       resetHistory              = false;
+};
+
 struct LiveTelemetry
 {
-    bool          loaderReady         = false;
-    bool          upscalerAvailable   = false;
-    bool          frameGenAvailable   = false;
-    bool          upscalerActive      = false;
-    bool          frameGenSwapWrapped = false;
-    bool          frameGenActive      = false;
-    std::uint64_t generatedFrames     = 0u;
-    std::uint64_t gpuMemoryBytes      = 0u;
-    const char*   upscalerVersion     = "";
-    const char*   frameGenVersion     = "";
+    bool          loaderReady            = false;
+    bool          upscalerAvailable      = false;
+    bool          frameGenAvailable      = false;
+    bool          upscalerActive         = false;
+    bool          frameGenSwapWrapped    = false;
+    bool          frameGenActive         = false;
+    bool          rayRegenHeaderPresent  = false;
+    bool          rayRegenRuntimePresent = false;
+    bool          rayRegenAvailable      = false;
+    std::uint64_t generatedFrames        = 0u;
+    std::uint64_t gpuMemoryBytes         = 0u;
+    const char*   upscalerVersion        = "";
+    const char*   frameGenVersion        = "";
+    const char*   rayRegenVersion        = "";
+    const char*   rayRegenStatus         = "";
 };
 
 bool initialize(ID3D12Device* device) noexcept;
@@ -117,11 +148,14 @@ void shutdown() noexcept;
 
 bool isUpscalerAvailable() noexcept;
 bool isFrameGenAvailable() noexcept;
+bool isRayRegenerationAvailable() noexcept;
 bool isFrameGenSwapChainWrapped() noexcept;
 bool isFrameGenActive() noexcept;
 
 const char* upscalerProviderName() noexcept;
 const char* frameGenProviderName() noexcept;
+const char* rayRegenerationProviderName() noexcept;
+const char* rayRegenerationStatusReason() noexcept;
 void queryTelemetry(LiveTelemetry& out) noexcept;
 
 bool queryOptimalRenderSize(
@@ -134,6 +168,7 @@ bool queryOptimalRenderSize(
 bool hasUpscaleContext() noexcept;
 void destroyUpscaleContext() noexcept;
 bool evaluateUpscale(const UpscaleParams& params) noexcept;
+bool evaluateRayRegeneration(const RayRegenEvalParams& params) noexcept;
 
 bool createSwapChainForHwndFrameGen(
     ID3D12Device* device,

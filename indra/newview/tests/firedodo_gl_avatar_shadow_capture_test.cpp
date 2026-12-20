@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // No GL context, device or source-image read is created by this executable.
 // Every observer below is a controlled CPU mock of the actual linked draw.
 #include <algorithm>

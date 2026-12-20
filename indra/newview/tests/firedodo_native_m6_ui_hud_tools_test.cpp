@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Firedodo Native D3D12 M6 Verification Suite:
 // UI, HUD, World Overlays, Depth-Tested Name Tags, CEF/Media, GPU Picking,
 // Zero-GL Render-to-Texture Previews & 3-Mode Native Snapshots.

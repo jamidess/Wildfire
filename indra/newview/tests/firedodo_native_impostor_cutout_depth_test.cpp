@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // A geometric constant normal makes clear-texel contamination observable at
 // thin/disconnected cutouts. GL owns its own source atlas and ray-depth oracle;
 // no observed GL image is imported into the native producer or consumer.

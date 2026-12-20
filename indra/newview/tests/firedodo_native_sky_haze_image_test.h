@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 #include "firedodo_cloud_replay_shader.h"
 #include "../firedodo_native_sky_haze.h"

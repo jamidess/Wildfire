@@ -213,6 +213,7 @@
 #include "fsfloaterplacedetails.h"
 #include "fsfloaterposestand.h"
 #include "fsfloaterprotectedfolders.h"
+#include "wildfire_floater_firestorm_import.h"
 #include "fsfloaterradar.h"
 #include "fsfloatersearch.h"
 #include "fsfloatersplashscreensettings.h"
@@ -686,6 +687,7 @@ void LLViewerFloaterReg::registerFloaters()
     LLFloaterReg::add("avatar_align",      "floater_avatar_align.xml",      (LLFloaterBuildFunc)&LLFloaterReg::build<FSFloaterAvatarAlign>);
     LLFloaterReg::add("avatar_align_mini", "floater_avatar_align_mini.xml", (LLFloaterBuildFunc)&LLFloaterReg::build<FSFloaterAvatarAlignMini>);
     // </FS:Chanayane>
+    LLFloaterReg::add("wildfire_firestorm_import", "floater_wildfire_firestorm_import.xml", (LLFloaterBuildFunc)&LLFloaterReg::build<WildfireFloaterFirestormImport>);
 
     LLFloaterReg::registerControlVariables(); // Make sure visibility and rect controls get preserved when saving
 }

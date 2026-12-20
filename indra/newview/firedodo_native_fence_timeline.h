@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Canonical physical-fence ownership shared by native COPY components.
 // Registration only: no wait, COM call, heap list or static destructor here.
 #pragma once

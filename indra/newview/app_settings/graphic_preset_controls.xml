@@ -22,26 +22,49 @@
 		<string>RenderAvatarMaxNonImpostors</string>
 		<string>RenderAvatarPhysicsLODFactor</string>
 		<string>RenderCASSharpness</string>
+		<string>RenderCinematicEyeAdaptation</string>
+		<string>RenderCloudShadows</string>
+		<string>RenderCloudShadowStrength</string>
+		<string>RenderClusteredForwardLights</string>
 		<string>RenderCompressTextures</string>
+		<string>RenderContactShadows</string>
 		<string>RenderDeferredSSAO</string>
 		<string>RenderDepthOfField</string>
 		<string>RenderDepthOfFieldInEditMode</string>
 		<string>RenderDesaturateIrradiance</string>
 		<string>RenderDiffuseLuminanceScale</string>
+		<string>RenderDirectXHDR</string>
+		<string>RenderDirectXHDRMode</string>
+		<string>RenderDirectXRaytracing</string>
 		<string>RenderDisablePostProcessing</string>
 		<string>RenderDisableVintageMode</string>
 		<string>RenderDefaultProbeUpdatePeriod</string>
+		<string>RenderDLSSFrameGen</string>
+		<string>RenderDLSSMode</string>
+		<string>RenderDLSSRayReconstruction</string>
+		<string>RenderDLSSRenderPreset</string>
+		<string>RenderDXRMultiBounceGi</string>
+		<string>RenderDXROpacityMicromaps</string>
+		<string>RenderDXRPathTracingQuality</string>
+		<string>RenderDXRRestirDi</string>
+		<string>RenderDXRTraceShadowMask</string>
 		<string>RenderDynamicExposureCoefficient</string>
 		<string>RenderExposure</string>
 		<string>RenderFarClip</string>
 		<string>RenderFlexTimeFactor</string>
 		<string>RenderFSAASamples</string>
 		<string>RenderFSAAType</string>
+		<string>RenderFSR3FrameGen</string>
+		<string>RenderFSR3Mode</string>
+		<string>RenderFSR3Sharpness</string>
 		<string>RenderGlow</string>
 		<string>RenderGlowHDR</string>
 		<string>RenderGlowIterations</string>
 		<string>RenderGlowNoise</string>
 		<string>RenderGlowResolutionPow</string>
+		<string>RenderGTAORadius</string>
+		<string>RenderHDR10PaperWhiteNits</string>
+		<string>RenderHDR10PeakNitsOverride</string>
 		<string>RenderHDRIExposure</string>
 		<string>RenderHDRIRotation</string>
 		<string>RenderHDRISplitScreen</string>
@@ -50,11 +73,20 @@
 		<string>RenderHeroProbeDistance</string>
 		<string>RenderHeroProbeUpdateRate</string>
 		<string>RenderHeroProbeConservativeUpdateMultiplier</string>
+		<string>RenderLitParticles</string>
 		<string>RenderLocalLightCount</string>
+		<string>RenderLookFilmGrain</string>
+		<string>RenderLookProfile</string>
+		<string>RenderLookVignette</string>
 		<string>RenderMaxPartCount</string>
 		<string>RenderMaxTextureResolution</string>
 		<string>RenderMaxVRAMBudget</string>
 		<string>RenderMirrors</string>
+		<string>RenderNativeRenderScale</string>
+		<string>RenderNativeTAA</string>
+		<string>RenderNativeVRS</string>
+		<string>RenderNVIDIAReflex</string>
+		<string>RenderPlanarMirrors</string>
 		<string>RenderQualityPerformance</string>
 		<string>RenderReflectionsEnabled</string>
 		<string>RenderReflectionProbeAmbiance</string>
@@ -64,6 +96,11 @@
 		<string>RenderReflectionProbeMaxLocalLightAmbiance</string>
 		<string>RenderReflectionProbeResolution</string>
 		<string>RenderReflectionProbeVolumes</string>
+		<string>RenderRTXIndirectLighting</string>
+		<string>RenderRTXReflections</string>
+		<string>RenderRTXReplaceShadows</string>
+		<string>RenderRTXShadowClarity</string>
+		<string>RenderRTXShadowPenumbra</string>
 		<string>RenderScreenSpaceReflections</string>
 		<string>RenderScreenSpaceReflectionIterations</string>
 		<string>RenderScreenSpaceReflectionRayStep</string>
@@ -83,8 +120,15 @@
 		<string>RenderSkyAutoAdjustLegacy</string>
 		<string>RenderSkyAutoAdjustProbeAmbiance</string>
 		<string>RenderSkySunlightScale</string>
+		<string>RenderSpecularAA</string>
+		<string>RenderSpecularOcclusion</string>
 		<string>RenderSSAOIrradianceScale</string>
 		<string>RenderSSAOIrradianceMax</string>
+		<string>RenderSSGIBounceIntensity</string>
+		<string>RenderSSGIEmissiveBounce</string>
+		<string>RenderSSGIRadius</string>
+		<string>RenderSSSFoliageIntensity</string>
+		<string>RenderSSSSkinIntensity</string>
 		<string>RenderSunDynamicRange</string>
 		<string>RenderTerrainDetail</string>
 		<string>RenderTerrainLODFactor</string>
@@ -99,10 +143,24 @@
 		<string>RenderTreeLODFactor</string>
 		<string>RenderTransparentWater</string>
 		<string>RenderUnloadedAvatar</string>
+		<string>RenderUseGTAO</string>
+		<string>RenderUseSSGI</string>
+		<string>RenderUseSSS</string>
 		<string>RenderUseStreamVBO</string>
 		<string>RenderVBOEnable</string>
+		<string>RenderVisualPreset</string>
+		<string>RenderVolumetricDensity</string>
+		<string>RenderVolumetricFog</string>
+		<string>RenderVolumetricFogDensity</string>
+		<string>RenderVolumetricRays</string>
 		<string>RenderVSyncEnable</string>
 		<string>RenderVolumeLODFactor</string>
+		<string>RenderWaterCaustics</string>
+		<string>RenderWaterCausticsIntensity</string>
+		<string>RenderWaterPBRFresnel</string>
+		<string>RenderWaterSunGlint</string>
+		<string>RenderWaterSunGlintIntensity</string>
+		<string>RenderWaterMoonGlintIntensity</string>
 		<string>RenderWaterRefResolution</string>
 		<string>TextureDiscardLevel</string>
 		<string>TextureDiscardBackgroundedTime</string>

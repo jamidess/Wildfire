@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // The build-local parent copy changes its entrypoint name only. Its original
 // 96 artifacts, source/filter GLSL, hardware checks and strict report remain
 // available to their unchanged independent auditor.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Offline structural check of only the first three sceneColor samples.
 // Not a DXBC interpreter: unsupported instructions fail; no float algebra,
 // tolerance, commutative reordering or whole-shader/runtime equivalence.

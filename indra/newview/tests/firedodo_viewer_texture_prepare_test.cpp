@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual portable inbox, paired legacy/typed admission. No viewer or GPU.
 #include "../firedodo_viewer_texture_inbox.h"
 #include <array>

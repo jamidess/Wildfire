@@ -562,7 +562,10 @@ void LLTextureEntry::setGLTFMaterial(LLGLTFMaterial* material, bool local_origin
 S32 LLTextureEntry::setGLTFMaterialOverride(LLGLTFMaterial* mat)
 {
     llassert(mat == nullptr || getGLTFMaterial() != nullptr); // if override is not null, base material must not be null
-    if (mat == mGLTFMaterialOverrides)
+    if (mat == mGLTFMaterialOverrides ||
+        (mat != nullptr && mGLTFMaterialOverrides != nullptr &&
+         *mat == *mGLTFMaterialOverrides &&
+         mat->mLocalTexDataDigest == mGLTFMaterialOverrides->mLocalTexDataDigest))
     {
         return TEM_CHANGE_NONE;
     }

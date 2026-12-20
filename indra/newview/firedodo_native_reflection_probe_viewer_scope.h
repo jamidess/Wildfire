@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Portable admission/lifetime rules for the live default-probe source owner.
 // This metadata owns no GPU resource and cannot revoke an independently held
 // completed native lease. Device/queue IDs must come from the actual backend;

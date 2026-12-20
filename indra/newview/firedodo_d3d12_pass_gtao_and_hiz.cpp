@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_pass_gtao_and_hiz.cpp
  * @brief Pass_WaveCGtao and Pass_HiZPyramidAndCullCompute render-pass recorders (M3c).
@@ -326,7 +328,7 @@ namespace firedodo_d3d12_cutover
 
         D3D12ScopedPixEvent pixSsShadow(recList, L"Pass_ScreenSpaceSunShadowMask");
 
-        D3D12_RESOURCE_BARRIER preBars[4] = {};
+        D3D12_RESOURCE_BARRIER preBars[5] = {};
         UINT barCount = 3u;
         preBars[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         preBars[0].Transition = {
@@ -342,11 +344,19 @@ namespace firedodo_d3d12_cutover
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
         if (ctx.prevDxrShadowTex != nullptr)
         {
-            preBars[3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            preBars[3].Transition = {
+            preBars[barCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            preBars[barCount].Transition = {
                 ctx.prevDxrShadowTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                 D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
-            barCount = 4u;
+            ++barCount;
+        }
+        if (ctx.curLinDepthTex != nullptr)
+        {
+            preBars[barCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            preBars[barCount].Transition = {
+                ctx.curLinDepthTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+            ++barCount;
         }
         recList->ResourceBarrier(barCount, preBars);
         ++ls.resourceBarrierCalls;
@@ -369,7 +379,8 @@ namespace firedodo_d3d12_cutover
             (ctx.rtxReplaceShadowsActive ? 2u : 0u) |
             (ctx.prevDxrShadowTex != nullptr ? 4u : 0u) |
             (ctx.allowPcss ? 8u : 0u) |
-            (ctx.prevLinDepthValid ? 16u : 0u);
+            (ctx.prevLinDepthValid ? 16u : 0u) |
+            (ctx.curLinDepthTex != nullptr ? 32u : 0u);
         const ScreenShadowRootConsts8 rootConsts = {
             ctx.renderW,
             ctx.renderH,
@@ -394,7 +405,7 @@ namespace firedodo_d3d12_cutover
         ++ls.rootDescTableCalls;
         recList->Dispatch((ctx.renderW + 7u) / 8u, (ctx.renderH + 7u) / 8u, 1u);
 
-        D3D12_RESOURCE_BARRIER postBars[4] = {};
+        D3D12_RESOURCE_BARRIER postBars[5] = {};
         for (UINT bi = 0u; bi < barCount; ++bi)
         {
             postBars[bi] = preBars[bi];
@@ -404,6 +415,12 @@ namespace firedodo_d3d12_cutover
         recList->ResourceBarrier(barCount, postBars);
         ++ls.resourceBarrierCalls;
         ls.resourceTransitionsCount += barCount;
+
+        if (ctx.curLinDepthTex != nullptr)
+        {
+            ng.screenShadowLinDepthPingPongIdx ^= 1u;
+            ng.screenShadowLinDepthValid = true;
+        }
 
         ng.r85ScreenShadowActiveLastFrame.store(1u, std::memory_order_relaxed);
         ng.r85ScreenShadowDxrFusedLastFrame.store(

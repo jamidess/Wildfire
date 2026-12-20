@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_queues_and_bcn.cpp
  * @brief Command queue sync, async copy/scene compute, GPU-BCn pipeline, and login warmup (M3a).
@@ -677,6 +679,7 @@ namespace firedodo_d3d12_cutover
         U32 opaqueAlphaSamples = 0u;
         U32 midAlphaSamples = 0u;
         U32 whiteTransparentMatteSamples = 0u;
+        U32 zeroAlphaColoredSamples = 0u;
         const bool srcHasAlphaChannel =
             (srcComponents == 4u) ||
             (srcComponents == 2u) ||
@@ -709,12 +712,21 @@ namespace firedodo_d3d12_cutover
                     if (a < 64u)
                     {
                         ++transparentAlphaSamples;
-                        if (srcHasRgbChannels && a < 16u &&
-                            srcPixels[pxBase + 0u] >= 225u &&
-                            srcPixels[pxBase + 1u] >= 225u &&
-                            srcPixels[pxBase + 2u] >= 225u)
+                        if (srcHasRgbChannels && a < 16u)
                         {
-                            ++whiteTransparentMatteSamples;
+                            const std::uint8_t pr = srcPixels[pxBase + 0u];
+                            const std::uint8_t pg = srcPixels[pxBase + 1u];
+                            const std::uint8_t pb = srcPixels[pxBase + 2u];
+                            const std::uint8_t maxRgb = std::max(std::max(pr, pg), pb);
+                            const std::uint8_t minRgb = std::min(std::min(pr, pg), pb);
+                            if (minRgb >= 225u)
+                            {
+                                ++whiteTransparentMatteSamples;
+                            }
+                            else if (maxRgb > 16u && minRgb < 240u && (maxRgb - minRgb) > 8u)
+                            {
+                                ++zeroAlphaColoredSamples;
+                            }
                         }
                     }
                     else if (a > 210u) ++opaqueAlphaSamples;
@@ -737,11 +749,21 @@ namespace firedodo_d3d12_cutover
             // Never mark <=64x64 mips as fully transparent.
             return false;
         }
+        const bool hasEnoughMaskHoles =
+            (transparentAlphaSamples * 100u >= totalAlphaSamples) ||
+            (transparentAlphaSamples >= 16u && (midAlphaSamples * 4u <= transparentAlphaSamples));
         const bool hasAlphaMaskPixels =
             (totalAlphaSamples > 0u) &&
             (opaqueAlphaSamples * 20u >= totalAlphaSamples) &&
-            (transparentAlphaSamples * 100u >= totalAlphaSamples) &&
+            hasEnoughMaskHoles &&
             (midAlphaSamples * 3u <= (transparentAlphaSamples + opaqueAlphaSamples));
+        const bool isServerBakedBomTex =
+            (ownerTex != nullptr) && (ownerTex->getFTType() == FTT_SERVER_BAKE);
+        const bool hasZeroAlphaColoredArtwork =
+            isServerBakedBomTex ||
+            (srcHasRgbChannels && transparentAlphaSamples > 0u &&
+             (zeroAlphaColoredSamples * 4u >= transparentAlphaSamples));
+        const bool preserveZeroAlphaRgb = preserveLegacyEmissiveRgb || hasZeroAlphaColoredArtwork;
         const bool hasWhiteTransparentMatte =
             srcHasRgbChannels &&
             (opaqueAlphaSamples > 0u) &&
@@ -756,7 +778,8 @@ namespace firedodo_d3d12_cutover
         // R152: Keep uncorrelated multi-channel PBR ORM & specular maps in BC7 even when opaque BC1 is active.
         const bool preserveBc7Material = firedodoBcnCacheWantsBc7MaterialQuality(textureKey);
         DXGI_FORMAT chosenFormat = hasSemiTransparentPixels ? DXGI_FORMAT_BC3_UNORM : DXGI_FORMAT_BC1_UNORM;
-        if (srcHasRgbChannels && (srcComponents == 3u || srcComponents == 4u) &&
+        if (srcHasRgbChannels &&
+            (srcComponents == 3u || (srcComponents == 4u && !hasSemiTransparentPixels)) &&
             !isAlphaOnlyFormat && firedodoCoreWorldBc5TrialWantsNormal(textureKey))
         {
             chosenFormat = DXGI_FORMAT_BC5_UNORM;
@@ -771,7 +794,7 @@ namespace firedodo_d3d12_cutover
         else if (preserveBc7Material &&
                  firedodoCoreGpuBc7Enabled() && !nextGenState().bcnComputeInitFailed &&
                  !nativeCutoverState().worldTexResidencyPressure.load(std::memory_order_relaxed) &&
-                 sPendingGpuBcnQueuedCount.load(std::memory_order_relaxed) <= 16u)
+                 sPendingGpuBcnQueuedCount.load(std::memory_order_relaxed) <= 64u)
         {
             chosenFormat = DXGI_FORMAT_BC7_UNORM;
         }
@@ -806,7 +829,11 @@ namespace firedodo_d3d12_cutover
         else if (chosenFormat == DXGI_FORMAT_BC3_UNORM ||
                  (chosenFormat == DXGI_FORMAT_BC7_UNORM && hasSemiTransparentPixels))
         {
-            modeFlags = ((preserveLegacyEmissiveRgb || !cutoutOrWhiteMatte)
+            // Paket 4 + Reborn BoM addon fix: Preserve zero-alpha RGB for legacy emissive textures,
+            // BoM server-baked skins (reused with DIFFUSE_ALPHA_MODE_NONE on Reborn/Legacy/Maitreya
+            // body addons), and textures carrying real colored artwork under a == 0, while keeping
+            // alpha-weighted mip averaging and matte bleed for feathered hair/white-matte cards.
+            modeFlags = (preserveZeroAlphaRgb
                              ? kGpuBcnModeFlagPreserveZeroAlphaNonBlackRgb : 0u) |
                 kGpuBcnModeFlagAlphaWeightedRgb |
                 (cutoutOrWhiteMatte ? kGpuBcnModeFlagCutoutMaskPreserveCoverage : 0u) |

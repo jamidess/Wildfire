@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Pure adapter-selection predicate shared by the D3D11 transport and D3D12
 // native renderer. Native NGX may never cross physical adapter boundaries.
 #pragma once

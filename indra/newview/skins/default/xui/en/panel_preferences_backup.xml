@@ -45,7 +45,7 @@ Backup Path:
     <layout_stack
      name="ls_account_specific_label"
      follows="all"
-     height="400"
+     height="430"
      orientation="vertical"
      top_pad="5"
      left="30"
@@ -420,6 +420,20 @@ Settings groups to be restored (backup will always save all):
      width="120" >
         <button.commit_callback
          function="Pref.RestoreSettings" />
+    </button>
+
+    <button
+     layout="topleft"
+     top_pad="10"
+     follows="left|top"
+     height="20"
+     label="Import from Firestorm..."
+     left="50"
+     name="import_from_firestorm"
+     tool_tip="Import built-in AO, Favorite Wearables, and filtered settings from Firestorm Viewer (read-only)"
+     width="180" >
+        <button.commit_callback
+         function="Pref.ImportFromFirestorm" />
     </button>
 
     </layout_panel>

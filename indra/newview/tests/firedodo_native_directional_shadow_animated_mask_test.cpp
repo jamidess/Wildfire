@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Cross-API regression: run unchanged stock linked shadow programs with actual
 // varying attributes/implicit derivatives, then replay their owned captured data.
 #define main stockLinkedFixtureMain

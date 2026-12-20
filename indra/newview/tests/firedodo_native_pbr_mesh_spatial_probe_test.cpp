@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // The probe provider is the complete unchanged stock reflectionProbeF. Its
 // inputs below come from actual owned deferred material/depth planes. Only the
 // frozen opaque scalar oracle handles the terminal GGX/IBL lighting equations.

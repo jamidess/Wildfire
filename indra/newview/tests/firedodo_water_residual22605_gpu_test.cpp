@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // PRIVATE captured second/small-window frame only. Reuse bounded GPU runners.
 // No live viewer, normal texture, lighting, or production shader is changed.
 #define FIREDODO_WATER_LOD_TRIANGLE_FOCUSED_TEST

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #include "llviewerprecompiledheaders.h"
 #include "firedodo_fsr3_runtime.h"
 
@@ -13,6 +15,12 @@
 #include "upscalers/include/ffx_upscale.h"
 #include "framegeneration/include/ffx_framegeneration.h"
 #include "framegeneration/include/dx12/ffx_api_framegeneration_dx12.h"
+#if defined(__has_include) && __has_include("denoisers/include/ffx_denoiser.h")
+#include "denoisers/include/ffx_denoiser.h"
+#define FIREDODO_HAS_FFX_DENOISER_SDK 1
+#else
+#define FIREDODO_HAS_FFX_DENOISER_SDK 0
+#endif
 #pragma warning(pop)
 
 #include <algorithm>
@@ -36,9 +44,15 @@ struct RuntimeState
     bool loaderReady = false;
     bool upscalerAvailable = false;
     bool frameGenAvailable = false;
+    bool rayRegenProbed = false;
+    bool rayRegenRuntimePresent = false;
+    bool rayRegenAvailable = false;
+    uint32_t gpuVendorId = 0u;
 
     std::string upscalerVersionStr;
     std::string frameGenVersionStr;
+    std::string rayRegenVersionStr;
+    std::string rayRegenStatusStr = "uninitialized";
 
     // Upscaler context state
     ffxContext upscaleCtx = nullptr;
@@ -166,6 +180,48 @@ std::wstring queryExecutableDirectoryW()
         return {};
     }
     return path.substr(0u, sep);
+}
+
+bool detectRayRegenRuntimeDll(const std::wstring& exeDir) noexcept
+{
+    if (!exeDir.empty())
+    {
+        const std::wstring localDll = exeDir + L"\\amd_fidelityfx_denoiser_dx12.dll";
+        const DWORD attrs = GetFileAttributesW(localDll.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u)
+        {
+            return true;
+        }
+    }
+    wchar_t found[MAX_PATH] = {};
+    const DWORD len = SearchPathW(nullptr, L"amd_fidelityfx_denoiser_dx12.dll", nullptr, static_cast<DWORD>(_countof(found)), found, nullptr);
+    return len > 0u && len < _countof(found);
+}
+
+uint32_t queryAdapterVendorId(ID3D12Device* device) noexcept
+{
+    if (!device)
+    {
+        return 0u;
+    }
+    IDXGIFactory4* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory))) || !factory)
+    {
+        return 0u;
+    }
+    uint32_t vendorId = 0u;
+    IDXGIAdapter1* adapter = nullptr;
+    if (SUCCEEDED(factory->EnumAdapterByLuid(device->GetAdapterLuid(), __uuidof(IDXGIAdapter1), reinterpret_cast<void**>(&adapter))) && adapter)
+    {
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc)))
+        {
+            vendorId = static_cast<uint32_t>(desc.VendorId);
+        }
+        adapter->Release();
+    }
+    factory->Release();
+    return vendorId;
 }
 
 bool queryTopProviderVersionLocked(ID3D12Device* device, uint64_t createDescType, std::string& outName)
@@ -333,9 +389,12 @@ bool initialize(ID3D12Device* device) noexcept
                         sState.ffx.Dispatch)
                     {
                         sState.loaderReady = true;
-                        const uint64_t kDebugEffects[2] = {
+                        const uint64_t kDebugEffects[] = {
                             FFX_API_EFFECT_ID_FRAMEGENERATION,
-                            FFX_API_EFFECT_ID_FRAMEGENERATIONSWAPCHAIN
+                            FFX_API_EFFECT_ID_FRAMEGENERATIONSWAPCHAIN,
+#ifdef FFX_API_EFFECT_ID_DENOISER
+                            FFX_API_EFFECT_ID_DENOISER,
+#endif
                         };
                         for (uint64_t eff : kDebugEffects)
                         {
@@ -384,6 +443,34 @@ bool initialize(ID3D12Device* device) noexcept
             device, FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION, sState.frameGenVersionStr);
     }
 
+    if (!sState.rayRegenProbed)
+    {
+        sState.rayRegenProbed = true;
+        sState.gpuVendorId = queryAdapterVendorId(device);
+        const std::wstring exeDir = queryExecutableDirectoryW();
+        sState.rayRegenRuntimePresent = detectRayRegenRuntimeDll(exeDir);
+#if FIREDODO_HAS_FFX_DENOISER_SDK && defined(FFX_API_CREATE_CONTEXT_DESC_TYPE_DENOISER)
+        sState.rayRegenAvailable = queryTopProviderVersionLocked(
+            device, FFX_API_CREATE_CONTEXT_DESC_TYPE_DENOISER, sState.rayRegenVersionStr);
+        sState.rayRegenStatusStr = sState.rayRegenAvailable
+            ? "provider_detected_dispatch_pending_sdk_binding"
+            : "provider_unavailable_fallback_reblur";
+#else
+        sState.rayRegenAvailable = false;
+        sState.rayRegenVersionStr.clear();
+        sState.rayRegenStatusStr = sState.rayRegenRuntimePresent
+            ? "sdk_header_missing_dll_present_fallback_reblur"
+            : "sdk_and_dll_missing_fallback_reblur";
+#endif
+        LL_INFOS("Firedodo") << "[FSR] RayRegen: vendor=0x" << std::hex << sState.gpuVendorId << std::dec
+                             << " header=" << FIREDODO_HAS_FFX_DENOISER_SDK
+                             << " dll=" << (sState.rayRegenRuntimePresent ? 1 : 0)
+                             << " available=" << (sState.rayRegenAvailable ? 1 : 0)
+                             << " provider=" << (sState.rayRegenVersionStr.empty() ? "none" : sState.rayRegenVersionStr)
+                             << " status=" << sState.rayRegenStatusStr
+                             << " fallback=ReBLUR" << LL_ENDL;
+    }
+
     LL_INFOS("Firedodo") << "[FSR3] AMD FidelityFX Runtime initialized: upscaler="
                          << (sState.upscalerAvailable ? sState.upscalerVersionStr : "unavailable")
                          << ", frameGen="
@@ -422,8 +509,14 @@ void shutdown() noexcept
     sState.initAttempted = false;
     sState.upscalerAvailable = false;
     sState.frameGenAvailable = false;
+    sState.rayRegenProbed = false;
+    sState.rayRegenRuntimePresent = false;
+    sState.rayRegenAvailable = false;
+    sState.gpuVendorId = 0u;
     sState.upscalerVersionStr.clear();
     sState.frameGenVersionStr.clear();
+    sState.rayRegenVersionStr.clear();
+    sState.rayRegenStatusStr = "uninitialized";
 }
 
 bool isUpscalerAvailable() noexcept
@@ -434,6 +527,11 @@ bool isUpscalerAvailable() noexcept
 bool isFrameGenAvailable() noexcept
 {
     return sState.loaderReady && sState.frameGenAvailable;
+}
+
+bool isRayRegenerationAvailable() noexcept
+{
+    return sState.loaderReady && sState.rayRegenAvailable;
 }
 
 bool isFrameGenSwapChainWrapped() noexcept
@@ -456,6 +554,16 @@ const char* frameGenProviderName() noexcept
     return sState.frameGenVersionStr.empty() ? "Frame Generation" : sState.frameGenVersionStr.c_str();
 }
 
+const char* rayRegenerationProviderName() noexcept
+{
+    return sState.rayRegenVersionStr.empty() ? "Unavailable" : sState.rayRegenVersionStr.c_str();
+}
+
+const char* rayRegenerationStatusReason() noexcept
+{
+    return sState.rayRegenStatusStr.c_str();
+}
+
 void queryTelemetry(LiveTelemetry& out) noexcept
 {
     out.loaderReady = sState.loaderReady;
@@ -464,12 +572,32 @@ void queryTelemetry(LiveTelemetry& out) noexcept
     out.upscalerActive = sState.upscalerEvaluatedRecently.load(std::memory_order_relaxed);
     out.frameGenSwapWrapped = sState.fgSwapChainWrapped.load(std::memory_order_relaxed);
     out.frameGenActive = sState.fgActive.load(std::memory_order_relaxed);
+    out.rayRegenHeaderPresent = (FIREDODO_HAS_FFX_DENOISER_SDK != 0);
+    out.rayRegenRuntimePresent = sState.rayRegenRuntimePresent;
+    out.rayRegenAvailable = sState.rayRegenAvailable;
     out.generatedFrames = sState.fgGeneratedFrames.load(std::memory_order_relaxed);
     out.gpuMemoryBytes =
         sState.upscaleGpuMemBytes.load(std::memory_order_relaxed) +
         sState.fgGpuMemBytes.load(std::memory_order_relaxed);
     out.upscalerVersion = upscalerProviderName();
     out.frameGenVersion = frameGenProviderName();
+    out.rayRegenVersion = rayRegenerationProviderName();
+    out.rayRegenStatus = rayRegenerationStatusReason();
+}
+
+bool evaluateRayRegeneration(const RayRegenEvalParams& params) noexcept
+{
+    (void)params;
+#if FIREDODO_HAS_FFX_DENOISER_SDK && defined(FFX_API_CREATE_CONTEXT_DESC_TYPE_DENOISER)
+    LL_INFOS_ONCE("Firedodo") << "[FSR] RayRegen header detected (provider="
+                              << rayRegenerationProviderName()
+                              << "); wire ffxCreateContextDescDenoiser/dispatch against the installed SDK header, falling back to ReBLUR." << LL_ENDL;
+#else
+    LL_INFOS_ONCE("Firedodo") << "[FSR] RayRegen unavailable (status="
+                              << rayRegenerationStatusReason()
+                              << "); using built-in vendor-agnostic ReBLUR denoiser." << LL_ENDL;
+#endif
+    return false;
 }
 
 bool queryOptimalRenderSize(
@@ -1279,15 +1407,19 @@ bool initialize(ID3D12Device*) noexcept { return false; }
 void shutdown() noexcept {}
 bool isUpscalerAvailable() noexcept { return false; }
 bool isFrameGenAvailable() noexcept { return false; }
+bool isRayRegenerationAvailable() noexcept { return false; }
 bool isFrameGenSwapChainWrapped() noexcept { return false; }
 bool isFrameGenActive() noexcept { return false; }
 const char* upscalerProviderName() noexcept { return "Unavailable"; }
 const char* frameGenProviderName() noexcept { return "Unavailable"; }
+const char* rayRegenerationProviderName() noexcept { return "Unavailable"; }
+const char* rayRegenerationStatusReason() noexcept { return "unsupported_platform"; }
 void queryTelemetry(LiveTelemetry& out) noexcept { out = {}; }
 bool queryOptimalRenderSize(std::uint32_t w, std::uint32_t h, UpscaleQualityMode, std::uint32_t* rw, std::uint32_t* rh) noexcept { if (rw) *rw = w; if (rh) *rh = h; return false; }
 bool hasUpscaleContext() noexcept { return false; }
 void destroyUpscaleContext() noexcept {}
 bool evaluateUpscale(const UpscaleParams&) noexcept { return false; }
+bool evaluateRayRegeneration(const RayRegenEvalParams&) noexcept { return false; }
 bool createSwapChainForHwndFrameGen(ID3D12Device*, IDXGIFactory4*, ID3D12CommandQueue*, void*, DXGI_SWAP_CHAIN_DESC1*, IDXGISwapChain4**) noexcept { return false; }
 bool wrapSwapChainForFrameGen(ID3D12Device*, ID3D12CommandQueue*, IDXGISwapChain4**, std::uint32_t, std::uint32_t, DXGI_FORMAT) noexcept { return false; }
 void waitForFrameGenPresents() noexcept {}

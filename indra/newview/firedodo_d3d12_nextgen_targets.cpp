@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_nextgen_targets.cpp
  * @brief Native D3D12 NextGen render target, water, GTAO, WBOIT, and post-compute allocators (M2g).
@@ -89,7 +91,12 @@ namespace firedodo_d3d12_cutover
             retireOrRelease(ng.directPresentHiZPyramidD3D12, (pxCount * 4u * 4u) / 3u);
             retireOrRelease(ng.directPresentHiZPredicationDefault, static_cast<U64>(ng.predicationCapDraws) * sizeof(U64));
             // R90 Audit: Retire screen-space sun shadow mask on core target resize/rebuild so stale resolutions never linger.
-            retireOrRelease(ng.screenShadowMaskTex, static_cast<U64>(ng.screenShadowMaskW) * ng.screenShadowMaskH);
+            const U64 ssPxBytes = static_cast<U64>(ng.screenShadowMaskW) * ng.screenShadowMaskH;
+            retireOrRelease(ng.screenShadowMaskTex, ssPxBytes);
+            retireOrRelease(ng.screenShadowLinDepthTex[0], ssPxBytes * 4u);
+            retireOrRelease(ng.screenShadowLinDepthTex[1], ssPxBytes * 4u);
+            ng.screenShadowLinDepthPingPongIdx = 0u;
+            ng.screenShadowLinDepthValid = false;
             ng.screenShadowMaskW = 0u;
             ng.screenShadowMaskH = 0u;
             ng.lastBoundScreenShadowMask = nullptr;
@@ -99,6 +106,7 @@ namespace firedodo_d3d12_cutover
         {
             const U64 reactivePxCount = static_cast<U64>(ng.dlssReactiveTargetsWidth) * ng.dlssReactiveTargetsHeight;
             retireOrRelease(ng.directPresentPreAlphaHdrD3D12, reactivePxCount * 8u);
+            retireOrRelease(ng.directPresentDlssTransparencyHintD3D12, reactivePxCount);
             retirePoolSlot(
                 ng.directTransientPool,
                 firedodo_d3d12_render_graph::RgTransientSlot::DlssReactiveMask,
@@ -823,7 +831,7 @@ namespace firedodo_d3d12_cutover
 
         D3D12_RESOURCE_DESC shoreDepthDesc = preHdrDesc;
         shoreDepthDesc.Format = DXGI_FORMAT_R32_TYPELESS;
-        shoreDepthDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        shoreDepthDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
         if (FAILED(dev->CreateCommittedResource(
                 &defaultHeap, D3D12_HEAP_FLAG_NONE, &shoreDepthDesc,
                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
@@ -837,6 +845,33 @@ namespace firedodo_d3d12_cutover
             return false;
         }
         (void)st.waterOpaqueShoreDepthD3D12->SetName(L"Firedodo_WaterOpaqueShoreDepth");
+        if (!ng.waterOpaqueShoreDepthDsvHeap)
+        {
+            D3D12_DESCRIPTOR_HEAP_DESC dsvHd = {};
+            dsvHd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+            dsvHd.NumDescriptors = 1u;
+            dsvHd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+            if (FAILED(dev->CreateDescriptorHeap(
+                    &dsvHd, __uuidof(ID3D12DescriptorHeap),
+                    reinterpret_cast<void**>(&ng.waterOpaqueShoreDepthDsvHeap))) ||
+                !ng.waterOpaqueShoreDepthDsvHeap)
+            {
+                ng.waterOpaqueShoreDepthDsvHeap = nullptr;
+            }
+            else
+            {
+                (void)ng.waterOpaqueShoreDepthDsvHeap->SetName(L"Firedodo_WaterOpaqueShoreDepthDsvHeap");
+            }
+        }
+        if (ng.waterOpaqueShoreDepthDsvHeap)
+        {
+            D3D12_DEPTH_STENCIL_VIEW_DESC shoreDsv = {};
+            shoreDsv.Format = DXGI_FORMAT_D32_FLOAT;
+            shoreDsv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+            dev->CreateDepthStencilView(
+                st.waterOpaqueShoreDepthD3D12, &shoreDsv,
+                ng.waterOpaqueShoreDepthDsvHeap->GetCPUDescriptorHandleForHeapStart());
+        }
 
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
         srvDesc.Format = worldHdrFormat;
@@ -1775,19 +1810,25 @@ float PSResolveDepthRevZ(float4 p : SV_Position) : SV_Depth
         {
             D3D12_DESCRIPTOR_RANGE srvRange = {};
             srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-            srvRange.NumDescriptors = 5u;
+            srvRange.NumDescriptors = 11u;
             srvRange.BaseShaderRegister = 0u;
             srvRange.OffsetInDescriptorsFromTableStart = 0u;
 
-            D3D12_ROOT_PARAMETER param = {};
-            param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-            param.DescriptorTable.NumDescriptorRanges = 1u;
-            param.DescriptorTable.pDescriptorRanges = &srvRange;
-            param.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+            D3D12_ROOT_PARAMETER params[2] = {};
+            params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            params[0].DescriptorTable.NumDescriptorRanges = 1u;
+            params[0].DescriptorTable.pDescriptorRanges = &srvRange;
+            params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+            params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            params[1].Constants.ShaderRegister = 0u;
+            params[1].Constants.RegisterSpace = 0u;
+            params[1].Constants.Num32BitValues = 4u;
+            params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
             D3D12_ROOT_SIGNATURE_DESC rsDesc = {};
-            rsDesc.NumParameters = 1u;
-            rsDesc.pParameters = &param;
+            rsDesc.NumParameters = 2u;
+            rsDesc.pParameters = params;
             rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
 
             if (!firedodo_d3d12_root_sig::createRootSignature1_1OrFallback(
@@ -1808,7 +1849,7 @@ float PSResolveDepthRevZ(float4 p : SV_Position) : SV_Depth
                 !firedodoCompileD3D12HlslBytecode(
                     dev, "dxr_hdr_refl_comp_vs_v1", hlsl, hlslLen, "VSDxrHdrCompositeFullScreen", "vs", true, compVs) ||
                 !firedodoCompileD3D12HlslBytecode(
-                    dev, "dxr_hdr_refl_comp_ps_v9", hlsl, hlslLen, "PSDxrHdrComposite", "ps", true, compPs))
+                    dev, "dxr_hdr_refl_comp_ps_v13", hlsl, hlslLen, "PSDxrHdrComposite", "ps", true, compPs))
             {
                 ng.dxrCompositeInitFailed = true;
                 return false;
@@ -1819,9 +1860,11 @@ float PSResolveDepthRevZ(float4 p : SV_Position) : SV_Depth
             psoDesc.pRootSignature = ng.dxrCompositeRootSig;
             psoDesc.VS = {compVs.data(), compVs.size()};
             psoDesc.PS = {compPs.data(), compPs.size()};
+            // Phase 2 (F1/F7): Pure additive blend (signed HDR RTV) preserves foreground alpha/glass color
+            // untouched while subtracting exact raster indirect terms and scaling RT energy by transmittance T.
             psoDesc.BlendState.RenderTarget[0].BlendEnable = TRUE;
             psoDesc.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
-            psoDesc.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+            psoDesc.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_ONE;
             psoDesc.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
             psoDesc.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ZERO;
             psoDesc.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ONE;
@@ -1835,13 +1878,213 @@ float PSResolveDepthRevZ(float4 p : SV_Position) : SV_Depth
             psoDesc.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
             psoDesc.SampleDesc.Count = 1u;
             if (FAILED(::firedodoLoadOrCreateGraphicsPso(
-                    dev, L"ng_dxr_composite_pso_v7", psoDesc, &ng.dxrCompositePso)) ||
+                    dev, L"ng_dxr_composite_pso_v10", psoDesc, &ng.dxrCompositePso)) ||
                 !ng.dxrCompositePso)
             {
                 ng.dxrCompositeInitFailed = true;
                 return false;
             }
         }
+        return true;
+    }
+
+    bool ensureDirectNativePhase2TargetsReadyLocked(
+        FiredodoD3D12NativeCutoverState& st,
+        U32 width,
+        U32 height,
+        bool needIndirectSplit) noexcept
+    {
+        auto& ng = nextGenState();
+        ID3D12Device* dev = st.directPresentDevice;
+        if (!dev || width == 0u || height == 0u || !st.directPresentSrvMasterHeap || st.directPresentSrvDescriptorSize == 0u)
+        {
+            return false;
+        }
+        const U32 halfW = (width + 1u) / 2u;
+        const U32 halfH = (height + 1u) / 2u;
+        const bool needSizeRebuild = (ng.phase2TargetsWidth != width || ng.phase2TargetsHeight != height);
+        const bool needOpt = (ng.alphaOpticalDepthD3D12 == nullptr) || needSizeRebuild;
+        const bool needSplit = needIndirectSplit && (ng.rasterDiffAmbD3D12 == nullptr || ng.rasterSpecIblD3D12 == nullptr || needSizeRebuild);
+        const bool needWaterRt =
+            (ng.waterRtSurfD3D12 == nullptr || ng.waterRtPrevReflD3D12 == nullptr ||
+             ng.waterRtHalfReflD3D12 == nullptr || ng.waterRtHalfWidth != halfW ||
+             ng.waterRtHalfHeight != halfH || needSizeRebuild);
+        if (!needOpt && !needSplit && !needWaterRt && ng.phase2ClearCpuHeap != nullptr)
+        {
+            return true;
+        }
+        if (!ng.phase2ClearCpuHeap)
+        {
+            D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+            hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            hd.NumDescriptors = 5u;
+            hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+            if (FAILED(dev->CreateDescriptorHeap(
+                    &hd, __uuidof(ID3D12DescriptorHeap),
+                    reinterpret_cast<void**>(&ng.phase2ClearCpuHeap))) ||
+                !ng.phase2ClearCpuHeap)
+            {
+                ng.phase2ClearCpuHeap = nullptr;
+                return false;
+            }
+            (void)ng.phase2ClearCpuHeap->SetName(L"Firedodo_Phase2ClearCpuHeap");
+        }
+        auto retireOld = [&](ID3D12Resource*& res, U64 approxBytes) noexcept {
+            if (!res) return;
+            try
+            {
+                st.deferredReleaseQueue.push_back({res, st.directPresentFenceValue + 1u, approxBytes});
+            }
+            catch (...)
+            {
+                res->Release();
+            }
+            res = nullptr;
+        };
+        if (needSizeRebuild)
+        {
+            const U64 oldPx = static_cast<U64>(ng.phase2TargetsWidth) * ng.phase2TargetsHeight;
+            const U64 oldHalfPx = static_cast<U64>(ng.waterRtHalfWidth) * ng.waterRtHalfHeight;
+            retireOld(ng.alphaOpticalDepthD3D12, oldPx * 4u);
+            retireOld(ng.rasterDiffAmbD3D12, oldPx * 8u);
+            retireOld(ng.rasterSpecIblD3D12, oldPx * 8u);
+            retireOld(ng.waterRtSurfD3D12, oldPx * 8u);
+            retireOld(ng.waterRtPrevReflD3D12, oldPx * 8u);
+            retireOld(ng.waterRtHalfReflD3D12, oldHalfPx * 8u);
+            ng.phase2TargetsWidth = 0u;
+            ng.phase2TargetsHeight = 0u;
+            ng.waterRtHalfWidth = 0u;
+            ng.waterRtHalfHeight = 0u;
+        }
+        D3D12_HEAP_PROPERTIES defaultHeap = {};
+        defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        defaultHeap.CreationNodeMask = 1u;
+        defaultHeap.VisibleNodeMask = 1u;
+        auto masterCpuAt = [&](U32 slotIdx) noexcept -> D3D12_CPU_DESCRIPTOR_HANDLE {
+            D3D12_CPU_DESCRIPTOR_HANDLE h = st.directPresentSrvMasterHeap->GetCPUDescriptorHandleForHeapStart();
+            h.ptr += static_cast<SIZE_T>(slotIdx) * st.directPresentSrvDescriptorSize;
+            return h;
+        };
+        auto clearCpuAt = [&](U32 idx) noexcept -> D3D12_CPU_DESCRIPTOR_HANDLE {
+            D3D12_CPU_DESCRIPTOR_HANDLE h = ng.phase2ClearCpuHeap->GetCPUDescriptorHandleForHeapStart();
+            h.ptr += static_cast<SIZE_T>(idx) * st.directPresentSrvDescriptorSize;
+            return h;
+        };
+        if (!ng.alphaOpticalDepthD3D12)
+        {
+            D3D12_RESOURCE_DESC d = {};
+            d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            d.Width = width;
+            d.Height = height;
+            d.DepthOrArraySize = 1;
+            d.MipLevels = 1;
+            d.Format = DXGI_FORMAT_R32_UINT;
+            d.SampleDesc.Count = 1u;
+            d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if (FAILED(dev->CreateCommittedResource(
+                    &defaultHeap, D3D12_HEAP_FLAG_NONE, &d,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                    __uuidof(ID3D12Resource), reinterpret_cast<void**>(&ng.alphaOpticalDepthD3D12))) ||
+                !ng.alphaOpticalDepthD3D12)
+            {
+                ng.alphaOpticalDepthD3D12 = nullptr;
+                return false;
+            }
+            (void)ng.alphaOpticalDepthD3D12->SetName(L"Firedodo_AlphaOpticalDepth");
+            D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {};
+            uav.Format = DXGI_FORMAT_R32_UINT;
+            uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            dev->CreateUnorderedAccessView(ng.alphaOpticalDepthD3D12, nullptr, &uav, masterCpuAt(kDirectNativeAlphaOpticalDepthUavSlot));
+            dev->CreateUnorderedAccessView(ng.alphaOpticalDepthD3D12, nullptr, &uav, clearCpuAt(0u));
+            firedodoCoreMarkMasterSrvDescriptorDirtyLocked(kDirectNativeAlphaOpticalDepthUavSlot);
+        }
+        if (needIndirectSplit)
+        {
+            auto makeSplitTex = [&](ID3D12Resource*& tex, const wchar_t* nm, U32 uavSlot, U32 clearIdx) noexcept -> bool {
+                if (tex) return true;
+                D3D12_RESOURCE_DESC d = {};
+                d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                d.Width = width;
+                d.Height = height;
+                d.DepthOrArraySize = 1;
+                d.MipLevels = 1;
+                d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                d.SampleDesc.Count = 1u;
+                d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                if (FAILED(dev->CreateCommittedResource(
+                        &defaultHeap, D3D12_HEAP_FLAG_NONE, &d,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                        __uuidof(ID3D12Resource), reinterpret_cast<void**>(&tex))) ||
+                    !tex)
+                {
+                    tex = nullptr;
+                    return false;
+                }
+                (void)tex->SetName(nm);
+                D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {};
+                uav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                dev->CreateUnorderedAccessView(tex, nullptr, &uav, masterCpuAt(uavSlot));
+                dev->CreateUnorderedAccessView(tex, nullptr, &uav, clearCpuAt(clearIdx));
+                firedodoCoreMarkMasterSrvDescriptorDirtyLocked(uavSlot);
+                return true;
+            };
+            if (!makeSplitTex(ng.rasterDiffAmbD3D12, L"Firedodo_RasterDiffAmb", kDirectNativeRasterDiffAmbUavSlot, 1u) ||
+                !makeSplitTex(ng.rasterSpecIblD3D12, L"Firedodo_RasterSpecIbl", kDirectNativeRasterSpecIblUavSlot, 2u))
+            {
+                return false;
+            }
+        }
+        if (needWaterRt)
+        {
+            auto makeWaterRtTex = [&](ID3D12Resource*& tex, const wchar_t* nm, U32 tw, U32 th,
+                                      D3D12_RESOURCE_STATES initState, U32 uavSlot, U32 clearIdx) noexcept -> bool {
+                if (tex) return true;
+                D3D12_RESOURCE_DESC d = {};
+                d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                d.Width = tw;
+                d.Height = th;
+                d.DepthOrArraySize = 1;
+                d.MipLevels = 1;
+                d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                d.SampleDesc.Count = 1u;
+                d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                if (FAILED(dev->CreateCommittedResource(
+                        &defaultHeap, D3D12_HEAP_FLAG_NONE, &d,
+                        initState, nullptr,
+                        __uuidof(ID3D12Resource), reinterpret_cast<void**>(&tex))) ||
+                    !tex)
+                {
+                    tex = nullptr;
+                    return false;
+                }
+                (void)tex->SetName(nm);
+                if (uavSlot != 0u)
+                {
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {};
+                    uav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                    dev->CreateUnorderedAccessView(tex, nullptr, &uav, masterCpuAt(uavSlot));
+                    if (clearIdx != 0xFFFFFFFFu)
+                    {
+                        dev->CreateUnorderedAccessView(tex, nullptr, &uav, clearCpuAt(clearIdx));
+                    }
+                    firedodoCoreMarkMasterSrvDescriptorDirtyLocked(uavSlot);
+                }
+                return true;
+            };
+            const D3D12_RESOURCE_STATES surfSteady =
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            if (makeWaterRtTex(ng.waterRtSurfD3D12, L"Firedodo_WaterRtSurf", width, height, surfSteady, kDirectNativeWaterRtSurfUavSlot, 3u) &&
+                makeWaterRtTex(ng.waterRtPrevReflD3D12, L"Firedodo_WaterRtPrevRefl", width, height, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, kDirectNativeWaterRtPrevReflUavSlot, 4u) &&
+                makeWaterRtTex(ng.waterRtHalfReflD3D12, L"Firedodo_WaterRtHalfRefl", halfW, halfH, D3D12_RESOURCE_STATE_COMMON, kDirectNativeWaterRtHalfReflUavSlot, 0xFFFFFFFFu))
+            {
+                ng.waterRtHalfWidth = halfW;
+                ng.waterRtHalfHeight = halfH;
+            }
+        }
+        ng.phase2TargetsWidth = width;
+        ng.phase2TargetsHeight = height;
         return true;
     }
 
@@ -1872,15 +2115,32 @@ float PSResolveDepthRevZ(float4 p : SV_Position) : SV_Depth
             srvRange.BaseShaderRegister = 0u;
             srvRange.OffsetInDescriptorsFromTableStart = 0u;
 
-            D3D12_ROOT_PARAMETER param = {};
-            param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-            param.DescriptorTable.NumDescriptorRanges = 1u;
-            param.DescriptorTable.pDescriptorRanges = &srvRange;
-            param.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+            D3D12_DESCRIPTOR_RANGE uavRange = {};
+            uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+            uavRange.NumDescriptors = 1u;
+            uavRange.BaseShaderRegister = 0u;
+            uavRange.OffsetInDescriptorsFromTableStart = 0u;
+
+            D3D12_ROOT_PARAMETER params[3] = {};
+            params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            params[0].DescriptorTable.NumDescriptorRanges = 1u;
+            params[0].DescriptorTable.pDescriptorRanges = &srvRange;
+            params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+            params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            params[1].DescriptorTable.NumDescriptorRanges = 1u;
+            params[1].DescriptorTable.pDescriptorRanges = &uavRange;
+            params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+            params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            params[2].Constants.ShaderRegister = 0u;
+            params[2].Constants.RegisterSpace = 0u;
+            params[2].Constants.Num32BitValues = 1u;
+            params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
             D3D12_ROOT_SIGNATURE_DESC rsDesc = {};
-            rsDesc.NumParameters = 1u;
-            rsDesc.pParameters = &param;
+            rsDesc.NumParameters = 3u;
+            rsDesc.pParameters = params;
             rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
 
             if (!firedodo_d3d12_root_sig::createRootSignature1_1OrFallback(
@@ -1902,7 +2162,7 @@ float PSResolveDepthRevZ(float4 p : SV_Position) : SV_Depth
                 !firedodoCompileD3D12HlslBytecode(
                     dev, "wboit_resolve_vs_v1", hlsl, hlslLen, "VSWboitResolveFullScreen", "vs", true, resVs) ||
                 !firedodoCompileD3D12HlslBytecode(
-                    dev, "wboit_resolve_ps_v1", hlsl, hlslLen, "PSWboitResolve", "ps", true, resPs))
+                    dev, "wboit_resolve_ps_v2", hlsl, hlslLen, "PSWboitResolve", "ps", true, resPs))
             {
                 ng.wboitInitFailed = true;
                 return false;
@@ -1929,7 +2189,7 @@ float PSResolveDepthRevZ(float4 p : SV_Position) : SV_Depth
             psoDesc.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
             psoDesc.SampleDesc.Count = 1u;
             if (FAILED(::firedodoLoadOrCreateGraphicsPso(
-                    dev, L"ng_wboit_resolve_pso_v1", psoDesc, &ng.wboitResolvePso)) ||
+                    dev, L"ng_wboit_resolve_pso_v2", psoDesc, &ng.wboitResolvePso)) ||
                 !ng.wboitResolvePso)
             {
                 ng.wboitInitFailed = true;
@@ -1979,6 +2239,9 @@ float PSResolveDepthRevZ(float4 p : SV_Position) : SV_Depth
         D3D12_CLEAR_VALUE revClear = {};
         revClear.Format = DXGI_FORMAT_R8_UNORM;
         revClear.Color[0] = 1.0f;
+        revClear.Color[1] = 1.0f;
+        revClear.Color[2] = 1.0f;
+        revClear.Color[3] = 1.0f;
 
         RgDeferReleaseCtx deferCtx{&st, st.directPresentFenceValue + 1u};
         firedodo_d3d12_render_graph::RgDeferReleaseFn deferFn =
@@ -2603,16 +2866,16 @@ float4 PSMeshOutlineMain(VSMeshOutlineOut pin) : SV_Target
         {
             D3D12_DESCRIPTOR_RANGE ranges[2] = {};
             ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-            ranges[0].NumDescriptors = 2u; // t0 = gPreAlphaHdr, t1 = gPostAlphaHdr
+            ranges[0].NumDescriptors = 3u; // t0 = gPreAlphaHdr, t1 = gPostAlphaHdr, t2 = gAlphaOptDepth
             ranges[0].BaseShaderRegister = 0u;
             ranges[0].RegisterSpace = 0u;
             ranges[0].OffsetInDescriptorsFromTableStart = 0u;
 
             ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-            ranges[1].NumDescriptors = 1u; // u0 = gReactiveMaskOut
+            ranges[1].NumDescriptors = 2u; // u0 = gReactiveMaskOut, u1 = gTransparencyHintOut
             ranges[1].BaseShaderRegister = 0u;
             ranges[1].RegisterSpace = 0u;
-            ranges[1].OffsetInDescriptorsFromTableStart = 2u;
+            ranges[1].OffsetInDescriptorsFromTableStart = 3u;
 
             D3D12_ROOT_PARAMETER params[2] = {};
             params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -2652,7 +2915,7 @@ float4 PSMeshOutlineMain(VSMeshOutlineOut pin) : SV_Target
             }
             std::vector<std::uint8_t> csBytes;
             if (!firedodoCompileD3D12HlslBytecode(
-                    dev, "dlss_reactive_mask_cs_v1", hlsl, hlslLen, "CSBuildDlssReactiveMask", "cs", true, csBytes))
+                    dev, "dlss_reactive_mask_cs_v2", hlsl, hlslLen, "CSBuildDlssReactiveMask", "cs", true, csBytes))
             {
                 ng.dlssReactiveInitFailed = true;
                 return false;
@@ -2662,7 +2925,7 @@ float4 PSMeshOutlineMain(VSMeshOutlineOut pin) : SV_Target
             psoDesc.pRootSignature = ng.dlssReactiveCsRootSig;
             psoDesc.CS = {csBytes.data(), csBytes.size()};
             if (FAILED(::firedodoLoadOrCreateComputePso(
-                    dev, L"dlss_reactive_mask_cs_v1", psoDesc, &ng.dlssReactiveCsPso)) ||
+                    dev, L"dlss_reactive_mask_cs_v2", psoDesc, &ng.dlssReactiveCsPso)) ||
                 !ng.dlssReactiveCsPso)
             {
                 ng.dlssReactiveInitFailed = true;
@@ -2703,6 +2966,7 @@ float4 PSMeshOutlineMain(VSMeshOutlineOut pin) : SV_Target
                 r = nullptr;
             };
             pushOld(ng.directPresentPreAlphaHdrD3D12, oldPx * 8u);
+            pushOld(ng.directPresentDlssTransparencyHintD3D12, oldPx);
             ng.directTransientPool.retireSlot(
                 firedodo_d3d12_render_graph::RgTransientSlot::DlssReactiveMask, deferFn, &deferCtx);
             ng.directPresentDlssReactiveMaskD3D12 = nullptr;
@@ -2740,6 +3004,36 @@ float4 PSMeshOutlineMain(VSMeshOutlineOut pin) : SV_Target
             }
             (void)ng.directPresentPreAlphaHdrD3D12->SetName(L"Firedodo_PreAlphaHdrSnapshot");
             setD3D12PageableResidencyPriorityMaximum(dev, ng.directPresentPreAlphaHdrD3D12);
+        }
+
+        if (!ng.directPresentDlssTransparencyHintD3D12)
+        {
+            D3D12_RESOURCE_DESC transDesc = {};
+            transDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            transDesc.Width = width;
+            transDesc.Height = height;
+            transDesc.DepthOrArraySize = 1;
+            transDesc.MipLevels = 1;
+            transDesc.Format = DXGI_FORMAT_R8_UNORM;
+            transDesc.SampleDesc.Count = 1u;
+            transDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if (SUCCEEDED(dev->CreateCommittedResource(
+                    &defaultHeap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &transDesc,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    nullptr,
+                    __uuidof(ID3D12Resource),
+                    reinterpret_cast<void**>(&ng.directPresentDlssTransparencyHintD3D12))) &&
+                ng.directPresentDlssTransparencyHintD3D12)
+            {
+                (void)ng.directPresentDlssTransparencyHintD3D12->SetName(L"Firedodo_DlssTransparencyHint");
+                setD3D12PageableResidencyPriorityMaximum(dev, ng.directPresentDlssTransparencyHintD3D12);
+            }
+            else
+            {
+                ng.directPresentDlssTransparencyHintD3D12 = nullptr;
+            }
         }
 
         D3D12_RESOURCE_DESC maskDesc = {};
@@ -3772,9 +4066,9 @@ float2 PSSkyVelocityMain(VSSkyVelOut pin) : SV_Target0
         {
             const char* csHlsl = firedodoGetNativeContactShadowsComputeHlsl();
             if (!createNativeComputeRootSigLocked(
-                    dev, 40u, 3u, 1u, false, ng.contactShadowsRootSig) ||
+                    dev, 40u, 4u, 1u, false, ng.contactShadowsRootSig) ||
                 !compileAndCreateNativeComputePsoLocked(
-                    dev, ng.contactShadowsRootSig, "native_contact_shadows_cs_v3", csHlsl,
+                    dev, ng.contactShadowsRootSig, "native_contact_shadows_cs_v4", csHlsl,
                     "CSContactShadowsMain", ng.contactShadowsPso))
             {
                 ng.contactShadowsInitFailed = true;
@@ -3974,7 +4268,7 @@ float2 PSSkyVelocityMain(VSSkyVelOut pin) : SV_Target0
             ranges[0].BaseShaderRegister = 0u;
             ranges[0].OffsetInDescriptorsFromTableStart = 0u;
             ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-            ranges[1].NumDescriptors = 1u; // u0
+            ranges[1].NumDescriptors = 2u; // u0=shadowMask, u1=curLinDepth
             ranges[1].BaseShaderRegister = 0u;
             ranges[1].OffsetInDescriptorsFromTableStart = 7u;
 
@@ -4026,7 +4320,7 @@ float2 PSSkyVelocityMain(VSSkyVelOut pin) : SV_Target0
         {
             const char* ssHlsl = firedodoGetScreenSpaceSunShadowComputeHlsl();
             if (!compileAndCreateNativeComputePsoLocked(
-                    dev, ng.screenShadowRootSig, "native_screen_sun_shadow_cs_v5", ssHlsl,
+                    dev, ng.screenShadowRootSig, "native_screen_sun_shadow_cs_v8", ssHlsl,
                     "CSScreenSpaceSunShadowMaskMain", ng.screenShadowPso))
             {
                 ng.screenShadowInitFailed = true;
@@ -4034,16 +4328,24 @@ float2 PSSkyVelocityMain(VSSkyVelOut pin) : SV_Target0
             }
         }
 
-        if (!ng.screenShadowMaskTex || ng.screenShadowMaskW != renderW || ng.screenShadowMaskH != renderH)
+        if (!ng.screenShadowMaskTex || !ng.screenShadowLinDepthTex[0] || !ng.screenShadowLinDepthTex[1] ||
+            ng.screenShadowMaskW != renderW || ng.screenShadowMaskH != renderH)
         {
-            if (ng.screenShadowMaskTex)
-            {
-                const U64 oldBytes = static_cast<U64>(ng.screenShadowMaskW) * ng.screenShadowMaskH;
-                const U64 retireFence = st.directPresentFenceValue + 1u;
-                try { st.deferredReleaseQueue.push_back({ng.screenShadowMaskTex, retireFence, oldBytes}); }
-                catch (...) { ng.screenShadowMaskTex->Release(); }
-                ng.screenShadowMaskTex = nullptr;
-            }
+            const U64 oldBytes = static_cast<U64>(ng.screenShadowMaskW) * ng.screenShadowMaskH;
+            const U64 retireFence = st.directPresentFenceValue + 1u;
+            auto retireTex = [&](ID3D12Resource*& res, U64 bytes) noexcept {
+                if (res)
+                {
+                    try { st.deferredReleaseQueue.push_back({res, retireFence, bytes}); }
+                    catch (...) { res->Release(); }
+                    res = nullptr;
+                }
+            };
+            retireTex(ng.screenShadowMaskTex, oldBytes);
+            retireTex(ng.screenShadowLinDepthTex[0], oldBytes * 4u);
+            retireTex(ng.screenShadowLinDepthTex[1], oldBytes * 4u);
+            ng.screenShadowLinDepthPingPongIdx = 0u;
+            ng.screenShadowLinDepthValid = false;
             ng.screenShadowMaskW = 0u;
             ng.screenShadowMaskH = 0u;
             ng.lastBoundScreenShadowMask = nullptr;
@@ -4073,6 +4375,26 @@ float2 PSSkyVelocityMain(VSSkyVelOut pin) : SV_Target0
                 return false;
             }
             (void)ng.screenShadowMaskTex->SetName(L"Firedodo_ScreenSpaceSunShadowMask");
+
+            D3D12_RESOURCE_DESC linDepthDesc = maskDesc;
+            linDepthDesc.Format = DXGI_FORMAT_R32_FLOAT;
+            for (U32 li = 0u; li < 2u; ++li)
+            {
+                if (FAILED(dev->CreateCommittedResource(
+                        &defHeap, D3D12_HEAP_FLAG_NONE, &linDepthDesc,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        nullptr, __uuidof(ID3D12Resource),
+                        reinterpret_cast<void**>(&ng.screenShadowLinDepthTex[li]))) ||
+                    !ng.screenShadowLinDepthTex[li])
+                {
+                    retireTex(ng.screenShadowMaskTex, static_cast<U64>(renderW) * renderH);
+                    retireTex(ng.screenShadowLinDepthTex[0], static_cast<U64>(renderW) * renderH * 4u);
+                    retireTex(ng.screenShadowLinDepthTex[1], static_cast<U64>(renderW) * renderH * 4u);
+                    return false;
+                }
+                (void)ng.screenShadowLinDepthTex[li]->SetName(
+                    li == 0u ? L"Firedodo_ScreenShadowLinDepth0" : L"Firedodo_ScreenShadowLinDepth1");
+            }
             ng.screenShadowMaskW = renderW;
             ng.screenShadowMaskH = renderH;
         }

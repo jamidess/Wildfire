@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Opt-in CPU evidence at TE publication and draw registration; no GPU/pixel proof.
 #ifndef NOMINMAX
 #define NOMINMAX

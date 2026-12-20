@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 # Imported by the strict projection parser. Owned-upload values, not GPU tags.
 function NeighborhoodFields($r,[string]$allowed){
     foreach($k in $r.Keys){Require ($k -cin $allowed.Split(' ')) "Undeclared neighborhood field $k"}

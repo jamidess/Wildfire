@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Several independent native projectors share one common HDR lighting draw.
 // Frozen native caster, material and readback fixtures are reused unchanged.
 // No GL frame/light-map image feeds a production resource in this proof.

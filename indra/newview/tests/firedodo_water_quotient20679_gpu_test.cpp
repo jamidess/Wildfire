@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Independent fragment quotient construction, unchanged homogeneous vertices.
 #define FIREDODO_WATER_EXPLICIT_QUOTIENT_TEST
 #define FIREDODO_WATER_ORDER_HELPERS_ONLY

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 // Round 54 (Gap G15): Compact 40-byte GPU Rigged Bind Vertex Format.
 // Shrinks the persistent GPU rigged bind vertex arena & delta uploads from 64 B -> 40 B/vertex
@@ -112,10 +114,10 @@ namespace firedodo_d3d12_compact_rigged_vb
             ox = tx;
             oy = ty;
         }
-        const float qx = std::clamp(std::round(ox * 32767.0f), -32767.0f, 32767.0f);
-        const float qy = std::clamp(std::round(oy * 32767.0f), -32767.0f, 32767.0f);
-        const std::int16_t ix = static_cast<std::int16_t>(qx);
-        const std::int16_t iy = static_cast<std::int16_t>(qy);
+        const float sx = std::clamp(ox * 32767.0f, -32767.0f, 32767.0f);
+        const float sy = std::clamp(oy * 32767.0f, -32767.0f, 32767.0f);
+        const std::int16_t ix = static_cast<std::int16_t>(sx + ((sx >= 0.0f) ? 0.5f : -0.5f));
+        const std::int16_t iy = static_cast<std::int16_t>(sy + ((sy >= 0.0f) ? 0.5f : -0.5f));
         return static_cast<std::uint32_t>(static_cast<std::uint16_t>(ix)) |
                (static_cast<std::uint32_t>(static_cast<std::uint16_t>(iy)) << 16u);
     }
@@ -180,8 +182,8 @@ namespace firedodo_d3d12_compact_rigged_vb
             w3 = 0.0f;
         }
         const auto q16 = [](float v) noexcept -> std::uint32_t {
-            const float scaled = std::clamp(std::round(v * 65535.0f), 0.0f, 65535.0f);
-            return static_cast<std::uint32_t>(scaled);
+            const float scaled = std::clamp(v * 65535.0f, 0.0f, 65535.0f);
+            return static_cast<std::uint32_t>(scaled + 0.5f);
         };
         outLo = q16(w0) | (q16(w1) << 16u);
         outHi = q16(w2) | (q16(w3) << 16u);

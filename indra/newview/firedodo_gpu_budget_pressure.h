@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /** Read-only GPU accounting and gradual streamed-texture pressure feedback. */
 #ifndef FIREDODO_GPU_BUDGET_PRESSURE_H
 #define FIREDODO_GPU_BUDGET_PRESSURE_H

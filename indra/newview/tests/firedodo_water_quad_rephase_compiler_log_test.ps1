@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 param([string]$OptimizedLog=(Join-Path $PSScriptRoot '../../../doc/firedodo_water_quad_rephase_compiler_optimized_20261008.log'),
       [string]$NooptLog=(Join-Path $PSScriptRoot '../../../doc/firedodo_water_quad_rephase_compiler_noopt_20261008.log'),
       [string]$PreciseLog=(Join-Path $PSScriptRoot '../../../doc/firedodo_water_quad_rephase_compiler_precise_20261008.log'))

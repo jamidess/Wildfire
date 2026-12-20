@@ -530,6 +530,18 @@ void LLPresetsManager::loadPreset(const std::string& subdirectory, std::string n
     bool edit_camera_movement = gSavedSettings.getBOOL("EditCameraMovement");
 
     const bool is_graphic_preset = (PRESETS_GRAPHIC == subdirectory);
+    LLSD preset_map;
+    bool has_preset_map = false;
+    if (is_graphic_preset && LLFile::isfile(full_path))
+    {
+        llifstream preset_file(full_path.c_str());
+        if (preset_file.is_open() &&
+            LLSDSerialize::fromXML(preset_map, preset_file) != LLSDParser::PARSE_FAILURE &&
+            preset_map.isMap())
+        {
+            has_preset_map = true;
+        }
+    }
     const bool prev_skip_reload = LLViewerShaderMgr::sSkipReload;
     if (is_graphic_preset)
     {
@@ -545,6 +557,22 @@ void LLPresetsManager::loadPreset(const std::string& subdirectory, std::string n
         mIgnoreChangedSignal = false;
         if(PRESETS_GRAPHIC == subdirectory)
         {
+            // F1: Reset any graphics preset control omitted by older or Firestorm-imported presets
+            // to its default so no stale Wildfire/legacy values leak across preset loads.
+            if (has_preset_map)
+            {
+                for (const std::string& ctrl_name : mGraphicPresetControls)
+                {
+                    if (!preset_map.has(ctrl_name))
+                    {
+                        if (auto control = gSavedSettings.getControl(ctrl_name))
+                        {
+                            control->resetToDefault(true);
+                        }
+                    }
+                }
+            }
+
             gSavedSettings.setString("PresetGraphicActive", name);
 
             // <FS> [FIRE-35390] Old viewer presets have these as true and 0.7, whereas the equivalent on modern viewers is false and 1.0
@@ -553,6 +581,19 @@ void LLPresetsManager::loadPreset(const std::string& subdirectory, std::string n
             if (auto control = gSavedSettings.getControl("RenderSkyAmbientScale"))
                 control->resetToDefault(true);
             // </FS>
+
+            // F6: RenderReflectionsEnabled is deprecated; never let an old preset leave it disabled.
+            if (auto control = gSavedSettings.getControl("RenderReflectionsEnabled"))
+                control->resetToDefault(true);
+
+            // 11.3: Keep RenderFSAAType=3 (DLSS) paired with a valid DLSS mode.
+            if (gSavedSettings.controlExists("RenderFSAAType") &&
+                gSavedSettings.controlExists("RenderDLSSMode") &&
+                gSavedSettings.getU32("RenderFSAAType") == 3u &&
+                gSavedSettings.getU32("RenderDLSSMode") == 0u)
+            {
+                gSavedSettings.setU32("RenderDLSSMode", 1u);
+            }
 
             // <FS:Ansariel> Update indirect controls
             LLAvatarComplexityControls::setIndirectControls();

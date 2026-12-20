@@ -172,7 +172,14 @@ void FSFloaterWearableFavorites::onOpen(const LLSD& /*info*/)
     {
         if (sFolderID.isNull())
         {
-            initCategory(boost::bind(&FSFloaterWearableFavorites::initialize, this));
+            LLHandle<LLFloater> handle = getHandle();
+            initCategory([handle](const LLUUID&)
+            {
+                if (auto* self = dynamic_cast<FSFloaterWearableFavorites*>(handle.get()))
+                {
+                    self->initialize();
+                }
+            });
         }
         else
         {
@@ -275,34 +282,14 @@ void FSFloaterWearableFavorites::initCategory(inventory_func_type callback)
         return;
     }
 
-    if (auto fs_favs_id = getWearableFavoritesFolderID(); fs_favs_id.has_value())
+    get_or_create_viewer_subfolder(FS_WEARABLE_FAVORITES_FOLDER, [callback](const LLUUID& new_cat_id)
     {
-        sFolderID = fs_favs_id.value();
-        callback(sFolderID);
-    }
-    else
-    {
-        LLUUID fs_root_cat_id = gInventory.findCategoryByName(ROOT_FIRESTORM_FOLDER);
-        if (fs_root_cat_id.isNull())
+        FSFloaterWearableFavorites::sFolderID = new_cat_id;
+        if (callback)
         {
-            gInventory.createNewCategory(gInventory.getRootFolderID(), LLFolderType::FT_NONE, ROOT_FIRESTORM_FOLDER, [callback](const LLUUID& new_cat_id)
-            {
-                gInventory.createNewCategory(new_cat_id, LLFolderType::FT_NONE, FS_WEARABLE_FAVORITES_FOLDER, [callback](const LLUUID& new_cat_id)
-                {
-                    FSFloaterWearableFavorites::sFolderID = new_cat_id;
-                    callback(new_cat_id);
-                });
-            });
+            callback(new_cat_id);
         }
-        else
-        {
-            gInventory.createNewCategory(fs_root_cat_id, LLFolderType::FT_NONE, FS_WEARABLE_FAVORITES_FOLDER, [callback](const LLUUID& new_cat_id)
-            {
-                FSFloaterWearableFavorites::sFolderID = new_cat_id;
-                callback(new_cat_id);
-            });
-        }
-    }
+    });
 }
 
 //static

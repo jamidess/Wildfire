@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Caller-list water haze for a real cube source with independent D24/mask extents.
 // The canonical fog/raster/blend shader is shared; only source sampling is explicit.
 #pragma once

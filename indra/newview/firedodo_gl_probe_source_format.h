@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Source render-target storage metadata only. Unsized RGBA may represent the
 // required RGBA8 storage only after all four actual component sizes/types agree.
 #pragma once

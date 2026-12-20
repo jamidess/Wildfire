@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 // Paket B (ARCH C1 + Gap G7/G9): Unified VRAM Governor, hard texRes overshoot
 // admission brake + accelerated pressure mip-trim policy, and eviction rescue

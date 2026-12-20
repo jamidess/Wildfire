@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 #if !defined(_WIN32)
 #error firedodo_native_frontend_backend.h requires Windows D3D12 headers

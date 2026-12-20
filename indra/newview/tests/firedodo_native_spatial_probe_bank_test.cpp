@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Native multi-probe publication -> compact GPU bank -> unchanged production
 // spatial selector. Native sources are GPU draws; readbacks are evidence only.
 #ifndef FIREDODO_NATIVE_SPATIAL_FILTER_FIXTURE

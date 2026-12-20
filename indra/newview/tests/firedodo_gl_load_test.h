@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Synthetic independent GL load, never samples the shared D3D textures.
 // No readback, error query or flush between enqueue() and acquisition.
 class AcquireGLLoad

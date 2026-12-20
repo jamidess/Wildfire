@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // One-use native default-probe source draw on its producer's command list.
 #pragma once
 #include "firedodo_native_reflection_probe_source_capture.h"

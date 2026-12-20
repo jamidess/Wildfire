@@ -545,8 +545,18 @@ bool LLSpatialGroup::removeObject(LLDrawable *drawablep, bool from_octree)
         return false;
     }
 
-    firedodoInvalidateRetainedSpatialGroup(this);
-    unbound();
+    // Paket L: During ~LLViewerRegion() teardown (region->isDead()), every partition and
+    // LLSpatialGroup in this region is destroyed immediately after killObjects() (and
+    // ~LLSpatialGroup() invalidates retained spatial-group state once per group). Skip
+    // per-object octree unbound(), retained-group scans, and dead-region rebuild queuing.
+    LLViewerObject* vobj = drawablep->getVObj().get();
+    const bool regionDying = (vobj != nullptr && vobj->getRegion() != nullptr && vobj->getRegion()->isDead());
+
+    if (!regionDying)
+    {
+        firedodoInvalidateRetainedSpatialGroup(this);
+        unbound();
+    }
     if (mOctreeNode && !from_octree)
     {
         drawablep->setGroup(NULL);
@@ -554,8 +564,11 @@ bool LLSpatialGroup::removeObject(LLDrawable *drawablep, bool from_octree)
     else
     {
         drawablep->setGroup(NULL);
-        setState(GEOM_DIRTY);
-        gPipeline.markRebuild(this);
+        if (!regionDying)
+        {
+            setState(GEOM_DIRTY);
+            gPipeline.markRebuild(this);
+        }
 
         if (drawablep->isSpatialBridge())
         {
@@ -572,7 +585,15 @@ bool LLSpatialGroup::removeObject(LLDrawable *drawablep, bool from_octree)
         if (getElementCount() == 0)
         { //delete draw map on last element removal since a rebuild might never happen
             mAvatarp = nullptr;
-            clearDrawMap();
+            if (regionDying)
+            {
+                mNativeGroupPassDraws.fill(nullptr);
+                mDrawMap.clear();
+            }
+            else
+            {
+                clearDrawMap();
+            }
         }
     }
     return true;
@@ -890,8 +911,8 @@ bool LLSpatialGroup::changeLOD()
     }
 
     LLSpatialPartition* part = getSpatialPartition();
-    bool wouldChangeLod = false;
-    if (part && part->mSlopRatio > 0.f)
+    bool wouldChangeLod = (mLastUpdateDistance < 0.f);
+    if (!wouldChangeLod && part && part->mSlopRatio > 0.f)
     {
         F32 ratio = (mDistance - mLastUpdateDistance)/(llmax(mLastUpdateDistance, mRadius));
 
@@ -907,7 +928,8 @@ bool LLSpatialGroup::changeLOD()
         // was large only due to another error, so this logic did not
         // need to be changed.
 
-        if (fabsf(ratio) >= part->mSlopRatio)
+        if (fabsf(ratio) >= part->mSlopRatio ||
+            (mDistance <= mRadius && fabsf(mDistance - mLastUpdateDistance) >= llmax(0.25f, mDistance * part->mSlopRatio)))
         {
             wouldChangeLod = true;
         }
@@ -925,6 +947,8 @@ bool LLSpatialGroup::changeLOD()
 
     if (firedodoIsNativeD3D12ZeroGlModeActive() &&
         firedodo_d3d12_gpu_scene::persistentGpuSceneEnabledMainThread() &&
+        !gPipeline.hasRenderDebugMask(LLPipeline::RENDER_DEBUG_LOD_INFO | LLPipeline::RENDER_DEBUG_TRIANGLE_COUNT) &&
+        !hasState(LLSpatialGroup::GEOM_DIRTY | LLSpatialGroup::MESH_DIRTY | LLSpatialGroup::NEW_DRAWINFO) &&
         part &&
         part->mPartitionType == LLViewerRegion::PARTITION_VOLUME &&
         !part->asBridge())
@@ -939,7 +963,11 @@ bool LLSpatialGroup::changeLOD()
             {
                 continue;
             }
-            if (drawablep->isActive() || vobj->isAttachment() || vobj->isAvatar() || vobj->isSelected())
+            if (drawablep->isActive() ||
+                drawablep->isState(LLDrawable::REBUILD_ALL | LLDrawable::IN_REBUILD_Q) ||
+                vobj->isAttachment() ||
+                vobj->isAvatar() ||
+                vobj->isSelected())
             {
                 allStaticOwned = false;
                 break;
@@ -950,6 +978,22 @@ bool LLSpatialGroup::changeLOD()
             {
                 allStaticOwned = false;
                 break;
+            }
+            if (vobj->getPCode() == LL_PCODE_VOLUME)
+            {
+                LLVOVolume* vov = static_cast<LLVOVolume*>(vobj);
+                LLVolume* curVol = vov->getVolume();
+                if (vov->isMesh() &&
+                    (vov->getLOD() < 3 || !curVol || !curVol->isMeshAssetLoaded() ||
+                     LLVolumeLODGroup::getVolumeDetailFromScale(curVol->getDetail()) < 3 ||
+                     !vov->isMeshAtTargetLod() ||
+                     vov->hasStaleMeshFaceGeometry()))
+                {
+                    firedodo_d3d12_gpu_scene::unownPersistentVolumeLod(objKey64);
+                    firedodo_d3d12_gpu_scene::markPersistentVolumeLodDirty(objKey64);
+                    allStaticOwned = false;
+                    break;
+                }
             }
             anyOwnedVolume = true;
         }

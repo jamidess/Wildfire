@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Exact live min=GL_NEAREST_MIPMAP_LINEAR, mag=GL_LINEAR capture and native
 // derivative sampling. The accepted BUMP fixture/oracles remain unchanged.
 #ifndef NOMINMAX

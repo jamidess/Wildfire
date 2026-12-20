@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Deferred BUMP capture CPU/mock observations. No GL context or GPU is opened.
 #include "../firedodo_gl_bump_capture.h"
 

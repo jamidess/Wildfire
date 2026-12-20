@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #include "firedodo_d3d12_step2a_cache_internal.h"
 
 #include <algorithm>
@@ -911,9 +913,19 @@ void AttachmentOwnerInvalidationTracker::consumePending(AttachmentInvalidationDe
     mFaceBindingMutSinceConsume = 0u;
 }
 
+static thread_local bool sAttachmentInvalidationTrackerDestroyed = false;
+
 AttachmentOwnerInvalidationTracker& threadAttachmentInvalidationTracker() noexcept
 {
     static thread_local AttachmentOwnerInvalidationTracker sTracker;
+    struct DestroyGuard
+    {
+        ~DestroyGuard() noexcept
+        {
+            sAttachmentInvalidationTrackerDestroyed = true;
+        }
+    };
+    static thread_local DestroyGuard sGuard;
     return sTracker;
 }
 
@@ -923,6 +935,10 @@ void noteObjectChildrenMutation(
     bool involvesAvatarOrAttachment,
     std::uint32_t ownerAvatarLocalId) noexcept
 {
+    if (sAttachmentInvalidationTrackerDestroyed)
+    {
+        return;
+    }
     (void)threadAttachmentInvalidationTracker().noteChildrenMutation(
         parentObj, childObj, involvesAvatarOrAttachment, ownerAvatarLocalId);
 }
@@ -932,12 +948,20 @@ void noteObjectMarkedDead(
     bool involvesAvatarOrAttachment,
     std::uint32_t ownerAvatarLocalId) noexcept
 {
+    if (sAttachmentInvalidationTrackerDestroyed)
+    {
+        return;
+    }
     (void)threadAttachmentInvalidationTracker().noteObjectMarkedDead(
         obj, involvesAvatarOrAttachment, ownerAvatarLocalId);
 }
 
 std::uint64_t attachmentHierarchyRevision() noexcept
 {
+    if (sAttachmentInvalidationTrackerDestroyed)
+    {
+        return 0u;
+    }
     return threadAttachmentInvalidationTracker().attachmentRevision();
 }
 

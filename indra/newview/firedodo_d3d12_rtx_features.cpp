@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // <FS:Firedodo>
 // firedodo_d3d12_rtx_features.cpp
 // D3D12 SwapChain, Present, HDR10 ColorSpace, Debug OSD, and Retired RTX Feature Stubs Facade.
@@ -10,6 +12,7 @@
 #include "firedodo_render_bridge_internal.h"
 #include "firedodo_d3d12_render_packet_internal.h"
 #include "firedodo_d3d12_render_thread_internal.h"
+#include "firedodo_d3d12_pso_library_internal.h"
 #include "firedodo_d3d12_caps_internal.h"
 #include "firedodo_d3d12_debug_text_atlas.h"
 #include "firedodo_dxr_static_arena_policy.h"
@@ -1692,15 +1695,103 @@ bool FiredodoRenderBridge::presentD3D12()
         U32 freedNodes = 0u;
         if (SUCCEEDED(device->QueryInterface(__uuidof(ID3D12DeviceRemovedExtendedData), reinterpret_cast<void**>(&dred))) && dred)
         {
+            auto dredNarrowName = [](const char* a, const wchar_t* w) -> std::string
+            {
+                if (a && a[0] != '\0')
+                {
+                    return std::string(a, strnlen(a, 160u));
+                }
+                std::string out;
+                if (w && w[0] != L'\0')
+                {
+                    for (std::size_t i = 0u; i < 160u && w[i] != L'\0'; ++i)
+                    {
+                        const wchar_t ch = w[i];
+                        out.push_back((ch >= 32 && ch < 127) ? static_cast<char>(ch) : '?');
+                    }
+                }
+                return out.empty() ? std::string("<unnamed>") : out;
+            };
+            auto dredOpName = [](D3D12_AUTO_BREADCRUMB_OP op) -> const char*
+            {
+                switch (op)
+                {
+                    case D3D12_AUTO_BREADCRUMB_OP_SETMARKER: return "SETMARKER";
+                    case D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT: return "BEGINEVENT";
+                    case D3D12_AUTO_BREADCRUMB_OP_ENDEVENT: return "ENDEVENT";
+                    case D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED: return "DRAWINST";
+                    case D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED: return "DRAWIDX";
+                    case D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT: return "EXECIND";
+                    case D3D12_AUTO_BREADCRUMB_OP_DISPATCH: return "DISPATCH";
+                    case D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION: return "COPYBUF";
+                    case D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION: return "COPYTEX";
+                    case D3D12_AUTO_BREADCRUMB_OP_COPYRESOURCE: return "COPYRES";
+                    case D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCE: return "RESOLVE";
+                    case D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW: return "CLEARRT";
+                    case D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW: return "CLEARDS";
+                    case D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER: return "BARRIER";
+                    case D3D12_AUTO_BREADCRUMB_OP_EXECUTEBUNDLE: return "BUNDLE";
+                    case D3D12_AUTO_BREADCRUMB_OP_PRESENT: return "PRESENT";
+                    case D3D12_AUTO_BREADCRUMB_OP_RESOLVEQUERYDATA: return "RESQUERY";
+                    case D3D12_AUTO_BREADCRUMB_OP_BUILDRAYTRACINGACCELERATIONSTRUCTURE: return "BUILDAS";
+                    case D3D12_AUTO_BREADCRUMB_OP_EMITRAYTRACINGACCELERATIONSTRUCTUREPOSTBUILDINFO: return "EMITASPB";
+                    case D3D12_AUTO_BREADCRUMB_OP_COPYRAYTRACINGACCELERATIONSTRUCTURE: return "COPYAS";
+                    case D3D12_AUTO_BREADCRUMB_OP_DISPATCHRAYS: return "DISPATCHRAYS";
+                    case D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH: return "DISPATCHMESH";
+                    default: return nullptr;
+                }
+            };
             D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT breadcrumbs{};
             abHr = dred->GetAutoBreadcrumbsOutput(&breadcrumbs);
             if (SUCCEEDED(abHr))
             {
+                U32 dumpedInFlight = 0u;
+                U32 dumpedNotStarted = 0u;
                 for (const D3D12_AUTO_BREADCRUMB_NODE* node = breadcrumbs.pHeadAutoBreadcrumbNode;
                      node != nullptr && breadcrumbNodes < 256u;
                      node = node->pNext)
                 {
-                    ++breadcrumbNodes;
+                    const U32 nodeIdx = breadcrumbNodes++;
+                    const U32 count = static_cast<U32>(node->BreadcrumbCount);
+                    const bool hasVal = (node->pLastBreadcrumbValue != nullptr);
+                    const U32 lastVal = hasVal ? static_cast<U32>(*node->pLastBreadcrumbValue) : 0u;
+                    const bool inFlight = hasVal && lastVal > 0u && lastVal < count;
+                    const bool notStarted = hasVal && lastVal == 0u && count > 0u;
+                    const bool shouldDump =
+                        (inFlight && dumpedInFlight < 16u) ||
+                        (notStarted && dumpedNotStarted < 8u);
+                    if (!shouldDump)
+                    {
+                        continue;
+                    }
+                    if (inFlight) ++dumpedInFlight;
+                    else ++dumpedNotStarted;
+                    std::string opsStr;
+                    if (node->pCommandHistory != nullptr && count > 0u)
+                    {
+                        const U32 winStart = (lastVal > 4u) ? (lastVal - 4u) : 0u;
+                        const U32 winEnd = std::min<U32>(count, lastVal + 4u);
+                        for (U32 oi = winStart; oi < winEnd; ++oi)
+                        {
+                            if (!opsStr.empty()) opsStr.push_back(',');
+                            if (oi == lastVal) opsStr.push_back('>');
+                            const auto op = node->pCommandHistory[oi];
+                            if (const char* name = dredOpName(op))
+                            {
+                                opsStr += name;
+                            }
+                            else
+                            {
+                                opsStr += std::to_string(static_cast<int>(op));
+                            }
+                        }
+                    }
+                    LL_WARNS("Firedodo") << "[D3D12DredBreadcrumb] idx=" << nodeIdx
+                                         << " state=" << (inFlight ? "in_flight" : "not_started")
+                                         << " queue=\"" << dredNarrowName(node->pCommandQueueDebugNameA, node->pCommandQueueDebugNameW) << "\""
+                                         << " cmdList=\"" << dredNarrowName(node->pCommandListDebugNameA, node->pCommandListDebugNameW) << "\""
+                                         << " last=" << lastVal << "/" << count
+                                         << " ops=[" << opsStr << "]" << LL_ENDL;
                 }
             }
             D3D12_DRED_PAGE_FAULT_OUTPUT pageFault{};
@@ -1712,12 +1803,22 @@ bool FiredodoRenderBridge::presentD3D12()
                      n != nullptr && existingNodes < 1024u;
                      n = n->pNext)
                 {
+                    if (existingNodes < 16u)
+                    {
+                        LL_WARNS("Firedodo") << "[D3D12DredAlloc] kind=existing type=" << static_cast<int>(n->AllocationType)
+                                             << " name=\"" << dredNarrowName(n->ObjectNameA, n->ObjectNameW) << "\"" << LL_ENDL;
+                    }
                     ++existingNodes;
                 }
                 for (const D3D12_DRED_ALLOCATION_NODE* n = pageFault.pHeadRecentFreedAllocationNode;
                      n != nullptr && freedNodes < 1024u;
                      n = n->pNext)
                 {
+                    if (freedNodes < 16u)
+                    {
+                        LL_WARNS("Firedodo") << "[D3D12DredAlloc] kind=freed type=" << static_cast<int>(n->AllocationType)
+                                             << " name=\"" << dredNarrowName(n->ObjectNameA, n->ObjectNameW) << "\"" << LL_ENDL;
+                    }
                     ++freedNodes;
                 }
             }
@@ -2273,6 +2374,10 @@ bool FiredodoRenderBridge::presentD3D12()
         }
         const auto tPresent0 = std::chrono::steady_clock::now();
         const HRESULT hr = sc3->Present(syncInterval, presentFlags);
+        if (SUCCEEDED(hr))
+        {
+            firedodo_d3d12_cutover::firedodoHideShaderCompileOverlay();
+        }
         const auto tPresent1 = std::chrono::steady_clock::now();
         firedodo_frame_pacing::sLastPresentMs.store(
             std::chrono::duration<double, std::milli>(tPresent1 - tPresent0).count(),
@@ -3021,10 +3126,7 @@ bool FiredodoRenderBridge::isRTXDIEnabled() const
 
 void FiredodoRenderBridge::setRTXDIEnabled(bool enabled)
 {
-    if (gSavedSettings.controlExists("RenderRTXDirectIllumination"))
-    {
-        gSavedSettings.setBOOL("RenderRTXDirectIllumination", enabled);
-    }
+    (void)enabled;
     mRTXDIActive = false;
 }
 

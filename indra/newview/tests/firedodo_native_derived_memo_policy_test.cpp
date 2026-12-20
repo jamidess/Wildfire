@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual portable key/base-byte/accounting helpers; no GPU token or device fakes.
 #include "../firedodo_native_derived_memo_policy.h"
 #include <array>

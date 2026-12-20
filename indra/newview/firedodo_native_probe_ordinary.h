@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Value-only admission for the explicitly bounded ordinary scene consumer.
 // This is main-view metadata, never a probe source context or feedback pair.
 #pragma once

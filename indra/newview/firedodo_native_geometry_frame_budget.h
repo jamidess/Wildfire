@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Portable admission metadata only. This policy proves no GPU completion.
 // Keep exactly one instance in each cache installation, bind it once, and
 // consume BEFORE attempting work. There is intentionally no refund/reset API.

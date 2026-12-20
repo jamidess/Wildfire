@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Separate single-texture physical draws in one attachment root. The original
 // twenty-four source/consumer fixtures are compiled unchanged and not invoked.
 #define FIREDODO_MASK_ATTACHMENT_GPU_NO_MAIN 1

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 param([string]$Archive=(Join-Path $PSScriptRoot '../../../doc/firedodo_water_reference14333_live_20261008.log'))
 $ErrorActionPreference='Stop'; Set-StrictMode -Version Latest
 # Offline audit of separate color-gated clones. Neither double models nor

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Opt-in hardware smoke test. Only public SuperSampling; no Feature 18,
 // D3D11 device, OpenGL context, shared texture or viewer dependency.
 #define NOMINMAX

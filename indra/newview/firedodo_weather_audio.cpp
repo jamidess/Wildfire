@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_weather_audio.cpp
  * @brief LGPL v2.1 Hybrid Local Weather Audio Engine implementation (OpenAL Soft + real-time DSP

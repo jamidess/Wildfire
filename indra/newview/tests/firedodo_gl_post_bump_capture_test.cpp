@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Pure controlled observation of the actual post-deferred emboss draw state.
 #include "../firedodo_gl_post_bump_capture.h"
 #include <algorithm>

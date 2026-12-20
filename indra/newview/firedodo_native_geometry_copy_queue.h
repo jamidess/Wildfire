@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Independent immutable vertex/R32-index DEFAULT-buffer upload owner.
 // No viewer integration, rendering, capability-registry changes or GL access.
 // Single-threaded queue API; bounded slots/versions/bytes; no CPU fence waits.

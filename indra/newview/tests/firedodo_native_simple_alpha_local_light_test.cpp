@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Reuse immutable HDR/D32 fixtures and stock double-precision arithmetic.
 // No expected value below is obtained from the native shader or renderer.
 #define NOMINMAX

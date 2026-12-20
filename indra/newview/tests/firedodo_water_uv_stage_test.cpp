@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Runtime-extent companion must match the independent literal-size UV model.
 // Synthetic inputMode0 fixtures only; actual live optics require a fresh capture.
 #define NOMINMAX

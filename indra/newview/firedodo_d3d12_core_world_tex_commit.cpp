@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_core_world_tex_commit.cpp
  * @brief World texture commit, staging mirror/queue, warm BCn metadata, eviction clock, and world media (M3d).
@@ -350,9 +352,21 @@ namespace firedodo_d3d12_cutover
         return bestIdx;
     }
 
-    static std::mutex sWorldTexStagingMutex;
-    static std::deque<PendingWorldTexStagingItem> sPendingWorldTexStagingQueue;
-    static std::unordered_map<U64, WorldTexStagedMirrorInfo> sWorldTexStagedMirror;
+    struct WorldTexStagingState
+    {
+        std::mutex mutex;
+        std::deque<PendingWorldTexStagingItem> pendingQueue;
+        std::unordered_map<U64, WorldTexStagedMirrorInfo> stagedMirror;
+    };
+
+    static WorldTexStagingState& worldTexStagingState() noexcept
+    {
+        // Intentionally heap-allocated so late viewer texture destructors during CRT
+        // execute_onexit_table never race against static mutex/map teardown.
+        static WorldTexStagingState* const sState = new WorldTexStagingState();
+        return *sState;
+    }
+
     static std::atomic<U32> sWorldTexStagedMirrorCount{0u};
 
     static std::uint8_t inferComponentsFromDxgiFormat(U32 dxgiFmt, bool hasAlphaContent = false) noexcept
@@ -390,8 +404,17 @@ namespace firedodo_d3d12_cutover
         bool isAlphaMask = false;
     };
 
-    static std::mutex sWarmCommitInfoMutex;
-    static std::unordered_map<DiskBcnUuidKey16, DiskBcnWarmCommitInfoEntry, DiskBcnUuidKey16Hash> sWarmCommitInfoByUuid;
+    struct WarmCommitInfoState
+    {
+        std::mutex mutex;
+        std::unordered_map<DiskBcnUuidKey16, DiskBcnWarmCommitInfoEntry, DiskBcnUuidKey16Hash> byUuid;
+    };
+
+    static WarmCommitInfoState& warmCommitInfoState() noexcept
+    {
+        static WarmCommitInfoState* const sState = new WarmCommitInfoState();
+        return *sState;
+    }
 
     static void invalidateDiskBcnWarmHoldForKey(U64 textureKey) noexcept;
     static void clearAllDiskBcnWarmHolds() noexcept;
@@ -417,8 +440,9 @@ namespace firedodo_d3d12_cutover
                 dxgiFmt, hasSemiAlpha || hasAlphaMaskPixels);
             DiskBcnUuidKey16 key{};
             std::memcpy(key.bytes.data(), assetUuidBytes, 16u);
-            std::lock_guard<std::mutex> lock(sWarmCommitInfoMutex);
-            auto& entry = sWarmCommitInfoByUuid[key];
+            auto& warmSt = warmCommitInfoState();
+            std::lock_guard<std::mutex> lock(warmSt.mutex);
+            auto& entry = warmSt.byUuid[key];
             // Never substitute loadedW/loadedH when fullW/fullH == 0: doing so clobbers
             // LLViewerFetchedTexture::mFullWidth with sub-mip dimensions and locks discard=0.
             if (fullW > 0u && fullH > 0u)
@@ -467,9 +491,10 @@ namespace firedodo_d3d12_cutover
         if (!assetUuidBytes) return false;
         DiskBcnUuidKey16 key{};
         std::memcpy(key.bytes.data(), assetUuidBytes, 16u);
-        std::lock_guard<std::mutex> lock(sWarmCommitInfoMutex);
-        const auto it = sWarmCommitInfoByUuid.find(key);
-        if (it == sWarmCommitInfoByUuid.end() ||
+        auto& warmSt = warmCommitInfoState();
+        std::lock_guard<std::mutex> lock(warmSt.mutex);
+        const auto it = warmSt.byUuid.find(key);
+        if (it == warmSt.byUuid.end() ||
             it->second.loadedWidth == 0u ||
             it->second.loadedHeight == 0u)
         {
@@ -490,9 +515,10 @@ namespace firedodo_d3d12_cutover
         {
             return false;
         }
-        std::lock_guard<std::mutex> lock(sWorldTexStagingMutex);
-        const auto it = sWorldTexStagedMirror.find(textureKey);
-        if (it == sWorldTexStagedMirror.end() || !it->second.stagedOrResident)
+        auto& stagingSt = worldTexStagingState();
+        std::lock_guard<std::mutex> lock(stagingSt.mutex);
+        const auto it = stagingSt.stagedMirror.find(textureKey);
+        if (it == stagingSt.stagedMirror.end() || !it->second.stagedOrResident)
         {
             return false;
         }
@@ -514,14 +540,15 @@ namespace firedodo_d3d12_cutover
         const bool evictedDistinct = (evictedKey != 0u && evictedKey != newKey);
         try
         {
-            std::lock_guard<std::mutex> lock(sWorldTexStagingMutex);
+            auto& stagingSt = worldTexStagingState();
+            std::lock_guard<std::mutex> lock(stagingSt.mutex);
             if (evictedDistinct)
             {
-                sWorldTexStagedMirror.erase(evictedKey);
+                stagingSt.stagedMirror.erase(evictedKey);
             }
             if (newKey != 0u)
             {
-                auto& m = sWorldTexStagedMirror[newKey];
+                auto& m = stagingSt.stagedMirror[newKey];
                 const U32 maxTargetDim = std::max(targetW, targetH);
                 const U32 effW = (srcExtent > 0u && srcExtent < maxTargetDim) ? std::min(targetW, srcExtent) : targetW;
                 const U32 effH = (srcExtent > 0u && srcExtent < maxTargetDim) ? std::min(targetH, srcExtent) : targetH;
@@ -539,7 +566,7 @@ namespace firedodo_d3d12_cutover
                 }
             }
             sWorldTexStagedMirrorCount.store(
-                static_cast<U32>(sWorldTexStagedMirror.size()), std::memory_order_release);
+                static_cast<U32>(stagingSt.stagedMirror.size()), std::memory_order_release);
         }
         catch (...)
         {
@@ -554,10 +581,11 @@ namespace firedodo_d3d12_cutover
     {
         if (evictedKey == 0u) return;
         {
-            std::lock_guard<std::mutex> lock(sWorldTexStagingMutex);
-            sWorldTexStagedMirror.erase(evictedKey);
+            auto& stagingSt = worldTexStagingState();
+            std::lock_guard<std::mutex> lock(stagingSt.mutex);
+            stagingSt.stagedMirror.erase(evictedKey);
             sWorldTexStagedMirrorCount.store(
-                static_cast<U32>(sWorldTexStagedMirror.size()), std::memory_order_release);
+                static_cast<U32>(stagingSt.stagedMirror.size()), std::memory_order_release);
         }
         invalidateDiskBcnWarmHoldForKey(evictedKey);
     }
@@ -565,9 +593,10 @@ namespace firedodo_d3d12_cutover
     void clearWorldTexStagedMirrorAndPendingQueue() noexcept
     {
         {
-            std::lock_guard<std::mutex> lock(sWorldTexStagingMutex);
-            sPendingWorldTexStagingQueue.clear();
-            sWorldTexStagedMirror.clear();
+            auto& stagingSt = worldTexStagingState();
+            std::lock_guard<std::mutex> lock(stagingSt.mutex);
+            stagingSt.pendingQueue.clear();
+            stagingSt.stagedMirror.clear();
             sWorldTexStagedMirrorCount.store(0u, std::memory_order_release);
             sPendingWorldTexStagingCount.store(0u, std::memory_order_relaxed);
             sPendingWorldTexStagingBytes.store(0u, std::memory_order_relaxed);
@@ -599,6 +628,15 @@ namespace firedodo_d3d12_cutover
         }
         sDirtyWorldTexUploadCountAtomic.store(dirtyCount, std::memory_order_relaxed);
         sDirtyWorldTexUploadBytesAtomic.store(dirtyBytes, std::memory_order_relaxed);
+    }
+
+    bool firedodoIsWorldTexStagingNearCapacity() noexcept
+    {
+        // Keep a bounded warm-read cushion (512 items / 96 MiB = ~5-10 frames of drain ahead)
+        // so disk reader workers never saturate the 8192-item / 512 MiB staging ceiling,
+        // never starve live network-decoded textures, and never contend heavily on sWorldTexStagingMutex.
+        return sPendingWorldTexStagingCount.load(std::memory_order_relaxed) >= 512u ||
+               sPendingWorldTexStagingBytes.load(std::memory_order_relaxed) >= (96ull * 1024ull * 1024ull);
     }
 
     bool enqueuePendingWorldTexStaging(PendingWorldTexStagingItem&& item) noexcept
@@ -638,11 +676,12 @@ namespace firedodo_d3d12_cutover
 
         try
         {
-            std::lock_guard<std::mutex> lock(sWorldTexStagingMutex);
+            auto& stagingSt = worldTexStagingState();
+            std::lock_guard<std::mutex> lock(stagingSt.mutex);
             if (!item.owner.restoreMip)
             {
-                const auto itMirror = sWorldTexStagedMirror.find(textureKey);
-                if (itMirror != sWorldTexStagedMirror.end() && itMirror->second.stagedOrResident)
+                const auto itMirror = stagingSt.stagedMirror.find(textureKey);
+                if (itMirror != stagingSt.stagedMirror.end() && itMirror->second.stagedOrResident)
                 {
                     const bool curIsBc5 = (itMirror->second.format == static_cast<U16>(DXGI_FORMAT_BC5_UNORM));
                     if (item.previewOnly)
@@ -663,7 +702,7 @@ namespace firedodo_d3d12_cutover
 
             std::size_t curQueuedBytes = sPendingWorldTexStagingBytes.load(std::memory_order_relaxed);
             bool replacedExisting = false;
-            for (auto& existing : sPendingWorldTexStagingQueue)
+            for (auto& existing : stagingSt.pendingQueue)
             {
                 if (existing.payload.textureKey == textureKey &&
                     existing.owner.restoreMip == item.owner.restoreMip)
@@ -694,16 +733,16 @@ namespace firedodo_d3d12_cutover
             {
                 constexpr std::size_t kMaxPendingStagingItems = 8192u;
                 constexpr std::size_t kMaxPendingStagingBytes = 512ull * 1024ull * 1024ull;
-                if (sPendingWorldTexStagingQueue.size() >= kMaxPendingStagingItems ||
+                if (stagingSt.pendingQueue.size() >= kMaxPendingStagingItems ||
                     (curQueuedBytes + itemBytes) > kMaxPendingStagingBytes)
                 {
                     return false;
                 }
                 curQueuedBytes += itemBytes;
-                sPendingWorldTexStagingQueue.push_back(std::move(item));
+                stagingSt.pendingQueue.push_back(std::move(item));
             }
 
-            auto& mirror = sWorldTexStagedMirror[textureKey];
+            auto& mirror = stagingSt.stagedMirror[textureKey];
             mirror.maxDim = newMaxDim;
             mirror.srcExtent = newSrcExt;
             mirror.width = static_cast<U16>(std::min<U32>(newEffW, 65535u));
@@ -719,10 +758,10 @@ namespace firedodo_d3d12_cutover
                 if (itemWarmFh > mirror.warmFullH) mirror.warmFullH = itemWarmFh;
             }
             sWorldTexStagedMirrorCount.store(
-                static_cast<U32>(sWorldTexStagedMirror.size()), std::memory_order_release);
+                static_cast<U32>(stagingSt.stagedMirror.size()), std::memory_order_release);
 
             sPendingWorldTexStagingCount.store(
-                static_cast<U32>(sPendingWorldTexStagingQueue.size()), std::memory_order_relaxed);
+                static_cast<U32>(stagingSt.pendingQueue.size()), std::memory_order_relaxed);
             sPendingWorldTexStagingBytes.store(curQueuedBytes, std::memory_order_relaxed);
         }
         catch (...)
@@ -886,8 +925,20 @@ namespace firedodo_d3d12_cutover
     }
 
 
-    static std::mutex sWorldTexAssetMetaMutex;
-    static std::unordered_map<U64, TaggedWorldTexAssetMeta> sWorldTexAssetMetaByKey;
+    struct WorldTexAssetMetaState
+    {
+        std::mutex mutex;
+        std::unordered_map<U64, TaggedWorldTexAssetMeta> byKey;
+    };
+
+    static WorldTexAssetMetaState& worldTexAssetMetaState() noexcept
+    {
+        // Intentionally heap-allocated so late LLViewerFetchedTexture::~LLViewerFetchedTexture()
+        // -> destroyRawImage() -> storeWorldTexAssetMeta() during CRT execute_onexit_table never
+        // dereferences an already-destroyed static unordered_map / mutex.
+        static WorldTexAssetMetaState* const sState = new WorldTexAssetMetaState();
+        return *sState;
+    }
 
     void storeWorldTexAssetMeta(
         U64 textureKey,
@@ -899,7 +950,8 @@ namespace firedodo_d3d12_cutover
         if (textureKey == 0u) return;
         try
         {
-            std::lock_guard<std::mutex> lock(sWorldTexAssetMetaMutex);
+            auto& metaSt = worldTexAssetMetaState();
+            std::lock_guard<std::mutex> lock(metaSt.mutex);
             if (!isImmutableGridAsset || isZeroAssetUuid16(assetUuidBytes))
             {
                 if (!isImmutableGridAsset &&
@@ -907,29 +959,29 @@ namespace firedodo_d3d12_cutover
                     fullWidth == 0u &&
                     fullHeight == 0u)
                 {
-                    if (sWorldTexAssetMetaByKey.size() > 32768u)
+                    if (metaSt.byKey.size() > 32768u)
                     {
-                        sWorldTexAssetMetaByKey.clear();
+                        metaSt.byKey.clear();
                     }
                     TaggedWorldTexAssetMeta previewMeta{};
                     std::memcpy(previewMeta.assetUuid.data(), assetUuidBytes, 16u);
                     previewMeta.isCoarsePreview = true;
-                    sWorldTexAssetMetaByKey[textureKey] = previewMeta;
+                    metaSt.byKey[textureKey] = previewMeta;
                     return;
                 }
-                sWorldTexAssetMetaByKey.erase(textureKey);
+                metaSt.byKey.erase(textureKey);
                 return;
             }
-            if (sWorldTexAssetMetaByKey.size() > 32768u)
+            if (metaSt.byKey.size() > 32768u)
             {
-                sWorldTexAssetMetaByKey.clear();
+                metaSt.byKey.clear();
             }
             TaggedWorldTexAssetMeta meta{};
             std::memcpy(meta.assetUuid.data(), assetUuidBytes, 16u);
             meta.fullWidth = fullWidth;
             meta.fullHeight = fullHeight;
             meta.isImmutable = true;
-            sWorldTexAssetMetaByKey[textureKey] = meta;
+            metaSt.byKey[textureKey] = meta;
         }
         catch (...)
         {
@@ -939,9 +991,10 @@ namespace firedodo_d3d12_cutover
     bool lookupWorldTexAssetMeta(U64 textureKey, TaggedWorldTexAssetMeta& outMeta) noexcept
     {
         if (textureKey == 0u) return false;
-        std::lock_guard<std::mutex> lock(sWorldTexAssetMetaMutex);
-        const auto it = sWorldTexAssetMetaByKey.find(textureKey);
-        if (it == sWorldTexAssetMetaByKey.end() || !it->second.isImmutable)
+        auto& metaSt = worldTexAssetMetaState();
+        std::lock_guard<std::mutex> lock(metaSt.mutex);
+        const auto it = metaSt.byKey.find(textureKey);
+        if (it == metaSt.byKey.end() || !it->second.isImmutable)
         {
             return false;
         }
@@ -956,9 +1009,10 @@ namespace firedodo_d3d12_cutover
         {
             return false;
         }
-        std::lock_guard<std::mutex> lock(sWorldTexAssetMetaMutex);
-        const auto it = sWorldTexAssetMetaByKey.find(textureKey);
-        if (it == sWorldTexAssetMetaByKey.end())
+        auto& metaSt = worldTexAssetMetaState();
+        std::lock_guard<std::mutex> lock(metaSt.mutex);
+        const auto it = metaSt.byKey.find(textureKey);
+        if (it == metaSt.byKey.end())
         {
             return false;
         }
@@ -1061,9 +1115,10 @@ namespace firedodo_d3d12_cutover
         {
             DiskBcnUuidKey16 ukey{};
             std::memcpy(ukey.bytes.data(), assetUuidBytes, 16u);
-            std::lock_guard<std::mutex> lock(sWarmCommitInfoMutex);
-            const auto it = sWarmCommitInfoByUuid.find(ukey);
-            if (it != sWarmCommitInfoByUuid.end() &&
+            auto& warmSt = warmCommitInfoState();
+            std::lock_guard<std::mutex> lock(warmSt.mutex);
+            const auto it = warmSt.byUuid.find(ukey);
+            if (it != warmSt.byUuid.end() &&
                 it->second.loadedWidth > 0u &&
                 it->second.loadedHeight > 0u)
             {
@@ -1130,8 +1185,9 @@ namespace firedodo_d3d12_cutover
             : std::chrono::steady_clock::time_point{};
         std::deque<PendingWorldTexStagingItem> localBatch;
         {
-            std::lock_guard<std::mutex> lock(sWorldTexStagingMutex);
-            if (sPendingWorldTexStagingQueue.empty())
+            auto& stagingSt = worldTexStagingState();
+            std::lock_guard<std::mutex> lock(stagingSt.mutex);
+            if (stagingSt.pendingQueue.empty())
             {
                 sPendingWorldTexStagingCount.store(0u, std::memory_order_relaxed);
                 sPendingWorldTexStagingBytes.store(0u, std::memory_order_relaxed);
@@ -1139,7 +1195,7 @@ namespace firedodo_d3d12_cutover
             }
             if (maxItems == UINT32_MAX && maxBytes == UINT64_MAX)
             {
-                localBatch.swap(sPendingWorldTexStagingQueue);
+                localBatch.swap(stagingSt.pendingQueue);
                 sPendingWorldTexStagingCount.store(0u, std::memory_order_relaxed);
                 sPendingWorldTexStagingBytes.store(0u, std::memory_order_relaxed);
             }
@@ -1147,24 +1203,24 @@ namespace firedodo_d3d12_cutover
             {
                 U32 poppedCount = 0u;
                 U64 poppedBytes = 0u;
-                while (!sPendingWorldTexStagingQueue.empty() && poppedCount < maxItems)
+                while (!stagingSt.pendingQueue.empty() && poppedCount < maxItems)
                 {
-                    const U64 itemBytes = sPendingWorldTexStagingQueue.front().payload.encodedBytes.size();
+                    const U64 itemBytes = stagingSt.pendingQueue.front().payload.encodedBytes.size();
                     if (poppedCount > 0u && poppedBytes + itemBytes > maxBytes)
                     {
                         break;
                     }
                     poppedBytes += itemBytes;
                     ++poppedCount;
-                    localBatch.push_back(std::move(sPendingWorldTexStagingQueue.front()));
-                    sPendingWorldTexStagingQueue.pop_front();
+                    localBatch.push_back(std::move(stagingSt.pendingQueue.front()));
+                    stagingSt.pendingQueue.pop_front();
                 }
                 const std::size_t prevBytes = sPendingWorldTexStagingBytes.load(std::memory_order_relaxed);
                 sPendingWorldTexStagingBytes.store(
                     (prevBytes >= poppedBytes) ? (prevBytes - static_cast<std::size_t>(poppedBytes)) : 0u,
                     std::memory_order_relaxed);
                 sPendingWorldTexStagingCount.store(
-                    static_cast<U32>(sPendingWorldTexStagingQueue.size()),
+                    static_cast<U32>(stagingSt.pendingQueue.size()),
                     std::memory_order_relaxed);
             }
         }
@@ -1256,16 +1312,17 @@ namespace firedodo_d3d12_cutover
         }
         if (idx < localBatch.size())
         {
-            std::lock_guard<std::mutex> lock(sWorldTexStagingMutex);
+            auto& stagingSt = worldTexStagingState();
+            std::lock_guard<std::mutex> lock(stagingSt.mutex);
             std::size_t restoredBytes = 0u;
             for (std::size_t ri = localBatch.size(); ri > idx; --ri)
             {
                 restoredBytes += localBatch[ri - 1u].payload.encodedBytes.size();
-                sPendingWorldTexStagingQueue.push_front(std::move(localBatch[ri - 1u]));
+                stagingSt.pendingQueue.push_front(std::move(localBatch[ri - 1u]));
             }
             sPendingWorldTexStagingBytes.fetch_add(restoredBytes, std::memory_order_relaxed);
             sPendingWorldTexStagingCount.store(
-                static_cast<U32>(sPendingWorldTexStagingQueue.size()),
+                static_cast<U32>(stagingSt.pendingQueue.size()),
                 std::memory_order_relaxed);
         }
         if (callerHoldsRegistryLock)

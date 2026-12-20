@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Focused native sky color policy proof. The GL reference links unchanged
 // srgbF and source-extracted softenLight sky/final-scale statements. It is a
 // branch proof, not a claim to compile the entire deferred lighting shader.

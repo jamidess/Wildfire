@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual unchanged pbralphaV/F are linked with the unchanged stock SSR/probe
 // providers. Private function-name observation leaves their equations intact.
 // Frozen alpha equations independently retain the original .004 RGB/A bound.

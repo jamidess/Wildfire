@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Opt-in native impostor depth is a new feature. The independent GL oracle
 // below extends the stock terminal explicitly; the unchanged stock planar
 // terminal remains a decisive negative, not an alleged depth-aware baseline.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_scene_water_and_lights_internal.h
  * @brief Water mesh/fog, edit gizmo handles, EEP sky params, and punctual lights pass (M4b).

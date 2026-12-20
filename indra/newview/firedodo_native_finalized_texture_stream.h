@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Opt-in numeric LinearRGBA8 -> FullChainAreaBox RGBA32F producer/cache adapter.
 // One render-owner thread. The dedicated inbox must outlive this owner and MUST
 // NOT also be consumed by NativeCopyTextureCache or another stream/dispatcher.

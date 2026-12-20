@@ -9,10 +9,13 @@ Wildfire is NOT provided, endorsed, or supported by Linden Research, Inc.
 
 1. OPEN-SOURCE SOFTWARE LICENSE (GNU LGPL v2.1)
 -----------------------------------------------
-The Wildfire viewer source code, derived from Second Life Viewer and
-Firestorm Viewer, is licensed under the GNU Lesser General Public License
-version 2.1 (LGPL-2.1). A complete copy of the license is included in
-LICENSE_LGPL_2.1.txt, and corresponding source code is published at:
+Wildfire Viewer is Copyright (C) 2025-2026 Wildfire contributors (Creators:
+Jamidess, Jasmine Ocean), derived from Second Life Viewer (Copyright (C)
+Linden Research, Inc.) and Firestorm Viewer (Copyright (C) The Phoenix
+Firestorm Project, Inc.). The Wildfire viewer source code is licensed under
+the GNU Lesser General Public License version 2.1 (LGPL-2.1). A complete copy
+of the license is included in LICENSE_LGPL_2.1.txt, and corresponding source
+code is published at:
 https://github.com/jamidess/Wildfire
 
 THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
@@ -21,12 +24,23 @@ FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL
 THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
 LIABILITY ARISING FROM THE USE OF THIS SOFTWARE.
 
-2. ARTWORK & USER INTERFACE ASSETS
-----------------------------------
+2. ARTWORK, USER INTERFACE ASSETS & BRANDING
+--------------------------------------------
 Upstream Second Life Viewer UI artwork and skin assets are licensed under
 Creative Commons Attribution-ShareAlike 3.0 Unported (CC BY-SA 3.0); see
 LICENSE-logos.txt and Help -> About Wildfire for attributions. Independent
 Wildfire branding replaces Second Life and Firestorm trademarks.
+
+Wildfire Branding & Trademark Notice: The "Wildfire" name, Wildfire logos,
+application/installer icons, and login hero artwork are reserved branding of
+the Wildfire creators (Jamidess, Jasmine Ocean; Copyright (C) 2025-2026, All
+rights reserved). Unmodified official distributions may retain this branding;
+third-party forks or modified distributions must replace the Wildfire name,
+logos, and brand artwork so as not to imply official endorsement or
+affiliation. This notice does not restrict any rights granted under GNU
+LGPL v2.1 for the viewer source code. Functional procedural weather and water
+assets remain open under CC BY-SA 3.0 / LGPL-2.1-compatible terms (see
+NOTICE.txt).
 
 3. BUNDLED THIRD-PARTY RUNTIME COMPONENTS
 -----------------------------------------

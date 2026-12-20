@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Independent display-policy proof uses the unchanged stock GL fragment mains.
 // ExposureMap is explicitly white1: automatic exposure/history is not tested.
 // Both APIs consume identical half-representable 16x16 inputs at equal extent.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Shared admission for completed ordinary probes; no source-feedback inputs.
 #pragma once
 #include "firedodo_native_probe_ordinary_resources.h"

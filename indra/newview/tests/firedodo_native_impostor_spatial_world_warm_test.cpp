@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // A complete modern/local-probe source reaches the ordinary world retry path.
 // GL rasterizes independent observations; none of its rendered pixels become
 // native cache, G-buffer, shadow, lighting or composition inputs.

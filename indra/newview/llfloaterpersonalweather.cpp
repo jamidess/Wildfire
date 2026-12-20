@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file llfloaterpersonalweather.cpp
  * @brief Client-local Personal Weather & Enhanced EEP control floater implementation.
@@ -38,6 +40,16 @@ bool LLFloaterPersonalWeather::postBuild()
     mWaterWaveSlider = getChild<LLSliderCtrl>("slider_water_wave_strength");
     mWaterGeoWaveSlider = getChild<LLSliderCtrl>("slider_water_geo_wave_scale");
     mWaterShoreFoamSlider = getChild<LLSliderCtrl>("slider_water_shore_foam");
+    mWaterWaveLengthSlider = findChild<LLSliderCtrl>("slider_water_wave_length");
+    mWaterWaveSpeedSlider = findChild<LLSliderCtrl>("slider_water_wave_speed");
+    mWaterWaveSteepnessSlider = findChild<LLSliderCtrl>("slider_water_wave_steepness");
+    mWaterWaveCrossSwellSlider = findChild<LLSliderCtrl>("slider_water_wave_cross_swell");
+    mWaterWaveGroupSlider = findChild<LLSliderCtrl>("slider_water_wave_groups");
+    mWaterCrossAutoBtn = findChild<LLButton>("btn_water_cross_auto");
+    mWaterGroupsAutoBtn = findChild<LLButton>("btn_water_groups_auto");
+    mWaterResetAutoBtn = findChild<LLButton>("btn_water_reset_auto");
+    mWavesStatus1Text = findChild<LLTextBox>("txt_waves_status_1");
+    mWavesStatus2Text = findChild<LLTextBox>("txt_waves_status_2");
     mBtnClear = getChild<LLButton>("btn_preset_clear");
     mBtnFog = getChild<LLButton>("btn_preset_fog");
     mBtnRain = getChild<LLButton>("btn_preset_rain");
@@ -153,6 +165,11 @@ bool LLFloaterPersonalWeather::postBuild()
     bindSlider(mWaterWaveSlider);
     bindSlider(mWaterGeoWaveSlider);
     bindSlider(mWaterShoreFoamSlider);
+    bindSlider(mWaterWaveLengthSlider);
+    bindSlider(mWaterWaveSpeedSlider);
+    bindSlider(mWaterWaveSteepnessSlider);
+    bindSlider(mWaterWaveCrossSwellSlider);
+    bindSlider(mWaterWaveGroupSlider);
     bindSlider(mVisibilitySlider);
     bindSlider(mFogBaseZSlider);
     bindSlider(mFogScaleHSlider);
@@ -196,6 +213,18 @@ bool LLFloaterPersonalWeather::postBuild()
     if (auto* btnWindAuto = findChild<LLButton>("btn_wind_dir_auto"))
     {
         btnWindAuto->setClickedCallback([this](LLUICtrl*, const LLSD&) { onWindDirAutoClicked(); });
+    }
+    if (mWaterCrossAutoBtn)
+    {
+        mWaterCrossAutoBtn->setClickedCallback([this](LLUICtrl*, const LLSD&) { onWaterCrossAutoClicked(); });
+    }
+    if (mWaterGroupsAutoBtn)
+    {
+        mWaterGroupsAutoBtn->setClickedCallback([this](LLUICtrl*, const LLSD&) { onWaterGroupsAutoClicked(); });
+    }
+    if (mWaterResetAutoBtn)
+    {
+        mWaterResetAutoBtn->setClickedCallback([this](LLUICtrl*, const LLSD&) { onWaterResetAutoClicked(); });
     }
     if (mFogBankCheck)
     {
@@ -349,6 +378,35 @@ void LLFloaterPersonalWeather::syncControlsFromSettings()
         mWaterShoreFoamSlider->setValue(gSavedSettings.getF32("WildfireWaterShoreFoamStrength"));
         mWaterShoreFoamSlider->setEnabled(enhancedActive || personalActive);
     }
+    const bool wavesUiEnabled = (enhancedActive || personalActive);
+    if (mWaterWaveLengthSlider)
+    {
+        mWaterWaveLengthSlider->setValue(gSavedSettings.getF32("WildfireWaterWaveLengthScale"));
+        mWaterWaveLengthSlider->setEnabled(wavesUiEnabled);
+    }
+    if (mWaterWaveSpeedSlider)
+    {
+        mWaterWaveSpeedSlider->setValue(gSavedSettings.getF32("WildfireWaterWaveSpeedScale"));
+        mWaterWaveSpeedSlider->setEnabled(wavesUiEnabled);
+    }
+    if (mWaterWaveSteepnessSlider)
+    {
+        mWaterWaveSteepnessSlider->setValue(gSavedSettings.getF32("WildfireWaterWaveSteepnessScale"));
+        mWaterWaveSteepnessSlider->setEnabled(wavesUiEnabled);
+    }
+    if (mWaterWaveCrossSwellSlider)
+    {
+        mWaterWaveCrossSwellSlider->setValue(gSavedSettings.getF32("WildfireWaterWaveCrossSwell"));
+        mWaterWaveCrossSwellSlider->setEnabled(wavesUiEnabled);
+    }
+    if (mWaterWaveGroupSlider)
+    {
+        mWaterWaveGroupSlider->setValue(gSavedSettings.getF32("WildfireWaterWaveGroupStrength"));
+        mWaterWaveGroupSlider->setEnabled(wavesUiEnabled);
+    }
+    if (mWaterCrossAutoBtn) mWaterCrossAutoBtn->setEnabled(wavesUiEnabled);
+    if (mWaterGroupsAutoBtn) mWaterGroupsAutoBtn->setEnabled(wavesUiEnabled);
+    if (mWaterResetAutoBtn) mWaterResetAutoBtn->setEnabled(wavesUiEnabled);
 
     if (mBtnClear)        mBtnClear->setToggleState(personalActive && presetId == firedodo_weather::WeatherPresetId::Clear);
     if (mBtnFog)          mBtnFog->setToggleState(personalActive && presetId == firedodo_weather::WeatherPresetId::Fog);
@@ -559,6 +617,44 @@ void LLFloaterPersonalWeather::updateStatusReadout()
         mPauseCloudsCheck->set(LLEnvironment::instance().isCloudScrollPaused());
     }
 
+    // Update Waves tab live telemetry
+    if (mWavesStatus1Text && mWavesStatus2Text)
+    {
+        if (!snap.active && !snap.enhancedEepActive)
+        {
+            mWavesStatus1Text->setText(std::string("Active: Flat water (Shared Environment)"));
+            mWavesStatus2Text->setText(std::string("Bands (Long/Mid/Chop): - | Cross: - | Sets: -"));
+        }
+        else if (snap.waterWaveStrength <= 1e-3f)
+        {
+            mWavesStatus1Text->setText(std::string("Active: Flat water (Water Waves = 0.00)"));
+            mWavesStatus2Text->setText(std::string("Bands (Long/Mid/Chop): 0.00 / 0.00 / 0.00"));
+        }
+        else
+        {
+            char w1[224] = {};
+            std::snprintf(
+                w1, sizeof(w1),
+                "Effective: Length %.2fx | Pace %.2fx | Steep %.2f | Swell %d%%",
+                snap.waterWaveEffLengthScale,
+                snap.waterWaveEffSpeedScale,
+                snap.waterWaveSteepness,
+                static_cast<int>(snap.waterWaveSwellEnergy * 100.0f + 0.5f));
+            mWavesStatus1Text->setText(std::string(w1));
+
+            char w2[224] = {};
+            std::snprintf(
+                w2, sizeof(w2),
+                "Bands (L/M/C): %.2f / %.2f / %.2f | Cross %d%% | Sets %d%%",
+                snap.waterWaveLongWeight,
+                snap.waterWaveMidWeight,
+                snap.waterWaveChopWeight,
+                static_cast<int>(snap.waterWaveCrossSwell * 100.0f + 0.5f),
+                static_cast<int>(snap.waterWaveGroupStrength * 100.0f + 0.5f));
+            mWavesStatus2Text->setText(std::string(w2));
+        }
+    }
+
     // Update Schedule tab live telemetry
     const bool showToast = !mScheduleToastText.empty() && (LLTimer::getElapsedSeconds() < mScheduleToastExpireSec);
     if (mScheduleStatus1Text && mScheduleStatus2Text)
@@ -756,6 +852,26 @@ void LLFloaterPersonalWeather::onSliderParameterChanged()
     {
         gSavedSettings.setF32("WildfireWaterShoreFoamStrength", static_cast<F32>(mWaterShoreFoamSlider->getValue().asReal()));
     }
+    if (mWaterWaveLengthSlider)
+    {
+        gSavedSettings.setF32("WildfireWaterWaveLengthScale", static_cast<F32>(mWaterWaveLengthSlider->getValue().asReal()));
+    }
+    if (mWaterWaveSpeedSlider)
+    {
+        gSavedSettings.setF32("WildfireWaterWaveSpeedScale", static_cast<F32>(mWaterWaveSpeedSlider->getValue().asReal()));
+    }
+    if (mWaterWaveSteepnessSlider)
+    {
+        gSavedSettings.setF32("WildfireWaterWaveSteepnessScale", static_cast<F32>(mWaterWaveSteepnessSlider->getValue().asReal()));
+    }
+    if (mWaterWaveCrossSwellSlider)
+    {
+        gSavedSettings.setF32("WildfireWaterWaveCrossSwell", static_cast<F32>(mWaterWaveCrossSwellSlider->getValue().asReal()));
+    }
+    if (mWaterWaveGroupSlider)
+    {
+        gSavedSettings.setF32("WildfireWaterWaveGroupStrength", static_cast<F32>(mWaterWaveGroupSlider->getValue().asReal()));
+    }
     if (mVisibilitySlider)
     {
         gSavedSettings.setF32("WildfireWeatherVisibilityM", static_cast<F32>(mVisibilitySlider->getValue().asReal()));
@@ -874,6 +990,28 @@ void LLFloaterPersonalWeather::onSnapBaseZToCamera()
 void LLFloaterPersonalWeather::onWindDirAutoClicked()
 {
     gSavedSettings.setF32("WildfireWeatherWindDirectionDeg", -1.0f);
+    syncControlsFromSettings();
+}
+
+void LLFloaterPersonalWeather::onWaterCrossAutoClicked()
+{
+    gSavedSettings.setF32("WildfireWaterWaveCrossSwell", -1.0f);
+    syncControlsFromSettings();
+}
+
+void LLFloaterPersonalWeather::onWaterGroupsAutoClicked()
+{
+    gSavedSettings.setF32("WildfireWaterWaveGroupStrength", -1.0f);
+    syncControlsFromSettings();
+}
+
+void LLFloaterPersonalWeather::onWaterResetAutoClicked()
+{
+    gSavedSettings.setF32("WildfireWaterWaveLengthScale", 1.0f);
+    gSavedSettings.setF32("WildfireWaterWaveSpeedScale", 1.0f);
+    gSavedSettings.setF32("WildfireWaterWaveSteepnessScale", 1.0f);
+    gSavedSettings.setF32("WildfireWaterWaveCrossSwell", -1.0f);
+    gSavedSettings.setF32("WildfireWaterWaveGroupStrength", -1.0f);
     syncControlsFromSettings();
 }
 

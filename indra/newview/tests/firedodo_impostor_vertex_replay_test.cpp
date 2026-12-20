@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Independent vertex-stage diagnostic. No texture/material/alpha/D24 replay.
 // Stock GL vertices and the unchanged production HLSL VS feed TF/SO buffers.
 #ifndef NOMINMAX

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // D3D12-only texture ownership for one immutable offscreen frame generation.
 // Caller must retain this object until every submitted consumer has retired.
 #pragma once

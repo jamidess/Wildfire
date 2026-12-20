@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Synthetic host-side preparation benchmark, NOT a viewer/GPU FPS benchmark.
 // cl /O2 /EHsc /std:c++17 /W4 /WX firedodo_raster_preparation_benchmark.cpp
 #include "../firedodo_raster_preparation.h"

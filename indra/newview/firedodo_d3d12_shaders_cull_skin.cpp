@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_shaders_cull_skin.cpp
  * @brief Embedded HLSL shader sources for GPU skinning, prepass, Hi-Z, indirect cull, CSM, and cluster build (M1 split)
@@ -863,7 +865,7 @@ void bindlessResolvePrepassFlagsAndLitCutoff(
         : (((uint)(pkt.texCoordScaleBias.w + 0.5f)) & 0x007FFFFFu);
     if (passMode == 5u)
     {
-        outLitCutoff = 0.90f;
+        outLitCutoff = 0.97f;
         outMatFlags = (rawFlags | 256u) & ~512u;
     }
     else if (passMode == 6u)
@@ -1470,8 +1472,11 @@ PSPrepassMrtOut buildBindlessPrepassMrtOutput(
     const float mPlaneAlign = hasPlanarPlane
         ? dot(preGeomN, normalize(uPlanarMirrorPlaneAndActive.xyz))
         : 1.0f;
+    // Paket 5: When DXR reflections are active (bit 30), trust per-draw kMatFlagPlanarMirrorReceiver
+    // directly across all visible mirrors instead of rejecting non-winning mirrors via single-plane distance/alignment.
+    const bool dxrMirrorsActive = ((uPunctualAndWaveBCounts.w & 1073741824u) != 0u);
     const bool explicitMirrorFrag = isPlanarMirrorRecv && ((uPassModeAndFlags & 262144u) == 0u) &&
-        (!hasPlanarPlane || ((mPlaneDist <= 0.48f) && (mPlaneAlign > 0.65f)));
+        (dxrMirrorsActive || !hasPlanarPlane || ((mPlaneDist <= 0.48f) && (mPlaneAlign > 0.65f)));
     const bool isGltfPbr = (matFlags & 32u) != 0u;
 
     // Wildfire R153 (PT Steg 1A): Resolve primary linear base albedo once during prepass (reusing any
@@ -1479,6 +1484,10 @@ PSPrepassMrtOut buildBindlessPrepassMrtOutput(
     float3 primaryLinAlbedo = float3(0.18f, 0.18f, 0.18f);
     float3 rawBaseTexSrgb = float3(1.0f, 1.0f, 1.0f);
     bool resolvedTerrainAlbedo = false;
+    bool resolvedTerrainMat = false;
+    bool resolvedTerrainIsPbr = false;
+    float resolvedTerrainRoughness = 0.88f;
+    float resolvedTerrainMetallic = 0.0f;
     if (isTerrainMat)
     {
         const uint terrRegionCount = min(uPunctualAndWaveBCounts.y, 32u);
@@ -1497,6 +1506,8 @@ PSPrepassMrtOut buildBindlessPrepassMrtOutput(
                 const float2 regionLocalXY = (input.worldCamRel.xy + uFrameCameraOriginAndTime.xy) - reg.regionParams.xy;
                 SamplerState terrSamp = SamplerDescriptorHeap[NonUniformResourceIndex((uPassAux & 0x30u) + (pkt.metaPacked.x & 7u))];
                 float3 linSum = float3(0.0f, 0.0f, 0.0f);
+                float roughSum = 0.0f;
+                float metalSum = 0.0f;
                 float activeW = 0.0f;
                 [unroll]
                 for (uint li = 0u; li < 4u; ++li)
@@ -1505,21 +1516,41 @@ PSPrepassMrtOut buildBindlessPrepassMrtOutput(
                     if (w > 0.004f)
                     {
                         const uint albSlot = min(reg.albedoSrvSlots[li], 32767u);
+                        const uint ormSlot = min(reg.ormSrvSlots[li], 32767u);
+                        const uint lFlags = reg.layerFlags[li];
                         const float4 uvSO = reg.uvScaleOffset[li];
                         const float3 bcf = max(reg.baseColorFactor[li].rgb, 0.0f);
-                        const bool layerPbr = ((reg.layerFlags[li] & 1u) != 0u);
+                        const bool layerPbr = ((lFlags & 1u) != 0u);
                         const float2 lUv = regionLocalXY * uvSO.xy + uvSO.zw;
+                        const float2 dLUvDx = dWorldXYDx * uvSO.xy;
+                        const float2 dLUvDy = dWorldXYDy * uvSO.xy;
                         Texture2D<float4> lTex = ResourceDescriptorHeap[NonUniformResourceIndex(uSrvHeapFrameBase + ((albSlot != 0u) ? albSlot : 1u))];
-                        const float3 lRgb = lTex.SampleGrad(terrSamp, lUv, dWorldXYDx * uvSO.xy, dWorldXYDy * uvSO.xy).rgb;
+                        const float3 lRgb = lTex.SampleGrad(terrSamp, lUv, dLUvDx, dLUvDy).rgb;
                         const float3 lLin = prepassSrgbToLinearRgb(lRgb) * (layerPbr ? bcf : prepassSrgbToLinearRgb(saturate(bcf)));
+                        float layerRough = clamp(reg.roughnessFactors[li], 0.04f, 1.0f);
+                        float layerMetal = layerPbr ? saturate(reg.metallicFactors[li]) : 0.0f;
+                        if ((lFlags & 4u) != 0u && ormSlot > 0u)
+                        {
+                            Texture2D<float4> ormTex = ResourceDescriptorHeap[NonUniformResourceIndex(uSrvHeapFrameBase + ormSlot)];
+                            const float4 ormSample = ormTex.SampleGrad(terrSamp, lUv, dLUvDx, dLUvDy);
+                            layerRough = clamp(layerRough * ormSample.g, 0.04f, 1.0f);
+                            layerMetal = layerPbr ? saturate(layerMetal * ormSample.b) : 0.0f;
+                        }
                         linSum += lLin * w;
+                        roughSum += layerRough * w;
+                        metalSum += layerMetal * w;
                         activeW += w;
                     }
                 }
                 if (activeW > 1e-4f)
                 {
-                    primaryLinAlbedo = saturate(linSum / activeW);
+                    const float invW = 1.0f / activeW;
+                    primaryLinAlbedo = saturate(linSum * invW);
+                    resolvedTerrainRoughness = clamp(roughSum * invW, 0.04f, 1.0f);
+                    resolvedTerrainMetallic = saturate(metalSum * invW);
+                    resolvedTerrainIsPbr = (reg.regionParams.w > 0.5f);
                     resolvedTerrainAlbedo = true;
+                    resolvedTerrainMat = true;
                 }
             }
         }
@@ -1542,21 +1573,38 @@ PSPrepassMrtOut buildBindlessPrepassMrtOutput(
             ? saturate(prepassSrgbToLinearRgb(rawBaseTexSrgb) * vcRgb * bcfRgb)
             : saturate(prepassSrgbToLinearRgb(saturate(rawBaseTexSrgb * vcRgb * bcfRgb)));
     }
-
+)") + std::string(R"(
     float roughness = 1.0f;
     float metallic = 0.0f;
     float rawPbrMetallic = 0.0f;
     bool encodeMirrorHint = false;
     if (!isUnlitFullbright)
     {
-        roughness = isGltfPbr
+        if (resolvedTerrainMat)
+        {
+            roughness = resolvedTerrainRoughness;
+            rawPbrMetallic = resolvedTerrainIsPbr ? resolvedTerrainMetallic : 0.0f;
+            metallic = (resolvedTerrainMetallic >= 0.75f) ? 1.0f : ((resolvedTerrainMetallic >= 0.20f) ? 0.33f : 0.0f);
+        }
+        else
+        {
+            roughness = isGltfPbr
             ? saturate(pkt.materialParams.x)
             : clamp(pkt.materialParams.x, 0.04f, 1.0f);
-        const float legacyEnvHint = saturate(pkt.materialParams.y);
+        float legacyGloss = isGltfPbr ? 0.0f : saturate(1.0f - roughness);
+        float legacyEnvHint = saturate(pkt.materialParams.y);
+        if (!isGltfPbr && (matFlags & 1u) != 0u && pkt.srvHeapIndices.y != 0u)
+        {
+            Texture2D<float4> normTex = ResourceDescriptorHeap[NonUniformResourceIndex(uSrvHeapFrameBase + min(pkt.srvHeapIndices.y, 32767u))];
+            SamplerState normSamp = SamplerDescriptorHeap[NonUniformResourceIndex((uPassAux & 0x30u) + (pkt.metaPacked.x & 7u))];
+            const float normGlossA = saturate(normTex.SampleGrad(normSamp, input.uv, uvDx, uvDy).a);
+            legacyGloss = saturate(legacyGloss * normGlossA);
+            roughness = clamp(1.0f - legacyGloss, 0.04f, 1.0f);
+        }
         metallic = isGltfPbr
             ? saturate(pkt.materialParams.y)
             : ((roughness <= 0.32f && legacyEnvHint >= 0.25f)
-                ? min(max(legacyEnvHint * 1.45f, (1.0f - roughness) * 0.65f), 0.75f)
+                ? min(max(legacyEnvHint * 1.45f, legacyGloss * 0.65f), 0.75f)
                 : saturate(legacyEnvHint * 0.25f));
         float authoredPbrMetallic = isGltfPbr ? saturate(pkt.materialParams.y) : 0.0f;
         const float maxPrimLinAlb = max(primaryLinAlbedo.r, max(primaryLinAlbedo.g, primaryLinAlbedo.b));
@@ -1597,18 +1645,19 @@ PSPrepassMrtOut buildBindlessPrepassMrtOutput(
             Texture2D<float4> specTex = ResourceDescriptorHeap[NonUniformResourceIndex(uSrvHeapFrameBase + min(pkt.srvHeapIndices.z, 32767u))];
             SamplerState specSamp = SamplerDescriptorHeap[NonUniformResourceIndex((uPassAux & 0x30u) + (pkt.metaPacked.x & 7u))];
             const float4 specSample = specTex.SampleGrad(specSamp, input.uv, uvDx, uvDy);
-            const float baseGloss = saturate((1.0f - roughness) / 0.88f);
-            const float effGloss = saturate(baseGloss * specSample.a);
-            roughness = clamp(1.0f - effGloss * 0.88f, 0.08f, 1.0f);
+            // Paket 3: In SL legacy Blinn-Phong (materialF.glsl:360), specSample.a modulates envIntensity ONLY,
+            // never glossiness (which comes from specular_color.a * bumpMap.a).
+            legacyEnvHint = saturate(legacyEnvHint * specSample.a);
+            roughness = clamp(1.0f - legacyGloss, 0.04f, 1.0f);
             const float specPeak = max(specSample.r, max(specSample.g, specSample.b));
             metallic = (roughness <= 0.32f)
-                ? min(max(legacyEnvHint * effGloss * 1.35f, specPeak * effGloss * 0.75f), 0.75f)
-                : saturate(legacyEnvHint * effGloss * 0.25f);
+                ? min(max(legacyEnvHint * 1.35f, specPeak * legacyGloss * 0.75f), 0.75f)
+                : saturate(legacyEnvHint * 0.25f);
         }
         // Encode true authored PBR metallic into PrimaryAlbedo flags8 (0.0 for dark dielectric / legacy .dae
         // ORM mirrors so DXR distinguishes untinted dark-glass mirrors from textured metallic PBR mirrors!).
         rawPbrMetallic = isGltfPbr ? authoredPbrMetallic : 0.0f;
-        if (roughness <= 0.22f && explicitMirrorFrag)
+        if ((roughness <= 0.22f || (!isGltfPbr && legacyEnvHint >= 0.70f)) && explicitMirrorFrag)
         {
             if (!isGltfPbr)
             {
@@ -1641,6 +1690,7 @@ PSPrepassMrtOut buildBindlessPrepassMrtOutput(
                 ? ((metallic >= 0.20f) ? 0.33f : 0.0f)
                 : ((metallic >= 0.75f) ? 1.0f : ((metallic >= 0.20f) ? 0.33f : 0.0f));
         }
+        }
     }
 
     const uint arenaMode = (pkt.metaPacked.z >> 30u);
@@ -1657,8 +1707,9 @@ PSPrepassMrtOut buildBindlessPrepassMrtOutput(
             unitN);
         octNormal = encodeOctahedralUnorm(unitN);
     }
-    const bool isRiggedCut = (arenaMode == 2u) &&
-        ((pkt.texCoordScaleBias.z > 0.0f) || ((matFlags & (16u | 16384u)) != 0u) || hasPreSampledAlbedo);
+    // Only genuine alpha-blend / 2-pass hair / hashed-alpha rigged cards are cutouts; solid BoM alpha-masked
+    // mesh bodies (eBODY Reborn, Maitreya, Legacy) shade identically to opaque addons and stay stable when walking.
+    const bool isRiggedCut = isRiggedSurf && ((matFlags & (16u | 256u | 512u | 16384u)) != 0u);
     const bool hasEmissive = isUnlitFullbright ||
         (pkt.pbrEmissiveRgb.w > 0.0f) ||
         (!isGltfPbr && pkt.materialParams.z > 0.0f && (matFlags & 1024u) != 0u);
@@ -1774,7 +1825,7 @@ PSPrepassMrtOut PSDepthThinGBufferVelocityMaskBindlessMain(VSPrepassBindlessOut 
             {
                 const float alpha = texSample.a * input.vertColor.a * pkt.baseColorFactor.a;
                 clip(alpha - prepassCutoff);
-                if ((matFlags & 512u) != 0u && alpha >= 0.90f)
+                if ((matFlags & 512u) != 0u && alpha >= 0.97f)
                 {
                     discard;
                 }

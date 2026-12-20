@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #define FIREDODO_MASK_ATTACHMENT_GPU_NO_MAIN 1
 #include "firedodo_native_impostor_alpha_mask_attachment_test.cpp"
 #undef FIREDODO_MASK_ATTACHMENT_GPU_NO_MAIN

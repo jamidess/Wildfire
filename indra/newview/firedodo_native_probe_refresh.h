@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Request a genuine stock source-cycle revisit; never select an individual
 // GL face, change the stock cursor, or infer native fence completion.
 #pragma once

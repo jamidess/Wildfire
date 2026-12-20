@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_scene_slice_cache.cpp
  * @brief SceneGBufferRecorder slice-cache management, arena maintenance, dyn-pack flush, skinning helpers, and object replay (M4g).
@@ -20,6 +22,7 @@
 #include "firedodo_d3d12_compact_rigged_vb_internal.h"
 #include "firedodo_d3d12_reserved_compact_internal.h"
 #include "firedodo_d3d12_residency_guard_internal.h"
+#include "firedodo_render_bridge.h"
 #include "llvoavatarself.h"
 
 extern bool firedodoRenderPacketsAreDrained() noexcept;
@@ -100,12 +103,57 @@ namespace firedodo_d3d12_scene
         return sDivisor;
     }
 
+    namespace
+    {
+        bool riggedArenaHighVramCapActive() noexcept
+        {
+            if (riggedArenaCapDivisor() > 1u)
+            {
+                return false;
+            }
+            // Paket C: Monotonically latch once dedicated VRAM is known (>= 11.5 GiB => 12 GB+ GPUs)
+            // so the arena ceiling never shrinks mid-session below already-resident vertices.
+            static std::atomic<std::uint8_t> sMode{0u}; // 0=unknown, 1=base(10M), 2=high(16M)
+            const std::uint8_t cur = sMode.load(std::memory_order_acquire);
+            if (cur != 0u)
+            {
+                return cur == 2u;
+            }
+            const FiredodoRenderBridge* bridge = FiredodoRenderBridge::getExistingInstance();
+            const U64 dedicatedBytes = bridge ? bridge->getDedicatedVRAMBytes() : 0u;
+            if (dedicatedBytes == 0u)
+            {
+                return false;
+            }
+            constexpr U64 kHighVramThresholdBytes = 11776ull * 1024ull * 1024ull; // 11.5 GiB (12 GB+ GPUs)
+            const std::uint8_t next = (dedicatedBytes >= kHighVramThresholdBytes) ? 2u : 1u;
+            std::uint8_t expected = 0u;
+            (void)sMode.compare_exchange_strong(expected, next, std::memory_order_acq_rel);
+            return sMode.load(std::memory_order_acquire) == 2u;
+        }
+    } // namespace
+
+    U32 riggedArenaEffectiveVertCap() noexcept
+    {
+        return riggedArenaHighVramCapActive() ? 16000000u : kMaxRiggedBindArenaVerts;
+    }
+
+    U32 riggedArenaEffectiveIndexCap() noexcept
+    {
+        return riggedArenaHighVramCapActive() ? 76000000u : kMaxRiggedBindArenaIndices;
+    }
+
+    U32 riggedArenaEffectiveSkinnedCap() noexcept
+    {
+        return riggedArenaHighVramCapActive() ? 16000000u : kMaxGpuSkinnedOutputVerts;
+    }
+
     // Round 38: the caps for the arena buffer sizes in firedodo_d3d12_arenas.cpp.
     void riggedArenaMaxCounts(U32& bindVerts, U32& bindIndices, U32& skinnedVerts) noexcept
     {
-        bindVerts = kMaxRiggedBindArenaVerts;
-        bindIndices = kMaxRiggedBindArenaIndices;
-        skinnedVerts = kMaxGpuSkinnedOutputVerts;
+        bindVerts = riggedArenaEffectiveVertCap();
+        bindIndices = riggedArenaEffectiveIndexCap();
+        skinnedVerts = riggedArenaEffectiveSkinnedCap();
     }
 
     namespace
@@ -768,14 +816,17 @@ namespace firedodo_d3d12_scene
     // Round 38: others' slices only below the own avatar's reserve (riggedBindSpanLimit).
     bool SceneGBufferRecorder::canPlaceRiggedSliceWithoutEviction(U32 wantVerts, U32 wantIndices, bool self) noexcept
     {
+        const U32 effBindVertCap = riggedArenaEffectiveVertCap();
+        const U32 effBindIdxCap = riggedArenaEffectiveIndexCap();
+        const U32 effSkinnedCap = riggedArenaEffectiveSkinnedCap();
         return riggedArenaSpanAvailable(sRiggedBindFreeVertSpans, sRiggedBindArenaTotalVerts,
-                                        kMaxRiggedBindArenaVerts, wantVerts, frameNum,
-                                        riggedBindSpanLimit(kMaxRiggedBindArenaVerts, kSelfRiggedBindReserveVerts, self)) &&
+                                        effBindVertCap, wantVerts, frameNum,
+                                        riggedBindSpanLimit(effBindVertCap, kSelfRiggedBindReserveVerts, self)) &&
             riggedArenaSpanAvailable(sRiggedBindFreeIdxSpans, sRiggedBindArenaTotalIndices,
-                                     kMaxRiggedBindArenaIndices, wantIndices, frameNum,
-                                     riggedBindSpanLimit(kMaxRiggedBindArenaIndices, kSelfRiggedBindReserveIndices, self)) &&
+                                     effBindIdxCap, wantIndices, frameNum,
+                                     riggedBindSpanLimit(effBindIdxCap, kSelfRiggedBindReserveIndices, self)) &&
             riggedArenaSpanAvailable(sSkinnedOutputFreeSpans, sSkinnedOutputArenaTotalVerts,
-                                     kMaxGpuSkinnedOutputVerts, wantVerts, frameNum);
+                                     effSkinnedCap, wantVerts, frameNum);
     }
 
     // Round 50: verify bind-vertex / bind-index / skinned-output arena capacity BEFORE running
@@ -793,10 +844,13 @@ namespace firedodo_d3d12_scene
         {
             return false;
         }
-        const U32 vertLimit = riggedBindSpanLimit(kMaxRiggedBindArenaVerts, kSelfRiggedBindReserveVerts, isSelf);
-        const U32 idxLimit = riggedBindSpanLimit(kMaxRiggedBindArenaIndices, kSelfRiggedBindReserveIndices, isSelf);
+        const U32 effBindVertCap = riggedArenaEffectiveVertCap();
+        const U32 effBindIdxCap = riggedArenaEffectiveIndexCap();
+        const U32 effSkinnedCap = riggedArenaEffectiveSkinnedCap();
+        const U32 vertLimit = riggedBindSpanLimit(effBindVertCap, kSelfRiggedBindReserveVerts, isSelf);
+        const U32 idxLimit = riggedBindSpanLimit(effBindIdxCap, kSelfRiggedBindReserveIndices, isSelf);
         bool hasVert = riggedArenaSpanAvailable(
-            sRiggedBindFreeVertSpans, sRiggedBindArenaTotalVerts, kMaxRiggedBindArenaVerts, wantVerts, frameNum, vertLimit);
+            sRiggedBindFreeVertSpans, sRiggedBindArenaTotalVerts, effBindVertCap, wantVerts, frameNum, vertLimit);
         if (!hasVert)
         {
             evictIdleRiggedSlicesForArenaSpace(
@@ -806,7 +860,7 @@ namespace firedodo_d3d12_scene
                 0u,
                 0u);
             hasVert = riggedArenaSpanAvailable(
-                sRiggedBindFreeVertSpans, sRiggedBindArenaTotalVerts, kMaxRiggedBindArenaVerts, wantVerts, frameNum, vertLimit);
+                sRiggedBindFreeVertSpans, sRiggedBindArenaTotalVerts, effBindVertCap, wantVerts, frameNum, vertLimit);
             if (!hasVert)
             {
                 sRiggedEvictNoProgressFrame = frameNum;
@@ -823,7 +877,7 @@ namespace firedodo_d3d12_scene
             }
         }
         bool hasIdx = riggedArenaSpanAvailable(
-            sRiggedBindFreeIdxSpans, sRiggedBindArenaTotalIndices, kMaxRiggedBindArenaIndices, wantIndices, frameNum, idxLimit);
+            sRiggedBindFreeIdxSpans, sRiggedBindArenaTotalIndices, effBindIdxCap, wantIndices, frameNum, idxLimit);
         if (!hasIdx)
         {
             evictIdleRiggedSlicesForArenaSpace(
@@ -833,7 +887,7 @@ namespace firedodo_d3d12_scene
                 std::max<U32>(wantIndices * 4u, 1048576u),
                 0u);
             hasIdx = riggedArenaSpanAvailable(
-                sRiggedBindFreeIdxSpans, sRiggedBindArenaTotalIndices, kMaxRiggedBindArenaIndices, wantIndices, frameNum, idxLimit);
+                sRiggedBindFreeIdxSpans, sRiggedBindArenaTotalIndices, effBindIdxCap, wantIndices, frameNum, idxLimit);
             if (!hasIdx)
             {
                 sRiggedEvictNoProgressFrame = frameNum;
@@ -850,7 +904,7 @@ namespace firedodo_d3d12_scene
             }
         }
         const bool hasSkin = riggedArenaSpanAvailable(
-            sSkinnedOutputFreeSpans, sSkinnedOutputArenaTotalVerts, kMaxGpuSkinnedOutputVerts, wantVerts, frameNum);
+            sSkinnedOutputFreeSpans, sSkinnedOutputArenaTotalVerts, effSkinnedCap, wantVerts, frameNum);
         if (!hasSkin &&
             sRiggedEvictNoProgressFrame == frameNum &&
             sRiggedEvictNoProgressEpoch == sRiggedSliceEraseEpoch)
@@ -1056,11 +1110,12 @@ namespace firedodo_d3d12_scene
         const U32 prevTotalVerts = sStaticArenaTotalVerts;
         const U32 prevTotalIndices = sStaticArenaTotalIndices;
         U32 allocBaseVert = 0u;
+        // Paket E: O(1) 12-bucket segregated free-span reuse (reuses matching holes across the
+        // entire retired pool without scanning small-hole buckets or bump-bloating VRAM).
         const U32 maxVertSpanCandidate = std::max<U32>(
             (wantVerts <= (0xFFFFFFFFu / 4u)) ? (wantVerts * 4u) : 0xFFFFFFFFu,
             2048u);
-        if (!allocRetiredRiggedArenaSpanOrBumpImpl(
-                sStaticArenaRetiredVertSpans,
+        if (!sStaticArenaRetiredVertSpans.allocOrBump(
                 sStaticArenaTotalVerts,
                 kMaxStaticArenaVerts,
                 wantVerts,
@@ -1076,8 +1131,7 @@ namespace firedodo_d3d12_scene
         const U32 maxIdxSpanCandidate = std::max<U32>(
             (wantIndices <= (0xFFFFFFFFu / 4u)) ? (wantIndices * 4u) : 0xFFFFFFFFu,
             6144u);
-        if (!allocRetiredRiggedArenaSpanOrBumpImpl(
-                sStaticArenaRetiredIdxSpans,
+        if (!sStaticArenaRetiredIdxSpans.allocOrBump(
                 sStaticArenaTotalIndices,
                 kMaxStaticArenaIndices,
                 wantIndices,
@@ -1093,7 +1147,7 @@ namespace firedodo_d3d12_scene
             else
             {
                 sStaticArenaDeadVerts = std::min<U32>(sStaticArenaTotalVerts, sStaticArenaDeadVerts + wantVerts);
-                sStaticArenaRetiredVertSpans.push_back(RetiredRiggedArenaSpan{allocBaseVert, wantVerts, 0u});
+                sStaticArenaRetiredVertSpans.pushRaw(RetiredRiggedArenaSpan{allocBaseVert, wantVerts, 0u});
             }
             return false;
         }
@@ -1133,8 +1187,7 @@ namespace firedodo_d3d12_scene
         const U32 maxIdxSpanCandidate = std::max<U32>(
             (wantIndices <= (0xFFFFFFFFu / 4u)) ? (wantIndices * 4u) : 0xFFFFFFFFu,
             6144u);
-        if (!allocRetiredRiggedArenaSpanOrBumpImpl(
-                sStaticArenaRetiredIdxSpans,
+        if (!sStaticArenaRetiredIdxSpans.allocOrBump(
                 sStaticArenaTotalIndices,
                 kMaxStaticArenaIndices,
                 wantIndices,
@@ -1215,12 +1268,13 @@ namespace firedodo_d3d12_scene
             return;
         }
         const U32 wantShadowIdx = static_cast<U32>(sRiggedShadowRemapScratch.size());
-        const U32 effLimit = (idxLimit > 0u) ? idxLimit : kMaxRiggedBindArenaIndices;
+        const U32 effBindIdxCap = riggedArenaEffectiveIndexCap();
+        const U32 effLimit = (idxLimit > 0u) ? idxLimit : effBindIdxCap;
         U32 allocShadowFirstIdx = 0u;
         if (!allocRetiredRiggedArenaSpanLowestOffsetOrBump(
                 sRiggedBindFreeIdxSpans,
                 sRiggedBindArenaTotalIndices,
-                kMaxRiggedBindArenaIndices,
+                effBindIdxCap,
                 wantShadowIdx,
                 allocShadowFirstIdx,
                 sRiggedBindArenaDeadIndices,
@@ -2143,12 +2197,13 @@ namespace firedodo_d3d12_scene
         if (sRigEvictGuard.lastLogFrame == 0u || frameNum - sRigEvictGuard.lastLogFrame >= 600u)
         {
             const U32 liveBindVertsNow = sRiggedBindArenaTotalVerts - std::min(sRiggedBindArenaTotalVerts, sRiggedBindArenaDeadVerts);
+            const U32 effBindVertCap = riggedArenaEffectiveVertCap();
             LL_INFOS("Firedodo") << "D3D12RigEvictGuard frame=" << frameNum << " calls=" << sRigEvictGuard.calls
                 << " evicted=" << sRigEvictGuard.evicted << " pass3=" << sRigEvictGuard.pass3Evicted
                 << " keptNear=" << sRigEvictGuard.keptNear
                 << " keptStaged=" << sRigEvictGuard.keptStaged << " replaced=" << sRigEvictGuard.replaced
                 << " waits=" << sRigEvictGuard.waits << " allocFails=" << sRigEvictGuard.allocFails
-                << " liveVertsPct=" << (static_cast<U64>(liveBindVertsNow) * 100u / kMaxRiggedBindArenaVerts) << LL_ENDL;
+                << " liveVertsPct=" << (static_cast<U64>(liveBindVertsNow) * 100u / effBindVertCap) << LL_ENDL;
             sRigEvictGuard = {};
             sRigEvictGuard.lastLogFrame = frameNum;
         }
@@ -2174,7 +2229,8 @@ namespace firedodo_d3d12_scene
 
     bool SceneGBufferRecorder::ensureSlicePersistentSkinnedSlot(D3D12CachedRiggedSlice& rSlice, U32 wantVerts) noexcept
     {
-        if (wantVerts == 0u || wantVerts > kMaxGpuSkinnedOutputVerts)
+        const U32 effSkinnedCap = riggedArenaEffectiveSkinnedCap();
+        if (wantVerts == 0u || wantVerts > effSkinnedCap)
         {
             return false;
         }
@@ -2200,7 +2256,7 @@ namespace firedodo_d3d12_scene
         if (!allocRetiredRiggedArenaSpanLowestOffsetOrBump(
                 sSkinnedOutputFreeSpans,
                 sSkinnedOutputArenaTotalVerts,
-                kMaxGpuSkinnedOutputVerts,
+                effSkinnedCap,
                 wantVerts,
                 allocBase,
                 sSkinnedOutputArenaDeadVerts,
@@ -2272,7 +2328,7 @@ namespace firedodo_d3d12_scene
             if (!allocRetiredRiggedArenaSpanLowestOffsetOrBump(
                     sSkinnedOutputFreeSpans,
                     sSkinnedOutputArenaTotalVerts,
-                    kMaxGpuSkinnedOutputVerts,
+                    effSkinnedCap,
                     wantVerts,
                     allocBase,
                     sSkinnedOutputArenaDeadVerts,
@@ -2287,7 +2343,7 @@ namespace firedodo_d3d12_scene
                 if (!allocRetiredRiggedArenaSpanLowestOffsetOrBump(
                         sSkinnedOutputFreeSpans,
                         sSkinnedOutputArenaTotalVerts,
-                        kMaxGpuSkinnedOutputVerts,
+                        effSkinnedCap,
                         wantVerts,
                         allocBase,
                         sSkinnedOutputArenaDeadVerts,
@@ -2463,6 +2519,16 @@ namespace firedodo_d3d12_scene
               firedodo_d3d12_avatar_impostor::kSelfProximityRankPriorityDistSq));
         if (!sBakeRedirect.active && isRiggedCameraJumpBurstActive())
         {
+            if (!gHeadlessClient)
+            {
+                // Paket D: Keep interactive camera-jump upload bursts inside the pre-warmed 32 MB
+                // riggedDeltaUpload ring so snap-backs do not trigger 40-65 ms UploadResourceCreate stalls.
+                constexpr U32 kInteractiveJumpBurstVerts = 393216u;
+                constexpr U64 kInteractiveJumpBurstBytes = 24ull * 1024ull * 1024ull;
+                return fitsFrameCeiling &&
+                       (sFrameRiggedBindUploadVerts + wantVerts <= kInteractiveJumpBurstVerts) &&
+                       (sFrameRiggedBindUploadBytes + sliceUploadBytes <= kInteractiveJumpBurstBytes);
+            }
             return fitsFrameCeiling;
         }
         if (isNearSelfSlice)
@@ -2529,12 +2595,15 @@ namespace firedodo_d3d12_scene
         const U64 reqBindIndices = static_cast<U64>(totalBatchIndices) + static_cast<U64>(extraPlannedIndices);
         const U64 minContigVerts = std::min<U64>(totalBatchVerts, 16384u);
         const U64 minContigIndices = std::min<U64>(totalBatchIndices, 65536u);
+        const U32 effBindVertCap = riggedArenaEffectiveVertCap();
+        const U32 effBindIdxCap = riggedArenaEffectiveIndexCap();
+        const U32 effSkinnedCap = riggedArenaEffectiveSkinnedCap();
         ArenaAvailMetrics availBindVerts = computeArenaAvail(
-            sRiggedBindFreeVertSpans, sRiggedBindArenaTotalVerts, kMaxRiggedBindArenaVerts, frameNum);
+            sRiggedBindFreeVertSpans, sRiggedBindArenaTotalVerts, effBindVertCap, frameNum);
         ArenaAvailMetrics availBindIndices = computeArenaAvail(
-            sRiggedBindFreeIdxSpans, sRiggedBindArenaTotalIndices, kMaxRiggedBindArenaIndices, frameNum);
+            sRiggedBindFreeIdxSpans, sRiggedBindArenaTotalIndices, effBindIdxCap, frameNum);
         ArenaAvailMetrics availSkinnedVerts = computeArenaAvail(
-            sSkinnedOutputFreeSpans, sSkinnedOutputArenaTotalVerts, kMaxGpuSkinnedOutputVerts, frameNum);
+            sSkinnedOutputFreeSpans, sSkinnedOutputArenaTotalVerts, effSkinnedCap, frameNum);
         auto arenaDeficient = [&]() noexcept -> bool {
             return availBindVerts.totalAvail < reqBindVerts ||
                    availBindVerts.maxContig < minContigVerts ||
@@ -2567,11 +2636,11 @@ namespace firedodo_d3d12_scene
                 sPendingBatchCommitEvictIndices = 0u;
                 sPendingBatchCommitEvictSkinned = 0u;
                 availBindVerts = computeArenaAvail(
-                    sRiggedBindFreeVertSpans, sRiggedBindArenaTotalVerts, kMaxRiggedBindArenaVerts, frameNum);
+                    sRiggedBindFreeVertSpans, sRiggedBindArenaTotalVerts, effBindVertCap, frameNum);
                 availBindIndices = computeArenaAvail(
-                    sRiggedBindFreeIdxSpans, sRiggedBindArenaTotalIndices, kMaxRiggedBindArenaIndices, frameNum);
+                    sRiggedBindFreeIdxSpans, sRiggedBindArenaTotalIndices, effBindIdxCap, frameNum);
                 availSkinnedVerts = computeArenaAvail(
-                    sSkinnedOutputFreeSpans, sSkinnedOutputArenaTotalVerts, kMaxGpuSkinnedOutputVerts, frameNum);
+                    sSkinnedOutputFreeSpans, sSkinnedOutputArenaTotalVerts, effSkinnedCap, frameNum);
                 if (arenaDeficient())
                 {
                     sRiggedEvictNoProgressFrame = frameNum;
@@ -2610,8 +2679,17 @@ namespace firedodo_d3d12_scene
         {
             if (inInitialWarmupWindow || (sRiggedArrivalBurstFrames <= 64u) || isRiggedCameraJumpBurstActive())
             {
-                return (usedVerts < kMaxRiggedBindUploadVertsPerFrame) &&
-                       (usedBytes < kMaxRiggedBindUploadBytesPerFrame);
+                // Paket D: Always include the incoming batch's vertices/bytes in the burst cap
+                // (prevents 45+49 = 94 MB single-frame bursts that blow past the 32 MB warm upload
+                // ring and trigger 40-65 ms UploadResourceCreate stalls on the render thread).
+                const U64 burstVertCap = gHeadlessClient
+                    ? static_cast<U64>(kMaxRiggedBindUploadVertsPerFrame)
+                    : 393216ull;
+                const U64 burstByteCap = gHeadlessClient
+                    ? kMaxRiggedBindUploadBytesPerFrame
+                    : (24ull * 1024ull * 1024ull);
+                return (usedVerts + static_cast<U64>(totalBatchVerts) <= burstVertCap) &&
+                       (usedBytes + totalBatchBytes <= burstByteCap);
             }
             if (isNearSelfBatch)
             {
@@ -2620,6 +2698,19 @@ namespace firedodo_d3d12_scene
             }
             return (usedVerts + static_cast<U64>(totalBatchVerts) <= kSteadyRiggedBindUploadVertsPerFrame) &&
                    (usedBytes + totalBatchBytes <= kSteadyRiggedBindUploadBytesPerFrame);
+        }
+        // Paket K: Once any rigged upload has occurred this frame in interactive mode, pace a second
+        // non-self avatar batch inside the 24 MiB / 393k vert warm upload window so two heavy avatars
+        // never stack into an 84 MB single-frame spike (even when extraPlannedVerts == 0).
+        if (!gHeadlessClient && !(avatar && avatar->isSelf()) && !riggedBindProbe && usedVerts > 0u)
+        {
+            constexpr U64 kSecondBatchWarmVertCap = 393216ull;
+            constexpr U64 kSecondBatchWarmByteCap = 24ull * 1024ull * 1024ull;
+            if ((usedVerts + static_cast<U64>(totalBatchVerts) > kSecondBatchWarmVertCap) ||
+                (usedBytes + totalBatchBytes > kSecondBatchWarmByteCap))
+            {
+                return false;
+            }
         }
         return canAdmitRiggedSliceUpload(avatar, totalBatchVerts, totalBatchIndices);
     }
@@ -2741,15 +2832,17 @@ namespace firedodo_d3d12_scene
         }
 
         // Round 38: others allocate below the own avatar's reserve at the top of the arena.
-        const U32 othersVertLimit = riggedBindSpanLimit(kMaxRiggedBindArenaVerts, kSelfRiggedBindReserveVerts, false);
-        const U32 othersIdxLimit = riggedBindSpanLimit(kMaxRiggedBindArenaIndices, kSelfRiggedBindReserveIndices, false);
-        const U32 vertLimit = rSlice.isSelfOwner ? kMaxRiggedBindArenaVerts : othersVertLimit;
-        const U32 idxLimit = rSlice.isSelfOwner ? kMaxRiggedBindArenaIndices : othersIdxLimit;
+        const U32 effBindVertCap = riggedArenaEffectiveVertCap();
+        const U32 effBindIdxCap = riggedArenaEffectiveIndexCap();
+        const U32 othersVertLimit = riggedBindSpanLimit(effBindVertCap, kSelfRiggedBindReserveVerts, false);
+        const U32 othersIdxLimit = riggedBindSpanLimit(effBindIdxCap, kSelfRiggedBindReserveIndices, false);
+        const U32 vertLimit = rSlice.isSelfOwner ? effBindVertCap : othersVertLimit;
+        const U32 idxLimit = rSlice.isSelfOwner ? effBindIdxCap : othersIdxLimit;
         U32 allocBaseVert = 0u;
         bool gotVertSpan = allocRetiredRiggedArenaSpanLowestOffsetOrBump(
             sRiggedBindFreeVertSpans,
             sRiggedBindArenaTotalVerts,
-            kMaxRiggedBindArenaVerts,
+            effBindVertCap,
             wantVerts,
             allocBaseVert,
             sRiggedBindArenaDeadVerts,
@@ -2766,7 +2859,7 @@ namespace firedodo_d3d12_scene
             gotVertSpan = allocRetiredRiggedArenaSpanLowestOffsetOrBump(
                 sRiggedBindFreeVertSpans,
                 sRiggedBindArenaTotalVerts,
-                kMaxRiggedBindArenaVerts,
+                effBindVertCap,
                 wantVerts,
                 allocBaseVert,
                 sRiggedBindArenaDeadVerts,
@@ -2793,7 +2886,7 @@ namespace firedodo_d3d12_scene
         bool gotIdxSpan = allocRetiredRiggedArenaSpanLowestOffsetOrBump(
             sRiggedBindFreeIdxSpans,
             sRiggedBindArenaTotalIndices,
-            kMaxRiggedBindArenaIndices,
+            effBindIdxCap,
             wantIndices,
             allocFirstIdx,
             sRiggedBindArenaDeadIndices,
@@ -2810,7 +2903,7 @@ namespace firedodo_d3d12_scene
             gotIdxSpan = allocRetiredRiggedArenaSpanLowestOffsetOrBump(
                 sRiggedBindFreeIdxSpans,
                 sRiggedBindArenaTotalIndices,
-                kMaxRiggedBindArenaIndices,
+                effBindIdxCap,
                 wantIndices,
                 allocFirstIdx,
                 sRiggedBindArenaDeadIndices,
@@ -3738,11 +3831,14 @@ namespace firedodo_d3d12_scene
         {
             retiredAny = true;
             sStaticArenaDeadVerts = std::min<U32>(sStaticArenaTotalVerts, sStaticArenaDeadVerts + vertCount);
-            if (firedodo_d3d12_cpu_c6::pushOrCoalesceRetiredSpan(
-                    sStaticArenaRetiredVertSpans,
-                    static_cast<U32>(baseVert),
-                    vertCount,
-                    retiredAtFrame))
+            const std::size_t vbBucket = StaticArenaBucketedFreeSpans::bucketForCount(vertCount);
+            const bool vbCoalesced = firedodo_d3d12_cpu_c6::pushOrCoalesceRetiredSpan(
+                sStaticArenaRetiredVertSpans.bucketVec(vbBucket),
+                static_cast<U32>(baseVert),
+                vertCount,
+                retiredAtFrame);
+            sStaticArenaRetiredVertSpans.notePushOrCoalesceResult(vbBucket, vbCoalesced);
+            if (vbCoalesced)
             {
                 firedodo_d3d12_cpu_c6::sCpuC6Telemetry.retiredSpanTailCoalesces.fetch_add(
                     1u, std::memory_order_relaxed);
@@ -3752,11 +3848,14 @@ namespace firedodo_d3d12_scene
         {
             retiredAny = true;
             sStaticArenaDeadIndices = std::min<U32>(sStaticArenaTotalIndices, sStaticArenaDeadIndices + idxCount);
-            if (firedodo_d3d12_cpu_c6::pushOrCoalesceRetiredSpan(
-                    sStaticArenaRetiredIdxSpans,
-                    firstIdx,
-                    idxCount,
-                    retiredAtFrame))
+            const std::size_t ibBucket = StaticArenaBucketedFreeSpans::bucketForCount(idxCount);
+            const bool ibCoalesced = firedodo_d3d12_cpu_c6::pushOrCoalesceRetiredSpan(
+                sStaticArenaRetiredIdxSpans.bucketVec(ibBucket),
+                firstIdx,
+                idxCount,
+                retiredAtFrame);
+            sStaticArenaRetiredIdxSpans.notePushOrCoalesceResult(ibBucket, ibCoalesced);
+            if (ibCoalesced)
             {
                 firedodo_d3d12_cpu_c6::sCpuC6Telemetry.retiredSpanTailCoalesces.fetch_add(
                     1u, std::memory_order_relaxed);
@@ -4225,17 +4324,33 @@ namespace firedodo_d3d12_scene
         }
         const U32 wantVerts = static_cast<U32>(slice.localVerts.size());
         const U32 wantIndices = static_cast<U32>(slice.localIndices.size());
+        const bool trackSlowArena = !gHeadlessClient;
+        const auto tEnsureStart = trackSlowArena ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        double slowAllocMs = 0.0;
+        double slowPruneMs = 0.0;
+        double slowShadowIbMs = 0.0;
+        double slowShWeldMs = 0.0;
+        double slowShVcMs = 0.0;
+        double slowShAlMs = 0.0;
+        bool slowRetryFail = false;
 
         S32 allocBaseVert = 0;
         U32 allocFirstIdx = 0u;
-        if (!allocStaticArenaRawSpan(
+        const bool firstAllocOk = allocStaticArenaRawSpan(
                 slice.localVerts.data(),
                 wantVerts,
                 slice.localIndices.data(),
                 wantIndices,
                 allocBaseVert,
-                allocFirstIdx))
+                allocFirstIdx);
+        if (trackSlowArena)
         {
+            slowAllocMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tEnsureStart).count();
+        }
+        if (!firstAllocOk)
+        {
+            slowRetryFail = true;
+            const auto tPruneStart = trackSlowArena ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             // Round 148: Guard the full staticVboSliceCache emergency prune scan to at most once
             // per frame so tight-arena bursts cannot trigger O(N^2) hash-map walks (4-5.6 ms
             // arenaMs in D3D12Step2aResolutionSlow when 100-200 slices fail in the same frame).
@@ -4283,6 +4398,10 @@ namespace firedodo_d3d12_scene
                         }
                     }
                 }
+            }
+            if (trackSlowArena)
+            {
+                slowPruneMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tPruneStart).count();
             }
             if (!allocStaticArenaRawSpan(
                     slice.localVerts.data(),
@@ -4367,7 +4486,11 @@ namespace firedodo_d3d12_scene
             wantIndices >= firedodo_d3d12_shadow_opt::kMinStaticShadowIbIndices)
         {
             static thread_local firedodo_d3d12_cpu_c6::StaticShadowIbFrameBudgetTracker sStaticShadowIbBudget;
-            if (!sStaticShadowIbBudget.tryConsume(
+            // Paket D: Defer synchronous meshopt_generateShadowIndexBuffer during camera motion
+            // so walking/turning Step 2a bursts avoid main-thread arenaMs spikes (slices render
+            // identically via the normal static arena IB with zero visual difference).
+            if (isCameraMovingForBudget ||
+                !sStaticShadowIbBudget.tryConsume(
                     frameNum,
                     wantIndices,
                     firedodo_d3d12_cpu_c6::staticShadowIbFrameIndexBudget()))
@@ -4377,6 +4500,7 @@ namespace firedodo_d3d12_scene
             }
             else
             {
+                const auto tShIbStart = trackSlowArena ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 static thread_local std::vector<U32> sStaticShadowIbScratch;
                 const auto shRes = firedodo_d3d12_shadow_opt::buildPositionOnlyShadowIndexBuffer(
                     slice.localVerts.data(),
@@ -4384,17 +4508,30 @@ namespace firedodo_d3d12_scene
                     sizeof(D3D12NativeSceneVertex),
                     slice.localIndices.data(),
                     wantIndices,
-                    sStaticShadowIbScratch);
+                    sStaticShadowIbScratch,
+                    trackSlowArena ? &slowShWeldMs : nullptr,
+                    trackSlowArena ? &slowShVcMs : nullptr);
                 U32 allocShadowFirstIdx = 0u;
-                if (shRes.beneficial &&
+                const auto tShAlStart = trackSlowArena ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                const bool shAllocOk =
+                    shRes.beneficial &&
                     sStaticShadowIbScratch.size() == wantIndices &&
-                    allocStaticArenaIndexOnlySpan(sStaticShadowIbScratch.data(), wantIndices, allocShadowFirstIdx))
+                    allocStaticArenaIndexOnlySpan(sStaticShadowIbScratch.data(), wantIndices, allocShadowFirstIdx);
+                if (trackSlowArena)
+                {
+                    slowShAlMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tShAlStart).count();
+                }
+                if (shAllocOk)
                 {
                     slice.arenaShadowFirstIdx = allocShadowFirstIdx;
                     slice.arenaShadowIdxCount = wantIndices;
                     firedodo_d3d12_shadow_opt::sShadowOptTelemetry.staticShadowIbSlicesBuilt.fetch_add(1u, std::memory_order_relaxed);
                     firedodo_d3d12_shadow_opt::sShadowOptTelemetry.staticShadowIbVertsBefore.fetch_add(shRes.uniqueMainVerts, std::memory_order_relaxed);
                     firedodo_d3d12_shadow_opt::sShadowOptTelemetry.staticShadowIbVertsAfter.fetch_add(shRes.uniqueShadowVerts, std::memory_order_relaxed);
+                }
+                if (trackSlowArena)
+                {
+                    slowShadowIbMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tShIbStart).count();
                 }
             }
         }
@@ -4405,6 +4542,41 @@ namespace firedodo_d3d12_scene
         std::vector<D3D12NativeSceneVertex>().swap(slice.localVerts);
         std::vector<U32>().swap(slice.localIndices);
         syncStaticSliceHeapBytes(slice);
+        if (trackSlowArena)
+        {
+            const double ensureTotMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tEnsureStart).count();
+            static thread_local U32 sLastSlowArenaLogFrame = 0u;
+            if ((ensureTotMs >= 2.0 || wantVerts >= 100000u || wantIndices >= 500000u) &&
+                (sLastSlowArenaLogFrame == 0u || frameNum < sLastSlowArenaLogFrame || frameNum - sLastSlowArenaLogFrame >= 30u))
+            {
+                sLastSlowArenaLogFrame = frameNum;
+                LL_WARNS("Firedodo")
+                    << "[D3D12StaticArenaSlow] frame=" << frameNum
+                    << " totMs=" << ensureTotMs
+                    << " allocMs=" << slowAllocMs
+                    << " pruneMs=" << slowPruneMs
+                    << " shIbMs=" << slowShadowIbMs
+                    << "(w=" << slowShWeldMs << ",vc=" << slowShVcMs << ",al=" << slowShAlMs << ")"
+                    << " retryFail=" << (slowRetryFail ? 1 : 0)
+                    << " v=" << wantVerts
+                    << " i=" << wantIndices
+                    << " vboSer=" << slice.vboSerial
+                    << " vboEp=" << slice.vboEpoch
+                    << " mut=" << slice.vboMutationCount
+                    << " uvChg=" << slice.uvXformChangeCount
+                    << " ownerAv=" << slice.ownerAvatarLocalId
+                    << " hasSub=" << (slice.subBatches.empty() ? 0 : 1)
+                    << " totalV=" << sStaticArenaTotalVerts
+                    << " deadV=" << sStaticArenaDeadVerts
+                    << " totalI=" << sStaticArenaTotalIndices
+                    << " deadI=" << sStaticArenaDeadIndices
+                    << " mov=" << (isCameraMovingForBudget ? 1 : 0)
+                    << " cacheN=" << staticVboSliceCache.size()
+                    << " deltaV=" << sStaticArenaDeltaVerts.size()
+                    << " deltaI=" << sStaticArenaDeltaIndices.size()
+                    << LL_ENDL;
+            }
+        }
         return true;
     }
 
@@ -4844,6 +5016,11 @@ namespace firedodo_d3d12_scene
                     draw.firstIndex = sbFirstIdx;
                     draw.indexCount = sb.indexCount;
                     draw.baseVertex = sbBaseVert;
+                    draw.opaqueDoubleSidedOrMirrored =
+                        firedodo_d3d12_shadow_opt::isOpaqueDrawDoubleSidedOrMirrored(
+                            cachedSlice.doubleSidedMaterialOrTree,
+                            firedodo_d3d12_shadow_opt::hasPositiveModelMatrixDet(sliceWorldMatCamRel.data()),
+                            false);
                     draw.dxrSliceSourceVbo = cachedSlice.vboSerial;
                     draw.dxrSliceRevision = inStaticArena ? cachedSlice.dxrRangeRevision : 0u;
                     draw.dxrSliceVertexCount = cachedSlice.vCount;
@@ -4966,6 +5143,11 @@ namespace firedodo_d3d12_scene
             draw.firstIndex = outFirstIdxCached;
             draw.indexCount = iCount;
             draw.baseVertex = outBaseVertCached;
+            draw.opaqueDoubleSidedOrMirrored =
+                firedodo_d3d12_shadow_opt::isOpaqueDrawDoubleSidedOrMirrored(
+                    cachedSlice.doubleSidedMaterialOrTree,
+                    firedodo_d3d12_shadow_opt::hasPositiveModelMatrixDet(sliceWorldMatCamRel.data()),
+                    false);
             if (inStaticArena && cachedSlice.cachedPipelineKind == 0u && cachedSlice.arenaShadowIdxCount >= 3u)
             {
                 draw.shadowFirstIndex = cachedSlice.arenaShadowFirstIdx;
@@ -5442,21 +5624,25 @@ namespace firedodo_d3d12_scene
             }
         }
         {
-            const auto& stTrimCheck = nativeCutoverState();
-            if (stTrimCheck.staticArenaDeltaVertices.empty() &&
-                stTrimCheck.staticArenaDeltaIndices.empty() &&
+            auto& stTrimCheck = nativeCutoverState();
+            bool staticDeltasEmpty = false;
+            {
+                std::lock_guard<std::mutex> trimLock(stTrimCheck.mutex);
+                staticDeltasEmpty =
+                    stTrimCheck.staticArenaDeltaVertices.empty() &&
+                    stTrimCheck.staticArenaDeltaIndices.empty();
+            }
+            if (staticDeltasEmpty &&
                 sStaticArenaDeltaVerts.empty() &&
                 sStaticArenaDeltaIndices.empty())
             {
                 const U32 prevStaticTotalVertsBeforeTrim = sStaticArenaTotalVerts;
                 const U32 prevStaticTotalIdxBeforeTrim = sStaticArenaTotalIndices;
-                trimTrailingFreeRiggedArenaSpansImpl(
-                    sStaticArenaRetiredVertSpans,
+                sStaticArenaRetiredVertSpans.trimTrailing(
                     sStaticArenaTotalVerts,
                     sStaticArenaDeadVerts,
                     frameNum);
-                trimTrailingFreeRiggedArenaSpansImpl(
-                    sStaticArenaRetiredIdxSpans,
+                sStaticArenaRetiredIdxSpans.trimTrailing(
                     sStaticArenaTotalIndices,
                     sStaticArenaDeadIndices,
                     frameNum);
@@ -6518,6 +6704,9 @@ namespace firedodo_d3d12_scene
             sSkinnedOutputArenaTotalVerts,
             sSkinnedOutputArenaDeadVerts,
             frameNum);
+        const U32 effBindVertCap = riggedArenaEffectiveVertCap();
+        const U32 effBindIdxCap = riggedArenaEffectiveIndexCap();
+        const U32 effSkinnedCap = riggedArenaEffectiveSkinnedCap();
         bool hardBindRequest = false;
         bool hardBindRequestForSelf = false; // Round 26: D3D12RiggedArenaCompact self=
         bool hardSkinnedRequest = false;
@@ -6536,11 +6725,11 @@ namespace firedodo_d3d12_scene
             };
             const bool bindVertsShort = stillShort(sRiggedBindFreeVertSpans, sRiggedBindArenaTotalVerts,
                 sRiggedBindArenaDeadVerts,
-                riggedBindSpanLimit(kMaxRiggedBindArenaVerts, kSelfRiggedBindReserveVerts, sSelfRiggedBindDemand),
+                riggedBindSpanLimit(effBindVertCap, kSelfRiggedBindReserveVerts, sSelfRiggedBindDemand),
                 sBindVertDemand);
             const bool bindIndicesShort = stillShort(sRiggedBindFreeIdxSpans, sRiggedBindArenaTotalIndices,
                 sRiggedBindArenaDeadIndices,
-                riggedBindSpanLimit(kMaxRiggedBindArenaIndices, kSelfRiggedBindReserveIndices, sSelfRiggedBindDemand),
+                riggedBindSpanLimit(effBindIdxCap, kSelfRiggedBindReserveIndices, sSelfRiggedBindDemand),
                 sBindIndexDemand);
             // Round 38: the own avatar no longer keeps the pre-R25 rule (compact at 64,000 dead
             // vertices). In the R37 club that rule ran hard copies at the cap that freed 0-73 MB
@@ -6554,12 +6743,12 @@ namespace firedodo_d3d12_scene
                 const U32 liveBindVerts = sRiggedBindArenaTotalVerts - std::min(sRiggedBindArenaTotalVerts, sRiggedBindArenaDeadVerts);
                 const U32 liveBindIndices = sRiggedBindArenaTotalIndices - std::min(sRiggedBindArenaTotalIndices, sRiggedBindArenaDeadIndices);
                 const bool vertsReclaim = bindVertsShort &&
-                    hardRiggedCompactReclaimsEnough(sRiggedBindArenaDeadVerts, kMaxRiggedBindArenaVerts);
+                    hardRiggedCompactReclaimsEnough(sRiggedBindArenaDeadVerts, effBindVertCap);
                 const bool indicesReclaim = bindIndicesShort &&
-                    hardRiggedCompactReclaimsEnough(sRiggedBindArenaDeadIndices, kMaxRiggedBindArenaIndices);
+                    hardRiggedCompactReclaimsEnough(sRiggedBindArenaDeadIndices, effBindIdxCap);
                 hardBindRequest =
-                    (vertsReclaim && !hardRiggedCompactBackoffActive(liveBindVerts, kMaxRiggedBindArenaVerts, framesSinceCompact)) ||
-                    (indicesReclaim && !hardRiggedCompactBackoffActive(liveBindIndices, kMaxRiggedBindArenaIndices, framesSinceCompact));
+                    (vertsReclaim && !hardRiggedCompactBackoffActive(liveBindVerts, effBindVertCap, framesSinceCompact)) ||
+                    (indicesReclaim && !hardRiggedCompactBackoffActive(liveBindIndices, effBindIdxCap, framesSinceCompact));
                 if (!hardBindRequest)
                 {
                     ++(vertsReclaim || indicesReclaim ? sHardCompactGate.deniedBackoff : sHardCompactGate.deniedSmallReclaim);
@@ -6584,7 +6773,7 @@ namespace firedodo_d3d12_scene
                 hardBindRequestForSelf = false;
             }
             hardSkinnedRequest = stillShort(sSkinnedOutputFreeSpans, sSkinnedOutputArenaTotalVerts,
-                sSkinnedOutputArenaDeadVerts, kMaxGpuSkinnedOutputVerts, sSkinnedDemand);
+                sSkinnedOutputArenaDeadVerts, effSkinnedCap, sSkinnedDemand);
             // An unserved allocation that is still needed will request space again.
             sPendingRiggedBindArenaCompaction = false;
             sSelfRiggedBindDemand = false;
@@ -6593,12 +6782,12 @@ namespace firedodo_d3d12_scene
             sSkinnedDemand = {};
         }
         const bool highSkinnedOutputFragmentation = hardSkinnedRequest ||
-            (sSkinnedOutputArenaTotalVerts >= (kMaxGpuSkinnedOutputVerts * 4u) / 5u &&
+            (sSkinnedOutputArenaTotalVerts >= (effSkinnedCap * 4u) / 5u &&
              static_cast<U64>(sSkinnedOutputArenaDeadVerts) * 2u >= sSkinnedOutputArenaTotalVerts);
         const bool highRiggedBindFragmentation =
-            (sRiggedBindArenaTotalVerts >= (kMaxRiggedBindArenaVerts * 3u) / 4u &&
+            (sRiggedBindArenaTotalVerts >= (effBindVertCap * 3u) / 4u &&
              static_cast<U64>(sRiggedBindArenaDeadVerts) * 2u >= sRiggedBindArenaTotalVerts) ||
-            (sRiggedBindArenaTotalIndices >= (kMaxRiggedBindArenaIndices * 3u) / 4u &&
+            (sRiggedBindArenaTotalIndices >= (effBindIdxCap * 3u) / 4u &&
              static_cast<U64>(sRiggedBindArenaDeadIndices) * 2u >= sRiggedBindArenaTotalIndices);
         // Hard requests originate after allocation and idle eviction both failed. Only
         // a bind failure needs the GPU copy. An exhausted skin-output buffer can reskin.
@@ -6818,8 +7007,8 @@ namespace firedodo_d3d12_scene
                             ng.gpuUploadedRiggedIndices,
                             gpuBindStrideU32,
                             static_cast<std::uint32_t>(sizeof(U32)),
-                            kMaxRiggedBindArenaVerts,
-                            kMaxRiggedBindArenaIndices);
+                            effBindVertCap,
+                            effBindIdxCap);
                         // Round 38: the new buffers the worker made (rigCompactBuffersReadyOrDue) when
                         // they hold the compacted data; the plan then uses their sizes.
                         // Round 39: each buffer on its own, the slot's ready buffer or a spare, up to
@@ -7045,11 +7234,11 @@ namespace firedodo_d3d12_scene
                                         const U64 trimVbKeep = firedodo_d3d12_reserved_compact::computeReservedTrimKeepBytes(
                                             compactedVbBytes,
                                             firedodo_d3d12_reserved_compact::kReservedTrimVbHeadroomBytes,
-                                            static_cast<U64>(kMaxRiggedBindArenaVerts) * gpuBindStrideU64);
+                                            static_cast<U64>(effBindVertCap) * gpuBindStrideU64);
                                         const U64 trimIbKeep = firedodo_d3d12_reserved_compact::computeReservedTrimKeepBytes(
                                             compactedIbBytes,
                                             firedodo_d3d12_reserved_compact::kReservedTrimIbHeadroomBytes,
-                                            static_cast<U64>(kMaxRiggedBindArenaIndices) * sizeof(U32));
+                                            static_cast<U64>(effBindIdxCap) * sizeof(U32));
                                         U64 retiredExtra = 2u;
                                         if (chunkScratch)
                                         {
@@ -7373,11 +7562,11 @@ namespace firedodo_d3d12_scene
                                             const U64 trimVbKeep = firedodo_d3d12_reserved_compact::computeReservedTrimKeepBytes(
                                                 compactedVbBytes,
                                                 firedodo_d3d12_reserved_compact::kReservedTrimVbHeadroomBytes,
-                                                static_cast<U64>(kMaxRiggedBindArenaVerts) * gpuBindStrideU64);
+                                                static_cast<U64>(effBindVertCap) * gpuBindStrideU64);
                                             const U64 trimIbKeep = firedodo_d3d12_reserved_compact::computeReservedTrimKeepBytes(
                                                 compactedIbBytes,
                                                 firedodo_d3d12_reserved_compact::kReservedTrimIbHeadroomBytes,
-                                                static_cast<U64>(kMaxRiggedBindArenaIndices) * sizeof(U32));
+                                                static_cast<U64>(effBindIdxCap) * sizeof(U32));
                                             (void)ng.reservedRiggedBindVb.trimTailHeaps(st.directPresentQueue, trimVbKeep, collectHeap);
                                             (void)ng.reservedRiggedIb.trimTailHeaps(st.directPresentQueue, trimIbKeep, collectHeap);
                                             if (!unmappedHeaps.empty())
@@ -7634,9 +7823,9 @@ namespace firedodo_d3d12_scene
             const U32 liveSkinnedVertsNow =
                 sSkinnedOutputArenaTotalVerts - std::min(sSkinnedOutputArenaTotalVerts, sSkinnedOutputArenaDeadVerts);
             const ArenaAvailMetrics bindVertAvailNow = computeArenaAvail(
-                sRiggedBindFreeVertSpans, sRiggedBindArenaTotalVerts, kMaxRiggedBindArenaVerts, frameNum);
+                sRiggedBindFreeVertSpans, sRiggedBindArenaTotalVerts, effBindVertCap, frameNum);
             const ArenaAvailMetrics skinnedAvailNow = computeArenaAvail(
-                sSkinnedOutputFreeSpans, sSkinnedOutputArenaTotalVerts, kMaxGpuSkinnedOutputVerts, frameNum);
+                sSkinnedOutputFreeSpans, sSkinnedOutputArenaTotalVerts, effSkinnedCap, frameNum);
             LL_INFOS("Firedodo") << "D3D12RiggedCompactGate frame=" << frameNum
                 << " frames=" << (sHardCompactGate.lastLogFrame != 0u ? frameNum - sHardCompactGate.lastLogFrame : 0u)
                 << " tightFrames=" << sHardCompactGate.tightFrames
@@ -7658,12 +7847,12 @@ namespace firedodo_d3d12_scene
                 << " selfBindFails=" << sHardCompactGate.selfBindFails
                 << " selfMaxWantVerts=" << sHardCompactGate.selfMaxWantVerts
                 << " selfMaxWantIndices=" << sHardCompactGate.selfMaxWantIndices
-                << " liveVertsPct=" << (static_cast<U64>(liveBindVertsNow) * 100u / kMaxRiggedBindArenaVerts)
+                << " liveVertsPct=" << (static_cast<U64>(liveBindVertsNow) * 100u / effBindVertCap)
                 << " deadVerts=" << sRiggedBindArenaDeadVerts
-                << " liveIndicesPct=" << (static_cast<U64>(liveBindIndicesNow) * 100u / kMaxRiggedBindArenaIndices)
+                << " liveIndicesPct=" << (static_cast<U64>(liveBindIndicesNow) * 100u / effBindIdxCap)
                 << " deadIndices=" << sRiggedBindArenaDeadIndices
                 << " bindMaxFreeVerts=" << bindVertAvailNow.maxContig
-                << " skinnedLivePct=" << (static_cast<U64>(liveSkinnedVertsNow) * 100u / kMaxGpuSkinnedOutputVerts)
+                << " skinnedLivePct=" << (static_cast<U64>(liveSkinnedVertsNow) * 100u / effSkinnedCap)
                 << " skinnedDeadVerts=" << sSkinnedOutputArenaDeadVerts
                 << " skinnedTotalVerts=" << sSkinnedOutputArenaTotalVerts
                 << " skinnedMaxFreeVerts=" << skinnedAvailNow.maxContig << LL_ENDL;

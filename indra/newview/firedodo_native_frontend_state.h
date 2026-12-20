@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // CPU-owned camera, material, shader, renderstate, LLRender/LLVertexBuffer/LLRenderTarget
 // and scene/UI command contracts populated before draw without OpenGL queries or bindings.
 #pragma once

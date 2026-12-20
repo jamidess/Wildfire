@@ -2,7 +2,7 @@
 
 **Wildfire** is an experimental, non-commercial, independent Third-Party Viewer for Second Life and OpenSimulator forked from [Firestorm Viewer](https://www.firestormviewer.org), featuring a native Direct3D 12 rendering engine, experimental hardware DirectX Raytracing (DXR) & Path Tracing, a local Personal Weather & Enhanced EEP Water system, and crowd/VRAM optimizations for Windows x64.
 
-*Source revision: `5bc3fe7fcb`*
+*Source revision: `2e2c0d0ade`*
 
 > [!IMPORTANT]
 > **Third-Party Viewer & Support Notice:** This software is not provided, endorsed, or supported by Linden Lab (makers of Second Life) or The Phoenix Firestorm Project, Inc. Wildfire is provided free of charge as an experimental beta. All bug reports and support questions are handled on a best-effort community basis via [GitHub Issues](https://github.com/jamidess/Wildfire/issues). Please do **not** report Wildfire issues to Linden Lab or Firestorm.
@@ -41,12 +41,12 @@ Wildfire collects **zero telemetry** and never sends automatic crash reports or 
 - **Volumetrics & Subsurface Scattering:** True 3D froxel **Volumetric Fog & Light Cones**, **Volumetric Light Shafts**, **Dynamic Cloud Shadows**, **Lit Smoke & Dust Particles**, **Cinematic Eye Adaptation**, and **Subsurface Scattering (SSS)**.
 
 ### Experimental DirectX Raytracing (DXR) & Adaptive Path Tracing
-- **DXR Ray-Traced Reflections & Sun Shadows:** Hardware ray-traced glossy PBR reflections and hardware sun shadow rays fused with 16-tap PCSS.
-- **DXR Ray-Traced Local Lights (ReSTIR DI):** Spatiotemporal ReSTIR Direct Illumination tracing shadows and lighting from local point lights, spotlights, and projectors.
-- **DXR Indirect & Multi-Bounce GI:** 1-bounce and 2-bounce ray-traced indirect diffuse lighting backed by a world-space hash radiance cache.
+- **DXR Ray-Traced Reflections, Water & Sun Shadows:** Hardware ray-traced glossy PBR reflections, half-res hardware DXR water reflections with exact delta composite, and hardware sun shadow rays fused with 16-tap PCSS.
+- **DXR Ray-Traced Local Lights (ReSTIR DI):** Spatiotemporal ReSTIR Direct Illumination with clustered 16×9×24 light culling and emissive area-light proxies (glTF + legacy SL glow), tracing shadows and lighting from local point lights, spotlights, and projectors.
+- **DXR Indirect & Multi-Bounce GI:** 1-bounce and 2-bounce ray-traced indirect diffuse lighting backed by a world-space hash radiance cache, spherical-cap VNDF, and multi-scatter GGX.
 - **Wildfire ReBLUR Vendor-Agnostic DXR Denoiser:** Split demodulated Specular & Diffuse GI + albedo-preserving ReSTIR DI denoising with dual Fast+Main anti-lag history, firefly clamping, virtual-hit parallax, and hit-distance/lobe-anisotropic variance-guided À-Trous filtering across NVIDIA, AMD, and Intel GPUs.
 - **Adaptive Path Tracing Tiers:** Choose *Auto (Adaptive PT/RT)*—automatically stepping down cleanly to Hybrid RT in busy clubs, during teleport warmup, or under VRAM pressure—or lock manually to *Hybrid (RT Only)*, *PT Direct*, or *PT Full*.
-- **DXR 1.2 Opacity Micromaps (OMM) & Shader Execution Reordering (SER):** Adaptive GPU-baked OMM for alpha-cutout meshes up to 16,384 triangles plus hardware `lib_6_9` `DispatchRays` SER (`dx::HitObject` + `dx::MaybeReorderThread`) on supported GPUs with automatic Inline RayQuery fallback.
+- **DXR 1.2 Opacity Micromaps (OMM) & Shader Execution Reordering (SER):** Adaptive GPU-baked OMM for static alpha-cutout meshes and skinned avatar hair plus hardware `lib_6_9` `DispatchRays` SER (`dx::HitObject` + `dx::MaybeReorderThread`) on supported GPUs with automatic Inline RayQuery fallback.
 
 ### Optional User-Supplied DLSS / Streamline Plugins (Bring Your Own DLL)
 Wildfire does **not** bundle, host, or redistribute proprietary NVIDIA DLSS or Streamline runtime binaries. Built-in **SMAA**, **TAA**, **TAAU**, and **AMD FSR Upscaling & Frame Generation** work out of the box on all GPUs. Users with compatible RTX GPUs who choose to supply their own official NVIDIA-signed DLLs can place them manually into their local `%LOCALAPPDATA%\WildfireOS_x64\plugins\streamline\` folder (opened via **Preferences → Graphics → Enhanced Graphics → DLSS Plugins...**). Wildfire verifies Windows Authenticode signatures locally before loading any plugin DLL. See [doc/DLSS_BYO_GUIDE.md](doc/DLSS_BYO_GUIDE.md) for manual setup instructions.
@@ -59,8 +59,9 @@ Accessible from **World → Environment → Personal Weather...**:
 - **Volumetric 3D Clouds, Height Fog, Rain & Snow:** Quarter-res volumetric 3D clouds synced with ground shadows, GPU rain/snow with procedural snowflake atlas, PCF **Roof Shelter Map**, dynamic **PBR Surface Wetness**, **Snow Cover**, **Avatar Wetness & Snow Dusting**, 3D lightning & distance-delayed stereo thunder, schedules, local fog banks, squall fronts, and Photo Preview Timeline.
 - **Enhanced Region Water & Optics:** **3D Gerstner Ocean Waves**, depth-driven **Shoreline & Breaker Foam**, **PBR Dielectric Water Surface**, and **Underwater & Shoreline Caustics**.
 
-### Crowd Performance, Crash Diagnostics & TPV Isolation
-- **Crowd & VRAM Optimization:** Animated Proxy system, Split Crowd Regulator, demand-driven texture mip streaming, GPU BCn compression, and unified VRAM margin management.
+### Crowd Performance, Crash Diagnostics, Migration & TPV Isolation
+- **Crowd & VRAM Optimization:** Animated Proxy system, Split Crowd Regulator, async DXR BLAS slabs & reserved-arena heaps, demand-driven texture mip streaming, GPU BCn compression, and unified VRAM margin management.
+- **Read-Only Import from Firestorm:** Safely import built-in AO sets (`#Firestorm/#AO` → `#Wildfire/#AO`), Favorite Wearables, and selected local settings from Firestorm Viewer—Firestorm's files and inventory folders remain strictly read-only and untouched.
 - **Local Crash Minidumps:** Unexpected crashes write a local `Wildfire_crash_*.dmp` file in `%APPDATA%\WildfireOS_x64\logs\` (never uploaded automatically) so you can attach it when reporting a bug.
 - **Complete TPV Isolation:** Dedicated `Wildfire` window class, channel (`Wildfire Beta`), mutex (`WildfireAppMutex`), LSL Bridge (`#Wildfire`), and isolated user/cache directories (`%APPDATA%\WildfireOS_x64`, `%LOCALAPPDATA%\WildfireOS_x64`)—Firestorm and official Second Life Viewer installations are never modified.
 
@@ -104,10 +105,12 @@ Additional upstream build notes:
 - [macOS](doc/building_macos.md)
 - [Linux](doc/building_linux.md)
 
-## Licensing & Attributions
+## Credits, Licensing & Attributions
 
-- **Wildfire / Firestorm / Second Life Viewer source code:** Licensed under **GNU Lesser General Public License v2.1 (LGPL-2.1)**. See [LICENSE](LICENSE), [NOTICE](NOTICE), and [EULA.txt](EULA.txt).
-- **Upstream Viewer UI artwork & skins:** Licensed under **Creative Commons Attribution-ShareAlike 3.0 (CC BY-SA 3.0)** (see [doc/LICENSE-logos.txt](doc/LICENSE-logos.txt)); upstream Firestorm, Starlight, and Linden Lab credits are retained in **Help → About Wildfire**.
+- **Wildfire creators:** Created by **Jamidess** and **Jasmine Ocean** (Copyright (C) 2025-2026 Wildfire contributors).
+- **Wildfire / Firestorm / Second Life Viewer source code:** Licensed under **GNU Lesser General Public License v2.1 (LGPL-2.1)**. See [LICENSE](LICENSE), [NOTICE](NOTICE), [EULA.txt](EULA.txt), [WILDFIRE-SOURCE_LICENSE_HEADER.txt](WILDFIRE-SOURCE_LICENSE_HEADER.txt), and [doc/LICENSE-source.txt](doc/LICENSE-source.txt).
+- **Wildfire branding & trademarks:** The **Wildfire** name, logos, application/installer icons, and login hero artwork are reserved branding of the Wildfire creators (All rights reserved; see [NOTICE](NOTICE) and [EULA.txt](EULA.txt)). Third-party forks or modified builds must replace Wildfire branding so as not to imply official affiliation or endorsement, without restricting GNU LGPL v2.1 rights to the source code.
+- **Upstream Viewer UI artwork & functional assets:** Upstream Second Life Viewer UI artwork & skins are licensed under **Creative Commons Attribution-ShareAlike 3.0 (CC BY-SA 3.0)** (see [doc/LICENSE-logos.txt](doc/LICENSE-logos.txt)); Wildfire procedural weather and water assets remain open under CC BY-SA 3.0 / LGPL-2.1-compatible terms; upstream Firestorm, Starlight, and Linden Lab credits are retained in **Help → About Wildfire**.
 - **Vendored NVIDIA Streamline host interface headers:** Licensed under the **MIT License** (see `indra/newview/third_party/streamline/LICENSE`). No proprietary NVIDIA binaries are included.
 - **Vendored AMD FidelityFX SDK v2.4.0 API headers & optional runtime binaries:** Both the API headers (see `indra/newview/third_party/fidelityfx/LICENSE`) and the three signed prebuilt DX12 runtime DLLs bundled in binary releases (`amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll`, `amd_fidelityfx_framegeneration_dx12.dll`) are licensed under the **MIT License** per upstream AMD FidelityFX SDK v2.4.0 (`AMD_FIDELITYFX_BINARY_LICENSE.txt`). AMD, Radeon, FidelityFX, and AMD FSR are trademarks of Advanced Micro Devices, Inc.
 - **Bundled Microsoft DirectX 12 Agility SDK & DXC binaries (in binary releases):** Subject to Microsoft DirectX / DXC software license terms, LLVM Release License, and MIT License (license files included in releases).

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Bounded independent raster diagnostic. Never a source-parity acceptance gate.
 // The input contains only saved VS outputs, triangle identities and observations.
 #define wmain firedodo_included_vertex_replay_wmain

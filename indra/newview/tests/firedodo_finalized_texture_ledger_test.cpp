@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual atomic allocation ledger/RAII helper. No Device or completed GPU token.
 #include "../firedodo_native_finalized_texture.h"
 #include <array>

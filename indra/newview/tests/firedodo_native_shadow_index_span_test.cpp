@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Exact triangle-aligned contained index spans retain every raw word, ordered
 // corner and logical draw. The original analytic raster oracle stays untouched.
 #pragma push_macro("main")

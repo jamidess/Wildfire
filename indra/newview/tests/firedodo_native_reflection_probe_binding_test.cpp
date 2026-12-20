@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual producer leases -> actual terrain deferred lighting. Constant binary
 // original assets admit an exact independent CPU upload reference after the
 // stock packed/half storage steps. Neither GL

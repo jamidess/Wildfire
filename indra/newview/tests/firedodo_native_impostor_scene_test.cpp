@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Main-view integration of a retired native cache image through the same
 // deferred lighting and depth composition used by native opaque geometry.
 #pragma push_macro("main")

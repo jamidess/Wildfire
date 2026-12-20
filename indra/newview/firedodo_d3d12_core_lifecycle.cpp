@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_core_lifecycle.cpp
  * @brief D3D12 cutover teardown, queue draining, command list reset, and resource retirement (M3d).
@@ -8,6 +10,7 @@
 #include "firedodo_d3d12_animated_avatar_proxy_manager.h"
 #include "firedodo_d3d12_buffer_factory_internal.h"
 #include "firedodo_d3d12_weather_clouds.h"
+#include "firedodo_d3d12_water_ocean.h"
 #include "firedodo_fsr3_runtime.h"
 
 namespace firedodo_d3d12_cutover
@@ -49,6 +52,7 @@ namespace firedodo_d3d12_cutover
         ng.mipFeedbackBoundSrvHeap = nullptr;
         ng.mipFeedbackInitFailed = false;
         gpuMipFeedbackTable().resetAll();
+        firedodo_d3d12_reserved_arena::shutdownSpareHeapPool();
         if (ng.reservedRiggedBindVb.active())
         {
             ng.riggedBindVertexDefault = nullptr;
@@ -338,6 +342,7 @@ namespace firedodo_d3d12_cutover
         ng.weatherWaterFoamUploaded = false;
         ng.lastBoundWaterFoam = nullptr;
         ng.lastBoundWaterFoamHeap = nullptr;
+        releaseDirectNativeWaterOceanSimResourcesLocked(ng);
         releaseDirectNativeWeatherCloudsAuxResourcesLocked();
         ng.weatherShelterLastUpdateFrame = 0u;
         ng.lastBoundWeatherShelterDepth = nullptr;
@@ -345,6 +350,12 @@ namespace firedodo_d3d12_cutover
         releasePso(ng.screenShadowPso);
         releaseRs(ng.screenShadowRootSig);
         if (ng.screenShadowMaskTex) { ng.screenShadowMaskTex->Release(); ng.screenShadowMaskTex = nullptr; }
+        for (U32 li = 0u; li < 2u; ++li)
+        {
+            if (ng.screenShadowLinDepthTex[li]) { ng.screenShadowLinDepthTex[li]->Release(); ng.screenShadowLinDepthTex[li] = nullptr; }
+        }
+        ng.screenShadowLinDepthPingPongIdx = 0u;
+        ng.screenShadowLinDepthValid = false;
         ng.screenShadowMaskW = 0u;
         ng.screenShadowMaskH = 0u;
         for (U32 i = 0u; i < 3u; ++i)
@@ -832,6 +843,35 @@ namespace firedodo_d3d12_cutover
             }
             return false;
         }
+
+        // Paket C: ReservedArena trimmed tile heaps (16-32 MB) and empty TextureSlab heaps (64 MB)
+        // are ID3D12Heap objects (not ID3D12Resource), so they previously bypassed both buffer
+        // hand-offs and blocked the render thread for up to 73 ms in WDDM teardown.
+        bool handOffRetiredHeapToWorker(
+            const D3D12DeferredReleaseEntry& entry,
+            IUnknown* obj,
+            DeferredReleaseTiming& timing) noexcept
+        {
+            namespace bf = firedodo_d3d12_buffer_factory;
+            if (entry.worldTextureAllocationBytes != 0u || entry.estimatedBytes < kSmallBufferWorkerMinBytes)
+            {
+                return false;
+            }
+            ID3D12Heap* heap = nullptr;
+            if (FAILED(obj->QueryInterface(__uuidof(ID3D12Heap), reinterpret_cast<void**>(&heap))) || !heap)
+            {
+                return false;
+            }
+            const D3D12_HEAP_DESC hdesc = heap->GetDesc();
+            heap->Release();
+            const U64 heapBytes = std::max<U64>(hdesc.SizeInBytes, entry.estimatedBytes);
+            if (heapBytes >= kSmallBufferWorkerMinBytes && bf::releaseOnWorker(obj, heapBytes))
+            {
+                ++timing.toWorker;
+                return true;
+            }
+            return false;
+        }
     } // namespace
 
     DeferredReleaseTiming takeDeferredReleaseTiming() noexcept
@@ -864,6 +904,7 @@ namespace firedodo_d3d12_cutover
                     releasedAny = true;
                     if (handOffRetiredBuffer(st, entry, obj, timing)) continue; // Round 39
                     if (handOffSmallBufferToWorker(entry, obj, timing)) continue; // Round 45
+                    if (handOffRetiredHeapToWorker(entry, obj, timing)) continue; // Paket C
                     const auto tRelease = std::chrono::steady_clock::now();
                     obj->Release();
                     const double releaseMs =
@@ -1101,6 +1142,7 @@ namespace firedodo_d3d12_cutover
         }
         st.deferredReleaseQueue.clear();
         {
+            firedodo_d3d12_reserved_arena::shutdownSpareHeapPool();
             auto& ngStat = nextGenState();
             if (ngStat.reservedStaticVb.active())
             {
@@ -1385,8 +1427,58 @@ namespace firedodo_d3d12_cutover
         }
         st.waterOpaqueShoreDepthWidth = 0u;
         st.waterOpaqueShoreDepthHeight = 0u;
+        st.waterOpaqueShoreDepthValidThisFrame = false;
         {
             auto& ngRel = nextGenState();
+            if (ngRel.waterOpaqueShoreDepthDsvHeap)
+            {
+                ngRel.waterOpaqueShoreDepthDsvHeap->Release();
+                ngRel.waterOpaqueShoreDepthDsvHeap = nullptr;
+            }
+            if (ngRel.alphaOpticalDepthD3D12)
+            {
+                ngRel.alphaOpticalDepthD3D12->Release();
+                ngRel.alphaOpticalDepthD3D12 = nullptr;
+            }
+            if (ngRel.rasterDiffAmbD3D12)
+            {
+                ngRel.rasterDiffAmbD3D12->Release();
+                ngRel.rasterDiffAmbD3D12 = nullptr;
+            }
+            if (ngRel.rasterSpecIblD3D12)
+            {
+                ngRel.rasterSpecIblD3D12->Release();
+                ngRel.rasterSpecIblD3D12 = nullptr;
+            }
+            if (ngRel.waterRtSurfD3D12)
+            {
+                ngRel.waterRtSurfD3D12->Release();
+                ngRel.waterRtSurfD3D12 = nullptr;
+            }
+            if (ngRel.waterRtPrevReflD3D12)
+            {
+                ngRel.waterRtPrevReflD3D12->Release();
+                ngRel.waterRtPrevReflD3D12 = nullptr;
+            }
+            if (ngRel.waterRtHalfReflD3D12)
+            {
+                ngRel.waterRtHalfReflD3D12->Release();
+                ngRel.waterRtHalfReflD3D12 = nullptr;
+            }
+            if (ngRel.phase2ClearCpuHeap)
+            {
+                ngRel.phase2ClearCpuHeap->Release();
+                ngRel.phase2ClearCpuHeap = nullptr;
+            }
+            ngRel.phase2TargetsWidth = 0u;
+            ngRel.phase2TargetsHeight = 0u;
+            ngRel.waterRtHalfWidth = 0u;
+            ngRel.waterRtHalfHeight = 0u;
+            ngRel.alphaOpticalDepthValidThisFrame = false;
+            ngRel.indirectSplitValidThisFrame = false;
+            ngRel.ptReplaceIndirectActiveThisFrame = false;
+            ngRel.waterRtTargetsValidThisFrame = false;
+            ngRel.waterRtDrawnThisFrame = false;
             if (ngRel.fallbackAlphaAdditiveSrcAlphaPso)
             {
                 ngRel.fallbackAlphaAdditiveSrcAlphaPso->Release();

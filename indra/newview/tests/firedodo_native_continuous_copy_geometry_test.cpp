@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual continuous frontend with the opt-in DEFAULT/COPY geometry profile.
 // Subject: real NativeContinuousWorldRenderer after enableCopyQueueGeometry.
 // Control: a separate legacy UPLOAD renderer given explicitly CPU-assembled

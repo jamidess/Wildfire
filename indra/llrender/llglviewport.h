@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Include OpenGL declarations first. Only render-target binds establish known
 // viewport provenance; ordinary viewport changes conservatively invalidate it.
 #pragma once

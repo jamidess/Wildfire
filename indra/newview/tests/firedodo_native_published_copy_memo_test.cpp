@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Persistent complete-packet memo across sequential real PublishedCopy Once jobs.
 // Reuse baseline helpers only; its renamed entry never executes here.
 #define FIREDODO_PUBLISHED_COPY_ONCE_ENTRY firedodo_memo_reference_entry

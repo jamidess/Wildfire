@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Closed hard-normal attachment, not disconnected constant-normal cards.
 // Independent stock GL source/direct geometry and an explicit depth-feature
 // oracle isolate interior face discontinuities before any shader is changed.

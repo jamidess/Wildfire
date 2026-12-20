@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Genuine indexed, noncoplanar SIMPLE mesh roots through the source collector,
 // native cache and planar/depth consumers. Viewer mesh assets and classification
 // remain a separate manual gate. GL images are independent observations only.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /** One opt-in D3D12 world texture timeline. Stage names must have static storage. */
 #pragma once
 

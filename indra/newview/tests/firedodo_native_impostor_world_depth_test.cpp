@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // One fresh ordinary world source becomes a depth-preserving target beside a
 // prewarmed planar avatar. This is an isolated feature/ownership regression;
 // it never overrides viewer classification or imports a rendered GL image.

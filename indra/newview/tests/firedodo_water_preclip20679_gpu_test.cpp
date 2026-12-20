@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Isolated intervention, not a replacement shader or a water parity certificate.
 #define FIREDODO_WATER_VERTEX_PLANE_EXPORT_TEST
 #define FIREDODO_BASISMODEL_REFERENCE_HELPERS_ONLY

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // CPU-only boundary proof for several independently owned projector lights.
 // No GL calls, D3D device, GPU queue or viewer process is created here.
 #define NOMINMAX

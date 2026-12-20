@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual completed source-eye Linden grass/tree draws, wholly separate from
 // main-view diagnostic owners and rendered scene/probe images.
 #pragma once

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Fixed-input sampler controls only. No production shader or renderer changes.
 #define FIREDODO_IMPOSTOR_MATERIAL_REPLAY_NO_MAIN 1
 #include "firedodo_impostor_material_replay_test.cpp"

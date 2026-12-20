@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_scene_drawinfo_batch.cpp
  * @brief SceneGBufferRecorder draw-info batch builder and rigged/static slice encoder (M4g).
@@ -1217,25 +1219,19 @@ namespace firedodo_d3d12_scene
             {
                 primaryTex = info->mTextureList[0].get();
             }
-            float legacyGloss = (info->mShiny == 3u) ? 0.85f : (info->mShiny == 2u ? 0.60f : (info->mShiny == 1u ? 0.35f : 0.0f));
-            float legacyEnv = (info->mShiny == 3u) ? 0.65f : (info->mShiny == 2u ? 0.38f : (info->mShiny == 1u ? 0.18f : 0.0f));
-            if (info->mMaterial.notNull())
+            static constexpr float kShinyToEnv[4] = {0.0f, 0.25f, 0.50f, 0.75f};
+            const float shinySpec = kShinyToEnv[std::min<U32>(info->mShiny, 3u)];
+            float legacyGloss = shinySpec;
+            float legacyEnv = shinySpec;
+            if (info->mMaterial.notNull() && info->mMaterial->getSpecularID().notNull())
             {
                 legacyGloss = std::clamp(static_cast<float>(info->mMaterial->getSpecularLightExponent()) * (1.0f / 255.0f), 0.0f, 1.0f);
                 legacyEnv = std::clamp(static_cast<float>(info->mMaterial->getEnvironmentIntensity()) * (1.0f / 255.0f), 0.0f, 1.0f);
-                const LLColor4U& spCol = info->mMaterial->getSpecularLightColor();
-                const float spLuma = (static_cast<float>(spCol.mV[0]) + static_cast<float>(spCol.mV[1]) + static_cast<float>(spCol.mV[2])) * (1.0f / (3.0f * 255.0f));
-                legacyGloss *= std::clamp(spLuma, 0.05f, 1.0f);
             }
-            else if ((info->mShiny != 0u || info->mSpecularMap.notNull()) && info->mSpecColor.mV[3] > 0.01f)
+            else if (info->mSpecularMap.notNull())
             {
-                const float specExp = std::clamp(info->mSpecColor.mV[3], 0.0f, 1.0f);
-                const float specLuma = std::clamp(
-                    (info->mSpecColor.mV[0] + info->mSpecColor.mV[1] + info->mSpecColor.mV[2]) * (1.0f / 3.0f),
-                    0.0f,
-                    1.0f);
-                legacyGloss = std::max(legacyGloss, specExp * specLuma);
-                legacyEnv = std::max(legacyEnv, std::clamp(info->mEnvIntensity, 0.0f, 1.0f));
+                legacyGloss = std::clamp(info->mSpecColor.mV[3], 0.0f, 1.0f);
+                legacyEnv = std::clamp(info->mEnvIntensity, 0.0f, 1.0f);
             }
             if (poolType == LLDrawPool::POOL_TREE || poolType == LLDrawPool::POOL_GRASS)
             {
@@ -1243,7 +1239,7 @@ namespace firedodo_d3d12_scene
                 legacyGloss = 0.0f;
                 legacyEnv = 0.0f;
             }
-            roughness = std::clamp(1.0f - legacyGloss, 0.06f, 1.0f);
+            roughness = std::clamp(1.0f - legacyGloss, 0.04f, 1.0f);
             metallic = std::clamp(legacyEnv, 0.0f, 1.0f);
             if (info->mMaterial.notNull())
             {
@@ -1251,9 +1247,7 @@ namespace firedodo_d3d12_scene
                 const float explicitFaceAlpha = fallbackFaceColor ? fallbackFaceColor->mV[3] : baseCol[3];
                 if (diffAlphaMode == LLMaterial::DIFFUSE_ALPHA_MODE_MASK)
                 {
-                    if (poolType != LLDrawPool::POOL_ALPHA &&
-                        drawMode != 2u &&
-                        drawBlendMode == kFiredodoBlendAlphaInvSrcAlpha &&
+                    if (drawBlendMode == kFiredodoBlendAlphaInvSrcAlpha &&
                         baseCol[3] >= 0.99f &&
                         explicitFaceAlpha >= 0.99f)
                     {
@@ -1297,7 +1291,7 @@ namespace firedodo_d3d12_scene
                         // positive so an ignored diffuse texture alpha=0 channel can never erase opaque glow.
                         if (!effectiveHasGlow)
                         {
-                            emissive = -0.85f;
+                            emissive = -1.0f;
                         }
                         else if (!info->mFullbright)
                         {
@@ -1431,6 +1425,20 @@ namespace firedodo_d3d12_scene
              (info->mMaterial->getDiffuseAlphaMode() != LLMaterial::DIFFUSE_ALPHA_MODE_NONE &&
               info->mMaterial->getDiffuseAlphaMode() != LLMaterial::DIFFUSE_ALPHA_MODE_EMISSIVE &&
               info->mMaterial->getDiffuseAlphaMode() != LLMaterial::DIFFUSE_ALPHA_MODE_BLEND));
+        const bool canPromoteBomSolidBodyMask =
+            isAvatarAttachmentOrRigged &&
+            info->mGLTFMaterial.isNull() &&
+            !info->mFullbright &&
+            drawBlendMode == kFiredodoBlendAlphaInvSrcAlpha &&
+            baseCol[3] >= 0.99f &&
+            (!fallbackFaceColor || fallbackFaceColor->mV[3] >= 0.99f) &&
+            (info->mMaterial.isNull() ||
+             (info->mMaterial->getDiffuseAlphaMode() != LLMaterial::DIFFUSE_ALPHA_MODE_NONE &&
+              info->mMaterial->getDiffuseAlphaMode() != LLMaterial::DIFFUSE_ALPHA_MODE_EMISSIVE));
+        const float bomSolidBodyMaskCutoff =
+            (info->mAlphaMaskCutoff > 0.01f && info->mAlphaMaskCutoff < 1.0f)
+                ? info->mAlphaMaskCutoff
+                : 0.5f;
         if (effectiveDrawMode == 1u || canAutoPromoteTexMask)
         {
             texResolverPtr->activeDrawIsAlphaMaskOrFoliage = true;
@@ -1528,7 +1536,7 @@ namespace firedodo_d3d12_scene
                     cachedWorldTextureSlotMatchesKey(ormSlot, worldTextureKeyForTex(oTex), false) &&
                     cachedWorldTextureSlotMatchesKey(emissiveSlot, worldTextureKeyForTex(eTex), false);
             }
-            return cachedWorldTextureSlotMatchesKey(normalSlot, worldTextureKeyForTex(info->mNormalMap.get()), true) &&
+            return cachedWorldTextureSlotMatchesKey(normalSlot, worldTextureKeyForTex(info->mNormalMap.get()), false) &&
                 cachedWorldTextureSlotMatchesKey(ormSlot, worldTextureKeyForTex(info->mSpecularMap.get()), false) &&
                 cachedWorldTextureSlotMatchesKey(emissiveSlot, 0u, false);
         };
@@ -1608,9 +1616,17 @@ namespace firedodo_d3d12_scene
             {
                 if (normalTexSlot == 0u && info->mNormalMap.notNull())
                 {
+                    const bool legacyNormalCarriesGloss =
+                        (info->mMaterial.notNull() && info->mMaterial->getSpecularID().notNull()) ||
+                        info->mSpecularMap.notNull() ||
+                        info->mShiny != 0u;
+                    if (legacyNormalCarriesGloss || isPriorityRiggedSurface)
+                    {
+                        firedodo_d3d12_cutover::noteWorldTexBc7MaterialQuality(worldTextureKeyForTex(info->mNormalMap.get()));
+                    }
                     refreshWorldTextureStats(info->mNormalMap.get(), secMinVsize);
                     normalTexSlot = resolveWorldTextureSrvSlot(
-                        info->mNormalMap.get(), 0u, isPriorityRiggedSurface, secQualityGoalDim, true);
+                        info->mNormalMap.get(), 0u, isPriorityRiggedSurface, secQualityGoalDim, false);
                     if (normalTexSlot != 0u)
                     {
                         matFlags |= 1u;
@@ -1971,6 +1987,11 @@ namespace firedodo_d3d12_scene
                     return;
                 }
                 const Step2aCpuScope sliceBuild(activeStep2aProfile ? &activeStep2aProfile->staticSliceBuildMs : nullptr);
+                const char* sliceRebuildReason =
+                    (itCache == staticVboSliceCache.end()) ? "new"
+                    : ((vboSerial != 0u && !vboIdentityMatches) ? "vboId"
+                       : (!uvHashMatches ? "uv"
+                          : ((itCache->second.contentHash != contentHash) ? "hash" : "gen")));
                 meshClock.next(&sStep2aMeshStages.sliceBookkeepingMs);
                 U32 nextUvChangeCount = (itCache != staticVboSliceCache.end())
                     ? itCache->second.uvXformChangeCount
@@ -2454,6 +2475,30 @@ namespace firedodo_d3d12_scene
                 }
                 itCache = staticVboSliceCache.insert_or_assign(sliceCacheKey, std::move(newSlice)).first;
                 if (activeStep2aProfile) ++activeStep2aProfile->staticSlicesBuilt;
+                if (!gHeadlessClient && (vCount >= 50000u || iCount >= 250000u))
+                {
+                    static thread_local U32 sLastLargeSliceChurnFrame = 0u;
+                    if (sLastLargeSliceChurnFrame == 0u || frameNum < sLastLargeSliceChurnFrame ||
+                        frameNum - sLastLargeSliceChurnFrame >= 30u)
+                    {
+                        sLastLargeSliceChurnFrame = frameNum;
+                        LL_WARNS("Firedodo")
+                            << "[D3D12StaticSliceChurn] frame=" << frameNum
+                            << " reason=" << sliceRebuildReason
+                            << " pass=" << static_cast<U32>(activeHarvestPassType)
+                            << " ownerAv=" << ownerAvatarLocalId
+                            << " v=" << vCount
+                            << " i=" << iCount
+                            << " vboSer=" << vboSerial
+                            << " vboEp=" << vboEpoch
+                            << " mut=" << nextVboMutationCount
+                            << " uvChg=" << nextUvChangeCount
+                            << " hasMap=" << (hasMapTexIndex ? 1 : 0)
+                            << " hasHidden=" << (hasHiddenVerts ? 1 : 0)
+                            << " nTex=" << numTexList
+                            << LL_ENDL;
+                    }
+                }
                 syncStaticSliceHeapBytes(itCache->second);
                 if (vboSerial != 0u)
                 {
@@ -2722,6 +2767,9 @@ namespace firedodo_d3d12_scene
             cachedSlice.canPromoteBlinnAlpha = canPromoteBlinnAlphaBlend;
             cachedSlice.canAutoPromoteMask = canAutoPromoteTexMask && (!isAvatarAttachmentOrRigged || isPrimaryBomBakedBodyTex);
             cachedSlice.canDemoteOpaqueBc1Alpha = canDemoteOpaqueBc1Alpha;
+            cachedSlice.doubleSidedMaterialOrTree =
+                (info->mGLTFMaterial.notNull() && info->mGLTFMaterial->mDoubleSided) ||
+                (poolType == LLDrawPool::POOL_TREE);
             cachedSlice.autoMaskCutoff = autoMaskCutoff;
             cachedSlice.cachedPipelineKind = effectiveDrawMode;
             cachedSlice.cachedAlphaCutoff = resolvedAlphaCutoff;
@@ -2935,9 +2983,17 @@ namespace firedodo_d3d12_scene
                     const std::array<float, 3> sbHalfExtents = resolveCachedSubBatchHalfExtents(sb, rawModelMat);
                     U32 bucketDrawMode = effectiveDrawMode;
                     float bucketAlphaCutoff = resolvedAlphaCutoff;
-                    if (bucketDrawMode == 0u)
+                    const bool bucketMasked = sb.cachedIsAlphaMasked || texSlotIsMasked(bucketSlot);
+                    if ((bucketDrawMode == 0u || bucketDrawMode == 2u) &&
+                        canPromoteBomSolidBodyMask &&
+                        bucketMasked &&
+                        isBomBakedBodyMaskTex(bucketTex))
                     {
-                        const bool bucketMasked = sb.cachedIsAlphaMasked || texSlotIsMasked(bucketSlot);
+                        bucketDrawMode = 1u;
+                        bucketAlphaCutoff = std::clamp(bomSolidBodyMaskCutoff, 0.02f, 0.99f);
+                    }
+                    else if (bucketDrawMode == 0u)
+                    {
                         if (canAutoPromoteTexMask && bucketMasked)
                         {
                             if (isAvatarAttachmentOrRigged && !isBomBakedBodyMaskTex(bucketTex))
@@ -3038,7 +3094,8 @@ namespace firedodo_d3d12_scene
                     }();
                     const bool drawDoubleSidedOrMirrored =
                         firedodo_d3d12_shadow_opt::isOpaqueDrawDoubleSidedOrMirrored(
-                            info->mGLTFMaterial.notNull() && info->mGLTFMaterial->mDoubleSided,
+                            (info->mGLTFMaterial.notNull() && info->mGLTFMaterial->mDoubleSided) ||
+                                (poolType == LLDrawPool::POOL_TREE),
                             drawHasPositiveScale,
                             isRiggedDraw || hasRiggedSkin);
                     // Wildfire R159: Per-sub-batch vertex glow resolution so merged multi-texture draws
@@ -3224,9 +3281,17 @@ namespace firedodo_d3d12_scene
                                 }
                                 U32 bucketDrawMode = effectiveDrawMode;
                                 float bucketAlphaCutoff = resolvedAlphaCutoff;
-                                if (bucketDrawMode == 0u)
+                                const bool sbMasked = sb.cachedIsAlphaMasked || texSlotIsMasked(sb.cachedTexSlot);
+                                if ((bucketDrawMode == 0u || bucketDrawMode == 2u) &&
+                                    canPromoteBomSolidBodyMask &&
+                                    sbMasked &&
+                                    isBomBakedBodyMaskTex(bucketTex))
                                 {
-                                    const bool sbMasked = sb.cachedIsAlphaMasked || texSlotIsMasked(sb.cachedTexSlot);
+                                    bucketDrawMode = 1u;
+                                    bucketAlphaCutoff = std::clamp(bomSolidBodyMaskCutoff, 0.02f, 0.99f);
+                                }
+                                else if (bucketDrawMode == 0u)
+                                {
                                     if (canAutoPromoteTexMask && sbMasked)
                                     {
                                         if (isAvatarAttachmentOrRigged && !isBomBakedBodyMaskTex(bucketTex))
@@ -3360,6 +3425,9 @@ namespace firedodo_d3d12_scene
                             desc.localMinE = cachedSlice.localMinE;
                             desc.localMaxE = cachedSlice.localMaxE;
                             desc.checkSingleSidedDet = false;
+                            desc.doubleSidedMaterialOrTree =
+                                (info->mGLTFMaterial.notNull() && info->mGLTFMaterial->mDoubleSided) ||
+                                (poolType == LLDrawPool::POOL_TREE);
                             desc.baseMatFlags = matFlags & ~kPbrSingleSidedBlend;
                             desc.basePipelineKind = preTexBaseDrawMode;
                             desc.baseAlphaCutoff = preTexBaseAlphaCutoff;
@@ -3560,6 +3628,9 @@ namespace firedodo_d3d12_scene
                         info->mGLTFMaterial.notNull() &&
                         info->mGLTFMaterial->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_BLEND &&
                         !info->mGLTFMaterial->mDoubleSided;
+                    desc.doubleSidedMaterialOrTree =
+                        (info->mGLTFMaterial.notNull() && info->mGLTFMaterial->mDoubleSided) ||
+                        (poolType == LLDrawPool::POOL_TREE);
                     desc.baseMatFlags = matFlags & ~kPbrSingleSidedBlend;
                     desc.basePipelineKind = preTexBaseDrawMode;
                     desc.baseAlphaCutoff = preTexBaseAlphaCutoff;
@@ -3792,7 +3863,8 @@ namespace firedodo_d3d12_scene
                 }
                 draw.opaqueDoubleSidedOrMirrored =
                     firedodo_d3d12_shadow_opt::isOpaqueDrawDoubleSidedOrMirrored(
-                        info->mGLTFMaterial.notNull() && info->mGLTFMaterial->mDoubleSided,
+                        (info->mGLTFMaterial.notNull() && info->mGLTFMaterial->mDoubleSided) ||
+                            (poolType == LLDrawPool::POOL_TREE),
                         singleHasPositiveScale,
                         isRiggedDraw || hasRiggedSkin);
                 draw.dxrSliceSourceVbo = cachedSlice.vboSerial;
@@ -4017,6 +4089,12 @@ namespace firedodo_d3d12_scene
                 const U32 targetExt = (fullExt > 64u || confirmedSmall) ? std::min<U32>(goalExt, fullExt) : std::min<U32>(goalExt, 1024u);
                 const U32 pollMask = (srcExt <= 128u) ? 1u : 3u;
                 cachedSlotReusable = !(srcExt < targetExt && ((frameNum + wi) & pollMask) == 0u);
+            }
+            if (isPriorityRiggedSurface && primaryTex != nullptr && effectiveDrawMode == 0u && !isFoliageDrawPool)
+            {
+                // Preserve 8-bit BC7 quality for close/self opaque rigged avatar skin & BoM surfaces
+                // instead of RGB565 BC1, preventing green/pink contour banding on smooth skin tones.
+                firedodo_d3d12_cutover::noteWorldTexBc7MaterialQuality(curPrimaryRiggedTexKey);
             }
             preResolvedTexSlot = cachedSlotReusable
                 ? prevValidRiggedWorldSlot
@@ -4704,14 +4782,21 @@ namespace firedodo_d3d12_scene
                 // eliminating 1-8 frame clothing blink-outs after spatial-group VBO rebuilds.
                 static thread_local U32 sNearLiveSyncRepackFrame = 0u;
                 static thread_local U32 sNearLiveSyncRepackVerts = 0u;
+                static thread_local U32 sSyncRemoteRigPackCount = 0u;
+                static thread_local double sSyncRemoteRigPackWallMs = 0.0;
                 if (sNearLiveSyncRepackFrame != frameNum)
                 {
                     sNearLiveSyncRepackFrame = frameNum;
                     sNearLiveSyncRepackVerts = 0u;
+                    sSyncRemoteRigPackCount = 0u;
+                    sSyncRemoteRigPackWallMs = 0.0;
                 }
                 constexpr float kNearLiveSyncRepackMaxDistSq = 12.0f * 12.0f;
                 constexpr U32 kMaxNearLiveSyncRepackSliceVerts = 32768u;
-                constexpr U32 kMaxNearLiveSyncRepackVertsPerFrame = 65536u;
+                constexpr U32 kMaxNearLiveSyncRepackVertsPerFrame = 32768u;
+                constexpr double kMaxNearLiveSyncRepackWallMsPerFrame = 3.0;
+                constexpr double kMaxSyncRemoteRigPackWallMsPerFrame = 4.0;
+                constexpr U32 kAsyncLiveSliceMinVerts = 1536u;
                 const bool isNearLive3DOwner =
                     !gHeadlessClient &&
                     !sBakeRedirect.active &&
@@ -4722,10 +4807,11 @@ namespace firedodo_d3d12_scene
                 bool bypassAsyncForNearLiveRepack = false;
                 if (ownerHasLiveRiggedArenaSlices &&
                     !preFetchedRiggedSlice &&
-                    packVCount >= 4096u &&
+                    packVCount >= kAsyncLiveSliceMinVerts &&
                     packVCount <= kMaxNearLiveSyncRepackSliceVerts &&
                     estTriIndices >= 3u &&
                     isNearLive3DOwner &&
+                    sSyncRemoteRigPackWallMs < kMaxNearLiveSyncRepackWallMsPerFrame &&
                     (sNearLiveSyncRepackVerts + packVCount <= kMaxNearLiveSyncRepackVertsPerFrame) &&
                     canAdmitRiggedSliceUpload(resolvedAvatar, packVCount, estTriIndices) &&
                     canPlaceRiggedSliceWithoutEviction(packVCount, estTriIndices, false))
@@ -4735,8 +4821,9 @@ namespace firedodo_d3d12_scene
                 }
                 const bool asyncLiveSlice = ownerHasLiveRiggedArenaSlices &&
                     !bypassAsyncForNearLiveRepack &&
-                    !preFetchedRiggedSlice && packVCount >= 4096u && estTriIndices >= 3u;
+                    !preFetchedRiggedSlice && packVCount >= kAsyncLiveSliceMinVerts && estTriIndices >= 3u;
 
+                bool isAdmittedCommitFrame = false;
                 if (useAsyncPackForThisSlice)
                 {
                     if (genLodAvatar)
@@ -4752,7 +4839,7 @@ namespace firedodo_d3d12_scene
                         auto* c = static_cast<CanAdmitCtx*>(rawCtx);
                         return c->self->canAdmitRiggedBatchCommit(c->avatar, batchV, batchI);
                     };
-                    const bool isAdmittedCommitFrame =
+                    isAdmittedCommitFrame =
                         (ownerDecIdx > 0u && ownerDecIdx < sRoFrameAvatarDecisions.size()) &&
                         !sRoFrameAvatarDecisions[ownerDecIdx].emitImpostorBillboard &&
                         !sRoFrameAvatarDecisions[ownerDecIdx].suppress3DInMainView &&
@@ -4878,6 +4965,27 @@ namespace firedodo_d3d12_scene
                         markVbRangeRendered(vb, vStart, info->mEnd, 0u);
                         firedodo_d3d12_arena_indirection::noteRiggedUploadCapCrwSkip();
                     }
+                    firedodoPinVboPreventColdCpuEviction(vb);
+                    return;
+                }
+                // Paket E: Cap synchronous non-self rigged packing wall time per frame (4.0 ms,
+                // always allowing >= 1 slice and never interrupting an already-admitted whole-avatar
+                // commit or self avatar) so uncapped fallback sync packs cannot stall 2bAv map/emit
+                // for 50-114 ms on a single frame.
+                if (!commitFromAsyncResult &&
+                    !gHeadlessClient &&
+                    !sBakeRedirect.active &&
+                    !isAdmittedCommitFrame &&
+                    resolvedAvatar != nullptr &&
+                    !resolvedAvatar->isSelf() &&
+                    sSyncRemoteRigPackCount >= 1u &&
+                    sSyncRemoteRigPackWallMs >= kMaxSyncRemoteRigPackWallMsPerFrame)
+                {
+                    sLastRiggedDrawDroppedByArenaOrBudget = true;
+                    noteIncompleteRiggedDraw();
+                    noteRigOwnerUploadWait(ownerAvatarLocalId, frameNum, false);
+                    markVbRangeRendered(vb, vStart, info->mEnd, 0u);
+                    firedodo_d3d12_arena_indirection::noteRiggedUploadCapCrwSkip();
                     firedodoPinVboPreventColdCpuEviction(vb);
                     return;
                 }
@@ -5017,6 +5125,12 @@ namespace firedodo_d3d12_scene
                 }
                 else
                 {
+                    const bool trackRemoteSyncPackTime =
+                        !gHeadlessClient && !sBakeRedirect.active &&
+                        resolvedAvatar != nullptr && !resolvedAvatar->isSelf();
+                    const auto tSyncRigPackStart = trackRemoteSyncPackTime
+                        ? std::chrono::steady_clock::now()
+                        : std::chrono::steady_clock::time_point{};
                     const bool directDeltaBuild = !hasMapTexIndex && (packVCount >= 3u) && (packICount >= 3u);
                     GpuRiggedBindVertex64* dstBindVerts = nullptr;
                     if (directDeltaBuild)
@@ -5098,6 +5212,12 @@ namespace firedodo_d3d12_scene
                         rSlice.emittedIndexCount = emittedIdxCount;
                     }
                     assignPackedMetadataToSlice(sSyncJointBoxesScratch, sSyncSubBatchesScratch, packedMaxAlpha);
+                    if (trackRemoteSyncPackTime)
+                    {
+                        ++sSyncRemoteRigPackCount;
+                        sSyncRemoteRigPackWallMs += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - tSyncRigPackStart).count();
+                    }
                 }
                 syncRiggedSliceHeapBytes(rSlice);
             }
@@ -5651,6 +5771,10 @@ namespace firedodo_d3d12_scene
                             continue;
                         }
                         const U64 bucketTexKey = worldTextureKeyForTex(bucketTex);
+                        if (isPriorityRiggedSurface && bucketTex != nullptr && effectiveDrawMode == 0u && !isFoliageDrawPool)
+                        {
+                            firedodo_d3d12_cutover::noteWorldTexBc7MaterialQuality(bucketTexKey);
+                        }
                         const U32 prevBucketLiveSlot =
                             (bucketTex != nullptr &&
                              sb.cachedTexKey == bucketTexKey &&
@@ -5715,7 +5839,15 @@ namespace firedodo_d3d12_scene
                         }
                         U32 bucketDrawMode = effectiveDrawMode;
                         float bucketAlphaCutoff = resolvedAlphaCutoff;
-                        if (bucketDrawMode == 0u && canAutoPromoteTexMask && texSlotIsMasked(bucketSlot))
+                        if ((bucketDrawMode == 0u || bucketDrawMode == 2u) &&
+                            canPromoteBomSolidBodyMask &&
+                            isBomBakedBodyMaskTex(bucketTex) &&
+                            texSlotIsMasked(bucketSlot))
+                        {
+                            bucketDrawMode = 1u;
+                            bucketAlphaCutoff = std::clamp(bomSolidBodyMaskCutoff, 0.02f, 0.99f);
+                        }
+                        else if (bucketDrawMode == 0u && canAutoPromoteTexMask && texSlotIsMasked(bucketSlot))
                         {
                             if (isBomBakedBodyMaskTex(bucketTex))
                             {
@@ -5903,7 +6035,15 @@ namespace firedodo_d3d12_scene
                     return;
                 }
 
-                if (effectiveDrawMode == 0u && canAutoPromoteTexMask && texSlotIsMasked(preResolvedTexSlot))
+                if ((effectiveDrawMode == 0u || effectiveDrawMode == 2u) &&
+                    canPromoteBomSolidBodyMask &&
+                    isPrimaryBomBakedBodyTex &&
+                    texSlotIsMasked(preResolvedTexSlot))
+                {
+                    effectiveDrawMode = 1u;
+                    resolvedAlphaCutoff = std::clamp(bomSolidBodyMaskCutoff, 0.02f, 0.99f);
+                }
+                else if (effectiveDrawMode == 0u && canAutoPromoteTexMask && texSlotIsMasked(preResolvedTexSlot))
                 {
                     if (isPrimaryBomBakedBodyTex)
                     {
@@ -6515,6 +6655,10 @@ namespace firedodo_d3d12_scene
                 {
                     bucketTex = primaryTex;
                 }
+                if (isPriorityRiggedSurface && bucketTex != nullptr && effectiveDrawMode == 0u && !isFoliageDrawPool)
+                {
+                    firedodo_d3d12_cutover::noteWorldTexBc7MaterialQuality(worldTextureKeyForTex(bucketTex));
+                }
                 const U32 bucketFallbackSlot = isRiggedDraw ? 0u : 2u;
                 U32 bucketSlot = resolveWorldTextureSrvSlot(
                     bucketTex, bucketFallbackSlot, isPriorityRiggedSurface, pbrQualityGoalDim, false, requiresRiggedOrUncachedAlpha);
@@ -6551,9 +6695,17 @@ namespace firedodo_d3d12_scene
                 }
                 U32 bucketDrawMode = effectiveDrawMode;
                 float bucketAlphaCutoff = resolvedAlphaCutoff;
-                if (bucketDrawMode == 0u &&
-                    canAutoPromoteTexMask &&
+                if ((bucketDrawMode == 0u || bucketDrawMode == 2u) &&
+                    canPromoteBomSolidBodyMask &&
+                    isBomBakedBodyMaskTex(bucketTex) &&
                     texSlotIsMasked(bucketSlot))
+                {
+                    bucketDrawMode = 1u;
+                    bucketAlphaCutoff = std::clamp(bomSolidBodyMaskCutoff, 0.02f, 0.99f);
+                }
+                else if (bucketDrawMode == 0u &&
+                         canAutoPromoteTexMask &&
+                         texSlotIsMasked(bucketSlot))
                 {
                     if (isAvatarAttachmentOrRigged && !isBomBakedBodyMaskTex(bucketTex))
                     {
@@ -6732,9 +6884,17 @@ namespace firedodo_d3d12_scene
                     return;
                 }
             }
-            if (effectiveDrawMode == 0u &&
-                canAutoPromoteTexMask &&
+            if ((effectiveDrawMode == 0u || effectiveDrawMode == 2u) &&
+                canPromoteBomSolidBodyMask &&
+                isPrimaryBomBakedBodyTex &&
                 texSlotIsMasked(resolvedTexSlot))
+            {
+                effectiveDrawMode = 1u;
+                resolvedAlphaCutoff = std::clamp(bomSolidBodyMaskCutoff, 0.02f, 0.99f);
+            }
+            else if (effectiveDrawMode == 0u &&
+                     canAutoPromoteTexMask &&
+                     texSlotIsMasked(resolvedTexSlot))
             {
                 if (isAvatarAttachmentOrRigged && !isPrimaryBomBakedBodyTex)
                 {
@@ -7053,6 +7213,33 @@ namespace firedodo_d3d12_scene
                 pbrEmissiveRgb = {br * hdrGlowScale, bg * hdrGlowScale, bb * hdrGlowScale, hasBaseTex ? 3.0f : 4.0f};
             }
         }
+        else if (info && info->mGLTFMaterial.isNull())
+        {
+            // Match OpenGL llvovolume.cpp:6572-6613: LLMaterial specular color/exponent apply ONLY when
+            // getSpecularID().notNull(); otherwise Shiny drives (s,s,s,s) and matte faces (shiny==0) get zero specular.
+            if (info->mMaterial.notNull() && info->mMaterial->getSpecularID().notNull())
+            {
+                const LLColor4U& spCol = info->mMaterial->getSpecularLightColor();
+                pbrEmissiveRgb = {
+                    static_cast<float>(spCol.mV[0]) * (1.0f / 255.0f),
+                    static_cast<float>(spCol.mV[1]) * (1.0f / 255.0f),
+                    static_cast<float>(spCol.mV[2]) * (1.0f / 255.0f),
+                    -1.0f};
+            }
+            else if (info->mSpecularMap.notNull())
+            {
+                const float sr = std::isfinite(info->mSpecColor.mV[0]) ? std::clamp(info->mSpecColor.mV[0], 0.0f, 1.0f) : 1.0f;
+                const float sg = std::isfinite(info->mSpecColor.mV[1]) ? std::clamp(info->mSpecColor.mV[1], 0.0f, 1.0f) : 1.0f;
+                const float sb = std::isfinite(info->mSpecColor.mV[2]) ? std::clamp(info->mSpecColor.mV[2], 0.0f, 1.0f) : 1.0f;
+                pbrEmissiveRgb = {sr, sg, sb, -1.0f};
+            }
+            else
+            {
+                static constexpr float kLegacyShinySpec[4] = {0.0f, 0.25f, 0.50f, 0.75f};
+                const float s = kLegacyShinySpec[std::min<U32>(info->mShiny, 3u)];
+                pbrEmissiveRgb = {s, s, s, -1.0f};
+            }
+        }
         const U32 savedBatchScreenGoalDim = texResolverPtr->activeDrawScreenGoalDim;
         const std::uint8_t savedBatchOwnerBit = texResolverPtr->activeDrawOwnerBit;
         const bool savedDrawIsParticle = texResolverPtr->activeDrawIsParticle;
@@ -7070,7 +7257,7 @@ namespace firedodo_d3d12_scene
         texResolverPtr->activeDrawIsParticle = savedDrawIsParticle;
         texResolverPtr->activeDrawOwnerBit = savedBatchOwnerBit;
         texResolverPtr->activeDrawScreenGoalDim = savedBatchScreenGoalDim;
-        if (pbrEmissiveRgb[3] > 0.0f)
+        if (pbrEmissiveRgb[3] != 0.0f)
         {
             for (std::size_t i = firstDraw; i < mergedDraws.size(); ++i)
             {

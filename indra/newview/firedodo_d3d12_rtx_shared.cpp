@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_rtx_shared.cpp
  * @brief Shared bridge/DXR/DLSS definitions, deferred release ring, allocator ring, and barrier helpers (M5).
@@ -896,11 +898,11 @@ void emitReverseTransitionBarriers(
     const D3D12_RESOURCE_BARRIER* preBarriers,
     UINT count) noexcept
 {
-    if (!cmdList || !preBarriers || count == 0u || count > 8u)
+    if (!cmdList || !preBarriers || count == 0u || count > 16u)
     {
         return;
     }
-    D3D12_RESOURCE_BARRIER postBarriers[8] = {};
+    D3D12_RESOURCE_BARRIER postBarriers[16] = {};
     for (UINT i = 0u; i < count; ++i)
     {
         postBarriers[i] = preBarriers[i];

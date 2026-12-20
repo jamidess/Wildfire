@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Immutable fixtures provide native HDR/D32 plumbing and independent stock
 // double-precision equations. No expected value is read from native HLSL.
 #pragma push_macro("main")

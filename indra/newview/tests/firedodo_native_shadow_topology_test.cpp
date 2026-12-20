@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Source topology is shared independently of vertex payloads. The frozen
 // directional fixture supplies the original analytic GL caster oracle; it
 // never reads the snapshot, renderer buffers or a native expected image.

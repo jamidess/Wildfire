@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Render-owner-thread adapter between the bounded CPU inbox and NativeCopyQueue.
 // Logical texture lifetimes are NOT GPU resource IDs. Fixed cache slots use
 // monotonically increasing GPU generations, even when a slot changes identity.

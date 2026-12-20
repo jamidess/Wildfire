@@ -147,6 +147,10 @@ LLPointer<LLObjectMediaNavigateClient> LLVOVolume::sObjectMediaNavigateClient = 
 extern bool gCubeSnapshot;
 extern bool firedodoIsNativeD3D12ZeroGlModeActive() noexcept;
 extern void firedodoInvalidateRetainedSpatialGroup(const LLSpatialGroup* group) noexcept;
+namespace firedodo_step2a_cache
+{
+    void noteGltfMaterialMutation() noexcept;
+}
 
 namespace
 {
@@ -442,6 +446,7 @@ void LLVOVolume::initClass()
 // static
 void LLVOVolume::cleanupClass()
 {
+    clearZeroGlPendingMeshLodGroups();
     sObjectMediaClient = NULL;
     sObjectMediaNavigateClient = NULL;
 }
@@ -1435,7 +1440,23 @@ LLDrawable *LLVOVolume::createDrawable(LLPipeline *pipeline)
 
     updateRadius();
     bool force_update = true; // avoid non-alpha mDistance update being optimized away
-    mDrawable->updateDistance(*LLViewerCamera::getInstance(), force_update);
+    if (LLViewerCamera* cam = LLViewerCamera::getInstance())
+    {
+        LLSpatialGroup* sg = mDrawable->getSpatialGroup();
+        LLSpatialBridge* groupBridge = (sg && sg->getSpatialPartition()) ? sg->getSpatialPartition()->asBridge() : nullptr;
+        if (groupBridge)
+        {
+            if (!groupBridge->isDead() && groupBridge->mDrawable != nullptr && !groupBridge->mDrawable->isDead())
+            {
+                LLCamera bridgeCam = groupBridge->transformCamera(*cam);
+                mDrawable->updateDistance(bridgeCam, force_update);
+            }
+        }
+        else
+        {
+            mDrawable->updateDistance(*cam, force_update);
+        }
+    }
 
     return mDrawable;
 }
@@ -1702,15 +1723,36 @@ void LLVOVolume::notifyMeshLoaded()
     firedodo_d3d12_gpu_scene::unownPersistentVolumeLod(volKey64);
     if (mDrawable.notNull())
     {
-        if (LLSpatialGroup* sg = mDrawable->getSpatialGroup())
+        LLSpatialGroup* sg = mDrawable->getSpatialGroup();
+        LLSpatialBridge* groupBridge = (sg && sg->getSpatialPartition()) ? sg->getSpatialPartition()->asBridge() : nullptr;
+        LLSpatialBridge* resetBridge = groupBridge ? groupBridge : mDrawable->getSpatialBridge();
+        if (sg)
         {
             sg->mLastUpdateDistance = -1.0f;
             firedodoInvalidateRetainedSpatialGroup(sg);
         }
+        if (resetBridge)
+        {
+            if (LLSpatialGroup* bridgeSg = resetBridge->getSpatialGroup())
+            {
+                bridgeSg->mLastUpdateDistance = -1.0f;
+            }
+        }
         if (LLViewerCamera* cam = LLViewerCamera::getInstance();
             cam != nullptr && LLViewerCamera::sCurCameraID == LLViewerCamera::CAMERA_WORLD)
         {
-            mDrawable->updateDistance(*cam, true);
+            if (groupBridge)
+            {
+                if (!groupBridge->isDead() && groupBridge->mDrawable != nullptr && !groupBridge->mDrawable->isDead())
+                {
+                    LLCamera bridgeCam = groupBridge->transformCamera(*cam);
+                    mDrawable->updateDistance(bridgeCam, true);
+                }
+            }
+            else
+            {
+                mDrawable->updateDistance(*cam, true);
+            }
         }
     }
     gPipeline.markRebuild(mDrawable, LLDrawable::REBUILD_GEOMETRY);
@@ -2152,11 +2194,29 @@ bool LLVOVolume::calcLOD()
                     // Never clamp within 16m (18m hysteresis) or near-3D; beyond 16m clamp upper LOD
                     // at most to LOD 2 (never LOD 0/1 where parts vanish) while keeping safe lower floors
                     // (>= 2 within 48m, >= 1 beyond 48m).
+                    const bool animeshNear = avatar->isControlAvatar() &&
+                        ([&]() noexcept {
+                            if (LLControlAvatar* ctrlAv = dynamic_cast<LLControlAvatar*>(avatar))
+                            {
+                                if (LLVOAvatar* ctrlOwner = ctrlAv->getAttachedAvatar())
+                                {
+                                    if (ctrlOwner->isSelf())
+                                    {
+                                        return avDist <= ((mLOD >= 3) ? 18.0f : 16.0f);
+                                    }
+                                    if (ctrlOwner->isD3D12Near3D())
+                                    {
+                                        return true;
+                                    }
+                                }
+                            }
+                            return avDist <= ((mLOD >= 3) ? 14.0f : 12.0f);
+                        }());
                     cur_detail = genLodSource
                         ? firedodo_d3d12_avatar_generated_lod::sourceLodForRiggedAttachment(
                               genLodVolume->getParams().getSculptID(), avatar->framesSinceD3D12Near3D())
                         : firedodo_d3d12_avatar_impostor::computeNonSelfRiggedAttachmentLod(
-                              cur_detail, avDist, avatar->isD3D12Near3D(), mLOD);
+                              cur_detail, avDist, avatar->isD3D12Near3D() || animeshNear, mLOD);
                 }
             }
         }
@@ -2191,7 +2251,18 @@ bool LLVOVolume::calcLOD()
                     {
                         const F32 avDist =
                             (avatar->getRenderPosition() - LLViewerCamera::getInstance()->getOrigin()).magVec();
-                        if (avDist <= 48.0f)
+                        // Paket I: Keep non-rigged / pre-skin avatar attachments at Creator LOD 3
+                        // within 10 m and LOD 2 within 18 m so close-up outfits (e.g. 6-9 m) never
+                        // drop into empty or 1-triangle broken Creator LOD 1 stubs.
+                        if (avDist <= 10.0f)
+                        {
+                            cur_detail = llmax(cur_detail, 3);
+                        }
+                        else if (avDist <= 18.0f)
+                        {
+                            cur_detail = llmax(cur_detail, 2);
+                        }
+                        else if (avDist <= 48.0f)
                         {
                             cur_detail = llmax(cur_detail, 1);
                         }
@@ -2287,6 +2358,194 @@ void LLVOVolume::forceLOD(S32 lod)
 }
 //</FS:Beq>
 
+bool LLVOVolume::isMeshAtTargetLod() const
+{
+    if (!isMesh())
+    {
+        return true;
+    }
+    const LLVolume* cur_vol = getVolume();
+    if (!cur_vol || !cur_vol->isMeshAssetLoaded())
+    {
+        return false;
+    }
+    if (mLOD == NO_LOD)
+    {
+        return true;
+    }
+    const S32 desired_lod = llclamp(mLOD, 0, 3);
+    const S32 actual_lod = std::clamp(LLVolumeLODGroup::getVolumeDetailFromScale(cur_vol->getDetail()), 0, 3);
+    if (actual_lod == desired_lod)
+    {
+        return true;
+    }
+    const S32 expected_lod = gMeshRepo.getActualMeshLOD(cur_vol->getParams(), desired_lod);
+    return (expected_lod >= 0 && actual_lod == expected_lod);
+}
+
+bool LLVOVolume::hasStaleMeshFaceGeometry() const
+{
+    if (isDead() || !isMesh() || isFlexible() || isReflectionProbe() || mDrawable.isNull() || mDrawable->isDead())
+    {
+        return false;
+    }
+    const LLVolume* cur_vol = getVolume();
+    if (!cur_vol || !cur_vol->isMeshAssetLoaded() || cur_vol->isMeshAssetUnavaliable())
+    {
+        return false;
+    }
+    const S32 num_vol_faces = cur_vol->getNumVolumeFaces();
+    if (num_vol_faces <= 0)
+    {
+        return false;
+    }
+    const S32 drawable_faces = mDrawable->getNumFaces();
+    const S32 expected_faces = llmin(num_vol_faces, static_cast<S32>(getNumTEs()));
+    if (drawable_faces < expected_faces)
+    {
+        return true;
+    }
+    const S32 shared_faces = llmin(drawable_faces, num_vol_faces);
+    for (S32 fi = 0; fi < shared_faces; ++fi)
+    {
+        const LLFace* facep = mDrawable->getFace(fi);
+        if (!facep)
+        {
+            continue;
+        }
+        const LLVolumeFace& vf = cur_vol->getVolumeFace(fi);
+        if (vf.mNumVertices > 0 && vf.mNumIndices > 0)
+        {
+            const U16 expected_verts = static_cast<U16>((vf.mNumVertices + 0x3) & ~0x3);
+            const U32 expected_indices = static_cast<U32>(vf.mNumIndices);
+            if (facep->getGeomCount() != expected_verts || facep->getIndicesCount() != expected_indices)
+            {
+                return true;
+            }
+        }
+        else if (facep->getVertexBuffer() != nullptr &&
+                 facep->getGeomCount() > 0u &&
+                 facep->getIndicesCount() > 0u)
+        {
+            return true;
+        }
+    }
+    for (S32 fi = num_vol_faces; fi < drawable_faces; ++fi)
+    {
+        const LLFace* facep = mDrawable->getFace(fi);
+        if (facep &&
+            facep->getVertexBuffer() != nullptr &&
+            facep->getGeomCount() > 0u &&
+            facep->getIndicesCount() > 0u)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool LLVOVolume::needsFallbackMeshLodUpgrade(bool check_stale_faces)
+{
+    if (!isMesh() || mLOD == NO_LOD)
+    {
+        return false;
+    }
+    LLVolume* cur_vol = getVolume();
+    if (!cur_vol)
+    {
+        return false;
+    }
+    const S32 desired_lod = llclamp(mLOD, 0, 3);
+    const S32 actual_lod = LLVolumeLODGroup::getVolumeDetailFromScale(cur_vol->getDetail());
+    const bool cur_loaded = cur_vol->isMeshAssetLoaded();
+    if (check_stale_faces &&
+        cur_loaded &&
+        (getSkinInfo() != nullptr || isSkinInfoUnavaliable()) &&
+        hasStaleMeshFaceGeometry())
+    {
+        return true;
+    }
+    if (cur_loaded && actual_lod == desired_lod)
+    {
+        return false;
+    }
+    const LLVolumeParams& vol_params = cur_vol->getParams();
+    const S32 target_lod = gMeshRepo.getActualMeshLOD(vol_params, desired_lod);
+    if (target_lod < 0 || (cur_loaded && actual_lod == target_lod))
+    {
+        return false;
+    }
+    LLVolumeMgr* vol_mgr = LLPrimitive::getVolumeManager();
+    if (!vol_mgr)
+    {
+        return false;
+    }
+    LLVolume* target_vol = vol_mgr->refVolume(vol_params, target_lod);
+    const bool target_loaded = (target_vol != nullptr && target_vol->isMeshAssetLoaded() && target_vol->getNumVolumeFaces() > 0);
+    const bool target_unavail = (target_vol != nullptr && target_vol->isMeshAssetUnavaliable());
+    if (target_vol)
+    {
+        vol_mgr->unrefVolume(target_vol);
+    }
+    if (target_loaded)
+    {
+        return true;
+    }
+    if (!target_unavail && !gMeshRepo.isVolumeAwaitingMeshLOD(this, vol_params.getSculptID(), target_lod))
+    {
+        return true;
+    }
+    return false;
+}
+
+bool LLVOVolume::requestFallbackMeshLodUpgradeIfNeeded(bool invalidate_retained_group)
+{
+    const bool check_stale_faces = invalidate_retained_group;
+    if (mDrawable.isNull() || !needsFallbackMeshLodUpgrade(check_stale_faces))
+    {
+        return false;
+    }
+    const bool stale_face_heal = check_stale_faces && hasStaleMeshFaceGeometry();
+    mSculptChanged = true;
+    mLODChanged = true;
+    const std::uint64_t volKey64 = firedodo_d3d12_gpu_scene::makeRegionScopedVolumeKey64(
+        getRegion(), static_cast<std::uint32_t>(getLocalID()));
+    firedodo_d3d12_gpu_scene::markPersistentVolumeLodDirty(volKey64);
+    firedodo_d3d12_gpu_scene::unownPersistentVolumeLod(volKey64);
+    if (invalidate_retained_group)
+    {
+        if (LLSpatialGroup* sg = mDrawable->getSpatialGroup())
+        {
+            firedodoInvalidateRetainedSpatialGroup(sg);
+        }
+        if (stale_face_heal)
+        {
+            dirtySpatialGroup();
+            if (!mDrawable->isState(LLDrawable::REBUILD_ALL))
+            {
+                static std::uint32_t sStaleMeshHealLogCount = 0u;
+                if (sStaleMeshHealLogCount < 32u)
+                {
+                    ++sStaleMeshHealLogCount;
+                    const LLVolume* cur_vol = getVolume();
+                    const S32 actual_lod = cur_vol ? LLVolumeLODGroup::getVolumeDetailFromScale(cur_vol->getDetail()) : -1;
+                    const S32 vol_faces = cur_vol ? cur_vol->getNumVolumeFaces() : 0;
+                    LL_INFOS("Firedodo")
+                        << "[D3D12MeshLodHeal] healing stale mesh faces localID=" << getLocalID()
+                        << " meshID=" << (cur_vol ? cur_vol->getParams().getSculptID() : LLUUID::null)
+                        << " mLOD=" << mLOD
+                        << " volLod=" << actual_lod
+                        << " drawableFaces=" << mDrawable->getNumFaces()
+                        << " volFaces=" << vol_faces
+                        << LL_ENDL;
+                }
+            }
+        }
+    }
+    gPipeline.markRebuild(mDrawable, LLDrawable::REBUILD_VOLUME);
+    return true;
+}
+
 bool LLVOVolume::updateLOD()
 {
     if (mDrawable.isNull())
@@ -2298,6 +2557,7 @@ bool LLVOVolume::updateLOD()
 
     if (firedodoIsNativeD3D12ZeroGlModeActive() &&
         firedodo_d3d12_gpu_scene::persistentGpuSceneEnabledMainThread() &&
+        !gPipeline.hasRenderDebugMask(LLPipeline::RENDER_DEBUG_LOD_INFO | LLPipeline::RENDER_DEBUG_TRIANGLE_COUNT) &&
         !isRiggedMesh() &&
         !isHUDAttachment() &&
         !isSelected() &&
@@ -2308,7 +2568,26 @@ bool LLVOVolume::updateLOD()
             getRegion(), static_cast<std::uint32_t>(getLocalID()));
         if (firedodo_d3d12_gpu_scene::isVolumeOwnedWithResidentLods(objKey64))
         {
-            return LLViewerObject::updateLOD();
+            LLSpatialGroup* ownedSg = mDrawable->getSpatialGroup();
+            const bool ownedDrawableDirty =
+                mDrawable->isState(LLDrawable::REBUILD_ALL | LLDrawable::IN_REBUILD_Q) ||
+                (ownedSg != nullptr &&
+                 ownedSg->hasState(LLSpatialGroup::GEOM_DIRTY | LLSpatialGroup::MESH_DIRTY | LLSpatialGroup::NEW_DRAWINFO));
+            LLVolume* ownedVol = getVolume();
+            const bool ownedMeshStuckLow = isMesh() &&
+                (mLOD < 3 || !ownedVol || !ownedVol->isMeshAssetLoaded() ||
+                 LLVolumeLODGroup::getVolumeDetailFromScale(ownedVol->getDetail()) < 3 ||
+                 !isMeshAtTargetLod() ||
+                 hasStaleMeshFaceGeometry());
+            if (!ownedDrawableDirty && !ownedMeshStuckLow)
+            {
+                return LLViewerObject::updateLOD();
+            }
+            if (ownedMeshStuckLow)
+            {
+                firedodo_d3d12_gpu_scene::unownPersistentVolumeLod(objKey64);
+                firedodo_d3d12_gpu_scene::markPersistentVolumeLodDirty(objKey64);
+            }
         }
     }
 
@@ -2327,6 +2606,10 @@ bool LLVOVolume::updateLOD()
     {
         gPipeline.markRebuild(mDrawable, LLDrawable::REBUILD_VOLUME);
         mLODChanged = true;
+    }
+    else if (requestFallbackMeshLodUpgradeIfNeeded(true))
+    {
+        lod_changed = true;
     }
     else
     {
@@ -2895,6 +3178,10 @@ bool LLVOVolume::updateGeometry(LLDrawable *drawable)
                 dirtySpatialGroup();
             }
         }
+        else if (isMesh() && hasStaleMeshFaceGeometry())
+        {
+            dirtySpatialGroup();
+        }
         // All it did was move or we changed the texture coordinate offset
     }
 
@@ -3240,16 +3527,69 @@ S32 LLVOVolume::setTEMaterialParams(const U8 te, const LLMaterialPtr pMaterialPa
 
 S32 LLVOVolume::setTEGLTFMaterialOverride(U8 te, LLGLTFMaterial* mat)
 {
+    LLTextureEntry* tep = getTE(te);
+    LLPointer<LLGLTFMaterial> old_override = tep ? tep->getGLTFMaterialOverride() : nullptr;
+    LLPointer<LLGLTFMaterial> old_render_mat = tep ? tep->getGLTFRenderMaterial() : nullptr;
     S32 retval = LLViewerObject::setTEGLTFMaterialOverride(te, mat);
 
     if (retval == TEM_CHANGE_TEXTURE)
     {
-        if (!mDrawable.isNull())
+        bool updated_in_place = false;
+        if (!mDrawable.isNull() && tep && old_override.notNull() && mat != nullptr &&
+            old_render_mat.notNull() &&
+            old_override->mTextureId == mat->mTextureId &&
+            old_override->mAlphaMode == mat->mAlphaMode &&
+            old_override->mOverrideAlphaMode == mat->mOverrideAlphaMode &&
+            old_override->mDoubleSided == mat->mDoubleSided &&
+            old_override->mOverrideDoubleSided == mat->mOverrideDoubleSided &&
+            old_override->mLocalTexDataDigest == mat->mLocalTexDataDigest &&
+            std::isfinite(old_override->mBaseColor.mV[3]) &&
+            std::isfinite(mat->mBaseColor.mV[3]) &&
+            (old_override->mBaseColor.mV[3] < 1.0f) == (mat->mBaseColor.mV[3] < 1.0f) &&
+            (old_override->mBaseColor.mV[3] < 0.004f) == (mat->mBaseColor.mV[3] < 0.004f))
         {
-            gPipeline.markTextured(mDrawable);
-            gPipeline.markRebuild(mDrawable, LLDrawable::REBUILD_ALL);
+            if (LLFetchedGLTFMaterial* new_render_mat =
+                    dynamic_cast<LLFetchedGLTFMaterial*>(tep->getGLTFRenderMaterial()))
+            {
+                const bool render_struct_same =
+                    old_render_mat->mTextureId == new_render_mat->mTextureId &&
+                    old_render_mat->mAlphaMode == new_render_mat->mAlphaMode &&
+                    old_render_mat->mDoubleSided == new_render_mat->mDoubleSided &&
+                    std::isfinite(old_render_mat->mBaseColor.mV[3]) &&
+                    std::isfinite(new_render_mat->mBaseColor.mV[3]) &&
+                    (old_render_mat->mBaseColor.mV[3] < 1.0f) == (new_render_mat->mBaseColor.mV[3] < 1.0f) &&
+                    (old_render_mat->mBaseColor.mV[3] < 0.004f) == (new_render_mat->mBaseColor.mV[3] < 0.004f);
+                LLFace* facep = (te < mDrawable->getNumFaces()) ? mDrawable->getFace(te) : nullptr;
+                LLDrawInfo* di = facep ? facep->mDrawInfo : nullptr;
+                if (render_struct_same && di != nullptr &&
+                    di->mVertexBuffer.notNull() &&
+                    di->mVertexBuffer == facep->getVertexBuffer() &&
+                    di->mGLTFMaterial.notNull() &&
+                    di->mGLTFMaterial.get() == old_render_mat.get() &&
+                    di->mOffset == static_cast<U32>(facep->getIndicesStart()) &&
+                    di->mCount == facep->getIndicesCount() &&
+                    di->mStart == facep->getGeomIndex())
+                {
+                    di->mGLTFMaterial = new_render_mat;
+                    if (LLSpatialGroup* sg = mDrawable->getSpatialGroup())
+                    {
+                        firedodoInvalidateRetainedSpatialGroup(sg);
+                    }
+                    firedodo_step2a_cache::noteGltfMaterialMutation();
+                    gPipeline.markTextured(mDrawable);
+                    updated_in_place = true;
+                }
+            }
         }
-        mFaceMappingChanged = true;
+        if (!updated_in_place)
+        {
+            if (!mDrawable.isNull())
+            {
+                gPipeline.markTextured(mDrawable);
+                gPipeline.markRebuild(mDrawable, LLDrawable::REBUILD_ALL);
+            }
+            mFaceMappingChanged = true;
+        }
     }
 
     return retval;
@@ -5293,6 +5633,12 @@ std::unordered_map<LLSpatialGroup*, std::pair<LLPointer<LLSpatialGroup>, U32>> s
 }
 
 //static
+void LLVOVolume::clearZeroGlPendingMeshLodGroups()
+{
+    sZeroGlPendingMeshLodGroups.clear();
+}
+
+//static
 void LLVOVolume::preUpdateGeom()
 {
     sNumLODChanges = 0;
@@ -6834,6 +7180,8 @@ void LLVolumeGeometryManager::rebuildGeom(LLSpatialGroup* group)
                      has_unloaded_mesh_lod = true;
                      continue;
                 }
+
+                (void)vobj->requestFallbackMeshLodUpgradeIfNeeded(false);
             }
 
             LLVolume* volume = vobj->getVolume();
@@ -6921,7 +7269,9 @@ void LLVolumeGeometryManager::rebuildGeom(LLSpatialGroup* group)
                 {
                     continue;
                 }
-                if (vobj->isReflectionProbe() && !vobj->getReflectionProbeIsMirror())
+                if (vobj->isReflectionProbe() &&
+                    (!vobj->getReflectionProbeIsMirror() ||
+                     !firedodo_d3d12_scene::isSinglePrimAuthoredMirrorSurface(vobj)))
                 {
                     static LLCachedControl<bool> sRenderReflectionObject(gSavedSettings, "RenderReflectionProbeShowTransparent", false);
                     if (!(LLDrawPoolAlpha::sShowDebugAlpha && sRenderReflectionObject))
@@ -7379,7 +7729,9 @@ void LLVolumeGeometryManager::rebuildMesh(LLSpatialGroup* group)
 
                     if (vobj->isNoLOD()) continue;
 
-                    if (vobj->isReflectionProbe() && !vobj->getReflectionProbeIsMirror())
+                    if (vobj->isReflectionProbe() &&
+                        (!vobj->getReflectionProbeIsMirror() ||
+                         !firedodo_d3d12_scene::isSinglePrimAuthoredMirrorSurface(vobj)))
                     {
                         static LLCachedControl<bool> sRenderReflectionObject(gSavedSettings, "RenderReflectionProbeShowTransparent", false);
                         if (!(LLDrawPoolAlpha::sShowDebugAlpha && sRenderReflectionObject))
@@ -7397,6 +7749,12 @@ void LLVolumeGeometryManager::rebuildMesh(LLSpatialGroup* group)
 
                     LLVolume* volume = vobj->getVolume();
                     if (!volume) continue;
+                    if (vobj->isMesh() && vobj->hasStaleMeshFaceGeometry())
+                    {
+                        group->dirtyGeom();
+                        gPipeline.markRebuild(group);
+                        continue;
+                    }
                     for (S32 i = 0; i < drawablep->getNumFaces(); ++i)
                     {
                         LLFace* face = drawablep->getFace(i);

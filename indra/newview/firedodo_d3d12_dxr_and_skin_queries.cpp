@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_dxr_and_skin_queries.cpp
  * @brief Skinning packet publish + GBuffer/FrameGen/DXR/RR/Phase11/StreamingV2/MipFeedback query APIs (M3c).
@@ -872,6 +874,38 @@ bool firedodoQueryDirectNativeDxrOpacityMicromapsEnabled() noexcept
     }
 }
 
+bool firedodoQueryDirectNativeDxrSkipHandDenoiseForRr() noexcept
+{
+    // TODO(I1-cleanup): Diagnostic A/B toggle for RR-only denoising (default false). Remove after visual A/B.
+    try
+    {
+        const char* env = std::getenv("FIREDODO_DXR_SKIP_HAND_DENOISE_RR");
+        if (env && env[0] != '\0')
+        {
+            if (_stricmp(env, "enabled") == 0 || _stricmp(env, "1") == 0 ||
+                _stricmp(env, "true") == 0 || _stricmp(env, "on") == 0)
+            {
+                return true;
+            }
+            if (_stricmp(env, "disabled") == 0 || _stricmp(env, "0") == 0 ||
+                _stricmp(env, "false") == 0 || _stricmp(env, "off") == 0)
+            {
+                return false;
+            }
+        }
+        if (tActiveRenderFramePacket != nullptr)
+        {
+            return tActiveRenderFramePacket->settings.renderRtxSkipHandDenoiseForRr;
+        }
+        return gSavedSettings.controlExists("RenderRTXSkipHandDenoiseForRR") &&
+               static_cast<bool>(gSavedSettings.getBOOL("RenderRTXSkipHandDenoiseForRR"));
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
 namespace
 {
     std::atomic<std::uint32_t> sDxrOmmSm69ActiveAtomic{0u};
@@ -880,6 +914,21 @@ namespace
     std::atomic<std::uint64_t> sDxrOmmBytesAtomic{0u};
     std::atomic<std::uint32_t> sDxrSerSupportedAtomic{0u};
     std::atomic<std::uint32_t> sDxrSerDispatchActiveAtomic{0u};
+}
+
+namespace firedodo_d3d12_cutover
+{
+    extern std::array<std::atomic<U64>, kDirectNativeWorldTexSlotCount> sWorldTexSlotGenerationAtomic;
+}
+
+std::uint64_t firedodoQueryWorldTexHeapSlotOmmVersion(std::uint32_t srvSlot) noexcept
+{
+    const U32 wi = firedodo_d3d12_cutover::firedodoWorldTexSrvSlotToPoolIdx(srvSlot);
+    if (wi >= firedodo_d3d12_cutover::kDirectNativeWorldTexSlotCount)
+    {
+        return 0u;
+    }
+    return firedodo_d3d12_cutover::sWorldTexSlotGenerationAtomic[wi].load(std::memory_order_acquire);
 }
 
 void firedodoSetDxrOmmRuntimeTelemetry(
@@ -935,7 +984,10 @@ void firedodoUpdateDxrQualityTierForFrame(
     double lastDxrTotalGpuMs,
     std::uint32_t activeRiggedAvatars,
     bool ptVramSoftPressure,
-    bool teleportWarmupActive) noexcept
+    bool teleportWarmupActive,
+    bool includesDenoiseAndRrOverhead,
+    double lastFrameTotalGpuMs,
+    bool rrActiveThisFrame) noexcept
 {
     try
     {
@@ -949,10 +1001,13 @@ void firedodoUpdateDxrQualityTierForFrame(
         in.activeRiggedAvatars = activeRiggedAvatars;
         in.ptVramSoftPressure = ptVramSoftPressure;
         in.teleportWarmupActive = teleportWarmupActive;
+        in.lastFrameTotalGpuMs = lastFrameTotalGpuMs;
+        in.rrActiveThisFrame = rrActiveThisFrame;
 
         firedodo_dxr_tier::QualityTierUpdateResult res{};
         {
             std::lock_guard<std::mutex> lk(sDxrQualityTierMutex);
+            sDxrQualityTierController.includesDenoiseAndRrOverhead = includesDenoiseAndRrOverhead;
             res = sDxrQualityTierController.update(in);
         }
 
@@ -1071,11 +1126,9 @@ bool firedodoQueryDirectNativeDxrReflectionsEnabled() noexcept
         const char* dxrGeomEnv = std::getenv("FIREDODO_D3D12_DXR_GEOMETRY_TEST");
         const bool dxrGeometryTest =
             isHeadless && dxrGeomEnv != nullptr && dxrGeomEnv[0] != '\0' && std::strcmp(dxrGeomEnv, "0") != 0;
-        const bool renderReflectionsEnabled = dxrGeometryTest ||
-            ((tActiveRenderFramePacket != nullptr)
-                ? tActiveRenderFramePacket->settings.renderReflectionsEnabled
-                : (!gSavedSettings.controlExists("RenderReflectionsEnabled") ||
-                   static_cast<bool>(gSavedSettings.getBOOL("RenderReflectionsEnabled"))));
+        // RenderReflectionsEnabled is deprecated (settings.xml) and must not silently disable DXR reflections.
+        (void)dxrGeometryTest;
+        const bool renderReflectionsEnabled = true;
         const bool renderRtxReflections =
             (tActiveRenderFramePacket != nullptr)
                 ? tActiveRenderFramePacket->settings.renderRtxReflections
@@ -1106,6 +1159,39 @@ bool firedodoQueryDirectNativeDxrReflectionsEnabled() noexcept
 U32 firedodoQueryDirectNativeDxrDrawTexMatrixCount() noexcept
 {
     return nextGenState().submittedDxrDrawTexMatrixCount;
+}
+
+bool firedodoQueryDirectNativeDxrClusteredReady() noexcept
+{
+    try
+    {
+        std::lock_guard<std::recursive_mutex> renderLock(firedodoUiCoreRenderFrameMutex());
+        const auto& st = nativeCutoverState();
+        const auto& ng = nextGenState();
+        if (ng.wave3cClusteredActiveLastFrame.load(std::memory_order_acquire) == 0u)
+        {
+            return false;
+        }
+        const U32 renderedSlot = st.dxrPrePostActiveSlotValid
+            ? st.dxrPrePostActiveSlot
+            : ((st.directPresentFrameSerial > 0u)
+                   ? static_cast<U32>((st.directPresentFrameSerial - 1u) % kDirectNativeSrvFrameRegionCount)
+                   : 0u);
+        if (renderedSlot >= 3u)
+        {
+            return false;
+        }
+        constexpr D3D12_RESOURCE_STATES kClusterSrvState =
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        return (ng.clusterGridDefault[renderedSlot] != nullptr) &&
+               (ng.clusterIndexDefault[renderedSlot] != nullptr) &&
+               (ng.clusterDataState[renderedSlot] == kClusterSrvState);
+    }
+    catch (...)
+    {
+        return false;
+    }
 }
 
 void firedodoQueryDirectNativeDxrSunRadianceRgb(float outRgb[3]) noexcept
@@ -1157,6 +1243,27 @@ void firedodoQueryDirectNativeDxrSunRadianceRgb(float outRgb[3]) noexcept
             }
             return (v <= 0.04045f) ? (v / 12.92f) : std::pow((v + 0.055f) / 1.055f, 2.4f);
         };
+        if (const auto* slot = firedodo_d3d12_cutover::activeCutoverScenePacketSlot();
+            slot != nullptr && slot->pbrSkyLightingReady)
+        {
+            const auto& pbr = slot->pbrSkyLighting;
+            const float maxY = std::max(pbr.maxY, 1.0f);
+            const float aboveHorizon = 1.0f / std::max(1e-6f, pbr.lightNorm[1]);
+            const float classicMultPbr = (pbr.classicMode > 0.5f) ? 1.35f : 1.0f;
+            const float attR = (pbr.blueDensity[0] + pbr.hazeDensity * 0.25f) * (pbr.densityMultiplier * maxY);
+            const float attG = (pbr.blueDensity[1] + pbr.hazeDensity * 0.25f) * (pbr.densityMultiplier * maxY);
+            const float attB = (pbr.blueDensity[2] + pbr.hazeDensity * 0.25f) * (pbr.densityMultiplier * maxY);
+            const float r = srgbToLinearCh(pbr.sunlight[0] * std::exp(-std::clamp(attR * aboveHorizon, 0.0f, 40.0f))) * pbr.skySunlightScale * classicMultPbr;
+            const float g = srgbToLinearCh(pbr.sunlight[1] * std::exp(-std::clamp(attG * aboveHorizon, 0.0f, 40.0f))) * pbr.skySunlightScale * classicMultPbr;
+            const float b = srgbToLinearCh(pbr.sunlight[2] * std::exp(-std::clamp(attB * aboveHorizon, 0.0f, 40.0f))) * pbr.skySunlightScale * classicMultPbr;
+            if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b))
+            {
+                outRgb[0] = std::max(0.0f, r);
+                outRgb[1] = std::max(0.0f, g);
+                outRgb[2] = std::max(0.0f, b);
+                return;
+            }
+        }
         const float classicMult = (std::isfinite(eepAmb[3]) && eepAmb[3] <= 0.0f) ? 1.35f : 1.0f;
         const float r = srgbToLinearCh(eepSun[0]) * sunScale * classicMult;
         const float g = srgbToLinearCh(eepSun[1]) * sunScale * classicMult;
@@ -1172,6 +1279,40 @@ void firedodoQueryDirectNativeDxrSunRadianceRgb(float outRgb[3]) noexcept
     }
     catch (...)
     {
+    }
+}
+
+float firedodoQueryDirectNativeDxrProbeAmbScale() noexcept
+{
+    try
+    {
+        if (masterSrvCacheState().lastBoundLocalProbeIrrRes == nullptr)
+        {
+            return -1.0f;
+        }
+        float probeAmb = 0.0f;
+        bool classicMode = false;
+        if (const auto* slot = firedodo_d3d12_cutover::activeCutoverScenePacketSlot())
+        {
+            probeAmb = slot->eepAmbientColorAndProbeAmb[3];
+            classicMode = slot->pbrSkyLightingReady && (slot->pbrSkyLighting.classicMode > 0.5f);
+        }
+        else
+        {
+            std::lock_guard<std::recursive_mutex> renderLock(firedodoUiCoreRenderFrameMutex());
+            const auto& st = nativeCutoverState();
+            probeAmb = st.eepAmbientColorAndProbeAmb[3];
+            classicMode = st.pbrSkyLightingReady && (st.pbrSkyLighting.classicMode > 0.5f);
+        }
+        if (classicMode || !std::isfinite(probeAmb) || probeAmb <= 0.001f)
+        {
+            return -1.0f;
+        }
+        return std::clamp(probeAmb, 0.0f, 4.0f);
+    }
+    catch (...)
+    {
+        return -1.0f;
     }
 }
 
@@ -1274,6 +1415,16 @@ bool firedodoQueryDirectNativeDxrBindlessSceneV1(
             return h;
         };
 
+        // Phase 2 (F2): Feed DXR & ReSTIR DI the same pre-alpha opaque(+mirror-glass) depth snapshot as DLSS-RR
+        // whenever valid so hair/body depth writes never pair with the backing wall's G-buffer normal/albedo.
+        const bool useOpaqueShoreDepthForDxr =
+            st.waterOpaqueShoreDepthValidThisFrame &&
+            (st.waterOpaqueShoreDepthD3D12 != nullptr) &&
+            (st.waterOpaqueShoreDepthWidth == ng.targetsWidth) &&
+            (st.waterOpaqueShoreDepthHeight == ng.targetsHeight);
+        ID3D12Resource* const dxrDepthRes = useOpaqueShoreDepthForDxr
+            ? st.waterOpaqueShoreDepthD3D12
+            : st.directPresentDepthD3D12;
         D3D12_SHADER_RESOURCE_VIEW_DESC depthSrv = {};
         depthSrv.Format = DXGI_FORMAT_R32_FLOAT;
         depthSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -1281,7 +1432,7 @@ bool firedodoQueryDirectNativeDxrBindlessSceneV1(
         depthSrv.Texture2D.MostDetailedMip = 0u;
         depthSrv.Texture2D.MipLevels = 1u;
         st.directPresentDevice->CreateShaderResourceView(
-            st.directPresentDepthD3D12, &depthSrv, slotCpuHandle(8201u));
+            dxrDepthRes, &depthSrv, slotCpuHandle(8201u));
 
         D3D12_SHADER_RESOURCE_VIEW_DESC gbSrv = {};
         gbSrv.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
@@ -1386,7 +1537,23 @@ bool firedodoQueryDirectNativeDxrBindlessSceneV1(
             (ng.riggedIndexDefault != nullptr) ? ng.gpuUploadedRiggedIndices : 0u;
         outScene->instanceMetaGpuVa =
             (slotMetaBuf != nullptr && slotInstCount > 0u) ? slotMetaBuf->GetGPUVirtualAddress() : 0ull;
-        outScene->depthResource = st.directPresentDepthD3D12;
+        const bool useOpaqueShoreDepthOut =
+            st.waterOpaqueShoreDepthValidThisFrame &&
+            (st.waterOpaqueShoreDepthD3D12 != nullptr) &&
+            (st.waterOpaqueShoreDepthWidth == ng.targetsWidth) &&
+            (st.waterOpaqueShoreDepthHeight == ng.targetsHeight);
+        outScene->depthResource = useOpaqueShoreDepthOut
+            ? st.waterOpaqueShoreDepthD3D12
+            : st.directPresentDepthD3D12;
+        outScene->depthIsPixelShaderResource = useOpaqueShoreDepthOut;
+        outScene->waterRtActive =
+            ng.waterRtTargetsValidThisFrame &&
+            ng.waterRtDrawnThisFrame &&
+            (ng.waterRtSurfD3D12 != nullptr) &&
+            (ng.waterRtHalfReflD3D12 != nullptr) &&
+            (ng.waterRtPrevReflD3D12 != nullptr);
+        outScene->waterRtSurfResource = outScene->waterRtActive ? ng.waterRtSurfD3D12 : nullptr;
+        outScene->waterRtHalfReflResource = outScene->waterRtActive ? ng.waterRtHalfReflD3D12 : nullptr;
         outScene->normalRoughnessResource = ng.directPresentThinGBufferD3D12;
         outScene->primaryAlbedoResource = ng.directPresentPrimaryAlbedoD3D12;
         outScene->velocityResource = ng.directPresentVelocityD3D12;
@@ -1422,6 +1589,11 @@ bool firedodoQueryDirectNativeDxrBindlessSceneV1(
         outScene->cameraOriginWorld[1] = activeCamOrigin[1];
         outScene->cameraOriginWorld[2] = activeCamOrigin[2];
         outScene->cameraOriginWorld[3] = 0.35f;
+        FiredodoRenderSettingsSnapshot dxrSettingsFallback{};
+        const auto& dxrPktSettings = firedodoCoreActiveRenderSettings(dxrSettingsFallback);
+        outScene->rtxShadowPenumbra = std::isfinite(dxrPktSettings.renderRtxShadowPenumbra)
+            ? std::clamp(dxrPktSettings.renderRtxShadowPenumbra, 0.0f, 2.5f)
+            : 1.0f;
         return outScene->samplerHeap != nullptr &&
                outScene->instanceMetaGpuVa != 0ull &&
                outScene->instanceCount > 0u;

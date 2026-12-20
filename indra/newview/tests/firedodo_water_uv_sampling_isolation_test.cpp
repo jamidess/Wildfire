@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Private shader compiler/sampling isolation. No production renderer changes.
 #define FIREDODO_WATER_UV_SHADER_FIXTURE_ONLY
 #include "firedodo_water_uv_shader_test.cpp"

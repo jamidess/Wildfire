@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #define NOMINMAX
 #include "../firedodo_native_cloud_readback.h"
 #include <d3d12sdklayers.h>

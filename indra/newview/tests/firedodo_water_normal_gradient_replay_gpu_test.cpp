@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #define FIREDODO_ORIGINAL_NORMAL_GRADIENT_TEST
 #include "firedodo_water_normal_replay_gpu_test.cpp"
 #include "firedodo_water_normal_gradient_probe.h"

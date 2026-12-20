@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // ============================================================================
 // Firedodo Native D3D12 — Water Surface Gerstner Waves, Beer-Lambert Absorption,
 // Screen-Space Refraction & Planar Mirror / Sky Reflection Shader

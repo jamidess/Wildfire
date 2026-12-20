@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Real portable frame gate. All identities/results are CPU metadata, not GPU rights.
 #include "../firedodo_native_geometry_frame_budget.h"
 #include <iostream>

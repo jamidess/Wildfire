@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 /**
  * @file firedodo_d3d12_render_graph_internal.h
@@ -22,6 +24,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -1604,6 +1607,8 @@ namespace firedodo_d3d12_render_graph
             D3D12_BARRIER_SYNC pendingSync = D3D12_BARRIER_SYNC_NONE;
             D3D12_BARRIER_ACCESS pendingAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
             RgQueueKind queueKind = RgQueueKind::Direct;
+            std::uint32_t firstUsePass = 0u;
+            std::uint32_t lastUsePass = 0u;
             std::uint32_t activationSeq = 0u;
             std::uint32_t prevAliasedSlot = (std::numeric_limits<std::uint32_t>::max)();
             std::uint64_t generation = 0u; // Round 42 (A1): monotonic per-allocation generation
@@ -1624,6 +1629,8 @@ namespace firedodo_d3d12_render_graph
             {
                 s.activeThisFrame = false;
                 s.activatedThisFrame = false;
+                s.firstUsePass = 0u;
+                s.lastUsePass = 0u;
                 s.activationSeq = 0u;
                 s.lastSync = D3D12_BARRIER_SYNC_NONE;
                 s.lastAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
@@ -1900,6 +1907,7 @@ namespace firedodo_d3d12_render_graph
             {
                 return;
             }
+            std::lock_guard<std::mutex> poolLock(mActivateMutex);
             auto& cur = mSlots[idx];
             if (!cur.resource)
             {
@@ -1944,6 +1952,10 @@ namespace firedodo_d3d12_render_graph
                     {
                         continue;
                     }
+                    if (other.lastUsePass >= cur.firstUsePass)
+                    {
+                        continue;
+                    }
                     const std::uint64_t oBegin = other.heapOffset;
                     const std::uint64_t oEnd = other.heapOffset + other.allocBytes;
                     if (oBegin < curEnd && curBegin < oEnd && other.activationSeq > bestSeq)
@@ -1980,6 +1992,25 @@ namespace firedodo_d3d12_render_graph
                         gb.SyncBefore = prevSync;
                         gb.SyncAfter = needDirectRtHop ? D3D12_BARRIER_SYNC_RENDER_TARGET : targetEb.sync;
                         gb.AccessBefore = prevAccess;
+                        gb.AccessAfter = needDirectRtHop ? D3D12_BARRIER_ACCESS_RENDER_TARGET : targetEb.access;
+                        emitGb = (gb.SyncAfter != D3D12_BARRIER_SYNC_NONE &&
+                                  gb.AccessAfter != D3D12_BARRIER_ACCESS_NO_ACCESS &&
+                                  gb.AccessAfter != D3D12_BARRIER_ACCESS_COMMON);
+                    }
+                    else if (cur.prevAliasedSlot < mSlots.size())
+                    {
+                        // Earlier pass sharing this placed-heap offset may still be recording on a parallel
+                        // worker command list (e.g. GtaoRaw in PrepassPart1AndHiZ vs WboitAccum/WaterExclusion
+                        // in WaterAndAlpha). Emit a conservative global barrier in GPU execution order with
+                        // strictly compatible SyncBefore/AccessBefore bits (D3D12 Enhanced Barriers id=1331).
+                        gb.SyncBefore = (queueKind == RgQueueKind::Compute)
+                            ? D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                            : (D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_RENDER_TARGET);
+                        gb.SyncAfter = needDirectRtHop ? D3D12_BARRIER_SYNC_RENDER_TARGET : targetEb.sync;
+                        gb.AccessBefore = (queueKind == RgQueueKind::Compute)
+                            ? (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE)
+                            : (D3D12_BARRIER_ACCESS_RENDER_TARGET | D3D12_BARRIER_ACCESS_SHADER_RESOURCE |
+                               D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
                         gb.AccessAfter = needDirectRtHop ? D3D12_BARRIER_ACCESS_RENDER_TARGET : targetEb.access;
                         emitGb = (gb.SyncAfter != D3D12_BARRIER_SYNC_NONE &&
                                   gb.AccessAfter != D3D12_BARRIER_ACCESS_NO_ACCESS &&
@@ -2157,6 +2188,7 @@ namespace firedodo_d3d12_render_graph
             {
                 return;
             }
+            std::lock_guard<std::mutex> poolLock(mActivateMutex);
             auto& cur = mSlots[idx];
             if (!cur.resource)
             {
@@ -2364,6 +2396,8 @@ namespace firedodo_d3d12_render_graph
                 entry.flags == req.desc.Flags)
             {
                 entry.queueKind = req.queueKind;
+                entry.firstUsePass = req.firstUsePass;
+                entry.lastUsePass = req.lastUsePass;
                 entry.activeThisFrame = true;
                 return;
             }
@@ -2420,6 +2454,8 @@ namespace firedodo_d3d12_render_graph
             entry.pendingSync = D3D12_BARRIER_SYNC_NONE;
             entry.pendingAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
             entry.queueKind = req.queueKind;
+            entry.firstUsePass = req.firstUsePass;
+            entry.lastUsePass = req.lastUsePass;
             entry.activationSeq = 0u;
             entry.prevAliasedSlot = (std::numeric_limits<std::uint32_t>::max)();
             entry.generation = mNextGeneration++;
@@ -2448,6 +2484,8 @@ namespace firedodo_d3d12_render_graph
                 entry.flags == req.desc.Flags)
             {
                 entry.queueKind = req.queueKind;
+                entry.firstUsePass = req.firstUsePass;
+                entry.lastUsePass = req.lastUsePass;
                 entry.prevAliasedSlot = prevSlot;
                 entry.activeThisFrame = true;
                 return;
@@ -2491,6 +2529,8 @@ namespace firedodo_d3d12_render_graph
             entry.pendingSync = D3D12_BARRIER_SYNC_NONE;
             entry.pendingAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
             entry.queueKind = req.queueKind;
+            entry.firstUsePass = req.firstUsePass;
+            entry.lastUsePass = req.lastUsePass;
             entry.activationSeq = 0u;
             entry.prevAliasedSlot = prevSlot;
             entry.generation = mNextGeneration++;
@@ -2504,6 +2544,7 @@ namespace firedodo_d3d12_render_graph
         D3D12_HEAP_FLAGS mHeapFlags = D3D12_HEAP_FLAG_NONE;
         std::uint32_t mActivationCounter = 0u;
         std::uint64_t mNextGeneration = 1u;
+        mutable std::mutex mActivateMutex;
         std::array<SlotEntry, static_cast<std::size_t>(RgTransientSlot::Count)> mSlots{};
         std::vector<RgTransientAllocRequest> mAllocReqs;
         std::vector<std::uint32_t> mReqMap;

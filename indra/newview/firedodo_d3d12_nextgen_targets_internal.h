@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_nextgen_targets_internal.h
  * @brief Native D3D12 NextGen render target, water, GTAO, WBOIT, and post-compute allocators (M2g).
@@ -73,6 +75,11 @@ namespace firedodo_d3d12_cutover
 
     bool ensureDirectNativeWaveCResolveDepthPsoLocked(ID3D12Device* dev) noexcept;
     bool ensureDirectNativeDxrCompositePsoLocked(ID3D12Device* dev) noexcept;
+    bool ensureDirectNativePhase2TargetsReadyLocked(
+        FiredodoD3D12NativeCutoverState& st,
+        U32 width,
+        U32 height,
+        bool needIndirectSplit) noexcept;
 
     bool ensureDirectNativeWboitReadyLocked(
         FiredodoD3D12NativeCutoverState& st,
@@ -176,8 +183,9 @@ namespace firedodo_d3d12_cutover
         float csmSplits[4];
         float shadowParams[4];
         float rtxShadowParams[4];
+        float camNearFar[4];
     };
-    static_assert(sizeof(ScreenShadowFrameDataCpu) == 448u, "ScreenShadowFrameDataCpu must be 448 bytes");
+    static_assert(sizeof(ScreenShadowFrameDataCpu) == 464u, "ScreenShadowFrameDataCpu must be 464 bytes");
 
     bool ensureDirectNativeScreenShadowTargetsLocked(
         FiredodoD3D12NativeCutoverState& st,

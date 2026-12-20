@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Content-keyed D3D12 RootSignature, Graphics PSO, and Compute PSO cache with
 // device-identity, adapter-LUID, device-epoch, and option-revision invalidation.
 #pragma once

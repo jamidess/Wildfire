@@ -1,0 +1,234 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes" ?>
+<floater
+ positioning="centered"
+ can_close="true"
+ can_resize="false"
+ height="495"
+ layout="topleft"
+ name="wildfire_firestorm_import"
+ single_instance="true"
+ title="Import from Firestorm"
+ width="480">
+
+    <text
+     name="intro_text"
+     layout="topleft"
+     follows="top|left|right"
+     top="10"
+     left="15"
+     right="-15"
+     height="36"
+     word_wrap="true">
+Safely import your built-in AO, Favorite Wearables, and settings from Firestorm Viewer. Firestorm's files and #Firestorm inventory folder are strictly read-only and never modified.
+    </text>
+
+    <text
+     name="inv_section_label"
+     font="SansSerifBold"
+     layout="topleft"
+     follows="top|left|right"
+     top="52"
+     left="15"
+     right="-15"
+     height="18">
+Inventory (live — no restart required):
+    </text>
+
+    <text
+     name="inv_status_text"
+     layout="topleft"
+     follows="top|left|right"
+     top="72"
+     left="25"
+     right="-15"
+     height="18"
+     word_wrap="false">
+Checking inventory...
+    </text>
+
+    <check_box
+     name="import_ao_check"
+     label="Built-in AO sets (#Firestorm/#AO to #Wildfire/#AO)"
+     layout="topleft"
+     follows="top|left|right"
+     top="94"
+     left="25"
+     right="-15"
+     height="18"
+     initial_value="true" />
+
+    <check_box
+     name="import_wearables_check"
+     label="Favorite Wearables (#Firestorm/#Wearable Favorites)"
+     layout="topleft"
+     follows="top|left|right"
+     top="116"
+     left="25"
+     right="-15"
+     height="18"
+     initial_value="true" />
+
+    <text
+     name="local_section_label"
+     font="SansSerifBold"
+     layout="topleft"
+     follows="top|left|right"
+     top="146"
+     left="15"
+     right="-15"
+     height="18">
+Local Firestorm Settings (requires viewer restart):
+    </text>
+
+    <text
+     name="source_path_label"
+     layout="topleft"
+     follows="top|left"
+     top="170"
+     left="25"
+     width="52"
+     height="20">
+Source:
+    </text>
+
+    <line_editor
+     name="source_path_edit"
+     layout="topleft"
+     follows="top|left|right"
+     top="168"
+     left="80"
+     right="-98"
+     height="20"
+     tool_tip="Path to Firestorm AppData folder (e.g. %APPDATA%\Firestorm_x64) or a Firestorm Backup folder" />
+
+    <button
+     name="browse_source_btn"
+     label="Browse..."
+     layout="topleft"
+     follows="top|right"
+     top="168"
+     right="-15"
+     width="76"
+     height="20" />
+
+    <text
+     name="source_status_text"
+     layout="topleft"
+     follows="top|left|right"
+     top="194"
+     left="25"
+     right="-15"
+     height="18"
+     word_wrap="false">
+    </text>
+
+    <check_box
+     name="import_global_settings_check"
+     label="Global settings (UI, chat, camera, sound — excludes D3D12/OpenGL &amp; paths)"
+     layout="topleft"
+     follows="top|left|right"
+     top="218"
+     left="25"
+     right="-15"
+     height="18"
+     initial_value="true" />
+
+    <check_box
+     name="import_global_files_check"
+     label="Global files (Favorites Bar order, colors, keys, Quick Prefs, beams, camera)"
+     layout="topleft"
+     follows="top|left|right"
+     top="240"
+     left="25"
+     right="-15"
+     height="18"
+     initial_value="true" />
+
+    <check_box
+     name="import_per_account_settings_check"
+     label="Per-account settings (AO state, Favorite Groups, custom inventory tabs)"
+     layout="topleft"
+     follows="top|left|right"
+     top="262"
+     left="25"
+     right="-15"
+     height="18"
+     initial_value="true" />
+
+    <check_box
+     name="import_per_account_files_check"
+     label="Per-account files (toolbars, Contact Sets, blacklist, filters, TP history)"
+     layout="topleft"
+     follows="top|left|right"
+     top="284"
+     left="25"
+     right="-15"
+     height="18"
+     initial_value="true" />
+
+    <check_box
+     name="import_login_creds_check"
+     label="Login credentials (bin_conf.dat) — optional"
+     layout="topleft"
+     follows="top|left|right"
+     top="312"
+     left="25"
+     right="-15"
+     height="18"
+     initial_value="false" />
+
+    <check_box
+     name="import_graphics_presets_check"
+     label="OpenGL graphics presets (presets/graphic) — optional"
+     layout="topleft"
+     follows="top|left|right"
+     top="334"
+     left="25"
+     right="-15"
+     height="18"
+     initial_value="false" />
+
+    <text
+     name="safety_note_text"
+     layout="topleft"
+     follows="top|left|right"
+     top="362"
+     left="15"
+     right="-15"
+     height="38"
+     word_wrap="true">
+Protected: Wildfire's D3D12/DLSS/FSR/DXR/Weather settings, cache/log paths, and #Wildfire LSL Bridge are never overwritten. Existing settings are backed up as .pre_import.bak.
+    </text>
+
+    <text
+     name="import_progress_text"
+     layout="topleft"
+     follows="top|left|right"
+     top="406"
+     left="15"
+     right="-15"
+     height="36"
+     word_wrap="true">
+    </text>
+
+    <button
+     name="import_btn"
+     label="Import Selected"
+     layout="topleft"
+     follows="bottom|left"
+     bottom="-14"
+     left="15"
+     width="150"
+     height="24" />
+
+    <button
+     name="close_btn"
+     label="Close"
+     layout="topleft"
+     follows="bottom|right"
+     bottom="-14"
+     right="-15"
+     width="90"
+     height="24" />
+
+</floater>

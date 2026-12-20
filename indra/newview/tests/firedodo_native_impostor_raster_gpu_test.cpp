@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual source PSOs, CB uploads, triangle GS and atlas paths. Saved GL planes
 // and TF words are independent comparisons only; no GL image enters D3D12.
 #define FIREDODO_RASTER_REPLAY_NO_MAIN 1

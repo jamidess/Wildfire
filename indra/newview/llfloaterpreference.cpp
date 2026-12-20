@@ -510,10 +510,12 @@ LLFloaterPreference::LLFloaterPreference(const LLSD& key)
     mCommitCallbackRegistrar.add("Pref.AvatarImpostorsEnable",  boost::bind(&LLFloaterPreference::onAvatarImpostorsEnable, this));
     mCommitCallbackRegistrar.add("Pref.UpdateIndirectMaxNonImpostors", boost::bind(&LLFloaterPreference::updateMaxNonImpostors, this));
     mCommitCallbackRegistrar.add("Pref.UpdateIndirectMaxComplexity",    boost::bind(&LLFloaterPreference::updateMaxComplexity, this));
-    mCommitCallbackRegistrar.add("Pref.RenderOptionUpdate",     boost::bind(&LLFloaterPreference::onRenderOptionEnable, this));
-    mCommitCallbackRegistrar.add("Pref.FiredodoRtxPresetApply", boost::bind(&LLFloaterPreference::onFiredodoRtxPresetApply, this));
-    mCommitCallbackRegistrar.add("Pref.OpenDlssPluginFolder",   boost::bind(&LLFloaterPreference::onOpenDlssPluginFolder, this));
-    mCommitCallbackRegistrar.add("Pref.EnhancedAAModeUpdate",   boost::bind(&LLFloaterPreference::onEnhancedAAModeChange, this));
+    mCommitCallbackRegistrar.add("Pref.RenderOptionUpdate",      boost::bind(&LLFloaterPreference::onRenderOptionEnable, this, _2));
+    mCommitCallbackRegistrar.add("Pref.FiredodoRtxPresetApply",  boost::bind(&LLFloaterPreference::onFiredodoRtxPresetApply, this));
+    mCommitCallbackRegistrar.add("Pref.OpenDlssPluginFolder",    boost::bind(&LLFloaterPreference::onOpenDlssPluginFolder, this));
+    mCommitCallbackRegistrar.add("Pref.OpenPersonalWeather",     boost::bind(&LLFloaterPreference::onOpenPersonalWeather, this));
+    mCommitCallbackRegistrar.add("Pref.EnhancedAAModeUpdate",    boost::bind(&LLFloaterPreference::onEnhancedAAModeChange, this));
+    mCommitCallbackRegistrar.add("Pref.EnhancedSharpnessUpdate", boost::bind(&LLFloaterPreference::onEnhancedSharpnessChange, this));
     mCommitCallbackRegistrar.add("Pref.EnhancedHdrModeUpdate",  boost::bind(&LLFloaterPreference::onEnhancedHdrModeChange, this));
     mCommitCallbackRegistrar.add("Pref.ToggleEnhancedAdvanced", boost::bind(&LLFloaterPreference::onToggleEnhancedAdvanced, this));
     mCommitCallbackRegistrar.add("Pref.FSAATypeUpdate",         boost::bind(&LLFloaterPreference::onFSAATypeChange, this));
@@ -754,6 +756,10 @@ bool LLFloaterPreference::postBuild()
             gSavedSettings.getU32("RenderLookProfile") > 0u)
         {
             gSavedSettings.setU32("RenderLookProfile", 0u);
+            if (gSavedSettings.controlExists("RenderVisualPreset"))
+            {
+                gSavedSettings.setU32("RenderVisualPreset", 0u);
+            }
             refreshEnabledGraphics();
         }
     };
@@ -1388,14 +1394,23 @@ void LLFloaterPreference::onOpen(const LLSD& key)
     // </FS:Zi>
 }
 
-void LLFloaterPreference::onRenderOptionEnable()
+void LLFloaterPreference::onRenderOptionEnable(const LLSD& userdata)
 {
     // <FS:Firedodo> Synchronize live D3D12 controls & Frame Generation mutual exclusion
     const bool dlssFgOn = gSavedSettings.controlExists("RenderDLSSFrameGen") && gSavedSettings.getBOOL("RenderDLSSFrameGen");
     const bool fsr3FgOn = gSavedSettings.controlExists("RenderFSR3FrameGen") && gSavedSettings.getBOOL("RenderFSR3FrameGen");
     if (dlssFgOn && fsr3FgOn)
     {
-        if (FiredodoRenderBridge::getInstance().isFrameGenSupported())
+        const std::string source = userdata.asString();
+        if (source == "fsr3_fg")
+        {
+            gSavedSettings.setBOOL("RenderDLSSFrameGen", false);
+        }
+        else if (source == "dlss_fg")
+        {
+            gSavedSettings.setBOOL("RenderFSR3FrameGen", false);
+        }
+        else if (FiredodoRenderBridge::getInstance().isFrameGenSupported())
         {
             gSavedSettings.setBOOL("RenderFSR3FrameGen", false);
         }
@@ -1416,6 +1431,10 @@ void LLFloaterPreference::onRenderOptionEnable()
     {
         FiredodoRenderBridge::getInstance().setReflexMode(
             static_cast<int>(gSavedSettings.getU32("RenderNVIDIAReflex")));
+    }
+    if (gSavedSettings.controlExists("RenderVisualPreset"))
+    {
+        gSavedSettings.setU32("RenderVisualPreset", 0u);
     }
     if (LLComboBox* presetCombo = findChild<LLComboBox>("firedodo_rtx_preset", true))
     {
@@ -1484,11 +1503,43 @@ void LLFloaterPreference::onEnhancedAAModeChange()
         setU32("RenderFSAAType", 4u);
     }
 
+    if (gSavedSettings.controlExists("RenderVisualPreset"))
+    {
+        gSavedSettings.setU32("RenderVisualPreset", 0u);
+    }
     if (LLComboBox* presetCombo = findChild<LLComboBox>("firedodo_rtx_preset", true))
     {
         presetCombo->setValue(0);
     }
     refresh();
+    refreshEnabledGraphics();
+}
+
+void LLFloaterPreference::onEnhancedSharpnessChange()
+{
+    LLSliderCtrl* slider = findChild<LLSliderCtrl>("RenderSharpness", true);
+    if (!slider)
+    {
+        return;
+    }
+    const F32 val = std::clamp(static_cast<F32>(slider->getValue().asReal()), 0.0f, 1.0f);
+    auto& bridge = FiredodoRenderBridge::getInstance();
+    const bool nativeSwapChain = bridge.isD3D12SwapChainActive() && !bridge.isMainWindowNativePresenterQuarantined();
+    const bool fsr3Active = nativeSwapChain && firedodo_fsr3::isUpscalerAvailable() &&
+        gSavedSettings.controlExists("RenderFSAAType") &&
+        gSavedSettings.getU32("RenderFSAAType") == 4u;
+    if (fsr3Active && gSavedSettings.controlExists("RenderFSR3Sharpness"))
+    {
+        gSavedSettings.setF32("RenderFSR3Sharpness", val);
+    }
+    else if (gSavedSettings.controlExists("RenderCASSharpness"))
+    {
+        gSavedSettings.setF32("RenderCASSharpness", val);
+    }
+    if (gSavedSettings.controlExists("RenderVisualPreset"))
+    {
+        gSavedSettings.setU32("RenderVisualPreset", 0u);
+    }
     refreshEnabledGraphics();
 }
 
@@ -1528,8 +1579,8 @@ void LLFloaterPreference::setEnhancedAdvancedExpanded(bool expanded, bool scroll
     }
     advPanel->setVisible(expanded);
 
-    constexpr S32 kCollapsedHeight = 654;
-    constexpr S32 kExpandedHeight = 852;
+    constexpr S32 kCollapsedHeight = 730;
+    constexpr S32 kExpandedHeight = 928;
     const S32 targetHeight = expanded ? kExpandedHeight : kCollapsedHeight;
     const LLRect curRect = contentPanel->getRect();
     if (curRect.getHeight() != targetHeight)
@@ -1568,6 +1619,10 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
     const S32 preset = presetCombo->getValue().asInteger();
     if (preset <= 0)
     {
+        if (gSavedSettings.controlExists("RenderVisualPreset"))
+        {
+            gSavedSettings.setU32("RenderVisualPreset", 0u);
+        }
         updateFiredodoRtxLiveStatus();
         return;
     }
@@ -1608,6 +1663,7 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
         setU32("RenderDLSSMode", 0u);
         setU32("RenderFSAAType", 0u);
         setBool("RenderDLSSFrameGen", false);
+        setBool("RenderFSR3FrameGen", false);
         setBool("RenderDirectXRaytracing", false);
         setBool("RenderDLSSRayReconstruction", false);
         setBool("RenderRTXReflections", false);
@@ -1629,6 +1685,7 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
         setBool("RenderContactShadows", false);
         setBool("RenderWaterCaustics", false);
         setBool("RenderWaterPBRFresnel", false);
+        setBool("RenderWaterSunGlint", false);
         setBool("RenderCloudShadows", false);
         setBool("RenderLitParticles", false);
         setBool("RenderCinematicEyeAdaptation", false);
@@ -1689,6 +1746,7 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
         setBool("RenderContactShadows", false);
         setBool("RenderWaterCaustics", false);
         setBool("RenderWaterPBRFresnel", true);
+        setBool("RenderWaterSunGlint", false);
         setBool("RenderCloudShadows", false);
         setBool("RenderLitParticles", false);
         setBool("RenderCinematicEyeAdaptation", false);
@@ -1699,6 +1757,9 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
         setBool("RenderUseSSS", false);
         setF32("RenderSSSSkinIntensity", 0.0f);
         setF32("RenderSSSFoliageIntensity", 0.0f);
+        setU32("RenderLookProfile", 0u);
+        setF32("RenderLookVignette", 0.0f);
+        setF32("RenderLookFilmGrain", 0.0f);
         setF32("RenderShadowResolutionScale", 1.0f);
     }
     else if (preset == 3) // Balanced (Recommended)
@@ -1744,10 +1805,18 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
         {
             setS32("RenderShadowDetail", 1);
         }
+        setBool("RenderDeferredSSAO", true);
+        setBool("RenderReflectionsEnabled", true);
+        if (gSavedSettings.controlExists("RenderReflectionProbeLevel") &&
+            gSavedSettings.getU32("RenderReflectionProbeLevel") < 2u)
+        {
+            setU32("RenderReflectionProbeLevel", 2u);
+        }
         setBool("RenderRTXReplaceShadows", true);
         setBool("RenderContactShadows", true);
         setBool("RenderWaterCaustics", true);
         setBool("RenderWaterPBRFresnel", true);
+        setBool("RenderWaterSunGlint", true);
         setBool("RenderCloudShadows", true);
         setBool("RenderLitParticles", true);
         setBool("RenderCinematicEyeAdaptation", false);
@@ -1758,6 +1827,9 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
         setBool("RenderUseSSS", true);
         setF32("RenderSSSSkinIntensity", 1.0f);
         setF32("RenderSSSFoliageIntensity", 1.0f);
+        setU32("RenderLookProfile", 0u);
+        setF32("RenderLookVignette", 0.0f);
+        setF32("RenderLookFilmGrain", 0.0f);
         setF32("RenderShadowResolutionScale", 1.0f);
     }
     else if (preset == 4 || preset == 5) // Cinematic or Ray Tracing Ultra
@@ -1767,6 +1839,14 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
         setF32("RenderCASSharpness", 0.25f);
         setS32("RenderShadowDetail", 2);
         setF32("RenderShadowResolutionScale", 2.0f);
+        setBool("RenderDeferredSSAO", true);
+        setBool("RenderReflectionsEnabled", true);
+        setBool("RenderMirrors", true);
+        if (gSavedSettings.controlExists("RenderReflectionProbeLevel") &&
+            gSavedSettings.getU32("RenderReflectionProbeLevel") < 3u)
+        {
+            setU32("RenderReflectionProbeLevel", 3u);
+        }
         setBool("RenderRTXReplaceShadows", true);
         setBool("RenderContactShadows", true);
         setBool("RenderUseGTAO", true);
@@ -1774,6 +1854,7 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
         setBool("RenderVolumetricFog", true);
         setBool("RenderWaterCaustics", true);
         setBool("RenderWaterPBRFresnel", true);
+        setBool("RenderWaterSunGlint", true);
         setBool("RenderCloudShadows", true);
         setBool("RenderLitParticles", true);
         setBool("RenderCinematicEyeAdaptation", true);
@@ -1784,6 +1865,9 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
         setBool("RenderUseSSS", true);
         setF32("RenderSSSSkinIntensity", 1.0f);
         setF32("RenderSSSFoliageIntensity", 1.0f);
+        setU32("RenderLookProfile", 1u); // Natural Filmic (AgX)
+        setF32("RenderLookVignette", (preset == 4) ? 0.15f : 0.0f);
+        setF32("RenderLookFilmGrain", (preset == 4) ? 0.05f : 0.0f);
         if (canDlss)
         {
             setU32("RenderDLSSMode", 1u); // DLSS Quality
@@ -1840,10 +1924,16 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
         }
     }
 
+    setU32("RenderVisualPreset", static_cast<U32>(preset));
     refresh();
     refreshEnabledGraphics();
     presetCombo->setValue(preset);
     updateFiredodoRtxLiveStatus();
+}
+
+void LLFloaterPreference::onOpenPersonalWeather()
+{
+    LLFloaterReg::showInstance("personal_weather");
 }
 
 void LLFloaterPreference::onOpenDlssPluginFolder()
@@ -2072,6 +2162,10 @@ void LLFloaterPreference::onFSAATypeChange()
             gSavedSettings.setU32("RenderFSAAType", fsaaType);
         }
     }
+    if (gSavedSettings.controlExists("RenderVisualPreset"))
+    {
+        gSavedSettings.setU32("RenderVisualPreset", 0u);
+    }
     if (LLComboBox* presetCombo = findChild<LLComboBox>("firedodo_rtx_preset", true))
     {
         presetCombo->setValue(0);
@@ -2169,6 +2263,11 @@ void LLFloaterPreference::setRecommendedSettings()
              "RenderDLSSMode",
              "RenderDLSSRenderPreset",
              "RenderDLSSFrameGen",
+             "RenderFSR3Mode",
+             "RenderFSR3FrameGen",
+             "RenderFSR3Sharpness",
+             "RenderVisualPreset",
+             "RenderReflectionsEnabled",
              "RenderNVIDIAReflex",
              "RenderDirectXHDR",
              "RenderDirectXHDRMode",
@@ -2211,6 +2310,9 @@ void LLFloaterPreference::setRecommendedSettings()
              "RenderWaterCaustics",
              "RenderWaterCausticsIntensity",
              "RenderWaterPBRFresnel",
+             "RenderWaterSunGlint",
+             "RenderWaterSunGlintIntensity",
+             "RenderWaterMoonGlintIntensity",
              "RenderPlanarMirrors",
              "RenderCloudShadows",
              "RenderCloudShadowStrength",
@@ -3024,10 +3126,17 @@ void LLFloaterPreference::refreshEnabledState()
 
     ctrl_shadow->setEnabled(enabled);
 
-    enabled = false;
-    if (!LLFeatureManager::instance().isFeatureAvailable("RenderReflectionsEnabled"))
+    auto& bridgeRefl = FiredodoRenderBridge::getInstance();
+    const bool nativeD3D12Refl =
+        firedodoIsNativeD3D12ZeroGlModeActive() ||
+        (bridgeRefl.isD3D12SwapChainActive() && !bridgeRefl.isMainWindowNativePresenterQuarantined());
+    if (nativeD3D12Refl)
     {
-        // getChildView("ReflectionsEnabled")->setEnabled(false);
+        enabled = true;
+    }
+    else if (!LLFeatureManager::instance().isFeatureAvailable("RenderReflectionsEnabled"))
+    {
+        enabled = false;
     }
     else
     {
@@ -3231,6 +3340,35 @@ void LLFloaterPreference::disableUnavailableSettings()
             canDlss
                 ? "Select edge smoothing and upscaling mode. AMD FSR Upscaling and Native TAA work on all GPUs; NVIDIA DLSS / DLAA uses RTX AI upscaling."
                 : "Select edge smoothing and upscaling mode. AMD FSR Upscaling and Native TAA work out of the box on NVIDIA, AMD, and Intel GPUs (optional NVIDIA DLSS can be added via 'DLSS Plugins...')."));
+    }
+
+    // F7: Single Image Sharpening slider routes to RenderFSR3Sharpness when FSR is active,
+    // and to RenderCASSharpness otherwise.
+    const bool useFsr3Sharpness = fsr3Requested && gSavedSettings.controlExists("RenderFSR3Sharpness");
+    cas_slider->setEnabled(is_not_vintage || useFsr3Sharpness);
+    if (useFsr3Sharpness)
+    {
+        cas_slider->setValue(gSavedSettings.getF32("RenderFSR3Sharpness"), false);
+        cas_slider->setToolTip(LLStringExplicit(
+            "Adjusts AMD FSR built-in RCAS sharpening (0.0 = Off, 0.25 = recommended, 1.0 = maximum). Post-process CAS is automatically skipped under FSR to avoid double-sharpening."));
+    }
+    else
+    {
+        if (gSavedSettings.controlExists("RenderCASSharpness"))
+        {
+            cas_slider->setValue(gSavedSettings.getF32("RenderCASSharpness"), false);
+        }
+        cas_slider->setToolTip(LLStringExplicit(
+            "Adds subtle post-process CAS sharpening (0.0 = Off, 0.25 = recommended with TAA or DLSS, 1.0 = maximum)."));
+    }
+
+    // F2: Keep Visual Preset dropdown synchronized with persisted RenderVisualPreset.
+    if (LLComboBox* presetCombo = findChild<LLComboBox>("firedodo_rtx_preset", true))
+    {
+        if (gSavedSettings.controlExists("RenderVisualPreset"))
+        {
+            presetCombo->setValue(static_cast<S32>(gSavedSettings.getU32("RenderVisualPreset")));
+        }
     }
 
     if (fsaaCombo)
@@ -3546,12 +3684,10 @@ void LLFloaterPreference::disableUnavailableSettings()
                     : "Enable 'Mirrors' on the General tab first."));
         }
 
-        const bool reflectionsEnabled =
-            LLFeatureManager::instance().isFeatureAvailable("RenderReflectionsEnabled") &&
-            gSavedSettings.getBOOL("RenderReflectionsEnabled");
+        // F6: RenderReflectionsEnabled is deprecated; do not gate SSR or Ray-Traced Reflections on it in Native D3D12.
+        const bool reflectionsEnabled = true;
         const bool rtxReflectionsSelected =
             dxrActiveUi &&
-            reflectionsEnabled &&
             gSavedSettings.controlExists("RenderRTXReflections") &&
             gSavedSettings.getBOOL("RenderRTXReflections");
         if (LLCheckBoxCtrl* dxrReflCb = findChild<LLCheckBoxCtrl>("RenderRTXReflections", true))
@@ -3565,10 +3701,6 @@ void LLFloaterPreference::disableUnavailableSettings()
             else if (!dxrActiveUi)
             {
                 dxrReflCb->setToolTip(LLStringExplicit("Enable Hardware Ray Tracing first."));
-            }
-            else if (!reflectionsEnabled)
-            {
-                dxrReflCb->setToolTip(LLStringExplicit("Enable Reflections on the General tab first."));
             }
             else
             {
@@ -3640,25 +3772,24 @@ void LLFloaterPreference::disableUnavailableSettings()
             peakNitsSlider->setEnabled(hdrControlsEnabled);
         }
 
-        struct LegacyD3D12ControlNotice
-        {
-            const char* name;
-            const char* tooltip;
+        // F5: Hide legacy no-op controls and their paired labels on Native D3D12.
+        static constexpr const char* kLegacyNoOpControls[] = {
+            "fsaa quality",
+            "antialiasing quality label",
+            "ani",
+            "texture compression",
+            "LocalLightsDetail",
+            "local lights_label",
+            "RenderPostProcess",
+            "PostProcessText",
+            "CameraDoFResScale",
         };
-        static constexpr LegacyD3D12ControlNotice kLegacyNoOpControls[] = {
-            {"fsaa quality", "Managed automatically on DirectX 12."},
-            {"ani", "Anisotropic filtering is always enabled automatically on DirectX 12."},
-            {"texture compression", "Managed automatically by DirectX 12 GPU texture compression."},
-            {"LocalLightsDetail", "Managed automatically by the DirectX 12 lighting pipeline."},
-            {"RenderPostProcess", "Managed automatically by the DirectX 12 bloom pipeline."},
-            {"CameraDoFResScale", "Managed automatically by DirectX 12 Depth of Field."},
-        };
-        for (const auto& entry : kLegacyNoOpControls)
+        for (const char* name : kLegacyNoOpControls)
         {
-            if (LLView* ctrl = findChild<LLView>(entry.name, true))
+            if (LLView* ctrl = findChild<LLView>(name, true))
             {
+                ctrl->setVisible(false);
                 ctrl->setEnabled(false);
-                ctrl->setToolTip(LLStringExplicit(entry.tooltip));
             }
         }
     }
@@ -3737,6 +3868,10 @@ void LLFloaterPreference::onChangeQuality(const LLSD& data)
     mLastQualityLevel = level;
     LLFeatureManager::getInstance()->setGraphicsLevel(level, true);
     gSavedSettings.setU32("DebugQualityPerformance", level);
+    if (gSavedSettings.controlExists("RenderVisualPreset"))
+    {
+        gSavedSettings.setU32("RenderVisualPreset", 0u);
+    }
     refreshEnabledGraphics();
     refresh();
 }
@@ -5297,8 +5432,12 @@ bool LLPanelPreferenceGraphics::postBuild()
         if (nativeD3D12)
         {
             LLComboBox* qualityCombo = getChild<LLComboBox>("fsaa quality");
+            qualityCombo->setVisible(false);
             qualityCombo->setEnabled(false);
-            qualityCombo->setToolTip(LLStringExplicit("Not used on Native D3D12 (FXAA/SMAA uses fixed native shader quality)."));
+            if (LLView* qualityLabel = findChild<LLView>("antialiasing quality label", true))
+            {
+                qualityLabel->setVisible(false);
+            }
         }
         else
         {
@@ -5318,6 +5457,7 @@ bool LLPanelPreferenceGraphics::postBuild()
 
 #if !LL_DARWIN
     LLCheckBoxCtrl *use_HiDPI = getChild<LLCheckBoxCtrl>("use HiDPI");
+    use_HiDPI->setVisible(false);
     use_HiDPI->setEnabled(false);
 #endif
     // </FS:Ansariel>
@@ -6759,6 +6899,7 @@ FSPanelPreferenceBackup::FSPanelPreferenceBackup() : LLPanelPreference()
     mCommitCallbackRegistrar.add("Pref.SetBackupSettingsPath",  boost::bind(&FSPanelPreferenceBackup::onClickSetBackupSettingsPath, this));
     mCommitCallbackRegistrar.add("Pref.BackupSettings",         boost::bind(&FSPanelPreferenceBackup::onClickBackupSettings, this));
     mCommitCallbackRegistrar.add("Pref.RestoreSettings",        boost::bind(&FSPanelPreferenceBackup::onClickRestoreSettings, this));
+    mCommitCallbackRegistrar.add("Pref.ImportFromFirestorm",    boost::bind(&FSPanelPreferenceBackup::onClickImportFromFirestorm, this));
     mCommitCallbackRegistrar.add("Pref.BackupSelectAll",        boost::bind(&FSPanelPreferenceBackup::onClickSelectAll, this));
     mCommitCallbackRegistrar.add("Pref.BackupDeselectAll",      boost::bind(&FSPanelPreferenceBackup::onClickDeselectAll, this));
 }
@@ -7073,6 +7214,11 @@ void FSPanelPreferenceBackup::onClickRestoreSettings()
 {
     // ask the user if they really want to restore and restart
     LLNotificationsUtil::add("SettingsRestoreNeedsLogout", LLSD(), LLSD(), boost::bind(&FSPanelPreferenceBackup::doRestoreSettings, this, _1, _2));
+}
+
+void FSPanelPreferenceBackup::onClickImportFromFirestorm()
+{
+    LLFloaterReg::showInstance("wildfire_firestorm_import");
 }
 
 void FSPanelPreferenceBackup:: doRestoreSettings(const LLSD& notification, const LLSD& response)

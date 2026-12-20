@@ -119,6 +119,173 @@ void update_folder_cb(const LLUUID& dest_folder)
     gInventory.notifyObservers();
 }
 
+namespace
+{
+    struct PendingViewerCategoryKey
+    {
+        LLUUID      parent_id;
+        std::string name;
+
+        bool operator<(const PendingViewerCategoryKey& rhs) const
+        {
+            if (parent_id != rhs.parent_id)
+            {
+                return parent_id < rhs.parent_id;
+            }
+            return name < rhs.name;
+        }
+    };
+
+    std::map<PendingViewerCategoryKey, std::vector<inventory_func_type>> sPendingViewerCategoryCreates;
+    U64 sViewerFolderCreationGeneration = 0;
+
+    LLUUID find_direct_child_category_by_name(const LLUUID& parent_id, std::string_view name)
+    {
+        if (parent_id.isNull())
+        {
+            return LLUUID::null;
+        }
+
+        LLInventoryModel::cat_array_t* cats = nullptr;
+        LLInventoryModel::item_array_t* items = nullptr;
+        gInventory.getDirectDescendentsOf(parent_id, cats, items);
+        if (cats)
+        {
+            for (const auto& cat : *cats)
+            {
+                if (cat && cat->getName() == name)
+                {
+                    return cat->getUUID();
+                }
+            }
+        }
+        return LLUUID::null;
+    }
+
+    void get_or_create_child_category_coalesced(const LLUUID& parent_id,
+                                                const std::string& folder_name,
+                                                inventory_func_type callback)
+    {
+        if (!gInventory.isInventoryUsable() || parent_id.isNull() || folder_name.empty())
+        {
+            if (callback)
+            {
+                callback(LLUUID::null);
+            }
+            return;
+        }
+
+        if (const LLUUID existing_id = find_direct_child_category_by_name(parent_id, folder_name);
+            existing_id.notNull())
+        {
+            if (callback)
+            {
+                callback(existing_id);
+            }
+            return;
+        }
+
+        const PendingViewerCategoryKey key{ parent_id, folder_name };
+        if (auto it = sPendingViewerCategoryCreates.find(key); it != sPendingViewerCategoryCreates.end())
+        {
+            if (callback)
+            {
+                it->second.push_back(std::move(callback));
+            }
+            return;
+        }
+
+        auto& waiters = sPendingViewerCategoryCreates[key];
+        if (callback)
+        {
+            waiters.push_back(std::move(callback));
+        }
+
+        const U64 generation = sViewerFolderCreationGeneration;
+        gInventory.createNewCategory(
+            parent_id,
+            LLFolderType::FT_NONE,
+            folder_name,
+            [key, generation](const LLUUID& new_cat_id)
+            {
+                if (generation != sViewerFolderCreationGeneration)
+                {
+                    return;
+                }
+
+                std::vector<inventory_func_type> callbacks;
+                if (auto pending_it = sPendingViewerCategoryCreates.find(key);
+                    pending_it != sPendingViewerCategoryCreates.end())
+                {
+                    callbacks = std::move(pending_it->second);
+                    sPendingViewerCategoryCreates.erase(pending_it);
+                }
+
+                LLUUID resolved_id = new_cat_id;
+                if (resolved_id.isNull())
+                {
+                    resolved_id = find_direct_child_category_by_name(key.parent_id, key.name);
+                }
+
+                for (const auto& cb : callbacks)
+                {
+                    if (cb)
+                    {
+                        cb(resolved_id);
+                    }
+                }
+            });
+    }
+}
+
+void reset_viewer_folder_creation_state()
+{
+    ++sViewerFolderCreationGeneration;
+    sPendingViewerCategoryCreates.clear();
+}
+
+void get_or_create_viewer_root_folder(inventory_func_type callback)
+{
+    if (!gInventory.isInventoryUsable())
+    {
+        if (callback)
+        {
+            callback(LLUUID::null);
+        }
+        return;
+    }
+
+    const LLUUID root_id = gInventory.getRootFolderID();
+    get_or_create_child_category_coalesced(root_id, ROOT_FIRESTORM_FOLDER, std::move(callback));
+}
+
+void get_or_create_viewer_subfolder(const std::string& subfolder_name, inventory_func_type callback)
+{
+    if (!gInventory.isInventoryUsable() || subfolder_name.empty())
+    {
+        if (callback)
+        {
+            callback(LLUUID::null);
+        }
+        return;
+    }
+
+    get_or_create_viewer_root_folder(
+        [subfolder_name, callback](const LLUUID& root_cat_id)
+        {
+            if (root_cat_id.isNull())
+            {
+                if (callback)
+                {
+                    callback(LLUUID::null);
+                }
+                return;
+            }
+
+            get_or_create_child_category_coalesced(root_cat_id, subfolder_name, callback);
+        });
+}
+
 // Helper function : Count only the copyable items, i.e. skip the stock items (which are no copy)
 S32 count_copyable_items(LLInventoryModel::item_array_t& items)
 {

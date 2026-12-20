@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual unchanged stock reflectionProbeF is the ambient oracle. Immutable
 // ordinary-alpha fixtures supply all remaining scalar equations and HDR/D32.
 #define NOMINMAX

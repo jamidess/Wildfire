@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 param([string]$GpuPath=(Join-Path $PSScriptRoot '../../../doc/firedodo_water_original_wave_refraction_gpu_20261006.log'),[string]$LivePath='',[switch]$Packed,[switch]$NormalTail)
 $ErrorActionPreference='Stop';Set-StrictMode -Version Latest
 function Require([bool]$ok,[string]$why){if(-not $ok){throw $why}}

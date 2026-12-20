@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_tiled_impostor_atlas_internal.h
  * @brief Round 123 (Granskning 3.1 + 3.5): Reserved (Tiled) D3D12 Avatar Impostor Atlas

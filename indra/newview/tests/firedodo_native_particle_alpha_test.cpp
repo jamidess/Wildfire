@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Native target/readback boilerplate is shared with the legacy-alpha suite.
 // Particle expectations independently transcribe the stock alphaF.glsl
 // particle branch and its classic/modern, local-light and fog expressions.

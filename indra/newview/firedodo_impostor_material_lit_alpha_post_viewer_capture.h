@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 #include "firedodo_impostor_material_alpha_post_viewer_capture.h"
 #include "firedodo_impostor_material_legacy_viewer_capture.h"

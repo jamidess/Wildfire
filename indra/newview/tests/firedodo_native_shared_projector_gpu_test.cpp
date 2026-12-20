@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // One immutable native upload bank is shared by every common lighting layer.
 // Unchanged batch/material/caster fixtures remain the independent reference.
 #define NOMINMAX

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_core_shared_internal.h
  * @brief Shared internal state, structs, and cross-TU helper declarations for firedodo_d3d12_cutover_core (M3d).
@@ -193,6 +195,13 @@ extern bool firedodoRecordNativeD3D12DlssEvaluateHdr(
 
 extern bool firedodoIsNativeD3D12StreamlineFrameGenActive() noexcept;
 extern bool firedodoIsStagedDlssRrRuntimeAvailable() noexcept;
+extern void firedodoSetCurrentFrameDlssRrEvalDecision(bool willEvaluate) noexcept;
+extern bool firedodoQueryCurrentFrameDlssRrEvalDecision() noexcept;
+extern void firedodoSetCurrentFrameSkipHandDenoiseForRr(bool skipHandDenoise) noexcept;
+extern bool firedodoQueryCurrentFrameSkipHandDenoiseForRr() noexcept;
+extern bool firedodoIsDxrRestirDiReadyForFrame(std::uint32_t renderWidth, std::uint32_t renderHeight) noexcept;
+extern void firedodoPublishDxrActivePunctualLightCount(std::uint32_t activeCount) noexcept;
+extern std::uint32_t firedodoQueryDxrActivePunctualLightCount() noexcept;
 extern bool firedodoEvaluateNativeD3D12DlssRrPreTonemap(
     ID3D12Resource* worldHdrInput,
     D3D12_RESOURCE_STATES worldHdrInputState,
@@ -222,7 +231,10 @@ extern bool firedodoEvaluateNativeD3D12DlssRrPreTonemap(
     float exposureScale = 1.0f,
     ID3D12Resource* reactiveMaskInput = nullptr,
     D3D12_RESOURCE_STATES reactiveMaskInputState = D3D12_RESOURCE_STATE_COMMON,
-    ID3D12Resource* hitDistanceGuide = nullptr) noexcept;
+    ID3D12Resource* hitDistanceGuide = nullptr,
+    ID3D12GraphicsCommandList* cmdList = nullptr,
+    ID3D12Resource* transparencyHintInput = nullptr,
+    D3D12_RESOURCE_STATES transparencyHintInputState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) noexcept;
 extern bool firedodoIsNativeRtxBudgetSuppressed() noexcept;
 extern bool firedodoIsNativePtVramSoftPressure() noexcept;
 extern void firedodoSetAsyncDxrDeferWaitForDirectOverlap(bool defer) noexcept;
@@ -879,6 +891,7 @@ namespace firedodo_d3d12_cutover
     extern U64 sPbrOpaqueMapOrderMovedDraws;
     extern U64 sRiggedAlphaOrderedDraws;
     extern U64 sRiggedAlphaTwoPassDraws;
+    extern U64 sRiggedAlphaWboitDraws;
     extern U64 sRiggedPbrGeometricAlphaDraws;
     extern U64 sLegacyAlphaNearGeometryDraws;
 
@@ -1309,6 +1322,7 @@ namespace firedodo_d3d12_cutover
     void drainExternalDeferredReleasesLocked(FiredodoD3D12NativeCutoverState& st) noexcept;
     bool legacyAlphaNearGeometryEnabled() noexcept;
     bool riggedAlphaOrderedTrialEnabled() noexcept;
+    bool riggedAlphaWboitEnabled() noexcept;
     const FiredodoRenderSettingsSnapshot& activeRenderSettings(
         FiredodoRenderSettingsSnapshot& fallbackStorage) noexcept;
     U32 activeViewerFrameCount32() noexcept;
@@ -1339,6 +1353,7 @@ namespace firedodo_d3d12_cutover
     bool pbrEmissiveRgbTrialEnabled() noexcept;
     bool nativeMainReverseZTrialEnabled() noexcept;
     bool worldBudgetSweepPaced() noexcept;
+    bool isNativeCutoverStateDestroyed() noexcept;
     FiredodoD3D12NativeCutoverState& nativeCutoverState() noexcept;
     void clearWorldTextureMipCohortCandidateLocked() noexcept;
     void releaseActiveWorldTextureMipRestoreLocked() noexcept;

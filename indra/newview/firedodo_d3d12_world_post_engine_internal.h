@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_world_post_engine_internal.h
  * @brief Internal facade for NativeD3D12WorldPostEngine (M2e).
@@ -20,6 +22,7 @@ namespace firedodo_d3d12_cutover
     public:
         static NativeD3D12WorldPostEngine& instance() noexcept;
 
+        void resetHistory() noexcept;
         void commitSubmittedState() noexcept;
         void rollbackUnsubmittedState() noexcept;
         void invalidateSceneSrvs() noexcept;

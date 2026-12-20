@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Private native gradient transport on admitted geometry. No viewer activation.
 #define FIREDODO_WATER_FOOTPRINT_46591
 #define FIREDODO_WATER_QUAD_REPHASE_46591

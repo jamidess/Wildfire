@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Complete class2 impostor generation/cache/geometry/world transport. Pixels
 // produced by GL are reference evidence only; native starts from owned CPU data.
 #pragma push_macro("main")

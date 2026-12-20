@@ -21,8 +21,9 @@ Wildfire is developed in a private working repository and exported as clean snap
 
 1. **Clear scope & description:** Explain what problem the change solves and how it was tested.
 2. **Licensing:**
-   - Source code contributions must be compatible with **GNU LGPL v2.1** (see [LICENSE](LICENSE)).
-   - UI artwork or skin modifications derived from upstream Second Life Viewer artwork must respect **CC BY-SA 3.0** (see [doc/LICENSE-logos.txt](doc/LICENSE-logos.txt)); new original artwork should clearly state its open license.
+   - Source code contributions must be compatible with **GNU LGPL v2.1** (see [LICENSE](LICENSE), [NOTICE](NOTICE), and [WILDFIRE-SOURCE_LICENSE_HEADER.txt](WILDFIRE-SOURCE_LICENSE_HEADER.txt)).
+   - UI artwork or skin modifications derived from upstream Second Life Viewer artwork must respect **CC BY-SA 3.0** (see [doc/LICENSE-logos.txt](doc/LICENSE-logos.txt)); new original functional artwork should clearly state its open license.
+   - The **Wildfire** name, logos, application/installer icons, and login hero artwork are reserved branding of the Wildfire project (see [NOTICE](NOTICE) and [EULA.txt](EULA.txt)); modified forks must use distinct branding.
    - **Never commit proprietary third-party SDK files** (such as NVIDIA DLSS/NGX headers or binaries, DirectX Agility/DXC binaries, or API keys) or personal/machine-specific paths.
 3. **TPV isolation:** Changes must preserve Wildfire's strict isolation from Firestorm and Second Life Viewer (separate profiles, caches, logs, mutexes, channel, LSL Bridge `#Wildfire`, and no network calls to Firestorm endpoints). Run `python -m unittest scripts/tests/test_wildfire_tpv_isolation.py` to verify.
 

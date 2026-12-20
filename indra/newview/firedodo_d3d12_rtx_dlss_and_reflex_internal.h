@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_rtx_dlss_and_reflex_internal.h
  * @brief DLSS SR, DLSS 3.5 RR, Streamline Frame Generation, Reflex pacer, and neural material helpers (M5).

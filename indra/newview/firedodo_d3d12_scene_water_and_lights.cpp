@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_scene_water_and_lights.cpp
  * @brief Water mesh/fog, edit gizmo handles, EEP sky params, and punctual lights pass (M4b).
@@ -13,6 +15,9 @@
 #include "llviewerregion.h"
 #include "llwind.h"
 #include "llenvironment.h"
+
+extern void firedodoPublishDxrActivePunctualLightCount(std::uint32_t activeCount) noexcept;
+extern void firedodoPublishDxrLightSlotSpan(std::uint32_t slotSpan) noexcept;
 #include "llframetimer.h"
 #include "llmaniprotate.h"
 #include "llmanipscale.h"
@@ -770,6 +775,7 @@ namespace firedodo_d3d12_scene
     }
     out.tStep2cEnd = std::chrono::steady_clock::now();
 
+    static thread_local U64 sCachedEepRegionHandle = 0u;
     static thread_local std::array<float, 3> sCachedSunDirection = {0.351123f, 0.451444f, 0.822632f};
     static thread_local std::array<float, 4> sCachedEepSunColorAndIntensity = {0.52f, 0.50f, 0.46f, 2.0f};
     static thread_local std::array<float, 4> sCachedEepAmbientColorAndProbeAmb = {0.44f, 0.46f, 0.50f, 0.0f};
@@ -779,6 +785,28 @@ namespace firedodo_d3d12_scene
     static thread_local std::array<float, 3> sCachedProbeLinearSun = {0.32f, 0.34f, 0.40f};
     static thread_local std::array<float, 3> sCachedProbeLinearAmb = {0.42f, 0.43f, 0.45f};
     static thread_local std::array<float, 3> sCachedProbeLinearSky = {0.75f, 0.84f, 1.12f};
+    {
+        const LLViewerRegion* curEepReg = gAgent.getRegion();
+        const U64 curEepRegionHandle = curEepReg ? curEepReg->getHandle() : 0u;
+        if (curEepRegionHandle != 0u && sCachedEepRegionHandle != 0u && curEepRegionHandle != sCachedEepRegionHandle)
+        {
+            // Reset thread-local fallback EEP lighting on region teleport so departed sim lighting
+            // never persists if the new region's sky pointer is transiently unavailable.
+            sCachedSunDirection = {0.351123f, 0.451444f, 0.822632f};
+            sCachedEepSunColorAndIntensity = {0.52f, 0.50f, 0.46f, 2.0f};
+            sCachedEepAmbientColorAndProbeAmb = {0.44f, 0.46f, 0.50f, 0.0f};
+            sCachedEepSkyZenithAndMoon = {0.24f, 0.34f, 0.58f, 0.0f};
+            sCachedEepSkyHorizonAndHaze = {0.78f, 0.93f, 1.34f, 1.0f};
+            sCachedEepCloudColorAndDensity = {1.15f, 1.20f, 1.28f, 0.27f};
+            sCachedProbeLinearSun = {0.32f, 0.34f, 0.40f};
+            sCachedProbeLinearAmb = {0.42f, 0.43f, 0.45f};
+            sCachedProbeLinearSky = {0.75f, 0.84f, 1.12f};
+        }
+        if (curEepRegionHandle != 0u)
+        {
+            sCachedEepRegionHandle = curEepRegionHandle;
+        }
+    }
     static thread_local LLUUID sCachedCloudNoiseAssetId;
     static thread_local const LLViewerTexture* sCachedCloudNoiseVoPtr = nullptr;
     static thread_local U32 sCachedCloudNoiseSlot = 0u;
@@ -2039,6 +2067,8 @@ namespace firedodo_d3d12_scene
         sPrevLightSlotKeys = newSlotKeys;
         sPrevLightSlotStateHashes = newSlotStateHashes;
         sFramePunctualLights.assign(slottedLights.begin(), slottedLights.begin() + maxUsedPlus1);
+        ::firedodoPublishDxrActivePunctualLightCount(static_cast<U32>(nBuilt));
+        ::firedodoPublishDxrLightSlotSpan(static_cast<U32>(maxUsedPlus1));
         out.punctualLightSlotChangedMask = slotChangedMask;
 
         if (lightProof)

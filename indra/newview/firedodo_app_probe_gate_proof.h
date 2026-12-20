@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #ifndef FIREDODO_APP_PROBE_GATE_PROOF_H
 #define FIREDODO_APP_PROBE_GATE_PROOF_H
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Headless UV-only mechanism prototype. Captured clip positions, SYNTHETIC
 // six-component wave data. Not actual water VS/PS, GL parity or live rendering.
 #define NOMINMAX

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_dxr_quality_tier.h
  * @brief Wildfire R156 (Path Tracing Steg 6): Adaptive DXR/Path Tracing quality tiers (0..3)
@@ -81,6 +83,8 @@ struct QualityTierInputs
     std::uint32_t activeRiggedAvatars = 0u;
     bool ptVramSoftPressure = false;   // Wildfire R158: Shed PT -> RT-only (Hybrid) before pausing DXR completely
     bool teleportWarmupActive = false; // Wildfire R158: Hold Auto at most Hybrid (RT-only) while new region streams in
+    double lastFrameTotalGpuMs = 0.0;  // I10: Full GPU frame time (ms) from previous frame (0 = unavailable/unit-test)
+    bool rrActiveThisFrame = false;    // I10: True when DLSS-RR evaluated (adds incremental RR-vs-SR delta)
 };
 
 struct QualityTierUpdateResult
@@ -100,11 +104,13 @@ struct QualityTierController
     static constexpr std::uint32_t kStepDownConfirmFrames = 45u;  // ~0.75s at 60 FPS
     static constexpr std::uint32_t kStepUpConfirmFrames   = 180u; // ~3.0s at 60 FPS
 
-    // Step-down thresholds
+    // Step-down thresholds (base: AS + trace + ReSTIR; total adds denoise/RR overhead margin)
     static constexpr double kStepDown3To2GpuMs         = 11.0;
     static constexpr std::uint32_t kStepDown3To2Avatars = 28u;
     static constexpr double kStepDown2To1GpuMs         = 15.0;
     static constexpr std::uint32_t kStepDown2To1Avatars = 55u;
+    static constexpr double kStepDown3To2TotalMs       = 17.0;
+    static constexpr double kStepDown2To1TotalMs       = 21.0;
 
     // Step-up thresholds (strictly separated with ~35-50% hysteresis margin so PT Direct 5.5-6.5ms
     // scenes never ping-pong back into 12ms PT Full overload — BUG-09).
@@ -112,12 +118,31 @@ struct QualityTierController
     static constexpr std::uint32_t kStepUp1To2Avatars  = 42u;
     static constexpr double kStepUp2To3GpuMs           = 5.2;
     static constexpr std::uint32_t kStepUp2To3Avatars  = 20u;
+    static constexpr double kStepUp1To2TotalMs         = 15.5;
+    static constexpr double kStepUp2To3TotalMs         = 11.2;
+    // I10: Incremental RT cost thresholds (denoise-only vs denoise + incremental RR-minus-SR)
+    // and full GPU frame-time budget triggers so Auto responds to real frame pacing.
+    static constexpr double kStepDown3To2IncNoRrMs     = 13.0;
+    static constexpr double kStepDown2To1IncNoRrMs     = 16.5;
+    static constexpr double kStepUp1To2IncNoRrMs       = 11.0;
+    static constexpr double kStepUp2To3IncNoRrMs       = 7.0;
+    static constexpr double kStepDown3To2IncRrMs       = 15.0;
+    static constexpr double kStepDown2To1IncRrMs       = 19.0;
+    static constexpr double kStepUp1To2IncRrMs         = 13.0;
+    static constexpr double kStepUp2To3IncRrMs         = 9.0;
+    static constexpr double kFrameBudgetDown3To2Ms     = 18.5;
+    static constexpr double kFrameBudgetDown2To1Ms     = 23.0;
+    static constexpr double kFrameBudgetUp2To3Ms       = 14.5;
+    static constexpr double kFrameBudgetUp1To2Ms       = 18.0;
+    bool includesDenoiseAndRrOverhead = false;
 
     QualityTier activeTier = QualityTier::Raster;
     TransitionReason activeReason = TransitionReason::CalmScene;
     bool initialized = false;
     double emaDxrGpuMs = 0.0;
     bool hasEmaSample = false;
+    double emaFrameTotalGpuMs = 0.0;
+    bool hasFrameTotalEma = false;
     std::uint32_t overloadStreak = 0u;
     std::uint32_t calmStreak = 0u;
     // Wildfire R158 + BUG-09: True oscillation detector + per-scene PT Full GPU overhead memory.
@@ -134,6 +159,8 @@ struct QualityTierController
         initialized = false;
         emaDxrGpuMs = 0.0;
         hasEmaSample = false;
+        emaFrameTotalGpuMs = 0.0;
+        hasFrameTotalEma = false;
         overloadStreak = 0u;
         calmStreak = 0u;
         lastStepUpFromTier = QualityTier::Raster;
@@ -175,6 +202,18 @@ struct QualityTierController
             else
             {
                 emaDxrGpuMs = emaDxrGpuMs * 0.88 + in.lastDxrTotalGpuMs * 0.12;
+            }
+        }
+        if (std::isfinite(in.lastFrameTotalGpuMs) && in.lastFrameTotalGpuMs > 0.0)
+        {
+            if (!hasFrameTotalEma)
+            {
+                emaFrameTotalGpuMs = in.lastFrameTotalGpuMs;
+                hasFrameTotalEma = true;
+            }
+            else
+            {
+                emaFrameTotalGpuMs = emaFrameTotalGpuMs * 0.88 + in.lastFrameTotalGpuMs * 0.12;
             }
         }
 
@@ -325,20 +364,38 @@ struct QualityTierController
             return makeResult(prev, in.activeRiggedAvatars);
         }
 
-        // Check step-down triggers from activeTier
+        // Check step-down triggers from activeTier (I10: split denoise-only vs RR incremental thresholds
+        // AND compare total GPU frame time against real frame-time budget when available).
+        const bool useSplitIncThresholds = includesDenoiseAndRrOverhead && (in.lastFrameTotalGpuMs > 0.0 || in.rrActiveThisFrame);
+        const double effStepDown3To2Ms = !includesDenoiseAndRrOverhead
+            ? kStepDown3To2GpuMs
+            : (useSplitIncThresholds
+                ? (in.rrActiveThisFrame ? kStepDown3To2IncRrMs : kStepDown3To2IncNoRrMs)
+                : kStepDown3To2TotalMs);
+        const double effStepDown2To1Ms = !includesDenoiseAndRrOverhead
+            ? kStepDown2To1GpuMs
+            : (useSplitIncThresholds
+                ? (in.rrActiveThisFrame ? kStepDown2To1IncRrMs : kStepDown2To1IncNoRrMs)
+                : kStepDown2To1TotalMs);
         bool overloaded = false;
         TransitionReason downReason = TransitionReason::GpuBudget;
         if (activeTier == QualityTier::PtFull)
         {
             const bool crowdOver = (in.activeRiggedAvatars >= kStepDown3To2Avatars);
-            const bool gpuOver = hasEmaSample && (emaDxrGpuMs > kStepDown3To2GpuMs);
+            const bool rtOver = hasEmaSample && (emaDxrGpuMs > effStepDown3To2Ms);
+            const bool frameOver = hasFrameTotalEma && (emaFrameTotalGpuMs > kFrameBudgetDown3To2Ms) &&
+                (!hasEmaSample || emaDxrGpuMs > 5.0);
+            const bool gpuOver = rtOver || frameOver;
             overloaded = crowdOver || gpuOver;
             downReason = crowdOver ? TransitionReason::AvatarCrowd : TransitionReason::GpuBudget;
         }
         else if (activeTier == QualityTier::PtDirect)
         {
             const bool crowdOver = (in.activeRiggedAvatars >= kStepDown2To1Avatars);
-            const bool gpuOver = hasEmaSample && (emaDxrGpuMs > kStepDown2To1GpuMs);
+            const bool rtOver = hasEmaSample && (emaDxrGpuMs > effStepDown2To1Ms);
+            const bool frameOver = hasFrameTotalEma && (emaFrameTotalGpuMs > kFrameBudgetDown2To1Ms) &&
+                (!hasEmaSample || emaDxrGpuMs > 6.5);
+            const bool gpuOver = rtOver || frameOver;
             overloaded = crowdOver || gpuOver;
             downReason = crowdOver ? TransitionReason::AvatarCrowd : TransitionReason::GpuBudget;
         }
@@ -356,8 +413,8 @@ struct QualityTierController
                 const QualityTier nextTier = (nextRaw == static_cast<std::uint32_t>(QualityTier::PtDirect) && !in.wantRestirDi)
                     ? QualityTier::Hybrid
                     : static_cast<QualityTier>(nextRaw);
-                // Wildfire R159 + BUG-09: Apply anti-oscillation step-up backoff (up to 32x = ~96s) AND
-                // measure per-scene PT Full GPU overhead so 5.5-6.5ms PT Direct scenes never loop back into 12ms PT Full.
+                // Wildfire R159 + BUG-09 + Phase 2 (F16): Apply anti-oscillation step-up backoff (up to 32x = ~96s) AND
+                // measure per-scene PT Full GPU overhead on both PtFull->PtDirect and PtFull->Hybrid step-downs.
                 if ((downReason == TransitionReason::GpuBudget || downReason == TransitionReason::AvatarCrowd) &&
                     lastStepUpFromTier == nextTier &&
                     framesSinceStepUp > 0u &&
@@ -366,7 +423,7 @@ struct QualityTierController
                     gpuOscillationLevel = std::min(gpuOscillationLevel + 1u, 5u);
                     if (downReason == TransitionReason::GpuBudget &&
                         activeTier == QualityTier::PtFull &&
-                        nextTier == QualityTier::PtDirect &&
+                        (nextTier == QualityTier::PtDirect || nextTier == QualityTier::Hybrid) &&
                         hasEmaSample &&
                         lastStepUpDirectEmaMs > 0.0)
                     {
@@ -386,18 +443,40 @@ struct QualityTierController
         // Check step-up eligibility when below capTier
         if (static_cast<std::uint32_t>(activeTier) < static_cast<std::uint32_t>(capTier))
         {
+            const double effBaseStepUp1To2Ms = !includesDenoiseAndRrOverhead
+                ? kStepUp1To2GpuMs
+                : (useSplitIncThresholds
+                    ? (in.rrActiveThisFrame ? kStepUp1To2IncRrMs : kStepUp1To2IncNoRrMs)
+                    : kStepUp1To2TotalMs);
+            const double effBaseStepUp2To3Ms = !includesDenoiseAndRrOverhead
+                ? kStepUp2To3GpuMs
+                : (useSplitIncThresholds
+                    ? (in.rrActiveThisFrame ? kStepUp2To3IncRrMs : kStepUp2To3IncNoRrMs)
+                    : kStepUp2To3TotalMs);
             bool calmEnough = false;
             if (activeTier == QualityTier::Hybrid)
             {
-                const bool gpuCalm = !hasEmaSample || (emaDxrGpuMs < kStepUp1To2GpuMs);
-                calmEnough = gpuCalm && (in.activeRiggedAvatars <= kStepUp1To2Avatars);
+                // Phase 2 (F16): When !wantRestirDi && wantMultiBounceGi, Hybrid steps directly to PtFull;
+                // enforce the stricter PtFull threshold to avoid Hybrid <-> PtFull oscillation.
+                const bool jumpToPtFull = (!in.wantRestirDi && in.wantMultiBounceGi);
+                const double effStepUpMs = jumpToPtFull
+                    ? ((measuredPtFullOverheadMs > 0.0)
+                        ? std::min(effBaseStepUp2To3Ms, effStepDown3To2Ms - measuredPtFullOverheadMs - 0.4)
+                        : effBaseStepUp2To3Ms)
+                    : effBaseStepUp1To2Ms;
+                const std::uint32_t effStepUpAvatars = jumpToPtFull ? kStepUp2To3Avatars : kStepUp1To2Avatars;
+                const double frameUpBudgetMs = jumpToPtFull ? kFrameBudgetUp2To3Ms : kFrameBudgetUp1To2Ms;
+                const bool frameCalm = !hasFrameTotalEma || (emaFrameTotalGpuMs < frameUpBudgetMs);
+                const bool gpuCalm = (!hasEmaSample || (emaDxrGpuMs < effStepUpMs)) && frameCalm;
+                calmEnough = gpuCalm && (in.activeRiggedAvatars <= effStepUpAvatars);
             }
             else if (activeTier == QualityTier::PtDirect)
             {
                 const double effStepUp2To3Ms = (measuredPtFullOverheadMs > 0.0)
-                    ? std::min(kStepUp2To3GpuMs, kStepDown3To2GpuMs - measuredPtFullOverheadMs - 0.4)
-                    : kStepUp2To3GpuMs;
-                const bool gpuCalm = !hasEmaSample || (emaDxrGpuMs < effStepUp2To3Ms);
+                    ? std::min(effBaseStepUp2To3Ms, effStepDown3To2Ms - measuredPtFullOverheadMs - 0.4)
+                    : effBaseStepUp2To3Ms;
+                const bool frameCalm = !hasFrameTotalEma || (emaFrameTotalGpuMs < kFrameBudgetUp2To3Ms);
+                const bool gpuCalm = (!hasEmaSample || (emaDxrGpuMs < effStepUp2To3Ms)) && frameCalm;
                 calmEnough = gpuCalm && (in.activeRiggedAvatars <= kStepUp2To3Avatars);
             }
 
@@ -417,7 +496,7 @@ struct QualityTierController
                     activeReason = TransitionReason::CalmScene;
                     lastStepUpFromTier = prevStepTier;
                     framesSinceStepUp = 1u;
-                    if (prevStepTier == QualityTier::PtDirect && activeTier == QualityTier::PtFull && hasEmaSample)
+                    if (activeTier == QualityTier::PtFull && hasEmaSample)
                     {
                         lastStepUpDirectEmaMs = emaDxrGpuMs;
                     }

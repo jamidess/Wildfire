@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Deliberate removal of THIS test process's owned device only. No adapter reset,
 // viewer, system process lookup, or MAX-as-success tail drain.
 #define FIREDODO_GEOMETRY_COPY_TEST_HOOKS

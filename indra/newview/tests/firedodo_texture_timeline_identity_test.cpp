@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Empty production owners first: physical-fence identity, not GPU execution.
 // The same semantic assertions run against the old and minted-timeline APIs.
 #define main retained_texture_fixture_unused_main

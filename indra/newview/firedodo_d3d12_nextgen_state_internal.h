@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_nextgen_state_internal.h
  * @brief Shared DirectNativeNextGenState, unified SV handle helpers, and RG defer helper (M2e).
@@ -235,9 +237,10 @@ namespace firedodo_d3d12_cutover
         ID3D12PipelineState* hiZDownCsPso = nullptr;
         ID3D12PipelineState* hiZCullCsPso = nullptr;
 
-        // DLSS Reactive Mask scratch & compute pipeline (render-size pre-alpha HDR + R8_UNORM reactive mask)
+        // DLSS Reactive Mask scratch & compute pipeline (render-size pre-alpha HDR + R8_UNORM reactive mask + RR transparency hint)
         ID3D12Resource* directPresentPreAlphaHdrD3D12 = nullptr;
         ID3D12Resource* directPresentDlssReactiveMaskD3D12 = nullptr;
+        ID3D12Resource* directPresentDlssTransparencyHintD3D12 = nullptr;
         U32 dlssReactiveTargetsWidth = 0u;
         U32 dlssReactiveTargetsHeight = 0u;
         ID3D12Resource* rrDiffuseAlbedoD3D12 = nullptr;
@@ -421,12 +424,45 @@ namespace firedodo_d3d12_cutover
         bool waterTerrainHeightValid = false;
         ID3D12Resource* lastBoundWaterTerrainHeight = nullptr;
         ID3D12DescriptorHeap* lastBoundWaterTerrainHeightHeap = nullptr;
-        // Region Water AAA Foam: 512x512 mipmapped R8_UNORM tileable sea-foam texture (SRV 8220u)
+        // Region Water AAA Foam: 512x512 mipmapped RGBA8_UNORM multi-channel lacy sea-foam texture (SRV 8220u)
         ID3D12Resource* weatherWaterFoamD3D12 = nullptr;
         ID3D12Resource* weatherWaterFoamUpload = nullptr;
         bool weatherWaterFoamUploaded = false;
         ID3D12Resource* lastBoundWaterFoam = nullptr;
         ID3D12DescriptorHeap* lastBoundWaterFoamHeap = nullptr;
+
+        // AAA Ocean Simulation: 3-Cascade 256x256 JONSWAP/TMA GPU Compute FFT (SRV 8192u) +
+        // 512x512 RG16_FLOAT Persistent World-Anchored Ping-Pong Foam Advection/Dissipation (SRV 8193u)
+        ID3D12RootSignature* waterOceanSimRootSig = nullptr;
+        ID3D12PipelineState* waterFftInitPso = nullptr;
+        ID3D12PipelineState* waterFftTimePso = nullptr;
+        ID3D12PipelineState* waterFftHorizPso = nullptr;
+        ID3D12PipelineState* waterFftVertAssemblePso = nullptr;
+        ID3D12PipelineState* waterFftMipDownPso = nullptr;
+        ID3D12PipelineState* waterFoamSimPso = nullptr;
+        ID3D12Resource* waterFftH0D3D12 = nullptr;       // 256x256x3 RGBA16F initial spectrum h0(k), h0*(-k)
+        ID3D12Resource* waterFftSpecAD3D12 = nullptr;    // 256x256x3 RGBA16F (Dz+iDx, Dy+iSx)
+        ID3D12Resource* waterFftSpecBD3D12 = nullptr;    // 256x256x3 RGBA16F (Sy+iJxx, Jyy+iJxy)
+        ID3D12Resource* waterFftTempAD3D12 = nullptr;    // 256x256x3 RGBA16F post-horizontal IFFT A
+        ID3D12Resource* waterFftTempBD3D12 = nullptr;    // 256x256x3 RGBA16F post-horizontal IFFT B
+        ID3D12Resource* waterFftAtlasD3D12 = nullptr;    // 256x256x6 5-mip RGBA16F (0..2 disp+lambdaMin, 3..5 slope+div+detJ)
+        ID3D12Resource* waterFoamSimD3D12[2] = {nullptr, nullptr}; // 512x512 RG16F ping-pong persistent foam
+        ID3D12Resource* waterOceanCbUpload[3] = {nullptr, nullptr, nullptr};
+        void* waterOceanCbMapped[3] = {nullptr, nullptr, nullptr};
+        bool waterOceanSimInitFailed = false;
+        bool waterFftH0Valid = false;
+        bool waterFftAtlasValid = false;
+        bool waterFoamSimValid = false;
+        U32 waterFoamSimWriteIdx = 0u;
+        U32 waterFoamSimFrameCount = 0u;
+        std::array<float, 2> waterFoamSimOriginXY{0.0f, 0.0f};
+        float waterOceanLastPhaseTimeSec = -1.0f;
+        U64 waterOceanLastResetSerial = 0u;
+        std::array<float, 8> waterFftCachedSpecSig{};
+        ID3D12Resource* lastBoundWaterFftAtlas = nullptr;
+        ID3D12DescriptorHeap* lastBoundWaterFftAtlasHeap = nullptr;
+        ID3D12Resource* lastBoundWaterFoamSim = nullptr;
+        ID3D12DescriptorHeap* lastBoundWaterFoamSimHeap = nullptr;
         ID3D12Resource* lastBoundVolFogFroxel = nullptr;
         ID3D12DescriptorHeap* lastBoundVolFogFroxelHeap = nullptr;
         std::array<U32, 4> volFogProjCookieSlots{0u, 0u, 0u, 0u};
@@ -440,6 +476,9 @@ namespace firedodo_d3d12_cutover
         ID3D12RootSignature* screenShadowRootSig = nullptr;
         ID3D12PipelineState* screenShadowPso = nullptr;
         ID3D12Resource* screenShadowMaskTex = nullptr;
+        ID3D12Resource* screenShadowLinDepthTex[2] = {nullptr, nullptr};
+        U32 screenShadowLinDepthPingPongIdx = 0u;
+        bool screenShadowLinDepthValid = false;
         U32 screenShadowMaskW = 0u;
         U32 screenShadowMaskH = 0u;
         ID3D12Resource* screenShadowCbUpload[3] = {nullptr, nullptr, nullptr};
@@ -486,6 +525,8 @@ namespace firedodo_d3d12_cutover
         U32 dxrDenoiseHeight = 0u;
         U32 dxrDenoisePingPongIdx = 0u;
         bool dxrDenoiseHistoryValid = false;
+        bool dxrDenoiseLastHadDiffGi = false;
+        U32 dxrDenoiseLastQualityTier = 0u;
         bool dlssRrFallbackToHandDenoise = false;
         bool restirDiOpaqueHandledThisFrame = false;
         U32 lastFramePunctualLightCount = 0u;
@@ -643,12 +684,15 @@ namespace firedodo_d3d12_cutover
         ID3D12PipelineState* bindlessPrepassOpaquePso = nullptr;
         ID3D12PipelineState* bindlessPrepassOpaqueDoubleSidedPso = nullptr;
         ID3D12PipelineState* bindlessPrepassMaskPso = nullptr;
+        ID3D12PipelineState* bindlessPrepassMaskDoubleSidedPso = nullptr;
         ID3D12PipelineState* bindlessLitOpaqueZeroWritePso[4] = {};
         ID3D12PipelineState* bindlessLitOpaqueZeroWriteDoubleSidedPso[4] = {};
         ID3D12PipelineState* bindlessLitMeshFallbackPso = nullptr;
         ID3D12PipelineState* bindlessLitMeshFallbackDoubleSidedPso = nullptr;
         ID3D12PipelineState* bindlessAlphaMaskZeroWritePso = nullptr;
+        ID3D12PipelineState* bindlessAlphaMaskZeroWriteDoubleSidedPso = nullptr;
         ID3D12PipelineState* bindlessAlphaMaskDepthWritePso = nullptr;
+        ID3D12PipelineState* bindlessAlphaMaskDepthWriteDoubleSidedPso = nullptr;
         ID3D12PipelineState* bindlessPlanarMirrorOpaquePso = nullptr;
         ID3D12PipelineState* bindlessPlanarMirrorAlphaMaskPso = nullptr;
         ID3D12PipelineState* bindlessSkyPso = nullptr;
@@ -838,6 +882,23 @@ namespace firedodo_d3d12_cutover
         ID3D12Resource* waterPreAlphaHdrD3D12 = nullptr;
         ID3D12Resource* waterExclusionMaskD3D12 = nullptr;
         ID3D12DescriptorHeap* waterExclusionRtvHeap = nullptr;
+        ID3D12DescriptorHeap* waterOpaqueShoreDepthDsvHeap = nullptr;
+        ID3D12Resource* alphaOpticalDepthD3D12 = nullptr;
+        ID3D12Resource* rasterDiffAmbD3D12 = nullptr;
+        ID3D12Resource* rasterSpecIblD3D12 = nullptr;
+        ID3D12Resource* waterRtSurfD3D12 = nullptr;
+        ID3D12Resource* waterRtPrevReflD3D12 = nullptr;
+        ID3D12Resource* waterRtHalfReflD3D12 = nullptr;
+        ID3D12DescriptorHeap* phase2ClearCpuHeap = nullptr;
+        U32 phase2TargetsWidth = 0u;
+        U32 phase2TargetsHeight = 0u;
+        U32 waterRtHalfWidth = 0u;
+        U32 waterRtHalfHeight = 0u;
+        bool alphaOpticalDepthValidThisFrame = false;
+        bool indirectSplitValidThisFrame = false;
+        bool ptReplaceIndirectActiveThisFrame = false;
+        bool waterRtTargetsValidThisFrame = false;
+        bool waterRtDrawnThisFrame = false;
         ID3D12PipelineState* waterExclusionPso = nullptr;
         U32 waterTargetsWidth = 0u;
         U32 waterTargetsHeight = 0u;
@@ -1387,6 +1448,7 @@ namespace firedodo_d3d12_cutover
     bool firedodoCorePersistentGpuSceneEnabled() noexcept;
     bool firedodoCoreRiggedPbrGeometricDepthTrialEnabled() noexcept;
     bool firedodoCoreWboitTrialEnabled() noexcept;
+    bool firedodoCoreRiggedAlphaWboitEnabled() noexcept;
 
     inline void bindUnifiedDescriptorHeaps(
         ID3D12GraphicsCommandList* cmdList,
@@ -1486,6 +1548,7 @@ namespace firedodo_d3d12_cutover
         U64 pbrRoleUvDraws = 0u;
         U64 riggedAlphaOrderedDraws = 0u;
         U64 riggedAlphaTwoPassDraws = 0u;
+        U64 riggedAlphaWboitDraws = 0u;
         U64 riggedPbrGeometricAlphaDraws = 0u;
         std::array<U32, 2> tracedWorldDrawSlots{};
         U32 bc5TrialNormalDrawSlot = 0u;

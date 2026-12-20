@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_shaders.cpp
  * @brief Embedded HLSL shader sources for Firedodo Native D3D12 Cutover
@@ -5,6 +7,7 @@
 
 #include "llviewerprecompiledheaders.h"
 #include "firedodo_d3d12_cutover_internal.h"
+#include "firedodo_d3d12_pso_library_internal.h"
 
 namespace
 {
@@ -700,6 +703,8 @@ bool firedodoCompileD3D12Sm66BindlessBytecode(
             return true;
         }
         candidateDxil.clear();
+        firedodo_d3d12_cutover::firedodoNotifyShaderCompileProgress(
+            !entryStr.empty() ? entryStr.c_str() : vName.c_str());
 
         if (!bridge.compileSignedDxilEx(
                 vName, entryStr, dxilProfile, defines, hlslSrc, hlslLen, candidateDxil, outError) ||
@@ -806,6 +811,8 @@ bool firedodoCompileD3D12Sm69BindlessBytecode(
             return true;
         }
         candidateDxil.clear();
+        firedodo_d3d12_cutover::firedodoNotifyShaderCompileProgress(
+            !entryStr.empty() ? entryStr.c_str() : vName.c_str());
 
         if (!bridge.compileSignedDxilEx(
                 vName, entryStr, dxilProfile, defines, hlslSrc, hlslLen, candidateDxil, outError) ||
@@ -902,6 +909,8 @@ bool firedodoCompileD3D12HlslBytecode(
                     return true;
                 }
                 candidateDxil.clear();
+                firedodo_d3d12_cutover::firedodoNotifyShaderCompileProgress(
+                    !entryStr.empty() ? entryStr.c_str() : vName.c_str());
 
                 if (bridge.compileSignedDxil(vName, entryStr, dxilProfile, hlslSource, hlslLength, candidateDxil) &&
                     isSignedDxbcContainerLocal(candidateDxil.data(), candidateDxil.size()))
@@ -930,6 +939,8 @@ bool firedodoCompileD3D12HlslBytecode(
         {
             return true;
         }
+        firedodo_d3d12_cutover::firedodoNotifyShaderCompileProgress(
+            !entryStr.empty() ? entryStr.c_str() : vName.c_str());
 
         ID3DBlob* codeBlob = nullptr;
         ID3DBlob* errBlob = nullptr;

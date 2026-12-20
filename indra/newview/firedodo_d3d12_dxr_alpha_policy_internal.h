@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 // Round 56 (ARCH C12 + ARCH C5b):
 //   - ARCH C12: Configurable DXR 1.1 Inline RayQuery alpha-cutout traversal step caps

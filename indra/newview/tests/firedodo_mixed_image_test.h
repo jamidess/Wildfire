@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Offline image regression. Reuses the component harness's runtime HLSL/PSO/SRVs.
 // CPU readback/upload deliberately isolates image correctness from interop scheduling.
 #pragma once

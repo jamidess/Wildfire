@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 param([string]$LogPath, [switch]$SelfTest, [switch]$Shared, [switch]$Split)
 $ErrorActionPreference = 'Stop'
 function Check-FrameLog([string[]]$Lines) {

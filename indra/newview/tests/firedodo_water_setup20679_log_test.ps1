@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 param([string]$SetupArchive=(Join-Path $PSScriptRoot '../../../doc/firedodo_water_setup20679_reference_20261005.log'))
 $ErrorActionPreference='Stop'
 # Existing source-bit, observed-quad and ideal-reference controls remain mandatory.

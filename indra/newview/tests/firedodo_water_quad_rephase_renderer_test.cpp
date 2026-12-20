@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Resource-bearing ACTUAL native water shader, synthetic maps/basic (not viewer
 // optics/lighting) fixture. Test-only friend scope; no runtime selector or API.
 #define NOMINMAX

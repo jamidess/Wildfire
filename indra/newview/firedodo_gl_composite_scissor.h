@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Include GL declarations first. Caller owns GL_SCISSOR_TEST enable/restore
 // (LLGLEnable in the viewer); this scope changes ONLY the box, not GL caches.
 #pragma once

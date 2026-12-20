@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Runtime-only native publication -> ordinary main-scene water checks. This
 // header is included after the binding fixture's helpers; it has no entrypoint
 // and writes no extra artifacts. CPU probe values are authored analytically,

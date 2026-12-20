@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Private captured-geometry replay. Original RGBA8 mips are sampled at the
 // raster's own UV, with implicit/fine/transport gradients evaluated in that PS.
 // This is not the production VS/full water-color pass or viewer admission.

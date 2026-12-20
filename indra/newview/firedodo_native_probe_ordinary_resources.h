@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Completed-only ordinary bank prepared during capture and packed later on
 // the actual caller list. This owner never submits, waits or reads probe pixels.
 #pragma once

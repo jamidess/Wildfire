@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_avatar_skin_cadence_internal.h
  * @brief Round 28c: one skin cadence per avatar and frame (pure rules). Round 29: unrigged attachments

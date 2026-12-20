@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_core_memory_and_mip.cpp
  * @brief D3D12 VRAM budget computation, memory accounting, draw-age tracking, and mip trim/cohort management (M3d).
@@ -829,71 +831,91 @@ namespace firedodo_d3d12_cutover
 
         // 4. DynamicGeometryUploadRing
         U64 dynRingBytes = 0u;
+        U64 dynRingVbBytes = 0u;
+        U64 dynRingIbBytes = 0u;
+        U64 dynRingSdBytes = 0u;
+        U64 dynRingRdBytes = 0u;
+        U64 dynRingSkBytes = 0u;
+        U64 dynRingBcnBytes = 0u;
+        U64 dynRingOthBytes = 0u;
         U32 dynRingCount = 0u;
         for (int i = 0; i < 3; ++i)
         {
             if (st.directPresentVertexUpload[i])
             {
+                dynRingVbBytes += st.directPresentVertexUploadCapBytes[i];
                 dynRingBytes += st.directPresentVertexUploadCapBytes[i];
                 ++dynRingCount;
             }
             if (st.directPresentPbrRoleUvUpload[i])
             {
+                dynRingOthBytes += st.directPresentPbrRoleUvUploadCapBytes[i];
                 dynRingBytes += st.directPresentPbrRoleUvUploadCapBytes[i];
                 ++dynRingCount;
             }
             if (st.directPresentSelectionUpload[i])
             {
+                dynRingOthBytes += st.directPresentSelectionUploadCapBytes[i];
                 dynRingBytes += st.directPresentSelectionUploadCapBytes[i];
                 ++dynRingCount;
             }
             if (st.directPresentIndexUpload[i])
             {
+                dynRingIbBytes += st.directPresentIndexUploadCapBytes[i];
                 dynRingBytes += st.directPresentIndexUploadCapBytes[i];
                 ++dynRingCount;
             }
             if (st.directPresentUiVertexUpload[i])
             {
+                dynRingOthBytes += st.directPresentUiVertexUploadCapBytes[i];
                 dynRingBytes += st.directPresentUiVertexUploadCapBytes[i];
                 ++dynRingCount;
             }
             if (st.directPresentStaticDeltaUpload[i])
             {
+                dynRingSdBytes += st.directPresentStaticDeltaUploadCapBytes[i];
                 dynRingBytes += st.directPresentStaticDeltaUploadCapBytes[i];
                 ++dynRingCount;
             }
             if (ngMem.riggedDeltaUpload[i])
             {
+                dynRingRdBytes += ngMem.riggedDeltaUploadCapBytes[i];
                 dynRingBytes += ngMem.riggedDeltaUploadCapBytes[i];
                 ++dynRingCount;
             }
             if (ngMem.skinFrameUpload[i])
             {
+                dynRingSkBytes += ngMem.skinFrameUploadCapBytes[i];
                 dynRingBytes += ngMem.skinFrameUploadCapBytes[i];
                 ++dynRingCount;
             }
             if (ngMem.cullAabbUpload[i])
             {
+                dynRingOthBytes += ngMem.cullAabbUploadCapBytes[i];
                 dynRingBytes += ngMem.cullAabbUploadCapBytes[i];
                 ++dynRingCount;
             }
             if (ngMem.bcnRawUploadRing[i])
             {
+                dynRingBcnBytes += ngMem.bcnRawUploadCapBytes[i];
                 dynRingBytes += ngMem.bcnRawUploadCapBytes[i];
                 ++dynRingCount;
             }
             if (ngMem.bcnReadbackRing[i])
             {
+                dynRingBcnBytes += ngMem.bcnReadbackCapBytes[i];
                 dynRingBytes += ngMem.bcnReadbackCapBytes[i];
                 ++dynRingCount;
             }
             if (st.directPresentRegionWaterUpload[i])
             {
+                dynRingOthBytes += st.directPresentRegionWaterUploadCapBytes[i];
                 dynRingBytes += st.directPresentRegionWaterUploadCapBytes[i];
                 ++dynRingCount;
             }
             if (st.directPresentDrawTexMatrixUpload[i])
             {
+                dynRingOthBytes += st.directPresentDrawTexMatrixUploadCapBytes[i];
                 dynRingBytes += st.directPresentDrawTexMatrixUploadCapBytes[i];
                 ++dynRingCount;
             }
@@ -1045,6 +1067,11 @@ namespace firedodo_d3d12_cutover
             rtDepthBytes += static_cast<U64>(ngMem.dlssReactiveTargetsWidth) * ngMem.dlssReactiveTargetsHeight;
             ++rtDepthCount;
         }
+        if (ngMem.directPresentDlssTransparencyHintD3D12)
+        {
+            rtDepthBytes += static_cast<U64>(ngMem.dlssReactiveTargetsWidth) * ngMem.dlssReactiveTargetsHeight;
+            ++rtDepthCount;
+        }
         for (ID3D12Resource* rrRes : {ngMem.rrDiffuseAlbedoD3D12, ngMem.rrSpecularAlbedoD3D12, ngMem.rrNormalRoughnessD3D12})
         {
             if (rrRes)
@@ -1144,6 +1171,14 @@ namespace firedodo_d3d12_cutover
         {
             rtDepthBytes += static_cast<U64>(ngMem.screenShadowMaskW) * ngMem.screenShadowMaskH;
             ++rtDepthCount;
+        }
+        for (ID3D12Resource* ssLinD : ngMem.screenShadowLinDepthTex)
+        {
+            if (ssLinD && ngMem.screenShadowMaskW > 0u && ngMem.screenShadowMaskH > 0u)
+            {
+                rtDepthBytes += static_cast<U64>(ngMem.screenShadowMaskW) * ngMem.screenShadowMaskH * 4u;
+                ++rtDepthCount;
+            }
         }
         for (ID3D12Resource* ssrHist : ngMem.ssrHistoryD3D12)
         {
@@ -1446,6 +1481,8 @@ namespace firedodo_d3d12_cutover
                 << " bc3AlphaEndpointsEnabled=" << worldBc3AlphaEndpointsTrialEnabled()
                 << " riggedAlphaTwoPassEnabled=" << riggedAlphaTwoPassActive
                 << " riggedAlphaTwoPassDraws=" << sRiggedAlphaTwoPassDraws
+                << " riggedAlphaWboitEnabled=" << (riggedAlphaWboitEnabled() && ngMem.bindlessWboitPso != nullptr)
+                << " riggedAlphaWboitDraws=" << sRiggedAlphaWboitDraws
                 << " riggedAlphaOrderedEnabled=" << (riggedAlphaOrderedTrialEnabled() || riggedAlphaTwoPassActive)
                 << " riggedAlphaOrderedDraws=" << sRiggedAlphaOrderedDraws
                 << " riggedPbrGeometricAlphaEnabled=" << riggedPbrGeomAlphaActive
@@ -1582,6 +1619,14 @@ namespace firedodo_d3d12_cutover
                 << ",usedKB=" << (mem.meshGpuStaticArenaUsedBytes / 1024u) << ")"
                 << " D3D12_RiggedArenaGPU_MB=" << (static_cast<double>(riggedGpuCapBytes) * kToMB)
                 << " D3D12_DynRingUpload_MB=" << (static_cast<double>(dynRingBytes + cbRingBytes) * kToMB)
+                << " (vb=" << (static_cast<double>(dynRingVbBytes) * kToMB)
+                << ",ib=" << (static_cast<double>(dynRingIbBytes) * kToMB)
+                << ",sd=" << (static_cast<double>(dynRingSdBytes) * kToMB)
+                << ",rd=" << (static_cast<double>(dynRingRdBytes) * kToMB)
+                << ",sk=" << (static_cast<double>(dynRingSkBytes) * kToMB)
+                << ",bcn=" << (static_cast<double>(dynRingBcnBytes) * kToMB)
+                << ",cb=" << (static_cast<double>(cbRingBytes) * kToMB)
+                << ",oth=" << (static_cast<double>(dynRingOthBytes) * kToMB) << ")"
                 << " D3D12_RTDepthGPU_MB=" << (static_cast<double>(rtDepthBytes) * kToMB)
                 << " D3D12_SwapChainGPU_MB=" << (static_cast<double>(swapChainVramBytes) * kToMB)
                 << " D3D12_NgxDlssVRAM_MB=" << (static_cast<double>(ngxDlssVramBytes) * kToMB)

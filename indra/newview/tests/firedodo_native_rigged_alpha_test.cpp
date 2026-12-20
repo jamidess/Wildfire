@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Reuse the native target/readback harness. The deformation and visibility
 // oracle below is analytical and does not call the production skin helpers.
 #define main firedodo_base_alpha_test_main

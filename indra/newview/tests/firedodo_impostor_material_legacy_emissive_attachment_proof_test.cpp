@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Reuse the original CPU-only viewer scaffold; execute this stage's assertions.
 #define main firedodoLegacyProofBaselineMain
 #include "firedodo_impostor_material_legacy_attachment_proof_test.cpp"

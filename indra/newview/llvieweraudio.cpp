@@ -500,17 +500,18 @@ namespace
                 w2y = w2.mV[VY];
                 nScaleX = ns.mV[VX];
             }
-            const float timeSec = static_cast<float>(LLFrameTimer::getElapsedSeconds());
+            const auto waveParams = firedodo_weather::makeRegionWaterWaveParams(weatherSnap);
             waveOffsetZ = firedodo_weather::evalRegionWaterWaveHeightCpu(
                 camPos.mV[VX],
                 camPos.mV[VY],
-                timeSec,
+                weatherSnap.waterWavePhaseTimeSec,
                 w1x, w1y, w2x, w2y,
                 weatherSnap.windXY[0],
                 weatherSnap.windXY[1],
                 nScaleX,
                 weatherSnap.waterWaveStrength,
-                weatherSnap.waterGeoWaveScale);
+                weatherSnap.waterGeoWaveScale,
+                &waveParams);
         }
 
         const float effectiveWaterZ = baseWaterZ + waveOffsetZ;

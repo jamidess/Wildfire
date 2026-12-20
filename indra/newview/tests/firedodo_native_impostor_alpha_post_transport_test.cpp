@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Original sorted source-alpha calls, common D24 and real cache/consumers.
 // GL output is reference data only, never an input to native generation.
 #pragma push_macro("main")

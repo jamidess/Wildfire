@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_scene_rigged_helpers.cpp
  * @brief Rigged helpers definitions, TLS callback bridge, and Phase 14/Fas 17 telemetry (M4a).

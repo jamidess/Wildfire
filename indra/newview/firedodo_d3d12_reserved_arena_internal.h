@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_reserved_arena_internal.h
  * @brief Paket D2 (ARCH C2 + Gap G5/G6): D3D12 Reserved Tiled Buffer Arena backed by
@@ -12,9 +14,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -167,10 +173,38 @@ namespace firedodo_d3d12_reserved_arena
         std::atomic<std::uint64_t> tailTrimOps{0u};
         std::atomic<std::uint64_t> tailTrimFreedBytes{0u};
         std::atomic<std::uint64_t> compactionInPlaceOps{0u};
+        std::atomic<std::uint64_t> asyncSpareHeapHits{0u};
+        std::atomic<std::uint64_t> syncHeapCreates{0u};
     };
 
     inline ReservedArenaTelemetry sReservedArenaTelemetry{};
     inline ReservedArenaTelemetry sReservedStaticArenaTelemetry{};
+
+    // Paket L: Prefetch the next 16/32 MiB reserved-arena heap chunk on a background worker
+    // once an active arena reaches 70% fill (or within half a chunk of its committed ceiling)
+    // so StaticArenaPrepare / GpuSkinPrepare pop an already-resident ID3D12Heap* in <0.01 ms
+    // instead of stalling 40-70 ms on synchronous CreateHeap + EnqueueMakeResident.
+    [[nodiscard]] inline bool shouldPrefetchNextReservedChunk(
+        std::uint64_t usedBytes,
+        std::uint64_t committedBytes,
+        std::uint64_t virtualCapBytes,
+        std::uint64_t chunkBytes) noexcept
+    {
+        if (committedBytes == 0u || committedBytes >= virtualCapBytes || chunkBytes == 0u)
+        {
+            return false;
+        }
+        if (usedBytes >= committedBytes)
+        {
+            return true;
+        }
+        const std::uint64_t remainingBytes = committedBytes - usedBytes;
+        if (remainingBytes <= (chunkBytes / 2u))
+        {
+            return true;
+        }
+        return (usedBytes * 100ull) >= (committedBytes * 70ull);
+    }
 
     inline void noteCompactionInPlaceOp() noexcept
     {
@@ -183,6 +217,384 @@ namespace firedodo_d3d12_reserved_arena
     }
 
 #if defined(_WIN32)
+    class ReservedHeapPreallocPool
+    {
+    public:
+        static constexpr std::size_t kBucketCount = 2u; // 0 = 16 MiB, 1 = 32 MiB
+
+        ReservedHeapPreallocPool() = default;
+        ReservedHeapPreallocPool(const ReservedHeapPreallocPool&) = delete;
+        ReservedHeapPreallocPool& operator=(const ReservedHeapPreallocPool&) = delete;
+
+        ~ReservedHeapPreallocPool()
+        {
+            ID3D12Heap* dropHeaps[kBucketCount] = {};
+            ID3D12Device* dropDev = nullptr;
+            std::thread detachWorker;
+            {
+                std::lock_guard<std::mutex> lk(mMutex);
+                mStop = true;
+                dropDev = mRequestedDev;
+                mRequestedDev = nullptr;
+                for (std::size_t bi = 0u; bi < kBucketCount; ++bi)
+                {
+                    mWantSpare[bi] = false;
+                    dropHeaps[bi] = mReadyHeap[bi];
+                    mReadyHeap[bi] = nullptr;
+                    mReadyDev[bi] = nullptr;
+                }
+                if (mWorker.joinable())
+                {
+                    detachWorker = std::move(mWorker);
+                }
+                mWorkerStarted = false;
+            }
+            mCv.notify_all();
+            if (detachWorker.joinable())
+            {
+                detachWorker.detach();
+            }
+            for (std::size_t bi = 0u; bi < kBucketCount; ++bi)
+            {
+                if (dropHeaps[bi]) dropHeaps[bi]->Release();
+            }
+            if (dropDev) dropDev->Release();
+        }
+
+        static int bucketForChunkBytes(std::uint64_t chunkBytes) noexcept
+        {
+            if (chunkBytes == kMediumArenaChunkBytes) return 0;
+            if (chunkBytes == kLargeArenaChunkBytes) return 1;
+            return -1;
+        }
+
+        static std::uint64_t chunkBytesForBucket(std::size_t bi) noexcept
+        {
+            return (bi == 0u) ? kMediumArenaChunkBytes : kLargeArenaChunkBytes;
+        }
+
+        void requestSpareHeap(ID3D12Device* dev, std::uint64_t chunkBytes) noexcept
+        {
+            const int b = bucketForChunkBytes(chunkBytes);
+            if (!dev || b < 0)
+            {
+                return;
+            }
+            const std::size_t bi = static_cast<std::size_t>(b);
+            ID3D12Heap* staleHeaps[kBucketCount] = {};
+            ID3D12Device* staleDev = nullptr;
+            bool shouldNotify = false;
+            const auto now = std::chrono::steady_clock::now();
+            {
+                std::lock_guard<std::mutex> lk(mMutex);
+                if (mWorkerFailed)
+                {
+                    return;
+                }
+                if (mRequestedDev == dev && mReadyHeap[bi] != nullptr && mReadyDev[bi] == dev)
+                {
+                    return;
+                }
+                if (mRequestedDev == dev && now < mDeniedCooldownUntil[bi])
+                {
+                    return;
+                }
+                if (!mWorkerStarted)
+                {
+                    mStop = false;
+                    try
+                    {
+                        mWorker = std::thread(&ReservedHeapPreallocPool::workerMain, this);
+                        mWorkerStarted = true;
+                    }
+                    catch (...)
+                    {
+                        mWorkerFailed = true;
+                        return;
+                    }
+                }
+                if (mRequestedDev != dev)
+                {
+                    staleDev = mRequestedDev;
+                    mRequestedDev = dev;
+                    mRequestedDev->AddRef();
+                    for (std::size_t i = 0u; i < kBucketCount; ++i)
+                    {
+                        staleHeaps[i] = mReadyHeap[i];
+                        mReadyHeap[i] = nullptr;
+                        mReadyDev[i] = nullptr;
+                        mWantSpare[i] = false;
+                        mDeniedCooldownUntil[i] = std::chrono::steady_clock::time_point{};
+                    }
+                }
+                if (!mReadyHeap[bi])
+                {
+                    mWantSpare[bi] = true;
+                    if (!mCreating[bi])
+                    {
+                        shouldNotify = true;
+                    }
+                }
+            }
+            if (shouldNotify)
+            {
+                mCv.notify_one();
+            }
+            for (std::size_t i = 0u; i < kBucketCount; ++i)
+            {
+                if (staleHeaps[i]) staleHeaps[i]->Release();
+            }
+            if (staleDev)
+            {
+                staleDev->Release();
+            }
+        }
+
+        [[nodiscard]] ID3D12Heap* takeSpareHeap(ID3D12Device* dev, std::uint64_t chunkBytes) noexcept
+        {
+            const int b = bucketForChunkBytes(chunkBytes);
+            if (!dev || b < 0)
+            {
+                return nullptr;
+            }
+            const std::size_t bi = static_cast<std::size_t>(b);
+            ID3D12Heap* outHeap = nullptr;
+            ID3D12Heap* staleHeap = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(mMutex);
+                if (mReadyHeap[bi])
+                {
+                    if (mReadyDev[bi] == dev)
+                    {
+                        outHeap = mReadyHeap[bi];
+                    }
+                    else
+                    {
+                        staleHeap = mReadyHeap[bi];
+                    }
+                    mReadyHeap[bi] = nullptr;
+                    mReadyDev[bi] = nullptr;
+                }
+            }
+            if (staleHeap)
+            {
+                staleHeap->Release();
+            }
+            return outHeap;
+        }
+
+        void clearSparesAndCancelRequests() noexcept
+        {
+            ID3D12Heap* dropHeaps[kBucketCount] = {};
+            ID3D12Device* dropDev = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(mMutex);
+                dropDev = mRequestedDev;
+                mRequestedDev = nullptr;
+                for (std::size_t bi = 0u; bi < kBucketCount; ++bi)
+                {
+                    mWantSpare[bi] = false;
+                    dropHeaps[bi] = mReadyHeap[bi];
+                    mReadyHeap[bi] = nullptr;
+                    mReadyDev[bi] = nullptr;
+                }
+            }
+            for (std::size_t bi = 0u; bi < kBucketCount; ++bi)
+            {
+                if (dropHeaps[bi]) dropHeaps[bi]->Release();
+            }
+            if (dropDev)
+            {
+                dropDev->Release();
+            }
+        }
+
+        void shutdownAndJoin() noexcept
+        {
+            ID3D12Heap* dropHeaps[kBucketCount] = {};
+            ID3D12Device* dropDev = nullptr;
+            std::thread joinWorker;
+            {
+                std::lock_guard<std::mutex> lk(mMutex);
+                mStop = true;
+                dropDev = mRequestedDev;
+                mRequestedDev = nullptr;
+                for (std::size_t bi = 0u; bi < kBucketCount; ++bi)
+                {
+                    mWantSpare[bi] = false;
+                    dropHeaps[bi] = mReadyHeap[bi];
+                    mReadyHeap[bi] = nullptr;
+                    mReadyDev[bi] = nullptr;
+                }
+                if (mWorker.joinable())
+                {
+                    joinWorker = std::move(mWorker);
+                }
+                mWorkerStarted = false;
+            }
+            mCv.notify_all();
+            if (joinWorker.joinable())
+            {
+                try
+                {
+                    joinWorker.join();
+                }
+                catch (...)
+                {
+                }
+            }
+            for (std::size_t bi = 0u; bi < kBucketCount; ++bi)
+            {
+                if (dropHeaps[bi]) dropHeaps[bi]->Release();
+            }
+            if (dropDev)
+            {
+                dropDev->Release();
+            }
+        }
+
+    private:
+        void workerMain() noexcept
+        {
+            for (;;)
+            {
+                ID3D12Device* dev = nullptr;
+                std::size_t pick = kBucketCount;
+                {
+                    std::unique_lock<std::mutex> lk(mMutex);
+                    mCv.wait(lk, [&]() {
+                        if (mStop) return true;
+                        if (!mRequestedDev) return false;
+                        for (std::size_t bi = 0u; bi < kBucketCount; ++bi)
+                        {
+                            if (mWantSpare[bi] && !mReadyHeap[bi] && !mCreating[bi])
+                            {
+                                return true;
+                            }
+                        }
+                        return false;
+                    });
+                    if (mStop)
+                    {
+                        return;
+                    }
+                    for (std::size_t bi = 0u; bi < kBucketCount; ++bi)
+                    {
+                        if (mWantSpare[bi] && !mReadyHeap[bi] && !mCreating[bi])
+                        {
+                            pick = bi;
+                            break;
+                        }
+                    }
+                    if (pick >= kBucketCount || !mRequestedDev)
+                    {
+                        continue;
+                    }
+                    dev = mRequestedDev;
+                    dev->AddRef();
+                    mWantSpare[pick] = false;
+                    mCreating[pick] = true;
+                }
+
+                D3D12_HEAP_DESC hd{};
+                hd.SizeInBytes = chunkBytesForBucket(pick);
+                hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+                hd.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+                hd.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+                hd.Properties.CreationNodeMask = 1u;
+                hd.Properties.VisibleNodeMask = 1u;
+                hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+
+                ID3D12Heap* heap = nullptr;
+                firedodo_d3d12_residency_guard::ResidencyOutcome outcome =
+                    firedodo_d3d12_residency_guard::ResidencyOutcome::Failed;
+                // Speculative background pre-allocation never forces OS overbudget paging.
+                const bool ok = firedodo_d3d12_residency_guard::createHeapWithResidencyGuard(
+                    dev,
+                    hd,
+                    D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                    /*allowOverbudgetFallback=*/false,
+                    &heap,
+                    &outcome);
+                if (ok && heap)
+                {
+                    (void)heap->SetName(
+                        pick == 0u ? L"Firedodo_ReservedArenaSpare16MB" : L"Firedodo_ReservedArenaSpare32MB");
+                    ID3D12Device1* dev1 = nullptr;
+                    if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12Device1), reinterpret_cast<void**>(&dev1))) && dev1)
+                    {
+                        ID3D12Pageable* pg = heap;
+                        const D3D12_RESIDENCY_PRIORITY prio = D3D12_RESIDENCY_PRIORITY_HIGH;
+                        (void)dev1->SetResidencyPriority(1u, &pg, &prio);
+                        dev1->Release();
+                    }
+                }
+                else if (heap)
+                {
+                    heap->Release();
+                    heap = nullptr;
+                }
+
+                ID3D12Heap* dropHeap = nullptr;
+                {
+                    std::lock_guard<std::mutex> lk(mMutex);
+                    mCreating[pick] = false;
+                    if (heap)
+                    {
+                        if (!mStop && mRequestedDev == dev && mReadyHeap[pick] == nullptr)
+                        {
+                            mReadyHeap[pick] = heap;
+                            mReadyDev[pick] = dev;
+                        }
+                        else
+                        {
+                            dropHeap = heap;
+                        }
+                    }
+                    else if (mRequestedDev == dev)
+                    {
+                        mDeniedCooldownUntil[pick] =
+                            std::chrono::steady_clock::now() + std::chrono::seconds(1);
+                    }
+                }
+                if (dropHeap)
+                {
+                    dropHeap->Release();
+                }
+                dev->Release();
+            }
+        }
+
+        std::mutex mMutex;
+        std::condition_variable mCv;
+        std::thread mWorker;
+        bool mWorkerStarted = false;
+        bool mWorkerFailed = false;
+        bool mStop = false;
+        ID3D12Device* mRequestedDev = nullptr;
+        ID3D12Heap* mReadyHeap[kBucketCount] = {};
+        ID3D12Device* mReadyDev[kBucketCount] = {};
+        bool mWantSpare[kBucketCount] = {};
+        bool mCreating[kBucketCount] = {};
+        std::chrono::steady_clock::time_point mDeniedCooldownUntil[kBucketCount] = {};
+    };
+
+    inline ReservedHeapPreallocPool& reservedHeapPrealloc() noexcept
+    {
+        static ReservedHeapPreallocPool sPool;
+        return sPool;
+    }
+
+    inline void clearSpareHeaps() noexcept
+    {
+        reservedHeapPrealloc().clearSparesAndCancelRequests();
+    }
+
+    inline void shutdownSpareHeapPool() noexcept
+    {
+        reservedHeapPrealloc().shutdownAndJoin();
+    }
+
     class ReservedTiledBufferArena
     {
     public:
@@ -270,6 +682,21 @@ namespace firedodo_d3d12_reserved_arena
             return true;
         }
 
+        void prefetchNextChunkIfNeeded(
+            ID3D12Device* dev,
+            std::uint64_t usedBytes,
+            bool allowSpeculativePrealloc = true) const noexcept
+        {
+            if (!allowSpeculativePrealloc || !mReservedResource || !dev)
+            {
+                return;
+            }
+            if (shouldPrefetchNextReservedChunk(usedBytes, mCommittedBytes, mVirtualCapBytes, mChunkBytes))
+            {
+                reservedHeapPrealloc().requestSpareHeap(dev, mChunkBytes);
+            }
+        }
+
         // Grows committed backing heaps in-place via UpdateTileMappings with zero GPU copies
         // and zero old-buffer duplication.
         bool ensureCommittedBytes(
@@ -311,28 +738,36 @@ namespace firedodo_d3d12_reserved_arena
                 }
                 const std::uint64_t thisChunkBytes = static_cast<std::uint64_t>(tileCount) * kTileBytes;
 
-                D3D12_HEAP_DESC hd{};
-                hd.SizeInBytes = thisChunkBytes;
-                hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
-                hd.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
-                hd.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
-                hd.Properties.CreationNodeMask = 1u;
-                hd.Properties.VisibleNodeMask = 1u;
-                hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-
-                ID3D12Heap* heap = nullptr;
-                // Round 63 (ARCH C1 / Gap G7): Guard 16/32 MiB reserved tile heap chunks with
-                // CREATE_NOT_RESIDENT + EnqueueMakeResident(DENY_OVERBUDGET), falling back to
-                // D3D12_RESIDENCY_FLAG_NONE for mandatory live arena growth.
-                if (!firedodo_d3d12_residency_guard::createHeapWithResidencyGuard(
-                        dev,
-                        hd,
-                        D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-                        /*allowOverbudgetFallback=*/true,
-                        &heap) || !heap)
+                ID3D12Heap* heap = reservedHeapPrealloc().takeSpareHeap(dev, thisChunkBytes);
+                if (heap != nullptr)
                 {
-                    if (heap) heap->Release();
-                    return false;
+                    mTelemetry->asyncSpareHeapHits.fetch_add(1u, std::memory_order_relaxed);
+                }
+                else
+                {
+                    D3D12_HEAP_DESC hd{};
+                    hd.SizeInBytes = thisChunkBytes;
+                    hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+                    hd.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+                    hd.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+                    hd.Properties.CreationNodeMask = 1u;
+                    hd.Properties.VisibleNodeMask = 1u;
+                    hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+
+                    // Round 63 (ARCH C1 / Gap G7): Guard 16/32 MiB reserved tile heap chunks with
+                    // CREATE_NOT_RESIDENT + EnqueueMakeResident(DENY_OVERBUDGET), falling back to
+                    // D3D12_RESIDENCY_FLAG_NONE for mandatory live arena growth.
+                    if (!firedodo_d3d12_residency_guard::createHeapWithResidencyGuard(
+                            dev,
+                            hd,
+                            D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                            /*allowOverbudgetFallback=*/true,
+                            &heap) || !heap)
+                    {
+                        if (heap) heap->Release();
+                        return false;
+                    }
+                    mTelemetry->syncHeapCreates.fetch_add(1u, std::memory_order_relaxed);
                 }
                 if (chunkDebugName && chunkDebugName[0] != L'\0')
                 {

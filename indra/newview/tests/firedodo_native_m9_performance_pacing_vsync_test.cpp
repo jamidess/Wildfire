@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Firedodo Native D3D12 Pipeline — Milestone 9 (M9) Verification & Benchmark Harness:
 // Performance, Frame Pacing, Low-Overhead Telemetry, VSync-Off Tearing Control,
 // Foreground/Background Throttling & Six High-Impact D3D12 Optimizations

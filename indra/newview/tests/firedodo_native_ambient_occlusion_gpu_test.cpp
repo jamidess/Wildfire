@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Bounded native opaque-bank merge / AO / two-pass green blur proof.
 // Stock sunLightSSAOF, aoUtil and BOTH complete blurLightF mains are linked
 // unchanged. Only unrelated directional/spot shadow functions return one.

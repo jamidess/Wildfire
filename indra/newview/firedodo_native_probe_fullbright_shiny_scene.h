@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Native-only source feedback for the ordinary fullbright-shiny post pool.
 #pragma once
 #include "firedodo_native_probe_source_limits.h"

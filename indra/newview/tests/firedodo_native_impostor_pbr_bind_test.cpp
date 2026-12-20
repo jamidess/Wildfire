@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Binder foundation only: the actual production method drives real stock GL
 // and captured native PBR geometry. No new impostor source/cache admission.
 #pragma push_macro("main")

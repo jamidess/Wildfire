@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 #include "firedodo_water_normal_frame_control.h"
 #include "firedodo_water_frame_stage_probe.h"

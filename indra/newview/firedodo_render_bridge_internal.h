@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // <FS:Firedodo>
 // firedodo_render_bridge_internal.h
 // Shared internal declarations, owner structures, and inline helpers across FiredodoRenderBridge translation units.

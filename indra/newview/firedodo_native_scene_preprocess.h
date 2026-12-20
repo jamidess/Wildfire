@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Bounded pre-resolve colour preparation for native D3D12 scenes.
 #pragma once
 #include "firedodo_native_frame.h"

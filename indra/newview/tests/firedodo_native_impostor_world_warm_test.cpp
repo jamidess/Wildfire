@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Exact pending-source admission and a genuinely cold ordinary impostor beside
 // a prewarmed avatar. GL oracle images remain observations, never native inputs.
 #pragma push_macro("main")

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 param([string]$LogPath,[switch]$SelfTest,[switch]$LibraryOnly)
 $ErrorActionPreference='Stop'
 function Need([bool]$Value,[string]$Message) {if(!$Value){throw $Message}}

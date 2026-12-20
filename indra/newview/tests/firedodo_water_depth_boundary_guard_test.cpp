@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // No viewer/window. Separate sampled-depth hypothesis, never an epsilon fix.
 #include "../firedodo_water_guard_control.h"
 #include "../firedodo_water_depth_probe.h"

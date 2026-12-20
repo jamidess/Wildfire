@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Isolated real-GL clipping oracle for the production conservative light proof.
 // It draws only its own canonical cube; no viewer scene or probe image is read.
 #define NOMINMAX

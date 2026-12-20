@@ -1167,7 +1167,7 @@ void LLDrawable::updateDistance(LLCamera& camera, bool force_update)
         }
 
         pos -= camera.getOrigin();
-        mDistanceWRTCamera = ll_round(pos.magVec(), 0.01f);
+        mDistanceWRTCamera = llmax(0.01f, ll_round(pos.magVec(), 0.01f));
         if (mVObjp)
         {
             if (d3d12ZeroGlWorld && isNonAvatarDrawable)

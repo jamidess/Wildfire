@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Independent bookkeeping model of the portable policy; no graphics or test hooks.
 #include "../firedodo_native_geometry_cache_policy.h"
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual continuous frontend shared-buffer slices and draw-target namespaces.
 // Explicit readback test mode; no Once, viewer, geometry-COPY adoption or GPU mutants.
 #ifndef WIN32_LEAN_AND_MEAN

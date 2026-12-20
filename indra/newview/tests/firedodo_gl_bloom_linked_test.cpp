@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Real OpenGL regression for the unchanged effect shaders and viewer's
 // default four-pass RGBA8 chain; no generated substitute fragment shader.
 #define main firedodo_gl_glow_linked_harness_main

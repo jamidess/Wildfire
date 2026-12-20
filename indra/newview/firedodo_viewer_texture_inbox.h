@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Bounded CPU-only producer handoff. No GL, D3D, bridge pointers or settings.
 // A Prepared reservation owns its copied bytes before GL upload; publish it
 // only after the existing GL upload succeeds. Every other exit releases it.

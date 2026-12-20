@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // One explicitly admitted static legacy SIMPLE attachment is drawn by the
 // complete stock diffuse shader BEFORE avatar body and both physical eye
 // invocations. GL pixels are independent observations, never native inputs.

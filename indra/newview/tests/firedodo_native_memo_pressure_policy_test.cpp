@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Real portable scoped pressure policy/controller; synthetic CPU observations.
 #include "../firedodo_native_memo_pressure_policy.h"
 #include <iostream>

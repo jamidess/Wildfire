@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_cutover_internal.h
  * @brief Internal shared types, pools, caches, and helpers for Native D3D12 Cutover
@@ -1854,6 +1856,147 @@ namespace firedodo_d3d12_cutover
         return (draw.materialFlags & excludedFlags) == 0u;
     }
 
+    // Scoped per-run Rigged-Alpha WBOIT policy: routes close-up Full-3D rigged avatar straight-alpha
+    // draws (sheer pleated clothing, soft hair, lace, coplanar makeup) through order-independent
+    // WBOIT gather+resolve while leaving static world glass/windows on sorted SRC_ALPHA AND
+    // excluding simplified crowd Animated Avatar Proxies (isProxyPerVertexMaterial) so 90+ club
+    // proxies never trigger redundant full-screen WBOIT clear/barrier/resolve brackets.
+    constexpr float kScopedRiggedWboitNearDistSq = 100.0f; // 10 m (self + close-up avatars)
+    constexpr float kScopedRiggedWboitMidDistSq = 196.0f;  // 14 m
+    constexpr U32 kScopedRiggedWboitMaxMidBatches = 2u;
+    constexpr U32 kScopedRiggedWboitMaxTotalBatches = 6u;
+
+    inline bool firedodoIsEligibleScopedRiggedWboitDraw(
+        const D3D12NativeMeshDrawItem& draw,
+        bool isMirrorGlassAlpha,
+        float distSq,
+        U32 subPassWboitBatchCount) noexcept
+    {
+        if ((draw.materialFlags & 128u) == 0u ||
+            draw.isProxyPerVertexMaterial ||
+            !firedodoIsEligibleWboitDraw(draw, isMirrorGlassAlpha))
+        {
+            return false;
+        }
+        if (distSq <= kScopedRiggedWboitNearDistSq)
+        {
+            return subPassWboitBatchCount < kScopedRiggedWboitMaxTotalBatches;
+        }
+        return (distSq <= kScopedRiggedWboitMidDistSq) &&
+            (subPassWboitBatchCount < kScopedRiggedWboitMaxMidBatches);
+    }
+
+    // Projects the inflated camera-relative AABBs of a scoped WBOIT bracket into a tight clamped
+    // screen-space D3D12_RECT for scissored ClearRenderTargetView + gather + resolve (cuts 4K WBOIT
+    // clear/resolve fill bandwidth 5-10x). Conservatively falls back to fullScissor if any draw
+    // lacks valid bounds, straddles the near plane, or contains the camera origin.
+    inline D3D12_RECT firedodoComputeScopedWboitScissorRect(
+        const D3D12NativeMeshDrawItem* activeDraws,
+        std::size_t activeDrawCount,
+        const U32* drawIndices,
+        std::size_t drawIndexCount,
+        const std::array<float, 16>& vp,
+        const D3D12_VIEWPORT& vpDesc,
+        const D3D12_RECT& fullScissor) noexcept
+    {
+        if (!activeDraws || !drawIndices || drawIndexCount == 0u ||
+            !(vpDesc.Width > 0.0f) || !(vpDesc.Height > 0.0f) ||
+            fullScissor.left >= fullScissor.right || fullScissor.top >= fullScissor.bottom)
+        {
+            return fullScissor;
+        }
+        const float wRowNormSq = vp[12] * vp[12] + vp[13] * vp[13] + vp[14] * vp[14];
+        if (!std::isfinite(wRowNormSq) || wRowNormSq < 0.25f || wRowNormSq > 4.0f)
+        {
+            return fullScissor;
+        }
+
+        float minX = static_cast<float>(fullScissor.right);
+        float minY = static_cast<float>(fullScissor.bottom);
+        float maxX = static_cast<float>(fullScissor.left);
+        float maxY = static_cast<float>(fullScissor.top);
+        bool anyCorner = false;
+
+        for (std::size_t k = 0u; k < drawIndexCount; ++k)
+        {
+            const U32 di = drawIndices[k];
+            if (di >= activeDrawCount) continue;
+            const auto& draw = activeDraws[di];
+            if (!draw.hasLocalCenter)
+            {
+                return fullScissor;
+            }
+            const float rawHx = draw.worldHalfExtents[0];
+            const float rawHy = draw.worldHalfExtents[1];
+            const float rawHz = draw.worldHalfExtents[2];
+            if (!std::isfinite(rawHx) || !std::isfinite(rawHy) || !std::isfinite(rawHz) ||
+                (rawHx <= 0.0f && rawHy <= 0.0f && rawHz <= 0.0f))
+            {
+                return fullScissor;
+            }
+            const float hx = std::max(rawHx, 0.05f) + 0.25f;
+            const float hy = std::max(rawHy, 0.05f) + 0.25f;
+            const float hz = std::max(rawHz, 0.05f) + 0.25f;
+            const auto& m = draw.worldMatrixCamRel;
+            const float cx = m[0] * draw.localCenter[0] + m[1] * draw.localCenter[1] + m[2] * draw.localCenter[2] + m[3];
+            const float cy = m[4] * draw.localCenter[0] + m[5] * draw.localCenter[1] + m[6] * draw.localCenter[2] + m[7];
+            const float cz = m[8] * draw.localCenter[0] + m[9] * draw.localCenter[1] + m[10] * draw.localCenter[2] + m[11];
+            if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz))
+            {
+                return fullScissor;
+            }
+            if (std::fabs(cx) <= hx + 0.15f &&
+                std::fabs(cy) <= hy + 0.15f &&
+                std::fabs(cz) <= hz + 0.15f)
+            {
+                return fullScissor;
+            }
+            for (int c = 0; c < 8; ++c)
+            {
+                const float px = cx + ((c & 1) ? hx : -hx);
+                const float py = cy + ((c & 2) ? hy : -hy);
+                const float pz = cz + ((c & 4) ? hz : -hz);
+                const float clipW = vp[12] * px + vp[13] * py + vp[14] * pz + vp[15];
+                if (!std::isfinite(clipW) || clipW <= 0.05f)
+                {
+                    return fullScissor;
+                }
+                const float invW = 1.0f / clipW;
+                const float ndcX = (vp[0] * px + vp[1] * py + vp[2] * pz + vp[3]) * invW;
+                const float ndcY = (vp[4] * px + vp[5] * py + vp[6] * pz + vp[7]) * invW;
+                if (!std::isfinite(ndcX) || !std::isfinite(ndcY))
+                {
+                    return fullScissor;
+                }
+                const float sx = (ndcX * 0.5f + 0.5f) * vpDesc.Width + vpDesc.TopLeftX;
+                const float sy = (0.5f - ndcY * 0.5f) * vpDesc.Height + vpDesc.TopLeftY;
+                if (sx < minX) minX = sx;
+                if (sx > maxX) maxX = sx;
+                if (sy < minY) minY = sy;
+                if (sy > maxY) maxY = sy;
+                anyCorner = true;
+            }
+        }
+        if (!anyCorner)
+        {
+            return fullScissor;
+        }
+        constexpr float kPadPx = 16.0f;
+        const LONG rLeft = std::clamp(
+            static_cast<LONG>(std::floor(minX - kPadPx)), fullScissor.left, fullScissor.right);
+        const LONG rTop = std::clamp(
+            static_cast<LONG>(std::floor(minY - kPadPx)), fullScissor.top, fullScissor.bottom);
+        const LONG rRight = std::clamp(
+            static_cast<LONG>(std::ceil(maxX + kPadPx)), fullScissor.left, fullScissor.right);
+        const LONG rBottom = std::clamp(
+            static_cast<LONG>(std::ceil(maxY + kPadPx)), fullScissor.top, fullScissor.bottom);
+        if (rLeft >= rRight || rTop >= rBottom)
+        {
+            return fullScissor;
+        }
+        return D3D12_RECT{rLeft, rTop, rRight, rBottom};
+    }
+
     // Returns true ONLY for legacy .dae low-alpha dark-glass ORM mirror sheets
     // (e.g. baseColor.a <= 0.25, near-black albedo, scalar metallic == 0 with ORM map)
     // or legacy Blinn-Phong dark low-alpha reflective glass sheets.
@@ -1969,6 +2112,7 @@ namespace firedodo_d3d12_cutover
     static constexpr U32 kBindlessPassFlagDynamicShadowCastersOnly = (1u << 16u); // 65536u: 4-cascade CSM dynamic caster overlay only
     static constexpr U32 kBindlessPassFlagStaticShadowCastersOnly  = (1u << 17u); // 131072u: 4-cascade CSM static cache bake only
     static constexpr U32 kBindlessPassFlagPlanarMirrorClip         = (1u << 18u); // 262144u: discard fragments behind uPlanarMirrorPlaneAndActive during Pass_PlanarHeroMirror
+    static constexpr U32 kBindlessPassFlagDepthOnlyNoClip          = (1u << 20u); // 1048576u: depth-only stamp returning early before lighting/split UAV writes (I16)
 
     constexpr U32 firedodoPackBindlessWaterClipMode(U32 waterClipMode) noexcept
     {
@@ -2601,6 +2745,10 @@ namespace firedodo_d3d12_cutover
         double gpuDxrTraceMs = 0.0;
         double gpuDxrRestirMs = 0.0;
         double gpuDxrDenoiseMs = 0.0;
+        double gpuDxrRadCacheMs = 0.0;
+        double gpuDxrWaterRtMs = 0.0;
+        double gpuDxrHandDenoiseMs = 0.0;
+        double gpuDxrCompositeMs = 0.0;
         double gpuDlssRrMs = 0.0;
         double gpuDlssSrMs = 0.0;
         U32    gpuImpostorBakesSubmitted = 0u;
@@ -3044,8 +3192,20 @@ namespace firedodo_d3d12_cutover
         std::array<float, 4> waterDenseGridParams{0.0f, 0.0f, 0.0f, 0.0f};
         // .xy = regionOriginXY for 256x256 terrain height SRV (8255u), .z = invRegionSizeM (1/256 or 0), .w = shoreFoamStrength [0..1.5]
         std::array<float, 4> waterTerrainHeightParams{0.0f, 0.0f, 0.0f, 0.0f};
+        // Phase 2 (F1/F7): .x = ptSplitIndirectActive, .y = alphaOpticalDepthActive, .z = opticalDepthUavSlot, .w = reserved
+        std::array<float, 4> dxrPhase2Params{0.0f, 0.0f, 0.0f, 0.0f};
+        // Region Water 9B+ Spectral/Motion Wave Controls (offsets 1936..1968, fits inside 2048B aligned CB):
+        // .x = longW (~32-62m), .y = midW (~12.5-23.3m), .z = chopW (~6-9.3m), .w = steepness [0.1..1.4]
+        std::array<float, 4> waterWaveSpectralParams{0.55f, 1.05f, 0.90f, 0.65f};
+        // .x = wavePhaseTimeSec (monotonic/frozen), .y = groupStrength [0..1], .z = crossSwell [0..1], .w = spreadExp [2..14]
+        std::array<float, 4> waterWaveMotionParams{0.0f, 0.32f, 0.12f, 8.5f};
+        // AAA Ocean & Glint (offsets 1968..2000, fits inside 2048B aligned CB):
+        // .x = sunGlintIntensity [0..2.5], .y = moonGlintIntensity [0..2.5], .z = fftOceanActiveWeight [0..1], .w = glintEnabledFlag (0/1)
+        std::array<float, 4> waterGlintAndFftParams{0.0f, 0.0f, 0.0f, 0.0f};
+        // .xy = world-anchored 512x512 foam sim origin XY (snapped), .z = invFoamSimSpanM (1/160 or 0), .w = foamSimBlendWeight [0..1]
+        std::array<float, 4> waterFoamSimParams{0.0f, 0.0f, 0.0f, 0.0f};
     };
-    static_assert(sizeof(D3D12NativeFrameConstantsCPU) == 1920u, "D3D12NativeFrameConstantsCPU must be 1920B (2048B 256B-aligned)");
+    static_assert(sizeof(D3D12NativeFrameConstantsCPU) == 2000u, "D3D12NativeFrameConstantsCPU must be 2000B (2048B 256B-aligned)");
     using SceneGlobalsCB = D3D12NativeFrameConstantsCPU;
 
     static constexpr std::uint32_t kFas18SkyWaterFlagParamsValid         = (1u << 0u);
@@ -3089,6 +3249,7 @@ namespace firedodo_d3d12_cutover
     static constexpr std::uint32_t kWaveDFlagWeatherCloudMapActive    = (1u << 27u); // 134217728u: Wildfire Weather Phase 4 2D world cloud map SRV 8253u active
     static constexpr std::uint32_t kWaveDFlagWeatherVolCloudsActive   = (1u << 28u); // 268435456u: Wildfire Weather Phase 4 quarter-res volumetric 3D clouds active
     static constexpr std::uint32_t kWaveDFlagWaterDenseWavesActive    = (1u << 29u); // 536870912u: Region Water 9C Step 2 dense geometric wave grid active
+    static constexpr std::uint32_t kWaveDFlagDxrReflectionsActive     = (1u << 30u); // 1073741824u: Paket 5 DXR multi-mirror stability
 
     static_assert(offsetof(D3D12NativeFrameConstantsCPU, reflectionProbeParams) == 544u);
     static_assert(offsetof(D3D12NativeFrameConstantsCPU, pbrSelectedLightAndClassicMode) == 560u);
@@ -3142,7 +3303,12 @@ namespace firedodo_d3d12_cutover
     static_assert(offsetof(D3D12NativeFrameConstantsCPU, weatherVolCloudAndLightningParams) == 1872u);
     static_assert(offsetof(D3D12NativeFrameConstantsCPU, waterDenseGridParams) == 1888u);
     static_assert(offsetof(D3D12NativeFrameConstantsCPU, waterTerrainHeightParams) == 1904u);
-    static_assert(sizeof(D3D12NativeFrameConstantsCPU) == 1920u);
+    static_assert(offsetof(D3D12NativeFrameConstantsCPU, dxrPhase2Params) == 1920u);
+    static_assert(offsetof(D3D12NativeFrameConstantsCPU, waterWaveSpectralParams) == 1936u);
+    static_assert(offsetof(D3D12NativeFrameConstantsCPU, waterWaveMotionParams) == 1952u);
+    static_assert(offsetof(D3D12NativeFrameConstantsCPU, waterGlintAndFftParams) == 1968u);
+    static_assert(offsetof(D3D12NativeFrameConstantsCPU, waterFoamSimParams) == 1984u);
+    static_assert(sizeof(D3D12NativeFrameConstantsCPU) == 2000u);
     static_assert(sizeof(D3D12NativeFrameConstantsCPU) % 16u == 0u);
     static_assert(((sizeof(D3D12NativeFrameConstantsCPU) + 255u) & ~255u) == 2048u);
 
@@ -3182,9 +3348,9 @@ namespace firedodo_d3d12_cutover
     static constexpr U32 kUnifiedResolveDepthOffset = kUnifiedGtaoOffset + kUnifiedGtaoCount;
     static constexpr U32 kUnifiedResolveDepthCount = 1u;
     static constexpr U32 kUnifiedDxrCompositeOffset = kUnifiedResolveDepthOffset + kUnifiedResolveDepthCount;
-    static constexpr U32 kUnifiedDxrCompositeCount = 5u;
+    static constexpr U32 kUnifiedDxrCompositeCount = 11u;
     static constexpr U32 kUnifiedDlssReactiveOffset = kUnifiedDxrCompositeOffset + kUnifiedDxrCompositeCount;
-    static constexpr U32 kUnifiedDlssReactiveCount = 4u;
+    static constexpr U32 kUnifiedDlssReactiveCount = 6u;
     static constexpr U32 kUnifiedVrsOffset = kUnifiedDlssReactiveOffset + kUnifiedDlssReactiveCount;
     static constexpr U32 kUnifiedVrsCount = 8u;
     static constexpr U32 kUnifiedNativeTaaOffset = kUnifiedVrsOffset + kUnifiedVrsCount;
@@ -3198,7 +3364,7 @@ namespace firedodo_d3d12_cutover
     static constexpr U32 kUnifiedSsrOffset = kUnifiedDxrDenoiseOffset + kUnifiedDxrDenoiseCount;
     static constexpr U32 kUnifiedSsrCount = 32u;
     static constexpr U32 kUnifiedContactShadowsOffset = kUnifiedSsrOffset + kUnifiedSsrCount;
-    static constexpr U32 kUnifiedContactShadowsCount = 4u;
+    static constexpr U32 kUnifiedContactShadowsCount = 5u;
     static constexpr U32 kUnifiedVolFogOffset = kUnifiedContactShadowsOffset + kUnifiedContactShadowsCount;
     static constexpr U32 kUnifiedVolFogCount = 42u;
     static constexpr U32 kUnifiedPostPassesCount = kUnifiedVolFogOffset + kUnifiedVolFogCount;
@@ -3207,7 +3373,7 @@ namespace firedodo_d3d12_cutover
     static constexpr U32 kUnifiedMipFeedbackOffset = kWboitResolveSrvOffset + kWboitResolveSrvCount;
     static constexpr U32 kUnifiedMipFeedbackCount = 1u;
     static constexpr U32 kUnifiedScreenShadowOffset = kUnifiedMipFeedbackOffset + kUnifiedMipFeedbackCount;
-    static constexpr U32 kUnifiedScreenShadowCount = 8u;
+    static constexpr U32 kUnifiedScreenShadowCount = 9u;
     static constexpr U32 kUnifiedWeatherPrecipOffset = kUnifiedScreenShadowOffset + kUnifiedScreenShadowCount;
     static constexpr U32 kUnifiedWeatherPrecipCount = 3u;
     static constexpr U32 kUnifiedWeatherCloudMapOffset = kUnifiedWeatherPrecipOffset + kUnifiedWeatherPrecipCount;
@@ -3216,6 +3382,8 @@ namespace firedodo_d3d12_cutover
     static constexpr U32 kUnifiedWeatherCloudBakeCount = 2u;
     static constexpr U32 kUnifiedWeatherVolCloudsOffset = kUnifiedWeatherCloudBakeOffset + kUnifiedWeatherCloudBakeCount;
     static constexpr U32 kUnifiedWeatherVolCloudsCount = 10u;
+    static constexpr U32 kUnifiedWaterOceanSimOffset = kUnifiedWeatherVolCloudsOffset + kUnifiedWeatherVolCloudsCount;
+    static constexpr U32 kUnifiedWaterOceanSimCount = 28u;
     static constexpr U32 kUnifiedUiPoolBase = 25152u;
     static constexpr U32 kUnifiedUiPoolCount = kDirectNativeSrvHeapDescriptors - kUnifiedUiPoolBase;
 
@@ -3235,17 +3403,30 @@ namespace firedodo_d3d12_cutover
     static_assert(kUnifiedPostPassesBase + kUnifiedWeatherCloudMapOffset + kUnifiedWeatherCloudMapCount <= kUnifiedUiPoolBase);
     static_assert(kUnifiedPostPassesBase + kUnifiedWeatherCloudBakeOffset + kUnifiedWeatherCloudBakeCount <= kUnifiedUiPoolBase);
     static_assert(kUnifiedPostPassesBase + kUnifiedWeatherVolCloudsOffset + kUnifiedWeatherVolCloudsCount <= kUnifiedUiPoolBase);
+    static_assert(kUnifiedPostPassesBase + kUnifiedWaterOceanSimOffset + kUnifiedWaterOceanSimCount <= kUnifiedUiPoolBase);
     static_assert(kUnifiedUiPoolBase + kUnifiedUiPoolCount == kDirectNativeSrvHeapDescriptors);
 
     inline constexpr U32 unifiedSvSlotIndex(U32 frameSlot, U32 subBase, U32 localOffset) noexcept
     {
         return (frameSlot % kDirectNativeSrvFrameRegionCount) * kDirectNativeSrvHeapDescriptors + subBase + localOffset;
     }
+    static constexpr U32 kDirectNativeWaterFftAtlasSrvSlot          = 8192u; // Texture2DArray<float4> 256x256x6 5-mip R16G16B16A16_FLOAT (3-cascade JONSWAP/TMA FFT disp+slope+Jacobian)
+    static constexpr U32 kDirectNativeWaterFoamSimSrvSlot           = 8193u; // Texture2D<float2> 512x512 R16G16_FLOAT persistent ping-pong foam advection/dissipation map
+    static constexpr U32 kDirectNativeWaterRtSurfSrvSlot            = 8194u; // Texture2D<float4> R16G16B16A16_FLOAT water RT surface (DXR read)
+    static constexpr U32 kDirectNativeWaterRtHalfReflUavSlot        = 8195u; // RWTexture2D<float4> R16G16B16A16_FLOAT half-res RT water reflection
+    static constexpr U32 kDirectNativeWaterRtPrevReflUavSlot        = 8196u; // RWTexture2D<float4> R16G16B16A16_FLOAT PSWaterMain finalReflLin
+    static constexpr U32 kDirectNativeDxrEmissiveLightsSrvSlot = 8197u;
     static constexpr U32 kDirectNativeLocalProbeSrvSlot = 8198u;
+    static_assert(kDirectNativeDxrEmissiveLightsSrvSlot >= kDirectNativeWorldTexLowSlotLimit &&
+                  kDirectNativeDxrEmissiveLightsSrvSlot < kDirectNativeLocalProbeSrvSlot);
     static_assert(kDirectNativeLocalProbeSrvSlot >= kDirectNativeWorldTexLowSlotLimit &&
                   kDirectNativeLocalProbeSrvSlot < kDirectNativeWorldTexHighBaseSlot);
     static constexpr U32 kDirectNativeDxrReflUavSlot = 8206u;
     static constexpr U32 kDirectNativeDxrShadowUavSlot = 8207u;
+    static constexpr U32 kDirectNativeRasterDiffAmbUavSlot = 8208u;
+    static constexpr U32 kDirectNativeRasterSpecIblUavSlot = 8209u;
+    static constexpr U32 kDirectNativeAlphaOpticalDepthUavSlot = 8223u;
+    static constexpr U32 kDirectNativeWaterRtSurfUavSlot = 8224u;
     static constexpr U32 kDirectNativeWorldTexDim = 2048u;
     static constexpr std::uint8_t kWorldTexOwnerBitSelfAvatar   = (1u << 0u);
     static constexpr std::uint8_t kWorldTexOwnerBitOtherAvatar  = (1u << 1u);
@@ -3582,6 +3763,10 @@ namespace firedodo_d3d12_cutover
     static_assert(kDirectNativeWaterTerrainHeightSrvSlot < kDirectNativeWorldTexHighBaseSlot);
     static_assert(kDirectNativeWaterFoamSrvSlot >= kDirectNativeWorldTexLowSlotLimit &&
                   kDirectNativeWaterFoamSrvSlot < kDirectNativeWorldTexHighBaseSlot);
+    static_assert(kDirectNativeWaterFftAtlasSrvSlot >= kDirectNativeWorldTexLowSlotLimit &&
+                  kDirectNativeWaterFftAtlasSrvSlot < kDirectNativeWaterRtSurfSrvSlot);
+    static_assert(kDirectNativeWaterFoamSimSrvSlot >= kDirectNativeWorldTexLowSlotLimit &&
+                  kDirectNativeWaterFoamSimSrvSlot < kDirectNativeWaterRtSurfSrvSlot);
     static_assert(kDirectNativeDxrRestirDenoisedUavSlot < kDirectNativeWorldTexHighBaseSlot);
     static_assert(kDirectNativeDxrRadCacheResolvedUavSlot < kDirectNativeWorldTexHighBaseSlot);
     static_assert(kDirectNativeDxrShadowUavSlot < kDirectNativeWorldTexHighBaseSlot);
@@ -4113,6 +4298,10 @@ namespace firedodo_d3d12_cutover
         U64 displayAndExposurePolicyFrame = 0u;
         bool displayAndExposurePolicyReady = false;
         U64 lastExposureEpochRegion = 0u;
+        U64 lastExposureEpochSkyRev = 0u;
+        U32 lastExposureEpochTransfer = 0xFFFFFFFFu;
+        bool lastExposureEpochLegacy = false;
+        bool lastExposureEpochNoPost = false;
         std::array<float, 3> lastExposureEpochCamOrigin{0.0f, 0.0f, 0.0f};
         bool hasLastExposureEpochCam = false;
         float waterHeight = 20.0f;
@@ -4165,7 +4354,9 @@ namespace firedodo_d3d12_cutover
         //  18..19 : Round 126 (Step 0) avatar impostor atlas bake pass start/end
         //  20..21 : Wildfire R153 (PT Steg 0) DXR denoise + HDR composite start/end
         //  22..23 : Wildfire R153 (PT Steg 0) DLSS-RR / DLSS-SR evaluate start/end
-        static constexpr U32 kDirectPresentTimestampSlotsPerFrame = 24u;
+        //  24..25 : Hand-tuned ReBLUR/A-Trous DXR denoiser pass start/end
+        //  26     : HDR/water DXR composite pass start (end reuses slot 21)
+        static constexpr U32 kDirectPresentTimestampSlotsPerFrame = 27u;
         ID3D12QueryHeap* directPresentTimestampQueryHeap = nullptr;
         ID3D12Resource* directPresentTimestampReadback = nullptr;
         U32 directPresentTimestampValidMask = 0u;
@@ -4287,6 +4478,7 @@ namespace firedodo_d3d12_cutover
         ID3D12Resource* waterOpaqueShoreDepthD3D12 = nullptr;
         U32 waterOpaqueShoreDepthWidth = 0u;
         U32 waterOpaqueShoreDepthHeight = 0u;
+        bool waterOpaqueShoreDepthValidThisFrame = false;
         ID3D12Resource* directPresentCsmStaticShadowCacheD3D12 = nullptr;
         std::array<FiredodoCsmCascadeStaticCacheSliceMeta, kDirectNativeCsmStaticCacheCascadeCount> csmStaticCacheCascades{};
         ID3D12PipelineState* directPresentPreWaterAlphaDepthPso = nullptr;
@@ -4785,8 +4977,14 @@ struct FiredodoDxrBindlessSceneV1
     float camNearZ;
     float camFarZ;
     uint32_t restirLightSlotChangedMask[4];
+    float rtxShadowPenumbra;
+    bool depthIsPixelShaderResource;
+    bool waterRtActive;
+    ID3D12Resource* waterRtSurfResource;
+    ID3D12Resource* waterRtHalfReflResource;
 };
 extern void firedodoQueryLastDxrGpuTimesMs(double* outAsMs, double* outTraceMs, double* outRestirMs = nullptr) noexcept;
+extern void firedodoQueryLastDxrSubGpuTimesMs(double* outRadCacheMs, double* outWaterRtMs) noexcept;
 #endif
 
 struct FiredodoGpuDrawPacket
@@ -4887,6 +5085,7 @@ bool firedodoQueryDirectNativeDxrBindlessSceneV1(
     ID3D12Resource* reflUavTex,
     ID3D12Resource* shadowUavTex,
     FiredodoDxrBindlessSceneV1* outScene) noexcept;
+bool firedodoQueryDirectNativeDxrClusteredReady() noexcept;
 bool firedodoQueryDirectNativeDxrStaticPartsV1(
     ID3D12CommandQueue* consumerQueue,
     std::vector<FiredodoDxrStaticPartV1>* outParts,
@@ -5634,6 +5833,7 @@ bool firedodoQueryDirectNativeDxrIndirectBounceEnabled() noexcept;
 bool firedodoQueryDirectNativeDxrRestirDiEnabled() noexcept;
 bool firedodoQueryDirectNativeDxrMultiBounceGiEnabled() noexcept;
 bool firedodoQueryDirectNativeDxrOpacityMicromapsEnabled() noexcept;
+bool firedodoQueryDirectNativeDxrSkipHandDenoiseForRr() noexcept; // TODO(I1-cleanup)
 void firedodoSetDxrOmmRuntimeTelemetry(bool sm69Active, bool ommEnabled, std::uint32_t ommBlasCount, std::uint64_t ommBytes, bool serSupported) noexcept;
 void firedodoGetDxrOmmRuntimeTelemetry(bool* outSm69Active, bool* outOmmEnabled, std::uint32_t* outOmmBlasCount, std::uint64_t* outOmmBytes, bool* outSerSupported) noexcept;
 void firedodoUpdateDxrQualityTierForFrame(
@@ -5645,7 +5845,10 @@ void firedodoUpdateDxrQualityTierForFrame(
     double lastDxrTotalGpuMs,
     std::uint32_t activeRiggedAvatars,
     bool ptVramSoftPressure = false,
-    bool teleportWarmupActive = false) noexcept;
+    bool teleportWarmupActive = false,
+    bool includesDenoiseAndRrOverhead = false,
+    double lastFrameTotalGpuMs = 0.0,
+    bool rrActiveThisFrame = false) noexcept;
 std::uint32_t firedodoGetActiveDxrQualityTier() noexcept;
 std::int32_t firedodoGetActiveDxrQualityUserMode() noexcept;
 std::uint32_t firedodoGetActiveDxrSkinnedPartCap() noexcept;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Firedodo Native D3D12 M7 — Main Window Presenter, Whole-Frame Admission & Fenced Backend Handoff.
 // Connects M2 (Frontend & Persistent Resources), M3 (Scene & Camera Profiles),
 // M4 (Continuous 3-Slot World & Consumer Leases), M5 (Temporal Motion & DLSS/TAA),

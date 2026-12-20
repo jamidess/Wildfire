@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Reuse the authoritative native caster/receiver fixture without executing its
 // capacity suite. The separate legacy scalar oracle transcribes stock GLSL.
 #define NOMINMAX

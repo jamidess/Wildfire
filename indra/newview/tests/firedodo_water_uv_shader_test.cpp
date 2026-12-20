@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Private UV-only ABI/sampling test. Reuse the actual-water fixture/owners,
 // not its old position-correction candidate. No live water parity certification.
 #define FIREDODO_WATER_RASTER_FIXTURE_ONLY

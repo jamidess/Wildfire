@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /** Main-thread CPU scene snapshot for the native D3D12 reflection probe. */
 #pragma once
 

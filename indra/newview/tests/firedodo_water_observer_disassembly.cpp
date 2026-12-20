@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Offline compiler evidence only: no device, window, viewer or GPU submission.
 // Match the existing pipeline's source name, macros, entry/profile and flags.
 #define NOMINMAX

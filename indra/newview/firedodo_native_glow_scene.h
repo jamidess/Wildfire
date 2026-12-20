@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Native translation of Linden Research's LGPL 2.1 emissiveV/F and
 // pbrglowV/F sources, with their current textureUtilV UV convention.
 #pragma once

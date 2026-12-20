@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual retained request: early exact texture lease -> async DEFAULT geometry
 // -> real GrassRenderer adoption. No viewer, bridge or GL context is executed.
 #define FIREDODO_GEOMETRY_COPY_TEST_HOOKS

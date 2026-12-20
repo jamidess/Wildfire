@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_arenas.cpp
  * @brief Upload, Indirect, Cluster, MipFeedback, and Static/Rigged Arena implementations (M2f).
@@ -1623,16 +1625,20 @@ namespace firedodo_d3d12_cutover
                  &firedodo_d3d12_reserved_arena::sReservedStaticArenaTelemetry)))
         {
             U64 mappedDelta = 0u;
+            // Paket L: Commit only reqVb synchronously (popping pre-created async spare heap when ready)
+            // and prefetch the next chunk asynchronously at 70% fill instead of stalling 2x chunks at once.
             if (!ngStat.reservedStaticVb.ensureCommittedBytes(
                     st.directPresentDevice,
                     st.directPresentQueue,
-                    reqVb,
+                    static_cast<U64>(reqVb),
                     mappedDelta,
                     &setD3D12PageableResidencyPriorityHigh,
                     L"Firedodo_ReservedStaticVB_Heap"))
             {
                 return false;
             }
+            ngStat.reservedStaticVb.prefetchNextChunkIfNeeded(
+                st.directPresentDevice, static_cast<U64>(reqVb), !st.worldTexResidencyPressure.load(std::memory_order_relaxed));
             plannedVb = ngStat.reservedStaticVb.resource();
             plannedVbCap = static_cast<U32>(ngStat.reservedStaticVb.committedBytes());
             reservedVbActive = true;
@@ -1661,13 +1667,15 @@ namespace firedodo_d3d12_cutover
             if (!ngStat.reservedStaticIb.ensureCommittedBytes(
                     st.directPresentDevice,
                     st.directPresentQueue,
-                    reqIb,
+                    static_cast<U64>(reqIb),
                     mappedDelta,
                     &setD3D12PageableResidencyPriorityHigh,
                     L"Firedodo_ReservedStaticIB_Heap"))
             {
                 return false;
             }
+            ngStat.reservedStaticIb.prefetchNextChunkIfNeeded(
+                st.directPresentDevice, static_cast<U64>(reqIb), !st.worldTexResidencyPressure.load(std::memory_order_relaxed));
             plannedIb = ngStat.reservedStaticIb.resource();
             plannedIbCap = static_cast<U32>(ngStat.reservedStaticIb.committedBytes());
             reservedIbActive = true;
@@ -1684,7 +1692,10 @@ namespace firedodo_d3d12_cutover
 
         if (reservedVbActive && reservedIbActive)
         {
-            if ((explicitShrinkReq || sStaticArenaLowUtilFrames >= 120u) &&
+            // Keep reserved static arena chunks warm for 600 low-util frames (~15-20s) during active
+            // scenes so brief camera pans in clubs never trigger trim -> synchronous EnqueueMakeResident
+            // re-grow stalls (resStatGrows/resStatTrims churn); explicit region-change shrinks still run immediately.
+            if ((explicitShrinkReq || sStaticArenaLowUtilFrames >= 600u) &&
                 curCombinedCap >= targetCombinedCap + effectiveMinShrinkSavingsBytes)
             {
                 U64 plannedTrimBytes = 0u;
@@ -1850,6 +1861,8 @@ namespace firedodo_d3d12_cutover
                         &setD3D12PageableResidencyPriorityHigh,
                         L"Firedodo_ReservedStaticPosVB_Heap"))
                 {
+                    ngStat.reservedStaticPosVb.prefetchNextChunkIfNeeded(
+                        st.directPresentDevice, static_cast<U64>(reqPosVb), !st.worldTexResidencyPressure.load(std::memory_order_relaxed));
                     plannedPosVb = ngStat.reservedStaticPosVb.resource();
                     plannedPosVbCap = static_cast<U32>(ngStat.reservedStaticPosVb.committedBytes());
                     reservedPosVbActive = true;
@@ -1918,19 +1931,19 @@ namespace firedodo_d3d12_cutover
         }
         const std::size_t posRetireExtra = (newPosVb && oldPosVb) ? 1u : 0u;
         // Round 39: the slot's upload buffer is kept while it holds the delta (staticDeltaUploadAction).
-        // Round 147: In active rich scenes/clubs without VRAM pressure, keep directPresentStaticDeltaUpload
-        // warm (>= 8 MB floor, no idle trim or oversize shrink) to eliminate 36+ ms StaticDeltaUploadCreate
-        // stalls when turning or walking to a newly-visible room corner.
+        // Round 147 / Club profiling fix: directPresentStaticDeltaUpload lives in system RAM
+        // (D3D12_HEAP_TYPE_UPLOAD, zero local VRAM), so keep it warm at >= 16 MB independent of
+        // local VRAM texture pressure to eliminate 38-45 ms synchronous StaticDeltaUploadCreate stalls.
         static StaticDeltaUploadKeep sStaticDeltaUploadKeep[3];
         StaticDeltaUploadKeep& uploadKeep = sStaticDeltaUploadKeep[slot < 3u ? slot : 0u];
         const U32 uploadCapBytes = st.directPresentStaticDeltaUpload[slot] ? st.directPresentStaticDeltaUploadCapBytes[slot] : 0u;
         const bool uploadUsable = st.directPresentStaticDeltaUpload[slot] && st.directPresentStaticDeltaUploadMapped[slot];
         const bool staticSceneKeepUploadWarm =
             hasDraws &&
-            totalVerts >= 262144u &&
-            !explicitShrinkReq &&
-            !st.worldTexResidencyPressure.load(std::memory_order_relaxed);
-        constexpr U32 kCrowdMinStaticDeltaUploadBytes = 8u * 1024u * 1024u;
+            totalVerts >= 65536u &&
+            !explicitShrinkReq;
+        constexpr U32 kCrowdMinStaticDeltaUploadBytes = 16u * 1024u * 1024u;
+        constexpr U32 kCrowdWarmStaticDeltaUploadBytes = 32u * 1024u * 1024u;
         if (uploadBytes > 0u)
         {
             if (uploadBytes > kStaticDeltaUploadMaxBytes) return false;
@@ -1950,9 +1963,13 @@ namespace firedodo_d3d12_cutover
                 // Round 39: timed on its own; in the R38 club StaticArenaPrepare stalled 15 times,
                 // only 7 of them with a sync arena buffer creation.
                 NativeSceneCpuPhaseScope uploadCreateCpu(cpuProbe, NativeSceneCpuPhase::StaticDeltaUploadCreate);
-                const U32 targetCreateBytes = std::max<U32>(
+                U32 targetCreateBytes = std::max<U32>(
                     staticDeltaUploadCreateBytes(uploadCapBytes, requiredBytes),
                     staticSceneKeepUploadWarm ? kCrowdMinStaticDeltaUploadBytes : 0u);
+                if (staticSceneKeepUploadWarm && targetCreateBytes < kCrowdWarmStaticDeltaUploadBytes)
+                {
+                    targetCreateBytes = kCrowdWarmStaticDeltaUploadBytes;
+                }
                 if (!ensureDirectNativeUploadBuffer(st.directPresentDevice,
                         targetCreateBytes,
                         newUpload, newUploadCap, &newUploadMapped) ||
@@ -1967,8 +1984,11 @@ namespace firedodo_d3d12_cutover
                 staticDeltaUploadAction(uploadCapBytes, uploadUsable, 0u, uploadKeep) == StaticDeltaUploadAction::Trim;
             if (trimUpload && staticSceneKeepUploadWarm)
             {
-                trimUpload = false;
-                uploadKeep.idleCalls = 0u;
+                if (uploadCapBytes <= (kCrowdWarmStaticDeltaUploadBytes * 2u))
+                {
+                    trimUpload = false;
+                    uploadKeep.idleCalls = 0u;
+                }
             }
         }
         const std::size_t retireCount =
@@ -2886,6 +2906,10 @@ namespace firedodo_d3d12_cutover
               (netNonLocNow >= (384ull * 1024ull * 1024ull) && dxgiHeadroomNow < (1024ull * 1024ull * 1024ull))));
         firedodo_d3d12_buffer_factory::noteVramPressure(factoryVramPressured);
         firedodo_d3d12_buffer_factory::noteSevereVramPressure(factorySevereVramPressured);
+        if (factorySevereVramPressured)
+        {
+            firedodo_d3d12_reserved_arena::clearSpareHeaps();
+        }
 
         // Round 38: the largest useful size of each rigged arena buffer (the arena caps), and
         // whether a wanted shrink waits for the buffer factory's worker this frame.
@@ -3109,9 +3133,10 @@ namespace firedodo_d3d12_cutover
             {
                 sRiggedArenaLowUtilFrames = 0u;
             }
+            const U32 activeRiggedShrinkDwell = useReservedRiggedArena ? 600u : 120u;
             const bool allowActiveRiggedShrink =
                 !suppressActiveRiggedArenaShrink &&
-                (explicitRiggedShrinkReq || sRiggedArenaLowUtilFrames >= 120u) &&
+                (explicitRiggedShrinkReq || sRiggedArenaLowUtilFrames >= activeRiggedShrinkDwell) &&
                 (curTotalRiggedGpuCap >= targetTotalRiggedCap + effectiveMinRiggedShrinkSavings);
 
             preservedBindVerts =
@@ -3172,7 +3197,7 @@ namespace firedodo_d3d12_cutover
                     const U64 bindVirtCap = ra::alignUpTileBytes(
                         std::max<U64>({maxBindBytes, reqBindBytes, 1024ull * 1024ull * 1024ull}));
                     const U64 ibVirtCap = ra::alignUpTileBytes(
-                        std::max<U64>({maxIbBytes, reqIbBytes, 256ull * 1024ull * 1024ull}));
+                        std::max<U64>({maxIbBytes, reqIbBytes, 320ull * 1024ull * 1024ull}));
                     if (ng.reservedRiggedBindVb.active() ||
                         (oldBindVb == nullptr &&
                          ng.reservedRiggedBindVb.init(
@@ -3184,6 +3209,8 @@ namespace firedodo_d3d12_cutover
                                 dev, st.directPresentQueue, reqBindBytes, mappedDelta,
                                 &setD3D12PageableResidencyPriorityHigh, L"Firedodo_ReservedRiggedBindVB_Heap"))
                         {
+                            ng.reservedRiggedBindVb.prefetchNextChunkIfNeeded(
+                                dev, reqBindBytes, !factorySevereVramPressured);
                             if (mappedDelta > 0u) anyReservedTilesMapped = true;
                             ng.riggedBindVertexDefault = ng.reservedRiggedBindVb.resource();
                             ng.riggedBindVertexCapBytes = ng.reservedRiggedBindVb.committedBytes();
@@ -3220,6 +3247,8 @@ namespace firedodo_d3d12_cutover
                                 dev, st.directPresentQueue, reqIbBytes, mappedDelta,
                                 &setD3D12PageableResidencyPriorityHigh, L"Firedodo_ReservedRiggedIB_Heap"))
                         {
+                            ng.reservedRiggedIb.prefetchNextChunkIfNeeded(
+                                dev, reqIbBytes, !factorySevereVramPressured);
                             if (mappedDelta > 0u) anyReservedTilesMapped = true;
                             ng.riggedIndexDefault = ng.reservedRiggedIb.resource();
                             ng.riggedIndexCapBytes = ng.reservedRiggedIb.committedBytes();
@@ -3339,9 +3368,14 @@ namespace firedodo_d3d12_cutover
                         // allocate once per slot instead of triggering 28-48 ms synchronous
                         // CreateCommittedResource stalls mid-club.
                         constexpr U32 kCrowdMinRiggedDeltaUploadBytes = 32u * 1024u * 1024u;
-                        const U32 growUp = std::max<U32>(
+                        U32 growUp = std::max<U32>(
                             computeRestrainedUploadGrowBytes(reqUp, ng.riggedDeltaUploadCapBytes[slot]),
                             crowdHeadroomActive ? kCrowdMinRiggedDeltaUploadBytes : 0u);
+                        constexpr U32 kCrowdWarmRiggedDeltaUploadBytes = 64u * 1024u * 1024u;
+                        if (crowdHeadroomActive && growUp < kCrowdWarmRiggedDeltaUploadBytes)
+                        {
+                            growUp = kCrowdWarmRiggedDeltaUploadBytes;
+                        }
                         if (!ensureDirectNativeUploadBuffer(
                                 dev, growUp, newDeltaUpload, newDeltaUploadCap, &newDeltaUploadMapped, false, cpuProbe))
                         {
@@ -3428,10 +3462,11 @@ namespace firedodo_d3d12_cutover
                 (std::max<U64>(reqPrevBytes + (reqPrevBytes >> 1u), kMinPrevSkinnedFloorBytes) + (k4MB - 1ull)) & ~(k4MB - 1ull);
             const U64 targetTotalRiggedCap =
                 targetShrinkBindCheck + targetShrinkIbCheck + targetShrinkCurrCap + targetShrinkPrevCap;
+            const U32 activeSkinnedShrinkDwell = useReservedRiggedArena ? 600u : 120u;
             const bool allowSkinnedShrink =
                 !suppressActiveRiggedArenaShrink &&
                 (isRiggedGpuShrink ||
-                 ((explicitRiggedShrinkReq || sRiggedArenaLowUtilFrames >= 120u) &&
+                 ((explicitRiggedShrinkReq || sRiggedArenaLowUtilFrames >= activeSkinnedShrinkDwell) &&
                   curTotalRiggedGpuCap >= targetTotalRiggedCap + effectiveMinRiggedShrinkSavings));
 
             // Round 38: as the bind arena above (worker-made growth, clamp to the cap, waiting shrink).
@@ -3449,7 +3484,7 @@ namespace firedodo_d3d12_cutover
             {
                 namespace ra = firedodo_d3d12_reserved_arena;
                 const U64 currVirtCap = ra::alignUpTileBytes(
-                    std::max<U64>({maxCurrBytes, reqCurrBytes, 512ull * 1024ull * 1024ull}));
+                    std::max<U64>({maxCurrBytes, reqCurrBytes, 640ull * 1024ull * 1024ull}));
                 const U64 prevVirtCap = ra::alignUpTileBytes(
                     std::max<U64>({maxPrevBytes, reqPrevBytes, 256ull * 1024ull * 1024ull}));
                 if (ng.reservedSkinnedCurrVb.active() ||
@@ -3463,6 +3498,8 @@ namespace firedodo_d3d12_cutover
                             dev, st.directPresentQueue, reqCurrBytes, mappedDelta,
                             &setD3D12PageableResidencyPriorityHigh, L"Firedodo_ReservedSkinnedCurrVB_Heap"))
                     {
+                        ng.reservedSkinnedCurrVb.prefetchNextChunkIfNeeded(
+                            dev, reqCurrBytes, !factorySevereVramPressured);
                         if (mappedDelta > 0u) anyReservedTilesMapped = true;
                         ng.skinnedCurrVertexDefault = ng.reservedSkinnedCurrVb.resource();
                         ng.skinnedCurrVertexCapBytes = ng.reservedSkinnedCurrVb.committedBytes();
@@ -3498,6 +3535,8 @@ namespace firedodo_d3d12_cutover
                             dev, st.directPresentQueue, reqPrevBytes, mappedDelta,
                             &setD3D12PageableResidencyPriorityHigh, L"Firedodo_ReservedSkinnedPrevPos_Heap"))
                     {
+                        ng.reservedSkinnedPrevPos.prefetchNextChunkIfNeeded(
+                            dev, reqPrevBytes, !factorySevereVramPressured);
                         if (mappedDelta > 0u) anyReservedTilesMapped = true;
                         ng.skinnedPrevPosDefault = ng.reservedSkinnedPrevPos.resource();
                         ng.skinnedPrevPosCapBytes = ng.reservedSkinnedPrevPos.committedBytes();
@@ -3682,7 +3721,10 @@ namespace firedodo_d3d12_cutover
                 plannedSkinInputDefaultCap = oldSkinInputDefaultCap;
                 if (!plannedSkinInputDefault || plannedSkinInputDefaultCap < totalFrameUp64)
                 {
-                    plannedSkinInputDefaultCap = computeRestrainedDefaultCap(totalFrameUp64, 262144ull);
+                    const U64 minSkinInputCap = crowdHeadroomActive
+                        ? (4ull * 1024ull * 1024ull)
+                        : 262144ull;
+                    plannedSkinInputDefaultCap = computeRestrainedDefaultCap(totalFrameUp64, minSkinInputCap);
                     if (!createDefaultBuffer(
                             dev, plannedSkinInputDefaultCap, D3D12_RESOURCE_FLAG_NONE, newSkinInputDefault, cpuProbe))
                     {
@@ -3697,7 +3739,12 @@ namespace firedodo_d3d12_cutover
         // Round 143: Also suppress upload-ring auto-shrink while crowdHeadroomActive is true so
         // riggedDeltaUpload does not shrink back down to 4 MB mid-club only to trigger 37-41 ms
         // synchronous CreateCommittedResource stalls on the next avatar upload burst.
-        const bool suppressUploadRingShrink = factoryVramPressured || crowdHeadroomActive;
+        constexpr U32 kMaxCrowdPinnedUploadRingBytes = 128u * 1024u * 1024u;
+        const bool anyUploadRingOversized =
+            ng.riggedDeltaUploadCapBytes[slot] > kMaxCrowdPinnedUploadRingBytes ||
+            ng.skinFrameUploadCapBytes[slot] > kMaxCrowdPinnedUploadRingBytes;
+        const bool suppressUploadRingShrink =
+            (factoryVramPressured || crowdHeadroomActive) && !anyUploadRingOversized;
         updateUploadRingAutoShrink(
             dev, slot, reqDeltaUpBytesForShrink, ng.riggedDeltaUpload, ng.riggedDeltaUploadCapBytes,
             ng.riggedDeltaUploadLowDemandFrames, newDeltaUpload, newDeltaUploadCap,
@@ -3788,32 +3835,55 @@ namespace firedodo_d3d12_cutover
             {
                 if (useCompactBindVb)
                 {
-                    // Round 143: Pack into an L1/L2-cacheable staging chunk before contiguous memcpy into
-                    // Write-Combined UPLOAD heap memory, eliminating 40-byte split-cacheline WC stalls
-                    // seen as 27-29 ms GpuSkinRecord spikes in club crowds.
+                    // Round 143 + Club profiling fix: Pack into an L3-cacheable staging super-chunk
+                    // (parallelized across FiredodoD3D12MultiCorePool for large >= 32k-vert club bursts)
+                    // before contiguous sequential memcpy into Write-Combined UPLOAD heap memory.
                     const std::size_t deltaVerts = std::min<std::size_t>(
                         static_cast<std::size_t>(
                             vbDeltaBytes / firedodo_d3d12_compact_rigged_vb::kCompactRiggedBindStrideBytes),
                         scratch.deltaBindVerts.size());
-                    constexpr std::size_t kPackChunkVerts = 4096u;
+                    constexpr std::size_t kSuperChunkVerts = 262144u; // ~10 MiB L3-warm staging
+                    constexpr std::size_t kParallelThresholdVerts = 32768u;
+                    constexpr std::size_t kPackChunkVerts = 8192u;
                     static thread_local std::vector<firedodo_d3d12_compact_rigged_vb::GpuRiggedBindVertex40>
                         sPackStageChunk;
-                    if (sPackStageChunk.size() < kPackChunkVerts)
+                    const std::size_t needStage = std::min<std::size_t>(deltaVerts, kSuperChunkVerts);
+                    if (sPackStageChunk.size() < needStage)
                     {
-                        sPackStageChunk.resize(kPackChunkVerts);
+                        sPackStageChunk.resize(needStage);
                     }
                     auto* dstBytes = static_cast<U8*>(deltaUploadMapped);
-                    for (std::size_t off = 0u; off < deltaVerts; off += kPackChunkVerts)
+                    auto& pool = FiredodoD3D12MultiCorePool::instance();
+                    const bool allowParallelPack = (pool.workerCount() > 1u);
+                    for (std::size_t superOff = 0u; superOff < deltaVerts; superOff += kSuperChunkVerts)
                     {
-                        const std::size_t chunkCount = std::min<std::size_t>(kPackChunkVerts, deltaVerts - off);
-                        firedodo_d3d12_compact_rigged_vb::packBindVerts64To40(
-                            scratch.deltaBindVerts.data() + off,
-                            sPackStageChunk.data(),
-                            chunkCount);
+                        const std::size_t superCount = std::min<std::size_t>(kSuperChunkVerts, deltaVerts - superOff);
+                        const auto* srcBase = scratch.deltaBindVerts.data() + superOff;
+                        auto* stageBase = sPackStageChunk.data();
+                        if (allowParallelPack && superCount >= kParallelThresholdVerts)
+                        {
+                            const std::size_t sliceCount =
+                                (superCount + kPackChunkVerts - 1u) / kPackChunkVerts;
+                            pool.parallelFor(sliceCount, [&](std::size_t si) {
+                                const std::size_t lo = si * kPackChunkVerts;
+                                const std::size_t cnt = std::min<std::size_t>(kPackChunkVerts, superCount - lo);
+                                firedodo_d3d12_compact_rigged_vb::packBindVerts64To40(
+                                    srcBase + lo,
+                                    stageBase + lo,
+                                    cnt);
+                            });
+                        }
+                        else
+                        {
+                            firedodo_d3d12_compact_rigged_vb::packBindVerts64To40(
+                                srcBase,
+                                stageBase,
+                                superCount);
+                        }
                         std::memcpy(
-                            dstBytes + off * firedodo_d3d12_compact_rigged_vb::kCompactRiggedBindStrideBytes,
-                            sPackStageChunk.data(),
-                            chunkCount * firedodo_d3d12_compact_rigged_vb::kCompactRiggedBindStrideBytes);
+                            dstBytes + superOff * firedodo_d3d12_compact_rigged_vb::kCompactRiggedBindStrideBytes,
+                            stageBase,
+                            superCount * firedodo_d3d12_compact_rigged_vb::kCompactRiggedBindStrideBytes);
                     }
                 }
                 else

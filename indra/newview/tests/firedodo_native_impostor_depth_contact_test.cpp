@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Transitive real-GPU chain: independently tested native depth reprojection
 // feeds the independently tested main contact/blur path. This is deliberately
 // a native-vs-true-3D chain proof, not another claim of full GL pixel identity.

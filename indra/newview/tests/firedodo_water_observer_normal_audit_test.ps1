@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 param([string]$Directory = (Join-Path $PSScriptRoot '../../../build-vc170-64/firedodo-diagnostics/water-observer-normal-audit'))
 $ErrorActionPreference = 'Stop'
 # Exact operand strings, no register/opcode reassociation. Instruction numbers

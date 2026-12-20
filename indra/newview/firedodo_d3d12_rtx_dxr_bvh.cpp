@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_rtx_dxr_bvh.cpp
  * @brief DXR BLAS slab pool, compaction ring, and multi-part BVH cache implementation (M6b).
@@ -24,11 +26,13 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <thread>
 #include <vector>
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
@@ -68,6 +72,7 @@ ID3D12PipelineState*          sDxrRestirTemporalPso = nullptr;
 ID3D12PipelineState*          sDxrRestirSpatialShadePso = nullptr;
 ID3D12PipelineState*          sDxrRestirDenoisePso = nullptr;
 ID3D12PipelineState*          sDxrRadCacheResolvePso = nullptr;
+ID3D12PipelineState*          sDxrWaterReflPso = nullptr;
 ID3D12RootSignature*          sDxrOmmBakeRootSig = nullptr;
 ID3D12PipelineState*          sDxrOmmBakePso = nullptr;
 ID3D12StateObject*            sDxrSerRtPso = nullptr;
@@ -225,18 +230,26 @@ void DxrBlasSlabPool::reclaimCompletedFrees(
             deferredFrees.resize(writeIdx);
         }
 
-        // Keep 1 warm 16 MiB slab while active; retire surplus completely-idle slabs if any exist.
+        // Paket K: Keep up to warmSlabsToKeep (4 x 16 MiB static, 2 x 16 MiB skinned, 1 x 16 MiB OMM)
+        // warm while DXR is active and require 600 idle reclaim calls before retiring surplus slabs,
+        // eliminating 40-68 ms WDDM CreateCommittedResource BLAS slab stalls across teleports.
+        constexpr std::uint32_t kSurplusSlabIdleRetireCalls = 600u;
+        const std::size_t keepWarmCount = std::max<std::size_t>(1u, warmSlabsToKeep);
         std::size_t activeSlabCount = 0u;
-        for (const auto& s : slabs)
+        for (auto& s : slabs)
         {
             if (s.resource != nullptr)
             {
                 ++activeSlabCount;
+                if (s.liveAllocCount != 0u || s.liveBytes != 0u)
+                {
+                    s.idleReclaimCalls = 0u;
+                }
             }
         }
-        if (activeSlabCount > 1u)
+        if (activeSlabCount > keepWarmCount)
         {
-            for (std::size_t si = 0u; si < slabs.size() && activeSlabCount > 1u; ++si)
+            for (std::size_t si = 0u; si < slabs.size() && activeSlabCount > keepWarmCount; ++si)
             {
                 Slab& s = slabs[si];
                 if (!s.resource || s.liveAllocCount != 0u || s.liveBytes != 0u)
@@ -254,6 +267,11 @@ void DxrBlasSlabPool::reclaimCompletedFrees(
                 }
                 if (hasPendingDeferred)
                 {
+                    s.idleReclaimCalls = 0u;
+                    continue;
+                }
+                if (++s.idleReclaimCalls < kSurplusSlabIdleRetireCalls)
+                {
                     continue;
                 }
                 if (retireD3D12ResourceFenceDeferredOrDrain(
@@ -265,6 +283,7 @@ void DxrBlasSlabPool::reclaimCompletedFrees(
                 {
                     s.baseGpuVa = 0u;
                     s.capacityBytes = 0u;
+                    s.idleReclaimCalls = 0u;
                     s.freeRanges.clear();
                     --activeSlabCount;
                 }
@@ -276,7 +295,432 @@ void DxrBlasSlabPool::reclaimCompletedFrees(
     }
 }
 
-bool DxrBlasSlabPool::allocate(ID3D12Device5* dev5, UINT64 reqBytes, DxrBlasAllocation& outAlloc) noexcept
+    namespace
+    {
+        // Paket L: Background 16 MiB DXR BLAS/OMM slab pre-allocator.
+        // ID3D12Device::CreateCommittedResource is free-threaded; creating the next 16 MiB
+        // RAYTRACING_ACCELERATION_STRUCTURE slab on a worker thread eliminates 36-75 ms
+        // synchronous WDDM stalls inside DxrStaticBlasPrepare and BLAS compaction.
+        struct DxrBlasSlabPreallocPool
+        {
+            static constexpr std::uint32_t kMaxReadySlabs = 2u;
+
+            struct ReadySlab
+            {
+                ID3D12Device5* dev = nullptr;
+                ID3D12Resource* res = nullptr;
+            };
+
+            std::mutex mtx;
+            std::condition_variable cv;
+            std::thread worker;
+            bool workerStarted = false;
+            bool workerFailed = false;
+            bool stop = false;
+            bool creating = false;
+            ID3D12Device5* requestedDev = nullptr;
+            std::uint32_t requestedCount = 0u;
+            std::vector<ReadySlab> readySlabs;
+
+            ~DxrBlasSlabPreallocPool()
+            {
+                std::vector<ReadySlab> dropSlabs;
+                ID3D12Device5* dropDev = nullptr;
+                std::thread detachWorker;
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    stop = true;
+                    requestedCount = 0u;
+                    dropDev = requestedDev;
+                    requestedDev = nullptr;
+                    dropSlabs.swap(readySlabs);
+                    if (worker.joinable())
+                    {
+                        detachWorker = std::move(worker);
+                    }
+                    workerStarted = false;
+                }
+                cv.notify_all();
+                // Never join under Windows loader lock during static teardown; explicit
+                // shutdownAndJoin() joins cleanly before ID3D12Device teardown.
+                if (detachWorker.joinable())
+                {
+                    detachWorker.detach();
+                }
+                for (auto& rs : dropSlabs)
+                {
+                    if (rs.res) rs.res->Release();
+                }
+                if (dropDev) dropDev->Release();
+            }
+
+            void workerMain() noexcept
+            {
+                for (;;)
+                {
+                    ID3D12Device5* dev = nullptr;
+                    {
+                        std::unique_lock<std::mutex> lk(mtx);
+                        cv.wait(lk, [&]() {
+                            return stop ||
+                                (requestedDev != nullptr &&
+                                 readySlabs.size() < requestedCount &&
+                                 readySlabs.size() < kMaxReadySlabs);
+                        });
+                        if (stop)
+                        {
+                            return;
+                        }
+                        dev = requestedDev;
+                        if (!dev)
+                        {
+                            continue;
+                        }
+                        dev->AddRef();
+                        creating = true;
+                    }
+
+                    D3D12_HEAP_PROPERTIES defaultHeap = {};
+                    defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+                    D3D12_RESOURCE_DESC slabDesc = {};
+                    slabDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                    slabDesc.Width = DxrBlasSlabPool::kSlabBytes;
+                    slabDesc.Height = 1u;
+                    slabDesc.DepthOrArraySize = 1u;
+                    slabDesc.MipLevels = 1u;
+                    slabDesc.SampleDesc.Count = 1u;
+                    slabDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                    slabDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+                    ID3D12Resource* newSlabRes = nullptr;
+                    const HRESULT hr = dev->CreateCommittedResource(
+                        &defaultHeap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &slabDesc,
+                        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                        nullptr,
+                        __uuidof(ID3D12Resource),
+                        reinterpret_cast<void**>(&newSlabRes));
+                    if (SUCCEEDED(hr) && newSlabRes)
+                    {
+                        (void)newSlabRes->SetName(L"Firedodo_DxrBlasSlab16MB");
+                    }
+                    else
+                    {
+                        if (newSlabRes)
+                        {
+                            newSlabRes->Release();
+                            newSlabRes = nullptr;
+                        }
+                    }
+
+                    ID3D12Resource* dropRes = nullptr;
+                    {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        creating = false;
+                        if (newSlabRes)
+                        {
+                            if (!stop &&
+                                requestedDev == dev &&
+                                readySlabs.size() < kMaxReadySlabs)
+                            {
+                                try
+                                {
+                                    readySlabs.push_back(ReadySlab{ dev, newSlabRes });
+                                    newSlabRes = nullptr;
+                                }
+                                catch (...)
+                                {
+                                    dropRes = newSlabRes;
+                                    newSlabRes = nullptr;
+                                }
+                            }
+                            else
+                            {
+                                dropRes = newSlabRes;
+                                newSlabRes = nullptr;
+                            }
+                        }
+                        else if (requestedDev == dev)
+                        {
+                            // Avoid tight spin loop if WDDM allocation fails (e.g. OOM).
+                            requestedCount = static_cast<std::uint32_t>(readySlabs.size());
+                        }
+                    }
+                    if (dropRes)
+                    {
+                        dropRes->Release();
+                    }
+                    dev->Release();
+                }
+            }
+
+            bool isAvailable() noexcept
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                return !workerFailed;
+            }
+
+            bool hasReadySpare(ID3D12Device5* dev) noexcept
+            {
+                if (!dev)
+                {
+                    return false;
+                }
+                std::lock_guard<std::mutex> lk(mtx);
+                for (const auto& rs : readySlabs)
+                {
+                    if (rs.dev == dev && rs.res != nullptr)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            void requestSpare(ID3D12Device5* dev, std::uint32_t targetCount = 1u) noexcept
+            {
+                if (!dev || targetCount == 0u)
+                {
+                    return;
+                }
+                const std::uint32_t clampedTarget = std::min<std::uint32_t>(targetCount, kMaxReadySlabs);
+                std::vector<ReadySlab> staleSlabs;
+                ID3D12Device5* staleDev = nullptr;
+                bool shouldNotify = false;
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    if (workerFailed)
+                    {
+                        return;
+                    }
+                    if (!workerStarted)
+                    {
+                        stop = false;
+                        try
+                        {
+                            worker = std::thread(&DxrBlasSlabPreallocPool::workerMain, this);
+                            workerStarted = true;
+                        }
+                        catch (...)
+                        {
+                            workerFailed = true;
+                            return;
+                        }
+                    }
+                    if (requestedDev != dev)
+                    {
+                        staleDev = requestedDev;
+                        requestedDev = dev;
+                        requestedDev->AddRef();
+                        staleSlabs.swap(readySlabs);
+                        requestedCount = clampedTarget;
+                        shouldNotify = true;
+                    }
+                    else if (requestedCount < clampedTarget)
+                    {
+                        requestedCount = clampedTarget;
+                        shouldNotify = true;
+                    }
+                    else if (readySlabs.size() < requestedCount && !creating)
+                    {
+                        shouldNotify = true;
+                    }
+                }
+                if (shouldNotify)
+                {
+                    cv.notify_one();
+                }
+                for (auto& rs : staleSlabs)
+                {
+                    if (rs.res) rs.res->Release();
+                }
+                if (staleDev)
+                {
+                    staleDev->Release();
+                }
+            }
+
+            ID3D12Resource* takeReadySpare(ID3D12Device5* dev) noexcept
+            {
+                if (!dev)
+                {
+                    return nullptr;
+                }
+                ID3D12Resource* outRes = nullptr;
+                std::vector<ReadySlab> staleSlabs;
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    std::size_t writeIdx = 0u;
+                    for (std::size_t i = 0u; i < readySlabs.size(); ++i)
+                    {
+                        const ReadySlab rs = readySlabs[i];
+                        if (!outRes && rs.dev == dev && rs.res != nullptr)
+                        {
+                            outRes = rs.res;
+                            continue;
+                        }
+                        if (rs.dev != dev)
+                        {
+                            staleSlabs.push_back(rs);
+                            continue;
+                        }
+                        readySlabs[writeIdx++] = rs;
+                    }
+                    readySlabs.resize(writeIdx);
+                }
+                for (auto& rs : staleSlabs)
+                {
+                    if (rs.res) rs.res->Release();
+                }
+                return outRes;
+            }
+
+            void clearSparesAndCancelRequests() noexcept
+            {
+                std::vector<ReadySlab> dropSlabs;
+                ID3D12Device5* dropDev = nullptr;
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    requestedCount = 0u;
+                    dropDev = requestedDev;
+                    requestedDev = nullptr;
+                    dropSlabs.swap(readySlabs);
+                }
+                for (auto& rs : dropSlabs)
+                {
+                    if (rs.res) rs.res->Release();
+                }
+                if (dropDev)
+                {
+                    dropDev->Release();
+                }
+            }
+
+            void shutdownAndJoin() noexcept
+            {
+                std::vector<ReadySlab> dropSlabs;
+                ID3D12Device5* dropDev = nullptr;
+                std::thread joinWorker;
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    stop = true;
+                    requestedCount = 0u;
+                    dropDev = requestedDev;
+                    requestedDev = nullptr;
+                    dropSlabs.swap(readySlabs);
+                    if (worker.joinable())
+                    {
+                        joinWorker = std::move(worker);
+                    }
+                    workerStarted = false;
+                }
+                cv.notify_all();
+                if (joinWorker.joinable())
+                {
+                    try
+                    {
+                        joinWorker.join();
+                    }
+                    catch (...)
+                    {
+                    }
+                }
+                for (auto& rs : dropSlabs)
+                {
+                    if (rs.res) rs.res->Release();
+                }
+                if (dropDev)
+                {
+                    dropDev->Release();
+                }
+            }
+        };
+
+        DxrBlasSlabPreallocPool& dxrBlasSlabPrealloc() noexcept
+        {
+            static DxrBlasSlabPreallocPool sPool;
+            return sPool;
+        }
+    } // namespace
+
+UINT64 DxrBlasSlabPool::totalFreeBytes() const noexcept
+{
+    UINT64 total = 0u;
+    for (const auto& s : slabs)
+    {
+        if (!s.resource)
+        {
+            continue;
+        }
+        for (const auto& fr : s.freeRanges)
+        {
+            total += fr.size;
+        }
+    }
+    return total;
+}
+
+bool DxrBlasSlabPool::hasRoomInExistingSlabs(UINT64 reqBytes) const noexcept
+{
+    const UINT64 alignedBytes = std::max<UINT64>(
+        kAlignBytes, (reqBytes + (kAlignBytes - 1ULL)) & ~(kAlignBytes - 1ULL));
+    if (alignedBytes > kDedicatedThresholdBytes)
+    {
+        return false;
+    }
+    for (const auto& s : slabs)
+    {
+        if (!s.resource)
+        {
+            continue;
+        }
+        for (const auto& fr : s.freeRanges)
+        {
+            if (fr.size >= alignedBytes)
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool DxrBlasSlabPool::hasRoomOrReadySpare(ID3D12Device5* dev5, UINT64 reqBytes) const noexcept
+{
+    const UINT64 alignedBytes = std::max<UINT64>(
+        kAlignBytes, (reqBytes + (kAlignBytes - 1ULL)) & ~(kAlignBytes - 1ULL));
+    if (alignedBytes > kDedicatedThresholdBytes)
+    {
+        return false;
+    }
+    if (hasRoomInExistingSlabs(alignedBytes))
+    {
+        return true;
+    }
+    return dxrBlasSlabPrealloc().hasReadySpare(dev5);
+}
+
+void DxrBlasSlabPool::prefetchSpareSlabIfNeeded(
+    ID3D12Device5* dev5,
+    UINT64 freeHeadroomThresholdBytes) noexcept
+{
+    if (!dev5)
+    {
+        return;
+    }
+    if (totalFreeBytes() < freeHeadroomThresholdBytes)
+    {
+        dxrBlasSlabPrealloc().requestSpare(dev5, 1u);
+    }
+}
+
+bool DxrBlasSlabPool::allocate(
+    ID3D12Device5* dev5,
+    UINT64 reqBytes,
+    DxrBlasAllocation& outAlloc,
+    bool allowSyncSlabCreate) noexcept
 {
     outAlloc = {};
     if (!dev5)
@@ -291,6 +735,10 @@ bool DxrBlasSlabPool::allocate(ID3D12Device5* dev5, UINT64 reqBytes, DxrBlasAllo
 
     if (alignedBytes > kDedicatedThresholdBytes)
     {
+        if (!allowSyncSlabCreate)
+        {
+            return false;
+        }
         const UINT64 dedBytes = (alignedBytes + 65535ULL) & ~65535ULL;
         D3D12_RESOURCE_DESC desc = {};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -312,6 +760,7 @@ bool DxrBlasSlabPool::allocate(ID3D12Device5* dev5, UINT64 reqBytes, DxrBlasAllo
             return false;
         }
         (void)dedicated->SetName(L"Firedodo_DxrBlasDedicated");
+        ++createdResourceCount;
         outAlloc.slabIdx = UINT32_MAX;
         outAlloc.byteOffset = 0u;
         outAlloc.byteSize = dedBytes;
@@ -347,6 +796,7 @@ bool DxrBlasSlabPool::allocate(ID3D12Device5* dev5, UINT64 reqBytes, DxrBlasAllo
                     }
                     s.liveBytes += alignedBytes;
                     ++s.liveAllocCount;
+                    s.idleReclaimCalls = 0u;
                     totalSuballocatedBytes += alignedBytes;
 
                     outAlloc.slabIdx = static_cast<std::uint32_t>(si);
@@ -354,32 +804,50 @@ bool DxrBlasSlabPool::allocate(ID3D12Device5* dev5, UINT64 reqBytes, DxrBlasAllo
                     outAlloc.byteSize = alignedBytes;
                     outAlloc.gpuVa = s.baseGpuVa + chosenOffset;
                     outAlloc.dedicatedRes = nullptr;
+                    if (totalFreeBytes() < kSlabBytes)
+                    {
+                        dxrBlasSlabPrealloc().requestSpare(dev5, 1u);
+                    }
                     return true;
                 }
             }
         }
 
-        D3D12_RESOURCE_DESC slabDesc = {};
-        slabDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        slabDesc.Width = kSlabBytes;
-        slabDesc.Height = 1u;
-        slabDesc.DepthOrArraySize = 1u;
-        slabDesc.MipLevels = 1u;
-        slabDesc.SampleDesc.Count = 1u;
-        slabDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        slabDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-
-        ID3D12Resource* newSlabRes = nullptr;
-        if (FAILED(dev5->CreateCommittedResource(
-                &defaultHeap, D3D12_HEAP_FLAG_NONE, &slabDesc,
-                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, nullptr,
-                __uuidof(ID3D12Resource), reinterpret_cast<void**>(&newSlabRes))) ||
-            !newSlabRes)
+        ID3D12Resource* newSlabRes = dxrBlasSlabPrealloc().takeReadySpare(dev5);
+        if (newSlabRes != nullptr)
         {
-            return false;
+            ++asyncSpareAdoptedCount;
+            dxrBlasSlabPrealloc().requestSpare(dev5, 2u);
         }
+        else
+        {
+            dxrBlasSlabPrealloc().requestSpare(dev5, 2u);
+            if (!allowSyncSlabCreate)
+            {
+                return false;
+            }
+            D3D12_RESOURCE_DESC slabDesc = {};
+            slabDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            slabDesc.Width = kSlabBytes;
+            slabDesc.Height = 1u;
+            slabDesc.DepthOrArraySize = 1u;
+            slabDesc.MipLevels = 1u;
+            slabDesc.SampleDesc.Count = 1u;
+            slabDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            slabDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
-        (void)newSlabRes->SetName(L"Firedodo_DxrBlasSlab16MB");
+            if (FAILED(dev5->CreateCommittedResource(
+                    &defaultHeap, D3D12_HEAP_FLAG_NONE, &slabDesc,
+                    D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, nullptr,
+                    __uuidof(ID3D12Resource), reinterpret_cast<void**>(&newSlabRes))) ||
+                !newSlabRes)
+            {
+                return false;
+            }
+
+            (void)newSlabRes->SetName(L"Firedodo_DxrBlasSlab16MB");
+            ++createdResourceCount;
+        }
 
         std::size_t targetSlabIdx = slabs.size();
         for (std::size_t si = 0u; si < slabs.size(); ++si)
@@ -398,6 +866,7 @@ bool DxrBlasSlabPool::allocate(ID3D12Device5* dev5, UINT64 reqBytes, DxrBlasAllo
         Slab& ns = slabs[targetSlabIdx];
         ns.resource = newSlabRes;
         ns.baseGpuVa = newSlabRes->GetGPUVirtualAddress();
+        ns.idleReclaimCalls = 0u;
         ns.capacityBytes = kSlabBytes;
         ns.liveBytes = alignedBytes;
         ns.liveAllocCount = 1u;
@@ -514,6 +983,7 @@ bool DxrBlasSlabPool::retireAllSlabsFenceSafe(
     U64 presentCount,
     const char* reason) noexcept
 {
+    dxrBlasSlabPrealloc().clearSparesAndCancelRequests();
     bool allRetired = true;
     for (auto& s : slabs)
     {
@@ -547,6 +1017,7 @@ bool DxrBlasSlabPool::retireAllSlabsFenceSafe(
 
 void DxrBlasSlabPool::releaseAllAssumedDrained() noexcept
 {
+    dxrBlasSlabPrealloc().shutdownAndJoin();
     for (auto& s : slabs)
     {
         if (s.resource)
@@ -612,6 +1083,50 @@ float extractStaticPartCamDistSq(
     return dx * dx + dy * dy + dz * dz;
 }
 
+float extractStaticPartEdgeDistSq(
+    const FiredodoDxrStaticPartV1& part,
+    float camX,
+    float camY,
+    float camZ) noexcept
+{
+    const float centerDistSq = extractStaticPartCamDistSq(part, camX, camY, camZ);
+    float radius = 0.0f;
+    if (part.skinnedAabbExtent > 0.0f && std::isfinite(part.skinnedAabbExtent))
+    {
+        radius = std::min(part.skinnedAabbExtent * 0.5f, 256.0f);
+    }
+    else
+    {
+        // Conservative world bounding radius from worldTransform column scales (SL prims are unit-sized).
+        const float* m = part.worldTransform;
+        const float sx2 = m[0] * m[0] + m[4] * m[4] + m[8] * m[8];
+        const float sy2 = m[1] * m[1] + m[5] * m[5] + m[9] * m[9];
+        const float sz2 = m[2] * m[2] + m[6] * m[6] + m[10] * m[10];
+        const float diagSq = sx2 + sy2 + sz2;
+        if (diagSq > 0.0f && std::isfinite(diagSq))
+        {
+            radius = std::min(std::sqrt(diagSq) * 0.5f, 64.0f);
+        }
+    }
+    if (radius <= 0.0f)
+    {
+        return centerDistSq;
+    }
+    const float effDist = std::max(0.0f, std::sqrt(centerDistSq) - radius);
+    return effDist * effDist;
+}
+
+bool shouldForceDistantFoliageOpaque(
+    const FiredodoDxrStaticPartV1& part,
+    float camX,
+    float camY,
+    float camZ) noexcept
+{
+    // Phase 2 (F14): Measure camera-to-surface-edge distance instead of center distance so
+    // large megaprims and nearby canopy edges stay alpha-tested inside 72m.
+    return extractStaticPartEdgeDistSq(part, camX, camY, camZ) > (72.0f * 72.0f);
+}
+
 float extractSkinnedPartAabbExtent(const FiredodoDxrStaticPartV1& part) noexcept
 {
     if (part.skinnedAabbExtent > 0.0f && std::isfinite(part.skinnedAabbExtent))
@@ -639,6 +1154,12 @@ void releaseDynamicSkinnedBLASResourcesAssumedDrained() noexcept
             entry.alloc.dedicatedRes = nullptr;
         }
         entry.alloc = {};
+        entry.ommAlloc = {};
+        entry.ommScratchCap = 0u;
+        entry.ommMaterialKey = 0u;
+        entry.ommTriCount = 0u;
+        entry.hasOmm = false;
+        entry.ommBuilt = false;
     }
     sDynamicSkinnedSliceBlasCache.clear();
     sSkinnedBlasSlabPool.releaseAllAssumedDrained();
@@ -744,6 +1265,7 @@ bool DxrBlasCompactionRing::retireAllFenceSafe(
     U64& presentFenceValue,
     U64 presentCount) noexcept
 {
+    dxrBlasSlabPrealloc().clearSparesAndCancelRequests();
     bool allRetired = true;
     for (auto& s : slots)
     {
@@ -1096,6 +1618,12 @@ void retireAllDxrAccelerationCachesFenceSafe(
                     }
                 }
                 entry.alloc = {};
+                entry.ommAlloc = {};
+                entry.ommScratchCap = 0u;
+                entry.ommMaterialKey = 0u;
+                entry.ommTriCount = 0u;
+                entry.hasOmm = false;
+                entry.ommBuilt = false;
             }
             sDynamicSkinnedSliceBlasCache.swap(kept);
         }
@@ -1299,6 +1827,11 @@ void releaseDxrBindlessResourcesAssumedDrained(bool releasePipeline) noexcept
             sDxrRadCacheResolvePso->Release();
             sDxrRadCacheResolvePso = nullptr;
         }
+        if (sDxrWaterReflPso)
+        {
+            sDxrWaterReflPso->Release();
+            sDxrWaterReflPso = nullptr;
+        }
         if (sDxrRestirDenoisePso)
         {
             sDxrRestirDenoisePso->Release();
@@ -1457,7 +1990,7 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
     {
         if (firedodoCompileD3D12Sm69BindlessBytecode(
                 nativeDevice.get(),
-                "dxr_bindless_inline_trace_cs69_omm_v8",
+                "dxr_bindless_inline_trace_cs69_omm_v19",
                 hlslSrc,
                 std::strlen(hlslSrc),
                 "CSDxrBindlessTraceMain",
@@ -1482,7 +2015,7 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
     {
         if (!firedodoCompileD3D12Sm66BindlessBytecode(
                 nativeDevice.get(),
-                "dxr_bindless_inline_trace_cs66_v19",
+                "dxr_bindless_inline_trace_cs66_v30",
                 hlslSrc,
                 std::strlen(hlslSrc),
                 "CSDxrBindlessTraceMain",
@@ -1547,8 +2080,8 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
     HRESULT hrPso = firedodoLoadOrCreateComputePso(
         dev5,
         useSm69OmmPath
-            ? L"dxr_sm69_bindless_inline_rayquery_omm_cs_v6"
-            : L"dxr_sm66_bindless_inline_rayquery_cs_v16",
+            ? L"dxr_sm69_bindless_inline_rayquery_omm_cs_v13"
+            : L"dxr_sm66_bindless_inline_rayquery_cs_v23",
         psoDesc,
         &pso);
     if ((FAILED(hrPso) || !pso) && useSm69OmmPath)
@@ -1560,7 +2093,7 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
         compileErr.clear();
         if (firedodoCompileD3D12Sm66BindlessBytecode(
                 nativeDevice.get(),
-                "dxr_bindless_inline_trace_cs66_v19",
+                "dxr_bindless_inline_trace_cs66_v30",
                 hlslSrc,
                 std::strlen(hlslSrc),
                 "CSDxrBindlessTraceMain",
@@ -1574,7 +2107,7 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
             psoDesc.CS.BytecodeLength = csBytecode.size();
             hrPso = firedodoLoadOrCreateComputePso(
                 dev5,
-                L"dxr_sm66_bindless_inline_rayquery_cs_v16",
+                L"dxr_sm66_bindless_inline_rayquery_cs_v23",
                 psoDesc,
                 &pso);
         }
@@ -1632,10 +2165,11 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
             outPso = rPso;
         }
     };
-    buildRestirPso("dxr_restir_di_temporal_cs66_v5", "dxr_restir_di_temporal_cs69_omm_v3", "CSRestirDiTemporalMain", L"dxr_sm66_restir_di_temporal_cs_v5", L"dxr_sm69_restir_di_temporal_omm_cs_v3", true, sDxrRestirTemporalPso);
-    buildRestirPso("dxr_restir_di_spatial_shade_cs66_v6", "dxr_restir_di_spatial_shade_cs69_omm_v3", "CSRestirDiSpatialShadeMain", L"dxr_sm66_restir_di_spatial_shade_cs_v6", L"dxr_sm69_restir_di_spatial_shade_omm_cs_v3", true, sDxrRestirSpatialShadePso);
+    buildRestirPso("dxr_restir_di_temporal_cs66_v9", "dxr_restir_di_temporal_cs69_omm_v7", "CSRestirDiTemporalMain", L"dxr_sm66_restir_di_temporal_cs_v9", L"dxr_sm69_restir_di_temporal_omm_cs_v7", true, sDxrRestirTemporalPso);
+    buildRestirPso("dxr_restir_di_spatial_shade_cs66_v11", "dxr_restir_di_spatial_shade_cs69_omm_v8", "CSRestirDiSpatialShadeMain", L"dxr_sm66_restir_di_spatial_shade_cs_v11", L"dxr_sm69_restir_di_spatial_shade_omm_cs_v8", true, sDxrRestirSpatialShadePso);
     buildRestirPso("dxr_restir_di_denoise_cs66_v2", nullptr, "CSRestirDiDenoiseMain", L"dxr_sm66_restir_di_denoise_cs_v2", nullptr, false, sDxrRestirDenoisePso);
     buildRestirPso("dxr_rad_cache_resolve_cs66_v1", nullptr, "CSDxrRadCacheResolveMain", L"dxr_sm66_rad_cache_resolve_cs_v1", nullptr, false, sDxrRadCacheResolvePso);
+    buildRestirPso("dxr_water_refl_cs66_v1", "dxr_water_refl_cs69_omm_v1", "CSDxrWaterReflMain", L"dxr_sm66_water_refl_cs_v1", L"dxr_sm69_water_refl_omm_cs_v1", true, sDxrWaterReflPso);
 
     // Wildfire R157: Build GPU OMM baker compute pipeline (CSDxrOmmBakeMain) only when SM 6.9 OMM path is active.
     sDxrSm69OmmPsoActive = false;
@@ -1726,7 +2260,7 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
         std::string serErr;
         if (firedodoCompileD3D12Sm69BindlessBytecode(
                 nativeDevice.get(),
-                "dxr_bindless_ser_lib69_v1",
+                "dxr_bindless_ser_lib69_v9",
                 hlslSrc,
                 std::strlen(hlslSrc),
                 "",
@@ -1857,6 +2391,7 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
                          << ", ReSTIR DI="
                          << ((sDxrRestirTemporalPso && sDxrRestirSpatialShadePso) ? 1 : 0)
                          << ", RadCache=" << (sDxrRadCacheResolvePso ? 1 : 0)
+                         << ", WaterRT=" << (sDxrWaterReflPso ? 1 : 0)
                          << ", OMM=" << (sDxrSm69OmmPsoActive ? 1 : 0)
                          << ", SER_HW=" << (sDxrSerActuallyReorders ? 1 : 0)
                          << ", SER_RTPSO=" << (sDxrSerRtPsoActive ? 1 : 0) << ")." << LL_ENDL;
@@ -1903,6 +2438,9 @@ std::uint64_t computeDxrPartOmmMaterialKey(const FiredodoDxrStaticPartV1& part) 
     h = mix64(h, static_cast<std::uint64_t>(m.materialFlags & (2048u | 65536u)));
     h = mix64(h, (static_cast<std::uint64_t>(fbits(m.uvScaleAndCutoff[0])) << 32u) | fbits(m.uvScaleAndCutoff[1]));
     h = mix64(h, (static_cast<std::uint64_t>(fbits(m.uvScaleAndCutoff[2])) << 32u) | fbits(m.baseColor[3]));
+    // Phase 2 (OMM): Mix world texture slot generation so streamed mip upgrades / slot replacements
+    // invalidate cached OMM bakes automatically.
+    h = mix64(h, firedodoQueryWorldTexHeapSlotOmmVersion(m.baseColorHeapIdx));
     return (h != 0u) ? h : 1u;
 }
 
@@ -1947,6 +2485,41 @@ UINT computeDxrStaticInstanceFlags(
             : D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE);
 }
 
+UINT computeDxrSkinnedInstanceFlags(
+    const FiredodoDxrStaticPartV1& part,
+    const DynamicSkinnedSliceBlasEntry* entry,
+    bool ommEnabledThisFrame) noexcept
+{
+    const bool hasAlphaCut = (part.instanceMeta.uvScaleAndCutoff[2] > 0.0f);
+#if defined(D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_BYTE_ALIGNMENT)
+    if (entry && entry->hasOmm && entry->ommAlloc.valid())
+    {
+        const bool matMatches =
+            ommEnabledThisFrame &&
+            sDxrSm69OmmPsoActive &&
+            (part.instanceMeta.materialFlags & (1u << 19)) == 0u &&
+            (part.instanceMeta.normalHeapIdx & 0x80000000u) == 0u &&
+            (entry->ommMaterialKey == computeDxrPartOmmMaterialKey(part));
+        if (matMatches)
+        {
+            return D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
+        }
+        return D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE |
+            D3D12_RAYTRACING_INSTANCE_FLAG_DISABLE_OMMS |
+            (hasAlphaCut
+                ? D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE
+                : D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE);
+    }
+#else
+    (void)entry;
+    (void)ommEnabledThisFrame;
+#endif
+    return D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE |
+        (hasAlphaCut
+            ? D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE
+            : D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE);
+}
+
 bool ensureDxrOmmBakeStagingSlice(
     ID3D12Device5* dev5,
     UINT sliceIdx,
@@ -1966,13 +2539,17 @@ bool ensureDxrOmmBakeStagingSlice(
     {
         return false;
     }
-    auto ensureBuf = [&](ID3D12Resource*& slotRes, UINT64& slotCap, UINT64 reqBytes, const wchar_t* name, const char* reason) noexcept -> bool
+    auto ensureBuf = [&](ID3D12Resource*& slotRes, UINT64& slotCap, UINT64 reqBytes, UINT64 minFloorBytes, const wchar_t* name, const char* reason) noexcept -> bool
     {
-        const UINT64 aligned = std::max<UINT64>(4096ULL, (reqBytes + 255ULL) & ~255ULL);
-        if (slotRes && slotCap >= aligned)
+        const UINT64 reqAligned = std::max<UINT64>(4096ULL, (reqBytes + 255ULL) & ~255ULL);
+        if (slotRes && slotCap >= reqAligned)
         {
             return true;
         }
+        // Paket K: Pre-size OMM bake staging with a warm floor + 2x geometric growth (64 KiB aligned)
+        // so streaming foliage batches allocate once per slot instead of stalling 24 ms on repeated grows.
+        const UINT64 grown = std::max<UINT64>({reqAligned, minFloorBytes, slotCap * 2ULL});
+        const UINT64 aligned = (grown + 65535ULL) & ~65535ULL;
         D3D12_HEAP_PROPERTIES hp = {};
         hp.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC rd = {};
@@ -2006,10 +2583,12 @@ bool ensureDxrOmmBakeStagingSlice(
         slotCap = aligned;
         return true;
     };
+    constexpr UINT64 kOmmRawStagingWarmFloorBytes = 2ULL * 1024ULL * 1024ULL;
+    constexpr UINT64 kOmmDescStagingWarmFloorBytes = 512ULL * 1024ULL;
     return ensureBuf(sDxrOmmBakeStagingRaw[sliceIdx], sDxrOmmBakeStagingRawCap[sliceIdx], needRawBytes,
-                     L"Firedodo_DxrOmmBakeStagingRaw", "dxr-omm-raw-grow") &&
+                     kOmmRawStagingWarmFloorBytes, L"Firedodo_DxrOmmBakeStagingRaw", "dxr-omm-raw-grow") &&
            ensureBuf(sDxrOmmBakeStagingDescs[sliceIdx], sDxrOmmBakeStagingDescsCap[sliceIdx], needDescBytes,
-                     L"Firedodo_DxrOmmBakeStagingDescs", "dxr-omm-desc-grow");
+                     kOmmDescStagingWarmFloorBytes, L"Firedodo_DxrOmmBakeStagingDescs", "dxr-omm-desc-grow");
 }
 
 D3D12_RAYTRACING_GEOMETRY_DESC describeDxrTrianglesWithStride(
@@ -2023,7 +2602,7 @@ D3D12_RAYTRACING_GEOMETRY_DESC describeDxrTrianglesWithStride(
         static_cast<std::uint64_t>(std::max<std::int32_t>(0, range.baseVertex));
     D3D12_RAYTRACING_GEOMETRY_DESC geomDesc = {};
     geomDesc.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
-    geomDesc.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_NONE;
+    geomDesc.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION;
     geomDesc.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
     geomDesc.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
     geomDesc.Triangles.IndexCount = range.indexCount;
@@ -2434,7 +3013,7 @@ bool evictUnusedStaticBlasEntriesWithHysteresis(
     }
 
     constexpr std::uint64_t kStaticBlasMinRetainFrames = 360ULL;
-    constexpr UINT64 kStaticBlasSoftCapBytes = 192ULL * 1024ULL * 1024ULL;
+    constexpr UINT64 kStaticBlasSoftCapBytes = 512ULL * 1024ULL * 1024ULL;
 
     try
     {
@@ -2499,7 +3078,7 @@ bool evictUnusedStaticBlasEntriesWithHysteresis(
 
         if (!anyToEvict)
         {
-            sMultiPartBlasCacheBytes = sStaticBlasSlabPool.totalUsedBytes();
+            sMultiPartBlasCacheBytes = sStaticBlasSlabPool.totalUsedBytes() + sStaticOmmSlabPool.totalUsedBytes();
             return true;
         }
 
@@ -2581,6 +3160,7 @@ void tickStaticBlasCacheIdleFrame(
     U64 presentCount) noexcept
 {
     ++sStaticBlasFrameSerial;
+    sStaticBlasSlabPool.warmSlabsToKeep = 6u;
     sStaticBlasSlabPool.reclaimCompletedFrees(
         completedBridgeFence,
         devicePtr, queuePtr,
@@ -2708,6 +3288,7 @@ bool tryReuseMultiPartStaticBLASResourcesFromSnapshot(
     }
 
     ++sStaticBlasFrameSerial;
+    sStaticBlasSlabPool.warmSlabsToKeep = 6u;
     sStaticBlasSlabPool.reclaimCompletedFrees(
         completedBridgeFence,
         devicePtr, queuePtr,
@@ -2781,6 +3362,7 @@ bool prepareMultiPartStaticBLASResources(
     outMaxScratchBytes = 0u;
 
     ++sStaticBlasFrameSerial;
+    sStaticBlasSlabPool.warmSlabsToKeep = 6u;
     sStaticBlasSlabPool.reclaimCompletedFrees(
         completedBridgeFence,
         devicePtr, queuePtr,
@@ -3077,15 +3659,15 @@ bool prepareMultiPartStaticBLASResources(
                     ((camPos - sLastBlasPrepCamPos).lengthSquared() > (0.04f * 0.04f));
                 sLastBlasPrepCamPos = camPos;
                 sHasLastBlasPrepCamPos = true;
-                // R82 (D6) + Wildfire R159f: Govern cold static BLAS intake with a per-frame CPU budget
-                // while granting close-range (<= 24m) LOD transitions a priority fast-track allowance so
-                // walking closer to trees/buildings never drops their shadow caster from TLAS for 1-5 frames.
-                const std::uint32_t kMaxColdStaticBlasBuildsPerFrame = isBlasCamMoving ? 24u : 64u;
-                const std::uint32_t kMaxNearColdStaticBlasBuildsPerFrame = isBlasCamMoving ? 48u : 80u;
-                const std::uint32_t kMaxColdStaticBlasTrisPerFrame = isBlasCamMoving ? 120000u : 300000u;
-                const std::uint32_t kMaxNearColdStaticBlasTrisPerFrame = isBlasCamMoving ? 240000u : 400000u;
-                const std::int64_t kColdStaticBlasBudgetUs = isBlasCamMoving ? 1500 : 3000;
-                const std::int64_t kNearColdStaticBlasBudgetUs = isBlasCamMoving ? 3500 : 4500;
+                // R82 (D6) + Wildfire R159f + Paket K: Govern cold static BLAS intake with tighter
+                // per-frame CPU + WDDM resource-creation budgets while keeping <= 40m close-range
+                // fast-track priority so walking/teleporting never stacks 40-68 ms BLAS stalls.
+                const std::uint32_t kMaxColdStaticBlasBuildsPerFrame = isBlasCamMoving ? 16u : 32u;
+                const std::uint32_t kMaxNearColdStaticBlasBuildsPerFrame = isBlasCamMoving ? 24u : 48u;
+                const std::uint32_t kMaxColdStaticBlasTrisPerFrame = isBlasCamMoving ? 100000u : 220000u;
+                const std::uint32_t kMaxNearColdStaticBlasTrisPerFrame = isBlasCamMoving ? 180000u : 320000u;
+                const std::int64_t kColdStaticBlasBudgetUs = isBlasCamMoving ? 1200 : 2200;
+                const std::int64_t kNearColdStaticBlasBudgetUs = isBlasCamMoving ? 2200 : 3200;
                 // BUG-08: Widen close-range priority radius to 40m so nearby trees/foliage never drop out of TLAS.
                 constexpr float kNearColdBlasPriorityDistSq = 40.0f * 40.0f;
                 const auto coldIntakeStartTime = std::chrono::steady_clock::now();
@@ -3148,12 +3730,14 @@ bool prepareMultiPartStaticBLASResources(
                     std::size_t partIdx = 0u;
                     float distSq = 0.0f;
                     firedodo_dxr_static::GeometryKey key{};
+                    bool isOmmUpgrade = false;
                 };
 
                 static thread_local std::vector<std::size_t> sChosenCacheIdx;
                 static thread_local std::vector<ColdCandidate> sColdCandidates;
                 sChosenCacheIdx.assign(rawParts.size(), SIZE_MAX);
                 sColdCandidates.clear();
+                const bool ommEnabledThisFrame = firedodoQueryDirectNativeDxrOpacityMicromapsEnabled();
 
                 for (std::size_t pi = 0u; pi < rawParts.size(); ++pi)
                 {
@@ -3186,6 +3770,23 @@ bool prepareMultiPartStaticBLASResources(
                                 cachedEntry.arenaGen = curStaticArenaGen;
                             }
                             sChosenCacheIdx[pi] = foundIdx;
+                            // Phase 1.1 / Phase 2 (Item 13, F6): Lazily upgrade cached non-OMM alpha-cut
+                            // BLASes (and re-bake when material/texture-generation key changes), keeping
+                            // sChosenCacheIdx[pi] pointing at the existing BLAS if frame budget defers it.
+                            if (ommEnabledThisFrame && isDxrPartEligibleForStaticOmm(part))
+                            {
+                                const std::uint64_t wantMatKey = computeDxrPartOmmMaterialKey(part);
+                                if (!cachedEntry.hasOmm ||
+                                    (cachedEntry.ommBuilt && cachedEntry.ommMaterialKey != wantMatKey))
+                                {
+                                    ColdCandidate up{};
+                                    up.partIdx = pi;
+                                    up.distSq = extractStaticPartCamDistSq(part, camPos.mV[0], camPos.mV[1], camPos.mV[2]);
+                                    up.key = key;
+                                    up.isOmmUpgrade = true;
+                                    sColdCandidates.push_back(up);
+                                }
+                            }
                             continue;
                         }
                     }
@@ -3222,16 +3823,19 @@ bool prepareMultiPartStaticBLASResources(
                     std::uint32_t coldBuildsScheduled = 0u;
                     std::uint32_t coldTrisScheduled = 0u;
                     std::uint32_t coldOmmBuildsScheduled = 0u;
-                    constexpr std::uint32_t kMaxColdOmmBuildsPerFrame = 12u;
-                    constexpr UINT64 kStaticOmmSoftCapBytes = 48ULL * 1024ULL * 1024ULL;
-                    const bool ommEnabledThisFrame = firedodoQueryDirectNativeDxrOpacityMicromapsEnabled();
+                    const std::uint64_t startStaticCreates =
+                        sStaticBlasSlabPool.createdResourceCount + sStaticOmmSlabPool.createdResourceCount;
+                    const bool asyncBlasPreallocAvailable = dxrBlasSlabPrealloc().isAvailable();
+                    sStaticBlasSlabPool.prefetchSpareSlabIfNeeded(dev5, DxrBlasSlabPool::kSlabBytes);
+                    constexpr std::uint32_t kMaxColdOmmBuildsPerFrame = 20u;
+                    constexpr UINT64 kStaticOmmSoftCapBytes = 64ULL * 1024ULL * 1024ULL;
                     for (const ColdCandidate& cc : sColdCandidates)
                     {
                         std::size_t foundIdx = findStaticHash(cc.key);
                         if (foundIdx != SIZE_MAX)
                         {
                             auto& existing = sMultiPartStaticBlasCache[foundIdx];
-                            if (existing.alloc.valid() && existing.usedThisFrame)
+                            if (existing.alloc.valid() && existing.usedThisFrame && !cc.isOmmUpgrade)
                             {
                                 existing.lastUsedFrame = sStaticBlasFrameSerial;
                                 existing.arenaGen = curStaticArenaGen;
@@ -3257,15 +3861,25 @@ bool prepareMultiPartStaticBLASResources(
                             : kColdStaticBlasBudgetUs;
                         if (coldBuildsScheduled >= effMaxBuilds)
                         {
+                            if (!isNearPriorityCold) { break; }
                             continue;
                         }
                         if (coldBuildsScheduled >= 1u)
                         {
+                            // Paket K: Never stack multiple WDDM CreateCommittedResource BLAS/OMM slab
+                            // allocations into the same render frame (eliminates 60-289 ms bursts).
+                            const std::uint64_t curStaticCreates =
+                                sStaticBlasSlabPool.createdResourceCount + sStaticOmmSlabPool.createdResourceCount;
+                            if (curStaticCreates > startStaticCreates)
+                            {
+                                break;
+                            }
                             const auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
                                 std::chrono::steady_clock::now() - coldIntakeStartTime).count();
                             if (elapsedUs >= effBudgetUs ||
                                 coldTrisScheduled >= effMaxTris)
                             {
+                                if (!isNearPriorityCold) { break; }
                                 continue;
                             }
                         }
@@ -3294,7 +3908,6 @@ bool prepareMultiPartStaticBLASResources(
                         D3D12_RAYTRACING_GEOMETRY_OMM_LINKAGE_DESC ommLinkDesc = {};
                         if (ommEnabledThisFrame &&
                             coldOmmBuildsScheduled < kMaxColdOmmBuildsPerFrame &&
-                            sColdCandidates.size() <= 24u &&
                             sStaticOmmSlabPool.totalUsedBytes() < kStaticOmmSoftCapBytes &&
                             isDxrPartEligibleForStaticOmm(part))
                         {
@@ -3319,15 +3932,19 @@ bool prepareMultiPartStaticBLASResources(
                                 256ULL, (ommPre.ResultDataMaxSizeInBytes + 255ULL) & ~255ULL);
                             const UINT64 needOmmScratch = std::max<UINT64>(
                                 256ULL, (ommPre.ScratchDataSizeInBytes + 255ULL) & ~255ULL);
+                            const bool allowSyncOmmSlab =
+                                !asyncBlasPreallocAvailable ||
+                                (sStaticOmmSlabPool.slabs.empty() && coldBuildsScheduled == 0u);
                             if (ommPre.ResultDataMaxSizeInBytes > 0u &&
-                                sStaticOmmSlabPool.allocate(dev5, needOmmResult, newOmmAlloc))
+                                (sStaticOmmSlabPool.totalUsedBytes() + needOmmResult <= kStaticOmmSoftCapBytes) &&
+                                sStaticOmmSlabPool.allocate(dev5, needOmmResult, newOmmAlloc, allowSyncOmmSlab))
                             {
                                 ommLinkDesc.OpacityMicromapIndexBuffer = { 0ULL, 0ULL };
                                 ommLinkDesc.OpacityMicromapIndexFormat = DXGI_FORMAT_UNKNOWN;
                                 ommLinkDesc.OpacityMicromapBaseLocation = 0u;
                                 ommLinkDesc.OpacityMicromapArray = newOmmAlloc.gpuVa;
                                 geomDesc.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_OMM_TRIANGLES;
-                                geomDesc.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_NONE;
+                                geomDesc.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION;
                                 geomDesc.OmmTriangles.pTriangles = &ommBaseTriDesc;
                                 geomDesc.OmmTriangles.pOmmLinkage = &ommLinkDesc;
                                 blasInputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_DISABLE_OMMS;
@@ -3338,6 +3955,11 @@ bool prepareMultiPartStaticBLASResources(
                                 buildWithOmm = true;
                             }
                         }
+                        if (cc.isOmmUpgrade && !buildWithOmm)
+                        {
+                            // Keep the existing built non-OMM BLAS intact if OMM allocation or budget deferred upgrade.
+                            continue;
+                        }
 #endif
 
                         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuildInfo = {};
@@ -3346,6 +3968,37 @@ bool prepareMultiPartStaticBLASResources(
                             256ULL, (prebuildInfo.ResultDataMaxSizeInBytes + 255ULL) & ~255ULL);
                         const UINT64 neededScratchBytes = std::max<UINT64>(
                             256ULL, (prebuildInfo.ScratchDataSizeInBytes + 255ULL) & ~255ULL);
+
+                        // Paket L: Never stall the render thread 36-43 ms on a synchronous 16 MiB
+                        // WDDM slab creation during live streaming when the async worker can hand
+                        // over a ready slab in 1-2 frames. Allow sync bootstrap only when the pool
+                        // has zero slabs yet (or if worker thread creation failed).
+                        const bool needFreshAlloc =
+                            (foundIdx == SIZE_MAX) ||
+                            !(sMultiPartStaticBlasCache[foundIdx].alloc.valid() &&
+                              sMultiPartStaticBlasCache[foundIdx].alloc.byteSize >= neededResultBytes &&
+                              !buildWithOmm &&
+                              !sMultiPartStaticBlasCache[foundIdx].hasOmm);
+                        const bool allowSyncColdBlasSlab =
+                            !asyncBlasPreallocAvailable ||
+                            (sStaticBlasSlabPool.slabs.empty() && coldBuildsScheduled == 0u);
+                        if (needFreshAlloc &&
+                            !allowSyncColdBlasSlab &&
+                            neededResultBytes <= DxrBlasSlabPool::kDedicatedThresholdBytes &&
+                            !sStaticBlasSlabPool.hasRoomOrReadySpare(dev5, neededResultBytes))
+                        {
+                            if (newOmmAlloc.valid())
+                            {
+                                (void)sStaticOmmSlabPool.freeAllocation(
+                                    newOmmAlloc, 0u, false, completedBridgeFence,
+                                    devicePtr, queuePtr,
+                                    mainFencePtr, mainFenceEvent, mainFenceValue,
+                                    presentFencePtr, presentFenceEvent, presentFenceValue,
+                                    presentCount, "dxr-multipart-omm-defer-slab", 0u);
+                            }
+                            dxrBlasSlabPrealloc().requestSpare(dev5, 1u);
+                            break;
+                        }
 
                         if (foundIdx != SIZE_MAX)
                         {
@@ -3413,8 +4066,11 @@ bool prepareMultiPartStaticBLASResources(
                             }
                         }
 
+                        const bool allowSyncBlasSlab =
+                            !asyncBlasPreallocAvailable ||
+                            (sStaticBlasSlabPool.slabs.empty() && coldBuildsScheduled == 0u);
                         DxrBlasAllocation newAlloc{};
-                        if (!sStaticBlasSlabPool.allocate(dev5, neededResultBytes, newAlloc))
+                        if (!sStaticBlasSlabPool.allocate(dev5, neededResultBytes, newAlloc, allowSyncBlasSlab))
                         {
                             if (newOmmAlloc.valid())
                             {
@@ -3424,6 +4080,12 @@ bool prepareMultiPartStaticBLASResources(
                                     mainFencePtr, mainFenceEvent, mainFenceValue,
                                     presentFencePtr, presentFenceEvent, presentFenceValue,
                                     presentCount, "dxr-multipart-omm-blas-oom", 0u);
+                            }
+                            if (!allowSyncBlasSlab)
+                            {
+                                // Background worker is allocating the next 16 MiB slab off-thread;
+                                // defer remaining cold builds to next frame instead of stalling 40-60 ms.
+                                break;
                             }
                             ok = false;
                             break;
@@ -3507,6 +4169,63 @@ bool prepareMultiPartStaticBLASResources(
                     {
                         ok = false;
                     }
+                    else if ((sStaticBlasFrameSerial % 300u) == 0u)
+                    {
+                        std::size_t alphaCutParts = 0u;
+                        std::size_t ommEligibleParts = 0u;
+                        std::size_t ommEligibleBackedParts = 0u;
+                        std::size_t ommBackedParts = 0u;
+                        std::size_t ommBuiltParts = 0u;
+                        for (std::size_t pi = 0u; pi < outAdmittedParts.size(); ++pi)
+                        {
+                            const auto& part = outAdmittedParts[pi];
+                            if (part.instanceMeta.uvScaleAndCutoff[2] > 0.0f &&
+                                (part.instanceMeta.materialFlags & (1u << 19)) == 0u)
+                            {
+                                ++alphaCutParts;
+                                const bool partEligible = isDxrPartEligibleForStaticOmm(part);
+                                if (partEligible)
+                                {
+                                    ++ommEligibleParts;
+                                }
+                                const std::size_t ci = outCacheIndices[pi];
+                                if (ci < sMultiPartStaticBlasCache.size())
+                                {
+                                    const auto& e = sMultiPartStaticBlasCache[ci];
+                                    if (e.hasOmm && e.ommAlloc.valid())
+                                    {
+                                        ++ommBackedParts;
+                                        if (partEligible)
+                                        {
+                                            ++ommEligibleBackedParts;
+                                        }
+                                        if (e.ommBuilt)
+                                        {
+                                            ++ommBuiltParts;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (alphaCutParts > 0u || ommBackedParts > 0u)
+                        {
+                            firedodoPublishDxrOmmCoverageCounts(
+                                static_cast<std::uint32_t>(ommEligibleBackedParts),
+                                static_cast<std::uint32_t>(ommEligibleParts));
+                            const double ommPoolMB =
+                                static_cast<double>(sStaticOmmSlabPool.totalUsedBytes()) / (1024.0 * 1024.0);
+                            LL_INFOS("Firedodo") << "[DxrOmmStats] staticParts=" << outAdmittedParts.size()
+                                << " alphaCut=" << alphaCutParts
+                                << " eligible=" << ommEligibleParts
+                                << " hasOmm=" << ommBackedParts
+                                << " builtOmm=" << ommBuiltParts
+                                << " ommPoolMB=" << ommPoolMB << LL_ENDL;
+                        }
+                        else
+                        {
+                            firedodoPublishDxrOmmCoverageCounts(0u, 0u);
+                        }
+                    }
                 }
             }
             catch (...)
@@ -3526,7 +4245,7 @@ bool prepareMultiPartStaticBLASResources(
 
     const bool shouldRunHysteresisEvict =
         ((sStaticBlasFrameSerial & 127u) == 0u) ||
-        (sStaticBlasSlabPool.totalUsedBytes() >= (176ULL * 1024ULL * 1024ULL));
+        (sStaticBlasSlabPool.totalUsedBytes() >= (480ULL * 1024ULL * 1024ULL));
     if (shouldRunHysteresisEvict &&
         !evictUnusedStaticBlasEntriesWithHysteresis(
             completedBridgeFence,
@@ -3641,6 +4360,8 @@ bool prepareMultiPartDynamicSkinnedBLASResources(
     outMaxScratchBytes = 0u;
 
     ++sSkinnedBlasFrameSerial;
+    sSkinnedBlasSlabPool.warmSlabsToKeep = 2u;
+    sSkinnedBlasSlabPool.prefetchSpareSlabIfNeeded(dev5, DxrBlasSlabPool::kSlabBytes);
     sSkinnedBlasSlabPool.reclaimCompletedFrees(
         completedBridgeFence,
         devicePtr, queuePtr,
@@ -3674,13 +4395,30 @@ bool prepareMultiPartDynamicSkinnedBLASResources(
                 {
                     if (!entry.alloc.valid() || entry.vb != skinnedVbRes || entry.ib != riggedIbRes)
                     {
-                        if (!entry.alloc.valid() ||
+                        const bool ommFreed = !entry.ommAlloc.valid() ||
+                            sStaticOmmSlabPool.freeAllocation(
+                                entry.ommAlloc, entry.lastSubmittedFence, entry.ommBuilt, completedBridgeFence,
+                                devicePtr, queuePtr,
+                                mainFencePtr, mainFenceEvent, mainFenceValue,
+                                presentFencePtr, presentFenceEvent, presentFenceValue,
+                                presentCount, "dxr-skinned-omm-buffer-swap-evict", entry.lastAsyncDxrFence);
+                        if (ommFreed)
+                        {
+                            entry.ommAlloc = {};
+                            entry.ommScratchCap = 0u;
+                            entry.ommMaterialKey = 0u;
+                            entry.ommTriCount = 0u;
+                            entry.hasOmm = false;
+                            entry.ommBuilt = false;
+                        }
+                        const bool blasFreed = !entry.alloc.valid() ||
                             sSkinnedBlasSlabPool.freeAllocation(
                                 entry.alloc, entry.lastSubmittedFence, entry.built, completedBridgeFence,
                                 devicePtr, queuePtr,
                                 mainFencePtr, mainFenceEvent, mainFenceValue,
                                 presentFencePtr, presentFenceEvent, presentFenceValue,
-                                presentCount, "dxr-skinned-blas-buffer-swap-evict", entry.lastAsyncDxrFence))
+                                presentCount, "dxr-skinned-blas-buffer-swap-evict", entry.lastAsyncDxrFence);
+                        if (ommFreed && blasFreed)
                         {
                             ++outRetired;
                             continue;
@@ -3837,65 +4575,44 @@ bool prepareMultiPartDynamicSkinnedBLASResources(
                         (cachedEntry.initialAabbExtent > 1e-3f) &&
                         (curExtent > cachedEntry.initialAabbExtent * kSkinnedAabbGrowthRebuildRatio);
                     const bool hitRefitCap = (cachedEntry.refitCount >= kMaxSkinnedRefitsBeforeRebuild);
-
                     if (cachedEntry.poseHash == pHash && !hitRefitCap && !extentGrew2x)
                     {
                         chosenOps[partIdx] = SkinnedBlasOp::None;
                         ++outReused;
                         return;
                     }
-                    const std::uint64_t framesSinceRefit =
-                        (sSkinnedBlasFrameSerial >= cachedEntry.lastRefitFrame)
-                            ? (sSkinnedBlasFrameSerial - cachedEntry.lastRefitFrame)
-                            : 3u;
-                    const std::uint64_t minRefitInterval = (partIdx < kFullRateExtraSkinnedPartsEnd) ? 1u : 2u;
-                    const bool allowRefit =
-                        (partIdx < kAlwaysRefitNearestSkinnedParts) ||
-                        (extraCrowdRefitsUsed < kMaxExtraCrowdRefitsPerFrame && framesSinceRefit >= minRefitInterval);
-                    if (allowRefit || hitRefitCap || extentGrew2x)
+                    // Update every changed skinned part on the same frame via PERFORM_UPDATE refit
+                    // (no crowd staggering, preventing body/clothes desync in mirrors), while rolling
+                    // full rebuilds handle refitCap (64) and >2x AABB growth.
+                    if (hitRefitCap || extentGrew2x)
                     {
-                        if (hitRefitCap || extentGrew2x)
-                        {
-                            if (partIdx >= kAlwaysRefitNearestSkinnedParts)
-                            {
-                                ++extraCrowdRefitsUsed;
-                            }
-                            rollingRebuildCandidates.push_back(RollingSkinnedRebuildCandidate{
-                                cacheIdx, partIdx, pHash, cachedEntry.refitCount, curExtent, extentGrew2x });
-                            outMaxScratchBytes = std::max(outMaxScratchBytes, cachedEntry.scratchCap);
-                            return;
-                        }
-                        if (partIdx >= kAlwaysRefitNearestSkinnedParts)
-                        {
-                            ++extraCrowdRefitsUsed;
-                        }
-                        // R78: Stage pendingPoseHash and commit poseHash only after GPU submission succeeds.
-                        cachedEntry.pendingPoseHash = pHash;
-                        cachedEntry.lastRefitFrame = sSkinnedBlasFrameSerial;
-                        ++cachedEntry.refitCount;
-                        cachedEntry.prevAabbExtent = curExtent;
+                        rollingRebuildCandidates.push_back(RollingSkinnedRebuildCandidate{
+                            cacheIdx, partIdx, pHash, cachedEntry.refitCount, curExtent, extentGrew2x });
                         outMaxScratchBytes = std::max(outMaxScratchBytes, cachedEntry.scratchCap);
-                        chosenOps[partIdx] = SkinnedBlasOp::Refit;
-                        ++outRefitted;
+                        return;
                     }
-                    else
-                    {
-                        // Keep previous poseHash intact so staggered crowd slice catches up on a subsequent frame.
-                        chosenOps[partIdx] = SkinnedBlasOp::None;
-                        ++outReused;
-                    }
+                    cachedEntry.pendingPoseHash = pHash;
+                    cachedEntry.lastRefitFrame = sSkinnedBlasFrameSerial;
+                    ++cachedEntry.refitCount;
+                    cachedEntry.prevAabbExtent = curExtent;
+                    outMaxScratchBytes = std::max(outMaxScratchBytes, cachedEntry.scratchCap);
+                    chosenOps[partIdx] = SkinnedBlasOp::Refit;
+                    ++outRefitted;
                 };
 
                 struct ColdSkinnedCandidate
                 {
                     std::size_t partIdx = 0u;
+                    std::size_t upgradeCacheIdx = SIZE_MAX;
                     float distSq = 0.0f;
                     float curExtent = 0.0f;
                     std::uint32_t baseV = 0u;
                     std::uint64_t sKey = 0u;
                     std::uint64_t pHash = 1ull;
+                    bool isOmmUpgrade = false;
                 };
                 std::vector<ColdSkinnedCandidate> coldCandidates;
+                const bool ommEnabledThisFrame = firedodoQueryDirectNativeDxrOpacityMicromapsEnabled();
 
                 for (std::size_t pi = 0u; pi < rawParts.size(); ++pi)
                 {
@@ -3918,6 +4635,27 @@ bool prepareMultiPartDynamicSkinnedBLASResources(
                         if (cachedEntry.alloc.valid() && cachedEntry.built)
                         {
                             recordBuiltEntryReuseOrRefit(foundIdx, pi, pHash, curExtent);
+                            // Fas 3 S3: Lazily upgrade alpha-cutout skinned hair/clothing slices to DXR 1.2 OMM
+                            // (or re-bake when texture mip/material generation changes), keeping the existing
+                            // BLAS active until the upgrade completes.
+                            if (ommEnabledThisFrame && isDxrPartEligibleForStaticOmm(part))
+                            {
+                                const std::uint64_t wantMatKey = computeDxrPartOmmMaterialKey(part);
+                                if (!cachedEntry.hasOmm ||
+                                    (cachedEntry.ommBuilt && cachedEntry.ommMaterialKey != wantMatKey))
+                                {
+                                    ColdSkinnedCandidate up{};
+                                    up.partIdx = pi;
+                                    up.upgradeCacheIdx = foundIdx;
+                                    up.distSq = extractStaticPartCamDistSq(part, camPos.mV[0], camPos.mV[1], camPos.mV[2]);
+                                    up.curExtent = curExtent;
+                                    up.baseV = baseV;
+                                    up.sKey = sKey;
+                                    up.pHash = pHash;
+                                    up.isOmmUpgrade = true;
+                                    coldCandidates.push_back(up);
+                                }
+                            }
                             continue;
                         }
                     }
@@ -3934,39 +4672,119 @@ bool prepareMultiPartDynamicSkinnedBLASResources(
 
                 if (ok && !coldCandidates.empty())
                 {
-                    if (coldCandidates.size() > kMaxColdSkinnedBlasBuildsPerFrame)
-                    {
-                        std::sort(
-                            coldCandidates.begin(),
-                            coldCandidates.end(),
-                            [](const ColdSkinnedCandidate& a, const ColdSkinnedCandidate& b) noexcept {
-                                if (a.distSq != b.distSq)
-                                {
-                                    return a.distSq < b.distSq;
-                                }
-                                return a.partIdx < b.partIdx;
-                            });
-                    }
+                    std::sort(
+                        coldCandidates.begin(),
+                        coldCandidates.end(),
+                        [](const ColdSkinnedCandidate& a, const ColdSkinnedCandidate& b) noexcept {
+                            if (a.distSq != b.distSq)
+                            {
+                                return a.distSq < b.distSq;
+                            }
+                            return a.partIdx < b.partIdx;
+                        });
 
                     std::uint32_t coldBuildsScheduled = 0u;
+                    std::uint32_t coldOmmBuildsScheduled = 0u;
+                    const std::uint64_t startSkinnedCreates =
+                        sSkinnedBlasSlabPool.createdResourceCount + sStaticOmmSlabPool.createdResourceCount;
+                    const auto coldSkinnedStart = std::chrono::steady_clock::now();
+                    constexpr std::int64_t kColdSkinnedBlasBudgetUs = 2000;
+                    constexpr std::uint32_t kMaxColdSkinnedOmmBuildsPerFrame = 8u;
+                    constexpr UINT64 kSkinnedOmmSoftCapBytes = 96ULL * 1024ULL * 1024ULL;
                     for (const ColdSkinnedCandidate& cc : coldCandidates)
                     {
                         if (coldBuildsScheduled >= kMaxColdSkinnedBlasBuildsPerFrame)
                         {
                             break;
                         }
+                        if (coldBuildsScheduled >= 1u)
+                        {
+                            if ((sSkinnedBlasSlabPool.createdResourceCount + sStaticOmmSlabPool.createdResourceCount) > startSkinnedCreates)
+                            {
+                                break;
+                            }
+                            const auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - coldSkinnedStart).count();
+                            if (elapsedUs >= kColdSkinnedBlasBudgetUs)
+                            {
+                                break;
+                            }
+                        }
 
                         const auto& part = rawParts[cc.partIdx];
-                        std::size_t foundIdx = findUnusedSkinnedHash(
-                            cc.sKey, part.range.firstIndex, part.range.indexCount, cc.baseV, part.range.vertexCount);
+                        std::size_t foundIdx = cc.isOmmUpgrade
+                            ? cc.upgradeCacheIdx
+                            : findUnusedSkinnedHash(
+                                cc.sKey, part.range.firstIndex, part.range.indexCount, cc.baseV, part.range.vertexCount);
 
-                        const auto geomDesc = describeDxrTrianglesWithStride(
+                        auto geomDesc = describeDxrTrianglesWithStride(
                             *skinnedVbRes, *riggedIbRes, kNativeSkinnedVertexStrideBytes, part.range);
                         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS blasInputs = {};
                         blasInputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
                         blasInputs.Flags =
                             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE |
                             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
+
+                        DxrBlasAllocation newOmmAlloc{};
+                        UINT64 ommScratchBytes = 0u;
+                        std::uint64_t newOmmMatKey = 0u;
+                        std::uint32_t newOmmTriCount = 0u;
+                        std::uint8_t newOmmSubdivLevel = 3u;
+                        bool buildWithOmm = false;
+#if defined(D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_BYTE_ALIGNMENT)
+                        D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC ommBaseTriDesc = geomDesc.Triangles;
+                        D3D12_RAYTRACING_GEOMETRY_OMM_LINKAGE_DESC ommLinkDesc = {};
+                        if (ommEnabledThisFrame &&
+                            coldOmmBuildsScheduled < kMaxColdSkinnedOmmBuildsPerFrame &&
+                            sStaticOmmSlabPool.totalUsedBytes() < kSkinnedOmmSoftCapBytes &&
+                            isDxrPartEligibleForStaticOmm(part))
+                        {
+                            const std::uint32_t triCount = part.range.indexCount / 3u;
+                            const std::uint8_t subdivLevel = (triCount <= 4096u) ? 3u : 2u;
+                            D3D12_RAYTRACING_OPACITY_MICROMAP_HISTOGRAM_ENTRY hist = {};
+                            hist.Count = triCount;
+                            hist.SubdivisionLevel = subdivLevel;
+                            hist.Format = D3D12_RAYTRACING_OPACITY_MICROMAP_FORMAT_OC1_4_STATE;
+                            D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_DESC ommArrDesc = {};
+                            ommArrDesc.NumOmmHistogramEntries = 1u;
+                            ommArrDesc.pOmmHistogram = &hist;
+                            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS ommPreIn = {};
+                            ommPreIn.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_ARRAY;
+                            ommPreIn.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+                            ommPreIn.NumDescs = 1u;
+                            ommPreIn.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+                            ommPreIn.pOpacityMicromapArrayDesc = &ommArrDesc;
+                            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO ommPre = {};
+                            dev5->GetRaytracingAccelerationStructurePrebuildInfo(&ommPreIn, &ommPre);
+                            const UINT64 needOmmResult = std::max<UINT64>(
+                                256ULL, (ommPre.ResultDataMaxSizeInBytes + 255ULL) & ~255ULL);
+                            const UINT64 needOmmScratch = std::max<UINT64>(
+                                256ULL, (ommPre.ScratchDataSizeInBytes + 255ULL) & ~255ULL);
+                            if (ommPre.ResultDataMaxSizeInBytes > 0u &&
+                                (sStaticOmmSlabPool.totalUsedBytes() + needOmmResult <= kSkinnedOmmSoftCapBytes) &&
+                                sStaticOmmSlabPool.allocate(dev5, needOmmResult, newOmmAlloc, true))
+                            {
+                                ommLinkDesc.OpacityMicromapIndexBuffer = { 0ULL, 0ULL };
+                                ommLinkDesc.OpacityMicromapIndexFormat = DXGI_FORMAT_UNKNOWN;
+                                ommLinkDesc.OpacityMicromapBaseLocation = 0u;
+                                ommLinkDesc.OpacityMicromapArray = newOmmAlloc.gpuVa;
+                                geomDesc.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_OMM_TRIANGLES;
+                                geomDesc.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION;
+                                geomDesc.OmmTriangles.pTriangles = &ommBaseTriDesc;
+                                geomDesc.OmmTriangles.pOmmLinkage = &ommLinkDesc;
+                                blasInputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_DISABLE_OMMS;
+                                ommScratchBytes = needOmmScratch;
+                                newOmmMatKey = computeDxrPartOmmMaterialKey(part);
+                                newOmmTriCount = triCount;
+                                newOmmSubdivLevel = subdivLevel;
+                                buildWithOmm = true;
+                            }
+                        }
+                        if (cc.isOmmUpgrade && !buildWithOmm)
+                        {
+                            continue;
+                        }
+#endif
                         blasInputs.NumDescs = 1u;
                         blasInputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
                         blasInputs.pGeometryDescs = &geomDesc;
@@ -3979,16 +4797,16 @@ bool prepareMultiPartDynamicSkinnedBLASResources(
                             256ULL,
                             ((std::max(prebuildInfo.ScratchDataSizeInBytes, prebuildInfo.UpdateScratchDataSizeInBytes)) + 255ULL) & ~255ULL);
 
-                        if (foundIdx != SIZE_MAX)
+                        if (foundIdx != SIZE_MAX && !cc.isOmmUpgrade)
                         {
                             auto& entry = sDynamicSkinnedSliceBlasCache[foundIdx];
-                            if (entry.alloc.valid() && entry.alloc.byteSize >= neededResultBytes && entry.built)
+                            if (entry.alloc.valid() && entry.alloc.byteSize >= neededResultBytes && entry.built && !buildWithOmm && !entry.hasOmm)
                             {
                                 entry.scratchCap = std::max(entry.scratchCap, neededScratchBytes);
                                 recordBuiltEntryReuseOrRefit(foundIdx, cc.partIdx, cc.pHash, cc.curExtent);
                                 continue;
                             }
-                            if (entry.alloc.valid() && entry.alloc.byteSize >= neededResultBytes)
+                            if (entry.alloc.valid() && entry.alloc.byteSize >= neededResultBytes && !buildWithOmm && !entry.hasOmm)
                             {
                                 entry.pendingPoseHash = cc.pHash;
                                 entry.scratchCap = std::max(entry.scratchCap, neededScratchBytes);
@@ -4005,32 +4823,52 @@ bool prepareMultiPartDynamicSkinnedBLASResources(
                                 ++outRebuilt;
                                 continue;
                             }
-                            if (entry.alloc.valid())
-                            {
-                                if (!sSkinnedBlasSlabPool.freeAllocation(
-                                        entry.alloc, entry.lastSubmittedFence, entry.built, completedBridgeFence,
-                                        devicePtr, queuePtr,
-                                        mainFencePtr, mainFenceEvent, mainFenceValue,
-                                        presentFencePtr, presentFenceEvent, presentFenceValue,
-                                        presentCount, "dxr-skinned-blas-grow", entry.lastAsyncDxrFence))
-                                {
-                                    ok = false;
-                                    break;
-                                }
-                                entry.lastSubmittedFence = 0u;
-                                entry.lastAsyncDxrFence = 0u;
-                                entry.built = false;
-                            }
                         }
 
                         DxrBlasAllocation newAlloc{};
                         if (!sSkinnedBlasSlabPool.allocate(dev5, neededResultBytes, newAlloc))
                         {
+                            if (newOmmAlloc.valid())
+                            {
+                                (void)sStaticOmmSlabPool.freeAllocation(
+                                    newOmmAlloc, 0u, false, completedBridgeFence,
+                                    devicePtr, queuePtr,
+                                    mainFencePtr, mainFenceEvent, mainFenceValue,
+                                    presentFencePtr, presentFenceEvent, presentFenceValue,
+                                    presentCount, "dxr-skinned-omm-blas-oom", 0u);
+                            }
+                            if (cc.isOmmUpgrade)
+                            {
+                                continue;
+                            }
                             ok = false;
                             break;
                         }
+                        if (foundIdx != SIZE_MAX)
+                        {
+                            auto& oldEntry = sDynamicSkinnedSliceBlasCache[foundIdx];
+                            if (oldEntry.alloc.valid())
+                            {
+                                (void)sSkinnedBlasSlabPool.freeAllocation(
+                                    oldEntry.alloc, oldEntry.lastSubmittedFence, oldEntry.built, completedBridgeFence,
+                                    devicePtr, queuePtr,
+                                    mainFencePtr, mainFenceEvent, mainFenceValue,
+                                    presentFencePtr, presentFenceEvent, presentFenceValue,
+                                    presentCount, cc.isOmmUpgrade ? "dxr-skinned-omm-upgrade" : "dxr-skinned-blas-grow",
+                                    oldEntry.lastAsyncDxrFence);
+                            }
+                            if (oldEntry.ommAlloc.valid())
+                            {
+                                (void)sStaticOmmSlabPool.freeAllocation(
+                                    oldEntry.ommAlloc, oldEntry.lastSubmittedFence, oldEntry.ommBuilt, completedBridgeFence,
+                                    devicePtr, queuePtr,
+                                    mainFencePtr, mainFenceEvent, mainFenceValue,
+                                    presentFencePtr, presentFenceEvent, presentFenceValue,
+                                    presentCount, "dxr-skinned-omm-replace", oldEntry.lastAsyncDxrFence);
+                            }
+                        }
                         sDynamicSkinnedSliceBlasBytes = sSkinnedBlasSlabPool.totalUsedBytes();
-                        outMaxScratchBytes = std::max(outMaxScratchBytes, neededScratchBytes);
+                        outMaxScratchBytes = std::max(outMaxScratchBytes, std::max(neededScratchBytes, ommScratchBytes));
 
                         if (foundIdx != SIZE_MAX)
                         {
@@ -4039,7 +4877,15 @@ bool prepareMultiPartDynamicSkinnedBLASResources(
                             entry.pendingPoseHash = cc.pHash;
                             entry.alloc = newAlloc;
                             entry.scratchCap = neededScratchBytes;
+                            entry.ommAlloc = newOmmAlloc;
+                            entry.ommScratchCap = ommScratchBytes;
+                            entry.ommMaterialKey = newOmmMatKey;
+                            entry.ommTriCount = newOmmTriCount;
+                            entry.ommSubdivLevel = newOmmSubdivLevel;
+                            entry.hasOmm = buildWithOmm;
+                            entry.ommBuilt = false;
                             entry.lastSubmittedFence = 0u;
+                            entry.lastAsyncDxrFence = 0u;
                             entry.lastRefitFrame = sSkinnedBlasFrameSerial;
                             entry.lastUsedFrame = sSkinnedBlasFrameSerial;
                             entry.refitCount = 0u;
@@ -4062,6 +4908,13 @@ bool prepareMultiPartDynamicSkinnedBLASResources(
                             entry.pendingPoseHash = cc.pHash;
                             entry.alloc = newAlloc;
                             entry.scratchCap = neededScratchBytes;
+                            entry.ommAlloc = newOmmAlloc;
+                            entry.ommScratchCap = ommScratchBytes;
+                            entry.ommMaterialKey = newOmmMatKey;
+                            entry.ommTriCount = newOmmTriCount;
+                            entry.ommSubdivLevel = newOmmSubdivLevel;
+                            entry.hasOmm = buildWithOmm;
+                            entry.ommBuilt = false;
                             entry.lastSubmittedFence = 0u;
                             entry.lastRefitFrame = sSkinnedBlasFrameSerial;
                             entry.lastUsedFrame = sSkinnedBlasFrameSerial;
@@ -4077,6 +4930,10 @@ bool prepareMultiPartDynamicSkinnedBLASResources(
                         chosenCacheIdx[cc.partIdx] = foundIdx;
                         chosenOps[cc.partIdx] = SkinnedBlasOp::Build;
                         ++coldBuildsScheduled;
+                        if (buildWithOmm)
+                        {
+                            ++coldOmmBuildsScheduled;
+                        }
                         ++outRebuilt;
                     }
                 }
@@ -4102,6 +4959,13 @@ bool prepareMultiPartDynamicSkinnedBLASResources(
                     for (const auto& rc : rollingRebuildCandidates)
                     {
                         auto& entry = sDynamicSkinnedSliceBlasCache[rc.cacheIdx];
+                        // A cold/OMM-upgrade entry in coldCandidates may have already replaced entry.alloc,
+                        // cleared entry.built, and scheduled SkinnedBlasOp::Build; never overwrite it with
+                        // PERFORM_UPDATE refit against uninitialized BLAS memory (causes SM MMU fault / TDR).
+                        if (!entry.built || !entry.alloc.valid() || chosenOps[rc.partIdx] == SkinnedBlasOp::Build)
+                        {
+                            continue;
+                        }
                         entry.pendingPoseHash = rc.pHash;
                         entry.lastRefitFrame = sSkinnedBlasFrameSerial;
                         entry.prevAabbExtent = rc.curExtent;
@@ -4139,6 +5003,44 @@ bool prepareMultiPartDynamicSkinnedBLASResources(
                     if (outAdmittedParts.empty())
                     {
                         ok = false;
+                    }
+                    else if ((sSkinnedBlasFrameSerial % 300u) == 0u)
+                    {
+                        std::size_t skAlphaCut = 0u;
+                        std::size_t skEligible = 0u;
+                        std::size_t skHasOmm = 0u;
+                        std::size_t skBuiltOmm = 0u;
+                        for (std::size_t pi = 0u; pi < outAdmittedParts.size(); ++pi)
+                        {
+                            const auto& part = outAdmittedParts[pi];
+                            if (part.instanceMeta.uvScaleAndCutoff[2] > 0.0f &&
+                                (part.instanceMeta.materialFlags & (1u << 19)) == 0u)
+                            {
+                                ++skAlphaCut;
+                                if (isDxrPartEligibleForStaticOmm(part)) { ++skEligible; }
+                                const std::size_t ci = outCacheIndices[pi];
+                                if (ci < sDynamicSkinnedSliceBlasCache.size())
+                                {
+                                    const auto& e = sDynamicSkinnedSliceBlasCache[ci];
+                                    if (e.hasOmm && e.ommAlloc.valid())
+                                    {
+                                        ++skHasOmm;
+                                        if (e.ommBuilt) { ++skBuiltOmm; }
+                                    }
+                                }
+                            }
+                        }
+                        if (skAlphaCut > 0u || skHasOmm > 0u)
+                        {
+                            const double ommPoolMB =
+                                static_cast<double>(sStaticOmmSlabPool.totalUsedBytes()) / (1024.0 * 1024.0);
+                            LL_INFOS("Firedodo") << "[DxrSkinnedOmmStats] skinnedParts=" << outAdmittedParts.size()
+                                << " alphaCut=" << skAlphaCut
+                                << " eligible=" << skEligible
+                                << " hasOmm=" << skHasOmm
+                                << " builtOmm=" << skBuiltOmm
+                                << " ommPoolMB=" << ommPoolMB << LL_ENDL;
+                        }
                     }
                 }
             }
@@ -4234,13 +5136,30 @@ bool prepareMultiPartDynamicSkinnedBLASResources(
                     auto& entry = sDynamicSkinnedSliceBlasCache[ci];
                     if (evictMask[ci])
                     {
-                        if (!entry.alloc.valid() ||
+                        const bool ommFreed = !entry.ommAlloc.valid() ||
+                            sStaticOmmSlabPool.freeAllocation(
+                                entry.ommAlloc, entry.lastSubmittedFence, entry.ommBuilt, completedBridgeFence,
+                                devicePtr, queuePtr,
+                                mainFencePtr, mainFenceEvent, mainFenceValue,
+                                presentFencePtr, presentFenceEvent, presentFenceValue,
+                                presentCount, "dxr-skinned-omm-lru-evict", entry.lastAsyncDxrFence);
+                        if (ommFreed)
+                        {
+                            entry.ommAlloc = {};
+                            entry.ommScratchCap = 0u;
+                            entry.ommMaterialKey = 0u;
+                            entry.ommTriCount = 0u;
+                            entry.hasOmm = false;
+                            entry.ommBuilt = false;
+                        }
+                        const bool blasFreed = !entry.alloc.valid() ||
                             sSkinnedBlasSlabPool.freeAllocation(
                                 entry.alloc, entry.lastSubmittedFence, entry.built, completedBridgeFence,
                                 devicePtr, queuePtr,
                                 mainFencePtr, mainFenceEvent, mainFenceValue,
                                 presentFencePtr, presentFenceEvent, presentFenceValue,
-                                presentCount, "dxr-skinned-slice-lru-evict", entry.lastAsyncDxrFence))
+                                presentCount, "dxr-skinned-slice-lru-evict", entry.lastAsyncDxrFence);
+                        if (ommFreed && blasFreed)
                         {
                             ++outRetired;
                             continue;

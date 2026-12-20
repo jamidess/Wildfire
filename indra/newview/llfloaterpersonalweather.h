@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file llfloaterpersonalweather.h
  * @brief Client-local Personal Weather & Enhanced EEP control floater.
@@ -47,6 +49,9 @@ private:
     void onSnapBaseZToWater();
     void onSnapBaseZToCamera();
     void onWindDirAutoClicked();
+    void onWaterCrossAutoClicked();
+    void onWaterGroupsAutoClicked();
+    void onWaterResetAutoClicked();
     void onFogBankToggled();
     void onPlaceFogBankHere();
     void onCoastalFrontToggled();
@@ -84,6 +89,16 @@ private:
     LLSliderCtrl* mWaterWaveSlider = nullptr;
     LLSliderCtrl* mWaterGeoWaveSlider = nullptr;
     LLSliderCtrl* mWaterShoreFoamSlider = nullptr;
+    LLSliderCtrl* mWaterWaveLengthSlider = nullptr;
+    LLSliderCtrl* mWaterWaveSpeedSlider = nullptr;
+    LLSliderCtrl* mWaterWaveSteepnessSlider = nullptr;
+    LLSliderCtrl* mWaterWaveCrossSwellSlider = nullptr;
+    LLSliderCtrl* mWaterWaveGroupSlider = nullptr;
+    LLButton* mWaterCrossAutoBtn = nullptr;
+    LLButton* mWaterGroupsAutoBtn = nullptr;
+    LLButton* mWaterResetAutoBtn = nullptr;
+    LLTextBox* mWavesStatus1Text = nullptr;
+    LLTextBox* mWavesStatus2Text = nullptr;
     LLButton* mBtnClear = nullptr;
     LLButton* mBtnFog = nullptr;
     LLButton* mBtnRain = nullptr;

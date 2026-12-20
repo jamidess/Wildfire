@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Main sun/contact visibility -> actual light-map target storage -> two
 // unchanged stock blurLight mains. GL observations never seed native inputs.
 #pragma push_macro("main")

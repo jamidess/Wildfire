@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Real perspective source rasterization, D24 lease and depth consumer. The
 // fitted native result is compared with independent GL source/feature and
 // direct 3D rasterization; a legacy source must visibly crop the crown.

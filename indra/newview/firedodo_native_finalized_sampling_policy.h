@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Packet-local native draw sampling; never changes source/cache interpretation.
 // PreserveCaptured is the existing behavior. GeneratedTrilinear deliberately
 // samples a verified complete generated float chain for captured Linear only.

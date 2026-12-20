@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Modern level-zero source lighting is observed from the actual linked eye
 // program. GL rasterizes its own source/terminal; no GL atlas pixels enter D3D.
 #ifndef NOMINMAX

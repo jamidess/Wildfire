@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // ============================================================================
 // Firedodo Native D3D12 — Batched 2D UI, HUD, Font Glyph & 9-Slice Uber-Shader
 // Replaces legacy OpenGL immediate-mode LLRender::flush() UI batches

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_scene_eep_and_sky.cpp
  * @brief EEP sky lighting, display/exposure policy snapshot, and EEP proof exchange entrypoints (M4a).
@@ -199,7 +201,8 @@ namespace firedodo_d3d12_scene
             if (profile) ++profile->fallbacks;
             if (readProof) readProof->source = Source::SettingsFallback;
             const bool legacyAuto = sky->canAutoAdjust() && static_cast<bool>(autoAdjust);
-            classic = (sky->canAutoAdjust() && !static_cast<bool>(autoAdjust)) ? 1 : 0;
+            const float fallbackProbeAmb = sky->getReflectionProbeAmbiance(static_cast<bool>(autoAdjust));
+            classic = (sky->canAutoAdjust() && !static_cast<bool>(autoAdjust) && fallbackProbeAmb <= 1e-4f) ? 1 : 0;
             sunUp = environment.getIsSunUp() ? 1 : 0;
             LLColor3 amb(sky->getTotalAmbient());
             LLColor3 bd = sky->getBlueDensity();
@@ -305,10 +308,14 @@ bool snapshotNativeDisplayAndExposurePolicy(
 
         const bool autoAdjust = shouldAutoAdjust();
         const float probeAmbiance = sky->getReflectionProbeAmbiance(autoAdjust);
+        const bool skyClassicMode = sky->canAutoAdjust() && !autoAdjust;
         firedodo_native::NativeDisplayPolicyInput displayInput{};
         // Native D3D12 SM 5.0+ always owns HDR shader capability; do not gate on OpenGL version.
         displayInput.hdr = static_cast<bool>(hdrEnabled);
-        displayInput.legacy = (probeAmbiance == 0.0f);
+        // Unify display transfer with world classicMode: PBR-era skies with probeAmbiance == 0 (or
+        // DayTransition blends) still shade linear HDR PBR lighting and must stay on the HDR
+        // tonemapper rather than dropping into un-tonemapped legacy gamma (gTransfer = 1).
+        displayInput.legacy = skyClassicMode && (probeAmbiance <= 1e-4f);
         const bool snapshotNoPostActive =
             gSnapshotNoPost || (gSnapshot && static_cast<bool>(renderSnapshotNoPostCtrl));
         displayInput.noPost = snapshotNoPostActive || displayInput.legacy ||
@@ -421,7 +428,10 @@ bool snapshotNativeDisplayAndExposurePolicy(
         {
             const auto* bridge = FiredodoRenderBridge::getExistingInstance();
             const bool dlssAvailable = bridge && bridge->isDLSSSupported();
-            candidate.fsaaMode = dlssAvailable ? 0u : 2u;
+            const U32 rawDlssMode = gSavedSettings.controlExists("RenderDLSSMode")
+                ? gSavedSettings.getU32("RenderDLSSMode")
+                : 0u;
+            candidate.fsaaMode = (dlssAvailable && rawDlssMode > 0u) ? 0u : 2u;
         }
         else
         {

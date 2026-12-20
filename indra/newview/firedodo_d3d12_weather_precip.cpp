@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_weather_precip.cpp
  * @brief Native D3D12 512x512 top-down shelter heightmap and procedural GPU rain/snow pass.
@@ -2544,10 +2546,11 @@ float4 PSLightningBolt(VSLightningOut i) : SV_Target0
         constexpr U32 kWaterFoamDim  = 512u;
         constexpr U32 kWaterFoamMips = 10u; // 512..1
 
-        // Deterministic seamless 512x512 bubbly foam fallback if weather_water_foam.png is missing.
-        void buildFallbackWaterFoam512(std::vector<std::uint8_t>& outPixels) noexcept
+        // Deterministic seamless 512x512 4-channel RGBA8 lacy sea-foam fallback if weather_water_foam.png is missing:
+        // R = dense whitecap core, G = lacy cellular webbing, B = fine micro-bubble erosion, A = foam micro-height.
+        void buildFallbackWaterFoam512Rgba8(std::vector<std::uint8_t>& outPixels) noexcept
         {
-            outPixels.assign(static_cast<std::size_t>(kWaterFoamDim) * kWaterFoamDim, 0u);
+            outPixels.assign(static_cast<std::size_t>(kWaterFoamDim) * kWaterFoamDim * 4u, 0u);
             auto hash2 = [](S32 x, S32 y, S32 period, U32 seed) noexcept -> float {
                 S32 px = x % period; if (px < 0) px += period;
                 S32 py = y % period; if (py < 0) py += period;
@@ -2555,26 +2558,29 @@ float4 PSLightningBolt(VSLightningOut i) : SV_Target0
                 h = (h ^ (h >> 13u)) * 1274126177u;
                 return static_cast<float>((h ^ (h >> 16u)) & 0xFFFFu) * (1.0f / 65535.0f);
             };
-            auto worley = [&hash2](float u, float v, S32 cells, U32 seed) noexcept -> float {
+            auto worleySmin = [&hash2](float u, float v, S32 cells, U32 seed) noexcept -> float {
                 const float gx = u * static_cast<float>(cells);
                 const float gy = v * static_cast<float>(cells);
                 const S32 cx = static_cast<S32>(std::floor(gx));
                 const S32 cy = static_cast<S32>(std::floor(gy));
-                float minD2 = 9.0f;
+                constexpr float kSmooth = 8.5f;
+                float expAcc = 0.0f;
                 for (S32 dy = -1; dy <= 1; ++dy)
                 {
                     for (S32 dx = -1; dx <= 1; ++dx)
                     {
                         const S32 nx = cx + dx;
                         const S32 ny = cy + dy;
-                        const float px = static_cast<float>(nx) + 0.15f + 0.70f * hash2(nx, ny, cells, seed);
-                        const float py = static_cast<float>(ny) + 0.15f + 0.70f * hash2(nx, ny, cells, seed + 17u);
+                        const float px = static_cast<float>(nx) + 0.14f + 0.72f * hash2(nx, ny, cells, seed);
+                        const float py = static_cast<float>(ny) + 0.14f + 0.72f * hash2(nx, ny, cells, seed + 17u);
+                        const float rad = 0.34f + 0.28f * hash2(nx, ny, cells, seed + 53u);
                         const float ddx = gx - px;
                         const float ddy = gy - py;
-                        minD2 = std::min(minD2, ddx * ddx + ddy * ddy);
+                        const float dNorm = std::min(std::sqrt(ddx * ddx + ddy * ddy) / rad, 3.0f);
+                        expAcc += std::exp(-kSmooth * dNorm);
                     }
                 }
-                return std::sqrt(minD2);
+                return -std::log(std::max(expAcc, 1e-8f)) / kSmooth;
             };
             auto ss = [](float e0, float e1, float x) noexcept -> float {
                 const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
@@ -2586,18 +2592,24 @@ float4 PSLightningBolt(VSLightningOut i) : SV_Target0
                 for (U32 x = 0u; x < kWaterFoamDim; ++x)
                 {
                     const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(kWaterFoamDim);
-                    const float w0 = ss(0.18f, 0.65f, worley(u, v, 8, 101u));
-                    const float w1 = ss(0.20f, 0.62f, worley(u, v, 18, 202u));
-                    const float w2 = ss(0.22f, 0.58f, worley(u, v, 36, 303u));
-                    const float val = std::clamp((0.40f * w0 + 0.38f * w1 + 0.22f * w2) * (0.25f + 0.75f * w0), 0.0f, 1.0f);
-                    outPixels[static_cast<std::size_t>(y) * kWaterFoamDim + x] =
-                        static_cast<std::uint8_t>(std::clamp(val * 255.0f + 0.5f, 0.0f, 255.0f));
+                    const float h0 = ss(0.58f, 1.04f, worleySmin(u, v, 6, 101u));
+                    const float h1 = ss(0.55f, 1.00f, worleySmin(u, v, 14, 202u));
+                    const float h2 = ss(0.50f, 0.96f, worleySmin(u, v, 28, 303u));
+                    const float laceG = std::clamp(h0 * (0.30f + 0.70f * h1) * (0.45f + 0.55f * h2), 0.0f, 1.0f);
+                    const float coreR = std::clamp(std::max(h0 * 0.75f + h1 * 0.35f, laceG * 0.85f), 0.0f, 1.0f);
+                    const float microB = std::clamp(h1 * 0.45f + h2 * 0.55f, 0.0f, 1.0f);
+                    const float heightA = std::clamp(coreR * 0.55f + laceG * 0.45f, 0.0f, 1.0f);
+                    const std::size_t off = (static_cast<std::size_t>(y) * kWaterFoamDim + x) * 4u;
+                    outPixels[off + 0u] = static_cast<std::uint8_t>(std::clamp(coreR * 255.0f + 0.5f, 0.0f, 255.0f));
+                    outPixels[off + 1u] = static_cast<std::uint8_t>(std::clamp(laceG * 255.0f + 0.5f, 0.0f, 255.0f));
+                    outPixels[off + 2u] = static_cast<std::uint8_t>(std::clamp(microB * 255.0f + 0.5f, 0.0f, 255.0f));
+                    outPixels[off + 3u] = static_cast<std::uint8_t>(std::clamp(heightA * 255.0f + 0.5f, 0.0f, 255.0f));
                 }
             }
         }
 
-        // Load LGPL 512x512 tileable sea-foam PNG (user settings override -> skins/default/textures -> fallback).
-        bool loadWaterFoamPngTo512R8(std::vector<std::uint8_t>& outPixels) noexcept
+        // Load LGPL 512x512 4-channel RGBA8 tileable sea-foam PNG (user settings override -> skins/default/textures -> fallback).
+        bool loadWaterFoamPngTo512Rgba8(std::vector<std::uint8_t>& outPixels) noexcept
         {
             if (!gDirUtilp)
             {
@@ -2626,26 +2638,43 @@ float4 PSLightningBolt(VSLightningOut i) : SV_Target0
                     {
                         continue;
                     }
-                    auto sampleLuma = [src, w, h, c](S32 sx, S32 sy) noexcept -> float {
+                    auto sampleRgba = [src, w, h, c](S32 sx, S32 sy) noexcept -> std::array<float, 4> {
                         const S32 cx = std::clamp(sx, 0, w - 1);
                         // LLImageRaw stores PNG rows bottom-up; flip to top-down D3D12 UV.
                         const S32 cy = std::clamp((h - 1) - sy, 0, h - 1);
                         const U8* p = src + (static_cast<std::size_t>(cy) * static_cast<std::size_t>(w) + static_cast<std::size_t>(cx)) * static_cast<std::size_t>(c);
-                        if (c == 1 || c == 2) return static_cast<float>(p[0]) * (1.0f / 255.0f);
-                        return (0.299f * static_cast<float>(p[0]) +
-                                0.587f * static_cast<float>(p[1]) +
-                                0.114f * static_cast<float>(p[2])) * (1.0f / 255.0f);
+                        if (c >= 4)
+                        {
+                            return {
+                                static_cast<float>(p[0]) * (1.0f / 255.0f),
+                                static_cast<float>(p[1]) * (1.0f / 255.0f),
+                                static_cast<float>(p[2]) * (1.0f / 255.0f),
+                                static_cast<float>(p[3]) * (1.0f / 255.0f)};
+                        }
+                        if (c == 3)
+                        {
+                            const float r = static_cast<float>(p[0]) * (1.0f / 255.0f);
+                            const float g = static_cast<float>(p[1]) * (1.0f / 255.0f);
+                            const float b = static_cast<float>(p[2]) * (1.0f / 255.0f);
+                            return {r, g, b, std::clamp(r * 0.55f + g * 0.45f, 0.0f, 1.0f)};
+                        }
+                        const float l = static_cast<float>(p[0]) * (1.0f / 255.0f);
+                        const float lace = std::clamp((l - 0.18f) * 1.35f, 0.0f, 1.0f);
+                        return {l, lace, l, l};
                     };
-                    outPixels.assign(static_cast<std::size_t>(kWaterFoamDim) * kWaterFoamDim, 0u);
+                    outPixels.assign(static_cast<std::size_t>(kWaterFoamDim) * kWaterFoamDim * 4u, 0u);
                     if (w == static_cast<S32>(kWaterFoamDim) && h == static_cast<S32>(kWaterFoamDim))
                     {
                         for (U32 y = 0u; y < kWaterFoamDim; ++y)
                         {
                             for (U32 x = 0u; x < kWaterFoamDim; ++x)
                             {
-                                const float v = sampleLuma(static_cast<S32>(x), static_cast<S32>(y));
-                                outPixels[static_cast<std::size_t>(y) * kWaterFoamDim + x] =
-                                    static_cast<std::uint8_t>(std::clamp(v * 255.0f + 0.5f, 0.0f, 255.0f));
+                                const auto v = sampleRgba(static_cast<S32>(x), static_cast<S32>(y));
+                                const std::size_t off = (static_cast<std::size_t>(y) * kWaterFoamDim + x) * 4u;
+                                for (U32 ch = 0u; ch < 4u; ++ch)
+                                {
+                                    outPixels[off + ch] = static_cast<std::uint8_t>(std::clamp(v[ch] * 255.0f + 0.5f, 0.0f, 255.0f));
+                                }
                             }
                         }
                     }
@@ -2661,14 +2690,17 @@ float4 PSLightningBolt(VSLightningOut i) : SV_Target0
                                 const float fx = ((static_cast<float>(x) + 0.5f) / static_cast<float>(kWaterFoamDim)) * static_cast<float>(w) - 0.5f;
                                 const S32 x0 = static_cast<S32>(std::floor(fx));
                                 const float wx = fx - static_cast<float>(x0);
-                                const float v00 = sampleLuma(x0, y0);
-                                const float v10 = sampleLuma(x0 + 1, y0);
-                                const float v01 = sampleLuma(x0, y0 + 1);
-                                const float v11 = sampleLuma(x0 + 1, y0 + 1);
-                                const float v = (v00 * (1.0f - wx) + v10 * wx) * (1.0f - wy) +
-                                                (v01 * (1.0f - wx) + v11 * wx) * wy;
-                                outPixels[static_cast<std::size_t>(y) * kWaterFoamDim + x] =
-                                    static_cast<std::uint8_t>(std::clamp(v * 255.0f + 0.5f, 0.0f, 255.0f));
+                                const auto v00 = sampleRgba(x0, y0);
+                                const auto v10 = sampleRgba(x0 + 1, y0);
+                                const auto v01 = sampleRgba(x0, y0 + 1);
+                                const auto v11 = sampleRgba(x0 + 1, y0 + 1);
+                                const std::size_t off = (static_cast<std::size_t>(y) * kWaterFoamDim + x) * 4u;
+                                for (U32 ch = 0u; ch < 4u; ++ch)
+                                {
+                                    const float val = (v00[ch] * (1.0f - wx) + v10[ch] * wx) * (1.0f - wy) +
+                                                      (v01[ch] * (1.0f - wx) + v11[ch] * wx) * wy;
+                                    outPixels[off + ch] = static_cast<std::uint8_t>(std::clamp(val * 255.0f + 0.5f, 0.0f, 255.0f));
+                                }
                             }
                         }
                     }
@@ -2711,7 +2743,7 @@ float4 PSLightningBolt(VSLightningOut i) : SV_Target0
             texDesc.Height = kWaterFoamDim;
             texDesc.DepthOrArraySize = 1u;
             texDesc.MipLevels = static_cast<UINT16>(kWaterFoamMips);
-            texDesc.Format = DXGI_FORMAT_R8_UNORM;
+            texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
             texDesc.SampleDesc.Count = 1u;
             texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
             texDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
@@ -2730,7 +2762,7 @@ float4 PSLightningBolt(VSLightningOut i) : SV_Target0
                 {
                     return false;
                 }
-                (void)ng.weatherWaterFoamD3D12->SetName(L"Firedodo_WaterFoam512_R8");
+                (void)ng.weatherWaterFoamD3D12->SetName(L"Firedodo_WaterFoam512_RGBA8");
             }
 
             D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[kWaterFoamMips] = {};
@@ -2771,9 +2803,9 @@ float4 PSLightningBolt(VSLightningOut i) : SV_Target0
             }
 
             std::vector<std::uint8_t> mipBuf;
-            if (!loadWaterFoamPngTo512R8(mipBuf))
+            if (!loadWaterFoamPngTo512Rgba8(mipBuf))
             {
-                buildFallbackWaterFoam512(mipBuf);
+                buildFallbackWaterFoam512Rgba8(mipBuf);
             }
 
             void* mapped = nullptr;
@@ -2791,17 +2823,18 @@ float4 PSLightningBolt(VSLightningOut i) : SV_Target0
             for (U32 m = 0u; m < kWaterFoamMips; ++m)
             {
                 const auto& fp = footprints[m];
+                const std::size_t rowBytes = static_cast<std::size_t>(curDim) * 4u;
                 for (U32 y = 0u; y < curDim; ++y)
                 {
                     std::memcpy(
                         dstBase + fp.Offset + static_cast<std::size_t>(y) * fp.Footprint.RowPitch,
-                        curMip.data() + static_cast<std::size_t>(y) * curDim,
-                        curDim);
+                        curMip.data() + static_cast<std::size_t>(y) * rowBytes,
+                        rowBytes);
                 }
                 if (m + 1u < kWaterFoamMips)
                 {
                     const U32 nextDim = std::max<U32>(1u, curDim >> 1u);
-                    nextMip.resize(static_cast<std::size_t>(nextDim) * nextDim);
+                    nextMip.resize(static_cast<std::size_t>(nextDim) * nextDim * 4u);
                     for (U32 ny = 0u; ny < nextDim; ++ny)
                     {
                         const U32 sy0 = std::min<U32>(ny * 2u, curDim - 1u);
@@ -2810,13 +2843,20 @@ float4 PSLightningBolt(VSLightningOut i) : SV_Target0
                         {
                             const U32 sx0 = std::min<U32>(nx * 2u, curDim - 1u);
                             const U32 sx1 = std::min<U32>(sx0 + 1u, curDim - 1u);
-                            const U32 sum =
-                                static_cast<U32>(curMip[static_cast<std::size_t>(sy0) * curDim + sx0]) +
-                                static_cast<U32>(curMip[static_cast<std::size_t>(sy0) * curDim + sx1]) +
-                                static_cast<U32>(curMip[static_cast<std::size_t>(sy1) * curDim + sx0]) +
-                                static_cast<U32>(curMip[static_cast<std::size_t>(sy1) * curDim + sx1]);
-                            nextMip[static_cast<std::size_t>(ny) * nextDim + nx] =
-                                static_cast<std::uint8_t>((sum + 2u) >> 2u);
+                            const std::size_t p00 = (static_cast<std::size_t>(sy0) * curDim + sx0) * 4u;
+                            const std::size_t p10 = (static_cast<std::size_t>(sy0) * curDim + sx1) * 4u;
+                            const std::size_t p01 = (static_cast<std::size_t>(sy1) * curDim + sx0) * 4u;
+                            const std::size_t p11 = (static_cast<std::size_t>(sy1) * curDim + sx1) * 4u;
+                            const std::size_t dstOff = (static_cast<std::size_t>(ny) * nextDim + nx) * 4u;
+                            for (U32 ch = 0u; ch < 4u; ++ch)
+                            {
+                                const U32 sum =
+                                    static_cast<U32>(curMip[p00 + ch]) +
+                                    static_cast<U32>(curMip[p10 + ch]) +
+                                    static_cast<U32>(curMip[p01 + ch]) +
+                                    static_cast<U32>(curMip[p11 + ch]);
+                                nextMip[dstOff + ch] = static_cast<std::uint8_t>((sum + 2u) >> 2u);
+                            }
                         }
                     }
                     curMip.swap(nextMip);
@@ -2859,7 +2899,7 @@ float4 PSLightningBolt(VSLightningOut i) : SV_Target0
              ng.lastBoundWaterFoamHeap != st.directPresentSrvMasterHeap))
         {
             D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-            srvDesc.Format = DXGI_FORMAT_R8_UNORM;
+            srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
             srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             srvDesc.Texture2D.MostDetailedMip = 0u;

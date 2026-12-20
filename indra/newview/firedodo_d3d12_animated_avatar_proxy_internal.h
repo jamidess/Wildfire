@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 /**
  * @file firedodo_d3d12_animated_avatar_proxy_internal.h
@@ -46,7 +48,7 @@ namespace firedodo_d3d12_avatar_proxy
     inline constexpr std::uint32_t kProxyLodTierCount              = 3u;
 
     inline constexpr std::uint32_t kProxyBlobMagic                 = 0x31585046u; // "FPX1"
-    inline constexpr std::uint32_t kProxyBlobVersion               = 2u;
+    inline constexpr std::uint32_t kProxyBlobVersion               = 8u;
 
     // R145: FIREDODO_D3D12_ANIMATED_AVATAR_PROXY defaults ON (=1) after live club A/B validation;
     // set FIREDODO_D3D12_ANIMATED_AVATAR_PROXY=0 (or false/off) to revert to legacy impostor path.
@@ -106,9 +108,9 @@ namespace firedodo_d3d12_avatar_proxy
     };
 
     inline constexpr std::uint32_t kProxyTierTargetTris[kProxyLodTierCount] = {
+        22000u,
         11000u,
-        5200u,
-        2200u,
+        2600u,
     };
 
     // Hysteresis-stabilized screen-height LOD selector (avoids ping-ponging near 256 px / 128 px).
@@ -356,9 +358,11 @@ namespace firedodo_d3d12_avatar_proxy
     struct ProxySourceFace
     {
         std::uint64_t sourceFaceId = 0u;       // stable key (objectLocalId << 16 | faceIdx)
+        std::uint32_t ownerAttachmentId = 0u;  // 0 = classic Linden body; >0 = attachment root localId
         std::uint16_t materialIndex = 0u;      // index into avatar's material table (0..kProxyMaxMaterialsPerAvatar-1)
         ProxyDrawBucket bucket = ProxyDrawBucket::Opaque;
         bool          isHairOrFineAlpha = false;
+        bool          isBodySkin = false;      // true for classic body or BOM-baked skin faces
         bool          isAlphaHidden = false;   // hidden by BOM/HUD alpha cut -> stripped completely!
         bool          isFlexiOrParticleOrLight = false; // excluded from proxy mesh
         bool          isRigidAttachment = false;
@@ -409,6 +413,7 @@ namespace firedodo_d3d12_avatar_proxy
             h.mixU32(static_cast<std::uint32_t>(f.materialIndex));
             h.mixU32(static_cast<std::uint32_t>(f.bucket));
             h.mixU32(f.isHairOrFineAlpha ? 1u : 0u);
+            h.mixU32(f.isBodySkin ? 1u : 0u);
             h.mixU32(f.isRigidAttachment ? 1u : 0u);
             h.mixU32(static_cast<std::uint32_t>(f.rigidAttachJointIdx));
             h.mixU32(static_cast<std::uint32_t>(f.vertices.size()));
@@ -538,12 +543,16 @@ namespace firedodo_d3d12_avatar_proxy
             std::min<std::size_t>(srcIdxCount, (static_cast<std::size_t>(targetIndexCount) / 3u) * 3u));
         if (clampedTarget < srcIdxCount && srcIdxCount >= 36u)
         {
-            // SL clothing/hair meshes split nearly every panel along UV borders; locking borders
-            // on Medium/Low tiers prevents meaningful reduction (34k+ tris/proxy). Only lock on High.
-            const unsigned int simpOpts = (tier == 0u && isHairOrFineAlpha) ? meshopt_SimplifyLockBorder : 0u;
+            // Keep High tier strictly topology-preserving with locked borders on pass 1.
+            // Paket G/H/I: Keep High & Medium strictly topology-preserving QEM (NO meshopt_simplifySloppy).
+            // When SL UV-island splits stall pass 1 above target, pass 2 runs topology-preserving
+            // meshopt_SimplifyPermissive (collapses across attribute seams without voxel shredding)
+            // so 65-avatar clubs stay compact (~40-65 MB instead of 298 MB) and 2M-tri monster avatars
+            // always produce uploadable High/Medium tiers; reserve simplifySloppy strictly for Low (tier >= 2).
+            const unsigned int simpOpts = (tier == 0u) ? meshopt_SimplifyLockBorder : 0u;
             const float targetError = isHairOrFineAlpha
-                ? ((tier == 0u) ? 0.05f : 0.10f)
-                : ((tier == 0u) ? 0.08f : 0.16f);
+                ? ((tier == 0u) ? 0.014f : ((tier == 1u) ? 0.032f : 0.10f))
+                : ((tier == 0u) ? 0.006f : ((tier == 1u) ? 0.035f : 0.14f));
             float resultError = 0.0f;
             simplifiedCount = meshopt_simplify(
                 simplified.data(),
@@ -556,10 +565,40 @@ namespace firedodo_d3d12_avatar_proxy
                 targetError,
                 simpOpts,
                 &resultError);
-            // Controlled sloppy fallback when non-manifold UV seams stall topology-preserving simplify
+            const bool needPermissive =
+                (tier == 0u && simplifiedCount > clampedTarget * 2u && simplifiedCount > 180u) ||
+                (tier >= 1u && simplifiedCount > (clampedTarget * 3u) / 2u);
+            if (needPermissive)
+            {
+                std::vector<std::uint32_t> perm(simplifiedCount);
+                const unsigned int permOpts = (tier >= 2u)
+                    ? (meshopt_SimplifyPermissive | meshopt_SimplifyPrune)
+                    : meshopt_SimplifyPermissive;
+                const float permError = isHairOrFineAlpha
+                    ? ((tier == 0u) ? 0.022f : ((tier == 1u) ? 0.045f : 0.10f))
+                    : ((tier == 0u) ? 0.012f : ((tier == 1u) ? 0.055f : 0.14f));
+                const std::size_t permCount = meshopt_simplify(
+                    perm.data(),
+                    simplified.data(),
+                    simplifiedCount,
+                    &srcVerts[0].pos[0],
+                    srcVerts.size(),
+                    sizeof(ProxySourceVertex),
+                    clampedTarget,
+                    permError,
+                    permOpts,
+                    &resultError);
+                if (permCount >= 12u && permCount < simplifiedCount)
+                {
+                    simplified.swap(perm);
+                    simplifiedCount = permCount;
+                }
+            }
+            // Controlled sloppy fallback ONLY on distant Low tier (tier >= 2) when even permissive stalls
             const bool needSloppy =
-                (!isHairOrFineAlpha && simplifiedCount > (clampedTarget * 3u) / 2u) ||
-                (isHairOrFineAlpha && tier >= 1u && simplifiedCount > clampedTarget * 2u);
+                (tier >= 2u) &&
+                ((!isHairOrFineAlpha && simplifiedCount > (clampedTarget * 3u) / 2u) ||
+                 (isHairOrFineAlpha && simplifiedCount > clampedTarget * 2u));
             if (needSloppy)
             {
                 std::vector<std::uint32_t> sloppy(srcIdxCount);
@@ -619,11 +658,329 @@ namespace firedodo_d3d12_avatar_proxy
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Paket G: Geometric Layered Tight-Clothing Protection (off-thread build)
+    // -------------------------------------------------------------------------
+    // Tight-fitting SL clothing (shorts, leggings, bodysuits, stockings, boots,
+    // corsets) sits only 1-3 mm outside the mesh body. When simplified on Medium
+    // or Low proxy tiers, curved clothing chords shrink inward by 1-4 mm and
+    // underlying body/inner-layer vertices poke through.
+    //
+    // At build time we evaluate every attachment into unified metric pose space
+    // using canonicalJointWorlds, hash outer non-skin surface samples (vertices +
+    // triangle centroids + long-edge midpoints), and push covered inner-layer
+    // vertices inward along their local normal scaled by 1 / |S_3x3 * norm| so
+    // the exact metric clearance stays locked behind the clothing through every
+    // future animation frame while bare skin and outer clothing stay untouched.
+    struct ProxyOuterSurfaceSample
+    {
+        float pos[3]{0.0f, 0.0f, 0.0f};
+        float norm[3]{0.0f, 0.0f, 1.0f};
+        std::uint32_t ownerAttachmentId = 0u;
+        std::uint8_t  bucket = 0u;
+        std::uint8_t  pad[3]{0u, 0u, 0u};
+    };
+
+    inline std::uint64_t packProxySpatialCellKey(std::int32_t cx, std::int32_t cy, std::int32_t cz) noexcept
+    {
+        constexpr std::int64_t kBias = 1 << 20;
+        const std::uint64_t ux = static_cast<std::uint64_t>(std::clamp<std::int64_t>(static_cast<std::int64_t>(cx) + kBias, 0, (1LL << 21) - 1));
+        const std::uint64_t uy = static_cast<std::uint64_t>(std::clamp<std::int64_t>(static_cast<std::int64_t>(cy) + kBias, 0, (1LL << 21) - 1));
+        const std::uint64_t uz = static_cast<std::uint64_t>(std::clamp<std::int64_t>(static_cast<std::int64_t>(cz) + kBias, 0, (1LL << 21) - 1));
+        return (ux << 42u) | (uy << 21u) | uz;
+    }
+
+    inline std::int32_t proxySpatialCellCoord(float v, float invCellSize) noexcept
+    {
+        return static_cast<std::int32_t>(std::floor(v * invCellSize));
+    }
+
+    inline void evalProxyFaceVertexMetricPose(
+        const ProxySourceFace& f,
+        const std::vector<Mat3x4>& faceSkinMats,
+        const ProxySourceVertex& sv,
+        float outBakedPos[3],
+        float outBakedNorm[3],
+        float outPosePos[3],
+        float outPoseNorm[3],
+        float& outMetricNormalScale) noexcept
+    {
+        Mat3x4 skinM = Mat3x4::identity();
+        if (f.isRigidAttachment)
+        {
+            outBakedPos[0] = sv.pos[0];
+            outBakedPos[1] = sv.pos[1];
+            outBakedPos[2] = sv.pos[2];
+            const float nLenSq = sv.norm[0] * sv.norm[0] + sv.norm[1] * sv.norm[1] + sv.norm[2] * sv.norm[2];
+            if (std::isfinite(nLenSq) && nLenSq > 1e-12f)
+            {
+                const float invN = 1.0f / std::sqrt(nLenSq);
+                outBakedNorm[0] = sv.norm[0] * invN;
+                outBakedNorm[1] = sv.norm[1] * invN;
+                outBakedNorm[2] = sv.norm[2] * invN;
+            }
+            else
+            {
+                outBakedNorm[0] = 0.0f;
+                outBakedNorm[1] = 0.0f;
+                outBakedNorm[2] = 1.0f;
+            }
+            if (!faceSkinMats.empty())
+            {
+                skinM = faceSkinMats[0];
+            }
+        }
+        else
+        {
+            transformPoint3x4(f.bindShapeMatrix, sv.pos, outBakedPos);
+            transformNormal3x4(f.bindShapeMatrix, sv.norm, outBakedNorm);
+            if (!faceSkinMats.empty())
+            {
+                std::array<float, 12> acc{};
+                float wSum = 0.0f;
+                for (int k = 0; k < 4; ++k)
+                {
+                    const float w = sv.weights[k];
+                    if (w > 0.0f)
+                    {
+                        const std::size_t lj = (sv.localJoints[k] < faceSkinMats.size())
+                            ? static_cast<std::size_t>(sv.localJoints[k])
+                            : 0u;
+                        const auto& jm = faceSkinMats[lj].m;
+                        for (std::size_t i = 0u; i < 12u; ++i)
+                        {
+                            acc[i] += w * jm[i];
+                        }
+                        wSum += w;
+                    }
+                }
+                if (wSum > 1e-5f)
+                {
+                    const float invW = 1.0f / wSum;
+                    for (std::size_t i = 0u; i < 12u; ++i)
+                    {
+                        skinM.m[i] = acc[i] * invW;
+                    }
+                }
+                else
+                {
+                    skinM = faceSkinMats[0];
+                }
+            }
+        }
+
+        transformPoint3x4(skinM, outBakedPos, outPosePos);
+        const float wx = skinM.m[0] * outBakedNorm[0] + skinM.m[1] * outBakedNorm[1] + skinM.m[2] * outBakedNorm[2];
+        const float wy = skinM.m[4] * outBakedNorm[0] + skinM.m[5] * outBakedNorm[1] + skinM.m[6] * outBakedNorm[2];
+        const float wz = skinM.m[8] * outBakedNorm[0] + skinM.m[9] * outBakedNorm[1] + skinM.m[10] * outBakedNorm[2];
+        const float wLenSq = wx * wx + wy * wy + wz * wz;
+        if (std::isfinite(wLenSq) && wLenSq > 1e-8f)
+        {
+            outMetricNormalScale = std::sqrt(wLenSq);
+            const float invL = 1.0f / outMetricNormalScale;
+            outPoseNorm[0] = wx * invL;
+            outPoseNorm[1] = wy * invL;
+            outPoseNorm[2] = wz * invL;
+        }
+        else
+        {
+            outMetricNormalScale = 0.0f;
+            outPoseNorm[0] = 0.0f;
+            outPoseNorm[1] = 0.0f;
+            outPoseNorm[2] = 1.0f;
+        }
+    }
+
+    struct ProxyOuterSurfaceSpatialHash
+    {
+        static constexpr float kCellSize = 0.020f;
+        static constexpr float kInvCellSize = 1.0f / kCellSize;
+        static constexpr float kDedupCellSize = 0.008f;
+        static constexpr float kInvDedupCellSize = 1.0f / kDedupCellSize;
+        static constexpr std::size_t kMaxSamples = 96000u;
+
+        std::vector<ProxyOuterSurfaceSample> samples;
+        std::vector<std::uint32_t> sortedIndices;
+        std::unordered_map<std::uint64_t, std::pair<std::uint32_t, std::uint32_t>> cellRanges;
+
+        bool empty() const noexcept { return samples.empty(); }
+
+        void finalize()
+        {
+            if (samples.empty())
+            {
+                return;
+            }
+            struct CellEntry
+            {
+                std::uint64_t cellKey;
+                std::uint32_t sampleIdx;
+            };
+            std::vector<CellEntry> entries;
+            entries.reserve(samples.size());
+            for (std::uint32_t i = 0u; i < static_cast<std::uint32_t>(samples.size()); ++i)
+            {
+                const auto& s = samples[i];
+                const std::uint64_t key = packProxySpatialCellKey(
+                    proxySpatialCellCoord(s.pos[0], kInvCellSize),
+                    proxySpatialCellCoord(s.pos[1], kInvCellSize),
+                    proxySpatialCellCoord(s.pos[2], kInvCellSize));
+                entries.push_back(CellEntry{key, i});
+            }
+            std::sort(entries.begin(), entries.end(), [](const CellEntry& a, const CellEntry& b) {
+                return a.cellKey < b.cellKey;
+            });
+            sortedIndices.resize(entries.size());
+            cellRanges.reserve(entries.size() / 2u + 16u);
+            std::size_t i = 0u;
+            while (i < entries.size())
+            {
+                const std::uint64_t key = entries[i].cellKey;
+                const std::size_t start = i;
+                while (i < entries.size() && entries[i].cellKey == key)
+                {
+                    sortedIndices[i] = entries[i].sampleIdx;
+                    ++i;
+                }
+                cellRanges.emplace(
+                    key,
+                    std::make_pair(
+                        static_cast<std::uint32_t>(start),
+                        static_cast<std::uint32_t>(i - start)));
+            }
+        }
+
+        float queryCoveredInsetMeters(
+            const float posePos[3],
+            const float poseNorm[3],
+            std::uint32_t ownerAttachmentId,
+            bool isBodySkin,
+            ProxyDrawBucket bucket,
+            std::uint32_t tier) const noexcept
+        {
+            if (samples.empty() || tier >= kProxyLodTierCount)
+            {
+                return 0.0f;
+            }
+            // Paket H: Allow both Opaque and AlphaMask non-BOM bodies (SL mesh bodies using
+            // DIFFUSE_ALPHA_MODE_MASK / alpha-cut HUDs with custom applier skins) to inset cleanly
+            // beneath opaque outer clothing on ALL 3 tiers (High, Medium, Low).
+            if (!isBodySkin && bucket == ProxyDrawBucket::AlphaBlend)
+            {
+                return 0.0f;
+            }
+
+            static constexpr float kBodyUnderOpaqueInset[kProxyLodTierCount]  = {0.0115f, 0.0125f, 0.0145f};
+            static constexpr float kBodyUnderAlphaInset[kProxyLodTierCount]   = {0.0070f, 0.0080f, 0.0095f};
+            static constexpr float kInnerUnderOpaqueInset[kProxyLodTierCount] = {0.0090f, 0.0105f, 0.0120f};
+
+            const float maxLat = isBodySkin ? 0.022f : 0.020f;
+            const float fullLat = isBodySkin ? 0.012f : 0.011f;
+            const float maxLatSq = maxLat * maxLat;
+            const float minNormD = isBodySkin ? -0.005f : 0.0003f;
+            const float maxNormD = isBodySkin ? 0.026f : 0.024f;
+            const float fullNormD = isBodySkin ? 0.018f : 0.016f;
+            const float minNormDot = isBodySkin ? 0.45f : 0.55f;
+
+            const std::int32_t cx0 = proxySpatialCellCoord(posePos[0], kInvCellSize);
+            const std::int32_t cy0 = proxySpatialCellCoord(posePos[1], kInvCellSize);
+            const std::int32_t cz0 = proxySpatialCellCoord(posePos[2], kInvCellSize);
+
+            float bestInset = 0.0f;
+            const float maxPossible = isBodySkin
+                ? kBodyUnderOpaqueInset[tier]
+                : kInnerUnderOpaqueInset[tier];
+            if (maxPossible <= 0.0f)
+            {
+                return 0.0f;
+            }
+
+            for (std::int32_t dz = -1; dz <= 1; ++dz)
+            {
+                for (std::int32_t dy = -1; dy <= 1; ++dy)
+                {
+                    for (std::int32_t dx = -1; dx <= 1; ++dx)
+                    {
+                        const auto it = cellRanges.find(packProxySpatialCellKey(cx0 + dx, cy0 + dy, cz0 + dz));
+                        if (it == cellRanges.end())
+                        {
+                            continue;
+                        }
+                        const std::uint32_t first = it->second.first;
+                        const std::uint32_t count = it->second.second;
+                        for (std::uint32_t k = 0u; k < count; ++k)
+                        {
+                            const auto& s = samples[sortedIndices[first + k]];
+                            if (s.ownerAttachmentId == ownerAttachmentId)
+                            {
+                                continue;
+                            }
+                            const bool sampleOpaque = (s.bucket == static_cast<std::uint8_t>(ProxyDrawBucket::Opaque));
+                            if (!isBodySkin && !sampleOpaque)
+                            {
+                                continue;
+                            }
+                            const float baseInset = isBodySkin
+                                ? (sampleOpaque ? kBodyUnderOpaqueInset[tier] : kBodyUnderAlphaInset[tier])
+                                : kInnerUnderOpaqueInset[tier];
+                            if (baseInset <= bestInset)
+                            {
+                                continue;
+                            }
+                            const float ndot =
+                                poseNorm[0] * s.norm[0] +
+                                poseNorm[1] * s.norm[1] +
+                                poseNorm[2] * s.norm[2];
+                            if (ndot < minNormDot)
+                            {
+                                continue;
+                            }
+                            const float rx = s.pos[0] - posePos[0];
+                            const float ry = s.pos[1] - posePos[1];
+                            const float rz = s.pos[2] - posePos[2];
+                            const float dNorm = rx * poseNorm[0] + ry * poseNorm[1] + rz * poseNorm[2];
+                            if (dNorm < minNormD || dNorm > maxNormD)
+                            {
+                                continue;
+                            }
+                            const float lx = rx - dNorm * poseNorm[0];
+                            const float ly = ry - dNorm * poseNorm[1];
+                            const float lz = rz - dNorm * poseNorm[2];
+                            const float latSq = lx * lx + ly * ly + lz * lz;
+                            if (latSq > maxLatSq)
+                            {
+                                continue;
+                            }
+                            const float latDist = std::sqrt(latSq);
+                            const float latW = (latDist <= fullLat)
+                                ? 1.0f
+                                : std::clamp((maxLat - latDist) / (maxLat - fullLat), 0.0f, 1.0f);
+                            const float normW = (dNorm <= fullNormD)
+                                ? 1.0f
+                                : std::clamp((maxNormD - dNorm) / (maxNormD - fullNormD), 0.0f, 1.0f);
+                            const float candInset = baseInset * latW * normW;
+                            if (candInset > bestInset)
+                            {
+                                bestInset = candInset;
+                                if (bestInset >= maxPossible * 0.995f)
+                                {
+                                    return bestInset;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return bestInset;
+        }
+    };
+
     // Main worker-thread builder: produces all 3 LOD tiers, deduplicated (joint, invBind) palette,
-    // mBindShapeMatrix-baked vertices, 1-bone rigid attachments, >256-bone skin chunks, and
-    // 1-3 bucketed index spans (Opaque, AlphaMaskOrHashedHair, AlphaBlend).
+    // mBindShapeMatrix-baked vertices, 1-bone rigid attachments, >256-bone skin chunks,
+    // geometric layered tight-clothing inner-body inset, and 1-3 bucketed index spans.
     inline BuiltAvatarProxy buildMergedAnimatedAvatarProxy(
-        const std::vector<ProxySourceFace>& faces)
+        const std::vector<ProxySourceFace>& faces,
+        const std::vector<Mat3x4>& canonicalJointWorlds = {})
     {
         BuiltAvatarProxy result{};
         result.geomHash = computeProxyGeometryHash(faces);
@@ -633,6 +990,7 @@ namespace firedodo_d3d12_avatar_proxy
         {
             const ProxySourceFace* src = nullptr;
             std::vector<std::uint32_t> globalJointRemap; // localJoint -> globalPaletteIdx
+            std::vector<Mat3x4> skinMats;                // localJoint -> jointWorld * invBind (or rigid mat)
             std::uint32_t rigidGlobalJoint = 0u;
             std::uint32_t srcTris = 0u;
         };
@@ -714,6 +1072,179 @@ namespace firedodo_d3d12_avatar_proxy
             return result;
         }
 
+        // Paket G: Build per-face metric skinning matrices and a compact outer-clothing spatial hash
+        // when at least two distinct attachment owners are present (e.g. body + tight clothing).
+        bool hasMultipleOwners = false;
+        const std::uint32_t firstOwnerId = activeFaces[0].src->ownerAttachmentId;
+        for (const auto& pf : activeFaces)
+        {
+            if (pf.src->ownerAttachmentId != firstOwnerId)
+            {
+                hasMultipleOwners = true;
+                break;
+            }
+        }
+
+        ProxyOuterSurfaceSpatialHash outerHash;
+        if (hasMultipleOwners)
+        {
+            const Mat3x4 ident = Mat3x4::identity();
+            auto getJointWorld = [&](std::uint16_t cj) noexcept -> const Mat3x4& {
+                return (!canonicalJointWorlds.empty() && cj < canonicalJointWorlds.size())
+                    ? canonicalJointWorlds[cj]
+                    : ident;
+            };
+            for (auto& pf : activeFaces)
+            {
+                const ProxySourceFace& f = *pf.src;
+                if (f.isRigidAttachment)
+                {
+                    pf.skinMats.push_back(mulMat3x4(getJointWorld(f.rigidAttachJointIdx), f.bindShapeMatrix));
+                }
+                else if (!f.localJointMap.empty())
+                {
+                    pf.skinMats.resize(f.localJointMap.size());
+                    for (std::size_t j = 0u; j < f.localJointMap.size(); ++j)
+                    {
+                        pf.skinMats[j] = mulMat3x4(
+                            getJointWorld(f.localJointMap[j].canonicalJointIdx),
+                            f.localJointMap[j].invBind);
+                    }
+                }
+                else
+                {
+                    pf.skinMats.push_back(ident);
+                }
+            }
+
+            std::unordered_map<std::uint64_t, std::uint8_t> dedupSeen;
+            dedupSeen.reserve(16384u);
+            auto tryAddOuterSample = [&](
+                const float p[3],
+                const float n[3],
+                std::uint32_t ownerId,
+                ProxyDrawBucket bucket) {
+                if (outerHash.samples.size() >= ProxyOuterSurfaceSpatialHash::kMaxSamples)
+                {
+                    return;
+                }
+                if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]))
+                {
+                    return;
+                }
+                const float nSq = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+                if (!std::isfinite(nSq) || nSq < 1e-8f)
+                {
+                    return;
+                }
+                const std::uint64_t cellKey = packProxySpatialCellKey(
+                    proxySpatialCellCoord(p[0], ProxyOuterSurfaceSpatialHash::kInvDedupCellSize),
+                    proxySpatialCellCoord(p[1], ProxyOuterSurfaceSpatialHash::kInvDedupCellSize),
+                    proxySpatialCellCoord(p[2], ProxyOuterSurfaceSpatialHash::kInvDedupCellSize));
+                const std::uint64_t ownerMix =
+                    (static_cast<std::uint64_t>(ownerId) * 0x9E3779B97F4A7C15ULL) ^
+                    (static_cast<std::uint64_t>(bucket) << 61u);
+                const std::uint64_t dedupKey = cellKey ^ ownerMix;
+                if (!dedupSeen.emplace(dedupKey, static_cast<std::uint8_t>(1u)).second)
+                {
+                    return;
+                }
+                const float invN = 1.0f / std::sqrt(nSq);
+                ProxyOuterSurfaceSample s{};
+                s.pos[0] = p[0];
+                s.pos[1] = p[1];
+                s.pos[2] = p[2];
+                s.norm[0] = n[0] * invN;
+                s.norm[1] = n[1] * invN;
+                s.norm[2] = n[2] * invN;
+                s.ownerAttachmentId = ownerId;
+                s.bucket = static_cast<std::uint8_t>(bucket);
+                outerHash.samples.push_back(s);
+            };
+
+            std::vector<std::array<float, 3>> facePosePos;
+            std::vector<std::array<float, 3>> facePoseNorm;
+            constexpr float kLongEdgeSq = 0.025f * 0.025f;
+            for (int outerPass = 0; outerPass < 2 && outerHash.samples.size() < ProxyOuterSurfaceSpatialHash::kMaxSamples; ++outerPass)
+            {
+                for (const auto& pf : activeFaces)
+                {
+                    if (outerHash.samples.size() >= ProxyOuterSurfaceSpatialHash::kMaxSamples)
+                    {
+                        break;
+                    }
+                    const ProxySourceFace& f = *pf.src;
+                    if (f.isBodySkin)
+                    {
+                        continue; // Skin never acts as an outer clothing layer pushing clothes inward
+                    }
+                    const bool isOpaqueOuter = (f.bucket == ProxyDrawBucket::Opaque);
+                    if ((outerPass == 0) != isOpaqueOuter)
+                    {
+                        continue; // Sample opaque clothing (catsuits, dresses, jeans) before hair/fur/lace
+                    }
+                    const std::size_t vCnt = f.vertices.size();
+                    facePosePos.resize(vCnt);
+                    facePoseNorm.resize(vCnt);
+                    for (std::size_t vi = 0u; vi < vCnt; ++vi)
+                    {
+                        float bp[3]{}, bn[3]{}, scale = 0.0f;
+                        evalProxyFaceVertexMetricPose(
+                            f, pf.skinMats, f.vertices[vi],
+                            bp, bn, facePosePos[vi].data(), facePoseNorm[vi].data(), scale);
+                        tryAddOuterSample(
+                            facePosePos[vi].data(), facePoseNorm[vi].data(),
+                            f.ownerAttachmentId, f.bucket);
+                    }
+                    const std::size_t idxCnt = (f.indices.size() / 3u) * 3u;
+                    for (std::size_t ti = 0u; ti < idxCnt; ti += 3u)
+                    {
+                        if (outerHash.samples.size() >= ProxyOuterSurfaceSpatialHash::kMaxSamples)
+                        {
+                            break;
+                        }
+                        const std::uint32_t i0 = f.indices[ti + 0u];
+                        const std::uint32_t i1 = f.indices[ti + 1u];
+                        const std::uint32_t i2 = f.indices[ti + 2u];
+                        if (i0 >= vCnt || i1 >= vCnt || i2 >= vCnt)
+                        {
+                            continue;
+                        }
+                        const auto& p0 = facePosePos[i0];
+                        const auto& p1 = facePosePos[i1];
+                        const auto& p2 = facePosePos[i2];
+                        const auto& n0 = facePoseNorm[i0];
+                        const auto& n1 = facePoseNorm[i1];
+                        const auto& n2 = facePoseNorm[i2];
+                        const float cp[3] = {
+                            (p0[0] + p1[0] + p2[0]) * (1.0f / 3.0f),
+                            (p0[1] + p1[1] + p2[1]) * (1.0f / 3.0f),
+                            (p0[2] + p1[2] + p2[2]) * (1.0f / 3.0f)};
+                        const float cn[3] = {n0[0] + n1[0] + n2[0], n0[1] + n1[1] + n2[1], n0[2] + n1[2] + n2[2]};
+                        tryAddOuterSample(cp, cn, f.ownerAttachmentId, f.bucket);
+
+                        auto maybeAddEdgeMid = [&](
+                            const std::array<float, 3>& pa, const std::array<float, 3>& pb,
+                            const std::array<float, 3>& na, const std::array<float, 3>& nb) {
+                            const float ex = pb[0] - pa[0];
+                            const float ey = pb[1] - pa[1];
+                            const float ez = pb[2] - pa[2];
+                            if ((ex * ex + ey * ey + ez * ez) > kLongEdgeSq)
+                            {
+                                const float mp[3] = {0.5f * (pa[0] + pb[0]), 0.5f * (pa[1] + pb[1]), 0.5f * (pa[2] + pb[2])};
+                                const float mn[3] = {na[0] + nb[0], na[1] + nb[1], na[2] + nb[2]};
+                                tryAddOuterSample(mp, mn, f.ownerAttachmentId, f.bucket);
+                            }
+                        };
+                        maybeAddEdgeMid(p0, p1, n0, n1);
+                        maybeAddEdgeMid(p1, p2, n1, n2);
+                        maybeAddEdgeMid(p2, p0, n2, n0);
+                    }
+                }
+            }
+            outerHash.finalize();
+        }
+
         // Build each of the 3 LOD tiers
         for (std::uint32_t tier = 0u; tier < kProxyLodTierCount; ++tier)
         {
@@ -742,10 +1273,23 @@ namespace firedodo_d3d12_avatar_proxy
             for (const auto& pf : activeFaces)
             {
                 const ProxySourceFace& f = *pf.src;
-                // Keep hair/fine alpha slightly higher detail than opaque slabs
-                const double effRatio = f.isHairOrFineAlpha
-                    ? std::min(1.0, tierRatio * 1.5)
-                    : tierRatio;
+                // Keep hair/fine alpha highest, give outer clothing 1.25x share on Medium/Low,
+                // and let covered body skin use a leaner 0.75x share on Medium/Low.
+                double effRatio = tierRatio;
+                if (f.isHairOrFineAlpha)
+                {
+                    effRatio = std::min(1.0, tierRatio * 1.5);
+                }
+                else if (tier >= 1u)
+                {
+                    effRatio = f.isBodySkin
+                        ? (tierRatio * 0.75)
+                        : std::min(1.0, tierRatio * 1.25);
+                }
+                else if (f.isBodySkin)
+                {
+                    effRatio = tierRatio * 0.70;
+                }
                 const std::uint32_t targetTris = std::max<std::uint32_t>(
                     4u,
                     static_cast<std::uint32_t>(std::ceil(static_cast<double>(pf.srcTris) * effRatio)));
@@ -817,6 +1361,10 @@ namespace firedodo_d3d12_avatar_proxy
                 const std::uint32_t matColorPacked = packProxyMatOffsetColor(f.materialIndex);
                 lod.vertices.reserve(lod.vertices.size() + simpVerts.size());
 
+                const bool checkInnerInset =
+                    !outerHash.empty() &&
+                    (f.isBodySkin || f.bucket != ProxyDrawBucket::AlphaBlend);
+
                 for (const auto& sv : simpVerts)
                 {
                     firedodo_d3d12_compact_rigged_vb::GpuRiggedBindVertex40 gv{};
@@ -824,12 +1372,32 @@ namespace firedodo_d3d12_avatar_proxy
                     {
                         // Rigid attachment: bindShapeMatrix is stored in invBind of rigidGlobalJoint,
                         // so vertex stays in attachment-local space and skins with weight 1.0!
-                        gv.pos[0] = sv.pos[0];
-                        gv.pos[1] = sv.pos[1];
-                        gv.pos[2] = sv.pos[2];
+                        float localPos[3]{sv.pos[0], sv.pos[1], sv.pos[2]};
+                        float localNorm[3]{sv.norm[0], sv.norm[1], sv.norm[2]};
+                        if (checkInnerInset)
+                        {
+                            float bp[3]{}, bn[3]{}, posePos[3]{}, poseNorm[3]{}, metricScale = 0.0f;
+                            evalProxyFaceVertexMetricPose(
+                                f, pf.skinMats, sv, bp, bn, posePos, poseNorm, metricScale);
+                            if (metricScale > 1e-4f)
+                            {
+                                const float insetM = outerHash.queryCoveredInsetMeters(
+                                    posePos, poseNorm, f.ownerAttachmentId, f.isBodySkin, f.bucket, tier);
+                                if (insetM > 0.0f)
+                                {
+                                    const float localShift = insetM / metricScale;
+                                    localPos[0] -= bn[0] * localShift;
+                                    localPos[1] -= bn[1] * localShift;
+                                    localPos[2] -= bn[2] * localShift;
+                                }
+                            }
+                        }
+                        gv.pos[0] = localPos[0];
+                        gv.pos[1] = localPos[1];
+                        gv.pos[2] = localPos[2];
                         gv.normOctSnorm16x2 =
                             firedodo_d3d12_compact_rigged_vb::encodeOctNormalSnorm16x2(
-                                sv.norm[0], sv.norm[1], sv.norm[2]);
+                                localNorm[0], localNorm[1], localNorm[2]);
                         const std::uint8_t j0 = mapGlobalToLocal(pf.rigidGlobalJoint);
                         gv.jointsPacked = static_cast<std::uint32_t>(j0);
                         const float rw[4] = {1.0f, 0.0f, 0.0f, 0.0f};
@@ -841,8 +1409,29 @@ namespace firedodo_d3d12_avatar_proxy
                         // Rigged mesh: bake mBindShapeMatrix into bind pos + normal
                         float bakedPos[3]{};
                         float bakedNorm[3]{};
-                        transformPoint3x4(f.bindShapeMatrix, sv.pos, bakedPos);
-                        transformNormal3x4(f.bindShapeMatrix, sv.norm, bakedNorm);
+                        if (checkInnerInset)
+                        {
+                            float posePos[3]{}, poseNorm[3]{}, metricScale = 0.0f;
+                            evalProxyFaceVertexMetricPose(
+                                f, pf.skinMats, sv, bakedPos, bakedNorm, posePos, poseNorm, metricScale);
+                            if (metricScale > 1e-4f)
+                            {
+                                const float insetM = outerHash.queryCoveredInsetMeters(
+                                    posePos, poseNorm, f.ownerAttachmentId, f.isBodySkin, f.bucket, tier);
+                                if (insetM > 0.0f)
+                                {
+                                    const float localShift = insetM / metricScale;
+                                    bakedPos[0] -= bakedNorm[0] * localShift;
+                                    bakedPos[1] -= bakedNorm[1] * localShift;
+                                    bakedPos[2] -= bakedNorm[2] * localShift;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            transformPoint3x4(f.bindShapeMatrix, sv.pos, bakedPos);
+                            transformNormal3x4(f.bindShapeMatrix, sv.norm, bakedNorm);
+                        }
                         gv.pos[0] = bakedPos[0];
                         gv.pos[1] = bakedPos[1];
                         gv.pos[2] = bakedPos[2];

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Offline comparison of exported diagnostic planes, not hidden implicit varyings.
 #define FIREDODO_PERSPECTIVE_REFERENCE_HELPERS_ONLY
 #include "firedodo_water_perspective20679_reference_test.cpp"

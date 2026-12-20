@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #include "../firedodo_d3d12_dxr_support_internal.h"
 
 using firedodo_d3d12::supportsInlineDxr;

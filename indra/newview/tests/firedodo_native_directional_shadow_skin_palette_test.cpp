@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Reuse the established hardware/context and independent raster/PCF/HDR oracles.
 // Their renamed entry points are not executed; no fixture or production state is changed.
 #define main stockLinkedFixtureMain

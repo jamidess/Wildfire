@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 param([string]$Executable=(Join-Path $PSScriptRoot '../../../build-vc170-64/firedodo-diagnostics/wave-refraction-dxbc.exe'))
 $ErrorActionPreference='Stop';Set-StrictMode -Version Latest
 function Require([bool]$ok,[string]$why){if(-not $ok){throw $why}}

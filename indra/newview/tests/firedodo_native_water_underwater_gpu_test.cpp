@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Native underwater continuation vs unchanged underWaterF + waterFogF + srgbF.
 // Known native scene pixels are test inputs; production imports no GL image.
 #define NOMINMAX

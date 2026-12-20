@@ -113,6 +113,7 @@ public:
     static      void    initClass();
     static      void    cleanupClass();
     static      void    preUpdateGeom();
+    static      void    clearZeroGlPendingMeshLodGroups();
 
     enum
     {
@@ -245,6 +246,10 @@ public:
     /*virtual*/ bool    updateGeometry(LLDrawable *drawable) override;
     /*virtual*/ void    updateFaceSize(S32 idx) override;
     /*virtual*/ bool    updateLOD() override;
+    bool    isMeshAtTargetLod() const;
+    bool    hasStaleMeshFaceGeometry() const;
+    bool    needsFallbackMeshLodUpgrade(bool check_stale_faces = true);
+    bool    requestFallbackMeshLodUpgradeIfNeeded(bool invalidate_retained_group = true);
                 void    updateRadius() override;
     /*virtual*/ void    updateTextures() override;
                 void    updateTextureVirtualSize(bool forced = false);

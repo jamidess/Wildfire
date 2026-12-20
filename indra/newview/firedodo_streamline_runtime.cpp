@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #include "llviewerprecompiledheaders.h"
 
 #include "firedodo_streamline_runtime.h"
@@ -146,6 +148,8 @@ struct Runtime
     bool liveFgTagsPending = false;
     sl::FrameToken* liveFgToken = nullptr;
     sl::FrameToken* deliveryToken = nullptr;
+    std::uint32_t lastConstantsFrameToken = 0u;
+    bool lastConstantsFrameTokenValid = false;
 };
 Runtime runtime;
 std::atomic<std::uint64_t> sStreamlineDlssVramBytes{0u};
@@ -157,6 +161,34 @@ const char* sLiveFgUnavailableReason = "Optional Streamline/DLSS binaries not in
 sl::FrameToken* activeReflexTokenLocked() noexcept
 {
     return tHasBoundWorkerReflexScope ? tBoundWorkerReflexToken : runtime.reflexFrameToken;
+}
+
+sl::Result setFrameConstantsOnce(
+    const sl::Constants& constants,
+    const sl::FrameToken& token,
+    const sl::ViewportHandle& viewport) noexcept
+{
+    if (!runtime.setFrameConstants)
+    {
+        return sl::Result::eErrorMissingInputParameter;
+    }
+    const std::uint32_t tokenId = static_cast<std::uint32_t>(token);
+    {
+        std::lock_guard<std::mutex> lock(sReflexStateMutex);
+        if (runtime.lastConstantsFrameTokenValid && runtime.lastConstantsFrameToken == tokenId)
+        {
+            return sl::Result::eOk;
+        }
+    }
+    const sl::Result res = runtime.setFrameConstants(constants, token, viewport);
+    if (res == sl::Result::eOk || res == sl::Result::eErrorDuplicatedConstants)
+    {
+        std::lock_guard<std::mutex> lock(sReflexStateMutex);
+        runtime.lastConstantsFrameToken = tokenId;
+        runtime.lastConstantsFrameTokenValid = true;
+        return sl::Result::eOk;
+    }
+    return res;
 }
 
 // The SDK may report asynchronous DXGI failures from its pacer thread.
@@ -848,6 +880,17 @@ sl::DLSSPreset resolveDlssPreset(std::uint32_t setting, sl::DLSSPreset autoPrese
     case 12u: return sl::DLSSPreset::ePresetL;
     case 13u: return sl::DLSSPreset::ePresetM;
     default:  return autoPreset;
+    }
+}
+
+sl::DLSSDPreset resolveDlssDPreset(std::uint32_t setting, sl::DLSSDPreset autoPreset) noexcept
+{
+    switch (setting)
+    {
+    case 4u: return sl::DLSSDPreset::ePresetD;
+    case 5u: return sl::DLSSDPreset::ePresetE;
+    case 6u: return sl::DLSSDPreset::ePresetF;
+    default: return autoPreset;
     }
 }
 
@@ -1558,7 +1601,7 @@ bool evaluateDlssSr(const DlssSrEvalParams& params) noexcept
 
     sl::Constants constants{};
     fillDlssCameraConstants(params.camera, params.renderWidth, params.renderHeight, constants);
-    const sl::Result constRes = runtime.setFrameConstants(constants, *token, viewport);
+    const sl::Result constRes = setFrameConstantsOnce(constants, *token, viewport);
     if (constRes != sl::Result::eOk)
     {
         LL_WARNS_ONCE("Firedodo") << "[StreamlineDLSS] slSetConstants failed result="
@@ -1722,6 +1765,27 @@ bool evaluateDlssRr(const DlssRrEvalParams& params) noexcept
     opts.exposureScale = safeExpScale;
     opts.colorBuffersHDR = sl::Boolean::eTrue;
     opts.normalRoughnessMode = sl::DLSSDNormalRoughnessMode::ePacked;
+    const sl::DLSSDPreset rrPreset = resolveDlssDPreset(params.renderPreset, sl::DLSSDPreset::eDefault);
+    static std::uint32_t sLastLoggedRrPreset = 0xFFFFFFFFu;
+    if (sLastLoggedRrPreset != params.renderPreset)
+    {
+        sLastLoggedRrPreset = params.renderPreset;
+        LL_INFOS("Firedodo") << "[StreamlineDLSSRR] setting renderPreset=" << params.renderPreset
+                             << " dlssDPreset=" << static_cast<std::uint32_t>(rrPreset)
+                             << " mode=" << static_cast<int>(slMode)
+                             << " render=" << params.renderWidth << "x" << params.renderHeight
+                             << " out=" << params.outputWidth << "x" << params.outputHeight
+                             << " hitDist=" << (params.hitDistanceGuide ? 1 : 0)
+                             << " expTex=" << (params.exposureInput ? 1 : 0)
+                             << " reactTex=" << (params.reactiveMaskInput ? 1 : 0)
+                             << " expScale=" << safeExpScale << LL_ENDL;
+    }
+    opts.dlaaPreset = rrPreset;
+    opts.qualityPreset = rrPreset;
+    opts.balancedPreset = rrPreset;
+    opts.performancePreset = rrPreset;
+    opts.ultraPerformancePreset = rrPreset;
+    opts.ultraQualityPreset = rrPreset;
     if (params.hasWorldToViewRowVec)
     {
         for (std::uint32_t r = 0u; r < 4u; ++r)
@@ -1766,7 +1830,7 @@ bool evaluateDlssRr(const DlssRrEvalParams& params) noexcept
     {
         constants.reset = sl::Boolean::eTrue;
     }
-    const sl::Result constRes = runtime.setFrameConstants(constants, *token, viewport);
+    const sl::Result constRes = setFrameConstantsOnce(constants, *token, viewport);
     if (constRes != sl::Result::eOk)
     {
         LL_WARNS_ONCE("Firedodo") << "[StreamlineDLSSRR] slSetConstants failed result="
@@ -1774,31 +1838,40 @@ bool evaluateDlssRr(const DlssRrEvalParams& params) noexcept
         return false;
     }
 
-    D3D12_RESOURCE_BARRIER preBarriers[7]{};
+    static bool sTransparencyHintSupported = true;
+    static bool sLoggedTransHintActive = false;
+    ID3D12Resource* const transHintTex = sTransparencyHintSupported ? params.transparencyHintInput : nullptr;
+
+    D3D12_RESOURCE_BARRIER preBarriers[8]{};
     UINT preCount = 0u;
-    appendUniqueSlBarrier(preBarriers, preCount, 7u, params.worldHdrInput,
+    appendUniqueSlBarrier(preBarriers, preCount, 8u, params.worldHdrInput,
         params.worldHdrInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    appendUniqueSlBarrier(preBarriers, preCount, 7u, params.depthInput,
+    appendUniqueSlBarrier(preBarriers, preCount, 8u, params.depthInput,
         params.depthInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    appendUniqueSlBarrier(preBarriers, preCount, 7u, params.velocityInput,
+    appendUniqueSlBarrier(preBarriers, preCount, 8u, params.velocityInput,
         params.velocityInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     if (params.reactiveMaskInput)
     {
-        appendUniqueSlBarrier(preBarriers, preCount, 7u, params.reactiveMaskInput,
+        appendUniqueSlBarrier(preBarriers, preCount, 8u, params.reactiveMaskInput,
             params.reactiveMaskInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+    if (transHintTex)
+    {
+        appendUniqueSlBarrier(preBarriers, preCount, 8u, transHintTex,
+            params.transparencyHintInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
     if (params.exposureInput)
     {
-        appendUniqueSlBarrier(preBarriers, preCount, 7u, params.exposureInput,
+        appendUniqueSlBarrier(preBarriers, preCount, 8u, params.exposureInput,
             params.exposureInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
     const UINT inputPreCount = preCount;
     if (params.worldHdrOutputStateBefore != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
     {
-        appendUniqueSlBarrier(preBarriers, preCount, 7u, params.worldHdrOutput,
+        appendUniqueSlBarrier(preBarriers, preCount, 8u, params.worldHdrOutput,
             params.worldHdrOutputStateBefore, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
-    else if (preCount < 7u)
+    else if (preCount < 8u)
     {
         D3D12_RESOURCE_BARRIER& uavPre = preBarriers[preCount++];
         uavPre = {};
@@ -1822,6 +1895,7 @@ bool evaluateDlssRr(const DlssRrEvalParams& params) noexcept
     sl::Resource resNormRough{sl::ResourceType::eTex2d, params.normalRoughnessGuide, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
     sl::Resource resHitDist{sl::ResourceType::eTex2d, params.hitDistanceGuide, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
     sl::Resource resReactive{sl::ResourceType::eTex2d, params.reactiveMaskInput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    sl::Resource resTransHint{sl::ResourceType::eTex2d, transHintTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
     sl::Resource resExposure{sl::ResourceType::eTex2d, params.exposureInput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
 
     constexpr auto life = sl::ResourceLifecycle::eValidUntilEvaluate;
@@ -1834,9 +1908,10 @@ bool evaluateDlssRr(const DlssRrEvalParams& params) noexcept
     sl::ResourceTag tagNormRough{&resNormRough, sl::kBufferTypeNormalRoughness, life, &renderExtent};
     sl::ResourceTag tagHitDist{&resHitDist, sl::kBufferTypeSpecularHitDistance, life, &renderExtent};
     sl::ResourceTag tagReactive{&resReactive, sl::kBufferTypeBiasCurrentColorHint, life, &renderExtent};
+    sl::ResourceTag tagTransHint{&resTransHint, sl::kBufferTypeTransparencyHint, life, &renderExtent};
     sl::ResourceTag tagExposure{&resExposure, sl::kBufferTypeExposure, life, &exposureExtent};
 
-    const sl::BaseStructure* inputs[12]{};
+    const sl::BaseStructure* inputs[13]{};
     std::uint32_t numInputs = 0u;
     inputs[numInputs++] = &viewport;
     inputs[numInputs++] = &tagColorIn;
@@ -1849,14 +1924,29 @@ bool evaluateDlssRr(const DlssRrEvalParams& params) noexcept
     if (params.hitDistanceGuide) inputs[numInputs++] = &tagHitDist;
     if (params.reactiveMaskInput) inputs[numInputs++] = &tagReactive;
     if (params.exposureInput) inputs[numInputs++] = &tagExposure;
+    const std::uint32_t baseNumInputs = numInputs;
+    if (transHintTex) inputs[numInputs++] = &tagTransHint;
 
-    const sl::Result evalRes = runtime.evaluateFeature(
+    sl::Result evalRes = runtime.evaluateFeature(
         sl::kFeatureDLSS_RR, *token, inputs, numInputs, params.cmdList);
+    if (transHintTex && evalRes != sl::Result::eOk)
+    {
+        sTransparencyHintSupported = false;
+        LL_WARNS("Firedodo") << "[StreamlineDLSSRR] kBufferTypeTransparencyHint rejected (result="
+                             << static_cast<int>(evalRes) << "), disabling for session and retrying." << LL_ENDL;
+        evalRes = runtime.evaluateFeature(
+            sl::kFeatureDLSS_RR, *token, inputs, baseNumInputs, params.cmdList);
+    }
+    else if (transHintTex && evalRes == sl::Result::eOk && !sLoggedTransHintActive)
+    {
+        sLoggedTransHintActive = true;
+        LL_INFOS("Firedodo") << "[StreamlineDLSSRR] kBufferTypeTransparencyHint active." << LL_ENDL;
+    }
     const bool evalOk = (evalRes == sl::Result::eOk);
 
-    D3D12_RESOURCE_BARRIER postBarriers[7]{};
+    D3D12_RESOURCE_BARRIER postBarriers[8]{};
     UINT postCount = 0u;
-    for (UINT i = 0u; i < inputPreCount && postCount < 6u; ++i)
+    for (UINT i = 0u; i < inputPreCount && postCount < 7u; ++i)
     {
         const D3D12_RESOURCE_BARRIER& pb = preBarriers[i];
         if (pb.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || !pb.Transition.pResource) continue;
@@ -1980,6 +2070,7 @@ void unbindReflexSwapChain() noexcept
     std::unique_lock<std::mutex> lock(sReflexStateMutex);
     runtime.reflexModeApplied = false;
     runtime.reflexSwapChain = nullptr;
+    runtime.lastConstantsFrameTokenValid = false;
     discardReflexFrameLocked(lock);
 #endif
 }
@@ -2904,7 +2995,7 @@ bool prepareLiveFrameGenPresent(
         return false;
     }
     const sl::FrameToken& token = *activeToken;
-    const auto constRes = runtime.setFrameConstants(constants, token, viewport);
+    const auto constRes = setFrameConstantsOnce(constants, token, viewport);
     if (constRes != sl::Result::eOk)
     {
         LL_WARNS_ONCE("Firedodo") << "[StreamlineFG] slSetConstants failed result="
@@ -2958,7 +3049,8 @@ bool prepareLiveFrameGenPresent(
         sl::DLSSGOptions options{};
         options.mode = sl::DLSSGMode::eOn;
         options.numFramesToGenerate = 1u;
-        options.flags = sl::DLSSGFlags::eEnableFullscreenMenuDetection;
+        // Disable fullscreen menu detection: SL's floating chat boxes and toolbars can false-trigger it.
+        options.flags = sl::DLSSGFlags{};
         // Streamline 2.14.16 sl_dlss_g.h: eBlockNoClientQueues is Vulkan-only; D3D12 always uses eBlockPresentingClientQueue.
         options.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
         options.enableUserInterfaceRecomposition = sl::Boolean::eFalse;

@@ -124,6 +124,9 @@ set(viewer_SOURCE_FILES
     fsexportperms.cpp
     fsfloateraddtocontactset.cpp
     fsfavoritegroups.cpp
+    wildfire_firestorm_inv_importer.cpp
+    wildfire_firestorm_local_importer.cpp
+    wildfire_floater_firestorm_import.cpp
     fsinventorycustomtabs.cpp
     fsfloaterassetblacklist.cpp
     fsfloateravataralign.cpp
@@ -988,6 +991,10 @@ set(viewer_HEADER_FILES
     fsexportperms.h
     fsfloateraddtocontactset.h
     fsfavoritegroups.h
+    wildfire_firestorm_inv_importer.h
+    wildfire_firestorm_local_importer.h
+    wildfire_firestorm_settings_filter.h
+    wildfire_floater_firestorm_import.h
     fsinventorycustomtabs.h
     fsfloaterassetblacklist.h
     fsfloateravatarrendersettings.h
@@ -1786,6 +1793,7 @@ set(viewer_HEADER_FILES
     firedodo_d3d12_pass_epilogue_compute_internal.h
     firedodo_d3d12_weather_precip.h
     firedodo_d3d12_weather_clouds.h
+    firedodo_d3d12_water_ocean.h
     firedodo_d3d12_world_tex_encoder_internal.h
     firedodo_d3d12_ray_picking_internal.h
     firedodo_d3d12_reflection_probes_internal.h
@@ -2408,6 +2416,7 @@ if (WINDOWS)
         firedodo_d3d12_pass_epilogue_compute.cpp
         firedodo_d3d12_weather_precip.cpp
         firedodo_d3d12_weather_clouds.cpp
+        firedodo_d3d12_water_ocean.cpp
         firedodo_d3d12_world_tex_encoder.cpp
         firedodo_d3d12_ray_picking.cpp
         firedodo_d3d12_reflection_probes.cpp
@@ -2482,6 +2491,7 @@ if (WINDOWS)
         firedodo_d3d12_pass_epilogue_compute.cpp
         firedodo_d3d12_weather_precip.cpp
         firedodo_d3d12_weather_clouds.cpp
+        firedodo_d3d12_water_ocean.cpp
         firedodo_d3d12_world_tex_encoder.cpp
         firedodo_d3d12_ray_picking.cpp
         firedodo_d3d12_reflection_probes.cpp

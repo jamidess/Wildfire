@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // CPU-owned bounded PBR contribution from an actual local probe invocation.
 #pragma once
 #include "firedodo_native_probe_source_limits.h"

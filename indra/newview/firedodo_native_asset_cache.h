@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Persistent D3D12 asset cache with resource-ID, content/mip version, device-epoch,
 // typed color-space/sampler/mip contracts, byte-exact deduplication, fenced staging
 // retirement, delayed-consumer protection, and GPU/process residency tracking.

@@ -323,6 +323,7 @@ public:
     void         allocDrawable(LLViewerObject *obj);
 
     void         unlinkDrawable(LLDrawable*);
+    void         unlinkRegionDrawablesBeforeTeardown(LLViewerRegion* regionp);
 
     static void removeMutedAVsLights(LLVOAvatar*);
 

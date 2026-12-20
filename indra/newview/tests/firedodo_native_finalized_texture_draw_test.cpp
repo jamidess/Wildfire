@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Actual prepared finalized textures -> Grass/Simple MRT and depth draws.
 // The test owns ONE explicit shared DIRECT scalar domain on Fixture::direct.
 // Renderer-private fences are never supplied to stream.acquire/retire.

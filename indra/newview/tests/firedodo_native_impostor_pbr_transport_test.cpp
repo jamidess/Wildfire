@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Complete optional PBR impostor transport. The GL atlas is a reference only;
 // native source/cache inputs are original geometry, images and linked state.
 #pragma push_macro("main")

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Synthetic mip oracle on admitted geometry; not original normal contents.
 #define FIREDODO_WATER_FOOTPRINT_46591
 #define FIREDODO_WATER_RASTER46591_LIBRARY

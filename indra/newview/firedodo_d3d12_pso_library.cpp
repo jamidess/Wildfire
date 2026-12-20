@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_pso_library.cpp
  * @brief Native D3D12 Driver PSO Library, Disk Shader Cache, Compiler Bridge, and Atomic Win32 Extended-Path I/O (M2a)
@@ -26,8 +28,483 @@
 #include <unordered_set>
 #include <vector>
 
+extern bool gHeadlessClient;
+
 namespace firedodo_d3d12_cutover
 {
+#if defined(_WIN32)
+    namespace shader_compile_overlay_detail
+    {
+        static constexpr int kOverlayWidth = 440;
+        static constexpr int kOverlayHeight = 116;
+        static constexpr UINT_PTR kTimerId = 1u;
+        static constexpr ULONGLONG kShowDelayMs = 400ull;
+        static constexpr wchar_t kClassName[] = L"WildfireShaderCompileOverlayWnd";
+
+        struct OverlayState
+        {
+            std::atomic<bool> dismissed{false};
+            std::atomic<bool> stopRequested{false};
+            std::atomic<bool> threadStarted{false};
+            std::atomic<ULONGLONG> firstMissTickMs{0ull};
+            std::atomic<U32> compiledCount{0u};
+            std::mutex mutex;
+            std::wstring currentLabel;
+            std::thread thread;
+            HWND hwnd = nullptr;
+            HFONT titleFont = nullptr;
+            HFONT bodyFont = nullptr;
+            HFONT smallFont = nullptr;
+            ULONGLONG paintStartTickMs = 0ull;
+            bool lastTopmost = true;
+
+            ~OverlayState() noexcept
+            {
+                stopRequested.store(true, std::memory_order_release);
+                dismissed.store(true, std::memory_order_relaxed);
+                if (thread.joinable())
+                {
+                    // Avoid loader-lock deadlocks at process teardown if shutdown wasn't called.
+                    thread.detach();
+                }
+            }
+        };
+
+        OverlayState& state() noexcept
+        {
+            static OverlayState s;
+            return s;
+        }
+
+        void computeCenteredRect(int& outX, int& outY) noexcept
+        {
+            RECT anchor{};
+            bool haveAnchor = false;
+            const HWND fg = ::GetForegroundWindow();
+            if (fg)
+            {
+                DWORD pid = 0u;
+                ::GetWindowThreadProcessId(fg, &pid);
+                if (pid == ::GetCurrentProcessId() && ::GetWindowRect(fg, &anchor))
+                {
+                    const int aw = anchor.right - anchor.left;
+                    const int ah = anchor.bottom - anchor.top;
+                    if (aw >= 200 && ah >= 150)
+                    {
+                        haveAnchor = true;
+                    }
+                }
+            }
+            if (!haveAnchor)
+            {
+                if (!::SystemParametersInfoW(SPI_GETWORKAREA, 0u, &anchor, 0u))
+                {
+                    anchor.left = 0;
+                    anchor.top = 0;
+                    anchor.right = ::GetSystemMetrics(SM_CXSCREEN);
+                    anchor.bottom = ::GetSystemMetrics(SM_CYSCREEN);
+                }
+            }
+            outX = anchor.left + ((anchor.right - anchor.left) - kOverlayWidth) / 2;
+            outY = anchor.top + ((anchor.bottom - anchor.top) - kOverlayHeight) / 2;
+        }
+
+        void paintOverlay(HWND hwnd) noexcept
+        {
+            PAINTSTRUCT ps{};
+            HDC screenDc = ::BeginPaint(hwnd, &ps);
+            if (!screenDc)
+            {
+                return;
+            }
+            RECT rc{};
+            ::GetClientRect(hwnd, &rc);
+            const int w = rc.right - rc.left;
+            const int h = rc.bottom - rc.top;
+            if (w <= 0 || h <= 0)
+            {
+                ::EndPaint(hwnd, &ps);
+                return;
+            }
+
+            HDC memDc = ::CreateCompatibleDC(screenDc);
+            HBITMAP memBmp = memDc ? ::CreateCompatibleBitmap(screenDc, w, h) : nullptr;
+            if (!memDc || !memBmp)
+            {
+                if (memBmp) ::DeleteObject(memBmp);
+                if (memDc) ::DeleteDC(memDc);
+                ::EndPaint(hwnd, &ps);
+                return;
+            }
+            HGDIOBJ oldBmp = ::SelectObject(memDc, memBmp);
+
+            HBRUSH bgBrush = ::CreateSolidBrush(RGB(20, 24, 31));
+            HBRUSH borderBrush = ::CreateSolidBrush(RGB(62, 74, 92));
+            HBRUSH troughBrush = ::CreateSolidBrush(RGB(40, 48, 60));
+            HBRUSH accentBrush = ::CreateSolidBrush(RGB(235, 115, 42));
+
+            ::FillRect(memDc, &rc, bgBrush);
+            ::FrameRect(memDc, &rc, borderBrush);
+
+            auto& st = state();
+            const ULONGLONG nowMs = ::GetTickCount64();
+            const ULONGLONG startMs = st.firstMissTickMs.load(std::memory_order_relaxed);
+            const double elapsedSec = (startMs > 0ull && nowMs >= startMs)
+                ? (static_cast<double>(nowMs - startMs) * 0.001)
+                : 0.0;
+            const U32 count = st.compiledCount.load(std::memory_order_relaxed);
+            std::wstring label;
+            if (st.mutex.try_lock())
+            {
+                label = st.currentLabel;
+                st.mutex.unlock();
+            }
+
+            ::SetBkMode(memDc, TRANSPARENT);
+
+            // Title row
+            HGDIOBJ oldFont = ::SelectObject(memDc, st.titleFont ? st.titleFont : ::GetStockObject(DEFAULT_GUI_FONT));
+            ::SetTextColor(memDc, RGB(240, 244, 250));
+            RECT titleRc{20, 16, w - 92, 38};
+            ::DrawTextW(memDc, L"Wildfire", -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+            wchar_t elapsedBuf[32] = {};
+            std::swprintf(elapsedBuf, _countof(elapsedBuf), L"%.1f s", elapsedSec);
+            ::SelectObject(memDc, st.smallFont ? st.smallFont : ::GetStockObject(DEFAULT_GUI_FONT));
+            ::SetTextColor(memDc, RGB(150, 165, 185));
+            RECT timeRc{w - 92, 16, w - 20, 38};
+            ::DrawTextW(memDc, elapsedBuf, -1, &timeRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+            // Status row
+            wchar_t statusBuf[96] = {};
+            std::swprintf(statusBuf, _countof(statusBuf), L"Compiling shaders\u2026 (%u)", static_cast<unsigned>(count));
+            ::SelectObject(memDc, st.bodyFont ? st.bodyFont : ::GetStockObject(DEFAULT_GUI_FONT));
+            ::SetTextColor(memDc, RGB(205, 215, 228));
+            RECT statusRc{20, 42, w - 20, 64};
+            ::DrawTextW(memDc, statusBuf, -1, &statusRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+            // Current shader/PSO label row
+            ::SelectObject(memDc, st.smallFont ? st.smallFont : ::GetStockObject(DEFAULT_GUI_FONT));
+            ::SetTextColor(memDc, RGB(130, 145, 165));
+            RECT labelRc{20, 64, w - 20, 82};
+            ::DrawTextW(
+                memDc,
+                label.empty() ? L"Preparing D3D12 pipelines" : label.c_str(),
+                -1,
+                &labelRc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+            // Animated indeterminate progress bar
+            const int barLeft = 20;
+            const int barRight = w - 20;
+            const int barTop = 90;
+            const int barBottom = 98;
+            const int barW = barRight - barLeft;
+            RECT troughRc{barLeft, barTop, barRight, barBottom};
+            ::FillRect(memDc, &troughRc, troughBrush);
+
+            const int chunkW = std::max(48, barW / 3);
+            const ULONGLONG animPhase = (nowMs - st.paintStartTickMs) % 1400ull;
+            const int travel = barW + chunkW;
+            const int offset = static_cast<int>((animPhase * static_cast<ULONGLONG>(travel)) / 1400ull) - chunkW;
+            RECT chunkRc{
+                std::max(barLeft, barLeft + offset),
+                barTop,
+                std::min(barRight, barLeft + offset + chunkW),
+                barBottom};
+            if (chunkRc.right > chunkRc.left)
+            {
+                ::FillRect(memDc, &chunkRc, accentBrush);
+            }
+
+            ::SelectObject(memDc, oldFont);
+            ::BitBlt(screenDc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
+
+            ::DeleteObject(bgBrush);
+            ::DeleteObject(borderBrush);
+            ::DeleteObject(troughBrush);
+            ::DeleteObject(accentBrush);
+            ::SelectObject(memDc, oldBmp);
+            ::DeleteObject(memBmp);
+            ::DeleteDC(memDc);
+            ::EndPaint(hwnd, &ps);
+        }
+
+        LRESULT CALLBACK overlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) noexcept
+        {
+            switch (msg)
+            {
+                case WM_ERASEBKGND:
+                    return 1;
+                case WM_PAINT:
+                    paintOverlay(hwnd);
+                    return 0;
+                case WM_TIMER:
+                    if (wParam == kTimerId)
+                    {
+                        auto& st = state();
+                        if (st.stopRequested.load(std::memory_order_acquire) ||
+                            st.dismissed.load(std::memory_order_relaxed))
+                        {
+                            ::DestroyWindow(hwnd);
+                            return 0;
+                        }
+                        // Only stay topmost while our own viewer process is active.
+                        const HWND fg = ::GetForegroundWindow();
+                        DWORD fgPid = 0u;
+                        if (fg) ::GetWindowThreadProcessId(fg, &fgPid);
+                        const bool wantTop = (fgPid == ::GetCurrentProcessId());
+                        if (wantTop != st.lastTopmost)
+                        {
+                            st.lastTopmost = wantTop;
+                            ::SetWindowPos(
+                                hwnd,
+                                wantTop ? HWND_TOPMOST : HWND_NOTOPMOST,
+                                0, 0, 0, 0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                        }
+                        ::InvalidateRect(hwnd, nullptr, FALSE);
+                        return 0;
+                    }
+                    break;
+                case WM_CLOSE:
+                    ::DestroyWindow(hwnd);
+                    return 0;
+                case WM_DESTROY:
+                    ::KillTimer(hwnd, kTimerId);
+                    ::PostQuitMessage(0);
+                    return 0;
+                default:
+                    break;
+            }
+            return ::DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+
+        void overlayThreadMain() noexcept
+        {
+            auto& st = state();
+            if (st.stopRequested.load(std::memory_order_acquire) ||
+                st.dismissed.load(std::memory_order_relaxed))
+            {
+                return;
+            }
+
+            HINSTANCE hInst = ::GetModuleHandleW(nullptr);
+            WNDCLASSEXW wc{};
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = &overlayWndProc;
+            wc.hInstance = hInst;
+            wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
+            wc.lpszClassName = kClassName;
+            ::RegisterClassExW(&wc);
+
+            st.paintStartTickMs = ::GetTickCount64();
+            st.titleFont = ::CreateFontW(
+                -15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            st.bodyFont = ::CreateFontW(
+                -13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            st.smallFont = ::CreateFontW(
+                -11, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+
+            int x = 0, y = 0;
+            computeCenteredRect(x, y);
+            const HWND hwnd = ::CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                kClassName,
+                L"Wildfire",
+                WS_POPUP,
+                x, y, kOverlayWidth, kOverlayHeight,
+                nullptr, nullptr, hInst, nullptr);
+
+            if (hwnd)
+            {
+                bool abortNow = false;
+                {
+                    std::lock_guard<std::mutex> lock(st.mutex);
+                    if (st.stopRequested.load(std::memory_order_acquire) ||
+                        st.dismissed.load(std::memory_order_relaxed))
+                    {
+                        abortNow = true;
+                    }
+                    else
+                    {
+                        st.hwnd = hwnd;
+                        st.lastTopmost = true;
+                    }
+                }
+                if (abortNow)
+                {
+                    ::DestroyWindow(hwnd);
+                }
+                else
+                {
+                    ::ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    ::UpdateWindow(hwnd);
+                    ::SetTimer(hwnd, kTimerId, 50u, nullptr);
+
+                    MSG msg{};
+                    while (::GetMessageW(&msg, nullptr, 0u, 0u) > 0)
+                    {
+                        ::TranslateMessage(&msg);
+                        ::DispatchMessageW(&msg);
+                    }
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(st.mutex);
+                st.hwnd = nullptr;
+            }
+            if (st.titleFont) { ::DeleteObject(st.titleFont); st.titleFont = nullptr; }
+            if (st.bodyFont)  { ::DeleteObject(st.bodyFont);  st.bodyFont = nullptr; }
+            if (st.smallFont) { ::DeleteObject(st.smallFont); st.smallFont = nullptr; }
+            ::UnregisterClassW(kClassName, hInst);
+        }
+
+        void storeLabelAndMaybeShow(const std::wstring& label) noexcept
+        {
+            auto& st = state();
+            if (st.dismissed.load(std::memory_order_relaxed) || gHeadlessClient)
+            {
+                return;
+            }
+            const ULONGLONG nowMs = ::GetTickCount64();
+            ULONGLONG expectedStart = 0ull;
+            (void)st.firstMissTickMs.compare_exchange_strong(
+                expectedStart, nowMs, std::memory_order_acq_rel, std::memory_order_relaxed);
+            const ULONGLONG startMs = (expectedStart == 0ull) ? nowMs : expectedStart;
+            st.compiledCount.fetch_add(1u, std::memory_order_relaxed);
+
+            if (st.mutex.try_lock())
+            {
+                try
+                {
+                    if (label.size() > 96u)
+                    {
+                        st.currentLabel.assign(label.data(), 96u);
+                    }
+                    else
+                    {
+                        st.currentLabel = label;
+                    }
+                }
+                catch (...)
+                {
+                }
+                st.mutex.unlock();
+            }
+
+            if (nowMs >= startMs && (nowMs - startMs) >= kShowDelayMs)
+            {
+                bool expectedStarted = false;
+                if (st.threadStarted.compare_exchange_strong(
+                        expectedStarted, true, std::memory_order_acq_rel, std::memory_order_relaxed))
+                {
+                    try
+                    {
+                        std::lock_guard<std::mutex> lock(st.mutex);
+                        if (!st.dismissed.load(std::memory_order_relaxed) &&
+                            !st.stopRequested.load(std::memory_order_relaxed))
+                        {
+                            st.thread = std::thread(&overlayThreadMain);
+                        }
+                    }
+                    catch (...)
+                    {
+                    }
+                }
+            }
+        }
+    } // namespace shader_compile_overlay_detail
+#endif
+
+    void firedodoNotifyShaderCompileProgress(const char* stageLabel) noexcept
+    {
+#if defined(_WIN32)
+        if (shader_compile_overlay_detail::state().dismissed.load(std::memory_order_relaxed) || gHeadlessClient)
+        {
+            return;
+        }
+        try
+        {
+            std::wstring wide;
+            if (stageLabel && stageLabel[0] != '\0')
+            {
+                wide = firedodoUtf8ToWidePath(stageLabel);
+            }
+            shader_compile_overlay_detail::storeLabelAndMaybeShow(wide);
+        }
+        catch (...)
+        {
+        }
+#else
+        (void)stageLabel;
+#endif
+    }
+
+    void firedodoNotifyShaderCompileProgressW(const wchar_t* stageLabel) noexcept
+    {
+#if defined(_WIN32)
+        if (shader_compile_overlay_detail::state().dismissed.load(std::memory_order_relaxed) || gHeadlessClient)
+        {
+            return;
+        }
+        try
+        {
+            shader_compile_overlay_detail::storeLabelAndMaybeShow(
+                (stageLabel && stageLabel[0] != L'\0') ? std::wstring(stageLabel) : std::wstring());
+        }
+        catch (...)
+        {
+        }
+#else
+        (void)stageLabel;
+#endif
+    }
+
+    void firedodoHideShaderCompileOverlay() noexcept
+    {
+#if defined(_WIN32)
+        auto& st = shader_compile_overlay_detail::state();
+        if (st.dismissed.exchange(true, std::memory_order_acq_rel))
+        {
+            return;
+        }
+        st.stopRequested.store(true, std::memory_order_release);
+        HWND hwndToClose = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(st.mutex);
+            hwndToClose = st.hwnd;
+        }
+        if (hwndToClose)
+        {
+            ::PostMessageW(hwndToClose, WM_CLOSE, 0u, 0);
+        }
+#endif
+    }
+
+    void firedodoShutdownShaderCompileOverlay() noexcept
+    {
+#if defined(_WIN32)
+        firedodoHideShaderCompileOverlay();
+        auto& st = shader_compile_overlay_detail::state();
+        std::thread toJoin;
+        {
+            std::lock_guard<std::mutex> lock(st.mutex);
+            if (st.thread.joinable())
+            {
+                toJoin = std::move(st.thread);
+            }
+        }
+        if (toJoin.joinable())
+        {
+            toJoin.join();
+        }
+#endif
+    }
     std::wstring firedodoUtf8ToWidePath(const std::string& utf8)
     {
         if (utf8.empty())
@@ -800,6 +1277,8 @@ namespace firedodo_d3d12_cutover
         {
             return true;
         }
+        firedodoNotifyShaderCompileProgress(
+            !entryPoint.empty() ? entryPoint.c_str() : relativeShaderPath.c_str());
 
         const bool wantsSm6 =
             targetProfileSm50.find("_6_") != std::string::npos;
@@ -1231,6 +1710,7 @@ namespace firedodo_d3d12_cutover
                 }
             }
 
+            firedodoNotifyShaderCompileProgressW(name);
             const HRESULT createHr = createTimed();
             if (FAILED(createHr) || !*outPso)
             {
@@ -1294,6 +1774,7 @@ namespace firedodo_d3d12_cutover
                 }
             }
 
+            firedodoNotifyShaderCompileProgressW(name);
             const HRESULT createHr = createTimed();
             if (FAILED(createHr) || !*outPso)
             {
@@ -1886,6 +2367,7 @@ namespace firedodo_d3d12_cutover
 
     void firedodoShutdownDriverPsoLibrary() noexcept
     {
+        firedodoShutdownShaderCompileOverlay();
         FiredodoD3D12DriverPsoLibrary::instance().shutdown();
     }
 

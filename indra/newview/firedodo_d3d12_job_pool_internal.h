@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_job_pool_internal.h
  * @brief Lock-free work-stealing job pool for Direct Native D3D12 Stage1 and CPU offload.

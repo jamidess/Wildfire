@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 /**
  * @file firedodo_d3d12_scene_drawinfo_cache_internal.h
  * @brief Sharded DrawInfo extents & FastDrawInfoSliceDesc cache and flat stamp tables (M4a).
@@ -167,6 +169,7 @@ namespace firedodo_d3d12_scene
         std::array<float, 3> localMinE{0.0f, 0.0f, 0.0f};
         std::array<float, 3> localMaxE{0.0f, 0.0f, 0.0f};
         bool checkSingleSidedDet = false;
+        bool doubleSidedMaterialOrTree = false;
         U32 baseMatFlags = 0u;
         U32 basePipelineKind = 0u;
         float baseAlphaCutoff = 0.0f;

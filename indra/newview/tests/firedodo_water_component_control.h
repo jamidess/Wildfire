@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 // TEST-ONLY rejection control. Complete-domain input is a caller assertion,
 // not evidence of complete scene topology. Never used by the live renderer.

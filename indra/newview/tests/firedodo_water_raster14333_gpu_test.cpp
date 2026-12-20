@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+// Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 // Offline pass-through of logged private TF/SO vertices, not the original VS,
 // raster PSO or a production water correction. Keep subpixel controls separate.
 #define FIREDODO_WATER_LOD_TRIANGLE_FOCUSED_TEST
