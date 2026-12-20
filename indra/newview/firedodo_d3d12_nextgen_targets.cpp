@@ -1849,7 +1849,7 @@ float PSResolveDepthRevZ(float4 p : SV_Position) : SV_Depth
                 !firedodoCompileD3D12HlslBytecode(
                     dev, "dxr_hdr_refl_comp_vs_v1", hlsl, hlslLen, "VSDxrHdrCompositeFullScreen", "vs", true, compVs) ||
                 !firedodoCompileD3D12HlslBytecode(
-                    dev, "dxr_hdr_refl_comp_ps_v13", hlsl, hlslLen, "PSDxrHdrComposite", "ps", true, compPs))
+                    dev, "dxr_hdr_refl_comp_ps_v14", hlsl, hlslLen, "PSDxrHdrComposite", "ps", true, compPs))
             {
                 ng.dxrCompositeInitFailed = true;
                 return false;
@@ -1878,7 +1878,7 @@ float PSResolveDepthRevZ(float4 p : SV_Position) : SV_Depth
             psoDesc.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
             psoDesc.SampleDesc.Count = 1u;
             if (FAILED(::firedodoLoadOrCreateGraphicsPso(
-                    dev, L"ng_dxr_composite_pso_v10", psoDesc, &ng.dxrCompositePso)) ||
+                    dev, L"ng_dxr_composite_pso_v11", psoDesc, &ng.dxrCompositePso)) ||
                 !ng.dxrCompositePso)
             {
                 ng.dxrCompositeInitFailed = true;
@@ -4320,7 +4320,7 @@ float2 PSSkyVelocityMain(VSSkyVelOut pin) : SV_Target0
         {
             const char* ssHlsl = firedodoGetScreenSpaceSunShadowComputeHlsl();
             if (!compileAndCreateNativeComputePsoLocked(
-                    dev, ng.screenShadowRootSig, "native_screen_sun_shadow_cs_v8", ssHlsl,
+                    dev, ng.screenShadowRootSig, "native_screen_sun_shadow_cs_v10", ssHlsl,
                     "CSScreenSpaceSunShadowMaskMain", ng.screenShadowPso))
             {
                 ng.screenShadowInitFailed = true;

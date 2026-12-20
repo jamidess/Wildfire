@@ -1348,6 +1348,48 @@ namespace firedodo_d3d12_scene
             return false;
         };
         const bool isPrimaryBomBakedBodyTex = isBomBakedBodyMaskTex(primaryTex);
+        // Core solid BoM body bakes (head/upper/lower/eyes/skirt/limbs — excluding BAKED_HAIR and
+        // sheer BAKED_AUX1..3 overlay layers) must never stay stranded in ALPHA_BLEND (pipelineKind = 2u)
+        // when off-frustum or when solid skin has no >=1% alpha cutout (which drops CSM & DXR shadows).
+        auto isCoreSolidBomBodyTex = [&](const LLViewerTexture* tex) noexcept -> bool {
+            if (!tex || !isAvatarAttachmentOrRigged) return false;
+            const LLUUID& tid = tex->getID();
+            if (tid.notNull() &&
+                LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::isBakedImageId(tid))
+            {
+                const auto bi =
+                    LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::assetIdToBakedTextureIndex(tid);
+                return bi == LLAvatarAppearanceDefines::BAKED_HEAD ||
+                       bi == LLAvatarAppearanceDefines::BAKED_UPPER ||
+                       bi == LLAvatarAppearanceDefines::BAKED_LOWER ||
+                       bi == LLAvatarAppearanceDefines::BAKED_EYES ||
+                       bi == LLAvatarAppearanceDefines::BAKED_SKIRT ||
+                       bi == LLAvatarAppearanceDefines::BAKED_LEFT_ARM ||
+                       bi == LLAvatarAppearanceDefines::BAKED_LEFT_LEG;
+            }
+            if (resolvedAvatar && !resolvedAvatar->isDead())
+            {
+                static constexpr LLAvatarAppearanceDefines::EBakedTextureIndex kCoreBodyBakes[] = {
+                    LLAvatarAppearanceDefines::BAKED_HEAD,
+                    LLAvatarAppearanceDefines::BAKED_UPPER,
+                    LLAvatarAppearanceDefines::BAKED_LOWER,
+                    LLAvatarAppearanceDefines::BAKED_EYES,
+                    LLAvatarAppearanceDefines::BAKED_SKIRT,
+                    LLAvatarAppearanceDefines::BAKED_LEFT_ARM,
+                    LLAvatarAppearanceDefines::BAKED_LEFT_LEG,
+                };
+                for (const auto bi : kCoreBodyBakes)
+                {
+                    const LLViewerTexture* bt = resolvedAvatar->getBakedTexture(static_cast<U8>(bi));
+                    if (bt != nullptr && (bt == tex || (tid.notNull() && bt->getID() == tid)))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        const bool isPrimaryCoreSolidBomBodyTex = isCoreSolidBomBodyTex(primaryTex);
         const bool hasExplicitAuthoredMask =
             (info->mGLTFMaterial.notNull() &&
              info->mGLTFMaterial->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_MASK) ||
@@ -2986,11 +3028,25 @@ namespace firedodo_d3d12_scene
                     const bool bucketMasked = sb.cachedIsAlphaMasked || texSlotIsMasked(bucketSlot);
                     if ((bucketDrawMode == 0u || bucketDrawMode == 2u) &&
                         canPromoteBomSolidBodyMask &&
-                        bucketMasked &&
-                        isBomBakedBodyMaskTex(bucketTex))
+                        isBomBakedBodyMaskTex(bucketTex) &&
+                        (bucketMasked ||
+                         (isCoreSolidBomBodyTex(bucketTex) &&
+                          bucketSlot > 2u &&
+                          !texSlotIsFullyTransparent(bucketSlot) &&
+                          texSlotHasAlphaChannel(bucketSlot, bucketTex))))
                     {
                         bucketDrawMode = 1u;
                         bucketAlphaCutoff = std::clamp(bomSolidBodyMaskCutoff, 0.02f, 0.99f);
+                    }
+                    else if (bucketDrawMode == 2u &&
+                             canPromoteBomSolidBodyMask &&
+                             isBomBakedBodyMaskTex(bucketTex) &&
+                             bucketSlot > 2u &&
+                             !texSlotIsFullyTransparent(bucketSlot) &&
+                             !texSlotHasAlphaChannel(bucketSlot, bucketTex))
+                    {
+                        bucketDrawMode = 0u;
+                        bucketAlphaCutoff = 0.0f;
                     }
                     else if (bucketDrawMode == 0u)
                     {
@@ -3284,11 +3340,25 @@ namespace firedodo_d3d12_scene
                                 const bool sbMasked = sb.cachedIsAlphaMasked || texSlotIsMasked(sb.cachedTexSlot);
                                 if ((bucketDrawMode == 0u || bucketDrawMode == 2u) &&
                                     canPromoteBomSolidBodyMask &&
-                                    sbMasked &&
-                                    isBomBakedBodyMaskTex(bucketTex))
+                                    isBomBakedBodyMaskTex(bucketTex) &&
+                                    (sbMasked ||
+                                     (isCoreSolidBomBodyTex(bucketTex) &&
+                                      sb.cachedTexSlot > 2u &&
+                                      !texSlotIsFullyTransparent(sb.cachedTexSlot) &&
+                                      texSlotHasAlphaChannel(sb.cachedTexSlot, bucketTex))))
                                 {
                                     bucketDrawMode = 1u;
                                     bucketAlphaCutoff = std::clamp(bomSolidBodyMaskCutoff, 0.02f, 0.99f);
+                                }
+                                else if (bucketDrawMode == 2u &&
+                                         canPromoteBomSolidBodyMask &&
+                                         isBomBakedBodyMaskTex(bucketTex) &&
+                                         sb.cachedTexSlot > 2u &&
+                                         !texSlotIsFullyTransparent(sb.cachedTexSlot) &&
+                                         !texSlotHasAlphaChannel(sb.cachedTexSlot, bucketTex))
+                                {
+                                    bucketDrawMode = 0u;
+                                    bucketAlphaCutoff = 0.0f;
                                 }
                                 else if (bucketDrawMode == 0u)
                                 {
@@ -3715,9 +3785,31 @@ namespace firedodo_d3d12_scene
                     return;
                 }
             }
-            if (effectiveDrawMode == 0u)
+            const bool slotMasked = cachedSlice.cachedIsAlphaMasked || texSlotIsMasked(resolvedTexSlot);
+            if ((effectiveDrawMode == 0u || effectiveDrawMode == 2u) &&
+                canPromoteBomSolidBodyMask &&
+                isPrimaryBomBakedBodyTex &&
+                (slotMasked ||
+                 (isPrimaryCoreSolidBomBodyTex &&
+                  resolvedTexSlot > 2u &&
+                  !texSlotIsFullyTransparent(resolvedTexSlot) &&
+                  texSlotHasAlphaChannel(resolvedTexSlot, primaryTex))))
             {
-                const bool slotMasked = cachedSlice.cachedIsAlphaMasked || texSlotIsMasked(resolvedTexSlot);
+                effectiveDrawMode = 1u;
+                resolvedAlphaCutoff = std::clamp(bomSolidBodyMaskCutoff, 0.02f, 0.99f);
+            }
+            else if (effectiveDrawMode == 2u &&
+                     canPromoteBomSolidBodyMask &&
+                     isPrimaryBomBakedBodyTex &&
+                     resolvedTexSlot > 2u &&
+                     !texSlotIsFullyTransparent(resolvedTexSlot) &&
+                     !texSlotHasAlphaChannel(resolvedTexSlot, primaryTex))
+            {
+                effectiveDrawMode = 0u;
+                resolvedAlphaCutoff = 0.0f;
+            }
+            else if (effectiveDrawMode == 0u)
+            {
                 if (canAutoPromoteTexMask && slotMasked)
                 {
                     if (isAvatarAttachmentOrRigged && !isPrimaryBomBakedBodyTex)
@@ -5842,10 +5934,24 @@ namespace firedodo_d3d12_scene
                         if ((bucketDrawMode == 0u || bucketDrawMode == 2u) &&
                             canPromoteBomSolidBodyMask &&
                             isBomBakedBodyMaskTex(bucketTex) &&
-                            texSlotIsMasked(bucketSlot))
+                            (texSlotIsMasked(bucketSlot) ||
+                             (isCoreSolidBomBodyTex(bucketTex) &&
+                              bucketSlot > 2u &&
+                              !texSlotIsFullyTransparent(bucketSlot) &&
+                              texSlotHasAlphaChannel(bucketSlot, bucketTex))))
                         {
                             bucketDrawMode = 1u;
                             bucketAlphaCutoff = std::clamp(bomSolidBodyMaskCutoff, 0.02f, 0.99f);
+                        }
+                        else if (bucketDrawMode == 2u &&
+                                 canPromoteBomSolidBodyMask &&
+                                 isBomBakedBodyMaskTex(bucketTex) &&
+                                 bucketSlot > 2u &&
+                                 !texSlotIsFullyTransparent(bucketSlot) &&
+                                 !texSlotHasAlphaChannel(bucketSlot, bucketTex))
+                        {
+                            bucketDrawMode = 0u;
+                            bucketAlphaCutoff = 0.0f;
                         }
                         else if (bucketDrawMode == 0u && canAutoPromoteTexMask && texSlotIsMasked(bucketSlot))
                         {
@@ -6038,10 +6144,24 @@ namespace firedodo_d3d12_scene
                 if ((effectiveDrawMode == 0u || effectiveDrawMode == 2u) &&
                     canPromoteBomSolidBodyMask &&
                     isPrimaryBomBakedBodyTex &&
-                    texSlotIsMasked(preResolvedTexSlot))
+                    (texSlotIsMasked(preResolvedTexSlot) ||
+                     (isPrimaryCoreSolidBomBodyTex &&
+                      preResolvedTexSlot > 2u &&
+                      !texSlotIsFullyTransparent(preResolvedTexSlot) &&
+                      texSlotHasAlphaChannel(preResolvedTexSlot, primaryTex))))
                 {
                     effectiveDrawMode = 1u;
                     resolvedAlphaCutoff = std::clamp(bomSolidBodyMaskCutoff, 0.02f, 0.99f);
+                }
+                else if (effectiveDrawMode == 2u &&
+                         canPromoteBomSolidBodyMask &&
+                         isPrimaryBomBakedBodyTex &&
+                         preResolvedTexSlot > 2u &&
+                         !texSlotIsFullyTransparent(preResolvedTexSlot) &&
+                         !texSlotHasAlphaChannel(preResolvedTexSlot, primaryTex))
+                {
+                    effectiveDrawMode = 0u;
+                    resolvedAlphaCutoff = 0.0f;
                 }
                 else if (effectiveDrawMode == 0u && canAutoPromoteTexMask && texSlotIsMasked(preResolvedTexSlot))
                 {
@@ -6698,10 +6818,24 @@ namespace firedodo_d3d12_scene
                 if ((bucketDrawMode == 0u || bucketDrawMode == 2u) &&
                     canPromoteBomSolidBodyMask &&
                     isBomBakedBodyMaskTex(bucketTex) &&
-                    texSlotIsMasked(bucketSlot))
+                    (texSlotIsMasked(bucketSlot) ||
+                     (isCoreSolidBomBodyTex(bucketTex) &&
+                      bucketSlot > 2u &&
+                      !texSlotIsFullyTransparent(bucketSlot) &&
+                      texSlotHasAlphaChannel(bucketSlot, bucketTex))))
                 {
                     bucketDrawMode = 1u;
                     bucketAlphaCutoff = std::clamp(bomSolidBodyMaskCutoff, 0.02f, 0.99f);
+                }
+                else if (bucketDrawMode == 2u &&
+                         canPromoteBomSolidBodyMask &&
+                         isBomBakedBodyMaskTex(bucketTex) &&
+                         bucketSlot > 2u &&
+                         !texSlotIsFullyTransparent(bucketSlot) &&
+                         !texSlotHasAlphaChannel(bucketSlot, bucketTex))
+                {
+                    bucketDrawMode = 0u;
+                    bucketAlphaCutoff = 0.0f;
                 }
                 else if (bucketDrawMode == 0u &&
                          canAutoPromoteTexMask &&
@@ -6887,10 +7021,24 @@ namespace firedodo_d3d12_scene
             if ((effectiveDrawMode == 0u || effectiveDrawMode == 2u) &&
                 canPromoteBomSolidBodyMask &&
                 isPrimaryBomBakedBodyTex &&
-                texSlotIsMasked(resolvedTexSlot))
+                (texSlotIsMasked(resolvedTexSlot) ||
+                 (isPrimaryCoreSolidBomBodyTex &&
+                  resolvedTexSlot > 2u &&
+                  !texSlotIsFullyTransparent(resolvedTexSlot) &&
+                  texSlotHasAlphaChannel(resolvedTexSlot, primaryTex))))
             {
                 effectiveDrawMode = 1u;
                 resolvedAlphaCutoff = std::clamp(bomSolidBodyMaskCutoff, 0.02f, 0.99f);
+            }
+            else if (effectiveDrawMode == 2u &&
+                     canPromoteBomSolidBodyMask &&
+                     isPrimaryBomBakedBodyTex &&
+                     resolvedTexSlot > 2u &&
+                     !texSlotIsFullyTransparent(resolvedTexSlot) &&
+                     !texSlotHasAlphaChannel(resolvedTexSlot, primaryTex))
+            {
+                effectiveDrawMode = 0u;
+                resolvedAlphaCutoff = 0.0f;
             }
             else if (effectiveDrawMode == 0u &&
                      canAutoPromoteTexMask &&

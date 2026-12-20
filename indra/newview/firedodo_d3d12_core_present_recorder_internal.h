@@ -365,7 +365,7 @@ namespace firedodo_d3d12_cutover
         snap.renderDxrRestirDi = getBool("RenderDXRRestirDi", true);
         snap.renderDxrMultiBounceGi = getBool("RenderDXRMultiBounceGi", true);
         snap.renderDxrOpacityMicromaps = getBool("RenderDXROpacityMicromaps", true);
-        snap.renderRtxSkipHandDenoiseForRr = getBool("RenderRTXSkipHandDenoiseForRR", true);
+        snap.renderRtxSkipHandDenoiseForRr = getBool("RenderRTXSkipHandDenoiseForRR", false);
         snap.renderDxrPathTracingQuality = getS32("RenderDXRPathTracingQuality", 0);
         snap.renderRtxShadowPenumbra = getF32("RenderRTXShadowPenumbra", 1.0f);
         snap.renderRtxShadowClarity = getF32("RenderRTXShadowClarity", 0.5f);

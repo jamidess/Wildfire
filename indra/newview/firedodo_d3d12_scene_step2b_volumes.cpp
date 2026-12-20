@@ -4943,6 +4943,51 @@ namespace firedodo_d3d12_scene
                             }
                             return false;
                         }();
+                        const bool isStep2bCoreSolidBomBodyTex = [&]() noexcept -> bool {
+                            if (!isStep2bBomBodyMaskTex || !faceTex) return false;
+                            auto isCoreBakeUuid = [](const LLUUID& tid) noexcept -> bool {
+                                if (!tid.notNull() ||
+                                    !LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::isBakedImageId(tid))
+                                {
+                                    return false;
+                                }
+                                const auto bi =
+                                    LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::assetIdToBakedTextureIndex(tid);
+                                return bi == LLAvatarAppearanceDefines::BAKED_HEAD ||
+                                       bi == LLAvatarAppearanceDefines::BAKED_UPPER ||
+                                       bi == LLAvatarAppearanceDefines::BAKED_LOWER ||
+                                       bi == LLAvatarAppearanceDefines::BAKED_EYES ||
+                                       bi == LLAvatarAppearanceDefines::BAKED_SKIRT ||
+                                       bi == LLAvatarAppearanceDefines::BAKED_LEFT_ARM ||
+                                       bi == LLAvatarAppearanceDefines::BAKED_LEFT_LEG;
+                            };
+                            if (isCoreBakeUuid(faceTex->getID()) || (te != nullptr && isCoreBakeUuid(te->getID())))
+                            {
+                                return true;
+                            }
+                            LLVOAvatar* bomAv = vovol ? vovol->getAvatar() : obj->getAvatar();
+                            if (bomAv && !bomAv->isDead())
+                            {
+                                static constexpr LLAvatarAppearanceDefines::EBakedTextureIndex kCoreBodyBakes[] = {
+                                    LLAvatarAppearanceDefines::BAKED_HEAD,
+                                    LLAvatarAppearanceDefines::BAKED_UPPER,
+                                    LLAvatarAppearanceDefines::BAKED_LOWER,
+                                    LLAvatarAppearanceDefines::BAKED_EYES,
+                                    LLAvatarAppearanceDefines::BAKED_SKIRT,
+                                    LLAvatarAppearanceDefines::BAKED_LEFT_ARM,
+                                    LLAvatarAppearanceDefines::BAKED_LEFT_LEG,
+                                };
+                                for (const auto bi : kCoreBodyBakes)
+                                {
+                                    const LLViewerTexture* bt = bomAv->getBakedTexture(static_cast<U8>(bi));
+                                    if (bt != nullptr && (bt == faceTex || (faceTex->getID().notNull() && bt->getID() == faceTex->getID())))
+                                    {
+                                        return true;
+                                    }
+                                }
+                            }
+                            return false;
+                        }();
                         const bool canPromoteStep2bBomBodyMask =
                             isStep2bBomBodyMaskTex &&
                             teGltfMat == nullptr &&
@@ -4953,12 +4998,25 @@ namespace firedodo_d3d12_scene
                         const bool isMaskedSliceTex = texSlotIsMasked(slice.textureSlot);
                         if ((slice.pipelineKind == 0u || slice.pipelineKind == 2u) &&
                             canPromoteStep2bBomBodyMask &&
-                            isMaskedSliceTex)
+                            (isMaskedSliceTex ||
+                             (isStep2bCoreSolidBomBodyTex &&
+                              slice.textureSlot > 2u &&
+                              !texSlotIsFullyTransparent(slice.textureSlot) &&
+                              texSlotHasAlphaChannel(slice.textureSlot, faceTex))))
                         {
                             slice.pipelineKind = 1u;
                             slice.alphaCutoff = (teMat && teMat->getAlphaMaskCutoff() > 0u)
                                 ? std::clamp(static_cast<float>(teMat->getAlphaMaskCutoff()) * (1.0f / 255.0f), 0.02f, 0.99f)
                                 : 0.5f;
+                        }
+                        else if (slice.pipelineKind == 2u &&
+                                 canPromoteStep2bBomBodyMask &&
+                                 slice.textureSlot > 2u &&
+                                 !texSlotIsFullyTransparent(slice.textureSlot) &&
+                                 !texSlotHasAlphaChannel(slice.textureSlot, faceTex))
+                        {
+                            slice.pipelineKind = 0u;
+                            slice.alphaCutoff = 0.0f;
                         }
                         else if (slice.pipelineKind == 0u)
                         {

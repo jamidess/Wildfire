@@ -5833,10 +5833,11 @@ namespace firedodo_d3d12_cutover
             ranDxrPrePostSplit = true;
 
             {
-                // I1: Skip hand-tuned ReBLUR/À-Trous by default when DLSS-RR evaluates (verified flicker-free
-                // and eliminates double-denoise blotches on flat walls while saving ~2.5-2.9 ms/frame).
+                // Keep tuned hand ReBLUR/À-Trous + ReSTIR denoiser active by default when DLSS-RR evaluates:
+                // raw 1-spp diffuse GI / ReSTIR produces sparkling fireflies on dark shadows & couches under RR
+                // because rr_hit is 0 on rough diffuse surfaces.
                 // TODO(I1-cleanup): Exposed via RenderRTXSkipHandDenoiseForRR / FIREDODO_DXR_SKIP_HAND_DENOISE_RR
-                // for controlled visual A/B; clean up once further multi-scene validation is complete.
+                // for controlled visual A/B; revisit once RR receives a diffuse hit-distance guide.
                 const bool skipHandDenoiseForDlssRr = skipHandDenoiseForRrThisFrame;
                 extern ID3D12Resource* firedodoGetLastDxrShadowHitDistResource() noexcept;
                 extern ID3D12Resource* firedodoGetLastDxrRestirDiResource() noexcept;

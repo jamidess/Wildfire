@@ -1230,14 +1230,16 @@ bool dxrTraceMirrorOpaqueHit(
 }
 
 // Smooth, order-independent back-to-front compositing of up to 4 nearest alpha-blend overlays
-// (sheer curtains, glass, AO decals) in front of the opaque mirror reflection hit.
+// (sheer curtains, glass, avatar alpha hair/clothing, AO decals) in front of the opaque mirror reflection hit.
 float3 dxrCompositeMirrorAlphaOverlays(
     RayDesc baseRay,
     float maxOverlayT,
     float3 baseColorRgb,
     float3 sunDir,
     uint vpH,
-    float viewDist)
+    float viewDist,
+    uint2 pxCoord,
+    bool radCacheActive)
 {
     RayDesc blendRay = baseRay;
     blendRay.TMax = max(maxOverlayT, blendRay.TMin + 0.002f);
@@ -1251,8 +1253,9 @@ float3 dxrCompositeMirrorAlphaOverlays(
 
     FIREDODO_RAYQUERY rq;
     rq.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x01u, blendRay);
-    uint guard = 0u;
-    while (rq.Proceed() && guard < 48u)
+    uint totalGuard = 0u;
+    uint visibleGuard = 0u;
+    while (rq.Proceed() && totalGuard < 160u && visibleGuard < 48u)
     {
         if (rq.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
         {
@@ -1263,7 +1266,7 @@ float3 dxrCompositeMirrorAlphaOverlays(
         {
             continue;
         }
-        ++guard;
+        ++totalGuard;
         const float cT = rq.CandidateTriangleRayT();
         if (cT > maxOverlayT || (bCount == 4u && cT >= bT[3]))
         {
@@ -1294,6 +1297,7 @@ float3 dxrCompositeMirrorAlphaOverlays(
         {
             continue;
         }
+        ++visibleGuard;
         uint insPos = (bCount < 4u) ? bCount : 3u;
         [unroll]
         for (uint ik = 0u; ik < 4u; ++ik)
@@ -1349,7 +1353,8 @@ float3 dxrCompositeMirrorAlphaOverlays(
         float oOrmMetal = 1.0f;
         float3 oEmTex = float3(1.0f, 1.0f, 1.0f);
         const float oConeW = primFootOv + max(bT[oi], 0.0f) * 0.012f;
-        const float oMipLod = clamp(log2(max(1.0f, oConeW * 20.0f)), 0.0f, 5.0f);
+        // Clamp overlay mip LOD <= 1.5 so thin alpha-blend strands (hair/lace/curtains) do not wash alpha to 0.
+        const float oMipLod = clamp(log2(max(1.0f, oConeW * 20.0f)), 0.0f, 1.5f);
         const float4 oAlb = sampleDxrHitAlbedoAndNormal(
             bInst[oi], bPrim[oi], bBary[oi], bO2W[oi], oMipLod, oN, oRough, oOrmMetal, oEmTex);
         if (dot(oN, baseRay.Direction) > 0.0f)
@@ -1357,20 +1362,44 @@ float3 dxrCompositeMirrorAlphaOverlays(
             oN = -oN;
         }
         float4 oExtras = float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if ((uDxrFlags.z & 1u) != 0u && bInst[oi] < uInstanceCount)
+        bool oUnlitFullbright = false;
+        if (bInst[oi] < uInstanceCount)
         {
-            StructuredBuffer<float4> gInstExtrasOv = ResourceDescriptorHeap[uSrvHeapFrameBase + 8231u];
-            oExtras = gInstExtrasOv[bInst[oi]];
+            oUnlitFullbright = ((gInstanceMeta[bInst[oi]].materialFlags & 1048576u) != 0u);
+            if ((uDxrFlags.z & 1u) != 0u)
+            {
+                StructuredBuffer<float4> gInstExtrasOv = ResourceDescriptorHeap[uSrvHeapFrameBase + 8231u];
+                oExtras = gInstExtrasOv[bInst[oi]];
+            }
         }
-        const float3 oProbeIrr = max(irrProbeOv.SampleLevel(sClampOv, oN, 0.0f).rgb * hitIrrScaleOv, float3(0.0f, 0.0f, 0.0f));
-        const float3 oProbeBounce = max(reflProbeOv.SampleLevel(sClampOv, oN, 4.0f).rgb, float3(0.0f, 0.0f, 0.0f));
-        const float oSky = ((oN.z * 0.5f + 0.5f) * 0.22f + 0.08f) * sunDayScaleOv;
-        const float3 oAmbient = max(oSky.xxx, max(oProbeIrr, oProbeBounce * 0.65f) * 0.85f + oSky.xxx * 0.35f);
-        const float3 oSunRgb = hitSunRadOv * (max(dot(oN, sunDir), 0.0f) * 0.50f);
-        const float oMetal = saturate(oExtras.w * oOrmMetal);
         const float3 oEmissive = max(oExtras.xyz, float3(0.0f, 0.0f, 0.0f)) * oEmTex;
-        const float3 oDiffuse = max(oAlb.rgb, float3(0.0f, 0.0f, 0.0f)) * (1.0f - oMetal * 0.85f);
-        const float3 oShaded = oDiffuse * (oSunRgb + oAmbient) + oEmissive;
+        float3 oShaded = float3(0.0f, 0.0f, 0.0f);
+        if (oUnlitFullbright)
+        {
+            oShaded = max(oAlb.rgb, float3(0.0f, 0.0f, 0.0f)) + oEmissive;
+        }
+        else
+        {
+            const float3 oHitPos = baseRay.Origin + baseRay.Direction * bT[oi];
+            const float3 oPunctual = evaluateDxrPunctualLightsAtHit(oHitPos, oN, 12u, pxCoord, uDxrFlags.w, 3u + uint(oi));
+            const float3 oProbeIrr = max(irrProbeOv.SampleLevel(sClampOv, oN, 0.0f).rgb * hitIrrScaleOv, float3(0.0f, 0.0f, 0.0f));
+            const float3 oProbeBounce = max(reflProbeOv.SampleLevel(sClampOv, oN, 4.0f).rgb, float3(0.0f, 0.0f, 0.0f));
+            const float oSky = ((oN.z * 0.5f + 0.5f) * 0.22f + 0.08f) * sunDayScaleOv;
+            float3 oAmbient = max(oSky.xxx, max(oProbeIrr, oProbeBounce * 0.65f) * 0.85f + oSky.xxx * 0.35f);
+            if (radCacheActive)
+            {
+                const float4 oCache = dxrRadCacheLookup(oHitPos, oN, uDxrCameraOriginAndRoughCut.xyz);
+                if (oCache.a > 0.01f)
+                {
+                    const float3 oIndirect = max(oCache.rgb - oPunctual, float3(0.0f, 0.0f, 0.0f)) * oCache.a;
+                    oAmbient = max(oAmbient, oAmbient * 0.50f + oIndirect * 0.85f);
+                }
+            }
+            const float3 oSunRgb = hitSunRadOv * (max(dot(oN, sunDir), 0.0f) * 0.50f);
+            const float oMetal = saturate(oExtras.w * oOrmMetal);
+            const float3 oDiffuse = max(oAlb.rgb, float3(0.0f, 0.0f, 0.0f)) * (1.0f - oMetal * 0.85f);
+            oShaded = oDiffuse * (oSunRgb + oAmbient + oPunctual) + oEmissive;
+        }
         outRgb = lerp(outRgb, oShaded, saturate(oAlb.a));
     }
     return outRgb;
@@ -1799,7 +1828,10 @@ void dxrTracePixelBody(uint2 dtid)
         float reflHitRayT = maxShadowDist;
         float2 reflHitBary = float2(0.0f, 0.0f);
         float3x4 reflHitO2W = (float3x4)0;
-        const bool detMirrorReflAlpha = actAsPlanarMirrorPx && isSmoothMirrorPx;
+        // Use deterministic mirror opaque+overlay compositing for ALL explicit mirrors AND smooth
+        // metallic/chrome surfaces (roughness <= 0.08), because ReBLUR bypasses denoising on rough <= 0.08
+        // so 1-spp stochastic alpha-blend otherwise flickers or turns transparent in pure PBR mirrors.
+        const bool detMirrorReflAlpha = actAsPlanarMirrorPx || isSmoothMirrorPx;
         const float reflStochU = detMirrorReflAlpha ? -1.0f : dxrSampleOwenSobol2D(dtid.xy, uDxrFlags.w, 6u).x;
         const bool reflGeomHit = detMirrorReflAlpha
             ? dxrTraceMirrorOpaqueHit(
@@ -1947,6 +1979,9 @@ void dxrTracePixelBody(uint2 dtid)
             const float3 waterDeep = max(uDxrWaterFogColor.rgb, float3(0.005f, 0.02f, 0.035f)) *
                 (0.30f + 0.70f * saturate(max(hitSunRadW.r, max(hitSunRadW.g, hitSunRadW.b))));
             const float3 shadedWater = lerp(waterDeep, waterSkyCol, saturate(wFresnel * 0.85f + 0.12f)) + hitSunRadW * (sunGlint * 0.85f);
+            const float3 finalWaterRgb = detMirrorReflAlpha
+                ? dxrCompositeMirrorAlphaOverlays(reflRay, reflWaterHitT + 0.001f, shadedWater, sunDir, vpH, viewDist, dtid.xy, radCacheActive)
+                : shadedWater;
             const float mirrorSmoothW = 1.0f - smoothstep(0.06f, 0.12f, roughness);
             if (actAsPlanarMirrorPx)
             {
@@ -1954,13 +1989,13 @@ void dxrTracePixelBody(uint2 dtid)
                 const float reflWeight = isMetallicTexturedMirrorPx ? saturate(baseMirW * mirTexturedTintPeak) : baseMirW;
                 const float3 reflTint = isMetallicTexturedMirrorPx ? (baseMirW * mirTexturedTintRgb) : reflWeight.xxx;
                 const float encodedAlpha = (isSmoothMirrorPx && reflWeight < 0.05f) ? -max(reflWeight, 1e-4f) : reflWeight;
-                reflColor = float4(shadedWater * reflTint, encodedAlpha);
+                reflColor = float4(finalWaterRgb * reflTint, encodedAlpha);
             }
             else
             {
                 const float reflWeight = nonMirrorAlpha;
                 const float encodedAlpha = (isSmoothMirrorPx && reflWeight < 0.05f) ? -max(reflWeight, 1e-4f) : reflWeight;
-                reflColor = float4(shadedWater * nonMirrorSpecRgb, encodedAlpha);
+                reflColor = float4(finalWaterRgb * nonMirrorSpecRgb, encodedAlpha);
             }
         }
         else if (reflGeomHit)
@@ -2083,22 +2118,22 @@ void dxrTracePixelBody(uint2 dtid)
                 }
             }
             const float mirrorSmoothW = 1.0f - smoothstep(0.06f, 0.12f, roughness);
+            const float3 finalHitRgb = detMirrorReflAlpha
+                ? dxrCompositeMirrorAlphaOverlays(reflRay, hitT + 0.001f, shadedHit, sunDir, vpH, viewDist, dtid.xy, radCacheActive)
+                : shadedHit;
             if (actAsPlanarMirrorPx)
             {
-                const float3 finalMirRgb = detMirrorReflAlpha
-                    ? dxrCompositeMirrorAlphaOverlays(reflRay, hitT + 0.001f, shadedHit, sunDir, vpH, viewDist)
-                    : shadedHit;
                 const float baseMirW = max(saturate(glossWeight * mirrorScalarFresnel), 0.98f * mirrorSmoothW);
                 const float reflWeight = isMetallicTexturedMirrorPx ? saturate(baseMirW * mirTexturedTintPeak) : baseMirW;
                 const float3 reflTint = isMetallicTexturedMirrorPx ? (baseMirW * mirTexturedTintRgb) : reflWeight.xxx;
                 const float encodedAlpha = (isSmoothMirrorPx && reflWeight < 0.05f) ? -max(reflWeight, 1e-4f) : reflWeight;
-                reflColor = float4(finalMirRgb * reflTint, encodedAlpha);
+                reflColor = float4(finalHitRgb * reflTint, encodedAlpha);
             }
             else
             {
                 const float reflWeight = nonMirrorAlpha;
                 const float encodedAlpha = (isSmoothMirrorPx && reflWeight < 0.05f) ? -max(reflWeight, 1e-4f) : reflWeight;
-                reflColor = float4(shadedHit * nonMirrorSpecRgb, encodedAlpha);
+                reflColor = float4(finalHitRgb * nonMirrorSpecRgb, encodedAlpha);
             }
         }
         else
@@ -2113,11 +2148,11 @@ void dxrTracePixelBody(uint2 dtid)
                 : (replaceSpecIndirect
                     ? (hasMissEnv ? 1.0f : 0.0f)
                     : (isSmoothMirrorPx ? (hasMissEnv ? 0.10f : 0.0f) : 0.25f));
+            const float3 finalEnvRgb = detMirrorReflAlpha
+                ? dxrCompositeMirrorAlphaOverlays(reflRay, maxShadowDist, envCol, sunDir, vpH, viewDist, dtid.xy, radCacheActive)
+                : envCol;
             if (actAsPlanarMirrorPx)
             {
-                const float3 finalEnvRgb = detMirrorReflAlpha
-                    ? dxrCompositeMirrorAlphaOverlays(reflRay, maxShadowDist, envCol, sunDir, vpH, viewDist)
-                    : envCol;
                 const float baseEnvW = saturate(missScale * glossWeight * mirrorScalarFresnel);
                 const float envWeight = isMetallicTexturedMirrorPx ? saturate(baseEnvW * mirTexturedTintPeak) : baseEnvW;
                 const float3 envTint = isMetallicTexturedMirrorPx ? (baseEnvW * mirTexturedTintRgb) : envWeight.xxx;
@@ -2126,19 +2161,22 @@ void dxrTracePixelBody(uint2 dtid)
                     : envWeight;
                 reflColor = float4(finalEnvRgb * envTint, encodedAlpha);
             }
-            else if (replaceSpecIndirect && !hasMissEnv)
+            else if (replaceSpecIndirect && !hasMissEnv && !detMirrorReflAlpha)
             {
                 // Preserve raster specular IBL when no reflection probe cubemap is bound.
                 reflColor = float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
             else
             {
-                const float3 envSpecRgb = saturate(missScale * nonMirrorSpecRgb);
-                const float envWeight = saturate(missScale * nonMirrorAlpha);
+                const float effMissScale = (replaceSpecIndirect && !hasMissEnv && detMirrorReflAlpha)
+                    ? ((dot(finalEnvRgb, finalEnvRgb) > 1e-6f) ? 1.0f : 0.0f)
+                    : missScale;
+                const float3 envSpecRgb = saturate(effMissScale * nonMirrorSpecRgb);
+                const float envWeight = saturate(effMissScale * nonMirrorAlpha);
                 const float encodedAlpha = isSmoothMirrorPx
                     ? ((envWeight < 0.05f) ? -max(envWeight, 1e-4f) : envWeight)
                     : envWeight;
-                reflColor = float4(envCol * envSpecRgb, encodedAlpha);
+                reflColor = float4(finalEnvRgb * envSpecRgb, encodedAlpha);
             }
         }
     }
@@ -4110,7 +4148,7 @@ void CSDxrWaterReflMain(uint3 dtid : SV_DispatchThreadID)
 
 const char* firedodoGetDxrHdrReflectionCompositeHlsl() noexcept
 {
-    static const char* const kDxrHdrReflectionCompositeHlsl = R"(
+    static const std::string kDxrHdrReflectionCompositeHlsl = std::string(R"(
 Texture2D<float4> tDxrRefl : register(t0);
 Texture2D<float4> tThinGBuf : register(t1);
 Texture2D<float>  tAlphaOverlayMask : register(t2);
@@ -4242,6 +4280,46 @@ float4 PSDxrHdrComposite(float4 pos : SV_Position) : SV_Target0
     }
 
     const float4 safeRefl = reflFinite ? refl : float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float3 effRestirRgb = restirRgb;
+    if (isRawDiffGi && hasRestir)
+    {
+        // 3x3 8-neighbor firefly clamp on raw 1-spp ReSTIR DI when RR bypass skips CSRestirDiDenoiseMain.
+        const int2 maxCR = int2(int(uCompConsts.y) - 1, int(uCompConsts.z) - 1);
+        const float3 lwR = float3(0.2126f, 0.7152f, 0.0722f);
+        float sumRL = 0.0f;
+        float sumRL2 = 0.0f;
+        uint validRNb = 0u;
+        [unroll]
+        for (int rdy = -1; rdy <= 1; ++rdy)
+        {
+            [unroll]
+            for (int rdx = -1; rdx <= 1; ++rdx)
+            {
+                if (rdx == 0 && rdy == 0) continue;
+                const float4 rnb = tRestirDi.Load(int3(clamp(center + int2(rdx, rdy), int2(0, 0), maxCR), 0));
+                if (all(isfinite(rnb)) && rnb.a > 0.5f)
+                {
+                    const float rl = dot(max(rnb.rgb, 0.0f), lwR);
+                    sumRL += rl;
+                    sumRL2 += rl * rl;
+                    ++validRNb;
+                }
+            }
+        }
+        if (validRNb >= 4u)
+        {
+            const float invRN = rcp(float(validRNb));
+            const float meanRL = sumRL * invRN;
+            const float stdRL = sqrt(max(sumRL2 * invRN - meanRL * meanRL, 0.0f));
+            const float curRL = dot(effRestirRgb, lwR);
+            const float maxRL = meanRL + 1.75f * stdRL + 0.008f;
+            if (curRL > maxRL && curRL > 1e-5f)
+            {
+                effRestirRgb *= (maxRL / curRL);
+            }
+        }
+    }
+)") + std::string(R"(
     if (ptReplaceIndirect)
     {
         // Phase 2 (F1): Per-pixel independent diffuse GI & specular IBL replacement via signed additive HDR delta.
@@ -4252,36 +4330,42 @@ float4 PSDxrHdrComposite(float4 pos : SV_Position) : SV_Target0
             float3 rtDiff = min(splitDiffRgb, float3(3.5f, 3.5f, 3.5f));
             if (isRawDiffGi)
             {
-                // Reject isolated 1-2 px raw 1-spp sky/leaf fireflies (e.g. cyan sky-gap dots in deep canopy shadow)
-                // without blurring genuine multi-pixel shadow edges or bounced light patches.
+                // 3x3 8-neighbor mean + 1.5*sigma firefly clamp rejects isolated raw 1-spp bounce spikes
+                // (e.g. bright pink/orange bounce fireflies on dark couches & shadows when RR bypass is on)
+                // while preserving genuine multi-pixel shadow edges and bounced light patches.
                 const int2 maxC = int2(int(uCompConsts.y) - 1, int(uCompConsts.z) - 1);
-                const float4 n0 = tDxrDiffGi.Load(int3(clamp(center + int2(-1,  0), int2(0, 0), maxC), 0));
-                const float4 n1 = tDxrDiffGi.Load(int3(clamp(center + int2( 1,  0), int2(0, 0), maxC), 0));
-                const float4 n2 = tDxrDiffGi.Load(int3(clamp(center + int2( 0, -1), int2(0, 0), maxC), 0));
-                const float4 n3 = tDxrDiffGi.Load(int3(clamp(center + int2( 0,  1), int2(0, 0), maxC), 0));
-                const bool v0 = (n0.a > 0.01f) && all(isfinite(n0.rgb));
-                const bool v1 = (n1.a > 0.01f) && all(isfinite(n1.rgb));
-                const bool v2 = (n2.a > 0.01f) && all(isfinite(n2.rgb));
-                const bool v3 = (n3.a > 0.01f) && all(isfinite(n3.rgb));
-                const uint validNb = uint(v0) + uint(v1) + uint(v2) + uint(v3);
-                if (validNb >= 3u)
+                const float3 lw = float3(0.2126f, 0.7152f, 0.0722f);
+                float sumL = 0.0f;
+                float sumL2 = 0.0f;
+                float maxNbL = 0.0f;
+                float minNbL = 1e6f;
+                uint validNb = 0u;
+                [unroll]
+                for (int dy = -1; dy <= 1; ++dy)
                 {
-                    const float3 lw = float3(0.2126f, 0.7152f, 0.0722f);
-                    const float l0 = v0 ? dot(max(n0.rgb, 0.0f), lw) : -1.0f;
-                    const float l1 = v1 ? dot(max(n1.rgb, 0.0f), lw) : -1.0f;
-                    const float l2 = v2 ? dot(max(n2.rgb, 0.0f), lw) : -1.0f;
-                    const float l3 = v3 ? dot(max(n3.rgb, 0.0f), lw) : -1.0f;
-                    const float aHi = max(l0, l1);
-                    const float aLo = min(l0, l1);
-                    const float bHi = max(l2, l3);
-                    const float bLo = min(l2, l3);
-                    const float hi1 = max(aHi, bHi);
-                    const float hi2 = max(min(aHi, bHi), max(aLo, bLo));
-                    const float lo1 = min(
-                        min(v0 ? l0 : hi1, v1 ? l1 : hi1),
-                        min(v2 ? l2 : hi1, v3 ? l3 : hi1));
+                    [unroll]
+                    for (int dx = -1; dx <= 1; ++dx)
+                    {
+                        if (dx == 0 && dy == 0) continue;
+                        const float4 nb = tDxrDiffGi.Load(int3(clamp(center + int2(dx, dy), int2(0, 0), maxC), 0));
+                        if (nb.a > 0.01f && all(isfinite(nb.rgb)))
+                        {
+                            const float nl = dot(max(nb.rgb, 0.0f), lw);
+                            sumL += nl;
+                            sumL2 += nl * nl;
+                            maxNbL = max(maxNbL, nl);
+                            minNbL = min(minNbL, nl);
+                            ++validNb;
+                        }
+                    }
+                }
+                if (validNb >= 4u)
+                {
+                    const float invN = rcp(float(validNb));
+                    const float meanL = sumL * invN;
+                    const float stdL = sqrt(max(sumL2 * invN - meanL * meanL, 0.0f));
                     const float rtLuma = dot(rtDiff, lw);
-                    const float maxAllowed = max(hi2 * 1.40f + 0.004f, lo1);
+                    const float maxAllowed = max(min(meanL + 1.5f * stdL + 0.003f, maxNbL * 1.15f + 0.004f), minNbL);
                     if (rtLuma > maxAllowed && rtLuma > 1e-5f)
                     {
                         rtDiff *= (maxAllowed / rtLuma);
@@ -4318,13 +4402,14 @@ float4 PSDxrHdrComposite(float4 pos : SV_Position) : SV_Target0
             {
                 deltaSpec = rtSpec - max(rasterSpecSample.rgb, float3(0.0f, 0.0f, 0.0f));
             }
-            else if (safeRefl.a < 0.0f)
+            else if (safeRefl.a < 0.0f || safeRefl.a >= 0.50f)
             {
-                // Transparent mirror-glass receiver over sky/unsplit background still receives mirror reflection.
+                // Transparent mirror-glass receiver over sky/unsplit background still receives mirror reflection
+                // (smooth mirrors encode positive reflWeight ~0.98 as well as negative tiny weights).
                 deltaSpec = rtSpec;
             }
         }
-        const float3 outDelta = (deltaDiff + deltaSpec + restirRgb) * transmittance + waterRtDelta;
+        const float3 outDelta = (deltaDiff + deltaSpec + effRestirRgb) * transmittance + waterRtDelta;
         return float4(outDelta, 0.0f);
     }
 
@@ -4343,7 +4428,7 @@ float4 PSDxrHdrComposite(float4 pos : SV_Position) : SV_Target0
             {
                 deltaSpecHyb = rtSpecHyb - max(rasterSpecSampleHyb.rgb, float3(0.0f, 0.0f, 0.0f));
             }
-            else if (safeRefl.a < 0.0f)
+            else if (safeRefl.a < 0.0f || safeRefl.a >= 0.50f)
             {
                 deltaSpecHyb = rtSpecHyb;
             }
@@ -4376,15 +4461,15 @@ float4 PSDxrHdrComposite(float4 pos : SV_Position) : SV_Target0
                 ? min(max(safeRefl.rgb, float3(0.0f, 0.0f, 0.0f)), float3(3.0f, 3.0f, 3.0f))
                 : float3(0.0f, 0.0f, 0.0f)))
         : float3(0.0f, 0.0f, 0.0f);
-    const float3 outRgb = (deltaSpecHyb + bounceRgb + restirRgb) * transmittance + waterRtDelta;
+    const float3 outRgb = (deltaSpecHyb + bounceRgb + effRestirRgb) * transmittance + waterRtDelta;
     if (dot(outRgb, outRgb) <= 1e-8f && !hasWaterRtDelta)
     {
         discard;
     }
     return float4(outRgb, 0.0f);
 }
-)";
-    return kDxrHdrReflectionCompositeHlsl;
+)");
+    return kDxrHdrReflectionCompositeHlsl.c_str();
 }
 
 const char* firedodoGetDxrDenoiseHlsl() noexcept

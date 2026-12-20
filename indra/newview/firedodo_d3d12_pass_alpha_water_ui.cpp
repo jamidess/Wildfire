@@ -2757,6 +2757,7 @@ namespace firedodo_d3d12_cutover
             U64 ormTexKey = 0u;
             U64 emTexKey = 0u;
             bool isAlphaMasked = false;
+            bool isAlphaBlend = false;
         };
         struct StickyDxrStaticCacheState
         {
@@ -3113,13 +3114,12 @@ namespace firedodo_d3d12_cutover
                 {
                     const auto& draw = pktSceneDraws[di];
                     // R84 (DXR 6.1) + Wildfire R156 (PT Steg 5): Allow static-arena terrain (192m) and
-                    // non-fullbright InvSrcAlpha static translucent glass (48m / 512 cap) into DXR TLAS.
+                    // InvSrcAlpha static translucent glass/curtains (48m / 512 cap, reflection-only 0x01u) into DXR TLAS.
                     const bool isDxrStaticBlendCand =
                         (draw.pipelineKind == 2u) &&
                         (draw.blendMode == 0u) &&
                         (draw.baseColor[3] >= 0.05f) &&
-                        !draw.isTerrain &&
-                        ((draw.materialFlags & kMatFlagUnlitFullbright) == 0u);
+                        !draw.isTerrain;
                     if (!draw.useStaticArena || (draw.isTerrain && draw.dxrSliceVertexCount == 0u) ||
                         draw.isWater || draw.isWaterExclusion ||
                         draw.isParticle || draw.isHudAttachment ||
@@ -3373,13 +3373,12 @@ namespace firedodo_d3d12_cutover
                 {
                     const auto& draw = pktSceneDraws[di];
                     // R84 (DXR 6.1) + Wildfire R156 (PT Steg 5): Allow static-arena terrain (192m) and
-                    // non-fullbright InvSrcAlpha static translucent glass (48m / 512 cap) into DXR TLAS.
+                    // InvSrcAlpha static translucent glass/curtains (48m / 512 cap, reflection-only 0x01u) into DXR TLAS.
                     const bool isDxrStaticBlendCand =
                         (draw.pipelineKind == 2u) &&
                         (draw.blendMode == 0u) &&
                         (draw.baseColor[3] >= 0.05f) &&
-                        !draw.isTerrain &&
-                        ((draw.materialFlags & kMatFlagUnlitFullbright) == 0u);
+                        !draw.isTerrain;
                     if (!draw.useStaticArena || (draw.isTerrain && draw.dxrSliceVertexCount == 0u) ||
                         draw.isWater || draw.isWaterExclusion ||
                         draw.isParticle || draw.isHudAttachment ||
@@ -3593,10 +3592,14 @@ namespace firedodo_d3d12_cutover
                     part.instanceMeta = meta;
                     ng.submittedDxrStaticParts.push_back(part);
 
-                    // Retain opaque/alpha-masked walls, furniture, and emissive lamps (noShadowCaster)
-                    // in sticky DXR TLAS cache, but exclude alpha-blend glass/foliage and terrain so
-                    // non-opaque ANYHIT traversal never bloats dxrGpu.trace.
-                    if (!draw.isTerrain && !cand.isAlphaBlend && !draw.isDynamicShadowCaster)
+                    // Retain opaque/alpha-masked walls, furniture, emissive lamps, and nearby static alpha-blend
+                    // overlays (<= 24m) in sticky DXR TLAS cache so curtains/glass behind the camera stay visible
+                    // in mirrors without bloating distant ANYHIT traversal.
+                    const bool allowStickyStatic =
+                        !draw.isTerrain &&
+                        !draw.isDynamicShadowCaster &&
+                        (!cand.isAlphaBlend || cand.camRelDist <= 24.0f);
+                    if (allowStickyStatic)
                     {
                         const StickyDxrStaticKey skey{
                             cand.range.firstIndex, cand.range.baseVertex, cand.range.indexCount,
@@ -3643,6 +3646,7 @@ namespace firedodo_d3d12_cutover
                                     ? captureSlotTexKey(emSlot)
                                     : 0u;
                                 sentry.isAlphaMasked = (draw.pipelineKind == 1u);
+                                sentry.isAlphaBlend = cand.isAlphaBlend;
                                 sStickyDxrStaticCache.entries[skey] = sentry;
                             }
                         }
@@ -3694,15 +3698,20 @@ namespace firedodo_d3d12_cutover
                     prepareLiveSpanIndex(sLiveIdxSpans, sLiveIdxMaxEnd);
 
                     constexpr float kStickyRetainMaxDistSq = 56.0f * 56.0f;
+                    constexpr float kStickyBlendMaxDistSq = 24.0f * 24.0f;
                     constexpr U64 kStickyRetainTtlFrames = 1800u;
                     constexpr std::size_t kStickyMaxInjectPerFrame = 1024u;
+                    constexpr std::size_t kStickyMaxBlendInjectPerFrame = 96u;
                     struct OffFrustumCand
                     {
                         float distSq = 0.0f;
+                        bool isAlphaBlend = false;
                         FiredodoDxrStaticPartV1 part{};
                     };
                     static thread_local std::vector<OffFrustumCand> sOffFrustumCands;
+                    static thread_local std::vector<OffFrustumCand> sOffFrustumBlendCands;
                     sOffFrustumCands.clear();
+                    sOffFrustumBlendCands.clear();
                     for (auto it = sStickyDxrStaticCache.entries.begin(); it != sStickyDxrStaticCache.entries.end();)
                     {
                         auto& entry = it->second;
@@ -3721,21 +3730,22 @@ namespace firedodo_d3d12_cutover
                         const float dy = entry.part.worldCenter[1] - pktCamOrigin[1];
                         const float dz = entry.part.worldCenter[2] - pktCamOrigin[2];
                         const float dSq = dx * dx + dy * dy + dz * dz;
-                        if (!std::isfinite(dSq) || dSq > kStickyRetainMaxDistSq)
+                        const float entryMaxDistSq = entry.isAlphaBlend ? kStickyBlendMaxDistSq : kStickyRetainMaxDistSq;
+                        if (!std::isfinite(dSq) || dSq > entryMaxDistSq)
                         {
                             it = sStickyDxrStaticCache.entries.erase(it);
                             continue;
                         }
                         if (dSq <= (24.0f * 24.0f))
                         {
-                            // Keep nearby room walls/lamps behind the camera warm for mirrors without pinning distant sims.
+                            // Keep nearby room walls/lamps/overlays behind the camera warm for mirrors without pinning distant sims.
                             entry.lastSeenSerial = curStickySerial;
                         }
                         if (sVisibleStickyKeys.find(it->first) == sVisibleStickyKeys.end())
                         {
                             FiredodoDxrStaticPartV1 safePart = entry.part;
                             const bool baseLive = isSlotTexKeyLive(safePart.instanceMeta.baseColorHeapIdx, entry.baseTexKey);
-                            if (entry.isAlphaMasked && !baseLive)
+                            if ((entry.isAlphaMasked || entry.isAlphaBlend) && !baseLive)
                             {
                                 ++it;
                                 continue;
@@ -3763,24 +3773,52 @@ namespace firedodo_d3d12_cutover
                                     safePart.instanceMeta.samplerHeapIdx &= ~(8u | (0x7FFFu << 16u));
                                 }
                             }
-                            sOffFrustumCands.push_back(OffFrustumCand{dSq, safePart});
+                            if (entry.isAlphaBlend)
+                            {
+                                sOffFrustumBlendCands.push_back(OffFrustumCand{dSq, true, safePart});
+                            }
+                            else
+                            {
+                                sOffFrustumCands.push_back(OffFrustumCand{dSq, false, safePart});
+                            }
                         }
                         ++it;
                     }
                     const std::size_t budgetRem = std::min<std::size_t>(
                         kMaxDxrStaticParts - ng.submittedDxrStaticParts.size(), kStickyMaxInjectPerFrame);
-                    if (sOffFrustumCands.size() > budgetRem)
+                    const std::size_t blendBudget = std::min<std::size_t>(
+                        sOffFrustumBlendCands.size(),
+                        std::min<std::size_t>(kStickyMaxBlendInjectPerFrame, budgetRem / 4u));
+                    const std::size_t opaqueBudget = budgetRem - blendBudget;
+                    auto offFrustumCloser = [](const OffFrustumCand& a, const OffFrustumCand& b) noexcept {
+                        return a.distSq < b.distSq;
+                    };
+                    if (sOffFrustumCands.size() > opaqueBudget)
                     {
                         std::nth_element(
                             sOffFrustumCands.begin(),
-                            sOffFrustumCands.begin() + static_cast<std::ptrdiff_t>(budgetRem),
+                            sOffFrustumCands.begin() + static_cast<std::ptrdiff_t>(opaqueBudget),
                             sOffFrustumCands.end(),
-                            [](const OffFrustumCand& a, const OffFrustumCand& b) noexcept {
-                                return a.distSq < b.distSq;
-                            });
-                        sOffFrustumCands.resize(budgetRem);
+                            offFrustumCloser);
+                        sOffFrustumCands.resize(opaqueBudget);
                     }
                     for (const auto& ofc : sOffFrustumCands)
+                    {
+                        ng.submittedDxrStaticParts.push_back(ofc.part);
+                    }
+                    const std::size_t remAfterOpaque = std::min<std::size_t>(
+                        (budgetRem > sOffFrustumCands.size()) ? (budgetRem - sOffFrustumCands.size()) : 0u,
+                        kStickyMaxBlendInjectPerFrame);
+                    if (sOffFrustumBlendCands.size() > remAfterOpaque)
+                    {
+                        std::nth_element(
+                            sOffFrustumBlendCands.begin(),
+                            sOffFrustumBlendCands.begin() + static_cast<std::ptrdiff_t>(remAfterOpaque),
+                            sOffFrustumBlendCands.end(),
+                            offFrustumCloser);
+                        sOffFrustumBlendCands.resize(remAfterOpaque);
+                    }
+                    for (const auto& ofc : sOffFrustumBlendCands)
                     {
                         ng.submittedDxrStaticParts.push_back(ofc.part);
                     }
@@ -3877,20 +3915,28 @@ namespace firedodo_d3d12_cutover
                 std::size_t drawIdx = 0u;
                 U64 avatarId = 0u;
                 U32 indexCount = 0u;
-                U8 avatarPassRank = 1u;
+                U8 avatarPassRank = 2u;
+                bool isAlphaBlend = false;
             };
             static thread_local std::vector<SkinnedDxrCand> sSkinnedDxrCands;
             sSkinnedDxrCands.clear();
             for (std::size_t di = 0u; di < pktSceneDraws.size(); ++di)
             {
                 const auto& draw = pktSceneDraws[di];
+                // Admit nearby rigged/avatar InvSrcAlpha alpha-blend parts (hair, sheer clothing, lashes)
+                // as reflection-only DXR overlays (kMatFlagDxrAlphaBlend, InstanceMask=0x01u) so avatars
+                // do not lose translucent hair or garments inside DXR mirrors.
+                const bool isDxrSkinnedBlendCand =
+                    (draw.pipelineKind == 2u) &&
+                    (draw.blendMode == 0u) &&
+                    (draw.baseColor[3] >= 0.05f);
                 if ((draw.materialFlags & kFiredodoGpuSkinnedArenaFlag) == 0u ||
                     draw.indexCount < 3u ||
                     draw.dxrSliceVertexCount < 3u ||
                     draw.baseVertex < 0 ||
                     draw.isTerrain || draw.isWater || draw.isWaterExclusion ||
                     draw.isParticle || draw.isHudAttachment ||
-                    (draw.pipelineKind != 0u && draw.pipelineKind != 1u) ||
+                    (draw.pipelineKind != 0u && draw.pipelineKind != 1u && !isDxrSkinnedBlendCand) ||
                     (draw.ditherCoverage255 != 0u && draw.ditherCoverage255 != 255u))
                 {
                     continue;
@@ -3927,17 +3973,24 @@ namespace firedodo_d3d12_cutover
                     const float dz = draw.worldMatrixCamRel[11];
                     dSq = dx * dx + dy * dy + dz * dz;
                 }
+                if (isDxrSkinnedBlendCand && (!std::isfinite(dSq) || dSq > (28.0f * 28.0f)))
+                {
+                    continue;
+                }
                 sSkinnedDxrCands.push_back(SkinnedDxrCand{
-                    dSq, di, draw.riggedAvatarId, draw.indexCount, 1u});
+                    dSq, di, draw.riggedAvatarId, draw.indexCount,
+                    static_cast<U8>(isDxrSkinnedBlendCand ? 3u : 2u),
+                    isDxrSkinnedBlendCand});
             }
             // Wildfire R156 (PT Steg 5 + Steg 6): Scale skinned BLAS part budget dynamically by active
             // quality tier (128 / 192 / 256) and apply two-pass avatar-fair prioritization so up to 12
-            // largest submeshes per nearby avatar (<= 28m) are guaranteed before one heavy avatar can
-            // consume the full skinned RT budget.
+            // opaque/masked submeshes (rank 0) and up to 6 alpha-blend submeshes (rank 1) per nearby
+            // avatar (<= 28m) are guaranteed without alpha-blend ever evicting solid avatar bodies.
             const std::size_t maxDxrSkinnedParts = std::clamp<std::size_t>(
                 static_cast<std::size_t>(firedodoGetActiveDxrSkinnedPartCap()), 128u, 256u);
             constexpr float kAvatarFairRadiusSq = 28.0f * 28.0f;
             constexpr std::size_t kAvatarFairGuaranteedParts = 12u;
+            constexpr std::size_t kAvatarFairGuaranteedBlendParts = 6u;
             if (sSkinnedDxrCands.size() > maxDxrSkinnedParts)
             {
                 std::sort(
@@ -3945,6 +3998,7 @@ namespace firedodo_d3d12_cutover
                     sSkinnedDxrCands.end(),
                     [](const SkinnedDxrCand& a, const SkinnedDxrCand& b) noexcept {
                         if (a.avatarId != b.avatarId) return a.avatarId < b.avatarId;
+                        if (a.isAlphaBlend != b.isAlphaBlend) return !a.isAlphaBlend;
                         if (a.indexCount != b.indexCount) return a.indexCount > b.indexCount;
                         if (a.distSq != b.distSq) return a.distSq < b.distSq;
                         return a.drawIdx < b.drawIdx;
@@ -3969,16 +4023,26 @@ namespace firedodo_d3d12_cutover
                         {
                             if (sSkinnedDxrCands[k].distSq <= kAvatarFairRadiusSq)
                             {
-                                sSkinnedDxrCands[k].avatarPassRank = 0u;
+                                sSkinnedDxrCands[k].avatarPassRank = sSkinnedDxrCands[k].isAlphaBlend ? 1u : 0u;
                             }
                         }
                     }
                     else if (minGroupDistSq <= kAvatarFairRadiusSq)
                     {
-                        const std::size_t grantEnd = std::min<std::size_t>(j, i + kAvatarFairGuaranteedParts);
-                        for (std::size_t k = i; k < grantEnd; ++k)
+                        std::size_t opaqueGranted = 0u;
+                        std::size_t blendGranted = 0u;
+                        for (std::size_t k = i; k < j; ++k)
                         {
-                            sSkinnedDxrCands[k].avatarPassRank = 0u;
+                            if (!sSkinnedDxrCands[k].isAlphaBlend && opaqueGranted < kAvatarFairGuaranteedParts)
+                            {
+                                sSkinnedDxrCands[k].avatarPassRank = 0u;
+                                ++opaqueGranted;
+                            }
+                            else if (sSkinnedDxrCands[k].isAlphaBlend && blendGranted < kAvatarFairGuaranteedBlendParts)
+                            {
+                                sSkinnedDxrCands[k].avatarPassRank = 1u;
+                                ++blendGranted;
+                            }
                         }
                     }
                     i = j;
@@ -4044,7 +4108,9 @@ namespace firedodo_d3d12_cutover
                     part.worldCenter[2] = draw.worldMatrixCamRel[11] + pktCamOrigin[2];
                     part.hasWorldCenter = true;
                 }
-                part.noShadowCaster = ((draw.materialFlags & (kMatFlagUnlitFullbright | kSceneRiggedNoShadowFlag)) != 0u);
+                part.noShadowCaster =
+                    ((draw.materialFlags & (kMatFlagUnlitFullbright | kSceneRiggedNoShadowFlag)) != 0u) ||
+                    sc.isAlphaBlend;
                 part.instanceMeta = meta;
                 ng.submittedDxrSkinnedParts.push_back(part);
                 ng.submittedDxrSkinnedSliceKeys.push_back(draw.dxrSliceSourceVbo);

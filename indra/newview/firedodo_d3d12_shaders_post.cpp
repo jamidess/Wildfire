@@ -3274,7 +3274,6 @@ void CSScreenSpaceSunShadowMaskMain(uint3 dtid : SV_DispatchThreadID)
             const float2 prevPtRG = gPrevDxrShadow.Load(int3(prevPtPx, 0)).rg;
             float dxrCenter = saturate(gPrevDxrShadow.SampleLevel(sLinearClamp, prevUv, 0.0f).r);
             float centerHitT = abs(prevPtRG.g);
-            bool prevHitWasRiggedAvatar = (prevPtRG.g < -0.005f);
             bool prevDepthReady = false;
             if (hasPrevLinDepth)
             {
@@ -3291,8 +3290,6 @@ void CSScreenSpaceSunShadowMaskMain(uint3 dtid : SV_DispatchThreadID)
                     float bestZErr = 1e9f;
                     float bestCornerVis = dxrCenter;
                     float bestCornerHitT = centerHitT;
-                    bool bestCornerRigged = prevHitWasRiggedAvatar;
-                    bool anyCornerRigged = false;
                     float bilinSum = 0.0f;
                     float bilinWSum = 0.0f;
                     float hitTSum = 0.0f;
@@ -3314,23 +3311,17 @@ void CSScreenSpaceSunShadowMaskMain(uint3 dtid : SV_DispatchThreadID)
                                 const float2 cornerRG = gPrevDxrShadow.Load(int3(sp, 0)).rg;
                                 const float cornerVis = saturate(cornerRG.r);
                                 const float cornerHitT = abs(cornerRG.g);
-                                const bool cornerRigged = (cornerRG.g < -0.005f);
                                 if (zErr < bestZErr)
                                 {
                                     bestZErr = zErr;
                                     bestCornerVis = cornerVis;
                                     bestCornerHitT = cornerHitT;
-                                    bestCornerRigged = cornerRigged;
                                 }
                                 anyValidPrevZ = true;
                                 const float zMatchW = 1.0f - smoothstep(zTolLo, zTolHi, zErr);
                                 const float wCorner = wx * wy * zMatchW;
                                 bilinSum += cornerVis * wCorner;
                                 bilinWSum += wCorner;
-                                if (cornerRigged && zMatchW > 0.05f)
-                                {
-                                    anyCornerRigged = true;
-                                }
                                 if (cornerHitT > 0.01f)
                                 {
                                     hitTSum += cornerHitT * wCorner;
@@ -3350,13 +3341,11 @@ void CSScreenSpaceSunShadowMaskMain(uint3 dtid : SV_DispatchThreadID)
                         {
                             dxrCenter = saturate(bilinSum / bilinWSum);
                             centerHitT = (hitTWSum > 1e-4f) ? (hitTSum / hitTWSum) : 0.0f;
-                            prevHitWasRiggedAvatar = anyCornerRigged;
                         }
                         else if (bestZErr < zTolHi)
                         {
                             dxrCenter = bestCornerVis;
                             centerHitT = bestCornerHitT;
-                            prevHitWasRiggedAvatar = bestCornerRigged;
                         }
                         prevDepthReady = true;
                     }
@@ -3453,10 +3442,6 @@ R"(
                                 const float nbAbsHitT = abs(nbRG.g);
                                 nbBilinSum += saturate(nbRG.r) * cW;
                                 nbBilinWSum += cW;
-                                if (nbRG.g < -0.005f && cDepthW > 0.10f)
-                                {
-                                    prevHitWasRiggedAvatar = true;
-                                }
                                 if (nbAbsHitT > 0.01f)
                                 {
                                     nbHitSum += nbAbsHitT * cW;
@@ -3479,10 +3464,6 @@ R"(
                         const float2 nbPtRG = gPrevDxrShadow.Load(int3(nbPrevPtPx, 0)).rg;
                         nbVis = saturate(gPrevDxrShadow.SampleLevel(sLinearClamp, nbPrevUv, 0.0f).r);
                         nbHitT = abs(nbPtRG.g);
-                        if (nbPtRG.g < -0.005f)
-                        {
-                            prevHitWasRiggedAvatar = true;
-                        }
                     }
                     const float wSp = ((ox == 0) || (oy == 0)) ? 1.0f : 0.70f;
                     const float wNb = wSp * nbPrevDepthW * saturate((nAlign - 0.56f) * 2.27f);
@@ -3528,22 +3509,45 @@ R"(
             float dxrVis = saturate(dxrSum / max(dxrWSum, 1e-4f));
             // Paket 5 + Physical Solar Penumbra Tuning: Contact-hardening SIGMA / Ray-Traced PCSS spatial
             // penumbra filter driven by RenderRTXShadowPenumbra (fd.rtxShadowParams.y) and per-pixel blocker
-            // distance (abs(gPrevDxrShadow.g)), using true physical 0.27 deg solar half-angle + IGN disk rotation.
+            // distance (abs(gPrevDxrShadow.g)), using true physical solar half-angle + IGN disk rotation.
             const float penumbraScale = clamp(fd.rtxShadowParams.y, 0.0f, 2.5f);
             const float localPenSpread = saturate(dxrMax - dxrMin);
-            if (penumbraScale > 0.05f && (dxrVis < 0.995f || localPenSpread > 0.005f || blockerHitTWSum > 1e-4f))
+            bool nearPenumbraEdge = (dxrVis < 0.995f || localPenSpread > 0.005f || blockerHitTWSum > 1e-4f);
+            if (!nearPenumbraEdge && penumbraScale > 0.05f && camDist < dxrMaxDist * 0.85f)
+            {
+                // Fast 8-tap isotropic +-7px probe (cardinals +-7px + diagonals +-5px = 7.07px) so lit
+                // pixels out to the full max blurPx=8px Vogel disk radius enter penumbra filtering cleanly
+                // without any diagonal or outer-edge cutoff step.
+                static const int2 kPenFastProbes[8] = {
+                    int2(7, 0), int2(-7, 0), int2(0, 7), int2(0, -7),
+                    int2(5, 5), int2(-5, 5), int2(5, -5), int2(-5, -5)
+                };
+                [unroll]
+                for (uint fi = 0u; fi < 8u; ++fi)
+                {
+                    const int2 fp = clamp(prevBasePx + kPenFastProbes[fi], int2(0, 0), maxPx);
+                    const float2 fSh = gPrevDxrShadow.Load(int3(fp, 0)).rg;
+                    if (fSh.x < 0.99f || abs(fSh.y) > 0.01f)
+                    {
+                        nearPenumbraEdge = true;
+                        break;
+                    }
+                }
+            }
+            if (penumbraScale > 0.05f && nearPenumbraEdge)
             {
                 float blockerHitT = (blockerHitTWSum > 1e-4f) ? (blockerHitTSum / blockerHitTWSum) : 0.0f;
                 if (blockerHitT <= 0.01f)
                 {
-                    // Probe 8 isotropic directions (cardinal + diagonal) so the lit side of a penumbra
-                    // detects nearby blockers smoothly without a +-3px cardinal jump.
-                    static const int2 kPenProbes[8] = {
-                        int2(3, 0), int2(-3, 0), int2(0, 3), int2(0, -3),
-                        int2(2, 2), int2(-2, 2), int2(2, -2), int2(-2, -2)
+                    // Probe 12 isotropic directions out to 8px (matching max blurPx=8px) so the lit side
+                    // of a soft penumbra detects nearby blockers with C0-continuous falloff at every angle.
+                    static const int2 kPenProbes[12] = {
+                        int2(4, 0), int2(-4, 0), int2(0, 4), int2(0, -4),
+                        int2(8, 0), int2(-8, 0), int2(0, 8), int2(0, -8),
+                        int2(6, 6), int2(-6, 6), int2(6, -6), int2(-6, -6)
                     };
                     [unroll]
-                    for (uint pi = 0u; pi < 8u; ++pi)
+                    for (uint pi = 0u; pi < 12u; ++pi)
                     {
                         const int2 pPx = clamp(px + kPenProbes[pi], int2(0, 0), maxPx);
                         const float pRawD = gDepth.Load(int3(pPx, 0));
@@ -3553,12 +3557,7 @@ R"(
                             if (abs(pDist - camDist) <= depthTol * 2.0f)
                             {
                                 const int2 pPrev = clamp(prevBasePx + kPenProbes[pi], int2(0, 0), maxPx);
-                                const float pRawG = gPrevDxrShadow.Load(int3(pPrev, 0)).g;
-                                const float pHitT = abs(pRawG);
-                                if (pRawG < -0.005f)
-                                {
-                                    prevHitWasRiggedAvatar = true;
-                                }
+                                const float pHitT = abs(gPrevDxrShadow.Load(int3(pPrev, 0)).g);
                                 if (pHitT > blockerHitT)
                                 {
                                     blockerHitT = pHitT;
@@ -3680,39 +3679,10 @@ R"(
             const float thinIsoStab = prevDepthReady
                 ? 1.0f
                 : smoothstep(1.8f, 4.2f, dxrWSum);
-            // Moving-Avatar Shadow Anti-Ghosting: gPrevDxrShadow lags dynamic avatars by 1 frame while CSM `vis`
-            // is current-frame. Detect rigged-avatar shadow casters via negative gPrevDxrShadow.g sign bit and
-            // reject stale DXR history cleanly on leading/trailing motion edges (0 impact on static trees/buildings).
-            float riggedMotionStab = 1.0f;
-            const float csmDxrDelta = abs(vis - dxrVis);
-            if (csmDxrDelta > 0.45f && camDist < 28.0f)
-            {
-                bool nearRiggedShadow = prevHitWasRiggedAvatar;
-                if (!nearRiggedShadow)
-                {
-                    static const int2 kRiggedProbes[8] = {
-                        int2(6, 0), int2(-6, 0), int2(0, 6), int2(0, -6),
-                        int2(14, 0), int2(-14, 0), int2(0, 14), int2(0, -14)
-                    };
-                    [unroll]
-                    for (uint ri = 0u; ri < 8u; ++ri)
-                    {
-                        const int2 rp = clamp(prevBasePx + kRiggedProbes[ri], int2(0, 0), maxPx);
-                        if (gPrevDxrShadow.Load(int3(rp, 0)).g < -0.005f)
-                        {
-                            nearRiggedShadow = true;
-                            break;
-                        }
-                    }
-                }
-                if (nearRiggedShadow)
-                {
-                    // Never snap dxrW -> 0 on static non-rigged foliage where CSM bias differs slightly from DXR
-                    // (old fastMoverLeading fired on static leaves at vis<0.15 && dxrVis>0.82, creating a double outline).
-                    riggedMotionStab = 1.0f - smoothstep(0.45f, 0.92f, csmDxrDelta);
-                }
-            }
-            const float dxrW = saturate(distFade * borderFade * depthDisoccStab * motionConf * velEdgeStab * silEdgeStab * terminatorConf * foliageSpeckleStab * thinIsoStab * riggedMotionStab * clamp(fd.rtxShadowParams.w, 0.0f, 1.0f));
+            // Keep DXR shadow fusion strictly pure and monotonic (never splice current-frame CSM `vis`
+            // onto 1-frame-lagged blurred `dxrVis` via any threshold or disagreement weight, which creates
+            // a bright gap + razor-sharp 1px dark hairline aura on the leading edge of moving avatars).
+            const float dxrW = saturate(distFade * borderFade * depthDisoccStab * motionConf * velEdgeStab * silEdgeStab * terminatorConf * foliageSpeckleStab * thinIsoStab * clamp(fd.rtxShadowParams.w, 0.0f, 1.0f));
             vis = lerp(vis, dxrVis, dxrW);
         }
     }

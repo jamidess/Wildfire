@@ -1205,13 +1205,12 @@ namespace firedodo_d3d12_cutover
             {
                 const auto& draw = activeDrawsRef[di];
                 // R84 (DXR 6.1) + Wildfire R156 (PT Steg 5): Include static-arena terrain and
-                // non-fullbright InvSrcAlpha static translucent glass in DXR static digest.
+                // InvSrcAlpha static translucent glass/curtains in DXR static digest.
                 const bool isDxrStaticBlendCand =
                     (draw.pipelineKind == 2u) &&
                     (draw.blendMode == 0u) &&
                     (draw.baseColor[3] >= 0.05f) &&
-                    !draw.isTerrain &&
-                    ((draw.materialFlags & kMatFlagUnlitFullbright) == 0u);
+                    !draw.isTerrain;
                 if (wantParallelDxrStaticDigest &&
                     draw.useStaticArena && (!draw.isTerrain || draw.dxrSliceVertexCount > 0u) &&
                     !draw.isWater && !draw.isWaterExclusion &&

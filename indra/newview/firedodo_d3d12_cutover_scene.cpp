@@ -5739,9 +5739,13 @@ namespace firedodo_d3d12_scene
                     return a.localId < b.localId;
                 });
         }
+        const bool selfShadowOrMirrorNeedsMouselookDraws =
+            planarMirrorActive ||
+            (gSavedSettings.controlExists("RenderShadowDetail") &&
+             gSavedSettings.getS32("RenderShadowDetail") > 0);
         retainMouselookHiddenSelfDraws =
             selfInMouselookMainView &&
-            planarMirrorActive &&
+            selfShadowOrMirrorNeedsMouselookDraws &&
             gAgent.getShowAvatar() &&
             gAgent.isOutfitChosen();
         runStep2aStaticAndRiggedMaps();

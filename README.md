@@ -2,7 +2,7 @@
 
 **Wildfire** is an experimental, non-commercial, independent Third-Party Viewer for Second Life and OpenSimulator forked from [Firestorm Viewer](https://www.firestormviewer.org), featuring a native Direct3D 12 rendering engine, experimental hardware DirectX Raytracing (DXR) & Path Tracing, a local Personal Weather & Enhanced EEP Water system, and crowd/VRAM optimizations for Windows x64.
 
-*Source revision: `753d3fe8ee`*
+*Source revision: `28686cf522`*
 
 > [!IMPORTANT]
 > **Third-Party Viewer & Support Notice:** This software is not provided, endorsed, or supported by Linden Lab (makers of Second Life) or The Phoenix Firestorm Project, Inc. Wildfire is provided free of charge as an experimental beta. All bug reports and support questions are handled on a best-effort community basis via [GitHub Issues](https://github.com/jamidess/Wildfire/issues). Please do **not** report Wildfire issues to Linden Lab or Firestorm.

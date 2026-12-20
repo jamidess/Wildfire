@@ -3030,6 +3030,46 @@ namespace firedodo_d3d12_scene
 
             const LLMaterial* teMat = (!hasPbrMaterial && te) ? te->getMaterialParams().get() : nullptr;
             const bool isAvatarAttachmentFace = isRiggedVol || face->mSkinInfo.notNull() || obj->isAttachment();
+            const bool isBomBakedBodyFaceTex = [&]() noexcept -> bool {
+                if (!isAvatarAttachmentFace || hasPbrMaterial) return false;
+                auto isBodyBakeUuid = [](const LLUUID& tid) noexcept -> bool {
+                    return tid.notNull() &&
+                        LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::isBakedImageId(tid) &&
+                        LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::assetIdToBakedTextureIndex(tid) !=
+                            LLAvatarAppearanceDefines::BAKED_HAIR;
+                };
+                if ((faceTex && isBodyBakeUuid(faceTex->getID())) || (te && isBodyBakeUuid(te->getID())))
+                {
+                    return true;
+                }
+                LLVOAvatar* bomAv = (effRigAv && !effRigAv->isDead())
+                    ? effRigAv
+                    : (vovol ? vovol->getAvatar() : obj->getAvatar());
+                if (faceTex && bomAv && !bomAv->isDead())
+                {
+                    static constexpr LLAvatarAppearanceDefines::EBakedTextureIndex kBodyBakes[] = {
+                        LLAvatarAppearanceDefines::BAKED_HEAD,
+                        LLAvatarAppearanceDefines::BAKED_UPPER,
+                        LLAvatarAppearanceDefines::BAKED_LOWER,
+                        LLAvatarAppearanceDefines::BAKED_EYES,
+                        LLAvatarAppearanceDefines::BAKED_SKIRT,
+                        LLAvatarAppearanceDefines::BAKED_LEFT_ARM,
+                        LLAvatarAppearanceDefines::BAKED_LEFT_LEG,
+                        LLAvatarAppearanceDefines::BAKED_AUX1,
+                        LLAvatarAppearanceDefines::BAKED_AUX2,
+                        LLAvatarAppearanceDefines::BAKED_AUX3,
+                    };
+                    for (const auto bi : kBodyBakes)
+                    {
+                        const LLViewerTexture* bt = bomAv->getBakedTexture(static_cast<U8>(bi));
+                        if (bt != nullptr && (bt == faceTex || (faceTex->getID().notNull() && bt->getID() == faceTex->getID())))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }();
             const bool hasExplicitFaceBlinnMask =
                 (teMat != nullptr && teMat->getDiffuseAlphaMode() == LLMaterial::DIFFUSE_ALPHA_MODE_MASK);
             U32 fallbackMode = 0u;
@@ -3040,7 +3080,7 @@ namespace firedodo_d3d12_scene
             else if (!hasPbrMaterial &&
                      teCol.mV[3] >= 0.99f &&
                      (hasExplicitFaceBlinnMask ||
-                      (!isAvatarAttachmentFace &&
+                      ((!isAvatarAttachmentFace || isBomBakedBodyFaceTex) &&
                        (facePoolType == LLDrawPool::POOL_ALPHA_MASK ||
                         facePoolType == LLDrawPool::POOL_FULLBRIGHT_ALPHA_MASK ||
                         (facePoolType != LLDrawPool::POOL_ALPHA && face->canRenderAsMask())))))
@@ -3052,6 +3092,7 @@ namespace firedodo_d3d12_scene
                       face->isInAlphaPool() ||
                       teCol.mV[3] < 0.99f ||
                       (isAvatarAttachmentFace &&
+                       !isBomBakedBodyFaceTex &&
                        !hasExplicitFaceBlinnMask &&
                        (facePoolType == LLDrawPool::POOL_ALPHA_MASK ||
                         facePoolType == LLDrawPool::POOL_FULLBRIGHT_ALPHA_MASK ||

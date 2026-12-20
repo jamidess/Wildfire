@@ -1990,7 +1990,7 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
     {
         if (firedodoCompileD3D12Sm69BindlessBytecode(
                 nativeDevice.get(),
-                "dxr_bindless_inline_trace_cs69_omm_v19",
+                "dxr_bindless_inline_trace_cs69_omm_v20",
                 hlslSrc,
                 std::strlen(hlslSrc),
                 "CSDxrBindlessTraceMain",
@@ -2015,7 +2015,7 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
     {
         if (!firedodoCompileD3D12Sm66BindlessBytecode(
                 nativeDevice.get(),
-                "dxr_bindless_inline_trace_cs66_v30",
+                "dxr_bindless_inline_trace_cs66_v31",
                 hlslSrc,
                 std::strlen(hlslSrc),
                 "CSDxrBindlessTraceMain",
@@ -2080,8 +2080,8 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
     HRESULT hrPso = firedodoLoadOrCreateComputePso(
         dev5,
         useSm69OmmPath
-            ? L"dxr_sm69_bindless_inline_rayquery_omm_cs_v13"
-            : L"dxr_sm66_bindless_inline_rayquery_cs_v23",
+            ? L"dxr_sm69_bindless_inline_rayquery_omm_cs_v14"
+            : L"dxr_sm66_bindless_inline_rayquery_cs_v24",
         psoDesc,
         &pso);
     if ((FAILED(hrPso) || !pso) && useSm69OmmPath)
@@ -2093,7 +2093,7 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
         compileErr.clear();
         if (firedodoCompileD3D12Sm66BindlessBytecode(
                 nativeDevice.get(),
-                "dxr_bindless_inline_trace_cs66_v30",
+                "dxr_bindless_inline_trace_cs66_v31",
                 hlslSrc,
                 std::strlen(hlslSrc),
                 "CSDxrBindlessTraceMain",
@@ -2107,7 +2107,7 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
             psoDesc.CS.BytecodeLength = csBytecode.size();
             hrPso = firedodoLoadOrCreateComputePso(
                 dev5,
-                L"dxr_sm66_bindless_inline_rayquery_cs_v23",
+                L"dxr_sm66_bindless_inline_rayquery_cs_v24",
                 psoDesc,
                 &pso);
         }
@@ -2260,7 +2260,7 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
         std::string serErr;
         if (firedodoCompileD3D12Sm69BindlessBytecode(
                 nativeDevice.get(),
-                "dxr_bindless_ser_lib69_v9",
+                "dxr_bindless_ser_lib69_v10",
                 hlslSrc,
                 std::strlen(hlslSrc),
                 "",
