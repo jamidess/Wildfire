@@ -82,6 +82,7 @@ extern bool firedodoQueryCurrentFrameIndirectSplitValid() noexcept;
 extern void firedodoSetCurrentFrameWaterRtHalfValid(bool active) noexcept;
 extern bool firedodoQueryCurrentFrameWaterRtHalfValid() noexcept;
 extern bool firedodoIsDxrRestirDiReadyForFrame(std::uint32_t renderWidth, std::uint32_t renderHeight) noexcept;
+extern void firedodoResetDxrRestirHistoryForSnapshot() noexcept;
 extern void firedodoPublishDxrActivePunctualLightCount(std::uint32_t activeCount) noexcept;
 extern std::uint32_t firedodoQueryDxrActivePunctualLightCount() noexcept;
 extern void firedodoPublishDxrLightSlotSpan(std::uint32_t slotSpan) noexcept;

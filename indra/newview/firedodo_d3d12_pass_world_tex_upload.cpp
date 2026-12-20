@@ -4890,7 +4890,6 @@ namespace firedodo_d3d12_cutover
             const bool restirDiOpaqueActiveThisFrame =
                 hdrWorldColor &&
                 !zeroGlStartupOrDisconnected &&
-                !frameSnapshotFlag &&
                 !frameCubeSnapshotFlag &&
                 st.directPresentWorldStarted &&
                 (st.directPresentDepthD3D12 != nullptr) &&
@@ -4916,7 +4915,6 @@ namespace firedodo_d3d12_cutover
             const bool dxrReflectionsActiveThisFrame =
                 hdrWorldColor &&
                 !zeroGlStartupOrDisconnected &&
-                !frameSnapshotFlag &&
                 !frameCubeSnapshotFlag &&
                 pktSettings.renderDirectXRaytracing &&
                 !firedodoIsNativeRtxBudgetSuppressed() &&

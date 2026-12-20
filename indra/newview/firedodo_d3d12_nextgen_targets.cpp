@@ -3766,10 +3766,10 @@ float2 PSSkyVelocityMain(VSSkyVelOut pin) : SV_Target0
             if (!createNativeComputeRootSigLocked(
                     dev, 44u, 11u, 4u, true, ng.dxrDenoiseRootSig) ||
                 !compileAndCreateNativeComputePsoLocked(
-                    dev, ng.dxrDenoiseRootSig, "dxr_denoise_temporal_cs_v5", denoiseHlsl,
+                    dev, ng.dxrDenoiseRootSig, "dxr_denoise_temporal_cs_v6", denoiseHlsl,
                     "CSDxrDenoiseTemporalMain", ng.dxrDenoiseTemporalPso) ||
                 !compileAndCreateNativeComputePsoLocked(
-                    dev, ng.dxrDenoiseRootSig, "dxr_denoise_atrous_cs_v5", denoiseHlsl,
+                    dev, ng.dxrDenoiseRootSig, "dxr_denoise_atrous_cs_v6", denoiseHlsl,
                     "CSDxrDenoiseAtrousMain", ng.dxrDenoiseAtrousPso))
             {
                 LL_WARNS("Firedodo") << "[FiredodoDxrDenoise] Init failed: compute root signature or PSO creation failed." << LL_ENDL;

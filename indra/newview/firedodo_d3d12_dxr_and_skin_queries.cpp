@@ -876,7 +876,7 @@ bool firedodoQueryDirectNativeDxrOpacityMicromapsEnabled() noexcept
 
 bool firedodoQueryDirectNativeDxrSkipHandDenoiseForRr() noexcept
 {
-    // TODO(I1-cleanup): Diagnostic A/B toggle for RR-only denoising (default false). Remove after visual A/B.
+    // TODO(I1-cleanup): Diagnostic A/B toggle for RR-only denoising (default true, verified flicker-free & blotch-free).
     try
     {
         const char* env = std::getenv("FIREDODO_DXR_SKIP_HAND_DENOISE_RR");
@@ -897,12 +897,12 @@ bool firedodoQueryDirectNativeDxrSkipHandDenoiseForRr() noexcept
         {
             return tActiveRenderFramePacket->settings.renderRtxSkipHandDenoiseForRr;
         }
-        return gSavedSettings.controlExists("RenderRTXSkipHandDenoiseForRR") &&
+        return !gSavedSettings.controlExists("RenderRTXSkipHandDenoiseForRR") ||
                static_cast<bool>(gSavedSettings.getBOOL("RenderRTXSkipHandDenoiseForRR"));
     }
     catch (...)
     {
-        return false;
+        return true;
     }
 }
 

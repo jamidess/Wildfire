@@ -17,6 +17,9 @@
 
 bool firedodoReadbackNativeD3D12PresentTargetRGB8(
     U32 xOffset, U32 yOffset, U32 width, U32 height, std::uint8_t* dstRgbPixels, U32 dstRowStridePixels) noexcept;
+extern bool gCubeSnapshot;
+extern bool firedodoIsNativeRtxBudgetSuppressed() noexcept;
+extern void firedodoResetDxrRestirHistoryForSnapshot() noexcept;
 
 void firedodo_d3d12_login_media::captureComposed(U64 presentCount, U32 width, U32 height) noexcept
 {
@@ -383,6 +386,121 @@ U64 firedodoNativeD3D12WorldSnapshotGeneration() noexcept
     return st.directPresentWorldStarted && st.directPresentTargetD3D12 ? st.gbufferPassesRecorded : 0u;
 }
 
+static bool renderSnapshotWithOptionalDxrLocked(
+    FiredodoD3D12NativeCutoverState& st,
+    U32 width,
+    U32 height,
+    bool allowOffscreenNativeUi) noexcept
+{
+    auto& bridge = FiredodoRenderBridge::getInstance();
+    const U32 dxrTier = firedodoGetActiveDxrQualityTier();
+    const bool dxrWantedForSnapshot =
+        !gCubeSnapshot &&
+        st.directPresentWorldStarted &&
+        bridge.isDXREnabled() &&
+        !firedodoIsNativeRtxBudgetSuppressed() &&
+        (dxrTier >= 1u);
+
+    if (!dxrWantedForSnapshot)
+    {
+        return ensureAndRenderDirectNativePresentTargetLocked(
+            st, width, height, nullptr, allowOffscreenNativeUi, nullptr, nullptr);
+    }
+
+    struct SnapshotDxrBridgeCtx
+    {
+        float camPos[3] = {0.0f, 0.0f, 0.0f};
+        float camFwd[3] = {0.0f, 1.0f, 0.0f};
+        bool lastDispatchSucceeded = false;
+    };
+    SnapshotDxrBridgeCtx snapCtx{};
+    snapCtx.camPos[0] = st.cameraOrigin[0];
+    snapCtx.camPos[1] = st.cameraOrigin[1];
+    snapCtx.camPos[2] = st.cameraOrigin[2];
+    snapCtx.camFwd[0] = -st.viewMatrix[8];
+    snapCtx.camFwd[1] = -st.viewMatrix[9];
+    snapCtx.camFwd[2] = -st.viewMatrix[10];
+
+    FiredodoDxrPrePostDispatch snapDxr{};
+    snapDxr.context = &snapCtx;
+    snapDxr.callback = [](void* rawCtx, uint64_t /*pendingWorldSub*/, ID3D12Resource** outReflectionTex) noexcept {
+        if (outReflectionTex)
+        {
+            *outReflectionTex = nullptr;
+        }
+        auto* ctx = static_cast<SnapshotDxrBridgeCtx*>(rawCtx);
+        if (!ctx)
+        {
+            return;
+        }
+        ctx->lastDispatchSucceeded = false;
+        void* reflPtr = nullptr;
+        if (FiredodoRenderBridge::getInstance().dispatchRayTracingForSnapshot(
+                ctx->camPos, ctx->camFwd, &reflPtr) &&
+            reflPtr != nullptr)
+        {
+            ctx->lastDispatchSucceeded = true;
+            if (outReflectionTex)
+            {
+                *outReflectionTex = reinterpret_cast<ID3D12Resource*>(reflPtr);
+            }
+        }
+    };
+
+    // Reset temporal histories before and after snapshot accumulation so live viewport
+    // or adjacent high-resolution tiles never bleed into each other, while accumulating
+    // stratified Owen-Sobol PT/ReSTIR samples across static passes at full native resolution.
+    auto& ng = nextGenState();
+    ng.hasPrevCameraHistory = false;
+    ng.dxrDenoiseHistoryValid = false;
+    firedodoResetDxrRestirHistoryForSnapshot();
+
+    const U32 accumPasses = (dxrTier >= 2u) ? 8u : 4u;
+    U32 dxrSuccessPasses = 0u;
+    bool ok = false;
+    for (U32 pass = 0u; pass < accumPasses; ++pass)
+    {
+        const bool isFinalPass = (pass + 1u == accumPasses);
+        snapCtx.lastDispatchSucceeded = false;
+        bool dxrDispatched = false;
+        ok = ensureAndRenderDirectNativePresentTargetLocked(
+            st,
+            width,
+            height,
+            nullptr,
+            isFinalPass ? allowOffscreenNativeUi : false,
+            &snapDxr,
+            &dxrDispatched);
+        if (!ok)
+        {
+            break;
+        }
+        const bool passDxrOk = dxrDispatched && snapCtx.lastDispatchSucceeded;
+        if (passDxrOk)
+        {
+            ++dxrSuccessPasses;
+        }
+        if (pass == 0u && !passDxrOk)
+        {
+            if (!isFinalPass && allowOffscreenNativeUi)
+            {
+                ok = ensureAndRenderDirectNativePresentTargetLocked(
+                    st, width, height, nullptr, true, nullptr, nullptr);
+            }
+            break;
+        }
+    }
+
+    LL_INFOS("Firedodo") << "[D3D12SnapshotPt] w=" << width << " h=" << height
+        << " tier=" << dxrTier << " passes=" << accumPasses
+        << " dxrOk=" << dxrSuccessPasses << " ok=" << (ok ? 1 : 0) << LL_ENDL;
+
+    ng.hasPrevCameraHistory = false;
+    ng.dxrDenoiseHistoryValid = false;
+    firedodoResetDxrRestirHistoryForSnapshot();
+    return ok;
+}
+
 bool firedodoRenderFreshNativeD3D12WorldSnapshotRGB8(
     U64 previousGeneration, U32 width, U32 height, U32 xOffset, U32 yOffset,
     U32 cropWidth, U32 cropHeight, std::uint8_t* dstRgbPixels) noexcept
@@ -410,8 +528,8 @@ bool firedodoRenderFreshNativeD3D12WorldSnapshotRGB8(
         format != DXGI_FORMAT_B8G8R8A8_UNORM && format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB &&
         format != DXGI_FORMAT_R10G10B10A2_UNORM && format != DXGI_FORMAT_R16G16B16A16_FLOAT) return false;
 
-    // With no swapchain buffer, render the fresh world packet to the existing target only.
-    if (!ensureAndRenderDirectNativePresentTargetLocked(st, width, height, nullptr, false)) return false;
+    // With no swapchain buffer, render the fresh world packet (with full PT/DXR accumulation when enabled).
+    if (!renderSnapshotWithOptionalDxrLocked(st, width, height, false)) return false;
     return readbackNativeD3D12PresentTargetRGB8Locked(st, xOffset, yOffset, cropWidth, cropHeight, dstRgbPixels, cropWidth);
 }
 
@@ -426,7 +544,7 @@ bool firedodoRenderOffscreenNativeD3D12SnapshotFrame(U32 width, U32 height) noex
     auto& st = nativeCutoverState();
     std::lock_guard<std::recursive_mutex> renderLock(firedodoUiCoreRenderFrameMutex());
     if (!st.directPresentDevice || !st.directPresentQueue) return false;
-    return ensureAndRenderDirectNativePresentTargetLocked(st, width, height, nullptr, true);
+    return renderSnapshotWithOptionalDxrLocked(st, width, height, true);
 }
 
 bool firedodoReadbackNativeD3D12DepthTargetRGB8(

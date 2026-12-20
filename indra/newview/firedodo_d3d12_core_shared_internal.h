@@ -200,6 +200,7 @@ extern bool firedodoQueryCurrentFrameDlssRrEvalDecision() noexcept;
 extern void firedodoSetCurrentFrameSkipHandDenoiseForRr(bool skipHandDenoise) noexcept;
 extern bool firedodoQueryCurrentFrameSkipHandDenoiseForRr() noexcept;
 extern bool firedodoIsDxrRestirDiReadyForFrame(std::uint32_t renderWidth, std::uint32_t renderHeight) noexcept;
+extern void firedodoResetDxrRestirHistoryForSnapshot() noexcept;
 extern void firedodoPublishDxrActivePunctualLightCount(std::uint32_t activeCount) noexcept;
 extern std::uint32_t firedodoQueryDxrActivePunctualLightCount() noexcept;
 extern bool firedodoEvaluateNativeD3D12DlssRrPreTonemap(

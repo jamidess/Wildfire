@@ -75,6 +75,7 @@ struct Firedodo3DGuidancePack
     F32 mFieldOfViewRad = 1.0f;
     bool mResetHistory = false;                   // True if camera jumped, teleported, or scene cut occurred
     U64 mNativeRrWorldSubmission = 0u;
+    bool mAllowSnapshotDispatch = false;          // True when invoked from native D3D12 Snapshot Tool PT capture
 };
 
 /**
@@ -326,6 +327,7 @@ public:
     U64  getRaysDispatchedCount() const { return mRaysDispatchedCount; }
     bool buildSceneBVH();
     bool dispatchRayTracing(const Firedodo3DGuidancePack& pack);
+    bool dispatchRayTracingForSnapshot(const float camPos[3], const float camFwd[3], void** outReflectionTex) noexcept;
     bool allocateRTResources(U32 w, U32 h);
     void releaseRTResources();
 

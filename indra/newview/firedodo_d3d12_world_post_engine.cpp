@@ -2010,6 +2010,12 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
                 (policy.dynamicExposureEnabled || policy.useSkySettings);
             const bool useLastExposure = runExposurePass && policy.dynamicExposureEnabled &&
                 mHasHistory && (policy.epoch == mLastEpoch);
+            // Freeze live adapted exposure during Snapshot Tool capture (including multi-pass PT
+            // and multi-tile high-res snapshots) so brightness matches the live viewport 1:1 with
+            // zero exposure drift or tile-to-tile seams.
+            const bool freezeSnapshotExposure =
+                runExposurePass && useLastExposure && firedodoCoreActiveIsSnapshot();
+            const bool runExposureCompute = runExposurePass && !freezeSnapshotExposure;
             const bool wantBloom = !policy.noPost && policy.bloomEnabled && (policy.bloomIntensity > 1e-5f);
             const bool wantDof = !policy.noPost && policy.dofEnabled &&
                 (policy.dofMaxCoCPixels > 0.1f) && (worldDepthTex != nullptr) && (mDofBokehPso != nullptr);
@@ -2102,7 +2108,7 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
 
             const bool ebActive = firedodoWorldPostIsEnhancedBarriersActive(dev);
             const bool readyDof = wantDof && ensureDofTarget(dev, slotIdx, effSrcW, effSrcH);
-            const bool expUsesDepth = runExposurePass && (worldDepthTex != nullptr);
+            const bool expUsesDepth = runExposureCompute && (worldDepthTex != nullptr);
             const bool needDepthSrv = (readyDof || expUsesDepth) && (worldDepthTex != nullptr);
             if (needDepthSrv)
             {
@@ -2146,7 +2152,9 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
             const U32 curParity = mWriteParity & 1u;
             const U32 prevParity = 1u - curParity;
             const U32 activeSceneSrvIdx = readyDof ? kDofHdrSrvSlot : sceneSrvIdx;
-            const U32 activeExpSrvIdx = runExposurePass ? (kExpSrvSlot0 + curParity) : kExpSrvSlot0;
+            const U32 activeExpSrvIdx = runExposurePass
+                ? (kExpSrvSlot0 + (freezeSnapshotExposure ? prevParity : curParity))
+                : kExpSrvSlot0;
             const float appliedBloomIntensity = readyBloom ? std::clamp(policy.bloomIntensity, 0.0f, 4.0f) : 0.0f;
             const U32 bloomPassesRecorded = readyBloom ? (1u + (kBloomMipCount - 1u) * 2u) : 0u;
 
@@ -2689,7 +2697,7 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
 
             std::uint32_t expReducePassId = UINT32_MAX;
             std::uint32_t expAdaptPassId = UINT32_MAX;
-            if (runExposurePass)
+            if (runExposureCompute)
             {
                 RgPassAccess redAcc[3] = {};
                 std::uint32_t redN = 0u;
@@ -2717,6 +2725,9 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
                 }
             }
 
+            const std::uint32_t rgExpForRead =
+                (freezeSnapshotExposure && rgExpPrev != UINT32_MAX) ? rgExpPrev : rgExpCur;
+
             std::uint32_t bloomPassId = UINT32_MAX;
             if (readyBloom)
             {
@@ -2726,9 +2737,9 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
                 {
                     bloomAcc[bloomN++] = {rgWorldHdr, RgResourceAccess::ShaderReadAll};
                 }
-                if (expAdaptPassId != UINT32_MAX)
+                if (runExposurePass)
                 {
-                    bloomAcc[bloomN++] = {rgExpCur, RgResourceAccess::ShaderReadPS};
+                    bloomAcc[bloomN++] = {rgExpForRead, RgResourceAccess::ShaderReadPS};
                 }
                 if (separateGlowMaskTex && rgGlowMask != UINT32_MAX)
                 {
@@ -2752,7 +2763,7 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
             {
                 toneAcc[toneN++] = {rgWorldHdr, RgResourceAccess::ShaderReadAll};
             }
-            toneAcc[toneN++] = {rgExpCur, RgResourceAccess::ShaderReadPS};
+            toneAcc[toneN++] = {rgExpForRead, RgResourceAccess::ShaderReadPS};
             const std::uint32_t tonemapPassId = rg.addPass(
                 "Post_Tonemap", RgQueueKind::Direct, toneAcc, toneN, execTonemap, &postCtx);
             if (dofPassId != UINT32_MAX) rg.addDependency(dofPassId, tonemapPassId);
@@ -2831,8 +2842,8 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
             if (runExposurePass)
             {
                 mPendingTileLumInUavState = false;
-                mPendingWriteParity = prevParity;
-                mPendingHasHistory = policy.dynamicExposureEnabled;
+                mPendingWriteParity = freezeSnapshotExposure ? mWriteParity : prevParity;
+                mPendingHasHistory = freezeSnapshotExposure ? true : policy.dynamicExposureEnabled;
                 mPendingLastEpoch = policy.epoch;
                 mPendingCommit = true;
             }

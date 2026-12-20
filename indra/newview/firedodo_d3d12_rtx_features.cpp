@@ -3344,6 +3344,50 @@ bool FiredodoRenderBridge::processMeshletCulling(U32 meshletCount, U32& outVisib
     return false;
 }
 
+bool FiredodoRenderBridge::dispatchRayTracingForSnapshot(
+    const float camPos[3],
+    const float camFwd[3],
+    void** outReflectionTex) noexcept
+{
+    if (outReflectionTex)
+    {
+        *outReflectionTex = nullptr;
+    }
+    sLastDxrShadowHitDistRes.store(nullptr, std::memory_order_relaxed);
+    if (!isDXREnabled() || firedodoIsNativeRtxBudgetSuppressed() || gCubeSnapshot)
+    {
+        sPrevFrameDxrShadowMaskRes.store(nullptr, std::memory_order_release);
+        return false;
+    }
+    ScopedRtxPresentFrameAllocator rtxFrameAllocGuard;
+    Firedodo3DGuidancePack pack{};
+    if (camPos)
+    {
+        pack.mCameraPosition = LLVector3(camPos[0], camPos[1], camPos[2]);
+    }
+    if (camFwd)
+    {
+        pack.mCameraForward = LLVector3(camFwd[0], camFwd[1], camFwd[2]);
+    }
+    pack.mAllowSnapshotDispatch = true;
+    const bool traceDxrSunShadow =
+        gSavedSettings.controlExists("RenderDXRTraceShadowMask") &&
+        static_cast<bool>(gSavedSettings.getBOOL("RenderDXRTraceShadowMask"));
+    if (dispatchRayTracing(pack))
+    {
+        if (outReflectionTex)
+        {
+            *outReflectionTex = mRTReflectionSharedD3D12;
+        }
+        ID3D12Resource* const shRes = reinterpret_cast<ID3D12Resource*>(mRTShadowSharedD3D12);
+        sLastDxrShadowHitDistRes.store(shRes, std::memory_order_release);
+        sPrevFrameDxrShadowMaskRes.store(traceDxrSunShadow ? shRes : nullptr, std::memory_order_release);
+        return true;
+    }
+    sPrevFrameDxrShadowMaskRes.store(nullptr, std::memory_order_release);
+    return false;
+}
+
 bool FiredodoRenderBridge::dispatchMeshShaders(const Firedodo3DGuidancePack& pack)
 {
     (void)pack;

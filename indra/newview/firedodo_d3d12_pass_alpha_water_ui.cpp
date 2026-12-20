@@ -2791,7 +2791,9 @@ namespace firedodo_d3d12_cutover
         ng.submittedDxrSkinnedPoseHashes.clear();
         ng.submittedDxrSkinnedVbResource = nullptr;
         ng.submittedDxrRiggedIbResource = nullptr;
-        if ((!staticBuffersReady && !gpuSkinnedBuffersReady) || !swapChainBackBuffer ||
+        if ((!staticBuffersReady && !gpuSkinnedBuffersReady) ||
+            (!swapChainBackBuffer && !frameSnapshotFlag) ||
+            frameCubeSnapshotFlag ||
             !st.directPresentWorldStarted ||
             !FiredodoRenderBridge::getInstance().isDXREnabled() ||
             !pktSettings.renderDirectXRaytracing ||

@@ -28,7 +28,7 @@ struct FiredodoRenderSettingsSnapshot
     bool renderDxrRestirDi = true;
     bool renderDxrMultiBounceGi = true;
     bool renderDxrOpacityMicromaps = true;
-    bool renderRtxSkipHandDenoiseForRr = false; // TODO(I1-cleanup): diagnostic A/B toggle for RR-only denoising
+    bool renderRtxSkipHandDenoiseForRr = true; // TODO(I1-cleanup): diagnostic A/B toggle for RR-only denoising (default true)
     std::int32_t renderDxrPathTracingQuality = 0; // 0=Auto, 1=Hybrid, 2=PT Direct, 3=PT Full
     float renderRtxShadowPenumbra = 1.0f;
     float renderRtxShadowClarity = 0.5f;

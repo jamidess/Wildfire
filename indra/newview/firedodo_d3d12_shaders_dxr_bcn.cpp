@@ -4784,29 +4784,36 @@ void CSDxrDenoiseTemporalMain(uint3 dtid : SV_DispatchThreadID)
 
             // Per-pixel historyLength (1/N ramp) with motion-responsive cap on low-roughness specular.
             const float maxMainLen = isDiffuse
-                ? 28.0f
+                ? 48.0f
                 : lerp(12.0f, 28.0f, saturate(rough * 2.2f));
             const float motionDecay = lerp(1.0f, isDiffuse ? 0.80f : 0.55f, saturate(effMotionPx * (1.0f / 14.0f)));
             const float prevLen = clamp(prevFast.a, 0.0f, maxMainLen) * motionDecay;
             const float newLen = min(prevLen + 1.0f, maxMainLen);
             const float mainAlpha = max(1.0f / max(newLen, 1.0f), 1.0f / maxMainLen);
 
-            // ReBLUR Fast History (maxN = 5) drives responsive anti-lag clamping of Main History!
-            const float fastLen = min(prevLen + 1.0f, 5.0f);
+            // ReBLUR Fast History drives responsive anti-lag clamping of Main History.
+            // Diffuse 1-spp cosine-hemisphere GI needs a longer fast window (10 vs 5) and a
+            // variance deadzone so stationary MC noise does not prematurely trigger anti-lag resets
+            // and stall convergence into blotchy clouds on flat walls.
+            const float fastLen = min(prevLen + 1.0f, isDiffuse ? 10.0f : 5.0f);
             const float fastAlpha = 1.0f / max(fastLen, 1.0f);
             const float3 newFastRgb = lerp(max(prevFast.rgb, 0.0f), centerRgb, fastAlpha);
 
             // Dynamic anti-lag variance box centered around Fast History blended with spatial mean.
             const float3 lagAnchor = lerp(meanCol, newFastRgb, saturate((fastLen - 1.0f) * 0.30f));
-            const float kSig = isDiffuse ? 2.15f : lerp(1.35f, 1.85f, saturate(rough * 2.4f));
+            const float kSig = isDiffuse ? 3.4f : lerp(1.35f, 1.85f, saturate(rough * 2.4f));
             const float3 fastDelta = abs(newFastRgb - max(prevMain.rgb, 0.0f));
-            const float3 boxHalf = max(kSig * stdCol, float3(0.025f, 0.025f, 0.025f)) + fastDelta * 0.25f;
+            const float boxFloor = isDiffuse ? 0.06f : 0.025f;
+            const float3 boxHalf = max(kSig * stdCol, float3(boxFloor, boxFloor, boxFloor)) + fastDelta * 0.25f;
             const float3 clampedPrevMain = clamp(max(prevMain.rgb, 0.0f), max(lagAnchor - boxHalf, 0.0f), lagAnchor + boxHalf);
 
-            // Pull main slightly faster if Fast History diverges sharply from Main History (light toggle / shadow edge).
+            // Pull main slightly faster only when Fast History diverges beyond expected MC noise (light toggle / shadow edge).
             const float fastMainDiff = dxrLuma(abs(newFastRgb - clampedPrevMain));
-            const float lagBoost = saturate(fastMainDiff / max(dxrLuma(lagAnchor) + 0.12f, 0.12f));
-            const float effMainAlpha = saturate(lerp(mainAlpha, max(mainAlpha, 0.35f), lagBoost * 0.75f));
+            const float noiseDeadzone = isDiffuse ? (0.85f * stdL + 0.04f) : (0.35f * stdL + 0.02f);
+            const float excessFastDiff = max(fastMainDiff - noiseDeadzone, 0.0f);
+            const float lagBoost = saturate(excessFastDiff / max(dxrLuma(lagAnchor) + 0.18f, 0.18f));
+            const float maxLagAlpha = isDiffuse ? 0.22f : 0.35f;
+            const float effMainAlpha = saturate(lerp(mainAlpha, max(mainAlpha, maxLagAlpha), lagBoost * (isDiffuse ? 0.60f : 0.75f)));
 
             const float3 newMainRgb = lerp(clampedPrevMain, centerRgb, effMainAlpha);
             const float outA = isDiffuse ? 1.0f : saturate(lerp(prevMain.a, raw.a, effMainAlpha));
@@ -4908,11 +4915,11 @@ void CSDxrDenoiseAtrousMain(uint3 dtid : SV_DispatchThreadID)
     }
     gaussVar = (gaussVarW > 1e-5f) ? (gaussVar / gaussVarW) : 0.0f;
 
-    const float histLen = clamp(tPrevFastHist.Load(int3(px, 0)).a, 1.0f, 32.0f);
+    const float histLen = clamp(tPrevFastHist.Load(int3(px, 0)).a, 1.0f, 48.0f);
     const float varBoost = lerp(2.4f, 1.0f, saturate((histLen - 1.0f) * 0.25f));
     const float centerLuma = dxrLuma(center.rgb);
-    const float phiLuma = isDiffuse ? 2.8f : lerp(1.6f, 2.5f, saturate(rough * 2.2f));
-    const float sigmaLuma = phiLuma * sqrt(max(gaussVar * varBoost, 0.0f)) + (isDiffuse ? 0.03f : 0.025f);
+    const float phiLuma = isDiffuse ? 5.5f : lerp(1.6f, 2.5f, saturate(rough * 2.2f));
+    const float sigmaLuma = phiLuma * sqrt(max(gaussVar * varBoost, 0.0f)) + (isDiffuse ? 0.10f : 0.025f);
 
     // ReBLUR contact-hardening & lobe-anisotropic footprint for specular reflections.
     float specKernelAtten = 1.0f;
@@ -4983,7 +4990,7 @@ void CSDxrDenoiseAtrousMain(uint3 dtid : SV_DispatchThreadID)
                 const float planeDist = abs(dot(nbPos - centerPos, worldN));
 
                 const float wDepth = exp(-planeDist / planeDenom) * exp(-abs(nbLinZ - linZ) / depthContDenom);
-                const float wNorm = pow(saturate(dot(nbN, worldN)), isRefl ? 42.0f : 16.0f);
+                const float wNorm = pow(saturate(dot(nbN, worldN)), isRefl ? 42.0f : 24.0f);
                 const float roughSigma = lerp(0.05f, 0.14f, saturate(rough * 2.5f));
                 const float wRough = isRefl ? exp(-abs(nbRough - rough) / roughSigma) : 1.0f;
                 const float nbLuma = dxrLuma(nb.rgb);

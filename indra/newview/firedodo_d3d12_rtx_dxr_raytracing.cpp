@@ -1847,6 +1847,25 @@ bool FiredodoRenderBridge::buildSceneBVH()
     return true;
 }
 
+static U64 waitDxrSnapshotInstanceSliceFence(
+    ID3D12Fence* bridgeFence,
+    void* fenceEvent,
+    U64 requiredFence,
+    U64 currentCompleted) noexcept
+{
+    if (!bridgeFence || !fenceEvent || requiredFence == 0u || currentCompleted == UINT64_MAX ||
+        firedodo_dxr_static::fenceHasRetired(currentCompleted, requiredFence))
+    {
+        return currentCompleted;
+    }
+    if (SUCCEEDED(bridgeFence->SetEventOnCompletion(requiredFence, reinterpret_cast<HANDLE>(fenceEvent))))
+    {
+        (void)WaitForSingleObject(reinterpret_cast<HANDLE>(fenceEvent), 2000u);
+        return bridgeFence->GetCompletedValue();
+    }
+    return currentCompleted;
+}
+
 bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack)
 {
     using CpuPhase = firedodo_d3d12_cutover::NativeSceneCpuPhase;
@@ -1863,15 +1882,16 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
         return false;
     }
     const bool isFullCutover = firedodoIsNativeD3D12FullCutoverActive();
+    const bool blockSnapshot = !pack.mAllowSnapshotDispatch;
     const bool snapshotPass = tActiveBridgeRenderPacket
         ? (tActiveBridgeRenderPacket->camera.cubeSnapshot ||
-           tActiveBridgeRenderPacket->camera.snapshot ||
+           (blockSnapshot && tActiveBridgeRenderPacket->camera.snapshot) ||
            tActiveBridgeRenderPacket->camera.reflectionRender ||
            tActiveBridgeRenderPacket->camera.shadowRender ||
            tActiveBridgeRenderPacket->camera.impostorRender ||
            tActiveBridgeRenderPacket->camera.renderingHUDs ||
            (!isFullCutover && tActiveBridgeRenderPacket->camera.curCameraId != static_cast<std::uint32_t>(LLViewerCamera::CAMERA_WORLD)))
-        : (gCubeSnapshot || gSnapshot || LLPipeline::sReflectionRender ||
+        : (gCubeSnapshot || (blockSnapshot && gSnapshot) || LLPipeline::sReflectionRender ||
            LLPipeline::sShadowRender || LLPipeline::sImpostorRender || LLPipeline::sRenderingHUDs ||
            (!isFullCutover && LLViewerCamera::sCurCameraID != LLViewerCamera::CAMERA_WORLD));
     if (snapshotPass)
@@ -2049,12 +2069,20 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
         return false;
     }
 
-    const U64 completedBridgeFence = bridgeFence->GetCompletedValue();
+    U64 completedBridgeFence = bridgeFence->GetCompletedValue();
     const S32 nextInstanceSlice = (sDXRInstanceSliceSlot + 1) % 3;
     if (!firedodo_dxr_static::fenceHasRetired(completedBridgeFence, sDXRInstanceSliceFences[nextInstanceSlice]))
     {
-        mDXRActive = false;
-        return false;
+        if (pack.mAllowSnapshotDispatch)
+        {
+            completedBridgeFence = waitDxrSnapshotInstanceSliceFence(
+                bridgeFence, mD3D12FenceEvent, sDXRInstanceSliceFences[nextInstanceSlice], completedBridgeFence);
+        }
+        if (!firedodo_dxr_static::fenceHasRetired(completedBridgeFence, sDXRInstanceSliceFences[nextInstanceSlice]))
+        {
+            mDXRActive = false;
+            return false;
+        }
     }
     inputCpu.finish();
     const std::uint64_t curDxrSubmitSerial = ++sDxrCompactionSubmitCounter;
@@ -4661,7 +4689,10 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                 ((restirDiReady || restirShadowedSecondary) ? 4u : 0u) |
                 (dxrClusteredReady ? 8u : 0u) |
                 (dxrDrawTexMatCount << 16u);
-            cbData.uDxrFlags[3] = static_cast<uint32_t>(mD3D12PresentCount & 0xFFFFFFFFULL);
+            static uint32_t sDxrSnapshotAccumSeed = 0u;
+            const uint64_t dxrSampleFrameSeed = mD3D12PresentCount +
+                (pack.mAllowSnapshotDispatch ? static_cast<uint64_t>(++sDxrSnapshotAccumSeed) : 0ULL);
+            cbData.uDxrFlags[3] = static_cast<uint32_t>(dxrSampleFrameSeed & 0xFFFFFFFFULL);
 
             float indirectSunRad[3] = { 1.0f, 1.0f, 1.0f };
             // R78 (D5): Populate live EEP sun radiance for DXR reflections as well as indirect bounce.
@@ -6105,6 +6136,11 @@ bool firedodoIsDxrRestirDiReadyForFrame(std::uint32_t renderWidth, std::uint32_t
         (sRestirDiLastWidth.load(std::memory_order_relaxed) == renderWidth) &&
         (sRestirDiLastHeight.load(std::memory_order_relaxed) == renderHeight) &&
         (sLastDxrRestirDiRes.load(std::memory_order_acquire) != nullptr);
+}
+
+void firedodoResetDxrRestirHistoryForSnapshot() noexcept
+{
+    sDxrRestirDiResources.historyValid = false;
 }
 
 void firedodoPublishDxrActivePunctualLightCount(std::uint32_t activeCount) noexcept

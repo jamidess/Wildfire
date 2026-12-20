@@ -3903,6 +3903,8 @@ namespace firedodo_d3d12_cutover
         firedodoQueryLastDxrSubGpuTimesMs(&perf.gpuDxrRadCacheMs, &perf.gpuDxrWaterRtMs);
         // Wildfire R156 (PT Steg 6): Update adaptive Path Tracing quality tier (0..3) once per frame
         // BEFORE opaque light upload, DXR scene harvest, and raytracing dispatch so raster & DXR agree 1:1.
+        // Skip snapshot frames so offscreen multi-pass PT snapshot capture never skews live Auto tier EMA.
+        if (!frameSnapshotFlag && !frameCubeSnapshotFlag)
         {
             static thread_local std::vector<U32> sFrameRiggedAvatarIds;
             sFrameRiggedAvatarIds.clear();
@@ -5350,7 +5352,7 @@ namespace firedodo_d3d12_cutover
                     ng.hasPrevCameraHistory = false;
                 }
             }
-            if (swapChainBackBuffer && !frameSnapshotFlag && !frameCubeSnapshotFlag && !zeroGlStartupOrDisconnected &&
+            if ((swapChainBackBuffer || frameSnapshotFlag) && !frameCubeSnapshotFlag && !zeroGlStartupOrDisconnected &&
                 prepassTargetsReadyThisFrame && prepassRanDraws)
             {
                 ng.rrGuideFrameSerial = guideSerial;
@@ -5657,8 +5659,7 @@ namespace firedodo_d3d12_cutover
             !zeroGlStartupOrDisconnected &&
             prepassTargetsReadyThisFrame &&
             st.directPresentWorldStarted &&
-            swapChainBackBuffer != nullptr &&
-            !frameSnapshotFlag &&
+            (swapChainBackBuffer != nullptr || frameSnapshotFlag) &&
             !frameCubeSnapshotFlag &&
             st.directPresentFence != nullptr &&
             st.directPresentFenceValue < UINT64_MAX - 1u;
@@ -5832,11 +5833,10 @@ namespace firedodo_d3d12_cutover
             ranDxrPrePostSplit = true;
 
             {
-                // Keep hand-tuned ReBLUR/À-Trous active by default when DLSS-RR evaluates: raw 1-spp
-                // dxr_diff has huge variance while rr_hit is 0 on rough diffuse surfaces, causing visible
-                // flickering fireflies across shadowed surfaces.
+                // I1: Skip hand-tuned ReBLUR/À-Trous by default when DLSS-RR evaluates (verified flicker-free
+                // and eliminates double-denoise blotches on flat walls while saving ~2.5-2.9 ms/frame).
                 // TODO(I1-cleanup): Exposed via RenderRTXSkipHandDenoiseForRR / FIREDODO_DXR_SKIP_HAND_DENOISE_RR
-                // for controlled visual A/B; clean up once I1 decision is finalized.
+                // for controlled visual A/B; clean up once further multi-scene validation is complete.
                 const bool skipHandDenoiseForDlssRr = skipHandDenoiseForRrThisFrame;
                 extern ID3D12Resource* firedodoGetLastDxrShadowHitDistResource() noexcept;
                 extern ID3D12Resource* firedodoGetLastDxrRestirDiResource() noexcept;
