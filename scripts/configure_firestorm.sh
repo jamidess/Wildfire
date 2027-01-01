@@ -431,9 +431,9 @@ fi
 if [ \( $WANTS_VERSION -eq $TRUE \) -o \( $WANTS_CONFIG -eq $TRUE \) ] ; then
     echo "Versioning..."
     pushd ..
-    majorVer=`cat indra/newview/VIEWER_VERSION_FS.txt | cut -d "." -f 1`
-    minorVer=`cat indra/newview/VIEWER_VERSION_FS.txt | cut -d "." -f 2`
-    patchVer=`cat indra/newview/VIEWER_VERSION_FS.txt | cut -d "." -f 3`
+    majorVer=`cat indra/newview/VIEWER_VERSION_WILDFIRE.txt | cut -d "." -f 1`
+    minorVer=`cat indra/newview/VIEWER_VERSION_WILDFIRE.txt | cut -d "." -f 2`
+    patchVer=`cat indra/newview/VIEWER_VERSION_WILDFIRE.txt | cut -d "." -f 3`
     gitHash=`git describe --always --exclude '*'`
     echo "Channel: ${CHANNEL}"
     echo "Version base: ${majorVer}.${minorVer}.${patchVer} [${gitHash}] (CMake derives the build number from source contents)"

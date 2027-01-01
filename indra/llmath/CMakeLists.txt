@@ -40,6 +40,8 @@ set(llmath_SOURCE_FILES
     v4color.cpp
     v4coloru.cpp
     v4math.cpp
+    wildfire_packed_face.cpp
+    wildfire_volume_memory.cpp
     xform.cpp
     )
 
@@ -94,6 +96,7 @@ set(llmath_HEADER_FILES
     v4color.h
     v4coloru.h
     v4math.h
+    wildfire_packed_face.h
     xform.h
     )
 

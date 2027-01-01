@@ -418,25 +418,47 @@ namespace firedodo_d3d12_hybrid_impostor
         std::uint64_t protectedOuterNearVertBudget = 4000000ull;
         std::uint64_t protectedOuterNearRetainVertBudget = 4600000ull;
         std::uint64_t hardProtected3DVertCeiling = 5200000ull;
+        std::uint32_t protectedCoreNearSeatCap = 0u; // 0 = legacy uncapped; >0 caps <=4.5 m core 3D seats
         std::uint32_t protectedOuterNearSeatCap = 16u;
         std::uint32_t protectedOuterNearRetainSeatCap = 18u;
     };
 
-    // Round 74: Scale near-zone vertex and seat ceilings cleanly in Generated-LOD hybrid mode so
-    // Zone 1 (0-10 m) is not prematurely stripped at 4.5 m by legacy un-LOD'd source vertex caps,
-    // while preserving 100% identical legacy caps outside hybrid mode (including W21 offline fixtures).
+    // Round 74 + Animated Proxy Unified Budget:
+    // - In hybrid Generated-LOD mode (non-proxy), use R120 scaled caps.
+    // - In Animated 3D Proxy mode (when SplitCrowdRegulator disables HybridImpostorController),
+    //   use an explicit balanced 7M-vert budget with a bounded <=4.5 m core seat cap so 10-14
+    //   near avatars stay full 3D without falling back to the accidental 3.5M legacy cap OR
+    //   letting 20+ dense dance-floor avatars blow past RiggedBindArena / VRAM limits.
+    // - Outside both modes (including W21 offline fixtures), preserve 100% identical legacy caps.
     [[nodiscard]] inline CrowdVertexAndNearCaps computeCrowdVertexAndNearCaps(
         bool hybridDistantImpostorsActive,
         std::uint32_t envCrowd3DVertCap,
-        std::uint32_t maxNonImpostors) noexcept
+        std::uint32_t maxNonImpostors,
+        bool animatedProxyModeActive = false) noexcept
     {
         CrowdVertexAndNearCaps out{};
         if (!hybridDistantImpostorsActive)
         {
+            if (animatedProxyModeActive)
+            {
+                out.crowd3DVertCap = (envCrowd3DVertCap != 0u) ? envCrowd3DVertCap : 7000000u;
+                out.protectedOuterNearVertBudget = 6500000ull;
+                out.protectedOuterNearRetainVertBudget = 7500000ull;
+                out.hardProtected3DVertCeiling = 8500000ull;
+                // Keep BOTH <=4.5 m core and 4.5-8 m outer near protection bounded by maxNonImpostors
+                // (clamped 6..14) so dense dance floors never expand full3D to 18-20 seats and bloat
+                // RiggedBindArena VRAM past 1.5 GB.
+                const std::uint32_t unifiedNearSeatCap = std::clamp<std::uint32_t>(maxNonImpostors, 6u, 14u);
+                out.protectedCoreNearSeatCap = unifiedNearSeatCap;
+                out.protectedOuterNearSeatCap = unifiedNearSeatCap;
+                out.protectedOuterNearRetainSeatCap = unifiedNearSeatCap;
+                return out;
+            }
             out.crowd3DVertCap = (envCrowd3DVertCap != 0u) ? envCrowd3DVertCap : 3500000u;
             out.protectedOuterNearVertBudget = 4000000ull;
             out.protectedOuterNearRetainVertBudget = 4600000ull;
             out.hardProtected3DVertCeiling = 5200000ull;
+            out.protectedCoreNearSeatCap = 0u;
             out.protectedOuterNearSeatCap = std::min<std::uint32_t>(std::max<std::uint32_t>(maxNonImpostors + 4u, 16u), 20u);
             out.protectedOuterNearRetainSeatCap = std::min<std::uint32_t>(out.protectedOuterNearSeatCap + 2u, 22u);
             return out;
@@ -445,6 +467,7 @@ namespace firedodo_d3d12_hybrid_impostor
         out.protectedOuterNearVertBudget = kHybridProtectedOuterNearVertBudget;
         out.protectedOuterNearRetainVertBudget = kHybridProtectedOuterNearRetainVertBudget;
         out.hardProtected3DVertCeiling = kHybridHardProtected3DVertCeiling;
+        out.protectedCoreNearSeatCap = 0u;
         out.protectedOuterNearSeatCap = std::min<std::uint32_t>(std::max<std::uint32_t>(maxNonImpostors + 4u, 20u), 26u);
         out.protectedOuterNearRetainSeatCap = std::min<std::uint32_t>(out.protectedOuterNearSeatCap + 2u, 28u);
         return out;

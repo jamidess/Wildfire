@@ -2741,9 +2741,13 @@ namespace
                     if (isFetchedOrLod)
                     {
                         auto* ftex = const_cast<LLViewerFetchedTexture*>(static_cast<const LLViewerFetchedTexture*>(vtex));
-                        if (ftex->getMaxVirtualSize() < 65536.0f)
+                        const bool isHudStatsTex =
+                            LLPipeline::sRenderingHUDs ||
+                            (ftex->getBoostLevel() >= LLGLTexture::BOOST_HUD);
+                        const F32 minUiVirtualSize = isHudStatsTex ? 4194304.0f : 65536.0f;
+                        if (ftex->getMaxVirtualSize() < minUiVirtualSize)
                         {
-                            ftex->addTextureStats(65536.0f);
+                            ftex->addTextureStats(minUiVirtualSize);
                         }
                     }
                     dstCmd.tex0WorldKey = (vtex->getNativeCopyTextureResource() != 0u)
@@ -10247,6 +10251,7 @@ namespace
 
         const U64 curFrame = static_cast<U64>(LLFrameTimer::getFrameCount());
         U32 existingSrcExtent = 0u;
+        U32 existingSubmittedExtent = 0u;
         auto& st = nativeCutoverState();
         {
             WorldTexRegistryLockGuard regLock(st);
@@ -10267,13 +10272,25 @@ namespace
                 const U32 wi = itW->second;
                 if (wi < kDirectNativeWorldTexSlotCount && st.directPresentWorldTexKey[wi] == worldKey)
                 {
+                    if (isHudTex)
+                    {
+                        st.worldTexLastHudSubmittedFrame[wi] = curFrame + 1u;
+                        st.directPresentWorldTexDemandOwnerMaskAtomic[wi].fetch_or(
+                            kWorldTexOwnerBitHud, std::memory_order_relaxed);
+                        st.directPresentWorldTexDemandMaxGoalDimAtomic[wi].store(
+                            static_cast<std::uint16_t>(kDirectNativeWorldTexDim), std::memory_order_relaxed);
+                    }
                     existingSrcExtent = st.directPresentWorldTexSrcExtent[wi];
-                    if ((st.directPresentWorldTexD3D12[wi] != nullptr &&
-                         st.directPresentWorldTexResourceInSrvState[wi] &&
-                         st.directPresentWorldTexSubmittedExtent[wi] != 0u &&
-                         existingSrcExtent >= minSatisfiedSrcExtent &&
-                         firedodoUiCoreRequireWorldTextureFullChannelsLocked(st, wi)) ||
-                        (st.directPresentWorldTexDirty[wi] && existingSrcExtent >= minSatisfiedSrcExtent))
+                    existingSubmittedExtent = st.directPresentWorldTexSubmittedExtent[wi];
+                    const bool residentMeetsGoal =
+                        st.directPresentWorldTexD3D12[wi] != nullptr &&
+                        st.directPresentWorldTexResourceInSrvState[wi] &&
+                        existingSubmittedExtent >= minSatisfiedSrcExtent &&
+                        existingSrcExtent >= minSatisfiedSrcExtent &&
+                        firedodoUiCoreRequireWorldTextureFullChannelsLocked(st, wi);
+                    const bool dirtyMeetsGoal =
+                        st.directPresentWorldTexDirty[wi] && existingSrcExtent >= minSatisfiedSrcExtent;
+                    if (residentMeetsGoal || dirtyMeetsGoal)
                     {
                         return;
                     }
@@ -10287,9 +10304,9 @@ namespace
             {
                 fetchedTex->setBoostLevel(LLGLTexture::BOOST_HUD);
             }
-            if (fetchedTex->getMaxVirtualSize() < 1048576.0f)
+            if (fetchedTex->getMaxVirtualSize() < 4194304.0f)
             {
-                fetchedTex->addTextureStats(1048576.0f);
+                fetchedTex->addTextureStats(4194304.0f);
             }
         }
         const LLUUID& texId = fetchedTex->getID();
@@ -10330,7 +10347,8 @@ namespace
                     static_cast<std::size_t>(rawW) * rawH * static_cast<std::size_t>(std::max<S8>(1, comps));
                 if (comps >= 1 && comps <= 4 &&
                     static_cast<std::size_t>(rawImg->getDataSize()) >= expectedBytes &&
-                    rawMaxExtent > existingSrcExtent)
+                    (rawMaxExtent > existingSrcExtent ||
+                     (isHudTex && existingSubmittedExtent < minSatisfiedSrcExtent && rawMaxExtent > existingSubmittedExtent)))
                 {
                     U32 unusedTrial = kTableSize;
                     (void)firedodoNotifyWorldTextureRawCreated(
@@ -10402,7 +10420,13 @@ namespace
     {
         if (wi < kDirectNativeWorldTexSlotCount)
         {
-            st.worldTexLastSubmittedFrame[wi] = static_cast<U64>(curViewerFrame) + 1u;
+            const U64 stamp = static_cast<U64>(curViewerFrame) + 1u;
+            st.worldTexLastSubmittedFrame[wi] = stamp;
+            st.worldTexLastHudSubmittedFrame[wi] = stamp;
+            st.directPresentWorldTexDemandOwnerMaskAtomic[wi].fetch_or(
+                kWorldTexOwnerBitHud, std::memory_order_relaxed);
+            st.directPresentWorldTexDemandMaxGoalDimAtomic[wi].store(
+                static_cast<std::uint16_t>(kDirectNativeWorldTexDim), std::memory_order_relaxed);
         }
     }
 

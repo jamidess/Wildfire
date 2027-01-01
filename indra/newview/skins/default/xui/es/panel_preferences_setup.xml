@@ -25,9 +25,7 @@
 			<button label="Ajustar la configuración de proxy" label_selected="Ajustar la configuración de proxy" name="set_proxy"/>
 		</panel>
 		<panel label="Directorio" name="tab-dir">
-			<text name="cache_size_label_l">
-				Tamaño de la caché ([https://wiki.firestormviewer.org/cache necesita una sugerencia?]):
-			</text>
+			<text name="one_cache_size_label">Tamaño de la caché:</text>
 			<text name="Cache location">
 				Directorio de la caché:
 			</text>

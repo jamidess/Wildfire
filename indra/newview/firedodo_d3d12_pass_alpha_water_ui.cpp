@@ -7,8 +7,12 @@
 
 #include "llviewerprecompiledheaders.h"
 #include "firedodo_d3d12_core_present_recorder_internal.h"
+#include "firedodo_d3d12_animated_avatar_proxy_internal.h"
 #include "firedodo_d3d12_dxr_alpha_policy_internal.h"
+#include "firedodo_d3d12_dxr_arena_moves_internal.h"
 #include "firedodo_d3d12_render_graph_internal.h"
+#include "firedodo_d3d12_step2a_cache_internal.h"
+#include <unordered_set>
 
 namespace firedodo_d3d12_cutover
 {
@@ -236,8 +240,17 @@ namespace firedodo_d3d12_cutover
         (void)pktPlanarMirrorVp; (void)pktPlanarMirrorPlane;
         (void)activeVertsRef; (void)activeIndicesRef; (void)activeDrawsRef; (void)activeShadowViewProj;
         const DirectNativeCopyShoreDepthContext shoreCtx{
-            st, rtv, worldRtv, dsv, zeroGlStartupOrDisconnected};
+            st, rtv, worldRtv, dsv, zeroGlStartupOrDisconnected, glassBackdrop()};
         recordDirectNativeCopyOpaqueShoreDepthLocked(shoreCtx, recList, ls);
+    }
+
+    ID3D12Resource* DirectNativePresentRecorder::glassBackdrop() noexcept
+    {
+        return (pktSettingsPtr->renderGlassRefraction &&
+                waterTargetsReadyThisFrame &&
+                !zeroGlStartupOrDisconnected)
+            ? ng.waterPreAlphaHdrD3D12
+            : nullptr;
     }
 
     bool DirectNativePresentRecorder::isEligibleMirrorGlassAlphaDraw(
@@ -476,7 +489,8 @@ namespace firedodo_d3d12_cutover
             ID3D12PipelineState* wantPso,
             bool vrsCoarse,
             bool isWboitRun = false,
-            const D3D12_RECT* wboitScissor = nullptr) noexcept -> bool
+            const D3D12_RECT* wboitScissor = nullptr,
+            bool isPpllRun = false) noexcept -> bool
         {
             if (!wantPso || di >= activeDrawsTotalCount) return false;
             const U32 pktIdx = (sceneDrawViews.drawToPacketIdxPtr && di < sceneDrawViews.drawToPacketIdxCount)
@@ -511,7 +525,8 @@ namespace firedodo_d3d12_cutover
                     prevRun.arena == wantArena &&
                     prevRun.modeFlags == wantModeFlags &&
                     prevRun.vrsCoarse == vrsCoarse &&
-                    prevRun.isWboitRun == isWboitRun)
+                    prevRun.isWboitRun == isWboitRun &&
+                    prevRun.isPpllRun == isPpllRun)
                 {
                     ++prevRun.cmdCount;
                     if (isWboitRun)
@@ -532,14 +547,14 @@ namespace firedodo_d3d12_cutover
                 else
                 {
                     sAlphaIndirectRuns.push_back(AlphaIndirectRun{
-                        subPass, cmdIdx, 1u, wantPso, wantArena, wantModeFlags, vrsCoarse, isWboitRun,
+                        subPass, cmdIdx, 1u, wantPso, wantArena, wantModeFlags, vrsCoarse, isWboitRun, isPpllRun,
                         hasValidSc, hasValidSc ? *wboitScissor : D3D12_RECT{0, 0, 0, 0}});
                 }
             }
             else
             {
                 sAlphaIndirectRuns.push_back(AlphaIndirectRun{
-                    subPass, cmdIdx, 1u, wantPso, wantArena, wantModeFlags, vrsCoarse, isWboitRun,
+                    subPass, cmdIdx, 1u, wantPso, wantArena, wantModeFlags, vrsCoarse, isWboitRun, isPpllRun,
                     hasValidSc, hasValidSc ? *wboitScissor : D3D12_RECT{0, 0, 0, 0}});
             }
             if (vrsCoarse) ++alphaIndPlan.vrs2x2Draws;
@@ -586,27 +601,64 @@ namespace firedodo_d3d12_cutover
                     !alphaDraw.isWater &&
                     !isMirrorGlassAlpha;
 
+                const bool isUnlitFullbrightAlpha =
+                    !isMirrorGlassAlpha &&
+                    ((cleanFlags & kMatFlagUnlitFullbright) != 0u) &&
+                    (((cleanFlags & 32u) != 0u) || (alphaDraw.materialParams[1] <= 1e-4f));
                 if (alphaDraw.blendMode != kFiredodoBlendAlphaInvSrcAlpha)
                 {
                     ID3D12PipelineState* customBlendPso = ng.bindlessAlphaPso;
+                    U32 blendExtraFlags = extraPassFlags;
                     if (alphaDraw.blendMode == kFiredodoBlendAdditiveSrcAlpha &&
                         ng.bindlessAlphaAdditiveSrcAlphaPso)
                     {
-                        customBlendPso = ng.bindlessAlphaAdditiveSrcAlphaPso;
+                        customBlendPso = (isUnlitFullbrightAlpha && ng.bindlessAlphaUnlitAddSrcAlphaPso)
+                            ? ng.bindlessAlphaUnlitAddSrcAlphaPso
+                            : ng.bindlessAlphaAdditiveSrcAlphaPso;
                     }
                     else if (alphaDraw.blendMode == kFiredodoBlendAdditiveOneOne &&
                              ng.bindlessAlphaAdditiveOneOnePso)
                     {
-                        customBlendPso = ng.bindlessAlphaAdditiveOneOnePso;
+                        customBlendPso = (isUnlitFullbrightAlpha && ng.bindlessAlphaUnlitAddOneOnePso)
+                            ? ng.bindlessAlphaUnlitAddOneOnePso
+                            : ng.bindlessAlphaAdditiveOneOnePso;
+                        blendExtraFlags |= kBindlessPassFlagAlphaAdditiveOneOne;
                     }
                     else if (alphaDraw.blendMode == kFiredodoBlendModulateDestColor &&
                              ng.bindlessAlphaModulatePso)
                     {
                         customBlendPso = ng.bindlessAlphaModulatePso;
+                        blendExtraFlags |= kBindlessPassFlagAlphaModulateDest;
                     }
-                    if (pushAlphaIndirectDraw(subPass, entry.di, 4u, extraPassFlags, customBlendPso, wantVrsCoarse))
+                    if (pushAlphaIndirectDraw(subPass, entry.di, 4u, blendExtraFlags, customBlendPso, wantVrsCoarse))
                     {
                         ++alphaIndPlan.additiveAlphaDraws;
+                        if (isUnlitFullbrightAlpha &&
+                            (customBlendPso == ng.bindlessAlphaUnlitAddSrcAlphaPso ||
+                             customBlendPso == ng.bindlessAlphaUnlitAddOneOnePso))
+                        {
+                            ++alphaIndPlan.unlitAlphaDraws;
+                        }
+                    }
+                    ++ai;
+                    continue;
+                }
+
+                const bool furUsesExactPpll =
+                    exactRiggedOitActiveThisFrame &&
+                    riggedAlphaWboitActiveThisFrame &&
+                    ng.bindlessRiggedFurShellPpllPso != nullptr &&
+                    firedodoIsEligibleScopedRiggedWboitDraw(
+                        alphaDraw, isMirrorGlassAlpha, entry.distSq, riggedWboitBatches);
+                if (furFluffActiveThisFrame &&
+                    alphaDraw.isFurShell &&
+                    !isMirrorGlassAlpha &&
+                    !furUsesExactPpll &&
+                    ng.bindlessFurShellAlphaPso != nullptr)
+                {
+                    if (pushAlphaIndirectDraw(subPass, entry.di, 4u, extraPassFlags, ng.bindlessFurShellAlphaPso, wantVrsCoarse))
+                    {
+                        ++alphaIndPlan.furShellAlphaDraws;
                     }
                     ++ai;
                     continue;
@@ -621,6 +673,8 @@ namespace firedodo_d3d12_cutover
                     static std::vector<U32> sScopedRiggedWboitBracketDis;
                     for (auto& bucket : sScopedRiggedWboitArenaDis) bucket.clear();
                     sScopedRiggedWboitBracketDis.clear();
+                    const bool keepFurInsidePpllBracket =
+                        exactRiggedOitActiveThisFrame && ng.bindlessRiggedFurShellPpllPso != nullptr;
                     std::size_t groupEnd = ai;
                     while (groupEnd < nAlpha)
                     {
@@ -633,7 +687,10 @@ namespace firedodo_d3d12_cutover
                         const auto& gDraw = activeDrawsRef[gEntry.di];
                         const U32 gCleanFlags = gDraw.materialFlags & ~kFiredodoInternalDrawFlagsMask;
                         const bool gIsMirror = isEligibleMirrorGlassAlphaDraw(gDraw, gCleanFlags);
-                        if (!firedodoIsEligibleScopedRiggedWboitDraw(
+                        if ((furFluffActiveThisFrame && gDraw.isFurShell && !gIsMirror &&
+                             !keepFurInsidePpllBracket &&
+                             ng.bindlessFurShellAlphaPso != nullptr) ||
+                            !firedodoIsEligibleScopedRiggedWboitDraw(
                                 gDraw, gIsMirror, gEntry.distSq, riggedWboitBatches))
                         {
                             break;
@@ -653,22 +710,77 @@ namespace firedodo_d3d12_cutover
                         vpDesc,
                         fullScissor);
                     static constexpr int kRiggedWboitArenaOrder[3] = {2, 1, 0};
+                    const bool useExactPpll =
+                        exactRiggedOitActiveThisFrame && ng.bindlessRiggedPpllPso != nullptr;
                     bool pushedAny = false;
+                    if (useExactPpll && ng.bindlessRiggedAlphaCorePso != nullptr)
+                    {
+                        // Pass 5 Depth-Only Opaque Core prepass (alpha >= 0.97) writes exact depth for
+                        // solid hair strands so hardware Early-Z culls occluded eyelashes/eyes/back layers
+                        // before PPLL node allocation while skipping sheer fabrics (baseColor.a < 0.97)
+                        // and FurShell clothing (whose outer fuzz must sort cleanly per-pixel against hair).
+                        for (int arenaIdx : kRiggedWboitArenaOrder)
+                        {
+                            for (U32 gDi : sScopedRiggedWboitArenaDis[static_cast<std::size_t>(arenaIdx)])
+                            {
+                                if (activeDrawsRef[gDi].baseColor[3] < 0.97f ||
+                                    (furFluffActiveThisFrame && activeDrawsRef[gDi].isFurShell))
+                                {
+                                    continue;
+                                }
+                                (void)pushAlphaIndirectDraw(
+                                    subPass, gDi, 5u, extraPassFlags, ng.bindlessRiggedAlphaCorePso, false, false, nullptr, false);
+                            }
+                        }
+                    }
+                    ID3D12PipelineState* const gatherPso = useExactPpll ? ng.bindlessRiggedPpllPso : ng.bindlessWboitPso;
+                    const bool allowFurPpll =
+                        useExactPpll && furFluffActiveThisFrame && ng.bindlessRiggedFurShellPpllPso != nullptr;
                     for (int arenaIdx : kRiggedWboitArenaOrder)
                     {
-                        for (U32 gDi : sScopedRiggedWboitArenaDis[static_cast<std::size_t>(arenaIdx)])
+                        const auto& arenaVec = sScopedRiggedWboitArenaDis[static_cast<std::size_t>(arenaIdx)];
+                        // Emit standard rigged alpha first, then FurShell rigged alpha (PPLL is strictly
+                        // order-independent so grouping keeps at most one PSO switch per arena).
+                        for (int furPass = 0; furPass < (allowFurPpll ? 2 : 1); ++furPass)
                         {
-                            if (pushAlphaIndirectDraw(
-                                    subPass, gDi, 4u, extraPassFlags, ng.bindlessWboitPso, false, true, &bracketScissor))
+                            const bool wantFurDraw = (furPass == 1);
+                            ID3D12PipelineState* const passGatherPso =
+                                wantFurDraw ? ng.bindlessRiggedFurShellPpllPso : gatherPso;
+                            for (U32 gDi : arenaVec)
                             {
-                                ++alphaIndPlan.riggedAlphaWboitDraws;
-                                pushedAny = true;
+                                const bool isFurDraw = allowFurPpll && activeDrawsRef[gDi].isFurShell;
+                                if (isFurDraw != wantFurDraw)
+                                {
+                                    continue;
+                                }
+                                if (pushAlphaIndirectDraw(
+                                        subPass, gDi, 4u, extraPassFlags, passGatherPso, false, true, &bracketScissor, useExactPpll))
+                                {
+                                    if (useExactPpll)
+                                    {
+                                        ++alphaIndPlan.riggedAlphaPpllDraws;
+                                        if (wantFurDraw)
+                                        {
+                                            ++alphaIndPlan.furShellAlphaDraws;
+                                            ++alphaIndPlan.furShellPpllDraws;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        ++alphaIndPlan.riggedAlphaWboitDraws;
+                                    }
+                                    pushedAny = true;
+                                }
                             }
                         }
                     }
                     if (pushedAny)
                     {
                         ++riggedWboitBatches;
+                        if (useExactPpll)
+                        {
+                            ++alphaIndPlan.ppllBracketCount;
+                        }
                     }
                     ai = groupEnd;
                     continue;
@@ -710,7 +822,9 @@ namespace firedodo_d3d12_cutover
                                 break;
                             }
                             const auto& nextDraw = activeDrawsRef[nextEntry.di];
-                            if (nextDraw.blendMode != kFiredodoBlendAlphaInvSrcAlpha ||
+                            if ((furFluffActiveThisFrame && nextDraw.isFurShell &&
+                                 ng.bindlessFurShellAlphaPso != nullptr) ||
+                                nextDraw.blendMode != kFiredodoBlendAlphaInvSrcAlpha ||
                                 (nextDraw.materialFlags & 128u) == 0u)
                             {
                                 break;
@@ -782,6 +896,7 @@ namespace firedodo_d3d12_cutover
                 const bool legacyStaticSidedAlpha =
                     ng.opaqueBackCullActive &&
                     alphaDraw.useStaticArena &&
+                    !alphaDraw.isAttachment &&
                     !alphaDraw.isWater &&
                     !alphaDraw.opaqueDoubleSidedOrMirrored &&
                     !isParticleOrDebugOverlay &&
@@ -789,15 +904,49 @@ namespace firedodo_d3d12_cutover
                 const bool sidedAlpha = ng.bindlessPbrAlphaBackCullPso &&
                     alphaDraw.pipelineKind == 2u &&
                     (pbrSidedAlpha || legacyStaticSidedAlpha);
+                const bool canUseWorldSpecAlpha =
+                    !isMirrorGlassAlpha &&
+                    ((cleanFlags & (128u | kMatFlagPlanarMirrorReceiver)) == 0u) &&
+                    !alphaDraw.isAttachment;
                 ID3D12PipelineState* alphaPso = isMirrorGlassAlpha
                     ? ng.bindlessMirrorGlassAlphaPso
                     : (sidedAlpha
                         ? ng.bindlessPbrAlphaBackCullPso
                         : (geomAlpha ? ng.bindlessPbrGeometricAlphaPso : ng.bindlessAlphaPso));
+                bool routedUnlitAlpha = false;
+                bool routedPbrWorldAlpha = false;
+                bool routedLegacyWorldAlpha = false;
+                if (!isMirrorGlassAlpha)
+                {
+                    if (isUnlitFullbrightAlpha && ng.bindlessAlphaUnlitPso != nullptr)
+                    {
+                        alphaPso = (sidedAlpha && ng.bindlessAlphaUnlitBackCullPso != nullptr)
+                            ? ng.bindlessAlphaUnlitBackCullPso
+                            : ng.bindlessAlphaUnlitPso;
+                        routedUnlitAlpha = true;
+                    }
+                    else if (canUseWorldSpecAlpha && (cleanFlags & 32u) != 0u && ng.bindlessAlphaPbrWorldPso != nullptr)
+                    {
+                        alphaPso = (sidedAlpha && ng.bindlessAlphaPbrWorldBackCullPso != nullptr)
+                            ? ng.bindlessAlphaPbrWorldBackCullPso
+                            : ng.bindlessAlphaPbrWorldPso;
+                        routedPbrWorldAlpha = true;
+                    }
+                    else if (canUseWorldSpecAlpha && (cleanFlags & 32u) == 0u && ng.bindlessAlphaLegacyWorldPso != nullptr)
+                    {
+                        alphaPso = (sidedAlpha && ng.bindlessAlphaLegacyWorldBackCullPso != nullptr)
+                            ? ng.bindlessAlphaLegacyWorldBackCullPso
+                            : ng.bindlessAlphaLegacyWorldPso;
+                        routedLegacyWorldAlpha = true;
+                    }
+                }
                 if (pushAlphaIndirectDraw(subPass, entry.di, 4u, extraPassFlags, alphaPso, wantVrsCoarse))
                 {
                     if (geomAlpha) ++alphaIndPlan.pbrGeometricAlphaDraws;
                     if (pbrSidedAlpha && sidedAlpha) ++alphaIndPlan.pbrAlphaSidednessDraws;
+                    if (routedUnlitAlpha) ++alphaIndPlan.unlitAlphaDraws;
+                    else if (routedPbrWorldAlpha) ++alphaIndPlan.pbrLitAlphaDraws;
+                    else if (routedLegacyWorldAlpha) ++alphaIndPlan.legacyLitAlphaDraws;
                 }
                 ++ai;
             }
@@ -1267,6 +1416,244 @@ namespace firedodo_d3d12_cutover
                 curBlArena = -1;
             };
 
+            U32 ppllBracketsRecordedOnList = 0u;
+            auto runScopedPpllBracket = [&](
+                const wchar_t* pixLabel,
+                const D3D12_RECT* scissorPtr,
+                auto&& emitGatherDraws) noexcept {
+                if (!ng.bindlessRiggedPpllPso || !ng.ppllClearRootSig || !ng.ppllClearPso ||
+                    !ng.ppllResolveRootSig || !ng.ppllResolvePso ||
+                    !ng.ppllHeadTexD3D12 || !ng.ppllNodesBufD3D12 || ng.ppllMaxNodes == 0u ||
+                    !ng.wboitAccumD3D12 || !ng.wboitRevealD3D12 || !ng.wboitRtvHeap)
+                {
+                    runScopedWboitBracket(pixLabel, scissorPtr, emitGatherDraws);
+                    return;
+                }
+                const bool recordFirstPpllTs =
+                    (ppllBracketsRecordedOnList == 0u) && (st.directPresentTimestampQueryHeap != nullptr);
+                ++ppllBracketsRecordedOnList;
+                if (recordFirstPpllTs)
+                {
+                    recList->EndQuery(
+                        st.directPresentTimestampQueryHeap,
+                        D3D12_QUERY_TYPE_TIMESTAMP,
+                        slot * FiredodoD3D12NativeCutoverState::kDirectPresentTimestampSlotsPerFrame + 28u);
+                    noteDirectNativeTimestampMask(st, slot, 1u << 28u);
+                }
+                D3D12ScopedPixEvent pixPpll(recList, pixLabel);
+                setAlphaVrsRate(false);
+                const D3D12_RECT& ppllSc =
+                    (scissorPtr &&
+                     scissorPtr->left >= fullScissor.left &&
+                     scissorPtr->top >= fullScissor.top &&
+                     scissorPtr->right <= fullScissor.right &&
+                     scissorPtr->bottom <= fullScissor.bottom &&
+                     scissorPtr->left < scissorPtr->right &&
+                     scissorPtr->top < scissorPtr->bottom)
+                        ? *scissorPtr
+                        : fullScissor;
+                const bool useTightScissor =
+                    (ppllSc.left != fullScissor.left || ppllSc.top != fullScissor.top ||
+                     ppllSc.right != fullScissor.right || ppllSc.bottom != fullScissor.bottom);
+
+                D3D12_RESOURCE_BARRIER preBars[3] = {
+                    makeBufTransition(
+                        st.directPresentDepthD3D12,
+                        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                        D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                    makeBufTransition(
+                        ng.ppllHeadTexD3D12,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    makeBufTransition(
+                        ng.ppllNodesBufD3D12,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+                };
+                recList->ResourceBarrier(3u, preBars);
+                ++ls.resourceBarrierCalls;
+                ls.resourceTransitionsCount += 3u;
+
+                const D3D12_GPU_DESCRIPTOR_HANDLE ppllUavTable = unifiedSvGpuHandle(
+                    st.directPresentSrvHeap,
+                    st.directPresentSrvDescriptorSize,
+                    slot,
+                    kUnifiedPostPassesBase + kUnifiedPpllOitOffset,
+                    0u);
+                const bool doFullHeadClear = ng.ppllHeadNeedsFullClear;
+                const U32 clearParams[4] = {
+                    doFullHeadClear ? 0u : 1u,
+                    renderW,
+                    renderH,
+                    ng.ppllMaxNodes};
+                recList->SetComputeRootSignature(ng.ppllClearRootSig);
+                recList->SetPipelineState(ng.ppllClearPso);
+                ++ls.psoSwitchCount;
+                recList->SetComputeRoot32BitConstants(0u, 4u, clearParams, 0u);
+                recList->SetComputeRootDescriptorTable(1u, ppllUavTable);
+                if (doFullHeadClear)
+                {
+                    recList->Dispatch((renderW + 7u) / 8u, (renderH + 7u) / 8u, 1u);
+                    ng.ppllHeadNeedsFullClear = false;
+                }
+                else
+                {
+                    recList->Dispatch(1u, 1u, 1u);
+                }
+                // Compute SetPipelineState overwrites the active PSO on recList; force graphics PSO rebind.
+                curBlPso = nullptr;
+
+                D3D12_RESOURCE_BARRIER clearUavBars[2] = {};
+                clearUavBars[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                clearUavBars[0].UAV.pResource = ng.ppllHeadTexD3D12;
+                clearUavBars[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                clearUavBars[1].UAV.pResource = ng.ppllNodesBufD3D12;
+                recList->ResourceBarrier(2u, clearUavBars);
+                ++ls.resourceBarrierCalls;
+
+                ng.directTransientPool.activateForPass(
+                    recList,
+                    firedodo_d3d12_render_graph::RgTransientSlot::WboitAccum,
+                    firedodo_d3d12_render_graph::RgResourceAccess::RenderTarget,
+                    firedodo_d3d12_render_graph::RgQueueKind::Direct,
+                    ebActiveThisFrame,
+                    &ls.resourceBarrierCalls,
+                    &ls.resourceTransitionsCount);
+                ng.directTransientPool.activateForPass(
+                    recList,
+                    firedodo_d3d12_render_graph::RgTransientSlot::WboitReveal,
+                    firedodo_d3d12_render_graph::RgResourceAccess::RenderTarget,
+                    firedodo_d3d12_render_graph::RgQueueKind::Direct,
+                    ebActiveThisFrame,
+                    &ls.resourceBarrierCalls,
+                    &ls.resourceTransitionsCount);
+
+                D3D12_CPU_DESCRIPTOR_HANDLE wboitRtvs[2] = {};
+                const D3D12_CPU_DESCRIPTOR_HANDLE rtvBase =
+                    ng.wboitRtvHeap->GetCPUDescriptorHandleForHeapStart();
+                wboitRtvs[0] = rtvBase;
+                wboitRtvs[1].ptr = rtvBase.ptr + static_cast<SIZE_T>(ng.wboitRtvStride);
+                static constexpr float kZeroAccumClear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                static constexpr float kOneRevealClear[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                recList->ClearRenderTargetView(
+                    wboitRtvs[0], kZeroAccumClear, useTightScissor ? 1u : 0u, useTightScissor ? &ppllSc : nullptr);
+                recList->ClearRenderTargetView(
+                    wboitRtvs[1], kOneRevealClear, useTightScissor ? 1u : 0u, useTightScissor ? &ppllSc : nullptr);
+
+                D3D12_CPU_DESCRIPTOR_HANDLE roDsv = dsv;
+                roDsv.ptr += static_cast<SIZE_T>(6u) * st.directPresentDsvDescriptorSize;
+                recList->OMSetRenderTargets(2u, wboitRtvs, FALSE, &roDsv);
+                recList->RSSetViewports(1u, &vpDesc);
+                recList->RSSetScissorRects(1u, &ppllSc);
+
+                emitGatherDraws();
+                setAlphaVrsRate(false);
+
+                D3D12_RESOURCE_BARRIER postGatherBars[3] = {};
+                postGatherBars[0] = makeBufTransition(
+                    st.directPresentDepthD3D12,
+                    D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                postGatherBars[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                postGatherBars[1].UAV.pResource = ng.ppllHeadTexD3D12;
+                postGatherBars[2].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                postGatherBars[2].UAV.pResource = ng.ppllNodesBufD3D12;
+                recList->ResourceBarrier(3u, postGatherBars);
+                ++ls.resourceBarrierCalls;
+                ++ls.resourceTransitionsCount;
+                ng.directTransientPool.transitionSlot(
+                    recList,
+                    firedodo_d3d12_render_graph::RgTransientSlot::WboitAccum,
+                    firedodo_d3d12_render_graph::RgResourceAccess::ShaderReadPS,
+                    firedodo_d3d12_render_graph::RgQueueKind::Direct,
+                    ebActiveThisFrame,
+                    &ls.resourceBarrierCalls,
+                    &ls.resourceTransitionsCount);
+                ng.directTransientPool.transitionSlot(
+                    recList,
+                    firedodo_d3d12_render_graph::RgTransientSlot::WboitReveal,
+                    firedodo_d3d12_render_graph::RgResourceAccess::ShaderReadPS,
+                    firedodo_d3d12_render_graph::RgQueueKind::Direct,
+                    ebActiveThisFrame,
+                    &ls.resourceBarrierCalls,
+                    &ls.resourceTransitionsCount);
+
+                D3D12_CPU_DESCRIPTOR_HANDLE targetHdrRtv = zeroGlStartupOrDisconnected ? rtv : worldRtv;
+                recList->OMSetRenderTargets(1u, &targetHdrRtv, FALSE, nullptr);
+                recList->RSSetViewports(1u, &vpDesc);
+                recList->RSSetScissorRects(1u, &ppllSc);
+                recList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                recList->SetGraphicsRootSignature(ng.ppllResolveRootSig);
+                recList->SetPipelineState(ng.ppllResolvePso);
+                ++ls.psoSwitchCount;
+                const D3D12_GPU_DESCRIPTOR_HANDLE resolveSrvTable = unifiedSvGpuHandle(
+                    st.directPresentSrvHeap,
+                    st.directPresentSrvDescriptorSize,
+                    slot,
+                    kUnifiedPostPassesBase + kWboitResolveSrvOffset,
+                    0u);
+                recList->SetGraphicsRootDescriptorTable(0u, resolveSrvTable);
+                const U32 optDepthSlot = slot * kDirectNativeSrvHeapDescriptors + kDirectNativeAlphaOpticalDepthUavSlot;
+                D3D12_GPU_DESCRIPTOR_HANDLE optDepthGpu = st.directPresentSrvHeap->GetGPUDescriptorHandleForHeapStart();
+                optDepthGpu.ptr += static_cast<UINT64>(optDepthSlot) * st.directPresentSrvDescriptorSize;
+                recList->SetGraphicsRootDescriptorTable(1u, optDepthGpu);
+                recList->SetGraphicsRootDescriptorTable(2u, ppllUavTable);
+                const U32 resolveParams[4] = {
+                    ng.alphaOpticalDepthValidThisFrame ? 1u : 0u,
+                    reverseMainDepthPrepass ? 1u : 0u,
+                    ng.ppllMaxNodes,
+                    0u};
+                recList->SetGraphicsRoot32BitConstants(3u, 4u, resolveParams, 0u);
+                recList->DrawInstanced(3u, 1u, 0u, 0u);
+                ++ls.threeDDrawCalls;
+
+                D3D12_RESOURCE_BARRIER postResolveBars[2] = {
+                    makeBufTransition(
+                        ng.ppllHeadTexD3D12,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COMMON),
+                    makeBufTransition(
+                        ng.ppllNodesBufD3D12,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COMMON)
+                };
+                recList->ResourceBarrier(2u, postResolveBars);
+                ++ls.resourceBarrierCalls;
+                ls.resourceTransitionsCount += 2u;
+                ng.directTransientPool.transitionSlot(
+                    recList,
+                    firedodo_d3d12_render_graph::RgTransientSlot::WboitAccum,
+                    firedodo_d3d12_render_graph::RgResourceAccess::Common,
+                    firedodo_d3d12_render_graph::RgQueueKind::Direct,
+                    ebActiveThisFrame,
+                    &ls.resourceBarrierCalls,
+                    &ls.resourceTransitionsCount);
+                ng.directTransientPool.transitionSlot(
+                    recList,
+                    firedodo_d3d12_render_graph::RgTransientSlot::WboitReveal,
+                    firedodo_d3d12_render_graph::RgResourceAccess::Common,
+                    firedodo_d3d12_render_graph::RgQueueKind::Direct,
+                    ebActiveThisFrame,
+                    &ls.resourceBarrierCalls,
+                    &ls.resourceTransitionsCount);
+
+                bindBindlessGraphicsSceneState(recList, 4u, true);
+                recList->OMSetRenderTargets(1u, &targetHdrRtv, FALSE, &dsv);
+                recList->RSSetViewports(1u, &vpDesc);
+                recList->RSSetScissorRects(1u, &fullScissor);
+                curModeFlags = makeBindlessPassModeFlags(4u);
+                curBlPso = nullptr;
+                curBlArena = -1;
+                if (recordFirstPpllTs)
+                {
+                    recList->EndQuery(
+                        st.directPresentTimestampQueryHeap,
+                        D3D12_QUERY_TYPE_TIMESTAMP,
+                        slot * FiredodoD3D12NativeCutoverState::kDirectPresentTimestampSlotsPerFrame + 29u);
+                    noteDirectNativeTimestampMask(st, slot, 1u << 29u);
+                }
+            };
+
             auto emitAlphaIndirectRunRange = [&](U32 rangeBeg, U32 rangeEnd) noexcept {
                 for (U32 ri = rangeBeg; ri < rangeEnd; ++ri)
                 {
@@ -1328,10 +1715,13 @@ namespace firedodo_d3d12_cutover
                 {
                     if (sAlphaIndirectRuns[ri].isWboitRun)
                     {
+                        const bool wantPpll = sAlphaIndirectRuns[ri].isPpllRun;
                         U32 wboitEnd = ri + 1u;
                         bool allHaveSc = sAlphaIndirectRuns[ri].hasWboitScissor;
                         D3D12_RECT mergedSc = sAlphaIndirectRuns[ri].wboitScissor;
-                        while (wboitEnd < runEnd && sAlphaIndirectRuns[wboitEnd].isWboitRun)
+                        while (wboitEnd < runEnd &&
+                               sAlphaIndirectRuns[wboitEnd].isWboitRun &&
+                               sAlphaIndirectRuns[wboitEnd].isPpllRun == wantPpll)
                         {
                             if (allHaveSc && sAlphaIndirectRuns[wboitEnd].hasWboitScissor)
                             {
@@ -1346,12 +1736,24 @@ namespace firedodo_d3d12_cutover
                             }
                             ++wboitEnd;
                         }
-                        runScopedWboitBracket(
-                            L"Pass_RiggedAlphaWboit",
-                            allHaveSc ? &mergedSc : nullptr,
-                            [&]() noexcept {
-                                emitAlphaIndirectRunRange(ri, wboitEnd);
-                            });
+                        if (wantPpll)
+                        {
+                            runScopedPpllBracket(
+                                L"Pass_RiggedAlphaPpll",
+                                allHaveSc ? &mergedSc : nullptr,
+                                [&]() noexcept {
+                                    emitAlphaIndirectRunRange(ri, wboitEnd);
+                                });
+                        }
+                        else
+                        {
+                            runScopedWboitBracket(
+                                L"Pass_RiggedAlphaWboit",
+                                allHaveSc ? &mergedSc : nullptr,
+                                [&]() noexcept {
+                                    emitAlphaIndirectRunRange(ri, wboitEnd);
+                                });
+                        }
                         ri = wboitEnd;
                         continue;
                     }
@@ -1451,26 +1853,54 @@ namespace firedodo_d3d12_cutover
                         ++ai;
                         continue;
                     }
+                    const bool isUnlitFullbrightAlpha =
+                        !isMirrorGlassAlpha &&
+                        ((cleanFlags & kMatFlagUnlitFullbright) != 0u) &&
+                        (((cleanFlags & 32u) != 0u) || (alphaDraw.materialParams[1] <= 1e-4f));
                     if (alphaDraw.blendMode != kFiredodoBlendAlphaInvSrcAlpha)
                     {
                         ID3D12PipelineState* customBlendPso = ng.bindlessAlphaPso;
+                        U32 blendExtraFlags = extraPassFlags;
                         if (alphaDraw.blendMode == kFiredodoBlendAdditiveSrcAlpha &&
                             ng.bindlessAlphaAdditiveSrcAlphaPso)
                         {
-                            customBlendPso = ng.bindlessAlphaAdditiveSrcAlphaPso;
+                            customBlendPso = (isUnlitFullbrightAlpha && ng.bindlessAlphaUnlitAddSrcAlphaPso)
+                                ? ng.bindlessAlphaUnlitAddSrcAlphaPso
+                                : ng.bindlessAlphaAdditiveSrcAlphaPso;
                         }
                         else if (alphaDraw.blendMode == kFiredodoBlendAdditiveOneOne &&
                                  ng.bindlessAlphaAdditiveOneOnePso)
                         {
-                            customBlendPso = ng.bindlessAlphaAdditiveOneOnePso;
+                            customBlendPso = (isUnlitFullbrightAlpha && ng.bindlessAlphaUnlitAddOneOnePso)
+                                ? ng.bindlessAlphaUnlitAddOneOnePso
+                                : ng.bindlessAlphaAdditiveOneOnePso;
+                            blendExtraFlags |= kBindlessPassFlagAlphaAdditiveOneOne;
                         }
                         else if (alphaDraw.blendMode == kFiredodoBlendModulateDestColor &&
                                  ng.bindlessAlphaModulatePso)
                         {
                             customBlendPso = ng.bindlessAlphaModulatePso;
+                            blendExtraFlags |= kBindlessPassFlagAlphaModulateDest;
                         }
                         ++ls.additiveAlphaDraws;
-                        emitBindlessWaterOrAlpha(entry.di, 4u, extraPassFlags, customBlendPso, 0u);
+                        emitBindlessWaterOrAlpha(entry.di, 4u, blendExtraFlags, customBlendPso, 0u);
+                        ++ai;
+                        continue;
+                    }
+                    const bool directFurUsesExactPpll =
+                        exactRiggedOitActiveThisFrame &&
+                        riggedAlphaWboitActiveThisFrame &&
+                        ng.bindlessRiggedFurShellPpllPso != nullptr &&
+                        firedodoIsEligibleScopedRiggedWboitDraw(
+                            alphaDraw, isMirrorGlassAlpha, entry.distSq, riggedWboitBatches);
+                    if (furFluffActiveThisFrame &&
+                        alphaDraw.isFurShell &&
+                        !isMirrorGlassAlpha &&
+                        !directFurUsesExactPpll &&
+                        ng.bindlessFurShellAlphaPso != nullptr)
+                    {
+                        ++furAlphaDrawsThisFrame;
+                        emitBindlessWaterOrAlpha(entry.di, 4u, extraPassFlags, ng.bindlessFurShellAlphaPso, 0u);
                         ++ai;
                         continue;
                     }
@@ -1481,6 +1911,8 @@ namespace firedodo_d3d12_cutover
                     {
                         static std::vector<U32> sDirectWboitBracketDis;
                         sDirectWboitBracketDis.clear();
+                        const bool keepDirectFurInPpll =
+                            exactRiggedOitActiveThisFrame && ng.bindlessRiggedFurShellPpllPso != nullptr;
                         std::size_t groupEnd = ai;
                         while (groupEnd < nAlpha)
                         {
@@ -1493,7 +1925,10 @@ namespace firedodo_d3d12_cutover
                             const auto& gDraw = activeDrawsRef[gEntry.di];
                             const U32 gCleanFlags = gDraw.materialFlags & ~kFiredodoInternalDrawFlagsMask;
                             const bool gIsMirror = isEligibleMirrorGlassAlphaDraw(gDraw, gCleanFlags);
-                            if (!firedodoIsEligibleScopedRiggedWboitDraw(
+                            if ((furFluffActiveThisFrame && gDraw.isFurShell && !gIsMirror &&
+                                 !keepDirectFurInPpll &&
+                                 ng.bindlessFurShellAlphaPso != nullptr) ||
+                                !firedodoIsEligibleScopedRiggedWboitDraw(
                                     gDraw, gIsMirror, gEntry.distSq, riggedWboitBatches))
                             {
                                 break;
@@ -1509,15 +1944,58 @@ namespace firedodo_d3d12_cutover
                             pktViewProjMatrix,
                             vpDesc,
                             fullScissor);
-                        runScopedWboitBracket(L"Pass_RiggedAlphaWboit", &directBracketSc, [&]() noexcept {
-                            for (std::size_t gi = ai; gi < groupEnd; ++gi)
+                        const bool useExactPpll =
+                            exactRiggedOitActiveThisFrame && ng.bindlessRiggedPpllPso != nullptr;
+                        if (useExactPpll)
+                        {
+                            if (ng.bindlessRiggedAlphaCorePso != nullptr)
                             {
-                                const auto& gEntry = alphaSlicePtr[gi];
-                                if (gEntry.di >= activeDrawsTotalCount) continue;
-                                ++ls.riggedAlphaWboitDraws;
-                                emitBindlessWaterOrAlpha(gEntry.di, 4u, extraPassFlags, ng.bindlessWboitPso, 0u);
+                                for (std::size_t gi = ai; gi < groupEnd; ++gi)
+                                {
+                                    const auto& gEntry = alphaSlicePtr[gi];
+                                    if (gEntry.di >= activeDrawsTotalCount ||
+                                        activeDrawsRef[gEntry.di].baseColor[3] < 0.97f ||
+                                        (furFluffActiveThisFrame && activeDrawsRef[gEntry.di].isFurShell))
+                                    {
+                                        continue;
+                                    }
+                                    emitBindlessWaterOrAlpha(
+                                        gEntry.di, 5u, extraPassFlags, ng.bindlessRiggedAlphaCorePso, 0u);
+                                }
                             }
-                        });
+                            runScopedPpllBracket(L"Pass_RiggedAlphaPpll", &directBracketSc, [&]() noexcept {
+                                for (std::size_t gi = ai; gi < groupEnd; ++gi)
+                                {
+                                    const auto& gEntry = alphaSlicePtr[gi];
+                                    if (gEntry.di >= activeDrawsTotalCount) continue;
+                                    const bool isFurPpll =
+                                        furFluffActiveThisFrame &&
+                                        activeDrawsRef[gEntry.di].isFurShell &&
+                                        ng.bindlessRiggedFurShellPpllPso != nullptr;
+                                    ++ls.riggedAlphaPpllDraws;
+                                    if (isFurPpll)
+                                    {
+                                        ++furAlphaDrawsThisFrame;
+                                        ++furPpllDrawsThisFrame;
+                                    }
+                                    emitBindlessWaterOrAlpha(
+                                        gEntry.di, 4u, extraPassFlags,
+                                        isFurPpll ? ng.bindlessRiggedFurShellPpllPso : ng.bindlessRiggedPpllPso, 0u);
+                                }
+                            });
+                        }
+                        else
+                        {
+                            runScopedWboitBracket(L"Pass_RiggedAlphaWboit", &directBracketSc, [&]() noexcept {
+                                for (std::size_t gi = ai; gi < groupEnd; ++gi)
+                                {
+                                    const auto& gEntry = alphaSlicePtr[gi];
+                                    if (gEntry.di >= activeDrawsTotalCount) continue;
+                                    ++ls.riggedAlphaWboitDraws;
+                                    emitBindlessWaterOrAlpha(gEntry.di, 4u, extraPassFlags, ng.bindlessWboitPso, 0u);
+                                }
+                            });
+                        }
                         ++riggedWboitBatches;
                         ai = groupEnd;
                         continue;
@@ -1553,7 +2031,9 @@ namespace firedodo_d3d12_cutover
                                 break;
                             }
                             const auto& nextDraw = activeDrawsRef[nextEntry.di];
-                            if (nextDraw.blendMode != kFiredodoBlendAlphaInvSrcAlpha ||
+                            if ((furFluffActiveThisFrame && nextDraw.isFurShell &&
+                                 ng.bindlessFurShellAlphaPso != nullptr) ||
+                                nextDraw.blendMode != kFiredodoBlendAlphaInvSrcAlpha ||
                                 (nextDraw.materialFlags & 128u) == 0u)
                             {
                                 break;
@@ -1613,6 +2093,7 @@ namespace firedodo_d3d12_cutover
                         const bool legacyStaticSidedAlpha =
                             ng.opaqueBackCullActive &&
                             alphaDraw.useStaticArena &&
+                            !alphaDraw.isAttachment &&
                             !alphaDraw.isWater &&
                             !alphaDraw.opaqueDoubleSidedOrMirrored &&
                             !isParticleOrDebugOverlay &&
@@ -1623,11 +2104,36 @@ namespace firedodo_d3d12_cutover
                         // The mirror blend state expects premultiplied input. World AABB overlap alone
                         // also includes unrelated straight-alpha layers such as the animated ground fog.
                         const bool useMirrorGlassAlphaPso = isMirrorGlassAlpha;
+                        const bool canUseWorldSpecAlpha =
+                            !useMirrorGlassAlphaPso &&
+                            ((cleanFlags & (128u | kMatFlagPlanarMirrorReceiver)) == 0u) &&
+                            !alphaDraw.isAttachment;
                         ID3D12PipelineState* alphaPso = useMirrorGlassAlphaPso
                             ? ng.bindlessMirrorGlassAlphaPso
                             : (sidedAlpha
                                 ? ng.bindlessPbrAlphaBackCullPso
                                 : (geomAlpha ? ng.bindlessPbrGeometricAlphaPso : ng.bindlessAlphaPso));
+                        if (!useMirrorGlassAlphaPso)
+                        {
+                            if (isUnlitFullbrightAlpha && ng.bindlessAlphaUnlitPso != nullptr)
+                            {
+                                alphaPso = (sidedAlpha && ng.bindlessAlphaUnlitBackCullPso != nullptr)
+                                    ? ng.bindlessAlphaUnlitBackCullPso
+                                    : ng.bindlessAlphaUnlitPso;
+                            }
+                            else if (canUseWorldSpecAlpha && (cleanFlags & 32u) != 0u && ng.bindlessAlphaPbrWorldPso != nullptr)
+                            {
+                                alphaPso = (sidedAlpha && ng.bindlessAlphaPbrWorldBackCullPso != nullptr)
+                                    ? ng.bindlessAlphaPbrWorldBackCullPso
+                                    : ng.bindlessAlphaPbrWorldPso;
+                            }
+                            else if (canUseWorldSpecAlpha && (cleanFlags & 32u) == 0u && ng.bindlessAlphaLegacyWorldPso != nullptr)
+                            {
+                                alphaPso = (sidedAlpha && ng.bindlessAlphaLegacyWorldBackCullPso != nullptr)
+                                    ? ng.bindlessAlphaLegacyWorldBackCullPso
+                                    : ng.bindlessAlphaLegacyWorldPso;
+                            }
+                        }
                         if (geomAlpha) ++ls.pbrGeometricAlphaDraws;
                         if (pbrSidedAlpha && sidedAlpha) ++ls.pbrAlphaSidednessDraws;
                         emitBindlessWaterOrAlpha(entry.di, 4u, extraPassFlags, alphaPso, 0u);
@@ -1816,6 +2322,30 @@ namespace firedodo_d3d12_cutover
                     postWaterAlphaExtraFlags,
                     L"Pass_WboitPostWater");
 
+                if (ng.bindlessAlphaPso && sceneDrawViews.postWaterAlphaCount > 0u)
+                {
+                    const DirectNativeGlassBackdropContext glassCtx{st, glassBackdrop(), worldRtv, dsv};
+                    recordDirectNativeGlassBackdropLocked(glassCtx, recList, ls);
+                }
+
+                if (st.directPresentTimestampQueryHeap)
+                {
+                    recList->EndQuery(
+                        st.directPresentTimestampQueryHeap,
+                        D3D12_QUERY_TYPE_TIMESTAMP,
+                        slot * FiredodoD3D12NativeCutoverState::kDirectPresentTimestampSlotsPerFrame + 27u);
+                    noteDirectNativeTimestampMask(st, slot, 1u << 27u);
+                }
+                bool pipeStatsAlp = false;
+                const U32 psAlpIdx =
+                    slot * FiredodoD3D12NativeCutoverState::kDirectPresentPipeStatsPerFrame + 3u;
+                if (st.directPresentPipeStatsCaptureThisFrame &&
+                    st.directPresentPipeStatsQueryHeap &&
+                    (st.directPresentPipeStatsWrittenMasks[slot].fetch_or(1u << 3u, std::memory_order_acq_rel) & (1u << 3u)) == 0u)
+                {
+                    recList->BeginQuery(st.directPresentPipeStatsQueryHeap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, psAlpIdx);
+                    pipeStatsAlp = true;
+                }
                 // (g) Pass_TransparentAlphaPostWater with complementary waterClipMode
                 if (useAlphaIndirectNow)
                 {
@@ -1833,6 +2363,10 @@ namespace firedodo_d3d12_cutover
                         sceneDrawViews.postWaterAlphaCount,
                         postWaterAlphaExtraFlags,
                         L"Pass_TransparentAlphaPostWater");
+                }
+                if (pipeStatsAlp)
+                {
+                    recList->EndQuery(st.directPresentPipeStatsQueryHeap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, psAlpIdx);
                 }
             }
             else
@@ -1877,6 +2411,24 @@ namespace firedodo_d3d12_cutover
                     sceneDrawViews.postWaterAlphaCount,
                     0u,
                     L"Pass_Wboit");
+                if (st.directPresentTimestampQueryHeap)
+                {
+                    recList->EndQuery(
+                        st.directPresentTimestampQueryHeap,
+                        D3D12_QUERY_TYPE_TIMESTAMP,
+                        slot * FiredodoD3D12NativeCutoverState::kDirectPresentTimestampSlotsPerFrame + 27u);
+                    noteDirectNativeTimestampMask(st, slot, 1u << 27u);
+                }
+                bool pipeStatsAlp = false;
+                const U32 psAlpIdx =
+                    slot * FiredodoD3D12NativeCutoverState::kDirectPresentPipeStatsPerFrame + 3u;
+                if (st.directPresentPipeStatsCaptureThisFrame &&
+                    st.directPresentPipeStatsQueryHeap &&
+                    (st.directPresentPipeStatsWrittenMasks[slot].fetch_or(1u << 3u, std::memory_order_acq_rel) & (1u << 3u)) == 0u)
+                {
+                    recList->BeginQuery(st.directPresentPipeStatsQueryHeap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, psAlpIdx);
+                    pipeStatsAlp = true;
+                }
                 if (useAlphaIndirectNow)
                 {
                     if (ng.bindlessAlphaPso && sceneDrawViews.postWaterAlphaCount > 0u)
@@ -1894,6 +2446,10 @@ namespace firedodo_d3d12_cutover
                         0u,
                         L"Pass_TransparentAlpha");
                 }
+                if (pipeStatsAlp)
+                {
+                    recList->EndQuery(st.directPresentPipeStatsQueryHeap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, psAlpIdx);
+                }
             }
 
             setAlphaVrsRate(false);
@@ -1904,9 +2460,12 @@ namespace firedodo_d3d12_cutover
                 ls.riggedAlphaOrderedDraws += alphaIndPlan.riggedAlphaOrderedDraws;
                 ls.riggedAlphaTwoPassDraws += alphaIndPlan.riggedAlphaTwoPassDraws;
                 ls.riggedAlphaWboitDraws += alphaIndPlan.riggedAlphaWboitDraws;
+                ls.riggedAlphaPpllDraws += alphaIndPlan.riggedAlphaPpllDraws;
                 ls.riggedPbrGeometricAlphaDraws += alphaIndPlan.riggedPbrGeometricAlphaDraws;
                 ls.pbrGeometricAlphaDraws += alphaIndPlan.pbrGeometricAlphaDraws;
                 ls.pbrAlphaSidednessDraws += alphaIndPlan.pbrAlphaSidednessDraws;
+                furAlphaDrawsThisFrame = alphaIndPlan.furShellAlphaDraws;
+            furPpllDrawsThisFrame = alphaIndPlan.furShellPpllDraws;
                 ls.staticDrawsFromArena += alphaIndPlan.staticArenaDraws;
                 ls.dynamicDrawsUploaded += alphaIndPlan.dynamicArenaDraws;
                 if (alphaIndPlan.totalDraws > 0u)
@@ -2264,6 +2823,7 @@ namespace firedodo_d3d12_cutover
         sRiggedAlphaOrderedDraws += ls.riggedAlphaOrderedDraws;
         sRiggedAlphaTwoPassDraws += ls.riggedAlphaTwoPassDraws;
         sRiggedAlphaWboitDraws += ls.riggedAlphaWboitDraws;
+        sRiggedAlphaPpllDraws += ls.riggedAlphaPpllDraws;
         sRiggedPbrGeometricAlphaDraws += ls.riggedPbrGeometricAlphaDraws;
 
         for (std::size_t ti = 0u; ti < tracedWorldDrawSlots.size(); ++ti)
@@ -2642,6 +3202,719 @@ namespace firedodo_d3d12_cutover
     }
     }
 
+    // BEGIN_FIREDODO_DXR_STICKY_STATIC_MATCHER
+    namespace firedodo_dxr_sticky_static
+    {
+        constexpr U32 kMaxInstOrdinalProbe = 32u;
+        constexpr float kMaxSharedSliceMoveMatchDistSq = 4.0f * 4.0f;
+
+        struct StickyDxrStaticSliceKey
+        {
+            U32 firstIndex = 0u;
+            S32 baseVertex = 0;
+            U32 indexCount = 0u;
+            U32 vertexCount = 0u;
+            U64 contentRevision = 0u;
+            bool operator==(const StickyDxrStaticSliceKey& o) const noexcept
+            {
+                return firstIndex == o.firstIndex && baseVertex == o.baseVertex &&
+                       indexCount == o.indexCount && vertexCount == o.vertexCount &&
+                       contentRevision == o.contentRevision;
+            }
+        };
+        struct StickyDxrStaticSliceKeyHash
+        {
+            std::size_t operator()(const StickyDxrStaticSliceKey& k) const noexcept
+            {
+                U64 h = (static_cast<U64>(k.firstIndex) << 32u) | static_cast<U32>(k.baseVertex);
+                h ^= (static_cast<U64>(k.indexCount) * 0x9E3779B97F4A7C15ull);
+                h ^= (static_cast<U64>(k.vertexCount) * 0x94D049BB133111EBull);
+                h ^= k.contentRevision + 0x517CC1B727220A95ull + (h << 6u) + (h >> 2u);
+                return static_cast<std::size_t>(h ^ (h >> 33u));
+            }
+        };
+        struct StickyDxrStaticBaseKey
+        {
+            U32 firstIndex = 0u;
+            S32 baseVertex = 0;
+            U32 indexCount = 0u;
+            U32 vertexCount = 0u;
+            U64 contentRevision = 0u;
+            U32 drawId = 0u;
+            bool operator==(const StickyDxrStaticBaseKey& o) const noexcept
+            {
+                return firstIndex == o.firstIndex && baseVertex == o.baseVertex &&
+                       indexCount == o.indexCount && vertexCount == o.vertexCount &&
+                       contentRevision == o.contentRevision && drawId == o.drawId;
+            }
+        };
+        struct StickyDxrStaticBaseKeyHash
+        {
+            std::size_t operator()(const StickyDxrStaticBaseKey& k) const noexcept
+            {
+                U64 h = (static_cast<U64>(k.firstIndex) << 32u) | static_cast<U32>(k.baseVertex);
+                h ^= (static_cast<U64>(k.indexCount) * 0x9E3779B97F4A7C15ull);
+                h ^= (static_cast<U64>(k.vertexCount) * 0x94D049BB133111EBull);
+                h ^= k.contentRevision + 0x517CC1B727220A95ull + (h << 6u) + (h >> 2u);
+                h ^= static_cast<U64>(k.drawId) + 0xBF58476D1CE4E5B9ull + (h << 6u) + (h >> 2u);
+                return static_cast<std::size_t>(h ^ (h >> 33u));
+            }
+        };
+        struct StickyDxrStaticKey
+        {
+            U32 firstIndex = 0u;
+            S32 baseVertex = 0;
+            U32 indexCount = 0u;
+            U32 vertexCount = 0u;
+            U64 contentRevision = 0u;
+            U32 drawId = 0u;
+            U32 instOrdinal = 0u;
+            bool operator==(const StickyDxrStaticKey& o) const noexcept
+            {
+                return firstIndex == o.firstIndex && baseVertex == o.baseVertex &&
+                       indexCount == o.indexCount && vertexCount == o.vertexCount &&
+                       contentRevision == o.contentRevision && drawId == o.drawId &&
+                       instOrdinal == o.instOrdinal;
+            }
+        };
+        struct StickyDxrStaticKeyHash
+        {
+            std::size_t operator()(const StickyDxrStaticKey& k) const noexcept
+            {
+                U64 h = (static_cast<U64>(k.firstIndex) << 32u) | static_cast<U32>(k.baseVertex);
+                h ^= (static_cast<U64>(k.indexCount) * 0x9E3779B97F4A7C15ull);
+                h ^= (static_cast<U64>(k.vertexCount) * 0x94D049BB133111EBull);
+                h ^= k.contentRevision + 0x517CC1B727220A95ull + (h << 6u) + (h >> 2u);
+                h ^= ((static_cast<U64>(k.drawId) << 32u) | static_cast<U64>(k.instOrdinal)) +
+                     0xBF58476D1CE4E5B9ull + (h << 6u) + (h >> 2u);
+                return static_cast<std::size_t>(h ^ (h >> 33u));
+            }
+        };
+
+        inline StickyDxrStaticBaseKey makeBaseKey(const StickyDxrStaticKey& k) noexcept
+        {
+            return StickyDxrStaticBaseKey{
+                k.firstIndex, k.baseVertex, k.indexCount, k.vertexCount, k.contentRevision, k.drawId};
+        }
+
+        inline StickyDxrStaticKey makeKey(const StickyDxrStaticBaseKey& bk, U32 ord) noexcept
+        {
+            return StickyDxrStaticKey{
+                bk.firstIndex, bk.baseVertex, bk.indexCount, bk.vertexCount, bk.contentRevision, bk.drawId, ord};
+        }
+
+        inline bool stickyTransformMoved(
+            const float (&cachedTransform)[12],
+            U64 cachedXformHash,
+            const float (&newTransform)[12],
+            U64 newXformHash) noexcept
+        {
+            if (newXformHash != 0u && cachedXformHash != 0u && cachedXformHash != newXformHash)
+            {
+                return true;
+            }
+            for (int mi = 0; mi < 12; ++mi)
+            {
+                const float diff = std::fabs(cachedTransform[mi] - newTransform[mi]);
+                if (!std::isfinite(diff) || diff > 1e-3f)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        template <class EntryT>
+        struct StickyDxrStaticTable
+        {
+            using EntriesMap = std::unordered_map<StickyDxrStaticKey, EntryT, StickyDxrStaticKeyHash>;
+            using MaxOrdMap = std::unordered_map<StickyDxrStaticBaseKey, U32, StickyDxrStaticBaseKeyHash>;
+
+            EntriesMap entries;
+            MaxOrdMap maxOrdinalByBase;
+
+            void recordInsertedOrdinal(const StickyDxrStaticBaseKey& baseKey, U32 ord)
+            {
+                auto [it, inserted] = maxOrdinalByBase.try_emplace(baseKey, ord);
+                if (!inserted && ord > it->second)
+                {
+                    it->second = ord;
+                }
+            }
+
+            std::pair<typename EntriesMap::iterator, bool> emplaceEntry(
+                const StickyDxrStaticKey& key,
+                const EntryT& entry)
+            {
+                auto res = entries.emplace(key, entry);
+                if (res.second)
+                {
+                    recordInsertedOrdinal(makeBaseKey(key), key.instOrdinal);
+                }
+                return res;
+            }
+
+            // Erase by iterator while keeping maxOrdinalByBase exact immediately in O(1) for the
+            // common single-instance (ord==0) case and bounded O(ord) < kMaxInstOrdinalProbe otherwise.
+            typename EntriesMap::iterator eraseEntry(typename EntriesMap::iterator it)
+            {
+                const StickyDxrStaticKey erasedKey = it->first;
+                auto nextIt = entries.erase(it);
+                const StickyDxrStaticBaseKey bk = makeBaseKey(erasedKey);
+                const auto mit = maxOrdinalByBase.find(bk);
+                if (mit != maxOrdinalByBase.end() && mit->second == erasedKey.instOrdinal)
+                {
+                    bool foundLower = false;
+                    for (U32 probe = erasedKey.instOrdinal; probe > 0u;)
+                    {
+                        --probe;
+                        if (entries.find(makeKey(bk, probe)) != entries.end())
+                        {
+                            mit->second = probe;
+                            foundLower = true;
+                            break;
+                        }
+                    }
+                    if (!foundLower)
+                    {
+                        maxOrdinalByBase.erase(mit);
+                    }
+                }
+                return nextIt;
+            }
+
+            bool eraseKey(const StickyDxrStaticKey& key)
+            {
+                const auto it = entries.find(key);
+                if (it == entries.end())
+                {
+                    return false;
+                }
+                eraseEntry(it);
+                return true;
+            }
+
+            void rebuildMaxOrdinals()
+            {
+                maxOrdinalByBase.clear();
+                maxOrdinalByBase.reserve(entries.size());
+                for (const auto& kv : entries)
+                {
+                    recordInsertedOrdinal(makeBaseKey(kv.first), kv.first.instOrdinal);
+                }
+            }
+
+            void clearTable() noexcept
+            {
+                entries.clear();
+                maxOrdinalByBase.clear();
+            }
+        };
+
+        struct StickyDxrStaticVisibleItem
+        {
+            StickyDxrStaticBaseKey baseKey{};
+            U64 xformHash = 0u;
+            bool allowStickyStatic = false;
+            bool withinInsertDist = false;
+            bool nearPriority = false;
+        };
+
+        struct StickyDxrStaticMatchScratch
+        {
+            std::vector<std::size_t> unmatchedIndices;
+            struct NearestCandidate
+            {
+                float bestDistSq = 0.0f;
+                std::size_t candIdx = 0u;
+            };
+            std::vector<NearestCandidate> nearestCandidates;
+            std::vector<std::size_t> newSlotIndices;
+        };
+
+        // Two-pass + closest-first matcher for visible static draws:
+        //   Pass 1: Claim exact transform matches across [0, min(maxCachedOrd, kMaxInstOrdinalProbe - 1)]
+        //           without early-breaking on evicted ordinal holes. Stationary visible draws claim
+        //           their exact ordinals before any nearest-match runs so modular drawId==0 instances
+        //           can never cascade-steal slots from stationary neighbors regardless of draw order.
+        //   Pass 2a/2b: Match remaining draws to unclaimed cached ordinals closest-first (unbounded
+        //           for known drawId!=0 objects; bounded by kMaxSharedSliceMoveMatchDistSq for drawId==0
+        //           shared slices so distant new instances never steal off-frustum slots).
+        //   Pass 2c: Insert remaining eligible new draws into the lowest free ordinal hole (firstFreeOrd)
+        //           or maxCachedOrd + 1, strictly gated by instOrdinal < kMaxInstOrdinalProbe so
+        //           no un-probeable ordinal can ever be orphaned.
+        template <
+            class EntryT,
+            class VisibleKeysMapT,
+            class GetItemTransformFn,
+            class GetItemCenterFn,
+            class GetEntryTransformFn,
+            class GetEntryCenterFn,
+            class GetEntryXformHashFn,
+            class PopulateEntryFn,
+            class OnMovedDrawIdFn>
+        inline void matchAndUpdateVisibleStickyDxrStatic(
+            StickyDxrStaticTable<EntryT>& table,
+            const std::vector<StickyDxrStaticVisibleItem>& items,
+            VisibleKeysMapT& visibleKeys,
+            StickyDxrStaticMatchScratch& scratch,
+            std::size_t maxEntriesCap,
+            GetItemTransformFn&& getItemTransform,
+            GetItemCenterFn&& getItemCenter,
+            GetEntryTransformFn&& getEntryTransform,
+            GetEntryCenterFn&& getEntryCenter,
+            GetEntryXformHashFn&& getEntryXformHash,
+            PopulateEntryFn&& populateEntry,
+            OnMovedDrawIdFn&& onMovedDrawId)
+        {
+            visibleKeys.clear();
+            scratch.unmatchedIndices.clear();
+            scratch.nearestCandidates.clear();
+            scratch.newSlotIndices.clear();
+
+            auto applyMatchedExisting = [&](
+                std::size_t ci,
+                typename StickyDxrStaticTable<EntryT>::EntriesMap::iterator existingIt,
+                bool movedThisFrame)
+            {
+                const StickyDxrStaticVisibleItem& item = items[ci];
+                if (movedThisFrame && item.baseKey.drawId != 0u)
+                {
+                    onMovedDrawId(item.baseKey.drawId);
+                }
+                if (item.allowStickyStatic && item.withinInsertDist)
+                {
+                    EntryT updated{};
+                    populateEntry(updated, ci, true, &existingIt->second, movedThisFrame);
+                    existingIt->second = updated;
+                    visibleKeys[existingIt->first] = 1u;
+                }
+                else
+                {
+                    table.eraseEntry(existingIt);
+                }
+            };
+
+            // Pass 1: Exact transform matches only (O(1) single-probe for single-instance baseKeys).
+            for (std::size_t ci = 0u; ci < items.size(); ++ci)
+            {
+                const StickyDxrStaticVisibleItem& item = items[ci];
+                const auto maxOrdIt = table.maxOrdinalByBase.find(item.baseKey);
+                if (maxOrdIt == table.maxOrdinalByBase.end())
+                {
+                    scratch.unmatchedIndices.push_back(ci);
+                    continue;
+                }
+                const U32 probeEnd = std::min<U32>(maxOrdIt->second, kMaxInstOrdinalProbe - 1u);
+                bool foundExact = false;
+                for (U32 probeOrd = 0u; probeOrd <= probeEnd; ++probeOrd)
+                {
+                    const StickyDxrStaticKey probeKey = makeKey(item.baseKey, probeOrd);
+                    if (visibleKeys.find(probeKey) != visibleKeys.end())
+                    {
+                        continue;
+                    }
+                    const auto pit = table.entries.find(probeKey);
+                    if (pit == table.entries.end())
+                    {
+                        continue;
+                    }
+                    if (!stickyTransformMoved(
+                            getEntryTransform(pit->second),
+                            getEntryXformHash(pit->second),
+                            getItemTransform(ci),
+                            item.xformHash))
+                    {
+                        applyMatchedExisting(ci, pit, false);
+                        foundExact = true;
+                        break;
+                    }
+                }
+                if (!foundExact)
+                {
+                    scratch.unmatchedIndices.push_back(ci);
+                }
+            }
+
+            if (scratch.unmatchedIndices.empty())
+            {
+                return;
+            }
+
+            auto findBestUnclaimedNearest = [&](
+                std::size_t ci,
+                float& outBestDistSq) -> typename StickyDxrStaticTable<EntryT>::EntriesMap::iterator
+            {
+                const StickyDxrStaticVisibleItem& item = items[ci];
+                const auto maxOrdIt = table.maxOrdinalByBase.find(item.baseKey);
+                if (maxOrdIt == table.maxOrdinalByBase.end())
+                {
+                    return table.entries.end();
+                }
+                const U32 probeEnd = std::min<U32>(maxOrdIt->second, kMaxInstOrdinalProbe - 1u);
+                const float (&itemCenter)[3] = getItemCenter(ci);
+                bool foundNearest = false;
+                float nearestDistSq = (std::numeric_limits<float>::max)();
+                auto nearestIt = table.entries.end();
+                for (U32 probeOrd = 0u; probeOrd <= probeEnd; ++probeOrd)
+                {
+                    const StickyDxrStaticKey probeKey = makeKey(item.baseKey, probeOrd);
+                    if (visibleKeys.find(probeKey) != visibleKeys.end())
+                    {
+                        continue;
+                    }
+                    const auto pit = table.entries.find(probeKey);
+                    if (pit == table.entries.end())
+                    {
+                        continue;
+                    }
+                    const float (&ec)[3] = getEntryCenter(pit->second);
+                    const float dcx = ec[0] - itemCenter[0];
+                    const float dcy = ec[1] - itemCenter[1];
+                    const float dcz = ec[2] - itemCenter[2];
+                    const float cDistSq = dcx * dcx + dcy * dcy + dcz * dcz;
+                    const bool distAllowed =
+                        (item.baseKey.drawId != 0u) ||
+                        (std::isfinite(cDistSq) && cDistSq <= kMaxSharedSliceMoveMatchDistSq);
+                    if (distAllowed &&
+                        (!foundNearest || (std::isfinite(cDistSq) && cDistSq < nearestDistSq)))
+                    {
+                        foundNearest = true;
+                        if (std::isfinite(cDistSq))
+                        {
+                            nearestDistSq = cDistSq;
+                        }
+                        nearestIt = pit;
+                    }
+                }
+                outBestDistSq = nearestDistSq;
+                return nearestIt;
+            };
+
+            // Pass 2a: Classify unmatched draws into nearest-match candidates vs new-slot allocations.
+            for (const std::size_t ci : scratch.unmatchedIndices)
+            {
+                float bestDistSq = (std::numeric_limits<float>::max)();
+                if (findBestUnclaimedNearest(ci, bestDistSq) != table.entries.end())
+                {
+                    scratch.nearestCandidates.push_back({bestDistSq, ci});
+                }
+                else
+                {
+                    scratch.newSlotIndices.push_back(ci);
+                }
+            }
+
+            // Pass 2b: Greedily bind nearest-match candidates closest-first so a genuinely moving
+            // draw always claims its prior slot ahead of a farther unrelated new draw.
+            if (scratch.nearestCandidates.size() > 1u)
+            {
+                std::sort(
+                    scratch.nearestCandidates.begin(),
+                    scratch.nearestCandidates.end(),
+                    [](const StickyDxrStaticMatchScratch::NearestCandidate& a,
+                       const StickyDxrStaticMatchScratch::NearestCandidate& b) noexcept -> bool {
+                        if (a.bestDistSq != b.bestDistSq)
+                        {
+                            return a.bestDistSq < b.bestDistSq;
+                        }
+                        return a.candIdx < b.candIdx;
+                    });
+            }
+            for (const auto& nc : scratch.nearestCandidates)
+            {
+                float dummyDistSq = 0.0f;
+                const auto nit = findBestUnclaimedNearest(nc.candIdx, dummyDistSq);
+                if (nit != table.entries.end())
+                {
+                    applyMatchedExisting(nc.candIdx, nit, true);
+                }
+                else
+                {
+                    scratch.newSlotIndices.push_back(nc.candIdx);
+                }
+            }
+
+            // Pass 2c: Insert remaining eligible new draws into firstFreeOrd or maxCachedOrd + 1.
+            for (const std::size_t ci : scratch.newSlotIndices)
+            {
+                const StickyDxrStaticVisibleItem& item = items[ci];
+                if (!item.allowStickyStatic || !item.withinInsertDist)
+                {
+                    continue;
+                }
+                if (table.entries.size() >= maxEntriesCap && !item.nearPriority)
+                {
+                    continue;
+                }
+                U32 instOrdinal = 0u;
+                const auto maxOrdIt = table.maxOrdinalByBase.find(item.baseKey);
+                if (maxOrdIt != table.maxOrdinalByBase.end())
+                {
+                    const U32 maxCachedOrd = maxOrdIt->second;
+                    const U32 probeEnd = std::min<U32>(maxCachedOrd, kMaxInstOrdinalProbe - 1u);
+                    bool foundFreeOrd = false;
+                    for (U32 probeOrd = 0u; probeOrd <= probeEnd; ++probeOrd)
+                    {
+                        const StickyDxrStaticKey probeKey = makeKey(item.baseKey, probeOrd);
+                        if (visibleKeys.find(probeKey) == visibleKeys.end() &&
+                            table.entries.find(probeKey) == table.entries.end())
+                        {
+                            instOrdinal = probeOrd;
+                            foundFreeOrd = true;
+                            break;
+                        }
+                    }
+                    if (!foundFreeOrd)
+                    {
+                        instOrdinal = maxCachedOrd + 1u;
+                    }
+                }
+                if (instOrdinal >= kMaxInstOrdinalProbe)
+                {
+                    continue;
+                }
+                const StickyDxrStaticKey skey = makeKey(item.baseKey, instOrdinal);
+                EntryT sentry{};
+                populateEntry(sentry, ci, false, nullptr, false);
+                table.emplaceEntry(skey, sentry);
+                visibleKeys[skey] = 1u;
+            }
+        }
+
+        // Non-visible sticky entries whose stable persistentKey64 is currently visible under a
+        // different geometry range/key (e.g., multi-LOD procedural prims switching LOD 2 -> LOD 3,
+        // whether drawId == 0u or drawId != 0u) must be evicted immediately on Frame 0 so the old
+        // coarse LOD never overlaps the active LOD in DXR.
+        inline bool shouldEvictNonVisibleStickyByPersistentKey(
+            U64 entryPersistentKey64,
+            const std::unordered_set<U64>& visiblePersistentKeys) noexcept
+        {
+            return (entryPersistentKey64 != 0u) &&
+                   (visiblePersistentKeys.find(entryPersistentKey64) != visiblePersistentKeys.end());
+        }
+
+        template <class PersistentKeySetT>
+        inline bool shouldEvictNonVisibleStickyByPersistentKey(
+            U64 entryPersistentKey64,
+            const PersistentKeySetT& visiblePersistentKeys) noexcept
+        {
+            return (entryPersistentKey64 != 0u) &&
+                   visiblePersistentKeys.contains(entryPersistentKey64);
+        }
+    } // namespace firedodo_dxr_sticky_static
+    // END_FIREDODO_DXR_STICKY_STATIC_MATCHER
+
+    namespace
+    {
+        // Zero-allocation stamped flat hash set/map for per-frame DXR static snapshot construction
+        // (replaces ~50k MSVC std::unordered_set/map node malloc/free calls per snapshot miss with O(1) stamp clear).
+        template <std::size_t CapPow2>
+        struct DxrFlatStampOccupancy
+        {
+            struct Word
+            {
+                std::uint64_t bits = 0u;
+                U32 stamp = 0u;
+            };
+            std::vector<Word> words = std::vector<Word>((CapPow2 + 63u) / 64u);
+
+            bool holds(std::size_t idx, U32 curStamp) const noexcept
+            {
+                const Word& w = words[idx >> 6u];
+                return w.stamp == curStamp && ((w.bits >> (idx & 63u)) & 1u) != 0u;
+            }
+
+            void mark(std::size_t idx, U32 curStamp) noexcept
+            {
+                Word& w = words[idx >> 6u];
+                if (w.stamp != curStamp)
+                {
+                    w.bits = 0u;
+                    w.stamp = curStamp;
+                }
+                w.bits |= std::uint64_t{1u} << (idx & 63u);
+            }
+
+            void reset() noexcept
+            {
+                std::memset(words.data(), 0, words.size() * sizeof(Word));
+            }
+        };
+
+        struct DxrFlatIntHash
+        {
+            std::size_t operator()(U64 v) const noexcept
+            {
+                v ^= v >> 33u;
+                v *= 0xff51afd7ed558ccdULL;
+                v ^= v >> 33u;
+                return static_cast<std::size_t>(v);
+            }
+            std::size_t operator()(U32 v) const noexcept
+            {
+                return (*this)(static_cast<U64>(v));
+            }
+        };
+
+        template <typename Key, typename Hash, std::size_t CapPow2>
+        struct DxrFlatStampSet
+        {
+            static_assert((CapPow2 & (CapPow2 - 1u)) == 0u, "CapPow2 must be power of two");
+            static constexpr std::size_t kLoadLimit = (CapPow2 * 7u) / 10u;
+            std::vector<Key> keys = std::vector<Key>(CapPow2);
+            DxrFlatStampOccupancy<CapPow2> occupancy;
+            std::unordered_set<Key, Hash> overflow;
+            std::size_t count = 0u;
+            U32 curStamp = 1u;
+
+            void clear() noexcept
+            {
+                count = 0u;
+                if (!overflow.empty()) overflow.clear();
+                ++curStamp;
+                if (curStamp == 0u)
+                {
+                    occupancy.reset();
+                    curStamp = 1u;
+                }
+            }
+
+            void insert(const Key& k)
+            {
+                const std::size_t mask = CapPow2 - 1u;
+                std::size_t idx = Hash{}(k) & mask;
+                for (std::size_t probe = 0u; probe < CapPow2; ++probe)
+                {
+                    if (!occupancy.holds(idx, curStamp))
+                    {
+                        if (count >= kLoadLimit)
+                        {
+                            overflow.insert(k);
+                            return;
+                        }
+                        keys[idx] = k;
+                        occupancy.mark(idx, curStamp);
+                        ++count;
+                        return;
+                    }
+                    if (keys[idx] == k)
+                    {
+                        return;
+                    }
+                    idx = (idx + 1u) & mask;
+                }
+                overflow.insert(k);
+            }
+
+            bool contains(const Key& k) const noexcept
+            {
+                const std::size_t mask = CapPow2 - 1u;
+                std::size_t idx = Hash{}(k) & mask;
+                for (std::size_t probe = 0u; probe < CapPow2; ++probe)
+                {
+                    if (!occupancy.holds(idx, curStamp))
+                    {
+                        return !overflow.empty() && (overflow.find(k) != overflow.end());
+                    }
+                    if (keys[idx] == k)
+                    {
+                        return true;
+                    }
+                    idx = (idx + 1u) & mask;
+                }
+                return !overflow.empty() && (overflow.find(k) != overflow.end());
+            }
+        };
+
+        template <typename Key, typename Val, typename Hash, std::size_t CapPow2>
+        struct DxrFlatStampMap
+        {
+            static_assert((CapPow2 & (CapPow2 - 1u)) == 0u, "CapPow2 must be power of two");
+            static constexpr std::size_t kLoadLimit = (CapPow2 * 7u) / 10u;
+            struct Slot
+            {
+                Key key{};
+                Val val{};
+            };
+            std::vector<Slot> slots = std::vector<Slot>(CapPow2);
+            DxrFlatStampOccupancy<CapPow2> occupancy;
+            std::unordered_map<Key, Val, Hash> overflow;
+            std::size_t count = 0u;
+            U32 curStamp = 1u;
+
+            void clear() noexcept
+            {
+                count = 0u;
+                if (!overflow.empty()) overflow.clear();
+                ++curStamp;
+                if (curStamp == 0u)
+                {
+                    occupancy.reset();
+                    curStamp = 1u;
+                }
+            }
+
+            const Val* find(const Key& k) const noexcept
+            {
+                const std::size_t mask = CapPow2 - 1u;
+                std::size_t idx = Hash{}(k) & mask;
+                for (std::size_t probe = 0u; probe < CapPow2; ++probe)
+                {
+                    if (!occupancy.holds(idx, curStamp))
+                    {
+                        if (!overflow.empty())
+                        {
+                            const auto it = overflow.find(k);
+                            if (it != overflow.end()) return &it->second;
+                        }
+                        return nullptr;
+                    }
+                    if (slots[idx].key == k)
+                    {
+                        return &slots[idx].val;
+                    }
+                    idx = (idx + 1u) & mask;
+                }
+                if (!overflow.empty())
+                {
+                    const auto it = overflow.find(k);
+                    if (it != overflow.end()) return &it->second;
+                }
+                return nullptr;
+            }
+
+            static constexpr const Val* end() noexcept { return nullptr; }
+
+            Val& operator[](const Key& k)
+            {
+                const std::size_t mask = CapPow2 - 1u;
+                std::size_t idx = Hash{}(k) & mask;
+                for (std::size_t probe = 0u; probe < CapPow2; ++probe)
+                {
+                    if (!occupancy.holds(idx, curStamp))
+                    {
+                        if (count >= kLoadLimit)
+                        {
+                            return overflow[k];
+                        }
+                        slots[idx].key = k;
+                        slots[idx].val = Val{};
+                        occupancy.mark(idx, curStamp);
+                        ++count;
+                        return slots[idx].val;
+                    }
+                    if (slots[idx].key == k)
+                    {
+                        return slots[idx].val;
+                    }
+                    idx = (idx + 1u) & mask;
+                }
+                return overflow[k];
+            }
+        };
+    } // namespace
+
     void DirectNativePresentRecorder::publishSubmittedDxrStaticSnapshot(U64 targetSerial, U64 worldFenceVal) noexcept
     {
         auto& staticArenaBatch = *staticArenaBatchStorage;
@@ -2716,42 +3989,30 @@ namespace firedodo_d3d12_cutover
             float lastCamFwdY = 0.0f;
             float lastCamFwdZ = 0.0f;
             bool hasLastCamFwd = false;
+            U64 buildStickySerial = 0u;
+            U64 lastReuseStickySerial = 0u;
+            U64 lastEvictionSerial = 0u;
+            bool hasOffFrustumStickyParts = false;
         };
         static DxrStaticSnapshotCacheMeta sDxrStaticSnapCache{};
-        // Wildfire R159: Sticky off-frustum static DXR shadow-caster cache so rotating the camera
+        // Wildfire R159 + Fas 1.2: Sticky off-frustum static DXR shadow-caster cache so rotating the camera
         // never drops nearby walls, ceilings, pillars, or trees behind/beside the viewer out of the
-        // DXR TLAS (preventing sun/local shadow pop-out and indoor light leakage on camera turns).
-        struct StickyDxrStaticKey
-        {
-            U32 firstIndex = 0u;
-            S32 baseVertex = 0;
-            U32 indexCount = 0u;
-            U32 vertexCount = 0u;
-            U64 contentRevision = 0u;
-            U64 xformHash = 0u;
-            bool operator==(const StickyDxrStaticKey& o) const noexcept
-            {
-                return firstIndex == o.firstIndex && baseVertex == o.baseVertex &&
-                       indexCount == o.indexCount && vertexCount == o.vertexCount &&
-                       contentRevision == o.contentRevision && xformHash == o.xformHash;
-            }
-        };
-        struct StickyDxrStaticKeyHash
-        {
-            std::size_t operator()(const StickyDxrStaticKey& k) const noexcept
-            {
-                U64 h = (static_cast<U64>(k.firstIndex) << 32u) | static_cast<U32>(k.baseVertex);
-                h ^= (static_cast<U64>(k.indexCount) * 0x9E3779B97F4A7C15ull);
-                h ^= (static_cast<U64>(k.vertexCount) * 0x94D049BB133111EBull);
-                h ^= k.contentRevision + 0x517CC1B727220A95ull + (h << 6u) + (h >> 2u);
-                h ^= k.xformHash + 0xBF58476D1CE4E5B9ull + (h << 6u) + (h >> 2u);
-                return static_cast<std::size_t>(h ^ (h >> 33u));
-            }
-        };
+        // DXR TLAS. Keyed by stable geometry-slice + object identity (drawId, instOrdinal) rather than
+        // xformHash so moving doors/vehicles/platforms update in place or evict immediately with zero ghost trails.
+        using firedodo_dxr_sticky_static::StickyDxrStaticSliceKey;
+        using firedodo_dxr_sticky_static::StickyDxrStaticSliceKeyHash;
+        using firedodo_dxr_sticky_static::StickyDxrStaticBaseKey;
+        using firedodo_dxr_sticky_static::StickyDxrStaticBaseKeyHash;
+        using firedodo_dxr_sticky_static::StickyDxrStaticKey;
+        using firedodo_dxr_sticky_static::StickyDxrStaticKeyHash;
         struct StickyDxrStaticEntry
         {
             FiredodoDxrStaticPartV1 part{};
             U64 lastSeenSerial = 0u;
+            U64 lastVisibleSerial = 0u;
+            U64 lastMovedSerial = 0u;
+            U64 xformHash = 0u;
+            U64 persistentKey64 = 0u;
             U64 baseTexKey = 0u;
             U64 normTexKey = 0u;
             U64 ormTexKey = 0u;
@@ -2759,7 +4020,7 @@ namespace firedodo_d3d12_cutover
             bool isAlphaMasked = false;
             bool isAlphaBlend = false;
         };
-        struct StickyDxrStaticCacheState
+        struct StickyDxrStaticCacheState : firedodo_dxr_sticky_static::StickyDxrStaticTable<StickyDxrStaticEntry>
         {
             U64 arenaGen = 0u;
             U64 lastWriteSerial = 0u;
@@ -2769,10 +4030,9 @@ namespace firedodo_d3d12_cutover
             ID3D12Resource* staticVb = nullptr;
             ID3D12Resource* staticIb = nullptr;
             bool bindlessActive = false;
-            std::unordered_map<StickyDxrStaticKey, StickyDxrStaticEntry, StickyDxrStaticKeyHash> entries;
             void clear() noexcept
             {
-                entries.clear();
+                clearTable();
                 arenaGen = 0u;
                 lastWriteSerial = 0u;
                 lastRecycleEpoch = 0u;
@@ -2784,25 +4044,39 @@ namespace firedodo_d3d12_cutover
         };
         static StickyDxrStaticCacheState sStickyDxrStaticCache{};
 
+        // Preserve main-camera DXR TLAS static/sticky caches across off-camera cubeSnapshot captures.
+        if (frameCubeSnapshotFlag)
+        {
+            return;
+        }
+
         st.submittedDxrStaticSceneSerial = 0u;
         st.submittedDxrStaticWorldFence = 0u;
         st.submittedDxrStaticRange = {};
         ng.submittedDxrSkinnedParts.clear();
         ng.submittedDxrSkinnedSliceKeys.clear();
         ng.submittedDxrSkinnedPoseHashes.clear();
+        ng.submittedDxrProxySubMeta.clear();
+        ng.submittedDxrProxySubExtras.clear();
         ng.submittedDxrSkinnedVbResource = nullptr;
         ng.submittedDxrRiggedIbResource = nullptr;
-        if ((!staticBuffersReady && !gpuSkinnedBuffersReady) ||
+        ng.submittedDxrDynamicVbResource = nullptr;
+        ng.submittedDxrDynamicIbResource = nullptr;
+        if ((!staticBuffersReady && !gpuSkinnedBuffersReady && !dynamicBuffersReady) ||
             (!swapChainBackBuffer && !frameSnapshotFlag) ||
-            frameCubeSnapshotFlag ||
             !st.directPresentWorldStarted ||
             !FiredodoRenderBridge::getInstance().isDXREnabled() ||
             !pktSettings.renderDirectXRaytracing ||
             firedodoIsNativeRtxBudgetSuppressed())
         {
             ng.submittedDxrStaticParts.clear();
+            ng.submittedDxrProxySubMeta.clear();
+            ng.submittedDxrProxySubExtras.clear();
             ng.submittedDxrStaticSnapshotEpoch = 0u;
             sDxrStaticSnapCache.valid = false;
+            sDxrStaticSnapCache.buildStickySerial = 0u;
+            sDxrStaticSnapCache.lastReuseStickySerial = 0u;
+            sDxrStaticSnapCache.hasOffFrustumStickyParts = false;
             sStickyDxrStaticCache.clear();
             return;
         }
@@ -2825,6 +4099,25 @@ namespace firedodo_d3d12_cutover
                 {
                     meta.materialFlags |= kMatFlagDxrAlphaBlend;
                 }
+                if (draw.isAttachment)
+                {
+                    meta.materialFlags |= kMatFlagDxrAvatarAttachment;
+                }
+                // Bit 31 (DXR-only): marks solid rigged avatar body/head/eye/solid-clothing meshes (including
+                // BoM ALPHA_MASK heads/bodies) so DXR sun shadows never treat a BoM head/nose/torso as translucent
+                // 0.74x DOM hair cards or clamp its blocker distance up to 0.25 m.
+                constexpr U32 kMatFlagDxrSolidAvatarBody = 1u << 31;
+                if ((draw.materialFlags & 128u) != 0u &&
+                    draw.pipelineKind <= 1u &&
+                    (meta.materialFlags & (16u | 16384u | kMatFlagDxrAlphaBlend)) == 0u &&
+                    !draw.isFurShell &&
+                    draw.hairClass != firedodo_d3d12_hair_class::HairClass::HairCard &&
+                    (draw.skinClass == firedodo_d3d12_skin_class::SkinClass::Skin ||
+                     draw.skinClass == firedodo_d3d12_skin_class::SkinClass::Eye ||
+                     draw.pipelineKind == 0u))
+                {
+                    meta.materialFlags |= kMatFlagDxrSolidAvatarBody;
+                }
                 std::memcpy(meta.baseColor, pkt.baseColorFactor, 4u * sizeof(float));
                 meta.uvScaleAndCutoff[0] = pkt.texCoordScaleBias[0];
                 meta.uvScaleAndCutoff[1] = pkt.texCoordScaleBias[1];
@@ -2836,11 +4129,20 @@ namespace firedodo_d3d12_cutover
                 meta.uvScaleAndCutoff[3] = std::clamp(pkt.materialParams[0], 0.001f, 1.0f);
                 const bool isPbr = (meta.materialFlags & 32u) != 0u;
                 bool legacyEmissiveActive = false;
+                const U32 emSlotPre = (pkt.srvHeapIndices[3] >= 6u && pkt.srvHeapIndices[3] < 32768u)
+                    ? pkt.srvHeapIndices[3]
+                    : 0u;
+                const bool expectsPbrEmTex = (pkt.pbrEmissiveRgb[3] > 1.5f) && (pkt.pbrEmissiveRgb[3] < 2.5f);
                 if (pkt.pbrEmissiveRgb[3] > 0.0f)
                 {
-                    hdrExtras[0] = std::max(0.0f, pkt.pbrEmissiveRgb[0]);
-                    hdrExtras[1] = std::max(0.0f, pkt.pbrEmissiveRgb[1]);
-                    hdrExtras[2] = std::max(0.0f, pkt.pbrEmissiveRgb[2]);
+                    // Match lit_classic: emit zero while an authored PBR emissive texture is still pending/unbound
+                    // so a white emissiveFactor (1,1,1) never radiates solid white light.
+                    if (!expectsPbrEmTex || emSlotPre >= 6u)
+                    {
+                        hdrExtras[0] = std::max(0.0f, pkt.pbrEmissiveRgb[0]);
+                        hdrExtras[1] = std::max(0.0f, pkt.pbrEmissiveRgb[1]);
+                        hdrExtras[2] = std::max(0.0f, pkt.pbrEmissiveRgb[2]);
+                    }
                 }
                 else if (!isPbr && (meta.materialFlags & 1024u) != 0u &&
                          (pkt.materialParams[2] > 0.0f || pkt.materialParams[2] < -1.001f))
@@ -2905,6 +4207,25 @@ namespace firedodo_d3d12_cutover
                 {
                     meta.materialFlags |= kMatFlagDxrAlphaBlend;
                 }
+                if (draw.isAttachment)
+                {
+                    meta.materialFlags |= kMatFlagDxrAvatarAttachment;
+                }
+                // Bit 31 (DXR-only): marks solid rigged avatar body/head/eye/solid-clothing meshes (including
+                // BoM ALPHA_MASK heads/bodies) so DXR sun shadows never treat a BoM head/nose/torso as translucent
+                // 0.74x DOM hair cards or clamp its blocker distance up to 0.25 m.
+                constexpr U32 kMatFlagDxrSolidAvatarBody = 1u << 31;
+                if ((draw.materialFlags & 128u) != 0u &&
+                    draw.pipelineKind <= 1u &&
+                    (meta.materialFlags & (16u | 16384u | kMatFlagDxrAlphaBlend)) == 0u &&
+                    !draw.isFurShell &&
+                    draw.hairClass != firedodo_d3d12_hair_class::HairClass::HairCard &&
+                    (draw.skinClass == firedodo_d3d12_skin_class::SkinClass::Skin ||
+                     draw.skinClass == firedodo_d3d12_skin_class::SkinClass::Eye ||
+                     draw.pipelineKind == 0u))
+                {
+                    meta.materialFlags |= kMatFlagDxrSolidAvatarBody;
+                }
                 meta.baseColorHeapIdx = resolveReadyWorldTexSlotLocal(draw.textureSlot, 2u, true, bindlessPrepStats);
                 meta.normalHeapIdx = ((meta.materialFlags & 1u) != 0u)
                     ? resolveReadyWorldTexSlotLocal(draw.normalTextureSlot, 0u, false, bindlessPrepStats)
@@ -2921,11 +4242,18 @@ namespace firedodo_d3d12_cutover
                 meta.uvScaleAndCutoff[3] = std::clamp(draw.materialParams[0], 0.001f, 1.0f);
                 const bool isPbr = (meta.materialFlags & 32u) != 0u;
                 bool legacyEmissiveActive = false;
+                const bool expectsDrawEmTex = (draw.pbrEmissiveRgb[3] > 1.5f) && (draw.pbrEmissiveRgb[3] < 2.5f);
+                const U32 drawEmSlotPre = (draw.emissiveTextureSlot != 0u && expectsDrawEmTex)
+                    ? resolveReadyWorldTexSlotLocal(draw.emissiveTextureSlot, 0u, true, bindlessPrepStats)
+                    : 0u;
                 if (draw.pbrEmissiveRgb[3] > 0.0f)
                 {
-                    hdrExtras[0] = std::max(0.0f, draw.pbrEmissiveRgb[0]);
-                    hdrExtras[1] = std::max(0.0f, draw.pbrEmissiveRgb[1]);
-                    hdrExtras[2] = std::max(0.0f, draw.pbrEmissiveRgb[2]);
+                    if (!expectsDrawEmTex || drawEmSlotPre >= 6u)
+                    {
+                        hdrExtras[0] = std::max(0.0f, draw.pbrEmissiveRgb[0]);
+                        hdrExtras[1] = std::max(0.0f, draw.pbrEmissiveRgb[1]);
+                        hdrExtras[2] = std::max(0.0f, draw.pbrEmissiveRgb[2]);
+                    }
                 }
                 else if (!isPbr && (meta.materialFlags & 1024u) != 0u &&
                          (draw.materialParams[2] > 0.0f || draw.materialParams[2] < -1.001f))
@@ -2951,9 +4279,7 @@ namespace firedodo_d3d12_cutover
                 {
                     const U32 normSlotLow = meta.normalHeapIdx & 0xFFFFu;
                     const bool hasNormTex = ((meta.materialFlags & 1u) != 0u) && (normSlotLow >= 6u) && (normSlotLow < 32768u);
-                    const U32 emSlot = (draw.emissiveTextureSlot != 0u && draw.pbrEmissiveRgb[3] > 1.5f && draw.pbrEmissiveRgb[3] < 2.5f)
-                        ? resolveReadyWorldTexSlotLocal(draw.emissiveTextureSlot, 0u, true, bindlessPrepStats)
-                        : 0u;
+                    const U32 emSlot = drawEmSlotPre;
                     const bool hasEmTex = (emSlot >= 6u && emSlot < 32768u);
                     const bool emModBase = (draw.pbrEmissiveRgb[3] >= 2.5f) || legacyEmissiveActive;
                     meta.samplerHeapIdx =
@@ -2991,6 +4317,42 @@ namespace firedodo_d3d12_cutover
                 const auto& spanSt = staticArenaCopySpanState();
                 const U64 curWriteSerial = spanSt.lastCommittedWriteSerial;
                 const U64 curRecycleEpoch = firedodoQueryDirectNativeStaticArenaRecycleEpoch();
+                // A repack moved the same geometry to new places: the casters outside the view move
+                // with it. Slices that were not live any more fall out here.
+                if (!worldTeleportedThisFrame && !sStickyDxrStaticCache.entries.empty() &&
+                    sStickyDxrStaticCache.arenaGen != pktStaticArenaGeneration)
+                {
+                    const auto arenaMoves =
+                        firedodo_dxr_static::arenaMoveJournal().into(pktStaticArenaGeneration);
+                    if (arenaMoves && arenaMoves->oldGeneration() == sStickyDxrStaticCache.arenaGen)
+                    {
+                        decltype(sStickyDxrStaticCache.entries) movedEntries;
+                        movedEntries.reserve(sStickyDxrStaticCache.entries.size());
+                        for (const auto& [oldKey, oldEntry] : sStickyDxrStaticCache.entries)
+                        {
+                            StickyDxrStaticKey key = oldKey;
+                            StickyDxrStaticEntry entry = oldEntry;
+                            if (!arenaMoves->move(key) || !arenaMoves->move(entry.part.range))
+                            {
+                                continue;
+                            }
+                            entry.part.instanceMeta.firstIndex = key.firstIndex;
+                            entry.part.instanceMeta.baseVertex = key.baseVertex;
+                            // persistentKey64 hashed pre-repack arena offsets; clear until next visible refresh.
+                            entry.persistentKey64 = 0u;
+                            movedEntries.emplace(key, entry);
+                        }
+                        sStickyDxrStaticCache.entries.swap(movedEntries);
+                        sStickyDxrStaticCache.rebuildMaxOrdinals();
+                        sStickyDxrStaticCache.arenaGen = pktStaticArenaGeneration;
+                        sStickyDxrStaticCache.staticVb = st.directPresentStaticVertexDefault;
+                        sStickyDxrStaticCache.staticIb = st.directPresentStaticIndexDefault;
+                        sStickyDxrStaticCache.lastRecycleEpoch = curRecycleEpoch;
+                        sStickyDxrStaticCache.lastUploadedVerts = st.staticArenaGpuUploadedVerts;
+                        sStickyDxrStaticCache.lastUploadedIndices = st.staticArenaGpuUploadedIndices;
+                        sDxrStaticSnapCache.valid = false;
+                    }
+                }
                 const bool missedWriteCommit =
                     (sStickyDxrStaticCache.lastWriteSerial != 0u) &&
                     (curWriteSerial != sStickyDxrStaticCache.lastWriteSerial) &&
@@ -3018,6 +4380,9 @@ namespace firedodo_d3d12_cutover
                     {
                         sDxrStaticSnapCache.valid = false;
                     }
+                    sDxrStaticSnapCache.buildStickySerial = 0u;
+                    sDxrStaticSnapCache.lastReuseStickySerial = 0u;
+                    sDxrStaticSnapCache.hasOffFrustumStickyParts = false;
                     sStickyDxrStaticCache.clear();
                     sStickyDxrStaticCache.arenaGen = pktStaticArenaGeneration;
                     sStickyDxrStaticCache.staticVb = st.directPresentStaticVertexDefault;
@@ -3058,7 +4423,7 @@ namespace firedodo_d3d12_cutover
                             if (overlapsSortedIntervals(bv, r.vertexCount, vertWrites) ||
                                 overlapsSortedIntervals(r.firstIndex, r.indexCount, idxWrites))
                             {
-                                it = sStickyDxrStaticCache.entries.erase(it);
+                                it = sStickyDxrStaticCache.eraseEntry(it);
                                 erasedOverwrittenSticky = true;
                             }
                             else
@@ -3125,7 +4490,7 @@ namespace firedodo_d3d12_cutover
                         draw.isParticle || draw.isHudAttachment ||
                         (draw.pipelineKind != 0u && draw.pipelineKind != 1u && !isDxrStaticBlendCand) ||
                         draw.riggedAvatarId != 0u ||
-                        (draw.ditherCoverage255 != 0u && draw.ditherCoverage255 != 255u))
+                        !firedodo_d3d12_avatar_proxy::shouldAdmitDitheredDrawToDxr(draw.ditherCoverage255))
                     {
                         continue;
                     }
@@ -3276,8 +4641,55 @@ namespace firedodo_d3d12_cutover
                 }
             }
 
+            const U64 curStickySerial = st.directPresentFrameSerial + 1u;
+            constexpr U64 kStickyRetainTtlFrames = 1800u;
+            constexpr U64 kStickyNearRetainTtlFrames = 3600u;
+            constexpr U64 kStickyMovedEvictCooldownFrames = 30u;
+            constexpr U64 kDxrEvictCooldownFrames = 6u;
+            struct RecentDxrEvictPos
+            {
+                float wx = 0.0f;
+                float wy = 0.0f;
+                float wz = 0.0f;
+                U64 expireSerial = 0u;
+            };
+            static thread_local std::unordered_map<U32, U64> sRecentDxrEvictedDrawIds;
+            static thread_local std::vector<RecentDxrEvictPos> sRecentDxrEvictedPositions;
+            if (worldTeleportedThisFrame)
+            {
+                sRecentDxrEvictedDrawIds.clear();
+                sRecentDxrEvictedPositions.clear();
+            }
+            else
+            {
+                for (auto rit = sRecentDxrEvictedDrawIds.begin(); rit != sRecentDxrEvictedDrawIds.end();)
+                {
+                    if (rit->second < curStickySerial) rit = sRecentDxrEvictedDrawIds.erase(rit);
+                    else ++rit;
+                }
+                sRecentDxrEvictedPositions.erase(
+                    std::remove_if(
+                        sRecentDxrEvictedPositions.begin(),
+                        sRecentDxrEvictedPositions.end(),
+                        [curStickySerial](const RecentDxrEvictPos& p) noexcept {
+                            return p.expireSerial < curStickySerial;
+                        }),
+                    sRecentDxrEvictedPositions.end());
+            }
+            const U64 curEvictionSerial = firedodo_step2a_cache::dxrStaticEvictionSerial();
+            const bool hasPendingDxrEvictions = (curEvictionSerial != sDxrStaticSnapCache.lastEvictionSerial);
+            const bool hasActiveDxrEvictionCooldown =
+                !sRecentDxrEvictedDrawIds.empty() || !sRecentDxrEvictedPositions.empty();
+            const bool snapStickyTtlFresh =
+                !sDxrStaticSnapCache.hasOffFrustumStickyParts ||
+                (sDxrStaticSnapCache.buildStickySerial != 0u &&
+                 curStickySerial >= sDxrStaticSnapCache.buildStickySerial &&
+                 (curStickySerial - sDxrStaticSnapCache.buildStickySerial) < kStickyRetainTtlFrames);
             const bool snapBaseMatch =
                 sDxrStaticSnapCache.valid &&
+                !hasPendingDxrEvictions &&
+                !hasActiveDxrEvictionCooldown &&
+                snapStickyTtlFresh &&
                 sDxrStaticSnapCache.snapshotEpoch != 0u &&
                 !worldTeleportedThisFrame &&
                 ng.submittedDxrStaticParts.size() == sDxrStaticSnapCache.cachedPartCount &&
@@ -3338,6 +4750,7 @@ namespace firedodo_d3d12_cutover
             {
                 staticPartsFromCacheHit = true;
                 sDxrStaticSnapCache.movingReuseStreak = 0u;
+                sDxrStaticSnapCache.lastReuseStickySerial = curStickySerial;
                 sDxrStaticSnapCache.lastCamX = camOxD;
                 sDxrStaticSnapCache.lastCamY = camOyD;
                 sDxrStaticSnapCache.lastCamZ = camOzD;
@@ -3352,6 +4765,27 @@ namespace firedodo_d3d12_cutover
             }
             else
             {
+                // Advance lastVisibleSerial for entries that remained continuously visible throughout
+                // prior exactSnapMatch / movingSnapReuse frames so standing still in a room never
+                // causes its walls to expire on the very first frame the user turns the camera.
+                if (sDxrStaticSnapCache.buildStickySerial != 0u &&
+                    sDxrStaticSnapCache.lastReuseStickySerial > sDxrStaticSnapCache.buildStickySerial &&
+                    !sStickyDxrStaticCache.entries.empty())
+                {
+                    const U64 buildSer = sDxrStaticSnapCache.buildStickySerial;
+                    const U64 reuseSer = sDxrStaticSnapCache.lastReuseStickySerial;
+                    for (auto& kv : sStickyDxrStaticCache.entries)
+                    {
+                        if (kv.second.lastVisibleSerial == buildSer)
+                        {
+                            kv.second.lastVisibleSerial = reuseSer;
+                            kv.second.lastSeenSerial = std::max(kv.second.lastSeenSerial, reuseSer);
+                        }
+                    }
+                }
+                sDxrStaticSnapCache.buildStickySerial = 0u;
+                sDxrStaticSnapCache.lastReuseStickySerial = 0u;
+                sDxrStaticSnapCache.hasOffFrustumStickyParts = false;
                 ng.submittedDxrStaticParts.clear();
                 ng.submittedDxrStaticSnapshotEpoch = 0u;
                 struct DxrStaticCandidate
@@ -3367,11 +4801,116 @@ namespace firedodo_d3d12_cutover
                 };
                 static thread_local std::vector<DxrStaticCandidate> sDxrStaticCandidates;
                 static thread_local std::vector<DxrStaticCandidate> sDxrStaticBlendCandidates;
+                static thread_local DxrFlatStampSet<U32, DxrFlatIntHash, 4096u> sMovedOrDynamicDrawIds;
+                static thread_local DxrFlatStampSet<U32, DxrFlatIntHash, 32768u> sVisibleDrawIds;
+                static thread_local DxrFlatStampSet<U64, DxrFlatIntHash, 32768u> sVisiblePersistentKeys;
+                static thread_local DxrFlatStampSet<StickyDxrStaticBaseKey, StickyDxrStaticBaseKeyHash, 4096u> sEvictStickyBaseKeys;
+                static thread_local DxrFlatStampSet<StickyDxrStaticBaseKey, StickyDxrStaticBaseKeyHash, 32768u> sAllPacketBaseKeys;
+                static thread_local DxrFlatStampSet<StickyDxrStaticSliceKey, StickyDxrStaticSliceKeyHash, 4096u> sEvictStickySliceKeys;
+                static thread_local DxrFlatStampSet<StickyDxrStaticSliceKey, StickyDxrStaticSliceKeyHash, 4096u> sEvictAllDrawIdsForSliceKeys;
+                static thread_local DxrFlatStampMap<StickyDxrStaticSliceKey, U8, StickyDxrStaticSliceKeyHash, 32768u> sVisibleSliceDrawIdMask;
                 sDxrStaticCandidates.clear();
                 sDxrStaticBlendCandidates.clear();
+                sMovedOrDynamicDrawIds.clear();
+                sVisibleDrawIds.clear();
+                sVisiblePersistentKeys.clear();
+                sEvictStickyBaseKeys.clear();
+                sAllPacketBaseKeys.clear();
+                sEvictStickySliceKeys.clear();
+                sEvictAllDrawIdsForSliceKeys.clear();
+                sVisibleSliceDrawIdMask.clear();
+                const bool needStickyVisibleLookups = !sStickyDxrStaticCache.entries.empty();
+                const bool persistentMetaAligned =
+                    (persistentMetaPtr != nullptr && persistentMetaCount == pktSceneDraws.size());
+                static thread_local std::vector<firedodo_step2a_cache::DxrStaticEvictionEvent> sDrainedDxrEvictions;
+                sDrainedDxrEvictions.clear();
+                if (hasPendingDxrEvictions)
+                {
+                    const bool evictOverflow =
+                        firedodo_step2a_cache::drainDxrStaticObjectEvictions(sDrainedDxrEvictions);
+                    if (evictOverflow)
+                    {
+                        sStickyDxrStaticCache.clear();
+                        sRecentDxrEvictedDrawIds.clear();
+                        sRecentDxrEvictedPositions.clear();
+                    }
+                    else
+                    {
+                        const U64 expireSer = curStickySerial + kDxrEvictCooldownFrames;
+                        for (const auto& ev : sDrainedDxrEvictions)
+                        {
+                            if (ev.localId != 0u)
+                            {
+                                sRecentDxrEvictedDrawIds[ev.localId] = expireSer;
+                            }
+                            if (ev.hasWorldPos && sRecentDxrEvictedPositions.size() < 256u)
+                            {
+                                sRecentDxrEvictedPositions.push_back(RecentDxrEvictPos{
+                                    ev.wx, ev.wy, ev.wz, expireSer});
+                            }
+                        }
+                    }
+                }
+                // Retain drained eviction IDs across kDxrEvictCooldownFrames so main-thread
+                // markDead/edit notifications never race ahead of an in-flight render packet.
+                for (const auto& kv : sRecentDxrEvictedDrawIds)
+                {
+                    sMovedOrDynamicDrawIds.insert(kv.first);
+                }
                 for (std::size_t di = 0u; di < pktSceneDraws.size(); ++di)
                 {
                     const auto& draw = pktSceneDraws[di];
+                    const bool isWorldGeomDraw =
+                        !draw.isHudAttachment && !draw.isParticle && !draw.isWater && !draw.isWaterExclusion;
+                    if (needStickyVisibleLookups && isWorldGeomDraw)
+                    {
+                        if (draw.drawId != 0u)
+                        {
+                            sVisibleDrawIds.insert(draw.drawId);
+                        }
+                        if (persistentMetaAligned)
+                        {
+                            const U64 pKey = persistentMetaPtr[di].persistentKey64;
+                            if (pKey != 0u)
+                            {
+                                sVisiblePersistentKeys.insert(pKey);
+                            }
+                        }
+                        if (draw.useStaticArena)
+                        {
+                            const StickyDxrStaticSliceKey slKey{
+                                draw.firstIndex, draw.baseVertex, draw.indexCount,
+                                draw.dxrSliceVertexCount, draw.dxrSliceRevision};
+                            sVisibleSliceDrawIdMask[slKey] |= (draw.drawId == 0u) ? 1u : 2u;
+                            sAllPacketBaseKeys.insert(StickyDxrStaticBaseKey{
+                                draw.firstIndex, draw.baseVertex, draw.indexCount,
+                                draw.dxrSliceVertexCount, draw.dxrSliceRevision, draw.drawId});
+                        }
+                    }
+                    // Track any draw that is currently dynamic or an attachment (even if filtered below) so
+                    // stale parked/closed static copies in sStickyDxrStaticCache are evicted immediately,
+                    // including across read-only fast-path (drawId==0) <-> per-object (drawId!=0) transitions.
+                    if (draw.isDynamicShadowCaster || draw.isAttachment)
+                    {
+                        if (draw.drawId != 0u)
+                        {
+                            sMovedOrDynamicDrawIds.insert(draw.drawId);
+                        }
+                        if (draw.useStaticArena)
+                        {
+                            const StickyDxrStaticSliceKey slKey{
+                                draw.firstIndex, draw.baseVertex, draw.indexCount,
+                                draw.dxrSliceVertexCount, draw.dxrSliceRevision};
+                            sEvictStickySliceKeys.insert(slKey);
+                            if (draw.drawId == 0u)
+                            {
+                                sEvictAllDrawIdsForSliceKeys.insert(slKey);
+                            }
+                            sEvictStickyBaseKeys.insert(StickyDxrStaticBaseKey{
+                                draw.firstIndex, draw.baseVertex, draw.indexCount,
+                                draw.dxrSliceVertexCount, draw.dxrSliceRevision, draw.drawId});
+                        }
+                    }
                     // R84 (DXR 6.1) + Wildfire R156 (PT Steg 5): Allow static-arena terrain (192m) and
                     // InvSrcAlpha static translucent glass/curtains (48m / 512 cap, reflection-only 0x01u) into DXR TLAS.
                     const bool isDxrStaticBlendCand =
@@ -3384,7 +4923,7 @@ namespace firedodo_d3d12_cutover
                         draw.isParticle || draw.isHudAttachment ||
                         (draw.pipelineKind != 0u && draw.pipelineKind != 1u && !isDxrStaticBlendCand) ||
                         draw.riggedAvatarId != 0u ||
-                        (draw.ditherCoverage255 != 0u && draw.ditherCoverage255 != 255u))
+                        !firedodo_d3d12_avatar_proxy::shouldAdmitDitheredDrawToDxr(draw.ditherCoverage255))
                     {
                         continue;
                     }
@@ -3487,7 +5026,6 @@ namespace firedodo_d3d12_cutover
                         staticCandCloser);
                     sDxrStaticCandidates.resize(maxVisibleStaticParts);
                 }
-                const U64 curStickySerial = st.directPresentFrameSerial + 1u;
                 auto captureSlotTexKey = [&](U32 rawSlot) noexcept -> U64 {
                     const U32 wi = firedodoWorldTexSrvSlotToPoolIdx(rawSlot);
                     if (wi < kDirectNativeWorldTexSlotCount)
@@ -3519,8 +5057,12 @@ namespace firedodo_d3d12_cutover
                 sLiveIdxSpans.clear();
                 sLiveVertSpans.reserve(sDxrStaticCandidates.size());
                 sLiveIdxSpans.reserve(sDxrStaticCandidates.size());
-                static thread_local std::unordered_map<StickyDxrStaticKey, U8, StickyDxrStaticKeyHash> sVisibleStickyKeys;
+                static thread_local DxrFlatStampMap<StickyDxrStaticKey, U8, StickyDxrStaticKeyHash, 16384u> sVisibleStickyKeys;
+                static thread_local std::vector<firedodo_dxr_sticky_static::StickyDxrStaticVisibleItem> sStickyVisibleItems;
+                static thread_local firedodo_dxr_sticky_static::StickyDxrStaticMatchScratch sStickyMatchScratch;
                 sVisibleStickyKeys.clear();
+                sStickyVisibleItems.clear();
+                sStickyVisibleItems.reserve(sDxrStaticCandidates.size());
                 ng.submittedDxrStaticParts.reserve(std::min<std::size_t>(kMaxDxrStaticParts, sDxrStaticCandidates.size() + 256u));
                 for (const auto& cand : sDxrStaticCandidates)
                 {
@@ -3540,7 +5082,11 @@ namespace firedodo_d3d12_cutover
                     part.worldCenter[0] = cand.worldCenter[0];
                     part.worldCenter[1] = cand.worldCenter[1];
                     part.worldCenter[2] = cand.worldCenter[2];
+                    part.worldHalfExtents[0] = std::isfinite(draw.worldHalfExtents[0]) ? std::max(0.0f, draw.worldHalfExtents[0]) : 0.0f;
+                    part.worldHalfExtents[1] = std::isfinite(draw.worldHalfExtents[1]) ? std::max(0.0f, draw.worldHalfExtents[1]) : 0.0f;
+                    part.worldHalfExtents[2] = std::isfinite(draw.worldHalfExtents[2]) ? std::max(0.0f, draw.worldHalfExtents[2]) : 0.0f;
                     part.hasWorldCenter = true;
+                    part.isAttachment = draw.isAttachment;
                     // I11 & I3a: Propagate true world AABB diameter from draw.worldHalfExtents because
                     // LLDrawable transforms carry unit scale (1,1,1), which otherwise collapses every
                     // static part radius to ~0.87 m in distant-foliage edge distance and emissive sizing.
@@ -3555,25 +5101,29 @@ namespace firedodo_d3d12_cutover
                     populatePartMaterialAndExtras(cand.drawIndex, draw, meta, part.hdrMaterialExtras);
                     // Wildfire R154c + R159 + R159f: Preserve R153 secondary-hit normal/emissive/sampler bits in
                     // meta.samplerHeapIdx and assign 3-bit hardware DXR InstanceMask:
-                    //   - fullbright / no-shadow / alpha-blend: 0x01u (reflection-only, no shadows)
-                    //   - compact enclosing lamp housing (bollard, lantern, sconce, spotlight can): 0x03u
-                    //     (reflection + crisp sun shadow, skips local punctual light self-shadowing on 0x04u)
-                    //   - all other opaque/masked world geometry: 0x07u (reflection + sun + local light shadow)
+                    //   - fullbright / explicit no-shadow: 0x01u (reflection-only, no shadows)
+                    //   - alpha-blend surfaces (foliage/hedges/curtains/glass): cast DXR shadows via
+                    //     evaluateDxrCandidateAlphaCoverage (matching raster shadow-map cutoffs so clear
+                    //     window glass transmits sunlight while hedges/foliage cast crisp shadows).
                     part.noShadowCaster =
-                        ((draw.materialFlags & (kMatFlagUnlitFullbright | kSceneRiggedNoShadowFlag)) != 0u) ||
-                        cand.isAlphaBlend;
+                        ((draw.materialFlags & (kMatFlagUnlitFullbright | kSceneRiggedNoShadowFlag)) != 0u);
                     part.noLocalLightShadowCaster = false;
+                    part.oneSided = !draw.opaqueDoubleSidedOrMirrored;
                     if (!part.noShadowCaster && !draw.isTerrain && !sActiveDxrLightWorldPos.empty())
                     {
                         const float hx = std::isfinite(draw.worldHalfExtents[0]) ? std::max(0.0f, draw.worldHalfExtents[0]) : 0.0f;
                         const float hy = std::isfinite(draw.worldHalfExtents[1]) ? std::max(0.0f, draw.worldHalfExtents[1]) : 0.0f;
                         const float hz = std::isfinite(draw.worldHalfExtents[2]) ? std::max(0.0f, draw.worldHalfExtents[2]) : 0.0f;
                         const float maxHalf = std::max({hx, hy, hz});
-                        if (maxHalf > 1e-4f && maxHalf <= 1.25f)
+                        // Only exempt genuinely compact lamp shades/globes (<=0.45m half-extent) or slender
+                        // lamp posts/bollards (<=0.22m XY half-extent) directly enclosing a local light source;
+                        // never strip local-light shadows from tables, counters, furniture, or nearby tabletop props.
+                        const bool isCompactLampHousing = (maxHalf > 1e-4f && maxHalf <= 0.45f);
+                        const bool isSlenderLampPost = (maxHalf > 1e-4f && hx <= 0.22f && hy <= 0.22f && hz <= 1.15f);
+                        if (isCompactLampHousing || isSlenderLampPost)
                         {
-                            const bool isSlenderLampPost = (hx <= 0.35f && hy <= 0.35f && hz <= 1.25f);
-                            const float marginXy = 0.08f;
-                            const float marginZ = isSlenderLampPost ? 0.18f : 0.08f;
+                            const float marginXy = 0.04f;
+                            const float marginZ = isSlenderLampPost ? 0.14f : 0.04f;
                             const float cxW = part.worldCenter[0];
                             const float cyW = part.worldCenter[1];
                             const float czW = part.worldCenter[2];
@@ -3592,66 +5142,122 @@ namespace firedodo_d3d12_cutover
                     part.instanceMeta = meta;
                     ng.submittedDxrStaticParts.push_back(part);
 
-                    // Retain opaque/alpha-masked walls, furniture, emissive lamps, and nearby static alpha-blend
-                    // overlays (<= 24m) in sticky DXR TLAS cache so curtains/glass behind the camera stay visible
-                    // in mirrors without bloating distant ANYHIT traversal.
                     const bool allowStickyStatic =
                         !draw.isTerrain &&
                         !draw.isDynamicShadowCaster &&
+                        !draw.isAttachment &&
                         (!cand.isAlphaBlend || cand.camRelDist <= 24.0f);
-                    if (allowStickyStatic)
-                    {
-                        const StickyDxrStaticKey skey{
+                    sStickyVisibleItems.push_back(firedodo_dxr_sticky_static::StickyDxrStaticVisibleItem{
+                        StickyDxrStaticBaseKey{
                             cand.range.firstIndex, cand.range.baseVertex, cand.range.indexCount,
-                            cand.range.vertexCount, cand.range.contentRevision, draw.staticWorldTransformHash};
-                        sVisibleStickyKeys[skey] = 1u;
-                        constexpr std::size_t kStickyDxrStaticMaxEntries = 4096u;
-                        const bool alreadySticky =
-                            (sStickyDxrStaticCache.entries.find(skey) != sStickyDxrStaticCache.entries.end());
-                        if (cand.camRelDist <= 64.0f)
+                            cand.range.vertexCount, cand.range.contentRevision, draw.drawId},
+                        draw.staticWorldTransformHash,
+                        allowStickyStatic,
+                        (cand.camRelDist <= 64.0f),
+                        (cand.camRelDist <= 28.0f)});
+                }
+                // Retain opaque/alpha-masked walls, furniture, emissive lamps, and nearby static alpha-blend
+                // overlays (<= 24m) in sticky DXR TLAS cache so curtains/glass behind the camera stay visible
+                // in mirrors without bloating distant ANYHIT traversal.
+                // Two-pass + closest-first matching claims exact transforms first, then matches moving draws
+                // closest-first (distance-gated for drawId==0 shared slices), then fills ordinal holes or
+                // allocates next ordinal < kMaxInstOrdinalProbe.
+                {
+                    constexpr std::size_t kStickyDxrStaticMaxEntries = 4096u;
+                    firedodo_dxr_sticky_static::matchAndUpdateVisibleStickyDxrStatic(
+                        sStickyDxrStaticCache,
+                        sStickyVisibleItems,
+                        sVisibleStickyKeys,
+                        sStickyMatchScratch,
+                        kStickyDxrStaticMaxEntries,
+                        [&](std::size_t ci) noexcept -> const float (&)[12] {
+                            return ng.submittedDxrStaticParts[ci].worldTransform;
+                        },
+                        [&](std::size_t ci) noexcept -> const float (&)[3] {
+                            return ng.submittedDxrStaticParts[ci].worldCenter;
+                        },
+                        [](const StickyDxrStaticEntry& e) noexcept -> const float (&)[12] {
+                            return e.part.worldTransform;
+                        },
+                        [](const StickyDxrStaticEntry& e) noexcept -> const float (&)[3] {
+                            return e.part.worldCenter;
+                        },
+                        [](const StickyDxrStaticEntry& e) noexcept -> U64 {
+                            return e.xformHash;
+                        },
+                        [&](StickyDxrStaticEntry& sentry,
+                            std::size_t ci,
+                            bool alreadySticky,
+                            const StickyDxrStaticEntry* prevEntry,
+                            bool movedThisFrame) {
+                            const auto& cand = sDxrStaticCandidates[ci];
+                            const auto& draw = pktSceneDraws[cand.drawIndex];
+                            sentry.part = ng.submittedDxrStaticParts[ci];
+                            // Clear per-frame tex-matrix indirection bit on cached off-frustum copy.
+                            sentry.part.instanceMeta.normalHeapIdx &= 0x0000FFFFu;
+                            sentry.lastSeenSerial = curStickySerial;
+                            sentry.lastVisibleSerial = curStickySerial;
+                            sentry.lastMovedSerial = movedThisFrame
+                                ? curStickySerial
+                                : ((alreadySticky && prevEntry != nullptr) ? prevEntry->lastMovedSerial : 0u);
+                            sentry.xformHash = draw.staticWorldTransformHash;
+                            sentry.persistentKey64 = persistentMetaAligned
+                                ? persistentMetaPtr[cand.drawIndex].persistentKey64
+                                : 0u;
+                            sentry.baseTexKey = captureSlotTexKey(sentry.part.instanceMeta.baseColorHeapIdx);
+                            sentry.normTexKey = captureSlotTexKey(sentry.part.instanceMeta.normalHeapIdx);
+                            sentry.ormTexKey = captureSlotTexKey(sentry.part.instanceMeta.ormHeapIdx);
+                            const U32 emSlot = (sentry.part.instanceMeta.samplerHeapIdx >> 16u) & 0x7FFFu;
+                            sentry.emTexKey = ((sentry.part.instanceMeta.samplerHeapIdx & 8u) != 0u)
+                                ? captureSlotTexKey(emSlot)
+                                : 0u;
+                            sentry.isAlphaMasked = (draw.pipelineKind == 1u);
+                            sentry.isAlphaBlend = cand.isAlphaBlend;
+                        },
+                        [&](U32 movedDrawId) {
+                            sMovedOrDynamicDrawIds.insert(movedDrawId);
+                        });
+                }
+                constexpr std::size_t kStickyDxrStaticCapPostPrune = 4096u;
+                if (sStickyDxrStaticCache.entries.size() > kStickyDxrStaticCapPostPrune)
+                {
+                    struct StickyEvictCand
+                    {
+                        U64 lastSeenSerial = 0u;
+                        StickyDxrStaticKey key{};
+                    };
+                    static thread_local std::vector<StickyEvictCand> sStickyEvictCands;
+                    sStickyEvictCands.clear();
+                    sStickyEvictCands.reserve(sStickyDxrStaticCache.entries.size());
+                    for (const auto& kv : sStickyDxrStaticCache.entries)
+                    {
+                        if (kv.second.lastSeenSerial < curStickySerial)
                         {
-                            if (!alreadySticky && sStickyDxrStaticCache.entries.size() >= kStickyDxrStaticMaxEntries &&
-                                cand.camRelDist <= 28.0f)
-                            {
-                                // Wildfire R159f: Replace the oldest off-frustum entry so nearby casters
-                                // you walk up to (trees/arches/pillars) are never turned away by a full cache.
-                                auto oldestIt = sStickyDxrStaticCache.entries.end();
-                                U64 oldestSerial = curStickySerial;
-                                for (auto eit = sStickyDxrStaticCache.entries.begin();
-                                     eit != sStickyDxrStaticCache.entries.end(); ++eit)
-                                {
-                                    if (eit->second.lastSeenSerial < oldestSerial)
-                                    {
-                                        oldestSerial = eit->second.lastSeenSerial;
-                                        oldestIt = eit;
-                                    }
-                                }
-                                if (oldestIt != sStickyDxrStaticCache.entries.end())
-                                {
-                                    sStickyDxrStaticCache.entries.erase(oldestIt);
-                                }
-                            }
-                            if (alreadySticky || sStickyDxrStaticCache.entries.size() < kStickyDxrStaticMaxEntries)
-                            {
-                                StickyDxrStaticEntry sentry{};
-                                sentry.part = part;
-                                // Clear per-frame tex-matrix indirection bit on cached off-frustum copy.
-                                sentry.part.instanceMeta.normalHeapIdx &= 0x0000FFFFu;
-                                sentry.lastSeenSerial = curStickySerial;
-                                sentry.baseTexKey = captureSlotTexKey(sentry.part.instanceMeta.baseColorHeapIdx);
-                                sentry.normTexKey = captureSlotTexKey(sentry.part.instanceMeta.normalHeapIdx);
-                                sentry.ormTexKey = captureSlotTexKey(sentry.part.instanceMeta.ormHeapIdx);
-                                const U32 emSlot = (sentry.part.instanceMeta.samplerHeapIdx >> 16u) & 0x7FFFu;
-                                sentry.emTexKey = ((sentry.part.instanceMeta.samplerHeapIdx & 8u) != 0u)
-                                    ? captureSlotTexKey(emSlot)
-                                    : 0u;
-                                sentry.isAlphaMasked = (draw.pipelineKind == 1u);
-                                sentry.isAlphaBlend = cand.isAlphaBlend;
-                                sStickyDxrStaticCache.entries[skey] = sentry;
-                            }
+                            sStickyEvictCands.push_back({kv.second.lastSeenSerial, kv.first});
+                        }
+                    }
+                    const std::size_t excess =
+                        sStickyDxrStaticCache.entries.size() - kStickyDxrStaticCapPostPrune;
+                    const std::size_t toDrop = std::min(excess, sStickyEvictCands.size());
+                    if (toDrop > 0u)
+                    {
+                        if (toDrop < sStickyEvictCands.size())
+                        {
+                            std::nth_element(
+                                sStickyEvictCands.begin(),
+                                sStickyEvictCands.begin() + static_cast<std::ptrdiff_t>(toDrop),
+                                sStickyEvictCands.end(),
+                                [](const StickyEvictCand& a, const StickyEvictCand& b) noexcept {
+                                    return a.lastSeenSerial < b.lastSeenSerial;
+                                });
+                        }
+                        for (std::size_t ei = 0u; ei < toDrop; ++ei)
+                        {
+                            sStickyDxrStaticCache.eraseKey(sStickyEvictCands[ei].key);
                         }
                     }
                 }
+                std::size_t offFrustumInjectedCount = 0u;
                 // Merge nearby off-frustum static shadow casters retained from recent camera orientations
                 // so rotating 360 deg never deletes walls, ceilings, pillars, or trees from DXR TLAS.
                 if (!sStickyDxrStaticCache.entries.empty() && ng.submittedDxrStaticParts.size() < kMaxDxrStaticParts)
@@ -3699,7 +5305,6 @@ namespace firedodo_d3d12_cutover
 
                     constexpr float kStickyRetainMaxDistSq = 56.0f * 56.0f;
                     constexpr float kStickyBlendMaxDistSq = 24.0f * 24.0f;
-                    constexpr U64 kStickyRetainTtlFrames = 1800u;
                     constexpr std::size_t kStickyMaxInjectPerFrame = 1024u;
                     constexpr std::size_t kStickyMaxBlendInjectPerFrame = 96u;
                     struct OffFrustumCand
@@ -3715,33 +5320,93 @@ namespace firedodo_d3d12_cutover
                     for (auto it = sStickyDxrStaticCache.entries.begin(); it != sStickyDxrStaticCache.entries.end();)
                     {
                         auto& entry = it->second;
-                        const U32 eBv = static_cast<U32>(std::max<S32>(0, entry.part.range.baseVertex));
-                        if (curStickySerial < entry.lastSeenSerial ||
-                            (curStickySerial - entry.lastSeenSerial) > kStickyRetainTtlFrames ||
-                            !firedodo_dxr_static::boundedRange(
-                                entry.part.range, st.staticArenaGpuUploadedVerts, st.staticArenaGpuUploadedIndices) ||
-                            conflictsWithLiveSpans(eBv, entry.part.range.vertexCount, entry.part.range.contentRevision, sLiveVertSpans, sLiveVertMaxEnd) ||
-                            conflictsWithLiveSpans(entry.part.range.firstIndex, entry.part.range.indexCount, entry.part.range.contentRevision, sLiveIdxSpans, sLiveIdxMaxEnd))
+                        const bool visibleThisFrame = (sVisibleStickyKeys.find(it->first) != sVisibleStickyKeys.end());
+                        if (!visibleThisFrame)
                         {
-                            it = sStickyDxrStaticCache.entries.erase(it);
-                            continue;
+                            const StickyDxrStaticSliceKey entrySliceKey{
+                                it->first.firstIndex, it->first.baseVertex, it->first.indexCount,
+                                it->first.vertexCount, it->first.contentRevision};
+                            const StickyDxrStaticBaseKey entryBaseKey{
+                                it->first.firstIndex, it->first.baseVertex, it->first.indexCount,
+                                it->first.vertexCount, it->first.contentRevision, it->first.drawId};
+                            const U8* slMaskPtr = sVisibleSliceDrawIdMask.find(entrySliceKey);
+                            const U8 slMask = (slMaskPtr != nullptr) ? *slMaskPtr : 0u;
+                            const bool drawIdSwitchedPath =
+                                (it->first.drawId == 0u)
+                                    ? ((slMask & 2u) != 0u && (slMask & 1u) == 0u)
+                                    : ((slMask & 1u) != 0u && (slMask & 2u) == 0u);
+                            const bool drawIdSliceReplaced =
+                                (it->first.drawId != 0u) &&
+                                sVisibleDrawIds.contains(it->first.drawId) &&
+                                !sAllPacketBaseKeys.contains(entryBaseKey);
+                            const bool persistentKeySliceReplaced =
+                                firedodo_dxr_sticky_static::shouldEvictNonVisibleStickyByPersistentKey(
+                                    entry.persistentKey64, sVisiblePersistentKeys);
+                            const bool recentlyMoved =
+                                (entry.lastMovedSerial != 0u) &&
+                                (curStickySerial >= entry.lastMovedSerial) &&
+                                ((curStickySerial - entry.lastMovedSerial) <= kStickyMovedEvictCooldownFrames);
+                            bool evictedMergedGroupByPos = false;
+                            if (it->first.drawId == 0u && !sRecentDxrEvictedPositions.empty())
+                            {
+                                const float padX = std::max(0.75f, entry.part.worldHalfExtents[0] + 0.75f);
+                                const float padY = std::max(0.75f, entry.part.worldHalfExtents[1] + 0.75f);
+                                const float padZ = std::max(0.75f, entry.part.worldHalfExtents[2] + 0.75f);
+                                for (const auto& ev : sRecentDxrEvictedPositions)
+                                {
+                                    if (std::fabs(ev.wx - entry.part.worldCenter[0]) <= padX &&
+                                        std::fabs(ev.wy - entry.part.worldCenter[1]) <= padY &&
+                                        std::fabs(ev.wz - entry.part.worldCenter[2]) <= padZ)
+                                    {
+                                        evictedMergedGroupByPos = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            const bool evictedDynamicOrMoved =
+                                sEvictStickyBaseKeys.contains(entryBaseKey) ||
+                                sEvictAllDrawIdsForSliceKeys.contains(entrySliceKey) ||
+                                (it->first.drawId == 0u &&
+                                 sEvictStickySliceKeys.contains(entrySliceKey)) ||
+                                (it->first.drawId != 0u &&
+                                 sMovedOrDynamicDrawIds.contains(it->first.drawId)) ||
+                                evictedMergedGroupByPos ||
+                                drawIdSwitchedPath ||
+                                drawIdSliceReplaced ||
+                                persistentKeySliceReplaced ||
+                                recentlyMoved;
+                            if (evictedDynamicOrMoved)
+                            {
+                                it = sStickyDxrStaticCache.eraseEntry(it);
+                                continue;
+                            }
                         }
                         const float dx = entry.part.worldCenter[0] - pktCamOrigin[0];
                         const float dy = entry.part.worldCenter[1] - pktCamOrigin[1];
                         const float dz = entry.part.worldCenter[2] - pktCamOrigin[2];
                         const float dSq = dx * dx + dy * dy + dz * dz;
                         const float entryMaxDistSq = entry.isAlphaBlend ? kStickyBlendMaxDistSq : kStickyRetainMaxDistSq;
-                        if (!std::isfinite(dSq) || dSq > entryMaxDistSq)
+                        const U64 entryMaxTtlFrames =
+                            (dSq <= (24.0f * 24.0f)) ? kStickyNearRetainTtlFrames : kStickyRetainTtlFrames;
+                        const U32 eBv = static_cast<U32>(std::max<S32>(0, entry.part.range.baseVertex));
+                        if (!std::isfinite(dSq) || dSq > entryMaxDistSq ||
+                            curStickySerial < entry.lastVisibleSerial ||
+                            (curStickySerial - entry.lastVisibleSerial) > entryMaxTtlFrames ||
+                            !firedodo_dxr_static::boundedRange(
+                                entry.part.range, st.staticArenaGpuUploadedVerts, st.staticArenaGpuUploadedIndices) ||
+                            conflictsWithLiveSpans(eBv, entry.part.range.vertexCount, entry.part.range.contentRevision, sLiveVertSpans, sLiveVertMaxEnd) ||
+                            conflictsWithLiveSpans(entry.part.range.firstIndex, entry.part.range.indexCount, entry.part.range.contentRevision, sLiveIdxSpans, sLiveIdxMaxEnd))
                         {
-                            it = sStickyDxrStaticCache.entries.erase(it);
+                            it = sStickyDxrStaticCache.eraseEntry(it);
                             continue;
                         }
                         if (dSq <= (24.0f * 24.0f))
                         {
-                            // Keep nearby room walls/lamps/overlays behind the camera warm for mirrors without pinning distant sims.
+                            // Keep nearby room walls/lamps/overlays behind the camera prioritized in LRU
+                            // while still enforcing the bounded kStickyNearRetainTtlFrames cap against lastVisibleSerial.
                             entry.lastSeenSerial = curStickySerial;
                         }
-                        if (sVisibleStickyKeys.find(it->first) == sVisibleStickyKeys.end())
+                        if (!visibleThisFrame)
                         {
                             FiredodoDxrStaticPartV1 safePart = entry.part;
                             const bool baseLive = isSlotTexKeyLive(safePart.instanceMeta.baseColorHeapIdx, entry.baseTexKey);
@@ -3805,6 +5470,7 @@ namespace firedodo_d3d12_cutover
                     for (const auto& ofc : sOffFrustumCands)
                     {
                         ng.submittedDxrStaticParts.push_back(ofc.part);
+                        ++offFrustumInjectedCount;
                     }
                     const std::size_t remAfterOpaque = std::min<std::size_t>(
                         (budgetRem > sOffFrustumCands.size()) ? (budgetRem - sOffFrustumCands.size()) : 0u,
@@ -3821,32 +5487,49 @@ namespace firedodo_d3d12_cutover
                     for (const auto& ofc : sOffFrustumBlendCands)
                     {
                         ng.submittedDxrStaticParts.push_back(ofc.part);
+                        ++offFrustumInjectedCount;
                     }
                 }
                 if (ng.submittedDxrStaticParts.size() > 1u)
                 {
+                    // Sort compact 32B range keys + gather once instead of swapping 192B FiredodoDxrStaticPartV1 structs in place.
+                    struct DxrStaticPartSortKey
+                    {
+                        U32 firstIndex = 0u;
+                        S32 baseVertex = 0;
+                        U32 indexCount = 0u;
+                        U32 vertexCount = 0u;
+                        U64 contentRevision = 0u;
+                        U32 srcIdx = 0u;
+                    };
+                    static thread_local std::vector<DxrStaticPartSortKey> sSortKeys;
+                    static thread_local std::vector<FiredodoDxrStaticPartV1> sSortedPartsScratch;
+                    const std::size_t nParts = ng.submittedDxrStaticParts.size();
+                    sSortKeys.resize(nParts);
+                    for (std::size_t pi = 0u; pi < nParts; ++pi)
+                    {
+                        const auto& r = ng.submittedDxrStaticParts[pi].range;
+                        sSortKeys[pi] = DxrStaticPartSortKey{
+                            r.firstIndex, r.baseVertex, r.indexCount, r.vertexCount, r.contentRevision,
+                            static_cast<U32>(pi)};
+                    }
                     std::sort(
-                        ng.submittedDxrStaticParts.begin(),
-                        ng.submittedDxrStaticParts.end(),
-                        [](const FiredodoDxrStaticPartV1& a, const FiredodoDxrStaticPartV1& b) noexcept -> bool {
-                            if (a.range.firstIndex != b.range.firstIndex)
-                            {
-                                return a.range.firstIndex < b.range.firstIndex;
-                            }
-                            if (a.range.baseVertex != b.range.baseVertex)
-                            {
-                                return a.range.baseVertex < b.range.baseVertex;
-                            }
-                            if (a.range.indexCount != b.range.indexCount)
-                            {
-                                return a.range.indexCount < b.range.indexCount;
-                            }
-                            if (a.range.vertexCount != b.range.vertexCount)
-                            {
-                                return a.range.vertexCount < b.range.vertexCount;
-                            }
-                            return a.range.contentRevision < b.range.contentRevision;
+                        sSortKeys.begin(),
+                        sSortKeys.end(),
+                        [](const DxrStaticPartSortKey& a, const DxrStaticPartSortKey& b) noexcept -> bool {
+                            if (a.firstIndex != b.firstIndex) return a.firstIndex < b.firstIndex;
+                            if (a.baseVertex != b.baseVertex) return a.baseVertex < b.baseVertex;
+                            if (a.indexCount != b.indexCount) return a.indexCount < b.indexCount;
+                            if (a.vertexCount != b.vertexCount) return a.vertexCount < b.vertexCount;
+                            if (a.contentRevision != b.contentRevision) return a.contentRevision < b.contentRevision;
+                            return a.srcIdx < b.srcIdx;
                         });
+                    sSortedPartsScratch.resize(nParts);
+                    for (std::size_t pi = 0u; pi < nParts; ++pi)
+                    {
+                        sSortedPartsScratch[pi] = ng.submittedDxrStaticParts[sSortKeys[pi].srcIdx];
+                    }
+                    ng.submittedDxrStaticParts.swap(sSortedPartsScratch);
                 }
                 std::size_t snapMaxEndVert = 0u;
                 std::size_t snapMaxEndIdx = 0u;
@@ -3881,6 +5564,10 @@ namespace firedodo_d3d12_cutover
                 sDxrStaticSnapCache.lastCamX = camOxD;
                 sDxrStaticSnapCache.lastCamY = camOyD;
                 sDxrStaticSnapCache.lastCamZ = camOzD;
+                sDxrStaticSnapCache.buildStickySerial = curStickySerial;
+                sDxrStaticSnapCache.lastReuseStickySerial = curStickySerial;
+                sDxrStaticSnapCache.lastEvictionSerial = curEvictionSerial;
+                sDxrStaticSnapCache.hasOffFrustumStickyParts = (offFrustumInjectedCount > 0u);
                 if (hasCurCamFwd)
                 {
                     sDxrStaticSnapCache.lastCamFwdX = curCamFwdX;
@@ -3902,6 +5589,9 @@ namespace firedodo_d3d12_cutover
             ng.submittedDxrStaticParts.clear();
             ng.submittedDxrStaticSnapshotEpoch = 0u;
             sDxrStaticSnapCache.valid = false;
+            sDxrStaticSnapCache.buildStickySerial = 0u;
+            sDxrStaticSnapCache.lastReuseStickySerial = 0u;
+            sDxrStaticSnapCache.hasOffFrustumStickyParts = false;
             sStickyDxrStaticCache.clear();
         }
         (void)staticPartsFromCacheHit;
@@ -3917,9 +5607,13 @@ namespace firedodo_d3d12_cutover
                 U32 indexCount = 0u;
                 U8 avatarPassRank = 2u;
                 bool isAlphaBlend = false;
+                bool isProxyPerVertexMaterial = false;
             };
             static thread_local std::vector<SkinnedDxrCand> sSkinnedDxrCands;
+            static thread_local std::vector<SkinnedDxrCand> sProxyDxrCands;
             sSkinnedDxrCands.clear();
+            sProxyDxrCands.clear();
+            const std::size_t proxyMatDrawCount = pktProxyMaterialDrawsPtr ? pktProxyMaterialDrawsPtr->size() : 0u;
             for (std::size_t di = 0u; di < pktSceneDraws.size(); ++di)
             {
                 const auto& draw = pktSceneDraws[di];
@@ -3937,9 +5631,19 @@ namespace firedodo_d3d12_cutover
                     draw.isTerrain || draw.isWater || draw.isWaterExclusion ||
                     draw.isParticle || draw.isHudAttachment ||
                     (draw.pipelineKind != 0u && draw.pipelineKind != 1u && !isDxrSkinnedBlendCand) ||
-                    (draw.ditherCoverage255 != 0u && draw.ditherCoverage255 != 255u))
+                    !firedodo_d3d12_avatar_proxy::shouldAdmitDitheredDrawToDxr(draw.ditherCoverage255))
                 {
                     continue;
+                }
+                if (draw.isProxyPerVertexMaterial)
+                {
+                    if (!pktProxyMaterialDrawsPtr ||
+                        draw.proxyMaterialCount == 0u ||
+                        static_cast<std::size_t>(draw.proxyMaterialFirstSlot) +
+                            static_cast<std::size_t>(draw.proxyMaterialCount) > proxyMatDrawCount)
+                    {
+                        continue;
+                    }
                 }
                 const std::size_t endVert =
                     static_cast<std::size_t>(draw.baseVertex) + draw.dxrSliceVertexCount;
@@ -3973,6 +5677,21 @@ namespace firedodo_d3d12_cutover
                     const float dz = draw.worldMatrixCamRel[11];
                     dSq = dx * dx + dy * dy + dz * dz;
                 }
+                if (draw.isProxyPerVertexMaterial)
+                {
+                    // Fynd 7: Admit nearby Animated 3D Proxies (Opaque <= 24m, AlphaMask/Hair <= 18m)
+                    // into DXR reflections & indirect GI (InstanceMask=0x01u, never shadows).
+                    const float proxyMaxDistSq = (draw.pipelineKind == 0u) ? (24.0f * 24.0f) : (18.0f * 18.0f);
+                    if (!std::isfinite(dSq) || dSq > proxyMaxDistSq)
+                    {
+                        continue;
+                    }
+                    sProxyDxrCands.push_back(SkinnedDxrCand{
+                        dSq, di, draw.drawId, draw.indexCount,
+                        static_cast<U8>(draw.pipelineKind == 0u ? 0u : 1u),
+                        false, true});
+                    continue;
+                }
                 if (isDxrSkinnedBlendCand && (!std::isfinite(dSq) || dSq > (28.0f * 28.0f)))
                 {
                     continue;
@@ -3980,7 +5699,7 @@ namespace firedodo_d3d12_cutover
                 sSkinnedDxrCands.push_back(SkinnedDxrCand{
                     dSq, di, draw.riggedAvatarId, draw.indexCount,
                     static_cast<U8>(isDxrSkinnedBlendCand ? 3u : 2u),
-                    isDxrSkinnedBlendCand});
+                    isDxrSkinnedBlendCand, false});
             }
             // Wildfire R156 (PT Steg 5 + Steg 6): Scale skinned BLAS part budget dynamically by active
             // quality tier (128 / 192 / 256) and apply two-pass avatar-fair prioritization so up to 12
@@ -3988,10 +5707,11 @@ namespace firedodo_d3d12_cutover
             // avatar (<= 28m) are guaranteed without alpha-blend ever evicting solid avatar bodies.
             const std::size_t maxDxrSkinnedParts = std::clamp<std::size_t>(
                 static_cast<std::size_t>(firedodoGetActiveDxrSkinnedPartCap()), 128u, 256u);
+            const std::size_t maxDxrProxyParts = std::min<std::size_t>(32u, maxDxrSkinnedParts / 4u);
             constexpr float kAvatarFairRadiusSq = 28.0f * 28.0f;
             constexpr std::size_t kAvatarFairGuaranteedParts = 12u;
             constexpr std::size_t kAvatarFairGuaranteedBlendParts = 6u;
-            if (sSkinnedDxrCands.size() > maxDxrSkinnedParts)
+            if (sSkinnedDxrCands.size() + sProxyDxrCands.size() > maxDxrSkinnedParts)
             {
                 std::sort(
                     sSkinnedDxrCands.begin(),
@@ -4054,6 +5774,22 @@ namespace firedodo_d3d12_cutover
                 if (a.indexCount != b.indexCount) return a.indexCount > b.indexCount;
                 return a.drawIdx < b.drawIdx;
             };
+            if (!sProxyDxrCands.empty() && maxDxrProxyParts > 0u)
+            {
+                if (sProxyDxrCands.size() > maxDxrProxyParts)
+                {
+                    std::partial_sort(
+                        sProxyDxrCands.begin(),
+                        sProxyDxrCands.begin() + static_cast<std::ptrdiff_t>(maxDxrProxyParts),
+                        sProxyDxrCands.end(),
+                        skinnedCandCloser);
+                    sProxyDxrCands.resize(maxDxrProxyParts);
+                }
+                sSkinnedDxrCands.insert(
+                    sSkinnedDxrCands.end(),
+                    sProxyDxrCands.begin(),
+                    sProxyDxrCands.end());
+            }
             if (sSkinnedDxrCands.size() > maxDxrSkinnedParts)
             {
                 std::partial_sort(
@@ -4067,6 +5803,49 @@ namespace firedodo_d3d12_cutover
             {
                 std::sort(sSkinnedDxrCands.begin(), sSkinnedDxrCands.end(), skinnedCandCloser);
             }
+            // Pre-reserve proxy sub-material vectors ONCE before the loop (avoiding O(P^2) MSVC
+            // exact-size reallocations) and use L1-local bitset checks instead of cross-TU
+            // resolveReadyWorldTexSlotLocal calls (proxy materials were already validated in Stage 1).
+            std::size_t estProxySubMats = 0u;
+            for (const SkinnedDxrCand& sc : sSkinnedDxrCands)
+            {
+                if (sc.isProxyPerVertexMaterial)
+                {
+                    estProxySubMats += static_cast<std::size_t>(pktSceneDraws[sc.drawIdx].proxyMaterialCount);
+                }
+            }
+            if (estProxySubMats > 0u)
+            {
+                const std::size_t wantCap = std::max<std::size_t>(estProxySubMats, 4096u);
+                if (ng.submittedDxrProxySubMeta.capacity() < estProxySubMats)
+                {
+                    ng.submittedDxrProxySubMeta.reserve(wantCap);
+                }
+                if (ng.submittedDxrProxySubExtras.capacity() < estProxySubMats)
+                {
+                    ng.submittedDxrProxySubExtras.reserve(wantCap);
+                }
+            }
+            auto resolveProxyDxrTexFast = [&](U32 slotVal, U32 fallbackSlot, bool fullChannels) noexcept -> U32 {
+                const U32 wi = firedodoWorldTexSrvSlotToPoolIdx(slotVal);
+                if (wi < kDirectNativeWorldTexSlotCount)
+                {
+                    if (testWorldSlotBit(slotPacketValidBits, wi) &&
+                        testWorldSlotBit(slotExtentReadyBits, wi) &&
+                        (!fullChannels || testWorldSlotBit(slotNonBc5BindableBits, wi)))
+                    {
+                        return slotVal;
+                    }
+                    return fallbackSlot;
+                }
+                if (slotVal < kDirectNativeWorldTexBaseSlot && slotVal != 4u && slotVal != 5u)
+                {
+                    return slotVal;
+                }
+                return fallbackSlot;
+            };
+            static thread_local std::unordered_map<U64, std::pair<U32, U32>> sProxySubMetaDedup;
+            sProxySubMetaDedup.clear();
             for (const SkinnedDxrCand& sc : sSkinnedDxrCands)
             {
                 const std::size_t di = sc.drawIdx;
@@ -4085,7 +5864,142 @@ namespace firedodo_d3d12_cutover
                 meta.vbArenaKind = 2u;
                 meta.firstIndex = draw.firstIndex;
                 meta.baseVertex = draw.baseVertex;
-                populatePartMaterialAndExtras(di, draw, meta, part.hdrMaterialExtras);
+                if (sc.isProxyPerVertexMaterial && pktProxyMaterialDrawsPtr)
+                {
+                    const U64 tableKey =
+                        (static_cast<U64>(draw.proxyMaterialFirstSlot) << 16u) |
+                        static_cast<U64>(draw.proxyMaterialCount);
+                    U32 relStart = 0u;
+                    U32 relCount = 0u;
+                    auto itDedup = sProxySubMetaDedup.find(tableKey);
+                    if (itDedup != sProxySubMetaDedup.end())
+                    {
+                        relStart = itDedup->second.first;
+                        relCount = itDedup->second.second;
+                    }
+                    else
+                    {
+                        relStart = static_cast<U32>(ng.submittedDxrProxySubMeta.size());
+                        relCount = static_cast<U32>(draw.proxyMaterialCount);
+                        for (U32 mi = 0u; mi < relCount; ++mi)
+                        {
+                            const auto& pm = (*pktProxyMaterialDrawsPtr)[
+                                static_cast<std::size_t>(draw.proxyMaterialFirstSlot) + mi];
+                            FiredodoGpuInstanceMetaV1 subMeta{};
+                            std::array<float, 4> subExtras{0.0f, 0.0f, 0.0f, 0.0f};
+                            subMeta.vbArenaKind = 2u;
+                            subMeta.firstIndex = draw.firstIndex;
+                            subMeta.baseVertex = draw.baseVertex;
+                            subMeta.materialFlags =
+                                ((pm.materialFlags & ~kFiredodoInternalDrawFlagsMask) & ~kMatFlagDxrProxyPerVertexMat) |
+                                128u;
+                            const bool pmIsPbr = (subMeta.materialFlags & 32u) != 0u;
+                            const bool pmAuthoredPbrMask = pmIsPbr && ((subMeta.materialFlags & kPbrAuthoredMask) != 0u);
+                            const bool pmUseStochBlend =
+                                (pm.pipelineKind == 2u) ||
+                                (pm.pipelineKind == 1u && pm.texCoordScaleBias[2] <= 0.0f && !pmAuthoredPbrMask);
+                            if (pmUseStochBlend)
+                            {
+                                subMeta.materialFlags |= kMatFlagDxrAlphaBlend;
+                            }
+                            subMeta.baseColorHeapIdx = resolveProxyDxrTexFast(pm.textureSlot, 2u, true);
+                            subMeta.normalHeapIdx = ((subMeta.materialFlags & 1u) != 0u)
+                                ? resolveProxyDxrTexFast(pm.normalTextureSlot, 0u, false)
+                                : 0u;
+                            subMeta.ormHeapIdx = ((subMeta.materialFlags & (2u | 8u)) != 0u)
+                                ? resolveProxyDxrTexFast(pm.ormTextureSlot, 0u, true)
+                                : 0u;
+                            std::memcpy(subMeta.baseColor, pm.baseColor.data(), 4u * sizeof(float));
+                            subMeta.uvScaleAndCutoff[0] = pm.texCoordScaleBias[0];
+                            subMeta.uvScaleAndCutoff[1] = pm.texCoordScaleBias[1];
+                            if (pm.pipelineKind == 0u)
+                            {
+                                subMeta.uvScaleAndCutoff[2] = 0.0f;
+                            }
+                            else if (pmUseStochBlend)
+                            {
+                                subMeta.uvScaleAndCutoff[2] = 0.001f;
+                            }
+                            else if (pm.texCoordScaleBias[2] > 0.0f)
+                            {
+                                subMeta.uvScaleAndCutoff[2] = std::max(0.02f, pm.texCoordScaleBias[2]);
+                            }
+                            else
+                            {
+                                subMeta.uvScaleAndCutoff[2] = 1.0f / 2048.0f;
+                            }
+                            subMeta.uvScaleAndCutoff[3] = std::clamp(pm.materialParams[0], 0.001f, 1.0f);
+                            bool legacyEmissiveActive = false;
+                            if (pm.pbrEmissiveRgb[3] > 0.0f)
+                            {
+                                subExtras[0] = std::max(0.0f, pm.pbrEmissiveRgb[0]);
+                                subExtras[1] = std::max(0.0f, pm.pbrEmissiveRgb[1]);
+                                subExtras[2] = std::max(0.0f, pm.pbrEmissiveRgb[2]);
+                            }
+                            else if (!pmIsPbr && (subMeta.materialFlags & 1024u) != 0u &&
+                                     (pm.materialParams[2] > 0.0f || pm.materialParams[2] < -1.001f))
+                            {
+                                const float emStrength = (pm.materialParams[2] > 0.0f)
+                                    ? pm.materialParams[2]
+                                    : (-pm.materialParams[2] - 1.0f);
+                                subExtras[0] = std::max(0.0f, pm.baseColor[0]) * emStrength;
+                                subExtras[1] = std::max(0.0f, pm.baseColor[1]) * emStrength;
+                                subExtras[2] = std::max(0.0f, pm.baseColor[2]) * emStrength;
+                                legacyEmissiveActive = (emStrength > 0.0f);
+                            }
+                            else if (!pmIsPbr && (pm.materialFlags & kMatFlagUnlitFullbright) != 0u &&
+                                     pm.materialParams[2] > 0.56f)
+                            {
+                                const float emStrength = pm.materialParams[2] - 0.55f;
+                                subExtras[0] = std::max(0.0f, pm.baseColor[0]) * emStrength;
+                                subExtras[1] = std::max(0.0f, pm.baseColor[1]) * emStrength;
+                                subExtras[2] = std::max(0.0f, pm.baseColor[2]) * emStrength;
+                                legacyEmissiveActive = true;
+                            }
+                            subExtras[3] = pmIsPbr ? std::clamp(pm.materialParams[1], 0.0f, 1.0f) : 0.0f;
+                            const U32 normSlotLow = subMeta.normalHeapIdx & 0xFFFFu;
+                            const bool hasNormTex =
+                                ((subMeta.materialFlags & 1u) != 0u) && (normSlotLow >= 6u) && (normSlotLow < 32768u);
+                            const U32 emSlot =
+                                (pm.emissiveTextureSlot != 0u && pm.pbrEmissiveRgb[3] > 1.5f && pm.pbrEmissiveRgb[3] < 2.5f)
+                                    ? resolveProxyDxrTexFast(pm.emissiveTextureSlot, 0u, true)
+                                    : 0u;
+                            const bool hasEmTex = (emSlot >= 6u && emSlot < 32768u);
+                            const bool emModBase = (pm.pbrEmissiveRgb[3] >= 2.5f) || legacyEmissiveActive;
+                            subMeta.samplerHeapIdx =
+                                (hasEmTex ? 8u : 0u) |
+                                (emModBase ? 16u : 0u) |
+                                (hasEmTex ? ((emSlot & 0x7FFFu) << 16u) : 0u) |
+                                (hasNormTex ? 0x80000000u : 0u);
+                            ng.submittedDxrProxySubMeta.push_back(subMeta);
+                            ng.submittedDxrProxySubExtras.push_back(subExtras);
+                        }
+                        sProxySubMetaDedup.emplace(tableKey, std::make_pair(relStart, relCount));
+                    }
+                    meta.baseColorHeapIdx = relStart;
+                    meta.normalHeapIdx = 0u;
+                    meta.ormHeapIdx = relCount;
+                    meta.materialFlags = kMatFlagDxrProxyPerVertexMat | 128u;
+                    meta.samplerHeapIdx = 0u;
+                    meta.baseColor[0] = 1.0f;
+                    meta.baseColor[1] = 1.0f;
+                    meta.baseColor[2] = 1.0f;
+                    meta.baseColor[3] = 1.0f;
+                    meta.uvScaleAndCutoff[0] = 1.0f;
+                    meta.uvScaleAndCutoff[1] = 1.0f;
+                    meta.uvScaleAndCutoff[2] = (draw.pipelineKind == 2u)
+                        ? 0.001f
+                        : ((draw.pipelineKind == 1u) ? 0.35f : 0.0f);
+                    meta.uvScaleAndCutoff[3] = 0.55f;
+                    part.hdrMaterialExtras[0] = 0.0f;
+                    part.hdrMaterialExtras[1] = 0.0f;
+                    part.hdrMaterialExtras[2] = 0.0f;
+                    part.hdrMaterialExtras[3] = 0.0f;
+                }
+                else
+                {
+                    populatePartMaterialAndExtras(di, draw, meta, part.hdrMaterialExtras);
+                }
                 // Wildfire R154c: Store skinned AABB diagonal extent and live world center on the part struct
                 // instead of clobbering R153 normal/emissive/sampler bits in meta.samplerHeapIdx, and carry
                 // fullbright / kSceneRiggedNoShadowFlag into DXR InstanceMask (0x01 vs 0x03).
@@ -4108,9 +6022,13 @@ namespace firedodo_d3d12_cutover
                     part.worldCenter[2] = draw.worldMatrixCamRel[11] + pktCamOrigin[2];
                     part.hasWorldCenter = true;
                 }
+                const float proxyDx = part.worldCenter[0] - pktCamOrigin[0];
+                const float proxyDy = part.worldCenter[1] - pktCamOrigin[1];
+                const float proxyDz = part.worldCenter[2] - pktCamOrigin[2];
+                const float proxyDistSq = proxyDx * proxyDx + proxyDy * proxyDy + proxyDz * proxyDz;
                 part.noShadowCaster =
                     ((draw.materialFlags & (kMatFlagUnlitFullbright | kSceneRiggedNoShadowFlag)) != 0u) ||
-                    sc.isAlphaBlend;
+                    (sc.isProxyPerVertexMaterial && proxyDistSq > (24.0f * 24.0f));
                 part.instanceMeta = meta;
                 ng.submittedDxrSkinnedParts.push_back(part);
                 ng.submittedDxrSkinnedSliceKeys.push_back(draw.dxrSliceSourceVbo);
@@ -4120,6 +6038,177 @@ namespace firedodo_d3d12_cutover
             {
                 ng.submittedDxrSkinnedVbResource = gpuSkinBatch.plannedSkinnedCurrVb;
                 ng.submittedDxrRiggedIbResource = gpuSkinBatch.plannedRiggedIb;
+            }
+        }
+        // Admit moving non-static dynamic draws (flexible prims: flexi hair, skirts, tails, flags, plumes)
+        // into the dynamic DXR BLAS list (vbArenaKind = 3u reading the current frame's dynamic upload VB/IB)
+        // so swaying flexi prims appear in RT mirrors and cast live DXR shadows.
+        if (dynamicBuffersReady &&
+            slot < 3u &&
+            st.directPresentVertexUpload[slot] != nullptr &&
+            st.directPresentIndexUpload[slot] != nullptr &&
+            !activeVertsRef.empty() &&
+            !activeIndicesRef.empty())
+        {
+            struct DynamicFlexiDxrCand
+            {
+                float distSq = 0.0f;
+                std::size_t drawIdx = 0u;
+                U32 vertCount = 0u;
+                std::array<float, 12> worldXform{};
+                std::array<float, 3> worldCenter{};
+            };
+            static thread_local std::vector<DynamicFlexiDxrCand> sFlexiDxrCands;
+            sFlexiDxrCands.clear();
+            const std::size_t totalDynVerts = activeVertsRef.size();
+            const std::size_t totalDynIndices = activeIndicesRef.size();
+            constexpr float kMaxFlexiDxrDistSq = 48.0f * 48.0f;
+            constexpr std::size_t kMaxFlexiDxrParts = 64u;
+            for (std::size_t di = 0u; di < pktSceneDraws.size(); ++di)
+            {
+                const auto& draw = pktSceneDraws[di];
+                if (draw.useStaticArena ||
+                    (draw.materialFlags & kFiredodoGpuSkinnedArenaFlag) != 0u ||
+                    !draw.isDynamicShadowCaster ||
+                    draw.indexCount < 3u ||
+                    draw.baseVertex < 0 ||
+                    draw.isTerrain || draw.isWater || draw.isWaterExclusion ||
+                    draw.isParticle || draw.isHudAttachment)
+                {
+                    continue;
+                }
+                const bool isFlexiBlendCand =
+                    (draw.pipelineKind == 2u) &&
+                    (draw.blendMode == 0u) &&
+                    (draw.baseColor[3] >= 0.05f);
+                if (draw.pipelineKind != 0u && draw.pipelineKind != 1u && !isFlexiBlendCand)
+                {
+                    continue;
+                }
+                if (!firedodo_d3d12_avatar_proxy::shouldAdmitDitheredDrawToDxr(draw.ditherCoverage255))
+                {
+                    continue;
+                }
+                const std::size_t endIdx = static_cast<std::size_t>(draw.firstIndex) + draw.indexCount;
+                if (endIdx > totalDynIndices)
+                {
+                    continue;
+                }
+                U32 maxRelIdx = 0u;
+                for (std::size_t ii = draw.firstIndex; ii < endIdx; ++ii)
+                {
+                    const U32 idxVal = activeIndicesRef[ii];
+                    if (idxVal > maxRelIdx) maxRelIdx = idxVal;
+                }
+                const U32 flexVertCount = maxRelIdx + 1u;
+                if (flexVertCount < 3u ||
+                    static_cast<std::size_t>(draw.baseVertex) + flexVertCount > totalDynVerts)
+                {
+                    continue;
+                }
+                std::array<float, 12> xform{};
+                if (!firedodo_dxr_static::worldTransform(draw.worldMatrixCamRel, pktCamOrigin, xform))
+                {
+                    continue;
+                }
+                const auto& m = draw.worldMatrixCamRel;
+                float cx = m[3];
+                float cy = m[7];
+                float cz = m[11];
+                if (draw.hasLocalCenter &&
+                    std::isfinite(draw.localCenter[0]) &&
+                    std::isfinite(draw.localCenter[1]) &&
+                    std::isfinite(draw.localCenter[2]))
+                {
+                    cx += m[0] * draw.localCenter[0] + m[1] * draw.localCenter[1] + m[2] * draw.localCenter[2];
+                    cy += m[4] * draw.localCenter[0] + m[5] * draw.localCenter[1] + m[6] * draw.localCenter[2];
+                    cz += m[8] * draw.localCenter[0] + m[9] * draw.localCenter[1] + m[10] * draw.localCenter[2];
+                }
+                const float dSq = cx * cx + cy * cy + cz * cz;
+                if (!std::isfinite(dSq) || dSq > kMaxFlexiDxrDistSq)
+                {
+                    continue;
+                }
+                sFlexiDxrCands.push_back(DynamicFlexiDxrCand{
+                    dSq, di, flexVertCount, xform,
+                    {cx + pktCamOrigin[0], cy + pktCamOrigin[1], cz + pktCamOrigin[2]}});
+            }
+            if (sFlexiDxrCands.size() > kMaxFlexiDxrParts)
+            {
+                std::nth_element(
+                    sFlexiDxrCands.begin(),
+                    sFlexiDxrCands.begin() + static_cast<std::ptrdiff_t>(kMaxFlexiDxrParts),
+                    sFlexiDxrCands.end(),
+                    [](const DynamicFlexiDxrCand& a, const DynamicFlexiDxrCand& b) noexcept {
+                        return (a.distSq != b.distSq) ? (a.distSq < b.distSq) : (a.drawIdx < b.drawIdx);
+                    });
+                sFlexiDxrCands.resize(kMaxFlexiDxrParts);
+            }
+            if (!sFlexiDxrCands.empty())
+            {
+                // Sort deterministically by prim/material/topology identity before deriving
+                // sliceKeys so BLAS cache entries stay stable when flexi distances cross.
+                std::sort(
+                    sFlexiDxrCands.begin(),
+                    sFlexiDxrCands.end(),
+                    [&pktSceneDraws](const DynamicFlexiDxrCand& a, const DynamicFlexiDxrCand& b) noexcept {
+                        const auto& da = pktSceneDraws[a.drawIdx];
+                        const auto& db = pktSceneDraws[b.drawIdx];
+                        if (da.drawId != db.drawId) return da.drawId < db.drawId;
+                        if (da.textureSlot != db.textureSlot) return da.textureSlot < db.textureSlot;
+                        if (da.indexCount != db.indexCount) return da.indexCount < db.indexCount;
+                        if (a.vertCount != b.vertCount) return a.vertCount < b.vertCount;
+                        return a.drawIdx < b.drawIdx;
+                    });
+                static thread_local std::unordered_map<U64, U32> sFlexSliceDupCounts;
+                sFlexSliceDupCounts.clear();
+                const U64 flexPoseRev = st.directPresentFrameSerial + 1u;
+                for (std::size_t fi = 0u; fi < sFlexiDxrCands.size(); ++fi)
+                {
+                    const auto& fc = sFlexiDxrCands[fi];
+                    const auto& draw = pktSceneDraws[fc.drawIdx];
+                    FiredodoDxrStaticPartV1 part{};
+                    part.range = firedodo_dxr_static::GeometryRange{
+                        draw.firstIndex, draw.indexCount, draw.baseVertex, fc.vertCount, 0u};
+                    std::memcpy(part.worldTransform, fc.worldXform.data(), sizeof(part.worldTransform));
+                    part.worldCenter[0] = fc.worldCenter[0];
+                    part.worldCenter[1] = fc.worldCenter[1];
+                    part.worldCenter[2] = fc.worldCenter[2];
+                    part.worldHalfExtents[0] = std::isfinite(draw.worldHalfExtents[0]) ? std::max(0.0f, draw.worldHalfExtents[0]) : 0.0f;
+                    part.worldHalfExtents[1] = std::isfinite(draw.worldHalfExtents[1]) ? std::max(0.0f, draw.worldHalfExtents[1]) : 0.0f;
+                    part.worldHalfExtents[2] = std::isfinite(draw.worldHalfExtents[2]) ? std::max(0.0f, draw.worldHalfExtents[2]) : 0.0f;
+                    part.hasWorldCenter = true;
+                    part.isAttachment = draw.isAttachment;
+                    part.oneSided = !draw.opaqueDoubleSidedOrMirrored;
+                    const float extDiag = std::sqrt(
+                        part.worldHalfExtents[0] * part.worldHalfExtents[0] +
+                        part.worldHalfExtents[1] * part.worldHalfExtents[1] +
+                        part.worldHalfExtents[2] * part.worldHalfExtents[2]);
+                    part.skinnedAabbExtent = std::clamp(extDiag * 2.0f, 0.01f, 256.0f);
+                    FiredodoGpuInstanceMetaV1 meta{};
+                    meta.vbArenaKind = 3u;
+                    meta.firstIndex = draw.firstIndex;
+                    meta.baseVertex = draw.baseVertex;
+                    populatePartMaterialAndExtras(fc.drawIdx, draw, meta, part.hdrMaterialExtras);
+                    part.noShadowCaster =
+                        ((draw.materialFlags & (kMatFlagUnlitFullbright | kSceneRiggedNoShadowFlag)) != 0u);
+                    part.instanceMeta = meta;
+                    const U64 flexBaseHash =
+                        0x464C455800000000ULL ^
+                        (static_cast<U64>(draw.drawId != 0u ? draw.drawId : static_cast<U32>(fc.drawIdx + 1u)) * 0x9E3779B97F4A7C15ULL) ^
+                        (static_cast<U64>(draw.textureSlot) * 0xBF58476D1CE4E5B9ULL) ^
+                        (static_cast<U64>(draw.materialFlags) << 24u) ^
+                        (static_cast<U64>(draw.indexCount) << 12u) ^
+                        static_cast<U64>(fc.vertCount);
+                    const U32 dupOrdinal = sFlexSliceDupCounts[flexBaseHash]++;
+                    const U64 flexSliceKey =
+                        flexBaseHash ^ (static_cast<U64>(dupOrdinal) * 0x94D049BB133111EBULL);
+                    ng.submittedDxrSkinnedParts.push_back(part);
+                    ng.submittedDxrSkinnedSliceKeys.push_back(flexSliceKey);
+                    ng.submittedDxrSkinnedPoseHashes.push_back(flexPoseRev);
+                }
+                ng.submittedDxrDynamicVbResource = st.directPresentVertexUpload[slot];
+                ng.submittedDxrDynamicIbResource = st.directPresentIndexUpload[slot];
             }
         }
         if (!ng.submittedDxrStaticParts.empty())
@@ -4147,37 +6236,47 @@ namespace firedodo_d3d12_cutover
             static thread_local WorldSlotBitset sDxrUsedNormalBits{};
             sDxrUsedOtherBits.fill(0u);
             sDxrUsedNormalBits.fill(0u);
-            auto noteDxrPartTextures = [](const std::vector<FiredodoDxrStaticPartV1>& parts) noexcept {
+            auto noteDxrMetaTextures = [](const FiredodoGpuInstanceMetaV1& meta) noexcept {
+                if ((meta.materialFlags & kMatFlagDxrProxyPerVertexMat) != 0u)
+                {
+                    return;
+                }
+                auto markSlot = [](U32 rawSlot, WorldSlotBitset& dstBits) noexcept {
+                    if (rawSlot >= kDirectNativeWorldTexBaseSlot)
+                    {
+                        const U32 wi = firedodoWorldTexSrvSlotToPoolIdx(rawSlot);
+                        if (wi < kDirectNativeWorldTexSlotCount)
+                        {
+                            setWorldSlotBit(dstBits, wi);
+                        }
+                    }
+                };
+                markSlot(meta.baseColorHeapIdx, sDxrUsedOtherBits);
+                if ((meta.materialFlags & 1u) != 0u)
+                {
+                    markSlot(meta.normalHeapIdx & 0xFFFFu, sDxrUsedNormalBits);
+                }
+                if ((meta.materialFlags & (2u | 8u)) != 0u)
+                {
+                    markSlot(meta.ormHeapIdx, sDxrUsedOtherBits);
+                }
+                if ((meta.samplerHeapIdx & 8u) != 0u)
+                {
+                    markSlot((meta.samplerHeapIdx >> 16u) & 0x7FFFu, sDxrUsedOtherBits);
+                }
+            };
+            auto noteDxrPartTextures = [&](const std::vector<FiredodoDxrStaticPartV1>& parts) noexcept {
                 for (const auto& part : parts)
                 {
-                    const auto& meta = part.instanceMeta;
-                    auto markSlot = [](U32 rawSlot, WorldSlotBitset& dstBits) noexcept {
-                        if (rawSlot >= kDirectNativeWorldTexBaseSlot)
-                        {
-                            const U32 wi = firedodoWorldTexSrvSlotToPoolIdx(rawSlot);
-                            if (wi < kDirectNativeWorldTexSlotCount)
-                            {
-                                setWorldSlotBit(dstBits, wi);
-                            }
-                        }
-                    };
-                    markSlot(meta.baseColorHeapIdx, sDxrUsedOtherBits);
-                    if ((meta.materialFlags & 1u) != 0u)
-                    {
-                        markSlot(meta.normalHeapIdx & 0xFFFFu, sDxrUsedNormalBits);
-                    }
-                    if ((meta.materialFlags & (2u | 8u)) != 0u)
-                    {
-                        markSlot(meta.ormHeapIdx, sDxrUsedOtherBits);
-                    }
-                    if ((meta.samplerHeapIdx & 8u) != 0u)
-                    {
-                        markSlot((meta.samplerHeapIdx >> 16u) & 0x7FFFu, sDxrUsedOtherBits);
-                    }
+                    noteDxrMetaTextures(part.instanceMeta);
                 }
             };
             noteDxrPartTextures(ng.submittedDxrStaticParts);
             noteDxrPartTextures(ng.submittedDxrSkinnedParts);
+            for (const auto& subMeta : ng.submittedDxrProxySubMeta)
+            {
+                noteDxrMetaTextures(subMeta);
+            }
             const U64 curDxrTexFrame = activeViewerFrameCount64();
             {
                 WorldTexRegistryLockGuard regLock(st);

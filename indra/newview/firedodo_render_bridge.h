@@ -329,6 +329,7 @@ public:
     bool dispatchRayTracing(const Firedodo3DGuidancePack& pack);
     bool dispatchRayTracingForSnapshot(const float camPos[3], const float camFwd[3], void** outReflectionTex) noexcept;
     bool allocateRTResources(U32 w, U32 h);
+    void followWorldSize(U32 w, U32 h, void* shadowDepth) noexcept;
     void releaseRTResources();
 
     void* getRTReflectionGL() const { return mRTReflectionGL; }

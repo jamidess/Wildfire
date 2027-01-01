@@ -272,6 +272,7 @@ std::uint64_t estimateD3D12ResourceBytes(ID3D12Resource* res, std::uint64_t fall
 
 std::mutex sBridgeDeferredReleaseMutex;
 std::vector<BridgeDeferredReleaseEntry> sBridgeDeferredReleaseRing;
+std::atomic<std::uint64_t> sBridgeDeferredReleaseBytesAtomic{0u};
 bool sForceBridgeSyncDrain = false;
 
 void pumpBridgeDeferredReleases(void* mainFencePtr, void* presentFencePtr) noexcept
@@ -295,9 +296,11 @@ void pumpBridgeDeferredReleases(void* mainFencePtr, void* presentFencePtr) noexc
         std::lock_guard<std::mutex> lock(sBridgeDeferredReleaseMutex);
         if (sBridgeDeferredReleaseRing.empty())
         {
+            sBridgeDeferredReleaseBytesAtomic.store(0u, std::memory_order_relaxed);
             return;
         }
         std::size_t writeIdx = 0u;
+        std::uint64_t remainingBytes = 0u;
         for (std::size_t i = 0u; i < sBridgeDeferredReleaseRing.size(); ++i)
         {
             const auto& entry = sBridgeDeferredReleaseRing[i];
@@ -317,10 +320,12 @@ void pumpBridgeDeferredReleases(void* mainFencePtr, void* presentFencePtr) noexc
             }
             else
             {
+                remainingBytes += entry.estimatedBytes;
                 sBridgeDeferredReleaseRing[writeIdx++] = entry;
             }
         }
         sBridgeDeferredReleaseRing.resize(writeIdx);
+        sBridgeDeferredReleaseBytesAtomic.store(remainingBytes, std::memory_order_relaxed);
     }
     for (IUnknown* obj : toRelease)
     {
@@ -345,6 +350,7 @@ void flushBridgeDeferredReleasesAssumedDrained() noexcept
             }
         }
         sBridgeDeferredReleaseRing.clear();
+        sBridgeDeferredReleaseBytesAtomic.store(0u, std::memory_order_relaxed);
     }
     for (IUnknown* obj : toRelease)
     {
@@ -381,8 +387,15 @@ bool enqueueBridgeDeferredRelease(
     try
     {
         std::lock_guard<std::mutex> lock(sBridgeDeferredReleaseMutex);
+        // Wait for exact mainFenceValue (all already-submitted DXR/bridge GPU work) and
+        // presentFenceValue + 3u (3 full present frames, which ALWAYS advance even while DXR is paused)
+        // so all 3 per-frame descriptor-ring slices cycle through NULL overwrites without deadlocking
+        // retired DXR resources when mD3D12Fence stops signaling during VRAM suppression.
+        const U64 safeMainFence = mainFenceValue;
+        const U64 safePresentFence = (presentFenceValue > 0u) ? (presentFenceValue + 3u) : 0u;
         sBridgeDeferredReleaseRing.push_back(BridgeDeferredReleaseEntry{
-            obj, mainFenceValue, presentFenceValue, retireDxrFence, estimatedBytes});
+            obj, safeMainFence, safePresentFence, retireDxrFence, estimatedBytes});
+        sBridgeDeferredReleaseBytesAtomic.fetch_add(estimatedBytes, std::memory_order_relaxed);
         sFas19Telemetry.deferredFenceRetirementsQueuedTotal.fetch_add(1u, std::memory_order_relaxed);
         return true;
     }
@@ -431,14 +444,12 @@ bool retireD3D12ResourceFenceDeferredOrDrain(
     }
     const std::uint64_t bytes = estimateD3D12ResourceBytes(ioRes, estimatedBytes);
     const UINT64 retireDxrFence = sAsyncDxrCompute.fence ? sAsyncDxrCompute.fenceValue : 0u;
-    const UINT64 asyncDxrCompleted = sAsyncDxrCompute.fence ? sAsyncDxrCompute.fence->GetCompletedValue() : 0u;
-    const bool asyncDxrPending =
-        (sAsyncDxrCompute.fence != nullptr) &&
-        (retireDxrFence > 0u) &&
-        (asyncDxrCompleted == UINT64_MAX || asyncDxrCompleted < retireDxrFence);
+    const bool asyncDxrEverUsed = (sAsyncDxrCompute.fence != nullptr) && (retireDxrFence > 0u);
     if (!sForceBridgeSyncDrain)
     {
-        if (!asyncDxrPending && deferReleaseD3D12ObjectWithTelemetry(ioRes, bytes))
+        // Whenever Async Compute DXR is active, always route through enqueueBridgeDeferredRelease so
+        // retirement waits on mainFence (+3 ring slots), presentFence, AND sAsyncDxrCompute.fence together.
+        if (!asyncDxrEverUsed && deferReleaseD3D12ObjectWithTelemetry(ioRes, bytes))
         {
             ioRes = nullptr;
             return true;
@@ -914,17 +925,95 @@ void emitReverseTransitionBarriers(
 
 NativeRtxBudgetHysteresisState sNativeRtxBudgetHysteresis;
 std::atomic<bool> sAllowDxrCacheRetireWhileSuppressed{true};
+static std::atomic<bool> sDlssObservedDisabledForRecovery{false};
+
+bool shouldRecoverDlssFaultOnEnable(bool dlssEnabledNow, bool hasActiveFault, bool deviceHealthy) noexcept
+{
+    if (!dlssEnabledNow)
+    {
+        if (hasActiveFault ||
+            !firedodo_streamline::isDlssSrSupported() ||
+            firedodo_streamline::isDlssRrPermanentlyFailed())
+        {
+            sDlssObservedDisabledForRecovery.store(true, std::memory_order_release);
+        }
+        return false;
+    }
+    if (!sDlssObservedDisabledForRecovery.load(std::memory_order_acquire) || !deviceHealthy)
+    {
+        return false;
+    }
+    return sDlssObservedDisabledForRecovery.exchange(false, std::memory_order_acq_rel);
+}
 
 void resetNativeRtxBudgetHysteresis() noexcept
 {
-    sNativeRtxBudgetHysteresis = {};
+    sNativeRtxBudgetHysteresis.reset();
     sAllowDxrCacheRetireWhileSuppressed.store(true, std::memory_order_relaxed);
 }
 } // namespace firedodo_d3d12_rtx
 
+std::uint64_t firedodoQueryBridgeDeferredReleaseBytes() noexcept
+{
+    return firedodo_d3d12_rtx::sBridgeDeferredReleaseBytesAtomic.load(std::memory_order_relaxed);
+}
+
+std::uint64_t firedodoQueryDxrReservedVramForResumeBytes() noexcept
+{
+    return firedodo_d3d12_rtx::sNativeRtxBudgetHysteresis.reservedVramForResumeBytes.load(
+        std::memory_order_relaxed);
+}
+
+bool firedodoIsUrgentSlabReclaimRequested() noexcept
+{
+    return firedodo_d3d12_rtx::sNativeRtxBudgetHysteresis.urgentSlabReclaimRequested.load(
+        std::memory_order_relaxed);
+}
+
+std::uint32_t firedodoQueryDxrResumeWarmupStage() noexcept
+{
+    return firedodo_d3d12_rtx::sNativeRtxBudgetHysteresis.resumeWarmupFramesRemaining.load(
+        std::memory_order_relaxed);
+}
+
+namespace
+{
+    std::atomic<bool> sDxrTeleportBlasBurstActiveFlag{false};
+}
+
+void firedodoSetDxrTeleportBlasBurstActive(bool active) noexcept
+{
+    sDxrTeleportBlasBurstActiveFlag.store(active, std::memory_order_relaxed);
+}
+
+bool firedodoQueryDxrTeleportBlasBurstActive() noexcept
+{
+    return sDxrTeleportBlasBurstActiveFlag.load(std::memory_order_relaxed);
+}
+
+std::uint64_t firedodoEstimateDxrDenoiseTargetBytes(
+    std::uint32_t renderWidth,
+    std::uint32_t renderHeight,
+    bool restirEnabled) noexcept
+{
+    const std::uint64_t px =
+        static_cast<std::uint64_t>(renderWidth) * static_cast<std::uint64_t>(renderHeight);
+    if (px == 0u)
+    {
+        return 0u;
+    }
+    // Core kNgGroupDxrDenoise: 11x RGBA16F (8 B/px) + 8x 4 B/px = 120 B/px.
+    // ReSTIR temporal denoise: 5x RGBA16F (8 B/px) + 2x 4 B/px = 48 B/px.
+    const std::uint64_t bytesPerPx = restirEnabled ? 168ULL : 120ULL;
+    const std::uint64_t tileGridW = (static_cast<std::uint64_t>(renderWidth) + 7u) / 8u;
+    const std::uint64_t tileGridH = (static_cast<std::uint64_t>(renderHeight) + 7u) / 8u;
+    const std::uint64_t tileBytes = tileGridW * tileGridH * (2u + 48u);
+    return px * bytesPerPx + tileBytes;
+}
+
 bool firedodoIsNativeRtxBudgetSuppressed() noexcept
 {
-    return firedodo_d3d12_rtx::sNativeRtxBudgetSuppressedFlag.load(std::memory_order_relaxed);
+    return firedodo_d3d12_rtx::sNativeRtxBudgetSuppressedFlag.load(std::memory_order_acquire);
 }
 
 bool firedodoIsNativePtVramSoftPressure() noexcept

@@ -33,6 +33,7 @@
 #include "firedodo_d3d12_startup_ui_scope.h"
 #include "firedodo_d3d12_startup_menu_packet.h"
 #include "firedodo_d3d12_startup_menu_view.h"
+#include "firedodo_pipeline_progress.h"
 #include "firedodo_render_bridge.h"
 #include "llglstates.h"
 
@@ -2372,6 +2373,7 @@ LLViewerWindow::LLViewerWindow(const Params& p)
     U32 max_core_count = gSavedSettings.getU32("EmulateCoreCount");
     F32 max_gl_version = gSavedSettings.getF32("RenderMaxOpenGLVersion");
 
+    firedodoBuildPipelinesBehindThePicture();
     mWindow = LLWindowManager::createWindow(this,
         p.title, p.name, p.x, p.y, p.width, p.height, 0,
         p.fullscreen,
@@ -6423,12 +6425,6 @@ LLHUDIcon* LLViewerWindow::cursorIntersectIcon(S32 mouse_x, S32 mouse_y, F32 dep
     return LLHUDIcon::lineSegmentIntersectAll(start, end, intersection);
 }
 
-extern bool firedodoTryNativeD3D12PickObjectUuid(
-    S32 screenX,
-    S32 screenY,
-    LLUUID& outObjectUuid,
-    float& outNormalizedDepth) noexcept;
-
 LLViewerObject* LLViewerWindow::cursorIntersect(S32 mouse_x, S32 mouse_y, F32 depth,
                                                 LLViewerObject *this_object,
                                                 S32 this_face,
@@ -6540,47 +6536,6 @@ LLViewerObject* LLViewerWindow::cursorIntersect(S32 mouse_x, S32 mouse_y, F32 de
         {
             found = gPipeline.lineSegmentIntersectInWorld(mw_start, mw_end, pick_transparent, pick_rigged, pick_unselectable, pick_reflection_probe,
                                                           face_hit, gltf_node_hit, gltf_primitive_hit, intersection, uv, normal, tangent);
-            if (!found && firedodoIsNativeD3D12FullCutoverActive())
-            {
-                LLUUID pickedUuid;
-                float pickedNormDepth = 1.0f;
-                if (firedodoTryNativeD3D12PickObjectUuid(x, y, pickedUuid, pickedNormDepth) && pickedUuid.notNull())
-                {
-                    LLViewerObject* cand = gObjectList.findObject(pickedUuid);
-                    if (cand &&
-                        !cand->isDead() &&
-                        !cand->isHUDAttachment() &&
-                        cand->mbCanSelect &&
-                        (pick_unselectable ||
-                         (cand->getClickAction() != CLICK_ACTION_IGNORE &&
-                          LLSelectMgr::getInstance()->canSelectObject(cand))) &&
-                        (pick_reflection_probe || !cand->isReflectionProbe()) &&
-                        (pick_rigged || !cand->isAvatar()) &&
-                        gAgent.getRegion() != nullptr &&
-                        cand->getRegion() == gAgent.getRegion())
-                    {
-                        static LLCachedControl<bool> sLimitSelectDistance(gSavedSettings, "LimitSelectDistance");
-                        static LLCachedControl<F32> sMaxSelectDistance(gSavedSettings, "MaxSelectDistance");
-                        bool withinSelectDist = true;
-                        if (sLimitSelectDistance() && !cand->isAvatar() && !cand->isAttachment())
-                        {
-                            const F64 maxDist = static_cast<F64>(llmax(0.0f, sMaxSelectDistance()));
-                            withinSelectDist =
-                                ((cand->getPositionGlobal() - gAgent.getPositionGlobal()).length() <= maxDist);
-                        }
-                        if (withinSelectDist)
-                        {
-                            found = cand;
-                            if (face_hit) *face_hit = 0;
-                            if (intersection)
-                            {
-                                const LLVector3 hitPos = mouse_world_start + mouse_direction_global * (depth * pickedNormDepth);
-                                intersection->load3(hitPos.mV);
-                            }
-                        }
-                    }
-                }
-            }
             if (found && !pick_transparent && intersection)
             {
                 gDebugRaycastIntersection = *intersection;
@@ -7148,6 +7103,15 @@ void LLViewerWindow::resetSnapshotLoc() const
 bool LLViewerWindow::thumbnailSnapshot(LLImageRaw *raw, S32 preview_width, S32 preview_height, bool show_ui, bool show_hud, bool do_rebuild, bool no_post, LLSnapshotModel::ESnapshotLayerType type)
 {
     FiredodoSuppressSwapChainPresentScope suppressPresentScope(true);
+    extern void firedodoSetSnapshotThumbnailPass(bool thumbnail) noexcept;
+    extern bool firedodoIsSnapshotThumbnailPass() noexcept;
+    const bool prevThumbnailPass = firedodoIsSnapshotThumbnailPass();
+    firedodoSetSnapshotThumbnailPass(true);
+    struct ScopedThumbnailPassReset
+    {
+        bool prev;
+        ~ScopedThumbnailPassReset() noexcept { firedodoSetSnapshotThumbnailPass(prev); }
+    } thumbnailPassReset{prevThumbnailPass};
     return rawSnapshot(raw, preview_width, preview_height, false, false, show_ui, show_hud, do_rebuild, no_post, gSavedSettings.getBOOL("RenderBalanceInSnapshot"), type);
 }
 
@@ -7265,9 +7229,12 @@ bool LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
     {
         if (keep_window_aspect && image_width == native_window_width && image_height == native_window_height)
         {
-            return rawFreshNativeWorldSnapshot(raw, image_width, image_height, do_rebuild);
+            if (rawFreshNativeWorldSnapshot(raw, image_width, image_height, do_rebuild))
+            {
+                return true;
+            }
         }
-        if (!mResDirty && !mStatesDirty && !gWindowResized && !gDisconnected &&
+        else if (!mResDirty && !mStatesDirty && !gWindowResized && !gDisconnected &&
             !gCubeSnapshot && LLPipeline::sRenderDeferred)
         {
             S32 crop_width = native_window_width;
@@ -7283,14 +7250,14 @@ bool LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
             if (crop_width > 0 && crop_height > 0 && crop_width <= max_size && crop_height <= max_size &&
                 crop_width <= native_window_width && crop_height <= native_window_height)
             {
-                // Read only the newly harvested world and do not fall back to GL pixels on failure.
-                if (!rawFreshNativeWorldSnapshot(raw, crop_width, crop_height, do_rebuild)) return false;
-
-                // Match the existing RGB row padding and scaling threshold for BMP callers.
-                const S32 padded_width = image_width + (image_width * 3) % 4;
-                const bool resample = llabs(padded_width - crop_width) > 4 || llabs(image_height - crop_height) > 4;
-                return (padded_width == crop_width && image_height == crop_height) ||
-                    raw->scale(padded_width, image_height, resample);
+                if (rawFreshNativeWorldSnapshot(raw, crop_width, crop_height, do_rebuild))
+                {
+                    // Match the existing RGB row padding and scaling threshold for BMP callers.
+                    const S32 padded_width = image_width + (image_width * 3) % 4;
+                    const bool resample = llabs(padded_width - crop_width) > 4 || llabs(image_height - crop_height) > 4;
+                    return (padded_width == crop_width && image_height == crop_height) ||
+                        raw->scale(padded_width, image_height, resample);
+                }
             }
         }
     }
@@ -7299,8 +7266,13 @@ bool LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
     // PRE SNAPSHOT
     const bool saved_swap_buffers = gDisplaySwapBuffers;
     const bool saved_snapshot = gSnapshot;
+    const LLRect saved_world_rect_raw = mWorldViewRectRaw;
+    const LLRect saved_world_rect_scaled = mWorldViewRectScaled;
+    const S32 saved_cam_height = LLViewerCamera::instanceExists() ? LLViewerCamera::instance().getViewHeightInPixels() : 0;
+    const F32 saved_cam_aspect = LLViewerCamera::instanceExists() ? LLViewerCamera::instance().getAspect() : 1.f;
     const F32 saved_zoom_factor = LLViewerCamera::instanceExists() ? LLViewerCamera::instance().getZoomFactor() : 1.f;
     const S16 saved_zoom_subregion = LLViewerCamera::instanceExists() ? LLViewerCamera::instance().getZoomSubRegion() : 0;
+    bool single_pass_high_res_resized = false;
     gSnapshotNoPost = no_post;
     gDisplaySwapBuffers = false;
     gSnapshot = true;
@@ -7348,11 +7320,84 @@ bool LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
     F32 scale_factor = 1.0f ;
     if (!keep_window_aspect || (image_width > window_width) || (image_height > window_height))
     {
-        // if image cropping or need to enlarge the scene, compute a scale_factor
-        F32 ratio = llmin( (F32)window_width / image_width , (F32)window_height / image_height) ;
-        snapshot_width  = (S32)(ratio * image_width) ;
-        snapshot_height = (S32)(ratio * image_height) ;
-        scale_factor = llmax(1.0f, 1.0f / ratio) ;
+        // Render larger-than-window snapshots in a single full-resolution D3D12 offscreen pass
+        // (up to 6144 px) instead of tiling subimages, eliminating shadow cuts, mirror edge seams,
+        // missing sunbeams/vignette, and broken HUDs on 4K/5K/6K photos.
+        const S32 single_pass_cap = llmin(max_size, 6144);
+#if LL_WINDOWS
+        bool useSinglePassHighRes =
+            !show_ui &&
+            !is_texture &&
+            firedodoIsNativeD3D12FullCutoverActive() &&
+            ((image_width > window_width) || (image_height > window_height)) &&
+            image_width > 0 && image_height > 0 &&
+            image_width <= single_pass_cap &&
+            image_height <= single_pass_cap;
+        if (useSinglePassHighRes)
+        {
+            extern bool firedodoIsNativeRtxBudgetSuppressed() noexcept;
+            extern std::uint32_t firedodoGetActiveDxrQualityTier() noexcept;
+            auto& bridge = FiredodoRenderBridge::getInstance();
+            firedodo_gpu::BudgetSnapshot snapBudget{};
+            if (!bridge.getGpuBudgetSnapshot(snapBudget))
+            {
+                snapBudget = {};
+            }
+            const std::uint32_t dxrTier = firedodoGetActiveDxrQualityTier();
+            const bool dxrActiveForSnap =
+                bridge.isDXREnabled() &&
+                !firedodoIsNativeRtxBudgetSuppressed() &&
+                (dxrTier >= 1u);
+            const auto vramEval = firedodo_gpu::evaluateSinglePassHighResSnapshotVram(
+                static_cast<std::uint32_t>(image_width),
+                static_cast<std::uint32_t>(image_height),
+                static_cast<std::uint32_t>(llmax(0, window_width)),
+                static_cast<std::uint32_t>(llmax(0, window_height)),
+                dxrActiveForSnap,
+                dxrTier,
+                snapBudget);
+            if (!vramEval.allowed)
+            {
+                LL_INFOS("Firedodo") << "[D3D12SnapshotVramGuard] Falling back to tiled capture for "
+                    << image_width << "x" << image_height
+                    << " reason=" << vramEval.reason
+                    << " dxr=" << (dxrActiveForSnap ? 1 : 0)
+                    << " tier=" << dxrTier
+                    << " reqMB=" << (vramEval.requiredHeadroomBytes >> 20u)
+                    << " headroomMB=" << (vramEval.availableHeadroomBytes >> 20u) << LL_ENDL;
+                useSinglePassHighRes = false;
+            }
+        }
+#else
+        const bool useSinglePassHighRes = false;
+#endif
+        if (useSinglePassHighRes)
+        {
+            const S32 target_w = image_width;
+            const S32 target_h = image_height;
+            window_width = target_w;
+            window_height = target_h;
+            snapshot_width = target_w;
+            snapshot_height = target_h;
+            scale_factor = 1.0f;
+            single_pass_high_res_resized = true;
+            mWorldViewRectRaw.set(0, target_h, target_w, 0);
+            mWorldViewRectScaled = calcScaledRect(mWorldViewRectRaw, mDisplayScale);
+            if (LLViewerCamera::instanceExists())
+            {
+                LLViewerCamera::instance().setViewHeightInPixels(target_h);
+                LLViewerCamera::instance().setAspect((F32)target_w / (F32)target_h);
+            }
+            gResizeScreenTexture = true;
+        }
+        else
+        {
+            // if image cropping or need to enlarge the scene, compute a scale_factor
+            F32 ratio = llmin( (F32)window_width / image_width , (F32)window_height / image_height) ;
+            snapshot_width  = (S32)(ratio * image_width) ;
+            snapshot_height = (S32)(ratio * image_height) ;
+            scale_factor = llmax(1.0f, 1.0f / ratio) ;
+        }
     }
 
     if (show_ui && scale_factor > 1.f)
@@ -7389,6 +7434,17 @@ bool LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
         if (hide_hud)
         {
             LLPipeline::sShowHUDAttachments = true;
+        }
+        if (single_pass_high_res_resized)
+        {
+            mWorldViewRectRaw = saved_world_rect_raw;
+            mWorldViewRectScaled = saved_world_rect_scaled;
+            gResizeScreenTexture = true;
+            if (LLViewerCamera::instanceExists() && saved_cam_height > 0)
+            {
+                LLViewerCamera::instance().setViewHeightInPixels(saved_cam_height);
+                LLViewerCamera::instance().setAspect(saved_cam_aspect);
+            }
         }
         updateWorldViewRect(false);
         if (LLViewerCamera::instanceExists())
@@ -7508,8 +7564,10 @@ bool LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
                         else if (type == LLSnapshotModel::SNAPSHOT_TYPE_DEPTH ||
                                  type == LLSnapshotModel::SNAPSHOT_TYPE_DEPTH24)
                         {
-                            const S32 full_target_width = llmax(window_width, getWindowWidthRaw());
-                            const S32 full_target_height = llmax(window_height, getWindowHeightRaw());
+                            // Match the exact offscreen snapshot render target size passed to
+                            // firedodoRenderOffscreenNativeD3D12SnapshotFrame (window_width x window_height).
+                            const S32 full_target_width = window_width;
+                            const S32 full_target_height = window_height;
                             bool depthReadbackOk = false;
                             if (full_target_width > 0 && full_target_height > 0 &&
                                 subimage_x_offset >= 0 && subimage_y_offset >= 0 &&
@@ -7527,7 +7585,8 @@ bool LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
                                         raw->getData(),
                                         static_cast<std::uint32_t>(full_target_width),
                                         static_cast<std::uint32_t>(full_target_height),
-                                        3);
+                                        3,
+                                        type == LLSnapshotModel::SNAPSHOT_TYPE_DEPTH24);
                                 }
                                 else
                                 {
@@ -7538,7 +7597,8 @@ bool LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
                                             fullDepthRgb.data(),
                                             static_cast<std::uint32_t>(full_target_width),
                                             static_cast<std::uint32_t>(full_target_height),
-                                            3))
+                                            3,
+                                            type == LLSnapshotModel::SNAPSHOT_TYPE_DEPTH24))
                                     {
                                         std::uint8_t* const dstBase = raw->getData() + base_offset;
                                         const std::size_t dstRowBytes = static_cast<std::size_t>(raw->getWidth()) * 3u;
@@ -7588,6 +7648,18 @@ bool LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
     if (hide_hud)
     {
         LLPipeline::sShowHUDAttachments = true;
+    }
+
+    if (single_pass_high_res_resized)
+    {
+        mWorldViewRectRaw = saved_world_rect_raw;
+        mWorldViewRectScaled = saved_world_rect_scaled;
+        gResizeScreenTexture = true;
+        if (LLViewerCamera::instanceExists() && saved_cam_height > 0)
+        {
+            LLViewerCamera::instance().setViewHeightInPixels(saved_cam_height);
+            LLViewerCamera::instance().setAspect(saved_cam_aspect);
+        }
     }
 
     updateWorldViewRect(false);

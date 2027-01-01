@@ -282,6 +282,12 @@ void LLProgressView::fade(bool in)
 }
 // </FS:Zi> Fade teleport screens
 
+bool LLProgressView::coversAll() const
+{
+    return getVisible() && !mFadeToWorldTimer.getStarted() &&
+        (!mFadeFromLoginTimer.getStarted() || mFadeFromLoginTimer.getElapsedTimeF32() > FADE_TO_WORLD_TIME);
+}
+
 void LLProgressView::drawStartTexture(F32 alpha)
 {
     static bool sLoadedForLogoutSnapshot = false;

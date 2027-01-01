@@ -12,6 +12,7 @@
 #include "firedodo_d3d12_rigged_async_pack_internal.h"
 #include "firedodo_d3d12_shadow_opt_internal.h"
 #include "firedodo_d3d12_hybrid_impostor_policy_internal.h"
+#include "firedodo_weather_director.h"
 #include "llskinningutil.h"
 #include "llappviewer.h"
 
@@ -23,6 +24,7 @@ namespace firedodo_d3d12_scene
     bool hasPreviousMainAvatarMesh(const FrameAvatarDecisionEntry& dec, U32 frame);
     void noteAvatarRepresentationReason(U32 decisionIndex, U32 frame, const char* reason);
     void noteFirstBakeIncompleteSubReason(const char* reason) noexcept;
+    void resetAvatarProxyCrossfadeState(U64 uuidLo, U64 uuidHi, std::uint8_t cov255) noexcept;
 
     namespace
     {
@@ -115,8 +117,8 @@ namespace firedodo_d3d12_scene
 
         std::uint8_t effectiveDesired(const D3D12CachedRiggedSlice& slice) const noexcept
         {
-            return firedodo_d3d12_avatar_generated_lod::applyNearAvatarAndAlphaLodGuard(
-                desired, avatarDistMeters, slice.isAlphaOrMaskSlice, slice.genLodLevel, 0.0f);
+            return firedodo_d3d12_avatar_generated_lod::applyAlphaHairLodGuard(
+                desired, avatarDistMeters, slice.isAlphaOrMaskSlice);
         }
 
         // Round 28b: texture-index slices count too (the harvest simplifies them).
@@ -247,22 +249,41 @@ namespace firedodo_d3d12_scene
             : nullptr;
         if (gm != nullptr)
         {
-            return (gm->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_BLEND &&
-                    gm->mBaseColor.mV[3] < 0.004f);
+            const bool pbrIsMask = (gm->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_MASK);
+            const bool pbrIsBlend = (gm->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_BLEND);
+            if (pbrIsBlend && gm->mBaseColor.mV[3] < 0.004f)
+            {
+                return true;
+            }
+            if (pbrIsMask && gm->mBaseColor.mV[3] < std::clamp(gm->mAlphaCutoff, 0.01f, 0.99f))
+            {
+                return true;
+            }
+            if ((pbrIsMask || pbrIsBlend) &&
+                isBuiltInInvisibleTexId(gm->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR]))
+            {
+                return true;
+            }
+            return false;
         }
         const LLColor4& col = te ? te->getColor() : face->getFaceColor();
         if (col.mV[3] < 0.004f)
         {
             return true;
         }
+        const LLMaterial* legacyMat = te ? te->getMaterialParams().get() : nullptr;
+        const bool usesAlpha = !legacyMat || legacyMat->getDiffuseAlphaMode() != LLMaterial::DIFFUSE_ALPHA_MODE_NONE;
         if (const LLViewerTexture* primTex = face->getTexture())
         {
-            if (primTex->getID() == IMG_INVISIBLE)
+            if (primTex->getID() == IMG_INVISIBLE ||
+                (usesAlpha && isBuiltInInvisibleTexId(primTex->getID())))
             {
                 return true;
             }
         }
-        if (te != nullptr && te->getID() == IMG_INVISIBLE)
+        if (te != nullptr &&
+            (te->getID() == IMG_INVISIBLE ||
+             (usesAlpha && isBuiltInInvisibleTexId(te->getID()))))
         {
             return true;
         }
@@ -301,6 +322,26 @@ namespace firedodo_d3d12_scene
         return nativeCutoverState().directPresentWorldTexSrcExtentAtomic[wi].load(std::memory_order_relaxed) >= targetExt;
     
     }
+    }
+
+    void RetainedSpatialGroupCacheEntry::noteSolidTextures()
+    {
+        solidTexRefs.clear();
+        for (const RetainedSpatialGroupTemplateDraw& td : templateDraws)
+        {
+            if (td.basePipelineKind != 0u && td.drawTemplate.pipelineKind == 0u &&
+                firedodoIsWorldTexSrvSlot(td.drawTemplate.textureSlot))
+            {
+                solidTexRefs.push_back({td.primaryKey, td.drawTemplate.textureSlot});
+            }
+        }
+    }
+
+    bool RetainedSpatialGroupCacheEntry::solidTextureShowsHole() const noexcept
+    {
+        return std::any_of(solidTexRefs.begin(), solidTexRefs.end(), [](const RetainedSpatialGroupSolidTexRef& ref) noexcept {
+            return !SceneWorldTexResolver::texSlotIsVerifiedOpaqueBc1ByKey(ref.srvSlot, ref.key, nullptr, true);
+        });
     }
 
     SceneGBufferRecorder::SnapshotDrawRangePtr SceneGBufferRecorder::noteSnapshotDrawRange(SnapshotDrawInput input, std::size_t size)
@@ -531,14 +572,14 @@ namespace firedodo_d3d12_scene
             const bool primUnreadyFallback = (drawCount == 1u)
                 ? (isUnreadyFallbackRealTex(liveFaceTex, emitted.textureSlot) || sliceRef.usedUnreadyTexFallback)
                 : (emitted.textureSlot == 2u || sliceRef.usedUnreadyTexFallback);
-            if (primUnreadyFallback)
-            {
-                return false;
-            }
             const bool secUnreadyFallback =
                 isUnreadyFallbackRealTex(normObj, emitted.normalTextureSlot) ||
                 isUnreadyFallbackRealTex(ormObj, emitted.ormTextureSlot) ||
                 isUnreadyFallbackRealTex(emObj, emitted.emissiveTextureSlot);
+            if (primUnreadyFallback || secUnreadyFallback)
+            {
+                return false;
+            }
             subTpl.observedPrimExtent = readWorldTexSlotSrcExtent(emitted.textureSlot);
             subTpl.observedNormExtent = readWorldTexSlotSrcExtent(emitted.normalTextureSlot);
             subTpl.observedOrmExtent = readWorldTexSlotSrcExtent(emitted.ormTextureSlot);
@@ -1818,8 +1859,25 @@ namespace firedodo_d3d12_scene
                     if (noShad) draw.materialFlags |= kSceneRiggedNoShadowFlag;
                     draw.isDynamicShadowCaster = true;
                     draw.hideInMainCameraView = activeHarvestHideInMainCameraView;
-                    draw.ditherCoverage255 = 255u;
+                    std::uint16_t fastDitherDecIdx = activeHarvestAvatarDecIdx;
+                    if (fastDitherDecIdx == 0u && effAvLocalId != 0u)
+                    {
+                        fastDitherDecIdx = sRoFrameAttachmentOwners.findByAvatarLocalId(effAvLocalId);
+                    }
+                    draw.ditherCoverage255 =
+                        (fastDitherDecIdx > 0u && fastDitherDecIdx < sRoFrameAvatarDecisions.size())
+                            ? sRoFrameAvatarDecisions[fastDitherDecIdx].ditherCoverage3D
+                            : 255u;
                     draw.invertBayerDither = 0u;
+                    const bool hasFastDec = (fastDitherDecIdx > 0u && fastDitherDecIdx < sRoFrameAvatarDecisions.size());
+                    draw.ownerBodyIsBaked = hasFastDec && sRoFrameAvatarDecisions[fastDitherDecIdx].bodyIsBaked;
+                    if (hasFastDec && draw.isEyeCorneaOverlayCandidate)
+                    {
+                        sRoFrameAvatarDecisions[fastDitherDecIdx].observedEyeCorneaOverlayThisFrame = true;
+                    }
+                    draw.ownerHasEyeCorneaOverlay = hasFastDec &&
+                        (sRoFrameAvatarDecisions[fastDitherDecIdx].hasEyeCorneaOverlay ||
+                         sRoFrameAvatarDecisions[fastDitherDecIdx].observedEyeCorneaOverlayThisFrame);
                     if (subTpl.hasRoleUvPair && draw.pipelineKind <= 2u && (draw.materialFlags & 32u) != 0u &&
                         mergedPbrRoleUvPairs.size() < kMaxPbrRoleUvPairs)
                     {
@@ -2057,6 +2115,12 @@ namespace firedodo_d3d12_scene
         } scopedDynCasterGuard(
             activeHarvestDynamicShadowCaster,
             isUnriggedAttachmentObj || isFlexibleAttachmentObj || isDrawableMovingShadowState(drawable));
+        ScopedDynamicCasterGuard scopedAttGuard(
+            activeHarvestIsAttachment,
+            obj->isAttachment() && !obj->isHUDAttachment());
+        ScopedDynamicCasterGuard scopedFlexGuard(
+            activeHarvestIsFlexible,
+            stampVov != nullptr && stampVov->isFlexible());
         if (partialRiggedReplayRec == nullptr &&
             !sBakeRedirect.active &&
             pcode == LL_PCODE_VOLUME &&
@@ -2325,7 +2389,27 @@ namespace firedodo_d3d12_scene
                     }
                     if (!keepForNearbySunShadow)
                     {
-                        return;
+                        // Section 5: Never frustum-cull overhead roofs/ceilings within the 32m top-down
+                        // Weather Shelter Map footprint while weather shelter is active, so indoor rain
+                        // never leaks through on frame 0 after a teleport or when looking straight ahead
+                        // with DXR disabled.
+                        bool keepForWeatherRoofShelter = false;
+                        if (roofsWanted)
+                        {
+                            const float rdx = refPos.mV[0] - camOriginArr[0];
+                            const float rdy = refPos.mV[1] - camOriginArr[1];
+                            const float rHorizLimit = 32.0f + rad;
+                            if ((rdx * rdx + rdy * rdy) <= (rHorizLimit * rHorizLimit) &&
+                                (refPos.mV[2] + rad) >= (camOriginArr[2] - 1.0f) &&
+                                (refPos.mV[2] - rad) <= (camOriginArr[2] + 96.0f))
+                            {
+                                keepForWeatherRoofShelter = true;
+                            }
+                        }
+                        if (!keepForWeatherRoofShelter)
+                        {
+                            return;
+                        }
                     }
                 }
             }
@@ -2628,7 +2712,7 @@ namespace firedodo_d3d12_scene
             {
                 // SL mesh LODs encode an omitted material face as one vertex and
                 // three zero indices. A complete atlas never needs that range.
-                const auto& surface = vovol->getVolume()->getVolumeFace(fi);
+                const auto& surface = vovol->getVolume()->peekVolumeFace(fi);
                 if (surface.mNumVertices < 3 || surface.mNumIndices < 3) continue;
             }
             const bool isLegacyTreeOrGrass =
@@ -3380,7 +3464,7 @@ namespace firedodo_d3d12_scene
                         objDrawableCleanForOwnership &&
                         faceIdx < static_cast<U32>(curVol->getNumVolumeFaces()))
                     {
-                        const LLVolumeFace& curVf = curVol->getVolumeFace(static_cast<S32>(faceIdx));
+                        const LLVolumeFace& curVf = curVol->peekVolumeFace(static_cast<S32>(faceIdx));
                         if (curVf.mNumVertices >= 3 && curVf.mNumIndices >= 3)
                         {
                             const U16 expectedFaceVerts = static_cast<U16>((curVf.mNumVertices + 0x3) & ~0x3);
@@ -3488,12 +3572,14 @@ namespace firedodo_d3d12_scene
                         borrowedSliceOk;
 
                     firedodo_d3d12_gpu_scene::FiredodoGpuLodEntry lodEntry{};
+                    std::array<std::uint32_t, 4> lodVertexCount{0u, 0u, 0u, 0u};
                     bool hasLod3Bounds = false;
                     std::array<float, 3> lod3RelMin{0.0f, 0.0f, 0.0f};
                     std::array<float, 3> lod3RelMax{0.0f, 0.0f, 0.0f};
                     if (volLodCacheHit)
                     {
                         lodEntry = itVolLod->second.lodEntry;
+                        lodVertexCount = itVolLod->second.lodVertexCount;
                         hasLod3Bounds = itVolLod->second.hasLod3LocalBounds;
                         lod3RelMin = itVolLod->second.lod3LocalMin;
                         lod3RelMax = itVolLod->second.lod3LocalMax;
@@ -3529,6 +3615,7 @@ namespace firedodo_d3d12_scene
                                 lodEntry.lodFirstIndex[lod] = itSpan->second.firstIndex;
                                 lodEntry.lodIndexCount[lod] = itSpan->second.indexCount;
                                 lodEntry.lodBaseVertex[lod] = itSpan->second.baseVertex;
+                                lodVertexCount[lod] = itSpan->second.vertexCount;
                                 lodEntry.availLodMask |= (1u << lod);
                                 if (lod == 3u && itSpan->second.hasLocalBounds)
                                 {
@@ -3566,6 +3653,7 @@ namespace firedodo_d3d12_scene
                                     lodEntry.lodFirstIndex[lod] = dOut.firstIndex;
                                     lodEntry.lodIndexCount[lod] = dOut.indexCount;
                                     lodEntry.lodBaseVertex[lod] = dOut.baseVertex;
+                                    lodVertexCount[lod] = dOut.dxrSliceVertexCount;
                                     lodEntry.availLodMask |= (1u << lod);
                                     borrowedSliceLod = static_cast<std::int32_t>(lod);
                                 }
@@ -3709,12 +3797,14 @@ namespace firedodo_d3d12_scene
                                             lodEntry.lodFirstIndex[lod] = allocFirstI;
                                             lodEntry.lodIndexCount[lod] = emitIndices;
                                             lodEntry.lodBaseVertex[lod] = allocBaseV;
+                                            lodVertexCount[lod] = nVerts;
                                             lodEntry.availLodMask |= (1u << lod);
                                             sCachedLodSpanMap[spanKey] = CachedLodSpanRecord{
                                                 sStaticArenaGeneration,
                                                 allocFirstI,
                                                 emitIndices,
                                                 allocBaseV,
+                                                nVerts,
                                                 true,
                                                 {lodMin[0], lodMin[1], lodMin[2]},
                                                 {lodMax[0], lodMax[1], lodMax[2]}};
@@ -3769,6 +3859,7 @@ namespace firedodo_d3d12_scene
                             dOut.firstIndex,
                             dOut.indexCount,
                             lodEntry,
+                            lodVertexCount,
                             frameNum,
                             lod3PermUnavail,
                             hasLod3Bounds,
@@ -3823,9 +3914,47 @@ namespace firedodo_d3d12_scene
                             dOut.baseVertex,
                             dOut.firstIndex,
                             dOut.indexCount,
-                            lodEntry};
+                            lodEntry,
+                            lodVertexCount};
                         pMetaOut.lodEntry = lodEntry;
                         pMetaOut.volumeObjKey64 = objKey64;
+                        // Keep the draw's active static span synchronized with camera-distance LOD so
+                        // non-persistent crowd fallback, planar mirrors, projector shadows, and DXR BLASes
+                        // match the main GPU scene's smooth LOD instead of staying stuck at coarse LOD 0.
+                        if ((lodEntry.sceneFlags & firedodo_d3d12_gpu_scene::kSceneLodFlagMultiLodActive) != 0u)
+                        {
+                            const auto& wm = dOut.worldMatrixCamRel;
+                            float cCamRel[3] = {wm[3], wm[7], wm[11]};
+                            if (dOut.hasLocalCenter)
+                            {
+                                cCamRel[0] += wm[0] * dOut.localCenter[0] + wm[1] * dOut.localCenter[1] + wm[2] * dOut.localCenter[2];
+                                cCamRel[1] += wm[4] * dOut.localCenter[0] + wm[5] * dOut.localCenter[1] + wm[6] * dOut.localCenter[2];
+                                cCamRel[2] += wm[8] * dOut.localCenter[0] + wm[9] * dOut.localCenter[1] + wm[10] * dOut.localCenter[2];
+                            }
+                            const U32 selLod = firedodo_d3d12_gpu_scene::selectGpuLodIndexCamRel(
+                                lodEntry, cCamRel, dOut.worldHalfExtents.data(), LLVOVolume::sLODFactor);
+                            if (selLod < 4u &&
+                                (lodEntry.availLodMask & (1u << selLod)) != 0u &&
+                                lodEntry.lodIndexCount[selLod] >= 3u)
+                            {
+                                const bool lodSwitched =
+                                    (dOut.firstIndex != lodEntry.lodFirstIndex[selLod]) ||
+                                    (dOut.indexCount != lodEntry.lodIndexCount[selLod]) ||
+                                    (dOut.baseVertex != lodEntry.lodBaseVertex[selLod]);
+                                dOut.firstIndex = lodEntry.lodFirstIndex[selLod];
+                                dOut.indexCount = lodEntry.lodIndexCount[selLod];
+                                dOut.baseVertex = lodEntry.lodBaseVertex[selLod];
+                                if (lodVertexCount[selLod] >= 3u)
+                                {
+                                    dOut.dxrSliceVertexCount = lodVertexCount[selLod];
+                                }
+                                if (lodSwitched)
+                                {
+                                    dOut.shadowIndexCount = 0u;
+                                    dOut.shadowFirstIndex = 0u;
+                                }
+                            }
+                        }
                         if (hasRequiredLod3 && objMultiLodComplete)
                         {
                             ++objMultiLodCoveredFaceCount;
@@ -3947,9 +4076,9 @@ namespace firedodo_d3d12_scene
                             {
                                 continue;
                             }
-                            const LLVolumeFace& l3vf = lod3VolChk->getVolumeFace(l3fi);
+                            const LLVolumeFace& l3vf = lod3VolChk->peekVolumeFace(l3fi);
                             if (l3vf.mNumVertices < 3 || l3vf.mNumIndices < 3 ||
-                                l3vf.mPositions == nullptr || l3vf.mIndices == nullptr)
+                                (!l3vf.isPacked() && (l3vf.mPositions == nullptr || l3vf.mIndices == nullptr)))
                             {
                                 continue;
                             }
@@ -4997,6 +5126,21 @@ namespace firedodo_d3d12_scene
         (renderShadowDetailSceneSetting() > 0) &&
         (sunShadowCutoverSt.directPresentShadowDepthD3D12 != nullptr &&
          sunShadowCutoverSt.directPresentShadowPso != nullptr);
+    // Somebody asks where the roofs are, also those out of view: the rain, the light under the clouds or the fog.
+    static LLCachedControl<bool> volumetricFogCtrl(gSavedSettings, "RenderVolumetricFog", false);
+    static LLCachedControl<F32> volumetricFogDensityCtrl(gSavedSettings, "RenderVolumetricFogDensity", 0.75f);
+    static LLCachedControl<bool> indoorDustCtrl(gSavedSettings, "RenderIndoorDust", true);
+    static LLCachedControl<F32> indoorDustIntensityCtrl(gSavedSettings, "RenderIndoorDustIntensity", 0.75f);
+    const auto roofWeather = firedodo_weather::readGlobalWeatherSnapshot();
+    const bool fogWantsRoofs =
+        roofWeather.hasWeatherFog() ||
+        (((volumetricFogCtrl && volumetricFogDensityCtrl > 1e-3f) ||
+          (indoorDustCtrl && indoorDustIntensityCtrl > 1e-3f) ||
+          roofWeather.hasAnyVolFogFeature()) &&
+         !::firedodoQueryCurrentFramePtReplaceIndirectActive());
+    roofsWanted = roofWeather.shelterOcclusionEnabled &&
+        (fogWantsRoofs || roofWeather.hasOvercastLight() ||
+         roofWeather.hasPrecipitation() || roofWeather.hasSurfaceWeather() || roofWeather.hasAtmoFx());
     sunShadowToLight = {0.0f, 0.0f, 1.0f};
     if (sunShadowSweepActive && LLEnvironment::instanceExists())
     {
@@ -5370,6 +5514,8 @@ namespace firedodo_d3d12_scene
         std::uint16_t ownerDecisionIdx = 0u;
         U32 particleGroupId = 0u;
         std::uint64_t spatialGroupKey = 0u;
+        bool isAttachmentDraw = false;
+        bool isFlexibleDraw = false;
     };
     auto comparePendingStaticDrawsDeterministic = [](const PendingStaticDraw& a, const PendingStaticDraw& b) noexcept -> bool {
         if (a.passType == LLRenderPass::PASS_ALPHA && b.passType == LLRenderPass::PASS_ALPHA)
@@ -6294,6 +6440,7 @@ namespace firedodo_d3d12_scene
                             }
                         }
                     }
+                    groupTexSlotChanged = groupTexSlotChanged || entry.solidTextureShowsHole();
                 }
                 const firedodo_step2a_cache::RetainedGroupEpochLiveState liveEpoch{
                     sStaticArenaGeneration,
@@ -6859,6 +7006,12 @@ namespace firedodo_d3d12_scene
                         }
                         if (groupValid)
                         {
+                            // A draw that has turned out to have holes gets its own kind back when the group is made anew.
+                            entry.noteSolidTextures();
+                            groupValid = !entry.solidTextureShowsHole();
+                        }
+                        if (groupValid)
+                        {
                             for (RetainedSpatialGroupUniqueTexRef& ut : entry.uniqueTexRefs)
                             {
                                 if (ut.key != 0u)
@@ -6996,17 +7149,13 @@ namespace firedodo_d3d12_scene
                     td.drawTemplate.texCoordScaleBias[2] = nextCutoff;
                     td.drawTemplate.texCoordScaleBias[3] = (nextKind == 2u) ? 1.0f : 0.0f;
                 }
-                else if (!td.isPbrMatDraw &&
-                         td.basePipelineKind == 2u &&
-                         td.canDemoteOpaqueBc1Alpha &&
-                         primTex != nullptr &&
-                         !isBuiltInInvisibleTexture(primTex) &&
-                         firedodoIsWorldTexSrvSlot(newPrimSlot) &&
-                         texSlotIsVerifiedOpaqueBc1(newPrimSlot, primTex))
+                else if (td.basePipelineKind != 0u && td.canDemoteOpaqueBc1Alpha &&
+                         firedodoIsWorldTexSrvSlot(newPrimSlot))
                 {
-                    td.drawTemplate.pipelineKind = 0u;
-                    td.drawTemplate.texCoordScaleBias[2] = 0.0f;
-                    td.drawTemplate.texCoordScaleBias[3] = 0.0f;
+                    const bool solid = alphaDrawIsSolid(td.basePipelineKind, td.baseAlphaCutoff, newPrimSlot, primTex);
+                    td.drawTemplate.pipelineKind = solid ? 0u : td.basePipelineKind;
+                    td.drawTemplate.texCoordScaleBias[2] = solid ? 0.0f : td.baseAlphaCutoff;
+                    td.drawTemplate.texCoordScaleBias[3] = (td.drawTemplate.pipelineKind == 2u) ? 1.0f : 0.0f;
                 }
             };
             auto syncRetainedUniqueTexRef = [&](
@@ -7178,6 +7327,7 @@ namespace firedodo_d3d12_scene
                                         td.drawTemplate.materialFlags |= 8u;
                                     }
                                 }
+                                itPatch->second.noteSolidTextures();
                                 for (U32 si = 0u; si < work.subBatchCount && si < kMaxFastDrawSubBatches; ++si)
                                 {
                                     syncRetainedUniqueTexRef(
@@ -7275,6 +7425,7 @@ namespace firedodo_d3d12_scene
                                         td.drawTemplate.materialFlags |= 8u;
                                     }
                                 }
+                                itPatch->second.noteSolidTextures();
                                 syncRetainedUniqueTexRef(itPatch->second.uniqueTexRefs, work.primaryTex, newPrimSlot, achievedPrimExt, false);
                                 syncRetainedUniqueTexRef(itPatch->second.uniqueTexRefs, work.normalTex, newNormSlot, achievedNormExt, true);
                                 syncRetainedUniqueTexRef(itPatch->second.uniqueTexRefs, work.ormTex, newOrmSlot, achievedOrmExt, false);
@@ -7915,10 +8066,34 @@ namespace firedodo_d3d12_scene
         const auto* const draws = readGroupPass(*group, GroupPass::Alpha, LLRenderPass::PASS_ALPHA);
         if (alphaPassProfile) observeGroupPassRange(*alphaPassProfile, draws);
         if (!draws) continue;
-        const auto* partition = group->getSpatialPartition();
+        LLSpatialPartition* partition = group->getSpatialPartition();
         const bool isParticleGroup = partition &&
             (partition->mPartitionType == LLViewerRegion::PARTITION_PARTICLE ||
              partition->mPartitionType == LLViewerRegion::PARTITION_HUD_PARTICLE);
+        bool isAttachmentBridgeGroup = false;
+        bool isFlexibleBridgeGroup = false;
+        if (partition != nullptr)
+        {
+            if (LLSpatialBridge* alphaBr = partition->asBridge())
+            {
+                LLViewerObject* brObj = (alphaBr->mDrawable != nullptr) ? alphaBr->mDrawable->getVObj() : nullptr;
+                if (brObj && !brObj->isDead() && brObj->isAttachment() && !brObj->isHUDAttachment())
+                {
+                    isAttachmentBridgeGroup = true;
+                }
+                for (auto eIt = group->getDataBegin(), eEnd = group->getDataEnd(); eIt != eEnd; ++eIt)
+                {
+                    const LLViewerOctreeEntry* octE = eIt->get();
+                    LLDrawable* ed = octE ? static_cast<LLDrawable*>(octE->getDrawable()) : nullptr;
+                    LLVOVolume* ev = (ed && !ed->isDead()) ? ed->getVOVolume() : nullptr;
+                    if (ev && ev->isFlexibleFast())
+                    {
+                        isFlexibleBridgeGroup = true;
+                        break;
+                    }
+                }
+            }
+        }
         const bool rankAlphaGroup =
             (alphaGroupOrderTrial && partition && partition->mRenderByGroup) || isParticleGroup;
         U32 curParticleGroupId = 0u;
@@ -8058,7 +8233,9 @@ namespace firedodo_d3d12_scene
                         stableAnchorWorld,
                         ownerDecIdx,
                         curParticleGroupId,
-                        curSpatialGroupKey});
+                        curSpatialGroupKey,
+                        !isParticleGroup && (isAttachmentBridgeGroup || ownerDecIdx != 0u),
+                        !isParticleGroup && isFlexibleBridgeGroup});
                 if (alphaPassProfile)
                 {
                     ++alphaPassProfile->effects;
@@ -8184,6 +8361,8 @@ namespace firedodo_d3d12_scene
         }
         const Step2aCpuScope sequentialDraw(activeStep2aProfile ? &activeStep2aProfile->sequentialDrawMs : nullptr);
         activeHarvestAvatarDecIdx = item.ownerDecisionIdx;
+        activeHarvestIsAttachment = item.isAttachmentDraw;
+        activeHarvestIsFlexible = item.isFlexibleDraw;
         activeHarvestParticleGroupId = item.particleGroupId;
         activeHarvestParticleSpatialGroupKey = item.spatialGroupKey;
         const bool captureSeqCand = !sCandidateGroupsToRetain.empty() && item.info && sCandidateRetainDrawInfos.contains(item.info);
@@ -8224,6 +8403,8 @@ namespace firedodo_d3d12_scene
                 activeHarvestParticleGroupId = 0u;
                 activeHarvestParticleSpatialGroupKey = 0u;
                 activeHarvestAvatarDecIdx = 0u;
+                activeHarvestIsAttachment = false;
+                activeHarvestIsFlexible = false;
                 return;
             }
             activeHarvestIsParticle = item.isParticleDraw;
@@ -8251,6 +8432,8 @@ namespace firedodo_d3d12_scene
         activeHarvestParticleGroupId = 0u;
         activeHarvestParticleSpatialGroupKey = 0u;
         activeHarvestAvatarDecIdx = 0u;
+        activeHarvestIsAttachment = false;
+        activeHarvestIsFlexible = false;
     };
 
     if (sPendingStaticDraws.size() >= 64u && !showDebugAlpha && tracedPbrFace == nullptr && !traceWorldTextureDemand)
@@ -8284,6 +8467,10 @@ namespace firedodo_d3d12_scene
             bool canPromoteBlinnAlpha = false;
             bool canAutoPromoteMask = false;
             bool canDemoteOpaqueBc1Alpha = false;
+            bool geomFurShell = false;
+            firedodo_d3d12_fur_shell_class::FurShellTier geomFurShellTier =
+                firedodo_d3d12_fur_shell_class::FurShellTier::FineKnit;
+            std::shared_ptr<const firedodo_d3d12_fur_shell_class::FurShellCollapseData> furShellCollapse;
             float autoMaskCutoff = 0.5f;
             U32 basePipelineKind = 0u;
             float baseAlphaCutoff = 0.0f;
@@ -8556,6 +8743,7 @@ namespace firedodo_d3d12_scene
                     LLDrawInfo* info = item.info;
                     if (!info ||
                         item.isParticleDraw ||
+                        item.isFlexibleDraw ||
                         info->mCount < 3u ||
                         !info->mVertexBuffer.notNull() ||
                         info->mSkinInfo.notNull() ||
@@ -8699,7 +8887,6 @@ namespace firedodo_d3d12_scene
                             if (multiHasGpuTexMat) multiMatFlags |= kMatFlagHasTexMatrix2x3;
                             if (resNormM != 0u) multiMatFlags |= 1u;
                             if (resOrmM != 0u) multiMatFlags |= 8u;
-                            if (item.isParticleDraw) multiMatFlags |= kSceneMatFlagUnlitFullbright;
 
                             bool allSubsValid = true;
                             bool allSubsFull = true;
@@ -8799,11 +8986,8 @@ namespace firedodo_d3d12_scene
                                     effSubKind = 2u;
                                     effSubCutoff = 0.01f;
                                 }
-                                else if (effSubKind == 2u &&
-                                         desc->canDemoteOpaqueBc1Alpha &&
-                                         curSubTex != nullptr &&
-                                         !isBuiltInInvisibleTexture(curSubTex) &&
-                                         texSlotIsVerifiedOpaqueBc1ByKey(resSubSlot, fsub.texKey, curSubTex))
+                                else if (desc->canDemoteOpaqueBc1Alpha &&
+                                         alphaDrawIsSolidByKey(effSubKind, effSubCutoff, resSubSlot, fsub.texKey, curSubTex))
                                 {
                                     effSubKind = 0u;
                                     effSubCutoff = 0.0f;
@@ -8872,6 +9056,7 @@ namespace firedodo_d3d12_scene
                                 d.materialFlags = multiMatFlags;
                                 d.pipelineKind = effSubKind;
                                 d.blendMode = (effSubKind == 2u) ? desc->blendMode : 0u;
+                                d.isAttachment = item.isAttachmentDraw || (item.ownerDecisionIdx != 0u) || (desc->ownerAvatarLocalId != 0u);
                                 d.isWater = (effSubKind == 3u);
                                 d.useStaticArena = true;
                                 d.isDynamicShadowCaster = fastDynCaster;
@@ -8913,6 +9098,24 @@ namespace firedodo_d3d12_scene
                                     (item.passType == LLRenderPass::PASS_GRASS) ||
                                     (item.passPoolType == LLDrawPool::POOL_TREE) ||
                                     (item.passPoolType == LLDrawPool::POOL_GRASS);
+                                firedodo_d3d12_fur_shell_class::resolveStaticCachedFurShell(
+                                    desc->geomFurShell,
+                                    desc->geomFurShellTier,
+                                    d.pipelineKind,
+                                    (d.materialFlags & 32u) != 0u,
+                                    d.materialParams[0],
+                                    d.materialParams[1],
+                                    d.materialParams[2],
+                                    d.isWater,
+                                    d.isTerrain,
+                                    d.isParticle,
+                                    isWorkerMultiFoliageCard,
+                                    (d.materialFlags & kMatFlagPlanarMirrorReceiver) != 0u,
+                                    (d.materialFlags & kMatFlagUnlitFullbright) != 0u,
+                                    d.isFurShell,
+                                    d.furShellTier);
+                                d.furShellCollapse = d.isFurShell ? desc->furShellCollapse : nullptr;
+                                d.furShellMultiTexSubDraw = (d.furShellCollapse != nullptr);
                                 sanitizeAndPadSceneDrawCullBounds(d, isWorkerMultiFoliageCard);
                                 chunk.multiSubDraws.push_back(msd);
                                 ++subAdded;
@@ -8969,6 +9172,9 @@ namespace firedodo_d3d12_scene
                                 out.canPromoteBlinnAlpha = desc->canPromoteBlinnAlpha;
                                 out.canAutoPromoteMask = desc->canAutoPromoteMask;
                                 out.canDemoteOpaqueBc1Alpha = desc->canDemoteOpaqueBc1Alpha;
+                                out.geomFurShell = desc->geomFurShell;
+                                out.geomFurShellTier = desc->geomFurShellTier;
+                                out.furShellCollapse = desc->furShellCollapse;
                                 out.autoMaskCutoff = desc->autoMaskCutoff;
                                 out.screenGoalDim = std::max<U32>(desc->screenGoalDim, curScreenGoal);
                                 out.prevScreenGoalDim = desc->screenGoalDim;
@@ -9159,7 +9365,6 @@ namespace firedodo_d3d12_scene
                         else
                         {
                             if (resOrmSlot != 0u) matFlags |= 8u;
-                            if (item.isParticleDraw) matFlags |= kSceneMatFlagUnlitFullbright;
                         }
                         if (desc->checkSingleSidedDet && positiveDet)
                         {
@@ -9181,12 +9386,8 @@ namespace firedodo_d3d12_scene
                             effKind = 2u;
                             effCutoff = 0.01f;
                         }
-                        else if (!desc->isPbrMatDraw &&
-                                 effKind == 2u &&
-                                 desc->canDemoteOpaqueBc1Alpha &&
-                                 curPrimTex != nullptr &&
-                                 !isBuiltInInvisibleTexture(curPrimTex) &&
-                                 texSlotIsVerifiedOpaqueBc1ByKey(resPrimSlot, desc->texKey, curPrimTex))
+                        else if (desc->canDemoteOpaqueBc1Alpha &&
+                                 alphaDrawIsSolidByKey(effKind, effCutoff, resPrimSlot, desc->texKey, curPrimTex))
                         {
                             effKind = 0u;
                             effCutoff = 0.0f;
@@ -9240,6 +9441,9 @@ namespace firedodo_d3d12_scene
                         out.canPromoteBlinnAlpha = desc->canPromoteBlinnAlpha;
                         out.canAutoPromoteMask = desc->canAutoPromoteMask;
                         out.canDemoteOpaqueBc1Alpha = desc->canDemoteOpaqueBc1Alpha;
+                        out.geomFurShell = desc->geomFurShell;
+                        out.geomFurShellTier = desc->geomFurShellTier;
+                        out.furShellCollapse = desc->furShellCollapse;
                         out.autoMaskCutoff = desc->autoMaskCutoff;
                         out.basePipelineKind = desc->basePipelineKind;
                         out.baseAlphaCutoff = desc->baseAlphaCutoff;
@@ -9298,6 +9502,7 @@ namespace firedodo_d3d12_scene
                         d.materialFlags = matFlags;
                         d.pipelineKind = effKind;
                         d.blendMode = (effKind == 2u) ? desc->blendMode : 0u;
+                        d.isAttachment = item.isAttachmentDraw || (out.ownerDecisionIdx != 0u) || (desc->ownerAvatarLocalId != 0u);
                         d.isWater = (effKind == 3u);
                         d.useStaticArena = true;
                         d.isDynamicShadowCaster = fastDynCasterSingle;
@@ -9347,6 +9552,23 @@ namespace firedodo_d3d12_scene
                             (item.passType == LLRenderPass::PASS_GRASS) ||
                             (item.passPoolType == LLDrawPool::POOL_TREE) ||
                             (item.passPoolType == LLDrawPool::POOL_GRASS);
+                        firedodo_d3d12_fur_shell_class::resolveStaticCachedFurShell(
+                            desc->geomFurShell,
+                            desc->geomFurShellTier,
+                            d.pipelineKind,
+                            (d.materialFlags & 32u) != 0u,
+                            d.materialParams[0],
+                            d.materialParams[1],
+                            d.materialParams[2],
+                            d.isWater,
+                            d.isTerrain,
+                            d.isParticle,
+                            isWorkerSingleFoliageCard,
+                            (d.materialFlags & kMatFlagPlanarMirrorReceiver) != 0u,
+                            (d.materialFlags & kMatFlagUnlitFullbright) != 0u,
+                            d.isFurShell,
+                            d.furShellTier);
+                        d.furShellCollapse = d.isFurShell ? desc->furShellCollapse : nullptr;
                         sanitizeAndPadSceneDrawCullBounds(d, isWorkerSingleFoliageCard);
                         continue;
                     }
@@ -9505,6 +9727,9 @@ namespace firedodo_d3d12_scene
                                 out.canPromoteBlinnAlpha = s.canPromoteBlinnAlpha;
                                 out.canAutoPromoteMask = s.canAutoPromoteMask;
                                 out.canDemoteOpaqueBc1Alpha = s.canDemoteOpaqueBc1Alpha;
+                                out.geomFurShell = s.cachedGeomFurShell;
+                                out.geomFurShellTier = s.cachedGeomFurShellTier;
+                                out.furShellCollapse = s.cachedFurShellCollapse;
                                 out.autoMaskCutoff = s.autoMaskCutoff;
                                 out.basePipelineKind = 0u;
                                 out.baseAlphaCutoff = 0.0f;
@@ -9552,6 +9777,7 @@ namespace firedodo_d3d12_scene
                                 d.dxrSliceVertexCount = s.vCount;
                                 d.textureSlot = roSlot;
                                 d.pipelineKind = roKind;
+                                d.isAttachment = item.isAttachmentDraw || (out.ownerDecisionIdx != 0u) || (s.ownerAvatarLocalId != 0u);
                                 d.useStaticArena = true;
                                 d.isDynamicShadowCaster = roDynCaster;
                                 d.staticWorldTransformHash = roWorldTransformHash;
@@ -9566,6 +9792,23 @@ namespace firedodo_d3d12_scene
                                     (item.passType == LLRenderPass::PASS_GRASS) ||
                                     (item.passPoolType == LLDrawPool::POOL_TREE) ||
                                     (item.passPoolType == LLDrawPool::POOL_GRASS);
+                                firedodo_d3d12_fur_shell_class::resolveStaticCachedFurShell(
+                                    s.cachedGeomFurShell,
+                                    s.cachedGeomFurShellTier,
+                                    d.pipelineKind,
+                                    false,
+                                    d.materialParams[0],
+                                    d.materialParams[1],
+                                    d.materialParams[2],
+                                    d.isWater,
+                                    d.isTerrain,
+                                    d.isParticle,
+                                    isWorkerRoFoliageCard,
+                                    (d.materialFlags & kMatFlagPlanarMirrorReceiver) != 0u,
+                                    (d.materialFlags & kMatFlagUnlitFullbright) != 0u,
+                                    d.isFurShell,
+                                    d.furShellTier);
+                                d.furShellCollapse = d.isFurShell ? s.cachedFurShellCollapse : nullptr;
                                 sanitizeAndPadSceneDrawCullBounds(d, isWorkerRoFoliageCard);
                                 continue;
                             }
@@ -9586,6 +9829,11 @@ namespace firedodo_d3d12_scene
         const U32 residentLimit = movingPollLimits ? 16u : 64u;
         const U32 escalatedLimit = movingPollLimits ? 12u : 64u;
         const U32 promotedLimit = movingPollLimits ? 48u : 128u;
+        // Live world texture slots are already resolved lock-free by the worker into r.draw; cap
+        // stationary descriptor-refresh bursts so mip-shrink/streaming waves drain smoothly across
+        // 4-6 frames instead of stacking 1,300+ synchronous polls & shard mutex locks in one frame.
+        constexpr U32 kStationarySlotChangedPollLimit = 192u;
+        U32 stationarySlotChangedPollsIssued = 0u;
         const auto admitPostCandidatePoll = [&](const Step2aResolvedEntry& r) {
             if (!r.needsLightweightTexPoll) return false;
             // Keep the existing near-first warmup and capture behavior. In an
@@ -9600,14 +9848,20 @@ namespace firedodo_d3d12_scene
                 if (r.hasFallbackOrMissingTexSlot) return missingPolls.take(64u);
                 return residentPolls.take(residentLimit);
             }
+            const bool slotChangedAllowed =
+                r.slotChangedSinceDesc && (stationarySlotChangedPollsIssued < kStationarySlotChangedPollLimit);
             const bool allowed =
                 residentPolls.issued < residentLimit ||
                 (r.screenGoalEscalated && escalatedPolls.issued < escalatedLimit) ||
-                (r.promotedOrReadyTexSlot && (r.slotChangedSinceDesc || promotedPolls.issued < promotedLimit)) ||
+                (r.promotedOrReadyTexSlot && (slotChangedAllowed || promotedPolls.issued < promotedLimit)) ||
                 (r.hasFallbackOrMissingTexSlot && missingPolls.issued < 64u);
             if (!allowed) return false;
             if (r.screenGoalEscalated) ++escalatedPolls.issued;
-            else if (r.promotedOrReadyTexSlot) promotedPolls.issued += r.slotChangedSinceDesc ? 0u : 1u;
+            else if (r.promotedOrReadyTexSlot)
+            {
+                if (slotChangedAllowed) ++stationarySlotChangedPollsIssued;
+                else ++promotedPolls.issued;
+            }
             else if (r.hasFallbackOrMissingTexSlot) ++missingPolls.issued;
             else ++residentPolls.issued;
             return true;
@@ -9797,11 +10051,8 @@ namespace firedodo_d3d12_scene
                                 effSubKind = 2u;
                                 effSubCutoff = 0.01f;
                             }
-                            else if (effSubKind == 2u &&
-                                     r.canDemoteOpaqueBc1Alpha &&
-                                     msd.tex != nullptr &&
-                                     !isBuiltInInvisibleTexture(msd.tex) &&
-                                     texSlotIsVerifiedOpaqueBc1(sSlot, msd.tex))
+                            else if (r.canDemoteOpaqueBc1Alpha &&
+                                     alphaDrawIsSolid(effSubKind, effSubCutoff, sSlot, msd.tex))
                             {
                                 effSubKind = 0u;
                                 effSubCutoff = 0.0f;
@@ -9825,6 +10076,26 @@ namespace firedodo_d3d12_scene
                             msd.draw.isWater = (effSubKind == 3u);
                             msd.draw.texCoordScaleBias[2] = effSubCutoff;
                             msd.draw.texCoordScaleBias[3] = (effSubKind == 2u) ? 1.0f : 0.0f;
+                            firedodo_d3d12_fur_shell_class::resolveStaticCachedFurShell(
+                                r.geomFurShell,
+                                r.geomFurShellTier,
+                                msd.draw.pipelineKind,
+                                (msd.draw.materialFlags & 32u) != 0u,
+                                msd.draw.materialParams[0],
+                                msd.draw.materialParams[1],
+                                msd.draw.materialParams[2],
+                                msd.draw.isWater,
+                                msd.draw.isTerrain,
+                                msd.draw.isParticle,
+                                (item.passType == LLRenderPass::PASS_GRASS) ||
+                                    (effItemPoolType == LLDrawPool::POOL_TREE) ||
+                                    (effItemPoolType == LLDrawPool::POOL_GRASS),
+                                (msd.draw.materialFlags & kMatFlagPlanarMirrorReceiver) != 0u,
+                                (msd.draw.materialFlags & kMatFlagUnlitFullbright) != 0u,
+                                msd.draw.isFurShell,
+                                msd.draw.furShellTier);
+                            msd.draw.furShellCollapse = msd.draw.isFurShell ? r.furShellCollapse : nullptr;
+                            msd.draw.furShellMultiTexSubDraw = (msd.draw.furShellCollapse != nullptr);
                             if (!msd.skipSubDraw)
                             {
                                 updatedTotalSubIdx += msd.draw.indexCount;
@@ -10031,12 +10302,8 @@ namespace firedodo_d3d12_scene
                         effKind = 2u;
                         effCutoff = 0.01f;
                     }
-                    else if (!r.isPbrMatDraw &&
-                             effKind == 2u &&
-                             r.canDemoteOpaqueBc1Alpha &&
-                             r.primaryTex != nullptr &&
-                             !isBuiltInInvisibleTexture(r.primaryTex) &&
-                             texSlotIsVerifiedOpaqueBc1(newPrimSlot, r.primaryTex))
+                    else if (r.canDemoteOpaqueBc1Alpha &&
+                             alphaDrawIsSolid(effKind, effCutoff, newPrimSlot, r.primaryTex))
                     {
                         effKind = 0u;
                         effCutoff = 0.0f;
@@ -10081,6 +10348,25 @@ namespace firedodo_d3d12_scene
                     r.draw.isWater = (effKind == 3u);
                     r.draw.texCoordScaleBias[2] = effCutoff;
                     r.draw.texCoordScaleBias[3] = (effKind == 2u) ? 1.0f : 0.0f;
+                    firedodo_d3d12_fur_shell_class::resolveStaticCachedFurShell(
+                        r.geomFurShell,
+                        r.geomFurShellTier,
+                        r.draw.pipelineKind,
+                        (r.draw.materialFlags & 32u) != 0u,
+                        r.draw.materialParams[0],
+                        r.draw.materialParams[1],
+                        r.draw.materialParams[2],
+                        r.draw.isWater,
+                        r.draw.isTerrain,
+                        r.draw.isParticle,
+                        (item.passType == LLRenderPass::PASS_GRASS) ||
+                            (effItemPoolType == LLDrawPool::POOL_TREE) ||
+                            (effItemPoolType == LLDrawPool::POOL_GRASS),
+                        (r.draw.materialFlags & kMatFlagPlanarMirrorReceiver) != 0u,
+                        (r.draw.materialFlags & kMatFlagUnlitFullbright) != 0u,
+                        r.draw.isFurShell,
+                        r.draw.furShellTier);
+                    r.draw.furShellCollapse = r.draw.isFurShell ? r.furShellCollapse : nullptr;
 
                     const U32 secFbGoalDim = texResolverPtr->computeSecondaryGoalDimFromPrimaryFeedback(
                         r.primaryTex, newPrimSlot, r.screenGoalDim, !itemUsesMaskOrFoliageQuota);
@@ -11144,19 +11430,60 @@ namespace firedodo_d3d12_scene
                             break;
                         }
                         bool allCapsStaticArena = true;
+                        bool anyCapSwitchedMultiLod = false;
+                        const CachedSliceMultiLodRecord* capMultiLodRec = nullptr;
+                        if (!desc->hasMultiTexSubBatches && desc->sliceCacheKey != 0u)
+                        {
+                            const auto itLod = sSliceKeyToMultiLodMap.find(desc->sliceCacheKey);
+                            if (itLod != sSliceKeyToMultiLodMap.end() &&
+                                itLod->second.arenaGen == sStaticArenaGeneration &&
+                                itLod->second.baseSliceBaseVertex == desc->arenaBaseVert &&
+                                itLod->second.baseSliceFirstIndex == desc->arenaFirstIdx &&
+                                itLod->second.baseSliceIndexCount == desc->emittedIndexCount)
+                            {
+                                capMultiLodRec = &itLod->second;
+                            }
+                        }
                         for (const CapturedCandidateDrawItem& capChk : itCap->second)
                         {
                             const auto& capDraw = mergedDraws[capChk.drawIndex];
-                            if (!capDraw.useStaticArena ||
-                                capDraw.baseVertex != desc->arenaBaseVert ||
-                                capDraw.dxrSliceRevision != desc->dxrRangeRevision ||
-                                capDraw.firstIndex < desc->arenaFirstIdx ||
+                            const bool inBaseSlice =
+                                capDraw.useStaticArena &&
+                                capDraw.baseVertex == desc->arenaBaseVert &&
+                                capDraw.dxrSliceRevision == desc->dxrRangeRevision &&
+                                capDraw.firstIndex >= desc->arenaFirstIdx &&
                                 (static_cast<std::uint64_t>(capDraw.firstIndex - desc->arenaFirstIdx) +
-                                 static_cast<std::uint64_t>(capDraw.indexCount)) >
-                                    static_cast<std::uint64_t>(desc->emittedIndexCount))
+                                 static_cast<std::uint64_t>(capDraw.indexCount)) <=
+                                    static_cast<std::uint64_t>(desc->emittedIndexCount);
+                            if (!inBaseSlice ||
+                                (capMultiLodRec != nullptr &&
+                                 (capDraw.firstIndex != desc->arenaFirstIdx ||
+                                  capDraw.indexCount != desc->emittedIndexCount)))
                             {
-                                allCapsStaticArena = false;
-                                break;
+                                bool matchesOwnedLod = false;
+                                if (capMultiLodRec != nullptr &&
+                                    capDraw.useStaticArena &&
+                                    capDraw.dxrSliceRevision == desc->dxrRangeRevision)
+                                {
+                                    for (U32 li = 0u; li < 4u; ++li)
+                                    {
+                                        if ((capMultiLodRec->lodEntry.availLodMask & (1u << li)) != 0u &&
+                                            capMultiLodRec->lodEntry.lodIndexCount[li] >= 3u &&
+                                            capDraw.firstIndex == capMultiLodRec->lodEntry.lodFirstIndex[li] &&
+                                            capDraw.indexCount == capMultiLodRec->lodEntry.lodIndexCount[li] &&
+                                            capDraw.baseVertex == capMultiLodRec->lodEntry.lodBaseVertex[li])
+                                        {
+                                            matchesOwnedLod = true;
+                                            anyCapSwitchedMultiLod = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (!matchesOwnedLod)
+                                {
+                                    allCapsStaticArena = false;
+                                    break;
+                                }
                             }
                         }
                         if (!allCapsStaticArena)
@@ -11285,6 +11612,30 @@ namespace firedodo_d3d12_scene
                             RetainedSpatialGroupTemplateDraw td{};
                             const auto& sourceDraw = mergedDraws[cap.drawIndex];
                             td.drawTemplate = sourceDraw;
+                            if (anyCapSwitchedMultiLod && !matchMultiSubs)
+                            {
+                                // pushMergedDraw already switched mergedDraws[cap.drawIndex] to the
+                                // active camera-distance LOD; restore the canonical base static-arena
+                                // slice onto td.drawTemplate so retained replay computes the exact same
+                                // stable persistentKey64, re-evaluates selectGpuLodIndexCamRel cleanly,
+                                // passes retainedGroupTemplateDrawsAreLive, and survives arena compaction.
+                                td.drawTemplate.baseVertex = desc->arenaBaseVert;
+                                td.drawTemplate.firstIndex = desc->arenaFirstIdx;
+                                td.drawTemplate.indexCount = desc->emittedIndexCount;
+                                td.drawTemplate.dxrSliceVertexCount = desc->vCount;
+                                td.drawTemplate.shadowFirstIndex = 0u;
+                                td.drawTemplate.shadowIndexCount = 0u;
+                                const auto itBaseSl = staticVboSliceCache.find(desc->sliceCacheKey);
+                                if (itBaseSl != staticVboSliceCache.end() &&
+                                    itBaseSl->second.arenaGeneration == sStaticArenaGeneration &&
+                                    itBaseSl->second.arenaBaseVert == desc->arenaBaseVert &&
+                                    itBaseSl->second.arenaFirstIdx == desc->arenaFirstIdx)
+                                {
+                                    td.drawTemplate.dxrSliceVertexCount = itBaseSl->second.vCount;
+                                    td.drawTemplate.shadowFirstIndex = itBaseSl->second.arenaShadowFirstIdx;
+                                    td.drawTemplate.shadowIndexCount = itBaseSl->second.arenaShadowIdxCount;
+                                }
+                            }
                             td.drawTemplate.pbrRoleUvIndex = 0u;
                             td.drawTemplate.opaqueMapOrder = 0u;
                             td.drawTemplate.isPlanarMirrorReceiver = false;
@@ -11594,6 +11945,7 @@ namespace firedodo_d3d12_scene
                             addUniqueTexRef(td.emissiveTex, td.emissiveKey, td.drawTemplate.emissiveTextureSlot, td.emTargetExt, td.screenGoalDim, td.secondaryMinVsize, false, false);
                         }
                     }
+                    newEntry.noteSolidTextures();
                     newEntry.validatedGlobalVboEpoch = firedodoGetGlobalVboEpoch();
                     newEntry.validatedStaticArenaRetireSerial = sStaticArenaRetireSerial;
                     newEntry.validatedStaticArenaRetiredSig = firedodo_step2a_cache::makeStaticArenaRetiredSig(
@@ -12301,10 +12653,12 @@ namespace firedodo_d3d12_scene
                     noteAvatarRepresentationReason(static_cast<U32>(di), frameNum, "rig-pack-pending");
                     dec.useAnimatedProxy = true;
                     dec.proxyDiscoveryHold = false;
+                    dec.proxyCrossfadeActive = false;
                     dec.suppress3DInMainView = true;
                     dec.emitImpostorBillboard = false;
                     dec.ditherCoverage3D = 0u;
                     dec.ditherCoverageImpostor = 0u;
+                    resetAvatarProxyCrossfadeState(dec.uuidLo, dec.uuidHi, 0u);
                     asyncPackerStep2b.markAvatarDeferredThisFrame(dec.avLocalId, frameNum);
                     continue;
                 }
@@ -13199,8 +13553,25 @@ namespace firedodo_d3d12_scene
                 if (noShad) draw.materialFlags |= kSceneRiggedNoShadowFlag;
                 draw.isDynamicShadowCaster = true;
                 draw.hideInMainCameraView = activeHarvestHideInMainCameraView;
-                draw.ditherCoverage255 = 255u;
+                std::uint16_t mapDitherDecIdx = activeHarvestAvatarDecIdx;
+                if (mapDitherDecIdx == 0u && effAvLocalId != 0u)
+                {
+                    mapDitherDecIdx = sRoFrameAttachmentOwners.findByAvatarLocalId(effAvLocalId);
+                }
+                draw.ditherCoverage255 =
+                    (mapDitherDecIdx > 0u && mapDitherDecIdx < sRoFrameAvatarDecisions.size())
+                        ? sRoFrameAvatarDecisions[mapDitherDecIdx].ditherCoverage3D
+                        : 255u;
                 draw.invertBayerDither = 0u;
+                const bool hasMapDec = (mapDitherDecIdx > 0u && mapDitherDecIdx < sRoFrameAvatarDecisions.size());
+                draw.ownerBodyIsBaked = hasMapDec && sRoFrameAvatarDecisions[mapDitherDecIdx].bodyIsBaked;
+                if (hasMapDec && draw.isEyeCorneaOverlayCandidate)
+                {
+                    sRoFrameAvatarDecisions[mapDitherDecIdx].observedEyeCorneaOverlayThisFrame = true;
+                }
+                draw.ownerHasEyeCorneaOverlay = hasMapDec &&
+                    (sRoFrameAvatarDecisions[mapDitherDecIdx].hasEyeCorneaOverlay ||
+                     sRoFrameAvatarDecisions[mapDitherDecIdx].observedEyeCorneaOverlayThisFrame);
                 if (subTpl.hasRoleUvPair && draw.pipelineKind <= 2u && (draw.materialFlags & 32u) != 0u &&
                     mergedPbrRoleUvPairs.size() < kMaxPbrRoleUvPairs)
                 {
@@ -13456,6 +13827,31 @@ namespace firedodo_d3d12_scene
             cap.texListPtrs[ti] = rInfo->mTextureList[ti].get();
             texListKeys[ti] = cap.texListPtrs[ti] ? worldTextureKeyForTex(cap.texListPtrs[ti]) : 0u;
         }
+        auto isUnreadyFallbackRealMapTex = [&](const LLViewerTexture* tex, U32 slot) noexcept -> bool {
+            if (!tex ||
+                tex->getID().isNull() ||
+                tex->getID() == IMG_DEFAULT ||
+                tex->getID() == IMG_WHITE ||
+                tex->getID() == IMG_DEFAULT_AVATAR ||
+                tex->getID() == IMG_INVISIBLE ||
+                worldTextureKeyForTex(tex) == 0u)
+            {
+                return false;
+            }
+            if (tex->getType() == LLViewerTexture::FETCHED_TEXTURE ||
+                tex->getType() == LLViewerTexture::LOD_TEXTURE)
+            {
+                if (static_cast<const LLViewerFetchedTexture*>(tex)->isMissingAsset())
+                {
+                    return false;
+                }
+            }
+            else
+            {
+                return false;
+            }
+            return !firedodoIsWorldTexSrvSlot(slot);
+        };
         for (std::size_t si = 0u; si < emittedCount; ++si)
         {
             const D3D12NativeMeshDrawItem& emitted = mergedDraws[drawsBefore + si];
@@ -13485,8 +13881,43 @@ namespace firedodo_d3d12_scene
                 ++mapMissStats.capNoArena;
                 return;
             }
-            if (sliceRef.usedUnreadyTexFallback && emitted.pipelineKind != 0u)
+            // Never trap opaque or alpha rigged draws (especially evicted animesh/avatar surfaces)
+            // on a non-world fallback slot in sFastRiggedMapDraws, because fast-replay skips
+            // resolveWorldTextureSrvSlot() and would leave the surface grey forever if the initial
+            // frame hit a warm-load or cold-resolve budget cap.
+            bool primFallbackUnready = sliceRef.usedUnreadyTexFallback;
+            if (!primFallbackUnready)
             {
+                if (cap.texListCount > 1u)
+                {
+                    if (!firedodoIsWorldTexSrvSlot(emitted.textureSlot))
+                    {
+                        auto& stMapCap = nativeCutoverState();
+                        for (U32 ti = 0u; ti < cap.texListCount && ti < 8u; ++ti)
+                        {
+                            if (isUnreadyFallbackRealMapTex(cap.texListPtrs[ti], emitted.textureSlot) &&
+                                texListKeys[ti] != 0u &&
+                                !firedodoIsWorldTexSrvSlot(
+                                    sRoWorldTexKeyToSlot.findSrvSlot(stMapCap, texListKeys[ti], false)))
+                            {
+                                primFallbackUnready = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    primFallbackUnready = isUnreadyFallbackRealMapTex(curPrimTex, emitted.textureSlot);
+                }
+            }
+            const bool secFallbackUnready =
+                isUnreadyFallbackRealMapTex(curNormTex, emitted.normalTextureSlot) ||
+                isUnreadyFallbackRealMapTex(curOrmTex, emitted.ormTextureSlot) ||
+                isUnreadyFallbackRealMapTex(curEmTex, emitted.emissiveTextureSlot);
+            if (primFallbackUnready || secFallbackUnready)
+            {
+                sFastRiggedMapDraws.erase(rInfo);
                 ++mapMissStats.capUnready;
                 return;
             }

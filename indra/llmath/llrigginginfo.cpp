@@ -26,6 +26,10 @@
 
 #include "linden_common.h"
 
+#include <array>
+#include <atomic>
+#include <bit>
+
 #include "llmath.h"
 #include "llrigginginfo.h"
 
@@ -82,8 +86,56 @@ void LLJointRiggingInfo::merge(const LLJointRiggingInfo& other)
     }
 }
 
+//-----------------------------------------------------------------------------
+// LLJointRiggingInfoTab
+//-----------------------------------------------------------------------------
+namespace
+{
+    constexpr S32 MOST_JOINTS = 256;
+    std::atomic<S64> sTotalBytes{ 0 };
+}
+
+// One block of memory: which joints there are, and then what is known about each of them, in order.
+struct alignas(16) LLJointRiggingInfoTab::Used
+{
+    std::array<U32, MOST_JOINTS / 32> mWhich{};
+    std::array<U16, MOST_JOINTS / 32> mBefore{}; // how many there are before each word of mWhich
+    S32 mCount = 0;
+
+    LLJointRiggingInfo* infos() { return reinterpret_cast<LLJointRiggingInfo*>(this + 1); }
+    bool has(S32 i) const { return (mWhich[i >> 5] >> (i & 31)) & 1u; }
+    S32 at(S32 i) const { return mBefore[i >> 5] + std::popcount(mWhich[i >> 5] & ((1u << (i & 31)) - 1u)); }
+    static S64 bytes(S32 count) { return static_cast<S64>(sizeof(Used) + count * sizeof(LLJointRiggingInfo)); }
+
+    static Used* make(const std::array<U32, MOST_JOINTS / 32>& which)
+    {
+        S32 count = 0;
+        for (U32 word : which) count += std::popcount(word);
+        if (count == 0) return nullptr;
+        void* room = ll_aligned_malloc_16(static_cast<size_t>(bytes(count)));
+        if (!room) return nullptr;
+        Used* used = ::new (room) Used;
+        used->mWhich = which;
+        for (size_t word = 1; word < which.size(); ++word)
+        {
+            used->mBefore[word] = static_cast<U16>(used->mBefore[word - 1] + std::popcount(which[word - 1]));
+        }
+        used->mCount = count;
+        for (S32 i = 0; i < count; ++i) ::new (used->infos() + i) LLJointRiggingInfo;
+        sTotalBytes.fetch_add(bytes(count), std::memory_order_relaxed);
+        return used;
+    }
+
+    static void free(Used* used)
+    {
+        if (!used) return;
+        sTotalBytes.fetch_sub(bytes(used->mCount), std::memory_order_relaxed);
+        ll_aligned_free_16(used); // nothing in it needs to be destroyed
+    }
+};
+
 LLJointRiggingInfoTab::LLJointRiggingInfoTab():
-    mRigInfoPtr(NULL),
+    mUsed(nullptr),
     mSize(0),
     mNeedsUpdate(true)
 {
@@ -94,30 +146,40 @@ LLJointRiggingInfoTab::~LLJointRiggingInfoTab()
     clear();
 }
 
-// This doesn't preserve data if the size changes. In practice
-// this doesn't matter because the size is always either
-// LL_CHARACTER_MAX_ANIMATED_JOINTS or 0.
-void LLJointRiggingInfoTab::resize(S32 size)
+S64 LLJointRiggingInfoTab::getTotalBytes()
 {
-    if (size != mSize)
-    {
-        clear();
-        if (size > 0)
-        {
-            mRigInfoPtr = new LLJointRiggingInfo[size];
-            mSize = size;
-        }
-    }
+    return sTotalBytes.load(std::memory_order_relaxed);
 }
 
 void LLJointRiggingInfoTab::clear()
 {
-    if (mRigInfoPtr)
+    Used::free(mUsed);
+    mUsed = nullptr;
+    mSize = 0;
+}
+
+void LLJointRiggingInfoTab::assign(const LLJointRiggingInfo* all, S32 size)
+{
+    clear();
+    mSize = llclamp(size, 0, MOST_JOINTS);
+    llassert(mSize == size);
+    std::array<U32, MOST_JOINTS / 32> which{};
+    for (S32 i = 0; i < mSize; ++i)
     {
-        delete[](mRigInfoPtr);
-        mRigInfoPtr = NULL;
-        mSize = 0;
+        if (all[i].isRiggedTo()) which[i >> 5] |= 1u << (i & 31);
     }
+    mUsed = Used::make(which);
+    if (!mUsed) return;
+    for (S32 i = 0, at = 0; i < mSize; ++i)
+    {
+        if (mUsed->has(i)) mUsed->infos()[at++] = all[i];
+    }
+}
+
+const LLJointRiggingInfo& LLJointRiggingInfoTab::operator[](S32 i) const
+{
+    static const LLJointRiggingInfo sNothing;
+    return mUsed && i >= 0 && i < mSize && mUsed->has(i) ? mUsed->infos()[mUsed->at(i)] : sNothing;
 }
 
 void showDetails(const LLJointRiggingInfoTab& src, const std::string& str)
@@ -146,16 +208,30 @@ void LLJointRiggingInfoTab::merge(const LLJointRiggingInfoTab& src)
     //showDetails(*this, "input this");
     // Size should be either LL_CHARACTER_MAX_ANIMATED_JOINTS, or 0 if
     // no data. Not necessarily the same for both inputs.
-    if (src.size() > size())
+    mSize = llmax(mSize, src.mSize);
+    if (!src.mUsed) return;
+    std::array<U32, MOST_JOINTS / 32> which = src.mUsed->mWhich;
+    bool grows = !mUsed;
+    for (size_t word = 0; mUsed && word < which.size(); ++word)
     {
-        resize(src.size());
+        which[word] |= mUsed->mWhich[word];
+        grows = grows || which[word] != mUsed->mWhich[word];
     }
-    S32 min_size = llmin(size(), src.size());
-    for (S32 i=0; i<min_size; i++)
+    if (grows)
     {
-        (*this)[i].merge(src[i]);
+        Used* more = Used::make(which);
+        if (!more) return;
+        for (S32 i = 0, at = 0; mUsed && at < mUsed->mCount; ++i)
+        {
+            if (mUsed->has(i)) more->infos()[more->at(i)] = mUsed->infos()[at++];
+        }
+        Used::free(mUsed);
+        mUsed = more;
+    }
+    for (S32 i = 0, at = 0; at < src.mUsed->mCount; ++i)
+    {
+        if (src.mUsed->has(i)) mUsed->infos()[mUsed->at(i)].merge(src.mUsed->infos()[at++]);
     }
     //showDetails(src, "input src");
     //showDetails(*this, "output this");
-
 }

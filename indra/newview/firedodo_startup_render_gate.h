@@ -15,9 +15,9 @@ public:
     static constexpr auto minimumInterval = std::chrono::ceil<typename Clock::duration>(
         std::chrono::duration<double>(1.0 / 60.0));
 
-    bool shouldRender(TimePoint now)
+    bool shouldRender(TimePoint now, typename Clock::duration interval = minimumInterval)
     {
-        if (mHasRendered && now - mLastRendered < minimumInterval) return false;
+        if (mHasRendered && now - mLastRendered < interval) return false;
         mLastRendered = now;
         mHasRendered = true;
         return true;

@@ -80,11 +80,11 @@ namespace firedodo_d3d12_cutover
         gtaoCb.viewRow0[0] = pktViewMatrix[0];
         gtaoCb.viewRow0[1] = pktViewMatrix[1];
         gtaoCb.viewRow0[2] = pktViewMatrix[2];
-        gtaoCb.viewRow0[3] = 0.0f;
+        gtaoCb.viewRow0[3] = std::isfinite(pktProjMatrix[2]) ? pktProjMatrix[2] : 0.0f;
         gtaoCb.viewRow1[0] = pktViewMatrix[4];
         gtaoCb.viewRow1[1] = pktViewMatrix[5];
         gtaoCb.viewRow1[2] = pktViewMatrix[6];
-        gtaoCb.viewRow1[3] = 0.0f;
+        gtaoCb.viewRow1[3] = std::isfinite(pktProjMatrix[6]) ? pktProjMatrix[6] : 0.0f;
         gtaoCb.viewRow2[0] = pktViewMatrix[8];
         gtaoCb.viewRow2[1] = pktViewMatrix[9];
         gtaoCb.viewRow2[2] = pktViewMatrix[10];

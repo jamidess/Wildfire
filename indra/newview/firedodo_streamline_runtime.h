@@ -110,6 +110,8 @@ struct DlssRrEvalParams
     D3D12_RESOURCE_STATES reactiveMaskInputState = D3D12_RESOURCE_STATE_COMMON;
     ID3D12Resource* transparencyHintInput = nullptr;
     D3D12_RESOURCE_STATES transparencyHintInputState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    ID3D12Resource* sssGuideInput = nullptr;
+    D3D12_RESOURCE_STATES sssGuideInputState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     ID3D12Resource* exposureInput = nullptr;
     D3D12_RESOURCE_STATES exposureInputState = D3D12_RESOURCE_STATE_COMMON;
     float exposureScale = 1.0f;
@@ -142,7 +144,9 @@ bool queryDlssOptimalSettings(
     std::uint32_t outputHeight,
     std::uint32_t& outRenderWidth,
     std::uint32_t& outRenderHeight,
-    float& outSharpness) noexcept;
+    float& outSharpness,
+    std::uint32_t* outLeastWidth = nullptr, // the smallest size this level takes, 0 when it takes only one
+    std::uint32_t* outLeastHeight = nullptr) noexcept;
 std::uint64_t queryDlssVramUsageBytes() noexcept;
 bool hasAllocatedDlssSrResources() noexcept;
 bool hasAllocatedDlssRrResources() noexcept;

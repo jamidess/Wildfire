@@ -202,6 +202,11 @@ namespace firedodo_d3d12_cutover
         {
             return out;
         }
+        if (!isWorldTextureBudgetCapForTestActive() &&
+            isWorldTexSlotHudProtected(st, wi, curViewerFrame, allowEmergencyTier ? 600u : 7200u))
+        {
+            return out;
+        }
         // Paket B (Gap G9): protect freshly re-uploaded textures from immediate re-eviction thrash.
         if (!isWorldTextureBudgetCapForTestActive() &&
             sWorldTexEvictionRescueTracker.isProtectedFromEviction(texKey, curViewerFrame, allowEmergencyTier))
@@ -223,10 +228,33 @@ namespace firedodo_d3d12_cutover
                 1u, std::memory_order_relaxed);
             return out;
         }
+        const std::uint8_t persistOwnerMask =
+            st.directPresentWorldTexPersistentOwnerMaskAtomic[wi].load(std::memory_order_relaxed);
+        const bool ownerProtActive = !isWorldTextureBudgetCapForTestActive();
+        const bool isSelfAvatarOwned =
+            ownerProtActive && ((persistOwnerMask & kWorldTexOwnerBitSelfAvatar) != 0u);
+        const bool isOtherAvatarOrAnimeshOwned =
+            ownerProtActive && ((persistOwnerMask & kWorldTexOwnerBitOtherAvatar) != 0u);
         if (lastSub == 0u)
         {
             const U64 lastActiveFrame = std::max(uploadedFrame, lastUsed);
             const U64 inactiveAge = (curViewerFrame > lastActiveFrame) ? (curViewerFrame - lastActiveFrame) : 0u;
+            if (isSelfAvatarOwned && inactiveAge <= 1800u)
+            {
+                return out;
+            }
+            if (isOtherAvatarOrAnimeshOwned)
+            {
+                if (inactiveAge > 600u)
+                {
+                    out = {2u, lastActiveFrame, lru};
+                }
+                else if (allowEmergencyTier && (curViewerFrame == 0u || inactiveAge > 180u))
+                {
+                    out = {3u, lastActiveFrame, lru};
+                }
+                return out;
+            }
             if (inactiveAge > 600u)
             {
                 out = {0u, lastActiveFrame, lru};
@@ -246,11 +274,30 @@ namespace firedodo_d3d12_cutover
         const U64 trueDrawAge = (curViewerFrame > lastDrawFrame) ? (curViewerFrame - lastDrawFrame) : 0u;
         const U64 lastActiveFrame = std::max(lastDrawFrame, lastUsed);
         const U64 inactiveAge = (curViewerFrame > lastActiveFrame) ? (curViewerFrame - lastActiveFrame) : 0u;
+        if (isSelfAvatarOwned && inactiveAge <= 1800u)
+        {
+            return out;
+        }
+        if (isOtherAvatarOrAnimeshOwned)
+        {
+            // Keep animesh & nearby avatar textures behind all off-screen World scenery (Tier 0/1):
+            // 600-frame (~30s) normal-sweep grace, then Tier 2 so gigabytes of off-screen scenery
+            // are always reclaimed before animesh/avatars lose textures during camera zooms.
+            if (trueDrawAge > 600u && inactiveAge > 600u)
+            {
+                out = {2u, lastActiveFrame, lru};
+            }
+            else if (allowEmergencyTier && trueDrawAge > 180u && inactiveAge > 180u)
+            {
+                out = {3u, lastActiveFrame, lru};
+            }
+            return out;
+        }
         if (trueDrawAge > 600u && inactiveAge > 600u)
         {
             out = {0u, lastActiveFrame, lru};
         }
-        else if (trueDrawAge > 180u && inactiveAge > 180u)
+        else if (trueDrawAge > 240u && inactiveAge > 240u)
         {
             out = {1u, lastActiveFrame, lru};
         }
@@ -477,6 +524,15 @@ namespace firedodo_d3d12_cutover
         catch (...)
         {
         }
+    }
+
+    void forgetDiskBcnWarmCommitInfo(const U8 assetUuidBytes[16]) noexcept
+    {
+        DiskBcnUuidKey16 key{};
+        std::memcpy(key.bytes.data(), assetUuidBytes, 16u);
+        auto& warmSt = warmCommitInfoState();
+        std::lock_guard<std::mutex> lock(warmSt.mutex);
+        warmSt.byUuid.erase(key);
     }
 
     bool queryDiskBcnWarmCommitInfoInternal(
@@ -739,7 +795,14 @@ namespace firedodo_d3d12_cutover
                     return false;
                 }
                 curQueuedBytes += itemBytes;
-                stagingSt.pendingQueue.push_back(std::move(item));
+                if (item.owner.restoreMip || worldTexWantsBc7MaterialQuality(textureKey))
+                {
+                    stagingSt.pendingQueue.push_front(std::move(item));
+                }
+                else
+                {
+                    stagingSt.pendingQueue.push_back(std::move(item));
+                }
             }
 
             auto& mirror = stagingSt.stagedMirror[textureKey];
@@ -862,6 +925,7 @@ namespace firedodo_d3d12_cutover
             st.directPresentWorldTexSubmittedExtent[chosenIdx] = 0u;
             st.directPresentWorldTexFirstResidentMip[chosenIdx] = 0u;
             st.worldTexLastSubmittedFrame[chosenIdx] = 0u;
+            st.worldTexLastHudSubmittedFrame[chosenIdx] = 0u;
             st.worldTexUploadedFrame[chosenIdx] = curTexFrame;
         }
         else if (st.worldTexUploadedFrame[chosenIdx] == 0u)
@@ -1011,17 +1075,10 @@ namespace firedodo_d3d12_cutover
         }
         auto& metaSt = worldTexAssetMetaState();
         std::lock_guard<std::mutex> lock(metaSt.mutex);
+        // The texture says what is a stand-in (LLViewerFetchedTexture::destroyRawImage). The size does not: 64 x 64 of a
+        // 512 texture is all that a face far away needs.
         const auto it = metaSt.byKey.find(textureKey);
-        if (it == metaSt.byKey.end())
-        {
-            return false;
-        }
-        if (it->second.isCoarsePreview)
-        {
-            return true;
-        }
-        const U32 fullMax = std::max<U32>(it->second.fullWidth, it->second.fullHeight);
-        return fullMax > (maxDim << 2u);
+        return it != metaSt.byKey.end() && it->second.isCoarsePreview;
     }
 
     bool queryDiskBcnWarmCommitInfoWithResidencyInternal(
@@ -1179,6 +1236,24 @@ namespace firedodo_d3d12_cutover
         if (sPendingWorldTexStagingCount.load(std::memory_order_relaxed) == 0u || maxItems == 0u)
         {
             return;
+        }
+        if (maxItems != UINT32_MAX || maxBytes != UINT64_MAX)
+        {
+            const auto room = []() noexcept {
+                return firedodo_d3d12_texture_flow::roomInSlots(
+                    sDirtyWorldTexUploadBytesAtomic.load(std::memory_order_relaxed));
+            };
+            U64 left = room();
+            if (left == 0u)
+            {
+                // Counted when somebody last looked. A slot can have been emptied since then without an upload.
+                std::optional<WorldTexRegistryLockGuard> regLock;
+                if (!callerHoldsRegistryLock) regLock.emplace(st);
+                refreshDirtyWorldTexBacklogAtomicsLocked(st);
+                left = room();
+                if (left == 0u) return;
+            }
+            maxBytes = std::min(maxBytes, left);
         }
         const auto tDrainStart = (maxWallMs > 0.0)
             ? std::chrono::steady_clock::now()

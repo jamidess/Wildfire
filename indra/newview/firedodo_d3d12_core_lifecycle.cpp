@@ -9,7 +9,11 @@
 #include "firedodo_d3d12_core_shared_internal.h"
 #include "firedodo_d3d12_animated_avatar_proxy_manager.h"
 #include "firedodo_d3d12_buffer_factory_internal.h"
+#include "firedodo_d3d12_probe_fade_internal.h"
 #include "firedodo_d3d12_weather_clouds.h"
+#include "firedodo_d3d12_world_size_switch_internal.h"
+#include "firedodo_d3d12_weather_precip.h"
+#include "firedodo_d3d12_weather_snow_trails.h"
 #include "firedodo_d3d12_water_ocean.h"
 #include "firedodo_fsr3_runtime.h"
 
@@ -83,6 +87,9 @@ namespace firedodo_d3d12_cutover
         ng.skinnedCurrVertexCapBytes = 0u;
         releaseRes(ng.skinnedPrevPosDefault);
         ng.skinnedPrevPosCapBytes = 0u;
+        releaseRes(ng.skinnedTangentAccumDefault);
+        ng.skinnedTangentAccumCapBytes = 0u;
+        ng.skinnedTangentAccumInUav = false;
         ng.skinnedCurrInCommon = true;
         ng.skinnedPrevInCommon = true;
         releaseRes(ng.skinInputDefault);
@@ -149,6 +156,17 @@ namespace firedodo_d3d12_cutover
                 ng.cullAabbUpload[i] = nullptr;
                 ng.cullAabbUploadCapBytes[i] = 0u;
             }
+            if (ng.skinnedTangentJobsUpload[i])
+            {
+                if (ng.skinnedTangentJobsMapped[i])
+                {
+                    ng.skinnedTangentJobsUpload[i]->Unmap(0u, nullptr);
+                    ng.skinnedTangentJobsMapped[i] = nullptr;
+                }
+                ng.skinnedTangentJobsUpload[i]->Release();
+                ng.skinnedTangentJobsUpload[i] = nullptr;
+                ng.skinnedTangentJobsCapBytes[i] = 0u;
+            }
         }
 
         auto releasePso = [](ID3D12PipelineState*& p) noexcept {
@@ -162,6 +180,10 @@ namespace firedodo_d3d12_cutover
         ng.builtZeroWriteRtvFormat = DXGI_FORMAT_UNKNOWN;
         releasePso(ng.skinCsPso);
         releaseRs(ng.skinCsRootSig);
+        releasePso(ng.skinnedTangentClearCsPso);
+        releasePso(ng.skinnedTangentAccumCsPso);
+        releasePso(ng.skinnedTangentFinalizeCsPso);
+        releaseRs(ng.skinnedTangentCsRootSig);
         releasePso(ng.prepassOpaquePso);
         releasePso(ng.prepassMaskPso);
         releaseRs(ng.prepassRootSig);
@@ -210,6 +232,22 @@ namespace firedodo_d3d12_cutover
         releasePso(ng.contactShadowsPso);
         releaseRs(ng.contactShadowsRootSig);
         ng.contactShadowsInitFailed = false;
+        releasePso(ng.skinSsssHPso);
+        releasePso(ng.skinSsssVPso);
+        releaseRs(ng.skinSsssRootSig);
+        if (ng.skinSsssScratchD3D12) { ng.skinSsssScratchD3D12->Release(); ng.skinSsssScratchD3D12 = nullptr; }
+        ng.skinSsssWidth = 0u;
+        ng.skinSsssHeight = 0u;
+        ng.skinSsssInitFailed = false;
+        if (ng.skinDirectSpecOverlayD3D12) { ng.skinDirectSpecOverlayD3D12->Release(); ng.skinDirectSpecOverlayD3D12 = nullptr; }
+        if (ng.skinDirectSpecClearCpuHeap) { ng.skinDirectSpecClearCpuHeap->Release(); ng.skinDirectSpecClearCpuHeap = nullptr; }
+        ng.skinDirectSpecWidth = 0u;
+        ng.skinDirectSpecHeight = 0u;
+        ng.skinDirectSpecValidThisFrame = false;
+        if (ng.rrSssGuideD3D12) { ng.rrSssGuideD3D12->Release(); ng.rrSssGuideD3D12 = nullptr; }
+        ng.rrSssGuideWidth = 0u;
+        ng.rrSssGuideHeight = 0u;
+        ng.rrSssGuideValidThisFrame = false;
         releasePso(ng.volFogTracePso);
         releasePso(ng.volFogAccumulatePso);
         releasePso(ng.volFogCompositePso);
@@ -271,11 +309,30 @@ namespace firedodo_d3d12_cutover
         ng.weatherLightningCachedSegCount = 0u;
         releasePso(ng.weatherShelterPso);
         releaseRs(ng.weatherShelterRootSig);
+        releasePso(ng.weatherShelterMergePso);
+        releasePso(ng.weatherSkyOpennessPso);
+        releaseRs(ng.weatherShelterMergeRootSig);
         if (ng.weatherShelterDepthD3D12) { ng.weatherShelterDepthD3D12->Release(); ng.weatherShelterDepthD3D12 = nullptr; }
+        for (U32 i = 0u; i < 2u; ++i)
+        {
+            if (ng.weatherShelterMergedD3D12[i]) { ng.weatherShelterMergedD3D12[i]->Release(); ng.weatherShelterMergedD3D12[i] = nullptr; }
+        }
+        ng.weatherShelterActiveSrvD3D12 = nullptr;
         if (ng.weatherShelterDsvHeap) { ng.weatherShelterDsvHeap->Release(); ng.weatherShelterDsvHeap = nullptr; }
         if (ng.weatherShelterSrvHeap) { ng.weatherShelterSrvHeap->Release(); ng.weatherShelterSrvHeap = nullptr; }
         ng.weatherShelterInitFailed = false;
+        ng.weatherShelterMergeInitFailed = false;
         ng.weatherShelterValid = false;
+        ng.weatherShelterMergeValid = false;
+        ng.weatherSkyOpennessValid = false;
+        ng.weatherShelterMergeWriteIdx = 0u;
+        ng.weatherShelterPrevAnchorWorld = {0.0f, 0.0f, 0.0f};
+        releasePso(ng.weatherRoofsAroundPso);
+        if (ng.weatherRoofSquareDepthD3D12) { ng.weatherRoofSquareDepthD3D12->Release(); ng.weatherRoofSquareDepthD3D12 = nullptr; }
+        if (ng.weatherRoofSquareDsvHeap) { ng.weatherRoofSquareDsvHeap->Release(); ng.weatherRoofSquareDsvHeap = nullptr; }
+        if (ng.weatherRoofsAroundD3D12) { ng.weatherRoofsAroundD3D12->Release(); ng.weatherRoofsAroundD3D12 = nullptr; }
+        ng.weatherRoofsAroundInitFailed = false;
+        ng.weatherRoofsAround.clear();
         ng.lastBoundWeatherShelterDepth = nullptr;
         ng.lastBoundWeatherShelterHeap = nullptr;
         releasePso(ng.weatherShelterAudioProbePso);
@@ -333,17 +390,29 @@ namespace firedodo_d3d12_cutover
         ng.lastBoundWeatherVolCloudsHeap = nullptr;
         if (ng.waterTerrainHeightD3D12) { ng.waterTerrainHeightD3D12->Release(); ng.waterTerrainHeightD3D12 = nullptr; }
         if (ng.waterTerrainHeightUpload) { ng.waterTerrainHeightUpload->Release(); ng.waterTerrainHeightUpload = nullptr; }
-        ng.waterTerrainHeightUploadedGen = 0u;
-        ng.waterTerrainHeightValid = false;
-        ng.lastBoundWaterTerrainHeight = nullptr;
-        ng.lastBoundWaterTerrainHeightHeap = nullptr;
+        ng.waterTerrainHeightUploadedGen = {0u, 0u};
+        releasePso(ng.waterSeaBedThingPso);
+        releaseRs(ng.waterSeaBedThingRootSig);
+        releasePso(ng.waterSeaBedSquarePso);
+        releasePso(ng.waterSeaLandPso);
+        if (ng.waterSeaBedPictureD3D12) { ng.waterSeaBedPictureD3D12->Release(); ng.waterSeaBedPictureD3D12 = nullptr; }
+        if (ng.waterSeaBedPictureDsvHeap) { ng.waterSeaBedPictureDsvHeap->Release(); ng.waterSeaBedPictureDsvHeap = nullptr; }
+        if (ng.waterSeaBedD3D12) { ng.waterSeaBedD3D12->Release(); ng.waterSeaBedD3D12 = nullptr; }
+        if (ng.waterSeaLandD3D12) { ng.waterSeaLandD3D12->Release(); ng.waterSeaLandD3D12 = nullptr; }
+        ng.waterSeaBedInitFailed = false;
+        ng.waterSeaBedAround.clear();
+        ng.waterSeaLandMadeOf = {};
+        ng.boundWaterLandD3D12 = nullptr;
+        ng.boundWaterLandHeap = nullptr;
         if (ng.weatherWaterFoamD3D12) { ng.weatherWaterFoamD3D12->Release(); ng.weatherWaterFoamD3D12 = nullptr; }
         if (ng.weatherWaterFoamUpload) { ng.weatherWaterFoamUpload->Release(); ng.weatherWaterFoamUpload = nullptr; }
         ng.weatherWaterFoamUploaded = false;
         ng.lastBoundWaterFoam = nullptr;
         ng.lastBoundWaterFoamHeap = nullptr;
         releaseDirectNativeWaterOceanSimResourcesLocked(ng);
+        releaseDirectNativeWeatherSnowTrailResourcesLocked(ng);
         releaseDirectNativeWeatherCloudsAuxResourcesLocked();
+        releaseDirectNativeWeatherPrecipAuxResourcesLocked();
         ng.weatherShelterLastUpdateFrame = 0u;
         ng.lastBoundWeatherShelterDepth = nullptr;
         ng.lastBoundWeatherShelterHeap = nullptr;
@@ -398,8 +467,28 @@ namespace firedodo_d3d12_cutover
         if (ng.wboitRtvHeap) { ng.wboitRtvHeap->Release(); ng.wboitRtvHeap = nullptr; }
         ng.wboitRtvStride = 0u;
         ng.wboitInitFailed = false;
+        releasePso(ng.ppllClearPso);
+        releaseRs(ng.ppllClearRootSig);
+        releasePso(ng.ppllResolvePso);
+        releaseRs(ng.ppllResolveRootSig);
+        ng.ppllInitFailed = false;
+    ng.ppllFailedWidth = 0u;
+    ng.ppllFailedHeight = 0u;
+    ng.ppllFailedMaxNodes = 0u;
+    ng.dxrRestirFailedWidth = 0u;
+    ng.dxrRestirFailedHeight = 0u;
+        ng.ppllHeadNeedsFullClear = true;
+        releasePso(ng.dxrDenoiseResetIndirectPso);
         releasePso(ng.dxrDenoiseTemporalPso);
         releasePso(ng.dxrDenoiseAtrousPso);
+        releasePso(ng.dxrDenoiseAtrousStep1LdsPso);
+        releasePso(ng.dxrDenoiseAtrousStep2LdsPso);
+        releasePso(ng.dxrDenoiseFastCopyPso);
+        if (ng.dxrDenoiseDispatchCmdSig)
+        {
+            ng.dxrDenoiseDispatchCmdSig->Release();
+            ng.dxrDenoiseDispatchCmdSig = nullptr;
+        }
         releaseRs(ng.dxrDenoiseRootSig);
         ng.dxrDenoiseInitFailed = false;
         if (ng.dxrPrePostCmdList)
@@ -441,8 +530,12 @@ namespace firedodo_d3d12_cutover
         ng.submittedDxrSkinnedParts.clear();
         ng.submittedDxrSkinnedSliceKeys.clear();
         ng.submittedDxrSkinnedPoseHashes.clear();
+        ng.submittedDxrProxySubMeta.clear();
+        ng.submittedDxrProxySubExtras.clear();
         ng.submittedDxrSkinnedVbResource = nullptr;
         ng.submittedDxrRiggedIbResource = nullptr;
+        ng.submittedDxrDynamicVbResource = nullptr;
+        ng.submittedDxrDynamicIbResource = nullptr;
 
         if (ng.prepassRtvHeap) { ng.prepassRtvHeap->Release(); ng.prepassRtvHeap = nullptr; }
         ng.prepassRtvStride = 0u;
@@ -487,6 +580,11 @@ namespace firedodo_d3d12_cutover
         for (int i = 0; i < 3; ++i)
         {
             releaseMappedUpload(ng.bindlessPassCbUpload[i], ng.bindlessPassCbMapped[i], ng.bindlessPassCbCapBytes[i]);
+            releaseMappedUpload(ng.furCombUpload[i], ng.furCombMapped[i], ng.furCombCapBytes[i]);
+            ng.furCombBoundSrvBuf[i] = nullptr;
+            ng.furCombBoundSrvElems[i] = 0u;
+            ng.furCombBoundSrvHeap[i] = nullptr;
+            releaseMappedUpload(ng.furCollapsedIbUpload[i], ng.furCollapsedIbMapped[i], ng.furCollapsedIbCapBytes[i]);
             releaseMappedUpload(ng.gpuDrawPacketUpload[i], ng.gpuDrawPacketUploadMapped[i], ng.gpuDrawPacketUploadCapBytes[i]);
             releaseMappedUpload(ng.staticCsmIndirectUpload[i], ng.staticCsmIndirectUploadMapped[i], ng.staticCsmIndirectUploadCapBytes[i]);
             releaseMappedUpload(ng.alphaIndirectArgsUpload[i], ng.alphaIndirectArgsUploadMapped[i], ng.alphaIndirectArgsUploadCapBytes[i]);
@@ -518,6 +616,7 @@ namespace firedodo_d3d12_cutover
             ng.boundResolveWorldDepthTex[i] = nullptr;
             ng.dxrInstanceCountSlot[i] = 0u;
             ng.dxrSlotInvViewProj[i] = {};
+            ng.dxrSlotViewProj[i] = {};
             ng.bindlessSamplerBankMipBias[i] = 0.0f;
         }
         releaseRes(ng.clusterStatsZeroUpload);
@@ -558,6 +657,7 @@ namespace firedodo_d3d12_cutover
         ng.lastBoundProjectorShadowSrvHeap = nullptr;
         sStaticProjectorShadowCache.release();
         releaseMultiProbesLocked();
+        probeFade().release();
         ng.activeDlssMipBias.store(0.0f, std::memory_order_relaxed);
         ng.activeSamplerBankIndex.store(0u, std::memory_order_relaxed);
         ng.activeSamplerBankGpuHandlePtr.store(0u, std::memory_order_relaxed);
@@ -1272,6 +1372,7 @@ namespace firedodo_d3d12_cutover
         sWorldTexEvictionProbationTracker.clear();
             FiredodoD3D12DiskBcnCache::instance().setPressureMaxDim(kDirectNativeWorldTexDim);
             st.worldTexLastSubmittedFrame.fill(0u);
+            st.worldTexLastHudSubmittedFrame.fill(0u);
             st.worldTexUploadedFrame.fill(0u);
             st.worldTexFirstTrackedFrame = 0u;
             st.worldTexTrackedSubmissions = 0u;
@@ -1623,6 +1724,7 @@ namespace firedodo_d3d12_cutover
         st.directPresentFenceValue = 0u;
         sLastFrameDlssEvaluated.store(false, std::memory_order_relaxed);
         sLastFrameDirectSwapChainComposite.store(false, std::memory_order_relaxed);
+        releaseWorldSizeSwitchLocked();
         return true;
     }
 } // namespace firedodo_d3d12_cutover

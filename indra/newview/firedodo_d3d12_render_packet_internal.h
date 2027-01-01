@@ -2,6 +2,7 @@
 // Copyright (C) 2025-2026 Wildfire contributors (Jamidess, Jasmine Ocean)
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,7 @@ struct FiredodoRenderSettingsSnapshot
     bool renderD3D12AlphaIndirect = false;
     bool renderD3D12HashedHairAlpha = false;
     bool renderD3D12Wboit = false;
+    bool renderD3D12ExactRiggedOit = true;
     bool renderD3D12PersistentGpuScene = true;
     bool renderD3D12EnhancedBarriers = true;
     bool renderD3D12TransientAliasing = true;
@@ -21,15 +23,23 @@ struct FiredodoRenderSettingsSnapshot
     bool renderD3D12GpuMipFeedback = true;
     bool renderNativeTaa = false;
     float renderNativeRenderScale = 1.0f;
+    float renderDynamicResolutionFps = 0.0f; // the drawn pictures a second to aim at, 0 = dynamic resolution is off
     bool renderNativeVrs = false;
 
     bool renderRtxReplaceShadows = false;
     bool renderDxrTraceShadowMask = false;
     bool renderDxrRestirDi = true;
+    bool renderDxrRestirGi = true;
     bool renderDxrMultiBounceGi = true;
     bool renderDxrOpacityMicromaps = true;
-    bool renderRtxSkipHandDenoiseForRr = false; // TODO(I1-cleanup): diagnostic A/B toggle for RR-only denoising (default false; raw 1-spp flickers in dark shadows under RR)
-    std::int32_t renderDxrPathTracingQuality = 0; // 0=Auto, 1=Hybrid, 2=PT Direct, 3=PT Full
+    bool renderRtxSkipHandDenoiseForRr = true; // Skip hand-tuned ReBLUR + legacy 1-pass ReSTIR when DLSS-RR evaluates (3x3 firefly clamp active in PSDxrHdrComposite)
+    bool renderDxrRestirTemporalDenoise = true; // Temporal + 2-pass À-trous ReSTIR DI denoiser (false = live fallback to legacy 1-pass spatial CSRestirDiDenoiseMain)
+    bool renderDxrNeuralRadianceCache = false;  // Experimental Multi-Res Hash-Grid + FP16 MLP NRC (false = default 24 MB Spatial Radiance Cache; true = live A/B NRC for future dx::linalg)
+    bool renderDxrEmissiveLights = true;        // Club-safe directional emissive area-light proxies in DXR Path Tracing (Tier >= 2)
+    float renderDxrEmissiveLightStrength = 0.85f;
+    float renderDxrRoomLight = 0.0f; // 0 to 100: how far path tracing raises dark rooms
+    std::int32_t renderDxrPathTracingQuality = 3; // 1=Hybrid, 2=PT Balanced (Direct), 3=PT Full, 0=Legacy Auto
+    bool renderDxrAutoReduceQuality = false;
     float renderRtxShadowPenumbra = 1.0f;
     float renderRtxShadowClarity = 0.5f;
 
@@ -52,9 +62,27 @@ struct FiredodoRenderSettingsSnapshot
     bool renderCloudShadows = false;
     float renderCloudShadowStrength = 0.65f;
     bool renderUseSss = false;
+    bool renderUseScreenSpaceSss = true;
+    bool renderUseFoliageSss = true;
     float renderSssSkinIntensity = 1.0f;
     float renderSssFoliageIntensity = 1.0f;
+    float renderSkinGlossIntensity = 1.0f;
+    float renderSkinPeachFuzzStrength = 1.0f;
+    float renderSkinEarTransmissionStrength = 1.0f;
+    bool renderEyeEnhancement = true;
+    bool renderSkinSharpShadowFloor = true;
+    bool renderSkinDirectSpecLayer = true;
+    bool renderSkinPlanarMirrorParity = true;
+    bool renderDlssRrSssGuide = true;
     bool renderLitParticles = false;
+    bool renderSoftParticles = true;
+    bool renderSmoothLodTransitions = true;
+    bool renderHairAnisotropicSpecular = true;
+    float renderHairAnisoIntensity = 1.0f;
+    bool renderGlassRefraction = true;
+    bool renderFurFluffEnhancement = true;
+    float renderFurFluffIntensity = 1.0f;
+    bool renderFurShellUpsample = true;
 
     bool renderCameraJitter = true;
     bool renderDirectXRaytracing = false;
@@ -79,6 +107,8 @@ struct FiredodoRenderSettingsSnapshot
     float renderVolumetricDensity = 1.0f;
     bool renderVolumetricFog = false;
     float renderVolumetricFogDensity = 0.75f;
+    bool renderIndoorDust = true;
+    float renderIndoorDustIntensity = 0.75f;
 
     float renderHdr10PaperWhiteNits = 203.0f;
     bool renderHdrEnabled = false;
@@ -91,6 +121,40 @@ struct FiredodoRenderSettingsSnapshot
     std::uint32_t renderNvidiaReflex = 1u;
     bool renderDynamicExposureEnabled = true;
     bool zeroGlModeActive = false;
+
+    // Scattering in skin and the shine on it. Both belong to soft skin lighting and are 0 when that is off.
+    float skinScatterStrength() const noexcept { return renderUseSss ? std::clamp(renderSssSkinIntensity, 0.0f, 3.0f) : 0.0f; }
+    float skinGlossStrength() const noexcept { return renderUseSss ? std::clamp(renderSkinGlossIntensity, 0.0f, 2.0f) : 0.0f; }
+    float eyeGlossStrength() const noexcept { return renderEyeEnhancement ? 1.0f : 0.0f; }
+    bool skinSharpShadowBlurActive() const noexcept
+    {
+        return renderSkinSharpShadowFloor && renderUseSss && renderUseScreenSpaceSss &&
+               skinScatterStrength() > 1e-3f;
+    }
+    float avatarSunShadowFloorM() const noexcept { return skinSharpShadowBlurActive() ? 0.11f : 0.32f; }
+    float skinPeachFuzzStrength() const noexcept
+    {
+        return renderUseSss
+            ? std::clamp(std::min(skinScatterStrength(), 1.5f) * std::clamp(renderSkinPeachFuzzStrength, 0.0f, 2.0f), 0.0f, 2.0f)
+            : 0.0f;
+    }
+    float skinEarTransmissionStrength() const noexcept
+    {
+        return renderUseSss
+            ? std::clamp(std::min(skinScatterStrength(), 1.5f) * std::clamp(renderSkinEarTransmissionStrength, 0.0f, 2.0f), 0.0f, 2.0f)
+            : 0.0f;
+    }
+    float hairAnisoStrength() const noexcept
+    {
+        return renderHairAnisotropicSpecular ? std::clamp(renderHairAnisoIntensity, 0.0f, 2.0f) : 0.0f;
+    }
+    float furFluffStrength() const noexcept
+    {
+        return renderFurFluffEnhancement ? std::clamp(renderFurFluffIntensity, 0.0f, 2.0f) : 0.0f;
+    }
+    // Light that comes through leaves, controlled independently from avatar skin lighting.
+    float leafScatterStrength() const noexcept { return renderUseFoliageSss ? std::clamp(renderSssFoliageIntensity, 0.0f, 3.0f) : 0.0f; }
+    float roomLightStrength() const noexcept { return std::clamp(renderDxrRoomLight * 0.01f, 0.0f, 1.0f); }
 };
 
 struct FiredodoCameraAndWindowSnapshot
@@ -148,8 +212,10 @@ struct FiredodoCameraAndWindowSnapshot
     std::uint64_t reflexPresentCount = 0u;
     double reflexStartQpcMs = 0.0;
     void* streamlineFrameToken = nullptr;
+    bool waitForNextPicture = false; // when this one is presented, until the screen has room for the next
 
     bool nativeDxrRequested = false;
+    bool makeDxrPipelines = false; // ray tracing is wanted, and the picture does without until it is ready
     bool gpuBudgetSuppressed = false;
     bool runNativeDxr = false;
     bool runNativeDlssRr = false;

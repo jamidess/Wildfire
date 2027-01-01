@@ -34,6 +34,7 @@
 #include "llviewerprecompiledheaders.h"
 
 #include "llfloaterpreference.h"
+#include "firedodo_color_lut.h"
 
 #include "message.h"
 #include "llfloaterautoreplacesettings.h"
@@ -50,6 +51,7 @@
 //#include "llfirstuse.h"
 #include "llfloaterreg.h"
 #include "llfloaterabout.h"
+#include "llfloaterpersonalweather.h"
 #include "llfavoritesbar.h"
 #include "llfloaterpreferencesgraphicsadvanced.h"
 #include "llfloaterperformance.h"
@@ -514,10 +516,15 @@ LLFloaterPreference::LLFloaterPreference(const LLSD& key)
     mCommitCallbackRegistrar.add("Pref.FiredodoRtxPresetApply",  boost::bind(&LLFloaterPreference::onFiredodoRtxPresetApply, this));
     mCommitCallbackRegistrar.add("Pref.OpenDlssPluginFolder",    boost::bind(&LLFloaterPreference::onOpenDlssPluginFolder, this));
     mCommitCallbackRegistrar.add("Pref.OpenPersonalWeather",     boost::bind(&LLFloaterPreference::onOpenPersonalWeather, this));
+    mCommitCallbackRegistrar.add("Pref.OpenOceanWaveSettings",   boost::bind(&LLFloaterPreference::onOpenOceanWaveSettings, this));
     mCommitCallbackRegistrar.add("Pref.EnhancedAAModeUpdate",    boost::bind(&LLFloaterPreference::onEnhancedAAModeChange, this));
     mCommitCallbackRegistrar.add("Pref.EnhancedSharpnessUpdate", boost::bind(&LLFloaterPreference::onEnhancedSharpnessChange, this));
     mCommitCallbackRegistrar.add("Pref.EnhancedHdrModeUpdate",  boost::bind(&LLFloaterPreference::onEnhancedHdrModeChange, this));
+    mCommitCallbackRegistrar.add("Pref.EnhancedDxrModeUpdate",  boost::bind(&LLFloaterPreference::onEnhancedDxrModeChange, this));
     mCommitCallbackRegistrar.add("Pref.ToggleEnhancedAdvanced", boost::bind(&LLFloaterPreference::onToggleEnhancedAdvanced, this));
+    mCommitCallbackRegistrar.add("Pref.OpenColorLutFolder",     boost::bind(&LLFloaterPreference::onOpenColorLutFolder, this));
+    mCommitCallbackRegistrar.add("Pref.RefreshColorLuts",       boost::bind(&LLFloaterPreference::onRefreshColorLuts, this));
+    mCommitCallbackRegistrar.add("Pref.ResetColorGrading",      boost::bind(&LLFloaterPreference::onResetColorGrading, this));
     mCommitCallbackRegistrar.add("Pref.FSAATypeUpdate",         boost::bind(&LLFloaterPreference::onFSAATypeChange, this));
     mCommitCallbackRegistrar.add("Pref.LocalLightsEnable",      boost::bind(&LLFloaterPreference::onLocalLightsEnable, this));
     mCommitCallbackRegistrar.add("Pref.WindowedMod",            boost::bind(&LLFloaterPreference::onCommitWindowedMode, this));
@@ -748,29 +755,8 @@ bool LLFloaterPreference::postBuild()
     bool enable_complexity = gSavedSettings.getS32("RenderAvatarComplexityMode") != LLVOAvatar::AV_RENDER_ONLY_SHOW_FRIENDS;
     getChild<LLSliderCtrl>("IndirectMaxComplexity")->setEnabled(enable_complexity);
 
-    // <FS:Firedodo> Allow selecting Tone Mapper / Mix directly even when a Color Look profile is active
-    // by automatically switching Color Look back to Second Life Default (0) on manual edit.
-    auto onManualTonemapCommit = [this](LLUICtrl*, const LLSD&)
-    {
-        if (gSavedSettings.controlExists("RenderLookProfile") &&
-            gSavedSettings.getU32("RenderLookProfile") > 0u)
-        {
-            gSavedSettings.setU32("RenderLookProfile", 0u);
-            if (gSavedSettings.controlExists("RenderVisualPreset"))
-            {
-                gSavedSettings.setU32("RenderVisualPreset", 0u);
-            }
-            refreshEnabledGraphics();
-        }
-    };
-    if (LLUICtrl* tonemapCtrl = findChild<LLUICtrl>("TonemapType", true))
-    {
-        tonemapCtrl->setCommitCallback(onManualTonemapCommit);
-    }
-    if (LLUICtrl* tonemapMixCtrl = findChild<LLUICtrl>("TonemapMix", true))
-    {
-        tonemapMixCtrl->setCommitCallback(onManualTonemapCommit);
-    }
+    // <FS:Firedodo> Tone Mapper (Khronos Neutral / ACES / AgX Punchy) and Color Look now compose cleanly
+    // without overriding or resetting each other.
     // </FS:Firedodo>
 
     // Hook up and init for filtering
@@ -857,6 +843,7 @@ bool LLFloaterPreference::postBuild()
     // <FS:Kadah> Load the list of font settings
     populateFontSelectionCombo();
     // </FS:Kadah>
+    populateColorLutCombo(false);
 
     // <FS:Ansariel> Update label for max. non imposters and max complexity
     gSavedSettings.getControl("IndirectMaxNonImpostors")->getCommitSignal()->connect(boost::bind(&LLFloaterPreference::updateMaxNonImpostorsLabel, this, _2));
@@ -1432,6 +1419,13 @@ void LLFloaterPreference::onRenderOptionEnable(const LLSD& userdata)
         FiredodoRenderBridge::getInstance().setReflexMode(
             static_cast<int>(gSavedSettings.getU32("RenderNVIDIAReflex")));
     }
+    if (userdata.asString() == "dxr_auto_reduce" &&
+        gSavedSettings.controlExists("RenderDXRPathTracingQuality") &&
+        gSavedSettings.getS32("RenderDXRPathTracingQuality") == 0)
+    {
+        // Migrate legacy Auto (0) to explicit Path Tracing - Full (3) when toggling Auto-reduce.
+        gSavedSettings.setS32("RenderDXRPathTracingQuality", 3);
+    }
     if (gSavedSettings.controlExists("RenderVisualPreset"))
     {
         gSavedSettings.setU32("RenderVisualPreset", 0u);
@@ -1563,6 +1557,66 @@ void LLFloaterPreference::onEnhancedHdrModeChange()
     refreshEnabledGraphics();
 }
 
+void LLFloaterPreference::onEnhancedDxrModeChange()
+{
+    LLComboBox* dxrCombo = findChild<LLComboBox>("enhanced_dxr_mode", true);
+    if (!dxrCombo)
+    {
+        return;
+    }
+    const S32 mode = dxrCombo->getValue().asInteger();
+    auto setBool = [](const char* key, bool val) {
+        if (gSavedSettings.controlExists(key))
+        {
+            gSavedSettings.setBOOL(key, val);
+        }
+    };
+    auto setS32 = [](const char* key, S32 val) {
+        if (gSavedSettings.controlExists(key))
+        {
+            gSavedSettings.setS32(key, val);
+        }
+    };
+
+    const bool dxrSupported = FiredodoRenderBridge::getInstance().isDXRSupported();
+    if (mode <= 0 || !dxrSupported)
+    {
+        setBool("RenderDirectXRaytracing", false);
+        // Keep RenderDLSSRayReconstruction untouched so toggling RT Off -> On restores the user's choice
+        // (runtime isDLSSRREnabled() already gates Ray Reconstruction on isDXREnabled()).
+    }
+    else
+    {
+        const S32 clampedTier = llclamp(mode, 1, 3);
+        setBool("RenderDirectXRaytracing", true);
+        setS32("RenderDXRPathTracingQuality", clampedTier);
+        // Enable the coherent DXR feature bundle for the selected tier so hidden sub-toggles
+        // can never silently clamp a user's Path Tracing selection back down to Hybrid/Raster.
+        setBool("RenderRTXReflections", true);
+        setBool("RenderDXRTraceShadowMask", true);
+        setBool("RenderRTXIndirectLighting", true);
+        setBool("RenderDXROpacityMicromaps", true);
+        if (clampedTier >= 2)
+        {
+            setBool("RenderDXRRestirDi", true);
+        }
+        if (clampedTier >= 3)
+        {
+            setBool("RenderDXRMultiBounceGi", true);
+        }
+    }
+
+    if (gSavedSettings.controlExists("RenderVisualPreset"))
+    {
+        gSavedSettings.setU32("RenderVisualPreset", 0u);
+    }
+    if (LLComboBox* presetCombo = findChild<LLComboBox>("firedodo_rtx_preset", true))
+    {
+        presetCombo->setValue(0);
+    }
+    refreshEnabledGraphics();
+}
+
 void LLFloaterPreference::setEnhancedAdvancedExpanded(bool expanded, bool scrollIntoView)
 {
     LLButton* toggleBtn = findChild<LLButton>("enhanced_graphics_advanced_toggle", true);
@@ -1579,8 +1633,8 @@ void LLFloaterPreference::setEnhancedAdvancedExpanded(bool expanded, bool scroll
     }
     advPanel->setVisible(expanded);
 
-    constexpr S32 kCollapsedHeight = 730;
-    constexpr S32 kExpandedHeight = 928;
+    constexpr S32 kCollapsedHeight = 844;
+    constexpr S32 kExpandedHeight = 1212;
     const S32 targetHeight = expanded ? kExpandedHeight : kCollapsedHeight;
     const LLRect curRect = contentPanel->getRect();
     if (curRect.getHeight() != targetHeight)
@@ -1616,7 +1670,7 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
     {
         return;
     }
-    const S32 preset = presetCombo->getValue().asInteger();
+    S32 preset = presetCombo->getValue().asInteger();
     if (preset <= 0)
     {
         if (gSavedSettings.controlExists("RenderVisualPreset"))
@@ -1657,6 +1711,12 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
     const bool isNvidia = bridge.getPresentationGpuVendor() == EFiredodoGPUVendor::NVIDIA;
     const bool canDlss = firedodo_rtx::superResolutionPreference(nativeSwapChain, isNvidia, bridge.isDLSSSupported()).canSelect;
     const bool canDxr = bridge.isDXRSupported();
+    // 4.15: If user selects Ray Tracing Ultra on a GPU without DXR support, cleanly fall back
+    // to Cinematic and display Cinematic instead of falsely displaying Ray Tracing Ultra.
+    if (preset == 5 && !canDxr)
+    {
+        preset = 4;
+    }
 
     if (preset == 1) // Classic Second Life (Stock Look)
     {
@@ -1672,11 +1732,16 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
         setBool("RenderDXRTraceShadowMask", false);
         setBool("RenderDXRRestirDi", false);
         setBool("RenderDXRMultiBounceGi", false);
-        setS32("RenderDXRPathTracingQuality", 1);
+        setS32("RenderDXRPathTracingQuality", 3);
+        setBool("RenderDXRAutoReduceQuality", false);
         setBool("RenderNativeTAA", false);
         setF32("RenderNativeRenderScale", 1.0f);
         setBool("RenderNativeVRS", false);
         setF32("RenderCASSharpness", 0.0f);
+        setS32("RenderShadowDetail", 0);
+        setBool("RenderDeferredSSAO", false);
+        setBool("RenderMirrors", false);
+        setS32("RenderReflectionProbeLevel", 0);
         setBool("RenderUseGTAO", false);
         setBool("RenderUseSSGI", false);
         setBool("RenderScreenSpaceReflections", false);
@@ -1688,17 +1753,38 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
         setBool("RenderWaterSunGlint", false);
         setBool("RenderCloudShadows", false);
         setBool("RenderLitParticles", false);
+        setBool("RenderSoftParticles", false);
+        setBool("RenderSmoothLodTransitions", false);
+        setBool("RenderHairAnisotropicSpecular", false);
+        setBool("RenderGlassRefraction", false);
+        setBool("RenderFurFluffEnhancement", false);
+        setBool("RenderFurShellUpsample", false);
+        setBool("RenderDynamicExposureEnabled", false);
         setBool("RenderCinematicEyeAdaptation", false);
         setBool("RenderClusteredForwardLights", false);
         setBool("RenderPlanarMirrors", true);
-        setBool("RenderSpecularAA", true);
+        setBool("RenderSpecularAA", false);
         setBool("RenderSpecularOcclusion", true);
         setU32("RenderLookProfile", 0u);
         setF32("RenderLookVignette", 0.0f);
         setF32("RenderLookFilmGrain", 0.0f);
+        setF32("RenderLocalExposure", 0.0f);
+        if (gSavedSettings.controlExists("RenderColorLutName"))
+        {
+            gSavedSettings.setString("RenderColorLutName", "");
+        }
+        setF32("RenderColorLutStrength", 1.0f);
+        setF32("RenderColorGradeTemperature", 0.0f);
+        setF32("RenderColorGradeTint", 0.0f);
+        setF32("RenderColorGradeContrast", 1.0f);
+        setF32("RenderColorGradeSaturation", 1.0f);
+        setF32("RenderColorGradeVibrance", 0.0f);
+        // 4.15: Turn off SSS checkboxes without zeroing user intensity sliders so re-enabling works;
+        // RenderSkinGlossIntensity has no separate checkbox so 0.0f disables skin gloss in Classic.
         setBool("RenderUseSSS", false);
-        setF32("RenderSSSSkinIntensity", 0.0f);
-        setF32("RenderSSSFoliageIntensity", 0.0f);
+        setBool("RenderUseScreenSpaceSSS", false);
+        setBool("RenderUseFoliageSSS", false);
+        setF32("RenderSkinGlossIntensity", 0.0f);
         setF32("RenderShadowResolutionScale", 1.0f);
     }
     else if (preset == 2) // High FPS / Clubs (Fast & Smooth)
@@ -1735,9 +1821,14 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
         setBool("RenderDXRTraceShadowMask", false);
         setBool("RenderDXRRestirDi", false);
         setBool("RenderDXRMultiBounceGi", false);
-        setS32("RenderDXRPathTracingQuality", 1);
+        setS32("RenderDXRPathTracingQuality", 3);
+        setBool("RenderDXRAutoReduceQuality", false);
         setBool("RenderNativeVRS", false);
         setF32("RenderCASSharpness", 0.30f);
+        setS32("RenderShadowDetail", 0);
+        setBool("RenderDeferredSSAO", false);
+        setBool("RenderMirrors", false);
+        setS32("RenderReflectionProbeLevel", 1);
         setBool("RenderUseGTAO", false);
         setBool("RenderUseSSGI", false);
         setBool("RenderScreenSpaceReflections", false);
@@ -1749,17 +1840,28 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
         setBool("RenderWaterSunGlint", false);
         setBool("RenderCloudShadows", false);
         setBool("RenderLitParticles", false);
+        setBool("RenderSoftParticles", true);
+        setBool("RenderSmoothLodTransitions", true);
+        setBool("RenderHairAnisotropicSpecular", true);
+        setBool("RenderGlassRefraction", true);
+        setBool("RenderFurFluffEnhancement", true);
+        setBool("RenderFurShellUpsample", true);
+        setBool("RenderDynamicExposureEnabled", false);
         setBool("RenderCinematicEyeAdaptation", false);
         setBool("RenderClusteredForwardLights", true);
         setBool("RenderPlanarMirrors", true);
-        setBool("RenderSpecularAA", true);
+        setBool("RenderSpecularAA", false);
         setBool("RenderSpecularOcclusion", true);
+        // 4.15: Turn off SSS checkboxes without zeroing user intensity sliders;
+        // RenderSkinGlossIntensity has no separate checkbox so 0.0f disables skin gloss in High FPS.
         setBool("RenderUseSSS", false);
-        setF32("RenderSSSSkinIntensity", 0.0f);
-        setF32("RenderSSSFoliageIntensity", 0.0f);
+        setBool("RenderUseScreenSpaceSSS", false);
+        setBool("RenderUseFoliageSSS", false);
+        setF32("RenderSkinGlossIntensity", 0.0f);
         setU32("RenderLookProfile", 0u);
         setF32("RenderLookVignette", 0.0f);
         setF32("RenderLookFilmGrain", 0.0f);
+        setF32("RenderLocalExposure", 50.0f);
         setF32("RenderShadowResolutionScale", 1.0f);
     }
     else if (preset == 3) // Balanced (Recommended)
@@ -1793,7 +1895,8 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
         setBool("RenderDXRTraceShadowMask", false);
         setBool("RenderDXRRestirDi", false);
         setBool("RenderDXRMultiBounceGi", false);
-        setS32("RenderDXRPathTracingQuality", 1);
+        setS32("RenderDXRPathTracingQuality", 3);
+        setBool("RenderDXRAutoReduceQuality", false);
         setBool("RenderNativeVRS", false);
         setF32("RenderCASSharpness", 0.25f);
         setBool("RenderUseGTAO", true);
@@ -1807,10 +1910,12 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
         }
         setBool("RenderDeferredSSAO", true);
         setBool("RenderReflectionsEnabled", true);
+        setBool("RenderMirrors", false);
+        // 4.15: RenderReflectionProbeLevel is S32 (not U32).
         if (gSavedSettings.controlExists("RenderReflectionProbeLevel") &&
-            gSavedSettings.getU32("RenderReflectionProbeLevel") < 2u)
+            gSavedSettings.getS32("RenderReflectionProbeLevel") < 2)
         {
-            setU32("RenderReflectionProbeLevel", 2u);
+            setS32("RenderReflectionProbeLevel", 2);
         }
         setBool("RenderRTXReplaceShadows", true);
         setBool("RenderContactShadows", true);
@@ -1819,17 +1924,30 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
         setBool("RenderWaterSunGlint", true);
         setBool("RenderCloudShadows", true);
         setBool("RenderLitParticles", true);
+        setBool("RenderSoftParticles", true);
+        setBool("RenderSmoothLodTransitions", true);
+        setBool("RenderHairAnisotropicSpecular", true);
+        setBool("RenderGlassRefraction", true);
+        setBool("RenderFurFluffEnhancement", true);
+        setBool("RenderFurShellUpsample", true);
+        setBool("RenderDynamicExposureEnabled", false);
         setBool("RenderCinematicEyeAdaptation", false);
         setBool("RenderClusteredForwardLights", true);
         setBool("RenderPlanarMirrors", true);
-        setBool("RenderSpecularAA", true);
+        setBool("RenderSpecularAA", false);
         setBool("RenderSpecularOcclusion", true);
         setBool("RenderUseSSS", true);
+        setBool("RenderUseScreenSpaceSSS", true);
+        setBool("RenderUseFoliageSSS", true);
         setF32("RenderSSSSkinIntensity", 1.0f);
         setF32("RenderSSSFoliageIntensity", 1.0f);
+        setF32("RenderSkinGlossIntensity", 1.0f);
+        setF32("RenderSkinPeachFuzzStrength", 1.0f);
+        setF32("RenderSkinEarTransmissionStrength", 1.0f);
         setU32("RenderLookProfile", 0u);
         setF32("RenderLookVignette", 0.0f);
         setF32("RenderLookFilmGrain", 0.0f);
+        setF32("RenderLocalExposure", 50.0f);
         setF32("RenderShadowResolutionScale", 1.0f);
     }
     else if (preset == 4 || preset == 5) // Cinematic or Ray Tracing Ultra
@@ -1842,32 +1960,46 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
         setBool("RenderDeferredSSAO", true);
         setBool("RenderReflectionsEnabled", true);
         setBool("RenderMirrors", true);
+        // 4.15: RenderReflectionProbeLevel is S32 (not U32).
         if (gSavedSettings.controlExists("RenderReflectionProbeLevel") &&
-            gSavedSettings.getU32("RenderReflectionProbeLevel") < 3u)
+            gSavedSettings.getS32("RenderReflectionProbeLevel") < 3)
         {
-            setU32("RenderReflectionProbeLevel", 3u);
+            setS32("RenderReflectionProbeLevel", 3);
         }
         setBool("RenderRTXReplaceShadows", true);
         setBool("RenderContactShadows", true);
         setBool("RenderUseGTAO", true);
         setBool("RenderVolumetricRays", true);
-        setBool("RenderVolumetricFog", true);
+        setBool("RenderVolumetricFog", false);
         setBool("RenderWaterCaustics", true);
         setBool("RenderWaterPBRFresnel", true);
         setBool("RenderWaterSunGlint", true);
         setBool("RenderCloudShadows", true);
         setBool("RenderLitParticles", true);
+        setBool("RenderSoftParticles", true);
+        setBool("RenderSmoothLodTransitions", true);
+        setBool("RenderHairAnisotropicSpecular", true);
+        setBool("RenderGlassRefraction", true);
+        setBool("RenderFurFluffEnhancement", true);
+        setBool("RenderFurShellUpsample", true);
+        setBool("RenderDynamicExposureEnabled", true);
         setBool("RenderCinematicEyeAdaptation", true);
         setBool("RenderClusteredForwardLights", true);
         setBool("RenderPlanarMirrors", true);
-        setBool("RenderSpecularAA", true);
+        setBool("RenderSpecularAA", false);
         setBool("RenderSpecularOcclusion", true);
         setBool("RenderUseSSS", true);
+        setBool("RenderUseScreenSpaceSSS", true);
+        setBool("RenderUseFoliageSSS", true);
         setF32("RenderSSSSkinIntensity", 1.0f);
         setF32("RenderSSSFoliageIntensity", 1.0f);
+        setF32("RenderSkinGlossIntensity", 1.0f);
+        setF32("RenderSkinPeachFuzzStrength", 1.0f);
+        setF32("RenderSkinEarTransmissionStrength", 1.0f);
         setU32("RenderLookProfile", 1u); // Natural Filmic (AgX)
         setF32("RenderLookVignette", (preset == 4) ? 0.15f : 0.0f);
         setF32("RenderLookFilmGrain", (preset == 4) ? 0.05f : 0.0f);
+        setF32("RenderLocalExposure", 50.0f);
         if (canDlss)
         {
             setU32("RenderDLSSMode", 1u); // DLSS Quality
@@ -1897,12 +2029,13 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
         {
             const bool highEndDxrGpu = isNvidia && (bridge.getDedicatedVRAMBytes() >= (10ULL * 1024ULL * 1024ULL * 1024ULL));
             setBool("RenderDirectXRaytracing", true);
-            setS32("RenderDXRPathTracingQuality", highEndDxrGpu ? 0 : 1); // Auto PT only on >=10GB NVIDIA RTX; Hybrid RT otherwise
+            setS32("RenderDXRPathTracingQuality", highEndDxrGpu ? 3 : 1); // Full PT on >=10GB NVIDIA RTX; Hybrid RT otherwise
+            setBool("RenderDXRAutoReduceQuality", false);
             setBool("RenderRTXReflections", true);
             setBool("RenderRTXIndirectLighting", true);
             setBool("RenderDXRTraceShadowMask", true);
-            setBool("RenderDXRRestirDi", highEndDxrGpu);
-            setBool("RenderDXRMultiBounceGi", highEndDxrGpu);
+            setBool("RenderDXRRestirDi", true);
+            setBool("RenderDXRMultiBounceGi", true);
             setBool("RenderDXROpacityMicromaps", true);
             setBool("RenderDLSSRayReconstruction", canDlss && bridge.isDLSSRRSupported());
             // Keep SSGI and SSR enabled as automatic fallback if DXR is paused under VRAM pressure.
@@ -1918,7 +2051,8 @@ void LLFloaterPreference::onFiredodoRtxPresetApply()
             setBool("RenderDXRTraceShadowMask", false);
             setBool("RenderDXRRestirDi", false);
             setBool("RenderDXRMultiBounceGi", false);
-            setS32("RenderDXRPathTracingQuality", 1);
+            setS32("RenderDXRPathTracingQuality", 3);
+            setBool("RenderDXRAutoReduceQuality", false);
             setBool("RenderUseSSGI", true);
             setBool("RenderScreenSpaceReflections", true);
         }
@@ -1936,6 +2070,17 @@ void LLFloaterPreference::onOpenPersonalWeather()
     LLFloaterReg::showInstance("personal_weather");
 }
 
+void LLFloaterPreference::onOpenOceanWaveSettings()
+{
+    if (LLFloater* floater = LLFloaterReg::showInstance("personal_weather"))
+    {
+        if (auto* pw = dynamic_cast<LLFloaterPersonalWeather*>(floater))
+        {
+            pw->selectWavesTab();
+        }
+    }
+}
+
 void LLFloaterPreference::onOpenDlssPluginFolder()
 {
 #if LL_WINDOWS
@@ -1946,6 +2091,93 @@ void LLFloaterPreference::onOpenDlssPluginFolder()
         (void)ShellExecuteW(nullptr, L"open", wideDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
 #endif
+}
+
+void LLFloaterPreference::populateColorLutCombo(bool forceReload)
+{
+    if (forceReload)
+    {
+        firedodo_color_lut::invalidateCachedLutReload();
+    }
+    LLComboBox* lutCombo = findChild<LLComboBox>("RenderColorLutName", true);
+    if (!lutCombo)
+    {
+        return;
+    }
+    const std::string appLutsDir = gDirUtilp
+        ? gDirUtilp->getExpandedFilename(LL_PATH_APP_SETTINGS, "luts")
+        : std::string();
+    const std::string userLutsDir = gDirUtilp
+        ? gDirUtilp->getExpandedFilename(LL_PATH_USER_SETTINGS, "luts")
+        : std::string();
+
+    lutCombo->removeall();
+    lutCombo->add("None (Off)", LLSD(""));
+
+    const auto entries = firedodo_color_lut::discoverColorLuts(appLutsDir, userLutsDir);
+    const std::string curVal = gSavedSettings.controlExists("RenderColorLutName")
+        ? gSavedSettings.getString("RenderColorLutName")
+        : std::string();
+    bool foundCurrent = curVal.empty();
+    for (const auto& entry : entries)
+    {
+        lutCombo->add(entry.displayName, LLSD(entry.id));
+        if (entry.id == curVal)
+        {
+            foundCurrent = true;
+        }
+    }
+    if (!foundCurrent)
+    {
+        lutCombo->add(curVal, LLSD(curVal));
+    }
+    lutCombo->setValue(LLSD(curVal));
+}
+
+void LLFloaterPreference::onOpenColorLutFolder()
+{
+    if (!gDirUtilp)
+    {
+        return;
+    }
+    const std::string userLutsDir = gDirUtilp->getExpandedFilename(LL_PATH_USER_SETTINGS, "luts");
+    if (!userLutsDir.empty())
+    {
+        LLFile::mkdir(userLutsDir);
+#if LL_WINDOWS
+        const std::wstring wideDir = ll_convert_string_to_wide(userLutsDir);
+        (void)ShellExecuteW(nullptr, L"open", wideDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#endif
+    }
+}
+
+void LLFloaterPreference::onRefreshColorLuts()
+{
+    populateColorLutCombo(true);
+    refreshEnabledGraphics();
+}
+
+void LLFloaterPreference::onResetColorGrading()
+{
+    if (gSavedSettings.controlExists("RenderColorLutName"))
+    {
+        gSavedSettings.setString("RenderColorLutName", "");
+    }
+    for (const char* key : {
+             "RenderColorLutStrength",
+             "RenderColorGradeTemperature",
+             "RenderColorGradeTint",
+             "RenderColorGradeContrast",
+             "RenderColorGradeSaturation",
+             "RenderColorGradeVibrance"})
+    {
+        if (LLControlVariable* ctrl = gSavedSettings.getControl(key))
+        {
+            ctrl->resetToDefault(true);
+        }
+    }
+    populateColorLutCombo(false);
+    refreshEnabledGraphics();
 }
 
 void LLFloaterPreference::updateFiredodoRtxLiveStatus()
@@ -2044,10 +2276,46 @@ void LLFloaterPreference::updateFiredodoRtxLiveStatus()
     const bool dxrWanted = gSavedSettings.controlExists("RenderDirectXRaytracing") &&
                            gSavedSettings.getBOOL("RenderDirectXRaytracing");
     const bool dxrRunning = bridge.isDXRActive() || ((featExecMask & (1u << 4u)) != 0u);
-    const char* dxrLabel = "Off";
+    std::string dxrLabel = "Off";
     if (dxrRunning)
     {
-        dxrLabel = (bridge.isDLSSRRActive() || ((featExecMask & (1u << 1u)) != 0u)) ? "On (AI Denoised)" : "On";
+        extern void firedodoGetActiveDxrQualitySnapshot(
+            std::uint32_t* outTier,
+            std::uint32_t* outReason,
+            std::uint32_t* outSkinnedCap,
+            double* outEmaDxrMs,
+            std::uint32_t* outAvatars) noexcept;
+        std::uint32_t activeTier = 0u;
+        std::uint32_t activeReason = 0u;
+        firedodoGetActiveDxrQualitySnapshot(&activeTier, &activeReason, nullptr, nullptr, nullptr);
+        const char* tierLabel = "Hybrid RT";
+        if (activeTier >= 3u)
+        {
+            tierLabel = "Full PT";
+        }
+        else if (activeTier == 2u)
+        {
+            tierLabel = "Balanced PT";
+        }
+        const bool rrActive = bridge.isDLSSRRActive() || ((featExecMask & (1u << 1u)) != 0u);
+        dxrLabel = tierLabel;
+        const char* autoReasonLabel = nullptr;
+        if (activeReason == 2u) autoReasonLabel = "Auto: VRAM";
+        else if (activeReason == 3u) autoReasonLabel = "Auto: Low FPS";
+        else if (activeReason == 4u) autoReasonLabel = "Auto: Crowd";
+        else if (activeReason == 6u) autoReasonLabel = "Auto: Loading";
+        if (rrActive && autoReasonLabel)
+        {
+            dxrLabel += llformat(" (DLSS-RR, %s)", autoReasonLabel);
+        }
+        else if (rrActive)
+        {
+            dxrLabel += " (DLSS-RR)";
+        }
+        else if (autoReasonLabel)
+        {
+            dxrLabel += llformat(" (%s)", autoReasonLabel);
+        }
     }
     else if (dxrWanted)
     {
@@ -2078,7 +2346,7 @@ void LLFloaterPreference::updateFiredodoRtxLiveStatus()
         "%s  |  AA: %s  |  Ray Tracing: %s  |  %s",
         nativeSwapChain ? "D3D12 Native" : "Legacy",
         aaLabel.c_str(),
-        dxrLabel,
+        dxrLabel.c_str(),
         hdrLabel);
 
     const bool fgWanted = gSavedSettings.controlExists("RenderDLSSFrameGen") &&
@@ -2281,7 +2549,9 @@ void LLFloaterPreference::setRecommendedSettings()
              "RenderDXRRestirDi",
              "RenderDXRMultiBounceGi",
              "RenderDXRPathTracingQuality",
+             "RenderDXRAutoReduceQuality",
              "RenderDXROpacityMicromaps",
+             "RenderDXRRoomLight",
              "RenderRTXReplaceShadows",
              "RenderRTXShadowPenumbra",
              "RenderRTXShadowClarity",
@@ -2292,11 +2562,15 @@ void LLFloaterPreference::setRecommendedSettings()
              "RenderNativeVRS",
              "RenderNativeTAA",
              "RenderNativeRenderScale",
+             "RenderDynamicResolution",
+             "RenderDynamicResolutionTargetFPS",
              "RenderCASSharpness",
              "RenderVolumetricRays",
              "RenderVolumetricDensity",
              "RenderVolumetricFog",
              "RenderVolumetricFogDensity",
+             "RenderIndoorDust",
+             "RenderIndoorDustIntensity",
              "RenderCinematicEyeAdaptation",
              "RenderUseGTAO",
              "RenderGTAORadius",
@@ -2305,8 +2579,13 @@ void LLFloaterPreference::setRecommendedSettings()
              "RenderSSGIRadius",
              "RenderSSGIEmissiveBounce",
              "RenderUseSSS",
+             "RenderUseScreenSpaceSSS",
+             "RenderUseFoliageSSS",
              "RenderSSSSkinIntensity",
              "RenderSSSFoliageIntensity",
+             "RenderSkinGlossIntensity",
+             "RenderSkinPeachFuzzStrength",
+             "RenderSkinEarTransmissionStrength",
              "RenderWaterCaustics",
              "RenderWaterCausticsIntensity",
              "RenderWaterPBRFresnel",
@@ -2317,10 +2596,83 @@ void LLFloaterPreference::setRecommendedSettings()
              "RenderCloudShadows",
              "RenderCloudShadowStrength",
              "RenderLitParticles",
+             "RenderSoftParticles",
+             "RenderSmoothLodTransitions",
              "RenderLookProfile",
              "RenderLookVignette",
              "RenderLookFilmGrain",
-             "RenderShadowResolutionScale"})
+             "RenderLocalExposure",
+             "RenderColorLutName",
+             "RenderColorLutStrength",
+             "RenderColorGradeTemperature",
+             "RenderColorGradeTint",
+             "RenderColorGradeContrast",
+             "RenderColorGradeSaturation",
+             "RenderColorGradeVibrance",
+             "RenderHairAnisotropicSpecular",
+             "RenderGlassRefraction",
+             "RenderFurFluffEnhancement",
+             "RenderFurFluffIntensity",
+             "RenderFurShellUpsample",
+             "RenderShadowResolutionScale",
+             // 4.15: Reset remaining graphics, bloom, DoF, exposure, RT photo, and rendering controls
+             "RenderDXREmissiveLights",
+             "RenderDXREmissiveLightStrength",
+             "RenderDXRSnapshotSamples",
+             "RenderD3D12ExactRiggedOit",
+             "RenderFiredodoDebugOverlay",
+             "RenderDynamicExposureEnabled",
+             "RenderDisableVintageMode",
+             "RenderExposure",
+             "RenderTonemapType",
+             "RenderTonemapMix",
+             "RenderGlow",
+             "RenderGlowHDR",
+             "RenderGlowIterations",
+             "RenderGlowStrength",
+             "RenderGlowMinLuminance",
+             "RenderGlowResolutionPow",
+             "RenderDepthOfField",
+             "RenderDepthOfFieldInEditMode",
+             "CameraFNumber",
+             "CameraFocalLength",
+             "CameraFocusTransitionTime",
+             "CameraFieldOfView",
+             "CameraDoFResScale",
+             "FSFocusPointFollowsPointer",
+             "FSLimitFramerate",
+             "FramePerSecondLimit",
+             "RenderMirrors",
+             "RenderHeroProbeResolution",
+             "RenderHeroProbeUpdateRate",
+             "RenderReflectionProbeLevel",
+             "RenderReflectionProbeDetail",
+             "RenderReflectionProbeCount",
+             "RenderShadowDetail",
+             "RenderDeferredSSAO",
+             "RenderScreenSpaceReflections",
+             "RenderSkyAutoAdjustLegacy",
+             "RenderAutoMaskAlphaDeferred",
+             "RenderMaxTextureResolution",
+             "TextureDiscardLevel",
+             "RenderUnloadedAvatar",
+             "FSImpostorAvatarExclude",
+             "PrecachingDelay",
+             "AgentPause",
+             "RenderAttachedLights",
+             "RenderAttachedParticles",
+             "IndirectMaxComplexity",
+             "IndirectMaxNonImpostors",
+             "RenderAvatarComplexityMode",
+             "RenderAvatarMaxComplexity",
+             "RenderAvatarMaxNonImpostors",
+             "RenderAvatarLODFactor",
+             "RenderAvatarPhysicsLODFactor",
+             "RenderVolumeLODFactor",
+             "RenderTreeLODFactor",
+             "RenderFlexTimeFactor",
+             "RenderFarClip",
+             "RenderMaxPartCount"})
     {
         if (LLControlVariable* ctrl = gSavedSettings.getControl(key))
         {
@@ -3247,36 +3599,60 @@ void LLFloaterPreference::disableUnavailableSettings()
         ctrl_shadows->setValue(0);
     }
 
-    // Vintage mode & Color Look override
+    // Vintage mode
     static LLCachedControl<bool> is_not_vintage(gSavedSettings, "RenderDisableVintageMode");
     LLSliderCtrl* tonemapMix = getChild<LLSliderCtrl>("TonemapMix");
     LLComboBox* tonemapSelect = getChild<LLComboBox>("TonemapType");
     LLTextBox* tonemapLabel = getChild<LLTextBox>("TonemapTypeText");
     LLSliderCtrl* exposureSlider = getChild<LLSliderCtrl>("RenderExposure");
-    const bool lookProfileOverridesTonemap =
-        gSavedSettings.controlExists("RenderLookProfile") &&
-        (gSavedSettings.getU32("RenderLookProfile") > 0u);
     const bool tonemapControlsEnabled = is_not_vintage;
 
     tonemapSelect->setEnabled(tonemapControlsEnabled);
     tonemapLabel->setEnabled(tonemapControlsEnabled);
     tonemapMix->setEnabled(tonemapControlsEnabled);
-    if (lookProfileOverridesTonemap)
-    {
-        const LLStringExplicit lookTip(
-            "Currently overridden by Color Look on the Enhanced Graphics tab. Changing Tone Mapper or Mix here automatically switches Color Look to 'Second Life Default'.");
-        tonemapSelect->setToolTip(lookTip);
-        tonemapLabel->setToolTip(lookTip);
-        tonemapMix->setToolTip(lookTip);
-    }
-    else
-    {
-        tonemapSelect->setToolTip(LLStringExplicit("Selects Second Life's base tone mapping curve (works with all anti-aliasing modes including AMD FSR Upscaling and NVIDIA DLSS)."));
-        tonemapLabel->setToolTip(LLStringExplicit(""));
-        tonemapMix->setToolTip(LLStringExplicit("Mix between linear and tone mapped colors."));
-    }
+    tonemapSelect->setToolTip(LLStringExplicit("Selects the base HDR tone mapping curve (Khronos Neutral, ACES, or AgX Punchy). Optional Color Look grading layers cleanly on top."));
+    tonemapLabel->setToolTip(LLStringExplicit(""));
+    tonemapMix->setToolTip(LLStringExplicit("Mix between linear and tone mapped colors."));
     exposureSlider->setEnabled(is_not_vintage);
-    cas_slider->setEnabled(is_not_vintage);
+    // 4.13: CAS Sharpness runs in the display post-process pass even when HDR Rendering is off.
+    cas_slider->setEnabled(true);
+    // 4.13: Disable HDR-dependent look, color grading, LUT, local exposure, eye adaptation,
+    // vignette, and film grain controls whenever HDR Rendering (RenderDisableVintageMode) is off.
+    static constexpr const char* kHdrDependentControls[] = {
+        "RenderLookProfile",
+        "RenderCinematicEyeAdaptation",
+        "RenderLocalExposure",
+        "RenderLookVignette",
+        "RenderLookFilmGrain",
+        "RenderColorLutName",
+        "RenderColorLutStrength",
+        "RenderColorGradeTemperature",
+        "RenderColorGradeTint",
+        "RenderColorGradeContrast",
+        "RenderColorGradeSaturation",
+        "RenderColorGradeVibrance",
+    };
+    static std::unordered_map<std::string, std::string> sHdrOrigToolTips;
+    for (const char* hdrCtrlName : kHdrDependentControls)
+    {
+        if (LLView* ctrl = findChild<LLView>(hdrCtrlName, true))
+        {
+            auto it = sHdrOrigToolTips.find(hdrCtrlName);
+            if (it == sHdrOrigToolTips.end())
+            {
+                it = sHdrOrigToolTips.emplace(hdrCtrlName, ctrl->getToolTip()).first;
+            }
+            ctrl->setEnabled(is_not_vintage);
+            if (!is_not_vintage)
+            {
+                ctrl->setToolTip(LLStringExplicit("Enable 'HDR Rendering (lighting & tone mapping)' on the Rendering tab first."));
+            }
+            else
+            {
+                ctrl->setToolTip(LLStringExplicit(it->second));
+            }
+        }
+    }
 
     // <FS:Firedodo> Enhanced Graphics (Native D3D12, Upscaling, HDR10, Ray Tracing & Cross-Tab Sync)
     LLCheckBoxCtrl* frameGenCb = findChild<LLCheckBoxCtrl>("RenderDLSSFrameGen", true);
@@ -3342,10 +3718,10 @@ void LLFloaterPreference::disableUnavailableSettings()
                 : "Select edge smoothing and upscaling mode. AMD FSR Upscaling and Native TAA work out of the box on NVIDIA, AMD, and Intel GPUs (optional NVIDIA DLSS can be added via 'DLSS Plugins...')."));
     }
 
-    // F7: Single Image Sharpening slider routes to RenderFSR3Sharpness when FSR is active,
-    // and to RenderCASSharpness otherwise.
+    // F7 + 4.13: Single Image Sharpening slider routes to RenderFSR3Sharpness when FSR is active,
+    // and to RenderCASSharpness otherwise; both function even when HDR Rendering is off.
     const bool useFsr3Sharpness = fsr3Requested && gSavedSettings.controlExists("RenderFSR3Sharpness");
-    cas_slider->setEnabled(is_not_vintage || useFsr3Sharpness);
+    cas_slider->setEnabled(true);
     if (useFsr3Sharpness)
     {
         cas_slider->setValue(gSavedSettings.getF32("RenderFSR3Sharpness"), false);
@@ -3471,45 +3847,101 @@ void LLFloaterPreference::disableUnavailableSettings()
                     : "Select 'Native TAA (All GPUs)' above to enable resolution scaling.")));
     }
 
+    if (LLView* dynamicResCtrl = findChild<LLView>("RenderDynamicResolution", true))
+    {
+        const auto isOn = [](const char* name) { return gSavedSettings.controlExists(name) && gSavedSettings.getBOOL(name); };
+        // Why the world has to keep one size, if it has to
+        const char* fixedBecause =
+            !(dlssRequested || fsr3Requested || nativeTaaRequested)
+                ? "Needs an upscaler: choose NVIDIA DLSS, AMD FSR or Native TAA above."
+            : (dlssRequested && rawDlssMode >= 3u) // Performance is already the least that DLSS takes
+                ? "This DLSS mode has only one size. Choose DLSS Quality or Balanced above."
+            : (fsr3Requested && rawFsr3Mode >= 4u)
+                ? "This FSR mode has only one size. Choose another FSR mode above."
+            : (dlssRequested && isOn("RenderDirectXRaytracing") && isOn("RenderDLSSRayReconstruction") && bridge.isDLSSRRSupported())
+                ? "Not possible together with the AI denoiser (DLSS Ray Reconstruction), which needs one size."
+            : (isOn("RenderDLSSFrameGen") || isOn("RenderFSR3FrameGen"))
+                ? "Not possible together with Frame Generation, which needs one size."
+                : nullptr;
+        dynamicResCtrl->setEnabled(!fixedBecause);
+        dynamicResCtrl->setToolTip(LLStringExplicit(fixedBecause ? fixedBecause :
+            "Draws the world in fewer pixels while the graphics card cannot keep up with the target below, and in more pixels again when it can. The quality chosen above is the most it draws. The interface always stays sharp."));
+        if (LLView* targetCtrl = findChild<LLView>("RenderDynamicResolutionTargetFPS", true))
+        {
+            targetCtrl->setEnabled(!fixedBecause && isOn("RenderDynamicResolution"));
+        }
+    }
+
     if (LLView* dlssPresetCombo = findChild<LLView>("dlss_render_preset", true))
     {
         dlssPresetCombo->setEnabled(dlssRequested);
     }
 
-    LLCheckBoxCtrl* dxrCb = findChild<LLCheckBoxCtrl>("RenderDirectXRaytracing", true);
+    LLComboBox* enhancedDxrCombo = findChild<LLComboBox>("enhanced_dxr_mode", true);
+    LLCheckBoxCtrl* dxrAutoReduceCb = findChild<LLCheckBoxCtrl>("RenderDXRAutoReduceQuality", true);
     LLCheckBoxCtrl* dlssRRCb = findChild<LLCheckBoxCtrl>("RenderDLSSRayReconstruction", true);
     const bool dxrSupported = bridge.isDXRSupported();
     const bool dlssRRSupported = bridge.isDLSSRRSupported();
 
-    if (dxrCb)
-    {
-        dxrCb->setEnabled(dxrSupported);
-        if (!dxrSupported)
-        {
-            dxrCb->setValue(false);
-            dxrCb->setToolTip(LLStringExplicit("Hardware Ray Tracing requires a GPU with DirectX Raytracing (DXR Tier 1.1) support."));
-        }
-        else
-        {
-            dxrCb->setToolTip(LLStringExplicit("Enables hardware-accelerated DirectX Raytracing (DXR) for realistic reflections, shadows, and lighting."));
-        }
-    }
-
     const bool dxrActiveUi = dxrSupported &&
         gSavedSettings.controlExists("RenderDirectXRaytracing") &&
         gSavedSettings.getBOOL("RenderDirectXRaytracing");
-    const S32 ptQualityUi = gSavedSettings.controlExists("RenderDXRPathTracingQuality")
+    const S32 rawPtQualityUi = gSavedSettings.controlExists("RenderDXRPathTracingQuality")
         ? gSavedSettings.getS32("RenderDXRPathTracingQuality")
-        : 1;
-    const bool ptDirectOrHigher = (ptQualityUi != 1); // 0=Auto, 2=Direct PT, 3=Full PT; 1=Standard Hybrid RT
+        : 3;
+    const bool legacyAutoPt = (rawPtQualityUi == 0);
+    const S32 effectiveDxrMode = !dxrActiveUi
+        ? 0
+        : (legacyAutoPt ? 3 : llclamp(rawPtQualityUi, 1, 3));
 
-    if (LLView* ptCombo = findChild<LLView>("RenderDXRPathTracingQuality", true))
+    if (enhancedDxrCombo)
     {
-        ptCombo->setEnabled(dxrActiveUi);
+        enhancedDxrCombo->setEnabled(dxrSupported);
+        enhancedDxrCombo->setValue(effectiveDxrMode);
+        if (!dxrSupported)
+        {
+            enhancedDxrCombo->setToolTip(LLStringExplicit(
+                "Hardware Ray Tracing requires a GPU with DirectX Raytracing (DXR Tier 1.1) support."));
+        }
+        else
+        {
+            enhancedDxrCombo->setToolTip(LLStringExplicit(
+                "Off uses standard raster lighting. Hybrid Ray Tracing adds fast RT reflections, sun shadows, and 1-bounce GI. Path Tracing - Balanced adds ray-traced local light shadows (ReSTIR). Path Tracing - Full adds 2-bounce GI and world radiance cache for best lighting."));
+        }
     }
     if (LLView* ptLabel = findChild<LLView>("dxr_pt_quality_label", true))
     {
-        ptLabel->setEnabled(dxrActiveUi);
+        ptLabel->setEnabled(dxrSupported);
+    }
+
+    if (dxrAutoReduceCb)
+    {
+        const bool canAutoReduce = dxrActiveUi && (effectiveDxrMode >= 2);
+        dxrAutoReduceCb->setEnabled(canAutoReduce);
+        if (legacyAutoPt && dxrActiveUi)
+        {
+            dxrAutoReduceCb->setValue(true);
+        }
+        if (!dxrSupported)
+        {
+            dxrAutoReduceCb->setToolTip(LLStringExplicit(
+                "Requires a DirectX Raytracing (DXR) GPU."));
+        }
+        else if (!dxrActiveUi)
+        {
+            dxrAutoReduceCb->setToolTip(LLStringExplicit(
+                "Select a Path Tracing mode above to enable automatic load scaling."));
+        }
+        else if (effectiveDxrMode < 2)
+        {
+            dxrAutoReduceCb->setToolTip(LLStringExplicit(
+                "Already on Hybrid Ray Tracing (fastest ray-traced tier)."));
+        }
+        else
+        {
+            dxrAutoReduceCb->setToolTip(LLStringExplicit(
+                "When enabled, temporarily steps down ray tracing quality if frame rate drops below ~30 FPS, in large avatar crowds, or under VRAM pressure, and steps back up automatically when load clears."));
+        }
     }
 
     if (dlssRRCb)
@@ -3518,11 +3950,11 @@ void LLFloaterPreference::disableUnavailableSettings()
         if (!dlssRRSupported)
         {
             dlssRRCb->setValue(false);
-            dlssRRCb->setToolTip(LLStringExplicit("NVIDIA AI Denoiser (DLSS Ray Reconstruction) requires an NVIDIA RTX GPU and optional user-installed sl.dlss_d.dll + nvngx_dlssd.dll (click 'DLSS Plugins...' above)."));
+            dlssRRCb->setToolTip(LLStringExplicit("NVIDIA AI Denoiser (DLSS Ray Reconstruction) requires an NVIDIA RTX GPU and optional user-installed sl.dlss_d.dll + nvngx_dlssd.dll (click 'DLSS Plugins...' above). Other GPUs automatically use Wildfire ReBLUR."));
         }
         else if (!dxrActiveUi)
         {
-            dlssRRCb->setToolTip(LLStringExplicit("Enable Hardware Ray Tracing and an NVIDIA DLSS / DLAA mode first."));
+            dlssRRCb->setToolTip(LLStringExplicit("Select a Ray Tracing mode and an NVIDIA DLSS / DLAA mode first."));
         }
         else if (!dlssRequested)
         {
@@ -3534,17 +3966,48 @@ void LLFloaterPreference::disableUnavailableSettings()
         }
     }
 
-    if (LLCheckBoxCtrl* dxrIndirectCb = findChild<LLCheckBoxCtrl>("RenderRTXIndirectLighting", true))
+    const bool canEmissivePt = dxrActiveUi && (effectiveDxrMode >= 2);
+    const bool emissiveLightsChecked =
+        !gSavedSettings.controlExists("RenderDXREmissiveLights") ||
+        gSavedSettings.getBOOL("RenderDXREmissiveLights");
+    if (LLCheckBoxCtrl* dxrEmissiveCb = findChild<LLCheckBoxCtrl>("RenderDXREmissiveLights", true))
     {
-        dxrIndirectCb->setEnabled(dxrActiveUi);
+        dxrEmissiveCb->setEnabled(canEmissivePt);
         if (!dxrSupported)
         {
-            dxrIndirectCb->setValue(false);
+            dxrEmissiveCb->setToolTip(LLStringExplicit(
+                "Requires a DirectX Raytracing (DXR) GPU."));
         }
-        dxrIndirectCb->setToolTip(LLStringExplicit(
-            dxrActiveUi
-                ? "Bounces realistic indirect light and color from sunlit surfaces into shadowed areas (replaces screen-space Indirect Light Bounce)."
-                : "Enable Hardware Ray Tracing first."));
+        else if (!canEmissivePt)
+        {
+            dxrEmissiveCb->setToolTip(LLStringExplicit(
+                "Select Path Tracing - Balanced or Full above to cast shadowed light from glowing neon signs, screens, and emissive fixtures."));
+        }
+        else
+        {
+            dxrEmissiveCb->setToolTip(LLStringExplicit(
+                "Lets glowing neon signs, screens, and PBR emissive fixtures cast shadowed colored light onto nearby surfaces in Path Tracing (Balanced / Full), with club-safe reach and brightness limiting."));
+        }
+    }
+    if (LLView* dxrEmissiveStrengthSlider = findChild<LLView>("RenderDXREmissiveLightStrength", true))
+    {
+        dxrEmissiveStrengthSlider->setEnabled(canEmissivePt && emissiveLightsChecked);
+    }
+    if (LLView* dxrRoomLightSlider = findChild<LLView>("RenderDXRRoomLight", true))
+    {
+        dxrRoomLightSlider->setEnabled(canEmissivePt);
+    }
+    if (LLView* dxrSnapSamplesSlider = findChild<LLView>("RenderDXRSnapshotSamples", true))
+    {
+        dxrSnapSamplesSlider->setEnabled(canEmissivePt);
+        dxrSnapSamplesSlider->setToolTip(LLStringExplicit(
+            canEmissivePt
+                ? "Number of accumulated Path Tracing samples (4-32 spp) used when taking full-resolution snapshots in Path Tracing mode."
+                : "Select Path Tracing - Balanced or Full above to use multi-sample Path Tracing snapshots."));
+    }
+    if (LLCheckBoxCtrl* exactOitCb = findChild<LLCheckBoxCtrl>("RenderD3D12ExactRiggedOit", true))
+    {
+        exactOitCb->setEnabled(nativeSwapChain);
     }
 
     const bool dxrIndirectSelected =
@@ -3552,63 +4015,9 @@ void LLFloaterPreference::disableUnavailableSettings()
         gSavedSettings.controlExists("RenderRTXIndirectLighting") &&
         gSavedSettings.getBOOL("RenderRTXIndirectLighting");
 
-    if (LLCheckBoxCtrl* dxrMultiBounceCb = findChild<LLCheckBoxCtrl>("RenderDXRMultiBounceGi", true))
-    {
-        dxrMultiBounceCb->setEnabled(dxrActiveUi && dxrIndirectSelected);
-        dxrMultiBounceCb->setToolTip(LLStringExplicit(
-            (dxrActiveUi && dxrIndirectSelected)
-                ? "Adds a second ray-traced light bounce via a world-space radiance cache for richer indoor color bleeding."
-                : "Enable Hardware Ray Tracing and Ray-Traced Indirect Light first."));
-    }
-
-    if (LLCheckBoxCtrl* dxrRestirCb = findChild<LLCheckBoxCtrl>("RenderDXRRestirDi", true))
-    {
-        dxrRestirCb->setEnabled(dxrActiveUi && ptDirectOrHigher);
-        if (!dxrActiveUi)
-        {
-            dxrRestirCb->setToolTip(LLStringExplicit("Enable Hardware Ray Tracing first."));
-        }
-        else if (!ptDirectOrHigher)
-        {
-            dxrRestirCb->setToolTip(LLStringExplicit(
-                "Requires Ray Tracing Quality set to Auto, High, or Ultra (not used in Standard Hybrid RT mode)."));
-        }
-        else
-        {
-            dxrRestirCb->setToolTip(LLStringExplicit(
-                "Traces accurate shadows for nearby lamps, spotlights, and projectors to stop indoor light from leaking through walls."));
-        }
-    }
-
-    if (LLCheckBoxCtrl* dxrOmmCb = findChild<LLCheckBoxCtrl>("RenderDXROpacityMicromaps", true))
-    {
-        dxrOmmCb->setEnabled(dxrActiveUi);
-    }
-
     const bool shadowsActiveUi =
         gSavedSettings.controlExists("RenderShadowDetail") &&
         gSavedSettings.getS32("RenderShadowDetail") >= 1;
-    if (LLCheckBoxCtrl* dxrSunShadowCb = findChild<LLCheckBoxCtrl>("RenderDXRTraceShadowMask", true))
-    {
-        dxrSunShadowCb->setEnabled(dxrActiveUi && shadowsActiveUi);
-        if (!dxrSupported)
-        {
-            dxrSunShadowCb->setValue(false);
-            dxrSunShadowCb->setToolTip(LLStringExplicit("Requires a DirectX Raytracing (DXR) GPU."));
-        }
-        else if (!dxrActiveUi)
-        {
-            dxrSunShadowCb->setToolTip(LLStringExplicit("Enable Hardware Ray Tracing first."));
-        }
-        else if (!shadowsActiveUi)
-        {
-            dxrSunShadowCb->setToolTip(LLStringExplicit("Enable Shadows (Sun/Moon or Sun/Moon + Projectors) on the General tab first."));
-        }
-        else
-        {
-            dxrSunShadowCb->setToolTip(LLStringExplicit("Traces crisp hardware ray-traced sun shadows up to 48 meters."));
-        }
-    }
 
     if (nativeSwapChain)
     {
@@ -3665,11 +4074,8 @@ void LLFloaterPreference::disableUnavailableSettings()
         if (LLView* vrsCtrl = findChild<LLView>("RenderNativeVRS", true))
         {
             vrsCtrl->setEnabled(true);
-            const bool vrsBypassed = dlssRequested || nativeTaaRequested || gtaoEnabled || dxrActiveUi;
             vrsCtrl->setToolTip(LLStringExplicit(
-                vrsBypassed
-                    ? "Variable Rate Shading prepass is currently paused automatically because DLSS, Native TAA, Enhanced AO, or Ray Tracing is active."
-                    : "Saves GPU shading work on flat areas using hardware Variable Rate Shading Tier 2."));
+                "Saves GPU pixel shading work on flat areas using hardware Variable Rate Shading Tier 2."));
         }
 
         const bool mirrorsEnabled =
@@ -3690,29 +4096,12 @@ void LLFloaterPreference::disableUnavailableSettings()
             dxrActiveUi &&
             gSavedSettings.controlExists("RenderRTXReflections") &&
             gSavedSettings.getBOOL("RenderRTXReflections");
-        if (LLCheckBoxCtrl* dxrReflCb = findChild<LLCheckBoxCtrl>("RenderRTXReflections", true))
-        {
-            dxrReflCb->setEnabled(dxrActiveUi && reflectionsEnabled);
-            if (!dxrSupported)
-            {
-                dxrReflCb->setValue(false);
-                dxrReflCb->setToolTip(LLStringExplicit("Requires a DirectX Raytracing (DXR) GPU."));
-            }
-            else if (!dxrActiveUi)
-            {
-                dxrReflCb->setToolTip(LLStringExplicit("Enable Hardware Ray Tracing first."));
-            }
-            else
-            {
-                dxrReflCb->setToolTip(LLStringExplicit("Traces realistic reflections on glossy surfaces (replaces Screen Space Reflections)."));
-            }
-        }
         if (LLView* ssrCtrl = findChild<LLView>("ScreenSpaceReflections", true))
         {
             ssrCtrl->setEnabled(reflectionsEnabled && !rtxReflectionsSelected);
             ssrCtrl->setToolTip(LLStringExplicit(
                 rtxReflectionsSelected
-                    ? "Automatically replaced while Ray-Traced Reflections are enabled on the Enhanced Graphics tab."
+                    ? "Automatically replaced while Hardware Ray Tracing is active."
                     : "Adds glossy surface reflections on smooth materials."));
         }
 
@@ -3772,16 +4161,45 @@ void LLFloaterPreference::disableUnavailableSettings()
             peakNitsSlider->setEnabled(hdrControlsEnabled);
         }
 
-        // F5: Hide legacy no-op controls and their paired labels on Native D3D12.
+        // F5 + 4.14: Hide legacy/no-op controls and their paired labels on Native D3D12
+        // (keeping XUI widgets instantiated safely for any legacy getChild references).
         static constexpr const char* kLegacyNoOpControls[] = {
-            "fsaa quality",
-            "antialiasing quality label",
-            "ani",
-            "texture compression",
+            // General tab
+            "TransparentWater",
             "LocalLightsDetail",
             "local lights_label",
             "RenderPostProcess",
             "PostProcessText",
+            "MaxLights",
+            "TerrainMeshDetail",
+            "SkyMeshDetail",
+            // Hardware Settings tab
+            "ani",
+            "texture compression",
+            "fsaa quality",
+            "antialiasing quality label",
+            "FSLimitTextureVRAMUsage",
+            "RenderMaxVRAMBudget",
+            "advanced_settings",
+            "FSOverrideVRAMDetection",
+            "FSForcedVideoMemory",
+            "automatic_texture_downscale_settings",
+            "TextureDiscardBackgroundedTime_label",
+            "TextureDiscardBackgroundedTime",
+            "TextureDiscardBackgroundedTime_seconds",
+            "TextureDiscardMinimizedTime_label",
+            "TextureDiscardMinimizedTime",
+            "TextureDiscardMinimizedTime_seconds",
+            // Enhanced Graphics tab
+            "RenderPlanarMirrors",
+            // Rendering tab
+            "Wireframe",
+            "Reduce Draw Distance when VRAM is full",
+            "RenderTerrainScale",
+            "ReflectionProbeCount",
+            "ProbeCount",
+            // Depth of Field tab
+            "Camera FOV",
             "CameraDoFResScale",
         };
         for (const char* name : kLegacyNoOpControls)
@@ -3866,7 +4284,46 @@ void LLFloaterPreference::onChangeQuality(const LLSD& data)
         }
     }
     mLastQualityLevel = level;
+    // 4.15: Preserve active DLSS / FSR3 upscaling across featuretable quality level changes
+    // instead of letting legacy featuretable.txt overwrite RenderFSAAType back to Disabled/FXAA/SMAA.
+    const U32 prevFsaaType = gSavedSettings.controlExists("RenderFSAAType") ? gSavedSettings.getU32("RenderFSAAType") : 0u;
+    const U32 prevDlssMode = gSavedSettings.controlExists("RenderDLSSMode") ? gSavedSettings.getU32("RenderDLSSMode") : 0u;
+    const U32 prevFsr3Mode = gSavedSettings.controlExists("RenderFSR3Mode") ? gSavedSettings.getU32("RenderFSR3Mode") : 1u;
+    const bool keepModernUpscaler = (prevFsaaType == 3u && prevDlssMode > 0u) || (prevFsaaType == 4u);
+
     LLFeatureManager::getInstance()->setGraphicsLevel(level, true);
+    if (keepModernUpscaler)
+    {
+        gSavedSettings.setU32("RenderFSAAType", prevFsaaType);
+        if (prevFsaaType == 3u) gSavedSettings.setU32("RenderDLSSMode", prevDlssMode);
+        if (prevFsaaType == 4u) gSavedSettings.setU32("RenderFSR3Mode", prevFsr3Mode);
+    }
+    // 4.15: On Low / Low-Mid quality (level <= 1), disable heavy Wildfire DXR/SSGI/post features
+    // so Low quality actually reduces GPU load as expected.
+    if (level <= 1u)
+    {
+        for (const char* heavyKey : {
+                 "RenderDirectXRaytracing",
+                 "RenderDLSSRayReconstruction",
+                 "RenderRTXReflections",
+                 "RenderRTXIndirectLighting",
+                 "RenderDXRTraceShadowMask",
+                 "RenderDXRRestirDi",
+                 "RenderDXRMultiBounceGi",
+                 "RenderUseSSGI",
+                 "RenderContactShadows",
+                 "RenderVolumetricRays",
+                 "RenderVolumetricFog",
+                 "RenderIndoorDust",
+                 "RenderScreenSpaceReflections",
+                 "RenderUseGTAO"})
+        {
+            if (gSavedSettings.controlExists(heavyKey))
+            {
+                gSavedSettings.setBOOL(heavyKey, FALSE);
+            }
+        }
+    }
     gSavedSettings.setU32("DebugQualityPerformance", level);
     if (gSavedSettings.controlExists("RenderVisualPreset"))
     {

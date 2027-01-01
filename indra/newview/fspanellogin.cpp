@@ -73,6 +73,7 @@
 #include "llpanelloginlistener.h"
 
 #include "fsdata.h"
+#include "wildfire_login_view.h"
 
 #if LL_WINDOWS
 #pragma warning(disable: 4355)      // 'this' used in initializer list
@@ -204,7 +205,22 @@ FSPanelLogin::FSPanelLogin(const LLRect &rect,
         login_holder->addChild(this);
     }
 
-    if (!gSavedSettings.getBOOL("FSUseLegacyLoginPanel"))
+    if (WildfireLoginView::mayTry())
+    {
+        buildFromFile( "panel_wildfire_login.xml");
+        mWildfire = findChild<WildfireLoginView>("login");
+        if (!mWildfire)
+        {
+            LL_WARNS("AppInit") << "Wildfire's login screen could not be built" << LL_ENDL;
+            deleteAllChildren();
+        }
+    }
+
+    if (mWildfire)
+    {
+        // It takes care of its own links, see WildfireLoginView::postBuild().
+    }
+    else if (!gSavedSettings.getBOOL("FSUseLegacyLoginPanel"))
     {
         buildFromFile( "panel_fs_nui_login.xml");
     }
@@ -225,7 +241,10 @@ FSPanelLogin::FSPanelLogin(const LLRect &rect,
     password_edit->setCommitCallback(boost::bind(&FSPanelLogin::onClickConnect, this));
 
     // change z sort of clickable text to be behind buttons
-    sendChildToBack(getChildView("forgot_password_text"));
+    if (!mWildfire)
+    {
+        sendChildToBack(getChildView("forgot_password_text"));
+    }
 
     LLComboBox* favorites_combo = getChild<LLComboBox>("start_location_combo");
     updateLocationSelectorsVisibility(); // separate so that it can be called from preferences
@@ -248,17 +267,20 @@ FSPanelLogin::FSPanelLogin(const LLRect &rect,
         LLStartUp::setStartSLURL(slurl);
     }
 
-    LLTextBox* create_new_account_text = getChild<LLTextBox>("create_new_account_text");
-    create_new_account_text->setClickedCallback(onClickNewAccount, NULL);
+    if (!mWildfire)
+    {
+        LLTextBox* create_new_account_text = getChild<LLTextBox>("create_new_account_text");
+        create_new_account_text->setClickedCallback(onClickNewAccount, NULL);
 
-    LLTextBox* grid_mgr_help_text = getChild<LLTextBox>("grid_login_text");
-    grid_mgr_help_text->setClickedCallback(onClickGridMgrHelp, NULL);
+        LLTextBox* grid_mgr_help_text = getChild<LLTextBox>("grid_login_text");
+        grid_mgr_help_text->setClickedCallback(onClickGridMgrHelp, NULL);
 
 #ifdef OPENSIM
-    LLTextBox* grid_builder_text = getChild<LLTextBox>("grid_builder_text");
-    grid_builder_text->setClickedCallback(onClickGridBuilder, NULL);
-    grid_builder_text->setVisible(true);
+        LLTextBox* grid_builder_text = getChild<LLTextBox>("grid_builder_text");
+        grid_builder_text->setClickedCallback(onClickGridBuilder, NULL);
+        grid_builder_text->setVisible(true);
 #endif
+    }
 
     LLSLURL start_slurl(LLStartUp::getStartSLURL());
     // The StartSLURL might have been set either by an explicit command-line
@@ -304,11 +326,14 @@ FSPanelLogin::FSPanelLogin(const LLRect &rect,
     getChild<LLPanel>("login")->setDefaultBtn(findChild<LLButton>("connect_btn"));
     getChild<LLPanel>("start_location_panel")->setDefaultBtn(findChild<LLButton>("connect_btn"));
 
-    getChild<LLTextBox>("firedodo_identity")->setText(
-        LLVersionInfo::instance().getChannelAndVersion());
+    if (!mWildfire)
+    {
+        getChild<LLTextBox>("firedodo_identity")->setText(
+            LLVersionInfo::instance().getChannelAndVersion());
 
-    LLTextBox* forgot_password_text = getChild<LLTextBox>("forgot_password_text");
-    forgot_password_text->setClickedCallback(onClickForgotPassword, NULL);
+        LLTextBox* forgot_password_text = getChild<LLTextBox>("forgot_password_text");
+        forgot_password_text->setClickedCallback(onClickForgotPassword, NULL);
+    }
 
     loadLoginPage();
 
@@ -331,10 +356,16 @@ void FSPanelLogin::addFavoritesToStartLocation()
     // Clear the combo.
     LLComboBox* combo = getChild<LLComboBox>("start_location_combo");
     if (!combo) return;
+    const std::string place = combo->getValue().asString();
     int num_items = combo->getItemCount();
     for (int i = num_items - 1; i > 2; i--)
     {
         combo->remove(i);
+    }
+    if (mWildfire && combo->getValue().asString().empty())
+    {
+        // Emptying the list has emptied the box too, but what stood in it is still where the login goes.
+        combo->setTextEntry(place);
     }
 
     // Load favorites into the combo.
@@ -413,6 +444,21 @@ FSPanelLogin::~FSPanelLogin()
 }
 
 // virtual
+void FSPanelLogin::draw()
+{
+    LLPanel::draw();
+
+    std::string preparing;
+    F32 ready = 0.f;
+    if (!mWildfire && LLStartUp::isPreparingGraphics(preparing, ready))
+    {
+        const LLRect picture = getChildView("login_html")->getRect();
+        LLFontGL::getFontSansSerif()->renderUTF8(preparing, 0, picture.mLeft + 12, picture.mBottom + 10,
+            LLColor4::white, LLFontGL::LEFT, LLFontGL::BOTTOM, LLFontGL::NORMAL, LLFontGL::DROP_SHADOW);
+    }
+}
+
+// virtual
 void FSPanelLogin::setFocus(bool b)
 {
     if(b != hasFocus())
@@ -431,7 +477,11 @@ void FSPanelLogin::setFocus(bool b)
 // static
 void FSPanelLogin::giveFocus()
 {
-    if( sInstance )
+    if (sInstance && sInstance->mWildfire)
+    {
+        sInstance->mWildfire->giveFocus();
+    }
+    else if( sInstance )
     {
         // Grab focus and move cursor to first blank input field
         std::string username = sInstance->getChild<LLUICtrl>("username_combo")->getValue().asString();
@@ -533,7 +583,7 @@ std::string resolveWildfireLocalLoginUrl(
 // static
 void FSPanelLogin::showLoginWidgets()
 {
-    if (sInstance)
+    if (sInstance && !sInstance->mWildfire)
     {
         // *NOTE: Mani - This may or may not be obselete code.
         // It seems to be part of the defunct? reg-in-client project.
@@ -606,6 +656,29 @@ void FSPanelLogin::reshapePanel()
         LLRect rect = sInstance->getRect();
         sInstance->reshape(rect.getWidth(), rect.getHeight());
     }
+}
+
+// static
+void FSPanelLogin::changeLook()
+{
+    if (!sInstance || gSavedSettings.getBOOL("WildfireInterface") == (sInstance->mWildfire != nullptr)) return;
+
+    const LLRect rect = sInstance->getRect();
+    const auto callback = sInstance->mCallback;
+    void* const callback_data = sInstance->mCallbackData;
+    const std::string account = sInstance->getChild<LLUICtrl>("username_combo")->getValue().asString();
+    closePanel();
+    show(rect, callback, callback_data);
+    sInstance->getChild<LLUICtrl>("remember_check")->setValue(gSavedSettings.getBOOL("RememberPassword"));
+
+    // The new panel has chosen an account too, but not read its password.
+    LLComboBox* accounts = sInstance->getChild<LLComboBox>("username_combo");
+    if (accounts->getItemByValue(account))
+    {
+        accounts->selectByValue(account);
+    }
+    sInstance->mPreviousUsername.clear();
+    sInstance->onSelectUser();
 }
 
 // static
@@ -699,6 +772,10 @@ void FSPanelLogin::setFields(LLPointer<LLCredential> credential, bool from_start
         remember = gSavedSettings.getBOOL("RememberPassword");
     }
     sInstance->getChild<LLUICtrl>("remember_check")->setValue(remember);
+    if (sInstance->mWildfire)
+    {
+        sInstance->mWildfire->fieldsSet();
+    }
 }
 
 
@@ -839,10 +916,10 @@ void FSPanelLogin::updateLocationSelectorsVisibility()
     if (sInstance)
     {
         bool show_start = gSavedSettings.getBOOL("ShowStartLocation");
-        sInstance->getChild<LLLayoutPanel>("start_location_panel")->setVisible(show_start);
+        sInstance->getChildView("start_location_panel")->setVisible(show_start);
 
         bool show_server = gSavedSettings.getBOOL("ForceShowGrid");
-        sInstance->getChild<LLLayoutPanel>("grid_panel")->setVisible(show_server);
+        sInstance->getChildView("grid_panel")->setVisible(show_server);
         sInstance->addUsersToCombo(show_server);
     }
 }
@@ -872,7 +949,8 @@ void FSPanelLogin::onUpdateStartSLURL(const LLSLURL& new_start_slurl)
         std::string slurl_grid = LLGridManager::getInstance()->getGrid(new_start_slurl.getGrid());
         if ( ! slurl_grid.empty() ) // is that a valid grid?
         {
-            if ( slurl_grid != LLGridManager::getInstance()->getGrid() ) // new grid?
+            if ( slurl_grid != LLGridManager::getInstance()->getGrid() // new grid?
+                 || (sInstance->mWildfire && sInstance->mWildfire->showsOtherGrid(slurl_grid)) )
             {
                 // the slurl changes the grid, so update everything to match
                 LLGridManager::getInstance()->setGridChoice(slurl_grid);
@@ -952,7 +1030,7 @@ void FSPanelLogin::closePanel()
 // static
 void FSPanelLogin::setAlwaysRefresh(bool refresh)
 {
-    if (sInstance && LLStartUp::getStartupState() < STATE_LOGIN_CLEANUP)
+    if (sInstance && !sInstance->mWildfire && LLStartUp::getStartupState() < STATE_LOGIN_CLEANUP)
     {
         LLMediaCtrl* web_browser = sInstance->getChild<LLMediaCtrl>("login_html");
 
@@ -967,7 +1045,7 @@ void FSPanelLogin::setAlwaysRefresh(bool refresh)
 
 void FSPanelLogin::loadLoginPage()
 {
-    if (!sInstance) return;
+    if (!sInstance || sInstance->mWildfire) return;
 
     LLURI login_page = LLURI(LLGridManager::getInstance()->getLoginPage());
     LLSD params(login_page.queryMap());
@@ -1105,6 +1183,11 @@ void FSPanelLogin::onClickConnect(void *)
         return;
     }
 #endif
+
+    if (sInstance && sInstance->mWildfire && !sInstance->mWildfire->readyToConnect())
+    {
+        return;
+    }
 
     if (sInstance && sInstance->mCallback)
     {
@@ -1287,7 +1370,11 @@ void FSPanelLogin::updateServer()
         {
             // if they've selected another grid, we should load the credentials
             // for that grid and set them to the UI.
-            if(!sInstance->areCredentialFieldsDirty())
+            if (sInstance->mWildfire)
+            {
+                sInstance->mWildfire->gridChosen();
+            }
+            else if(!sInstance->areCredentialFieldsDirty())
             {
                 LLPointer<LLCredential> credential = gSecAPIHandler->loadCredential(credentialName());
                 sInstance->setFields(credential);
@@ -1314,6 +1401,12 @@ void FSPanelLogin::updateServer()
 
 void FSPanelLogin::updateLoginButtons()
 {
+    if (mWildfire)
+    {
+        mWildfire->typing();    // its button is always there, and tells what is missing
+        return;
+    }
+
     LLButton* login_btn = getChild<LLButton>("connect_btn");
 
     login_btn->setEnabled(mUsernameLength != 0 && mPasswordLength != 0);
@@ -1493,6 +1586,10 @@ void FSPanelLogin::addUsersToCombo(bool show_server)
     }
     combo->sortByName();
     combo->selectByValue(LLSD(current_creds));
+    if (mWildfire)
+    {
+        mWildfire->accountsChanged();
+    }
 }
 
 // static
@@ -1541,6 +1638,10 @@ void FSPanelLogin::onRemoveCallback(const LLSD& notification, const LLSD& respon
             {
                 sInstance->getChild<LLUICtrl>("username_combo")->clear();
                 sInstance->getChild<LLUICtrl>("password_edit")->clear();
+            }
+            if (sInstance->mWildfire)
+            {
+                sInstance->mWildfire->accountRemoved();
             }
         }
     }
@@ -1669,6 +1770,10 @@ void FSPanelLogin::updateServerCombo()
                              current_grid,
                              ADD_TOP);
     server_choice_combo->selectFirstItem();
+    if (sInstance->mWildfire)
+    {
+        sInstance->mWildfire->gridsChanged();
+    }
     update_grid_help();
 }
 

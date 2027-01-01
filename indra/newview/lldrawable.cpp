@@ -730,20 +730,15 @@ void LLDrawable::makeActive()
             mParent->setState(LLDrawable::ACTIVE_CHILD);
         }
 
-        //all child objects must also be active
         llassert_always(mVObjp);
 
-        LLViewerObject::const_child_list_t& child_list = mVObjp->getChildren();
-        for (LLViewerObject::child_list_t::const_iterator iter = child_list.begin();
-             iter != child_list.end(); iter++)
+        // Worn linksets and animated objects always move as a whole. The prims of others follow when their
+        // root moves (updateXform): each prim that becomes active has to be rebuilt in a group of its own.
+        if (isRoot() && mVObjp->getPCode() == LL_PCODE_VOLUME && !mVObjp->isAttachment() && !mVObjp->isAnimatedObject())
         {
-            LLViewerObject* child = *iter;
-            LLDrawable* drawable = child->mDrawable;
-            if (drawable)
-            {
-                drawable->makeActive();
-            }
+            setState(CHILDREN_STILL);
         }
+        makeChildrenActive();
 
         if (mVObjp->getPCode() == LL_PCODE_VOLUME)
         {
@@ -761,6 +756,17 @@ void LLDrawable::makeActive()
     llassert(isAvatar() || isRoot() || mParent->isActive());
 }
 
+void LLDrawable::makeChildrenActive()
+{
+    for (LLViewerObject* child : mVObjp->getChildren())
+    {
+        LLDrawable* drawable = child->mDrawable;
+        if (drawable && (!isState(CHILDREN_STILL) || drawable->isAvatar()))
+        {
+            drawable->makeActive();
+        }
+    }
+}
 
 void LLDrawable::makeStatic(bool warning_enabled)
 {
@@ -772,7 +778,7 @@ void LLDrawable::makeStatic(bool warning_enabled)
         !mVObjp->isFlexible() &&
         !mVObjp->isAnimatedObject())
     {
-        clearState(ACTIVE | ANIMATED_CHILD);
+        clearState(ACTIVE | ANIMATED_CHILD | CHILDREN_STILL);
 
         //drawable became static with active parent, not acceptable
         llassert(mParent.isNull() || !mParent->isActive() || !warning_enabled);
@@ -814,7 +820,8 @@ F32 LLDrawable::updateXform(bool undamped)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWABLE;
 
-    bool damped = !undamped;
+    // HUD attachments snap directly to scripted tab/button transforms instead of 300ms damped nlerp rotation.
+    bool damped = !undamped && !(mVObjp && mVObjp->isHUDAttachment());
 
     // Position
     const LLVector3 old_pos(mXform.getPosition());
@@ -833,6 +840,11 @@ F32 LLDrawable::updateXform(bool undamped)
     // Rotation
     const LLQuaternion old_rot(mXform.getRotation());
     LLQuaternion target_rot = mVObjp->getRotation();
+    if (isState(CHILDREN_STILL) && (target_pos != old_pos || target_rot != old_rot))
+    {
+        clearState(CHILDREN_STILL);
+        makeChildrenActive();
+    }
     //scaling
     LLVector3 target_scale = mVObjp->getScale();
     LLVector3 old_scale = mCurrentScale;
@@ -1892,7 +1904,10 @@ void LLSpatialBridge::setVisibleInResult(LLCamera& camera_in, std::vector<LLDraw
                 {
                     LLViewerObject* child = *iter;
                     LLDrawable* drawable = child->mDrawable;
-                    results->push_back(drawable);
+                    if (mDrawable->movesChildren() || (drawable && drawable->isActive())) // the others are found in the region
+                    {
+                        results->push_back(drawable);
+                    }
                 }
             }
         }
@@ -1903,6 +1918,13 @@ void LLSpatialBridge::setVisibleInResult(LLCamera& camera_in, std::vector<LLDraw
             culler.traverse(mOctree);
         }
     }
+}
+
+// Linked prims stay in the groups of the region until their root moves and the bridge has a finished group for them.
+static bool isStillInRegion(LLDrawable& child, LLSpatialBridge& bridge)
+{
+    LLSpatialGroup* group = child.getSpatialGroup();
+    return !child.isActive() || (group && group->getSpatialPartition() != bridge.asPartition());
 }
 
 void LLSpatialBridge::updateDistance(LLCamera& camera_in, bool force_update)
@@ -1943,7 +1965,7 @@ void LLSpatialBridge::updateDistance(LLCamera& camera_in, bool force_update)
         for (LLViewerObject* child : mDrawable->getVObj()->getChildren())
         {
             LLDrawable* drawable = child->mDrawable;
-            if (drawable && !drawable->isDead() && !drawable->isAvatar())
+            if (drawable && !drawable->isDead() && !drawable->isAvatar() && !isStillInRegion(*drawable, *this))
             {
                 drawable->updateDistance(camera, force_update);
             }
@@ -1998,7 +2020,8 @@ void LLSpatialBridge::cleanupReferences()
             {
                 LLViewerObject* child = *iter;
                 LLDrawable* drawable = child->mDrawable;
-                if (drawable)
+                LLSpatialGroup* group = drawable ? drawable->getSpatialGroup() : nullptr;
+                if (group && group->getSpatialPartition() == asPartition()) // the others are still in the region
                 {
                     drawable->setGroup(NULL);
                 }

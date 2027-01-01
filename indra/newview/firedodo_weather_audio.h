@@ -4,10 +4,11 @@
  * @file firedodo_weather_audio.h
  * @brief LGPL v2.1 Hybrid Local Weather Audio Engine for Firedodo / Wildfire.
  *
- * Strictly client-local (TPV 2.k compliant) and 100% LGPL v2.1 clean:
- *  - Ships ZERO third-party audio files in the repository.
+ * Strictly client-local (TPV 2.k compliant):
+ *  - Engine source code is LGPL-2.1-only; bundled standalone Ogg Vorbis weather
+ *    assets live separately in app_settings/sounds/weather/ (see LICENSE.txt there).
  *  - Synthesizes rain, indoor roof-patter, gusting wind, blizzard swirl, and
- *    distance-delayed stereo thunder in real-time C++ DSP above OpenAL Soft.
+ *    distance-delayed stereo thunder in real-time C++ DSP above OpenAL Soft as fallback.
  *  - Supports optional user-supplied drop-in .ogg / .wav overrides placed locally in
  *    <user_settings>/weather_sounds/ or app_settings/sounds/weather/.
  *  - Smooth indoor low-pass occlusion driven by zero-stall Shelter Map readback.
@@ -47,6 +48,23 @@ namespace firedodo_weather
         std::uint64_t lightningBoltId = 0u;
         float lightningDistanceM = 1200.0f;
         std::array<float, 2> lightningDirXY{0.7071f, 0.7071f};
+
+        // Phase 5+ B1: Synthesized snow/slush footstep crunch trigger from own avatar gait
+        std::uint64_t snowStepSerial = 0u;
+        float snowStepIntensity = 0.0f;      // [0..1]
+        float snowStepPanR = 0.5f;           // [0..1] subtle L/R boot stereo pan
+        bool snowStepIsSlush = false;        // true in wet sleet/thaw slush
+
+        // Phase 6: Local air temperature in C (-25..+45) shaping snow crunch pitch & icy wind tone
+        float temperatureC = 16.0f;
+
+        // Steg 2 Extended Weather & Water Audio Layers (all default 0 = no-op for existing callers)
+        float wetness = 0.0f;                // [0..1] drives post-rain roof/eave drip ambience
+        float sleetFactor = 0.0f;            // [0..1] blends icy sleet patter on roof
+        float waterProximity01 = 0.0f;       // [0..1] horizontal+vertical proximity to ocean/water
+        float oceanEnergy01 = 0.0f;          // [0..1] calm lapping -> stormy surf from wave/swell state
+        float hailIntensity = 0.0f;          // [0..1] hard icy hailstone patter outdoors & on roofs
+        std::uint64_t thunderCancelSerial = 0u; // incremented when leaving a thunder preset to flush delayed queue
     };
 
     // Lock-free GPU->Audio shelter occlusion bridge (written by D3D12 Shelter Map readback, read by llvieweraudio).
@@ -59,6 +77,18 @@ namespace firedodo_weather
         float& outUnderRoof,
         float& outEnclosure,
         float& outRoofDistM) noexcept;
+
+    // Lock-free Avatar Gait -> Audio snow footstep crunch trigger bridge.
+    void publishWeatherSnowFootstepEvent(
+        float intensity,
+        float panR,
+        bool isSlush) noexcept;
+
+    void readWeatherSnowFootstepEvent(
+        std::uint64_t& outSerial,
+        float& outIntensity,
+        float& outPanR,
+        bool& outIsSlush) noexcept;
 
     // Pure real-time stereo DSP synthesizer + optional local .ogg/.wav override mixer.
     // Fully unit-testable standalone without OpenAL initialization.
@@ -76,7 +106,19 @@ namespace firedodo_weather
             SnowWind = 4u,
             ThunderClose = 5u,
             ThunderDistant = 6u,
-            Count = 7u
+            SnowStep = 7u,
+            RainRoofLight = 8u,
+            RainDrip = 9u,
+            SleetRoof = 10u,
+            WindIndoor = 11u,
+            WindGust = 12u,
+            OceanCalm = 13u,
+            OceanStorm = 14u,
+            Underwater = 15u,
+            SnowStepSlush = 16u,
+            HailOutdoor = 17u,
+            HailRoof = 18u,
+            Count = 19u
         };
 
         WeatherAudioSynth() noexcept;
@@ -179,14 +221,54 @@ namespace firedodo_weather
             bool isRoof = false;
         };
 
+        struct SnowStepVoice
+        {
+            bool active = false;
+            bool isSlush = false;
+            bool useUserClip = false;
+            std::size_t clipVariantIdx = 0u;
+            std::size_t clipCursor = 0u;
+            float ageSec = 0.0f;
+            float durationSec = 0.18f;
+            float intensity = 0.0f;
+            float panR = 0.5f;
+            float toeDelaySec = 0.068f;
+            float crunchFreqHz = 3600.0f;
+            float thumpFreqHz = 210.0f;
+            float grainEnv = 0.0f;
+            float grainRateHz = 260.0f;
+            SvfFilter crunchBp{};
+            SvfFilter thumpBp{};
+        };
+
+        struct ActiveGustVoice
+        {
+            bool useVariant = false;
+            bool useProcedural = false;
+            std::size_t variantIdx = 0u;
+            std::size_t cursorFrame = 0u;
+            float ageSec = 0.0f;
+            float durationSec = 2.4f;
+            float baseFreqHz = 180.0f;
+            float peakFreqHz = 440.0f;
+            float panR = 0.5f;
+            float gain = 0.5f;
+            SvfFilter bpL{};
+            SvfFilter bpR{};
+        };
+
+        void triggerGustVoice(float windEnergy, float gustiness, float panR) noexcept;
         float nextWhite() noexcept;
         void sampleLoopClip(LayerId id, float& outL, float& outR) noexcept;
         void spawnDrop(bool isRoof, float intensity, float roofDistM) noexcept;
+        void triggerSnowStepVoice(float intensity, float panR, bool isSlush, float temperatureC) noexcept;
         void triggerThunderVoice(const PendingThunder& pt, const WeatherAudioControlState& ctrl) noexcept;
 
         std::uint32_t mSampleRate = kSampleRate;
         std::uint32_t mRngState = 0x243F6A88u;
         std::uint64_t mLastBoltId = 0u;
+        std::uint64_t mLastThunderCancelSerial = 0u;
+        std::uint64_t mLastSnowStepSerial = 0u;
 
         // Smoothed per-sample control targets (zipper-free transitions)
         float mCurMaster = 0.0f;
@@ -199,9 +281,17 @@ namespace firedodo_weather
         float mCurUnderwater = 0.0f;
         float mCurOutdoorCutoffHz = 17500.0f;
         float mCurWindPanR = 0.5f;
+        float mCurWetness = 0.0f;
+        float mCurSleet = 0.0f;
+        float mCurHail = 0.0f;
+        float mCurWaterProx = 0.0f;
+        float mCurOceanEnergy = 0.0f;
+        float mGustCooldownSec = 6.0f;
 
         float mLfoPhaseA = 0.0f;
         float mLfoPhaseB = 1.73f;
+        float mOceanWavePhaseA = 0.0f;
+        float mOceanWavePhaseB = 2.15f;
 
         PinkState mPinkRainL{};
         PinkState mPinkRainR{};
@@ -209,6 +299,10 @@ namespace firedodo_weather
         PinkState mPinkWindR{};
         PinkState mPinkRoofL{};
         PinkState mPinkRoofR{};
+        PinkState mPinkOceanL{};
+        PinkState mPinkOceanR{};
+        PinkState mPinkUnderwL{};
+        PinkState mPinkUnderwR{};
 
         SvfFilter mRainToneL{};
         SvfFilter mRainToneR{};
@@ -218,18 +312,30 @@ namespace firedodo_weather
         SvfFilter mWindBpHighR{};
         SvfFilter mRoofToneL{};
         SvfFilter mRoofToneR{};
+        SvfFilter mOceanLpL{};
+        SvfFilter mOceanLpR{};
+        SvfFilter mOceanFoamBpL{};
+        SvfFilter mOceanFoamBpR{};
+        SvfFilter mUnderwLpL{};
+        SvfFilter mUnderwLpR{};
         SvfFilter mOutdoorOccLpL{};
         SvfFilter mOutdoorOccLpR{};
 
         std::array<DropVoice, 16> mDrops{};
         std::size_t mNextDropSlot = 0u;
+        std::array<SnowStepVoice, 4> mSnowSteps{};
+        std::size_t mNextSnowStepSlot = 0u;
 
         float mThunderDuckEnv = 0.0f;
         std::vector<PendingThunder> mPendingThunders;
         std::vector<ActiveThunderVoice> mActiveThunders;
+        std::vector<ActiveGustVoice> mActiveGusts;
         std::array<LoadedClip, static_cast<std::size_t>(LayerId::Count)> mUserClips{};
         std::vector<LoadedClip> mUserThunderCloseVariants;
         std::vector<LoadedClip> mUserThunderDistantVariants;
+        std::vector<LoadedClip> mUserSnowStepVariants;
+        std::vector<LoadedClip> mUserSnowStepSlushVariants;
+        std::vector<LoadedClip> mUserWindGustVariants;
     };
 
 #ifndef FIREDODO_WEATHER_AUDIO_STANDALONE

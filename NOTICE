@@ -87,13 +87,34 @@ DXR 1.2 Opacity Micromap (OMM) Bird-Curve Indexing
   LGPL-2.1-compatible terms.
 - Wildfire Name, Logos & Brand Artwork (Branding / Trademark Notice):
   Copyright (C) 2025-2026 Wildfire creators (Jamidess, Jasmine Ocean). All
-  rights reserved. The "Wildfire" project name, Wildfire logos, application
-  and installer icons, and the Wildfire login hero image
-  (wildfire_login_hero.jpg / wildfire_login/hero.jpg) are reserved brand
-  assets of the Wildfire project. They may be reproduced verbatim only when
-  distributing unmodified official Wildfire builds or when making accurate,
-  non-confusing reference to the Wildfire project. Third-party forks or
-  modified builds MUST replace the Wildfire name, logos, icons, and brand
-  artwork so as not to imply official affiliation with or endorsement by the
-  Wildfire project. This branding policy does not restrict any rights granted
-  under GNU LGPL v2.1 for the viewer source code.
+  rights reserved. The "Wildfire" project name, Wildfire logos, and
+  application and installer icons are reserved brand assets of the Wildfire
+  project. They may be reproduced verbatim only when distributing unmodified
+  official Wildfire builds or when making accurate, non-confusing reference to
+  the Wildfire project. Third-party forks or modified builds MUST replace the
+  Wildfire name, logos, icons, and brand artwork so as not to imply official
+  affiliation with or endorsement by the Wildfire project. This branding
+  policy does not restrict any rights granted under GNU LGPL v2.1 for the
+  viewer source code.
+- Wildfire Login Picture (wildfire_login_hero.jpg / wildfire_login/hero.jpg):
+  may have been generated with an AI image tool (possibly Google's Nano
+  Banana). There is no record of how it was made. The Wildfire project claims
+  no copyright in it, and it is not one of the reserved brand assets above. If
+  you reuse it, please pass this note on.
+- Picture and film on the new login screen (wildfire_login_still.jpg and
+  wildfire_login_loop.mp4):
+  generated with Google's AI models (Nano Banana and Gemini Omni 1.2 Flash,
+  through the Gemini API). The picture was then edited for Wildfire. The film
+  is as Google delivered it and carries marks that say how it was made. The
+  Wildfire project claims no copyright in them. They are not covered by the
+  GNU LGPL, and they are not among the reserved brand assets above. If you
+  reuse them, keep the marks in the film, say that they are AI-generated and
+  follow Google's Generative AI Prohibited Use Policy:
+  https://policies.google.com/terms/generative-ai/use-policy
+- Personal Weather audio assets (app_settings/sounds/weather/):
+  standalone Ogg Vorbis media files ("mere aggregation" under LGPL v2.1
+  Section 6, not part of the LGPL source code work): 7 locally synthesized
+  wind layers (CC0 1.0 / public domain) and 27 AI-generated weather sound
+  effects created via Google AI Studio / Gemini API (Paid Services tier; no
+  human copyright claimed; subject to Google's Prohibited Use Policy). See
+  app_settings/sounds/weather/LICENSE.txt for the full file list and terms.

@@ -9,6 +9,7 @@
 #include <cstring>
 #include <iomanip>
 #include <locale>
+#include <mutex>
 #include <sstream>
 
 namespace firedodo_step2a_cache
@@ -963,6 +964,64 @@ std::uint64_t attachmentHierarchyRevision() noexcept
         return 0u;
     }
     return threadAttachmentInvalidationTracker().attachmentRevision();
+}
+
+namespace
+{
+    std::mutex sDxrStaticEvictionMutex;
+    std::vector<DxrStaticEvictionEvent> sDxrStaticEvictionQueue;
+    bool sDxrStaticEvictionOverflowed = false;
+    std::atomic<std::uint64_t> sDxrStaticEvictionSerial{0u};
+}
+
+void noteDxrStaticObjectEvicted(
+    std::uint32_t localId,
+    float wx,
+    float wy,
+    float wz,
+    bool hasWorldPos) noexcept
+{
+    if (localId == 0u && !hasWorldPos)
+    {
+        return;
+    }
+    try
+    {
+        std::lock_guard<std::mutex> lock(sDxrStaticEvictionMutex);
+        constexpr std::size_t kMaxPendingDxrEvictions = 2048u;
+        if (sDxrStaticEvictionQueue.size() >= kMaxPendingDxrEvictions)
+        {
+            sDxrStaticEvictionQueue.clear();
+            sDxrStaticEvictionOverflowed = true;
+        }
+        sDxrStaticEvictionQueue.push_back(DxrStaticEvictionEvent{localId, wx, wy, wz, hasWorldPos});
+        sDxrStaticEvictionSerial.fetch_add(1u, std::memory_order_release);
+    }
+    catch (...)
+    {
+    }
+}
+
+std::uint64_t dxrStaticEvictionSerial() noexcept
+{
+    return sDxrStaticEvictionSerial.load(std::memory_order_acquire);
+}
+
+bool drainDxrStaticObjectEvictions(std::vector<DxrStaticEvictionEvent>& outEvents) noexcept
+{
+    outEvents.clear();
+    try
+    {
+        std::lock_guard<std::mutex> lock(sDxrStaticEvictionMutex);
+        outEvents.swap(sDxrStaticEvictionQueue);
+        const bool overflowed = sDxrStaticEvictionOverflowed;
+        sDxrStaticEvictionOverflowed = false;
+        return overflowed;
+    }
+    catch (...)
+    {
+        return false;
+    }
 }
 
 // ---------------------------------------------------------------------------

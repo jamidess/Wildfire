@@ -2937,6 +2937,17 @@
       <key>Value</key>
       <integer>2048</integer>
     </map>
+    <key>RenderTextureDiskCacheGB</key>
+    <map>
+      <key>Comment</key>
+      <string>How much room (GB) textures may take on the disk in the form the graphics card uses, so that places are there at once when you come back. The oldest go first when it is full. 0 = not chosen yet: a tenth of what is free on the drive, 2 to 16 GB, chosen at the next start.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>U32</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
     <key>FSDiskCacheHighWaterPercent</key>
     <map>
       <key>Comment</key>
@@ -2980,6 +2991,61 @@
       <string>String</string>
       <key>Value</key>
       <string />
+    </map>
+    <key>WildfireInterface</key>
+    <map>
+      <key>Comment</key>
+      <string>Use Wildfire's own interface where there is one, so far for the login screen. Off: Firestorm's.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>WildfireLoginFilm</key>
+    <map>
+      <key>Comment</key>
+      <string>Let the fire in the picture on Wildfire's login screen burn. Off: a still picture.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
+    <key>WildfireCacheSizeGB</key>
+    <map>
+      <key>Comment</key>
+      <string>How much room (GB) the viewer may take on the disk for everything it keeps from the places you have visited. Two thirds are for pictures, the rest is for meshes, sounds and animations. What you have not seen for the longest goes first when it is full. 0 = not chosen yet: a tenth of what is free on the drive, 4 to 20 GB, chosen at the next start.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>U32</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>WildfireAskForMissingOutfits</key>
+    <map>
+      <key>Comment</key>
+      <string>Ask the simulator to go through the avatars again when somebody near the camera has stayed without their outfit. In a full club it stops after about sixty avatars.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
+    <key>WildfireOneTextureCache</key>
+    <map>
+      <key>Comment</key>
+      <string>Keep all pictures in one cache, with one size (WildfireCacheSizeGB) for everything on the disk. Off: the three caches from before, with a size each (CacheSize, RenderTextureDiskCacheGB, FSDiskCacheSize). Takes effect at the next start.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>1</integer>
     </map>
     <key>CacheSize</key>
     <map>
@@ -12676,13 +12742,68 @@ Change of this parameter will affect the layout of buttons in notification toast
     <key>RenderRTXSkipHandDenoiseForRR</key>
     <map>
       <key>Comment</key>
-      <string>Diagnostic A/B toggle (I1): skip hand-tuned ReBLUR and ReSTIR denoisers when DLSS Ray Reconstruction evaluates so raw 1-spp RT/ReSTIR feeds RR directly. Default 0 (keep tuned hand denoiser + ReSTIR denoiser active so dark shadows and couches stay firefly-free). TODO(I1-cleanup): revisit once RR diffuse hit-distance guide is available.</string>
+      <string>Diagnostic A/B toggle (I1): skip hand-tuned ReBLUR and ReSTIR denoisers when DLSS Ray Reconstruction evaluates so raw 1-spp RT/ReSTIR feeds RR directly. Default 1 (skip redundant hand-tuned denoisers when RR is active, saving ~5 ms GPU time; specular/ReSTIR fireflies are clamped in PSDxrHdrComposite). Set FALSE to keep hand-tuned ReBLUR + legacy 1-pass ReSTIR denoisers running alongside RR.</string>
       <key>Persist</key>
       <integer>0</integer>
       <key>Type</key>
       <string>Boolean</string>
       <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderDXRRestirTemporalDenoise</key>
+    <map>
+      <key>Comment</key>
+      <string>Use temporal + 2-pass variance-guided À-trous ReSTIR DI denoising automatically when DLSS Ray Reconstruction is OFF (smoother soft local lamp shadows and club lights on AMD/Intel GPUs or RTX without RR; when DLSS-RR is ON, the lightweight 1-pass async denoiser is used automatically to save ~1.5-2 ms GPU time and ~20 MB VRAM). Set FALSE to force the legacy 1-pass spatial CSRestirDiDenoiseMain even without DLSS-RR.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderDXRNeuralRadianceCache</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable experimental Multi-Resolution Hash-Grid + FP16 MLP Neural Radiance Cache (NRC) in Full Path Tracing (Tier 3) instead of the default 24 MB (524,288-cell) World-Space Spatial Radiance Cache. Default FALSE keeps the faster, dark-room-accurate Spatial Radiance Cache active while preserving NRC behind this live A/B toggle for future SM 6.10 dx::linalg support.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
       <boolean>0</boolean>
+    </map>
+    <key>RenderDXREmissiveLights</key>
+    <map>
+      <key>Comment</key>
+      <string>Let glowing and fullbright surfaces, such as neon signs, TVs and LED walls, light up what is near them in DXR Path Tracing (Balanced / Full). Uses directional panel lobes, giant dance-floor/ceiling exclusion, tight reach, and soft-knee luminance compression to preserve dark club atmosphere. Ignored when Ray Tracing is Off or Hybrid.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderDXREmissiveLightStrength</key>
+    <map>
+      <key>Comment</key>
+      <string>Brightness multiplier for DXR Path Tracing emissive surface lighting (0.0 to 2.0, default 0.85 for vivid local neon/screen spill without washing out dark interiors).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>0.85</real>
+    </map>
+    <key>RenderDXRRoomLight</key>
+    <map>
+      <key>Comment</key>
+      <string>How far DXR Path Tracing (Balanced / Full) raises dark rooms, the way eyes get used to the dark (0 to 100, default 0). 0 = the traced light as it is, 100 = nearly as light as without ray tracing. Below 100 a room gets no lighter than looks good on the screen, also in regions with very strong ambient light. Places in daylight or lamp light hardly change.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>0.0</real>
     </map>
     <key>RenderRTXReflections</key>
     <map>
@@ -12783,6 +12904,17 @@ Change of this parameter will affect the layout of buttons in notification toast
       <key>Value</key>
       <boolean>1</boolean>
     </map>
+    <key>RenderDXRRestirGi</key>
+    <map>
+      <key>Comment</key>
+      <string>Wildfire Path Tracing Phase 2: Spatiotemporal ReSTIR GI reservoir resampling on diffuse bounce-1 (16 B/px reservoir, time-based M cap, pairwise MIS, 1 hardware visibility ray) feeding ReBLUR / DLSS-RR. Live A/B toggleable without restart (FALSE falls back cleanly to 1-spp diffuse bounce).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
     <key>RenderDXRMultiBounceGi</key>
     <map>
       <key>Comment</key>
@@ -12797,13 +12929,24 @@ Change of this parameter will affect the layout of buttons in notification toast
     <key>RenderDXRPathTracingQuality</key>
     <map>
       <key>Comment</key>
-      <string>Wildfire R156 (Path Tracing Steg 6): Path tracing quality tier control. 0 = Auto (adaptive hysteresis scaling between Tier 3 PT Full, Tier 2 PT Direct, and Tier 1 Hybrid based on DXR GPU time and avatar crowd), 1 = Hybrid, 2 = PT Direct (ReSTIR DI), 3 = PT Full (Multi-Bounce GI + Radiance Cache).</string>
+      <string>Wildfire R156 (Path Tracing Steg 6): Target ray tracing quality tier. 1 = Hybrid Ray Tracing (Fast), 2 = Path Tracing - Balanced (Direct PT / ReSTIR DI), 3 = Path Tracing - Full (Multi-Bounce GI + Radiance Cache). 0 = Legacy Auto (adaptive up to Full PT).</string>
       <key>Persist</key>
       <integer>1</integer>
       <key>Type</key>
       <string>S32</string>
       <key>Value</key>
-      <integer>0</integer>
+      <integer>3</integer>
+    </map>
+    <key>RenderDXRAutoReduceQuality</key>
+    <map>
+      <key>Comment</key>
+      <string>When enabled, Hardware Ray Tracing automatically steps down from the selected target quality tier under heavy GPU frame time load, in large avatar crowds, or under VRAM pressure, and steps back up when load clears.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
     </map>
     <key>RenderDXROpacityMicromaps</key>
     <map>
@@ -12815,6 +12958,17 @@ Change of this parameter will affect the layout of buttons in notification toast
       <string>Boolean</string>
       <key>Value</key>
       <boolean>1</boolean>
+    </map>
+    <key>RenderDXRSnapshotSamples</key>
+    <map>
+      <key>Comment</key>
+      <string>Number of accumulated Path Tracing passes (4..32 spp, default 16) used when capturing full-resolution snapshots in Full/Balanced Path Tracing mode for clean, noise-free photography.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>U32</string>
+      <key>Value</key>
+      <integer>16</integer>
     </map>
     <key>RenderRTXShadowPenumbra</key>
     <map>
@@ -12918,13 +13072,35 @@ Change of this parameter will affect the layout of buttons in notification toast
     <key>RenderUseSSS</key>
     <map>
       <key>Comment</key>
-      <string>Enable Subsurface Scattering (SSS) for skin and foliage translucency and shadow terminator softening</string>
+      <string>Enable soft subsurface scattering and natural oil shine/pores on avatar skin</string>
       <key>Persist</key>
       <integer>1</integer>
       <key>Type</key>
       <string>Boolean</string>
       <key>Value</key>
       <boolean>0</boolean>
+    </map>
+    <key>RenderUseScreenSpaceSSS</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable two-pass separable screen-space subsurface scattering (Jimenez/Burley) on avatar skin when RenderUseSSS is active</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderUseFoliageSSS</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable backlit translucency (subsurface transmission) on foliage, leaves, grass, and flower petals</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
     </map>
     <key>RenderSSSSkinIntensity</key>
     <map>
@@ -12936,6 +13112,94 @@ Change of this parameter will affect the layout of buttons in notification toast
       <string>F32</string>
       <key>Value</key>
       <real>1.0</real>
+    </map>
+    <key>RenderSkinGlossIntensity</key>
+    <map>
+      <key>Comment</key>
+      <string>Shine and pores on bare avatar skin that shows baked textures (0.0 = off, 1.0 = natural, 2.0 = oily). Needs RenderUseSSS.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>RenderSkinPeachFuzzStrength</key>
+    <map>
+      <key>Comment</key>
+      <string>Velvety peach-fuzz / Charlie sheen shimmer at grazing and backlit angles on avatar skin (0.0 = off, 1.0 = natural, 2.0 = strong). Needs RenderUseSSS.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>RenderSkinEarTransmissionStrength</key>
+    <map>
+      <key>Comment</key>
+      <string>Physical Beer-Lambert backlit glow through thin skin and cartilage such as ears, nostrils, and fingers (0.0 = off, 1.0 = natural, 2.0 = strong). Needs RenderUseSSS.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>RenderEyeEnhancement</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable wet cornea specular catchlights and reflections on avatar eyeballs that lack creator-authored gloss or a separate cornea layer (independent of RenderUseSSS)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderSkinSharpShadowFloor</key>
+    <map>
+      <key>Comment</key>
+      <string>Lower the minimum DXR shadow penumbra floor on BoM/PBR avatars from 2.5 mm to ~0.85 mm so Screen-Space SSS renders crisp chromatic red/blue shadow edges (unknown non-PBR Guess avatars keep 2.5 mm)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderSkinDirectSpecLayer</key>
+    <map>
+      <key>Comment</key>
+      <string>Separate direct sun and raster lamp skin specular plus peach fuzz into a dedicated R11G11B10_FLOAT overlay during Screen-Space SSS so pore highlights stay razor-sharp while dermal diffusion blurs underneath</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderSkinPlanarMirrorParity</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable full avatar skin scattering, dual-lobe shine/pores, peach fuzz, and ear transmission inside planar hero mirrors so reflected avatars match the main view</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderDlssRrSssGuide</key>
+    <map>
+      <key>Comment</key>
+      <string>Feed NVIDIA DLSS Ray Reconstruction the optional Screen-Space Subsurface Scattering guide buffer (kBufferTypeScreenSpaceSubsurfaceScatteringGuide = 58, signed R16_FLOAT luminance delta)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
     </map>
     <key>RenderSSSFoliageIntensity</key>
     <map>
@@ -13025,6 +13289,28 @@ Change of this parameter will affect the layout of buttons in notification toast
       <key>Value</key>
       <real>1.0</real>
     </map>
+    <key>RenderDynamicResolution</key>
+    <map>
+      <key>Comment</key>
+      <string>Draw the world in fewer pixels while the graphics card cannot keep up with RenderDynamicResolutionTargetFPS, and in more pixels again when it can. The chosen DLSS, FSR or Render Scale quality is the most it draws. The interface always has the full resolution.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>0</boolean>
+    </map>
+    <key>RenderDynamicResolutionTargetFPS</key>
+    <map>
+      <key>Comment</key>
+      <string>Drawn frames per second that RenderDynamicResolution aims at (frames made by frame generation do not count). While AutoTuneFPS is on, the higher of this and TargetFPS is used.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>U32</string>
+      <key>Value</key>
+      <integer>60</integer>
+    </map>
     <key>RenderClusteredForwardLights</key>
     <map>
       <key>Comment</key>
@@ -13079,6 +13365,17 @@ Change of this parameter will affect the layout of buttons in notification toast
       <string>Boolean</string>
       <key>Value</key>
       <boolean>0</boolean>
+    </map>
+    <key>RenderD3D12ExactRiggedOit</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable pixel-exact SM 6.6 Per-Pixel Linked-List (PPLL) Order-Independent Transparency with opaque-core depth prepass for close-up rigged avatar alpha (hair, eyelashes, eyes, sheer clothing). Set FALSE for live fallback to approximate Scoped Rigged WBOIT.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
     </map>
     <key>RenderD3D12PersistentGpuScene</key>
     <map>
@@ -13289,6 +13586,28 @@ Change of this parameter will affect the layout of buttons in notification toast
       <key>Value</key>
       <real>0.75</real>
     </map>
+    <key>RenderIndoorDust</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable realistic indoor drifting dust wisps and floating beam-lit dust motes in sunbeams and spotlight cones (D3D12)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderIndoorDustIntensity</key>
+    <map>
+      <key>Comment</key>
+      <string>Strength and density of indoor drifting dust beams and floating dust motes (D3D12)</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>0.75</real>
+    </map>
     <key>RenderLitParticles</key>
     <map>
       <key>Comment</key>
@@ -13299,6 +13618,28 @@ Change of this parameter will affect the layout of buttons in notification toast
       <string>Boolean</string>
       <key>Value</key>
       <boolean>0</boolean>
+    </map>
+    <key>RenderSoftParticles</key>
+    <map>
+      <key>Comment</key>
+      <string>Smoothly fade smoke, fire, mist, and dust particles where they intersect solid floors, walls, avatars, or the near camera plane instead of clipping harshly.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
+    </map>
+    <key>RenderSmoothLodTransitions</key>
+    <map>
+      <key>Comment</key>
+      <string>Smoothly crossfade static world objects between detail levels (LODs) using complementary Bayer dithering instead of popping abruptly as you move.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>1</boolean>
     </map>
     <key>FiredodoNetworkMaxFrameMs</key>
     <map>
@@ -13486,13 +13827,13 @@ Change of this parameter will affect the layout of buttons in notification toast
     <key>RenderGlowMinLuminance</key>
     <map>
       <key>Comment</key>
-      <string>Min luminance intensity necessary to consider an object bright enough to automatically glow. (Gets clamped at 1.0)</string>
+      <string>Minimum post-exposure linear HDR luminance required for bright surfaces to bloom (1:1 linear threshold).</string>
       <key>Persist</key>
       <integer>1</integer>
       <key>Type</key>
       <string>F32</string>
       <key>Value</key>
-      <real>1.0</real>
+      <real>1.25</real>
     </map>
     <key>RenderGlowResolutionPow</key>
     <map>
@@ -14931,7 +15272,7 @@ Change of this parameter will affect the layout of buttons in notification toast
     <key>RenderTonemapType</key>
     <map>
         <key>Comment</key>
-        <string>What tonemapper to use: 0 = Khronos Neutral, 1 = ACES</string>
+        <string>What tonemapper to use: 0 = Khronos Neutral, 1 = ACES, 2 = AgX Punchy</string>
         <key>Persist</key>
         <integer>1</integer>
         <key>Type</key>
@@ -14939,10 +15280,21 @@ Change of this parameter will affect the layout of buttons in notification toast
         <key>Value</key>
         <integer>1</integer>
     </map>
+    <key>RenderLocalExposure</key>
+    <map>
+      <key>Comment</key>
+      <string>Local exposure: how much closer dark and light places in the same picture come to each other, so that a room and the view through its window can both be seen (0 to 100, default 50). 0 = off.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>50.0</real>
+    </map>
     <key>RenderLookProfile</key>
     <map>
         <key>Comment</key>
-        <string>Wildfire camera look grading profile: 0 = SL-Faithful (stock tonemap), 1 = AgX Filmic, 2 = Cinematic Club, 3 = Vivid Daylight</string>
+        <string>Optional Wildfire camera color grading layered on top of the active Tone Mapper: 0 = Second Life Default (None), 1 = Natural Filmic, 2 = Cinematic Club, 3 = Vivid Daylight</string>
         <key>Persist</key>
         <integer>1</integer>
         <key>Type</key>
@@ -14971,6 +15323,149 @@ Change of this parameter will affect the layout of buttons in notification toast
         <string>F32</string>
         <key>Value</key>
         <real>0.0</real>
+    </map>
+    <key>RenderColorLutName</key>
+    <map>
+        <key>Comment</key>
+        <string>Optional 3D color grading LUT filename (.cube) loaded from app_settings/luts or user_settings/luts (empty = off).</string>
+        <key>Persist</key>
+        <integer>1</integer>
+        <key>Type</key>
+        <string>String</string>
+        <key>Value</key>
+        <string></string>
+    </map>
+    <key>RenderColorLutStrength</key>
+    <map>
+        <key>Comment</key>
+        <string>Blend intensity of the active 3D color grading LUT (0.0 = bypass, 1.0 = full LUT effect).</string>
+        <key>Persist</key>
+        <integer>1</integer>
+        <key>Type</key>
+        <string>F32</string>
+        <key>Value</key>
+        <real>1.0</real>
+    </map>
+    <key>RenderColorGradeTemperature</key>
+    <map>
+        <key>Comment</key>
+        <string>Pre-tonemap white balance temperature shift (-1.0 = cool blue, 0.0 = neutral, +1.0 = warm golden).</string>
+        <key>Persist</key>
+        <integer>1</integer>
+        <key>Type</key>
+        <string>F32</string>
+        <key>Value</key>
+        <real>0.0</real>
+    </map>
+    <key>RenderColorGradeTint</key>
+    <map>
+        <key>Comment</key>
+        <string>Pre-tonemap white balance tint shift (-1.0 = green, 0.0 = neutral, +1.0 = magenta).</string>
+        <key>Persist</key>
+        <integer>1</integer>
+        <key>Type</key>
+        <string>F32</string>
+        <key>Value</key>
+        <real>0.0</real>
+    </map>
+    <key>RenderColorGradeContrast</key>
+    <map>
+        <key>Comment</key>
+        <string>Pre-tonemap mid-gray pivot contrast (0.5 = soft, 1.0 = neutral, 1.5 = punchy).</string>
+        <key>Persist</key>
+        <integer>1</integer>
+        <key>Type</key>
+        <string>F32</string>
+        <key>Value</key>
+        <real>1.0</real>
+    </map>
+    <key>RenderColorGradeSaturation</key>
+    <map>
+        <key>Comment</key>
+        <string>Pre-tonemap global color saturation (0.0 = monochrome, 1.0 = neutral, 2.0 = vivid).</string>
+        <key>Persist</key>
+        <integer>1</integer>
+        <key>Type</key>
+        <string>F32</string>
+        <key>Value</key>
+        <real>1.0</real>
+    </map>
+    <key>RenderColorGradeVibrance</key>
+    <map>
+        <key>Comment</key>
+        <string>Pre-tonemap adaptive vibrance boost for muted colors with gentle skin-tone protection (-1.0..+1.0, 0.0 = neutral).</string>
+        <key>Persist</key>
+        <integer>1</integer>
+        <key>Type</key>
+        <string>F32</string>
+        <key>Value</key>
+        <real>0.0</real>
+    </map>
+    <key>RenderHairAnisotropicSpecular</key>
+    <map>
+        <key>Comment</key>
+        <string>Enables dual-lobe anisotropic strand highlights and backlit rim scatter on rigged avatar hair.</string>
+        <key>Persist</key>
+        <integer>1</integer>
+        <key>Type</key>
+        <string>Boolean</string>
+        <key>Value</key>
+        <boolean>1</boolean>
+    </map>
+    <key>RenderHairAnisoIntensity</key>
+    <map>
+        <key>Comment</key>
+        <string>Strength of Marschner anisotropic strand highlights, Hair IBL, and DXR ReSTIR hair sheen (0.0 = off, 1.0 = natural silk, 2.0 = strong studio shine). Needs RenderHairAnisotropicSpecular.</string>
+        <key>Persist</key>
+        <integer>1</integer>
+        <key>Type</key>
+        <string>F32</string>
+        <key>Value</key>
+        <real>1.0</real>
+    </map>
+    <key>RenderGlassRefraction</key>
+    <map>
+        <key>Comment</key>
+        <string>Enables screen-space optical refraction, subtle crystal dispersion, and frosted roughness blur on transparent glass surfaces.</string>
+        <key>Persist</key>
+        <integer>1</integer>
+        <key>Type</key>
+        <string>Boolean</string>
+        <key>Value</key>
+        <boolean>1</boolean>
+    </map>
+    <key>RenderFurFluffEnhancement</key>
+    <map>
+        <key>Comment</key>
+        <string>Enhances stacked alpha-shell fluffy clothing, Animesh animal fur, and plush objects with root-to-tip fur AO, Charlie microfiber sheen, tapered microfibers, and close-up inter-shell raymarching.</string>
+        <key>Persist</key>
+        <integer>1</integer>
+        <key>Type</key>
+        <string>Boolean</string>
+        <key>Value</key>
+        <boolean>1</boolean>
+    </map>
+    <key>RenderFurFluffIntensity</key>
+    <map>
+        <key>Comment</key>
+        <string>Strength of stacked alpha-shell fur and fluffy fabric enhancement (0.0 = off, 1.0 = natural mohair/fur, 2.0 = stronger velvet sheen and depth). Needs RenderFurFluffEnhancement.</string>
+        <key>Persist</key>
+        <integer>1</integer>
+        <key>Type</key>
+        <string>F32</string>
+        <key>Value</key>
+        <real>1.0</real>
+    </map>
+    <key>RenderFurShellUpsample</key>
+    <map>
+        <key>Comment</key>
+        <string>Collapses stacked alpha-shell fluffy clothes and Animesh animal fur into GPU-instanced micro-shells (6-20 layers by distance) with Hashed Alpha and per-vertex combing when TAA or DLSS is active. Needs RenderFurFluffEnhancement.</string>
+        <key>Persist</key>
+        <integer>1</integer>
+        <key>Type</key>
+        <string>Boolean</string>
+        <key>Value</key>
+        <boolean>1</boolean>
     </map>
     <key>ReplaySession</key>
     <map>
@@ -28800,7 +29295,7 @@ Change of this parameter will affect the layout of buttons in notification toast
     <key>WildfireWeatherClimateProfile</key>
     <map>
       <key>Comment</key>
-      <string>Local Personal Weather cloud/wind/fog climate profile (manual, nordic_coast, temperate, alpine_winter).</string>
+      <string>Local Personal Weather cloud/wind/fog climate profile (manual, nordic_coast, temperate, alpine_winter, arid_heat).</string>
       <key>Persist</key>
       <integer>1</integer>
       <key>Type</key>
@@ -28833,7 +29328,7 @@ Change of this parameter will affect the layout of buttons in notification toast
     <key>WildfireWaterWaveStrength</key>
     <map>
       <key>Comment</key>
-      <string>SL region water deep-water wave lighting strength (0 = exact flat water, 0.5 default when Enhanced EEP or Personal Weather is active).</string>
+      <string>SL region water wave height when Enhanced EEP or Personal Weather is active (0 = exact flat water, 0.5 = as the wind has it, 1.5 = 1.6 times as high).</string>
       <key>Persist</key>
       <integer>1</integer>
       <key>Type</key>
@@ -28844,7 +29339,7 @@ Change of this parameter will affect the layout of buttons in notification toast
     <key>WildfireWaterGeoWaveScale</key>
     <map>
       <key>Comment</key>
-      <string>SL region water dense geometric wave displacement height scale (Section 9C Step 2; 0 = exact flat water, default 0.75).</string>
+      <string>SL region water waves as real geometry (0 = drawn on flat water, anything more = the water itself moves).</string>
       <key>Persist</key>
       <integer>1</integer>
       <key>Type</key>
@@ -28863,10 +29358,21 @@ Change of this parameter will affect the layout of buttons in notification toast
       <key>Value</key>
       <real>0.85</real>
     </map>
+    <key>WildfireWaterWhitecapStrength</key>
+    <map>
+      <key>Comment</key>
+      <string>Foam on the waves of the region water (0 = none, 1 = as much as a real sea has in the same wind, 2 = twice as much).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
     <key>WildfireWaterWaveLengthScale</key>
     <map>
       <key>Comment</key>
-      <string>SL region water wave length scale multiplier (0.40..2.50; 1.0 = active weather/EEP default, lower = short chop, higher = long ocean swell).</string>
+      <string>SL region water distance between the waves (0.5 = half as far as the wind has it, 1 = as the wind has it, 2 = twice as far).</string>
       <key>Persist</key>
       <integer>1</integer>
       <key>Type</key>
@@ -28888,7 +29394,7 @@ Change of this parameter will affect the layout of buttons in notification toast
     <key>WildfireWaterWaveSteepnessScale</key>
     <map>
       <key>Comment</key>
-      <string>SL region water wave crest sharpness / choppiness multiplier (0.20..2.00; 1.0 = active weather/EEP default).</string>
+      <string>SL region water crest sharpness (0.2 = round waves, 1 = as the wind has it, 2 = as sharp as they can be).</string>
       <key>Persist</key>
       <integer>1</integer>
       <key>Type</key>
@@ -28899,7 +29405,7 @@ Change of this parameter will affect the layout of buttons in notification toast
     <key>WildfireWaterWaveCrossSwell</key>
     <map>
       <key>Comment</key>
-      <string>SL region water secondary cross-swell train weight (-1 = auto from weather preset / EEP wave2_dir; 0..1 = manual override).</string>
+      <string>SL region water share of the wave height that old swell from another direction brings (-1 = as usual, 0..0.75 = manual).</string>
       <key>Persist</key>
       <integer>1</integer>
       <key>Type</key>
@@ -28907,16 +29413,49 @@ Change of this parameter will affect the layout of buttons in notification toast
       <key>Value</key>
       <real>-1.0</real>
     </map>
-    <key>WildfireWaterWaveGroupStrength</key>
+    <key>WildfireWaterSeaState</key>
     <map>
       <key>Comment</key>
-      <string>SL region water travelling wave-set / calm-interval envelope strength (-1 = auto from weather preset; 0..1 = manual override).</string>
+      <string>SL region water sea state (-1 = follows the wind of the weather, 0 = Calm, 1 = Moderate, 2 = Fresh, 3 = Rough, 4 = Storm, 5 = Severe Storm).</string>
       <key>Persist</key>
       <integer>1</integer>
       <key>Type</key>
       <string>F32</string>
       <key>Value</key>
       <real>-1.0</real>
+    </map>
+    <key>WildfireWaterEnhanced</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable Enhanced Water (3D FFT ocean waves, whitecaps, shore foam, and boat/swimmer wakes) independently of Shared Environment / Enhanced EEP / Personal Weather.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>WildfireWaterWakesEnabled</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable client-local boat, watercraft, and swimmer wake foam when Enhanced Water is active.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
+    <key>WildfireWaterEnhancedMigrated</key>
+    <map>
+      <key>Comment</key>
+      <string>Internal one-shot migration flag so existing Enhanced EEP / Personal Weather users keep Enhanced Water enabled once.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>0</integer>
     </map>
     <key>WildfireWeatherVolumetricClouds</key>
     <map>
@@ -28966,6 +29505,215 @@ Change of this parameter will affect the layout of buttons in notification toast
     <map>
       <key>Comment</key>
       <string>Apply rain wetness sheen and upward-facing snow dusting to own and other avatars outdoors (respects Roof Shelter Map).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
+    <key>WildfireWeatherFlowingRain</key>
+    <map>
+      <key>Comment</key>
+      <string>Phase 5 3-zone flowing rain on vertical walls, slopes, and flat surfaces (wind sheet flow and puddle micro-runoff; respects Roof Shelter Map).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
+    <key>WildfireWeatherFlowingRainStrength</key>
+    <map>
+      <key>Comment</key>
+      <string>Phase 5 flowing rain rivulet, slope stream, and wind sheet flow strength multiplier (0..1.5).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>WildfireWeatherWindowRainDrops</key>
+    <map>
+      <key>Comment</key>
+      <string>Phase 5 animated stick-slip raindrop beads and trails on exterior transparent glass windows.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
+    <key>WildfireWeatherSnowTrails</key>
+    <map>
+      <key>Comment</key>
+      <string>Phase 5 RDR2-style deep snow POM accumulation and persistent GPU avatar footprint trails (respects Roof Shelter Map and bridge Z-height isolation).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
+    <key>WildfireWeatherSnowDepthCm</key>
+    <map>
+      <key>Comment</key>
+      <string>Phase 5 target deep snow thickness in centimeters (0..30 cm) for deep snowdrifts, 12-step POM depth, depressed footprints, and 3D terrain snow lift.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>8.0</real>
+    </map>
+    <key>WildfireWeatherSnowTrailQuality</key>
+    <map>
+      <key>Comment</key>
+      <string>Phase 5 GPU Snow Trail Map resolution tier: 0 = Standard (512x512 RGBA32F over 24x24m, 8MB VRAM), 1 = Ultra (1024x1024 RGBA32F over 36x36m, 32MB VRAM).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>U32</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>WildfireWeatherKeepSnow</key>
+    <map>
+      <key>Comment</key>
+      <string>Preserves accumulated PBR snow cover and 3D snow blanket thickness when switching to Clear, Partly Cloudy, Overcast, or Fog weather (rain still melts snow).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>WildfireWeatherTempAuto</key>
+    <map>
+      <key>Comment</key>
+      <string>Phase 6: Automatically derive local air temperature from active Climate Profile, Weather Preset, and EEP sun elevation diurnal cycle.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
+    <key>WildfireWeatherTempC</key>
+    <map>
+      <key>Comment</key>
+      <string>Phase 6: Manual target local air temperature in degrees Celsius (-25..+45 C) when WildfireWeatherTempAuto is disabled.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>16.0</real>
+    </map>
+    <key>WildfireWeatherTempUnitF</key>
+    <map>
+      <key>Comment</key>
+      <string>Phase 6: Display Personal Weather temperature readouts in degrees Fahrenheit instead of Celsius (internal simulation always runs in Celsius).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>WildfireWeatherTempPhaseCoupling</key>
+    <map>
+      <key>Comment</key>
+      <string>Phase 6: Couple air temperature with precipitation phase (Rain &lt;-&gt; Sleet &lt;-&gt; Snow across 0 C) and natural sub-zero snow retention / warm meltwater thaw.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
+    <key>WildfireWeatherThermalSurfaceFx</key>
+    <map>
+      <key>Comment</key>
+      <string>Phase 6: Enable temperature-driven surface effects (hoarfrost, frosted exterior glass windows, frozen puddles/black ice, calm shore rim ice, post-rain heat steam, and sunlit diamond dust).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
+    <key>WildfireWeatherHeatHaze</key>
+    <map>
+      <key>Comment</key>
+      <string>Phase 6: Enable depth- and sun-gated screen-space daytime heat haze shimmer at high temperatures (&gt; 28 C outdoors).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
+    <key>WildfireWeatherHeatHazeStrength</key>
+    <map>
+      <key>Comment</key>
+      <string>Phase 6: Heat haze shimmer intensity multiplier (0.0..1.5).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+      <real>1.0</real>
+    </map>
+    <key>WildfireWeatherTerrainSnowLift</key>
+    <map>
+      <key>Comment</key>
+      <string>Phase 5 Stage 2C 3D terrain snow silhouette lift and boot-sink displacement synced across main pass, depth prepass, and shadows (terrain only; respects Roof Shelter Map and shoreline).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
+    <key>WildfireWeatherVehicleAnimeshTracks</key>
+    <map>
+      <key>Comment</key>
+      <string>Phase 5 Stage 2C snow tracks for physical vehicles (parallel wheel tracks / centerline sled tracks) and nearby Animesh animals/companions (quadruped paws/hooves).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
+    <key>WildfireWeatherRainSplashesAndDrips</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable GPU-instanced rain impact crown splashes, heavy-rain spray mist, and Shelter-Map roof eave drips during and shortly after rain.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
+    <key>WildfireWeatherSnowSpindriftAndBreath</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable wind-swept ground snow spindrift ribbons in blizzards and cold breath condensation vapor from nearby outdoor avatars in snow.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
+    <key>WildfireWeatherSnowFootstepAudio</key>
+    <map>
+      <key>Comment</key>
+      <string>Enable real-time synthesized snow and wet-slush footstep crunch audio outdoors when Weather Audio is active (automatically muted under roofs).</string>
       <key>Persist</key>
       <integer>1</integer>
       <key>Type</key>
@@ -29138,10 +29886,21 @@ Change of this parameter will affect the layout of buttons in notification toast
       <key>Value</key>
       <string>clear</string>
     </map>
+    <key>WildfireWeatherVisibilityAuto</key>
+    <map>
+      <key>Comment</key>
+      <string>Let every weather decide how far one sees in it. Off = WildfireWeatherVisibilityM.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
     <key>WildfireWeatherVisibilityM</key>
     <map>
       <key>Comment</key>
-      <string>Optional visibility distance override in meters at fog base altitude (0 uses preset default).</string>
+      <string>How far one sees in meters at the base of the fog, when WildfireWeatherVisibilityAuto is off (0 = as the weather has it).</string>
       <key>Persist</key>
       <integer>1</integer>
       <key>Type</key>

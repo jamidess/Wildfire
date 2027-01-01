@@ -173,6 +173,7 @@
 #include <boost/regex.hpp>
 #include <boost/throw_exception.hpp>
 #include <chrono>
+#include <filesystem>
 
 #if LL_WINDOWS
 #   include <share.h> // For _SH_DENYWR in processMarkerFiles
@@ -376,6 +377,10 @@ namespace
 #include "llimview.h"
 #include "llviewerthrottle.h"
 #include "firedodo_network_arrival_policy_internal.h"
+#include "wildfire_cache_size.h"
+#include "wildfire_memory_watch.h"
+#include "wildfire_outfit_requests.h"
+#include "wildfire_picture_cache.h"
 #include "llparcel.h"
 #include "llavatariconctrl.h"
 #include "llgroupiconctrl.h"
@@ -818,27 +823,62 @@ public:
 
     void run()
     {
+        // Wildfire: one file at a time, see purge(). Both kinds of folders, as a purge that was stopped leaves both behind.
         // Check if the entire cache path can be purged
-        std::string cef_cache_path_old = mCefCachePath + "_old";
-        if (LLFile::isdir(cef_cache_path_old))
+        if (!purge(mCefCachePath + "_old"))
         {
-            gDirUtilp->deleteDirAndContents(cef_cache_path_old);
             return;
         }
 
-        // Otherwise, purge individual folders that aren't in use
+        // Purge individual folders that aren't in use
         std::vector<std::string> cef_caches = gDirUtilp->getDirectoriesInDir(mCefCachePath);
         for (const auto& cache_dir : cef_caches)
         {
-            if (!LLAppViewer::instance()->isQuitting())
+            if (cache_dir.ends_with("_old") && !purge(mCefCachePath + "\\" + cache_dir))
             {
-                if (cache_dir.ends_with("_old"))
-                {
-                    std::string cef_cache_path = mCefCachePath + "\\" + cache_dir;
-                    gDirUtilp->deleteDirAndContents(cef_cache_path);
-                }
+                return;
             }
         }
+    }
+
+    // Wildfire: a session can leave tens of thousands of files. Deleting them in one call took more than a minute, and
+    // when the viewer was closed meanwhile, LLThread::shutdown() waited for it with the window already gone. A start during
+    // that wait counted as a second viewer. So stop between two files when the viewer is closed, which is what false says.
+    // The next start goes on with the rest.
+private:
+    static bool purge(const std::string& folder)
+    {
+#if LL_WINDOWS
+        return purge(std::filesystem::path(ll_convert<std::wstring>(folder)));
+#else
+        return purge(std::filesystem::path(folder));
+#endif
+    }
+
+    static bool purge(const std::filesystem::path& folder)
+    {
+        std::error_code failed;
+        for (std::filesystem::directory_iterator entry(folder, failed), end; !failed && entry != end; entry.increment(failed))
+        {
+            if (LLApp::isExiting())
+            {
+                return false;
+            }
+            std::error_code ignored; // A file that cannot be deleted now is left for the next start.
+            if (entry->is_directory(ignored) && !entry->is_symlink(ignored))
+            {
+                if (!purge(entry->path()))
+                {
+                    return false;
+                }
+            }
+            else
+            {
+                std::filesystem::remove(entry->path(), ignored);
+            }
+        }
+        std::filesystem::remove(folder, failed);
+        return true;
     }
 };
 // </FS:TJ>
@@ -2267,6 +2307,7 @@ bool LLAppViewer::doFrame()
                 << " maint=" << fMaintMs
                 << " texThr=" << fTexThrMs
                 << LL_ENDL;
+            wildfire_memory_watch::noteFreeze(gFrameCount, tProbeFrameStart);
             if (fCoroMs >= 250.0 && LLCoros::instanceExists())
             {
                 LLCoros::instance().printActiveCoroutines("after mainloop coro stall");
@@ -2761,6 +2802,7 @@ bool LLAppViewer::cleanup()
     // Delete workers first
     // shotdown all worker threads before deleting them in case of co-dependencies
     mAppCoreHttp.requestStop();
+    wildfire_memory_watch::stop();
     sTextureFetch->shutdown();
     sTextureCache->shutdown();
     sImageDecodeThread->shutdown();
@@ -2991,6 +3033,8 @@ bool LLAppViewer::initThreads()
     LLAppViewer::instance()->initGeneralThread();
 
     LLAppViewer::sPurgeDiskCacheThread = new LLPurgeDiskCacheThread();
+
+    wildfire_memory_watch::start();
 
     if (LLTrace::BlockTimer::sLog || LLTrace::BlockTimer::sMetricLog)
     {
@@ -4062,8 +4106,10 @@ void LLAppViewer::initStrings()
     }
 
     // <FS:Ansariel> Set version number in VIEWER_GENERATION default substitute automatically
-    LLStringUtil:: format_map_t gen_args;
-    gen_args["[VERSION]"] = llformat("%d", LLVersionInfo::getInstance()->getMajor());
+    // Wildfire uses its own semantic version (e.g. 0.3.0), so derive VIEWER_GENERATION
+    // from the upstream SL/Firestorm generation (e.g. 7 -> "Viewer 7" / "V7").
+    LLStringUtil::format_map_t gen_args;
+    gen_args["[VERSION]"] = llformat("%d", LLVersionInfo::getInstance()->getFSViewerMajor());
     LLTrans::setDefaultArg("[VIEWER_GENERATION]", LLTrans::getString("VIEWER_GENERATION", gen_args));
     LLTrans::setDefaultArg("[SHORT_VIEWER_GENERATION]", LLTrans::getString("SHORT_VIEWER_GENERATION", gen_args));
     // </FS:Ansariel>
@@ -4119,6 +4165,7 @@ bool LLAppViewer::initWindow()
     void firedodoSyncNativeD3D12ZeroGlModeFromSettings() noexcept;
     firedodoSyncNativeD3D12ZeroGlModeFromSettings();
 
+    LLSplashScreen::update(LLTrans::getString("StartupStartingGraphics"));
     gViewerWindow = new LLViewerWindow(window_params);
 
     LL_INFOS("AppInit") << "gViewerwindow created." << LL_ENDL;
@@ -4258,6 +4305,16 @@ bool LLAppViewer::initWindow()
     // Show watch cursor
     gViewerWindow->setCursor(UI_CURSOR_WAIT);
 
+    // The very first start gets here without graphics. Starting them takes seconds, and the splash screen
+    // is still up now. Later it would be an empty window.
+    FiredodoRenderBridge& graphics = FiredodoRenderBridge::getInstance();
+    if (!graphics.isD3D12SwapChainActive())
+    {
+        graphics.initD3D12SwapChain(gViewerWindow->getPlatformWindow(),
+                                    static_cast<U32>(llmax(gViewerWindow->getWindowWidthRaw(), 0)),
+                                    static_cast<U32>(llmax(gViewerWindow->getWindowHeightRaw(), 0)));
+    }
+
     // Finish view initialization
     gViewerWindow->initBase();
 
@@ -4312,6 +4369,7 @@ LLSD LLAppViewer::getViewerInfo() const
     info["VIEWER_VERSION"] = llsd::array(versionInfo.getMajor(), versionInfo.getMinor(),
                                          versionInfo.getPatch(), stringize(versionInfo.getBuild()));
     info["VIEWER_VERSION_STR"] = versionInfo.getVersion();
+    info["VIEWER_VERSION_FS"] = versionInfo.getFSViewerVersion();
     info["VIEWER_VERSION_LL"] = versionInfo.getLLViewerVersion(); // <FS:PP>
     info["BUILD_DATE"] = __DATE__;
     info["BUILD_TIME"] = __TIME__;
@@ -5640,8 +5698,9 @@ bool LLAppViewer::initCache()
     // <FS:Ansariel> Better cache size control
     //const uintmax_t disk_cache_size = uintmax_t(cache_total_size * disk_cache_percent / 100);
     const unsigned int disk_cache_mb = gSavedSettings.getU32("FSDiskCacheSize");
-    const uintmax_t disk_cache_size = disk_cache_mb * 1024ULL * 1024ULL;
+    uintmax_t disk_cache_size = disk_cache_mb * 1024ULL * 1024ULL;
     // </FS:Ansariel>
+    const bool one_picture_cache = wildfire_picture_cache::isTheOnlyOne();
     const bool enable_cache_debug_info = gSavedSettings.getBOOL("EnableDiskCacheDebugInfo");
 
     bool texture_cache_mismatch = false;
@@ -5679,7 +5738,7 @@ bool LLAppViewer::initCache()
         // <FS> If the J2C has changed since the last run, clear the cache
         const std::string j2c_info = LLImageJ2C::getEngineInfo();
         const std::string j2c_last = gSavedSettings.getString("LastJ2CVersion");
-        if (j2c_info != j2c_last && !j2c_last.empty())
+        if (j2c_info != j2c_last && !j2c_last.empty() && !one_picture_cache)
         {
             LL_INFOS("AppCache") << "Scheduling texture purge, based on LastJ2CVersion mismatch." << LL_ENDL;
             mPurgeTextures = true;
@@ -5698,6 +5757,7 @@ bool LLAppViewer::initCache()
             LL_INFOS("AppCache") << "Cache location changed, cache needs purging" << LL_ENDL;
             gDirUtilp->setCacheDir(gSavedSettings.getString("CacheLocation"));
             purgeCache(); // purge old cache
+            startCachePurge(); // the pictures were only moved aside, and the next call looks in the new location
             gDirUtilp->deleteDirAndContents(gDirUtilp->getExpandedFilename(LL_PATH_CACHE, cache_dir_name));
             gSavedSettings.setString("CacheLocation", new_cache_location);
             gSavedSettings.setString("CacheLocationTopFolder", gDirUtilp->getBaseFileName(new_cache_location));
@@ -5720,6 +5780,13 @@ bool LLAppViewer::initCache()
         gSavedSettings.setString("FSSoundCacheLocation", "");
     }
     // </FS:Ansariel>
+
+    if (one_picture_cache)
+    {
+        // There is one size for everything. If nobody has chosen it, this does, by the space on that drive.
+        wildfire_picture_cache::open(read_only);
+        disk_cache_size = wildfire_cache_size::forTheRest(gSavedSettings.getU32(wildfire_cache_size::kSetting)) * wildfire_cache_size::kOneGb;
+    }
 
     const std::string cache_dir = gDirUtilp->getExpandedFilename(LL_PATH_CACHE, cache_dir_name);
     // <FS:Beq> Improve cache purge triggering
@@ -5918,7 +5985,11 @@ void LLAppViewer::startCefCachePurge()
                 }
             }
         }
+    }
 
+    // Wildfire: also when there is nothing but what a stopped purge left
+    if (LLFile::isdir(browser_parent_cache) || LLFile::isdir(browser_parent_cache + "_old"))
+    {
         mCefCachePurgeThread = new FSCefCachePurgeThread(browser_parent_cache);
         mCefCachePurgeThread->start();
     }
@@ -5940,6 +6011,7 @@ void LLAppViewer::purgeCacheImmediate()
 {
     LL_INFOS("AppCache") << "Purging Object Cache and Texture Cache immediately..." << LL_ENDL;
     LLAppViewer::getTextureCache()->purgeCache(LL_PATH_CACHE, false);
+    startCachePurge(); // if there is one cache for all pictures, they were only moved aside
     if (LLVOCache::instanceExists())
     {
         LLVOCache::getInstance()->removeCache(LL_PATH_CACHE, true);
@@ -6612,6 +6684,11 @@ void LLAppViewer::idle()
     // After this point, in theory we should never see a dead object
     // in the various object/drawable lists.
     //
+
+    wildfire_outfit_requests::update();
+
+    // Between two pictures, so nobody has the arrays of a mesh in use now.
+    LLVolumeFace::closeUnused(LLTimer::getTotalSeconds());
 
     //////////////////////////////////////
     //

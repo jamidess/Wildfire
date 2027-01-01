@@ -47,7 +47,7 @@ namespace firedodo_d3d12_cutover
     class MultiProbeRuntimeLru16
     {
     public:
-        static constexpr std::size_t kMaxEntries = 16u;
+        static constexpr std::size_t kMaxEntries = 8u;
         using Entry = MultiProbeRuntimeLru::Entry;
 
         struct TrackedEntry
@@ -158,6 +158,9 @@ namespace firedodo_d3d12_cutover
     static std::array<float, 3> sLastProbeSunDir{0.0f, 0.0f, 1.0f};
     static std::array<float, 3> sLastProbeSunRgb{1.0f, 1.0f, 1.0f};
     static std::array<float, 3> sLastProbeAmbRgb{0.5f, 0.5f, 0.5f};
+    static firedodo_weather::ProbeLightWatch sProbeWeatherLight;
+    static U32 sLastProbePunctualBucket = 0u;
+    static U32 sLastProbeTexReadyBucket = 0u;
     static U64 sLastProbeObservedRegion = 0u;
     static bool sHasLastMultiProbeCreateFrame = false;
     static U64 sLastMultiProbeCreateFrame = 0u;
@@ -278,9 +281,31 @@ namespace firedodo_d3d12_cutover
     static PublishedProbeCubeCache64 sPublishedProbeCubeCache;
     static U64 sLastInteractiveProbeTickFrame = 0u;
 
+    // Puts the capture program aside under the key it was made for, together with the picture it took. That picture also
+    // stays in use: without one the whole room falls back to the light of the sky while the next is being captured.
+    static void setProbeRuntimeAsideLocked(CutoverLocalProbeState& probe) noexcept
+    {
+        if (!probe.runtime) return;
+        const bool ownPicture = probe.publication && probe.publication->probeKey == probe.runtimeKey;
+        (void)sMultiProbeRuntimeLru.put(
+            probe.runtimeKey,
+            probe.captureRegion,
+            ownPicture ? probe.publication->lightingEpoch : sProbeLightingEpoch,
+            probe.generation,
+            ownPicture ? probe.publication : nullptr,
+            std::move(probe.runtime));
+        probe.runtimeKey = 0u;
+    }
+
     bool firedodoHasCachedProbePublication(U64 probeKey, U64 region) noexcept
     {
         return sPublishedProbeCubeCache.contains(probeKey, region, sProbeLightingEpoch);
+    }
+
+    // Goes up when the light has changed so much that all pictures have to be taken again.
+    U64 firedodoProbeLightingEpoch() noexcept
+    {
+        return sProbeLightingEpoch;
     }
 
     static bool isProbeCameraMovingLocked(
@@ -381,15 +406,41 @@ namespace firedodo_d3d12_cutover
         }
     }
 
+    static void refreshProbePublicationsSoftLocked(FiredodoD3D12NativeCutoverState& st) noexcept
+    {
+        // Bump epoch and clear published cache so probes recapture cleanly on the next cycle WITHOUT
+        // resetting live probe->publication handles (prevents probes from blinking out to empty sky).
+        ++sProbeLightingEpoch;
+        sPublishedProbeCubeCache.clear();
+        sMultiProbeRuntimeLru.invalidatePublications();
+        const auto now = std::chrono::steady_clock::now();
+        if (st.directPresentLocalProbe)
+        {
+            st.directPresentLocalProbe->nextCapture = now;
+        }
+        auto& ng = nextGenState();
+        for (auto& mp : ng.multiProbeStates)
+        {
+            if (mp)
+            {
+                mp->nextCapture = now;
+            }
+        }
+    }
+
     void invalidateReflectionProbeCachesOnTeleportLocked(FiredodoD3D12NativeCutoverState& st) noexcept
     {
         sHasProbeLightingRef = false;
         sLastProbeObservedRegion = 0u;
+        sLastProbePunctualBucket = 0u;
+        sLastProbeTexReadyBucket = 0u;
         invalidateAllProbePublicationsLocked(st);
     }
 
     static void syncProbeLightingEpochLocked(FiredodoD3D12NativeCutoverState& st, U64 activeRegion) noexcept
     {
+        static auto sLastSoftRefreshTime = std::chrono::steady_clock::time_point{};
+        static auto sLastLightingSoftRefreshTime = std::chrono::steady_clock::time_point{};
         const auto* pktSlot = activeCutoverScenePacketSlot();
         const bool ready = pktSlot ? pktSlot->pbrSkyLightingReady : st.pbrSkyLightingReady;
         const auto& skyL = pktSlot ? pktSlot->pbrSkyLighting : st.pbrSkyLighting;
@@ -397,6 +448,10 @@ namespace firedodo_d3d12_cutover
         {
             sLastProbeObservedRegion = activeRegion;
             sHasProbeLightingRef = false;
+            sLastProbePunctualBucket = 0u;
+            sLastProbeTexReadyBucket = 0u;
+            sLastSoftRefreshTime = std::chrono::steady_clock::time_point{};
+            sLastLightingSoftRefreshTime = std::chrono::steady_clock::time_point{};
             invalidateAllProbePublicationsLocked(st);
         }
         else if (activeRegion != 0u)
@@ -409,12 +464,20 @@ namespace firedodo_d3d12_cutover
         const std::array<float, 3> curDir = skyL.lightDirection;
         const std::array<float, 3> curSun = skyL.sunlight;
         const std::array<float, 3> curAmb = skyL.ambient;
+        const firedodo_weather::WeatherDaylight& curWeather = pktSlot ? pktSlot->weatherDaylight : st.weatherDaylight;
+        const auto& punctualVec = pktSlot ? pktSlot->punctualLights : st.punctualLights;
+        const std::size_t nPunctual = punctualVec.size();
+        const U32 curPunctualBucket = (nPunctual == 0u) ? 0u : ((nPunctual < 4u) ? 1u : ((nPunctual < 16u) ? 2u : 3u));
+        const U32 curTexReadyBucket = std::min<U32>(st.residentWorldTexGpuCount >> 6u, 4u);
         if (!sHasProbeLightingRef)
         {
             sLastProbeClassicMode = curClassic;
             sLastProbeSunDir = curDir;
             sLastProbeSunRgb = curSun;
             sLastProbeAmbRgb = curAmb;
+            sProbeWeatherLight.take(curWeather);
+            sLastProbePunctualBucket = curPunctualBucket;
+            sLastProbeTexReadyBucket = curTexReadyBucket;
             sHasProbeLightingRef = true;
             return;
         }
@@ -427,13 +490,49 @@ namespace firedodo_d3d12_cutover
             std::fabs(curAmb[0] - sLastProbeAmbRgb[0]),
             std::fabs(curAmb[1] - sLastProbeAmbRgb[1]),
             std::fabs(curAmb[2] - sLastProbeAmbRgb[2])});
-        if (curClassic != sLastProbeClassicMode || dirDot < 0.96f || sunDelta > 0.15f || ambDelta > 0.15f)
+        const auto now = std::chrono::steady_clock::now();
+        // The light of the region stays the same under the clouds of the weather, so they are looked at by themselves.
+        const bool weatherShifted =
+            sProbeWeatherLight.outdated(curWeather, std::chrono::duration<double>(now.time_since_epoch()).count());
+        const bool lightingShifted =
+            (dirDot < 0.96f || sunDelta > 0.15f || ambDelta > 0.15f || weatherShifted);
+        if (curClassic != sLastProbeClassicMode ||
+            (lightingShifted &&
+             (sLastLightingSoftRefreshTime == std::chrono::steady_clock::time_point{} ||
+              (now - sLastLightingSoftRefreshTime) >= std::chrono::seconds(2))))
         {
             sLastProbeClassicMode = curClassic;
             sLastProbeSunDir = curDir;
             sLastProbeSunRgb = curSun;
             sLastProbeAmbRgb = curAmb;
-            invalidateAllProbePublicationsLocked(st);
+            sProbeWeatherLight.take(curWeather);
+            sLastProbePunctualBucket = curPunctualBucket;
+            sLastProbeTexReadyBucket = curTexReadyBucket;
+            sLastLightingSoftRefreshTime = now;
+            {
+                // What waits to be drawn was collected in the old light. Whoever asked for it asks again (the epoch is new).
+                std::lock_guard<std::mutex> stLock(st.mutex);
+                st.localProbePendingScene.reset();
+                for (auto& request : st.multiProbeRequests) request.scene.reset();
+            }
+            // Soft refresh preserves live cubemap publications while recapturing so same-region
+            // day-cycle / parcel EEP transitions never blink probes to 0/16 or flash room lighting.
+            refreshProbePublicationsSoftLocked(st);
+            return;
+        }
+        // One-way arrival step-up only (never invalidate on pulsing/blinking club lights!),
+        // debounced by 15s and using soft refresh so published probes stay visible during recapture.
+        const bool arrivalSteppedUp =
+            (curPunctualBucket > sLastProbePunctualBucket) ||
+            (curTexReadyBucket > sLastProbeTexReadyBucket);
+        if (arrivalSteppedUp &&
+            (sLastSoftRefreshTime == std::chrono::steady_clock::time_point{} ||
+             (now - sLastSoftRefreshTime) >= std::chrono::seconds(15)))
+        {
+            sLastProbePunctualBucket = std::max(sLastProbePunctualBucket, curPunctualBucket);
+            sLastProbeTexReadyBucket = std::max(sLastProbeTexReadyBucket, curTexReadyBucket);
+            sLastSoftRefreshTime = now;
+            refreshProbePublicationsSoftLocked(st);
         }
     }
 
@@ -662,13 +761,14 @@ namespace firedodo_d3d12_cutover
                 publication->radius = probe.captureRadius;
                 publication->region = probe.captureRegion;
                 publication->probeKey = probe.probeKey;
+                publication->lightingEpoch = probe.captureLightingEpoch;
                 probe.publication = std::move(publication);
                 probe.publishedGeneration = probe.generation;
                 probe.lastPublishedKey = probe.probeKey;
                 sPublishedProbeCubeCache.put(
                     probe.probeKey,
                     probe.captureRegion,
-                    sProbeLightingEpoch,
+                    probe.captureLightingEpoch,
                     probe.generation,
                     probe.captureOrigin,
                     probe.captureRadius,
@@ -887,7 +987,11 @@ namespace firedodo_d3d12_cutover
                 }
                 if (probe.publishedGeneration != prevPubGen && probe.publication)
                 {
-                    if (probe.probeKey != 0u && probe.probeKey == probe.lastPublishedKey)
+                    if (probe.publication->lightingEpoch != sProbeLightingEpoch)
+                    {
+                        probe.nextCapture = now; // the light changed while the picture was taken
+                    }
+                    else if (probe.probeKey != 0u && probe.probeKey == probe.lastPublishedKey)
                     {
                         probe.nextCapture = std::max(probe.nextCapture, now + std::chrono::seconds(60));
                     }
@@ -906,7 +1010,7 @@ namespace firedodo_d3d12_cutover
             if (scene && (!probe.runtime || probe.runtime->idle()))
             {
                 const bool sceneIsAuthored = ((scene->probeKey >> 63u) == 0u);
-                const bool isNewProbeKey = (!probe.runtime || probe.probeKey != scene->probeKey);
+                const bool isNewProbeKey = (!probe.runtime || probe.runtimeKey != scene->probeKey);
                 const auto* pubProof = firedodoCoreGetLocalProbePublicationProof();
                 const bool primaryNeedsProof = (pubProof != nullptr && !pubProof->publishedGeneration);
                 const std::array<float, 3> curLocalCamOrigin = pktSlot ? pktSlot->cameraOrigin : st.cameraOrigin;
@@ -945,29 +1049,16 @@ namespace firedodo_d3d12_cutover
                         MultiProbeRuntimeLru::Entry lruCached{};
                         if (sMultiProbeRuntimeLru.take(scene->probeKey, activeProbeRegion, sProbeLightingEpoch, lruCached))
                         {
-                            if (probe.runtime)
-                            {
-                                (void)sMultiProbeRuntimeLru.put(
-                                    probe.probeKey,
-                                    probe.captureRegion,
-                                    sProbeLightingEpoch,
-                                    probe.generation,
-                                    std::move(probe.publication),
-                                    std::move(probe.runtime));
-                            }
-                            else
-                            {
-                                probe.publication.reset();
-                            }
+                            setProbeRuntimeAsideLocked(probe);
                             probe.captureTextures.clear();
                             probe.runtime = std::move(lruCached.runtime);
-                            probe.probeKey = scene->probeKey;
+                            probe.probeKey = probe.runtimeKey = scene->probeKey;
                             probe.generation = std::max<U64>(
                                 probe.generation,
                                 std::max<U64>(lruCached.generation, probe.runtime->lastGeneration()));
-                            probe.publication = std::move(lruCached.publication);
-                            if (probe.publication && probe.generation > 0u)
+                            if (lruCached.publication && probe.generation > 0u)
                             {
+                                probe.publication = std::move(lruCached.publication);
                                 probe.publishedGeneration = probe.generation;
                                 probe.lastPublishedKey = probe.probeKey;
                                 probe.captureOrigin = scene->origin;
@@ -981,7 +1072,7 @@ namespace firedodo_d3d12_cutover
                             probe.lastPublishedKey = 0u;
                         }
                     }
-                    if (!probe.runtime || probe.probeKey != scene->probeKey)
+                    if (!probe.runtime || probe.runtimeKey != scene->probeKey)
                     {
                         // Round 10: Never invoke uncached D3DCompile + CreateGraphicsPipelineState
                         // on the render thread while walking across probe / 16m cell boundaries.
@@ -994,18 +1085,9 @@ namespace firedodo_d3d12_cutover
                         {
                             return;
                         }
-                        if (probe.runtime)
-                        {
-                            (void)sMultiProbeRuntimeLru.put(
-                                probe.probeKey,
-                                probe.captureRegion,
-                                sProbeLightingEpoch,
-                                probe.generation,
-                                std::move(probe.publication),
-                                std::move(probe.runtime));
-                        }
+                        setProbeRuntimeAsideLocked(probe);
                         probe.runtime = std::make_unique<firedodo_native::CutoverProbeRuntime>();
-                        probe.probeKey = scene->probeKey;
+                        probe.probeKey = probe.runtimeKey = scene->probeKey;
                         probe.lastPublishedKey = 0u;
                         probe.publishedGeneration = 0u;
                         sHasLastMultiProbeCreateFrame = true;
@@ -1016,7 +1098,7 @@ namespace firedodo_d3d12_cutover
                         identity.epoch = probe.generation + 1u;
                         identity.defaultProbe = scene->probeKey;
                         NativeSceneCpuPhaseScope createCpu(cpuProbe, NativeSceneCpuPhase::SetupProbeCreate);
-                        const HRESULT hr = probe.runtime->create(st.directPresentDevice, st.directPresentQueue, identity);
+                        const HRESULT hr = probe.runtime->create(st.directPresentDevice, st.directPresentQueue, identity, 128u);
                         createCpu.finish();
                         if (FAILED(hr))
                         {
@@ -1032,6 +1114,7 @@ namespace firedodo_d3d12_cutover
                     }
                 }
 
+                probe.probeKey = probe.runtimeKey; // the picture in use may be one from the store, of another place
                 {
                     NativeSceneCpuPhaseScope resolveCpu(cpuProbe, NativeSceneCpuPhase::SetupProbeTextureResolve);
                     ProbeWorldTexRegistryLockGuard regLock(st);
@@ -1042,6 +1125,9 @@ namespace firedodo_d3d12_cutover
                 NativeSceneCpuPhaseScope beginCpu(cpuProbe, NativeSceneCpuPhase::SetupProbeBegin);
                 const HRESULT hr = probe.runtime->begin(nextGen, *scene, &beginFailReason);
                 beginCpu.finish();
+                // The scene stays in a cache until the next teleport. With its textures it would keep replaced and evicted ones,
+                // and the memory blocks they lie in. The next capture looks them up again.
+                const auto captured = std::exchange(scene->textures, {});
                 if (hr == E_PENDING) return;
                 if (FAILED(hr))
                 {
@@ -1053,13 +1139,13 @@ namespace firedodo_d3d12_cutover
                             << " lastGen=" << probe.runtime->lastGeneration()
                             << " draws=" << scene->draws.size()
                             << " verts=" << scene->vertices.size()
-                            << " textures=" << scene->textures.size() << LL_ENDL;
+                            << " textures=" << captured.size() << LL_ENDL;
                     }
                     handleCutoverProbeFailureLocked(st, probe, "beginFailed", hr, now);
                     clearPendingSceneIfSame();
                     return;
                 }
-                for (const auto& texture : scene->textures)
+                for (const auto& texture : captured)
                     probe.captureTextures.insert(texture.resource.Get());
                 const bool hadPublishedBeforeBegin = !isNewProbeKey && (probe.publishedGeneration > 0u);
                 const bool stationaryPublishedSameKey =
@@ -1069,6 +1155,7 @@ namespace firedodo_d3d12_cutover
                 probe.captureOrigin = scene->origin;
                 probe.captureRadius = scene->radius;
                 probe.captureRegion = activeProbeRegion;
+                probe.captureLightingEpoch = sProbeLightingEpoch;
                 if (auto* proof = firedodoCoreGetLocalProbePublicationProof(); proof && !proof->requestGeneration)
                 {
                     proof->requestKey = scene->probeKey;
@@ -1081,14 +1168,15 @@ namespace firedodo_d3d12_cutover
                         proof->previousGeneration = previous->radiance.info().generation;
                     }
                 }
-                probe.nextCapture = now + ((sceneIsAuthored || stationaryPublishedSameKey || nonSparseAutoScene)
-                    ? std::chrono::seconds(60)
-                    : std::chrono::seconds(12));
+                const bool richTexCapture = (captured.size() >= 12u) || (scene->draws.size() <= captured.size());
+                probe.nextCapture = now + ((richTexCapture && (sceneIsAuthored || stationaryPublishedSameKey || nonSparseAutoScene))
+                    ? std::chrono::seconds(20)
+                    : std::chrono::seconds(4));
                 LL_INFOS("Firedodo") << "D3D12LocalProbe stage=capturing"
                     << " probeKey=" << probe.probeKey << " generation=" << probe.generation
                     << " authored=" << sceneIsAuthored
                     << " vertices=" << scene->vertices.size() << " draws=" << scene->draws.size()
-                    << " textures=" << scene->textures.size() << " radius=" << scene->radius << LL_ENDL;
+                    << " textures=" << captured.size() << " radius=" << scene->radius << LL_ENDL;
                 clearPendingSceneIfSame();
                 if (sceneIsAuthored)
                 {
@@ -1105,18 +1193,29 @@ namespace firedodo_d3d12_cutover
                     }
                 }
             }
-            else if (!scene && (!probe.runtime || probe.runtime->idle()) && now >= probe.nextCapture)
+            else if (!scene && (!probe.runtime || probe.runtime->idle()))
             {
-                st.localProbeCaptureRequested.store(true, std::memory_order_relaxed);
-                const bool publishedAuthored =
-                    (probe.publishedGeneration > 0u) && ((probe.probeKey >> 63u) == 0u);
-                const bool publishedStationarySameKey =
-                    (probe.publishedGeneration > 0u) &&
-                    (probe.probeKey != 0u) &&
-                    (probe.probeKey == probe.lastPublishedKey);
-                probe.nextCapture = now + ((publishedAuthored || publishedStationarySameKey)
-                    ? std::chrono::seconds(60)
-                    : ((probe.publishedGeneration > 0u) ? std::chrono::seconds(12) : std::chrono::seconds(4)));
+                const std::array<float, 3> camNow = pktSlot ? pktSlot->cameraOrigin : st.cameraOrigin;
+                const float mdx = camNow[0] - probe.captureOrigin[0];
+                const float mdy = camNow[1] - probe.captureOrigin[1];
+                const float mdz = camNow[2] - probe.captureOrigin[2];
+                const bool isAutoProbe = (probe.probeKey != 0u) && ((probe.probeKey >> 63u) != 0u);
+                const bool movedFromProbe = isAutoProbe && (probe.publishedGeneration > 0u) &&
+                    ((mdx * mdx + mdy * mdy + mdz * mdz) > (3.5f * 3.5f));
+                if (now >= probe.nextCapture || movedFromProbe)
+                {
+                    st.localProbeCaptureRequested.store(true, std::memory_order_relaxed);
+                    const bool publishedAuthored =
+                        (probe.publishedGeneration > 0u) && ((probe.probeKey >> 63u) == 0u);
+                    const bool publishedStationarySameKey =
+                        (probe.publishedGeneration > 0u) &&
+                        (probe.probeKey != 0u) &&
+                        (probe.probeKey == probe.lastPublishedKey) &&
+                        !movedFromProbe;
+                    probe.nextCapture = now + ((publishedAuthored || publishedStationarySameKey)
+                        ? std::chrono::seconds(20)
+                        : ((probe.publishedGeneration > 0u) ? std::chrono::seconds(4) : std::chrono::seconds(2)));
+                }
             }
         }
         catch (...)
@@ -1257,7 +1356,7 @@ namespace firedodo_d3d12_cutover
                     if (!slotFailed && !startedAnyCaptureThisFrame && pendingScene && (!probe.runtime || probe.runtime->idle()))
                     {
                         const bool sceneIsAuthored = ((pendingScene->probeKey >> 63u) == 0u);
-                        const bool isNewProbeKey = (!probe.runtime || probe.probeKey != pendingScene->probeKey);
+                        const bool isNewProbeKey = (!probe.runtime || probe.runtimeKey != pendingScene->probeKey);
                         bool reusedValidLruPublication = false;
                         {
                             PublishedProbeCubeCache64::Entry pubCached{};
@@ -1288,29 +1387,16 @@ namespace firedodo_d3d12_cutover
                                 MultiProbeRuntimeLru::Entry cached{};
                                 if (sMultiProbeRuntimeLru.take(pendingScene->probeKey, activeProbeRegion, sProbeLightingEpoch, cached))
                                 {
-                                    if (probe.runtime)
-                                    {
-                                        (void)sMultiProbeRuntimeLru.put(
-                                            probe.probeKey,
-                                            probe.captureRegion,
-                                            sProbeLightingEpoch,
-                                            probe.generation,
-                                            std::move(probe.publication),
-                                            std::move(probe.runtime));
-                                    }
-                                    else
-                                    {
-                                        probe.publication.reset();
-                                    }
+                                    setProbeRuntimeAsideLocked(probe);
                                     probe.captureTextures.clear();
                                     probe.runtime = std::move(cached.runtime);
-                                    probe.probeKey = pendingScene->probeKey;
+                                    probe.probeKey = probe.runtimeKey = pendingScene->probeKey;
                                     probe.generation = std::max<U64>(
                                         probe.generation,
                                         std::max<U64>(cached.generation, probe.runtime->lastGeneration()));
-                                    probe.publication = std::move(cached.publication);
-                                    if (probe.publication && probe.generation > 0u)
+                                    if (cached.publication && probe.generation > 0u)
                                     {
+                                        probe.publication = std::move(cached.publication);
                                         // Preserve the valid cached cubemap publication on LRU hit instead of
                                         // wiping publishedGeneration=0 and forcing a 1.5-2.5ms recapture spike.
                                         probe.publishedGeneration = probe.generation;
@@ -1334,25 +1420,11 @@ namespace firedodo_d3d12_cutover
                                              sHasLastMultiProbeCreateFrame,
                                              sLastMultiProbeCreateFrame))
                                 {
-                                    if (probe.runtime)
-                                    {
-                                        (void)sMultiProbeRuntimeLru.put(
-                                            probe.probeKey,
-                                            probe.captureRegion,
-                                            sProbeLightingEpoch,
-                                            probe.generation,
-                                            std::move(probe.publication),
-                                            std::move(probe.runtime));
-                                    }
-                                    else
-                                    {
-                                        probe.publication.reset();
-                                    }
+                                    setProbeRuntimeAsideLocked(probe);
                                     probe.captureTextures.clear();
                                     probe.runtime = std::make_unique<firedodo_native::CutoverProbeRuntime>();
-                                    probe.probeKey = pendingScene->probeKey;
+                                    probe.probeKey = probe.runtimeKey = pendingScene->probeKey;
                                     probe.publishedGeneration = 0u;
-                                    probe.publication.reset();
                                     probe.lastPublishedKey = 0u;
                                     sHasLastMultiProbeCreateFrame = true;
                                     sLastMultiProbeCreateFrame = st.directPresentFrameSerial;
@@ -1362,7 +1434,7 @@ namespace firedodo_d3d12_cutover
                                     identity.epoch = probe.generation + 1u;
                                     identity.defaultProbe = pendingScene->probeKey;
                                     NativeSceneCpuPhaseScope createCpu(cpuProbe, NativeSceneCpuPhase::SetupProbeCreate);
-                                    const HRESULT hr = probe.runtime->create(st.directPresentDevice, st.directPresentQueue, identity);
+                                    const HRESULT hr = probe.runtime->create(st.directPresentDevice, st.directPresentQueue, identity, 128u);
                                     createCpu.finish();
                                     if (FAILED(hr))
                                     {
@@ -1379,8 +1451,9 @@ namespace firedodo_d3d12_cutover
                             }
                         }
                         if (!reusedValidLruPublication && !slotFailed && pendingScene &&
-                            probe.runtime && probe.probeKey == pendingScene->probeKey)
+                            probe.runtime && probe.runtimeKey == pendingScene->probeKey)
                         {
+                            probe.probeKey = probe.runtimeKey; // as in updateLocalProbeLocked
                             {
                                 NativeSceneCpuPhaseScope resolveCpu(cpuProbe, NativeSceneCpuPhase::SetupProbeTextureResolve);
                                 ProbeWorldTexRegistryLockGuard regLock(st);
@@ -1391,9 +1464,10 @@ namespace firedodo_d3d12_cutover
                             NativeSceneCpuPhaseScope beginCpu(cpuProbe, NativeSceneCpuPhase::SetupProbeBegin);
                             const HRESULT hr = probe.runtime->begin(nextGen, *pendingScene, &beginFailReason);
                             beginCpu.finish();
+                            const auto captured = std::exchange(pendingScene->textures, {}); // see updateLocalProbeLocked
                             if (SUCCEEDED(hr))
                             {
-                                for (const auto& texture : pendingScene->textures)
+                                for (const auto& texture : captured)
                                 {
                                     probe.captureTextures.insert(texture.resource.Get());
                                 }
@@ -1401,6 +1475,7 @@ namespace firedodo_d3d12_cutover
                                 probe.captureOrigin = pendingScene->origin;
                                 probe.captureRadius = pendingScene->radius;
                                 probe.captureRegion = activeProbeRegion;
+                                probe.captureLightingEpoch = sProbeLightingEpoch;
                                 probe.nextCapture = now + std::chrono::seconds(12);
                                 clearSlotRequest();
                                 startedAnyCaptureThisFrame = true;
@@ -1428,7 +1503,7 @@ namespace firedodo_d3d12_cutover
                                         << " lastGen=" << probe.runtime->lastGeneration()
                                         << " draws=" << pendingScene->draws.size()
                                         << " verts=" << pendingScene->vertices.size()
-                                        << " textures=" << pendingScene->textures.size() << LL_ENDL;
+                                        << " textures=" << captured.size() << LL_ENDL;
                                 }
                                 handleCutoverProbeFailureLocked(st, probe, "multiBeginFailed", hr, now);
                                 clearSlotRequest();

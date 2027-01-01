@@ -14,6 +14,8 @@
 #include "firedodo_d3d12_debug_text_atlas.h"
 #include "firedodo_dxr_static_arena_policy.h"
 #include "firedodo_d3d12_dxr_alpha_policy_internal.h"
+#include "firedodo_d3d12_dxr_air_light_internal.h"
+#include "firedodo_d3d12_kept_surfaces_internal.h"
 #include "firedodo_framegen_submission.h"
 #include "firedodo_rr_guide_submission.h"
 #include "firedodo_rr_guide_probe.h"
@@ -22,6 +24,7 @@
 #include "firedodo_streamline_fg_active_pilot.h"
 #include "firedodo_native_present_observer.h"
 #include "firedodo_native_rtx_budget_probe.h"
+#include "firedodo_weather_director.h"
 
 #include <algorithm>
 #include <atomic>
@@ -39,6 +42,7 @@
 #endif
 
 #include "firedodo_d3d12_rtx_shared_internal.h"
+#include "firedodo_d3d12_pso_library_internal.h"
 #include "firedodo_d3d12_rtx_dxr_raytracing_internal.h"
 #include "firedodo_d3d12_rtx_dxr_bvh_internal.h"
 
@@ -48,14 +52,15 @@ namespace
 {
 static std::atomic<bool> sDxrSessionInitFailed{false};
 
-// Wildfire R153 (PT Steg 0) + R154 (PT Steg 2): Dedicated 3-slot DXR GPU timestamp ring measuring
+// Wildfire R153 (PT Steg 0) + R154 (PT Steg 2) + Phase 2 (ReSTIR GI): Dedicated 3-slot DXR GPU timestamp ring measuring
 // BLAS/TLAS AS build (queries 0..1), CSDxrBindlessTraceMain ray dispatch (queries 2..3),
 // spatiotemporal ReSTIR DI passes (queries 4..5), radiance cache resolve (queries 6..7),
-// and half-res DXR water reflections (queries 8..9) on either Direct or Async Compute.
+// half-res DXR water reflections (queries 8..9), and spatiotemporal ReSTIR GI passes (queries 10..11)
+// on either Direct or Async Compute.
 struct DxrGpuTimestampRing
 {
     static constexpr U32 kSlotCount = 3u;
-    static constexpr U32 kQueriesPerSlot = 10u;
+    static constexpr U32 kQueriesPerSlot = 12u;
     struct SlotState
     {
         ID3D12Fence* fence = nullptr;
@@ -66,6 +71,7 @@ struct DxrGpuTimestampRing
         bool hasRestir = false;
         bool hasRadCache = false;
         bool hasWaterRt = false;
+        bool hasRestirGi = false;
     };
 
     ID3D12QueryHeap* queryHeap = nullptr;
@@ -79,6 +85,7 @@ struct DxrGpuTimestampRing
     std::atomic<std::uint64_t> lastRestirMsBits{0u};
     std::atomic<std::uint64_t> lastRadCacheMsBits{0u};
     std::atomic<std::uint64_t> lastWaterRtMsBits{0u};
+    std::atomic<std::uint64_t> lastRestirGiMsBits{0u};
 
     static std::uint64_t doubleToBits(double v) noexcept
     {
@@ -176,11 +183,15 @@ struct DxrGpuTimestampRing
                 const double waterRtMs = (sl.hasWaterRt && ts[9] >= ts[8] && ts[8] > 0u)
                     ? (static_cast<double>(ts[9] - ts[8]) * invFreqMs)
                     : 0.0;
+                const double restirGiMs = (sl.hasRestirGi && ts[11] >= ts[10] && ts[10] > 0u)
+                    ? (static_cast<double>(ts[11] - ts[10]) * invFreqMs)
+                    : 0.0;
                 lastAsMsBits.store(doubleToBits(asMs), std::memory_order_relaxed);
                 lastTraceMsBits.store(doubleToBits(traceMs), std::memory_order_relaxed);
                 lastRestirMsBits.store(doubleToBits(restirMs), std::memory_order_relaxed);
                 lastRadCacheMsBits.store(doubleToBits(radCacheMs), std::memory_order_relaxed);
                 lastWaterRtMsBits.store(doubleToBits(waterRtMs), std::memory_order_relaxed);
+                lastRestirGiMsBits.store(doubleToBits(restirGiMs), std::memory_order_relaxed);
                 const D3D12_RANGE ew = {0u, 0u};
                 readbackBuf->Unmap(0u, &ew);
             }
@@ -205,7 +216,8 @@ struct DxrGpuTimestampRing
         bool hasTrace,
         bool hasRestir,
         bool hasRadCache = false,
-        bool hasWaterRt = false) noexcept
+        bool hasWaterRt = false,
+        bool hasRestirGi = false) noexcept
     {
         if (slot >= kSlotCount || !queue || !fence || fenceVal == 0u) return;
         UINT64& cachedFreq = isAsync ? cachedAsyncFreq : cachedDirectFreq;
@@ -218,7 +230,7 @@ struct DxrGpuTimestampRing
             }
         }
         if (cachedFreq == 0u) return;
-        slots[slot] = {fence, fenceVal, cachedFreq, true, hasTrace, hasRestir, hasRadCache, hasWaterRt};
+        slots[slot] = {fence, fenceVal, cachedFreq, true, hasTrace, hasRestir, hasRadCache, hasWaterRt, hasRestirGi};
     }
 
     void releaseAssumedDrained() noexcept
@@ -245,6 +257,7 @@ struct DxrGpuTimestampRing
         lastRestirMsBits.store(0u, std::memory_order_relaxed);
         lastRadCacheMsBits.store(0u, std::memory_order_relaxed);
         lastWaterRtMsBits.store(0u, std::memory_order_relaxed);
+        lastRestirGiMsBits.store(0u, std::memory_order_relaxed);
     }
 };
 
@@ -257,6 +270,7 @@ struct DxrRestirDiResources
 {
     ID3D12Resource* resHistoryTex = nullptr; // R32G32B32A32_UINT (16 B/px)
     ID3D12Resource* resTempTex    = nullptr; // R32G32B32A32_UINT (16 B/px)
+    ID3D12Resource* resTop4Tex    = nullptr; // R16G16B16A16_UINT (8 B/px, 4x 16-bit light IDs for 512-light ReSTIR DI)
     ID3D12Resource* diRawOutTex   = nullptr; // R16G16B16A16_FLOAT (8 B/px)
     ID3D12Resource* diDenoisedTex = nullptr; // R16G16B16A16_FLOAT (8 B/px, non-RR only)
     U32 width = 0u;
@@ -268,7 +282,7 @@ struct DxrRestirDiResources
     bool hasResources() const noexcept
     {
         return resHistoryTex != nullptr || resTempTex != nullptr ||
-               diRawOutTex != nullptr || diDenoisedTex != nullptr;
+               resTop4Tex != nullptr || diRawOutTex != nullptr || diDenoisedTex != nullptr;
     }
 
     std::uint64_t vramBytes() const noexcept
@@ -278,6 +292,7 @@ struct DxrRestirDiResources
         std::uint64_t total = 0u;
         if (resHistoryTex) total += px * 16ull;
         if (resTempTex)    total += px * 16ull;
+        if (resTop4Tex)    total += px * 8ull;
         if (diRawOutTex)   total += px * 8ull;
         if (diDenoisedTex) total += px * 8ull;
         return total;
@@ -302,6 +317,13 @@ struct DxrRestirDiResources
                 resTempTex, px * 16ull,
                 devPtr, qPtr, fencePtr, fenceEventPtr, fenceVal,
                 presFencePtr, presFenceEventPtr, presFenceVal, presCount, "dxr-restir-temp-retire"))
+        {
+            ok = false;
+        }
+        if (resTop4Tex && !retireD3D12ResourceFenceDeferredOrDrain(
+                resTop4Tex, px * 8ull,
+                devPtr, qPtr, fencePtr, fenceEventPtr, fenceVal,
+                presFencePtr, presFenceEventPtr, presFenceVal, presCount, "dxr-restir-top4-retire"))
         {
             ok = false;
         }
@@ -333,6 +355,7 @@ struct DxrRestirDiResources
     {
         if (resHistoryTex) { resHistoryTex->Release(); resHistoryTex = nullptr; }
         if (resTempTex)    { resTempTex->Release();    resTempTex = nullptr; }
+        if (resTop4Tex)    { resTop4Tex->Release();    resTop4Tex = nullptr; }
         if (diRawOutTex)   { diRawOutTex->Release();   diRawOutTex = nullptr; }
         if (diDenoisedTex) { diDenoisedTex->Release(); diDenoisedTex = nullptr; }
         width = 0u;
@@ -388,9 +411,8 @@ struct DxrRestirDiResources
             rd.SampleDesc.Count = 1u;
             rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
             rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-            if (FAILED(dev->CreateCommittedResource(
-                    &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
-                    __uuidof(ID3D12Resource), reinterpret_cast<void**>(&dst))) || !dst)
+            if (FAILED(firedodo_d3d12_kept_surfaces::createWorldSurface(
+                    dev, &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, &dst)) || !dst)
             {
                 dst = nullptr;
                 return false;
@@ -399,10 +421,12 @@ struct DxrRestirDiResources
             return true;
         };
 
-        const bool wasAllocated = (resHistoryTex != nullptr && resTempTex != nullptr && diRawOutTex != nullptr &&
+        const bool wasAllocated = (resHistoryTex != nullptr && resTempTex != nullptr &&
+                                   resTop4Tex != nullptr && diRawOutTex != nullptr &&
                                    width == w && height == h);
         if (!createTex2d(resHistoryTex, DXGI_FORMAT_R32G32B32A32_UINT, L"Firedodo_DxrRestirDiHistory") ||
             !createTex2d(resTempTex, DXGI_FORMAT_R32G32B32A32_UINT, L"Firedodo_DxrRestirDiTemp") ||
+            !createTex2d(resTop4Tex, DXGI_FORMAT_R16G16B16A16_UINT, L"Firedodo_DxrRestirDiTop4") ||
             !createTex2d(diRawOutTex, DXGI_FORMAT_R16G16B16A16_FLOAT, L"Firedodo_DxrRestirDiOut"))
         {
             return false;
@@ -428,20 +452,295 @@ struct DxrRestirDiResources
 
 static DxrRestirDiResources sDxrRestirDiResources{};
 
-// Fas 3 S1: Emissive static-mesh surfaces extracted as shadowed area-light proxies for ReSTIR DI.
-// Disabled by default: SL scenes apply Glow/Fullbright+Glow/emissive broadly to decorative floors,
-// LED walls, signs, and trims while authoring real illumination via point/spot/projector lights.
-// Converting those meshes into 360-deg area-light proxies double-counts against PT GI and washes
-// out dark club interiors.
-static constexpr bool kEnableDxrEmissiveAreaLightProxies = false;
+// Wildfire Path Tracing Phase 2: Spatiotemporal ReSTIR GI reservoir ping-pong textures + previous-frame
+// compact geometry hint (4 B/px R32_UINT: FP16 viewDist + oct16 worldN) for exact temporal disocclusion guards
+// independent of ReBLUR / ReSTIR DI. All resources rest in D3D12_RESOURCE_STATE_COMMON between frames.
+struct DxrRestirGiResources
+{
+    ID3D12Resource* giHistTex    = nullptr; // R32G32B32A32_UINT (16 B/px)
+    ID3D12Resource* giTempTex    = nullptr; // R32G32B32A32_UINT (16 B/px)
+    ID3D12Resource* giPrevGeoTex = nullptr; // R32_UINT (4 B/px)
+    U32 width = 0u;
+    U32 height = 0u;
+    bool historyValid = false;
+    float lastCamPos[3] = {0.0f, 0.0f, 0.0f};
+    bool hasLastCamPos = false;
+    float lastSunRad[3] = {0.0f, 0.0f, 0.0f};
+    float lastProbeAmb = 0.0f;
+    bool hasLastEnv = false;
+    U32 envFastAdaptFrames = 0u;
+
+    bool hasResources() const noexcept
+    {
+        return giHistTex != nullptr || giTempTex != nullptr || giPrevGeoTex != nullptr;
+    }
+
+    std::uint64_t vramBytes() const noexcept
+    {
+        const std::uint64_t px = static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height);
+        if (px == 0u) return 0u;
+        std::uint64_t total = 0u;
+        if (giHistTex)    total += px * 16ull;
+        if (giTempTex)    total += px * 16ull;
+        if (giPrevGeoTex) total += px * 4ull;
+        return total;
+    }
+
+    bool retireFenceSafe(
+        void* devPtr, void* qPtr,
+        void* fencePtr, void* fenceEventPtr, UINT64& fenceVal,
+        void* presFencePtr, void* presFenceEventPtr, UINT64& presFenceVal,
+        UINT64 presCount) noexcept
+    {
+        bool ok = true;
+        const std::uint64_t px = static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height);
+        if (giHistTex && !retireD3D12ResourceFenceDeferredOrDrain(
+                giHistTex, px * 16ull,
+                devPtr, qPtr, fencePtr, fenceEventPtr, fenceVal,
+                presFencePtr, presFenceEventPtr, presFenceVal, presCount, "dxr-restir-gi-hist-retire"))
+        {
+            ok = false;
+        }
+        if (giTempTex && !retireD3D12ResourceFenceDeferredOrDrain(
+                giTempTex, px * 16ull,
+                devPtr, qPtr, fencePtr, fenceEventPtr, fenceVal,
+                presFencePtr, presFenceEventPtr, presFenceVal, presCount, "dxr-restir-gi-temp-retire"))
+        {
+            ok = false;
+        }
+        if (giPrevGeoTex && !retireD3D12ResourceFenceDeferredOrDrain(
+                giPrevGeoTex, px * 4ull,
+                devPtr, qPtr, fencePtr, fenceEventPtr, fenceVal,
+                presFencePtr, presFenceEventPtr, presFenceVal, presCount, "dxr-restir-gi-geo-retire"))
+        {
+            ok = false;
+        }
+        if (ok)
+        {
+            width = 0u;
+            height = 0u;
+        }
+        historyValid = false;
+        hasLastCamPos = false;
+        hasLastEnv = false;
+        envFastAdaptFrames = 0u;
+        return ok;
+    }
+
+    void releaseAssumedDrained() noexcept
+    {
+        if (giHistTex)    { giHistTex->Release();    giHistTex = nullptr; }
+        if (giTempTex)    { giTempTex->Release();    giTempTex = nullptr; }
+        if (giPrevGeoTex) { giPrevGeoTex->Release(); giPrevGeoTex = nullptr; }
+        width = 0u;
+        height = 0u;
+        historyValid = false;
+        hasLastCamPos = false;
+        hasLastEnv = false;
+        envFastAdaptFrames = 0u;
+    }
+
+    bool ensureReady(
+        ID3D12Device* dev,
+        U32 w,
+        U32 h,
+        void* devPtr, void* qPtr,
+        void* fencePtr, void* fenceEventPtr, UINT64& fenceVal,
+        void* presFencePtr, void* presFenceEventPtr, UINT64& presFenceVal,
+        UINT64 presCount) noexcept
+    {
+        if (!dev || w < 64u || h < 64u) return false;
+        // CSRestirGiTemporalMain performs in-place typed UAV load/store on R32G32B32A32_UINT giTempTex;
+        // verify hardware support and fall back cleanly to 1-spp diffuse GI if unsupported.
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT fmtSup = {};
+        fmtSup.Format = DXGI_FORMAT_R32G32B32A32_UINT;
+        if (FAILED(dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fmtSup, sizeof(fmtSup))) ||
+            (fmtSup.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) == 0u)
+        {
+            return false;
+        }
+        if ((width != w || height != h) && hasResources())
+        {
+            if (!retireFenceSafe(
+                    devPtr, qPtr, fencePtr, fenceEventPtr, fenceVal,
+                    presFencePtr, presFenceEventPtr, presFenceVal, presCount))
+            {
+                return false;
+            }
+        }
+
+        auto createTex2d = [&](ID3D12Resource*& dst, DXGI_FORMAT fmt, const wchar_t* debugName) noexcept -> bool
+        {
+            if (dst) return true;
+            D3D12_HEAP_PROPERTIES hp = {};
+            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            hp.CreationNodeMask = 1u;
+            hp.VisibleNodeMask = 1u;
+
+            D3D12_RESOURCE_DESC rd = {};
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            rd.Width = w;
+            rd.Height = h;
+            rd.DepthOrArraySize = 1u;
+            rd.MipLevels = 1u;
+            rd.Format = fmt;
+            rd.SampleDesc.Count = 1u;
+            rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if (FAILED(firedodo_d3d12_kept_surfaces::createWorldSurface(
+                    dev, &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, &dst)) || !dst)
+            {
+                dst = nullptr;
+                return false;
+            }
+            (void)dst->SetName(debugName);
+            return true;
+        };
+
+        const bool wasAllocated = (giHistTex != nullptr && giTempTex != nullptr && giPrevGeoTex != nullptr &&
+                                   width == w && height == h);
+        if (!createTex2d(giHistTex, DXGI_FORMAT_R32G32B32A32_UINT, L"Firedodo_DxrRestirGiHistory") ||
+            !createTex2d(giTempTex, DXGI_FORMAT_R32G32B32A32_UINT, L"Firedodo_DxrRestirGiTemp") ||
+            !createTex2d(giPrevGeoTex, DXGI_FORMAT_R32_UINT, L"Firedodo_DxrRestirGiPrevGeo"))
+        {
+            width = w;
+            height = h;
+            (void)retireFenceSafe(
+                devPtr, qPtr, fencePtr, fenceEventPtr, fenceVal,
+                presFencePtr, presFenceEventPtr, presFenceVal, presCount);
+            return false;
+        }
+        width = w;
+        height = h;
+        if (!wasAllocated)
+        {
+            historyValid = false;
+            hasLastCamPos = false;
+        }
+        return true;
+    }
+};
+
+static DxrRestirGiResources sDxrRestirGiResources{};
+
+// The grid of traced light in the air in front of the camera, see firedodo_d3d12_dxr_air_light_internal.h.
+// The DXR pass reads one texture and fills the other, and the see-through surfaces of the next frame read the
+// one that was filled last. Both rest in COMMON, so the direct and the async compute queue can use them alike.
+struct DxrAirLightResources
+{
+    std::array<ID3D12Resource*, 2> grids{};
+    std::uint32_t newest = 0u;
+    bool valid = false; // grids[newest] holds light, seen in this view:
+    firedodo_dxr_air_light::View view{};
+    std::mutex mutex; // guards newest, valid and view against the thread that draws
+
+    bool hasResources() const noexcept { return grids[0] != nullptr || grids[1] != nullptr; }
+
+    std::uint64_t vramBytes() const noexcept
+    {
+        return ((grids[0] ? 1ull : 0ull) + (grids[1] ? 1ull : 0ull)) * firedodo_dxr_air_light::gridBytes();
+    }
+
+    void forget() noexcept
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        valid = false;
+    }
+
+    void publishFilled(const firedodo_dxr_air_light::View& filledView) noexcept
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        newest ^= 1u;
+        view = filledView;
+        valid = true;
+    }
+
+    ID3D12Resource* newestFilled(firedodo_dxr_air_light::View& outView) noexcept
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        outView = view;
+        return valid ? grids[newest] : nullptr;
+    }
+
+    bool ensureReady(ID3D12Device* dev) noexcept
+    {
+        using namespace firedodo_dxr_air_light;
+        for (ID3D12Resource*& grid : grids)
+        {
+            if (grid) continue;
+            D3D12_HEAP_PROPERTIES hp = {};
+            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            hp.CreationNodeMask = 1u;
+            hp.VisibleNodeMask = 1u;
+            D3D12_RESOURCE_DESC rd = {};
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+            rd.Width = kCellsX;
+            rd.Height = kCellsY;
+            rd.DepthOrArraySize = static_cast<UINT16>(kTextureDepth);
+            rd.MipLevels = 1u;
+            rd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            rd.SampleDesc.Count = 1u;
+            rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if (FAILED(dev->CreateCommittedResource(
+                    &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                    __uuidof(ID3D12Resource), reinterpret_cast<void**>(&grid))) || !grid)
+            {
+                grid = nullptr;
+                forget();
+                return false;
+            }
+            (void)grid->SetName(L"Wildfire_DxrAirLight");
+        }
+        return true;
+    }
+
+    bool retireFenceSafe(
+        void* devPtr, void* qPtr,
+        void* fencePtr, void* fenceEventPtr, UINT64& fenceVal,
+        void* presFencePtr, void* presFenceEventPtr, UINT64& presFenceVal,
+        UINT64 presCount) noexcept
+    {
+        forget();
+        bool ok = true;
+        for (ID3D12Resource*& grid : grids)
+        {
+            if (grid && !retireD3D12ResourceFenceDeferredOrDrain(
+                    grid, firedodo_dxr_air_light::gridBytes(),
+                    devPtr, qPtr, fencePtr, fenceEventPtr, fenceVal,
+                    presFencePtr, presFenceEventPtr, presFenceVal, presCount, "dxr-air-light-retire"))
+            {
+                ok = false;
+            }
+        }
+        return ok;
+    }
+
+    void releaseAssumedDrained() noexcept
+    {
+        forget();
+        for (ID3D12Resource*& grid : grids)
+        {
+            if (grid) { grid->Release(); grid = nullptr; }
+        }
+    }
+};
+static DxrAirLightResources sDxrAirLight{};
+
+// Club-safe directional emissive surface lighting (ReSTIR DI area-light proxies for DXR Path Tracing).
+// Controlled live via RenderDXREmissiveLights (default TRUE) & RenderDXREmissiveLightStrength (default 0.65).
+// Uses thin-panel directional lobes, giant horizontal dance-floor/ceiling exclusion, tight local reach,
+// neon-cluster merging, and hue-preserving soft-knee compression so neon signs & screens cast crisp shadowed
+// colored light without washing out dark Second Life clubs.
 static constexpr std::uint32_t kMaxDxrEmissiveLights = 32u;
 struct DxrGpuEmissiveLight
 {
     float posCamRelAndRadius[4];
     float colorAndClearance[4];
     std::uint32_t texSlotAndFlags[4];
+    std::uint32_t geomSpan[4]; // x=firstIndex, y=baseVertex, z=vbArenaKind, w=indexCount
 };
-static_assert(sizeof(DxrGpuEmissiveLight) == 48u, "DxrGpuEmissiveLight must match HLSL 48-byte layout");
+static_assert(sizeof(DxrGpuEmissiveLight) == 64u, "DxrGpuEmissiveLight must match HLSL 64-byte layout");
 
 struct DxrEmissiveLightsResources
 {
@@ -451,8 +750,14 @@ struct DxrEmissiveLightsResources
         float radius = 0.0f;
         float color[3] = {0.0f, 0.0f, 0.0f};
         float clearR = 0.0f;
+        float panelAxis[3] = {0.0f, 0.0f, 1.0f};
+        bool isFlatPanel = false;
         std::uint32_t texSlot = 0u;
         std::uint32_t texFlags = 0u;
+        std::uint32_t firstIndex = 0xFFFFFFFFu;
+        std::uint32_t baseVertex = 0u;
+        std::uint32_t vbArenaKind = 0u;
+        std::uint32_t indexCount = 0u;
         float score = 0.0f;
         UINT64 lastSeenPresent = 0u;
     };
@@ -464,6 +769,7 @@ struct DxrEmissiveLightsResources
     std::vector<CachedWorldEntry> stickyWorld;
     std::uint64_t cachedSnapEpoch = 0u;
     float cachedCamPos[3] = {0.0f, 0.0f, 0.0f};
+    float cachedStrength = -1.0f;
     bool hasCachedCamPos = false;
 
     bool hasResources() const noexcept
@@ -476,6 +782,7 @@ struct DxrEmissiveLightsResources
         cachedWorld.clear();
         stickyWorld.clear();
         cachedSnapEpoch = 0u;
+        cachedStrength = -1.0f;
         hasCachedCamPos = false;
     }
 
@@ -529,10 +836,12 @@ static std::atomic<ID3D12Resource*> sLastDxrRestirDiRes{nullptr};
 static std::atomic<ID3D12Resource*> sLastDxrDiffuseGiRes{nullptr};
 static std::atomic<bool> sCurrentFrameDlssRrEvalDecision{false};
 static std::atomic<bool> sCurrentFrameSkipHandDenoiseForRr{false};
+static std::atomic<bool> sCurrentFrameRestirTemporalDenoiseActive{false};
 static std::atomic<bool> sCurrentFramePtReplaceIndirectActive{false};
 static std::atomic<bool> sCurrentFrameIndirectSplitValid{false};
 static std::atomic<bool> sCurrentFrameWaterRtHalfValid{false};
 static std::atomic<bool> sRestirDiLastDispatchHealthy{false};
+static std::atomic<bool> sRestirGiLastDispatchHealthy{false};
 static std::atomic<std::uint32_t> sRestirDiLastWidth{0u};
 static std::atomic<std::uint32_t> sRestirDiLastHeight{0u};
 static std::atomic<std::uint32_t> sDxrActivePunctualLightCount{0u};
@@ -662,6 +971,159 @@ struct DxrRadCacheResources
 
 static DxrRadCacheResources sDxrRadCacheResources{};
 
+// Wildfire Phase 2 (Neural Radiance Cache - SM 6.6 FP16, SM 6.10 dx::linalg-ready):
+// 6-level tetrahedral Multi-Resolution Hash Grid (32768 entries/level) + dual-head 16->32->32->6 MLP.
+// Total VRAM ~8.8 MB (15.2 MB less than legacy 24 MB voxel radiance cache); all buffers rest in COMMON.
+struct DxrNrcResources
+{
+    static constexpr U32 kMaxSamples = 16384u;
+    static constexpr U32 kTotalPairs = 900u + 6u * 32768u; // 197,508 pairs
+    static constexpr UINT64 kSamplesBytes    = static_cast<UINT64>(1u + kMaxSamples * 2u) * 16ull; // 512 KB
+    static constexpr UINT64 kInferBytes      = static_cast<UINT64>(kTotalPairs) * 4ull;            // 772 KB
+    static constexpr UINT64 kTrainStateBytes = static_cast<UINT64>(kTotalPairs) * 32ull;           // 6.03 MB
+    static constexpr UINT64 kGradBytes       = static_cast<UINT64>(kTotalPairs) * 8ull;            // 1.51 MB
+
+    ID3D12Resource* samplesBuf    = nullptr; // RWStructuredBuffer<uint4>
+    ID3D12Resource* inferBuf      = nullptr; // StructuredBuffer/RWStructuredBuffer<uint> (FP16x2 EMA)
+    ID3D12Resource* trainStateBuf = nullptr; // RWStructuredBuffer<float4> (param, ema, m, v)
+    ID3D12Resource* gradBuf       = nullptr; // RWStructuredBuffer<int> (fixed-point grad accum)
+
+    bool  historyValid = false;
+    float lastCamPos[3] = {0.0f, 0.0f, 0.0f};
+    bool  hasLastCamPos = false;
+    float lastSunRad[3] = {0.0f, 0.0f, 0.0f};
+    float lastProbeAmb = 0.0f;
+    bool  hasLastEnv = false;
+    U32   frameCounter = 0u;
+    U32   trainedFrames = 0u;
+    U32   totalAdamSteps = 0u;
+    U32   fastAdaptFrames = 0u;
+    U32   initSeed = 1u;
+
+    bool hasResources() const noexcept
+    {
+        return samplesBuf != nullptr || inferBuf != nullptr || trainStateBuf != nullptr || gradBuf != nullptr;
+    }
+
+    std::uint64_t vramBytes() const noexcept
+    {
+        std::uint64_t total = 0u;
+        if (samplesBuf)    total += kSamplesBytes;
+        if (inferBuf)      total += kInferBytes;
+        if (trainStateBuf) total += kTrainStateBytes;
+        if (gradBuf)       total += kGradBytes;
+        return total;
+    }
+
+    bool retireFenceSafe(
+        void* devPtr, void* qPtr,
+        void* fencePtr, void* fenceEventPtr, UINT64& fenceVal,
+        void* presFencePtr, void* presFenceEventPtr, UINT64& presFenceVal,
+        UINT64 presCount) noexcept
+    {
+        bool ok = true;
+        if (samplesBuf && !retireD3D12ResourceFenceDeferredOrDrain(
+                samplesBuf, kSamplesBytes,
+                devPtr, qPtr, fencePtr, fenceEventPtr, fenceVal,
+                presFencePtr, presFenceEventPtr, presFenceVal, presCount, "dxr-nrc-samples-retire"))
+        {
+            ok = false;
+        }
+        if (inferBuf && !retireD3D12ResourceFenceDeferredOrDrain(
+                inferBuf, kInferBytes,
+                devPtr, qPtr, fencePtr, fenceEventPtr, fenceVal,
+                presFencePtr, presFenceEventPtr, presFenceVal, presCount, "dxr-nrc-infer-retire"))
+        {
+            ok = false;
+        }
+        if (trainStateBuf && !retireD3D12ResourceFenceDeferredOrDrain(
+                trainStateBuf, kTrainStateBytes,
+                devPtr, qPtr, fencePtr, fenceEventPtr, fenceVal,
+                presFencePtr, presFenceEventPtr, presFenceVal, presCount, "dxr-nrc-state-retire"))
+        {
+            ok = false;
+        }
+        if (gradBuf && !retireD3D12ResourceFenceDeferredOrDrain(
+                gradBuf, kGradBytes,
+                devPtr, qPtr, fencePtr, fenceEventPtr, fenceVal,
+                presFencePtr, presFenceEventPtr, presFenceVal, presCount, "dxr-nrc-grad-retire"))
+        {
+            ok = false;
+        }
+        historyValid = false;
+        hasLastCamPos = false;
+        hasLastEnv = false;
+        trainedFrames = 0u;
+        totalAdamSteps = 0u;
+        fastAdaptFrames = 0u;
+        return ok;
+    }
+
+    void releaseAssumedDrained() noexcept
+    {
+        auto rel = [](ID3D12Resource*& r) noexcept {
+            if (r) { r->Release(); r = nullptr; }
+        };
+        rel(samplesBuf);
+        rel(inferBuf);
+        rel(trainStateBuf);
+        rel(gradBuf);
+        historyValid = false;
+        hasLastCamPos = false;
+        hasLastEnv = false;
+        trainedFrames = 0u;
+        totalAdamSteps = 0u;
+        fastAdaptFrames = 0u;
+    }
+
+    bool ensureReady(ID3D12Device* dev) noexcept
+    {
+        if (!dev)
+        {
+            return false;
+        }
+        if (samplesBuf && inferBuf && trainStateBuf && gradBuf)
+        {
+            return true;
+        }
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        auto createBuf = [&](ID3D12Resource*& outRes, UINT64 bytes, const wchar_t* name) noexcept -> bool {
+            if (outRes) return true;
+            D3D12_RESOURCE_DESC bd = {};
+            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            bd.Width = bytes;
+            bd.Height = 1u;
+            bd.DepthOrArraySize = 1u;
+            bd.MipLevels = 1u;
+            bd.Format = DXGI_FORMAT_UNKNOWN;
+            bd.SampleDesc.Count = 1u;
+            bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if (FAILED(dev->CreateCommittedResource(
+                    &hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON,
+                    nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&outRes))) || !outRes)
+            {
+                return false;
+            }
+            (void)outRes->SetName(name);
+            return true;
+        };
+        if (!createBuf(samplesBuf, kSamplesBytes, L"Firedodo_DxrNrcSamples") ||
+            !createBuf(inferBuf, kInferBytes, L"Firedodo_DxrNrcInfer") ||
+            !createBuf(trainStateBuf, kTrainStateBytes, L"Firedodo_DxrNrcTrainState") ||
+            !createBuf(gradBuf, kGradBytes, L"Firedodo_DxrNrcGrad"))
+        {
+            return false;
+        }
+        historyValid = false;
+        trainedFrames = 0u;
+        return true;
+    }
+};
+
+static DxrNrcResources sDxrNrcResources{};
+
 static void publishDxrBridgeTlasAndRtVramBytes(
     UINT64 tlasBytes,
     UINT64 blasBytes,
@@ -675,7 +1137,10 @@ static void publishDxrBridgeTlasAndRtVramBytes(
     if (reflRes && px > 0u) total += px * 8ull;   // R16G16B16A16_FLOAT
     if (shadowRes && px > 0u) total += px * 8ull; // R16G16B16A16_FLOAT (Paket 5)
     total += sDxrRestirDiResources.vramBytes();
+    total += sDxrRestirGiResources.vramBytes();
+    total += sDxrAirLight.vramBytes();
     total += sDxrRadCacheResources.vramBytes();
+    total += sDxrNrcResources.vramBytes();
     sDxrBridgeTlasAndRtVramBytes.store(total, std::memory_order_relaxed);
 }
 }
@@ -692,7 +1157,7 @@ bool FiredodoRenderBridge::isDXREnabled() const
         return tActiveBridgeRenderPacket->settings.renderDirectXRaytracing;
     }
     static LLCachedControl<bool> sDXREnabled(gSavedSettings, "RenderDirectXRaytracing", false);
-    return sDXREnabled();
+    return sDXREnabled() && !firedodo_d3d12_cutover::firedodoRayTracingAwaited();
 }
 
 void FiredodoRenderBridge::setDXREnabled(bool enabled)
@@ -720,8 +1185,10 @@ void FiredodoRenderBridge::shutdownDXR()
     sLastDxrRestirDiRes.store(nullptr, std::memory_order_release);
     sLastDxrDiffuseGiRes.store(nullptr, std::memory_order_release);
     sRestirDiLastDispatchHealthy.store(false, std::memory_order_release);
+    sRestirGiLastDispatchHealthy.store(false, std::memory_order_release);
     sCurrentFrameDlssRrEvalDecision.store(false, std::memory_order_release);
     sCurrentFrameSkipHandDenoiseForRr.store(false, std::memory_order_release);
+    sCurrentFrameRestirTemporalDenoiseActive.store(false, std::memory_order_release);
     sCurrentFramePtReplaceIndirectActive.store(false, std::memory_order_release);
     sCurrentFrameIndirectSplitValid.store(false, std::memory_order_release);
     sDxrBridgeTlasAndRtVramBytes.store(0u, std::memory_order_relaxed);
@@ -747,15 +1214,20 @@ void FiredodoRenderBridge::shutdownDXR()
         sDxrMultiPartMetaUpload[0] || sDxrMultiPartExtrasUpload[0] ||
         sDxrMultiPartMetaUpload[1] || sDxrMultiPartExtrasUpload[1] ||
         sDxrMultiPartMetaUpload[2] || sDxrMultiPartExtrasUpload[2] ||
-        sDxrBindlessCbUpload || sDxrFallbackMetaUpload ||
+        sDxrBindlessCbUpload || sDxrSkyExtUpload || sDxrFallbackMetaUpload ||
         sDxrBindlessCsPso || sDxrRestirTemporalPso || sDxrRestirSpatialShadePso || sDxrRestirDenoisePso ||
+        sDxrRestirGiTemporalPso || sDxrRestirGiSpatialPso ||
         sDxrRadCacheResolvePso || sDxrBindlessRootSig ||
+        sDxrNrcTrainRootSig || sDxrNrcTrainGradPso || sDxrNrcTrainOptPso ||
         sDxrSerRtPso || sDxrSerSbtUpload ||
         sDxrOmmBakePso || sDxrOmmBakeRootSig ||
         sDxrGpuTimestampRing.hasResources() ||
         sDxrRestirDiResources.hasResources() ||
+        sDxrRestirGiResources.hasResources() ||
+        sDxrAirLight.hasResources() ||
         sDxrEmissiveLights.hasResources() ||
-        sDxrRadCacheResources.hasResources())
+        sDxrRadCacheResources.hasResources() ||
+        sDxrNrcResources.hasResources())
     {
         if (!waitBridgeD3D12QueueForRelease(
                 mD3D12Device, mD3D12Queue,
@@ -773,8 +1245,11 @@ void FiredodoRenderBridge::shutdownDXR()
     releaseDxrBindlessResourcesAssumedDrained(true);
     sDxrGpuTimestampRing.releaseAssumedDrained();
     sDxrRestirDiResources.releaseAssumedDrained();
+    sDxrRestirGiResources.releaseAssumedDrained();
+    sDxrAirLight.releaseAssumedDrained();
     sDxrEmissiveLights.releaseAssumedDrained();
     sDxrRadCacheResources.releaseAssumedDrained();
+    sDxrNrcResources.releaseAssumedDrained();
 
     if (mInstanceDescBuffer)
     {
@@ -882,10 +1357,10 @@ bool FiredodoRenderBridge::allocateRTResources(U32 w, U32 h)
         return false;
     }
 
-    mRTReflectionSharedD3D12 = MakeD3D12Tex(dev12, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, true);
+    mRTReflectionSharedD3D12 = MakeD3D12Tex(dev12, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &mRTReflectionSharedD3D12);
     // Paket 5: FP16 RGBA carries (shadowVis, shadowHitT, reflHitDist, reflValid) for contact-hardening soft RT shadows.
-    mRTShadowSharedD3D12 = MakeD3D12Tex(dev12, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, true);
-    mRTDiffuseGiSharedD3D12 = MakeD3D12Tex(dev12, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, true);
+    mRTShadowSharedD3D12 = MakeD3D12Tex(dev12, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &mRTShadowSharedD3D12);
+    mRTDiffuseGiSharedD3D12 = MakeD3D12Tex(dev12, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &mRTDiffuseGiSharedD3D12);
     mRTReflectionGL = nullptr;
     mRTReflectionGLHandle = nullptr;
     mRTShadowGL = nullptr;
@@ -916,6 +1391,88 @@ bool FiredodoRenderBridge::allocateRTResources(U32 w, U32 h)
     LL_INFOS("Firedodo") << "DXR RT Resources allocated: " << w << "x" << h
                          << " (Native D3D12 DEFAULT UAV)" << LL_ENDL;
     return true;
+}
+
+// Dynamic resolution has given the world another size: ray tracing's surfaces follow in the same go, and what it
+// remembers of the picture before goes with them. shadowDepth is the old depth surface that belongs to the traced sun
+// shadow. Without this the lamps would be drawn the ordinary way for one picture, a blink at every change.
+// A size of 0 lets the surfaces go, so that the next picture makes them in the memory that is in use then.
+void FiredodoRenderBridge::followWorldSize(U32 w, U32 h, void* shadowDepth) noexcept
+{
+    namespace kept = firedodo_d3d12_kept_surfaces;
+    auto& store = kept::store();
+    constexpr D3D12_RESOURCE_STATES kRest = D3D12_RESOURCE_STATE_COMMON;
+    if (w == 0u || h == 0u)
+    {
+        (void)allocateRTResources(0u, 0u);
+        (void)sDxrRestirDiResources.retireFenceSafe(
+            mD3D12Device, mD3D12Queue,
+            mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
+            mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
+            mD3D12PresentCount);
+        (void)sDxrRestirGiResources.retireFenceSafe(
+            mD3D12Device, mD3D12Queue,
+            mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
+            mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
+            mD3D12PresentCount);
+        sLastDxrRestirDiRes.store(nullptr, std::memory_order_release);
+        return;
+    }
+    if (mRTReflectionSharedD3D12 && mRTShadowSharedD3D12 && mRTDiffuseGiSharedD3D12 && (mRTTexWidth != w || mRTTexHeight != h))
+    {
+        ID3D12Resource* const shadow = reinterpret_cast<ID3D12Resource*>(mRTShadowSharedD3D12);
+        const bool remembered = shadowDepth && firedodoGetPrevFrameDxrShadowMaskResource() == shadow &&
+            store.trade(&mRTShadowSharedD3D12, &mRTReflectionSharedD3D12);
+        if (remembered) shadow->AddRef();
+        if (allocateRTResources(w, h) && remembered)
+        {
+            ID3D12Resource* const made = reinterpret_cast<ID3D12Resource*>(mRTShadowSharedD3D12);
+            store.carry(shadow, made, kRest, kept::Carry::Guided, static_cast<ID3D12Resource*>(shadowDepth));
+            firedodoPublishPrevFrameDxrShadowMaskResource(made);
+        }
+        if (remembered) shadow->Release();
+    }
+
+    DxrRestirDiResources& lamps = sDxrRestirDiResources;
+    if (lamps.hasResources() && (lamps.width != w || lamps.height != h))
+    {
+        const bool ready = firedodoIsDxrRestirDiReadyForFrame(lamps.width, lamps.height);
+        const DxrRestirDiResources before = lamps; // where the camera was, and the surface that is remembered
+        const bool remembered = before.historyValid && before.resHistoryTex &&
+            store.trade(&lamps.resHistoryTex, &lamps.resTempTex);
+        if (remembered) before.resHistoryTex->AddRef();
+        const bool made = lamps.ensureReady(
+            reinterpret_cast<ID3D12Device*>(mD3D12Device), w, h, before.diDenoisedTex != nullptr,
+            mD3D12Device, mD3D12Queue,
+            mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
+            mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
+            mD3D12PresentCount);
+        if (made && remembered)
+        {
+            store.carry(before.resHistoryTex, lamps.resHistoryTex, kRest, kept::Carry::Bits);
+            lamps.historyValid = true;
+            lamps.hasLastCamPos = before.hasLastCamPos;
+            std::copy_n(before.lastCamPos, 3u, lamps.lastCamPos);
+        }
+        if (remembered) before.resHistoryTex->Release();
+        // The next picture asks whether the one before had traced lamps of its size, before it traces its own.
+        sLastDxrRestirDiRes.store(made && ready ? lamps.diRawOutTex : nullptr, std::memory_order_release);
+        if (made && ready)
+        {
+            sRestirDiLastWidth.store(w, std::memory_order_relaxed);
+            sRestirDiLastHeight.store(h, std::memory_order_relaxed);
+        }
+    }
+
+    if (sDxrRestirGiResources.hasResources() && (sDxrRestirGiResources.width != w || sDxrRestirGiResources.height != h))
+    {
+        (void)sDxrRestirGiResources.ensureReady(
+            reinterpret_cast<ID3D12Device*>(mD3D12Device), w, h,
+            mD3D12Device, mD3D12Queue,
+            mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
+            mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
+            mD3D12PresentCount);
+    }
 }
 
 static S32 sDXRInstanceSliceSlot = 0;
@@ -1240,8 +1797,12 @@ bool firedodoFinishPendingAsyncDxrComputeOnDirectQueue() noexcept
         sLastDxrRestirDiRes.store(nullptr, std::memory_order_release);
         sLastDxrDiffuseGiRes.store(nullptr, std::memory_order_release);
         sRestirDiLastDispatchHealthy.store(false, std::memory_order_release);
+        sRestirGiLastDispatchHealthy.store(false, std::memory_order_release);
         sDxrRestirDiResources.historyValid = false;
+        sDxrRestirGiResources.historyValid = false;
+        sDxrAirLight.forget();
         sDxrRadCacheResources.historyValid = false;
+        sDxrNrcResources.historyValid = false;
     }
 
     return reflectionFenced;
@@ -1252,6 +1813,7 @@ void FiredodoRenderBridge::releaseRTResources()
     sLastDxrRestirDiRes.store(nullptr, std::memory_order_release);
     sLastDxrDiffuseGiRes.store(nullptr, std::memory_order_release);
     sRestirDiLastDispatchHealthy.store(false, std::memory_order_release);
+    sRestirGiLastDispatchHealthy.store(false, std::memory_order_release);
     extern void firedodoInvalidatePrevFrameDxrShadowMaskResource() noexcept;
     firedodoInvalidatePrevFrameDxrShadowMaskResource();
     (void)firedodoFinishPendingAsyncDxrComputeOnDirectQueue();
@@ -1314,6 +1876,17 @@ void FiredodoRenderBridge::releaseRTResources()
         {
             allRetired = false;
         }
+        unmapDxrUploadPointer(sDxrSkyExtUpload, sDxrSkyExtMapped);
+        if (sDxrSkyExtUpload &&
+            !retireD3D12ResourceFenceDeferredOrDrain(
+                sDxrSkyExtUpload, 0u,
+                mD3D12Device, mD3D12Queue,
+                mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
+                mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
+                mD3D12PresentCount, "dxr-rt-sky-ext-upload-retire"))
+        {
+            allRetired = false;
+        }
         unmapDxrUploadPointer(sDxrFallbackMetaUpload, sDxrFallbackMetaMapped);
         if (sDxrFallbackMetaUpload &&
             !retireD3D12ResourceFenceDeferredOrDrain(
@@ -1366,6 +1939,24 @@ void FiredodoRenderBridge::releaseRTResources()
         {
             allRetired = false;
         }
+        if (sDxrRestirGiResources.hasResources() &&
+            !sDxrRestirGiResources.retireFenceSafe(
+                mD3D12Device, mD3D12Queue,
+                mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
+                mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
+                mD3D12PresentCount))
+        {
+            allRetired = false;
+        }
+        if (sDxrAirLight.hasResources() &&
+            !sDxrAirLight.retireFenceSafe(
+                mD3D12Device, mD3D12Queue,
+                mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
+                mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
+                mD3D12PresentCount))
+        {
+            allRetired = false;
+        }
         if (sDxrEmissiveLights.hasResources() &&
             !sDxrEmissiveLights.retireFenceSafe(
                 mD3D12Device, mD3D12Queue,
@@ -1377,6 +1968,15 @@ void FiredodoRenderBridge::releaseRTResources()
         }
         if (sDxrRadCacheResources.hasResources() &&
             !sDxrRadCacheResources.retireFenceSafe(
+                mD3D12Device, mD3D12Queue,
+                mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
+                mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
+                mD3D12PresentCount))
+        {
+            allRetired = false;
+        }
+        if (sDxrNrcResources.hasResources() &&
+            !sDxrNrcResources.retireFenceSafe(
                 mD3D12Device, mD3D12Queue,
                 mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
                 mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
@@ -1403,8 +2003,11 @@ void FiredodoRenderBridge::releaseRTResources()
     }
     if (mRTReflectionSharedD3D12 || mRTShadowSharedD3D12 || mRTDiffuseGiSharedD3D12 ||
         sDxrRestirDiResources.hasResources() ||
+        sDxrRestirGiResources.hasResources() ||
+        sDxrAirLight.hasResources() ||
         sDxrEmissiveLights.hasResources() ||
         sDxrRadCacheResources.hasResources() ||
+        sDxrNrcResources.hasResources() ||
         sDynamicSkinnedBLASBuffer || sDynamicSkinnedScratchBuffer ||
         !sDynamicSkinnedSliceBlasCache.empty() ||
         sSkinnedBlasSlabPool.hasAnyResources() ||
@@ -1418,7 +2021,7 @@ void FiredodoRenderBridge::releaseRTResources()
         sDxrMultiPartMetaUpload[0] || sDxrMultiPartExtrasUpload[0] ||
         sDxrMultiPartMetaUpload[1] || sDxrMultiPartExtrasUpload[1] ||
         sDxrMultiPartMetaUpload[2] || sDxrMultiPartExtrasUpload[2] ||
-        sDxrBindlessCbUpload || sDxrFallbackMetaUpload)
+        sDxrBindlessCbUpload || sDxrSkyExtUpload || sDxrFallbackMetaUpload)
     {
         if (!waitBridgeD3D12QueueForRelease(
                 mD3D12Device, mD3D12Queue,
@@ -1433,8 +2036,11 @@ void FiredodoRenderBridge::releaseRTResources()
     releaseDynamicSkinnedBLASResourcesAssumedDrained();
     releaseDxrBindlessResourcesAssumedDrained(false);
     sDxrRestirDiResources.releaseAssumedDrained();
+    sDxrRestirGiResources.releaseAssumedDrained();
+    sDxrAirLight.releaseAssumedDrained();
     sDxrEmissiveLights.releaseAssumedDrained();
     sDxrRadCacheResources.releaseAssumedDrained();
+    sDxrNrcResources.releaseAssumedDrained();
 
     destroySharedD3D12GLTexture(mRTReflectionSharedD3D12, mRTReflectionGL, mRTReflectionGLHandle);
 
@@ -1901,28 +2507,34 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
     sLastDxrRestirDiRes.store(nullptr, std::memory_order_release);
     sLastDxrDiffuseGiRes.store(nullptr, std::memory_order_release);
     sRestirDiLastDispatchHealthy.store(false, std::memory_order_release);
+    sRestirGiLastDispatchHealthy.store(false, std::memory_order_release);
     if (!isDXREnabled() || firedodoIsNativeRtxBudgetSuppressed())
     {
         mDXRActive = false;
         const bool allowRetireNow =
             !isDXREnabled() ||
             (currentNativeRtxBudgetProbe() != nullptr) ||
-            sAllowDxrCacheRetireWhileSuppressed.load(std::memory_order_relaxed);
+            sAllowDxrCacheRetireWhileSuppressed.load(std::memory_order_acquire);
         if (allowRetireNow)
         {
-            if (hasAnyDxrAccelerationCaches())
+            if (hasAnyDxrAccelerationCaches() || mRTReflectionSharedD3D12 || mRTShadowSharedD3D12 ||
+                sDxrRestirDiResources.hasResources() || sDxrRestirGiResources.hasResources() ||
+                sDxrRadCacheResources.hasResources() ||
+                sDxrNrcResources.hasResources() || sDxrAirLight.hasResources())
             {
                 if (currentNativeRtxBudgetProbe() == nullptr && isDXREnabled())
                 {
-                    sNativeRtxBudgetHysteresis.retiredCacheBytes = std::max<UINT64>(
-                        sNativeRtxBudgetHysteresis.retiredCacheBytes,
-                        estimateLiveDxrAccelerationCacheBytes());
-                    sNativeRtxBudgetHysteresis.cachesRetiredInEpisode = true;
+                    std::uint32_t rw = 0u, rh = 0u, ow = 0u, oh = 0u;
+                    if (!firedodoGetNativeD3D12ActiveRenderSize(&rw, &rh, &ow, &oh) || rw == 0u || rh == 0u)
+                    {
+                        rw = mSwapChainWidth;
+                        rh = mSwapChainHeight;
+                    }
+                    const UINT64 fullDxrBytes =
+                        std::max<UINT64>(estimateLiveDxrAccelerationCacheBytes(), firedodoQueryDxrGpuVramBytes()) +
+                        firedodoEstimateDxrDenoiseTargetBytes(rw, rh, firedodoQueryDirectNativeDxrRestirDiEnabled());
+                    sNativeRtxBudgetHysteresis.recordRetiredBytes(fullDxrBytes);
                 }
-            }
-            if (hasAnyDxrAccelerationCaches() || mRTReflectionSharedD3D12 || mRTShadowSharedD3D12 ||
-                sDxrRestirDiResources.hasResources() || sDxrRadCacheResources.hasResources())
-            {
                 releaseRTResources();
             }
             if (mTLASBuffer || mScratchBuffer || mInstanceDescBuffer)
@@ -2024,8 +2636,10 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
     const bool hasBindlessScene =
         isFullCutover &&
         firedodoQueryDirectNativeDxrBindlessSceneV1(queue, refl12, shadow12, &dxrScene);
-    std::vector<FiredodoDxrStaticPartV1> rawStaticParts;
-    std::vector<FiredodoDxrStaticPartV1> staticParts;
+    static thread_local std::vector<FiredodoDxrStaticPartV1> rawStaticParts;
+    static thread_local std::vector<FiredodoDxrStaticPartV1> staticParts;
+    rawStaticParts.clear();
+    staticParts.clear();
     std::uint64_t queriedStaticSnapEpoch = 0u;
     std::size_t rawStaticPartCount = 0u;
     uint64_t staticPartsSerial = 0u;
@@ -2051,15 +2665,20 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
     std::vector<FiredodoDxrStaticPartV1> skinnedParts;
     std::vector<std::uint64_t> skinnedSliceKeys;
     std::vector<std::uint64_t> skinnedPoseHashes;
+    std::vector<FiredodoGpuInstanceMetaV1> proxySubMeta;
+    std::vector<std::array<float, 4>> proxySubExtras;
     uint64_t skinnedPartsSerial = 0u;
     uint64_t skinnedPartsFence = 0u;
     ID3D12Resource* queriedSkinnedVb = nullptr;
     ID3D12Resource* queriedRiggedIb = nullptr;
+    ID3D12Resource* queriedDynamicVb = nullptr;
+    ID3D12Resource* queriedDynamicIb = nullptr;
     if (hasBindlessScene)
     {
         (void)firedodoQueryDirectNativeDxrSkinnedPartsV1(
             queue, &rawSkinnedParts, &skinnedSliceKeys, &skinnedPoseHashes,
-            &skinnedPartsSerial, &skinnedPartsFence, &queriedSkinnedVb, &queriedRiggedIb);
+            &skinnedPartsSerial, &skinnedPartsFence, &queriedSkinnedVb, &queriedRiggedIb,
+            &proxySubMeta, &proxySubExtras, &queriedDynamicVb, &queriedDynamicIb);
     }
 
     auto* const bridgeFence = reinterpret_cast<ID3D12Fence*>(mD3D12Fence);
@@ -2096,7 +2715,8 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
     std::uint32_t skinnedRetiredCount = 0u;
     UINT64 maxSkinnedScratchBytes = 0u;
     const bool hasSkinnedCandidates =
-        hasBindlessScene && !rawSkinnedParts.empty() && queriedSkinnedVb && queriedRiggedIb;
+        hasBindlessScene && !rawSkinnedParts.empty() &&
+        ((queriedSkinnedVb && queriedRiggedIb) || (queriedDynamicVb && queriedDynamicIb));
     const bool useSkinnedMultiPartBlas = prepareMultiPartDynamicSkinnedBLASResources(
         hasSkinnedCandidates ? dev5 : nullptr,
         hasSkinnedCandidates ? queriedSkinnedVb : nullptr,
@@ -2117,7 +2737,9 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
         skinnedRefittedCount,
         skinnedReusedCount,
         skinnedRetiredCount,
-        maxSkinnedScratchBytes) &&
+        maxSkinnedScratchBytes,
+        hasSkinnedCandidates ? queriedDynamicVb : nullptr,
+        hasSkinnedCandidates ? queriedDynamicIb : nullptr) &&
         !skinnedParts.empty() &&
         (skinnedCacheIndices.size() == skinnedParts.size());
     skinnedPrepareCpu.finish();
@@ -2126,8 +2748,10 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
     const bool isMultiPartStatic = hasBindlessScene &&
         ((rawStaticPartCount >= 2u) || (useSkinnedMultiPartBlas && rawStaticPartCount >= 1u)) &&
         multiPartVb && multiPartIb;
-    std::vector<std::size_t> multiPartCacheIndices;
-    std::vector<D3D12_GPU_VIRTUAL_ADDRESS> multiPartBlasAddrs;
+    static thread_local std::vector<std::size_t> multiPartCacheIndices;
+    static thread_local std::vector<D3D12_GPU_VIRTUAL_ADDRESS> multiPartBlasAddrs;
+    multiPartCacheIndices.clear();
+    multiPartBlasAddrs.clear();
     bool anyMultiPartNeedsBuild = false;
     bool multiPartTlasGrew = false;
     UINT64 maxStaticScratchBytes = 0u;
@@ -2422,19 +3046,23 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                     sCachedMultiPartStaticSnap.sumIndices = staticIndices;
                     sCachedMultiPartStaticSnap.maxEndVert = maxEndVertCalc;
                     sCachedMultiPartStaticSnap.maxEndIdx = maxEndIdxCalc;
-                    sCachedMultiPartStaticSnap.admittedParts = staticParts;
-                    sCachedMultiPartStaticSnap.cacheIndices = multiPartCacheIndices;
+                    sCachedMultiPartStaticSnap.admittedParts.swap(staticParts);
+                    sCachedMultiPartStaticSnap.cacheIndices.swap(multiPartCacheIndices);
+                    activeStaticPartsPtr = &sCachedMultiPartStaticSnap.admittedParts;
+                    activeStaticCacheIndicesPtr = &sCachedMultiPartStaticSnap.cacheIndices;
+                    const auto& snapParts = sCachedMultiPartStaticSnap.admittedParts;
+                    const auto& snapCacheIndices = sCachedMultiPartStaticSnap.cacheIndices;
                     sCachedMultiPartStaticSnap.packedBlasAddrs = multiPartBlasAddrs;
-                    sCachedMultiPartStaticSnap.packedStaticInstDescs.resize(staticParts.size());
+                    sCachedMultiPartStaticSnap.packedStaticInstDescs.resize(snapParts.size());
                     sCachedMultiPartStaticSnap.alphaCutPartIndices.clear();
-                    sCachedMultiPartStaticSnap.packedMeta.resize(staticParts.size());
-                    sCachedMultiPartStaticSnap.packedExtras.resize(staticParts.size() * 4u);
+                    sCachedMultiPartStaticSnap.packedMeta.resize(snapParts.size());
+                    sCachedMultiPartStaticSnap.packedExtras.resize(snapParts.size() * 4u);
                     const float camX = pack.mCameraPosition.mV[0];
                     const float camY = pack.mCameraPosition.mV[1];
                     const float camZ = pack.mCameraPosition.mV[2];
-                    for (std::size_t pi = 0u; pi < staticParts.size(); ++pi)
+                    for (std::size_t pi = 0u; pi < snapParts.size(); ++pi)
                     {
-                        const auto& sp = staticParts[pi];
+                        const auto& sp = snapParts[pi];
                         sCachedMultiPartStaticSnap.packedMeta[pi] = sp.instanceMeta;
                         std::memcpy(
                             &sCachedMultiPartStaticSnap.packedExtras[pi * 4u],
@@ -2451,15 +3079,17 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                         }
                         std::memcpy(desc.Transform, sp.worldTransform, sizeof(desc.Transform));
                         desc.InstanceID = static_cast<UINT>(pi);
-                        // Wildfire R154c + R159f: 3-bit hardware RT InstanceMask:
+                        // Wildfire R154c + R159f + SkyVis: 4-bit hardware RT InstanceMask:
                         //   bit 0 (0x01) = reflection/primary/bounce visibility
                         //   bit 1 (0x02) = sun shadow caster
                         //   bit 2 (0x04) = local punctual light shadow caster
+                        //   bit 3 (0x08) = static world/architecture (excludes rigged avatars for sky-visibility rays)
                         // Compact lamp housings keep 0x03 (reflect + crisp sun shadow) without self-shadowing local lights.
-                        desc.InstanceMask = sp.noShadowCaster
+                        desc.InstanceMask = (sp.noShadowCaster
                             ? 0x01u
-                            : (sp.noLocalLightShadowCaster ? 0x03u : 0x07u);
-                        const std::size_t ci = multiPartCacheIndices[pi];
+                            : (sp.noLocalLightShadowCaster ? 0x03u : 0x07u)) |
+                            (sp.isAttachment ? 0u : 0x08u);
+                        const std::size_t ci = snapCacheIndices[pi];
                         const MultiPartStaticBlasEntry* entryPtr =
                             (ci < sMultiPartStaticBlasCache.size()) ? &sMultiPartStaticBlasCache[ci] : nullptr;
                         desc.Flags = computeDxrStaticInstanceFlags(
@@ -2472,6 +3102,13 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                 }
                 catch (...)
                 {
+                    if (activeStaticPartsPtr == &sCachedMultiPartStaticSnap.admittedParts)
+                    {
+                        staticParts.swap(sCachedMultiPartStaticSnap.admittedParts);
+                        multiPartCacheIndices.swap(sCachedMultiPartStaticSnap.cacheIndices);
+                        activeStaticPartsPtr = &staticParts;
+                        activeStaticCacheIndicesPtr = &multiPartCacheIndices;
+                    }
                     sCachedMultiPartStaticSnap.invalidate();
                 }
             }
@@ -2580,6 +3217,9 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
             {
                 if (++sNextDxrInstDescRev == 0u) sNextDxrInstDescRev = 1u;
                 sCachedMultiPartStaticSnap.instDescRev = sNextDxrInstDescRev;
+            }
+            if (!pendingCompactions.empty() && sCachedMultiPartStaticSnap.snapshotEpoch != 0u)
+            {
                 sCachedMultiPartStaticSnap.blasCacheMutationEpoch = sMultiPartBlasCacheMutationEpoch;
             }
             if (!pendingCompactions.empty())
@@ -2662,7 +3302,8 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
         activeStaticPartCount > 0u &&
         sCachedMultiPartStaticSnap.packedBlasAddrs.size() == activeStaticPartCount &&
         sCachedMultiPartStaticSnap.packedStaticInstDescs.size() == activeStaticPartCount;
-    std::vector<D3D12_GPU_VIRTUAL_ADDRESS> curSkinnedBlasAddrs;
+    static thread_local std::vector<D3D12_GPU_VIRTUAL_ADDRESS> curSkinnedBlasAddrs;
+    curSkinnedBlasAddrs.clear();
     if (useSkinnedMultiPartBlas)
     {
         curSkinnedBlasAddrs.reserve(activeSkinnedPartCount);
@@ -2996,9 +3637,10 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                             shouldForceDistantFoliageOpaque(activeStaticParts[i], camPos.mV[0], camPos.mV[1], camPos.mV[2]);
                         std::memcpy(desc.Transform, activeStaticParts[i].worldTransform, sizeof(desc.Transform));
                         desc.InstanceID = i;
-                        desc.InstanceMask = activeStaticParts[i].noShadowCaster
+                        desc.InstanceMask = (activeStaticParts[i].noShadowCaster
                             ? 0x01u
-                            : (activeStaticParts[i].noLocalLightShadowCaster ? 0x03u : 0x07u);
+                            : (activeStaticParts[i].noLocalLightShadowCaster ? 0x03u : 0x07u)) |
+                            (activeStaticParts[i].isAttachment ? 0u : 0x08u);
                         const std::size_t ci = activeStaticCacheIndices[i];
                         const MultiPartStaticBlasEntry* entryPtr =
                             (ci < sMultiPartStaticBlasCache.size()) ? &sMultiPartStaticBlasCache[ci] : nullptr;
@@ -3092,9 +3734,10 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                             shouldForceDistantFoliageOpaque(activeStaticParts[i], camPos.mV[0], camPos.mV[1], camPos.mV[2]);
                         std::memcpy(pInstData[i].Transform, activeStaticParts[i].worldTransform, sizeof(pInstData[i].Transform));
                         pInstData[i].InstanceID = i;
-                        pInstData[i].InstanceMask = activeStaticParts[i].noShadowCaster
+                        pInstData[i].InstanceMask = (activeStaticParts[i].noShadowCaster
                             ? 0x01u
-                            : (activeStaticParts[i].noLocalLightShadowCaster ? 0x03u : 0x07u);
+                            : (activeStaticParts[i].noLocalLightShadowCaster ? 0x03u : 0x07u)) |
+                            (activeStaticParts[i].isAttachment ? 0u : 0x08u);
                         const std::size_t ci = activeStaticCacheIndices[i];
                         const MultiPartStaticBlasEntry* entryPtr =
                             (ci < sMultiPartStaticBlasCache.size()) ? &sMultiPartStaticBlasCache[ci] : nullptr;
@@ -3270,6 +3913,7 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
     bool dxrTsRecordedRestir = false;
     bool dxrTsRecordedRadCache = false;
     bool dxrTsRecordedWaterRt = false;
+    bool dxrTsRecordedRestirGi = false;
     if (dxrTsCanRecord)
     {
         cmdList4->EndQuery(sDxrGpuTimestampRing.queryHeap, D3D12_QUERY_TYPE_TIMESTAMP, dxrTsBase + 0u);
@@ -3787,8 +4431,15 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                 continue;
             }
             auto& cacheEntry = sDynamicSkinnedSliceBlasCache[skinnedCacheIndices[si]];
+            const bool isDynFlexiPart = (skinnedParts[si].instanceMeta.vbArenaKind == 3u);
+            ID3D12Resource* const blasVbRes = isDynFlexiPart ? queriedDynamicVb : queriedSkinnedVb;
+            ID3D12Resource* const blasIbRes = isDynFlexiPart ? queriedDynamicIb : queriedRiggedIb;
+            if (!blasVbRes || !blasIbRes)
+            {
+                continue;
+            }
             auto geomDesc = describeDxrTrianglesWithStride(
-                *queriedSkinnedVb, *queriedRiggedIb, kNativeSkinnedVertexStrideBytes, skinnedParts[si].range);
+                *blasVbRes, *blasIbRes, kNativeSkinnedVertexStrideBytes, skinnedParts[si].range);
             D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS blasInputs = {};
             blasInputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
             blasInputs.Flags =
@@ -3993,9 +4644,15 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
            static_cast<bool>(gSavedSettings.getBOOL("RenderDXRTraceShadowMask")));
     bool dispatchedBindlessCs = false;
     bool dispatchedRestirDi = false;
+    bool dispatchedRestirGi = false;
     bool dispatchedRadCache = false;
+    bool dispatchedNrc = false;
+    float nrcSunRadThisFrame[3] = {0.0f, 0.0f, 0.0f};
+    float nrcProbeAmbThisFrame = 0.0f;
     ID3D12Resource* restirPublishedTex = nullptr;
     float restirCamPosThisFrame[3] = {0.0f, 0.0f, 0.0f};
+    bool dispatchedAirLight = false;
+    firedodo_dxr_air_light::View airLightViewThisFrame{};
     const bool bindlessInputsReady =
         hasBindlessScene &&
         dxrScene.srvHeap &&
@@ -4045,7 +4702,66 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
         const std::int32_t activePtUserMode = firedodoGetActiveDxrQualityUserMode();
         const bool ptSoftVramRelease = firedodoIsNativePtVramSoftPressure();
         const bool multiBounceSettingEnabled = firedodoQueryDirectNativeDxrMultiBounceGiEnabled();
+        const bool nrcSettingEnabled = firedodoQueryDirectNativeDxrNeuralRadianceCacheEnabled();
+        const bool nrcPipelineReady =
+            (sDxrNrcTrainRootSig != nullptr) &&
+            (sDxrNrcTrainGradPso != nullptr) &&
+            (sDxrNrcTrainOptPso != nullptr);
+        // Spread auxiliary PT structure allocations across resume frames after a VRAM pause:
+        // warmup 4 (frame 0): core RT refl/shadow/GI + bootstrap BVH;
+        // warmup 3 (frame 1): ReSTIR DI; warmup 2 (frame 2): NRC/RadCache + AirLight.
+        const U32 dxrResumeWarmup =
+            sNativeRtxBudgetHysteresis.resumeWarmupFramesRemaining.load(std::memory_order_acquire);
+        const bool allowRestirAllocThisFrame =
+            (dxrResumeWarmup < 4u) || sDxrRestirDiResources.hasResources();
+        const bool allowSecondaryGiAllocThisFrame =
+            (dxrResumeWarmup < 3u);
+        if (dxrResumeWarmup > 0u)
+        {
+            sNativeRtxBudgetHysteresis.resumeWarmupFramesRemaining.store(
+                dxrResumeWarmup - 1u, std::memory_order_release);
+        }
+
+        const bool wantNrc =
+            multiBounceSettingEnabled &&
+            nrcSettingEnabled &&
+            indirectBounceActive &&
+            (activePtTier >= 3u) &&
+            nrcPipelineReady &&
+            (allowSecondaryGiAllocThisFrame || sDxrNrcResources.hasResources());
+        bool nrcReady = false;
+        if (wantNrc)
+        {
+            const bool hadNrc = sDxrNrcResources.hasResources();
+            nrcReady = sDxrNrcResources.ensureReady(dev5);
+            if (nrcReady && !hadNrc)
+            {
+                publishDxrBridgeTlasAndRtVramBytes(
+                    mTLASSize, mBLASSize, mRTReflectionSharedD3D12, mRTShadowSharedD3D12, mRTTexWidth, mRTTexHeight);
+            }
+        }
+        const bool retireNrcNow =
+            !multiBounceSettingEnabled ||
+            !nrcSettingEnabled ||
+            (activePtTier < 3u && (ptSoftVramRelease || activePtUserMode == 1 || activePtUserMode == 2));
+        if (retireNrcNow && sDxrNrcResources.hasResources())
+        {
+            (void)sDxrNrcResources.retireFenceSafe(
+                mD3D12Device, mD3D12Queue,
+                mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
+                mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
+                mD3D12PresentCount);
+            publishDxrBridgeTlasAndRtVramBytes(
+                mTLASSize, mBLASSize, mRTReflectionSharedD3D12, mRTShadowSharedD3D12, mRTTexWidth, mRTTexHeight);
+        }
+        else if (!nrcReady && sDxrNrcResources.hasResources())
+        {
+            sDxrNrcResources.historyValid = false;
+        }
+
+        // Legacy 24 MB voxel cache is mutually exclusive with NRC (live A/B fallback when RenderDXRNeuralRadianceCache=FALSE).
         const bool retireRadCacheNow =
+            nrcReady ||
             !multiBounceSettingEnabled ||
             (activePtTier < 3u && (ptSoftVramRelease || activePtUserMode == 1 || activePtUserMode == 2));
         if (retireRadCacheNow && sDxrRadCacheResources.hasResources())
@@ -4062,15 +4778,16 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
             multiBounceSettingEnabled &&
             indirectBounceActive &&
             (activePtTier >= 3u) &&
-            (sDxrRadCacheResolvePso != nullptr);
-        if (!wantMultiBounceGi && sDxrRadCacheResources.hasResources())
+            (nrcReady || (sDxrRadCacheResolvePso != nullptr));
+        if ((!wantMultiBounceGi || nrcReady) && sDxrRadCacheResources.hasResources())
         {
             // Keep the 24 MB cache allocated across brief Auto downshifts to avoid churn,
             // but mark history invalid so re-entering Tier 3 cleanly resets stale cells.
             sDxrRadCacheResources.historyValid = false;
         }
         bool radCacheReady = false;
-        if (wantMultiBounceGi)
+        if (wantMultiBounceGi && !nrcReady &&
+            (allowSecondaryGiAllocThisFrame || sDxrRadCacheResources.hasResources()))
         {
             const bool hadRadCache = sDxrRadCacheResources.hasResources();
             radCacheReady = sDxrRadCacheResources.ensureReady(dev5);
@@ -4081,7 +4798,64 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
             }
         }
 
+        // Wildfire Path Tracing Phase 2: Spatiotemporal ReSTIR GI on diffuse bounce-1 (Tier 3, live A/B toggleable).
+        // Evaluate ReSTIR GI readiness before ReSTIR DI so Phase 3.2 can retire stand-in emissive proxy
+        // lamps whenever ReSTIR GI is actively sampling all emissive surfaces at 100% physical energy.
+        const bool restirGiSettingEnabled = firedodoQueryDirectNativeDxrRestirGiEnabled();
+        const bool retireRestirGiNow =
+            !restirGiSettingEnabled ||
+            !splitDiffGiActive ||
+            (activePtTier < 3u && (ptSoftVramRelease || activePtUserMode == 1 || activePtUserMode == 2));
+        if (retireRestirGiNow && sDxrRestirGiResources.hasResources())
+        {
+            (void)sDxrRestirGiResources.retireFenceSafe(
+                mD3D12Device, mD3D12Queue,
+                mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
+                mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
+                mD3D12PresentCount);
+            publishDxrBridgeTlasAndRtVramBytes(
+                mTLASSize, mBLASSize, mRTReflectionSharedD3D12, mRTShadowSharedD3D12, mRTTexWidth, mRTTexHeight);
+        }
+        const bool wantRestirGi =
+            restirGiSettingEnabled &&
+            splitDiffGiActive &&
+            (activePtTier >= 3u) &&
+            (activeVelocityRes != nullptr) &&
+            (dxrScene.restirGiSlotBase > 0u) &&
+            (sDxrRestirGiTemporalPso != nullptr) &&
+            (sDxrRestirGiSpatialPso != nullptr);
+        if (!wantRestirGi && sDxrRestirGiResources.hasResources())
+        {
+            sDxrRestirGiResources.historyValid = false;
+        }
+        bool restirGiReady = false;
+        if (wantRestirGi && (allowSecondaryGiAllocThisFrame || sDxrRestirGiResources.hasResources()))
+        {
+            const bool hadRestirGi = sDxrRestirGiResources.hasResources();
+            const U32 prevGiW = sDxrRestirGiResources.width;
+            const U32 prevGiH = sDxrRestirGiResources.height;
+            restirGiReady = sDxrRestirGiResources.ensureReady(
+                dev5, w, h,
+                mD3D12Device, mD3D12Queue,
+                mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
+                mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
+                mD3D12PresentCount);
+            if (restirGiReady && (!hadRestirGi || prevGiW != w || prevGiH != h))
+            {
+                publishDxrBridgeTlasAndRtVramBytes(
+                    mTLASSize, mBLASSize, mRTReflectionSharedD3D12, mRTShadowSharedD3D12, mRTTexWidth, mRTTexHeight);
+            }
+        }
+
         const bool restirSettingEnabled = firedodoQueryDirectNativeDxrRestirDiEnabled();
+        const float emissiveStrength = firedodoQueryDirectNativeDxrEmissiveLightStrength();
+        const bool emissiveLightsEnabled =
+            firedodoQueryDirectNativeDxrEmissiveLightsEnabled() && (emissiveStrength > 0.01f);
+        // Phase 3.2: Under active ReSTIR GI, bounce-1 resamples ALL authored emissive surfaces
+        // directly at full physical energy (no 32-light cap, no MIS energy hole, and skips the
+        // stand-in RIS/shadow loop in CSRestirDiSpatialShadeMain). Keep stand-in emissive proxy
+        // lamps intact for Tier 2 and RenderDXRRestirGi=FALSE fallback.
+        const bool useStandInEmissiveLights = emissiveLightsEnabled && !restirGiReady;
         const bool retireRestirNow =
             !restirSettingEnabled ||
             (activePtTier < 2u && (ptSoftVramRelease || activePtUserMode == 1));
@@ -4106,19 +4880,34 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
             publishDxrBridgeTlasAndRtVramBytes(
                 mTLASSize, mBLASSize, mRTReflectionSharedD3D12, mRTShadowSharedD3D12, mRTTexWidth, mRTTexHeight);
         }
+        else if (!useStandInEmissiveLights && sDxrEmissiveLights.hasResources())
+        {
+            (void)sDxrEmissiveLights.retireFenceSafe(
+                mD3D12Device, mD3D12Queue,
+                mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
+                mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
+                mD3D12PresentCount);
+        }
         // Phase 1 (F8): Do not gate wantRestirDi on dxrScene.restirOpaqueActive (which waits for trace readiness);
         // warm up ReSTIR on frame 0 while raster still draws punctual lights, then composite ignores frame 0 until
         // restirDiOpaqueHandledThisFrame flips true on frame 1 (zero deadlock, zero double-lighting, zero black frames).
+        // Also allow ReSTIR when stand-in emissive lights are active in rooms with 0 SL punctual lights.
         const bool wantRestirDi =
             restirSettingEnabled &&
             (activePtTier >= 2u) &&
-            (dxrScene.punctualLightCount > 0u) &&
+            ((dxrScene.punctualLightCount > 0u) || (useStandInEmissiveLights && activeStaticPartCount > 0u)) &&
             (activeVelocityRes != nullptr) &&
             (sDxrRestirTemporalPso != nullptr) &&
             (sDxrRestirSpatialShadePso != nullptr);
-        const bool wantRestirDenoise = wantRestirDi && !skipHandDenoiseForRr && (sDxrRestirDenoisePso != nullptr);
+        // Phase 1 (Temporal ReSTIR Denoise): When the temporal + 2-pass À-trous ReSTIR denoiser is active
+        // in Pass_ReblurSplitDenoiseDxrSpecAndDiffGi, skip the legacy 1-pass spatial CSRestirDiDenoiseMain
+        // here (avoiding double-denoising and saving async compute time). Setting RenderDXRRestirTemporalDenoise=FALSE
+        // immediately restores the legacy 1-pass path as a live A/B fallback.
+        const bool useLegacy1PassRestirDenoise = !firedodoQueryCurrentFrameRestirTemporalDenoiseActive();
+        const bool wantRestirDenoise =
+            wantRestirDi && !skipHandDenoiseForRr && useLegacy1PassRestirDenoise && (sDxrRestirDenoisePso != nullptr);
         bool restirDiReady = false;
-        if (wantRestirDi)
+        if (wantRestirDi && allowRestirAllocThisFrame)
         {
             restirDiReady = sDxrRestirDiResources.ensureReady(
                 dev5, w, h, wantRestirDenoise,
@@ -4135,9 +4924,35 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
         const bool runRestirDenoise =
             restirDiReady && wantRestirDenoise && (sDxrRestirDiResources.diDenoisedTex != nullptr);
 
+        // Light in the air for see-through surfaces. They need it when the traced light replaces the raster ambient.
+        bool airLightReady = false;
+        if (splitDiffGiActive && (activePtTier >= 2u) && (sDxrAirLightPso != nullptr) &&
+            dxrScene.airLightSrvLogicalSlot > 0u && dxrScene.airLightUavLogicalSlot > 0u &&
+            firedodoQueryCurrentFramePtReplaceIndirectActive() &&
+            (allowSecondaryGiAllocThisFrame || sDxrAirLight.hasResources()))
+        {
+            const bool hadGrids = sDxrAirLight.hasResources();
+            airLightReady = sDxrAirLight.ensureReady(dev5);
+            if (!hadGrids)
+            {
+                publishDxrBridgeTlasAndRtVramBytes(
+                    mTLASSize, mBLASSize, mRTReflectionSharedD3D12, mRTShadowSharedD3D12, mRTTexWidth, mRTTexHeight);
+            }
+        }
+        else if (sDxrAirLight.hasResources() && activePtTier < 2u && (ptSoftVramRelease || activePtUserMode == 1))
+        {
+            (void)sDxrAirLight.retireFenceSafe(
+                mD3D12Device, mD3D12Queue,
+                mD3D12Fence, mD3D12FenceEvent, mD3D12FenceValue,
+                mD3D12PresentFence, mD3D12PresentFenceEvent, mD3D12PresentFenceValue,
+                mD3D12PresentCount);
+        }
+
+        // Always cover all reserved bindless DXR descriptor slots through 8251u so inactive
+        // NRC/RadCache/ReSTIR/DiffGI slots can always be overwritten with valid NULL descriptors.
         uint32_t maxSlotNeeded = std::max(
             std::max(reflSlot, shadowSlot),
-            std::max(kDxrDepthSrvLogicalSlot, kDxrThinGBufSrvLogicalSlot));
+            std::max(kDxrDepthSrvLogicalSlot, kDirectNativeDxrRadCacheResolvedUavSlot));
         if (writeRrGuides)
         {
             maxSlotNeeded = std::max(maxSlotNeeded, kDxrRrNormalsUavLogicalSlot);
@@ -4153,8 +4968,16 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
         if (restirDiReady)
         {
             maxSlotNeeded = std::max(maxSlotNeeded, kDirectNativeDxrRestirDenoisedUavSlot);
+            if (dxrScene.restirTop4SrvLogicalSlot > 0u)
+            {
+                maxSlotNeeded = std::max(maxSlotNeeded, dxrScene.restirTop4SrvLogicalSlot);
+            }
+            if (dxrScene.restirTop4UavLogicalSlot > 0u)
+            {
+                maxSlotNeeded = std::max(maxSlotNeeded, dxrScene.restirTop4UavLogicalSlot);
+            }
         }
-        if (radCacheReady)
+        if (nrcReady || radCacheReady)
         {
             maxSlotNeeded = std::max(maxSlotNeeded, kDirectNativeDxrRadCacheResolvedUavSlot);
         }
@@ -4167,6 +4990,18 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
         if (waterRtDispatchReady)
         {
             maxSlotNeeded = std::max(maxSlotNeeded, kDirectNativeWaterRtHalfReflUavSlot);
+        }
+        if (airLightReady)
+        {
+            maxSlotNeeded = std::max({maxSlotNeeded, dxrScene.airLightSrvLogicalSlot, dxrScene.airLightUavLogicalSlot});
+        }
+        if (dxrScene.restirGiSlotBase > 0u)
+        {
+            maxSlotNeeded = std::max(maxSlotNeeded, dxrScene.restirGiSlotBase + 5u);
+        }
+        if (dxrScene.skyAndDynamicSlotBase > 0u)
+        {
+            maxSlotNeeded = std::max(maxSlotNeeded, dxrScene.skyAndDynamicSlotBase + 2u);
         }
         const D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc = dxrScene.srvHeap->GetDesc();
 
@@ -4236,6 +5071,13 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                 diffUavDesc.Texture2D.MipSlice = 0u;
                 dev5->CreateUnorderedAccessView(diffGi12, nullptr, &diffUavDesc, slotCpuHandle(kDirectNativeDxrDiffGiUavSlot));
             }
+            else
+            {
+                D3D12_UNORDERED_ACCESS_VIEW_DESC nullDiffUav = {};
+                nullDiffUav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                nullDiffUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                dev5->CreateUnorderedAccessView(nullptr, nullptr, &nullDiffUav, slotCpuHandle(kDirectNativeDxrDiffGiUavSlot));
+            }
             if (waterRtDispatchReady)
             {
                 D3D12_SHADER_RESOURCE_VIEW_DESC wsSrvDesc = {};
@@ -4250,6 +5092,22 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                 whUavDesc.Texture2D.MipSlice = 0u;
                 dev5->CreateUnorderedAccessView(dxrScene.waterRtHalfReflResource, nullptr, &whUavDesc, slotCpuHandle(kDirectNativeWaterRtHalfReflUavSlot));
             }
+            if (airLightReady)
+            {
+                D3D12_SHADER_RESOURCE_VIEW_DESC airSrvDesc = {};
+                airSrvDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                airSrvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+                airSrvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                airSrvDesc.Texture3D.MipLevels = 1u;
+                dev5->CreateShaderResourceView(
+                    sDxrAirLight.grids[sDxrAirLight.newest], &airSrvDesc, slotCpuHandle(dxrScene.airLightSrvLogicalSlot));
+                D3D12_UNORDERED_ACCESS_VIEW_DESC airUavDesc = {};
+                airUavDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                airUavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+                airUavDesc.Texture3D.WSize = firedodo_dxr_air_light::kTextureDepth;
+                dev5->CreateUnorderedAccessView(
+                    sDxrAirLight.grids[sDxrAirLight.newest ^ 1u], nullptr, &airUavDesc, slotCpuHandle(dxrScene.airLightUavLogicalSlot));
+            }
 
             if (writeRrGuides)
             {
@@ -4260,84 +5118,211 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                 dev5->CreateUnorderedAccessView(rrDiffTex, nullptr, &rrUavDesc, slotCpuHandle(kDxrRrDiffuseUavLogicalSlot));
                 dev5->CreateUnorderedAccessView(rrSpecTex, nullptr, &rrUavDesc, slotCpuHandle(kDxrRrSpecularUavLogicalSlot));
                 dev5->CreateUnorderedAccessView(rrNormTex, nullptr, &rrUavDesc, slotCpuHandle(kDxrRrNormalsUavLogicalSlot));
-                if (writeRrHitDist)
+                rrUavDesc.Format = DXGI_FORMAT_R16_FLOAT;
+                dev5->CreateUnorderedAccessView(
+                    writeRrHitDist ? rrHitDistTex : nullptr, nullptr, &rrUavDesc, slotCpuHandle(kDirectNativeDxrRrHitDistUavSlot));
+            }
+            else
+            {
+                D3D12_UNORDERED_ACCESS_VIEW_DESC nullRrUav = {};
+                nullRrUav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                nullRrUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                dev5->CreateUnorderedAccessView(nullptr, nullptr, &nullRrUav, slotCpuHandle(kDxrRrDiffuseUavLogicalSlot));
+                dev5->CreateUnorderedAccessView(nullptr, nullptr, &nullRrUav, slotCpuHandle(kDxrRrSpecularUavLogicalSlot));
+                dev5->CreateUnorderedAccessView(nullptr, nullptr, &nullRrUav, slotCpuHandle(kDxrRrNormalsUavLogicalSlot));
+                nullRrUav.Format = DXGI_FORMAT_R16_FLOAT;
+                dev5->CreateUnorderedAccessView(nullptr, nullptr, &nullRrUav, slotCpuHandle(kDirectNativeDxrRrHitDistUavSlot));
+            }
+            {
+                D3D12_UNORDERED_ACCESS_VIEW_DESC nullRcUav = {};
+                nullRcUav.Format = DXGI_FORMAT_UNKNOWN;
+                nullRcUav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                nullRcUav.Buffer.FirstElement = 0u;
+                nullRcUav.Buffer.NumElements = 1u;
+                nullRcUav.Buffer.StructureByteStride = 16u;
+
+                D3D12_SHADER_RESOURCE_VIEW_DESC nullRcSrv = {};
+                nullRcSrv.Format = DXGI_FORMAT_UNKNOWN;
+                nullRcSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                nullRcSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                nullRcSrv.Buffer.FirstElement = 0u;
+                nullRcSrv.Buffer.NumElements = 1u;
+                nullRcSrv.Buffer.StructureByteStride = 16u;
+
+                if (nrcReady)
                 {
-                    rrUavDesc.Format = DXGI_FORMAT_R16_FLOAT;
-                    dev5->CreateUnorderedAccessView(rrHitDistTex, nullptr, &rrUavDesc, slotCpuHandle(kDirectNativeDxrRrHitDistUavSlot));
+                    // Phase 2 NRC reuses slots 8248 (samples UAV) and 8250 (packed FP16 EMA infer SRV) with zero extra slots;
+                    // explicitly clear unused RadCache slots 8249 & 8251 to NULL so no retired VA lingers in the heap.
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC nrcSampUav = {};
+                    nrcSampUav.Format = DXGI_FORMAT_UNKNOWN;
+                    nrcSampUav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                    nrcSampUav.Buffer.FirstElement = 0u;
+                    nrcSampUav.Buffer.NumElements = 1u + DxrNrcResources::kMaxSamples * 2u;
+                    nrcSampUav.Buffer.StructureByteStride = 16u;
+                    dev5->CreateUnorderedAccessView(
+                        sDxrNrcResources.samplesBuf, nullptr, &nrcSampUav, slotCpuHandle(kDirectNativeDxrRadCacheKeysUavSlot));
+
+                    D3D12_SHADER_RESOURCE_VIEW_DESC nrcInfSrv = {};
+                    nrcInfSrv.Format = DXGI_FORMAT_R32_TYPELESS;
+                    nrcInfSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                    nrcInfSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    nrcInfSrv.Buffer.FirstElement = 0u;
+                    nrcInfSrv.Buffer.NumElements = DxrNrcResources::kTotalPairs;
+                    nrcInfSrv.Buffer.StructureByteStride = 0u;
+                    nrcInfSrv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                    dev5->CreateShaderResourceView(
+                        sDxrNrcResources.inferBuf, &nrcInfSrv, slotCpuHandle(kDirectNativeDxrRadCacheResolvedSrvSlot));
+
+                    dev5->CreateUnorderedAccessView(nullptr, nullptr, &nullRcUav, slotCpuHandle(kDirectNativeDxrRadCacheAccumUavSlot));
+                    dev5->CreateUnorderedAccessView(nullptr, nullptr, &nullRcUav, slotCpuHandle(kDirectNativeDxrRadCacheResolvedUavSlot));
+                }
+                else if (radCacheReady)
+                {
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC rcUavDesc = {};
+                    rcUavDesc.Format = DXGI_FORMAT_UNKNOWN;
+                    rcUavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                    rcUavDesc.Buffer.FirstElement = 0u;
+                    rcUavDesc.Buffer.NumElements = DxrRadCacheResources::kCapacity;
+                    rcUavDesc.Buffer.StructureByteStride = 16u;
+                    dev5->CreateUnorderedAccessView(
+                        sDxrRadCacheResources.keysBuf, nullptr, &rcUavDesc, slotCpuHandle(kDirectNativeDxrRadCacheKeysUavSlot));
+                    dev5->CreateUnorderedAccessView(
+                        sDxrRadCacheResources.accumBuf, nullptr, &rcUavDesc, slotCpuHandle(kDirectNativeDxrRadCacheAccumUavSlot));
+                    dev5->CreateUnorderedAccessView(
+                        sDxrRadCacheResources.resolvedBuf, nullptr, &rcUavDesc, slotCpuHandle(kDirectNativeDxrRadCacheResolvedUavSlot));
+
+                    D3D12_SHADER_RESOURCE_VIEW_DESC rcSrvDesc = {};
+                    rcSrvDesc.Format = DXGI_FORMAT_UNKNOWN;
+                    rcSrvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                    rcSrvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    rcSrvDesc.Buffer.FirstElement = 0u;
+                    rcSrvDesc.Buffer.NumElements = DxrRadCacheResources::kCapacity;
+                    rcSrvDesc.Buffer.StructureByteStride = 16u;
+                    dev5->CreateShaderResourceView(
+                        sDxrRadCacheResources.resolvedBuf, &rcSrvDesc, slotCpuHandle(kDirectNativeDxrRadCacheResolvedSrvSlot));
+                }
+                else
+                {
+                    // Live Tier 3->2 / NRC-off / RadCache-off switch: overwrite slots 8248..8251 with valid NULL
+                    // descriptors every frame so SER lib_6_9 DispatchRays never sees a retired GPU virtual address.
+                    dev5->CreateUnorderedAccessView(nullptr, nullptr, &nullRcUav, slotCpuHandle(kDirectNativeDxrRadCacheKeysUavSlot));
+                    dev5->CreateUnorderedAccessView(nullptr, nullptr, &nullRcUav, slotCpuHandle(kDirectNativeDxrRadCacheAccumUavSlot));
+                    dev5->CreateShaderResourceView(nullptr, &nullRcSrv, slotCpuHandle(kDirectNativeDxrRadCacheResolvedSrvSlot));
+                    dev5->CreateUnorderedAccessView(nullptr, nullptr, &nullRcUav, slotCpuHandle(kDirectNativeDxrRadCacheResolvedUavSlot));
                 }
             }
-            if (radCacheReady)
-            {
-                D3D12_UNORDERED_ACCESS_VIEW_DESC rcUavDesc = {};
-                rcUavDesc.Format = DXGI_FORMAT_UNKNOWN;
-                rcUavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-                rcUavDesc.Buffer.FirstElement = 0u;
-                rcUavDesc.Buffer.NumElements = DxrRadCacheResources::kCapacity;
-                rcUavDesc.Buffer.StructureByteStride = 16u;
-                dev5->CreateUnorderedAccessView(
-                    sDxrRadCacheResources.keysBuf, nullptr, &rcUavDesc, slotCpuHandle(kDirectNativeDxrRadCacheKeysUavSlot));
-                dev5->CreateUnorderedAccessView(
-                    sDxrRadCacheResources.accumBuf, nullptr, &rcUavDesc, slotCpuHandle(kDirectNativeDxrRadCacheAccumUavSlot));
-                dev5->CreateUnorderedAccessView(
-                    sDxrRadCacheResources.resolvedBuf, nullptr, &rcUavDesc, slotCpuHandle(kDirectNativeDxrRadCacheResolvedUavSlot));
-
-                D3D12_SHADER_RESOURCE_VIEW_DESC rcSrvDesc = {};
-                rcSrvDesc.Format = DXGI_FORMAT_UNKNOWN;
-                rcSrvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-                rcSrvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                rcSrvDesc.Buffer.FirstElement = 0u;
-                rcSrvDesc.Buffer.NumElements = DxrRadCacheResources::kCapacity;
-                rcSrvDesc.Buffer.StructureByteStride = 16u;
-                dev5->CreateShaderResourceView(
-                    sDxrRadCacheResources.resolvedBuf, &rcSrvDesc, slotCpuHandle(kDirectNativeDxrRadCacheResolvedSrvSlot));
-            }
-            if (restirDiReady)
             {
                 D3D12_SHADER_RESOURCE_VIEW_DESC velSrvDesc = {};
                 velSrvDesc.Format = DXGI_FORMAT_R16G16_FLOAT;
                 velSrvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
                 velSrvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
                 velSrvDesc.Texture2D.MipLevels = 1u;
-                dev5->CreateShaderResourceView(activeVelocityRes, &velSrvDesc, slotCpuHandle(kDirectNativeDxrVelocitySrvSlot));
 
                 D3D12_SHADER_RESOURCE_VIEW_DESC resSrvDesc = {};
                 resSrvDesc.Format = DXGI_FORMAT_R32G32B32A32_UINT;
                 resSrvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
                 resSrvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
                 resSrvDesc.Texture2D.MipLevels = 1u;
-                dev5->CreateShaderResourceView(
-                    sDxrRestirDiResources.resHistoryTex, &resSrvDesc, slotCpuHandle(kDirectNativeDxrRestirHistSrvSlot));
-                dev5->CreateShaderResourceView(
-                    sDxrRestirDiResources.resTempTex, &resSrvDesc, slotCpuHandle(kDirectNativeDxrRestirTempSrvSlot));
 
                 D3D12_UNORDERED_ACCESS_VIEW_DESC resUavDesc = {};
                 resUavDesc.Format = DXGI_FORMAT_R32G32B32A32_UINT;
                 resUavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
                 resUavDesc.Texture2D.MipSlice = 0u;
-                dev5->CreateUnorderedAccessView(
-                    sDxrRestirDiResources.resHistoryTex, nullptr, &resUavDesc, slotCpuHandle(kDirectNativeDxrRestirHistUavSlot));
-                dev5->CreateUnorderedAccessView(
-                    sDxrRestirDiResources.resTempTex, nullptr, &resUavDesc, slotCpuHandle(kDirectNativeDxrRestirTempUavSlot));
 
                 D3D12_SHADER_RESOURCE_VIEW_DESC diOutSrvDesc = {};
                 diOutSrvDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
                 diOutSrvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
                 diOutSrvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
                 diOutSrvDesc.Texture2D.MipLevels = 1u;
-                dev5->CreateShaderResourceView(
-                    sDxrRestirDiResources.diRawOutTex, &diOutSrvDesc, slotCpuHandle(kDirectNativeDxrRestirOutSrvSlot));
 
                 D3D12_UNORDERED_ACCESS_VIEW_DESC diOutUavDesc = {};
                 diOutUavDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
                 diOutUavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
                 diOutUavDesc.Texture2D.MipSlice = 0u;
-                dev5->CreateUnorderedAccessView(
-                    sDxrRestirDiResources.diRawOutTex, nullptr, &diOutUavDesc, slotCpuHandle(kDirectNativeDxrRestirOutUavSlot));
-                if (runRestirDenoise)
+
+                D3D12_SHADER_RESOURCE_VIEW_DESC top4SrvDesc = resSrvDesc;
+                top4SrvDesc.Format = DXGI_FORMAT_R16G16B16A16_UINT;
+                D3D12_UNORDERED_ACCESS_VIEW_DESC top4UavDesc = resUavDesc;
+                top4UavDesc.Format = DXGI_FORMAT_R16G16B16A16_UINT;
+                const bool hasTop4Slots =
+                    (dxrScene.restirTop4SrvLogicalSlot > 0u && dxrScene.restirTop4UavLogicalSlot > 0u);
+
+                dev5->CreateShaderResourceView(
+                    ((restirDiReady || restirGiReady) && activeVelocityRes != nullptr) ? activeVelocityRes : nullptr,
+                    &velSrvDesc,
+                    slotCpuHandle(kDirectNativeDxrVelocitySrvSlot));
+                if (restirDiReady)
                 {
+                    dev5->CreateShaderResourceView(
+                        sDxrRestirDiResources.resHistoryTex, &resSrvDesc, slotCpuHandle(kDirectNativeDxrRestirHistSrvSlot));
+                    dev5->CreateShaderResourceView(
+                        sDxrRestirDiResources.resTempTex, &resSrvDesc, slotCpuHandle(kDirectNativeDxrRestirTempSrvSlot));
                     dev5->CreateUnorderedAccessView(
-                        sDxrRestirDiResources.diDenoisedTex, nullptr, &diOutUavDesc,
+                        sDxrRestirDiResources.resHistoryTex, nullptr, &resUavDesc, slotCpuHandle(kDirectNativeDxrRestirHistUavSlot));
+                    dev5->CreateUnorderedAccessView(
+                        sDxrRestirDiResources.resTempTex, nullptr, &resUavDesc, slotCpuHandle(kDirectNativeDxrRestirTempUavSlot));
+                    if (hasTop4Slots)
+                    {
+                        dev5->CreateShaderResourceView(
+                            sDxrRestirDiResources.resTop4Tex, &top4SrvDesc, slotCpuHandle(dxrScene.restirTop4SrvLogicalSlot));
+                        dev5->CreateUnorderedAccessView(
+                            sDxrRestirDiResources.resTop4Tex, nullptr, &top4UavDesc, slotCpuHandle(dxrScene.restirTop4UavLogicalSlot));
+                    }
+                    dev5->CreateShaderResourceView(
+                        sDxrRestirDiResources.diRawOutTex, &diOutSrvDesc, slotCpuHandle(kDirectNativeDxrRestirOutSrvSlot));
+                    dev5->CreateUnorderedAccessView(
+                        sDxrRestirDiResources.diRawOutTex, nullptr, &diOutUavDesc, slotCpuHandle(kDirectNativeDxrRestirOutUavSlot));
+                    dev5->CreateUnorderedAccessView(
+                        runRestirDenoise ? sDxrRestirDiResources.diDenoisedTex : nullptr, nullptr, &diOutUavDesc,
                         slotCpuHandle(kDirectNativeDxrRestirDenoisedUavSlot));
+                }
+                else
+                {
+                    // Live Tier 2->1 / ReSTIR-off switch: clear all ReSTIR slots to valid NULL descriptors.
+                    dev5->CreateShaderResourceView(nullptr, &resSrvDesc, slotCpuHandle(kDirectNativeDxrRestirHistSrvSlot));
+                    dev5->CreateShaderResourceView(nullptr, &resSrvDesc, slotCpuHandle(kDirectNativeDxrRestirTempSrvSlot));
+                    dev5->CreateUnorderedAccessView(nullptr, nullptr, &resUavDesc, slotCpuHandle(kDirectNativeDxrRestirHistUavSlot));
+                    dev5->CreateUnorderedAccessView(nullptr, nullptr, &resUavDesc, slotCpuHandle(kDirectNativeDxrRestirTempUavSlot));
+                    if (hasTop4Slots)
+                    {
+                        dev5->CreateShaderResourceView(nullptr, &top4SrvDesc, slotCpuHandle(dxrScene.restirTop4SrvLogicalSlot));
+                        dev5->CreateUnorderedAccessView(nullptr, nullptr, &top4UavDesc, slotCpuHandle(dxrScene.restirTop4UavLogicalSlot));
+                    }
+                    dev5->CreateShaderResourceView(nullptr, &diOutSrvDesc, slotCpuHandle(kDirectNativeDxrRestirOutSrvSlot));
+                    dev5->CreateUnorderedAccessView(nullptr, nullptr, &diOutUavDesc, slotCpuHandle(kDirectNativeDxrRestirOutUavSlot));
+                    dev5->CreateUnorderedAccessView(nullptr, nullptr, &diOutUavDesc, slotCpuHandle(kDirectNativeDxrRestirDenoisedUavSlot));
+                }
+                if (dxrScene.restirGiSlotBase > 0u)
+                {
+                    D3D12_SHADER_RESOURCE_VIEW_DESC geoSrvDesc = resSrvDesc;
+                    geoSrvDesc.Format = DXGI_FORMAT_R32_UINT;
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC geoUavDesc = resUavDesc;
+                    geoUavDesc.Format = DXGI_FORMAT_R32_UINT;
+                    const uint32_t giBase = dxrScene.restirGiSlotBase;
+                    if (restirGiReady)
+                    {
+                        dev5->CreateShaderResourceView(
+                            sDxrRestirGiResources.giHistTex, &resSrvDesc, slotCpuHandle(giBase + 0u));
+                        dev5->CreateUnorderedAccessView(
+                            sDxrRestirGiResources.giHistTex, nullptr, &resUavDesc, slotCpuHandle(giBase + 1u));
+                        dev5->CreateShaderResourceView(
+                            sDxrRestirGiResources.giTempTex, &resSrvDesc, slotCpuHandle(giBase + 2u));
+                        dev5->CreateUnorderedAccessView(
+                            sDxrRestirGiResources.giTempTex, nullptr, &resUavDesc, slotCpuHandle(giBase + 3u));
+                        dev5->CreateShaderResourceView(
+                            sDxrRestirGiResources.giPrevGeoTex, &geoSrvDesc, slotCpuHandle(giBase + 4u));
+                        dev5->CreateUnorderedAccessView(
+                            sDxrRestirGiResources.giPrevGeoTex, nullptr, &geoUavDesc, slotCpuHandle(giBase + 5u));
+                    }
+                    else
+                    {
+                        dev5->CreateShaderResourceView(nullptr, &resSrvDesc, slotCpuHandle(giBase + 0u));
+                        dev5->CreateUnorderedAccessView(nullptr, nullptr, &resUavDesc, slotCpuHandle(giBase + 1u));
+                        dev5->CreateShaderResourceView(nullptr, &resSrvDesc, slotCpuHandle(giBase + 2u));
+                        dev5->CreateUnorderedAccessView(nullptr, nullptr, &resUavDesc, slotCpuHandle(giBase + 3u));
+                        dev5->CreateShaderResourceView(nullptr, &geoSrvDesc, slotCpuHandle(giBase + 4u));
+                        dev5->CreateUnorderedAccessView(nullptr, nullptr, &geoUavDesc, slotCpuHandle(giBase + 5u));
+                    }
                 }
             }
 
@@ -4345,9 +5330,10 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
             const bool hasFgProbe = firedodoQueryDirectNativeFrameGenInputsV2(&fgProbe);
             const uint32_t reverseZFlag = hasFgProbe ? (fgProbe.reverseZ ? 1u : 0u) : 1u;
 
-            const UINT64 sliceByteOffset = static_cast<UINT64>(sDXRInstanceSliceSlot) * 256ULL;
+            const UINT64 cbSliceByteOffset = static_cast<UINT64>(sDXRInstanceSliceSlot) * static_cast<UINT64>(sizeof(DxrBindlessFrameCBData));
+            const UINT64 fallbackMetaSliceByteOffset = static_cast<UINT64>(sDXRInstanceSliceSlot) * 256ULL;
 
-            // Populate 256B DxrBindlessFrameCBData slice
+            // Populate 512B DxrBindlessFrameCBData slice
             DxrBindlessFrameCBData cbData = {};
             double invVpNormSq = 0.0;
             for (int mi = 0; mi < 16; ++mi)
@@ -4365,6 +5351,20 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                 cbData.uDxrInvViewProj[5] = 1.0f;
                 cbData.uDxrInvViewProj[10] = 1.0f;
                 cbData.uDxrInvViewProj[15] = 1.0f;
+            }
+            double vpNormSq = 0.0;
+            for (int mi = 0; mi < 16; ++mi)
+            {
+                const float v = dxrScene.viewProj[mi];
+                if (std::isfinite(v))
+                {
+                    cbData.uDxrViewProj[mi] = v;
+                    vpNormSq += static_cast<double>(v) * static_cast<double>(v);
+                }
+            }
+            if (vpNormSq < 1e-12)
+            {
+                std::memset(cbData.uDxrViewProj, 0, sizeof(cbData.uDxrViewProj));
             }
 
             const float camOx = std::isfinite(dxrScene.cameraOriginWorld[0]) ? dxrScene.cameraOriginWorld[0] : pack.mCameraPosition.mV[0];
@@ -4426,6 +5426,8 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
             cbData.uDxrGeomCounts[1] = maxStaticEndIdx;
             std::uint32_t maxSkinnedEndVert = useDynamicSkinnedBlas ? dynamicSkinnedTriVerts : 24u;
             std::uint32_t maxSkinnedEndIdx = useDynamicSkinnedBlas ? effRiggedIdxCount : 36u;
+            std::uint32_t maxDynamicEndVert = 0u;
+            std::uint32_t maxDynamicEndIdx = 0u;
             if (useSkinnedMultiPartBlas)
             {
                 maxSkinnedEndVert = 0u;
@@ -4433,8 +5435,16 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                 for (const auto& part : skinnedParts)
                 {
                     const std::uint32_t bv = static_cast<std::uint32_t>(std::max<std::int32_t>(0, part.range.baseVertex));
-                    maxSkinnedEndVert = std::max(maxSkinnedEndVert, bv + part.range.vertexCount);
-                    maxSkinnedEndIdx = std::max(maxSkinnedEndIdx, part.range.firstIndex + part.range.indexCount);
+                    if (part.instanceMeta.vbArenaKind == 3u)
+                    {
+                        maxDynamicEndVert = std::max(maxDynamicEndVert, bv + part.range.vertexCount);
+                        maxDynamicEndIdx = std::max(maxDynamicEndIdx, part.range.firstIndex + part.range.indexCount);
+                    }
+                    else
+                    {
+                        maxSkinnedEndVert = std::max(maxSkinnedEndVert, bv + part.range.vertexCount);
+                        maxSkinnedEndIdx = std::max(maxSkinnedEndIdx, part.range.firstIndex + part.range.indexCount);
+                    }
                 }
             }
             cbData.uDxrGeomCounts[2] = maxSkinnedEndVert;
@@ -4472,9 +5482,13 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
             {
                 const UINT sliceIdx = static_cast<UINT>(sDXRInstanceSliceSlot);
                 const UINT partCount32 = static_cast<UINT>(activeStaticPartCount + activeSkinnedPartCount);
-                const UINT reservePartCount32 = std::max<UINT>(partCount32, mInstanceCount);
-                const UINT64 metaBytes = static_cast<UINT64>(partCount32) * sizeof(FiredodoGpuInstanceMetaV1);
-                const UINT64 extrasBytes = static_cast<UINT64>(partCount32) * sizeof(float) * 4ULL;
+                const UINT subMatCount32 = (activeSkinnedPartCount > 0u)
+                    ? static_cast<UINT>(proxySubMeta.size())
+                    : 0u;
+                const UINT totalMetaCount32 = partCount32 + subMatCount32;
+                const UINT reservePartCount32 = std::max<UINT>(totalMetaCount32, mInstanceCount);
+                const UINT64 metaBytes = static_cast<UINT64>(totalMetaCount32) * sizeof(FiredodoGpuInstanceMetaV1);
+                const UINT64 extrasBytes = static_cast<UINT64>(totalMetaCount32) * sizeof(float) * 4ULL;
                 const UINT64 reserveMetaBytes = static_cast<UINT64>(reservePartCount32) * sizeof(FiredodoGpuInstanceMetaV1);
                 const UINT64 reserveExtrasBytes = static_cast<UINT64>(reservePartCount32) * sizeof(float) * 4ULL;
                 if (ensureDxrUploadBufferSlice(
@@ -4508,6 +5522,7 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                         msl.staticSnapEpoch == curMetaSnapEpoch &&
                         msl.staticPartCount == activeStaticPartCount;
 
+                    constexpr std::uint32_t kDxrProxyPerVertexMatFlag = (1u << 24);
                     static thread_local std::vector<FiredodoGpuInstanceMetaV1> sSkinnedMetaStagingRam;
                     static thread_local std::vector<float> sSkinnedExtrasStagingRam;
                     if (activeSkinnedPartCount > 0u)
@@ -4516,7 +5531,24 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                         sSkinnedExtrasStagingRam.resize(activeSkinnedPartCount * 4u);
                         for (std::size_t si = 0u; si < activeSkinnedPartCount; ++si)
                         {
-                            sSkinnedMetaStagingRam[si] = skinnedParts[si].instanceMeta;
+                            FiredodoGpuInstanceMetaV1 sm = skinnedParts[si].instanceMeta;
+                            if ((sm.materialFlags & kDxrProxyPerVertexMatFlag) != 0u)
+                            {
+                                const UINT relStart = sm.baseColorHeapIdx;
+                                const UINT relCount = sm.ormHeapIdx;
+                                if (relCount > 0u && relStart < subMatCount32)
+                                {
+                                    sm.baseColorHeapIdx = partCount32 + relStart;
+                                    sm.ormHeapIdx = std::min<UINT>(relCount, subMatCount32 - relStart);
+                                }
+                                else
+                                {
+                                    sm.materialFlags &= ~kDxrProxyPerVertexMatFlag;
+                                    sm.baseColorHeapIdx = 2u;
+                                    sm.ormHeapIdx = 0u;
+                                }
+                            }
+                            sSkinnedMetaStagingRam[si] = sm;
                             std::memcpy(
                                 &sSkinnedExtrasStagingRam[si * 4u],
                                 skinnedParts[si].hdrMaterialExtras,
@@ -4564,12 +5596,19 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                                 {
                                     const FiredodoGpuInstanceMetaV1& srcMeta = (i < activeStaticPartCount)
                                         ? activeStaticParts[i].instanceMeta
-                                        : skinnedParts[i - activeStaticPartCount].instanceMeta;
+                                        : sSkinnedMetaStagingRam[i - activeStaticPartCount];
                                     std::memcpy(
                                         dstMeta + static_cast<std::size_t>(i) * sizeof(FiredodoGpuInstanceMetaV1),
                                         &srcMeta,
                                         sizeof(FiredodoGpuInstanceMetaV1));
                                 }
+                            }
+                            if (subMatCount32 > 0u)
+                            {
+                                std::memcpy(
+                                    dstMeta + static_cast<std::size_t>(partCount32) * sizeof(FiredodoGpuInstanceMetaV1),
+                                    proxySubMeta.data(),
+                                    static_cast<std::size_t>(subMatCount32) * sizeof(FiredodoGpuInstanceMetaV1));
                             }
                             (void)metaBytes;
                             hasMultiPartMetaUploaded = true;
@@ -4624,6 +5663,13 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                                         sizeof(float) * 4u);
                                 }
                             }
+                            if (subMatCount32 > 0u && proxySubExtras.size() >= static_cast<std::size_t>(subMatCount32))
+                            {
+                                std::memcpy(
+                                    dstExtras + static_cast<std::size_t>(partCount32) * sizeof(float) * 4u,
+                                    proxySubExtras.data(),
+                                    static_cast<std::size_t>(subMatCount32) * sizeof(float) * 4u);
+                            }
                             (void)extrasBytes;
                             extrasReady = true;
                         }
@@ -4655,7 +5701,7 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                         extrasSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
                         extrasSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
                         extrasSrv.Buffer.FirstElement = 0u;
-                        extrasSrv.Buffer.NumElements = partCount32;
+                        extrasSrv.Buffer.NumElements = totalMetaCount32;
                         extrasSrv.Buffer.StructureByteStride = sizeof(float) * 4u;
                         dev5->CreateShaderResourceView(
                             sDxrMultiPartExtrasUpload[sliceIdx],
@@ -4671,11 +5717,12 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                     firedodo_d3d12_dxr_alpha_and_rg::activeDxrAlphaMaxHits());
             firedodo_d3d12_dxr_alpha_and_rg::sR56Telemetry.dxrAlphaDispatches.fetch_add(1u, std::memory_order_relaxed);
             cbData.uDxrFlags[0] = reverseZFlag |
+                (dlssRrEvalThisFrame ? 4u : 0u) |
                 (writeRrGuides ? 16u : 0u) |
                 (replaceShadowsActive ? 32u : 0u) |
                 (rtReflectionsActive ? 64u : 0u) |
                 dxrAlphaCapPackedFlags;
-            cbData.uDxrFlags[1] = addCamOriginFlag;
+            cbData.uDxrFlags[1] = addCamOriginFlag | firedodoQueryDirectNativeDxrLookFlagsBits();
             const uint32_t dxrDrawTexMatCount = std::min<uint32_t>(
                 firedodoQueryDirectNativeDxrDrawTexMatrixCount(), 0xFFFFu);
             const bool hasPrimaryAlbedoGBufSrv = (dxrScene.primaryAlbedoResource != nullptr);
@@ -4704,15 +5751,27 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
             cbData.uDxrIndirectParams[1] = indirectSunRad[0];
             cbData.uDxrIndirectParams[2] = indirectSunRad[1];
             cbData.uDxrIndirectParams[3] = indirectSunRad[2];
-            // R84 (DXR 6.1): Populate live region water plane height and EEP water fog color for analytic water hits.
+            // R84 (DXR 6.1): Populate live region water plane height and EEP water fog color for analytic water hits,
+            // plus active Personal Weather wetness (waterParams.z) & snow cover (waterFogColor.w) for DXR surfaces (#12).
             firedodoQueryDirectNativeDxrWaterParams(cbData.uDxrWaterParams, cbData.uDxrWaterFogColor);
-            // Fas 3 S1: Harvest emissive static-mesh surfaces into shadowed area-light proxies for ReSTIR DI
-            // only when explicitly enabled (disabled by default to avoid double-counting against PT GI and
-            // washing out SL clubs where decorative Glow/Fullbright+Glow/emissive surfaces are pervasive).
-            std::uint32_t emissiveLightCount = 0u;
-            if (kEnableDxrEmissiveAreaLightProxies && restirDiReady && activeStaticPartCount > 0u)
             {
-                if (tlasCameraCut)
+                const auto dxrWeatherSnap = firedodo_weather::readGlobalWeatherSnapshot();
+                cbData.uDxrWaterParams[2] = dxrWeatherSnap.active
+                    ? std::clamp(dxrWeatherSnap.wetness, 0.0f, 1.0f)
+                    : 0.0f;
+                cbData.uDxrWaterFogColor[3] = dxrWeatherSnap.active
+                    ? std::clamp(dxrWeatherSnap.snowCover, 0.0f, 1.0f)
+                    : 0.0f;
+            }
+            // Club-safe directional emissive area-light proxies for DXR Path Tracing (ReSTIR DI).
+            // Extracts glowing PBR emissive / SL glow surfaces with thin-panel orientation, giant horizontal
+            // dance-floor/ceiling exclusion, tight local reach (2.2..8.5 m), and 0.85 m cluster merging.
+            std::uint32_t emissiveLightCount = 0u;
+            if (useStandInEmissiveLights && restirDiReady && activeStaticPartCount > 0u)
+            {
+                const bool strengthChanged =
+                    std::fabs(emissiveStrength - sDxrEmissiveLights.cachedStrength) > 0.005f;
+                if (tlasCameraCut || strengthChanged)
                 {
                     sDxrEmissiveLights.invalidateCache();
                 }
@@ -4720,7 +5779,8 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                 if (emissiveStaticSnapEpoch != 0u &&
                     emissiveStaticSnapEpoch == sDxrEmissiveLights.cachedSnapEpoch &&
                     sDxrEmissiveLights.hasCachedCamPos &&
-                    !tlasCameraCut)
+                    !tlasCameraCut &&
+                    !strengthChanged)
                 {
                     const float ecx = camOx - sDxrEmissiveLights.cachedCamPos[0];
                     const float ecy = camOy - sDxrEmissiveLights.cachedCamPos[1];
@@ -4730,14 +5790,17 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                 if (!reuseEmissiveCache)
                 {
                     constexpr UINT64 kEmissivePersistPresentFrames = 240ull;
+                    constexpr float kEmissiveHarvestDistSq = 32.0f * 32.0f;
+                    constexpr float kEmissiveMergeDistSq = 0.85f * 0.85f;
                     static thread_local std::vector<DxrEmissiveLightsResources::CachedWorldEntry> sEmCands;
                     sEmCands.clear();
                     for (std::size_t pi = 0u; pi < activeStaticPartCount; ++pi)
                     {
                         const FiredodoDxrStaticPartV1& part = activeStaticParts[pi];
                         const std::uint32_t mFlags = part.instanceMeta.materialFlags;
-                        if ((mFlags & (1u << 19)) != 0u) { continue; } // kMatFlagDxrAlphaBlend
                         if ((mFlags & 2048u) != 0u) { continue; }      // terrain
+                        const bool isAlphaBlendPart = (mFlags & (1u << 19)) != 0u; // kMatFlagDxrAlphaBlend
+                        if (isAlphaBlendPart && part.instanceMeta.baseColor[3] < 0.25f) { continue; }
                         float emR = part.hdrMaterialExtras[0];
                         float emG = part.hdrMaterialExtras[1];
                         float emB = part.hdrMaterialExtras[2];
@@ -4752,27 +5815,49 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                         const bool hasEmTex = (samFlags & 8u) != 0u;
                         const bool emModBase = (samFlags & 16u) != 0u;
                         float maxCh = std::max({emR, emG, emB});
-                        if (maxCh < 0.20f) { continue; }
-                        float emLuma = 0.2126f * emR + 0.7152f * emG + 0.0722f * emB;
-                        if (emLuma > 3.0f)
+                        if (maxCh < (isAlphaBlendPart ? 0.50f : 0.32f)) { continue; }
+                        // Legacy SL prim tint (baseColorFactor) is authored in sRGB; decode normalized tint
+                        // chromaticity to linear so purple/magenta/cyan neon prims emit rich saturated light
+                        // instead of pale washed-out lavender/white.
+                        const bool isPbrPart = (mFlags & 32u) != 0u;
+                        if (!isPbrPart && maxCh > 1e-4f)
                         {
-                            const float sc = 3.0f / emLuma;
+                            auto srgbToLin = [](float c) noexcept -> float
+                            {
+                                const float s = std::clamp(c, 0.0f, 1.0f);
+                                return (s <= 0.04045f) ? (s * (1.0f / 12.92f)) : std::pow((s + 0.055f) * (1.0f / 1.055f), 2.4f);
+                            };
+                            const float invPeak = 1.0f / maxCh;
+                            emR = srgbToLin(emR * invPeak) * maxCh;
+                            emG = srgbToLin(emG * invPeak) * maxCh;
+                            emB = srgbToLin(emB * invPeak) * maxCh;
+                        }
+                        float emLuma = 0.2126f * emR + 0.7152f * emG + 0.0722f * emB;
+                        if (emLuma > 2.4f)
+                        {
+                            const float sc = 2.4f / emLuma;
                             emR *= sc;
                             emG *= sc;
                             emB *= sc;
-                            emLuma = 3.0f;
+                            emLuma = 2.4f;
                             maxCh = std::max({emR, emG, emB});
                         }
-                        if (maxCh > 3.5f)
+                        if (maxCh > 2.8f)
                         {
-                            const float sc = 3.5f / maxCh;
+                            const float sc = 2.8f / maxCh;
                             emR *= sc;
                             emG *= sc;
                             emB *= sc;
-                            maxCh = 3.5f;
+                            maxCh = 2.8f;
                             emLuma = 0.2126f * emR + 0.7152f * emG + 0.0722f * emB;
                         }
-                        const float effPower = std::max(emLuma, maxCh * 0.55f);
+                        emR *= emissiveStrength;
+                        emG *= emissiveStrength;
+                        emB *= emissiveStrength;
+                        emLuma *= emissiveStrength;
+                        maxCh *= emissiveStrength;
+                        const float effPower = std::max(emLuma, maxCh * 0.60f);
+                        if (effPower < 0.12f) { continue; }
 
                         const float* m = part.worldTransform;
                         const float cx = part.hasWorldCenter ? part.worldCenter[0] : m[3];
@@ -4783,35 +5868,133 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                         const float dy = cy - camOy;
                         const float dz = cz - camOz;
                         const float distSq = dx * dx + dy * dy + dz * dz;
-                        if (distSq > (48.0f * 48.0f)) { continue; }
+                        if (distSq > kEmissiveHarvestDistSq) { continue; }
+
+                        // Fynd 22: LLDrawable worldTransform carries unit scale (1,1,1), so recover true
+                        // world-space AABB dimensions from part.worldHalfExtents (fallback to matrix columns).
+                        const float hxW = std::isfinite(part.worldHalfExtents[0]) ? std::max(0.0f, part.worldHalfExtents[0]) : 0.0f;
+                        const float hyW = std::isfinite(part.worldHalfExtents[1]) ? std::max(0.0f, part.worldHalfExtents[1]) : 0.0f;
+                        const float hzW = std::isfinite(part.worldHalfExtents[2]) ? std::max(0.0f, part.worldHalfExtents[2]) : 0.0f;
+                        const bool hasWorldHalfExtents = (hxW > 1e-4f || hyW > 1e-4f || hzW > 1e-4f);
+                        const float sx2 = m[0] * m[0] + m[4] * m[4] + m[8] * m[8];
+                        const float sy2 = m[1] * m[1] + m[5] * m[5] + m[9] * m[9];
+                        const float sz2 = m[2] * m[2] + m[6] * m[6] + m[10] * m[10];
+                        const float ex = hasWorldHalfExtents
+                            ? (hxW * 2.0f)
+                            : ((sx2 > 0.0f && std::isfinite(sx2)) ? std::sqrt(sx2) : 0.0f);
+                        const float ey = hasWorldHalfExtents
+                            ? (hyW * 2.0f)
+                            : ((sy2 > 0.0f && std::isfinite(sy2)) ? std::sqrt(sy2) : 0.0f);
+                        const float ez = hasWorldHalfExtents
+                            ? (hzW * 2.0f)
+                            : ((sz2 > 0.0f && std::isfinite(sz2)) ? std::sqrt(sz2) : 0.0f);
+                        const float horizMax = std::max(ex, ey);
+                        // Exclude giant horizontal glowing dance floors, ceilings, and stage decks in SL clubs
+                        // regardless of Z-axis yaw rotation (a 7.7x7.7x0.2m floor always keeps small ez).
+                        if (horizMax > 3.2f && ez > 1e-5f && (ez < 0.35f * horizMax))
+                        {
+                            continue;
+                        }
+                        const float maxAxis = std::max({ex, ey, ez});
+                        const float minAxis = std::min({ex, ey, ez});
+                        float panelAxis[3] = {0.0f, 0.0f, 1.0f};
+                        bool isFlatPanel = false;
+                        if (maxAxis > 1e-4f && minAxis > 1e-5f && (minAxis < 0.35f * maxAxis))
+                        {
+                            if (hasWorldHalfExtents)
+                            {
+                                if (ex <= ey && ex <= ez)
+                                {
+                                    panelAxis[0] = 1.0f; panelAxis[1] = 0.0f; panelAxis[2] = 0.0f;
+                                }
+                                else if (ey <= ez)
+                                {
+                                    panelAxis[0] = 0.0f; panelAxis[1] = 1.0f; panelAxis[2] = 0.0f;
+                                }
+                                else
+                                {
+                                    panelAxis[0] = 0.0f; panelAxis[1] = 0.0f; panelAxis[2] = 1.0f;
+                                }
+                                isFlatPanel = true;
+                            }
+                            else
+                            {
+                                float ax = 0.0f, ay = 0.0f, az = 1.0f;
+                                if (ex <= ey && ex <= ez)
+                                {
+                                    ax = m[0]; ay = m[4]; az = m[8];
+                                }
+                                else if (ey <= ez)
+                                {
+                                    ax = m[1]; ay = m[5]; az = m[9];
+                                }
+                                else
+                                {
+                                    ax = m[2]; ay = m[6]; az = m[10];
+                                }
+                                const float aLen = std::sqrt(ax * ax + ay * ay + az * az);
+                                if (aLen > 1e-4f && std::isfinite(aLen))
+                                {
+                                    panelAxis[0] = ax / aLen;
+                                    panelAxis[1] = ay / aLen;
+                                    panelAxis[2] = az / aLen;
+                                    isFlatPanel = true;
+                                }
+                            }
+                        }
+                        // Also catch tilted/transform-scaled horizontal slabs when worldHalfExtents was unavailable.
+                        if (isFlatPanel && std::fabs(panelAxis[2]) > 0.80f && maxAxis > 3.2f)
+                        {
+                            continue;
+                        }
 
                         float radius = 0.0f;
                         if (part.skinnedAabbExtent > 0.0f && std::isfinite(part.skinnedAabbExtent))
                         {
                             radius = part.skinnedAabbExtent * 0.5f;
                         }
+                        else if (hasWorldHalfExtents)
+                        {
+                            radius = std::min(std::sqrt(hxW * hxW + hyW * hyW + hzW * hzW), 64.0f);
+                        }
                         else
                         {
-                            const float sx2 = m[0] * m[0] + m[4] * m[4] + m[8] * m[8];
-                            const float sy2 = m[1] * m[1] + m[5] * m[5] + m[9] * m[9];
-                            const float sz2 = m[2] * m[2] + m[6] * m[6] + m[10] * m[10];
                             const float diagSq = sx2 + sy2 + sz2;
                             if (diagSq > 0.0f && std::isfinite(diagSq))
                             {
                                 radius = std::min(std::sqrt(diagSq) * 0.5f, 64.0f);
                             }
                         }
-                        if (radius > 24.0f) { continue; }
+                        if (radius > (isAlphaBlendPart ? 4.0f : 5.5f)) { continue; }
 
-                        const float halfExt = std::clamp(radius, 0.08f, 8.0f);
-                        const float areaProxy = std::clamp(4.0f * halfExt * halfExt, 0.04f, 36.0f);
-                        const float effRad = std::clamp(2.2f + std::sqrt(effPower * areaProxy) * 3.5f, 3.0f, 22.0f);
+                        const float halfExt = std::clamp(radius, 0.08f, 3.0f);
+                        const float areaProxy = std::clamp(2.5f * halfExt * halfExt, 0.04f, 9.0f);
+                        const float effRad = std::clamp(1.6f + std::sqrt(effPower * areaProxy) * 1.15f, 2.2f, 5.5f);
                         const float score = (effPower * std::sqrt(areaProxy)) / (4.0f + distSq);
                         std::uint32_t texSlot = hasEmTex
                             ? ((samFlags >> 16u) & 0x7FFFu)
                             : (emModBase ? (part.instanceMeta.baseColorHeapIdx & 0x7FFFu) : 0u);
                         if (texSlot < 6u || texSlot >= 32768u) { texSlot = 0u; }
-                        const std::uint32_t texFlags = (hasEmTex ? 1u : 0u) | (emModBase ? 2u : 0u);
+                        const bool hasStaticGeomSpan =
+                            (part.instanceMeta.vbArenaKind == 1u) && (part.range.indexCount >= 3u);
+                        const bool hasVertColSpan = emModBase && hasStaticGeomSpan;
+                        const bool hasWorldSpaceStaticVerts =
+                            hasStaticGeomSpan &&
+                            (std::fabs(m[0] - 1.0f) < 1e-3f && std::fabs(m[5] - 1.0f) < 1e-3f && std::fabs(m[10] - 1.0f) < 1e-3f) &&
+                            ((std::fabs(m[1]) + std::fabs(m[2]) + std::fabs(m[4]) +
+                              std::fabs(m[6]) + std::fabs(m[8]) + std::fabs(m[9])) < 1e-3f);
+                        const std::uint32_t texFlags =
+                            (hasEmTex ? 1u : 0u) |
+                            (emModBase ? 2u : 0u) |
+                            (isFlatPanel ? 4u : 0u) |
+                            (isPbrPart ? 8u : 0u) |
+                            (hasVertColSpan ? 16u : 0u) |
+                            (hasWorldSpaceStaticVerts ? 32u : 0u);
+                        const std::uint32_t geomFirstIdx = part.instanceMeta.firstIndex;
+                        const std::uint32_t geomBaseVert = static_cast<std::uint32_t>(
+                            std::max<std::int32_t>(0, part.instanceMeta.baseVertex));
+                        const std::uint32_t geomArenaKind = part.instanceMeta.vbArenaKind;
+                        const std::uint32_t geomIdxCount = part.range.indexCount;
 
                         bool merged = false;
                         for (auto& existing : sEmCands)
@@ -4819,7 +6002,7 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                             const float ox = cx - existing.worldPos[0];
                             const float oy = cy - existing.worldPos[1];
                             const float oz = cz - existing.worldPos[2];
-                            if ((ox * ox + oy * oy + oz * oz) <= (0.45f * 0.45f))
+                            if ((ox * ox + oy * oy + oz * oz) <= kEmissiveMergeDistSq)
                             {
                                 if (score > existing.score)
                                 {
@@ -4831,8 +6014,16 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                                     existing.color[1] = emG;
                                     existing.color[2] = emB;
                                     existing.clearR = halfExt;
+                                    existing.panelAxis[0] = panelAxis[0];
+                                    existing.panelAxis[1] = panelAxis[1];
+                                    existing.panelAxis[2] = panelAxis[2];
+                                    existing.isFlatPanel = isFlatPanel;
                                     existing.texSlot = texSlot;
                                     existing.texFlags = texFlags;
+                                    existing.firstIndex = geomFirstIdx;
+                                    existing.baseVertex = geomBaseVert;
+                                    existing.vbArenaKind = geomArenaKind;
+                                    existing.indexCount = geomIdxCount;
                                     existing.score = score;
                                     existing.lastSeenPresent = mD3D12PresentCount;
                                 }
@@ -4851,8 +6042,16 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                             cand.color[1] = emG;
                             cand.color[2] = emB;
                             cand.clearR = halfExt;
+                            cand.panelAxis[0] = panelAxis[0];
+                            cand.panelAxis[1] = panelAxis[1];
+                            cand.panelAxis[2] = panelAxis[2];
+                            cand.isFlatPanel = isFlatPanel;
                             cand.texSlot = texSlot;
                             cand.texFlags = texFlags;
+                            cand.firstIndex = geomFirstIdx;
+                            cand.baseVertex = geomBaseVert;
+                            cand.vbArenaKind = geomArenaKind;
+                            cand.indexCount = geomIdxCount;
                             cand.score = score;
                             cand.lastSeenPresent = mD3D12PresentCount;
                             sEmCands.push_back(cand);
@@ -4871,14 +6070,14 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                         const float dy = prev.worldPos[1] - camOy;
                         const float dz = prev.worldPos[2] - camOz;
                         const float distSq = dx * dx + dy * dy + dz * dz;
-                        if (distSq > (48.0f * 48.0f)) { continue; }
+                        if (distSq > kEmissiveHarvestDistSq) { continue; }
                         bool covered = false;
                         for (const auto& cur : sEmCands)
                         {
                             const float ox = cur.worldPos[0] - prev.worldPos[0];
                             const float oy = cur.worldPos[1] - prev.worldPos[1];
                             const float oz = cur.worldPos[2] - prev.worldPos[2];
-                            if ((ox * ox + oy * oy + oz * oz) <= (0.45f * 0.45f))
+                            if ((ox * ox + oy * oy + oz * oz) <= kEmissiveMergeDistSq)
                             {
                                 covered = true;
                                 break;
@@ -4887,7 +6086,7 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                         if (!covered)
                         {
                             DxrEmissiveLightsResources::CachedWorldEntry kept = prev;
-                            const float areaProxy = std::clamp(4.0f * kept.clearR * kept.clearR, 0.04f, 36.0f);
+                            const float areaProxy = std::clamp(2.5f * kept.clearR * kept.clearR, 0.04f, 9.0f);
                             const float pLuma = 0.2126f * kept.color[0] + 0.7152f * kept.color[1] + 0.0722f * kept.color[2];
                             const float pMax = std::max({kept.color[0], kept.color[1], kept.color[2]});
                             kept.score = (std::max(pLuma, pMax * 0.55f) * std::sqrt(areaProxy)) / (4.0f + distSq);
@@ -4910,6 +6109,7 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                     sDxrEmissiveLights.cachedCamPos[0] = camOx;
                     sDxrEmissiveLights.cachedCamPos[1] = camOy;
                     sDxrEmissiveLights.cachedCamPos[2] = camOz;
+                    sDxrEmissiveLights.cachedStrength = emissiveStrength;
                     sDxrEmissiveLights.hasCachedCamPos = true;
                 }
                 if (!sDxrEmissiveLights.cachedWorld.empty())
@@ -4929,6 +6129,12 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                             sDxrEmissiveLights.upload[sliceIdx], sDxrEmissiveLights.mapped[sliceIdx]);
                         if (emDst)
                         {
+                            auto packSnorm16 = [](float v) noexcept -> std::uint16_t
+                            {
+                                const float c = std::clamp(v, -1.0f, 1.0f);
+                                const std::int32_t q = static_cast<std::int32_t>(std::lround(c * 32767.0f));
+                                return static_cast<std::uint16_t>(static_cast<std::int16_t>(std::clamp(q, -32767, 32767)));
+                            };
                             DxrGpuEmissiveLight gpuEm[kMaxDxrEmissiveLights] = {};
                             for (UINT ei = 0u; ei < emCount32; ++ei)
                             {
@@ -4943,8 +6149,23 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                                 gpuEm[ei].colorAndClearance[3] = src.clearR;
                                 gpuEm[ei].texSlotAndFlags[0] = src.texSlot;
                                 gpuEm[ei].texSlotAndFlags[1] = src.texFlags;
-                                gpuEm[ei].texSlotAndFlags[2] = 0u;
-                                gpuEm[ei].texSlotAndFlags[3] = 0u;
+                                if (src.isFlatPanel)
+                                {
+                                    const std::uint32_t px16 = static_cast<std::uint32_t>(packSnorm16(src.panelAxis[0]));
+                                    const std::uint32_t py16 = static_cast<std::uint32_t>(packSnorm16(src.panelAxis[1]));
+                                    const std::uint32_t pz16 = static_cast<std::uint32_t>(packSnorm16(src.panelAxis[2]));
+                                    gpuEm[ei].texSlotAndFlags[2] = px16 | (py16 << 16u);
+                                    gpuEm[ei].texSlotAndFlags[3] = pz16;
+                                }
+                                else
+                                {
+                                    gpuEm[ei].texSlotAndFlags[2] = 0u;
+                                    gpuEm[ei].texSlotAndFlags[3] = 0u;
+                                }
+                                gpuEm[ei].geomSpan[0] = src.firstIndex;
+                                gpuEm[ei].geomSpan[1] = src.baseVertex;
+                                gpuEm[ei].geomSpan[2] = src.vbArenaKind;
+                                gpuEm[ei].geomSpan[3] = src.indexCount;
                             }
                             std::memcpy(emDst, gpuEm, static_cast<std::size_t>(emCount32) * sizeof(DxrGpuEmissiveLight));
                             D3D12_SHADER_RESOURCE_VIEW_DESC emSrv = {};
@@ -4963,6 +6184,18 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                     }
                 }
             }
+            if (emissiveLightCount == 0u)
+            {
+                D3D12_SHADER_RESOURCE_VIEW_DESC nullEmSrv = {};
+                nullEmSrv.Format = DXGI_FORMAT_UNKNOWN;
+                nullEmSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                nullEmSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                nullEmSrv.Buffer.FirstElement = 0u;
+                nullEmSrv.Buffer.NumElements = 1u;
+                nullEmSrv.Buffer.StructureByteStride = sizeof(DxrGpuEmissiveLight);
+                dev5->CreateShaderResourceView(
+                    nullptr, &nullEmSrv, slotCpuHandle(kDirectNativeDxrEmissiveLightsSrvSlot));
+            }
             cbData.uDxrWaterParams[3] = static_cast<float>(emissiveLightCount);
             // Wildfire R154 (PT Steg 2): Populate ReSTIR DI frame parameters and camera-cut history guard.
             restirCamPosThisFrame[0] = camOx;
@@ -4976,15 +6209,77 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                 const float dcz = camOz - sDxrRestirDiResources.lastCamPos[2];
                 restirHistoryValidNow = ((dcx * dcx + dcy * dcy + dcz * dcz) <= 25.0f);
             }
-            cbData.uDxrRestirParams0[0] = static_cast<float>(std::min<uint32_t>(dxrScene.punctualLightCount, 128u));
+            cbData.uDxrRestirParams0[0] = static_cast<float>(std::min<uint32_t>(dxrScene.punctualLightCount, 512u));
             cbData.uDxrRestirParams0[1] = restirHistoryValidNow ? 1.0f : 0.0f;
             cbData.uDxrRestirParams0[2] = (dxrScene.camNearZ > 0.0f && std::isfinite(dxrScene.camNearZ)) ? dxrScene.camNearZ : 0.1f;
             cbData.uDxrRestirParams0[3] = (dxrScene.camFarZ > 1.0f && std::isfinite(dxrScene.camFarZ)) ? dxrScene.camFarZ : 1024.0f;
             for (int mi = 0; mi < 4; ++mi)
             {
-                cbData.uDxrRestirSlotChangedMask[mi] = dxrScene.restirLightSlotChangedMask[mi];
+                cbData.uDxrRestirSlotChangedMask[mi]  = dxrScene.restirLightSlotChangedMask[mi];
+                cbData.uDxrRestirSlotChangedMask1[mi] = dxrScene.restirLightSlotChangedMask[4 + mi];
+                cbData.uDxrRestirSlotChangedMask2[mi] = dxrScene.restirLightSlotChangedMask[8 + mi];
+                cbData.uDxrRestirSlotChangedMask3[mi] = dxrScene.restirLightSlotChangedMask[12 + mi];
             }
-            // Wildfire R155 (PT Steg 4): Populate Multi-Bounce GI + World-Space Hash Radiance Cache parameters.
+            cbData.uDxrClusterAndExtraSlots[0] = (restirDiReady && dxrScene.restirTop4SrvLogicalSlot > 0u)
+                ? dxrScene.restirTop4SrvLogicalSlot : 0u;
+            cbData.uDxrClusterAndExtraSlots[1] = (restirDiReady && dxrScene.restirTop4UavLogicalSlot > 0u)
+                ? dxrScene.restirTop4UavLogicalSlot : 0u;
+            cbData.uDxrClusterAndExtraSlots[2] = 512u;
+            cbData.uDxrClusterAndExtraSlots[3] = 128u;
+            // Wildfire R155 + Phase 2 NRC: Populate Multi-Bounce GI + NRC / Voxel Radiance Cache parameters.
+            const float probeAmbScaleNow = firedodoQueryDirectNativeDxrProbeAmbScale();
+            float dxrSkyAmbAndMode[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float dxrSkyTintAndValid[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            firedodoQueryDirectNativeDxrSkyAmbient(dxrSkyAmbAndMode, dxrSkyTintAndValid);
+            const float skyAmbLumaNow =
+                0.2126f * dxrSkyAmbAndMode[0] +
+                0.7152f * dxrSkyAmbAndMode[1] +
+                0.0722f * dxrSkyAmbAndMode[2];
+            nrcSunRadThisFrame[0] = cbData.uDxrIndirectParams[1];
+            nrcSunRadThisFrame[1] = cbData.uDxrIndirectParams[2];
+            nrcSunRadThisFrame[2] = cbData.uDxrIndirectParams[3];
+            nrcProbeAmbThisFrame = std::max(0.0f, probeAmbScaleNow) + skyAmbLumaNow;
+
+            bool nrcResetNow = false;
+            bool nrcWarmupThisFrame = false;
+            if (nrcReady)
+            {
+                nrcResetNow = !sDxrNrcResources.historyValid || tlasCameraCut || !sDxrNrcResources.hasLastCamPos;
+                if (!nrcResetNow)
+                {
+                    const float ndx = camOx - sDxrNrcResources.lastCamPos[0];
+                    const float ndy = camOy - sDxrNrcResources.lastCamPos[1];
+                    const float ndz = camOz - sDxrNrcResources.lastCamPos[2];
+                    nrcResetNow = ((ndx * ndx + ndy * ndy + ndz * ndz) > 576.0f);
+                }
+                if (!nrcResetNow && sDxrNrcResources.hasLastEnv)
+                {
+                    const float envDelta =
+                        std::fabs(nrcSunRadThisFrame[0] - sDxrNrcResources.lastSunRad[0]) +
+                        std::fabs(nrcSunRadThisFrame[1] - sDxrNrcResources.lastSunRad[1]) +
+                        std::fabs(nrcSunRadThisFrame[2] - sDxrNrcResources.lastSunRad[2]) +
+                        std::fabs(nrcProbeAmbThisFrame - sDxrNrcResources.lastProbeAmb);
+                    if (envDelta > 1.25f)
+                    {
+                        nrcResetNow = true;
+                    }
+                    else if (envDelta > 0.25f)
+                    {
+                        sDxrNrcResources.fastAdaptFrames = std::max<U32>(sDxrNrcResources.fastAdaptFrames, 12u);
+                    }
+                }
+                if (nrcResetNow)
+                {
+                    sDxrNrcResources.trainedFrames = 0u;
+                    sDxrNrcResources.totalAdamSteps = 0u;
+                    sDxrNrcResources.fastAdaptFrames = 12u;
+                    ++sDxrNrcResources.initSeed;
+                }
+                // Keep bounce-2 reference warmup for 16 frames after teleport/reset so the neural cache
+                // converges cleanly before full inference replaces bounce-2 rays.
+                nrcWarmupThisFrame = nrcResetNow || (sDxrNrcResources.trainedFrames < 16u);
+            }
+
             bool radCacheResetNow = !sDxrRadCacheResources.historyValid || tlasCameraCut || !sDxrRadCacheResources.hasLastCamPos;
             if (!radCacheResetNow)
             {
@@ -4994,26 +6289,85 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                 radCacheResetNow = ((rdx * rdx + rdy * rdy + rdz * rdz) > 576.0f);
             }
             cbData.uDxrMultiBounceParams[0] = wantMultiBounceGi ? 1.0f : 0.0f;
-            cbData.uDxrMultiBounceParams[1] = 0.35f; // base voxel cell size in meters
+            cbData.uDxrMultiBounceParams[1] = 0.25f; // base voxel cell size in meters
             cbData.uDxrMultiBounceParams[2] = radCacheResetNow ? 1.0f : 0.0f;
             cbData.uDxrMultiBounceParams[3] = 1.0f; // multi-bounce intensity
-            cbData.uDxrRadCacheParams[0] = radCacheReady ? DxrRadCacheResources::kCapacity : 0u;
-            cbData.uDxrRadCacheParams[1] = 30u; // staleness eviction age in frames
+            cbData.uDxrRadCacheParams[0] = nrcReady
+                ? DxrNrcResources::kMaxSamples
+                : (radCacheReady ? DxrRadCacheResources::kCapacity : 0u);
+            cbData.uDxrRadCacheParams[1] = nrcReady
+                ? (nrcResetNow ? 0u : sDxrNrcResources.trainedFrames)
+                : 180u; // staleness eviction age in frames (~4-6s in 24MB voxel cache to keep panned rooms warm)
             const bool ptReplaceIndirectThisFrame =
                 splitDiffGiActive &&
                 firedodoQueryCurrentFramePtReplaceIndirectActive();
             const bool replaceSpecIndirectThisFrame =
                 ptReplaceIndirectThisFrame ||
                 firedodoQueryCurrentFrameIndirectSplitValid();
+            bool restirGiHistoryValidNow = false;
+            float giCamDelta[3] = {0.0f, 0.0f, 0.0f};
+            uint32_t restirGiMaxM = 12u;
+            if (restirGiReady)
+            {
+                const float safeGiDt =
+                    (std::isfinite(dxrScene.frameDeltaSeconds) && dxrScene.frameDeltaSeconds > 0.0f)
+                        ? std::clamp(dxrScene.frameDeltaSeconds, 1.0f / 240.0f, 1.0f / 10.0f)
+                        : (1.0f / 60.0f);
+                const float giFpsScale = std::clamp((1.0f / 60.0f) / safeGiDt, 0.25f, 2.0f);
+                restirGiMaxM = static_cast<uint32_t>(
+                    std::clamp<int>(static_cast<int>(std::lround(12.0f * giFpsScale)), 8, 16));
+                if (sDxrRestirGiResources.historyValid && !tlasCameraCut && sDxrRestirGiResources.hasLastCamPos)
+                {
+                    const float gdx = sDxrRestirGiResources.lastCamPos[0] - camOx;
+                    const float gdy = sDxrRestirGiResources.lastCamPos[1] - camOy;
+                    const float gdz = sDxrRestirGiResources.lastCamPos[2] - camOz;
+                    if ((gdx * gdx + gdy * gdy + gdz * gdz) <= 25.0f)
+                    {
+                        restirGiHistoryValidNow = true;
+                        giCamDelta[0] = gdx;
+                        giCamDelta[1] = gdy;
+                        giCamDelta[2] = gdz;
+                    }
+                }
+                if (restirGiHistoryValidNow && sDxrRestirGiResources.hasLastEnv)
+                {
+                    const float envDeltaGi =
+                        std::fabs(nrcSunRadThisFrame[0] - sDxrRestirGiResources.lastSunRad[0]) +
+                        std::fabs(nrcSunRadThisFrame[1] - sDxrRestirGiResources.lastSunRad[1]) +
+                        std::fabs(nrcSunRadThisFrame[2] - sDxrRestirGiResources.lastSunRad[2]) +
+                        std::fabs(nrcProbeAmbThisFrame - sDxrRestirGiResources.lastProbeAmb);
+                    if (envDeltaGi > 1.25f)
+                    {
+                        restirGiHistoryValidNow = false;
+                        sDxrRestirGiResources.envFastAdaptFrames = 6u;
+                    }
+                    else if (envDeltaGi > 0.25f)
+                    {
+                        sDxrRestirGiResources.envFastAdaptFrames =
+                            std::max<U32>(sDxrRestirGiResources.envFastAdaptFrames, 6u);
+                    }
+                }
+                if (sDxrRestirGiResources.envFastAdaptFrames > 0u)
+                {
+                    restirGiMaxM = std::min<uint32_t>(restirGiMaxM, 4u);
+                }
+            }
             cbData.uDxrRadCacheParams[2] =
                 (writeRrHitDist ? 1u : 0u) |
-                (radCacheReady ? 2u : 0u) |
+                ((radCacheReady && !nrcReady) ? 2u : 0u) |
                 (wantMultiBounceGi ? 4u : 0u) |
                 (splitDiffGiActive ? 8u : 0u) |
                 (rrBypassDiffModulate ? 16u : 0u) |
                 (ptReplaceIndirectThisFrame ? 32u : 0u) |
-                (replaceSpecIndirectThisFrame ? 64u : 0u);
-            cbData.uDxrRadCacheParams[3] = ++sDxrRadCacheResources.frameCounter;
+                (replaceSpecIndirectThisFrame ? 64u : 0u) |
+                (nrcReady ? 128u : 0u) |
+                (nrcWarmupThisFrame ? 256u : 0u) |
+                (restirGiReady ? 512u : 0u) |
+                (restirGiHistoryValidNow ? 1024u : 0u) |
+                ((restirGiMaxM & 31u) << 11u);
+            cbData.uDxrRadCacheParams[3] = nrcReady
+                ? (++sDxrNrcResources.frameCounter)
+                : (++sDxrRadCacheResources.frameCounter);
             const float penumbraScale = std::isfinite(dxrScene.rtxShadowPenumbra)
                 ? std::clamp(dxrScene.rtxShadowPenumbra, 0.0f, 2.5f)
                 : 1.0f;
@@ -5022,17 +6376,115 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
             const float sunHalfAngleRad = (0.27f * penumbraScale) * (3.141592653589793f / 180.0f);
             const std::uint32_t rawActiveLights = firedodoQueryDxrActivePunctualLightCount();
             const std::uint32_t activeLightsForCb = (rawActiveLights > 0u)
-                ? std::min<std::uint32_t>(rawActiveLights, std::min<std::uint32_t>(dxrScene.punctualLightCount, 128u))
-                : std::min<std::uint32_t>(dxrScene.punctualLightCount, 128u);
+                ? std::min<std::uint32_t>(rawActiveLights, std::min<std::uint32_t>(dxrScene.punctualLightCount, 512u))
+                : std::min<std::uint32_t>(dxrScene.punctualLightCount, 512u);
             cbData.uDxrSoftShadowParams[0] = penumbraScale;
             cbData.uDxrSoftShadowParams[1] = std::tan(sunHalfAngleRad);
             cbData.uDxrSoftShadowParams[2] = static_cast<float>(activeLightsForCb);
-            cbData.uDxrSoftShadowParams[3] = firedodoQueryDirectNativeDxrProbeAmbScale();
+            cbData.uDxrSoftShadowParams[3] = probeAmbScaleNow;
+            firedodoQueryDirectNativeDxrSkinLook(cbData.uDxrSkinLook);
+            firedodoQueryDirectNativeDxrHitLight(cbData.uDxrHitLight);
+            if (airLightReady)
+            {
+                const bool oldGridUsable = sDxrAirLight.valid && !tlasCameraCut &&
+                    firedodo_dxr_air_light::cameraStayedNear(sDxrAirLight.view, camOx, camOy, camOz);
+                if (oldGridUsable)
+                {
+                    const auto oldRows = firedodo_dxr_air_light::rowsForCamera(sDxrAirLight.view, camOx, camOy, camOz);
+                    static_assert(sizeof(oldRows) == sizeof(cbData.uDxrAirOldRow));
+                    std::memcpy(cbData.uDxrAirOldRow, oldRows.data(), sizeof(cbData.uDxrAirOldRow));
+                }
+                cbData.uDxrAirLight[0] = oldGridUsable ? 1.0f : 0.0f;
+                cbData.uDxrAirLight[1] = static_cast<float>(dxrScene.airLightSrvLogicalSlot);
+                cbData.uDxrAirLight[2] = static_cast<float>(dxrScene.airLightUavLogicalSlot);
+                airLightViewThisFrame = firedodo_dxr_air_light::makeView(cbData.uDxrViewProj, camOx, camOy, camOz);
+            }
+            cbData.uDxrAirLight[3] = restirGiReady ? static_cast<float>(dxrScene.restirGiSlotBase) : 0.0f;
+            std::memcpy(cbData.uDxrSkyAmbientAndMode, dxrSkyAmbAndMode, sizeof(dxrSkyAmbAndMode));
+            std::memcpy(cbData.uDxrSkyTintAndValid, dxrSkyTintAndValid, sizeof(dxrSkyTintAndValid));
+            // Populate bindless SkyDome + Dynamic Flexi extension buffer & SRVs (3 consecutive slots
+            // at dxrScene.skyAndDynamicSlotBase) and pack the slot base into upper 16 bits of
+            // uDxrRadCacheParams[2] to keep the 8-param root signature & 512B FrameCB ABI frozen.
+            uint32_t skyDynSlotBaseForCb = 0u;
+            if (dxrScene.skyAndDynamicSlotBase > 0u && sDxrSkyExtUpload != nullptr)
+            {
+                struct alignas(16) DxrSkyAndDynExtBlock
+                {
+                    float skyZenithAndOvercast[4];
+                    float skyHorizonAndHaze[4];
+                    float skyCloudColorAndCov[4];
+                    float skyWeatherDaylight[4];
+                    float skyCloudScrollAndSunUp[4];
+                    uint32_t dynamicGeomCounts[4];
+                };
+                static_assert(sizeof(DxrSkyAndDynExtBlock) == 96u, "DxrSkyAndDynExtBlock must be 6x float4");
+                DxrSkyAndDynExtBlock extData = {};
+                firedodoQueryDirectNativeDxrSkyDome(
+                    extData.skyZenithAndOvercast,
+                    extData.skyHorizonAndHaze,
+                    extData.skyCloudColorAndCov,
+                    extData.skyWeatherDaylight,
+                    extData.skyCloudScrollAndSunUp);
+                extData.dynamicGeomCounts[0] = maxDynamicEndVert;
+                extData.dynamicGeomCounts[1] = maxDynamicEndIdx;
+                uint8_t* skyExtMapped = mapDxrUploadPersistent(sDxrSkyExtUpload, sDxrSkyExtMapped);
+                if (skyExtMapped)
+                {
+                    const UINT64 skyExtByteOffset = static_cast<UINT64>(sDXRInstanceSliceSlot) * 256ULL;
+                    std::memcpy(skyExtMapped + skyExtByteOffset, &extData, sizeof(extData));
+
+                    D3D12_SHADER_RESOURCE_VIEW_DESC extSrv = {};
+                    extSrv.Format = DXGI_FORMAT_UNKNOWN;
+                    extSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                    extSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    extSrv.Buffer.FirstElement = static_cast<UINT>(sDXRInstanceSliceSlot) * 16u;
+                    extSrv.Buffer.NumElements = 6u;
+                    extSrv.Buffer.StructureByteStride = 16u;
+                    dev5->CreateShaderResourceView(
+                        sDxrSkyExtUpload, &extSrv, slotCpuHandle(dxrScene.skyAndDynamicSlotBase + 0u));
+
+                    ID3D12Resource* const bindDynVb =
+                        (useSkinnedMultiPartBlas && queriedDynamicVb != nullptr && maxDynamicEndVert > 0u)
+                            ? queriedDynamicVb : nullptr;
+                    D3D12_SHADER_RESOURCE_VIEW_DESC dynVbSrv = {};
+                    dynVbSrv.Format = DXGI_FORMAT_R32_TYPELESS;
+                    dynVbSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                    dynVbSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    dynVbSrv.Buffer.FirstElement = 0u;
+                    dynVbSrv.Buffer.NumElements = bindDynVb
+                        ? std::max<UINT>(1u, static_cast<UINT>(bindDynVb->GetDesc().Width / 4ULL))
+                        : 1u;
+                    dynVbSrv.Buffer.StructureByteStride = 0u;
+                    dynVbSrv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                    dev5->CreateShaderResourceView(
+                        bindDynVb, &dynVbSrv, slotCpuHandle(dxrScene.skyAndDynamicSlotBase + 1u));
+
+                    ID3D12Resource* const bindDynIb =
+                        (useSkinnedMultiPartBlas && queriedDynamicIb != nullptr && maxDynamicEndIdx > 0u)
+                            ? queriedDynamicIb : nullptr;
+                    D3D12_SHADER_RESOURCE_VIEW_DESC dynIbSrv = {};
+                    dynIbSrv.Format = DXGI_FORMAT_R32_TYPELESS;
+                    dynIbSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                    dynIbSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    dynIbSrv.Buffer.FirstElement = 0u;
+                    dynIbSrv.Buffer.NumElements = bindDynIb
+                        ? std::max<UINT>(1u, static_cast<UINT>(bindDynIb->GetDesc().Width / 4ULL))
+                        : 1u;
+                    dynIbSrv.Buffer.StructureByteStride = 0u;
+                    dynIbSrv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                    dev5->CreateShaderResourceView(
+                        bindDynIb, &dynIbSrv, slotCpuHandle(dxrScene.skyAndDynamicSlotBase + 2u));
+
+                    skyDynSlotBaseForCb = dxrScene.skyAndDynamicSlotBase & 0xFFFFu;
+                }
+            }
+            cbData.uDxrRadCacheParams[2] =
+                (cbData.uDxrRadCacheParams[2] & 0xFFFFu) | (skyDynSlotBaseForCb << 16u);
 
             uint8_t* cbMapped = mapDxrUploadPersistent(sDxrBindlessCbUpload, sDxrBindlessCbMapped);
             if (cbMapped)
             {
-                std::memcpy(cbMapped + sliceByteOffset, &cbData, sizeof(DxrBindlessFrameCBData));
+                std::memcpy(cbMapped + cbSliceByteOffset, &cbData, sizeof(DxrBindlessFrameCBData));
             }
 
             // Populate 4-entry fallback FiredodoGpuInstanceMetaV1 slice matching TLAS InstanceIDs 0..3
@@ -5072,14 +6524,14 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                         fallbackMeta[3].vbArenaKind = 2u;
                         fallbackMeta[3].firstIndex = (effRiggedIdxCount >= 3u) ? 0u : 0xFFFFFFFFu;
                     }
-                    std::memcpy(metaMapped + sliceByteOffset, fallbackMeta, sizeof(fallbackMeta));
+                    std::memcpy(metaMapped + fallbackMetaSliceByteOffset, fallbackMeta, sizeof(fallbackMeta));
                 }
 
                 const bool useProvidedMeta = !useStaticArenaBlas &&
                     (dxrScene.instanceMetaGpuVa != 0ULL && dxrScene.instanceCount > 0u);
                 metaGpuVa = useProvidedMeta
                     ? dxrScene.instanceMetaGpuVa
-                    : (sDxrFallbackMetaUpload->GetGPUVirtualAddress() + sliceByteOffset);
+                    : (sDxrFallbackMetaUpload->GetGPUVirtualAddress() + fallbackMetaSliceByteOffset);
                 effectiveInstanceCount = useProvidedMeta ? dxrScene.instanceCount : 4u;
             }
 
@@ -5111,7 +6563,7 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                 appendUniqueTransitionBarrier(
                     preBarriers, preCount, 14u, activeThinGBufRes,
                     kNativeCutoverSrvSteadyState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                if (restirDiReady && activeVelocityRes)
+                if ((restirDiReady || restirGiReady) && activeVelocityRes)
                 {
                     appendUniqueTransitionBarrier(
                         preBarriers, preCount, 14u, activeVelocityRes,
@@ -5143,8 +6595,6 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
 
             ID3D12DescriptorHeap* heaps[2] = { dxrScene.srvHeap, dxrScene.samplerHeap };
             cmdList4->SetDescriptorHeaps(2u, heaps);
-            cmdList4->SetComputeRootSignature(sDxrBindlessRootSig);
-            cmdList4->SetPipelineState(sDxrBindlessCsPso);
 
             const uint32_t rootConsts[8] = {
                 dxrScene.srvFrameDescriptorBase,
@@ -5156,31 +6606,175 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                 static_cast<uint32_t>(w),
                 static_cast<uint32_t>(h)
             };
-            cmdList4->SetComputeRoot32BitConstants(0u, 8u, rootConsts, 0u);
-            cmdList4->SetComputeRootConstantBufferView(
-                1u, sDxrBindlessCbUpload->GetGPUVirtualAddress() + sliceByteOffset);
-            cmdList4->SetComputeRootShaderResourceView(2u, tlasRes->GetGPUVirtualAddress());
-            cmdList4->SetComputeRootShaderResourceView(3u, metaGpuVa);
-            cmdList4->SetComputeRootShaderResourceView(
-                4u, useStaticArenaBlas ? activeStaticVb->GetGPUVirtualAddress() : vtxBuf->GetGPUVirtualAddress());
-            cmdList4->SetComputeRootShaderResourceView(
-                5u, useStaticArenaBlas ? activeStaticIb->GetGPUVirtualAddress() : idxBuf->GetGPUVirtualAddress());
-            cmdList4->SetComputeRootShaderResourceView(
-                6u, useSkinnedMultiPartBlas
-                        ? queriedSkinnedVb->GetGPUVirtualAddress()
-                        : (useDynamicSkinnedBlas ? activeSkinnedVb->GetGPUVirtualAddress() : vtxBuf->GetGPUVirtualAddress()));
-            cmdList4->SetComputeRootShaderResourceView(
-                7u, useSkinnedMultiPartBlas
-                        ? queriedRiggedIb->GetGPUVirtualAddress()
-                        : ((useDynamicSkinnedBlas && activeRiggedIb && effRiggedIdxCount >= 3u)
-                                ? activeRiggedIb->GetGPUVirtualAddress()
-                                : idxBuf->GetGPUVirtualAddress()));
+            auto bindDxrTraceRootState = [&]() noexcept
+            {
+                cmdList4->SetComputeRootSignature(sDxrBindlessRootSig);
+                cmdList4->SetPipelineState(sDxrBindlessCsPso);
+                cmdList4->SetComputeRoot32BitConstants(0u, 8u, rootConsts, 0u);
+                cmdList4->SetComputeRootConstantBufferView(
+                    1u, sDxrBindlessCbUpload->GetGPUVirtualAddress() + cbSliceByteOffset);
+                cmdList4->SetComputeRootShaderResourceView(2u, tlasRes->GetGPUVirtualAddress());
+                cmdList4->SetComputeRootShaderResourceView(3u, metaGpuVa);
+                cmdList4->SetComputeRootShaderResourceView(
+                    4u, useStaticArenaBlas ? activeStaticVb->GetGPUVirtualAddress() : vtxBuf->GetGPUVirtualAddress());
+                cmdList4->SetComputeRootShaderResourceView(
+                    5u, useStaticArenaBlas ? activeStaticIb->GetGPUVirtualAddress() : idxBuf->GetGPUVirtualAddress());
+                cmdList4->SetComputeRootShaderResourceView(
+                    6u, (useSkinnedMultiPartBlas && queriedSkinnedVb != nullptr)
+                            ? queriedSkinnedVb->GetGPUVirtualAddress()
+                            : (useDynamicSkinnedBlas ? activeSkinnedVb->GetGPUVirtualAddress() : vtxBuf->GetGPUVirtualAddress()));
+                cmdList4->SetComputeRootShaderResourceView(
+                    7u, (useSkinnedMultiPartBlas && queriedRiggedIb != nullptr)
+                            ? queriedRiggedIb->GetGPUVirtualAddress()
+                            : ((useDynamicSkinnedBlas && activeRiggedIb && effRiggedIdxCount >= 3u)
+                                    ? activeRiggedIb->GetGPUVirtualAddress()
+                                    : idxBuf->GetGPUVirtualAddress()));
+            };
 
             if (dxrTsCanRecord)
             {
                 cmdList4->EndQuery(sDxrGpuTimestampRing.queryHeap, D3D12_QUERY_TYPE_TIMESTAMP, dxrTsBase + 2u);
             }
-            if (radCacheReady)
+            if (nrcReady)
+            {
+                if (dxrTsCanRecord)
+                {
+                    cmdList4->EndQuery(sDxrGpuTimestampRing.queryHeap, D3D12_QUERY_TYPE_TIMESTAMP, dxrTsBase + 6u);
+                }
+                D3D12_RESOURCE_BARRIER nrcPre[4] = {};
+                ID3D12Resource* nrcResList[4] = {
+                    sDxrNrcResources.samplesBuf,
+                    sDxrNrcResources.inferBuf,
+                    sDxrNrcResources.trainStateBuf,
+                    sDxrNrcResources.gradBuf
+                };
+                for (UINT bi = 0u; bi < 4u; ++bi)
+                {
+                    nrcPre[bi].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    nrcPre[bi].Transition.pResource = nrcResList[bi];
+                    nrcPre[bi].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    nrcPre[bi].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                    nrcPre[bi].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                }
+                cmdList4->ResourceBarrier(4u, nrcPre);
+
+                cmdList4->SetComputeRootSignature(sDxrNrcTrainRootSig);
+                cmdList4->SetComputeRootUnorderedAccessView(1u, sDxrNrcResources.samplesBuf->GetGPUVirtualAddress());
+                cmdList4->SetComputeRootUnorderedAccessView(2u, sDxrNrcResources.inferBuf->GetGPUVirtualAddress());
+                cmdList4->SetComputeRootUnorderedAccessView(3u, sDxrNrcResources.trainStateBuf->GetGPUVirtualAddress());
+                cmdList4->SetComputeRootUnorderedAccessView(4u, sDxrNrcResources.gradBuf->GetGPUVirtualAddress());
+
+                auto packFloatBits = [](float f) noexcept -> uint32_t {
+                    uint32_t u = 0u;
+                    std::memcpy(&u, &f, sizeof(u));
+                    return u;
+                };
+                const uint32_t optGroups = (DxrNrcResources::kTotalPairs + 255u) / 256u;
+                if (nrcResetNow)
+                {
+                    const uint32_t initConsts[12] = {
+                        0u, 1u, 0u, 1u, // flags bit 0 = INIT_RESET
+                        packFloatBits(sunX), packFloatBits(sunY), packFloatBits(sunZ),
+                        packFloatBits(1.5f), packFloatBits(0.45f),
+                        DxrNrcResources::kMaxSamples, DxrNrcResources::kTotalPairs, sDxrNrcResources.initSeed
+                    };
+                    cmdList4->SetComputeRoot32BitConstants(0u, 12u, initConsts, 0u);
+                    cmdList4->SetPipelineState(sDxrNrcTrainOptPso);
+                    cmdList4->Dispatch(optGroups, 1u, 1u);
+                }
+                else
+                {
+                    const bool isFastAdapt = (sDxrNrcResources.trainedFrames < 12u || sDxrNrcResources.fastAdaptFrames > 0u);
+                    const uint32_t numBatches = isFastAdapt ? 4u : 2u;
+                    const float lrScale = isFastAdapt ? 1.5f : 1.0f;
+                    const float emaAlpha = (sDxrNrcResources.trainedFrames < 12u)
+                        ? 0.45f
+                        : (sDxrNrcResources.fastAdaptFrames > 0u ? 0.25f : 0.10f);
+                    const uint32_t maxPerBatch = (DxrNrcResources::kMaxSamples + numBatches - 1u) / numBatches;
+                    const uint32_t gradGroups = (maxPerBatch + 127u) / 128u;
+                    for (uint32_t b = 0u; b < numBatches; ++b)
+                    {
+                        ++sDxrNrcResources.totalAdamSteps;
+                        const uint32_t stepConsts[12] = {
+                            b, numBatches, sDxrNrcResources.totalAdamSteps, 0u,
+                            packFloatBits(sunX), packFloatBits(sunY), packFloatBits(sunZ),
+                            packFloatBits(lrScale), packFloatBits(emaAlpha),
+                            DxrNrcResources::kMaxSamples, DxrNrcResources::kTotalPairs, sDxrNrcResources.initSeed
+                        };
+                        cmdList4->SetComputeRoot32BitConstants(0u, 12u, stepConsts, 0u);
+                        cmdList4->SetPipelineState(sDxrNrcTrainGradPso);
+                        cmdList4->Dispatch(gradGroups, 1u, 1u);
+
+                        D3D12_RESOURCE_BARRIER gradUav = {};
+                        gradUav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                        gradUav.UAV.pResource = sDxrNrcResources.gradBuf;
+                        cmdList4->ResourceBarrier(1u, &gradUav);
+
+                        cmdList4->SetPipelineState(sDxrNrcTrainOptPso);
+                        cmdList4->Dispatch(optGroups, 1u, 1u);
+
+                        if (b + 1u < numBatches)
+                        {
+                            D3D12_RESOURCE_BARRIER batchUav[3] = {};
+                            batchUav[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                            batchUav[0].UAV.pResource = sDxrNrcResources.trainStateBuf;
+                            batchUav[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                            batchUav[1].UAV.pResource = sDxrNrcResources.gradBuf;
+                            batchUav[2].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                            batchUav[2].UAV.pResource = sDxrNrcResources.inferBuf;
+                            cmdList4->ResourceBarrier(3u, batchUav);
+                        }
+                    }
+                    // Race-free counter clear after all Opt waves finish reading gNrcSamples[0].x.
+                    D3D12_RESOURCE_BARRIER preClrUav = {};
+                    preClrUav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                    preClrUav.UAV.pResource = sDxrNrcResources.samplesBuf;
+                    cmdList4->ResourceBarrier(1u, &preClrUav);
+
+                    const uint32_t clrConsts[12] = {
+                        0u, 1u, sDxrNrcResources.totalAdamSteps, 2u, // flags bit 1 = CLEAR_COUNTER_ONLY
+                        packFloatBits(sunX), packFloatBits(sunY), packFloatBits(sunZ),
+                        packFloatBits(1.0f), packFloatBits(0.10f),
+                        DxrNrcResources::kMaxSamples, DxrNrcResources::kTotalPairs, sDxrNrcResources.initSeed
+                    };
+                    cmdList4->SetComputeRoot32BitConstants(0u, 12u, clrConsts, 0u);
+                    cmdList4->Dispatch(1u, 1u, 1u);
+                }
+
+                D3D12_RESOURCE_BARRIER nrcMid[4] = {};
+                nrcMid[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                nrcMid[0].UAV.pResource = sDxrNrcResources.samplesBuf;
+                nrcMid[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                nrcMid[1].Transition.pResource = sDxrNrcResources.inferBuf;
+                nrcMid[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                nrcMid[1].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                nrcMid[1].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                nrcMid[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                nrcMid[2].Transition.pResource = sDxrNrcResources.trainStateBuf;
+                nrcMid[2].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                nrcMid[2].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                nrcMid[2].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                nrcMid[3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                nrcMid[3].Transition.pResource = sDxrNrcResources.gradBuf;
+                nrcMid[3].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                nrcMid[3].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                nrcMid[3].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                cmdList4->ResourceBarrier(4u, nrcMid);
+                if (dxrTsCanRecord)
+                {
+                    cmdList4->EndQuery(sDxrGpuTimestampRing.queryHeap, D3D12_QUERY_TYPE_TIMESTAMP, dxrTsBase + 7u);
+                    dxrTsRecordedRadCache = true;
+                }
+
+                // Restore sDxrBindlessRootSig + all 8 root params after switching from sDxrNrcTrainRootSig.
+                bindDxrTraceRootState();
+                dispatchedNrc = true;
+            }
+            else
+            {
+                bindDxrTraceRootState();
+            }
+            if (radCacheReady && !dispatchedNrc)
             {
                 if (dxrTsCanRecord)
                 {
@@ -5225,6 +6819,15 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                 }
 
                 dispatchedRadCache = true;
+            }
+            if (restirGiReady)
+            {
+                D3D12_RESOURCE_BARRIER giInitPre = {};
+                giInitPre.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                giInitPre.Transition = {
+                    sDxrRestirGiResources.giTempTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+                cmdList4->ResourceBarrier(1u, &giInitPre);
             }
             if (sDxrSerRtPsoActive && sDxrSerRtPso && sDxrSerSbtUpload)
             {
@@ -5313,7 +6916,53 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                 }
                 firedodoSetCurrentFrameWaterRtHalfValid(true);
             }
-            if (radCacheReady)
+            if (airLightReady)
+            {
+                ID3D12Resource* const airGrid = sDxrAirLight.grids[sDxrAirLight.newest ^ 1u];
+                D3D12_RESOURCE_BARRIER airBarrier = {};
+                airBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                airBarrier.Transition = {
+                    airGrid, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+                cmdList4->ResourceBarrier(1u, &airBarrier);
+
+                cmdList4->SetPipelineState(sDxrAirLightPso);
+                cmdList4->Dispatch(
+                    firedodo_dxr_air_light::kCellsX / firedodo_dxr_air_light::kGroupSize,
+                    firedodo_dxr_air_light::kCellsY / firedodo_dxr_air_light::kGroupSize,
+                    firedodo_dxr_air_light::kCellsZ / firedodo_dxr_air_light::kGroupSize);
+
+                std::swap(airBarrier.Transition.StateBefore, airBarrier.Transition.StateAfter);
+                cmdList4->ResourceBarrier(1u, &airBarrier);
+                dispatchedAirLight = true;
+            }
+            if (dispatchedNrc)
+            {
+                D3D12_RESOURCE_BARRIER nrcPost[2] = {};
+                nrcPost[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                nrcPost[0].Transition.pResource = sDxrNrcResources.samplesBuf;
+                nrcPost[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                nrcPost[0].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                nrcPost[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                nrcPost[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                nrcPost[1].Transition.pResource = sDxrNrcResources.inferBuf;
+                nrcPost[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                nrcPost[1].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                nrcPost[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                cmdList4->ResourceBarrier(2u, nrcPost);
+
+                static bool sLoggedNrcOnce = false;
+                if (!sLoggedNrcOnce)
+                {
+                    sLoggedNrcOnce = true;
+                    LL_INFOS("Firedodo") << "[DxrNrc] Active (SM 6.6 FP16, SM 6.10 linalg-ready): res=" << w << "x" << h
+                        << " pairs=" << DxrNrcResources::kTotalPairs
+                        << " maxSamples=" << DxrNrcResources::kMaxSamples
+                        << " vramMB=" << (static_cast<double>(sDxrNrcResources.vramBytes()) / (1024.0 * 1024.0))
+                        << " async=" << (useAsyncCompute ? 1u : 0u) << LL_ENDL;
+                }
+            }
+            else if (radCacheReady)
             {
                 D3D12_RESOURCE_BARRIER rcPost[3] = {};
                 rcPost[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -5350,7 +6999,102 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                 dxrTsRecordedTrace = true;
             }
 
-            if (restirDiReady)
+            if (restirGiReady)
+            {
+                if (dxrTsCanRecord)
+                {
+                    cmdList4->EndQuery(sDxrGpuTimestampRing.queryHeap, D3D12_QUERY_TYPE_TIMESTAMP, dxrTsBase + 10u);
+                }
+                const UINT giGroupsX = (w + 7u) / 8u;
+                const UINT giGroupsY = (h + 7u) / 8u;
+
+                D3D12_RESOURCE_BARRIER giTempPre[3] = {};
+                giTempPre[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                giTempPre[0].UAV.pResource = sDxrRestirGiResources.giTempTex;
+                giTempPre[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                giTempPre[1].Transition = {
+                    sDxrRestirGiResources.giHistTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                giTempPre[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                giTempPre[2].Transition = {
+                    sDxrRestirGiResources.giPrevGeoTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                cmdList4->ResourceBarrier(3u, giTempPre);
+
+                auto packGiFloatBits = [](float f) noexcept -> uint32_t {
+                    uint32_t u = 0u;
+                    std::memcpy(&u, &f, sizeof(u));
+                    return u;
+                };
+                const uint32_t giTempRootConsts[8] = {
+                    rootConsts[0],
+                    packGiFloatBits(giCamDelta[0]),
+                    packGiFloatBits(giCamDelta[1]),
+                    rootConsts[3],
+                    rootConsts[4],
+                    packGiFloatBits(giCamDelta[2]),
+                    rootConsts[6],
+                    rootConsts[7]
+                };
+                cmdList4->SetComputeRoot32BitConstants(0u, 8u, giTempRootConsts, 0u);
+                cmdList4->SetPipelineState(sDxrRestirGiTemporalPso);
+                cmdList4->Dispatch(giGroupsX, giGroupsY, 1u);
+
+                D3D12_RESOURCE_BARRIER giSpatPre[3] = {};
+                giSpatPre[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                giSpatPre[0].Transition = {
+                    sDxrRestirGiResources.giTempTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                giSpatPre[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                giSpatPre[1].Transition = {
+                    sDxrRestirGiResources.giHistTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+                giSpatPre[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                giSpatPre[2].Transition = {
+                    sDxrRestirGiResources.giPrevGeoTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+                cmdList4->ResourceBarrier(3u, giSpatPre);
+
+                cmdList4->SetComputeRoot32BitConstants(0u, 8u, rootConsts, 0u);
+                cmdList4->SetPipelineState(sDxrRestirGiSpatialPso);
+                cmdList4->Dispatch(giGroupsX, giGroupsY, 1u);
+
+                D3D12_RESOURCE_BARRIER giPost[4] = {};
+                giPost[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                giPost[0].Transition = {
+                    sDxrRestirGiResources.giTempTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON};
+                giPost[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                giPost[1].Transition = {
+                    sDxrRestirGiResources.giHistTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON};
+                giPost[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                giPost[2].Transition = {
+                    sDxrRestirGiResources.giPrevGeoTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON};
+                giPost[3].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                giPost[3].UAV.pResource = diffGi12;
+                cmdList4->ResourceBarrier(4u, giPost);
+
+                if (dxrTsCanRecord)
+                {
+                    cmdList4->EndQuery(sDxrGpuTimestampRing.queryHeap, D3D12_QUERY_TYPE_TIMESTAMP, dxrTsBase + 11u);
+                    dxrTsRecordedRestirGi = true;
+                }
+                dispatchedRestirGi = true;
+                static bool sLoggedRestirGiOnce = false;
+                if (!sLoggedRestirGiOnce)
+                {
+                    sLoggedRestirGiOnce = true;
+                    LL_INFOS("Firedodo") << "[DxrRestirGi] Active on RTX: res=" << w << "x" << h
+                        << " maxM=" << restirGiMaxM
+                        << " vramMB=" << (static_cast<double>(sDxrRestirGiResources.vramBytes()) / (1024.0 * 1024.0))
+                        << " rrBypass=" << (rrBypassDiffModulate ? 1u : 0u)
+                        << " async=" << (useAsyncCompute ? 1u : 0u) << LL_ENDL;
+                }
+            }
+
+            if (restirDiReady && (dxrScene.punctualLightCount > 0u || emissiveLightCount > 0u))
             {
                 if (dxrTsCanRecord)
                 {
@@ -5359,7 +7103,7 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                 const UINT restirGroupsX = (w + 7u) / 8u;
                 const UINT restirGroupsY = (h + 7u) / 8u;
 
-                D3D12_RESOURCE_BARRIER rTempPre[2] = {};
+                D3D12_RESOURCE_BARRIER rTempPre[3] = {};
                 rTempPre[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                 rTempPre[0].Transition.pResource = sDxrRestirDiResources.resHistoryTex;
                 rTempPre[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
@@ -5370,28 +7114,38 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                 rTempPre[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
                 rTempPre[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
                 rTempPre[1].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-                cmdList4->ResourceBarrier(2u, rTempPre);
+                rTempPre[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                rTempPre[2].Transition.pResource = sDxrRestirDiResources.resTop4Tex;
+                rTempPre[2].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                rTempPre[2].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                rTempPre[2].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                cmdList4->ResourceBarrier(3u, rTempPre);
 
                 cmdList4->SetPipelineState(sDxrRestirTemporalPso);
                 cmdList4->Dispatch(restirGroupsX, restirGroupsY, 1u);
 
-                D3D12_RESOURCE_BARRIER rSpatPre[3] = {};
+                D3D12_RESOURCE_BARRIER rSpatPre[4] = {};
                 rSpatPre[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                 rSpatPre[0].Transition.pResource = sDxrRestirDiResources.resTempTex;
                 rSpatPre[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
                 rSpatPre[0].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                 rSpatPre[0].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                 rSpatPre[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                rSpatPre[1].Transition.pResource = sDxrRestirDiResources.resHistoryTex;
+                rSpatPre[1].Transition.pResource = sDxrRestirDiResources.resTop4Tex;
                 rSpatPre[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                rSpatPre[1].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-                rSpatPre[1].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                rSpatPre[1].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                rSpatPre[1].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                 rSpatPre[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                rSpatPre[2].Transition.pResource = sDxrRestirDiResources.diRawOutTex;
+                rSpatPre[2].Transition.pResource = sDxrRestirDiResources.resHistoryTex;
                 rSpatPre[2].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                rSpatPre[2].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                rSpatPre[2].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                 rSpatPre[2].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-                cmdList4->ResourceBarrier(3u, rSpatPre);
+                rSpatPre[3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                rSpatPre[3].Transition.pResource = sDxrRestirDiResources.diRawOutTex;
+                rSpatPre[3].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                rSpatPre[3].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                rSpatPre[3].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                cmdList4->ResourceBarrier(4u, rSpatPre);
 
                 cmdList4->SetPipelineState(sDxrRestirSpatialShadePso);
                 cmdList4->Dispatch(restirGroupsX, restirGroupsY, 1u);
@@ -5414,6 +7168,37 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                     cmdList4->SetPipelineState(sDxrRestirDenoisePso);
                     cmdList4->Dispatch(restirGroupsX, restirGroupsY, 1u);
 
+                    D3D12_RESOURCE_BARRIER rPostCommon[5] = {};
+                    rPostCommon[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    rPostCommon[0].Transition.pResource = sDxrRestirDiResources.resTempTex;
+                    rPostCommon[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    rPostCommon[0].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                    rPostCommon[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                    rPostCommon[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    rPostCommon[1].Transition.pResource = sDxrRestirDiResources.resTop4Tex;
+                    rPostCommon[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    rPostCommon[1].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                    rPostCommon[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                    rPostCommon[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    rPostCommon[2].Transition.pResource = sDxrRestirDiResources.resHistoryTex;
+                    rPostCommon[2].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    rPostCommon[2].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                    rPostCommon[2].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                    rPostCommon[3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    rPostCommon[3].Transition.pResource = sDxrRestirDiResources.diRawOutTex;
+                    rPostCommon[3].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    rPostCommon[3].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                    rPostCommon[3].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                    rPostCommon[4].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    rPostCommon[4].Transition.pResource = sDxrRestirDiResources.diDenoisedTex;
+                    rPostCommon[4].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    rPostCommon[4].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                    rPostCommon[4].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                    cmdList4->ResourceBarrier(5u, rPostCommon);
+                    restirPublishedTex = sDxrRestirDiResources.diDenoisedTex;
+                }
+                else
+                {
                     D3D12_RESOURCE_BARRIER rPostCommon[4] = {};
                     rPostCommon[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                     rPostCommon[0].Transition.pResource = sDxrRestirDiResources.resTempTex;
@@ -5421,42 +7206,21 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                     rPostCommon[0].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                     rPostCommon[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
                     rPostCommon[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    rPostCommon[1].Transition.pResource = sDxrRestirDiResources.resHistoryTex;
+                    rPostCommon[1].Transition.pResource = sDxrRestirDiResources.resTop4Tex;
                     rPostCommon[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                    rPostCommon[1].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                    rPostCommon[1].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                     rPostCommon[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
                     rPostCommon[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    rPostCommon[2].Transition.pResource = sDxrRestirDiResources.diRawOutTex;
+                    rPostCommon[2].Transition.pResource = sDxrRestirDiResources.resHistoryTex;
                     rPostCommon[2].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                    rPostCommon[2].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                    rPostCommon[2].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                     rPostCommon[2].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
                     rPostCommon[3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    rPostCommon[3].Transition.pResource = sDxrRestirDiResources.diDenoisedTex;
+                    rPostCommon[3].Transition.pResource = sDxrRestirDiResources.diRawOutTex;
                     rPostCommon[3].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
                     rPostCommon[3].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                     rPostCommon[3].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
                     cmdList4->ResourceBarrier(4u, rPostCommon);
-                    restirPublishedTex = sDxrRestirDiResources.diDenoisedTex;
-                }
-                else
-                {
-                    D3D12_RESOURCE_BARRIER rPostCommon[3] = {};
-                    rPostCommon[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    rPostCommon[0].Transition.pResource = sDxrRestirDiResources.resTempTex;
-                    rPostCommon[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                    rPostCommon[0].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-                    rPostCommon[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-                    rPostCommon[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    rPostCommon[1].Transition.pResource = sDxrRestirDiResources.resHistoryTex;
-                    rPostCommon[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                    rPostCommon[1].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-                    rPostCommon[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-                    rPostCommon[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    rPostCommon[2].Transition.pResource = sDxrRestirDiResources.diRawOutTex;
-                    rPostCommon[2].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                    rPostCommon[2].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-                    rPostCommon[2].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-                    cmdList4->ResourceBarrier(3u, rPostCommon);
                     restirPublishedTex = sDxrRestirDiResources.diRawOutTex;
                 }
 
@@ -5585,6 +7349,16 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                 sDxrGpuTimestampRing.readbackBuf,
                 static_cast<UINT64>(dxrTsBase + 8u) * sizeof(UINT64));
         }
+        if (dxrTsRecordedRestirGi)
+        {
+            cmdList4->ResolveQueryData(
+                sDxrGpuTimestampRing.queryHeap,
+                D3D12_QUERY_TYPE_TIMESTAMP,
+                dxrTsBase + 10u,
+                2u,
+                sDxrGpuTimestampRing.readbackBuf,
+                static_cast<UINT64>(dxrTsBase + 10u) * sizeof(UINT64));
+        }
     }
 
     NativeSceneCpuPhaseScope closeCpu(cpuProbe, CpuPhase::DxrClose);
@@ -5626,7 +7400,7 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                 directPreBarriers, directPreCount, 4u, activeThinGBufRes,
                 kNativeCutoverSrvSteadyState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
-        if (dispatchedRestirDi && activeVelocityRes)
+        if ((dispatchedRestirDi || dispatchedRestirGi) && activeVelocityRes)
         {
             appendUniqueTransitionBarrier(
                 directPreBarriers, directPreCount, 4u, activeVelocityRes,
@@ -5776,13 +7550,13 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
         {
             sDxrGpuTimestampRing.commitSlot(
                 dxrSlot, sAsyncDxrCompute.queue, sAsyncDxrCompute.fence, dxrSigVal, true,
-                dxrTsRecordedTrace, dxrTsRecordedRestir, dxrTsRecordedRadCache, dxrTsRecordedWaterRt);
+                dxrTsRecordedTrace, dxrTsRecordedRestir, dxrTsRecordedRadCache, dxrTsRecordedWaterRt, dxrTsRecordedRestirGi);
         }
         else if (!useAsyncCompute && directQueue && bridgeFence && mD3D12FenceValue > 0u)
         {
             sDxrGpuTimestampRing.commitSlot(
                 dxrSlot, directQueue, bridgeFence, mD3D12FenceValue, false,
-                dxrTsRecordedTrace, dxrTsRecordedRestir, dxrTsRecordedRadCache, dxrTsRecordedWaterRt);
+                dxrTsRecordedTrace, dxrTsRecordedRestir, dxrTsRecordedRadCache, dxrTsRecordedWaterRt, dxrTsRecordedRestirGi);
         }
     }
     sDXRInstanceSliceFences[sDXRInstanceSliceSlot] = mD3D12FenceValue;
@@ -5971,6 +7745,10 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
     sLastDxrDiffuseGiRes.store(
         (dispatchedBindlessCs && reflectionFenced && indirectBounceActive && diffGi12 != nullptr) ? diffGi12 : nullptr,
         std::memory_order_release);
+    if (dispatchedAirLight && reflectionFenced)
+    {
+        sDxrAirLight.publishFilled(airLightViewThisFrame);
+    }
     if (dispatchedRestirDi && reflectionFenced && restirPublishedTex != nullptr)
     {
         sDxrRestirDiResources.historyValid = true;
@@ -5988,6 +7766,51 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
         sDxrRestirDiResources.historyValid = false;
         sRestirDiLastDispatchHealthy.store(false, std::memory_order_release);
         sLastDxrRestirDiRes.store(nullptr, std::memory_order_release);
+    }
+    if (dispatchedRestirGi && reflectionFenced)
+    {
+        sDxrRestirGiResources.historyValid = true;
+        sDxrRestirGiResources.lastCamPos[0] = restirCamPosThisFrame[0];
+        sDxrRestirGiResources.lastCamPos[1] = restirCamPosThisFrame[1];
+        sDxrRestirGiResources.lastCamPos[2] = restirCamPosThisFrame[2];
+        sDxrRestirGiResources.hasLastCamPos = true;
+        sDxrRestirGiResources.lastSunRad[0] = nrcSunRadThisFrame[0];
+        sDxrRestirGiResources.lastSunRad[1] = nrcSunRadThisFrame[1];
+        sDxrRestirGiResources.lastSunRad[2] = nrcSunRadThisFrame[2];
+        sDxrRestirGiResources.lastProbeAmb = nrcProbeAmbThisFrame;
+        sDxrRestirGiResources.hasLastEnv = true;
+        if (sDxrRestirGiResources.envFastAdaptFrames > 0u)
+        {
+            --sDxrRestirGiResources.envFastAdaptFrames;
+        }
+        sRestirGiLastDispatchHealthy.store(true, std::memory_order_release);
+    }
+    else
+    {
+        sDxrRestirGiResources.historyValid = false;
+        sRestirGiLastDispatchHealthy.store(false, std::memory_order_release);
+    }
+    if (dispatchedNrc && reflectionFenced)
+    {
+        sDxrNrcResources.historyValid = true;
+        sDxrNrcResources.trainedFrames = std::min<U32>(sDxrNrcResources.trainedFrames + 1u, 1000000u);
+        if (sDxrNrcResources.fastAdaptFrames > 0u)
+        {
+            --sDxrNrcResources.fastAdaptFrames;
+        }
+        sDxrNrcResources.lastCamPos[0] = restirCamPosThisFrame[0];
+        sDxrNrcResources.lastCamPos[1] = restirCamPosThisFrame[1];
+        sDxrNrcResources.lastCamPos[2] = restirCamPosThisFrame[2];
+        sDxrNrcResources.hasLastCamPos = true;
+        sDxrNrcResources.lastSunRad[0] = nrcSunRadThisFrame[0];
+        sDxrNrcResources.lastSunRad[1] = nrcSunRadThisFrame[1];
+        sDxrNrcResources.lastSunRad[2] = nrcSunRadThisFrame[2];
+        sDxrNrcResources.lastProbeAmb = nrcProbeAmbThisFrame;
+        sDxrNrcResources.hasLastEnv = true;
+    }
+    else if (dispatchedNrc)
+    {
+        sDxrNrcResources.historyValid = false;
     }
     if (dispatchedRadCache && reflectionFenced)
     {
@@ -6063,6 +7886,7 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
         (1ULL +
          (replaceShadowsActive ? 1ULL : 0ULL) +
          (indirectBounceActive ? 2ULL : 0ULL) +
+         (dispatchedRestirGi ? 1ULL : 0ULL) +
          (dispatchedRestirDi ? 2ULL : 0ULL));
     mDXRActive = true;
     return true;
@@ -6096,6 +7920,16 @@ void firedodoSetCurrentFrameSkipHandDenoiseForRr(bool skipHandDenoise) noexcept
 bool firedodoQueryCurrentFrameSkipHandDenoiseForRr() noexcept
 {
     return sCurrentFrameSkipHandDenoiseForRr.load(std::memory_order_acquire);
+}
+
+void firedodoSetCurrentFrameRestirTemporalDenoiseActive(bool active) noexcept
+{
+    sCurrentFrameRestirTemporalDenoiseActive.store(active, std::memory_order_release);
+}
+
+bool firedodoQueryCurrentFrameRestirTemporalDenoiseActive() noexcept
+{
+    return sCurrentFrameRestirTemporalDenoiseActive.load(std::memory_order_acquire);
 }
 
 void firedodoSetCurrentFramePtReplaceIndirectActive(bool active) noexcept
@@ -6138,9 +7972,22 @@ bool firedodoIsDxrRestirDiReadyForFrame(std::uint32_t renderWidth, std::uint32_t
         (sLastDxrRestirDiRes.load(std::memory_order_acquire) != nullptr);
 }
 
+bool firedodoWasLastDxrRestirGiDispatched() noexcept
+{
+    return sRestirGiLastDispatchHealthy.load(std::memory_order_acquire);
+}
+
+ID3D12Resource* firedodoGetDxrAirLight(firedodo_dxr_air_light::View& outView) noexcept
+{
+    return sDxrAirLight.newestFilled(outView);
+}
+
 void firedodoResetDxrRestirHistoryForSnapshot() noexcept
 {
     sDxrRestirDiResources.historyValid = false;
+    sDxrRestirGiResources.historyValid = false;
+    extern void firedodoInvalidatePrevFrameDxrShadowMaskResource() noexcept;
+    firedodoInvalidatePrevFrameDxrShadowMaskResource();
 }
 
 void firedodoPublishDxrActivePunctualLightCount(std::uint32_t activeCount) noexcept
@@ -6194,7 +8041,7 @@ void firedodoQueryLastDxrGpuTimesMs(double* outAsMs, double* outTraceMs, double*
     }
 }
 
-void firedodoQueryLastDxrSubGpuTimesMs(double* outRadCacheMs, double* outWaterRtMs) noexcept
+void firedodoQueryLastDxrSubGpuTimesMs(double* outRadCacheMs, double* outWaterRtMs, double* outRestirGiMs) noexcept
 {
     if (outRadCacheMs)
     {
@@ -6205,5 +8052,10 @@ void firedodoQueryLastDxrSubGpuTimesMs(double* outRadCacheMs, double* outWaterRt
     {
         *outWaterRtMs = DxrGpuTimestampRing::bitsToDouble(
             sDxrGpuTimestampRing.lastWaterRtMsBits.load(std::memory_order_relaxed));
+    }
+    if (outRestirGiMs)
+    {
+        *outRestirGiMs = DxrGpuTimestampRing::bitsToDouble(
+            sDxrGpuTimestampRing.lastRestirGiMsBits.load(std::memory_order_relaxed));
     }
 }

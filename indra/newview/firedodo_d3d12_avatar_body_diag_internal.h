@@ -175,6 +175,9 @@ inline const char* missingAttachmentName(MissingAttachment m) noexcept
 // attachment (its root; child prims are not counted), per avatar with the last killed ids. Main
 // thread.
 void noteKillObject(LLViewerObject& object);
+// Whether one of the avatar's last kills was of this attachment (object or inventory item id). Kills from before the
+// avatar left and came back do not count. Main thread.
+bool wasAttachmentKilled(const LLVOAvatar& avatar, const LLUUID& id);
 
 // Round 39: attachObject attached a world attachment to another avatar, avatarAgeSec seconds after
 // its LLVOAvatar was made (debugGetExistenceTimeElapsedF32). Counted per avatar with the ages at

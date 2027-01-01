@@ -152,12 +152,18 @@ protected:
     void onFiredodoRtxPresetApply();
     void onOpenDlssPluginFolder();
     void onOpenPersonalWeather();
+    void onOpenOceanWaveSettings();
     void updateFiredodoRtxLiveStatus();
     void onEnhancedAAModeChange();
     void onEnhancedSharpnessChange();
     void onEnhancedHdrModeChange();
+    void onEnhancedDxrModeChange();
     void onToggleEnhancedAdvanced();
     void setEnhancedAdvancedExpanded(bool expanded, bool scrollIntoView = false);
+    void populateColorLutCombo(bool forceReload = false);
+    void onOpenColorLutFolder();
+    void onRefreshColorLuts();
+    void onResetColorGrading();
     void onFSAATypeChange();
     // callback for when client turns on impostors
     void onAvatarImpostorsEnable();

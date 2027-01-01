@@ -672,15 +672,8 @@ LLWindowWin32::LLWindowWin32(LLWindowCallbacks* callbacks,
         // We will set the cursor ourselves
         wc.hCursor = NULL;
 
-        // background color is not used
-        if (clearBg)
-        {
-            wc.hbrBackground = (HBRUSH) GetStockObject(WHITE_BRUSH);
-        }
-        else
-        {
-            wc.hbrBackground = (HBRUSH) NULL;
-        }
+        // Seen until the first picture is there. Without one Windows shows an empty white window.
+        wc.hbrBackground = (HBRUSH) GetStockObject(clearBg ? WHITE_BRUSH : BLACK_BRUSH);
 
         // we don't use windows menus
         wc.lpszMenuName = NULL;
@@ -908,7 +901,8 @@ LLWindowWin32::~LLWindowWin32()
 void LLWindowWin32::show()
 {
     LL_DEBUGS("Window") << "Setting window to show" << LL_ENDL;
-    ShowWindow(mWindowHandle, SW_SHOW);
+    ShowWindow(mWindowHandle, mMaximizeWhenShown ? SW_SHOWMAXIMIZED : SW_SHOW);
+    mMaximizeWhenShown = false;
     SetForegroundWindow(mWindowHandle);
     SetFocus(mWindowHandle);
 }
@@ -1078,13 +1072,21 @@ bool LLWindowWin32::getMinimized()
 
 bool LLWindowWin32::getMaximized()
 {
-    return (mWindowHandle && IsZoomed(mWindowHandle));
+    return (mWindowHandle && (mMaximizeWhenShown || IsZoomed(mWindowHandle)));
 }
 
 bool LLWindowWin32::maximize()
 {
     bool success = false;
     if (!mWindowHandle) return success;
+
+    // Windows shows a hidden window that is maximized. While the viewer starts that was an empty window
+    // in front of the splash screen for many seconds, so it waits until show().
+    if (!IsWindowVisible(mWindowHandle))
+    {
+        mMaximizeWhenShown = true;
+        return true;
+    }
 
     mWindowThread->post([=]
         {

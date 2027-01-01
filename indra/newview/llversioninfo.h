@@ -74,6 +74,12 @@ public:
     /// return the viewer version as a string like "2.0.0"
     std::string getShortVersion() const;
 
+    /// return the upstream Firestorm base version string (e.g. "7.2.5")
+    std::string getFSViewerVersion() const;
+
+    /// return the upstream SL/Firestorm viewer generation major (e.g. 7)
+    S32 getFSViewerMajor() const;
+
     std::string getLLViewerVersion() const; // <FS:PP>
 
     /// return the viewer version and channel as a string

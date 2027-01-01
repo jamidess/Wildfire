@@ -54,7 +54,8 @@ namespace firedodo_d3d12_cutover
             float farZ = 512.0f,
             bool reverseZ = false,
             bool dlssEvaluatedThisFrame = false,
-            ID3D12Resource* glowMaskSourceTex = nullptr) noexcept;
+            ID3D12Resource* glowMaskSourceTex = nullptr,
+            ID3D12Resource* surfacesTex = nullptr) noexcept; // from the prepass, ready for compute shaders
 
         bool recordDisplayComposite(
             ID3D12Device* dev,

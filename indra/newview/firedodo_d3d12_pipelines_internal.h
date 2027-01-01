@@ -62,4 +62,11 @@ namespace firedodo_d3d12_cutover
         DXGI_FORMAT rtvFormat,
         bool sdrWorldColor,
         bool hdrWorldColor) noexcept;
+
+    // The same, made side by side. On the start screen the picture does not wait for the world's pipelines:
+    // true as soon as the pipeline of the UI is there.
+    bool ensureDirectNativePipelinesLocked(
+        FiredodoD3D12NativeCutoverState& st,
+        DXGI_FORMAT rtvFormat, bool sdrWorldColor, bool hdrWorldColor,
+        bool startScreen) noexcept;
 } // namespace firedodo_d3d12_cutover

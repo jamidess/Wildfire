@@ -28,6 +28,10 @@
 #include "firedodo_d3d12_reflection_probes_internal.h"
 #include "firedodo_d3d12_readbacks_internal.h"
 #include "firedodo_d3d12_pass_post_and_present_internal.h"
+#include "firedodo_d3d12_dxr_air_light_internal.h"
+#include "firedodo_d3d12_dynamic_resolution_internal.h"
+#include "firedodo_d3d12_kept_surfaces_internal.h"
+#include "firedodo_d3d12_world_size_switch_internal.h"
 #include "firedodo_d3d12_dxr_and_skin_queries_internal.h"
 #include "firedodo_d3d12_pass_gtao_and_hiz_internal.h"
 #include "firedodo_d3d12_pass_water_prep_internal.h"
@@ -46,6 +50,7 @@
 #include "firedodo_weather_director.h"
 #include "firedodo_d3d12_weather_precip.h"
 #include "firedodo_d3d12_weather_clouds.h"
+#include "firedodo_d3d12_weather_snow_trails.h"
 #include "firedodo_d3d12_water_ocean.h"
 #include "firedodo_d3d12_debug_text_sample_gpu.h"
 #include "firedodo_d3d12_login_media_gpu.h"
@@ -130,8 +135,81 @@ namespace firedodo_d3d12_cutover
     {
         sFramePacing300Tracker.reset();
     }
+
+    // Dynamic resolution. The size is chosen under the renderer's lock; the two flags are read by the main thread.
+    static firedodo_d3d12_dynamic_resolution::WorldSize sWorldSize;
+    static std::atomic<bool> sWorldCanShrink{false}; // the graphics card is too slow, and the world can be drawn smaller
+    static std::atomic<bool> sWorldIsShrunk{false};  // the world is drawn smaller than the quality the user has chosen
+
+    float dynamicResolutionTargetFpsMainThread() noexcept
+    {
+        static LLCachedControl<bool> on(gSavedSettings, "RenderDynamicResolution", false);
+        if (!on()) return 0.0f;
+        static LLCachedControl<U32> own(gSavedSettings, "RenderDynamicResolutionTargetFPS", 60u);
+        static LLCachedControl<bool> tuning(gSavedSettings, "AutoTuneFPS", false);
+        static LLCachedControl<U32> tuningFps(gSavedSettings, "TargetFPS", 0u);
+        static LLCachedControl<bool> vsync(gSavedSettings, "RenderVSyncEnable", false);
+        static LLCachedControl<bool> limited(gSavedSettings, "FSLimitFramerate", false);
+        static LLCachedControl<U32> limitFps(gSavedSettings, "FramePerSecondLimit", 0u);
+        LLWindow* window = vsync() && gViewerWindow ? gViewerWindow->getWindow() : nullptr;
+        return static_cast<float>(firedodo_d3d12_dynamic_resolution::targetFps(
+            own(), tuning() ? tuningFps() : 0u, window ? std::max(0, window->getRefreshRate()) : 0, limited() ? limitFps() : 0u));
+    }
+
+    // The size comes in as the quality the user has chosen and goes out as what the graphics card has time for.
+    static void applyDynamicResolutionLocked(
+        const FiredodoRenderSettingsSnapshot& settings, bool dlss, bool fsr, bool nativeTaa,
+        U32 width, U32 height, U32& renderW, U32& renderH) noexcept
+    {
+        using namespace firedodo_d3d12_dynamic_resolution;
+        const Size output{width, height};
+        const Size top{renderW, renderH};
+        Size least{};
+        // Ray Reconstruction takes only one size, and frame generation is told the size when it starts.
+        const bool rayReconstruction =
+            dlss && settings.renderDirectXRaytracing && settings.renderDlssRayReconstruction &&
+            firedodoIsStagedDlssRrRuntimeAvailable() && !nextGenState().dlssRrFallbackToHandDenoise;
+        if (!rayReconstruction && !settings.renderDlssFrameGen && !settings.renderFsr3FrameGen)
+        {
+            if (dlss) firedodoGetNativeD3D12DlssLeastSize(least.w, least.h);
+            else if (fsr || nativeTaa) least = leastOf(output, top, fsr);
+        }
+        const U64 changes = sWorldSize.changes();
+        const Ladder before = sWorldSize.controller().ladder();
+        const double targetMs = settings.renderDynamicResolutionFps > 0.0f ? 1000.0 / settings.renderDynamicResolutionFps : 0.0;
+        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        const Size size = sWorldSize.choose(output, top, least, targetMs, now);
+        const Controller& controller = sWorldSize.controller();
+        renderW = size.w;
+        renderH = size.h;
+        if (targetMs > 0.0 && !(controller.ladder() == before))
+        {
+            const Size& low = controller.ladder().at(controller.ladder().last);
+            LL_INFOS("Firedodo") << "[D3D12DynRes] window=" << width << "x" << height
+                << " most=" << top.w << "x" << top.h << " least=" << low.w << "x" << low.h
+                << " steps=" << controller.ladder().last << " target=" << settings.renderDynamicResolutionFps << " fps"
+                << (rayReconstruction ? " (one size: Ray Reconstruction)" : "") << LL_ENDL;
+        }
+        // The first changes one by one; after that the telemetry line has their number.
+        if (sWorldSize.changes() != changes && changes < 40u)
+        {
+            LL_INFOS("Firedodo") << "[D3D12DynRes] world=" << size.w << "x" << size.h << " step=" << controller.step()
+                << "/" << controller.ladder().last << " target=" << targetMs << " ms" << LL_ENDL;
+        }
+    }
 } // namespace firedodo_d3d12_cutover
+
+// The older tuning of figures and view distance waits while the size of the world does its part: down as long as it can
+// be drawn smaller, up until it has the quality the user has chosen.
+bool firedodoDynamicResolutionActsFirst(bool lowering) noexcept
+{
+    return (lowering ? firedodo_d3d12_cutover::sWorldCanShrink : firedodo_d3d12_cutover::sWorldIsShrunk)
+        .load(std::memory_order_relaxed);
+}
 extern void firedodoBumpLluiTreeMutationEpoch() noexcept;
+extern float firedodoQueryDirectNativeDxrMinSkyLightShare() noexcept;
+extern float firedodoQueryDirectNativeDxrRoomLightLevel() noexcept;
+extern float firedodoQueryDirectNativeDxrRoomLightEnough() noexcept;
 extern std::uint64_t firedodoQueryDirectNativeStaticArenaRecycleEpoch() noexcept;
 
 namespace firedodo_d3d12_csm_indirect
@@ -453,8 +531,8 @@ bool isPinnedWorldTexKey(U64 texKey) noexcept
         nextGenState().lastBoundWeatherCloudMapHeap = nullptr;
         nextGenState().lastBoundWeatherVolClouds = nullptr;
         nextGenState().lastBoundWeatherVolCloudsHeap = nullptr;
-        nextGenState().lastBoundWaterTerrainHeight = nullptr;
-        nextGenState().lastBoundWaterTerrainHeightHeap = nullptr;
+        nextGenState().boundWaterLandD3D12 = nullptr;
+        nextGenState().boundWaterLandHeap = nullptr;
         nextGenState().lastBoundWaterFoam = nullptr;
         nextGenState().lastBoundWaterFoamHeap = nullptr;
     }
@@ -616,7 +694,8 @@ bool isPinnedWorldTexKey(U64 texKey) noexcept
             const double radii[4] = {r0, r1, r2, r3};
             return radii[std::min<std::size_t>(ci, 3u)];
         }
-        static constexpr double kStockRadii[4] = {13.5, 38.0, 118.0, 236.0};
+        // Tighter near cascade (7.5m vs 13.5m) gives 1.8x sharper avatar self-shadows in non-DXR mode.
+        static constexpr double kStockRadii[4] = {7.5, 34.0, 118.0, 236.0};
         return kStockRadii[std::min<std::size_t>(ci, 3u)];
     }
 
@@ -742,6 +821,8 @@ bool isPinnedWorldTexKey(U64 texKey) noexcept
         pageables.reserve(24u);
         auto addUnique = [&](ID3D12Pageable* obj) noexcept {
             if (!obj) return;
+            // A surface in kept memory (dynamic resolution) cannot be moved on its own, only that memory can.
+            if (ID3D12Heap* const memory = firedodo_d3d12_kept_surfaces::keptMemoryOf(obj)) obj = memory;
             for (ID3D12Pageable* existing : pageables)
             {
                 if (existing == obj) return;
@@ -848,6 +929,8 @@ bool isPinnedWorldTexKey(U64 texKey) noexcept
     std::unordered_set<U64> sWorldTexLegacyEmissiveDiffuseKeys;
     std::unordered_set<U64> sWorldTexBc7MaterialKeys;
     std::atomic<U32> sWorldTexBc7MaterialKeyCount{0u};
+    std::unordered_set<U64> sWorldTexLinearDataKeys;
+    std::atomic<U32> sWorldTexLinearDataKeyCount{0u};
     std::atomic<U64> sWorldTexRolesMutationEpoch{1u};
     static std::atomic<U32> sWorldTexNormalRoleCount{0u};
     static U32 sNextWorldTexRoleSlotId = 0u;
@@ -867,6 +950,7 @@ bool isPinnedWorldTexKey(U64 texKey) noexcept
     U64 sRiggedAlphaOrderedDraws = 0u;
     U64 sRiggedAlphaTwoPassDraws = 0u;
     U64 sRiggedAlphaWboitDraws = 0u;
+    U64 sRiggedAlphaPpllDraws = 0u;
     U64 sRiggedPbrGeometricAlphaDraws = 0u;
 
     U64 sLegacyAlphaNearGeometryDraws = 0u;
@@ -1097,6 +1181,27 @@ bool isPinnedWorldTexKey(U64 texKey) noexcept
         return readEnvBoolFlag("FIREDODO_D3D12_RIGGED_WBOIT", true);
     }
 
+    bool exactRiggedOitEnabled() noexcept
+    {
+        if (riggedAlphaOrderedTrialEnabled())
+        {
+            return false;
+        }
+        if (tActiveRenderFramePacket != nullptr)
+        {
+            return tActiveRenderFramePacket->settings.renderD3D12ExactRiggedOit;
+        }
+        bool explicitEnv = false;
+        const bool envVal = readEnvBoolFlag("FIREDODO_D3D12_EXACT_RIGGED_OIT", true, &explicitEnv);
+        if (explicitEnv)
+        {
+            return envVal;
+        }
+        return gSavedSettings.controlExists("RenderD3D12ExactRiggedOit")
+            ? static_cast<bool>(gSavedSettings.getBOOL("RenderD3D12ExactRiggedOit"))
+            : true;
+    }
+
     bool persistentGpuSceneEnabled() noexcept
     {
         if (tActiveRenderFramePacket != nullptr)
@@ -1313,6 +1418,8 @@ bool isPinnedWorldTexKey(U64 texKey) noexcept
         sWorldTexLegacyEmissiveDiffuseKeys.clear();
         sWorldTexBc7MaterialKeys.clear();
         sWorldTexBc7MaterialKeyCount.store(0u, std::memory_order_release);
+        sWorldTexLinearDataKeys.clear();
+        sWorldTexLinearDataKeyCount.store(0u, std::memory_order_release);
         sWorldTexNormalRoleCount.store(0u, std::memory_order_release);
         sNextWorldTexRoleSlotId = 0u;
         sWorldTexRolesMutationEpoch.fetch_add(1u, std::memory_order_release);
@@ -1346,6 +1453,34 @@ bool isPinnedWorldTexKey(U64 texKey) noexcept
             {
                 sWorldTexBc7MaterialKeyCount.store(
                     static_cast<U32>(sWorldTexBc7MaterialKeys.size()),
+                    std::memory_order_release);
+            }
+        }
+        catch (...)
+        {
+        }
+    }
+
+    bool worldTexIsLinearData(U64 key) noexcept
+    {
+        if (key == 0u || sWorldTexLinearDataKeyCount.load(std::memory_order_acquire) == 0u)
+        {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(sWorldTexRolesMutex);
+        return sWorldTexLinearDataKeys.contains(key);
+    }
+
+    void noteWorldTexLinearData(U64 key) noexcept
+    {
+        if (key == 0u) return;
+        try
+        {
+            std::lock_guard<std::mutex> lock(sWorldTexRolesMutex);
+            if (sWorldTexLinearDataKeys.insert(key).second)
+            {
+                sWorldTexLinearDataKeyCount.store(
+                    static_cast<U32>(sWorldTexLinearDataKeys.size()),
                     std::memory_order_release);
             }
         }
@@ -1903,6 +2038,73 @@ namespace firedodo_d3d12_cutover
             compView.Format = effDisplayFmt;
             device->CreateRenderTargetView(compositeTarget, &compView, directPresentCompositeRtv(device, heap));
         }
+    }
+
+    // Dynamic resolution: everything that has the size of the world gets another one between two pictures. The pictures
+    // that are still on their way keep the old surfaces until they are done. False: nothing of it can be used.
+    static bool switchWorldSizeLocked(
+        FiredodoD3D12NativeCutoverState& st, U32 w, U32 h, U32 slot, float clearDepth, DXGI_FORMAT displayFormat) noexcept
+    {
+        ID3D12Device* const dev = st.directPresentDevice;
+        beginWorldSizeSwitchLocked(w, h);
+        const auto remake = [&](ID3D12Resource*& surface, D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE& clear,
+                                U64 bytesPerPoint) noexcept {
+            constexpr D3D12_HEAP_PROPERTIES kDefaultHeap = {
+                D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+            D3D12_RESOURCE_DESC desc = surface->GetDesc();
+            try
+            {
+                st.deferredReleaseQueue.push_back(
+                    {surface, st.directPresentFenceValue + 1u, desc.Width * desc.Height * bytesPerPoint});
+            }
+            catch (...) { surface->Release(); }
+            surface = nullptr;
+            desc.Width = w;
+            desc.Height = h;
+            if (FAILED(firedodo_d3d12_kept_surfaces::createWorldSurface(
+                    dev, &kDefaultHeap, D3D12_HEAP_FLAG_NONE, &desc, state, &clear, &surface)) || !surface) return false;
+            setD3D12PageableResidencyPriorityMaximum(dev, surface);
+            return true;
+        };
+        D3D12_CLEAR_VALUE colorClear = {};
+        colorClear.Format = st.directPresentWorldHdrD3D12->GetDesc().Format;
+        std::copy_n(kDirectPresentHdrWorldClear, 4u, colorClear.Color);
+        D3D12_CLEAR_VALUE depthClear = {};
+        depthClear.Format = DXGI_FORMAT_D32_FLOAT;
+        depthClear.DepthStencil.Depth = clearDepth;
+        if (!remake(st.directPresentWorldHdrD3D12, D3D12_RESOURCE_STATE_RENDER_TARGET, colorClear, 8u) ||
+            !remake(st.directPresentDepthD3D12, D3D12_RESOURCE_STATE_DEPTH_WRITE, depthClear, 4u)) return false;
+        (void)st.directPresentWorldHdrD3D12->SetName(L"Firedodo_WorldHdrRT");
+        (void)st.directPresentDepthD3D12->SetName(L"Firedodo_MainDepthDSV");
+
+        writeDirectPresentColorRtvs(
+            dev, st.directPresentTargetD3D12, st.directPresentWorldHdrD3D12, st.directPresentWorldHdrUpscaledD3D12,
+            st.directPresentUiLayerD3D12, st.directPresentCompositeD3D12, displayFormat, st.directPresentRtvHeap, false, true);
+        for (const U32 index : {0u, 6u}) // the second one only reads
+        {
+            D3D12_DEPTH_STENCIL_VIEW_DESC dsv = {};
+            dsv.Format = DXGI_FORMAT_D32_FLOAT;
+            dsv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+            dsv.Flags = index == 6u ? D3D12_DSV_FLAG_READ_ONLY_DEPTH : D3D12_DSV_FLAG_NONE;
+            auto handle = st.directPresentDsvHeap->GetCPUDescriptorHandleForHeapStart();
+            handle.ptr += static_cast<SIZE_T>(index) * st.directPresentDsvDescriptorSize;
+            dev->CreateDepthStencilView(st.directPresentDepthD3D12, &dsv, handle);
+        }
+        if (st.directPresentSrvMasterHeap && st.directPresentSrvDescriptorSize > 0u)
+        {
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
+            srv.Format = DXGI_FORMAT_R32_FLOAT;
+            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv.Texture2D.MipLevels = 1u;
+            auto handle = st.directPresentSrvMasterHeap->GetCPUDescriptorHandleForHeapStart();
+            handle.ptr += static_cast<SIZE_T>(kDirectNativeSceneDepthSrvSlot) * st.directPresentSrvDescriptorSize;
+            dev->CreateShaderResourceView(st.directPresentDepthD3D12, &srv, handle);
+            markMasterSrvDescriptorDirtyLocked(kDirectNativeSceneDepthSrvSlot);
+        }
+        st.directPresentWorldRenderWidth = w;
+        st.directPresentWorldRenderHeight = h;
+        return finishWorldSizeSwitchLocked(st, w, h, slot);
     }
 
     bool pbrEmissiveRgbTrialEnabled() noexcept
@@ -2567,6 +2769,9 @@ namespace firedodo_d3d12_cutover
         perf.gpuPlanarMirrorMs = 0.0;
         perf.gpuOpaquePassMs = 0.0;
         perf.gpuAlphaPassMs = 0.0;
+        perf.gpuAlphaPrepMs = 0.0;
+        perf.gpuAlphaDrawMs = 0.0;
+        perf.gpuAlphaPpllFirstMs = 0.0;
         perf.gpuPrepassMs = 0.0;
         perf.gpuHiZCullMs = 0.0;
         perf.gpuGtaoMs = 0.0;
@@ -2576,8 +2781,10 @@ namespace firedodo_d3d12_cutover
         perf.gpuOpaqueLitSkyMs = 0.0;
         perf.gpuWaterMs = 0.0;
         perf.gpuEpilogueMs = 0.0;
+        perf.gpuEpiloguePostMs = 0.0;
         perf.gpuDxrRadCacheMs = 0.0;
         perf.gpuDxrWaterRtMs = 0.0;
+        perf.gpuDxrRestirGiMs = 0.0;
         perf.gpuDxrHandDenoiseMs = 0.0;
         perf.gpuDxrCompositeMs = 0.0;
         perf.gpuClusterBuildMs = 0.0;
@@ -2665,6 +2872,8 @@ namespace firedodo_d3d12_cutover
         pktPbrSkyLightingFrame = activePktSlot ? activePktSlot->pbrSkyLightingFrame : st.pbrSkyLightingFrame;
         pktPbrSkyLightingReady = activePktSlot ? activePktSlot->pbrSkyLightingReady : st.pbrSkyLightingReady;
         pktWaterHeight = activePktSlot ? activePktSlot->waterHeight : st.waterHeight;
+        pktSeaSurface = activePktSlot ? &activePktSlot->seaSurface : &st.seaSurface;
+        pktWeatherDaylight = activePktSlot ? &activePktSlot->weatherDaylight : &st.weatherDaylight;
         pktCamInsideWaterExcl = activePktSlot ? activePktSlot->cameraInsideWaterExclusion : st.cameraInsideWaterExclusion;
         pktPlanarMirrorActive = activePktSlot ? activePktSlot->planarMirrorActive : st.planarMirrorActive;
         const auto& pktPlanarMirrorVp = activePktSlot ? activePktSlot->planarMirrorViewProj : st.planarMirrorViewProj; pktPlanarMirrorVpPtr = &pktPlanarMirrorVp;
@@ -2723,6 +2932,8 @@ namespace firedodo_d3d12_cutover
         const bool fullscreenLogoutProgress = activeIsFullscreenLogoutProgress(swapChainBackBuffer);
         zeroGlStartupOrDisconnected = zeroGlNativeUi &&
             (!st.directPresentWorldStarted || frameDisconnectedFlag || fullscreenLogoutProgress);
+        // Only the viewer's own interface is drawn, so nothing else has to be there.
+        const bool startScreen = zeroGlStartupOrDisconnected && !st.directPresentWorldStarted;
 
         renderW = width;
         renderH = height;
@@ -2760,11 +2971,26 @@ namespace firedodo_d3d12_cutover
                 dlssResetHistory = prepReset;
                 dlssPreparedThisFrame = true;
             }
-            else if (pktSettings.renderFsaaType == 4u &&
+            else if ((pktSettings.renderFsaaType == 4u ||
+                      (pktSettings.renderFsaaType == 3u && pktSettings.renderDlssMode > 0u)) &&
                      firedodo_fsr3::isUpscalerAvailable())
             {
-                const auto fsrMode = static_cast<firedodo_fsr3::UpscaleQualityMode>(
-                    std::min<std::uint32_t>(pktSettings.renderFsr3Mode, 4u));
+                const bool isDlssFallbackToFsr3 = (pktSettings.renderFsaaType == 3u);
+                firedodo_fsr3::UpscaleQualityMode fsrMode = firedodo_fsr3::UpscaleQualityMode::Quality;
+                if (isDlssFallbackToFsr3)
+                {
+                    // Map DLSS mode (1=Quality..4=UltraPerf, 5=DLAA) to equivalent FSR 3.1 quality tier
+                    // so a temporary or permanent DLSS fault never jumps render resolution 2.25x to 4K.
+                    fsrMode = (pktSettings.renderDlssMode == 5u)
+                        ? firedodo_fsr3::UpscaleQualityMode::NativeAA
+                        : static_cast<firedodo_fsr3::UpscaleQualityMode>(
+                              std::clamp<std::uint32_t>(pktSettings.renderDlssMode, 1u, 4u));
+                }
+                else
+                {
+                    fsrMode = static_cast<firedodo_fsr3::UpscaleQualityMode>(
+                        std::min<std::uint32_t>(pktSettings.renderFsr3Mode, 4u));
+                }
                 std::uint32_t fsrW = width;
                 std::uint32_t fsrH = height;
                 if (firedodo_fsr3::queryOptimalRenderSize(width, height, fsrMode, &fsrW, &fsrH) &&
@@ -2773,8 +2999,22 @@ namespace firedodo_d3d12_cutover
                     renderW = fsrW;
                     renderH = fsrH;
                     fsr3PreparedThisFrame = true;
+                    if (isDlssFallbackToFsr3)
+                    {
+                        LL_WARNS_ONCE("Firedodo") << "[DLSSFallback] DLSS unavailable; falling back to AMD FSR 3.1 upscaling ("
+                                                  << renderW << "x" << renderH << " -> " << width << "x" << height << ")." << LL_ENDL;
+                    }
                 }
             }
+        }
+        const bool dlssFallbackToNativeTaa =
+            (pktSettings.renderFsaaType == 3u && pktSettings.renderDlssMode > 0u) &&
+            !dlssPreparedThisFrame &&
+            !fsr3PreparedThisFrame &&
+            !nextGenState().nativeTaaInitFailed;
+        if (dlssFallbackToNativeTaa)
+        {
+            LL_WARNS_ONCE("Firedodo") << "[DLSSFallback] DLSS and FSR 3.1 unavailable; falling back to Native TAA." << LL_ENDL;
         }
         const bool nativeTaaRequestedRaw =
             hdrWorldColor &&
@@ -2785,7 +3025,7 @@ namespace firedodo_d3d12_cutover
             swapChainBackBuffer != nullptr &&
             !dlssPreparedThisFrame &&
             !fsr3PreparedThisFrame &&
-            pktSettings.renderNativeTaa;
+            (pktSettings.renderNativeTaa || dlssFallbackToNativeTaa);
         if (nativeTaaRequestedRaw)
         {
             const float rawScale = pktSettings.renderNativeRenderScale;
@@ -2804,6 +3044,19 @@ namespace firedodo_d3d12_cutover
                 renderH = scaledH;
             }
         }
+        if (dlssPreparedThisFrame || fsr3PreparedThisFrame ||
+            (nativeTaaRequestedRaw && !nextGenState().nativeTaaInitFailed))
+        {
+            applyDynamicResolutionLocked(
+                pktSettings, dlssPreparedThisFrame, fsr3PreparedThisFrame, nativeTaaRequestedRaw,
+                width, height, renderW, renderH);
+        }
+        else
+        {
+            sWorldSize.leaveAlone(frameSnapshotFlag || frameCubeSnapshotFlag);
+        }
+        sWorldCanShrink.store(sWorldSize.actsFirst(true), std::memory_order_relaxed);
+        sWorldIsShrunk.store(sWorldSize.actsFirst(false), std::memory_order_relaxed);
         if (swapChainBackBuffer != nullptr && !frameSnapshotFlag && !frameCubeSnapshotFlag)
         {
             sActiveWorldRenderWidth.store(renderW, std::memory_order_relaxed);
@@ -2826,15 +3079,25 @@ namespace firedodo_d3d12_cutover
             pktSettings.renderNativeVrs;
 
         const U32 desiredShadowDim = resolveDesiredDirectNativeShadowMapDim();
-        // R125 (Granskning 3.7): Do NOT alias UI depth onto world depth when DLSS Frame Generation
-        // is enabled, because Frame Generation tags world depth with eValidUntilPresent and the UI
-        // pass clears UI depth before present.
+        // R125 (Granskning 3.7) + 4.4 Depth Snapshot: Do NOT alias UI depth onto world depth when
+        // Frame Generation is enabled (FG tags world depth eValidUntilPresent) or during Snapshot
+        // capture (UI HUD pass clears UI depth before depth readback).
         const bool wantSharedNativeUiDepth =
-            !scaledWorldRender && (renderW == width) && (renderH == height) &&
-            !pktSettings.renderDlssFrameGen && !pktSettings.renderFsr3FrameGen;
+            !scaledWorldRender && (renderW == width) && (renderH == height) && !sWorldSize.room() &&
+            !pktSettings.renderDlssFrameGen && !pktSettings.renderFsr3FrameGen &&
+            !frameSnapshotFlag;
         const bool uiDepthIsCurrentlyShared =
             (st.directPresentUiDepthD3D12 != nullptr) &&
             (st.directPresentUiDepthD3D12 == st.directPresentDepthD3D12);
+        // While dynamic resolution is on, the surfaces of the world lie in memory that is kept. Another size is then
+        // taken care of further down, without a wait, and only the memory itself is a reason to rebuild everything.
+        namespace kept = firedodo_d3d12_kept_surfaces;
+        const firedodo_d3d12_dynamic_resolution::Size largest = sWorldSize.controller().ladder().at(0u);
+        const bool oversizedSnapshot =
+            (frameSnapshotFlag || frameCubeSnapshotFlag) &&
+            (renderW > largest.w || renderH > largest.h);
+        const bool keepSurfaces = sWorldSize.room() && hdrWorldColor && !oversizedSnapshot;
+        const bool otherMemory = keepSurfaces ? !kept::store().fits(largest.w, largest.h) : kept::store().on();
         if (!st.directPresentTargetD3D12 ||
             !st.directPresentUiLayerD3D12 ||
             !st.directPresentCompositeD3D12 ||
@@ -2860,8 +3123,9 @@ namespace firedodo_d3d12_cutover
             st.directPresentShadowMapDim != desiredShadowDim ||
             st.directPresentTargetWidth != width ||
             st.directPresentTargetHeight != height ||
-            st.directPresentWorldRenderWidth != renderW ||
-            st.directPresentWorldRenderHeight != renderH)
+            otherMemory ||
+            (!kept::store().on() &&
+             (st.directPresentWorldRenderWidth != renderW || st.directPresentWorldRenderHeight != renderH)))
         {
             if (!drainDirectNativeQueueLocked(st, "core-resize"))
             {
@@ -2927,6 +3191,30 @@ namespace firedodo_d3d12_cutover
                 st.directPresentUiLayerD3D12 = nullptr;
             }
             if (st.directPresentCompositeD3D12) { st.directPresentCompositeD3D12->Release(); st.directPresentCompositeD3D12 = nullptr; }
+
+            if (!keepSurfaces)
+            {
+                kept::store().end();
+            }
+            else if (otherMemory)
+            {
+                kept::store().begin(st.directPresentDevice, st.directPresentQueue, largest.w, largest.h);
+                if (!kept::store().on() || !prepareWorldSizeSwitchLocked(st.directPresentDevice))
+                {
+                    LL_WARNS("Firedodo") << "[D3D12DynRes] the world keeps one size: the memory for several sizes failed" << LL_ENDL;
+                    sWorldSize.giveUp();
+                }
+                // These outlive a rebuild. Made anew they lie in the kept memory too, so nothing starts over at the
+                // first change of size.
+                FiredodoRenderBridge::getInstance().followWorldSize(0u, 0u, nullptr);
+                for (ID3D12Resource*& history : nextGenState().weatherVolCloudsHistoryD3D12)
+                {
+                    if (history) history->Release();
+                    history = nullptr;
+                }
+                nextGenState().phase2TargetsWidth = 0u; // made anew when they are next needed
+            }
+            kept::store().setSize(renderW, renderH);
 
             D3D12_HEAP_PROPERTIES heapProps = {};
             heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -3020,14 +3308,15 @@ namespace firedodo_d3d12_cutover
                 hdrClear.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
                 std::copy_n(kDirectPresentHdrWorldClear, 4u, hdrClear.Color);
                 ID3D12Resource* worldHdrTex = nullptr;
-                if (FAILED(st.directPresentDevice->CreateCommittedResource(
+                if (FAILED(kept::createWorldSurface(
+                        st.directPresentDevice,
                         &heapProps,
                         D3D12_HEAP_FLAG_NONE,
                         &hdrDesc,
                         D3D12_RESOURCE_STATE_RENDER_TARGET,
                         &hdrClear,
-                        __uuidof(ID3D12Resource),
-                        reinterpret_cast<void**>(&worldHdrTex))) || !worldHdrTex)
+                        &worldHdrTex,
+                        &st.directPresentWorldHdrD3D12)) || !worldHdrTex)
                 {
                     releaseDirectNativePresentTargetLocked(st);
                     return false;
@@ -3106,14 +3395,15 @@ namespace firedodo_d3d12_cutover
             depthClear.DepthStencil.Stencil = 0u;
 
             ID3D12Resource* depthTex = nullptr;
-            if (FAILED(st.directPresentDevice->CreateCommittedResource(
+            if (FAILED(kept::createWorldSurface(
+                    st.directPresentDevice,
                     &heapProps,
                     D3D12_HEAP_FLAG_NONE,
                     &depthDesc,
                     D3D12_RESOURCE_STATE_DEPTH_WRITE,
                     &depthClear,
-                    __uuidof(ID3D12Resource),
-                    reinterpret_cast<void**>(&depthTex))) || !depthTex)
+                    &depthTex,
+                    &st.directPresentDepthD3D12)) || !depthTex)
             {
                 releaseDirectNativePresentTargetLocked(st);
                 return false;
@@ -3123,16 +3413,14 @@ namespace firedodo_d3d12_cutover
 
             // R116 + R125 (Granskning 3.7): At native resolution (renderW == width && renderH == height),
             // alias UI depth directly to the main world depth target (-29.6 MiB at 4K and zero depth copy),
-            // EXCEPT when DLSS Frame Generation is enabled (FG needs unmodified world depth until Present).
-            if (!scaledWorldRender && renderW == width && renderH == height)
+            // EXCEPT when DLSS Frame Generation is enabled (FG needs unmodified world depth until Present),
+            // and when dynamic resolution may give the world another size than the interface.
+            if (wantSharedNativeUiDepth)
             {
-                if (!pktSettings.renderDlssFrameGen && !pktSettings.renderFsr3FrameGen)
-                {
-                    st.directPresentUiDepthD3D12 = st.directPresentDepthD3D12;
-                    st.directPresentUiDepthD3D12->AddRef();
-                    st.directPresentUiDepthWidth = width;
-                    st.directPresentUiDepthHeight = height;
-                }
+                st.directPresentUiDepthD3D12 = st.directPresentDepthD3D12;
+                st.directPresentUiDepthD3D12->AddRef();
+                st.directPresentUiDepthWidth = width;
+                st.directPresentUiDepthHeight = height;
             }
             if (!st.directPresentUiDepthD3D12)
             {
@@ -3439,7 +3727,7 @@ namespace firedodo_d3d12_cutover
                 }
             }
 
-            if (!ensureDirectNativePipelineStatesLocked(st, fmt, sdrWorldColor, hdrWorldColor))
+            if (!ensureDirectNativePipelinesLocked(st, fmt, sdrWorldColor, hdrWorldColor, startScreen))
             {
                 releaseDirectNativePresentTargetLocked(st);
                 return false;
@@ -3459,7 +3747,7 @@ namespace firedodo_d3d12_cutover
             }
         }
 
-        if (!ensureDirectNativePipelineStatesLocked(st, fmt, sdrWorldColor, hdrWorldColor))
+        if (!ensureDirectNativePipelinesLocked(st, fmt, sdrWorldColor, hdrWorldColor, startScreen))
         {
             return false;
         }
@@ -3495,6 +3783,37 @@ namespace firedodo_d3d12_cutover
         }
         harvestCompletedGpuMipFeedbackLocked(st);
 
+        if (kept::store().on())
+        {
+            kept::store().setOtherQueue(ng.sceneComputeQueue);
+            if (st.directPresentWorldRenderWidth != renderW || st.directPresentWorldRenderHeight != renderH)
+            {
+                const auto tSwitch = std::chrono::steady_clock::now();
+                if (!switchWorldSizeLocked(st, renderW, renderH, slot, mainDepthClear, fmt))
+                {
+                    // The next picture rebuilds everything, and after that the world keeps the size the user has chosen.
+                    LL_WARNS("Firedodo") << "[D3D12DynRes] the world keeps one size: the change to " << renderW << "x"
+                        << renderH << " failed" << LL_ENDL;
+                    kept::store().end();
+                    sWorldSize.giveUp();
+                    st.directPresentWorldRenderWidth = 0u;
+                    st.directPresentWorldRenderHeight = 0u;
+                    return false;
+                }
+                if (sWorldSize.changes() <= 40u)
+                {
+                    LL_INFOS("Firedodo") << "[D3D12DynRes] switched in "
+                        << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tSwitch).count()
+                        << " ms: surfaces=" << kept::store().latestTouched() << " histories=" << kept::store().latestCarried()
+                        << " keptMiB=" << (kept::store().bytes() >> 20u) << " heaps=" << kept::store().memoryAsked() << LL_ENDL;
+                }
+            }
+            else if (st.directPresentFrameSerial % 64u == 0u)
+            {
+                kept::store().giveBackUnused();
+            }
+        }
+
         // Reclaim idle DLSS SR/RR or AMD FSR 3.1 upscale VRAM after 4 consecutive normal world frames
         // (all 3 in-flight GPU frame slots have completed their fences above) so switching between
         // NVIDIA DLSS and AMD FSR never leaves 1+ GB of dead upscaler VRAM resident.
@@ -3506,12 +3825,14 @@ namespace firedodo_d3d12_cutover
             static U32 sIdleDlssRrFrames = 0u;
             static U32 sIdleFsr3UpscaleFrames = 0u;
 
-            // Reset the RR runtime fallback latch when DXR, RR, or DLSS is turned off so an
-            // explicit Off -> On toggle (or DLSS-mode transition race) recovers DLSS-RR cleanly.
+            // Reset the RR runtime fallback latch when DXR, RR, or DLSS is turned off, OR once an
+            // armed transient Streamline RR retry cooldown has elapsed so RR recovers automatically.
             if (!pktSettings.renderDirectXRaytracing ||
                 !pktSettings.renderDlssRayReconstruction ||
                 !dlssPreparedThisFrame ||
-                pktSettings.renderDlssMode == 0u)
+                pktSettings.renderDlssMode == 0u ||
+                (ng.dlssRrFallbackToHandDenoise &&
+                 firedodo_streamline::hasDlssRrPendingRetryReady()))
             {
                 ng.dlssRrFallbackToHandDenoise = false;
             }
@@ -3730,11 +4051,15 @@ namespace firedodo_d3d12_cutover
                     completedDirectStartTick = ts[0];
                     completedDirectEndTick = ts[5];
                     perf.gpuTotalFrameMs = static_cast<double>(ts[5] - ts[0]) * invFreqMs;
+                    sWorldSize.finished(slot, perf.gpuTotalFrameMs);
                     perf.gpuCopyUploadMs = tsDiffMs(1u, 0u);
                     perf.gpuShadowPassMs = tsValid(15u) ? tsDiffMs(15u, 1u) : tsDiffMs(2u, 1u);
                     perf.gpuPlanarMirrorMs = tsValid(15u) ? tsDiffMs(2u, 15u) : 0.0;
                     perf.gpuOpaquePassMs = tsDiffMs(3u, 2u);
                     perf.gpuAlphaPassMs  = tsDiffMs(4u, 3u);
+                    perf.gpuAlphaPrepMs  = tsValid(27u) ? tsDiffMs(27u, 3u) : 0.0;
+                    perf.gpuAlphaDrawMs  = tsValid(27u) ? tsDiffMs(4u, 27u) : perf.gpuAlphaPassMs;
+                    perf.gpuAlphaPpllFirstMs = tsDiffMs(29u, 28u);
                     perf.gpuPrepassMs    = tsDiffMs(8u, 2u);
                     perf.gpuHiZCullMs    = tsDiffMs(9u, 8u);
                     perf.gpuGtaoMs       = tsDiffMs(10u, 9u);
@@ -3744,6 +4069,7 @@ namespace firedodo_d3d12_cutover
                     perf.gpuOpaqueLitSkyMs  = tsDiffMs(11u, 14u);
                     perf.gpuWaterMs      = tsDiffMs(12u, 11u);
                     perf.gpuEpilogueMs   = tsDiffMs(5u, 4u);
+                    perf.gpuEpiloguePostMs = tsDiffMs(5u, 30u);
                     perf.gpuSkinGfxMs    = tsDiffMs(17u, 16u);
                     perf.gpuImpostorBakeMs = tsDiffMs(19u, 18u);
                     perf.gpuDxrDenoiseMs = tsDiffMs(21u, 20u);
@@ -3769,6 +4095,7 @@ namespace firedodo_d3d12_cutover
                 st.directPresentTimestampReadback->Unmap(0u, &emptyWrite);
             }
         }
+        sWorldSize.begins(slot);
         // Paket A (ARCH C10): refresh queue clock calibrations periodically & read back compute/copy timestamps.
         {
             auto& ngTs = nextGenState();
@@ -3900,7 +4227,7 @@ namespace firedodo_d3d12_cutover
         }
         resetDirectNativeTimestampSlotMasks(st, slot);
         firedodoQueryLastDxrGpuTimesMs(&perf.gpuDxrAsMs, &perf.gpuDxrTraceMs, &perf.gpuDxrRestirMs);
-        firedodoQueryLastDxrSubGpuTimesMs(&perf.gpuDxrRadCacheMs, &perf.gpuDxrWaterRtMs);
+        firedodoQueryLastDxrSubGpuTimesMs(&perf.gpuDxrRadCacheMs, &perf.gpuDxrWaterRtMs, &perf.gpuDxrRestirGiMs);
         // Wildfire R156 (PT Steg 6): Update adaptive Path Tracing quality tier (0..3) once per frame
         // BEFORE opaque light upload, DXR scene harvest, and raytracing dispatch so raster & DXR agree 1:1.
         // Skip snapshot frames so offscreen multi-pass PT snapshot capture never skews live Auto tier EMA.
@@ -3924,7 +4251,8 @@ namespace firedodo_d3d12_cutover
             const double lastDxrBaseMs =
                 std::max(0.0, perf.gpuDxrAsMs) +
                 std::max(0.0, perf.gpuDxrTraceMs) +
-                std::max(0.0, perf.gpuDxrRestirMs);
+                std::max(0.0, perf.gpuDxrRestirMs) +
+                std::max(0.0, perf.gpuDxrRestirGiMs);
             // I10: Count only incremental RR-minus-SR cost (not full RR time, since raster also pays SR),
             // track denoise-only vs RR separately, and feed full GPU frame time to QualityTierController.
             static double sObservedDlssSrBaselineMs = 1.4;
@@ -3944,6 +4272,7 @@ namespace firedodo_d3d12_cutover
             // Wildfire R158: Detect region arrival / large teleport before updating the DXR quality tier
             // so Auto mode immediately enters Tier 1 (Hybrid RT Only) during club streaming warmup.
             static U32 sDxrTeleportWarmupFramesRemaining = 0u;
+            static U32 sDxrTeleportBlasBurstFramesRemaining = 0u;
             bool teleportDetectedNow = false;
             if (st.directPresentWorldStarted)
             {
@@ -3951,8 +4280,20 @@ namespace firedodo_d3d12_cutover
                     (sLastObservedWorldRegion != 0u) &&
                     (pktLocalProbeSceneRegion != 0u) &&
                     (pktLocalProbeSceneRegion != sLastObservedWorldRegion);
+                float earlyShiftX = 0.0f;
+                float earlyShiftY = 0.0f;
+                const bool seamlessCrossingEarly =
+                    regionChangedEarly &&
+                    sHasObservedWorldCameraOrigin &&
+                    isSeamlessRegionCrossing(
+                        sLastObservedWorldRegion,
+                        pktLocalProbeSceneRegion,
+                        sLastObservedWorldCameraOrigin,
+                        pktCamOrigin,
+                        earlyShiftX,
+                        earlyShiftY);
                 bool largeJumpEarly = false;
-                if (sHasObservedWorldCameraOrigin)
+                if (sHasObservedWorldCameraOrigin && !seamlessCrossingEarly)
                 {
                     const float jdx = pktCamOrigin[0] - sLastObservedWorldCameraOrigin[0];
                     const float jdy = pktCamOrigin[1] - sLastObservedWorldCameraOrigin[1];
@@ -3962,20 +4303,28 @@ namespace firedodo_d3d12_cutover
                         largeJumpEarly = ((jdx * jdx + jdy * jdy + jdz * jdz) >= (128.0f * 128.0f));
                     }
                 }
-                if (regionChangedEarly || largeJumpEarly)
+                if ((regionChangedEarly && !seamlessCrossingEarly) || largeJumpEarly)
                 {
                     teleportDetectedNow = true;
                     sDxrTeleportWarmupFramesRemaining = 240u;
+                    sDxrTeleportBlasBurstFramesRemaining = 30u;
                 }
             }
             else
             {
                 sDxrTeleportWarmupFramesRemaining = 0u;
+                sDxrTeleportBlasBurstFramesRemaining = 0u;
             }
             const bool dxrTeleportWarmupActive = teleportDetectedNow || (sDxrTeleportWarmupFramesRemaining > 0u);
+            const bool dxrTeleportBlasBurstActive = teleportDetectedNow || (sDxrTeleportBlasBurstFramesRemaining > 0u);
+            firedodoSetDxrTeleportBlasBurstActive(dxrTeleportBlasBurstActive);
             if (!teleportDetectedNow && sDxrTeleportWarmupFramesRemaining > 0u)
             {
                 --sDxrTeleportWarmupFramesRemaining;
+            }
+            if (!teleportDetectedNow && sDxrTeleportBlasBurstFramesRemaining > 0u)
+            {
+                --sDxrTeleportBlasBurstFramesRemaining;
             }
             // Wildfire R159: Peak-hold the club avatar count over ~240 frames (decaying smoothly only
             // after sustained absence, reset immediately on teleport) so rotating the camera away from
@@ -4015,7 +4364,8 @@ namespace firedodo_d3d12_cutover
                 dxrTeleportWarmupActive,
                 includesDxrOverhead,
                 lastFrameTotalGpuMs,
-                rrTimedLastFrame);
+                rrTimedLastFrame,
+                pktSettings.renderDxrAutoReduceQuality);
         }
         // Round 46: read back completed sparse pipeline statistics (3 frames after capture, fence done).
         if (st.directPresentPipeStatsReadback &&
@@ -4054,15 +4404,24 @@ namespace firedodo_d3d12_cutover
             ((((st.directPresentFrameSerial + 3u) % 300u) == 0u) || st.directPresentFrameSerial == 27u);
         {
             U64 gpuBits = 0u;
+            U64 rasterGpuBits = 0u;
             U64 harvBits = 0u;
             U64 avHarvBits = 0u;
             const double gpuVal = perf.gpuTotalFrameMs;
+            const double rasterGpuVal =
+                std::max(0.0, perf.gpuCopyUploadMs) +
+                std::max(0.0, perf.gpuShadowPassMs) +
+                std::max(0.0, perf.gpuPlanarMirrorMs) +
+                std::max(0.0, perf.gpuOpaquePassMs) +
+                std::max(0.0, perf.gpuAlphaPassMs);
             const double harvVal = perf.cpuSceneHarvestMs;
             const double avHarvVal = perf.cpuStep2bAvatarMs;
             std::memcpy(&gpuBits, &gpuVal, sizeof(gpuBits));
+            std::memcpy(&rasterGpuBits, &rasterGpuVal, sizeof(rasterGpuBits));
             std::memcpy(&harvBits, &harvVal, sizeof(harvBits));
             std::memcpy(&avHarvBits, &avHarvVal, sizeof(avHarvBits));
             st.lastGpuTotalFrameMsBits.store(gpuBits, std::memory_order_relaxed);
+            st.lastGpuRasterFrameMsBits.store(rasterGpuBits, std::memory_order_relaxed);
             st.lastCpuHarvestMsBits.store(harvBits, std::memory_order_relaxed);
             st.lastCpuAvatarHarvestMsBits.store(avHarvBits, std::memory_order_relaxed);
         }
@@ -4145,7 +4504,10 @@ namespace firedodo_d3d12_cutover
         bindUnifiedDescriptorHeaps(cmdList, st.directPresentSrvHeap, nextGenState().bindlessSamplerHeap, &perf);
 
         // Track logout / region-change / large camera teleports to cancel stale queued BCn encodes.
+        // Skip during cubeSnapshot captures so off-camera probe/mirror origins never trigger a
+        // false main-camera teleport or overwrite sLastObservedWorldCameraOrigin.
         worldTeleportedThisFrame = false;
+        if (!frameCubeSnapshotFlag)
         {
             if (sLastObservedWorldStarted && !st.directPresentWorldStarted)
             {
@@ -4174,9 +4536,61 @@ namespace firedodo_d3d12_cutover
                     (sLastObservedWorldRegion != 0u) &&
                     (pktLocalProbeSceneRegion != 0u) &&
                     (pktLocalProbeSceneRegion != sLastObservedWorldRegion);
+                float regionShiftX = 0.0f;
+                float regionShiftY = 0.0f;
+                const bool seamlessRegionCrossing =
+                    regionChanged &&
+                    sHasObservedWorldCameraOrigin &&
+                    isSeamlessRegionCrossing(
+                        sLastObservedWorldRegion,
+                        pktLocalProbeSceneRegion,
+                        sLastObservedWorldCameraOrigin,
+                        pktCamOrigin,
+                        regionShiftX,
+                        regionShiftY);
                 const bool largeTeleport =
-                    sHasObservedWorldCameraOrigin && (camJumpSq >= (128.0f * 128.0f));
-                if (regionChanged || largeTeleport)
+                    sHasObservedWorldCameraOrigin && !seamlessRegionCrossing && (camJumpSq >= (128.0f * 128.0f));
+                if (seamlessRegionCrossing)
+                {
+                    // Seamless sim-border crossing: shift region-local temporal anchors by (-shiftX, -shiftY)
+                    // instead of wiping snow trails, ocean foam, shelter map, clouds, or TAA/DLSS/DXR history.
+                    auto& ngCross = nextGenState();
+                    if (ngCross.hasPrevCameraHistory && ngCross.prevWorldRegion == sLastObservedWorldRegion)
+                    {
+                        ngCross.prevCameraOrigin[0] -= regionShiftX;
+                        ngCross.prevCameraOrigin[1] -= regionShiftY;
+                        ngCross.prevWorldRegion = pktLocalProbeSceneRegion;
+                    }
+                    if (ngCross.weatherSnowTrailValid)
+                    {
+                        ngCross.weatherSnowTrailOriginXY[0] -= regionShiftX;
+                        ngCross.weatherSnowTrailOriginXY[1] -= regionShiftY;
+                    }
+                    // The foam of the sea is kept in places of the whole grid (stepOceanSim), so it needs no shift.
+                    if (ngCross.weatherShelterValid)
+                    {
+                        ngCross.weatherShelterAnchorWorld[0] -= regionShiftX;
+                        ngCross.weatherShelterAnchorWorld[1] -= regionShiftY;
+                    }
+                    if (ngCross.weatherShelterMergeValid)
+                    {
+                        ngCross.weatherShelterPrevAnchorWorld[0] -= regionShiftX;
+                        ngCross.weatherShelterPrevAnchorWorld[1] -= regionShiftY;
+                    }
+                    ngCross.weatherRoofsAround.moveRegion(regionShiftX, regionShiftY);
+                    if (ngCross.weatherCloudMapValid)
+                    {
+                        ngCross.weatherCloudMapOriginXY[0] -= regionShiftX;
+                        ngCross.weatherCloudMapOriginXY[1] -= regionShiftY;
+                    }
+                    // V3: Shift local fog bank & coastal squall origins seamlessly across 256m region borders.
+                    firedodo_weather::globalWeatherDirector().shiftLocalZonesForRegionCrossing(
+                        regionShiftX, regionShiftY);
+                    sStaticShadowCache.invalidate();
+                    sStaticProjectorShadowCache.invalidate();
+                    sStaticCasterMotionTracker.clear();
+                }
+                else if (regionChanged || largeTeleport)
                 {
                     worldTeleportedThisFrame = true;
                     const U64 curViewerFrame = activeViewerFrameCount64();
@@ -4188,6 +4602,14 @@ namespace firedodo_d3d12_cutover
                     sStaticCasterMotionTracker.clear();
                     nativeWorldPostEngine().resetHistory();
                     invalidateReflectionProbeCachesOnTeleportLocked(st);
+                    // The roofs of the place that was left are not those of this one. The pass that draws them does not
+                    // run in every frame, so it cannot be left to find out by itself.
+                    auto& ngLeft = nextGenState();
+                    ngLeft.weatherShelterValid = false;
+                    ngLeft.weatherShelterMergeValid = false;
+                    firedodo_weather::globalWeatherDirector().clearLocalZoneShifts();
+                    ngLeft.weatherSkyOpennessValid = false;
+                    ngLeft.weatherRoofsAround.clear();
                 }
                 if (pktLocalProbeSceneRegion != 0u)
                 {
@@ -4522,11 +4944,32 @@ namespace firedodo_d3d12_cutover
 
 
         const auto weatherSnapForStage1 = firedodo_weather::readGlobalWeatherSnapshot();
+        const float weatherWindSqStage1 =
+            weatherSnapForStage1.windXY[0] * weatherSnapForStage1.windXY[0] +
+            weatherSnapForStage1.windXY[1] * weatherSnapForStage1.windXY[1];
+        const bool weatherAudioNeedsShelter =
+            weatherSnapForStage1.hasWeatherAudio() && (weatherWindSqStage1 > 1.44f);
+        // The sea mirrors the open sky, but under a roof it mirrors what is around the camera (the automatic probe, 24 m).
+        const bool seaNeedsRoofs =
+            weatherSnapForStage1.hasEnhancedWater() &&
+            weatherSnapForStage1.waterWaveStrength > 1e-3f &&
+            sceneDrawViews.waterDrawIndicesCount > 0u &&
+            std::fabs(pktCamOrigin[2] - pktWaterHeight) < 32.0f;
+        // The fog has to know where there is a room. With path tracing the grid of traced light tells about the haze and the
+        // lamps (whether it ran in the last frame will do), but the fog of the weather needs the roofs of glass too.
+        const bool fogNeedsRoofs =
+            weatherSnapForStage1.hasWeatherFog() ||
+            (((pktSettings.renderVolumetricFog && pktSettings.renderVolumetricFogDensity > 1e-3f) ||
+              (pktSettings.renderIndoorDust && pktSettings.renderIndoorDustIntensity > 1e-3f) ||
+              weatherSnapForStage1.hasAnyVolFogFeature()) &&
+             !ng.ptReplaceIndirectActiveThisFrame);
         const bool runWeatherShelterThisFrame =
             hdrWorldColor && !zeroGlStartupOrDisconnected && !frameCubeSnapshotFlag &&
-            weatherSnapForStage1.active && weatherSnapForStage1.shelterOcclusionEnabled &&
-            (weatherSnapForStage1.hasPrecipitation() || weatherSnapForStage1.hasSurfaceWeather() ||
-             weatherSnapForStage1.hasWeatherAudio()) &&
+            weatherSnapForStage1.shelterOcclusionEnabled &&
+            ((weatherSnapForStage1.active &&
+              (weatherSnapForStage1.hasPrecipitation() || weatherSnapForStage1.hasSurfaceWeather() ||
+               weatherSnapForStage1.hasAtmoFx() || weatherAudioNeedsShelter)) ||
+             ((weatherSnapForStage1.hasOvercastLight() || seaNeedsRoofs || fogNeedsRoofs) && bindlessActiveThisFrame)) &&
             sceneBuffersReady && !activeDrawsRef.empty();
         const bool runWeatherCloudMapThisFrame =
             hdrWorldColor && !zeroGlStartupOrDisconnected && !frameCubeSnapshotFlag &&
@@ -4550,7 +4993,9 @@ namespace firedodo_d3d12_cutover
             pktSettings.renderDirectXRaytracing ||
             pktSettings.renderScreenSpaceReflections ||
             pktSettings.renderUseSsgi ||
-            pktSettings.renderContactShadows;
+            pktSettings.renderContactShadows ||
+            (pktSettings.renderUseSss && pktSettings.renderUseScreenSpaceSss) ||
+            weatherSnapForStage1.hasVolumetricClouds();
         wantDlssReactiveMask =
             anyAlphaMaskConsumer &&
             hdrWorldColor &&
@@ -4599,24 +5044,25 @@ namespace firedodo_d3d12_cutover
         // Weather Phase 2/3: Update 512x512 top-down orthographic roof shelter heightmap BEFORE Z-Prepass /
         // ThinGBuffer / Opaques so PBR wetness/snow, RR guides, and Post-DLSS precipitation share the exact
         // same shelter map (SRV slot 8252u) and freshly snapped anchor bounds on frame 0.
+        const DirectNativeWeatherShelterContext fromAboveCtx{
+            st, ng, perf, cmdList,
+            pktCamOrigin, unjitteredViewProj,
+            activeDrawsRef.data(), activeDrawsRef.size(),
+            static_cast<std::size_t>(staticArenaBatch.plannedIndices),
+            activeIndicesRef.size(),
+            staticVbv, staticIbv, dynamicVbv, dynamicIbv,
+            staticBuffersReady, dynamicBuffersReady,
+            worldTeleportedThisFrame, pktFrameIndex, slot};
         if (runWeatherShelterThisFrame)
         {
-            const DirectNativeWeatherShelterContext shelterCtx{
-                st, ng, perf, cmdList,
-                pktCamOrigin,
-                activeDrawsRef.data(), activeDrawsRef.size(),
-                static_cast<std::size_t>(staticArenaBatch.plannedIndices),
-                activeIndicesRef.size(),
-                staticVbv, staticIbv, dynamicVbv, dynamicIbv,
-                staticBuffersReady, dynamicBuffersReady,
-                worldTeleportedThisFrame, pktFrameIndex, slot};
-            if (recordDirectNativeWeatherShelterPassLocked(shelterCtx) &&
+            if (recordDirectNativeWeatherShelterPassLocked(fromAboveCtx) &&
                 ng.weatherShelterValid &&
                 st.directPresentFrameCbvMapped[slot] != nullptr)
             {
                 auto* mappedCb = static_cast<D3D12NativeFrameConstantsCPU*>(st.directPresentFrameCbvMapped[slot]);
                 const U32 curSurfFlags =
-                    1u |
+                    ((weatherSnapForStage1.active && weatherSnapForStage1.shelterOcclusionEnabled) ? 1u : 0u) |
+                    (ng.weatherSkyOpennessValid ? 8u : 0u) |
                     (weatherSnapForStage1.coastalFrontActive ? 2u : 0u) |
                     (weatherSnapForStage1.avatarWeatherEnabled ? 4u : 0u);
                 mappedCb->weatherSurfaceParams[3] = static_cast<float>(curSurfFlags);
@@ -4624,7 +5070,72 @@ namespace firedodo_d3d12_cutover
                     ng.weatherShelterAnchorWorld[0],
                     ng.weatherShelterAnchorWorld[1],
                     ng.weatherShelterAnchorWorld[2] + 96.0f,
-                    128.0f};
+                    192.0f};
+            }
+        }
+
+        // Weather Phase 5: Update persistent world-anchored RGBA16_FLOAT Snow Trail Map (SRV 8199u)
+        // immediately after Roof Shelter Map so all opaque/alpha snow POM & footprints share frame-0 trails.
+        if (hdrWorldColor && !zeroGlStartupOrDisconnected && bindlessActiveThisFrame && !frameCubeSnapshotFlag &&
+            weatherSnapForStage1.hasSnowTrails())
+        {
+            const bool trailShelterValid =
+                weatherSnapForStage1.shelterOcclusionEnabled &&
+                ng.weatherShelterValid &&
+                (ng.weatherShelterDepthD3D12 != nullptr);
+            const std::array<float, 4> trailShelterBounds = {
+                ng.weatherShelterAnchorWorld[0],
+                ng.weatherShelterAnchorWorld[1],
+                ng.weatherShelterAnchorWorld[2] + 96.0f,
+                trailShelterValid ? 192.0f : 0.0f};
+            const DirectNativeWeatherSnowTrailContext snowTrailCtx{
+                st, ng, perf, cmdList, slot, pktCamOrigin, weatherSnapForStage1,
+                trailShelterValid, trailShelterBounds, worldTeleportedThisFrame};
+            if (recordDirectNativeWeatherSnowTrailPassLocked(snowTrailCtx) &&
+                ng.weatherSnowTrailValid &&
+                ng.weatherSnowTrailSpanM > 1.0f &&
+                st.directPresentFrameCbvMapped[slot] != nullptr)
+            {
+                auto* mappedCb = static_cast<D3D12NativeFrameConstantsCPU*>(st.directPresentFrameCbvMapped[slot]);
+                const bool flowRainOn = weatherSnapForStage1.flowingRainEnabled &&
+                    (weatherSnapForStage1.flowingRainStrength > 1e-3f);
+                const bool glassRainOn = flowRainOn && weatherSnapForStage1.windowRainDropsEnabled;
+                const bool terrainLiftOn = weatherSnapForStage1.terrainSnowLiftEnabled;
+                const U32 phase5Flags =
+                    1u | 2u |
+                    (flowRainOn ? 4u : 0u) |
+                    (glassRainOn ? 8u : 0u) |
+                    (terrainLiftOn ? 16u : 0u);
+                mappedCb->weatherFrontTiming[3] = ng.weatherSnowTrailRefZ;
+                mappedCb->weatherSnowTrailParams = {
+                    ng.weatherSnowTrailOriginXY[0],
+                    ng.weatherSnowTrailOriginXY[1],
+                    1.0f / ng.weatherSnowTrailSpanM,
+                    std::clamp(weatherSnapForStage1.snowDepthCm * 0.01f, 0.0f, 0.30f)};
+                mappedCb->weatherFlowRainParams = {
+                    flowRainOn ? std::clamp(weatherSnapForStage1.flowingRainStrength, 0.0f, 1.5f) : 0.0f,
+                    glassRainOn ? std::clamp(weatherSnapForStage1.flowingRainStrength, 0.0f, 1.5f) : 0.0f,
+                    std::clamp(static_cast<float>(ng.weatherSnowTrailFrameCount) * 0.25f, 0.25f, 1.0f),
+                    static_cast<float>(phase5Flags)};
+            }
+        }
+        snowBlanket3DActiveThisFrame =
+            hdrWorldColor && !zeroGlStartupOrDisconnected && bindlessActiveThisFrame && !frameCubeSnapshotFlag &&
+            weatherSnapForStage1.hasSnowTrails() &&
+            weatherSnapForStage1.terrainSnowLiftEnabled &&
+            weatherSnapForStage1.shelterOcclusionEnabled &&
+            ng.weatherShelterValid && (ng.weatherShelterDepthD3D12 != nullptr) &&
+            (weatherSnapForStage1.snowDepthCm > 0.3f) &&
+            (weatherSnapForStage1.snowCover > 0.04f) &&
+            (st.directPresentFrameCbvMapped[slot] != nullptr);
+        if (snowBlanket3DActiveThisFrame)
+        {
+            const auto* mappedCb = static_cast<const D3D12NativeFrameConstantsCPU*>(st.directPresentFrameCbvMapped[slot]);
+            const DirectNativeWeatherSnowBlanketBakeContext bakeCtx{
+                st, ng, perf, cmdList, slot, pktCamOrigin, *mappedCb};
+            if (!recordDirectNativeWeatherSnowBlanketBakePassLocked(bakeCtx))
+            {
+                snowBlanket3DActiveThisFrame = false;
             }
         }
 
@@ -4640,15 +5151,23 @@ namespace firedodo_d3d12_cutover
                 : std::array<float, 2>{0.0f, 0.0f};
             const DirectNativeWeatherCloudMapContext cloudMapCtx{
                 st, ng, perf, cmdList, slot, pktCamOrigin, weatherSnapForStage1,
-                eepCovStage1, eepScrollStage1};
+                eepCovStage1, eepScrollStage1, pktLocalProbeSceneRegion};
             if (recordDirectNativeWeatherCloudMapPassLocked(cloudMapCtx) &&
                 ng.weatherCloudMapValid &&
                 st.directPresentFrameCbvMapped[slot] != nullptr)
             {
                 auto* mappedCb = static_cast<D3D12NativeFrameConstantsCPU*>(st.directPresentFrameCbvMapped[slot]);
+                const bool stage1WeatherClearOnly =
+                    weatherSnapForStage1.active &&
+                    (weatherSnapForStage1.targetPreset == firedodo_weather::WeatherPresetId::Clear) &&
+                    !weatherSnapForStage1.coastalFrontActive;
+                // Avoid double-scaling Enhanced EEP cloud shadows (shader already modulates by enhStr)
+                // and let Clear Weather clear weather cloud shadows instead of locking onto EEP coverage.
                 const float cmWeight = weatherSnapForStage1.active
-                    ? std::clamp(std::max(weatherSnapForStage1.cloudCoverage * weatherSnapForStage1.cloudBlendWeight, eepCovStage1), 0.0f, 1.0f)
-                    : std::clamp(eepCovStage1 * (1.0f + weatherSnapForStage1.enhancedEepStrength * 0.35f), 0.0f, 1.0f);
+                    ? (stage1WeatherClearOnly
+                        ? std::clamp(weatherSnapForStage1.cloudCoverage * weatherSnapForStage1.cloudBlendWeight, 0.0f, 1.0f)
+                        : std::clamp(std::max(weatherSnapForStage1.cloudCoverage * weatherSnapForStage1.cloudBlendWeight, eepCovStage1), 0.0f, 1.0f))
+                    : std::clamp(eepCovStage1, 0.0f, 1.0f);
                 mappedCb->punctualAndWaveBCounts[3] |= kWaveDFlagWeatherCloudMapActive;
                 mappedCb->weatherCloudMapParams = {
                     ng.weatherCloudMapOriginXY[0],
@@ -4658,64 +5177,71 @@ namespace firedodo_d3d12_cutover
             }
         }
 
-        // Region Water 9C Step 3: Lazily upload 256x256 R32_FLOAT region terrain heightfield (SRV 8255u)
-        // for shallow-water wave damping in VSWaterMain / VSWaterBindlessMain.
-        if (hdrWorldColor && !zeroGlStartupOrDisconnected && !st.waterTerrainHeightsCpu.empty())
+        // Skip compute dispatches completely when zero water geometry is visible (skyboxes, clubs, inland).
+        const bool seaIsUpThisFrame =
+            hdrWorldColor && !zeroGlStartupOrDisconnected && bindlessActiveThisFrame && !frameCubeSnapshotFlag &&
+            (sceneDrawViews.waterDrawIndicesCount > 0u) &&
+            weatherSnapForStage1.hasEnhancedWater() &&
+            (weatherSnapForStage1.waterWaveStrength > 1e-3f || weatherSnapForStage1.hasWaterWakes());
+        // The land around the camera (SRV 8255u), which stops the waves of the weather. Where its two maps lie is only
+        // told to the shaders once they are on the graphics card.
+        std::array<std::array<float, 3>, 2> seaLandPlaces{};
+        if (hdrWorldColor && !zeroGlStartupOrDisconnected &&
+            weatherSnapForStage1.hasEnhancedWater() &&
+            syncDirectNativeWaterTerrainHeightLocked(st, ng, perf, cmdList, pktSeaSurface->land, seaLandPlaces) &&
+            st.directPresentFrameCbvMapped[slot] != nullptr)
         {
-            if (syncDirectNativeWaterTerrainHeightLocked(st, ng, perf, cmdList, slot) &&
-                st.directPresentFrameCbvMapped[slot] != nullptr &&
-                st.waterTerrainRegionSizeM > 1.0f)
+            const auto textureOf = [&](U32 textureSlot)
             {
-                auto* mappedCb = static_cast<D3D12NativeFrameConstantsCPU*>(st.directPresentFrameCbvMapped[slot]);
-                mappedCb->waterTerrainHeightParams[0] = st.waterTerrainRegionOriginXY[0];
-                mappedCb->waterTerrainHeightParams[1] = st.waterTerrainRegionOriginXY[1];
-                mappedCb->waterTerrainHeightParams[2] = 1.0f / st.waterTerrainRegionSizeM;
-            }
+                return srvGpuHandle(resolveReadyWorldTexSlotLocal(textureSlot, 2u, true, bindlessPrepStats));
+            };
+            ID3D12Resource* const land = seaIsUpThisFrame
+                ? recordDirectNativeSeaBedPassLocked(fromAboveCtx, pktWaterHeight, pktSeaSurface->land, textureOf)
+                : ng.waterTerrainHeightD3D12;
+            bindDirectNativeWaterLandLocked(st, ng, slot, land);
+            auto* mappedCb = static_cast<D3D12NativeFrameConstantsCPU*>(st.directPresentFrameCbvMapped[slot]);
+            std::copy_n(seaLandPlaces[0].begin(), 3u, mappedCb->waterTerrainHeightParams.begin());
+            std::copy_n(seaLandPlaces[1].begin(), 3u, mappedCb->waterFarLand.begin());
         }
         // Region Water AAA Foam: Lazily upload 512x512 mipmapped RGBA8_UNORM multi-channel lacy sea-foam PNG (SRV 8220u).
         if (!zeroGlStartupOrDisconnected)
         {
             (void)ensureAndSyncDirectNativeWaterFoamLocked(st, ng, perf, cmdList, slot);
         }
-        // AAA Ocean Simulation: 3-Cascade 256x256 JONSWAP/TMA Compute FFT (SRV 8192u) +
-        // 512x512 RG16_FLOAT persistent world-anchored ping-pong foam advection/dissipation (SRV 8193u).
-        if (hdrWorldColor && !zeroGlStartupOrDisconnected && bindlessActiveThisFrame && !frameCubeSnapshotFlag &&
-            (weatherSnapForStage1.active || weatherSnapForStage1.enhancedEepActive) &&
-            weatherSnapForStage1.waterWaveStrength > 1e-3f)
+        // The waves of the region water (SRV 8192u) and their foam (SRV 8193u), see firedodo_d3d12_water_ocean.h.
+        ng.waterSprayThisFrame = false;
+        if (seaIsUpThisFrame)
         {
-            const std::array<float, 4> eepWaveDirsOcean = pktEepSkyParamsReady
-                ? pktEepSkyParams.waterWaveDirs
-                : std::array<float, 4>{0.8f, 0.2f, -0.3f, 0.7f};
-            const float eepNormalScaleXOcean = pktEepSkyParamsReady
-                ? std::max(pktEepSkyParams.waterNormalAndFresnel[0], 0.05f)
-                : 1.0f;
-            const bool waterTerrainReadyOcean =
-                ng.waterTerrainHeightValid && (ng.waterTerrainHeightD3D12 != nullptr) &&
-                (st.waterTerrainRegionSizeM > 1.0f);
-            const float geoWaveScaleOcean = (st.denseWaterGridActive && st.denseWaterHalfExtentM > 4.0f)
-                ? std::clamp(weatherSnapForStage1.waterGeoWaveScale, 0.0f, 1.5f)
-                : 1.0f;
+            const bool surfaceMoves = pktSeaSurface->moves &&
+                weatherSnapForStage1.waterWaveStrength > 1e-3f &&
+                weatherSnapForStage1.waterGeoWaveScale > 1e-3f;
             const DirectNativeWaterOceanSimContext oceanCtx{
                 st, ng, perf, cmdList, slot, pktCamOrigin, weatherSnapForStage1,
-                eepWaveDirsOcean, eepNormalScaleXOcean, pktWaterHeight,
-                geoWaveScaleOcean, std::clamp(weatherSnapForStage1.waterShoreFoamStrength, 0.0f, 1.5f),
-                waterTerrainReadyOcean, st.waterTerrainRegionOriginXY,
-                waterTerrainReadyOcean ? (1.0f / st.waterTerrainRegionSizeM) : 0.0f,
-                worldTeleportedThisFrame};
+                pktWaterHeight, surfaceMoves, seaLandPlaces,
+                worldTeleportedThisFrame,
+                pktLocalProbeSceneRegion};
             if (recordDirectNativeWaterOceanSimPassLocked(oceanCtx) &&
                 ng.waterFftAtlasValid &&
                 st.directPresentFrameCbvMapped[slot] != nullptr)
             {
                 auto* mappedCb = static_cast<D3D12NativeFrameConstantsCPU*>(st.directPresentFrameCbvMapped[slot]);
+                const firedodo_weather::RegionSeaState& sea = ng.waterSeaDrawn;
+                const firedodo_weather::SeaSpectrum& spectrum = ng.waterSeaSpectrum;
+                const float phaseTimeSec = mappedCb->waterSeaLook[0];
                 mappedCb->waterGlintAndFftParams[2] = 1.0f;
-                const float foamBlend = ng.waterFoamSimValid
-                    ? std::clamp(static_cast<float>(ng.waterFoamSimFrameCount) * 0.25f, 0.25f, 1.0f)
-                    : 0.0f;
-                mappedCb->waterFoamSimParams = {
-                    ng.waterFoamSimOriginXY[0],
-                    ng.waterFoamSimOriginXY[1],
-                    ng.waterFoamSimValid ? (1.0f / 160.0f) : 0.0f,
-                    foamBlend};
+                mappedCb->waterSeaShape = {
+                    sea.heightM, firedodo_weather::kSeaTroughScale, sea.leanM, spectrum.foldSigma};
+                mappedCb->waterSeaLook = {phaseTimeSec, sea.foamShare, sea.streaks * ng.waterFoamView.streakSeen, sea.spray};
+                mappedCb->waterFoamMiddle = ng.waterFoamView.middle;
+                mappedCb->waterStreakAxisAndShift = ng.waterFoamView.streakAxisAndShift;
+                mappedCb->waterSeaDirAndFoamShift = {
+                    ng.waterSeaDrawnDir[0],
+                    ng.waterSeaDrawnDir[1],
+                    ng.waterFoamView.placeShift[0],
+                    ng.waterFoamView.placeShift[1]};
+                mappedCb->waterHiddenSlope = {{
+                    {spectrum.hiddenSlope[0], spectrum.hiddenSlope[1], spectrum.hiddenSlope[2], spectrum.hiddenSlope[3]},
+                    {spectrum.hiddenSlope[4], spectrum.hiddenSlope[5], spectrum.hiddenSlope[6], spectrum.hiddenSlope[7]}}};
             }
         }
 
@@ -4728,6 +5254,7 @@ namespace firedodo_d3d12_cutover
         ng.ptReplaceIndirectActiveThisFrame = false;
         ng.waterRtTargetsValidThisFrame = false;
         ng.waterRtDrawnThisFrame = false;
+        ng.skinDirectSpecValidThisFrame = false;
         firedodoSetCurrentFramePtReplaceIndirectActive(false);
         firedodoSetCurrentFrameIndirectSplitValid(false);
         firedodoSetCurrentFrameWaterRtHalfValid(false);
@@ -4877,23 +5404,92 @@ namespace firedodo_d3d12_cutover
                 }
             }
         }
+        // Skin Steg 4: Allocate & clear the R11G11B10_FLOAT direct-only skin specular+fuzz UAV
+        // whenever SSSS + RenderSkinDirectSpecLayer are active (independent of DXR so pure raster gets it too).
+        const bool wantSkinDirectSpecThisFrame =
+            hdrWorldColor && !zeroGlStartupOrDisconnected && !frameCubeSnapshotFlag &&
+            bindlessActiveThisFrame &&
+            pktSettings.renderUseSss && pktSettings.renderUseScreenSpaceSss &&
+            pktSettings.renderSkinDirectSpecLayer &&
+            pktSettings.skinScatterStrength() > 1e-3f;
+        if (wantSkinDirectSpecThisFrame &&
+            ensureDirectNativeSkinDirectSpecTargetLocked(st, renderW, renderH) &&
+            ng.skinDirectSpecOverlayD3D12 != nullptr &&
+            ng.skinDirectSpecClearCpuHeap != nullptr &&
+            st.directPresentSrvHeap != nullptr &&
+            st.directPresentSrvDescriptorSize != 0u)
+        {
+            bindUnifiedDescriptorHeaps(cmdList, st.directPresentSrvHeap, ng.bindlessSamplerHeap, &perf);
+            const U32 skinSpecSlotIdx = slot * kDirectNativeSrvHeapDescriptors + kDirectNativeSkinDirectSpecUavSlot;
+            D3D12_CPU_DESCRIPTOR_HANDLE skinSpecCpu = st.directPresentSrvHeap->GetCPUDescriptorHandleForHeapStart();
+            skinSpecCpu.ptr += static_cast<SIZE_T>(skinSpecSlotIdx) * st.directPresentSrvDescriptorSize;
+            D3D12_GPU_DESCRIPTOR_HANDLE skinSpecGpu = st.directPresentSrvHeap->GetGPUDescriptorHandleForHeapStart();
+            skinSpecGpu.ptr += static_cast<UINT64>(skinSpecSlotIdx) * st.directPresentSrvDescriptorSize;
+            D3D12_UNORDERED_ACCESS_VIEW_DESC skinSpecUav = {};
+            skinSpecUav.Format = DXGI_FORMAT_R11G11B10_FLOAT;
+            skinSpecUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            st.directPresentDevice->CreateUnorderedAccessView(
+                ng.skinDirectSpecOverlayD3D12, nullptr, &skinSpecUav, skinSpecCpu);
+            D3D12_RESOURCE_BARRIER skinSpecPreBar = {};
+            skinSpecPreBar.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            skinSpecPreBar.Transition = {
+                ng.skinDirectSpecOverlayD3D12, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+            cmdList->ResourceBarrier(1u, &skinSpecPreBar);
+            ++perf.resourceBarrierCalls;
+            ++perf.resourceTransitionsCount;
+            const float zeroF[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            cmdList->ClearUnorderedAccessViewFloat(
+                skinSpecGpu,
+                ng.skinDirectSpecClearCpuHeap->GetCPUDescriptorHandleForHeapStart(),
+                ng.skinDirectSpecOverlayD3D12, zeroF, 0u, nullptr);
+            ng.skinDirectSpecValidThisFrame = true;
+        }
+        else if (!wantSkinDirectSpecThisFrame && hdrWorldColor && !zeroGlStartupOrDisconnected && !frameCubeSnapshotFlag &&
+                 ng.skinDirectSpecOverlayD3D12 != nullptr)
+        {
+            retireDirectNativeSkinDirectSpecTargetLocked(st);
+        }
         if (st.directPresentFrameCbvMapped[slot] != nullptr)
         {
             auto* mappedCb = static_cast<D3D12NativeFrameConstantsCPU*>(st.directPresentFrameCbvMapped[slot]);
             // dxrPhase2Params.x: 0 = off, 1 = split targets active (Hybrid specular delta), 2 = full PT indirect replacement
+            // dxrPhase2Params.z: kDirectNativeSkinDirectSpecUavSlot when Skin Steg 4 overlay is active, else 0
             mappedCb->dxrPhase2Params = {
                 ng.ptReplaceIndirectActiveThisFrame ? 2.0f : (ng.indirectSplitValidThisFrame ? 1.0f : 0.0f),
                 ng.alphaOpticalDepthValidThisFrame ? 1.0f : 0.0f,
-                static_cast<float>(kDirectNativeAlphaOpticalDepthUavSlot),
+                ng.skinDirectSpecValidThisFrame ? static_cast<float>(kDirectNativeSkinDirectSpecUavSlot) : 0.0f,
                 ng.waterRtTargetsValidThisFrame ? 1.0f : 0.0f};
+            mappedCb->airLightParams = {};
+            firedodo_dxr_air_light::View airView{};
+            ID3D12Resource* const airGrid = ng.ptReplaceIndirectActiveThisFrame ? firedodoGetDxrAirLight(airView) : nullptr;
+            if (airGrid != nullptr && st.directPresentSrvHeap != nullptr && st.directPresentSrvDescriptorSize != 0u &&
+                firedodo_dxr_air_light::cameraStayedNear(airView, pktCamOrigin[0], pktCamOrigin[1], pktCamOrigin[2]))
+            {
+                const U32 airSlot = kUnifiedPostPassesBase + kUnifiedDxrAirLightOffset;
+                D3D12_CPU_DESCRIPTOR_HANDLE airHandle = st.directPresentSrvHeap->GetCPUDescriptorHandleForHeapStart();
+                airHandle.ptr += static_cast<SIZE_T>(slot * kDirectNativeSrvHeapDescriptors + airSlot) * st.directPresentSrvDescriptorSize;
+                D3D12_SHADER_RESOURCE_VIEW_DESC airSrv = {};
+                airSrv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                airSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+                airSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                airSrv.Texture3D.MipLevels = 1u;
+                st.directPresentDevice->CreateShaderResourceView(airGrid, &airSrv, airHandle);
+                mappedCb->airLightRows = firedodo_dxr_air_light::rowsForCamera(
+                    airView, pktCamOrigin[0], pktCamOrigin[1], pktCamOrigin[2]);
+                mappedCb->airLightParams = {
+                    firedodoQueryDirectNativeDxrRoomLightEnough(), static_cast<float>(airSlot),
+                    firedodoQueryDirectNativeDxrMinSkyLightShare(), firedodoQueryDirectNativeDxrRoomLightLevel()};
+            }
         }
 
         if (preDrawSetupCpuStorage) { preDrawSetupCpuStorage->finish(); preDrawSetupCpuStorage.reset(); }
         recordMultiClAndSerialScene();
         NativeSceneCpuPhaseScope sceneEpilogueCpu(cpuProbe, CpuPhase::SceneEpilogue);
-        if (ng.alphaOpticalDepthValidThisFrame || ng.indirectSplitValidThisFrame || ng.waterRtTargetsValidThisFrame)
+        if (ng.alphaOpticalDepthValidThisFrame || ng.indirectSplitValidThisFrame ||
+            ng.waterRtTargetsValidThisFrame || ng.skinDirectSpecValidThisFrame)
         {
-            D3D12_RESOURCE_BARRIER p2DoneBars[5] = {};
+            D3D12_RESOURCE_BARRIER p2DoneBars[6] = {};
             UINT p2DoneCount = 0u;
             if (ng.alphaOpticalDepthValidThisFrame && ng.alphaOpticalDepthD3D12)
             {
@@ -4928,6 +5524,14 @@ namespace firedodo_d3d12_cutover
                 p2DoneBars[p2DoneCount].Transition = {
                     ng.rasterSpecIblD3D12, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                ++p2DoneCount;
+            }
+            if (ng.skinDirectSpecValidThisFrame && ng.skinDirectSpecOverlayD3D12)
+            {
+                p2DoneBars[p2DoneCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                p2DoneBars[p2DoneCount].Transition = {
+                    ng.skinDirectSpecOverlayD3D12, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
                 ++p2DoneCount;
             }
             if (p2DoneCount > 0u)
@@ -5118,6 +5722,85 @@ namespace firedodo_d3d12_cutover
         ng.wave3cUiDepthResolvedLastFrame.store(uiDepthResolvedThisFrame ? 1u : 0u, std::memory_order_relaxed);
 
 
+        bool cameraExportPublishedThisFrame = false;
+        auto publishExportedCameraHistoryOnce = [&]() noexcept {
+            if (cameraExportPublishedThisFrame || frameCubeSnapshotFlag)
+            {
+                return;
+            }
+            cameraExportPublishedThisFrame = true;
+            if (prepassTargetsReadyThisFrame)
+            {
+                const float curFwdX = -pktViewMatrix[8];
+                const float curFwdY = -pktViewMatrix[9];
+                const float curFwdZ = -pktViewMatrix[10];
+                const float curProjScaleY = std::fabs(pktProjMatrix[5]);
+                bool camCut = !ng.hasPrevCameraHistory || (pktLocalProbeSceneRegion != ng.prevWorldRegion);
+                std::array<float, 16> prevVpCurrCam = unjitteredViewProj;
+                if (!camCut)
+                {
+                    const float dCamX = pktCamOrigin[0] - ng.prevCameraOrigin[0];
+                    const float dCamY = pktCamOrigin[1] - ng.prevCameraOrigin[1];
+                    const float dCamZ = pktCamOrigin[2] - ng.prevCameraOrigin[2];
+                    const float dCamSq = dCamX * dCamX + dCamY * dCamY + dCamZ * dCamZ;
+                    // R79 (C7): Flag hard camera cuts only on large teleports/snaps (>16m, >75 deg, >25% FOV);
+                    // normal fast orbit turns and brief frame hitches stay exact under rigid-body reprojection.
+                    const float fwdDot =
+                        curFwdX * ng.prevCameraForward[0] +
+                        curFwdY * ng.prevCameraForward[1] +
+                        curFwdZ * ng.prevCameraForward[2];
+                    const bool fovCut = (ng.prevProjScaleY > 1e-4f && curProjScaleY > 1e-4f) &&
+                        (std::fabs(curProjScaleY - ng.prevProjScaleY) / std::max(curProjScaleY, 1e-4f) > 0.25f);
+                    const bool rotCut = std::isfinite(fwdDot) && (fwdDot < 0.2588f);
+                    if (std::isfinite(dCamSq) && dCamSq <= (16.0f * 16.0f) && !rotCut && !fovCut)
+                    {
+                        const std::array<float, 16> currToPrevCamTranslate = {
+                            1.0f, 0.0f, 0.0f, dCamX,
+                            0.0f, 1.0f, 0.0f, dCamY,
+                            0.0f, 0.0f, 1.0f, dCamZ,
+                            0.0f, 0.0f, 0.0f, 1.0f};
+                        prevVpCurrCam = multiplyMatrix4x4RowMajor(ng.prevUnjitteredViewProj, currToPrevCamTranslate);
+                    }
+                    else
+                    {
+                        camCut = true;
+                    }
+                }
+                ng.exportedCameraCutReset = camCut ? 1u : 0u;
+                ng.exportedReverseZ = reverseMainDepthPrepass;
+                ng.exportedCurrProj = pktProjMatrix;
+                ng.exportedClipToPrevClip = camCut
+                    ? std::array<float, 16>{
+                          1.0f, 0.0f, 0.0f, 0.0f,
+                          0.0f, 1.0f, 0.0f, 0.0f,
+                          0.0f, 0.0f, 1.0f, 0.0f,
+                          0.0f, 0.0f, 0.0f, 1.0f}
+                    : multiplyMatrix4x4RowMajor(prevVpCurrCam, unjitteredInvViewProj);
+
+                ng.prevCameraOrigin = pktCamOrigin;
+                ng.prevCameraForward = {curFwdX, curFwdY, curFwdZ};
+                ng.prevProjScaleY = curProjScaleY;
+                ng.prevUnjitteredViewProj = unjitteredViewProj;
+                ng.prevWorldRegion = pktLocalProbeSceneRegion;
+                ng.hasPrevCameraHistory = true;
+                ng.renderedWorldTargetsValid = true;
+                ng.renderedWorldWidth = renderW;
+                ng.renderedWorldHeight = renderH;
+                ng.prevHiZPyramidValid =
+                    (hiZPredicationReady || (indirectActiveThisFrame && totalPrepassDraws > 0u));
+            }
+            else
+            {
+                ng.prevHiZPyramidValid = false;
+                if (zeroGlStartupOrDisconnected)
+                {
+                    ng.renderedWorldTargetsValid = false;
+                    ng.rrGuideFrameSerial = 0u;
+                    ng.hasPrevCameraHistory = false;
+                }
+            }
+        };
+
         auto commitSceneAndPrepassAfterExecute = [&](U64 retireFence, U64 guideSerial) noexcept {
             if (hiZPredicationReady)
             {
@@ -5151,6 +5834,7 @@ namespace firedodo_d3d12_cutover
             }
             ng.dxrInstanceCountSlot[slot] = preparedDxrInstanceCount;
             ng.dxrSlotInvViewProj[slot] = rasterInvViewProj;
+            ng.dxrSlotViewProj[slot] = rasterViewProj;
             ng.phase11BindlessActive.store(bindlessActiveThisFrame ? 1u : 0u, std::memory_order_relaxed);
             ng.phase11IndirectActive.store(indirectActiveThisFrame ? 1u : 0u, std::memory_order_relaxed);
             ng.phase11IndirectBucketsDrawn.store(totalIndirectBucketsDrawnThisFrame, std::memory_order_relaxed);
@@ -5207,6 +5891,35 @@ namespace firedodo_d3d12_cutover
                     sliceMeta.opaqueCasterCount = pendingStaticShadowOpaqueCount[ci];
                     sliceMeta.maskedCasterCount = pendingStaticShadowMaskedCount[ci];
                     sliceMeta.lastBakeFrame = st.directPresentFrameSerial;
+                }
+            }
+            if (shadowsToRecord)
+            {
+                // Without stored maps every cascade draws all its casters in every frame.
+                U8 drawnMaps = csmCanUseStaticShadowCache ? U8{0u} : StaticArenaCasterMotionTracker::kAllMaps;
+                for (U32 ci = 0u; ci < kDirectNativeCsmStaticCacheCascadeCount; ++ci)
+                {
+                    if (pendingStaticShadowSliceCommit[ci])
+                    {
+                        drawnMaps |= static_cast<U8>(1u << ci);
+                    }
+                }
+                if (drawnMaps != 0u)
+                {
+                    const auto& frameDraws = *activeDrawsPtr;
+                    const std::size_t listed = std::min(sDrawCsmCascadeMask.size(), sDrawEffectiveDynamicShadow.size());
+                    sStaticCasterMotionTracker.noteStoredMapsDrawn(
+                        frameDraws, sDrawShadowMapsWithout, drawnMaps,
+                        [&](std::size_t di) noexcept -> bool {
+                            if (di >= listed || sDrawCsmCascadeMask[di] == 0u ||
+                                sDrawEffectiveDynamicShadow[di] != 0u)
+                            {
+                                return false;
+                            }
+                            return !gpuCsmIndirectActiveThisFrame ||
+                                (sDrawCsmCascadeMask[di] &
+                                 firedodo_d3d12_csm_indirect::kCsmCandEffectiveDynamic) == 0u;
+                        });
                 }
             }
             if (anyStaticShadowSliceCommitted)
@@ -5283,75 +5996,7 @@ namespace firedodo_d3d12_cutover
             }
             staticArenaBatch.commitAfterExecute(st, activePktSlot, retireFence);
             gpuSkinBatch.commitAfterExecute(st, retireFence);
-            if (prepassTargetsReadyThisFrame)
-            {
-                const float curFwdX = -pktViewMatrix[8];
-                const float curFwdY = -pktViewMatrix[9];
-                const float curFwdZ = -pktViewMatrix[10];
-                const float curProjScaleY = std::fabs(pktProjMatrix[5]);
-                bool camCut = !ng.hasPrevCameraHistory || (pktLocalProbeSceneRegion != ng.prevWorldRegion);
-                std::array<float, 16> prevVpCurrCam = unjitteredViewProj;
-                if (!camCut)
-                {
-                    const float dCamX = pktCamOrigin[0] - ng.prevCameraOrigin[0];
-                    const float dCamY = pktCamOrigin[1] - ng.prevCameraOrigin[1];
-                    const float dCamZ = pktCamOrigin[2] - ng.prevCameraOrigin[2];
-                    const float dCamSq = dCamX * dCamX + dCamY * dCamY + dCamZ * dCamZ;
-                    // R79 (C7): Also flag camera cut on >45 deg rotation snap or >15% FOV/zoom jump.
-                    const float fwdDot =
-                        curFwdX * ng.prevCameraForward[0] +
-                        curFwdY * ng.prevCameraForward[1] +
-                        curFwdZ * ng.prevCameraForward[2];
-                    const bool fovCut = (ng.prevProjScaleY > 1e-4f && curProjScaleY > 1e-4f) &&
-                        (std::fabs(curProjScaleY - ng.prevProjScaleY) / std::max(curProjScaleY, 1e-4f) > 0.15f);
-                    const bool rotCut = std::isfinite(fwdDot) && (fwdDot < 0.7071f);
-                    if (std::isfinite(dCamSq) && dCamSq <= (4.0f * 4.0f) && !rotCut && !fovCut)
-                    {
-                        const std::array<float, 16> currToPrevCamTranslate = {
-                            1.0f, 0.0f, 0.0f, dCamX,
-                            0.0f, 1.0f, 0.0f, dCamY,
-                            0.0f, 0.0f, 1.0f, dCamZ,
-                            0.0f, 0.0f, 0.0f, 1.0f};
-                        prevVpCurrCam = multiplyMatrix4x4RowMajor(ng.prevUnjitteredViewProj, currToPrevCamTranslate);
-                    }
-                    else
-                    {
-                        camCut = true;
-                    }
-                }
-                ng.exportedCameraCutReset = camCut ? 1u : 0u;
-                ng.exportedReverseZ = reverseMainDepthPrepass;
-                ng.exportedCurrProj = pktProjMatrix;
-                ng.exportedClipToPrevClip = camCut
-                    ? std::array<float, 16>{
-                          1.0f, 0.0f, 0.0f, 0.0f,
-                          0.0f, 1.0f, 0.0f, 0.0f,
-                          0.0f, 0.0f, 1.0f, 0.0f,
-                          0.0f, 0.0f, 0.0f, 1.0f}
-                    : multiplyMatrix4x4RowMajor(prevVpCurrCam, unjitteredInvViewProj);
-
-                ng.prevCameraOrigin = pktCamOrigin;
-                ng.prevCameraForward = {curFwdX, curFwdY, curFwdZ};
-                ng.prevProjScaleY = curProjScaleY;
-                ng.prevUnjitteredViewProj = unjitteredViewProj;
-                ng.prevWorldRegion = pktLocalProbeSceneRegion;
-                ng.hasPrevCameraHistory = true;
-                ng.renderedWorldTargetsValid = true;
-                ng.renderedWorldWidth = renderW;
-                ng.renderedWorldHeight = renderH;
-                ng.prevHiZPyramidValid =
-                    (hiZPredicationReady || (indirectActiveThisFrame && totalPrepassDraws > 0u));
-            }
-            else
-            {
-                ng.prevHiZPyramidValid = false;
-                if (zeroGlStartupOrDisconnected)
-                {
-                    ng.renderedWorldTargetsValid = false;
-                    ng.rrGuideFrameSerial = 0u;
-                    ng.hasPrevCameraHistory = false;
-                }
-            }
+            publishExportedCameraHistoryOnce();
             if ((swapChainBackBuffer || frameSnapshotFlag) && !frameCubeSnapshotFlag && !zeroGlStartupOrDisconnected &&
                 prepassTargetsReadyThisFrame && prepassRanDraws)
             {
@@ -5697,10 +6342,25 @@ namespace firedodo_d3d12_cutover
             const bool skipHandDenoiseForRrThisFrame =
                 dlssRrEvalDecisionThisFrame && firedodoQueryDirectNativeDxrSkipHandDenoiseForRr();
             firedodoSetCurrentFrameSkipHandDenoiseForRr(skipHandDenoiseForRrThisFrame);
+            // Temporal + 2-pass ReSTIR DI denoising delivers its visual win when DLSS-RR is OFF
+            // (AMD/Intel GPUs or RTX without RR). When DLSS-RR evaluates, RR already temporally
+            // reconstructs on top of the lightweight 1-pass async CSRestirDiDenoiseMain, saving
+            // ~1.5-2.0 ms Direct-queue GPU time and ~50-158 MiB VRAM (depending on resolution).
+            // Pre-verify VRAM allocation here so OOM falls back cleanly to 1-pass CSRestirDiDenoiseMain.
+            const bool wantRestirTemporalDenoise =
+                !dlssRrEvalDecisionThisFrame &&
+                !skipHandDenoiseForRrThisFrame &&
+                !ng.dxrDenoiseInitFailed &&
+                firedodoQueryDirectNativeDxrRestirTemporalDenoise();
+            const bool restirTemporalDenoiseThisFrame =
+                wantRestirTemporalDenoise &&
+                ensureDirectNativeDxrRestirDenoiseReadyLocked(st, renderW, renderH);
+            firedodoSetCurrentFrameRestirTemporalDenoiseActive(restirTemporalDenoiseThisFrame);
             if (!closeStage1AndSubmitAuxQueues(stage1BcnComputeSigVal, detailedCpuProbe))
             {
                 firedodoSetCurrentFrameDlssRrEvalDecision(false);
                 firedodoSetCurrentFrameSkipHandDenoiseForRr(false);
+                firedodoSetCurrentFrameRestirTemporalDenoiseActive(false);
                 return false;
             }
             NativeSceneCpuPhaseScope commitCpu(detailedCpuProbe, CpuPhase::DxrSceneCommit);
@@ -5848,20 +6508,31 @@ namespace firedodo_d3d12_cutover
                     (dxrReflTex != nullptr && ng.restirDiOpaqueHandledThisFrame) ? firedodoGetLastDxrRestirDiResource() : nullptr;
                 ID3D12Resource* const dxrDiffGiTex =
                     (dxrReflTex != nullptr) ? firedodoGetLastDxrDiffuseGiResource() : nullptr;
+                const float rawDxrDt =
+                    (std::isfinite(pktDisplayPolicy.frameDeltaSeconds) && pktDisplayPolicy.frameDeltaSeconds > 0.0f)
+                        ? pktDisplayPolicy.frameDeltaSeconds
+                        : (1.0f / 60.0f);
+                const float dxrFrameDeltaSec = std::clamp(rawDxrDt, 1.0f / 240.0f, 1.0f / 10.0f);
+                const bool dxrRestirGiActive =
+                    (dxrDiffGiTex != nullptr) && firedodoWasLastDxrRestirGiDispatched();
                 const DirectNativeDxrDenoiseCompositeContext dxrCompCtx{
                     st, ng, perf, epilogueCmdList, dxrReflTex, worldRtv, vpDesc, fullScissor, slot,
                     renderW, renderH, ebActiveThisFrame, prepassTargetsReadyThisFrame, hdrWorldColor,
                     worldTeleportedThisFrame, reverseMainDepthPrepass, hasValidPrevCamRelHistory,
-                    frameCamNearZ, frameCamFarZ, skipHandDenoiseForDlssRr, reactiveMaskForDlss,
-                    dxrHitDistTex, dxrRestirDiTex, dxrDiffGiTex, rasterInvViewProj, prevViewProjForCurrCamRel};
+                    frameCamNearZ, frameCamFarZ, skipHandDenoiseForDlssRr, restirTemporalDenoiseThisFrame,
+                    reactiveMaskForDlss, dxrHitDistTex, dxrRestirDiTex, dxrDiffGiTex,
+                    rasterInvViewProj, rasterPrevViewProjForCurrCamRel, dxrFrameDeltaSec,
+                    dxrRestirGiActive};
                 recordDirectNativeDxrDenoiseCompositeLocked(dxrCompCtx);
             }
         }
-        else
+        else if (!frameCubeSnapshotFlag)
         {
             firedodoSetCurrentFrameDlssRrEvalDecision(false);
             firedodoSetCurrentFrameSkipHandDenoiseForRr(false);
+            firedodoSetCurrentFrameRestirTemporalDenoiseActive(false);
             ng.dxrDenoiseHistoryValid = false;
+            ng.dxrRestirDenoiseHistoryValid = false;
         }
 
         const float csx = pktSunDir[0];
@@ -5883,6 +6554,31 @@ namespace firedodo_d3d12_cutover
             ensureDirectNativeContactShadowsReadyLocked(st) &&
             ng.contactShadowsRootSig && ng.contactShadowsPso &&
             st.directPresentSrvHeap && st.directPresentSrvDescriptorSize != 0u;
+
+        // Phase 5: Two-pass Separable Screen-Space SSS (Jimenez/Burley) strictly on verified skin pixels.
+        const float clampedSkinSsssStrength = (pktSettings.renderUseSss && pktSettings.renderUseScreenSpaceSss)
+            ? std::clamp(pktSettings.skinScatterStrength(), 0.0f, 1.5f)
+            : 0.0f;
+        const bool runSkinSsssThisFrame =
+            hdrWorldColor && !zeroGlStartupOrDisconnected && !frameCubeSnapshotFlag &&
+            clampedSkinSsssStrength > 1e-3f &&
+            prepassTargetsReadyThisFrame &&
+            ng.directPresentThinGBufferD3D12 &&
+            ng.directPresentPrimaryAlbedoD3D12 &&
+            st.directPresentWorldHdrD3D12 &&
+            st.directPresentDepthD3D12 &&
+            ensureDirectNativeSkinSsssTargetsLocked(st, renderW, renderH) &&
+            ng.skinSsssRootSig && ng.skinSsssHPso && ng.skinSsssVPso &&
+            ng.skinSsssScratchD3D12 &&
+            st.directPresentSrvHeap && st.directPresentSrvDescriptorSize != 0u;
+        ng.rrSssGuideValidThisFrame = false;
+        const bool writeRrSssGuideThisFrame =
+            runSkinSsssThisFrame &&
+            dlssRrEvalDecisionThisFrame &&
+            pktSettings.renderDlssRrSssGuide &&
+            ensureDirectNativeRrSssGuideTargetLocked(st, renderW, renderH) &&
+            ng.rrSssGuideD3D12 != nullptr;
+        ng.rrSssGuideValidThisFrame = writeRrSssGuideThisFrame;
 
         // R78 (D4): Only suppress SSGI when DXR actually produced a reflection/GI texture.
         const bool dxrIndirectBounceActive =
@@ -5912,8 +6608,11 @@ namespace firedodo_d3d12_cutover
         if (!hdrWorldColor || zeroGlStartupOrDisconnected ||
             !pktSettings.renderUseSsgi || (dxrIndirectBounceActive && !ssgiIndoorComplementWithDxr) || clampedSsgiIntensity <= 1e-3f)
         {
-            ng.ssgiPrevHdrValid = false;
-            ng.ssgiHistoryValid = false;
+            if (!frameCubeSnapshotFlag)
+            {
+                ng.ssgiPrevHdrValid = false;
+                ng.ssgiHistoryValid = false;
+            }
         }
         else if (prepassTargetsReadyThisFrame &&
                  ng.directPresentThinGBufferD3D12 &&
@@ -5953,7 +6652,10 @@ namespace firedodo_d3d12_cutover
         float volRaysSunUvY = 0.5f;
         float volRaysSunVisWeight = 0.0f;
         bool runVolRaysThisFrame = false;
-        if (hdrWorldColor && !zeroGlStartupOrDisconnected &&
+        const bool isTiledSnapshotSubtile =
+            frameSnapshotFlag &&
+            (std::fabs(pktProjMatrix[2]) > 0.05f || std::fabs(pktProjMatrix[6]) > 0.05f);
+        if (hdrWorldColor && !zeroGlStartupOrDisconnected && !isTiledSnapshotSubtile &&
             pktSettings.renderVolumetricRays && clampedVolumetricDensity > 1e-3f &&
             st.directPresentWorldHdrD3D12 && st.directPresentDepthD3D12)
         {
@@ -5997,6 +6699,7 @@ namespace firedodo_d3d12_cutover
         }
 
         const float clampedVolFogDensity = std::clamp(pktSettings.renderVolumetricFogDensity, 0.0f, 2.5f);
+        const float clampedIndoorDustIntensity = std::clamp(pktSettings.renderIndoorDustIntensity, 0.0f, 2.0f);
         const auto weatherSnapForEpilogue = firedodo_weather::readGlobalWeatherSnapshot();
         const bool weatherFogActiveThisFrame = !frameCamUnderwater && weatherSnapForEpilogue.hasWeatherFog();
         const bool enhancedEepHazeActive =
@@ -6004,8 +6707,17 @@ namespace firedodo_d3d12_cutover
             weatherSnapForEpilogue.enhancedEepActive &&
             weatherSnapForEpilogue.enhancedEepStrength > 1e-3f;
         const bool baseR91VolFogEnabled = pktSettings.renderVolumetricFog && clampedVolFogDensity > 1e-3f;
+        const bool indoorDustActiveThisFrame =
+            !frameCamUnderwater && !frameCubeSnapshotFlag &&
+            pktSettings.renderIndoorDust && clampedIndoorDustIntensity > 1e-3f;
         const bool anyVolFogRequested =
-            baseR91VolFogEnabled || weatherFogActiveThisFrame || enhancedEepHazeActive;
+            baseR91VolFogEnabled || weatherFogActiveThisFrame || enhancedEepHazeActive || indoorDustActiveThisFrame;
+        // pktTimeSeconds defaults to -1.0f sentinel in live frames; use resolved live wall-clock timeSec
+        // so volumetric dust swirl and post-DLSS dust motes continuously drift and tumble every frame.
+        const float liveDustTimeSec = (timeSec > 0.0f)
+            ? timeSec
+            : static_cast<float>(activeElapsedSeconds());
+        const float elapsedSecMod = std::fmod(std::max(liveDustTimeSec, 0.0f), 4096.0f);
         const bool weatherFogResetHistoryThisFrame =
             (weatherSnapForEpilogue.historyResetSerial != ng.lastWeatherFogHistoryResetSerial);
         const bool volFogFroxelForwardAlphaActive =
@@ -6014,12 +6726,21 @@ namespace firedodo_d3d12_cutover
             ng.volFogFroxelIntegratedD3D12 != nullptr &&
             ng.volFogFroxelIntegratedValid &&
             hasValidPrevCamRelHistory && !worldTeleportedThisFrame;
+        // Keep water-plane air-fog clamping active even when water-exclusion prims are in view;
+        // per-pixel exclusion is masked via ng.waterExclusionMaskD3D12 inside CSVolumetricFogComposite
+        // so entering/exiting boat hulls or docks never flash the entire ocean fog on/off.
         const bool volFogWaterPlaneActiveThisFrame =
             !frameCamUnderwater &&
             !pktCamInsideWaterExcl &&
             hasWaterDrawsThisFrame &&
-            !hasWaterExclDrawsThisFrame &&
             std::isfinite(pktWaterHeight);
+        ID3D12Resource* const volFogWaterExclMaskTex =
+            (volFogWaterPlaneActiveThisFrame &&
+             hasWaterExclDrawsThisFrame &&
+             runWaveBWaterPrePasses &&
+             ng.waterExclusionMaskD3D12 != nullptr)
+                ? ng.waterExclusionMaskD3D12
+                : nullptr;
         const bool runVolFogThisFrame =
             hdrWorldColor && !zeroGlStartupOrDisconnected &&
             anyVolFogRequested &&
@@ -6037,17 +6758,22 @@ namespace firedodo_d3d12_cutover
         const float eepCloudCovForEpilogue = pktEepSkyParamsReady
             ? std::clamp(pktEepSkyParams.cloudShadow, 0.0f, 1.0f)
             : std::clamp(pktEepCloudColor[3], 0.0f, 1.0f);
+        const bool epilogueWeatherClearOnly =
+            weatherSnapForEpilogue.active &&
+            (weatherSnapForEpilogue.targetPreset == firedodo_weather::WeatherPresetId::Clear) &&
+            !weatherSnapForEpilogue.coastalFrontActive;
         const bool runWeatherVolCloudsThisFrame =
             hdrWorldColor && !zeroGlStartupOrDisconnected && !frameCubeSnapshotFlag &&
             weatherSnapForEpilogue.hasVolumetricClouds() &&
             ((weatherSnapForEpilogue.active && (weatherSnapForEpilogue.cloudCoverage * weatherSnapForEpilogue.cloudBlendWeight > 0.025f || weatherSnapForEpilogue.coastalFrontActive)) ||
-             eepCloudCovForEpilogue > 0.025f) &&
+             (!epilogueWeatherClearOnly && eepCloudCovForEpilogue > 0.025f)) &&
             st.directPresentWorldHdrD3D12 && st.directPresentDepthD3D12 &&
             st.directPresentSrvHeap && st.directPresentSrvDescriptorSize != 0u &&
             ensureDirectNativeWeatherVolCloudsResourcesLocked(st, ng, renderW, renderH);
 
         const bool anyEpilogueComputePass =
             runContactShadowsThisFrame ||
+            runSkinSsssThisFrame ||
             runSsgiThisFrame ||
             runSsrThisFrame ||
             runVolRaysThisFrame ||
@@ -6101,9 +6827,10 @@ namespace firedodo_d3d12_cutover
             ng.projectorShadowDepthD3D12 != nullptr;
         bool transitionedCloudMapToAsyncCs = false;
         bool transitionedVolCloudsToAsyncCs = false;
+        bool transitionedAlphaOptDepthToAsyncCs = false;
         if (canAsyncEpilogueCompute)
         {
-            D3D12_RESOURCE_BARRIER stageABars[12] = {};
+            D3D12_RESOURCE_BARRIER stageABars[14] = {};
             UINT stageABarCount = 0u;
             stageABars[stageABarCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             stageABars[stageABarCount].Transition = {
@@ -6178,6 +6905,19 @@ namespace firedodo_d3d12_cutover
                 ++stageABarCount;
                 transitionedVolCloudsToAsyncCs = true;
             }
+            if (runWeatherVolCloudsThisFrame &&
+                ng.alphaOpticalDepthValidThisFrame &&
+                ng.alphaOpticalDepthD3D12 != nullptr &&
+                ng.phase2TargetsWidth == renderW &&
+                ng.phase2TargetsHeight == renderH)
+            {
+                stageABars[stageABarCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                stageABars[stageABarCount].Transition = {
+                    ng.alphaOpticalDepthD3D12, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                ++stageABarCount;
+                transitionedAlphaOptDepthToAsyncCs = true;
+            }
             epilogueCmdList->ResourceBarrier(stageABarCount, stageABars);
             ++perf.resourceBarrierCalls;
             perf.resourceTransitionsCount += stageABarCount;
@@ -6230,7 +6970,7 @@ namespace firedodo_d3d12_cutover
                 reverseMainDepthPrepass, runContactShadowsThisFrame, runSsgiThisFrame,
                 runSsrThisFrame, runVolRaysThisFrame, runVolFogThisFrame,
                 clampedPunctualLightCount, clampedSsgiEmissive, clampedSsgiIntensity,
-                clampedSsgiRadius, clampedVolFogDensity, clampedVolumetricDensity,
+                clampedSsgiRadius, baseR91VolFogEnabled ? clampedVolFogDensity : 0.0f, clampedVolumetricDensity,
                 volRaysSunUvX, volRaysSunUvY, volRaysSunVisWeight,
                 csx, csy, csz,
                 rasterInvViewProj, rasterViewProj, pktInvViewProjMatrix,
@@ -6269,7 +7009,17 @@ namespace firedodo_d3d12_cutover
                 weatherSnapForEpilogue,
                 static_cast<U32>(pktFrameIndex & 0xFFFFFFFFu),
                 volFogWaterPlaneActiveThisFrame,
-                pktWaterHeight};
+                pktWaterHeight,
+                volFogWaterExclMaskTex,
+                pktLocalProbeSceneRegion,
+                *pktWeatherDaylight,
+                runSkinSsssThisFrame,
+                writeRrSssGuideThisFrame,
+                clampedSkinSsssStrength,
+                1.0f / std::max(std::tan(0.5f * std::clamp(pktDofFovRadians, 0.20f, 2.40f)), 0.15f),
+                runWeatherShelterThisFrame,
+                indoorDustActiveThisFrame ? clampedIndoorDustIntensity : 0.0f,
+                elapsedSecMod};
             recordDirectNativeEpilogueComputePassesLocked(epCtx);
         }
 
@@ -6361,7 +7111,7 @@ namespace firedodo_d3d12_cutover
                 sceneProbe.opened(sceneProbe.context, epilogueCmdList);
             }
 
-            D3D12_RESOURCE_BARRIER stageBBars[12] = {};
+            D3D12_RESOURCE_BARRIER stageBBars[14] = {};
             UINT stageBBarCount = 0u;
             stageBBars[stageBBarCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             stageBBars[stageBBarCount].Transition = {
@@ -6433,11 +7183,37 @@ namespace firedodo_d3d12_cutover
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, kEpiloguePrepassReadBoth};
                 ++stageBBarCount;
             }
+            if (transitionedAlphaOptDepthToAsyncCs && ng.alphaOpticalDepthD3D12 != nullptr)
+            {
+                stageBBars[stageBBarCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                stageBBars[stageBBarCount].Transition = {
+                    ng.alphaOpticalDepthD3D12, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                ++stageBBarCount;
+            }
             epilogueCmdList->ResourceBarrier(stageBBarCount, stageBBars);
             ++perf.resourceBarrierCalls;
             perf.resourceTransitionsCount += stageBBarCount;
             ranAsyncEpilogueSplit = true;
         }
+
+        // Publish current-frame camera matrices before DLSS SR / DLSS-G / FSR3 even on non-split raster frames.
+        publishExportedCameraHistoryOnce();
+
+        // Paket 9 + Distant-Alpha SR/FSR fix: Feed DLSS-RR, DLSS-SR, and FSR 3 the pre-alpha opaque
+        // depth snapshot whenever available so depthInput matches Velocity 1:1 (prevents Pass 5 rigged/alpha
+        // depth writes without matching motion vectors from causing disocclusion blur on distant alpha).
+        const bool useOpaqueDepthForUpscaler =
+            st.waterOpaqueShoreDepthValidThisFrame &&
+            st.waterOpaqueShoreDepthD3D12 != nullptr &&
+            st.waterOpaqueShoreDepthWidth == renderW &&
+            st.waterOpaqueShoreDepthHeight == renderH;
+        ID3D12Resource* const upscalerDepthInput = useOpaqueDepthForUpscaler
+            ? st.waterOpaqueShoreDepthD3D12
+            : st.directPresentDepthD3D12;
+        const D3D12_RESOURCE_STATES upscalerDepthState = useOpaqueDepthForUpscaler
+            ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+            : D3D12_RESOURCE_STATE_DEPTH_WRITE;
 
         bool dlssRrEvaluatedThisFrame = false;
         if (canRunDlssHdrThisFrame)
@@ -6445,12 +7221,8 @@ namespace firedodo_d3d12_cutover
             // Supply unjittered camera constants to Streamline BYO-DLL DLSS SR / RR.
             {
                 firedodo_streamline::DlssCameraConstants slCam{};
-                std::array<float, 16> unjitteredProj = ng.exportedCurrProj;
-                if (!frameSnapshotFlag && !(activeCameraZoomFactor() > 1.0f))
-                {
-                    unjitteredProj[2] = 0.0f;
-                    unjitteredProj[6] = 0.0f;
-                }
+                // The scene's projection holds no sub-pixel shift. Its offset is the camera's place in the window.
+                const std::array<float, 16>& unjitteredProj = ng.exportedCurrProj;
                 std::memcpy(slCam.currProj, unjitteredProj.data(), sizeof(slCam.currProj));
                 std::memcpy(slCam.clipToPrevClip, ng.exportedClipToPrevClip.data(), sizeof(slCam.clipToPrevClip));
                 slCam.cameraPosWorld[0] = pktCamOrigin[0];
@@ -6528,27 +7300,7 @@ namespace firedodo_d3d12_cutover
                 }
 
                 const auto tRrEval0 = std::chrono::steady_clock::now();
-                std::array<float, 16> unjitteredRrProj = pktProjMatrix;
-                if (!frameSnapshotFlag && !(activeCameraZoomFactor() > 1.0f))
-                {
-                    unjitteredRrProj[2] = 0.0f;
-                    unjitteredRrProj[6] = 0.0f;
-                }
-                // Paket 9: Feed DLSS Ray Reconstruction the pre-alpha opaque depth snapshot whenever alpha
-                // draws ran so depthInput matches rrDiffuseAlbedo / rrNormalRoughness / Velocity / rrHitDistance
-                // 1:1 (prevents Pass 5 Core rigged alpha depth writes from creating depth-cliff halos in DLSS-RR).
-                const bool useOpaqueDepthForRr =
-                    st.waterOpaqueShoreDepthValidThisFrame &&
-                    st.waterOpaqueShoreDepthValidThisFrame &&
-                    st.waterOpaqueShoreDepthD3D12 != nullptr &&
-                    st.waterOpaqueShoreDepthWidth == renderW &&
-                    st.waterOpaqueShoreDepthHeight == renderH;
-                ID3D12Resource* const rrDepthInput = useOpaqueDepthForRr
-                    ? st.waterOpaqueShoreDepthD3D12
-                    : st.directPresentDepthD3D12;
-                const D3D12_RESOURCE_STATES rrDepthState = useOpaqueDepthForRr
-                    ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
-                    : D3D12_RESOURCE_STATE_DEPTH_WRITE;
+                const std::array<float, 16>& unjitteredRrProj = pktProjMatrix;
                 // Populate world-space camera translation (-R * camOrigin) so DLSS-RR's
                 // cameraViewToWorld inverse matches slCam.cameraPosWorld instead of (0,0,0).
                 std::array<float, 16> rrWorldToViewCol = pktViewMatrix;
@@ -6561,8 +7313,8 @@ namespace firedodo_d3d12_cutover
                     st.directPresentWorldHdrUpscaledD3D12,
                     D3D12_RESOURCE_STATE_RENDER_TARGET,
                     D3D12_RESOURCE_STATE_RENDER_TARGET,
-                    rrDepthInput,
-                    rrDepthState,
+                    upscalerDepthInput,
+                    upscalerDepthState,
                     ng.directPresentVelocityD3D12,
                     kPrepassReadBoth,
                     ng.rrDiffuseAlbedoD3D12,
@@ -6591,6 +7343,13 @@ namespace firedodo_d3d12_cutover
                      ng.dlssReactiveTargetsWidth == renderW &&
                      ng.dlssReactiveTargetsHeight == renderH)
                         ? ng.directPresentDlssTransparencyHintD3D12
+                        : nullptr,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    (ng.rrSssGuideValidThisFrame &&
+                     ng.rrSssGuideD3D12 != nullptr &&
+                     ng.rrSssGuideWidth == renderW &&
+                     ng.rrSssGuideHeight == renderH)
+                        ? ng.rrSssGuideD3D12
                         : nullptr,
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 dlssRrEvaluatedThisFrame = dlssEvaluatedThisFrame;
@@ -6628,8 +7387,8 @@ namespace firedodo_d3d12_cutover
                     st.directPresentWorldHdrUpscaledD3D12,
                     D3D12_RESOURCE_STATE_RENDER_TARGET,
                     D3D12_RESOURCE_STATE_RENDER_TARGET,
-                    st.directPresentDepthD3D12,
-                    D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                    upscalerDepthInput,
+                    upscalerDepthState,
                     ng.directPresentVelocityD3D12,
                     kPrepassReadBoth,
                     ng.directPresentThinGBufferD3D12,
@@ -6712,8 +7471,8 @@ namespace firedodo_d3d12_cutover
             fsrP.colorOutput = st.directPresentWorldHdrUpscaledD3D12;
             fsrP.colorOutputStateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
             fsrP.colorOutputStateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-            fsrP.depthInput = st.directPresentDepthD3D12;
-            fsrP.depthInputState = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+            fsrP.depthInput = upscalerDepthInput;
+            fsrP.depthInputState = upscalerDepthState;
             fsrP.motionVectorsInput = ng.directPresentVelocityD3D12;
             fsrP.motionVectorsInputState = kFsrPrepassReadBoth;
             fsrP.reactiveMaskInput = reactiveMaskForDlss;
@@ -6767,6 +7526,14 @@ namespace firedodo_d3d12_cutover
         const float effectiveHdrPaperWhiteNits = hdr10ActiveThisFrame
             ? std::clamp(pktSettings.renderHdr10PaperWhiteNits, 80.0f, 400.0f)
             : st.directPresentHdrPaperWhiteNits;
+        if (st.directPresentTimestampQueryHeap)
+        {
+            epilogueCmdList->EndQuery(
+                st.directPresentTimestampQueryHeap,
+                D3D12_QUERY_TYPE_TIMESTAMP,
+                slot * FiredodoD3D12NativeCutoverState::kDirectPresentTimestampSlotsPerFrame + 30u);
+            noteDirectNativeTimestampMask(st, slot, 1u << 30u);
+        }
         {
             DirectNativeVrsTaaPostContext postCtx{
                 st, ng, perf, epilogueCmdList, rtv, fmt, slot, width, height, renderW, renderH,
@@ -6782,7 +7549,12 @@ namespace firedodo_d3d12_cutover
                     ? directPresentWorldHdrUpscaledRtv(st.directPresentDevice, st.directPresentRtvHeap)
                     : D3D12_CPU_DESCRIPTOR_HANDLE{0u},
                 unjitteredViewProj, rasterViewProj, pktCamOrigin,
-                pktEepSunColor, pktEepHorizonHaze, pktFrameIndex, frameCubeSnapshotFlag, fsr3EvaluatedThisFrame};
+                pktEepSunColor, pktEepHorizonHaze, pktFrameIndex, frameCubeSnapshotFlag, fsr3EvaluatedThisFrame,
+                pktWaterHeight,
+                *pktWeatherDaylight,
+                pktSunDir,
+                elapsedSecMod,
+                runWeatherShelterThisFrame};
             recordDirectNativeVrsTaaAndPostTonemapLocked(postCtx);
         }
 
@@ -7458,9 +8230,11 @@ namespace firedodo_d3d12_cutover
                 st.lastMemoryStats.dxgiLocalBudgetBytes,
                 st.lastMemoryStats.dxgiLocalUsageBytes,
                 st.residentWorldTexGpuBytes);
-            const U64 effectiveWorldBytesNow = std::max(
+            const U64 effectiveWorldBytesNow = worldTexBytesAgainstBudget(
                 st.residentWorldTexGpuBytes,
-                textureSlabAllocator().worldBackedDxgiBytesFast());
+                textureSlabAllocator().worldBackedDxgiBytesFast(),
+                st.lastMemoryStats.dxgiLocalBudgetBytes,
+                st.lastMemoryStats.dxgiLocalUsageBytes);
             const bool residencyPressure = firedodo_d3d12_texture_flow::worldTextureResidencyPressure(
                 hadResidencyPressure, effectiveWorldBytesNow, effectiveBudgetNow);
             if (residencyPressure != hadResidencyPressure)
@@ -7512,7 +8286,8 @@ namespace firedodo_d3d12_cutover
                 ? sNetNonLocalBaselineTracker.baselineBytes()
                 : sNonLocalBaselineBytes;
             govIn.worldTexResidentBytes = st.residentWorldTexGpuBytes;
-            govIn.worldTexSlabBackedBytes = textureSlabAllocator().worldBackedDxgiBytesFast();
+            // The same number as the clean-up goes by: no clean-up closes the holes in the blocks.
+            govIn.worldTexSlabBackedBytes = effectiveWorldBytesNow;
             govIn.worldTexBudgetTargetBytes = effectiveBudgetNow;
             govIn.staticArenaBytes = st.directPresentStaticVertexCapBytes + st.directPresentStaticIndexCapBytes;
             govIn.riggedArenaBytes = ngGov.riggedBindVertexCapBytes + ngGov.riggedIndexCapBytes +
@@ -7726,6 +8501,7 @@ namespace firedodo_d3d12_cutover
                     << " csmStaticIndirectBatches=" << totalCsmStaticIndirectBatchesThisFrame
                     << " csmInd=" << (gpuCsmIndirectActiveThisFrame ? 1 : 0)
                     << "/" << (activeDrawsTotalCount >= 1200u ? 1 : 0)
+                    << " csmLate=" << csmGpuDigest.lateStaticCount
                     << " skinSub=" << perf.gpuSkinSubJobsDispatched
                     << " skinVerts=" << perf.gpuSkinVertsDispatched
                     << " poseHits=" << perf.gpuSkinPoseCacheHits
@@ -7742,7 +8518,24 @@ namespace firedodo_d3d12_cutover
                     << st.lastPipeStats[1].VSInvocations << "/" << st.lastPipeStats[1].PSInvocations
                     << ",lit=" << st.lastPipeStats[2].IAPrimitives << "/"
                     << st.lastPipeStats[2].VSInvocations << "/" << st.lastPipeStats[2].PSInvocations
+                    << ",alp=" << st.lastPipeStats[3].IAPrimitives << "/"
+                    << st.lastPipeStats[3].VSInvocations << "/" << st.lastPipeStats[3].PSInvocations
                     << ")"
+                    << " world=" << renderW << "x" << renderH << " sizeChanges=" << sWorldSize.changes()
+                    << LL_ENDL;
+                LL_INFOS("Firedodo")
+                    << "[D3D12FurShell] frame=" << st.directPresentFrameSerial
+                    << " fluffOn=" << (furFluffActiveThisFrame ? 1 : 0)
+                    << " upsampleOn=" << (furShellUpsampleActiveThisFrame ? 1 : 0)
+                    << " flagged=" << furFlaggedDrawsThisFrame
+                    << " fur3D=" << (furShellUpsampleStagedThisFrame ? sFurShellUpsampleDraws.size() : 0u)
+                    << " collapsed=" << fur3DCollapsedDrawsThisFrame
+                    << " shells=" << fur3DShellInstancesThisFrame
+                    << " furAlpha=" << furAlphaDrawsThisFrame
+                    << " furPpll=" << furPpllDrawsThisFrame
+                    << " skip(noCol=" << furSkipNoColThisFrame
+                    << ",gate=" << furSkipGateThisFrame
+                    << ",far=" << furSkipFarThisFrame << ")"
                     << LL_ENDL;
 
                 const auto& rp2a = perf.step2aResolutionProfile;
@@ -7857,13 +8650,22 @@ namespace firedodo_d3d12_cutover
                     << ",lit=" << perf.gpuOpaqueLitMs
                     << ",wat=" << perf.gpuWaterMs
                     << ",epil=" << perf.gpuEpilogueMs
+                    << ",epPost=" << perf.gpuEpiloguePostMs
                     << ",skinGfx=" << perf.gpuSkinGfxMs
                     << ",impBake=" << perf.gpuImpostorBakeMs << ")"
+                    << " alpSub(prep=" << perf.gpuAlphaPrepMs
+                    << ",draw=" << perf.gpuAlphaDrawMs
+                    << ",ppll1=" << perf.gpuAlphaPpllFirstMs
+                    << ",ppllN=" << alphaIndPlan.ppllBracketCount
+                    << ",unlit=" << alphaIndPlan.unlitAlphaDraws
+                    << ",pbr=" << alphaIndPlan.pbrLitAlphaDraws
+                    << ",leg=" << alphaIndPlan.legacyLitAlphaDraws << ")"
                     << " litSub(opq=" << perf.gpuOpaqueLitPureMs
                     << ",msk=" << perf.gpuOpaqueLitMaskMs
                     << ",sky=" << perf.gpuOpaqueLitSkyMs << ")"
                     << " dxrSub(rad=" << (activeDxrTierNow > 0u ? perf.gpuDxrRadCacheMs : 0.0)
                     << ",wat=" << (activeDxrTierNow > 0u ? perf.gpuDxrWaterRtMs : 0.0)
+                    << ",rgi=" << (activeDxrTierNow > 0u ? perf.gpuDxrRestirGiMs : 0.0)
                     << ",den=" << (activeDxrTierNow > 0u ? perf.gpuDxrHandDenoiseMs : 0.0)
                     << ",comp=" << (activeDxrTierNow > 0u ? perf.gpuDxrCompositeMs : 0.0) << ")"
                     << " qTs(compPre=" << perf.gpuAsyncComputePreGfxMs
@@ -7981,4 +8783,18 @@ double firedodoQueryLastFrameAvatarHarvestMs() noexcept
     double outAvatarHarvestMs = 0.0;
     std::memcpy(&outAvatarHarvestMs, &avBits, sizeof(outAvatarHarvestMs));
     return outAvatarHarvestMs;
+}
+
+double firedodoQueryLastFrameGpuRasterMs() noexcept
+{
+    auto& st = firedodo_d3d12_cutover::nativeCutoverState();
+    const std::uint64_t rasterBits = st.lastGpuRasterFrameMsBits.load(std::memory_order_relaxed);
+    double outRasterMs = 0.0;
+    std::memcpy(&outRasterMs, &rasterBits, sizeof(outRasterMs));
+    return outRasterMs;
+}
+
+U32 firedodoQueryUnifiedVramGovernorLevel() noexcept
+{
+    return firedodo_d3d12_cutover::sUnifiedVramGovernorAtomics.level.load(std::memory_order_relaxed);
 }

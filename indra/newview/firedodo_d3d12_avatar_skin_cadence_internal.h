@@ -27,13 +27,13 @@ namespace firedodo_d3d12_avatar_skin_cadence
 // environment: every avatar re-skins every frame (a diagnostic; defined in crowd_prepass.cpp).
 bool fullRateSkinningRequested() noexcept;
 
-inline constexpr std::uint32_t kCrowdRankThrottleMinActive = 6u; // ranked 3d avatars this frame
-inline constexpr std::uint32_t kCrowdRankThrottleMinRank = 3u;
-inline constexpr std::uint32_t kCrowdRankHalfRateMaxRank = 6u;   // ranks below this: cadence 2 within 14 m
-inline constexpr std::size_t kManyDecisions = 13u;               // decisions (index 0 included)
-inline constexpr float kFullRateDistSq = 196.0f;                 // 14 m
-inline constexpr float kFullRateDistSqManyAvatars = 36.0f;       // 6 m
-inline constexpr float kHalfRateDistSq = 784.0f;                 // 28 m
+inline constexpr std::uint32_t kCrowdRankThrottleMinActive = 20u; // ranked 3d avatars before static rank throttle kicks in
+inline constexpr std::uint32_t kCrowdRankThrottleMinRank = 16u;   // top 16 closest avatars stay unthrottled by static rank
+inline constexpr std::uint32_t kCrowdRankHalfRateMaxRank = 24u;   // ranks 16..23 within 20 m: cadence 2
+inline constexpr std::size_t kManyDecisions = 25u;                // decisions (index 0 + self + 24 others)
+inline constexpr float kFullRateDistSq = 400.0f;                  // 20 m
+inline constexpr float kFullRateDistSqManyAvatars = 144.0f;       // 12 m
+inline constexpr float kHalfRateDistSq = 1296.0f;                 // 36 m
 // R117 (BUG-02): Animesh (LLControlAvatar) are never impostored in Firedodo; keep visible
 // standalone animesh at full frame rate up to 64 m (4096 m^2) and attached animesh locked to
 // their owner avatar's cadence (1 for self).
@@ -135,7 +135,9 @@ inline std::uint32_t cadence(const Input& in) noexcept
     std::uint32_t own = 0u;
     if (isCrowdRankThrottled(in))
     {
-        own = (in.distSq <= kFullRateDistSq) ? ((in.crowdRank < kCrowdRankHalfRateMaxRank) ? 2u : 4u) : 8u;
+        own = (in.distSq <= kFullRateDistSq)
+            ? ((in.crowdRank < kCrowdRankHalfRateMaxRank) ? 2u : 4u)
+            : ((in.distSq <= kHalfRateDistSq) ? 4u : 8u);
     }
     else
     {

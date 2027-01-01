@@ -55,6 +55,7 @@ struct LocalImportResult
     size_t perAccountKeysImported = 0;
     size_t perAccountKeysFiltered = 0;
     size_t filesCopied = 0;
+    std::string backupDirPath;
     std::string errorMessage;
 };
 
@@ -72,6 +73,16 @@ std::string getCurrentAccountFolderName();
 // Does not fire live control commit signals; writes merged settings safely to disk and
 // configures shutdown guards so Wildfire will not overwrite imported files on exit.
 LocalImportResult executeLocalFirestormImport(const LocalImportOptions& options);
+
+// Returns true if a Firestorm viewer process (e.g. Firestorm-bin.exe) is currently running.
+bool isFirestormViewerRunning();
+
+// Returns the UTF-8 path to the newest timestamped pre-import backup directory, or empty if none exists.
+std::string getLatestPreImportBackupPath();
+
+// Restores the newest pre-import backup under Wildfire's user_settings/pre_import_backups/
+// back into Wildfire's profile and disarms shutdown writers so a restart applies the restored files.
+LocalImportResult restoreLatestPreImportBackup();
 
 } // namespace wildfire_firestorm_import
 

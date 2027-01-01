@@ -362,6 +362,20 @@ namespace firedodo_d3d12_scene
             outMat = {m00, m01, m02, m10, m11, m12};
             return true;
         }
+        struct ProxyBuildDiagWindow
+        {
+            U32 windowFrames = 0u;
+            U32 initEnq = 0u;
+            U32 rebOutfitLate = 0u;
+            U32 rebOutfitOther = 0u;
+            U32 rebIncomplete = 0u;
+            U32 rebCoarseLod = 0u;
+            U32 skipSameHash = 0u;
+            U32 skipQueueFull = 0u;
+            U32 capRejected = 0u;
+            U32 eventLogsInWindow = 0u;
+        };
+        thread_local ProxyBuildDiagWindow sProxyBuildDiagWindow{};
     } // anonymous namespace
 
     void SceneGBufferRecorder::maintainAnimatedAvatarProxyManagerBeginFrame()
@@ -435,6 +449,32 @@ namespace firedodo_d3d12_scene
         tel.proxyDrawsLastFrame.store(frameProxyDraws, std::memory_order_relaxed);
         tel.proxyVertsLastFrame.store(frameProxyVerts, std::memory_order_relaxed);
         tel.proxyTrisLastFrame.store(frameProxyTris, std::memory_order_relaxed);
+        if (!gHeadlessClient)
+        {
+            ++sProxyBuildDiagWindow.windowFrames;
+            if ((frameNum % 300u) == 0u)
+            {
+                const auto& dw = sProxyBuildDiagWindow;
+                const bool anyActivity =
+                    (dw.initEnq | dw.rebOutfitLate | dw.rebOutfitOther | dw.rebIncomplete |
+                     dw.rebCoarseLod | dw.skipSameHash | dw.skipQueueFull | dw.capRejected) != 0u;
+                if (anyActivity)
+                {
+                    LL_INFOS("Firedodo") << "[D3D12ProxyBuildDiag] frame=" << frameNum
+                        << " winFrames=" << dw.windowFrames
+                        << " initEnq=" << dw.initEnq
+                        << " reb(outfitLate=" << dw.rebOutfitLate
+                        << ",outfitOther=" << dw.rebOutfitOther
+                        << ",incompleteVbo=" << dw.rebIncomplete
+                        << ",coarseLod=" << dw.rebCoarseLod << ")"
+                        << " skip(sameHash=" << dw.skipSameHash
+                        << ",queueFull=" << dw.skipQueueFull << ")"
+                        << " capRej=" << dw.capRejected
+                        << LL_ENDL;
+                }
+                sProxyBuildDiagWindow = ProxyBuildDiagWindow{};
+            }
+        }
     }
 
     bool SceneGBufferRecorder::tryHarvestOrScheduleAnimatedAvatarProxy(
@@ -445,7 +485,8 @@ namespace firedodo_d3d12_scene
         U32& frameProxyVerts,
         U32& frameProxyTris)
     {
-        if (!dec.useAnimatedProxy || dec.avatarp == nullptr || dec.avatarp->isDead() || dec.avLocalId == 0u)
+        if ((!dec.useAnimatedProxy && !dec.proxyCrossfadeActive) ||
+            dec.avatarp == nullptr || dec.avatarp->isDead() || dec.avLocalId == 0u)
         {
             return false;
         }
@@ -453,10 +494,12 @@ namespace firedodo_d3d12_scene
         using namespace firedodo_d3d12_avatar_proxy;
         using namespace firedodo_d3d12_cutover;
 
+        const bool crossfadeEmitOnly = dec.proxyCrossfadeActive && !dec.useAnimatedProxy;
         LLVOAvatar* avatarp = dec.avatarp;
         auto& mgr = AnimatedAvatarProxyManager::instance();
-        AvatarProxyRuntimeEntry* entry = mgr.lookupOrCreateEntryMainThread(dec.avLocalId, frameNum, true);
-        if (!entry)
+        AvatarProxyRuntimeEntry* entry = mgr.lookupOrCreateEntryMainThread(
+            dec.avLocalId, frameNum, !crossfadeEmitOnly);
+        if (!entry || (crossfadeEmitOnly && (entry->readyProxy == nullptr || entry->readyProxy->materialCount == 0u)))
         {
             return false;
         }
@@ -501,55 +544,143 @@ namespace firedodo_d3d12_scene
             }
             outfitSig = oh.finish();
             if (outfitSig == 0u) outfitSig = 1u;
+            if (entry->readyProxy == nullptr &&
+                (static_cast<U32>(attachments.rootCount) > entry->lastCheckedRootCount ||
+                 dec.attachmentDirtyEpoch != entry->lastCheckedDirtyEpoch))
+            {
+                // Attachments arrived or dirtied for an unbuilt proxy: retry immediately.
+                entry->initialCaptureFailStreak = 0u;
+                entry->zeroRootInitialWaitAttempts = 0u;
+            }
+            if (entry->lastCapturedOutfitSig != 0u && outfitSig != entry->cachedOutfitSig)
+            {
+                entry->lastOutfitChangeObservedFrame = frameNum;
+                if (entry->firstOutfitChangePendingFrame == 0u && outfitSig != entry->lastCapturedOutfitSig)
+                {
+                    entry->firstOutfitChangePendingFrame = frameNum;
+                }
+            }
+            if (entry->lastCapturedOutfitSig != 0u && outfitSig == entry->lastCapturedOutfitSig)
+            {
+                entry->firstOutfitChangePendingFrame = 0u;
+            }
             entry->cachedOutfitSig = outfitSig;
             entry->lastCheckedDirtyEpoch = dec.attachmentDirtyEpoch;
             entry->lastCheckedRootCount = static_cast<U32>(attachments.rootCount);
         }
 
+        const bool curPendingMeshes = avatarp->hasPendingAttachedMeshes();
+        if (entry->readyProxy == nullptr && entry->lastCheckedPendingMeshes && !curPendingMeshes)
+        {
+            // Pending attached meshes just finished downloading: clear initial backoff immediately.
+            entry->initialCaptureFailStreak = 0u;
+            entry->zeroRootInitialWaitAttempts = 0u;
+        }
+        entry->lastCheckedPendingMeshes = curPendingMeshes;
+
         // Determine if we should capture/refresh source geometry & materials this frame.
-        // R133: Exponential backoff (15->30->60->120->300f) on persistent unready/broken textures
-        // + per-frame cap (<= 2 steady periodic refreshes/frame) eliminates 2ms/frame wasted
-        // 400-attachment walks while HUD dirty-epoch edits still trigger immediate refresh!
+        // Defer bare 0-attachment initial builds (roots==0) for up to 60 frames (~2-3 s) or while
+        // attached meshes are still pending so SL attachments arrive BEFORE the first build instead
+        // of building a bare classic proxy and immediately rebuilding outfit-late (roots=0 -> 14+).
+        bool zeroRootPreDefer = false;
+        if (entry->readyProxy == nullptr && !entry->buildInFlight)
+        {
+            if (attachments.rootCount > 0u)
+            {
+                entry->firstZeroRootDeferFrame = 0u;
+                entry->zeroRootInitialWaitAttempts = 0u;
+            }
+            else
+            {
+                if (entry->firstZeroRootDeferFrame == 0u)
+                {
+                    entry->firstZeroRootDeferFrame = frameNum;
+                }
+                const U32 zeroRootWaitFrames =
+                    (frameNum >= entry->firstZeroRootDeferFrame)
+                        ? (frameNum - entry->firstZeroRootDeferFrame)
+                        : 0u;
+                zeroRootPreDefer =
+                    curPendingMeshes || (zeroRootWaitFrames < 60u);
+            }
+        }
+        // Exponential backoff on failed/empty initial proxy captures (6->15->30->60->120->300f)
+        // prevents a permanently invisible/broken avatar from walking all attachments every 6 frames.
+        // Cap cooldown at 30f while attached meshes are actively downloading so newly arrived
+        // avatars never stay invisible for 10+ seconds.
+        static constexpr std::array<U32, 6> kInitialBuildBackoffFrames{6u, 15u, 30u, 60u, 120u, 300u};
+        U32 initBuildCooldown = kInitialBuildBackoffFrames[std::min<std::size_t>(
+            static_cast<std::size_t>(entry->initialCaptureFailStreak),
+            kInitialBuildBackoffFrames.size() - 1u)];
+        if (curPendingMeshes && initBuildCooldown > 30u)
+        {
+            initBuildCooldown = 30u;
+        }
         const bool needInitialBuild =
+            !crossfadeEmitOnly &&
+            !dec.proxyCrossfadeActive &&
+            !zeroRootPreDefer &&
             (entry->readyProxy == nullptr) &&
             !entry->buildInFlight &&
-            (entry->lastCaptureAttemptFrame == 0u || frameNum >= entry->lastCaptureAttemptFrame + 15u);
-        // R146/R147 + Paket E: Automatically upgrade proxies built from partial/cold VBOs once remaining
-        // mesh attachments finish loading/building instead of locking them incomplete forever,
-        // but defer upgrades while the camera is actively moving so walking never triggers 40 ms
-        // main-thread geometry rebuild captures on already-visible proxies.
+            (entry->lastCaptureAttemptFrame == 0u || frameNum >= entry->lastCaptureAttemptFrame + initBuildCooldown);
+        // Debounce non-initial proxy rebuilds so streaming SL club outfits settle into one clean
+        // rebuild instead of triggering 6-18 consecutive rebuilds (every 12-25f) and RiggedArena churn.
+        static constexpr std::array<U32, 4> kIncompleteUpgradeBackoffFrames{90u, 150u, 240u, 360u};
+        const std::size_t incompleteBackoffIdx = std::min<std::size_t>(
+            static_cast<std::size_t>(entry->incompleteRebuildRetries) +
+                static_cast<std::size_t>(entry->incompleteUpgradeCount),
+            kIncompleteUpgradeBackoffFrames.size() - 1u);
+        const U32 incompleteUpgradeCooldown = kIncompleteUpgradeBackoffFrames[incompleteBackoffIdx];
+        constexpr std::uint8_t kMaxIncompleteUpgradeRebuilds = 3u;
         const bool needIncompleteUpgrade =
+            !crossfadeEmitOnly &&
+            !dec.proxyCrossfadeActive &&
             (entry->readyProxy != nullptr) &&
             entry->builtWithIncompleteVbos &&
+            (entry->incompleteUpgradeCount < kMaxIncompleteUpgradeRebuilds) &&
             !entry->buildInFlight &&
             !isCameraMovingForBudget &&
-            (frameNum >= entry->lastCaptureAttemptFrame + 25u);
-        // Paket C: Fast-track outfit rebuilds when late SL attachments actually arrive (rootCount grew),
-        // and wake/upgrade proxies that were captured from Creator LOD < 3 once zoomed within 9 m.
+            (frameNum >= entry->lastCaptureAttemptFrame + incompleteUpgradeCooldown);
+        // Late SL attachments stream in over 1-3 seconds; wait for outfitSig to stay quiet for
+        // 60 frames (~2 s) or cap wait at 240 frames from the FIRST observed change in this burst
+        // (not from an old initial capture) so streaming roots consolidate into ONE rebuild.
         const bool lateAttachmentsArrived =
             (static_cast<U32>(attachments.rootCount) > entry->lastCapturedRootCount);
-        const U32 outfitChangedCooldown = lateAttachmentsArrived ? 25u : 180u;
+        const U32 outfitChangedCooldown = lateAttachmentsArrived ? 90u : 180u;
+        const bool outfitChangeQuietSettled =
+            (entry->lastOutfitChangeObservedFrame == 0u) ||
+            (frameNum < entry->lastOutfitChangeObservedFrame) ||
+            ((frameNum - entry->lastOutfitChangeObservedFrame) >= 60u);
+        const bool outfitChangeBurstMaxWaited =
+            (entry->firstOutfitChangePendingFrame != 0u) &&
+            (frameNum >= entry->firstOutfitChangePendingFrame) &&
+            ((frameNum - entry->firstOutfitChangePendingFrame) >= 240u);
+        const bool outfitChangeSettled = outfitChangeQuietSettled || outfitChangeBurstMaxWaited;
         const bool outfitChanged =
+            !crossfadeEmitOnly &&
+            !dec.proxyCrossfadeActive &&
             (entry->readyProxy != nullptr) &&
             !entry->buildInFlight &&
             (entry->lastCapturedOutfitSig != 0u) &&
             (outfitSig != entry->lastCapturedOutfitSig) &&
+            outfitChangeSettled &&
             (frameNum >= entry->lastCaptureAttemptFrame + outfitChangedCooldown);
-        // Paket D/E: Cap proxy coarse-LOD attachment wakes to 1 avatar/frame AND only wake/upgrade
-        // when the camera is settled (!isCameraMovingForBudget) and avatar is staying on proxy
-        // (!dec.proxyDiscoveryHold) within 9 m. Prevents walking past a crowd from triggering
-        // 200+ LOD 3 proxy rebuilds (140 MB RiggedBindArena bloat and 35-48 ms crw stalls).
+        // Cap proxy coarse-LOD attachment wakes to 1 avatar/frame and settle 30 frames before
+        // re-capturing, with a hard cap of 2 coarse-LOD upgrades per avatar.
         static thread_local U32 sLastProxyCoarseWakeFrame = 0xFFFFFFFFu;
+        constexpr std::uint8_t kMaxCoarseLodUpgradeRebuilds = 2u;
         if (entry->readyProxy != nullptr &&
             entry->builtWithCoarseSourceLod &&
+            (entry->coarseLodUpgradeCount < kMaxCoarseLodUpgradeRebuilds) &&
             !entry->buildInFlight &&
             !isCameraMovingForBudget &&
             !dec.proxyDiscoveryHold &&
+            !dec.proxyCrossfadeActive &&
             dec.distMeters <= 11.0f &&
             sLastProxyCoarseWakeFrame != frameNum &&
             (entry->lastCoarseSourceUpgradeWakeFrame == 0u ||
              frameNum < entry->lastCoarseSourceUpgradeWakeFrame ||
-             (frameNum - entry->lastCoarseSourceUpgradeWakeFrame) >= 120u))
+             (frameNum - entry->lastCoarseSourceUpgradeWakeFrame) >= 240u))
         {
             sLastProxyCoarseWakeFrame = frameNum;
             entry->lastCoarseSourceUpgradeWakeFrame = frameNum;
@@ -559,17 +690,19 @@ namespace firedodo_d3d12_scene
         const bool coarseLodWakeSettled =
             (entry->lastCoarseSourceUpgradeWakeFrame == 0u) ||
             (frameNum < entry->lastCoarseSourceUpgradeWakeFrame) ||
-            ((frameNum - entry->lastCoarseSourceUpgradeWakeFrame) >= 8u);
+            ((frameNum - entry->lastCoarseSourceUpgradeWakeFrame) >= 30u);
         const bool needCoarseLodUpgrade =
             (entry->readyProxy != nullptr) &&
             entry->builtWithCoarseSourceLod &&
+            (entry->coarseLodUpgradeCount < kMaxCoarseLodUpgradeRebuilds) &&
             !entry->buildInFlight &&
             !isCameraMovingForBudget &&
             !dec.proxyDiscoveryHold &&
+            !dec.proxyCrossfadeActive &&
             (dec.distMeters <= 11.0f) &&
             coarseLodWakeSettled &&
             (entry->coarseLodUpgradeRetries < 2u) &&
-            (frameNum >= entry->lastCaptureAttemptFrame + 60u);
+            (frameNum >= entry->lastCaptureAttemptFrame + 180u);
         U32 matRefreshInterval = 600u;
         if (entry->hasUnreadyOrStaleTex)
         {
@@ -600,7 +733,7 @@ namespace firedodo_d3d12_scene
             ((frameNum - entry->lastMatRefreshFrame) >= matRefreshInterval);
         const bool needMatRefresh =
             matCountMismatch ||
-            ((matDirtyEpochChanged || matPeriodicDue) && sProxyMatRefreshesThisFrame < 1u);
+            ((matDirtyEpochChanged || matPeriodicDue) && sProxyMatRefreshesThisFrame < 6u);
         if (needMatRefresh && !matCountMismatch)
         {
             ++sProxyMatRefreshesThisFrame;
@@ -630,17 +763,31 @@ namespace firedodo_d3d12_scene
                    bakedIdx != LLAvatarAppearanceDefines::BAKED_HAIR &&
                    bakedIdx != LLAvatarAppearanceDefines::BAKED_NUM_INDICES;
         };
+        auto skinClassOfTexId = [](const LLUUID& id) noexcept -> firedodo_d3d12_skin_class::SkinClass {
+            const bool isBake = id.notNull() &&
+                LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::isBakedImageId(id);
+            return firedodo_d3d12_skin_class::classOfTexture(
+                isBake
+                    ? static_cast<int>(
+                          LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::assetIdToBakedTextureIndex(id))
+                    : firedodo_d3d12_skin_class::kNoBake);
+        };
 
         auto extractAttachmentFaceMaterial = [&](
             const LLViewerObject* obj,
             const LLFace* face,
             S32 faceIdx,
             std::uint64_t sourceFaceId,
+            bool isRiggedObj,
+            bool isRigidEmitterOrLight,
+            bool isNonMeshPrim,
             ProxyFaceMaterialDesc& outDesc,
             ProxyCachedMatSlot& outSlot,
-            bool& outIsBodySkin) -> bool
+            bool& outIsBodySkin,
+            bool& outDeferredUnreadyAlpha) -> bool
         {
             outIsBodySkin = false;
+            outDeferredUnreadyAlpha = false;
             const LLTextureEntry* te = face ? face->getTextureEntry() : nullptr;
             if (!te && obj != nullptr)
             {
@@ -658,10 +805,24 @@ namespace firedodo_d3d12_scene
                 ? dynamic_cast<const LLFetchedGLTFMaterial*>(sanitizeLiveGltfMat(te->getGLTFRenderMaterial()))
                 : nullptr;
 
-            // Strip alpha-hidden faces (BOM alpha cuts / hidden body zones / IMG_INVISIBLE)
+            // Strip alpha-hidden faces (BOM alpha cuts / hidden body zones / IMG_INVISIBLE / IMG_TRANSPARENT /
+            // TEX_INVISIPRIM / UIImgInvisibleUUID) so invisible avatar AO/emitter/face-light cubes and pyramids
+            // are never baked into proxies.
             if (rawGm != nullptr)
             {
-                if (rawGm->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_BLEND && rawGm->mBaseColor.mV[3] < 0.004f)
+                const bool pbrIsMask = (rawGm->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_MASK);
+                const bool pbrIsBlend = (rawGm->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_BLEND);
+                if (pbrIsBlend && rawGm->mBaseColor.mV[3] < 0.004f)
+                {
+                    return false;
+                }
+                if (pbrIsMask && rawGm->mBaseColor.mV[3] < std::clamp(rawGm->mAlphaCutoff, 0.01f, 0.99f))
+                {
+                    return false;
+                }
+                if ((pbrIsMask || pbrIsBlend) &&
+                    (isBuiltInInvisibleTexId(rawGm->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR]) ||
+                     (fetchedGm && isBuiltInInvisibleTexture(fetchedGm->mBaseColorTexture.get()))))
                 {
                     return false;
                 }
@@ -675,14 +836,27 @@ namespace firedodo_d3d12_scene
                 {
                     return false;
                 }
-                if (const LLViewerTexture* pt = face ? face->getTexture() : nullptr;
-                    pt && pt->getID() == IMG_INVISIBLE)
+                const LLMaterial* preLegacyMat = te ? te->getMaterialParams().get() : nullptr;
+                const U8 preAlphaMode = preLegacyMat
+                    ? preLegacyMat->getDiffuseAlphaMode()
+                    : LLMaterial::DIFFUSE_ALPHA_MODE_DEFAULT;
+                const bool preUsesAlpha = (preAlphaMode != LLMaterial::DIFFUSE_ALPHA_MODE_NONE);
+                if (const LLViewerTexture* pt = face ? face->getTexture() : nullptr)
                 {
-                    return false;
+                    if (pt->getID() == IMG_INVISIBLE ||
+                        (preUsesAlpha && isBuiltInInvisibleTexture(pt)))
+                    {
+                        return false;
+                    }
                 }
-                if (te && te->getID() == IMG_INVISIBLE)
+                if (te != nullptr)
                 {
-                    return false;
+                    const LLUUID& teId = te->getID();
+                    if (teId == IMG_INVISIBLE ||
+                        (preUsesAlpha && isBuiltInInvisibleTexId(teId)))
+                    {
+                        return false;
+                    }
                 }
             }
 
@@ -769,10 +943,33 @@ namespace firedodo_d3d12_scene
 
                 outSlot.wantsBaseColorTex = rawGm->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR].notNull();
                 outIsBodySkin = isBakedBodySkinUuid(rawGm->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR]);
+                outDraw.skinClass = skinClassOfTexId(rawGm->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR]);
+                if (outDraw.skinClass == firedodo_d3d12_skin_class::SkinClass::NotSkin && te != nullptr)
+                {
+                    outDraw.skinClass = skinClassOfTexId(te->getID()); // a PBR material worn on a body part
+                }
                 outDesc.baseColorSlot = resolveGltfTexByRole(
                     fetchedGm ? &fetchedGm->mBaseColorTexture : nullptr,
                     LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR,
                     false, isMask || isBlend, 2u, outDesc.baseColorTexKey);
+                if ((isMask || isBlend) &&
+                    firedodoIsWorldTexSrvSlot(outDesc.baseColorSlot) &&
+                    outDesc.baseColorTexKey != 0u &&
+                    texSlotIsFullyTransparentByKey(outDesc.baseColorSlot, outDesc.baseColorTexKey))
+                {
+                    texResolverPtr->activeDrawOwnerBit = savedOwner;
+                    texResolverPtr->activeDrawScreenGoalDim = savedGoal;
+                    return false;
+                }
+                if ((isMask || isBlend) &&
+                    isRigidEmitterOrLight && !proxyHasGlow &&
+                    outSlot.wantsBaseColorTex && !firedodoIsWorldTexSrvSlot(outDesc.baseColorSlot))
+                {
+                    outDeferredUnreadyAlpha = true;
+                    texResolverPtr->activeDrawOwnerBit = savedOwner;
+                    texResolverPtr->activeDrawScreenGoalDim = savedGoal;
+                    return false;
+                }
                 outDesc.normalSlot = resolveGltfTexByRole(
                     fetchedGm ? &fetchedGm->mNormalTexture : nullptr,
                     LLGLTFMaterial::GLTF_TEXTURE_INFO_NORMAL,
@@ -911,6 +1108,10 @@ namespace firedodo_d3d12_scene
                 LLPointer<LLViewerFetchedTexture> diffFetchedHold;
                 const bool teHasBakedId = (te && te->getID().notNull() &&
                     LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::isBakedImageId(te->getID()));
+                if (te)
+                {
+                    outDraw.skinClass = skinClassOfTexId(te->getID());
+                }
                 if (teHasBakedId)
                 {
                     outIsBodySkin = isBakedBodySkinUuid(te->getID());
@@ -923,7 +1124,7 @@ namespace firedodo_d3d12_scene
                 }
                 if (!diffTex && te && te->getID().notNull() &&
                     !teHasBakedId &&
-                    te->getID() != IMG_DEFAULT && te->getID() != IMG_INVISIBLE && te->getID() != IMG_WHITE)
+                    te->getID() != IMG_DEFAULT && !isBuiltInInvisibleTexId(te->getID()) && te->getID() != IMG_WHITE)
                 {
                     diffFetchedHold = LLViewerTextureManager::getFetchedTexture(
                         te->getID(), FTT_DEFAULT, true, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE);
@@ -932,6 +1133,7 @@ namespace firedodo_d3d12_scene
                 const LLColor4 c = te ? te->getColor() : (face ? face->getFaceColor() : LLColor4::white);
                 const LLMaterial* legacyMat = te ? te->getMaterialParams().get() : nullptr;
                 const U8 diffAlphaMode = legacyMat ? legacyMat->getDiffuseAlphaMode() : LLMaterial::DIFFUSE_ALPHA_MODE_DEFAULT;
+                const bool usesDiffuseAlpha = (diffAlphaMode != LLMaterial::DIFFUSE_ALPHA_MODE_NONE);
                 const bool fullbright = (te && te->getFullbright());
                 if (fullbright)
                 {
@@ -948,8 +1150,8 @@ namespace firedodo_d3d12_scene
 
                 outSlot.wantsBaseColorTex =
                     teHasBakedId ||
-                    (diffTex != nullptr && diffTex->getID() != IMG_WHITE && diffTex->getID() != IMG_DEFAULT) ||
-                    (te && te->getID().notNull() && te->getID() != IMG_WHITE && te->getID() != IMG_DEFAULT && te->getID() != IMG_INVISIBLE);
+                    (diffTex != nullptr && diffTex->getID() != IMG_WHITE && diffTex->getID() != IMG_DEFAULT && !isBuiltInInvisibleTexture(diffTex)) ||
+                    (te && te->getID().notNull() && te->getID() != IMG_WHITE && te->getID() != IMG_DEFAULT && !isBuiltInInvisibleTexId(te->getID()));
 
                 U32 diffSlot = 2u;
                 U64 diffKey = 0u;
@@ -964,6 +1166,14 @@ namespace firedodo_d3d12_scene
                     refreshWorldTextureStats(diffTex, proxyMinVsize, diffSlot, false);
                     if (firedodoIsWorldTexSrvSlot(diffSlot) && diffKey != 0u)
                     {
+                        if (usesDiffuseAlpha &&
+                            diffAlphaMode != LLMaterial::DIFFUSE_ALPHA_MODE_EMISSIVE &&
+                            texSlotIsFullyTransparentByKey(diffSlot, diffKey))
+                        {
+                            texResolverPtr->activeDrawOwnerBit = savedOwner;
+                            texResolverPtr->activeDrawScreenGoalDim = savedGoal;
+                            return false;
+                        }
                         harvestedTextureKeys.note(diffSlot, diffKey);
                         noteWorldTexSrvSlotDemand(nativeCutoverState(), diffSlot, kWorldTexOwnerBitOtherAvatar, proxyTexGoalDim);
                         if (diffAlphaMode == LLMaterial::DIFFUSE_ALPHA_MODE_DEFAULT && !isBlend && !isMask)
@@ -977,6 +1187,50 @@ namespace firedodo_d3d12_scene
                                 isBlend = true;
                             }
                         }
+                    }
+                    else if (usesDiffuseAlpha &&
+                             diffAlphaMode != LLMaterial::DIFFUSE_ALPHA_MODE_EMISSIVE &&
+                             outSlot.wantsBaseColorTex)
+                    {
+                        // Do not permanently bake an unrigged particle/light emitter or unverified
+                        // alpha-capable prim into ProxyDrawBucket::Opaque before its texture loads
+                        // (otherwise custom all-alpha-0 SL helper cubes/pyramids render solid white!).
+                        if (isRigidEmitterOrLight && !proxyHasGlow)
+                        {
+                            outDeferredUnreadyAlpha = true;
+                            texResolverPtr->activeDrawOwnerBit = savedOwner;
+                            texResolverPtr->activeDrawScreenGoalDim = savedGoal;
+                            return false;
+                        }
+                        if (diffAlphaMode == LLMaterial::DIFFUSE_ALPHA_MODE_DEFAULT && !isMask && !isBlend)
+                        {
+                            if (diffTex->getComponents() == 4 || (!isRiggedObj && isNonMeshPrim))
+                            {
+                                isBlend = true;
+                                if (!isRiggedObj && isNonMeshPrim)
+                                {
+                                    outDeferredUnreadyAlpha = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                else if (usesDiffuseAlpha &&
+                         diffAlphaMode != LLMaterial::DIFFUSE_ALPHA_MODE_EMISSIVE &&
+                         outSlot.wantsBaseColorTex)
+                {
+                    if (isRigidEmitterOrLight && !proxyHasGlow)
+                    {
+                        outDeferredUnreadyAlpha = true;
+                        texResolverPtr->activeDrawOwnerBit = savedOwner;
+                        texResolverPtr->activeDrawScreenGoalDim = savedGoal;
+                        return false;
+                    }
+                    if (diffAlphaMode == LLMaterial::DIFFUSE_ALPHA_MODE_DEFAULT && !isMask && !isBlend &&
+                        !isRiggedObj && isNonMeshPrim)
+                    {
+                        isBlend = true;
+                        outDeferredUnreadyAlpha = true;
                     }
                 }
                 outDesc.baseColorSlot = diffSlot;
@@ -1065,7 +1319,7 @@ namespace firedodo_d3d12_scene
 
                 outDesc.baseColorFactor = {c.mV[0], c.mV[1], c.mV[2], c.mV[3]};
                 outDesc.materialParams = {
-                    std::clamp(1.0f - legacyGloss, 0.04f, 1.0f),
+                    std::clamp(1.0f - legacyGloss, 0.0f, 1.0f),
                     std::clamp(legacyEnv, 0.0f, 1.0f),
                     legacyEmissive,
                     0.0f};
@@ -1120,6 +1374,16 @@ namespace firedodo_d3d12_scene
             outDraw.materialParams = outDesc.materialParams;
             outDraw.texCoordScaleBias = outDesc.texCoordScaleBias;
             outDraw.pbrEmissiveRgb = outDesc.pbrEmissiveRgb;
+            // Never render an AlphaMask/AlphaBlend attachment face with solid white fallback slot 2u
+            // while its real texture is still streaming; keep it hidden until resident so transparent
+            // prims/layers never flash as opaque white cubes or pyramids.
+            if ((outDraw.pipelineKind == 1u || outDraw.pipelineKind == 2u) &&
+                outSlot.wantsBaseColorTex &&
+                !firedodoIsWorldTexSrvSlot(outDraw.textureSlot))
+            {
+                outDraw.baseColor[3] = 0.0f;
+                outDraw.texCoordScaleBias[2] = 2.0f;
+            }
             if (outDesc.hasTexMatrix2x3)
             {
                 outDraw.texMatrix2x3 = outDesc.texMatrix2x3;
@@ -1143,6 +1407,7 @@ namespace firedodo_d3d12_scene
         static thread_local U32 sProxyCaptureTimeFrame = 0xFFFFFFFFu;
         static thread_local double sProxyCaptureWallMsThisFrame = 0.0;
         static thread_local U32 sProxyUpgradeCapturesThisFrame = 0u;
+        static thread_local U32 sLastProxyGlobalRebuildFrame = 0u;
         if (sProxyCaptureTimeFrame != frameNum)
         {
             sProxyCaptureTimeFrame = frameNum;
@@ -1150,14 +1415,19 @@ namespace firedodo_d3d12_scene
             sProxyUpgradeCapturesThisFrame = 0u;
         }
         constexpr double kMaxProxyInitialCaptureWallMsPerFrame = 3.5;
+        constexpr U32 kProxyGlobalRebuildMinIntervalFrames = 15u;
         const bool nonInitialUpgradeCapture =
             !needInitialBuild && (outfitChanged || needIncompleteUpgrade || needCoarseLodUpgrade);
         const bool withinProxyCapturePacing =
             (proxyCapturesThisFrame == 0u) ||
             (!nonInitialUpgradeCapture &&
              sProxyCaptureWallMsThisFrame < kMaxProxyInitialCaptureWallMsPerFrame);
+        const bool globalRebuildWindowReady =
+            (sLastProxyGlobalRebuildFrame == 0u) ||
+            (frameNum < sLastProxyGlobalRebuildFrame) ||
+            ((frameNum - sLastProxyGlobalRebuildFrame) >= kProxyGlobalRebuildMinIntervalFrames);
         const bool upgradeSlotAvailable =
-            !nonInitialUpgradeCapture || (sProxyUpgradeCapturesThisFrame == 0u);
+            !nonInitialUpgradeCapture || (sProxyUpgradeCapturesThisFrame == 0u && globalRebuildWindowReady);
         const bool wantGeometryFaces =
             (needInitialBuild || outfitChanged || needIncompleteUpgrade || needCoarseLodUpgrade) &&
             proxyCapturesThisFrame < proxyCaptureBudgetThisFrame &&
@@ -1186,6 +1456,10 @@ namespace firedodo_d3d12_scene
             U32 capturedLod3MeshObjCount = 0u;
             U32 capturedAttachmentFaceCount = 0u;
             std::uint16_t nextMatIdx = 0u;
+            // Session-independent face-key disambiguator (eliminates ephemeral objLocalId/avLocalId
+            // from geomHash and materialFaceIds so disk cache hits across sessions and teleports).
+            static thread_local std::unordered_map<std::uint64_t, std::uint32_t> sStableFaceKeyOccur;
+            sStableFaceKeyOccur.clear();
 
             // 1. Walk all avatar attachments (rigged mesh + rigid unrigged attachments; skip flexi/particles/lights).
             static thread_local std::vector<LLViewerObject*> sAttWalkStack;
@@ -1231,11 +1505,15 @@ namespace firedodo_d3d12_scene
                         }
 
                         LLVOVolume* vol = fastAsVolume(curObj);
-                        if (!vol || vol->isAnimatedObject() || vol->getControlAvatar() != nullptr ||
-                            vol->isFlexibleFast() || curObj->isParticleSource() || vol->getIsLightFast())
+                        // Fynd 9: Admit visible flexible prims (flexi hair/skirts) and visible
+                        // particle/light-emitting attachments rigidly bound to their attach joint;
+                        // invisible face-lights/emitters (alpha < 0.01) are still stripped cleanly
+                        // by extractAttachmentFaceMaterial below.
+                        if (!vol || vol->isAnimatedObject() || vol->getControlAvatar() != nullptr)
                         {
                             continue;
                         }
+                        const bool isFlexiblePrimObj = vol->isFlexibleFast();
                         LLDrawable* dr = curObj->mDrawable.get();
                         if (dr && !dr->isDead() && dr->isState(LLDrawable::FORCE_INVISIBLE))
                         {
@@ -1277,10 +1555,24 @@ namespace firedodo_d3d12_scene
                         }
 
                         const LLMeshSkinInfo* skinInfo = vol->getSkinInfo();
-                        if (skinInfo != nullptr && !skinInfo->mJointNumsInitialized)
+                        firedodo_d3d12_hair_class::RiggedJointSummary objRigJoints{};
+                        std::array<firedodo_d3d12_hair_class::JointBucket, 256u> objJointBuckets{};
+                        std::size_t objJointBucketCount = 0u;
+                        if (skinInfo != nullptr)
                         {
-                            LLSkinningUtil::initJointNums(const_cast<LLMeshSkinInfo*>(skinInfo), avatarp);
+                            if (!skinInfo->mJointNumsInitialized)
+                            {
+                                LLSkinningUtil::initJointNums(const_cast<LLMeshSkinInfo*>(skinInfo), avatarp);
+                            }
+                            objJointBucketCount = std::min<std::size_t>(skinInfo->mJointNames.size(), objJointBuckets.size());
+                            for (std::size_t ji = 0u; ji < objJointBucketCount; ++ji)
+                            {
+                                const std::string& jName = skinInfo->mJointNames[ji];
+                                objRigJoints.observe(jName);
+                                objJointBuckets[ji] = firedodo_d3d12_hair_class::classifyJointBucket(jName);
+                            }
                         }
+                        const int objAttachPointId = static_cast<int>(ATTACHMENT_ID_FROM_STATE(attRoot->getAttachmentState()));
                         const bool isRiggedObj =
                             (skinInfo != nullptr) &&
                             skinInfo->mJointNumsInitialized &&
@@ -1297,27 +1589,443 @@ namespace firedodo_d3d12_scene
                                     : Mat3x4::identity();
                                 invAttachValid = invertAffineMat3x4(pjWorld, invAttachJointWorld);
                             }
-                            const Mat3x4 objWorld = mat3x4FromLLMatrix4(curObj->getRenderMatrix());
+                            // Match firedodo_d3d12_scene_step2a_static.cpp:2347-2355: non-root child
+                            // prims (including flexi hair strands) already bake child-to-root offset
+                            // into their vertex buffer via mRelativeXform, so use dr->getRenderMatrix().
+                            const LLMatrix4& objRenderMat = dr->isState(LLDrawable::ANIMATED_CHILD)
+                                ? dr->getWorldMatrix()
+                                : dr->getRenderMatrix();
+                            const Mat3x4 objWorld = mat3x4FromLLMatrix4(objRenderMat);
                             rigidLocalMat = mulMat3x4(invAttachJointWorld, objWorld);
                         }
 
                         const U32 objLocalId = static_cast<U32>(curObj->getLocalID());
+                        const LLVector3 objScale = curObj->getScale();
+                        const LLVector3 objLocalPos = curObj->getPosition();
+                        bool objFurAnalysisQueried = false;
+                        firedodo_d3d12_fur_shell_class::FurShellMeshAnalysis objFurAnalysis{};
+                        auto ensureObjFurAnalysis = [&](
+                            const firedodo_d3d12_fur_shell_class::WeightedJointMask* faceWeightsHint) noexcept
+                            -> const firedodo_d3d12_fur_shell_class::FurShellMeshAnalysis&
+                        {
+                            if (objFurAnalysisQueried)
+                            {
+                                return objFurAnalysis;
+                            }
+                            objFurAnalysisQueried = true;
+                            if (!vol->isMesh() || volMesh == nullptr)
+                            {
+                                return objFurAnalysis;
+                            }
+                            const S32 volFaceCount = std::min<S32>(
+                                volMesh->getNumVolumeFaces(),
+                                static_cast<S32>(firedodo_d3d12_fur_shell_class::kMaxTrackedFaces));
+                            if (volFaceCount <= 0)
+                            {
+                                return objFurAnalysis;
+                            }
+                            std::uint32_t opaqueFaceMask = 0u;
+                            for (S32 vfi = 0; vfi < volFaceCount; ++vfi)
+                            {
+                                const LLTextureEntry* vte = (vfi < static_cast<S32>(curObj->getNumTEs()))
+                                    ? curObj->getTE(static_cast<U8>(vfi))
+                                    : nullptr;
+                                if (!vte)
+                                {
+                                    continue;
+                                }
+                                const LLGLTFMaterial* vGm = sanitizeLiveGltfMat(
+                                    vte->getGLTFRenderMaterial() ? vte->getGLTFRenderMaterial() : vte->getGLTFMaterial());
+                                bool definitelyOpaque = false;
+                                if (vGm != nullptr)
+                                {
+                                    definitelyOpaque =
+                                        (vGm->mAlphaMode != LLGLTFMaterial::ALPHA_MODE_MASK) &&
+                                        (vGm->mAlphaMode != LLGLTFMaterial::ALPHA_MODE_BLEND);
+                                }
+                                else
+                                {
+                                    const LLMaterial* vLm = vte->getMaterialParams().get();
+                                    const U8 dm = vLm ? vLm->getDiffuseAlphaMode() : LLMaterial::DIFFUSE_ALPHA_MODE_DEFAULT;
+                                    if (vte->getColor().mV[3] >= 0.99f)
+                                    {
+                                        if (dm == LLMaterial::DIFFUSE_ALPHA_MODE_NONE ||
+                                            dm == LLMaterial::DIFFUSE_ALPHA_MODE_EMISSIVE)
+                                        {
+                                            definitelyOpaque = true;
+                                        }
+                                        else if (dm == LLMaterial::DIFFUSE_ALPHA_MODE_DEFAULT)
+                                        {
+                                            const LLViewerTexture* vTex = curObj->getTEImage(static_cast<U8>(vfi));
+                                            if (vTex && vTex->getDiscardLevel() >= 0 && vTex->getComponents() == 3)
+                                            {
+                                                definitelyOpaque = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (definitelyOpaque)
+                                {
+                                    opaqueFaceMask |= (1u << static_cast<std::uint32_t>(vfi));
+                                }
+                            }
+                            std::array<float, 256u> perJointScales{};
+                            std::size_t perJointCount = 0u;
+                            float proxyRiggedMetricScale = 1.0f;
+                            if (isRiggedObj && skinInfo != nullptr)
+                            {
+                                perJointCount = std::min<std::size_t>(
+                                    std::min<std::size_t>(skinInfo->mJointNums.size(), skinInfo->mInvBindMatrix.size()),
+                                    perJointScales.size());
+                                for (std::size_t ji = 0u; ji < perJointCount; ++ji)
+                                {
+                                    const S32 cj = skinInfo->mJointNums[ji];
+                                    if (cj < 0 || static_cast<std::size_t>(cj) >= sJointWorlds.size())
+                                    {
+                                        continue;
+                                    }
+                                    const float sInv = firedodo_d3d12_fur_shell_class::cbrtAbsDet3x3Sl16(
+                                        skinInfo->mInvBindMatrix[ji].getF32ptr());
+                                    const float sWorld = firedodo_d3d12_fur_shell_class::cbrtAbsDet3x3ColMajor3x4(
+                                        sJointWorlds[static_cast<std::size_t>(cj)].m.data());
+                                    const float s = sInv * sWorld;
+                                    if (std::isfinite(s) && s > 1e-5f && s < 1e4f)
+                                    {
+                                        perJointScales[ji] = s;
+                                    }
+                                }
+                                proxyRiggedMetricScale =
+                                    firedodo_d3d12_fur_shell_class::finalizeWeightedRiggedMetricScale(
+                                        perJointScales.data(), perJointCount, faceWeightsHint);
+                            }
+                            auto buildProxyFurCacheKey = [&](float metricScale) noexcept -> std::uint64_t {
+                                Fnv1a64 furKey{};
+                                furKey.mixU32(0x46555231u);
+                                furKey.mixBytes(volMesh->getParams().getSculptID().mData, 16u);
+                                furKey.mixU32(static_cast<std::uint32_t>(vol->getLOD()));
+                                furKey.mixU32(isRiggedObj ? 1u : 0u);
+                                furKey.mixU32(opaqueFaceMask);
+                                if (isRiggedObj && skinInfo != nullptr)
+                                {
+                                    furKey.mixU64(skinInfo->mHash);
+                                    furKey.mixU64(firedodo_d3d12_fur_shell_class::hashSlRowMajor16Linear(
+                                        skinInfo->mBindShapeMatrix.getF32ptr()));
+                                    furKey.mixU32(firedodo_d3d12_fur_shell_class::quantizeScaleForCacheKey(
+                                        metricScale));
+                                }
+                                else
+                                {
+                                    furKey.mixQuantizedFloat(objScale.mV[0], 200.0f);
+                                    furKey.mixQuantizedFloat(objScale.mV[1], 200.0f);
+                                    furKey.mixQuantizedFloat(objScale.mV[2], 200.0f);
+                                }
+                                std::uint64_t k = furKey.finish();
+                                return (k != 0u) ? k : 1u;
+                            };
+                            std::uint64_t cacheKey = buildProxyFurCacheKey(proxyRiggedMetricScale);
+
+                            static thread_local firedodo_d3d12_fur_shell_class::FixedFurShellCache<
+                                firedodo_d3d12_fur_shell_class::FurShellMeshAnalysis, 2048u> sProxyFurShellCache{};
+                            if (const auto* cached = sProxyFurShellCache.find(cacheKey))
+                            {
+                                objFurAnalysis = *cached;
+                                return objFurAnalysis;
+                            }
+
+                            std::array<firedodo_d3d12_fur_shell_class::FaceGeometryView,
+                                       firedodo_d3d12_fur_shell_class::kMaxTrackedFaces> views{};
+                            firedodo_d3d12_fur_shell_class::WeightedJointMask volWeightMask{};
+                            const bool collectVolWeights =
+                                isRiggedObj && skinInfo != nullptr && perJointCount > 0u &&
+                                (!faceWeightsHint || !faceWeightsHint->anyWeighted);
+                            std::size_t totalValidVerts = 0u;
+                            bool anyIncompleteFace = false;
+                            for (S32 vfi = 0; vfi < volFaceCount; ++vfi)
+                            {
+                                const LLVolumeFace& vf = volMesh->getVolumeFace(vfi);
+                                auto& fv = views[static_cast<std::size_t>(vfi)];
+                                fv.positions = vf.mPositions;
+                                fv.normals = vf.mNormals;
+                                fv.uvs = vf.mTexCoords;
+                                fv.posStrideBytes = sizeof(LLVector4a);
+                                fv.normStrideBytes = sizeof(LLVector4a);
+                                fv.uvStrideBytes = sizeof(LLVector2);
+                                fv.vertexCount = (vf.mNumVertices > 0) ? static_cast<std::uint32_t>(vf.mNumVertices) : 0u;
+                                fv.faceId = static_cast<std::uint32_t>(vfi);
+                                fv.isAlphaCandidate = ((opaqueFaceMask & (1u << static_cast<std::uint32_t>(vfi))) == 0u);
+                                if (fv.vertexCount > 0u)
+                                {
+                                    if (!fv.positions || !fv.normals || !fv.uvs)
+                                    {
+                                        anyIncompleteFace = true;
+                                    }
+                                    else
+                                    {
+                                        totalValidVerts += fv.vertexCount;
+                                        if (collectVolWeights && vf.mWeights != nullptr && fv.isAlphaCandidate)
+                                        {
+                                            const U32 step = std::max<U32>(1u, fv.vertexCount / 64u);
+                                            for (U32 vi = 0u; vi < fv.vertexCount; vi += step)
+                                            {
+                                                firedodo_d3d12_fur_shell_class::observePackedWeight4(
+                                                    vf.mWeights[vi].getF32ptr(),
+                                                    static_cast<std::uint32_t>(perJointCount),
+                                                    volWeightMask);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // Avoid caching empty/cold streaming meshes before their LLVolumeFace buffers arrive.
+                            if (totalValidVerts < 24u || anyIncompleteFace)
+                            {
+                                return objFurAnalysis;
+                            }
+                            if (collectVolWeights && volWeightMask.anyWeighted)
+                            {
+                                proxyRiggedMetricScale =
+                                    firedodo_d3d12_fur_shell_class::finalizeWeightedRiggedMetricScale(
+                                        perJointScales.data(), perJointCount, &volWeightMask);
+                                cacheKey = buildProxyFurCacheKey(proxyRiggedMetricScale);
+                                if (const auto* cached2 = sProxyFurShellCache.find(cacheKey))
+                                {
+                                    objFurAnalysis = *cached2;
+                                    return objFurAnalysis;
+                                }
+                            }
+                            firedodo_d3d12_fur_shell_class::Affine3x4 toMeters =
+                                firedodo_d3d12_fur_shell_class::Affine3x4::identity();
+                            if (isRiggedObj && skinInfo != nullptr)
+                            {
+                                toMeters = firedodo_d3d12_fur_shell_class::Affine3x4::fromSlRowMajor16(
+                                    skinInfo->mBindShapeMatrix.getF32ptr(), proxyRiggedMetricScale);
+                            }
+                            else
+                            {
+                                toMeters = firedodo_d3d12_fur_shell_class::Affine3x4::fromScale(
+                                    objScale.mV[0], objScale.mV[1], objScale.mV[2]);
+                            }
+                            objFurAnalysis = firedodo_d3d12_fur_shell_class::analyzeFurShellMesh(
+                                views.data(), static_cast<std::size_t>(volFaceCount), toMeters);
+                            sProxyFurShellCache.store(cacheKey, objFurAnalysis);
+                            return objFurAnalysis;
+                        };
                         for (S32 fi = 0; fi < numFaces; ++fi)
                         {
                             if (nextMatIdx >= kProxyMaxMaterialsPerAvatar) break;
                             LLFace* face = dr->getFace(fi);
                             if (!face) continue;
 
-                            const std::uint64_t srcFaceId =
-                                (static_cast<std::uint64_t>(objLocalId) << 16u) | static_cast<std::uint64_t>(fi & 0xFFFF);
+                            // Build a deterministic, session-independent face key from persistent
+                            // SL mesh/prim asset params + attachment joint + scale (+ rigid offset)
+                            // so disk-cached proxies match across sessions and region crossings.
+                            Fnv1a64 fk{};
+                            fk.mixU32(0xA77AC401u);
+                            fk.mixU32(static_cast<std::uint32_t>(attachJointIdx));
+                            fk.mixU32(isRiggedObj ? 1u : 0u);
+                            fk.mixU32(static_cast<std::uint32_t>(fi & 0xFFFF));
+                            if (volMesh != nullptr)
+                            {
+                                const LLVolumeParams& vp = volMesh->getParams();
+                                fk.mixU32(static_cast<std::uint32_t>(vp.getSculptType()));
+                                fk.mixBytes(vp.getSculptID().mData, 16u);
+                                if (!vol->isMesh())
+                                {
+                                    const auto& pathP = vp.getPathParams();
+                                    const auto& profP = vp.getProfileParams();
+                                    fk.mixU32(static_cast<std::uint32_t>(pathP.getCurveType()));
+                                    fk.mixU32(static_cast<std::uint32_t>(profP.getCurveType()));
+                                    fk.mixQuantizedFloat(pathP.getBegin(), 100.0f);
+                                    fk.mixQuantizedFloat(pathP.getEnd(), 100.0f);
+                                    fk.mixQuantizedFloat(profP.getBegin(), 100.0f);
+                                    fk.mixQuantizedFloat(profP.getEnd(), 100.0f);
+                                    fk.mixQuantizedFloat(profP.getHollow(), 100.0f);
+                                }
+                            }
+                            fk.mixQuantizedFloat(objScale.mV[0], 100.0f);
+                            fk.mixQuantizedFloat(objScale.mV[1], 100.0f);
+                            fk.mixQuantizedFloat(objScale.mV[2], 100.0f);
+                            if (!isRiggedObj)
+                            {
+                                fk.mixQuantizedFloat(objLocalPos.mV[0], 100.0f);
+                                fk.mixQuantizedFloat(objLocalPos.mV[1], 100.0f);
+                                fk.mixQuantizedFloat(objLocalPos.mV[2], 100.0f);
+                            }
+                            const std::uint64_t baseStableKey = fk.finish();
+                            const std::uint32_t occIdx = sStableFaceKeyOccur[baseStableKey]++;
+                            Fnv1a64 fkUnique{};
+                            fkUnique.mixU64(baseStableKey);
+                            fkUnique.mixU32(occIdx);
+                            std::uint64_t srcFaceId = fkUnique.finish() & 0x7FFFFFFFFFFFFFFFULL;
+                            if (srcFaceId == 0u) srcFaceId = 1u;
 
                             ProxyFaceMaterialDesc matDesc{};
                             ProxyCachedMatSlot matSlot{};
                             bool faceIsBodySkin = false;
-                            if (!extractAttachmentFaceMaterial(curObj, face, fi, srcFaceId, matDesc, matSlot, faceIsBodySkin))
+                            bool deferredUnreadyAlpha = false;
+                            const bool isRigidEmitterOrLight =
+                                !isRiggedObj && (curObj->isParticleSource() || vol->getIsLightFast());
+                            const bool isNonMeshPrim = !vol->isMesh();
+                            if (!extractAttachmentFaceMaterial(
+                                    curObj, face, fi, srcFaceId,
+                                    isRiggedObj, isRigidEmitterOrLight, isNonMeshPrim,
+                                    matDesc, matSlot, faceIsBodySkin, deferredUnreadyAlpha))
                             {
+                                if (deferredUnreadyAlpha && wantGeometryFaces)
+                                {
+                                    anyMissingVbo = true;
+                                }
+                                if (entry->readyProxy != nullptr)
+                                {
+                                    auto itPrevMat = entry->liveMatByFaceId.find(srcFaceId);
+                                    if (itPrevMat != entry->liveMatByFaceId.end() &&
+                                        itPrevMat->second.draw.baseColor[3] > 0.001f)
+                                    {
+                                        const bool wasOpaqueBucket = (itPrevMat->second.draw.pipelineKind == 0u);
+                                        ProxyCachedMatSlot hiddenSlot{};
+                                        hiddenSlot.draw.drawId = dec.avLocalId;
+                                        hiddenSlot.draw.textureSlot = 2u;
+                                        hiddenSlot.draw.pipelineKind = 2u;
+                                        hiddenSlot.draw.blendMode = kFiredodoBlendAlphaInvSrcAlpha;
+                                        hiddenSlot.draw.useStaticArena = false;
+                                        hiddenSlot.draw.materialFlags = kFiredodoGpuSkinnedArenaFlag | 128u;
+                                        hiddenSlot.draw.baseColor = {0.0f, 0.0f, 0.0f, 0.0f};
+                                        hiddenSlot.draw.materialParams = {0.55f, 0.04f, 0.0f, 0.0f};
+                                        hiddenSlot.draw.texCoordScaleBias = {1.0f, 1.0f, 2.0f, 1.0f};
+                                        itPrevMat->second = hiddenSlot;
+                                        entry->cachedMatDraws.clear();
+                                        if (wasOpaqueBucket && entry->lastCapturedOutfitSig == outfitSig)
+                                        {
+                                            // Face was baked into Opaque bucket (no alpha discard) and just became
+                                            // hidden (e.g. transparent texture loaded or script toggled alpha=0):
+                                            // schedule one clean proxy rebuild to strip its geometry from Opaque & DXR.
+                                            entry->lastCapturedOutfitSig ^= 1ULL;
+                                            entry->firstOutfitChangePendingFrame = frameNum;
+                                        }
+                                    }
+                                }
                                 continue; // Hidden face stripped cleanly
                             }
+                            if (deferredUnreadyAlpha && wantGeometryFaces)
+                            {
+                                anyMissingVbo = true;
+                            }
+                            const int proxyBakedIdx = faceIsBodySkin
+                                ? 0
+                                : firedodo_d3d12_skin_class::kNoBake;
+                            const bool proxyIsAlphaCard =
+                                (matSlot.draw.pipelineKind == 2u) ||
+                                ((matSlot.draw.materialFlags & (16u | 256u | 512u | 16384u)) != 0u) ||
+                                ((matSlot.draw.pipelineKind == 1u) &&
+                                 (matSlot.draw.skinClass != firedodo_d3d12_skin_class::SkinClass::Skin) &&
+                                 (proxyBakedIdx == firedodo_d3d12_skin_class::kNoBake));
+                            firedodo_d3d12_hair_class::RiggedWeightSummary faceRigWeights{};
+                            firedodo_d3d12_fur_shell_class::WeightedJointMask faceWeightedJointMask{};
+                            if (isRiggedObj && objJointBucketCount > 0u)
+                            {
+                                if (LLVertexBuffer* hairVb = face->getVertexBuffer())
+                                {
+                                    const U32 hvStart = face->getGeomStart();
+                                    const U32 hvCount = face->getGeomCount();
+                                    const U8* hvData = hairVb->getMappedData();
+                                    if (hvData != nullptr && hvCount > 0u &&
+                                        hvStart + hvCount <= hairVb->getNumVerts() &&
+                                        hairVb->hasDataType(LLVertexBuffer::TYPE_WEIGHT4))
+                                    {
+                                        const LLVector4a* hwBase = reinterpret_cast<const LLVector4a*>(
+                                            hvData + hairVb->getOffset(LLVertexBuffer::TYPE_WEIGHT4));
+                                        const U32 step = std::max<U32>(1u, hvCount / 64u);
+                                        for (U32 vi = 0u; vi < hvCount; vi += step)
+                                        {
+                                            const F32* w4 = hwBase[hvStart + vi].getF32ptr();
+                                            firedodo_d3d12_hair_class::accumulatePackedWeight4(
+                                                w4,
+                                                objJointBuckets.data(),
+                                                objJointBucketCount,
+                                                faceRigWeights);
+                                            firedodo_d3d12_fur_shell_class::observePackedWeight4(
+                                                w4,
+                                                static_cast<std::uint32_t>(objJointBucketCount),
+                                                faceWeightedJointMask);
+                                        }
+                                    }
+                                }
+                            }
+                            const bool proxyIsEyeByBone = isRiggedObj &&
+                                (faceRigWeights.hasWeights()
+                                    ? faceRigWeights.isEyeBallRigCandidate()
+                                    : objRigJoints.isEyeBallOnlyRig());
+                            const bool proxyIsTeethByBone = isRiggedObj &&
+                                (faceRigWeights.hasWeights()
+                                    ? faceRigWeights.isTeethRigCandidate()
+                                    : objRigJoints.isTeethOnlyRig());
+                            const bool proxyIsEyeByAttach = !isRiggedObj &&
+                                firedodo_d3d12_hair_class::isEyeAttachPoint(objAttachPointId);
+                            matSlot.draw.isKnownNonSkinOrgan = false;
+                            if (proxyIsEyeByBone || proxyIsEyeByAttach)
+                            {
+                                matSlot.draw.skinClass = firedodo_d3d12_skin_class::SkinClass::Eye;
+                            }
+                            else if (proxyIsTeethByBone &&
+                                     matSlot.draw.skinClass != firedodo_d3d12_skin_class::SkinClass::Skin)
+                            {
+                                matSlot.draw.isKnownNonSkinOrgan = true;
+                            }
+                            const auto candidateHairClass = isRiggedObj
+                                ? firedodo_d3d12_hair_class::classifyRiggedSurfaceWithWeights(
+                                      faceRigWeights, objRigJoints, matSlot.draw.skinClass, proxyBakedIdx, proxyIsAlphaCard, objAttachPointId)
+                                : firedodo_d3d12_hair_class::classifyUnriggedAttachment(
+                                      objAttachPointId, matSlot.draw.skinClass, proxyBakedIdx, proxyIsAlphaCard);
+                            firedodo_d3d12_fur_shell_class::MaterialEligibilityInput furMat{};
+                            const bool proxyIsPbrMat = ((matSlot.draw.materialFlags & 32u) != 0u);
+                            const bool proxyIsAlphaBlend =
+                                (matSlot.draw.pipelineKind == 2u) || ((matSlot.draw.materialFlags & 16u) != 0u);
+                            const bool proxyIsFullbright =
+                                ((matSlot.draw.materialFlags & kMatFlagUnlitFullbright) != 0u) ||
+                                (!proxyIsPbrMat && matSlot.draw.materialParams[2] > 0.5f);
+                            matSlot.draw.isEyeCorneaOverlayCandidate =
+                                (matSlot.draw.skinClass == firedodo_d3d12_skin_class::SkinClass::Eye) &&
+                                firedodo_d3d12_skin_class::isEyeCorneaOverlayMaterial(
+                                    proxyIsAlphaBlend,
+                                    proxyIsPbrMat,
+                                    proxyIsFullbright,
+                                    matSlot.draw.materialParams[0],
+                                    matSlot.draw.materialParams[1],
+                                    1.0f - matSlot.draw.materialParams[0],
+                                    matSlot.draw.materialParams[1]);
+                            furMat.isAlphaSurface =
+                                (matSlot.draw.pipelineKind == 2u) || (matSlot.draw.pipelineKind == 1u);
+                            furMat.isGltfPbr = proxyIsPbrMat;
+                            furMat.skinClass = matSlot.draw.skinClass;
+                            furMat.isBomSkinBake = faceIsBodySkin;
+                            furMat.isWater = matSlot.draw.isWater;
+                            furMat.isTerrain = matSlot.draw.isTerrain;
+                            furMat.isParticle = matSlot.draw.isParticle || isRigidEmitterOrLight;
+                            furMat.isHud = false;
+                            furMat.isMirror = ((matSlot.draw.materialFlags & kMatFlagPlanarMirrorReceiver) != 0u);
+                            furMat.isFullbright = proxyIsFullbright;
+                            furMat.pbrRoughness = matSlot.draw.materialParams[0];
+                            furMat.pbrMetallic = matSlot.draw.materialParams[1];
+                            furMat.legacyGloss = 1.0f - matSlot.draw.materialParams[0];
+                            furMat.legacyEnvIntensity = matSlot.draw.materialParams[1];
+                            firedodo_d3d12_fur_shell_class::FurShellFaceResult geomFur{};
+                            if (firedodo_d3d12_fur_shell_class::isMaterialEligibleForFurShell(furMat))
+                            {
+                                const auto& fa = ensureObjFurAnalysis(
+                                    faceWeightedJointMask.anyWeighted ? &faceWeightedJointMask : nullptr);
+                                const S32 furFaceIdx = (face->getTEOffset() >= 0) ? face->getTEOffset() : fi;
+                                if (furFaceIdx >= 0 && static_cast<std::uint32_t>(furFaceIdx) < fa.faceCount)
+                                {
+                                    geomFur = fa.faces[static_cast<std::size_t>(furFaceIdx)];
+                                }
+                            }
+                            firedodo_d3d12_fur_shell_class::resolveSurfaceFurAndHair(
+                                geomFur,
+                                furMat,
+                                candidateHairClass,
+                                matSlot.draw.isFurShell,
+                                matSlot.draw.furShellTier,
+                                matSlot.draw.hairClass);
 
                             const std::uint16_t assignedMatIdx = nextMatIdx++;
                             capturedMats.push_back(matDesc);
@@ -1342,7 +2050,7 @@ namespace firedodo_d3d12_scene
                                     face->hasGeometry() ||
                                     (vol->isMesh() && volMesh != nullptr &&
                                      fi < volMesh->getNumVolumeFaces() &&
-                                     volMesh->getVolumeFace(fi).mNumVertices >= 3);
+                                     volMesh->peekVolumeFace(fi).mNumVertices >= 3);
                                 if (meshExpectsVerts) anyMissingVbo = true;
                                 continue;
                             }
@@ -1386,6 +2094,7 @@ namespace firedodo_d3d12_scene
                             sf.bucket = matDesc.bucket;
                             sf.isHairOrFineAlpha = (matDesc.bucket != ProxyDrawBucket::Opaque);
                             sf.isBodySkin = faceIsBodySkin;
+                            sf.isFlexiblePrim = isFlexiblePrimObj;
                             sf.isRigidAttachment = !hasWeight4;
                             sf.rigidAttachJointIdx = attachJointIdx;
                             sf.bindShapeMatrix = hasWeight4 ? Mat3x4::identity() : rigidLocalMat;
@@ -1524,25 +2233,12 @@ namespace firedodo_d3d12_scene
                     if (numVerts < 3u || numVerts > 16384u || numFaces < 1u) continue;
 
                     const S32 meshId = static_cast<S32>(part->getMeshID());
-                    LLViewerTexture* bakedTex = nullptr;
-                    if (meshId >= 0 && meshId < static_cast<S32>(LLAvatarAppearanceDefines::TEX_NUM_INDICES))
-                    {
-                        LLAvatarAppearanceDefines::EBakedTextureIndex bakedIdx = LLAvatarAppearanceDefines::BAKED_NUM_INDICES;
-                        switch (meshId)
-                        {
-                        case 0: bakedIdx = LLAvatarAppearanceDefines::BAKED_HAIR; break;
-                        case 1: bakedIdx = LLAvatarAppearanceDefines::BAKED_HEAD; break;
-                        case 2: bakedIdx = LLAvatarAppearanceDefines::BAKED_EYES; break;
-                        case 3: bakedIdx = LLAvatarAppearanceDefines::BAKED_UPPER; break;
-                        case 4: bakedIdx = LLAvatarAppearanceDefines::BAKED_LOWER; break;
-                        case 5: bakedIdx = LLAvatarAppearanceDefines::BAKED_SKIRT; break;
-                        default: break;
-                        }
-                        if (bakedIdx != LLAvatarAppearanceDefines::BAKED_NUM_INDICES)
-                        {
-                            bakedTex = avatarp->getBakedTexture(bakedIdx);
-                        }
-                    }
+                    // The avatar's own table: eyelashes wear the head bake, both eyeballs the eye bake.
+                    // A skirt that is not worn has no bake and is left out here.
+                    const auto* meshEntry = LLAvatarAppearance::getDictionary()->getMeshEntry(
+                        static_cast<LLAvatarAppearanceDefines::EMeshIndex>(meshId));
+                    LLViewerTexture* bakedTex =
+                        meshEntry ? avatarp->getBakedTexture(static_cast<U8>(meshEntry->mBakedID)) : nullptr;
                     if (!bakedTex || bakedTex->getID() == IMG_INVISIBLE) continue;
 
                     const U32 partTexSlot = resolveWorldTextureSrvSlot(bakedTex, 0u, false, proxyTexGoalDim, false, true);
@@ -1560,9 +2256,9 @@ namespace firedodo_d3d12_scene
                     }
 
                     const bool isTrans = (meshId == 0 || meshId == 2 || part->isTransparent() || pA < 0.99f);
+                    // Classic poly-mesh face key is purely meshId-based (no ephemeral avLocalId).
                     const std::uint64_t srcFaceId =
-                        0x8000000000000000ULL | (static_cast<std::uint64_t>(dec.avLocalId) << 16u) |
-                        static_cast<std::uint64_t>(meshId & 0xFFFF);
+                        0x8000000000000000ULL | static_cast<std::uint64_t>(meshId & 0xFFFF);
 
                     ProxyFaceMaterialDesc matDesc{};
                     matDesc.sourceFaceId = srcFaceId;
@@ -1738,9 +2434,19 @@ namespace firedodo_d3d12_scene
             // cachedMatDraws relative to readyProxy->materialFaceIds (eliminates OOB gDrawPackets TDR!).
             if (!capturedMatDraws.empty())
             {
+                bool anyHairClassChanged = false;
                 for (std::size_t mi = 0u; mi < capturedMatDraws.size(); ++mi)
                 {
-                    entry->liveMatByFaceId[capturedMats[mi].sourceFaceId] = capturedMatDraws[mi];
+                    const auto fid = capturedMats[mi].sourceFaceId;
+                    auto itPrev = entry->liveMatByFaceId.find(fid);
+                    if (itPrev == entry->liveMatByFaceId.end() ||
+                        itPrev->second.draw.hairClass != capturedMatDraws[mi].draw.hairClass ||
+                        itPrev->second.draw.isFurShell != capturedMatDraws[mi].draw.isFurShell ||
+                        itPrev->second.draw.furShellTier != capturedMatDraws[mi].draw.furShellTier)
+                    {
+                        anyHairClassChanged = true;
+                    }
+                    entry->liveMatByFaceId[fid] = capturedMatDraws[mi];
                 }
                 const std::uint64_t newMatHash = computeProxyMaterialHash(capturedMats);
                 const bool matChanged = (newMatHash != entry->cachedMatHash);
@@ -1749,7 +2455,7 @@ namespace firedodo_d3d12_scene
                 {
                     entry->cachedMatDraws = std::move(capturedMatDraws);
                 }
-                else if (matChanged || entry->hasUnreadyOrStaleTex || entry->cachedMatDraws.size() != entry->readyProxy->materialCount)
+                else if (matChanged || anyHairClassChanged || entry->hasUnreadyOrStaleTex || entry->cachedMatDraws.size() != entry->readyProxy->materialCount)
                 {
                     entry->cachedMatDraws.clear(); // Rebuilt strictly 1:1 from readyProxy->materialFaceIds below
                 }
@@ -1778,26 +2484,47 @@ namespace firedodo_d3d12_scene
                 // club outfits), allow building a temporary proxy from ready faces after 3 post-mesh-load
                 // attempts (~1 s) once pending mesh downloads clear, AND mark builtWithIncompleteVbos=true
                 // so needIncompleteUpgrade automatically upgrades it if cold VBOs finish building later.
+                // Defer bare 0-attachment initial builds (roots==0, faces==3 classic body only)
+                // when zeroRootPreDefer did not already skip (e.g. wrap/pending transition).
+                const bool deferZeroRootInitialBuild =
+                    needInitialBuild &&
+                    entry->readyProxy == nullptr &&
+                    attachments.rootCount == 0u &&
+                    capturedAttachmentFaceCount == 0u &&
+                    avatarp->hasPendingAttachedMeshes();
                 const bool canAcceptPartialVboFallback =
                     anyMissingVbo &&
                     entry->readyProxy == nullptr &&
-                    entry->incompleteVboCaptureAttempts >= 3u &&
+                    entry->incompleteVboCaptureAttempts >= 2u &&
                     !avatarp->hasPendingAttachedMeshes() &&
+                    !deferZeroRootInitialBuild &&
                     (capturedAttachmentFaceCount > 0u || attachments.rootCount == 0u);
                 if (anyMissingVbo && entry->readyProxy == nullptr && entry->incompleteVboCaptureAttempts < 255u)
                 {
                     ++entry->incompleteVboCaptureAttempts;
                 }
+                const U32 minMeaningfulFaceDelta =
+                    std::max<U32>(8u, entry->lastCapturedAttachmentFaceCount / 8u);
+                const bool finalRetryAnyFaceGain =
+                    (entry->incompleteRebuildRetries >= 3u) &&
+                    !avatarp->hasPendingAttachedMeshes() &&
+                    (capturedAttachmentFaceCount > entry->lastCapturedAttachmentFaceCount);
                 const bool incompleteUpgradeImproved =
                     needIncompleteUpgrade &&
                     !capturedFaces.empty() &&
-                    (!anyMissingVbo || capturedAttachmentFaceCount > entry->lastCapturedAttachmentFaceCount);
+                    (!anyMissingVbo ||
+                     capturedAttachmentFaceCount >= entry->lastCapturedAttachmentFaceCount + minMeaningfulFaceDelta ||
+                     finalRetryAnyFaceGain);
+                const U32 minMeaningfulLod3Delta =
+                    std::max<U32>(2u, entry->lastCapturedLod3ObjCount / 4u);
                 const bool coarseLodUpgradeImproved =
                     needCoarseLodUpgrade &&
                     !capturedFaces.empty() &&
-                    (!anyCoarseSourceLod || capturedLod3MeshObjCount > entry->lastCapturedLod3ObjCount);
+                    (!anyCoarseSourceLod ||
+                     capturedLod3MeshObjCount >= entry->lastCapturedLod3ObjCount + minMeaningfulLod3Delta);
                 const bool shouldEnqueueBuild =
                     !capturedFaces.empty() &&
+                    !deferZeroRootInitialBuild &&
                     ((needInitialBuild || outfitChanged)
                          ? (!anyMissingVbo || outfitChanged || canAcceptPartialVboFallback)
                          : (needIncompleteUpgrade
@@ -1805,30 +2532,155 @@ namespace firedodo_d3d12_scene
                                 : coarseLodUpgradeImproved));
                 if (shouldEnqueueBuild)
                 {
+                    entry->initialCaptureFailStreak = 0u;
+                    entry->zeroRootInitialWaitAttempts = 0u;
+                    entry->firstZeroRootDeferFrame = 0u;
+                    entry->firstOutfitChangePendingFrame = 0u;
+                    const bool diagWasReady = (entry->readyProxy != nullptr);
+                    const U32 diagPrevRoots = entry->lastCapturedRootCount;
+                    const U32 diagPrevFaces = entry->lastCapturedAttachmentFaceCount;
+                    const U32 diagPrevLod3 = entry->lastCapturedLod3ObjCount;
+                    const U32 diagCurRoots = static_cast<U32>(attachments.rootCount);
                     if (!anyMissingVbo)
                     {
                         entry->incompleteVboCaptureAttempts = 0u;
                         entry->incompleteRebuildRetries = 0u;
                     }
-                    else if (needIncompleteUpgrade || outfitChanged)
+                    else if (outfitChanged)
                     {
                         entry->incompleteRebuildRetries = 0u;
+                        entry->incompleteUpgradeCount = 0u;
                     }
-                    if (!anyCoarseSourceLod || outfitChanged || coarseLodUpgradeImproved)
+                    else if (incompleteUpgradeImproved && entry->incompleteUpgradeCount < 255u)
+                    {
+                        ++entry->incompleteUpgradeCount;
+                    }
+                    if (!anyCoarseSourceLod || outfitChanged)
                     {
                         entry->coarseLodUpgradeRetries = 0u;
+                        if (outfitChanged)
+                        {
+                            entry->coarseLodUpgradeCount = 0u;
+                        }
                     }
-                    entry->builtWithIncompleteVbos = anyMissingVbo;
-                    entry->builtWithCoarseSourceLod = anyCoarseSourceLod;
+                    else if (coarseLodUpgradeImproved && entry->coarseLodUpgradeCount < 255u)
+                    {
+                        ++entry->coarseLodUpgradeCount;
+                    }
+                    entry->builtWithIncompleteVbos =
+                        anyMissingVbo && (entry->incompleteUpgradeCount < kMaxIncompleteUpgradeRebuilds);
+                    entry->builtWithCoarseSourceLod =
+                        anyCoarseSourceLod && (entry->coarseLodUpgradeCount < kMaxCoarseLodUpgradeRebuilds);
                     entry->lastCapturedAttachmentFaceCount = capturedAttachmentFaceCount;
-                    entry->lastCapturedRootCount = static_cast<U32>(attachments.rootCount);
+                    entry->lastCapturedRootCount = diagCurRoots;
                     entry->lastCapturedLod3ObjCount = capturedLod3MeshObjCount;
                     entry->lastCapturedOutfitSig = outfitSig;
+                    // Sort faces by stable sourceFaceId and assign compact material indices 0..N-1
+                    // so disk-cached .fpx1 blobs have identical material slot order across sessions.
+                    std::sort(
+                        capturedFaces.begin(),
+                        capturedFaces.end(),
+                        [](const ProxySourceFace& a, const ProxySourceFace& b) noexcept {
+                            return a.sourceFaceId < b.sourceFaceId;
+                        });
+                    for (std::size_t fiSorted = 0u; fiSorted < capturedFaces.size(); ++fiSorted)
+                    {
+                        capturedFaces[fiSorted].materialIndex = static_cast<std::uint16_t>(
+                            std::min<std::size_t>(fiSorted, kProxyMaxMaterialsPerAvatar - 1u));
+                    }
                     const std::uint64_t geomHash = computeProxyGeometryHash(capturedFaces);
-                    mgr.enqueueBuildMainThread(dec.avLocalId, geomHash, std::move(capturedFaces), frameNum, sJointWorlds);
+                    const bool diagSameHashBefore =
+                        (entry->readyGeomHash == geomHash) ||
+                        (entry->pendingReadyGeomHash == geomHash) ||
+                        (entry->buildInFlight && entry->pendingGeomHash == geomHash);
+                    // Persist only complete clothed builds to the .fpx1 disk cache so partial
+                    // streaming builds do not churn out prior sessions' cached club avatars.
+                    const bool allowDiskCacheSave = !anyMissingVbo && (attachments.rootCount > 0u);
+                    // Fynd 12: Priority-order proxy builds (initial > rebuild, on-frustum > off-frustum,
+                    // nearer > farther) so arriving nearby avatars build first during club storms.
+                    const float buildPriority =
+                        (!diagWasReady ? 1000.0f : 0.0f) +
+                        (!dec.culledOffFrustum ? 200.0f : 0.0f) +
+                        (100.0f / std::max(dec.distMeters, 1.0f));
+                    const bool diagEnqueued = mgr.enqueueBuildMainThread(
+                        dec.avLocalId, geomHash, std::move(capturedFaces), frameNum, sJointWorlds,
+                        allowDiskCacheSave, buildPriority);
+                    if (diagEnqueued && diagWasReady)
+                    {
+                        sLastProxyGlobalRebuildFrame = frameNum;
+                    }
+                    if (!gHeadlessClient)
+                    {
+                        if (diagEnqueued)
+                        {
+                            const char* diagReason = "initial";
+                            if (!diagWasReady)
+                            {
+                                ++sProxyBuildDiagWindow.initEnq;
+                            }
+                            else if (outfitChanged && lateAttachmentsArrived)
+                            {
+                                diagReason = "outfit-late";
+                                ++sProxyBuildDiagWindow.rebOutfitLate;
+                            }
+                            else if (outfitChanged)
+                            {
+                                diagReason = "outfit-other";
+                                ++sProxyBuildDiagWindow.rebOutfitOther;
+                            }
+                            else if (incompleteUpgradeImproved)
+                            {
+                                diagReason = "incomplete-vbo";
+                                ++sProxyBuildDiagWindow.rebIncomplete;
+                            }
+                            else
+                            {
+                                diagReason = "coarse-lod";
+                                ++sProxyBuildDiagWindow.rebCoarseLod;
+                            }
+                            if (diagWasReady && sProxyBuildDiagWindow.eventLogsInWindow < 24u)
+                            {
+                                ++sProxyBuildDiagWindow.eventLogsInWindow;
+                                LL_INFOS("Firedodo") << "[D3D12ProxyRebuild] frame=" << frameNum
+                                    << " av=" << dec.avLocalId
+                                    << " distM=" << dec.distMeters
+                                    << " reason=" << diagReason
+                                    << " roots=" << diagPrevRoots << "->" << diagCurRoots
+                                    << " faces=" << diagPrevFaces << "->" << capturedAttachmentFaceCount
+                                    << " lod3=" << diagPrevLod3 << "->" << capturedLod3MeshObjCount
+                                    << " missVbo=" << (anyMissingVbo ? 1 : 0)
+                                    << " coarseSrc=" << (anyCoarseSourceLod ? 1 : 0)
+                                    << LL_ENDL;
+                            }
+                        }
+                        else if (diagSameHashBefore)
+                        {
+                            ++sProxyBuildDiagWindow.skipSameHash;
+                        }
+                        else
+                        {
+                            ++sProxyBuildDiagWindow.skipQueueFull;
+                        }
+                    }
                 }
                 else
                 {
+                    if (!gHeadlessClient)
+                    {
+                        ++sProxyBuildDiagWindow.capRejected;
+                    }
+                    if (needInitialBuild)
+                    {
+                        if (capturedAttachmentFaceCount > entry->lastCapturedAttachmentFaceCount)
+                        {
+                            entry->lastCapturedAttachmentFaceCount = capturedAttachmentFaceCount;
+                            entry->initialCaptureFailStreak = 0u;
+                        }
+                        else if (entry->initialCaptureFailStreak < 255u)
+                        {
+                            ++entry->initialCaptureFailStreak;
+                        }
+                    }
                     if (needIncompleteUpgrade)
                     {
                         if (entry->incompleteRebuildRetries < 255u)
@@ -1836,7 +2688,7 @@ namespace firedodo_d3d12_scene
                             ++entry->incompleteRebuildRetries;
                         }
                         if (!anyMissingVbo ||
-                            (entry->incompleteRebuildRetries >= 8u && !avatarp->hasPendingAttachedMeshes()))
+                            (entry->incompleteRebuildRetries >= 4u && !avatarp->hasPendingAttachedMeshes()))
                         {
                             entry->builtWithIncompleteVbos = false;
                         }
@@ -1873,6 +2725,181 @@ namespace firedodo_d3d12_scene
         if (!entry->readyProxy || entry->readyProxy->materialCount == 0u)
         {
             return false;
+        }
+
+        // Compute desired screen-height LOD tier upfront so staged rebuild swaps upload ONLY the
+        // active tier before atomically retiring old GPU spans (zero blink, zero multi-tier churn).
+        float screenHeightPx =
+            (2.0f * std::max(0.5f, dec.halfHeight) / std::max(0.5f, dec.distMeters)) *
+            static_cast<float>(std::max<U32>(height, 480u)) /
+            std::max(0.25f, 2.0f * std::tan(0.5f * std::max(0.1f, fovY)));
+        if (firedodo_d3d12_split_crowd_regulator::splitCrowdRegulatorEnvEnabled())
+        {
+            const std::uint8_t lodBias = static_cast<std::uint8_t>(
+                firedodo_d3d12_split_crowd_regulator::splitCrowdRegulatorTelemetry()
+                    .gpuProxyLodBias.load(std::memory_order_relaxed));
+            screenHeightPx = firedodo_d3d12_split_crowd_regulator::applyProxyLodBiasToScreenHeight(
+                screenHeightPx, lodBias);
+        }
+        ProxyLodTier desiredLodTier = selectProxyLodTierByScreenHeight(screenHeightPx, entry->activeLodTier);
+        // Paket E/F/G/I: High tier preserves lock-border geometry (with permissive fallback on >2x UV stalls)
+        // for close-up inspection up to 8.5 m (9.5 m hysteresis if already on High); idle High
+        // spans retire after 180 frames while mid-range proxies beyond 8.5 m use sloppy-free
+        // permissive Medium (~11k tris) with covered-skin inset protection.
+        const float highTierMaxDist = (entry->activeLodTier == ProxyLodTier::High) ? 9.5f : 8.5f;
+        if (desiredLodTier == ProxyLodTier::High && dec.distMeters > highTierMaxDist)
+        {
+            desiredLodTier = ProxyLodTier::Medium;
+        }
+
+        // Double-buffered atomic rebuild swap: upload desired tier of pendingReadyProxy first,
+        // then retire old lodGpu spans and swap readyProxy in one step. Paced to <= 1 swap/frame.
+        if (entry->pendingReadyProxy != nullptr && entry->pendingReadyProxy->materialCount > 0u)
+        {
+            static thread_local U32 sProxyStagedSwapFrame = 0xFFFFFFFFu;
+            static thread_local U32 sProxyStagedSwapsThisFrame = 0u;
+            if (sProxyStagedSwapFrame != frameNum)
+            {
+                sProxyStagedSwapFrame = frameNum;
+                sProxyStagedSwapsThisFrame = 0u;
+            }
+            const bool swapDue =
+                !isCameraMovingForBudget ||
+                frameNum < entry->pendingReadySinceFrame ||
+                (frameNum - entry->pendingReadySinceFrame) >= 60u;
+            if (sProxyStagedSwapsThisFrame == 0u && swapDue &&
+                sFrameRiggedBindUploadVerts < kMaxRiggedBindUploadVertsPerFrame)
+            {
+                const BuiltAvatarProxy& nextProxy = *entry->pendingReadyProxy;
+                std::size_t swapTi = std::min<std::size_t>(
+                    static_cast<std::size_t>(desiredLodTier), kProxyLodTierCount - 1u);
+                constexpr std::size_t kSwapLowTi = kProxyLodTierCount - 1u;
+                auto tryUploadPendingTier = [&](std::size_t candTi, ProxyLodGpuUploadState& outLg) noexcept -> bool {
+                    if (candTi >= kProxyLodTierCount) return false;
+                    const auto& candMesh = nextProxy.lods[candTi];
+                    if (candMesh.vertices.empty() || candMesh.indices.size() < 3u || candMesh.skinChunks.empty())
+                    {
+                        return false;
+                    }
+                    const U32 candV = static_cast<U32>(candMesh.vertices.size());
+                    const U32 candI = static_cast<U32>(candMesh.indices.size());
+                    const U64 candBytes =
+                        static_cast<U64>(candV) * firedodo_d3d12_compact_rigged_vb::activeRiggedBindStrideBytes() +
+                        static_cast<U64>(candI) * sizeof(U32);
+                    constexpr U32 kSwapVertCap = 393216u;
+                    constexpr U64 kSwapByteCap = 24ull * 1024ull * 1024ull;
+                    if (!gHeadlessClient && sFrameRiggedBindUploadVerts > 0u &&
+                        (sFrameRiggedBindUploadVerts + candV > kSwapVertCap ||
+                         sFrameRiggedBindUploadBytes + candBytes > kSwapByteCap))
+                    {
+                        return false;
+                    }
+                    if (sFrameRiggedBindUploadVerts + candV > kMaxRiggedBindUploadVertsPerFrame + 131072u)
+                    {
+                        return false;
+                    }
+                    const U32 effBindVertCap = riggedArenaEffectiveVertCap();
+                    const U32 effBindIdxCap = riggedArenaEffectiveIndexCap();
+                    const U32 othersVertCap = (effBindVertCap > kSelfRiggedBindReserveVerts)
+                        ? (effBindVertCap - kSelfRiggedBindReserveVerts)
+                        : effBindVertCap;
+                    const U32 othersIdxCap = (effBindIdxCap > kSelfRiggedBindReserveIndices)
+                        ? (effBindIdxCap - kSelfRiggedBindReserveIndices)
+                        : effBindIdxCap;
+                    U32 bindBaseVert = 0u;
+                    U32 bindFirstIdx = 0u;
+                    bool okV = allocRetiredRiggedArenaSpanOrBumpImpl(
+                        sRiggedBindFreeVertSpans, sRiggedBindArenaTotalVerts, othersVertCap,
+                        candV, bindBaseVert, sRiggedBindArenaDeadVerts, frameNum);
+                    if (!okV)
+                    {
+                        return false;
+                    }
+                    bool okI = allocRetiredRiggedArenaSpanOrBumpImpl(
+                        sRiggedBindFreeIdxSpans, sRiggedBindArenaTotalIndices, othersIdxCap,
+                        candI, bindFirstIdx, sRiggedBindArenaDeadIndices, frameNum);
+                    if (!okI)
+                    {
+                        sRiggedBindFreeVertSpans.push_back(RetiredRiggedArenaSpan{bindBaseVert, candV, frameNum});
+                        sRiggedBindArenaDeadVerts += candV;
+                        return false;
+                    }
+                    const U32 deltaVertStart = static_cast<U32>(sRiggedBindArenaDeltaVerts.size());
+                    sRiggedBindArenaDeltaVerts.resize(static_cast<std::size_t>(deltaVertStart) + candV);
+                    for (U32 vi = 0u; vi < candV; ++vi)
+                    {
+                        unpackBindVert40To64(
+                            candMesh.vertices[vi],
+                            sRiggedBindArenaDeltaVerts[static_cast<std::size_t>(deltaVertStart) + vi]);
+                    }
+                    appendCoalescedRiggedCopySpanImpl(sRiggedBindCopyVertSpans, bindBaseVert, deltaVertStart, candV);
+                    const U32 deltaIdxStart = static_cast<U32>(sRiggedBindArenaDeltaIndices.size());
+                    sRiggedBindArenaDeltaIndices.insert(
+                        sRiggedBindArenaDeltaIndices.end(), candMesh.indices.begin(), candMesh.indices.end());
+                    appendCoalescedRiggedCopySpanImpl(sRiggedBindCopyIdxSpans, bindFirstIdx, deltaIdxStart, candI);
+                    sFrameRiggedBindUploadVerts += candV;
+                    sFrameRiggedBindUploadBytes += candBytes;
+                    outLg = ProxyLodGpuUploadState{};
+                    outLg.arenaGeneration = sRiggedBindArenaGeneration;
+                    outLg.arenaBaseVert = bindBaseVert;
+                    outLg.arenaFirstIdx = bindFirstIdx;
+                    outLg.arenaVertCount = candV;
+                    outLg.arenaIdxCount = candI;
+                    outLg.lastDrawnFrame = frameNum;
+                    outLg.prevChunkPalettes.assign(candMesh.skinChunks.size(), {});
+                    outLg.uploaded = true;
+                    return true;
+                };
+                ProxyLodGpuUploadState swappedLg{};
+                bool swapUploaded = tryUploadPendingTier(swapTi, swappedLg);
+                if (!swapUploaded && swapTi != kSwapLowTi)
+                {
+                    swapTi = kSwapLowTi;
+                    swapUploaded = tryUploadPendingTier(swapTi, swappedLg);
+                }
+                if (swapUploaded)
+                {
+                    for (auto& oldLg : entry->lodGpu)
+                    {
+                        if (oldLg.uploaded && oldLg.arenaGeneration == sRiggedBindArenaGeneration)
+                        {
+                            if (oldLg.arenaVertCount > 0u)
+                            {
+                                sRiggedBindFreeVertSpans.push_back(
+                                    RetiredRiggedArenaSpan{oldLg.arenaBaseVert, oldLg.arenaVertCount, frameNum});
+                                sRiggedBindArenaDeadVerts += oldLg.arenaVertCount;
+                            }
+                            if (oldLg.arenaIdxCount > 0u)
+                            {
+                                sRiggedBindFreeIdxSpans.push_back(
+                                    RetiredRiggedArenaSpan{oldLg.arenaFirstIdx, oldLg.arenaIdxCount, frameNum});
+                                sRiggedBindArenaDeadIndices += oldLg.arenaIdxCount;
+                            }
+                            if (oldLg.persistentSkinnedBaseVert != 0xFFFFFFFFu && oldLg.persistentSkinnedVertCap > 0u)
+                            {
+                                sSkinnedOutputFreeSpans.push_back(
+                                    RetiredRiggedArenaSpan{
+                                        oldLg.persistentSkinnedBaseVert, oldLg.persistentSkinnedVertCap, frameNum});
+                                sSkinnedOutputArenaDeadVerts += oldLg.persistentSkinnedVertCap;
+                            }
+                        }
+                        oldLg = ProxyLodGpuUploadState{};
+                    }
+                    entry->lodGpu[swapTi] = std::move(swappedLg);
+                    entry->activeLodTier = static_cast<ProxyLodTier>(swapTi);
+                    entry->readyProxy = std::move(entry->pendingReadyProxy);
+                    entry->readyGeomHash = entry->pendingReadyGeomHash;
+                    entry->pendingReadyGeomHash = 0u;
+                    entry->pendingReadySinceFrame = 0u;
+                    entry->releasedOld3DSlices = false;
+                    entry->cachedMatDraws.clear();
+                    entry->uniqueTexRefs.clear();
+                    entry->usedCanonicalJoints.clear();
+                    entry->cachedAnyMissingPrimaryTex = false;
+                    entry->consecutiveUnreadyMatRefreshes = 0u;
+                    ++sProxyStagedSwapsThisFrame;
+                }
+            }
         }
 
         const BuiltAvatarProxy& proxy = *entry->readyProxy;
@@ -1941,28 +2968,6 @@ namespace firedodo_d3d12_scene
             entry->usedCanonicalJoints.erase(
                 std::unique(entry->usedCanonicalJoints.begin(), entry->usedCanonicalJoints.end()),
                 entry->usedCanonicalJoints.end());
-        }
-        float screenHeightPx =
-            (2.0f * std::max(0.5f, dec.halfHeight) / std::max(0.5f, dec.distMeters)) *
-            static_cast<float>(std::max<U32>(height, 480u)) /
-            std::max(0.25f, 2.0f * std::tan(0.5f * std::max(0.1f, fovY)));
-        if (firedodo_d3d12_split_crowd_regulator::splitCrowdRegulatorEnvEnabled())
-        {
-            const std::uint8_t lodBias = static_cast<std::uint8_t>(
-                firedodo_d3d12_split_crowd_regulator::splitCrowdRegulatorTelemetry()
-                    .gpuProxyLodBias.load(std::memory_order_relaxed));
-            screenHeightPx = firedodo_d3d12_split_crowd_regulator::applyProxyLodBiasToScreenHeight(
-                screenHeightPx, lodBias);
-        }
-        ProxyLodTier desiredLodTier = selectProxyLodTierByScreenHeight(screenHeightPx, entry->activeLodTier);
-        // Paket E/F/G/I: High tier preserves lock-border geometry (with permissive fallback on >2x UV stalls)
-        // for close-up inspection up to 8.5 m (9.5 m hysteresis if already on High); idle High
-        // spans retire after 180 frames while mid-range proxies beyond 8.5 m use sloppy-free
-        // permissive Medium (~11k tris) with covered-skin inset protection.
-        const float highTierMaxDist = (entry->activeLodTier == ProxyLodTier::High) ? 9.5f : 8.5f;
-        if (desiredLodTier == ProxyLodTier::High && dec.distMeters > highTierMaxDist)
-        {
-            desiredLodTier = ProxyLodTier::Medium;
         }
         std::size_t tierIdx = std::min<std::size_t>(
             static_cast<std::size_t>(desiredLodTier), kProxyLodTierCount - 1u);
@@ -2153,6 +3158,11 @@ namespace firedodo_d3d12_scene
             candLg.lastDrawnFrame = frameNum;
             candLg.lastPoseHash = 0u;
             candLg.prevChunkPalettes.assign(candMesh.skinChunks.size(), {});
+            candLg.interpStartChunkPalettes.clear();
+            candLg.interpTargetChunkPalettes.clear();
+            candLg.interpSpanFrames = 1u;
+            candLg.interpStepFrames = 0u;
+            candLg.interpActive = false;
             candLg.uploaded = true;
             return true;
         };
@@ -2217,6 +3227,11 @@ namespace firedodo_d3d12_scene
             tierLg.lastGpuSkinnedFrame = 0u;
             tierLg.lastPoseHash = 0u;
             tierLg.prevChunkPalettes.assign(tierMesh.skinChunks.size(), {});
+            tierLg.interpStartChunkPalettes.clear();
+            tierLg.interpTargetChunkPalettes.clear();
+            tierLg.interpSpanFrames = 1u;
+            tierLg.interpStepFrames = 0u;
+            tierLg.interpActive = false;
             return true;
         };
 
@@ -2316,11 +3331,115 @@ namespace firedodo_d3d12_scene
             }
         }
 
-        // Dispatch batched GPU skinning for each <=256-bone chunk (respecting dec.skinCadence).
+        // Dispatch batched GPU skinning for each <=256-bone chunk with continuous bone-palette
+        // interpolation between skeleton cadence keyframes (smooth monitor-rate motion + accurate
+        // per-frame TAA/DLSS motion vectors without extra SL skeleton CPU cost).
         const bool firstSkin = (lg.lastGpuSkinnedFrame == 0u);
         const bool cadenceHit = firstSkin ||
+            dec.proxyCrossfadeActive ||
             firedodo_d3d12_avatar_skin_cadence::refreshesThisFrame(dec.skinCadence, frameNum, dec.skinStagger);
+        const bool allowPoseInterp =
+            !firstSkin &&
+            !dec.proxyCrossfadeActive &&
+            !frameCameraTeleportCut32m &&
+            (dec.skinCadence > 1u) &&
+            (dec.distMeters <= 28.0f);
         bool usePrevSkinnedPos = false;
+        auto dispatchChunkSkinPalette = [&](
+            std::size_t ci,
+            const ProxySkinChunk& ch,
+            const float* currData,
+            std::size_t floatCount,
+            bool canUsePrevHistory) {
+            const U32 boneCount = static_cast<U32>(ch.paletteIndices.size());
+            const U32 rowOffsetFloat4 = static_cast<U32>(sCurrBonePaletteFloat4.size() / 4u);
+            const std::size_t currStart = sCurrBonePaletteFloat4.size();
+            sCurrBonePaletteFloat4.insert(sCurrBonePaletteFloat4.end(), currData, currData + floatCount);
+
+            auto& prevRows = lg.prevChunkPalettes[ci];
+            const bool chunkHasPrev = canUsePrevHistory && (prevRows.size() == floatCount);
+            if (chunkHasPrev)
+            {
+                // Preserve sPrevBonePaletteFloat4 lazy lock-step invariant with sCurrBonePaletteFloat4
+                if (!sFrameHasAnyValidPrevBonePalette)
+                {
+                    if (currStart > 0u)
+                    {
+                        sPrevBonePaletteFloat4.assign(
+                            sCurrBonePaletteFloat4.begin(),
+                            sCurrBonePaletteFloat4.begin() + static_cast<std::ptrdiff_t>(currStart));
+                    }
+                    sFrameHasAnyValidPrevBonePalette = true;
+                }
+                sPrevBonePaletteFloat4.insert(
+                    sPrevBonePaletteFloat4.end(), prevRows.begin(), prevRows.end());
+                usePrevSkinnedPos = true;
+            }
+            else if (sFrameHasAnyValidPrevBonePalette)
+            {
+                sPrevBonePaletteFloat4.insert(
+                    sPrevBonePaletteFloat4.end(),
+                    sCurrBonePaletteFloat4.begin() + static_cast<std::ptrdiff_t>(currStart),
+                    sCurrBonePaletteFloat4.end());
+            }
+
+            prevRows.assign(currData, currData + floatCount);
+
+            GpuSkinJob32 job{};
+            job.bindBaseVert = lg.arenaBaseVert + ch.firstVertex;
+            job.vertexCount = ch.vertexCount;
+            job.outSkinnedBaseVert = lg.persistentSkinnedBaseVert + ch.firstVertex;
+            job.currPaletteRowOffset = rowOffsetFloat4;
+            job.prevPaletteRowOffset = rowOffsetFloat4;
+            job.maxPaletteJoints = boneCount;
+            job.flags = chunkHasPrev ? kFiredodoSkinJobFlagUsePrevPalette : 0u;
+            job.pad1 = 0u;
+            sFrameGpuSkinJobs.push_back(job);
+            sFrameGpuSkinVertsDispatched += ch.vertexCount;
+        };
+
+        auto advanceInterpolatedSkinFrame = [&]() noexcept -> bool {
+            if (!lg.interpActive ||
+                frameCameraTeleportCut32m ||
+                lg.interpStepFrames >= lg.interpSpanFrames ||
+                lg.prevChunkPalettes.size() != lodMesh.skinChunks.size() ||
+                lg.interpStartChunkPalettes.size() != lodMesh.skinChunks.size() ||
+                lg.interpTargetChunkPalettes.size() != lodMesh.skinChunks.size())
+            {
+                lg.interpActive = false;
+                return false;
+            }
+            ++lg.interpStepFrames;
+            const float alpha = std::min(
+                1.0f,
+                static_cast<float>(lg.interpStepFrames) /
+                    static_cast<float>(std::max<U32>(1u, lg.interpSpanFrames)));
+            static thread_local std::vector<float> sBlendedChunkPal;
+            bool dispatchedAny = false;
+            for (std::size_t ci = 0u; ci < lodMesh.skinChunks.size(); ++ci)
+            {
+                const ProxySkinChunk& ch = lodMesh.skinChunks[ci];
+                if (ch.vertexCount == 0u || ch.paletteIndices.empty()) continue;
+                const std::size_t floatCount = ch.paletteIndices.size() * 12u;
+                const auto& startPal = lg.interpStartChunkPalettes[ci];
+                const auto& targetPal = lg.interpTargetChunkPalettes[ci];
+                if (startPal.size() != floatCount || targetPal.size() != floatCount) continue;
+                sBlendedChunkPal.resize(floatCount);
+                blendProxyBonePalette(startPal.data(), targetPal.data(), alpha, floatCount, sBlendedChunkPal.data());
+                dispatchChunkSkinPalette(ci, ch, sBlendedChunkPal.data(), floatCount, true);
+                dispatchedAny = true;
+            }
+            if (lg.interpStepFrames >= lg.interpSpanFrames)
+            {
+                lg.interpActive = false;
+            }
+            if (dispatchedAny)
+            {
+                lg.lastGpuSkinnedFrame = frameNum;
+            }
+            return dispatchedAny;
+        };
+
         if (cadenceHit)
         {
             if (!gatheredJoints && !entry->usedCanonicalJoints.empty())
@@ -2337,9 +3456,18 @@ namespace firedodo_d3d12_scene
                 : computeProxyPoseHash(proxy, sJointWorlds);
             if (firstSkin || poseHash != lg.lastPoseHash)
             {
-                if (lg.prevChunkPalettes.size() != lodMesh.skinChunks.size())
+                const std::size_t chunkCnt = lodMesh.skinChunks.size();
+                if (lg.prevChunkPalettes.size() != chunkCnt)
                 {
-                    lg.prevChunkPalettes.assign(lodMesh.skinChunks.size(), {});
+                    lg.prevChunkPalettes.assign(chunkCnt, {});
+                }
+                if (lg.interpStartChunkPalettes.size() != chunkCnt)
+                {
+                    lg.interpStartChunkPalettes.assign(chunkCnt, {});
+                }
+                if (lg.interpTargetChunkPalettes.size() != chunkCnt)
+                {
+                    lg.interpTargetChunkPalettes.assign(chunkCnt, {});
                 }
                 const bool canUsePrevHistory =
                     !firstSkin &&
@@ -2347,77 +3475,65 @@ namespace firedodo_d3d12_scene
                     (frameNum >= lg.lastGpuSkinnedFrame) &&
                     ((frameNum - lg.lastGpuSkinnedFrame) <= std::max<U32>(2u, dec.skinCadence + 1u));
 
-                for (std::size_t ci = 0u; ci < lodMesh.skinChunks.size(); ++ci)
+                static thread_local std::vector<float> sEvalChunkPal;
+                static thread_local std::vector<float> sStepChunkPal;
+                const U32 spanFrames = std::clamp<U32>(dec.skinCadence, 2u, 6u);
+                const float firstAlpha = 1.0f / static_cast<float>(spanFrames);
+                bool anyChunkInterpolating = false;
+
+                for (std::size_t ci = 0u; ci < chunkCnt; ++ci)
                 {
                     const ProxySkinChunk& ch = lodMesh.skinChunks[ci];
                     if (ch.vertexCount == 0u || ch.paletteIndices.empty()) continue;
 
-                    const U32 boneCount = static_cast<U32>(ch.paletteIndices.size());
-                    const std::size_t floatCount = static_cast<std::size_t>(boneCount) * 12u;
-                    const U32 rowOffsetFloat4 = static_cast<U32>(sCurrBonePaletteFloat4.size() / 4u);
-                    const std::size_t currStart = sCurrBonePaletteFloat4.size();
-                    sCurrBonePaletteFloat4.resize(currStart + floatCount);
-                    float* dstCurr = sCurrBonePaletteFloat4.data() + currStart;
-
+                    const std::size_t floatCount = ch.paletteIndices.size() * 12u;
+                    sEvalChunkPal.resize(floatCount);
                     evaluateProxyChunkBonePalette(
                         proxy.bonePalette,
                         ch.paletteIndices,
                         sJointWorlds.data(),
                         sJointWorlds.size(),
-                        dstCurr);
+                        sEvalChunkPal.data());
 
                     auto& prevRows = lg.prevChunkPalettes[ci];
-                    const bool chunkHasPrev = canUsePrevHistory && (prevRows.size() == floatCount);
-                    if (chunkHasPrev)
+                    const bool chunkCanInterp =
+                        allowPoseInterp &&
+                        canUsePrevHistory &&
+                        prevRows.size() == floatCount &&
+                        canInterpolateProxyBonePalette(prevRows.data(), sEvalChunkPal.data(), floatCount, 0.75f);
+                    if (chunkCanInterp)
                     {
-                        // Preserve sPrevBonePaletteFloat4 lazy lock-step invariant with sCurrBonePaletteFloat4
-                        if (!sFrameHasAnyValidPrevBonePalette)
-                        {
-                            if (currStart > 0u)
-                            {
-                                sPrevBonePaletteFloat4.assign(
-                                    sCurrBonePaletteFloat4.begin(),
-                                    sCurrBonePaletteFloat4.begin() + static_cast<std::ptrdiff_t>(currStart));
-                            }
-                            sFrameHasAnyValidPrevBonePalette = true;
-                        }
-                        sPrevBonePaletteFloat4.insert(
-                            sPrevBonePaletteFloat4.end(), prevRows.begin(), prevRows.end());
-                        usePrevSkinnedPos = true;
+                        lg.interpStartChunkPalettes[ci] = prevRows;
+                        lg.interpTargetChunkPalettes[ci] = sEvalChunkPal;
+                        sStepChunkPal.resize(floatCount);
+                        blendProxyBonePalette(
+                            lg.interpStartChunkPalettes[ci].data(),
+                            lg.interpTargetChunkPalettes[ci].data(),
+                            firstAlpha,
+                            floatCount,
+                            sStepChunkPal.data());
+                        dispatchChunkSkinPalette(ci, ch, sStepChunkPal.data(), floatCount, true);
+                        anyChunkInterpolating = true;
                     }
-                    else if (sFrameHasAnyValidPrevBonePalette)
+                    else
                     {
-                        sPrevBonePaletteFloat4.insert(
-                            sPrevBonePaletteFloat4.end(),
-                            sCurrBonePaletteFloat4.begin() + static_cast<std::ptrdiff_t>(currStart),
-                            sCurrBonePaletteFloat4.end());
+                        lg.interpStartChunkPalettes[ci] = sEvalChunkPal;
+                        lg.interpTargetChunkPalettes[ci] = sEvalChunkPal;
+                        dispatchChunkSkinPalette(ci, ch, sEvalChunkPal.data(), floatCount, canUsePrevHistory);
                     }
-
-                    prevRows.assign(
-                        sCurrBonePaletteFloat4.begin() + static_cast<std::ptrdiff_t>(currStart),
-                        sCurrBonePaletteFloat4.end());
-
-                    GpuSkinJob32 job{};
-                    job.bindBaseVert = lg.arenaBaseVert + ch.firstVertex;
-                    job.vertexCount = ch.vertexCount;
-                    job.outSkinnedBaseVert = lg.persistentSkinnedBaseVert + ch.firstVertex;
-                    job.currPaletteRowOffset = rowOffsetFloat4;
-                    job.prevPaletteRowOffset = rowOffsetFloat4;
-                    job.maxPaletteJoints = boneCount;
-                    job.flags = chunkHasPrev ? kFiredodoSkinJobFlagUsePrevPalette : 0u;
-                    job.pad1 = 0u;
-                    sFrameGpuSkinJobs.push_back(job);
-                    sFrameGpuSkinVertsDispatched += ch.vertexCount;
                 }
+                lg.interpSpanFrames = anyChunkInterpolating ? spanFrames : 1u;
+                lg.interpStepFrames = anyChunkInterpolating ? 1u : 0u;
+                lg.interpActive = anyChunkInterpolating;
                 lg.lastPoseHash = poseHash;
                 lg.lastGpuSkinnedFrame = frameNum;
             }
-            else
+            else if (!advanceInterpolatedSkinFrame())
             {
                 ++sFrameGpuSkinPoseCacheHits;
             }
         }
-        else
+        else if (!advanceInterpolatedSkinFrame())
         {
             ++sFrameGpuSkinPoseCacheHits;
         }
@@ -2429,7 +3545,12 @@ namespace firedodo_d3d12_scene
             return false;
         }
         const U32 firstMatSlot = static_cast<U32>(proxyMaterialDraws.size());
-        proxyMaterialDraws.reserve(proxyMaterialDraws.size() + matCount);
+        const std::uint8_t proxyDitherCov =
+            (dec.proxyCrossfadeActive && dec.ditherCoverage3D >= 1u && dec.ditherCoverage3D <= 254u)
+                ? static_cast<std::uint8_t>(255u - dec.ditherCoverage3D)
+                : 255u;
+        const std::uint8_t proxyInvertBayer =
+            (proxyDitherCov >= 1u && proxyDitherCov <= 254u) ? 1u : 0u;
         const std::array<float, 16> camRelIdentity = {
             1.0f, 0.0f, 0.0f, -camOriginArr[0],
             0.0f, 1.0f, 0.0f, -camOriginArr[1],
@@ -2449,6 +3570,10 @@ namespace firedodo_d3d12_scene
             U32 matCount = 0u;
             S32 lastBaseVertex = -1;
             bool lastUsePrevSkinnedPos = false;
+            std::uint8_t lastDitherCov = 255u;
+            std::uint8_t lastInvertBayer = 0u;
+            bool bodyIsBaked = false;
+            bool hasEyeCorneaOverlay = false;
             bool anyTexMatrix = false;
             U32 lastSeenFrame = 0u;
             U64 verifiedTexCommitEpoch = 0u;
@@ -2474,11 +3599,23 @@ namespace firedodo_d3d12_scene
         const U64 curProxyTexEvictEpoch = cutStateProxyTex.worldGpuBudgetEvictionsTotal;
         auto& cache = sCompactProxyMatCache[dec.avLocalId];
         cache.lastSeenFrame = frameNum;
+        bool proxyHasEyeCorneaOverlay = dec.hasEyeCorneaOverlay;
+        for (U32 mi = 0u; mi < matCount; ++mi)
+        {
+            if (entry->cachedMatDraws[mi].draw.isEyeCorneaOverlayCandidate)
+            {
+                proxyHasEyeCorneaOverlay = true;
+                dec.observedEyeCorneaOverlayThisFrame = true;
+                break;
+            }
+        }
         const bool cacheMetaMatches =
             cache.readyProxyPtr == entry->readyProxy.get() &&
             cache.cachedMatDrawsData == entry->cachedMatDraws.data() &&
             cache.cachedMatHash == entry->cachedMatHash &&
             cache.lastMatRefreshFrame == entry->lastMatRefreshFrame &&
+            cache.bodyIsBaked == dec.bodyIsBaked &&
+            cache.hasEyeCorneaOverlay == proxyHasEyeCorneaOverlay &&
             cache.matCount == matCount &&
             cache.entries.size() == matCount;
         const bool fastVerifyUniqueSlots =
@@ -2529,7 +3666,7 @@ namespace firedodo_d3d12_scene
                 }
             }
         }
-        auto packCompactProxyMat = [](
+        auto packCompactProxyMat = [proxyDitherCov, proxyInvertBayer, bodyIsBaked = dec.bodyIsBaked, proxyHasEyeCorneaOverlay](
             const D3D12NativeMeshDrawItem& src,
             U32 avId,
             S32 baseVert,
@@ -2550,12 +3687,24 @@ namespace firedodo_d3d12_scene
             e.pbrEmissiveRgb = src.pbrEmissiveRgb;
             e.texCoordScaleBias = src.texCoordScaleBias;
             e.texMatrix2x3 = src.texMatrix2x3;
-            e.ditherCoverage255 = src.ditherCoverage255;
-            e.invertBayerDither = src.invertBayerDither;
+            e.ditherCoverage255 = proxyDitherCov;
+            e.invertBayerDither = proxyInvertBayer;
             e.blendMode = src.blendMode;
-            e.flags =
+            const auto skinClass = firedodo_d3d12_skin_class::classOnAvatar(
+                src.skinClass, bodyIsBaked, src.isKnownNonSkinOrgan);
+            const std::uint32_t hairOrFurBits = (skinClass == firedodo_d3d12_skin_class::SkinClass::Eye)
+                ? ((proxyHasEyeCorneaOverlay || src.isEyeCorneaOverlayCandidate)
+                    ? static_cast<std::uint32_t>(kProxyMatFlagEyeHasCornea)
+                    : 0u)
+                : (src.isFurShell
+                    ? (static_cast<std::uint32_t>(kProxyMatFlagFurShell) |
+                       ((static_cast<std::uint32_t>(src.furShellTier) & 3u) << kProxyMatHairClassShift))
+                    : (static_cast<std::uint32_t>(src.hairClass) << kProxyMatHairClassShift));
+            e.flags = static_cast<std::uint8_t>(
                 (usePrevPos ? kProxyMatFlagUsePrevSkinnedPos : 0u) |
-                (src.hasTexMatrix2x3 ? kProxyMatFlagHasTexMatrix2x3 : 0u);
+                (src.hasTexMatrix2x3 ? kProxyMatFlagHasTexMatrix2x3 : 0u) |
+                (static_cast<std::uint32_t>(skinClass) << kProxyMatSkinClassShift) |
+                hairOrFurBits);
             return e;
         };
         const S32 curProxyBaseVert = static_cast<S32>(lg.persistentSkinnedBaseVert);
@@ -2583,19 +3732,29 @@ namespace firedodo_d3d12_scene
                 cache.matCount = matCount;
                 cache.lastBaseVertex = curProxyBaseVert;
                 cache.lastUsePrevSkinnedPos = usePrevSkinnedPos;
+                cache.lastDitherCov = proxyDitherCov;
+                cache.lastInvertBayer = proxyInvertBayer;
+                cache.bodyIsBaked = dec.bodyIsBaked;
+                cache.hasEyeCorneaOverlay = proxyHasEyeCorneaOverlay;
                 cache.anyTexMatrix = anyTm;
             }
             else if (cache.lastBaseVertex != curProxyBaseVert ||
-                     cache.lastUsePrevSkinnedPos != usePrevSkinnedPos)
+                     cache.lastUsePrevSkinnedPos != usePrevSkinnedPos ||
+                     cache.lastDitherCov != proxyDitherCov ||
+                     cache.lastInvertBayer != proxyInvertBayer)
             {
                 const std::uint8_t prevBit = usePrevSkinnedPos ? kProxyMatFlagUsePrevSkinnedPos : 0u;
                 for (auto& ce : cache.entries)
                 {
                     ce.baseVertex = curProxyBaseVert;
+                    ce.ditherCoverage255 = proxyDitherCov;
+                    ce.invertBayerDither = proxyInvertBayer;
                     ce.flags = static_cast<std::uint8_t>((ce.flags & ~kProxyMatFlagUsePrevSkinnedPos) | prevBit);
                 }
                 cache.lastBaseVertex = curProxyBaseVert;
                 cache.lastUsePrevSkinnedPos = usePrevSkinnedPos;
+                cache.lastDitherCov = proxyDitherCov;
+                cache.lastInvertBayer = proxyInvertBayer;
             }
             cache.verifiedTexCommitEpoch = curProxyTexCommitEpoch;
             cache.verifiedEvictEpoch = curProxyTexEvictEpoch;
@@ -2638,6 +3797,13 @@ namespace firedodo_d3d12_scene
                 clampEvictedProxyTex(mItem.normalTextureSlot, cachedSlot.texKeys[1], true, false);
                 clampEvictedProxyTex(mItem.ormTextureSlot, cachedSlot.texKeys[2], false, false);
                 clampEvictedProxyTex(mItem.emissiveTextureSlot, cachedSlot.texKeys[3], false, false);
+                if ((mItem.pipelineKind == 1u || mItem.pipelineKind == 2u) &&
+                    cachedSlot.wantsBaseColorTex &&
+                    !firedodoIsWorldTexSrvSlot(mItem.textureSlot))
+                {
+                    mItem.baseColor[3] = 0.0f;
+                    mItem.texCoordScaleBias[2] = 2.0f;
+                }
                 if ((mItem.flags & kProxyMatFlagHasTexMatrix2x3) != 0u)
                 {
                     proxyMaterialDrawsAnyTexMatrix = true;
@@ -2672,6 +3838,8 @@ namespace firedodo_d3d12_scene
             draw.isProxyPerVertexMaterial = true;
             draw.proxyMaterialFirstSlot = firstMatSlot;
             draw.proxyMaterialCount = static_cast<std::uint16_t>(matCount);
+            draw.ditherCoverage255 = proxyDitherCov;
+            draw.invertBayerDither = proxyInvertBayer;
             draw.materialFlags = kFiredodoGpuSkinnedArenaFlag | 128u;
             draw.baseColor = {1.0f, 1.0f, 1.0f, 1.0f};
             draw.materialParams = {0.55f, 0.04f, 0.0f, 0.0f};
@@ -2679,10 +3847,29 @@ namespace firedodo_d3d12_scene
             draw.worldMatrixCamRel = camRelIdentity;
             draw.hasLocalCenter = true;
             draw.localCenter = dec.renderCenterWorld;
+            draw.hasRiggedSortAnchor = true;
+            draw.riggedSortAnchorCamRel[0] = dec.renderCenterWorld[0] - camOriginArr[0];
+            draw.riggedSortAnchorCamRel[1] = dec.renderCenterWorld[1] - camOriginArr[1];
+            draw.riggedSortAnchorCamRel[2] = dec.renderCenterWorld[2] - camOriginArr[2];
             draw.worldHalfExtents = {
                 std::max(0.65f, dec.halfWidth + 0.35f),
                 std::max(0.65f, dec.halfWidth + 0.35f),
                 std::max(1.05f, dec.halfHeight + 0.25f)};
+            // Expose Opaque, AlphaMask, and AlphaBlend proxy buckets to DXR TLAS so proxy avatars
+            // keep translucent/alpha-blended clothing, hair, and shadows in RT mirrors and PT.
+            if (b <= 2u)
+            {
+                draw.dxrSliceVertexCount = lg.arenaVertCount;
+                draw.dxrSliceSourceVbo =
+                    (static_cast<U64>(dec.avLocalId) << 32u) ^
+                    (entry->readyGeomHash * 0x9E3779B97F4A7C15ULL) ^
+                    (static_cast<U64>(tierIdx) << 8u) ^
+                    static_cast<U64>(b) ^
+                    0x50524F5859424C41ULL;
+                draw.dxrSliceRevision = (lg.lastPoseHash != 0u)
+                    ? (lg.lastPoseHash ^ (static_cast<U64>(lg.lastGpuSkinnedFrame) * 0x517CC1B727220A95ULL))
+                    : static_cast<U64>(std::max<U32>(lg.lastGpuSkinnedFrame, 1u));
+            }
             populateRiggedDrawMetadata(draw, avatarp, dec.avLocalId, true);
             pushMergedDraw(draw, 0u);
             ++emittedBuckets;

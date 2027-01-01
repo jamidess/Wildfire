@@ -60,6 +60,7 @@ void releaseFsrFgCmdResources() noexcept
 #include "firedodo_streamline_fg_active_pilot.h"
 #include "firedodo_native_present_observer.h"
 #include "firedodo_native_rtx_budget_probe.h"
+#include "wildfire_film.h"
 
 #include <algorithm>
 #include <d3d12sdklayers.h>
@@ -80,6 +81,7 @@ void releaseFsrFgCmdResources() noexcept
 #include "firedodo_d3d12_rtx_shared_internal.h"
 #include "firedodo_d3d12_rtx_dlss_and_reflex_internal.h"
 #include "firedodo_d3d12_rtx_dxr_raytracing_internal.h"
+#include "firedodo_d3d12_rtx_dxr_bvh_internal.h"
 
 using namespace firedodo_d3d12_rtx;
 
@@ -459,6 +461,12 @@ ID3D12Resource* firedodoGetLastDxrShadowHitDistResource() noexcept
 ID3D12Resource* firedodoGetPrevFrameDxrShadowMaskResource() noexcept
 {
     return sPrevFrameDxrShadowMaskRes.load(std::memory_order_acquire);
+}
+
+// The mask of the picture before, resampled to the size the world has now.
+void firedodoPublishPrevFrameDxrShadowMaskResource(ID3D12Resource* mask) noexcept
+{
+    sPrevFrameDxrShadowMaskRes.store(mask, std::memory_order_release);
 }
 
 void firedodoInvalidatePrevFrameDxrShadowMaskResource() noexcept
@@ -948,7 +956,7 @@ void FiredodoRenderBridge::renderDebugOverlay(S32 screenWidth, S32 screenHeight)
     }
     else if (mDXRSupported)
     {
-        if (isDXREnabled() && mNativeRtxBudgetSuppressed)
+        if (isDXREnabled() && firedodoIsNativeRtxBudgetSuppressed())
         {
             lines.push_back({
                 "DXR Reflections (Single-Bounce HDR): Paused (VRAM pressure)",
@@ -958,7 +966,9 @@ void FiredodoRenderBridge::renderDebugOverlay(S32 screenWidth, S32 screenHeight)
         else
         {
             lines.push_back({
-                isDXREnabled() ? "DXR Reflections (Single-Bounce HDR): Requested (inactive)" : "DXR Reflections (Single-Bounce HDR): Off",
+                isDXREnabled() ? "DXR Reflections (Single-Bounce HDR): Requested (inactive)" :
+                    gSavedSettings.getBOOL("RenderDirectXRaytracing") ? "DXR Reflections (Single-Bounce HDR): Being prepared" :
+                    "DXR Reflections (Single-Bounce HDR): Off",
                 LLColor4(0.6f, 0.6f, 0.6f, 1.0f)
             });
         }
@@ -1652,7 +1662,18 @@ struct WorkerStreamlineFrameScope
         }
     }
 };
+bool sLoadingScreenPicture = false; // main thread only; the worker reads what the packet says
 } // namespace
+
+void firedodoSetLoadingScreenPicture(bool loadingScreen) noexcept
+{
+    sLoadingScreenPicture = loadingScreen;
+}
+
+bool firedodoIsLoadingScreenPicture() noexcept
+{
+    return sLoadingScreenPicture;
+}
 
 bool FiredodoRenderBridge::presentD3D12()
 {
@@ -1953,21 +1974,32 @@ bool FiredodoRenderBridge::presentD3D12()
             }
         }
         firedodoBindDirectNativeD3D12UiOverlay(nullptr, worldStartedWorker);
+        if (pkt.camera.makeDxrPipelines)
+        {
+            (void)firedodo_d3d12_rtx::dxrPipelinesSettled(reinterpret_cast<ID3D12Device5*>(mD3D12Device5));
+        }
 
         if (!runNativeDxrWorker)
         {
             mDXRActive = false;
             const bool allowRetireNow =
                 !pkt.camera.nativeDxrRequested || probeControlled ||
-                sAllowDxrCacheRetireWhileSuppressed.load(std::memory_order_relaxed);
+                sAllowDxrCacheRetireWhileSuppressed.load(std::memory_order_acquire);
             if (allowRetireNow)
             {
-                if (hasAnyDxrAccelerationCaches() && !probeControlled && pkt.camera.gpuBudgetSuppressed)
+                if ((hasAnyDxrAccelerationCaches() || mRTReflectionSharedD3D12 || mRTShadowSharedD3D12) &&
+                    !probeControlled && pkt.camera.gpuBudgetSuppressed)
                 {
-                    sNativeRtxBudgetHysteresis.retiredCacheBytes = std::max<UINT64>(
-                        sNativeRtxBudgetHysteresis.retiredCacheBytes,
-                        estimateLiveDxrAccelerationCacheBytes());
-                    sNativeRtxBudgetHysteresis.cachesRetiredInEpisode = true;
+                    std::uint32_t rw = 0u, rh = 0u, ow = 0u, oh = 0u;
+                    if (!firedodoGetNativeD3D12ActiveRenderSize(&rw, &rh, &ow, &oh) || rw == 0u || rh == 0u)
+                    {
+                        rw = mSwapChainWidth;
+                        rh = mSwapChainHeight;
+                    }
+                    const UINT64 fullDxrBytes =
+                        std::max<UINT64>(estimateLiveDxrAccelerationCacheBytes(), firedodoQueryDxrGpuVramBytes()) +
+                        firedodoEstimateDxrDenoiseTargetBytes(rw, rh, firedodoQueryDirectNativeDxrRestirDiEnabled());
+                    sNativeRtxBudgetHysteresis.recordRetiredBytes(fullDxrBytes);
                 }
                 // R87 (VRAM A2): Fence-safely retire RT targets, BLAS caches, TLAS/scratch/instance buffers,
                 // and DLSS-RR feature when DXR is turned off or budget-retired so VRAM returns to the pool.
@@ -2062,10 +2094,13 @@ bool FiredodoRenderBridge::presentD3D12()
             pkt.settings.renderDxrTraceShadowMask
         };
         FiredodoDxrPrePostDispatch prePostDispatch{};
-        sLastDxrShadowHitDistRes.store(nullptr, std::memory_order_relaxed);
-        if (!runNativeDxrWorker)
+        if (!pkt.camera.cubeSnapshot)
         {
-            sPrevFrameDxrShadowMaskRes.store(nullptr, std::memory_order_release);
+            sLastDxrShadowHitDistRes.store(nullptr, std::memory_order_relaxed);
+            if (!runNativeDxrWorker)
+            {
+                sPrevFrameDxrShadowMaskRes.store(nullptr, std::memory_order_release);
+            }
         }
         if (runNativeDxrWorker)
         {
@@ -2121,7 +2156,7 @@ bool FiredodoRenderBridge::presentD3D12()
         const char* presentSource = "direct-target";
         if (worldStartedWorker && isFullCutoverActiveWorker)
         {
-            if (!runNativeDxrWorker)
+            if (!runNativeDxrWorker && !pkt.camera.cubeSnapshot)
             {
                 mDXRActive = false;
             }
@@ -2374,10 +2409,6 @@ bool FiredodoRenderBridge::presentD3D12()
         }
         const auto tPresent0 = std::chrono::steady_clock::now();
         const HRESULT hr = sc3->Present(syncInterval, presentFlags);
-        if (SUCCEEDED(hr))
-        {
-            firedodo_d3d12_cutover::firedodoHideShaderCompileOverlay();
-        }
         const auto tPresent1 = std::chrono::steady_clock::now();
         firedodo_frame_pacing::sLastPresentMs.store(
             std::chrono::duration<double, std::milli>(tPresent1 - tPresent0).count(),
@@ -2488,6 +2519,12 @@ bool FiredodoRenderBridge::presentD3D12()
                                  << " commonUiRttCopies=" << commonUiRttCopies
                                  << " commonUiActiveTex=" << commonUiActiveTex << LL_ENDL;
         }
+        if (pkt.camera.waitForNextPicture) // and the main thread waits for this one: sleepReflex()
+        {
+            waitForSwapChainFrameLatencyTicket(
+                mD3D12SwapChainActive, mD3D12SwapChain, targetW, targetH,
+                mD3D12FrameCount, true, &pkt);
+        }
         return true;
     }
 
@@ -2543,7 +2580,9 @@ bool FiredodoRenderBridge::presentD3D12()
     if (mD3D12Initialized && mGpuBudgetScopeActive)
     {
         refreshGpuBudgetSnapshot();
-        sNativeRtxBudgetSuppressedFlag.store(mNativeRtxBudgetSuppressed, std::memory_order_relaxed);
+        sNativeRtxBudgetSuppressedFlag.store(
+            mNativeRtxBudgetSuppressed || sNativeRtxBudgetHysteresis.backgroundFocusVramPaused,
+            std::memory_order_release);
         if (mGpuBudgetDeviceLost)
         {
             quarantineRemovedDevice();
@@ -2682,24 +2721,146 @@ bool FiredodoRenderBridge::presentD3D12()
     firedodoSyncNativeD3D12ZeroGlModeFromSettings();
     const bool zeroGlMode = firedodoIsNativeD3D12ZeroGlModeActive();
     const bool isFullCutoverActive = firedodoIsNativeD3D12FullCutoverActive();
-    const bool worldStarted = LLStartUp::getStartupState() >= STATE_STARTED;
+    const bool worldStarted = LLStartUp::getStartupState() >= STATE_STARTED && !firedodoIsLoadingScreenPicture();
     const EFiredodoDLSSMode curDlssMode = getDLSSMode();
+    bool fsaaWantsDlss = true;
+    if (gSavedSettings.controlExists("RenderFSAAType"))
+    {
+        static LLCachedControl<U32> sPresentFsaaType(gSavedSettings, "RenderFSAAType", 2u);
+        fsaaWantsDlss = (sPresentFsaaType() == 3u);
+    }
+    const bool presentDlssDeviceHealthy =
+        mD3D12SwapChainActive && mD3D12Device && !mNGXCleanupFailed &&
+        !mMainWindowNativePresenterQuarantined && mSharedInteropLifetime.allowsCommands() &&
+        SUCCEEDED(static_cast<ID3D12Device*>(mD3D12Device)->GetDeviceRemovedReason());
+    auto runPresentDlssRecovery = [&](bool enabledNow) noexcept {
+        if (firedodo_d3d12_rtx::shouldRecoverDlssFaultOnEnable(
+                enabledNow,
+                mDLSSSessionFault == DLSSSessionFault::EvaluationError,
+                presentDlssDeviceHealthy))
+        {
+            if (mDLSSSessionFault == DLSSSessionFault::EvaluationError)
+            {
+                mDLSSSessionFault = DLSSSessionFault::None;
+                mDLSSFeatureMode = EFiredodoDLSSMode::Disabled;
+            }
+            firedodo_streamline::resetDlssSrFault();
+            firedodo_streamline::resetDlssRrFault();
+            mDLSSResetPending = true;
+            LL_INFOS("Firedodo") << "[StreamlineDLSS] Recovered DLSS SR/RR session state after Off -> On toggle." << LL_ENDL;
+        }
+    };
     if (mDLSSMode != curDlssMode)
     {
+        if (mDLSSMode == EFiredodoDLSSMode::Disabled)
+        {
+            runPresentDlssRecovery(false);
+        }
         mDLSSMode = curDlssMode;
     }
+    runPresentDlssRecovery(fsaaWantsDlss && curDlssMode != EFiredodoDLSSMode::Disabled);
     const bool runNativeFrameGenRequested = isFrameGenEnabled();
     const bool nativeDxrRequested = worldStarted && isFullCutoverActive && isDXREnabled();
     auto* budgetProbe = tNativeRtxBudgetProbe;
     const bool probeControlled = (budgetProbe != nullptr);
+    bool viewerHasFocus = true;
+#if defined(LL_WINDOWS)
+    if (!probeControlled && mainHwnd != nullptr)
+    {
+        const HWND fgHwnd = GetForegroundWindow();
+        if (fgHwnd != nullptr && fgHwnd != static_cast<HWND>(mainHwnd))
+        {
+            DWORD fgPid = 0u;
+            GetWindowThreadProcessId(fgHwnd, &fgPid);
+            viewerHasFocus = (fgPid == GetCurrentProcessId());
+        }
+    }
+#endif
+    const bool userDxrJustEnabled =
+        !probeControlled && nativeDxrRequested && !sNativeRtxBudgetHysteresis.lastUserDxrEnabled;
+    if (!probeControlled)
+    {
+        sNativeRtxBudgetHysteresis.lastUserDxrEnabled = nativeDxrRequested;
+    }
     if (!isDXREnabled() || probeControlled)
     {
         sAllowDxrCacheRetireWhileSuppressed.store(true, std::memory_order_relaxed);
         if (probeControlled)
         {
-            sNativeRtxBudgetHysteresis = {};
+            sNativeRtxBudgetHysteresis.reset();
+        }
+        else
+        {
+            // Explicit user PT Off clears any latched VRAM suppression / cooldown so a subsequent
+            // Off -> On toggle starts clean instead of staying stuck in an old cooldown.
+            mNativeRtxBudgetSuppressed = false;
+            mNativeRtxBudgetPressure.reset();
+            sNativeRtxBudgetSuppressedFlag.store(false, std::memory_order_relaxed);
+            sNativePtVramSoftPressureFlag.store(false, std::memory_order_relaxed);
+            sNativeRtxBudgetHysteresis.holdCooldownActive = false;
+            sNativeRtxBudgetHysteresis.recentFlapCount = 0u;
+            sNativeRtxBudgetHysteresis.suppressedFrames = 0u;
+            sNativeRtxBudgetHysteresis.prePauseSlabReclaimFrames = 0u;
+            sNativeRtxBudgetHysteresis.healthyHeadroomSince = {};
+            sNativeRtxBudgetHysteresis.userEnableGraceUntil = {};
+            sNativeRtxBudgetHysteresis.focusRestoreGraceUntil = {};
+            sNativeRtxBudgetHysteresis.backgroundFocusVramPauseHoldUntil = {};
+            sNativeRtxBudgetHysteresis.backgroundFocusVramPaused = false;
+            sNativeRtxBudgetHysteresis.reservedVramForResumeBytes.store(0u, std::memory_order_relaxed);
+            sNativeRtxBudgetHysteresis.urgentSlabReclaimRequested.store(false, std::memory_order_relaxed);
         }
     }
+    else if (userDxrJustEnabled)
+    {
+        const auto enableNow = std::chrono::steady_clock::now();
+        mNativeRtxBudgetSuppressed = false;
+        mNativeRtxBudgetPressure.reset();
+        sNativeRtxBudgetSuppressedFlag.store(false, std::memory_order_relaxed);
+        sNativePtVramSoftPressureFlag.store(false, std::memory_order_relaxed);
+        sNativeRtxBudgetHysteresis.holdCooldownActive = false;
+        sNativeRtxBudgetHysteresis.recentFlapCount = 0u;
+        sNativeRtxBudgetHysteresis.suppressedFrames = 0u;
+        sNativeRtxBudgetHysteresis.prePauseSlabReclaimFrames = 0u;
+        sNativeRtxBudgetHysteresis.healthyHeadroomSince = {};
+        sNativeRtxBudgetHysteresis.backgroundFocusVramPauseHoldUntil = {};
+        sNativeRtxBudgetHysteresis.backgroundFocusVramPaused = false;
+        // Give slab compaction & world texture budget a 3.5s grace window while staging PT
+        // allocations over 4 warmup frames so empty texture slabs (often 1-2 GiB slack after PT Off)
+        // reap back to DXGI before the VRAM guard can prematurely re-suppress a fresh Off -> On toggle.
+        sNativeRtxBudgetHysteresis.userEnableGraceUntil = enableNow + std::chrono::milliseconds(3500);
+        if (!hasAnyDxrAccelerationCaches() && !mRTReflectionSharedD3D12)
+        {
+            sNativeRtxBudgetHysteresis.resumeWarmupFramesRemaining.store(4u, std::memory_order_release);
+        }
+        sNativeRtxBudgetHysteresis.urgentSlabReclaimRequested.store(true, std::memory_order_relaxed);
+        const UINT64 peakEst = std::clamp<UINT64>(
+            std::max<UINT64>(
+                sNativeRtxBudgetHysteresis.peakDxrFootprintBytes.load(std::memory_order_relaxed),
+                1024ULL * 1024ULL * 1024ULL),
+            768ULL * 1024ULL * 1024ULL,
+            2048ULL * 1024ULL * 1024ULL);
+        sNativeRtxBudgetHysteresis.reservedVramForResumeBytes.store(peakEst, std::memory_order_relaxed);
+    }
+    if (!probeControlled)
+    {
+        if (!viewerHasFocus)
+        {
+            sNativeRtxBudgetHysteresis.wasUnfocusedLastFrame = true;
+        }
+        else if (sNativeRtxBudgetHysteresis.wasUnfocusedLastFrame)
+        {
+            // Returning from Alt-Tab: WDDM restores full foreground DXGI budget over the next few
+            // frames. Clear any temporary background pause immediately and grant a short grace window
+            // so a 1-frame stale unfocused budget snapshot never triggers a 12s VRAM lockout.
+            sNativeRtxBudgetHysteresis.wasUnfocusedLastFrame = false;
+            sNativeRtxBudgetHysteresis.backgroundFocusVramPaused = false;
+            sNativeRtxBudgetHysteresis.backgroundFocusVramPauseHoldUntil = {};
+            sNativeRtxBudgetHysteresis.focusRestoreGraceUntil =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+            mNativeRtxBudgetPressure.reset();
+        }
+    }
+    bool foregroundAllowCacheRetire = sAllowDxrCacheRetireWhileSuppressed.load(std::memory_order_relaxed);
     if (nativeDxrRequested || (worldStarted && isFullCutoverActive && mNativeRtxBudgetSuppressed))
     {
         firedodo_gpu::BudgetSnapshot sample{};
@@ -2730,6 +2891,47 @@ bool FiredodoRenderBridge::presentD3D12()
                 }
             }
         }
+        if (!probeControlled && !viewerHasFocus)
+        {
+            // While Alt-Tabbed away, Windows WDDM temporarily shrinks background apps' DXGI budget.
+            // Never let that artificial background shrinkage latch the 12-60s foreground VRAM suppression
+            // cooldown or retire warm DXR BLAS/RT caches; pause DXR dispatch with multi-second hysteresis
+            // so a second-monitor window does not strobe PT on/off multiple times per second, then
+            // resume seamlessly on Frame 1 when focus returns.
+            const auto bgNow = std::chrono::steady_clock::now();
+            const bool bgBudgetValid =
+                measured && sample.local.known && sample.local.result >= 0 && sample.local.budgetBytes > 0;
+            const bool bgBudgetTight =
+                bgBudgetValid &&
+                (sample.local.overBudget() == 1 || sample.local.headroom() < (256ULL * 1024ULL * 1024ULL));
+            const bool bgBudgetComfortablyFree =
+                bgBudgetValid &&
+                (sample.local.overBudget() == 0 && sample.local.headroom() >= (512ULL * 1024ULL * 1024ULL));
+            if (bgBudgetTight)
+            {
+                sNativeRtxBudgetHysteresis.backgroundFocusVramPaused = true;
+                sNativeRtxBudgetHysteresis.backgroundFocusVramPauseHoldUntil = bgNow + std::chrono::seconds(8);
+            }
+            else if (sNativeRtxBudgetHysteresis.backgroundFocusVramPaused)
+            {
+                const bool holdExpired =
+                    (sNativeRtxBudgetHysteresis.backgroundFocusVramPauseHoldUntil.time_since_epoch().count() == 0) ||
+                    (bgNow >= sNativeRtxBudgetHysteresis.backgroundFocusVramPauseHoldUntil);
+                if (holdExpired && bgBudgetComfortablyFree)
+                {
+                    sNativeRtxBudgetHysteresis.backgroundFocusVramPaused = false;
+                    sNativeRtxBudgetHysteresis.backgroundFocusVramPauseHoldUntil = {};
+                }
+            }
+            if (sNativeRtxBudgetHysteresis.backgroundFocusVramPaused)
+            {
+                sAllowDxrCacheRetireWhileSuppressed.store(false, std::memory_order_relaxed);
+            }
+        }
+        else
+        {
+        sNativeRtxBudgetHysteresis.backgroundFocusVramPaused = false;
+        sNativeRtxBudgetHysteresis.backgroundFocusVramPauseHoldUntil = {};
         auto next = mNativeRtxBudgetPressure;
         const auto pressure = next.update(sample);
         const bool wasSuppressed = mNativeRtxBudgetSuppressed;
@@ -2746,36 +2948,112 @@ bool FiredodoRenderBridge::presentD3D12()
             else
             {
                 const auto now = std::chrono::steady_clock::now();
+                const bool inUserEnableGrace =
+                    (sNativeRtxBudgetHysteresis.userEnableGraceUntil.time_since_epoch().count() != 0) &&
+                    (now < sNativeRtxBudgetHysteresis.userEnableGraceUntil);
+                const bool inFocusRestoreGrace =
+                    (sNativeRtxBudgetHysteresis.focusRestoreGraceUntil.time_since_epoch().count() != 0) &&
+                    (now < sNativeRtxBudgetHysteresis.focusRestoreGraceUntil);
+                std::uint32_t curRenderW = 0u, curRenderH = 0u, curOutW = 0u, curOutH = 0u;
+                if (!firedodoGetNativeD3D12ActiveRenderSize(&curRenderW, &curRenderH, &curOutW, &curOutH) ||
+                    curRenderW == 0u || curRenderH == 0u)
+                {
+                    curRenderW = mSwapChainWidth;
+                    curRenderH = mSwapChainHeight;
+                }
+                const UINT64 curDenoiseBytes = firedodoEstimateDxrDenoiseTargetBytes(
+                    curRenderW, curRenderH, firedodoQueryDirectNativeDxrRestirDiEnabled());
+                const UINT64 liveDxrTotalNow =
+                    std::max<UINT64>(estimateLiveDxrAccelerationCacheBytes(), firedodoQueryDxrGpuVramBytes()) +
+                    curDenoiseBytes;
+                if (!wasSuppressed && !pressure.active)
+                {
+                    sNativeRtxBudgetHysteresis.recordPeakFootprint(liveDxrTotalNow);
+                }
+                // Arm urgent texture-slab compaction & reaping as soon as VRAM approaches pressure
+                // or while a fresh user PT Off -> On toggle is reclaiming dead slab slack.
+                const bool wantUrgentSlabReclaim =
+                    (pressure.nearSamples >= 1u) || pressure.active || wasSuppressed || inUserEnableGrace;
+                sNativeRtxBudgetHysteresis.urgentSlabReclaimRequested.store(
+                    wantUrgentSlabReclaim, std::memory_order_relaxed);
+
                 if (!wasSuppressed && pressure.active)
                 {
-                    if (sNativeRtxBudgetHysteresis.lastEnteredAt.time_since_epoch().count() != 0 &&
-                        (now - sNativeRtxBudgetHysteresis.lastEnteredAt) < std::chrono::seconds(90))
+                    const UINT64 curSlabSlackBytes = firedodoQueryWorldSlabSlackBytes();
+                    const UINT64 hardEmergThreshold =
+                        (curSlabSlackBytes >= (512ULL * 1024ULL * 1024ULL))
+                            ? (1024ULL * 1024ULL * 1024ULL)
+                            : (512ULL * 1024ULL * 1024ULL);
+                    const bool hardEmergencyOverBudget =
+                        sample.local.known && (sample.local.excess() >= hardEmergThreshold);
+                    const bool graceAllowsReclaim =
+                        (inUserEnableGrace || inFocusRestoreGrace) &&
+                        !(sample.local.known &&
+                          sample.local.excess() >= (1024ULL * 1024ULL * 1024ULL) &&
+                          curSlabSlackBytes < (128ULL * 1024ULL * 1024ULL));
+                    if (graceAllowsReclaim)
                     {
-                        sNativeRtxBudgetHysteresis.recentFlapCount =
-                            std::min<U32>(sNativeRtxBudgetHysteresis.recentFlapCount + 1u, 4u);
+                        mNativeRtxBudgetSuppressed = false;
+                        effectiveReason = inUserEnableGrace ? "user-enable-grace" : "focus-restore-grace";
+                    }
+                    else if (!hardEmergencyOverBudget &&
+                        curSlabSlackBytes >= (256ULL * 1024ULL * 1024ULL) &&
+                        sNativeRtxBudgetHysteresis.prePauseSlabReclaimFrames < 45u)
+                    {
+                        ++sNativeRtxBudgetHysteresis.prePauseSlabReclaimFrames;
+                        mNativeRtxBudgetSuppressed = false;
+                        effectiveReason = "reclaiming-slab-slack";
                     }
                     else
                     {
-                        sNativeRtxBudgetHysteresis.recentFlapCount = 0u;
+                        sNativeRtxBudgetHysteresis.prePauseSlabReclaimFrames = 0u;
+                        if (sNativeRtxBudgetHysteresis.lastEnteredAt.time_since_epoch().count() != 0 &&
+                            (now - sNativeRtxBudgetHysteresis.lastEnteredAt) < std::chrono::seconds(90))
+                        {
+                            sNativeRtxBudgetHysteresis.recentFlapCount =
+                                std::min<U32>(sNativeRtxBudgetHysteresis.recentFlapCount + 1u, 4u);
+                        }
+                        else
+                        {
+                            sNativeRtxBudgetHysteresis.recentFlapCount = 0u;
+                        }
+                        sNativeRtxBudgetHysteresis.suppressedAt = now;
+                        sNativeRtxBudgetHysteresis.lastEnteredAt = now;
+                        sNativeRtxBudgetHysteresis.healthyHeadroomSince = {};
+                        sNativeRtxBudgetHysteresis.suppressedFrames = 0u;
+                        sNativeRtxBudgetHysteresis.cachesRetiredInEpisode.store(false, std::memory_order_release);
+                        sNativeRtxBudgetHysteresis.recordPeakFootprint(liveDxrTotalNow);
+                        sNativeRtxBudgetHysteresis.retiredCacheBytes.store(
+                            std::max<UINT64>(
+                                sNativeRtxBudgetHysteresis.retiredCacheBytes.load(std::memory_order_relaxed),
+                                liveDxrTotalNow),
+                            std::memory_order_release);
+                        sNativeRtxBudgetHysteresis.holdCooldownActive = true;
+                        mNativeRtxBudgetSuppressed = true;
                     }
-                    sNativeRtxBudgetHysteresis.suppressedAt = now;
-                    sNativeRtxBudgetHysteresis.lastEnteredAt = now;
-                    sNativeRtxBudgetHysteresis.suppressedFrames = 0u;
-                    sNativeRtxBudgetHysteresis.cachesRetiredInEpisode = false;
-                    sNativeRtxBudgetHysteresis.retiredCacheBytes = std::max<UINT64>(
-                        sNativeRtxBudgetHysteresis.retiredCacheBytes,
-                        estimateLiveDxrAccelerationCacheBytes());
-                    sNativeRtxBudgetHysteresis.holdCooldownActive = true;
-                    mNativeRtxBudgetSuppressed = true;
                 }
                 else if (wasSuppressed)
                 {
+                    sNativeRtxBudgetHysteresis.prePauseSlabReclaimFrames = 0u;
+                    const UINT64 recordedFootprint = std::max<UINT64>(
+                        sNativeRtxBudgetHysteresis.retiredCacheBytes.load(std::memory_order_acquire),
+                        sNativeRtxBudgetHysteresis.peakDxrFootprintBytes.load(std::memory_order_relaxed));
+                    const UINT64 minFullPtRebuildBytes = curDenoiseBytes + (384ULL * 1024ULL * 1024ULL);
+                    const UINT64 fullRebuildEstimate = std::clamp<UINT64>(
+                        std::max<UINT64>(recordedFootprint, minFullPtRebuildBytes),
+                        512ULL * 1024ULL * 1024ULL,
+                        4096ULL * 1024ULL * 1024ULL);
+                    // Keep reserving PT's rebuild VRAM in the texture budget while suppressed.
+                    sNativeRtxBudgetHysteresis.reservedVramForResumeBytes.store(
+                        fullRebuildEstimate, std::memory_order_relaxed);
+
                     if (pressure.active || pressure.nearSamples > 0u || sample.local.overBudget() == 1)
                     {
                         if (pressure.active || sample.local.overBudget() == 1)
                         {
                             sNativeRtxBudgetHysteresis.suppressedAt = now;
                         }
+                        sNativeRtxBudgetHysteresis.healthyHeadroomSince = {};
                         sNativeRtxBudgetHysteresis.holdCooldownActive = true;
                         mNativeRtxBudgetSuppressed = true;
                     }
@@ -2787,33 +3065,67 @@ bool FiredodoRenderBridge::presentD3D12()
                                   1u << std::min<U32>(sNativeRtxBudgetHysteresis.recentFlapCount, 2u)));
                         const double elapsedSec =
                             std::chrono::duration<double>(now - sNativeRtxBudgetHysteresis.suppressedAt).count();
-                        const UINT64 rebuildAllowance = sNativeRtxBudgetHysteresis.cachesRetiredInEpisode
-                            ? std::clamp<UINT64>(
-                                  sNativeRtxBudgetHysteresis.retiredCacheBytes,
-                                  256ULL * 1024ULL * 1024ULL,
-                                  1024ULL * 1024ULL * 1024ULL)
-                            : 0ULL;
+                        const bool cachesRetired =
+                            sNativeRtxBudgetHysteresis.cachesRetiredInEpisode.load(std::memory_order_acquire);
+                        const UINT64 rebuildAllowance = cachesRetired ? fullRebuildEstimate : curDenoiseBytes;
                         const UINT64 requiredHeadroom = 2ULL * pressure.reserveBytes + rebuildAllowance;
-                        if (elapsedSec >= minCooldownSec && sample.local.headroom() >= requiredHeadroom)
+                        const UINT64 pendingBridgeDeferred = firedodoQueryBridgeDeferredReleaseBytes();
+                        const bool headroomHealthyNow =
+                            (sample.local.headroom() >= requiredHeadroom) &&
+                            (pendingBridgeDeferred < (64ULL * 1024ULL * 1024ULL));
+                        if (!headroomHealthyNow)
+                        {
+                            sNativeRtxBudgetHysteresis.healthyHeadroomSince = {};
+                        }
+                        else if (sNativeRtxBudgetHysteresis.healthyHeadroomSince.time_since_epoch().count() == 0)
+                        {
+                            sNativeRtxBudgetHysteresis.healthyHeadroomSince = now;
+                        }
+                        const double sustainedHealthySec =
+                            (sNativeRtxBudgetHysteresis.healthyHeadroomSince.time_since_epoch().count() != 0)
+                                ? std::chrono::duration<double>(now - sNativeRtxBudgetHysteresis.healthyHeadroomSince).count()
+                                : 0.0;
+                        constexpr double kMinSustainedHealthyHeadroomSec = 5.0;
+                        const bool abundantFocusRestoreNow =
+                            inFocusRestoreGrace &&
+                            headroomHealthyNow &&
+                            (sample.local.headroom() >= requiredHeadroom + (512ULL * 1024ULL * 1024ULL));
+                        if (abundantFocusRestoreNow ||
+                            (elapsedSec >= minCooldownSec &&
+                             headroomHealthyNow &&
+                             sustainedHealthySec >= kMinSustainedHealthyHeadroomSec))
                         {
                             sNativeRtxBudgetHysteresis.holdCooldownActive = false;
+                            sNativeRtxBudgetHysteresis.healthyHeadroomSince = {};
+                            sNativeRtxBudgetHysteresis.reservedVramForResumeBytes.store(0u, std::memory_order_relaxed);
+                            sNativeRtxBudgetHysteresis.urgentSlabReclaimRequested.store(false, std::memory_order_relaxed);
+                            if (cachesRetired)
+                            {
+                                sNativeRtxBudgetHysteresis.resumeWarmupFramesRemaining.store(
+                                    4u, std::memory_order_release);
+                            }
                             mNativeRtxBudgetSuppressed = false;
                         }
                         else
                         {
                             sNativeRtxBudgetHysteresis.holdCooldownActive = true;
                             mNativeRtxBudgetSuppressed = true;
-                            effectiveReason = "cooldown-hysteresis";
+                            effectiveReason = headroomHealthyNow ? "cooldown-sustained-headroom" : "cooldown-hysteresis";
                         }
                     }
                 }
                 else
                 {
+                    sNativeRtxBudgetHysteresis.prePauseSlabReclaimFrames = 0u;
+                    sNativeRtxBudgetHysteresis.healthyHeadroomSince = {};
+                    if (!inUserEnableGrace || liveDxrTotalNow >= (512ULL * 1024ULL * 1024ULL))
+                    {
+                        sNativeRtxBudgetHysteresis.reservedVramForResumeBytes.store(0u, std::memory_order_relaxed);
+                    }
                     sNativeRtxBudgetHysteresis.holdCooldownActive = false;
                     mNativeRtxBudgetSuppressed = false;
                 }
             }
-            sNativeRtxBudgetSuppressedFlag.store(mNativeRtxBudgetSuppressed, std::memory_order_relaxed);
             // Wildfire R158 + R159f: Two-stage VRAM guard with sustained hysteresis — shed Path Tracing
             // (ReSTIR DI + RadCache) down to RT-only (Tier 1 Hybrid) only when local VRAM headroom is
             // genuinely tight (never on transient >800 MB headroom ticks), and hold a 15s cooldown once
@@ -2862,10 +3174,9 @@ bool FiredodoRenderBridge::presentD3D12()
                 (sample.local.known && sample.local.excess() >= (512ULL * 1024ULL * 1024ULL))
                     ? 12u
                     : 90u;
-            const bool allowRetire =
-                sNativeRtxBudgetHysteresis.cachesRetiredInEpisode ||
+            foregroundAllowCacheRetire =
+                sNativeRtxBudgetHysteresis.cachesRetiredInEpisode.load(std::memory_order_acquire) ||
                 (sNativeRtxBudgetHysteresis.suppressedFrames >= retireGraceFrames);
-            sAllowDxrCacheRetireWhileSuppressed.store(allowRetire, std::memory_order_relaxed);
         }
         if (wasSuppressed != mNativeRtxBudgetSuppressed)
         {
@@ -2880,18 +3191,40 @@ bool FiredodoRenderBridge::presentD3D12()
             budgetProbe->effective = sample;
             budgetProbe->pressure = pressure;
         }
+        }
     }
-    sNativeRtxBudgetSuppressedFlag.store(mNativeRtxBudgetSuppressed, std::memory_order_relaxed);
-    const bool runNativeDXR = nativeDxrRequested && !mNativeRtxBudgetSuppressed;
+    if (!nativeDxrRequested)
+    {
+        sNativeRtxBudgetHysteresis.backgroundFocusVramPaused = false;
+        sNativeRtxBudgetHysteresis.backgroundFocusVramPauseHoldUntil = {};
+    }
+    const auto suppressionPolicy = firedodo_gpu::evaluateDxrBudgetSuppressionPolicy(
+        nativeDxrRequested,
+        mNativeRtxBudgetSuppressed,
+        sNativeRtxBudgetHysteresis.backgroundFocusVramPaused,
+        probeControlled,
+        foregroundAllowCacheRetire);
+    // Publish cache-retire permission BEFORE the release store to sNativeRtxBudgetSuppressedFlag
+    // so concurrent worker threads acquiring the suppression flag can never observe a stale
+    // allowRetire=true during background-only focus pause or Frame 1 of foreground suppression.
+    sAllowDxrCacheRetireWhileSuppressed.store(
+        suppressionPolicy.allowCacheRetireWhileSuppressed, std::memory_order_relaxed);
+    const bool effectiveDxrBudgetSuppressed = suppressionPolicy.effectiveSuppressed;
+    sNativeRtxBudgetSuppressedFlag.store(effectiveDxrBudgetSuppressed, std::memory_order_release);
+    const bool runNativeDXR =
+        nativeDxrRequested && !mNativeRtxBudgetSuppressed && !sNativeRtxBudgetHysteresis.backgroundFocusVramPaused;
     const bool runNativeDLSSRR = runNativeDXR && isDLSSRREnabled();
     if (budgetProbe)
     {
         budgetProbe->nativeDxrAdmitted = runNativeDXR;
         budgetProbe->nativeRrAdmitted = runNativeDLSSRR;
-        budgetProbe->suppressed = mNativeRtxBudgetSuppressed;
+        budgetProbe->suppressed = effectiveDxrBudgetSuppressed;
     }
-    const FiredodoRenderSettingsSnapshot settingsSnap = firedodoCaptureRenderSettingsSnapshotMainThread();
+    FiredodoRenderSettingsSnapshot settingsSnap = firedodoCaptureRenderSettingsSnapshotMainThread();
+    // A film is only even if every picture waits for the screen.
+    settingsSnap.renderVSyncEnable = settingsSnap.renderVSyncEnable || WildfireFilm::pace() > 0.;
     FiredodoCameraAndWindowSnapshot camWinSnap{};
+    camWinSnap.waitForNextPicture = WildfireFilm::pace() > 0.;
     if (LLViewerCamera* const cam = LLViewerCamera::getInstance())
     {
         const LLVector3 pos = cam->getOrigin();
@@ -2956,7 +3289,10 @@ bool FiredodoRenderBridge::presentD3D12()
     camWinSnap.reflexBackendStreamline = (sReflexPacer.backend == ReflexBackendKind::Streamline);
 
     camWinSnap.nativeDxrRequested = nativeDxrRequested;
-    camWinSnap.gpuBudgetSuppressed = mNativeRtxBudgetSuppressed;
+    // Already while the user signs in, so that the world does not have to wait for it.
+    camWinSnap.makeDxrPipelines = isFullCutoverActive && mDXRSupported && mD3D12Device5 != nullptr &&
+        firedodo_d3d12_cutover::firedodoRayTracingAwaited() && gSavedSettings.getBOOL("RenderDirectXRaytracing");
+    camWinSnap.gpuBudgetSuppressed = effectiveDxrBudgetSuppressed;
     camWinSnap.runNativeDxr = runNativeDXR;
     camWinSnap.runNativeDlssRr = runNativeDLSSRR;
     camWinSnap.runNativeFrameGen = runNativeFrameGenRequested;
@@ -3353,8 +3689,12 @@ bool FiredodoRenderBridge::dispatchRayTracingForSnapshot(
     {
         *outReflectionTex = nullptr;
     }
+    if (gCubeSnapshot)
+    {
+        return false;
+    }
     sLastDxrShadowHitDistRes.store(nullptr, std::memory_order_relaxed);
-    if (!isDXREnabled() || firedodoIsNativeRtxBudgetSuppressed() || gCubeSnapshot)
+    if (!isDXREnabled() || firedodoIsNativeRtxBudgetSuppressed())
     {
         sPrevFrameDxrShadowMaskRes.store(nullptr, std::memory_order_release);
         return false;

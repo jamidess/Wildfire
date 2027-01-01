@@ -355,7 +355,8 @@ void LLFloaterPreferenceGraphicsAdvanced::disableUnavailableSettings()
     tonemapLabel->setEnabled(is_not_vintage);
     tonemapMix->setEnabled(is_not_vintage);
     exposureSlider->setEnabled(is_not_vintage);
-    cas_slider->setEnabled(is_not_vintage);
+    // 4.13: CAS Sharpness runs in the display post-process pass even when HDR Rendering is off.
+    cas_slider->setEnabled(true);
 }
 
 void LLFloaterPreferenceGraphicsAdvanced::refreshEnabledState()

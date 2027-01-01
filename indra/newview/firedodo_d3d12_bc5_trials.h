@@ -6,6 +6,8 @@
 #include <atomic>
 #include <cstdint>
 
+class LLImageRaw;
+
 namespace firedodo_d3d12_bc5
 {
 inline constexpr std::uint32_t kSceneLimit = 16u;
@@ -107,4 +109,5 @@ bool firedodoNotifyWorldTextureRawCreated(
     bool allowNewSlotAllocation,
     firedodo_d3d12_bc5::RawRole role,
     std::uint32_t& earlyTrial,
-    bool observeBc5Raw = false) noexcept;
+    bool observeBc5Raw = false,
+    LLImageRaw* decoded = nullptr) noexcept; // the owner of rawPixels: read by a worker, so that nothing is copied here

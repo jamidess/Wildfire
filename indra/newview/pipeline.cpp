@@ -374,6 +374,7 @@ bool LLPipeline::RenderWaterPBRFresnel;
 bool LLPipeline::RenderCloudShadows;
 F32  LLPipeline::RenderCloudShadowStrength;
 bool LLPipeline::RenderLitParticles;
+bool LLPipeline::RenderSoftParticles;
 LLTrace::EventStatHandle<S64> LLPipeline::sStatBatchSize("renderbatchsize");
 
 // const U32 LLPipeline::MAX_PREVIEW_WIDTH = 512;
@@ -820,6 +821,7 @@ void LLPipeline::init()
     connectRefreshCachedSettingsSafe("RenderCloudShadows");
     connectRefreshCachedSettingsSafe("RenderCloudShadowStrength");
     connectRefreshCachedSettingsSafe("RenderLitParticles");
+    connectRefreshCachedSettingsSafe("RenderSoftParticles");
     connectRefreshCachedSettingsSafe("RenderDLSSMode");
     connectRefreshCachedSettingsSafe("FSRenderVignette");   // <FS:CR> Import Vignette from Exodus
     // <FS:Ansariel> Make change to RenderAttachedLights & RenderAttachedParticles instant
@@ -988,6 +990,7 @@ void LLPipeline::cleanup()
     assertInitialized();
 
     mGroupQ1.clear() ;
+    mHandoverGroups.clear();
     sDeferredSuppressedQ1.clear();
     sDeferredSuppressedBuildQ1.clear();
     sD3D12PriorityRebuildScheduler.reset();
@@ -1848,6 +1851,7 @@ void LLPipeline::refreshCachedSettings()
     RenderCloudShadows = gSavedSettings.getBOOL("RenderCloudShadows");
     RenderCloudShadowStrength = gSavedSettings.getF32("RenderCloudShadowStrength");
     RenderLitParticles = gSavedSettings.getBOOL("RenderLitParticles");
+    RenderSoftParticles = gSavedSettings.getBOOL("RenderSoftParticles");
     if (gSavedSettings.controlExists("RenderDLSSMode"))
     {
         static bool sAaSyncInitialized = false;
@@ -4577,7 +4581,7 @@ inline bool firedodoIsDistantCloudGatedThisFrame(const LLVOAvatar* av) noexcept
             return slot.cloudGated;
         }
     }
-    constexpr F32 kNearCloudRadiusSq = 20.0f * 20.0f;
+    constexpr F32 kNearCloudRadiusSq = 32.0f * 32.0f;
     bool gated = false;
     const LLVector3 avPos = av->getRenderPosition();
     const F32 camDistSq = (avPos - LLViewerCamera::getInstance()->getOrigin()).lengthSquared();
@@ -4590,7 +4594,7 @@ inline bool firedodoIsDistantCloudGatedThisFrame(const LLVOAvatar* av) noexcept
         {
             const U32 frameNum = static_cast<U32>(LLFrameTimer::getFrameCount());
             const U32 localId = static_cast<U32>(av->getLocalID());
-            gated = ((frameNum + localId) & 7u) != 0u;
+            gated = ((frameNum + localId) & 1u) != 0u;
         }
     }
     if (memoEpoch != 0u)
@@ -4904,6 +4908,42 @@ inline firedodo_step2a_cache::StateSortGroupThrottleInput firedodoBuildStateSort
 }
 } // namespace
 
+void LLPipeline::markHandover(LLSpatialGroup* left, LLSpatialGroup* entered)
+{
+    for (LLSpatialGroup* group : {entered, left})
+    {
+        if (group && !group->isDead() && group->getElementCount() > 0 &&
+            (mHandoverGroups.empty() || mHandoverGroups.back().get() != group))
+        {
+            mHandoverGroups.push_back(group);
+        }
+    }
+}
+
+void LLPipeline::rebuildHandoverGroups()
+{
+    if (mHandoverGroups.empty())
+    {
+        return;
+    }
+    LLTimer timer;
+    U32 rebuilt = 0u;
+    for (auto& group : mHandoverGroups)
+    {
+        if (!group->isDead() && group->hasState(LLSpatialGroup::GEOM_DIRTY) &&
+            !firedodoIsSuppressedImpostorBridgeGroup(group))
+        {
+            group->rebuildGeom();
+            ++rebuilt;
+        }
+    }
+    mHandoverGroups.clear();
+    if (rebuilt)
+    {
+        mHandoverGroupSec += 0.25f * (timer.getElapsedTimeF32().value() / F32(rebuilt) - mHandoverGroupSec);
+    }
+}
+
 void LLPipeline::rebuildPriorityGroups()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
@@ -4987,7 +5027,11 @@ void LLPipeline::rebuildPriorityGroups()
     F32 kMaxPriorityRebuildBudgetSec = use_d3d12_combined_budget
         ? getD3D12RemainingRebuildBudgetSec()
         : (zero_gl_started ? 0.0035f : (d3d12_cutover ? 0.0025f : 0.004f));
-    size_t min_urgent_groups_per_frame = state_sort_budget_opt ? 2u : (zero_gl_started ? 16u : 1u);
+    size_t min_urgent_groups_per_frame = state_sort_budget_opt ? 6u : (zero_gl_started ? 16u : 1u);
+    if (zero_gl_started && !is_priority_rebuild_cam_moving && !mGroupQ1.empty())
+    {
+        kMaxPriorityRebuildBudgetSec = llmax(kMaxPriorityRebuildBudgetSec, 0.0030f);
+    }
     if (zero_gl_started && is_priority_rebuild_cam_moving)
     {
         kMaxPriorityRebuildBudgetSec = llmin(kMaxPriorityRebuildBudgetSec, state_sort_budget_opt ? 0.0018f : 0.0035f);
@@ -5568,7 +5612,8 @@ void LLPipeline::updateGeom(F32 max_dtime, bool nativeSkyQueue)
             drawablep->clearState(LLDrawable::IN_REBUILD_Q);
             return true;
         },
-        [&] { return time_sliced && update_timer.getElapsedTimeF32() >= effective_max_dtime; });
+        // Prims that change group on the way need their groups rebuilt in this frame too.
+        [&] { return time_sliced && update_timer.getElapsedTimeF32().value() + F32(mHandoverGroups.size()) * mHandoverGroupSec >= effective_max_dtime; });
 
     if (!mBuildQ1.empty() && visited_in_main_pass < initial_q_size)
     {
@@ -5708,6 +5753,7 @@ void LLPipeline::updateGeom(F32 max_dtime, bool nativeSkyQueue)
         }
         sFiredodoFirstBakeFocusStats.drawablesGranted += focus_att_done;
     }
+    rebuildHandoverGroups();
     updateMovedList(mMovedBridge);
 }
 
@@ -8203,7 +8249,7 @@ void LLPipeline::postSort(LLCamera& camera, FiredodoHudGltfInputs* hudGltfInputs
                         if (!did_rebuild_since_timer_check && skipped_since_timer_check < 32u) return false;
                         did_rebuild_since_timer_check = false;
                         skipped_since_timer_check = 0u;
-                        return post_sort_geom_timer.getElapsedTimeF32().value() >= kMaxPostSortGeomSec;
+                        return post_sort_geom_timer.getElapsedTimeF32().value() + F32(mHandoverGroups.size()) * mHandoverGroupSec >= kMaxPostSortGeomSec;
                     });
                 if (budget_mbuildq1 && !mBuildQ1.empty() && visited_in_main_pass < initial_q_size)
                 {
@@ -8241,6 +8287,7 @@ void LLPipeline::postSort(LLCamera& camera, FiredodoHudGltfInputs* hudGltfInputs
                         mBuildQ1.splice(mBuildQ1.begin(), retained_prefix);
                     }
                 }
+                rebuildHandoverGroups();
                 if (budget_mbuildq1)
                 {
                     addD3D12SpentRebuildTimeSec(post_sort_geom_timer.getElapsedTimeF32().value());
@@ -8953,7 +9000,7 @@ void LLPipeline::postSort(LLCamera& camera, FiredodoHudGltfInputs* hudGltfInputs
         const LLVector3 curCamOrigin = camera.getOrigin();
         const bool isWorldMainPass =
             (LLViewerCamera::sCurCameraID == LLViewerCamera::CAMERA_WORLD) &&
-            !sReflectionRender && !gCubeSnapshot;
+            !sReflectionRender && !gCubeSnapshot && !sRenderingHUDs;
         const bool camStationary =
             isWorldMainPass &&
             sHasLastAlphaSortCamOrigin &&
@@ -9452,6 +9499,20 @@ namespace
 template <typename RTPack>
 void resolveZeroGlSafeMainViewportExtent(const RTPack* rt, bool useDeferredScreen, U32& outW, U32& outH) noexcept
 {
+    // Single-pass high-res snapshots (e.g. 4K/6K photos with UI hidden) temporarily enlarge
+    // mWorldViewRectRaw beyond the live client window so GBuffer/DXR/mip budgets match the photo target.
+    if (gSnapshot && gViewerWindow &&
+        !gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI))
+    {
+        const S32 wvW = gViewerWindow->getWorldViewWidthRaw();
+        const S32 wvH = gViewerWindow->getWorldViewHeightRaw();
+        if (wvW > 0 && wvH > 0)
+        {
+            outW = static_cast<U32>(wvW);
+            outH = static_cast<U32>(wvH);
+            return;
+        }
+    }
     U32 w = rt ? (rt->width > 0 ? rt->width : (useDeferredScreen ? rt->deferredScreen.getWidth() : rt->screen.getWidth())) : 0u;
     U32 h = rt ? (rt->height > 0 ? rt->height : (useDeferredScreen ? rt->deferredScreen.getHeight() : rt->screen.getHeight())) : 0u;
     if (gViewerWindow)

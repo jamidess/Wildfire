@@ -6,8 +6,11 @@
 // Included via firedodo_render_bridge_internal.h.
 #pragma once
 
+#include "firedodo_d3d12_kept_surfaces_internal.h"
+
 // --- Shared block from firedodo_render_bridge.cpp (lines 25261-25417) ---
-inline ID3D12Resource* MakeD3D12Tex(ID3D12Device* dev, UINT w, UINT h, DXGI_FORMAT fmt, bool uav)
+// owner is the pointer that will hold the surface (see createWorldSurface).
+inline ID3D12Resource* MakeD3D12Tex(ID3D12Device* dev, UINT w, UINT h, DXGI_FORMAT fmt, bool uav, const void* owner)
 {
     if (!dev || w == 0 || h == 0) return nullptr;
     D3D12_HEAP_PROPERTIES hp = {};
@@ -23,8 +26,8 @@ inline ID3D12Resource* MakeD3D12Tex(ID3D12Device* dev, UINT w, UINT h, DXGI_FORM
     rd.Layout           = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     rd.Flags            = uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
     ID3D12Resource *t = nullptr;
-    HRESULT hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                             __uuidof(ID3D12Resource), reinterpret_cast<void **>(&t));
+    HRESULT hr = firedodo_d3d12_kept_surfaces::createWorldSurface(
+        dev, &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, &t, owner);
     if (FAILED(hr) || !t) return nullptr;
     (void)t->SetName(uav ? L"Firedodo_InteropUavTex" : L"Firedodo_InteropTex");
     return t;
@@ -227,6 +230,7 @@ struct FiredodoDxrBindlessSceneV1
     ID3D12Resource* depthResource;
     ID3D12Resource* normalRoughnessResource;
     float invViewProj[16];
+    float viewProj[16];
     float sunDirWorld[4];
     float cameraOriginWorld[4];
     ID3D12Resource* primaryAlbedoResource;
@@ -235,7 +239,14 @@ struct FiredodoDxrBindlessSceneV1
     uint32_t restirOpaqueActive;
     float camNearZ;
     float camFarZ;
-    uint32_t restirLightSlotChangedMask[4];
+    uint32_t restirLightSlotChangedMask[16];
+    uint32_t restirTop4SrvLogicalSlot;
+    uint32_t restirTop4UavLogicalSlot;
+    uint32_t airLightSrvLogicalSlot;
+    uint32_t airLightUavLogicalSlot;
+    uint32_t restirGiSlotBase;
+    uint32_t skyAndDynamicSlotBase;
+    float frameDeltaSeconds;
     float rtxShadowPenumbra;
     bool depthIsPixelShaderResource;
     bool waterRtActive;
@@ -256,6 +267,7 @@ extern bool firedodoCompileD3D12Sm66BindlessBytecode(ID3D12Device* dev, const ch
 extern bool firedodoCompileD3D12Sm69BindlessBytecode(ID3D12Device* dev, const char* cacheTag, const char* hlslSrc, size_t hlslLen, const char* entryPoint, const char* targetProfile, const D3D_SHADER_MACRO* defines, std::vector<uint8_t>& outBytecode, std::string* outError) noexcept;
 extern const char* firedodoGetBindlessDxrRaytracingHlsl() noexcept;
 extern const char* firedodoGetDxrOmmBakeHlsl() noexcept;
+extern const char* firedodoGetDxrNrcTrainHlsl() noexcept;
 
 // Viewer RTT 3D preview & snapshot present-suppression scopes provided by firedodo_viewer_d3d12_scopes_internal.h.
 

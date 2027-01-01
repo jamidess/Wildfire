@@ -11,10 +11,19 @@
 #include "llviewerprecompiledheaders.h"
 #include "firedodo_render_bridge.h"
 #include "firedodo_native_sky_texture.h"
+#include "firedodo_pipeline_progress.h"
 #include "firedodo_native_world_object_registry.h"
 #include "firedodo_native_continuous_world_bridge.h"
 
 namespace { FiredodoRenderBridge* sExistingFiredodoBridge = nullptr; }
+
+void firedodoBuildPipelinesBehindThePicture() noexcept {}
+
+bool firedodoPipelineBuildProgress(std::size_t& outDone, std::size_t& outTotal) noexcept
+{
+    outDone = outTotal = 0u;
+    return false;
+}
 
 FiredodoRenderBridge* FiredodoRenderBridge::getExistingInstance()
 {
@@ -230,6 +239,7 @@ void FiredodoRenderBridge::setDXREnabled(bool) {}
 bool FiredodoRenderBridge::buildSceneBVH() { return false; }
 bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack&) { return false; }
 bool FiredodoRenderBridge::allocateRTResources(U32, U32) { return false; }
+void FiredodoRenderBridge::followWorldSize(U32, U32, void*) noexcept {}
 void FiredodoRenderBridge::releaseRTResources() {}
 
 bool FiredodoRenderBridge::initVRS() { return false; }

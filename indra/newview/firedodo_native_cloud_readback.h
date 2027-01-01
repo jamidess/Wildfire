@@ -601,7 +601,34 @@ public:
             } else {
                 for(double& value:color) value*=double(toneMap.manualExposure)*double(dynamicExposure);
                 const auto exposed=color;
-                if(toneMap.transfer==SdrTransfer::AcesHillSrgb) {
+                if(toneMap.transfer==SdrTransfer::AgxPunchySrgb) {
+                    constexpr double insetM[3][3]={
+                        {0.842479062253094,0.0784335999999992,0.0792237451477643},
+                        {0.0423282422610123,0.878468636469772,0.0791661274605434},
+                        {0.0423756549057051,0.0784336,0.879142973793104}};
+                    constexpr double outsetM[3][3]={
+                        {1.19687900512017,-0.0980208811401368,-0.0990297440797205},
+                        {-0.0528968517574562,1.15190312990417,-0.0989611768448433},
+                        {-0.0529716355144438,-0.0980434501171241,1.15107367264116}};
+                    std::array<double,3> curved{};
+                    for(unsigned row=0;row<3;++row) {
+                        double ins=0;
+                        for(unsigned col=0;col<3;++col) ins+=insetM[row][col]*(exposed[col]*1.30);
+                        const double t=(std::clamp(std::log2(std::max(ins,1e-10)),-10.2,2.4)+10.2)/12.6;
+                        const double t2=t*t, t4=t2*t2;
+                        curved[row]=15.5*t4*t2-40.14*t4*t+31.96*t4-6.868*t2*t+0.4298*t2+0.1191*t-0.00232;
+                    }
+                    for(unsigned row=0;row<3;++row) {
+                        double outC=0;
+                        for(unsigned col=0;col<3;++col) outC+=outsetM[row][col]*curved[col];
+                        color[row]=std::pow(std::clamp(outC,0.0,1.0),1.45*2.2);
+                    }
+                    const double luma=0.2126*color[0]+0.7152*color[1]+0.0722*color[2];
+                    const double peak=std::max(color[0],std::max(color[1],color[2]));
+                    const double st=std::clamp((peak-0.55)/(0.98-0.55),0.0,1.0);
+                    const double satBoost=1.0+0.14*(1.0-st*st*(3.0-2.0*st));
+                    for(double& value:color) value=std::clamp(luma+(value-luma)*satBoost,0.0,1.0);
+                } else if(toneMap.transfer==SdrTransfer::AcesHillSrgb) {
                     constexpr double inputMatrix[3][3]={
                         {.59719,.35458,.04823},{.07600,.90834,.01566},{.02840,.13383,.83777}};
                     constexpr double outputMatrix[3][3]={

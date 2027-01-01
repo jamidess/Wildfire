@@ -325,7 +325,7 @@ namespace firedodo_d3d12_scene
             const auto* volume = static_cast<const LLVOVolume*>(object)->getVolume();
             if (!volume) return true;
             if (prior.face >= volume->getNumVolumeFaces()) return false;
-            const auto& geometry = volume->getVolumeFace(prior.face);
+            const auto& geometry = volume->peekVolumeFace(prior.face);
             if (geometry.mNumVertices < 3 || geometry.mNumIndices < 3) return false;
             const LLDrawable* drawable = object->mDrawable.get();
             const LLFace* face = drawable && !drawable->isDead() && prior.face < drawable->getNumFaces()
@@ -1272,6 +1272,7 @@ namespace firedodo_d3d12_scene
                 completedEep,
                 skyTextureProof,
                 light_input,
+                pbrSkyLightingReady ? &pbrSkyLighting : nullptr,
                 (renderShadowDetailSceneSetting() >= 2),
                 scenePassCallbacks,
                 mergedVerts,
@@ -1283,6 +1284,9 @@ namespace firedodo_d3d12_scene
                 sFrameWaterRegionDiscontinuitiesCount,
             },
             waterSkyLightsOut);
+        // From here on the surfaces, the traced light and the probes see what the clouds leave of the sun.
+        pbrSkyLighting.skySunlightScale *= firedodo_weather::sunScaleUnder(
+            waterSkyLightsOut.weatherDaylight, pbrSkyLighting.classicMode > 0.5f);
         moveHandleTriangles = waterSkyLightsOut.moveHandleTriangles;
         rotateHandleTriangles = waterSkyLightsOut.rotateHandleTriangles;
         scaleHandleTriangles = waterSkyLightsOut.scaleHandleTriangles;
@@ -1319,7 +1323,12 @@ namespace firedodo_d3d12_scene
                 waterSkyLightsOut.probeLinearSun,
                 waterSkyLightsOut.probeLinearAmb,
                 waterSkyLightsOut.probeLinearSky,
+                waterSkyLightsOut.eepSunColorAndIntensity,
+                waterSkyLightsOut.eepSkyZenithAndMoon,
+                waterSkyLightsOut.eepSkyHorizonAndHaze,
+                waterSkyLightsOut.eepCloudColorAndDensity,
                 waterSkyLightsOut.waterFogColor,
+                waterSkyLightsOut.punctualLights,
                 scenePassCallbacks,
             },
             localProbesOut);
@@ -2061,6 +2070,12 @@ namespace firedodo_d3d12_scene
                         0.0f,       0.0f,                           2.0f * hudZoom, 0.0f,
                         zScaleHud,  0.0f,                           0.0f,           zBiasHud,
                         0.0f,       0.0f,                           0.0f,           1.0f};
+                    // The HUD and the clicks on it follow the camera's part of the window.
+                    if (camera_projection && camera_projection->mainWorld)
+                    {
+                        widenProjectionToWindow(hudRootToClipMat, camera_projection->windowLeft, camera_projection->windowBottom,
+                                                camera_projection->windowWide, camera_projection->windowHigh);
+                    }
                     hudTransformReady = true;
                     return true;
                 };
@@ -2200,8 +2215,8 @@ namespace firedodo_d3d12_scene
                                         for (U32 ei : kTriEdges)
                                         {
                                             const auto& hp = sFrameSelectionOutlineMeshVerts[meshVertBase + triI[ei]].position;
-                                            const float cx = hudRootToClipMat[1] * hp[1];
-                                            const float cy = hudRootToClipMat[6] * hp[2];
+                                            const float cx = hudRootToClipMat[1] * hp[1] + hudRootToClipMat[3];
+                                            const float cy = hudRootToClipMat[6] * hp[2] + hudRootToClipMat[7];
                                             const float cz = std::clamp(hudRootToClipMat[8] * hp[0] + hudRootToClipMat[11], 0.05f, 0.95f);
                                             sFrameSelectionOutlineHudLineVerts.push_back({
                                                 {cx, cy, cz},
@@ -2972,6 +2987,7 @@ namespace firedodo_d3d12_scene
         st.pbrSkyLighting = pbrSkyLighting;
         st.pbrSkyLightingFrame = frameNum;
         st.pbrSkyLightingReady = pbrSkyLightingReady;
+        st.weatherDaylight = waterSkyLightsOut.weatherDaylight;
         if (auto* profile = firedodo_display_environment::current;
             profile && profile->viewerFrame == frameNum && pbrSkyLightingReady)
         {
@@ -2982,36 +2998,43 @@ namespace firedodo_d3d12_scene
         st.eepSkyParamsReady = frameEepSkyParamsReady;
         {
             U64 nextEpoch = st.displayAndExposurePolicy.epoch > 0u ? st.displayAndExposurePolicy.epoch : 1u;
-            const float dxCam = camOriginArr[0] - st.lastExposureEpochCamOrigin[0];
-            const float dyCam = camOriginArr[1] - st.lastExposureEpochCamOrigin[1];
-            const float dzCam = camOriginArr[2] - st.lastExposureEpochCamOrigin[2];
-            const float camJumpSq = dxCam * dxCam + dyCam * dyCam + dzCam * dzCam;
-            const bool regionChanged = (probeRegionHandle != 0u && st.lastExposureEpochRegion != probeRegionHandle);
-            const bool cameraCut = !st.hasLastExposureEpochCam || !std::isfinite(camJumpSq) || camJumpSq > (32.0f * 32.0f);
-            const U64 curSkyEnvRev = LLEnvironment::instanceExists()
-                ? LLEnvironment::instance().getSkyLightingUniformRevision()
-                : 0u;
-            const bool skyEnvChanged =
-                (curSkyEnvRev != 0u && st.lastExposureEpochSkyRev != 0u && curSkyEnvRev != st.lastExposureEpochSkyRev);
-            const bool transferModeChanged =
-                (st.lastExposureEpochTransfer != 0xFFFFFFFFu) &&
-                (st.lastExposureEpochTransfer != displayAndExposurePolicy.transfer ||
-                 st.lastExposureEpochLegacy != displayAndExposurePolicy.legacy ||
-                 st.lastExposureEpochNoPost != displayAndExposurePolicy.noPost);
-            if (regionChanged || cameraCut || skyEnvChanged || transferModeChanged)
+            if (!gSnapshot)
             {
-                ++nextEpoch;
-                st.lastExposureEpochRegion = probeRegionHandle;
-                st.hasLastExposureEpochCam = true;
+                const float dxCam = camOriginArr[0] - st.lastExposureEpochCamOrigin[0];
+                const float dyCam = camOriginArr[1] - st.lastExposureEpochCamOrigin[1];
+                const float dzCam = camOriginArr[2] - st.lastExposureEpochCamOrigin[2];
+                const float camJumpSq = dxCam * dxCam + dyCam * dyCam + dzCam * dzCam;
+                const bool regionChanged = (probeRegionHandle != 0u && st.lastExposureEpochRegion != probeRegionHandle);
+                const bool cameraCut = !st.hasLastExposureEpochCam || !std::isfinite(camJumpSq) || camJumpSq > (32.0f * 32.0f);
+                // Track discrete EEP/preset changes rather than per-frame updateSettingsUniforms() writes:
+                // getSkyLightingUniformRevision() increments on every display() call (including every tile
+                // of a high-res snapshot), which broke temporal eye adaptation and defeated snapshot
+                // exposure freezing across tiles.
+                const U64 curSkyEnvRev = LLEnvironment::instanceExists()
+                    ? LLEnvironment::instance().getEnvironmentSelectionRevision()
+                    : 0u;
+                const bool skyEnvChanged =
+                    (curSkyEnvRev != 0u && st.lastExposureEpochSkyRev != 0u && curSkyEnvRev != st.lastExposureEpochSkyRev);
+                const bool transferModeChanged =
+                    (st.lastExposureEpochTransfer != 0xFFFFFFFFu) &&
+                    (st.lastExposureEpochTransfer != displayAndExposurePolicy.transfer ||
+                     st.lastExposureEpochLegacy != displayAndExposurePolicy.legacy ||
+                     st.lastExposureEpochNoPost != displayAndExposurePolicy.noPost);
+                if (regionChanged || cameraCut || skyEnvChanged || transferModeChanged)
+                {
+                    ++nextEpoch;
+                    st.lastExposureEpochRegion = probeRegionHandle;
+                    st.hasLastExposureEpochCam = true;
+                }
+                if (curSkyEnvRev != 0u)
+                {
+                    st.lastExposureEpochSkyRev = curSkyEnvRev;
+                }
+                st.lastExposureEpochTransfer = displayAndExposurePolicy.transfer;
+                st.lastExposureEpochLegacy = displayAndExposurePolicy.legacy;
+                st.lastExposureEpochNoPost = displayAndExposurePolicy.noPost;
+                st.lastExposureEpochCamOrigin = camOriginArr;
             }
-            if (curSkyEnvRev != 0u)
-            {
-                st.lastExposureEpochSkyRev = curSkyEnvRev;
-            }
-            st.lastExposureEpochTransfer = displayAndExposurePolicy.transfer;
-            st.lastExposureEpochLegacy = displayAndExposurePolicy.legacy;
-            st.lastExposureEpochNoPost = displayAndExposurePolicy.noPost;
-            st.lastExposureEpochCamOrigin = camOriginArr;
             displayAndExposurePolicy.epoch = nextEpoch;
             st.displayAndExposurePolicy = displayAndExposurePolicy;
             st.displayAndExposurePolicyFrame = frameNum;

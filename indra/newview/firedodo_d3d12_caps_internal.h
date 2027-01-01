@@ -47,6 +47,8 @@ namespace firedodo_d3d12_caps
         bool opacityMicromapsSupported = false;
         bool serActuallyReorders = false;
         std::uint32_t highestShaderModel = 0u;
+        std::uint32_t linearAlgebraTier = 0u;
+        bool neuralRadianceCacheSupported = false;
     };
 
     struct QueueClockCalibration
@@ -172,6 +174,21 @@ namespace firedodo_d3d12_caps
         }
         caps.opacityMicromapsSupported = (caps.raytracingTier >= 12u) && (caps.highestShaderModel >= 0x69u);
 
+        // Phase 2A (NRC): Probe D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT (enum 77, Agility SDK 1.621+ / SM 6.10)
+        // safely via POD layout so standalone tests work with or without Agility SDK 1.621+ headers.
+        struct LinearAlgebraSupportProbe
+        {
+            UINT linearAlgebraTier = 0u;
+        };
+        LinearAlgebraSupportProbe laProbe{};
+        if (SUCCEEDED(dev->CheckFeatureSupport(
+                static_cast<D3D12_FEATURE>(77), &laProbe, sizeof(laProbe))))
+        {
+            caps.linearAlgebraTier = static_cast<std::uint32_t>(laProbe.linearAlgebraTier);
+        }
+        caps.neuralRadianceCacheSupported =
+            (caps.highestShaderModel >= 0x6Au) && (caps.linearAlgebraTier >= 0x10u);
+
         return caps;
     }
 
@@ -235,7 +252,9 @@ namespace firedodo_d3d12_caps
             << " enhBar=" << (c.enhancedBarriersSupported ? 1 : 0)
             << " gpuUpload=" << (c.gpuUploadHeapSupported ? 1 : 0)
             << " omm=" << (c.opacityMicromapsSupported ? 1 : 0)
-            << " ser=" << (c.serActuallyReorders ? 1 : 0);
+            << " ser=" << (c.serActuallyReorders ? 1 : 0)
+            << " linalg=0x" << std::hex << c.linearAlgebraTier << std::dec
+            << " nrc=" << (c.neuralRadianceCacheSupported ? 1 : 0);
         return oss.str();
     }
 

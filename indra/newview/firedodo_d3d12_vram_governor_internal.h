@@ -68,6 +68,10 @@ namespace firedodo_d3d12_vram_governor
     inline constexpr std::uint64_t kOvershootElevatedBytes = 128ull * kMiB;
     inline constexpr std::uint64_t kOvershootSevereBytes = 384ull * kMiB;
     inline constexpr std::uint64_t kOvershootCriticalBytes = 640ull * kMiB;
+    // Textures above their target are no shortage in themselves: the target leaves up to 2 GiB free, and the clean-up
+    // brings them back to it in its own time. The levels cost sharpness, bodies and spare buffers, so they count only
+    // what is missing from this much free memory: one step at 1280 MiB free, the next at 1024, the last at 768.
+    inline constexpr std::uint64_t kOvershootFreeFloorBytes = 1408ull * kMiB;
 
     inline constexpr std::uint64_t computeNetNonLocalBytes(
         std::uint64_t dxgiNonLocalUsageBytes,
@@ -203,6 +207,9 @@ namespace firedodo_d3d12_vram_governor
                 : 0u;
             const std::uint64_t usagePct =
                 (in.dxgiLocalUsageBytes * 100u) / in.dxgiLocalBudgetBytes;
+            const std::uint64_t shortBytes = (headroom < kOvershootFreeFloorBytes)
+                ? std::min(out.worldOvershootBytes, kOvershootFreeFloorBytes - headroom)
+                : 0u;
             const std::uint64_t nonLocalGrowth =
                 (in.dxgiNonLocalBaselineBytes > 0u && out.nonLocalEffectiveBytes > in.dxgiNonLocalBaselineBytes)
                     ? (out.nonLocalEffectiveBytes - in.dxgiNonLocalBaselineBytes)
@@ -223,7 +230,7 @@ namespace firedodo_d3d12_vram_governor
             const bool isCritical =
                 (headroom < criticalHeadroom) ||
                 (usagePct >= criticalUsagePct) ||
-                (out.worldOvershootBytes >= kOvershootCriticalBytes) ||
+                (shortBytes >= kOvershootCriticalBytes) ||
                 (out.nonLocalDemotionDetected &&
                  (usagePct >= severeUsagePct || out.worldOvershootBytes >= kOvershootSevereBytes));
 
@@ -231,14 +238,14 @@ namespace firedodo_d3d12_vram_governor
                 isCritical ||
                 (headroom < severeHeadroom) ||
                 (usagePct >= severeUsagePct) ||
-                (out.worldOvershootBytes >= kOvershootSevereBytes) ||
+                (shortBytes >= kOvershootSevereBytes) ||
                 out.nonLocalDemotionDetected;
 
             const bool isElevated =
                 isSevere ||
                 (headroom < elevatedHeadroom) ||
                 (usagePct >= elevatedUsagePct) ||
-                (out.worldOvershootBytes >= kOvershootElevatedBytes);
+                (shortBytes >= kOvershootElevatedBytes);
 
             if (isCritical)
             {

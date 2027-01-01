@@ -36,12 +36,14 @@
 class LLLineEditor;
 class LLSLURL;
 class LLCredential;
+class WildfireLoginView;
 
 class FSPanelLogin:
     public LLPanel,
     public LLViewerMediaObserver
 {
     LOG_CLASS(FSPanelLogin);
+    friend class WildfireLoginView;
 public:
     FSPanelLogin(const LLRect &rect,
                 void (*callback)(S32 option, void* user_data),
@@ -49,11 +51,14 @@ public:
     ~FSPanelLogin();
 
     virtual void setFocus( bool b );
+    void draw() override;
 
     static void show(const LLRect &rect,
         void (*callback)(S32 option, void* user_data),
         void* callback_data);
     static void reshapePanel();
+    // Build it anew if another look has been chosen for it. The chosen account stays chosen.
+    static void changeLook();
 
     static void setFields(LLPointer<LLCredential> credential, bool from_startup = false);
 
@@ -141,6 +146,8 @@ private:
     static std::string  sPendingNewGridURI;
 
     bool            mInitialized;
+
+    WildfireLoginView* mWildfire = nullptr;     // what is seen, if it is Wildfire's own login screen
 };
 
 #endif //FS_PANELLOGIN_H

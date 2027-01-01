@@ -802,10 +802,10 @@ namespace firedodo_d3d12_cutover
                     const std::uint8_t a = srcRgbaPixels[pxBase + alphaCompOffset];
                     minAlpha = std::min(minAlpha, a);
                     maxAlpha = std::max(maxAlpha, a);
-                    if (a < 64u)
+                    if (a < 16u)
                     {
                         ++transparentAlphaSamples;
-                        if (srcHasRgbChannels && a < 16u)
+                        if (srcHasRgbChannels)
                         {
                             const std::uint8_t pr = srcRgbaPixels[pxBase + 0u];
                             const std::uint8_t pg = srcRgbaPixels[pxBase + 1u];
@@ -822,7 +822,7 @@ namespace firedodo_d3d12_cutover
                             }
                         }
                     }
-                    else if (a > 210u)
+                    else if (a >= 224u)
                     {
                         ++opaqueAlphaSamples;
                     }
@@ -839,14 +839,8 @@ namespace firedodo_d3d12_cutover
             opaqueAlphaSamples = 1u;
         }
         const U32 totalAlphaSamples = transparentAlphaSamples + opaqueAlphaSamples + midAlphaSamples;
-        const bool hasEnoughMaskHoles =
-            (transparentAlphaSamples * 100u >= totalAlphaSamples) ||
-            (transparentAlphaSamples >= 16u && (midAlphaSamples * 4u <= transparentAlphaSamples));
-        const bool hasAlphaMaskPixels =
-            (totalAlphaSamples > 0u) &&
-            (opaqueAlphaSamples * 20u >= totalAlphaSamples) &&
-            hasEnoughMaskHoles &&
-            (midAlphaSamples * 3u <= (transparentAlphaSamples + opaqueAlphaSamples));
+        const bool hasAlphaMaskPixels = classifyWorldTextureAlphaMaskSamples(
+            transparentAlphaSamples, midAlphaSamples, opaqueAlphaSamples);
         const bool hasZeroAlphaColoredArtwork =
             srcHasRgbChannels && transparentAlphaSamples > 0u &&
             (zeroAlphaColoredSamples * 4u >= transparentAlphaSamples);

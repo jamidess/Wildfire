@@ -133,6 +133,7 @@ public:
     void                        update(const LLViewerCamera * cam);
     void                        update(const LLViewerCamera * cam, FiredodoWorldEepLighting* eep_lighting);
     U64                         getSkyLightingUniformRevision() const noexcept { return mSkyLightingUniformRevision; }
+    U64                         getEnvironmentSelectionRevision() const noexcept { return mEnvironmentSelectionRevision; }
     // Borrowed for the synchronous world recorder until the next settings update.
     const FiredodoWorldEepLighting* getPublishedSkyLighting() const noexcept;
 
@@ -388,6 +389,7 @@ private:
     EnvSelection_t              mSelectedEnvironment;
     void                        updateSettingsUniforms(FiredodoWorldEepLighting* eep_lighting);
     U64                         mSkyLightingUniformRevision = 0;
+    U64                         mEnvironmentSelectionRevision = 0;
     DayInstance::ptr_t          mCurrentEnvironment;
 
     LLSettingsSky::ptr_t        mSelectedSky;

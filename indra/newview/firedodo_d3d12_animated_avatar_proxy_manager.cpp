@@ -11,6 +11,8 @@
 #include "lldir.h"
 #include "llfile.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -38,6 +40,16 @@ namespace firedodo_d3d12_avatar_proxy
         {
             return std::filesystem::path(
                 std::u8string_view(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()));
+        }
+
+        inline void clearProxyLodInterpState(ProxyLodGpuUploadState& lg) noexcept
+        {
+            lg.prevChunkPalettes.clear();
+            lg.interpStartChunkPalettes.clear();
+            lg.interpTargetChunkPalettes.clear();
+            lg.interpSpanFrames = 1u;
+            lg.interpStepFrames = 0u;
+            lg.interpActive = false;
         }
     }
 
@@ -116,7 +128,117 @@ namespace firedodo_d3d12_avatar_proxy
         {
             return false;
         }
-        return deserializeProxyBlob(buf.data(), buf.size(), geomHash, outProxy);
+        const bool ok = deserializeProxyBlob(buf.data(), buf.size(), geomHash, outProxy);
+        if (ok)
+        {
+            std::error_code ec;
+            std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), ec);
+        }
+        return ok;
+    }
+
+    void AnimatedAvatarProxyManager::pruneDiskCacheIfNeeded(bool startupScan) const
+    {
+        std::string cacheDirCopy;
+        {
+            std::lock_guard<std::mutex> lock(mCacheDirMutex);
+            cacheDirCopy = mDiskCacheDir;
+        }
+        if (cacheDirCopy.empty())
+        {
+            return;
+        }
+        std::unique_lock<std::mutex> pruneLock(mDiskPruneMutex, std::try_to_lock);
+        if (!pruneLock.owns_lock())
+        {
+            return;
+        }
+
+        constexpr std::uint64_t kMaxDiskCacheBytes = 768ull * 1024ull * 1024ull;
+        constexpr std::uint64_t kTargetDiskCacheBytes = 576ull * 1024ull * 1024ull;
+        constexpr std::size_t   kMaxDiskCacheFiles = 2048u;
+        constexpr std::size_t   kTargetDiskCacheFiles = 1536u;
+
+        struct CacheFileEntry
+        {
+            std::filesystem::path path;
+            std::uint64_t sizeBytes = 0u;
+            std::filesystem::file_time_type mtime{};
+        };
+
+        std::vector<CacheFileEntry> entries;
+        std::uint64_t totalBytes = 0u;
+        std::error_code ec;
+        const auto nowTp = std::filesystem::file_time_type::clock::now();
+        std::filesystem::directory_iterator dirIt(utf8ToFsPath(cacheDirCopy), ec);
+        const std::filesystem::directory_iterator dirEnd{};
+        for (; !ec && dirIt != dirEnd; dirIt.increment(ec))
+        {
+            const auto& de = *dirIt;
+            std::error_code stEc;
+            if (!de.is_regular_file(stEc) || stEc) continue;
+            const std::filesystem::path p = de.path();
+            const std::string fname = p.filename().string();
+            const auto mtime = de.last_write_time(stEc);
+            if (fname.find(".tmp.") != std::string::npos)
+            {
+                if (!stEc && (nowTp - mtime) > std::chrono::minutes(5))
+                {
+                    std::error_code rmEc;
+                    std::filesystem::remove(p, rmEc);
+                }
+                continue;
+            }
+            if (p.extension() != ".fpx1")
+            {
+                continue;
+            }
+            if (startupScan)
+            {
+                // Drop obsolete older-version cache blobs (e.g. pre-v9 ephemeral objLocalId keys).
+                std::ifstream hdrFile(p, std::ios::binary);
+                ProxyBlobHeader hdr{};
+                if (!hdrFile.good() ||
+                    !hdrFile.read(reinterpret_cast<char*>(&hdr), sizeof(hdr)) ||
+                    hdr.magic != kProxyBlobMagic ||
+                    hdr.version != kProxyBlobVersion)
+                {
+                    hdrFile.close();
+                    std::error_code rmEc;
+                    std::filesystem::remove(p, rmEc);
+                    continue;
+                }
+            }
+            const std::uint64_t sz = de.file_size(stEc);
+            if (stEc) continue;
+            totalBytes += sz;
+            entries.push_back(CacheFileEntry{p, sz, mtime});
+        }
+
+        if (totalBytes <= kMaxDiskCacheBytes && entries.size() <= kMaxDiskCacheFiles)
+        {
+            return;
+        }
+        std::sort(
+            entries.begin(),
+            entries.end(),
+            [](const CacheFileEntry& a, const CacheFileEntry& b) noexcept {
+                return a.mtime < b.mtime;
+            });
+        std::size_t remainingFiles = entries.size();
+        for (const auto& e : entries)
+        {
+            if (totalBytes <= kTargetDiskCacheBytes && remainingFiles <= kTargetDiskCacheFiles)
+            {
+                break;
+            }
+            std::error_code rmEc;
+            if (std::filesystem::remove(e.path, rmEc) && !rmEc)
+            {
+                totalBytes = (totalBytes >= e.sizeBytes) ? (totalBytes - e.sizeBytes) : 0u;
+                if (remainingFiles > 0u) --remainingFiles;
+            }
+        }
     }
 
     void AnimatedAvatarProxyManager::trySaveToDiskCache(const BuiltAvatarProxy& proxy) const
@@ -132,7 +254,8 @@ namespace firedodo_d3d12_avatar_proxy
             return;
         }
         std::filesystem::path tmpPath = finalPath;
-        tmpPath += ".tmp";
+        tmpPath += ".tmp.";
+        tmpPath += std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()));
         {
             std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
             if (!out.good())
@@ -160,6 +283,14 @@ namespace firedodo_d3d12_avatar_proxy
                 std::filesystem::remove(tmpPath, ec);
             }
         }
+        if (!ec)
+        {
+            const std::uint32_t saves = mDiskSavesSincePrune.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            if ((saves % 16u) == 0u)
+            {
+                pruneDiskCacheIfNeeded(false);
+            }
+        }
     }
 
     void AnimatedAvatarProxyManager::ensureWorkerStartedLocked()
@@ -170,7 +301,13 @@ namespace firedodo_d3d12_avatar_proxy
         }
         mStopRequested = false;
         mWorkerStarted = true;
-        mWorkerThread = std::thread([this]() { workerThreadMain(); });
+        const unsigned hw = std::thread::hardware_concurrency();
+        const std::size_t workerCount = std::clamp<std::size_t>((hw >= 8u) ? (hw / 4u) : 2u, 2u, 4u);
+        mWorkerThreads.reserve(workerCount);
+        for (std::size_t wi = 0u; wi < workerCount; ++wi)
+        {
+            mWorkerThreads.emplace_back([this]() { workerThreadMain(); });
+        }
     }
 
     void AnimatedAvatarProxyManager::workerThreadMain()
@@ -189,23 +326,52 @@ namespace firedodo_d3d12_avatar_proxy
                 {
                     continue;
                 }
-                job = std::move(mPendingJobs.front());
-                mPendingJobs.pop_front();
+                auto bestIt = mPendingJobs.begin();
+                for (auto it = std::next(bestIt); it != mPendingJobs.end(); ++it)
+                {
+                    if (it->priorityScore > bestIt->priorityScore)
+                    {
+                        bestIt = it;
+                    }
+                }
+                job = std::move(*bestIt);
+                mPendingJobs.erase(bestIt);
             }
 
             auto built = std::make_shared<BuiltAvatarProxy>();
             bool fromDisk = false;
-            if (animatedAvatarProxyDiskCacheEnabled() && tryLoadFromDiskCache(job.geomHash, *built))
+            try
             {
-                fromDisk = true;
+                if (animatedAvatarProxyDiskCacheEnabled())
+                {
+                    if (!mDiskStartupPruneDone.exchange(true, std::memory_order_relaxed))
+                    {
+                        pruneDiskCacheIfNeeded(true);
+                    }
+                    if (tryLoadFromDiskCache(job.geomHash, *built))
+                    {
+                        fromDisk = true;
+                    }
+                }
             }
-            else
+            catch (...)
+            {
+                fromDisk = false;
+                *built = BuiltAvatarProxy{};
+            }
+            if (!fromDisk)
             {
                 *built = buildMergedAnimatedAvatarProxy(job.faces, job.canonicalJointWorlds);
                 built->geomHash = job.geomHash;
-                if (animatedAvatarProxyDiskCacheEnabled() && !built->lods[0].vertices.empty())
+                if (job.allowDiskCacheSave && animatedAvatarProxyDiskCacheEnabled() && !built->lods[0].vertices.empty())
                 {
-                    trySaveToDiskCache(*built);
+                    try
+                    {
+                        trySaveToDiskCache(*built);
+                    }
+                    catch (...)
+                    {
+                    }
                 }
             }
 
@@ -273,44 +439,74 @@ namespace firedodo_d3d12_avatar_proxy
                 continue;
             }
             auto& entry = it->second;
-            if (entry.pendingGeomHash == cb.geomHash)
+            if (!entry.buildInFlight || entry.pendingGeomHash != cb.geomHash)
             {
-                entry.buildInFlight = false;
-                entry.pendingGeomHash = 0u;
+                // Discard stale or canceled worker completions (e.g. A -> B -> A switch).
+                continue;
             }
+            entry.buildInFlight = false;
+            entry.pendingGeomHash = 0u;
             if (!cb.proxy || cb.proxy->lods[0].vertices.empty())
             {
                 continue;
             }
             const bool wasReady = (entry.readyProxy != nullptr);
-            entry.readyProxy = std::move(cb.proxy);
-            entry.readyGeomHash = cb.geomHash;
-            entry.lastTouchedFrame = frameNum;
-            entry.releasedOld3DSlices = false;
-            // R131/R133: Force 1:1 rebuild of cachedMatDraws, uniqueTexRefs & usedCanonicalJoints
-            // against the new readyProxy->materialFaceIds and bonePalette.
-            entry.cachedMatDraws.clear();
-            entry.uniqueTexRefs.clear();
-            entry.usedCanonicalJoints.clear();
-            entry.cachedAnyMissingPrimaryTex = false;
-            entry.consecutiveUnreadyMatRefreshes = 0u;
-            for (auto& lg : entry.lodGpu)
+            bool anyGpuTierUploaded = false;
+            if (wasReady)
             {
-                if (lg.uploaded && retireLodGpuFn)
+                for (const auto& lg : entry.lodGpu)
                 {
-                    retireLodGpuFn(lg);
+                    if (lg.uploaded)
+                    {
+                        anyGpuTierUploaded = true;
+                        break;
+                    }
                 }
-                lg.uploaded = false;
-                lg.arenaGeneration = 0u;
-                lg.arenaBaseVert = 0u;
-                lg.arenaFirstIdx = 0u;
-                lg.arenaVertCount = 0u;
-                lg.arenaIdxCount = 0u;
-                lg.persistentSkinnedBaseVert = 0xFFFFFFFFu;
-                lg.persistentSkinnedVertCap = 0u;
-                lg.lastGpuSkinnedFrame = 0u;
-                lg.lastPoseHash = 0u;
-                lg.prevChunkPalettes.clear();
+            }
+            if (wasReady && anyGpuTierUploaded)
+            {
+                // Stage completed rebuilds without prematurely retiring live GPU LOD tiers;
+                // tryHarvestOrScheduleAnimatedAvatarProxy uploads the desired tier first and
+                // swaps atomically (zero blink and no multi-tier RiggedBindArena churn).
+                entry.pendingReadyProxy = std::move(cb.proxy);
+                entry.pendingReadyGeomHash = cb.geomHash;
+                entry.pendingReadySinceFrame = frameNum;
+                entry.lastTouchedFrame = frameNum;
+            }
+            else
+            {
+                entry.readyProxy = std::move(cb.proxy);
+                entry.readyGeomHash = cb.geomHash;
+                entry.pendingReadyProxy.reset();
+                entry.pendingReadyGeomHash = 0u;
+                entry.pendingReadySinceFrame = 0u;
+                entry.lastTouchedFrame = frameNum;
+                entry.releasedOld3DSlices = false;
+                // R131/R133: Force 1:1 rebuild of cachedMatDraws, uniqueTexRefs & usedCanonicalJoints
+                // against the new readyProxy->materialFaceIds and bonePalette.
+                entry.cachedMatDraws.clear();
+                entry.uniqueTexRefs.clear();
+                entry.usedCanonicalJoints.clear();
+                entry.cachedAnyMissingPrimaryTex = false;
+                entry.consecutiveUnreadyMatRefreshes = 0u;
+                for (auto& lg : entry.lodGpu)
+                {
+                    if (lg.uploaded && retireLodGpuFn)
+                    {
+                        retireLodGpuFn(lg);
+                    }
+                    lg.uploaded = false;
+                    lg.arenaGeneration = 0u;
+                    lg.arenaBaseVert = 0u;
+                    lg.arenaFirstIdx = 0u;
+                    lg.arenaVertCount = 0u;
+                    lg.arenaIdxCount = 0u;
+                    lg.persistentSkinnedBaseVert = 0xFFFFFFFFu;
+                    lg.persistentSkinnedVertCap = 0u;
+                    lg.lastGpuSkinnedFrame = 0u;
+                    lg.lastPoseHash = 0u;
+                    clearProxyLodInterpState(lg);
+                }
             }
             tel.proxyBuildsCompletedTotal.fetch_add(1u, std::memory_order_relaxed);
             if (cb.fromDiskCache)
@@ -329,7 +525,9 @@ namespace firedodo_d3d12_avatar_proxy
         std::uint64_t geomHash,
         std::vector<ProxySourceFace>&& faces,
         std::uint32_t frameNum,
-        std::vector<Mat3x4> canonicalJointWorlds)
+        std::vector<Mat3x4> canonicalJointWorlds,
+        bool allowDiskCacheSave,
+        float priorityScore)
     {
         if (avatarLocalId == 0u || geomHash == 0u || faces.empty())
         {
@@ -341,24 +539,73 @@ namespace firedodo_d3d12_avatar_proxy
         {
             return false;
         }
-        if (entry->readyGeomHash == geomHash ||
+        if (entry->readyGeomHash == geomHash)
+        {
+            // Outfit returned to currently active geometry (e.g. A -> B -> A):
+            // cancel any staged or in-flight build for B so stale B cannot overwrite A.
+            entry->pendingReadyProxy.reset();
+            entry->pendingReadyGeomHash = 0u;
+            entry->pendingReadySinceFrame = 0u;
+            if (entry->buildInFlight && entry->pendingGeomHash != geomHash)
+            {
+                entry->buildInFlight = false;
+                entry->pendingGeomHash = 0u;
+                std::lock_guard<std::mutex> lock(mQueueMutex);
+                std::erase_if(mPendingJobs, [avatarLocalId](const BuildJob& j) noexcept {
+                    return j.avatarLocalId == avatarLocalId;
+                });
+            }
+            return false;
+        }
+        if (entry->pendingReadyGeomHash == geomHash ||
             (entry->buildInFlight && entry->pendingGeomHash == geomHash))
         {
             return false;
         }
-        // Bound queue depth so sudden 80-avatar club arrivals stay responsive without memory blowup
+        // Bound queue depth so sudden 80-avatar club arrivals stay responsive without memory blowup.
+        // Priority-ordered queue: supersede any older queued job for the same avatar, and when full,
+        // evict the lowest-priority queued job if this request has higher priority.
         {
             std::lock_guard<std::mutex> lock(mQueueMutex);
+            std::erase_if(mPendingJobs, [avatarLocalId](const BuildJob& j) noexcept {
+                return j.avatarLocalId == avatarLocalId;
+            });
             if (mPendingJobs.size() >= 32u)
             {
-                return false;
+                auto worstIt = mPendingJobs.begin();
+                for (auto it = std::next(worstIt); it != mPendingJobs.end(); ++it)
+                {
+                    if (it->priorityScore < worstIt->priorityScore)
+                    {
+                        worstIt = it;
+                    }
+                }
+                if (priorityScore <= worstIt->priorityScore)
+                {
+                    return false;
+                }
+                const std::uint32_t evictedAvId = worstIt->avatarLocalId;
+                const std::uint64_t evictedHash = worstIt->geomHash;
+                mPendingJobs.erase(worstIt);
+                if (auto evIt = mEntries.find(evictedAvId);
+                    evIt != mEntries.end() &&
+                    evIt->second.buildInFlight &&
+                    evIt->second.pendingGeomHash == evictedHash)
+                {
+                    evIt->second.buildInFlight = false;
+                    evIt->second.pendingGeomHash = 0u;
+                }
             }
             ensureWorkerStartedLocked();
+            entry->pendingReadyProxy.reset();
+            entry->pendingReadyGeomHash = 0u;
+            entry->pendingReadySinceFrame = 0u;
             entry->buildInFlight = true;
             entry->pendingGeomHash = geomHash;
             entry->lastCaptureAttemptFrame = frameNum;
             mPendingJobs.push_back(BuildJob{
-                avatarLocalId, geomHash, std::move(faces), std::move(canonicalJointWorlds)});
+                avatarLocalId, geomHash, std::move(faces), std::move(canonicalJointWorlds),
+                allowDiskCacheSave, priorityScore});
         }
         mQueueCv.notify_one();
         return true;
@@ -387,7 +634,7 @@ namespace firedodo_d3d12_avatar_proxy
             lg.persistentSkinnedVertCap = 0u;
             lg.lastGpuSkinnedFrame = 0u;
             lg.lastPoseHash = 0u;
-            lg.prevChunkPalettes.clear();
+            clearProxyLodInterpState(lg);
         };
         for (auto it = mEntries.begin(); it != mEntries.end();)
         {
@@ -431,6 +678,34 @@ namespace firedodo_d3d12_avatar_proxy
                     clearLodGpuState(lg);
                 }
             }
+            if (e.pendingReadyProxy != nullptr)
+            {
+                bool anyStillUploaded = false;
+                for (const auto& lg : e.lodGpu)
+                {
+                    if (lg.uploaded)
+                    {
+                        anyStillUploaded = true;
+                        break;
+                    }
+                }
+                if (gpuEntryIdleOffscreen || !anyStillUploaded)
+                {
+                    for (auto& lg : e.lodGpu)
+                    {
+                        clearLodGpuState(lg);
+                    }
+                    e.readyProxy = std::move(e.pendingReadyProxy);
+                    e.readyGeomHash = e.pendingReadyGeomHash;
+                    e.pendingReadyGeomHash = 0u;
+                    e.pendingReadySinceFrame = 0u;
+                    e.cachedMatDraws.clear();
+                    e.uniqueTexRefs.clear();
+                    e.usedCanonicalJoints.clear();
+                    e.cachedAnyMissingPrimaryTex = false;
+                    e.consecutiveUnreadyMatRefreshes = 0u;
+                }
+            }
             if (e.readyProxy) ++readyCnt;
             if (e.buildInFlight) ++buildCnt;
             for (const auto& lg : e.lodGpu)
@@ -454,6 +729,7 @@ namespace firedodo_d3d12_avatar_proxy
     {
         for (auto& kv : mEntries)
         {
+            bool anyRemainingUploaded = false;
             for (auto& lg : kv.second.lodGpu)
             {
                 if (lg.arenaGeneration != newArenaGeneration)
@@ -468,8 +744,24 @@ namespace firedodo_d3d12_avatar_proxy
                     lg.persistentSkinnedVertCap = 0u;
                     lg.lastGpuSkinnedFrame = 0u;
                     lg.lastPoseHash = 0u;
-                    lg.prevChunkPalettes.clear();
+                    clearProxyLodInterpState(lg);
                 }
+                else if (lg.uploaded)
+                {
+                    anyRemainingUploaded = true;
+                }
+            }
+            if (!anyRemainingUploaded && kv.second.pendingReadyProxy != nullptr)
+            {
+                kv.second.readyProxy = std::move(kv.second.pendingReadyProxy);
+                kv.second.readyGeomHash = kv.second.pendingReadyGeomHash;
+                kv.second.pendingReadyGeomHash = 0u;
+                kv.second.pendingReadySinceFrame = 0u;
+                kv.second.cachedMatDraws.clear();
+                kv.second.uniqueTexRefs.clear();
+                kv.second.usedCanonicalJoints.clear();
+                kv.second.cachedAnyMissingPrimaryTex = false;
+                kv.second.consecutiveUnreadyMatRefreshes = 0u;
             }
         }
     }
@@ -566,7 +858,7 @@ namespace firedodo_d3d12_avatar_proxy
             lg.persistentSkinnedVertCap = 0u;
             lg.lastGpuSkinnedFrame = 0u;
             lg.lastPoseHash = 0u;
-            lg.prevChunkPalettes.clear();
+            clearProxyLodInterpState(lg);
         }
         invalidateGpuArenaUploadsMainThread(newArenaGeneration);
     }
@@ -581,7 +873,7 @@ namespace firedodo_d3d12_avatar_proxy
                 lg.persistentSkinnedVertCap = 0u;
                 lg.lastGpuSkinnedFrame = 0u;
                 lg.lastPoseHash = 0u;
-                lg.prevChunkPalettes.clear();
+                clearProxyLodInterpState(lg);
             }
         }
     }
@@ -640,10 +932,14 @@ namespace firedodo_d3d12_avatar_proxy
             mPendingJobs.clear();
         }
         mQueueCv.notify_all();
-        if (mWorkerThread.joinable())
+        for (auto& worker : mWorkerThreads)
         {
-            mWorkerThread.join();
+            if (worker.joinable())
+            {
+                worker.join();
+            }
         }
+        mWorkerThreads.clear();
         {
             std::lock_guard<std::mutex> lock(mQueueMutex);
             mCompletedBuilds.clear();

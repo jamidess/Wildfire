@@ -6155,4 +6155,10 @@ Ordner-Namen dürfen kein  / oder \ enthalten.
 		<usetemplate name="okbutton" yestext="OK"/>
 	</notification>
 
+	<notification name="WildfireLoginStopped">
+[APP_NAME] wurde beim letzten Mal beendet, während der neue Anmeldebildschirm geöffnet wurde. Deshalb sehen Sie jetzt den klassischen.
+
+Sie können den neuen noch einmal ausprobieren: Wählen Sie „Neuer Anmeldebildschirm“ im Menü „Viewer“.
+	</notification>
+
 </notifications>

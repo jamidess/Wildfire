@@ -5904,4 +5904,11 @@ Vous pouvez activer l'enregistrement des transcriptions dans Préférences &gt; 
 			<button name="Cancel" text="Annuler"/>
 		</form>
 	</notification>
+
+	<notification name="WildfireLoginStopped">
+[APP_NAME] s'est arrêté la dernière fois pendant l'ouverture du nouvel écran de connexion. Vous voyez donc l'écran classique.
+
+Vous pouvez réessayer le nouveau : choisissez « Nouvel écran de connexion » dans le menu Client.
+	</notification>
+
 </notifications>

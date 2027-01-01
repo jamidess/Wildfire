@@ -29,6 +29,7 @@ namespace firedodo_d3d12_cutover
         float radius = 0.0f;
         U64 region = 0u;
         U64 probeKey = 0u;
+        U64 lightingEpoch = 0u; // of the light in it, see firedodoProbeLightingEpoch
     };
 
     struct CutoverLocalProbeState
@@ -42,8 +43,11 @@ namespace firedodo_d3d12_cutover
         std::array<float, 3> captureOrigin{};
         float captureRadius = 0.0f;
         U64 probeKey = 0u;
+        // The key that runtime was made for; it refuses all others. A picture from the cache changes probeKey only.
+        U64 runtimeKey = 0u;
         U64 lastPublishedKey = 0u;
         U64 captureRegion = 0u;
+        U64 captureLightingEpoch = 0u;
         U64 generation = 0u;
         U64 publishedGeneration = 0u;
         bool canceledPendingRetire = false;

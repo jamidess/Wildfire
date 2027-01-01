@@ -152,8 +152,8 @@ namespace firedodo_d3d12_scene
     {
         struct Step2aMeshStages
         {
-            double setupMs{}, sliceBookkeepingMs{}, vertexPackMs{}, indexPackMs{}, materialMs{}, arenaMs{}, emitMs{};
-            U64 inputVertices{}, inputIndices{};
+            double setupMs{}, sliceBookkeepingMs{}, vertexPackMs{}, indexPackMs{}, materialMs{}, furMs{}, arenaMs{}, emitMs{};
+            U64 inputVertices{}, inputIndices{}, furAnalyses{};
         };
         thread_local Step2aMeshStages sStep2aMeshStages;
         thread_local std::size_t sReserveVertices{}, sReserveIndices{};
@@ -234,6 +234,769 @@ namespace firedodo_d3d12_scene
             outEffectiveGlow = true;
             return 0.35f;
         }
+
+        // Compute bind-shape-space -> world-meters linear scale for a rigged mesh (1.0 for normal
+        // meter-scale SL exports, 0.01 for cm-scale Maya exports, mGlobalScale for resized Animesh).
+        // Prefers joints actually weighted by the slice/mesh (immune to unused dummy/collision bones)
+        // and reuses already-resolved liveSkinPalette when available. Cached per frame so hot calls are O(1).
+        inline float resolveRiggedBindToMetersScaleCached(
+            const LLMeshSkinInfo* skin,
+            LLVOAvatar* av,
+            U32 curFrame,
+            const LLMatrix4a* liveSkinPalette = nullptr,
+            U32 liveSkinPaletteCount = 0u,
+            const firedodo_d3d12_fur_shell_class::WeightedJointMask* weightedMask = nullptr) noexcept
+        {
+            if (!skin || skin->mInvBindMatrix.empty())
+            {
+                return 1.0f;
+            }
+            const bool hasLivePal = (liveSkinPalette != nullptr && liveSkinPaletteCount > 0u);
+            const std::uint64_t maskHash = (weightedMask && weightedMask->anyWeighted)
+                ? weightedMask->hash64()
+                : 0u;
+            struct FrameRiggedScaleSlot
+            {
+                U32 frame = 0xFFFFFFFFu;
+                const LLVOAvatar* av = nullptr;
+                const LLMeshSkinInfo* skin = nullptr;
+                U64 skinHash = 0u;
+                std::uint64_t maskHash = 0u;
+                bool usedLivePal = false;
+                float scale = 1.0f;
+            };
+            static thread_local std::array<FrameRiggedScaleSlot, 64u> sFrameRiggedScaleCache{};
+            const std::size_t slotIdx =
+                (static_cast<std::size_t>(reinterpret_cast<std::uintptr_t>(av) >> 4u) ^
+                 static_cast<std::size_t>(reinterpret_cast<std::uintptr_t>(skin) >> 4u) ^
+                 static_cast<std::size_t>(skin->mHash) ^
+                 static_cast<std::size_t>(maskHash >> 3u)) & 63u;
+            FrameRiggedScaleSlot& slot = sFrameRiggedScaleCache[slotIdx];
+            if (slot.frame == curFrame &&
+                slot.av == av &&
+                slot.skin == skin &&
+                slot.skinHash == skin->mHash &&
+                slot.maskHash == maskHash &&
+                (slot.usedLivePal || !hasLivePal))
+            {
+                return slot.scale;
+            }
+
+            std::array<float, 256u> perJointScales{};
+            std::size_t jointCount = 0u;
+            bool anyValid = false;
+            if (hasLivePal)
+            {
+                // liveSkinPalette[j] is already invBind[j] * joint->getWorldMatrix4a().
+                jointCount = std::min<std::size_t>(
+                    static_cast<std::size_t>(liveSkinPaletteCount), perJointScales.size());
+                for (std::size_t ji = 0u; ji < jointCount; ++ji)
+                {
+                    const float s = firedodo_d3d12_fur_shell_class::cbrtAbsDet3x3Sl16(
+                        liveSkinPalette[ji].getF32ptr());
+                    if (std::isfinite(s) && s > 1e-5f && s < 1e4f)
+                    {
+                        perJointScales[ji] = s;
+                        anyValid = true;
+                    }
+                }
+            }
+            if (!anyValid && av && !av->isDead())
+            {
+                if (!std::atomic_ref<bool>(const_cast<LLMeshSkinInfo*>(skin)->mJointNumsInitialized)
+                         .load(std::memory_order_acquire))
+                {
+                    LLSkinningUtil::initJointNums(const_cast<LLMeshSkinInfo*>(skin), av);
+                }
+                if (std::atomic_ref<bool>(const_cast<LLMeshSkinInfo*>(skin)->mJointNumsInitialized)
+                        .load(std::memory_order_acquire) &&
+                    !skin->mJointNums.empty())
+                {
+                    if (av->mRoot && (av->mRoot->mDirtyFlags & LLJoint::MATRIX_DIRTY) != 0)
+                    {
+                        av->mRoot->updateWorldMatrixChildren();
+                    }
+                    const auto& skeleton = av->getSkeleton();
+                    const S32 numBones = llmin(av->mNumBones, static_cast<S32>(skeleton.size()));
+                    const S32 numColEnd = av->mCollisionVolumes
+                        ? (av->mNumBones + av->mNumCollisionVolumes)
+                        : av->mNumBones;
+                    jointCount = std::min<std::size_t>(
+                        std::min<std::size_t>(skin->mJointNums.size(), skin->mInvBindMatrix.size()),
+                        perJointScales.size());
+                    for (std::size_t ji = 0u; ji < jointCount; ++ji)
+                    {
+                        const S32 jNum = skin->mJointNums[ji];
+                        LLJoint* joint = nullptr;
+                        if (jNum >= 0)
+                        {
+                            if (jNum < numBones)
+                            {
+                                joint = skeleton[static_cast<std::size_t>(jNum)];
+                            }
+                            else if (jNum < numColEnd)
+                            {
+                                joint = &av->mCollisionVolumes[jNum - av->mNumBones];
+                            }
+                            else
+                            {
+                                joint = av->getJoint(jNum);
+                            }
+                        }
+                        if (!joint)
+                        {
+                            continue;
+                        }
+                        const float sInv = firedodo_d3d12_fur_shell_class::cbrtAbsDet3x3Sl16(
+                            skin->mInvBindMatrix[ji].getF32ptr());
+                        const float sWorld = firedodo_d3d12_fur_shell_class::cbrtAbsDet3x3Sl16(
+                            joint->getWorldMatrix4a().getF32ptr());
+                        const float s = sInv * sWorld;
+                        if (std::isfinite(s) && s > 1e-5f && s < 1e4f)
+                        {
+                            perJointScales[ji] = s;
+                            anyValid = true;
+                        }
+                    }
+                }
+            }
+            if (!anyValid)
+            {
+                // Fallback when skeleton joint indices are unavailable: sample standard m* bones
+                // (excluding uppercase fitted-mesh collision volumes whose invBind carries 1/colScale).
+                perJointScales.fill(0.0f);
+                jointCount = std::min<std::size_t>(
+                    std::min<std::size_t>(skin->mJointNames.size(), skin->mInvBindMatrix.size()),
+                    perJointScales.size());
+                for (std::size_t ji = 0u; ji < jointCount; ++ji)
+                {
+                    if (skin->mJointNames[ji].empty() || skin->mJointNames[ji][0] != 'm')
+                    {
+                        continue;
+                    }
+                    const float sInv = firedodo_d3d12_fur_shell_class::cbrtAbsDet3x3Sl16(
+                        skin->mInvBindMatrix[ji].getF32ptr());
+                    if (std::isfinite(sInv) && sInv > 1e-5f && sInv < 1e4f)
+                    {
+                        perJointScales[ji] = sInv;
+                        anyValid = true;
+                    }
+                }
+            }
+            const float resolved = anyValid
+                ? firedodo_d3d12_fur_shell_class::finalizeWeightedRiggedMetricScale(
+                      perJointScales.data(), jointCount, weightedMask)
+                : 1.0f;
+            slot.frame = curFrame;
+            slot.av = av;
+            slot.skin = skin;
+            slot.skinHash = skin->mHash;
+            slot.maskHash = maskHash;
+            slot.usedLivePal = hasLivePal;
+            slot.scale = resolved;
+            return resolved;
+        }
+
+        // Cache-miss-only resolver locating the owning LLVOVolume and overlapping TE face bitmask
+        // for a draw slice (supports Animesh LLControlAvatar and self/live avatar attachments,
+        // including linkset children at arbitrary depth up to 64 visited objects).
+        inline LLVOVolume* findOwningRiggedVolumeForSlice(
+            const LLDrawInfo* info,
+            LLVOAvatar* resolvedAvatar,
+            const LLVertexBuffer* vb,
+            U32 vStart,
+            U32 vEnd,
+            std::uint32_t& outTeMask) noexcept
+        {
+            outTeMask = 0u;
+            if (!vb)
+            {
+                return nullptr;
+            }
+            auto matchVolumeDrawable = [&](LLViewerObject* candObj) noexcept -> LLVOVolume* {
+                if (!candObj || candObj->isDead() || candObj->isHUDAttachment() ||
+                    candObj->getPCode() != LL_PCODE_VOLUME)
+                {
+                    return nullptr;
+                }
+                LLDrawable* drw = candObj->mDrawable.get();
+                if (!drw || drw->isDead())
+                {
+                    return nullptr;
+                }
+                const S32 fc = drw->getNumFaces();
+                std::uint32_t mask = 0u;
+                for (S32 fi = 0; fi < fc; ++fi)
+                {
+                    LLFace* f = drw->getFace(fi);
+                    if (!f || f->getVertexBuffer() != vb)
+                    {
+                        continue;
+                    }
+                    const U32 fStart = f->getGeomStart();
+                    const U32 fCount = f->getGeomCount();
+                    if (fCount == 0u)
+                    {
+                        continue;
+                    }
+                    const U32 fEnd = fStart + fCount - 1u;
+                    if (fStart <= vEnd && fEnd >= vStart)
+                    {
+                        const S32 teOff = (f->getTEOffset() >= 0) ? f->getTEOffset() : fi;
+                        if (teOff >= 0 &&
+                            teOff < static_cast<S32>(firedodo_d3d12_fur_shell_class::kMaxTrackedFaces))
+                        {
+                            mask |= (1u << static_cast<std::uint32_t>(teOff));
+                        }
+                    }
+                }
+                if (mask != 0u)
+                {
+                    outTeMask = mask;
+                    return static_cast<LLVOVolume*>(candObj);
+                }
+                return nullptr;
+            };
+            auto matchVolumeSubtree = [&](LLViewerObject* rootObj) noexcept -> LLVOVolume* {
+                if (!rootObj || rootObj->isDead() || rootObj->isHUDAttachment())
+                {
+                    return nullptr;
+                }
+                std::array<LLViewerObject*, 64u> stack{};
+                std::size_t sp = 0u;
+                std::size_t visited = 0u;
+                stack[sp++] = rootObj;
+                while (sp > 0u && visited < 64u)
+                {
+                    LLViewerObject* cur = stack[--sp];
+                    ++visited;
+                    if (!cur || cur->isDead() || cur->isHUDAttachment())
+                    {
+                        continue;
+                    }
+                    if (LLVOVolume* hit = matchVolumeDrawable(cur))
+                    {
+                        return hit;
+                    }
+                    for (const LLPointer<LLViewerObject>& childObj : cur->getChildren())
+                    {
+                        if (childObj.notNull() && !childObj->isDead() && !childObj->isHUDAttachment() &&
+                            sp < stack.size())
+                        {
+                            stack[sp++] = childObj.get();
+                        }
+                    }
+                }
+                return nullptr;
+            };
+
+            if (info && info->mFiredodoOwnerID.notNull())
+            {
+                if (LLViewerObject* fastObj = sRoFrameAttachmentOwners.findObjectByUuid(info->mFiredodoOwnerID))
+                {
+                    if (LLVOVolume* hit = matchVolumeSubtree(fastObj))
+                    {
+                        return hit;
+                    }
+                }
+                if (LLViewerObject* listObj = gObjectList.findObject(info->mFiredodoOwnerID))
+                {
+                    if (LLVOVolume* hit = matchVolumeSubtree(listObj))
+                    {
+                        return hit;
+                    }
+                }
+            }
+
+            if (!resolvedAvatar || resolvedAvatar->isDead())
+            {
+                return nullptr;
+            }
+            if (resolvedAvatar->isControlAvatar())
+            {
+                auto* ctrlAv = static_cast<LLControlAvatar*>(resolvedAvatar);
+                return matchVolumeSubtree(ctrlAv->mRootVolp);
+            }
+
+            for (const auto& ap : resolvedAvatar->mAttachmentPoints)
+            {
+                if (!ap.second)
+                {
+                    continue;
+                }
+                for (const LLPointer<LLViewerObject>& attObj : ap.second->mAttachedObjects)
+                {
+                    if (LLVOVolume* hit = matchVolumeSubtree(attObj.get()))
+                    {
+                        return hit;
+                    }
+                }
+            }
+            return nullptr;
+        }
+
+        // Full multi-face LLVolume fur-shell analysis (parity with avatar_proxy_harvest.cpp):
+        // resolves multi-VBO splits (e.g. opaque core in PASS_SIMPLE_RIGGED + 2 alpha shells in PASS_ALPHA)
+        // and cold-evicted VBOs (posBase == nullptr). For rigged meshes transforms LLVolumeFace::mPositions
+        // via mBindShapeMatrix * riggedMetricScale; for unrigged attachments transforms via vol->getScale().
+        inline firedodo_d3d12_fur_shell_class::FurShellFaceResult analyzeRiggedVolumeFurShell(
+            LLVOVolume* vol,
+            const LLMeshSkinInfo* skinInfo,
+            LLVOAvatar* resolvedAvatar,
+            U32 curFrame,
+            const LLMatrix4a* liveSkinPalette,
+            U32 liveSkinPaletteCount,
+            float riggedMetricScale,
+            bool hasWeightedMask,
+            std::uint32_t matchedTeMask,
+            bool& outDeferCache) noexcept
+        {
+            outDeferCache = false;
+            firedodo_d3d12_fur_shell_class::FurShellFaceResult best{};
+            if (!vol || !vol->isMesh() || matchedTeMask == 0u)
+            {
+                return best;
+            }
+            const LLVolume* volMesh = vol->getVolume();
+            if (!volMesh || !volMesh->isMeshAssetLoaded())
+            {
+                outDeferCache = true;
+                return best;
+            }
+            const S32 volFaceCount = std::min<S32>(
+                volMesh->getNumVolumeFaces(),
+                static_cast<S32>(firedodo_d3d12_fur_shell_class::kMaxTrackedFaces));
+            if (volFaceCount <= 0)
+            {
+                return best;
+            }
+
+            std::uint32_t opaqueFaceMask = 0u;
+            for (S32 vfi = 0; vfi < volFaceCount; ++vfi)
+            {
+                const std::uint32_t bit = 1u << static_cast<std::uint32_t>(vfi);
+                if ((matchedTeMask & bit) != 0u)
+                {
+                    continue; // Active draw's own alpha face(s) must always be scored as alpha candidates.
+                }
+                const LLTextureEntry* vte = (vfi < static_cast<S32>(vol->getNumTEs()))
+                    ? vol->getTE(static_cast<U8>(vfi))
+                    : nullptr;
+                if (!vte)
+                {
+                    continue;
+                }
+                const LLGLTFMaterial* vGm = sanitizeLiveGltfMat(
+                    vte->getGLTFRenderMaterial() ? vte->getGLTFRenderMaterial() : vte->getGLTFMaterial());
+                bool definitelyOpaque = false;
+                if (vGm != nullptr)
+                {
+                    definitelyOpaque =
+                        (vGm->mAlphaMode != LLGLTFMaterial::ALPHA_MODE_MASK) &&
+                        (vGm->mAlphaMode != LLGLTFMaterial::ALPHA_MODE_BLEND);
+                }
+                else
+                {
+                    const LLMaterial* vLm = vte->getMaterialParams().get();
+                    const U8 dm = vLm ? vLm->getDiffuseAlphaMode() : LLMaterial::DIFFUSE_ALPHA_MODE_DEFAULT;
+                    if (vte->getColor().mV[3] >= 0.99f)
+                    {
+                        if (dm == LLMaterial::DIFFUSE_ALPHA_MODE_NONE ||
+                            dm == LLMaterial::DIFFUSE_ALPHA_MODE_EMISSIVE)
+                        {
+                            definitelyOpaque = true;
+                        }
+                        else if (dm == LLMaterial::DIFFUSE_ALPHA_MODE_DEFAULT)
+                        {
+                            const LLViewerTexture* vTex = vol->getTEImage(static_cast<U8>(vfi));
+                            if (vTex && vTex->getDiscardLevel() >= 0 && vTex->getComponents() == 3)
+                            {
+                                definitelyOpaque = true;
+                            }
+                        }
+                    }
+                }
+                if (definitelyOpaque)
+                {
+                    opaqueFaceMask |= bit;
+                }
+            }
+
+            // On cold-evicted rigged VBOs (weightBase == nullptr), sample weighted joint indices from
+            // LLVolumeFace::mWeights so unused dummy bones cannot skew riggedMetricScale.
+            float effMetricScale = riggedMetricScale;
+            if (skinInfo != nullptr && !hasWeightedMask && !skinInfo->mInvBindMatrix.empty())
+            {
+                firedodo_d3d12_fur_shell_class::WeightedJointMask volWeightMask{};
+                const auto maxJoints = static_cast<std::uint32_t>(
+                    std::min<std::size_t>(skinInfo->mInvBindMatrix.size(), 256u));
+                for (S32 vfi = 0; vfi < volFaceCount; ++vfi)
+                {
+                    if ((matchedTeMask & (1u << static_cast<std::uint32_t>(vfi))) == 0u)
+                    {
+                        continue;
+                    }
+                    const LLVolumeFace& vf = volMesh->getVolumeFace(vfi);
+                    if (vf.mWeights != nullptr && vf.mNumVertices > 0)
+                    {
+                        const U32 nv = static_cast<U32>(vf.mNumVertices);
+                        const U32 step = std::max<U32>(1u, nv / 64u);
+                        for (U32 vi = 0u; vi < nv; vi += step)
+                        {
+                            firedodo_d3d12_fur_shell_class::observePackedWeight4(
+                                vf.mWeights[vi].getF32ptr(), maxJoints, volWeightMask);
+                        }
+                    }
+                }
+                if (volWeightMask.anyWeighted)
+                {
+                    effMetricScale = resolveRiggedBindToMetersScaleCached(
+                        skinInfo, resolvedAvatar, curFrame, liveSkinPalette, liveSkinPaletteCount, &volWeightMask);
+                }
+            }
+
+            const LLVector3 objScale = vol->getScale();
+            std::uint64_t cacheKey = 14695981039346656037ULL;
+            auto mixKey64 = [&](std::uint64_t v) noexcept {
+                cacheKey = (cacheKey ^ v) * 1099511628211ULL;
+            };
+            mixKey64(0x46555232ULL);
+            std::uint64_t idLo = 0u, idHi = 0u;
+            const U8* sculptBytes = volMesh->getParams().getSculptID().mData;
+            std::memcpy(&idLo, sculptBytes, 8u);
+            std::memcpy(&idHi, sculptBytes + 8u, 8u);
+            mixKey64(idLo);
+            mixKey64(idHi);
+            mixKey64(static_cast<std::uint64_t>(vol->getLOD()));
+            mixKey64(static_cast<std::uint64_t>(opaqueFaceMask));
+            if (skinInfo != nullptr)
+            {
+                mixKey64(1u);
+                mixKey64(skinInfo->mHash);
+                mixKey64(firedodo_d3d12_fur_shell_class::hashSlRowMajor16Linear(
+                    skinInfo->mBindShapeMatrix.getF32ptr()));
+                mixKey64(static_cast<std::uint64_t>(
+                    firedodo_d3d12_fur_shell_class::quantizeScaleForCacheKey(effMetricScale)));
+            }
+            else
+            {
+                mixKey64(0u);
+                mixKey64(static_cast<std::uint64_t>(
+                    firedodo_d3d12_fur_shell_class::quantizeScaleForCacheKey(objScale.mV[0])));
+                mixKey64(static_cast<std::uint64_t>(
+                    firedodo_d3d12_fur_shell_class::quantizeScaleForCacheKey(objScale.mV[1])));
+                mixKey64(static_cast<std::uint64_t>(
+                    firedodo_d3d12_fur_shell_class::quantizeScaleForCacheKey(objScale.mV[2])));
+            }
+            if (cacheKey == 0u) cacheKey = 1u;
+
+            static thread_local firedodo_d3d12_fur_shell_class::FixedFurShellCache<
+                firedodo_d3d12_fur_shell_class::FurShellMeshAnalysis, 2048u> sDrawInfoVolFurCache{};
+            firedodo_d3d12_fur_shell_class::FurShellMeshAnalysis analysis{};
+            if (const auto* cached = sDrawInfoVolFurCache.find(cacheKey))
+            {
+                analysis = *cached;
+            }
+            else
+            {
+                std::array<firedodo_d3d12_fur_shell_class::FaceGeometryView,
+                           firedodo_d3d12_fur_shell_class::kMaxTrackedFaces> views{};
+                std::size_t totalValidVerts = 0u;
+                bool anyIncompleteFace = false;
+                for (S32 vfi = 0; vfi < volFaceCount; ++vfi)
+                {
+                    const LLVolumeFace& vf = volMesh->getVolumeFace(vfi);
+                    auto& fv = views[static_cast<std::size_t>(vfi)];
+                    fv.positions = vf.mPositions;
+                    fv.normals = vf.mNormals;
+                    fv.uvs = vf.mTexCoords;
+                    fv.posStrideBytes = sizeof(LLVector4a);
+                    fv.normStrideBytes = sizeof(LLVector4a);
+                    fv.uvStrideBytes = sizeof(LLVector2);
+                    fv.vertexCount = (vf.mNumVertices > 0) ? static_cast<std::uint32_t>(vf.mNumVertices) : 0u;
+                    fv.faceId = static_cast<std::uint32_t>(vfi);
+                    fv.isAlphaCandidate = ((opaqueFaceMask & (1u << static_cast<std::uint32_t>(vfi))) == 0u);
+                    if (fv.vertexCount > 0u)
+                    {
+                        if (!fv.positions || !fv.normals || !fv.uvs)
+                        {
+                            anyIncompleteFace = true;
+                        }
+                        else
+                        {
+                            totalValidVerts += fv.vertexCount;
+                        }
+                    }
+                }
+                if (totalValidVerts < 24u || anyIncompleteFace)
+                {
+                    outDeferCache = true;
+                    return best;
+                }
+                const auto volToMeters = (skinInfo != nullptr)
+                    ? firedodo_d3d12_fur_shell_class::Affine3x4::fromSlRowMajor16(
+                          skinInfo->mBindShapeMatrix.getF32ptr(), effMetricScale)
+                    : firedodo_d3d12_fur_shell_class::Affine3x4::fromScale(
+                          objScale.mV[0], objScale.mV[1], objScale.mV[2]);
+                analysis = firedodo_d3d12_fur_shell_class::analyzeFurShellMesh(
+                    views.data(), static_cast<std::size_t>(volFaceCount), volToMeters);
+                sDrawInfoVolFurCache.store(cacheKey, analysis);
+            }
+
+            firedodo_d3d12_fur_shell_class::FurShellFaceResult bestFail{};
+            for (S32 vfi = 0; vfi < static_cast<S32>(analysis.faceCount); ++vfi)
+            {
+                if ((matchedTeMask & (1u << static_cast<std::uint32_t>(vfi))) == 0u)
+                {
+                    continue;
+                }
+                const auto& fr = analysis.faces[static_cast<std::size_t>(vfi)];
+                if (fr.isFurShell)
+                {
+                    if (!best.isFurShell || fr.confidence > best.confidence)
+                    {
+                        best = fr;
+                    }
+                }
+                else if (fr.diagMaxLayers > bestFail.diagMaxLayers ||
+                         (fr.diagMaxLayers == bestFail.diagMaxLayers && fr.confidence > bestFail.confidence))
+                {
+                    bestFail = fr;
+                }
+            }
+            return best.isFurShell ? best : bestFail;
+        }
+
+        struct FurShellDiagSample
+        {
+            U32 vCount = 0u;
+            U32 iCount = 0u;
+            U8 isSelf = 0u;
+            U8 isPbr = 0u;
+            U8 whyCode = 0u;
+            U8 maxLayers = 0u;
+            float p0 = 0.0f;
+            float p1 = 0.0f;
+            float bestMm = 0.0f;
+            float ratio = 0.0f;
+            float extCm = 0.0f;
+        };
+
+        struct FurShellDiagSnapshot
+        {
+            U32 frame = 0xFFFFFFFFu;
+            U32 selfTotal = 0u;
+            U32 selfFlagged = 0u;
+            U32 anyTotal = 0u;
+            U32 anyFlagged = 0u;
+            U32 rejMatGloss = 0u;
+            U32 rejMatEnv = 0u;
+            U32 rejMatMetal = 0u;
+            U32 rejMatRough = 0u;
+            U32 rejMatSkin = 0u;
+            U32 rejMatFb = 0u;
+            U32 rejMatOther = 0u;
+            U32 rejGeomFewL = 0u;
+            U32 rejGeomStep = 0u;
+            U32 rejGeomThick = 0u;
+            U32 rejGeomRatio = 0u;
+            U32 rejGeomCold = 0u;
+            U32 rejGeomOther = 0u;
+            std::array<FurShellDiagSample, 6u> topRej{};
+            U32 topRejCount = 0u;
+        };
+
+        inline const char* furShellDiagWhyName(U8 code) noexcept
+        {
+            switch (code)
+            {
+                case 1u:  return "matGloss";
+                case 2u:  return "matEnv";
+                case 3u:  return "matMetal";
+                case 4u:  return "matRough";
+                case 5u:  return "matSkin";
+                case 6u:  return "matFb";
+                case 7u:  return "matOther";
+                case 8u:  return "fewV";
+                case 9u:  return "smallExt";
+                case 10u: return "fewL";
+                case 11u: return "thick";
+                case 12u: return "step";
+                case 13u: return "comb";
+                case 14u: return "ratio";
+                case 15u: return "coldNoVol";
+                default:  return "other";
+            }
+        }
+
+        inline void recordAndMaybeFlushRiggedFurDiag(
+            U32 frameNum,
+            bool isSelfRigged,
+            bool isAnyRigged,
+            bool isFoliage,
+            bool isFurFlagged,
+            U32 vCount,
+            U32 iCount,
+            const firedodo_d3d12_fur_shell_class::MaterialEligibilityInput& furMat,
+            const firedodo_d3d12_fur_shell_class::FurShellFaceResult& geomFur) noexcept
+        {
+            static std::mutex sDiagMtx;
+            static std::atomic<U32> sPendingFrame{0xFFFFFFFFu};
+            static FurShellDiagSnapshot sDiag{};
+
+            const U32 pendingF = sPendingFrame.load(std::memory_order_relaxed);
+            if (pendingF != 0xFFFFFFFFu && pendingF != frameNum)
+            {
+                FurShellDiagSnapshot snap{};
+                bool emitSnap = false;
+                {
+                    std::lock_guard<std::mutex> lk(sDiagMtx);
+                    if (sDiag.frame != 0xFFFFFFFFu && sDiag.frame != frameNum)
+                    {
+                        snap = sDiag;
+                        sDiag = FurShellDiagSnapshot{};
+                        sPendingFrame.store(0xFFFFFFFFu, std::memory_order_relaxed);
+                        emitSnap = (snap.anyTotal > 0u);
+                    }
+                }
+                if (emitSnap)
+                {
+                    std::ostringstream oss;
+                    oss << "[D3D12FurShellDiag] frame=" << snap.frame
+                        << " self=" << snap.selfFlagged << "/" << snap.selfTotal
+                        << " rig=" << snap.anyFlagged << "/" << snap.anyTotal
+                        << " matRej(g=" << snap.rejMatGloss
+                        << ",e=" << snap.rejMatEnv
+                        << ",m=" << snap.rejMatMetal
+                        << ",r=" << snap.rejMatRough
+                        << ",skin=" << snap.rejMatSkin
+                        << ",fb=" << snap.rejMatFb
+                        << ",oth=" << snap.rejMatOther << ")"
+                        << " geomRej(fewL=" << snap.rejGeomFewL
+                        << ",step=" << snap.rejGeomStep
+                        << ",thick=" << snap.rejGeomThick
+                        << ",ratio=" << snap.rejGeomRatio
+                        << ",cold=" << snap.rejGeomCold
+                        << ",oth=" << snap.rejGeomOther << ")";
+                    for (U32 ti = 0u; ti < snap.topRejCount; ++ti)
+                    {
+                        const auto& s = snap.topRej[ti];
+                        oss << " r" << ti << "("
+                            << (s.isSelf ? "S" : "O")
+                            << ",v=" << s.vCount
+                            << ",i=" << s.iCount
+                            << ",pbr=" << static_cast<U32>(s.isPbr)
+                            << ",p0=" << static_cast<int>(s.p0 * 100.0f + 0.5f)
+                            << ",p1=" << static_cast<int>(s.p1 * 100.0f + 0.5f)
+                            << ",why=" << furShellDiagWhyName(s.whyCode)
+                            << ",K=" << static_cast<U32>(s.maxLayers)
+                            << ",mm=" << static_cast<int>(s.bestMm * 10.0f + 0.5f) * 0.1f
+                            << ",rat=" << static_cast<int>(s.ratio * 100.0f + 0.5f)
+                            << ",ext=" << static_cast<int>(s.extCm + 0.5f) << ")";
+                    }
+                    LL_INFOS("Firedodo") << oss.str() << LL_ENDL;
+                }
+            }
+
+            if ((frameNum % 300u) != 0u || !isAnyRigged || !furMat.isAlphaSurface || isFoliage)
+            {
+                return;
+            }
+
+            U8 whyCode = 0u;
+            if (!isFurFlagged)
+            {
+                if (!firedodo_d3d12_fur_shell_class::isMaterialEligibleForFurShell(furMat))
+                {
+                    if (furMat.isBomSkinBake || furMat.skinClass == firedodo_d3d12_skin_class::SkinClass::Skin) whyCode = 5u;
+                    else if (furMat.isFullbright) whyCode = 6u;
+                    else if (furMat.isGltfPbr && furMat.pbrMetallic >= 0.25f) whyCode = 3u;
+                    else if (furMat.isGltfPbr && furMat.pbrRoughness < 0.35f) whyCode = 4u;
+                    else if (!furMat.isGltfPbr && furMat.legacyGloss >= 0.65f) whyCode = 1u;
+                    else if (!furMat.isGltfPbr && furMat.legacyEnvIntensity >= 0.35f) whyCode = 2u;
+                    else whyCode = 7u;
+                }
+                else
+                {
+                    switch (geomFur.rejectReason)
+                    {
+                        case firedodo_d3d12_fur_shell_class::FurShellRejectReason::FewVerts:        whyCode = 8u; break;
+                        case firedodo_d3d12_fur_shell_class::FurShellRejectReason::SmallExtent:     whyCode = 9u; break;
+                        case firedodo_d3d12_fur_shell_class::FurShellRejectReason::FewLayers:       whyCode = 10u; break;
+                        case firedodo_d3d12_fur_shell_class::FurShellRejectReason::ThicknessRange:  whyCode = 11u; break;
+                        case firedodo_d3d12_fur_shell_class::FurShellRejectReason::StepUniformity:  whyCode = 12u; break;
+                        case firedodo_d3d12_fur_shell_class::FurShellRejectReason::CombNonMonotone: whyCode = 13u; break;
+                        case firedodo_d3d12_fur_shell_class::FurShellRejectReason::LowMatchRatio:   whyCode = 14u; break;
+                        default: whyCode = 15u; break;
+                    }
+                }
+            }
+
+            std::lock_guard<std::mutex> lk(sDiagMtx);
+            if (sDiag.frame != frameNum)
+            {
+                sDiag = FurShellDiagSnapshot{};
+                sDiag.frame = frameNum;
+                sPendingFrame.store(frameNum, std::memory_order_relaxed);
+            }
+            ++sDiag.anyTotal;
+            if (isSelfRigged) ++sDiag.selfTotal;
+            if (isFurFlagged)
+            {
+                ++sDiag.anyFlagged;
+                if (isSelfRigged) ++sDiag.selfFlagged;
+                return;
+            }
+            switch (whyCode)
+            {
+                case 1u:  ++sDiag.rejMatGloss; break;
+                case 2u:  ++sDiag.rejMatEnv; break;
+                case 3u:  ++sDiag.rejMatMetal; break;
+                case 4u:  ++sDiag.rejMatRough; break;
+                case 5u:  ++sDiag.rejMatSkin; break;
+                case 6u:  ++sDiag.rejMatFb; break;
+                case 7u:  ++sDiag.rejMatOther; break;
+                case 10u: ++sDiag.rejGeomFewL; break;
+                case 11u: ++sDiag.rejGeomThick; break;
+                case 12u: ++sDiag.rejGeomStep; break;
+                case 14u: ++sDiag.rejGeomRatio; break;
+                case 15u: ++sDiag.rejGeomCold; break;
+                default:  ++sDiag.rejGeomOther; break;
+            }
+            FurShellDiagSample sample{};
+            sample.vCount = vCount;
+            sample.iCount = iCount;
+            sample.isSelf = isSelfRigged ? 1u : 0u;
+            sample.isPbr = furMat.isGltfPbr ? 1u : 0u;
+            sample.whyCode = whyCode;
+            sample.maxLayers = geomFur.diagMaxLayers;
+            sample.p0 = furMat.isGltfPbr ? furMat.pbrRoughness : furMat.legacyGloss;
+            sample.p1 = furMat.isGltfPbr ? furMat.pbrMetallic : furMat.legacyEnvIntensity;
+            sample.bestMm = geomFur.diagBestThicknessM * 1000.0f;
+            sample.ratio = geomFur.confidence;
+            sample.extCm = geomFur.diagMeshExtentM * 100.0f;
+
+            auto betterThan = [](const FurShellDiagSample& a, const FurShellDiagSample& b) noexcept {
+                if (a.isSelf != b.isSelf) return a.isSelf > b.isSelf;
+                return a.vCount > b.vCount;
+            };
+            if (sDiag.topRejCount < sDiag.topRej.size())
+            {
+                sDiag.topRej[sDiag.topRejCount++] = sample;
+                for (U32 k = sDiag.topRejCount - 1u; k > 0u && betterThan(sDiag.topRej[k], sDiag.topRej[k - 1u]); --k)
+                {
+                    std::swap(sDiag.topRej[k], sDiag.topRej[k - 1u]);
+                }
+            }
+            else if (betterThan(sample, sDiag.topRej.back()))
+            {
+                sDiag.topRej.back() = sample;
+                for (U32 k = static_cast<U32>(sDiag.topRej.size()) - 1u; k > 0u && betterThan(sDiag.topRej[k], sDiag.topRej[k - 1u]); --k)
+                {
+                    std::swap(sDiag.topRej[k], sDiag.topRej[k - 1u]);
+                }
+            }
+        }
     }
 
     void resetStep2aMeshStages() { sStep2aMeshStages = {}; }
@@ -251,7 +1014,8 @@ namespace firedodo_d3d12_scene
         std::ostringstream out;
         out << " drawSetupMs=" << s.setupMs << " sliceBookkeepingMs=" << s.sliceBookkeepingMs
             << " vertexPackMs=" << s.vertexPackMs << " indexPackMs=" << s.indexPackMs
-            << " materialMs=" << s.materialMs << " arenaMs=" << s.arenaMs << " emitMs=" << s.emitMs
+            << " materialMs=" << s.materialMs << " furMs=" << s.furMs << " furN=" << s.furAnalyses
+            << " arenaMs=" << s.arenaMs << " emitMs=" << s.emitMs
             << " inputVertices=" << s.inputVertices << " inputIndices=" << s.inputIndices;
         return out.str();
     }
@@ -846,6 +1610,11 @@ namespace firedodo_d3d12_scene
         }
 
         const bool isAnyRiggedSurface = (isRiggedDraw || hasRiggedSkin);
+        const bool isAvatarAttachmentSurface =
+            activeHarvestIsAttachment ||
+            (ownerDecIdx != 0u) ||
+            (ownerAvatarLocalId != 0u) ||
+            (resolvedAvatar != nullptr);
         const bool debugAlphaForDraw =
             showDebugAlpha &&
             !sBakeRedirect.active &&
@@ -887,13 +1656,19 @@ namespace firedodo_d3d12_scene
                 computedDrawDistSq = precomputedDistSq;
             }
         }
+        const bool isSelfAvatarSurface =
+            !sBakeRedirect.active && (resolvedAvatar && resolvedAvatar->isSelf());
         const bool isSelfRiggedSurface =
-            isAnyRiggedSurface && !sBakeRedirect.active && (resolvedAvatar && resolvedAvatar->isSelf());
+            isAnyRiggedSurface && isSelfAvatarSurface;
         const bool isPriorityRiggedSurface =
             isAnyRiggedSurface &&
             !sBakeRedirect.active &&
             (isSelfRiggedSurface || computedDrawDistSq <= 16.0f);
-        if (isSelfRiggedSurface)
+        const bool isAvatarBc7QualitySurface =
+            !sBakeRedirect.active &&
+            (isSelfAvatarSurface ||
+             ((isAnyRiggedSurface || resolvedAvatar != nullptr) && computedDrawDistSq <= 100.0f));
+        if (isSelfAvatarSurface)
         {
             texResolverPtr->activeDrawScreenGoalDim = kDirectNativeWorldTexDim;
         }
@@ -1042,7 +1817,7 @@ namespace firedodo_d3d12_scene
             matFlags |= kPbrAuthoredTextureAnimation;
         }
         const bool forceCleanUnlitNormals =
-            (info->mGLTFMaterial.isNull() && info->mFullbright) || activeHarvestIsParticle;
+            (info->mGLTFMaterial.isNull() && info->mFullbright);
         if (forceCleanUnlitNormals)
         {
             matFlags |= kSceneMatFlagUnlitFullbright;
@@ -1239,7 +2014,7 @@ namespace firedodo_d3d12_scene
                 legacyGloss = 0.0f;
                 legacyEnv = 0.0f;
             }
-            roughness = std::clamp(1.0f - legacyGloss, 0.04f, 1.0f);
+            roughness = std::clamp(1.0f - legacyGloss, 0.0f, 1.0f);
             metallic = std::clamp(legacyEnv, 0.0f, 1.0f);
             if (info->mMaterial.notNull())
             {
@@ -1308,23 +2083,19 @@ namespace firedodo_d3d12_scene
             resolvedAvatar != nullptr ||
             ownerAvatarLocalId != 0u ||
             activeHarvestAvatarDecIdx != 0u;
-        // R109 + Wildfire R150: Identify BoM baked body/head/limb/eye textures (excluding only BAKED_HAIR)
-        // so BoM mesh bodies and BoM eyeballs (BAKED_EYES) stay in opaque/ALPHA_MASK (inside DXR TLAS so
-        // DLSS-RR receives true white sclera uRrDiff instead of 0.18 fallback) while non-baked avatar hair,
-        // eyelashes, eyebrows, and jewelry stay ALPHA_BLEND.
-        auto isBomBakedBodyMaskTex = [&](const LLViewerTexture* tex) noexcept -> bool {
-            if (!tex || !isAvatarAttachmentOrRigged) return false;
+        // Which of the avatar's baked textures `tex` is, or BAKED_NUM_INDICES when it is none of them.
+        auto bakedIndexOfTex = [&](const LLViewerTexture* tex) noexcept
+            -> LLAvatarAppearanceDefines::EBakedTextureIndex {
+            if (!tex || !isAvatarAttachmentOrRigged) return LLAvatarAppearanceDefines::BAKED_NUM_INDICES;
             const LLUUID& tid = tex->getID();
             if (tid.notNull() &&
                 LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::isBakedImageId(tid))
             {
-                const auto bi =
-                    LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::assetIdToBakedTextureIndex(tid);
-                return bi != LLAvatarAppearanceDefines::BAKED_HAIR;
+                return LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::assetIdToBakedTextureIndex(tid);
             }
             if (resolvedAvatar && !resolvedAvatar->isDead())
             {
-                static constexpr LLAvatarAppearanceDefines::EBakedTextureIndex kBodyBakes[] = {
+                static constexpr LLAvatarAppearanceDefines::EBakedTextureIndex kLookupOrder[] = {
                     LLAvatarAppearanceDefines::BAKED_HEAD,
                     LLAvatarAppearanceDefines::BAKED_UPPER,
                     LLAvatarAppearanceDefines::BAKED_LOWER,
@@ -1335,59 +2106,157 @@ namespace firedodo_d3d12_scene
                     LLAvatarAppearanceDefines::BAKED_AUX1,
                     LLAvatarAppearanceDefines::BAKED_AUX2,
                     LLAvatarAppearanceDefines::BAKED_AUX3,
+                    LLAvatarAppearanceDefines::BAKED_HAIR,
                 };
-                for (const auto bi : kBodyBakes)
+                for (const auto bi : kLookupOrder)
                 {
                     const LLViewerTexture* bt = resolvedAvatar->getBakedTexture(static_cast<U8>(bi));
                     if (bt != nullptr && (bt == tex || (tid.notNull() && bt->getID() == tid)))
                     {
-                        return true;
+                        return bi;
                     }
                 }
             }
-            return false;
+            return LLAvatarAppearanceDefines::BAKED_NUM_INDICES;
+        };
+        // R109 + Wildfire R150: Identify BoM baked body/head/limb/eye textures (excluding only BAKED_HAIR)
+        // so BoM mesh bodies and BoM eyeballs (BAKED_EYES) stay in opaque/ALPHA_MASK (inside DXR TLAS so
+        // DLSS-RR receives true white sclera uRrDiff instead of 0.18 fallback) while non-baked avatar hair,
+        // eyelashes, eyebrows, and jewelry stay ALPHA_BLEND.
+        auto isBomBakedBodyMaskTex = [&](const LLViewerTexture* tex) noexcept -> bool {
+            const auto bi = bakedIndexOfTex(tex);
+            return bi != LLAvatarAppearanceDefines::BAKED_NUM_INDICES &&
+                   bi != LLAvatarAppearanceDefines::BAKED_HAIR;
         };
         const bool isPrimaryBomBakedBodyTex = isBomBakedBodyMaskTex(primaryTex);
         // Core solid BoM body bakes (head/upper/lower/eyes/skirt/limbs — excluding BAKED_HAIR and
         // sheer BAKED_AUX1..3 overlay layers) must never stay stranded in ALPHA_BLEND (pipelineKind = 2u)
         // when off-frustum or when solid skin has no >=1% alpha cutout (which drops CSM & DXR shadows).
         auto isCoreSolidBomBodyTex = [&](const LLViewerTexture* tex) noexcept -> bool {
-            if (!tex || !isAvatarAttachmentOrRigged) return false;
-            const LLUUID& tid = tex->getID();
-            if (tid.notNull() &&
-                LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::isBakedImageId(tid))
+            const auto bi = bakedIndexOfTex(tex);
+            return bi == LLAvatarAppearanceDefines::BAKED_HEAD ||
+                   bi == LLAvatarAppearanceDefines::BAKED_UPPER ||
+                   bi == LLAvatarAppearanceDefines::BAKED_LOWER ||
+                   bi == LLAvatarAppearanceDefines::BAKED_EYES ||
+                   bi == LLAvatarAppearanceDefines::BAKED_SKIRT ||
+                   bi == LLAvatarAppearanceDefines::BAKED_LEFT_ARM ||
+                   bi == LLAvatarAppearanceDefines::BAKED_LEFT_LEG;
+        };
+        auto skinClassOfTex = [&](const LLViewerTexture* tex) noexcept -> firedodo_d3d12_skin_class::SkinClass {
+            if (!tex && info->mGLTFMaterial.isNull())
             {
-                const auto bi =
-                    LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::assetIdToBakedTextureIndex(tid);
-                return bi == LLAvatarAppearanceDefines::BAKED_HEAD ||
-                       bi == LLAvatarAppearanceDefines::BAKED_UPPER ||
-                       bi == LLAvatarAppearanceDefines::BAKED_LOWER ||
-                       bi == LLAvatarAppearanceDefines::BAKED_EYES ||
-                       bi == LLAvatarAppearanceDefines::BAKED_SKIRT ||
-                       bi == LLAvatarAppearanceDefines::BAKED_LEFT_ARM ||
-                       bi == LLAvatarAppearanceDefines::BAKED_LEFT_LEG;
+                return firedodo_d3d12_skin_class::SkinClass::Guess; // no texture to judge by
             }
-            if (resolvedAvatar && !resolvedAvatar->isDead())
+            auto bi = bakedIndexOfTex(tex);
+            if (bi == LLAvatarAppearanceDefines::BAKED_NUM_INDICES && info->mGLTFMaterial.notNull())
             {
-                static constexpr LLAvatarAppearanceDefines::EBakedTextureIndex kCoreBodyBakes[] = {
-                    LLAvatarAppearanceDefines::BAKED_HEAD,
-                    LLAvatarAppearanceDefines::BAKED_UPPER,
-                    LLAvatarAppearanceDefines::BAKED_LOWER,
-                    LLAvatarAppearanceDefines::BAKED_EYES,
-                    LLAvatarAppearanceDefines::BAKED_SKIRT,
-                    LLAvatarAppearanceDefines::BAKED_LEFT_ARM,
-                    LLAvatarAppearanceDefines::BAKED_LEFT_LEG,
-                };
-                for (const auto bi : kCoreBodyBakes)
+                bi = bakedIndexOfTex(info->mTexture.get()); // a PBR material worn on a body part
+            }
+            return firedodo_d3d12_skin_class::classOfTexture(
+                bi != LLAvatarAppearanceDefines::BAKED_NUM_INDICES
+                    ? static_cast<int>(bi)
+                    : firedodo_d3d12_skin_class::kNoBake);
+        };
+        // Phase 3: Client-side HairClass from actual per-face vertex weights & Skull attachment point
+        // (zero in-world tags; cached by skinInfo hash so per-frame CPU overhead is negligible).
+        firedodo_d3d12_hair_class::RiggedJointSummary drawRigJointSummary{};
+        firedodo_d3d12_hair_class::RiggedWeightSummary drawRigWeightSummary{};
+        firedodo_d3d12_fur_shell_class::WeightedJointMask drawWeightedJointMask{};
+        if (info->mSkinInfo.notNull() && !info->mSkinInfo->mJointNames.empty())
+        {
+            struct CachedJointSummarySlot
+            {
+                U64 hash = 0u;
+                std::size_t count = 0u;
+                firedodo_d3d12_hair_class::RiggedJointSummary summary{};
+                std::array<firedodo_d3d12_hair_class::JointBucket, 256u> buckets{};
+            };
+            static thread_local std::array<CachedJointSummarySlot, 256u> sJointSummaryCache{};
+            const U64 skHash = info->mSkinInfo->mHash;
+            const std::size_t jCount = std::min<std::size_t>(info->mSkinInfo->mJointNames.size(), 256u);
+            CachedJointSummarySlot& slot = sJointSummaryCache[skHash & 255u];
+            if (skHash != 0u && slot.hash == skHash && slot.count == jCount)
+            {
+                drawRigJointSummary = slot.summary;
+            }
+            else
+            {
+                firedodo_d3d12_hair_class::RiggedJointSummary freshSummary{};
+                for (std::size_t ji = 0u; ji < jCount; ++ji)
                 {
-                    const LLViewerTexture* bt = resolvedAvatar->getBakedTexture(static_cast<U8>(bi));
-                    if (bt != nullptr && (bt == tex || (tid.notNull() && bt->getID() == tid)))
+                    const std::string& jName = info->mSkinInfo->mJointNames[ji];
+                    freshSummary.observe(jName);
+                    slot.buckets[ji] = firedodo_d3d12_hair_class::classifyJointBucket(jName);
+                }
+                drawRigJointSummary = freshSummary;
+                if (skHash != 0u)
+                {
+                    slot.hash = skHash;
+                    slot.count = jCount;
+                    slot.summary = freshSummary;
+                }
+            }
+            if (weightBase != nullptr && vCount > 0u && vStart + vCount <= vb->getNumVerts())
+            {
+                const U32 step = std::max<U32>(1u, vCount / 64u);
+                for (U32 vi = 0u; vi < vCount; vi += step)
+                {
+                    const F32* w4 = weightBase[vStart + vi].getF32ptr();
+                    firedodo_d3d12_hair_class::accumulatePackedWeight4(
+                        w4, slot.buckets.data(), jCount, drawRigWeightSummary);
+                    firedodo_d3d12_fur_shell_class::observePackedWeight4(
+                        w4, static_cast<std::uint32_t>(jCount), drawWeightedJointMask);
+                }
+            }
+        }
+        int drawAttachPointId = 0;
+        if (isAvatarAttachmentSurface)
+        {
+            // Unrigged attachment draws carry their attachment matrix pointer in info->mModelMatrix
+            // (whereas info->mFiredodoOwnerID stores the avatar owner UUID, not the attachment object UUID).
+            if (info->mModelMatrix != nullptr)
+            {
+                drawAttachPointId = static_cast<int>(
+                    sRoFrameAttachmentOwners.findPtrAttachPoint(
+                        sRoFrameAttachmentOwners.matPtrSlots, info->mModelMatrix));
+            }
+            if (drawAttachPointId == 0 && info->mFiredodoOwnerID.notNull())
+            {
+                if (LLViewerObject* attObj = sRoFrameAttachmentOwners.findObjectByUuid(info->mFiredodoOwnerID))
+                {
+                    if (!attObj->isDead())
                     {
-                        return true;
+                        LLViewerObject* rootObj = static_cast<LLViewerObject*>(attObj->getRootEdit());
+                        if (!rootObj || rootObj->isDead()) rootObj = attObj;
+                        drawAttachPointId = static_cast<int>(ATTACHMENT_ID_FROM_STATE(rootObj->getAttachmentState()));
                     }
                 }
             }
-            return false;
+        }
+        auto hairClassOfDraw = [&](const D3D12NativeMeshDrawItem& draw, const LLViewerTexture* tex) noexcept
+            -> firedodo_d3d12_hair_class::HairClass
+        {
+            const bool isRiggedMat = ((draw.materialFlags & 128u) != 0u);
+            if (!isRiggedMat && !draw.isAttachment)
+            {
+                return firedodo_d3d12_hair_class::HairClass::None;
+            }
+            const auto bi = bakedIndexOfTex(tex);
+            const int bakedIdx = (bi != LLAvatarAppearanceDefines::BAKED_NUM_INDICES)
+                ? static_cast<int>(bi)
+                : firedodo_d3d12_skin_class::kNoBake;
+            const bool isAlphaCard = ((draw.materialFlags & (16u | 256u | 512u | 16384u)) != 0u) ||
+                (draw.pipelineKind == 2u) ||
+                ((draw.pipelineKind == 1u) &&
+                 (draw.skinClass != firedodo_d3d12_skin_class::SkinClass::Skin) &&
+                 (bakedIdx == firedodo_d3d12_skin_class::kNoBake));
+            if (isRiggedMat)
+            {
+                return firedodo_d3d12_hair_class::classifyRiggedSurfaceWithWeights(
+                    drawRigWeightSummary, drawRigJointSummary, draw.skinClass, bakedIdx, isAlphaCard, drawAttachPointId);
+            }
+            return firedodo_d3d12_hair_class::classifyUnriggedAttachment(
+                drawAttachPointId, draw.skinClass, bakedIdx, isAlphaCard);
         };
         const bool isPrimaryCoreSolidBomBodyTex = isCoreSolidBomBodyTex(primaryTex);
         const bool hasExplicitAuthoredMask =
@@ -1601,6 +2470,7 @@ namespace firedodo_d3d12_scene
                     LLGLTFMaterial::GLTF_TEXTURE_INFO_NORMAL, info->mGLTFMaterial->mNormalTexture);
                 if (normTex != nullptr)
                 {
+                    firedodo_d3d12_cutover::noteWorldTexLinearData(worldTextureKeyForTex(normTex));
                     refreshWorldTextureStats(normTex, secMinVsize);
                     normalTexSlot = resolveWorldTextureSrvSlot(
                         normTex, 0u, isPriorityRiggedSurface, secQualityGoalDim, true);
@@ -1626,7 +2496,9 @@ namespace firedodo_d3d12_scene
                     }
                     else
                     {
-                        firedodo_d3d12_cutover::noteWorldTexBc7MaterialQuality(worldTextureKeyForTex(ormTex));
+                        const U64 ormTexKey = worldTextureKeyForTex(ormTex);
+                        firedodo_d3d12_cutover::noteWorldTexBc7MaterialQuality(ormTexKey);
+                        firedodo_d3d12_cutover::noteWorldTexLinearData(ormTexKey);
                         refreshWorldTextureStats(ormTex, secMinVsize);
                         ormTexSlot = resolveWorldTextureSrvSlot(
                             ormTex, 0u, isPriorityRiggedSurface, secQualityGoalDim);
@@ -1662,6 +2534,8 @@ namespace firedodo_d3d12_scene
                         (info->mMaterial.notNull() && info->mMaterial->getSpecularID().notNull()) ||
                         info->mSpecularMap.notNull() ||
                         info->mShiny != 0u;
+                    const U64 legacyNormKey = worldTextureKeyForTex(info->mNormalMap.get());
+                    firedodo_d3d12_cutover::noteWorldTexLinearData(legacyNormKey);
                     if (legacyNormalCarriesGloss || isPriorityRiggedSurface)
                     {
                         firedodo_d3d12_cutover::noteWorldTexBc7MaterialQuality(worldTextureKeyForTex(info->mNormalMap.get()));
@@ -1676,7 +2550,9 @@ namespace firedodo_d3d12_scene
                 }
                 if (ormTexSlot == 0u && info->mSpecularMap.notNull())
                 {
-                    firedodo_d3d12_cutover::noteWorldTexBc7MaterialQuality(worldTextureKeyForTex(info->mSpecularMap.get()));
+                    const U64 specMapKey = worldTextureKeyForTex(info->mSpecularMap.get());
+                    firedodo_d3d12_cutover::noteWorldTexBc7MaterialQuality(specMapKey);
+                    firedodo_d3d12_cutover::noteWorldTexLinearData(specMapKey);
                     refreshWorldTextureStats(info->mSpecularMap.get(), secMinVsize);
                     ormTexSlot = resolveWorldTextureSrvSlot(
                         info->mSpecularMap.get(), 0u, isPriorityRiggedSurface, secQualityGoalDim);
@@ -1721,6 +2597,102 @@ namespace firedodo_d3d12_scene
                     ? &material.mTextureTransform[orm] : nullptr,
                 (material.mEmissiveTexture.notNull() || material.mTextureId[emissiveMap].notNull())
                     ? &material.mTextureTransform[emissiveMap] : nullptr);
+        }
+        else if (pbrRoleUvTrial && uvBase && info->mGLTFMaterial.isNull() &&
+                 info->mMaterial.notNull() && texMat == nullptr && vCount >= 3u)
+        {
+            // Match Firestorm materialV.glsl:93-99: legacy LLMaterial faces can have independent Normal
+            // (TEXCOORD1) and Specular (TEXCOORD2) repeat/offset/rotation relative to Diffuse (TEXCOORD0).
+            const LLVector2* legacyNormUvBase = (vb->hasDataType(LLVertexBuffer::TYPE_TEXCOORD1) &&
+                info->mNormalMap.notNull())
+                ? reinterpret_cast<const LLVector2*>(baseBytePtr + vb->getOffset(LLVertexBuffer::TYPE_TEXCOORD1))
+                : nullptr;
+            const LLVector2* legacySpecUvBase = (vb->hasDataType(LLVertexBuffer::TYPE_TEXCOORD2) &&
+                info->mSpecularMap.notNull())
+                ? reinterpret_cast<const LLVector2*>(baseBytePtr + vb->getOffset(LLVertexBuffer::TYPE_TEXCOORD2))
+                : nullptr;
+            auto fitLegacyRoleAffine = [&](const LLVector2* targetUvBase, PbrRoleUvTransform& outTf) noexcept -> bool {
+                if (!targetUvBase) return false;
+                const U32 probeLimit = std::min<U32>(vEnd, vStart + 64u);
+                bool differs = false;
+                for (U32 vi = vStart; vi < std::min<U32>(probeLimit, vStart + 8u); ++vi)
+                {
+                    if (std::fabs(targetUvBase[vi].mV[0] - uvBase[vi].mV[0]) > 1e-4f ||
+                        std::fabs(targetUvBase[vi].mV[1] - uvBase[vi].mV[1]) > 1e-4f)
+                    {
+                        differs = true;
+                        break;
+                    }
+                }
+                if (!differs) return false;
+                const double u0 = uvBase[vStart].mV[0];
+                const double v0 = uvBase[vStart].mV[1];
+                double bestAbsDet = 0.0;
+                U32 bestB = vStart, bestC = vStart;
+                for (U32 b = vStart + 1u; b < probeLimit; ++b)
+                {
+                    const double du1 = static_cast<double>(uvBase[b].mV[0]) - u0;
+                    const double dv1 = static_cast<double>(uvBase[b].mV[1]) - v0;
+                    if (du1 * du1 + dv1 * dv1 < 1e-10) continue;
+                    for (U32 c = b + 1u; c < probeLimit; ++c)
+                    {
+                        const double du2 = static_cast<double>(uvBase[c].mV[0]) - u0;
+                        const double dv2 = static_cast<double>(uvBase[c].mV[1]) - v0;
+                        const double ad = std::fabs(du1 * dv2 - dv1 * du2);
+                        if (ad > bestAbsDet)
+                        {
+                            bestAbsDet = ad;
+                            bestB = b;
+                            bestC = c;
+                        }
+                    }
+                    if (bestAbsDet > 1e-3) break;
+                }
+                if (bestAbsDet < 1e-7) return false;
+                const double du1 = static_cast<double>(uvBase[bestB].mV[0]) - u0;
+                const double dv1 = static_cast<double>(uvBase[bestB].mV[1]) - v0;
+                const double du2 = static_cast<double>(uvBase[bestC].mV[0]) - u0;
+                const double dv2 = static_cast<double>(uvBase[bestC].mV[1]) - v0;
+                const double det = du1 * dv2 - dv1 * du2;
+                const double tu0 = targetUvBase[vStart].mV[0], tv0 = targetUvBase[vStart].mV[1];
+                const double dtu1 = static_cast<double>(targetUvBase[bestB].mV[0]) - tu0;
+                const double dtv1 = static_cast<double>(targetUvBase[bestB].mV[1]) - tv0;
+                const double dtu2 = static_cast<double>(targetUvBase[bestC].mV[0]) - tu0;
+                const double dtv2 = static_cast<double>(targetUvBase[bestC].mV[1]) - tv0;
+                const double r00 = (dtu1 * dv2 - dtu2 * dv1) / det;
+                const double r01 = (du1 * dtu2 - du2 * dtu1) / det;
+                const double r02 = tu0 - r00 * u0 - r01 * v0;
+                const double r10 = (dtv1 * dv2 - dtv2 * dv1) / det;
+                const double r11 = (du1 * dtv2 - du2 * dtv1) / det;
+                const double r12 = tv0 - r10 * u0 - r11 * v0;
+                const double vals[6] = {r00, r01, r02, r10, r11, r12};
+                for (double x : vals)
+                {
+                    if (!std::isfinite(x) || std::fabs(x) > 1e4) return false;
+                }
+                for (U32 vi = vStart; vi < std::min<U32>(probeLimit, vStart + 12u); ++vi)
+                {
+                    const double su = uvBase[vi].mV[0], sv = uvBase[vi].mV[1];
+                    const double pu = r00 * su + r01 * sv + r02;
+                    const double pv = r10 * su + r11 * sv + r12;
+                    if (std::fabs(pu - targetUvBase[vi].mV[0]) > 2e-3 ||
+                        std::fabs(pv - targetUvBase[vi].mV[1]) > 2e-3)
+                    {
+                        return false;
+                    }
+                }
+                outTf = {
+                    static_cast<float>(r00), static_cast<float>(r01), static_cast<float>(r02),
+                    static_cast<float>(r10), static_cast<float>(r11), static_cast<float>(r12)};
+                return true;
+            };
+            PbrRoleUvPair legacyPair{kIdentityPbrRoleUv, kIdentityPbrRoleUv};
+            const bool hasNormTf = fitLegacyRoleAffine(legacyNormUvBase, legacyPair[0]);
+            const bool hasSpecTf = fitLegacyRoleAffine(legacySpecUvBase, legacyPair[1]);
+            if (hasNormTf || hasSpecTf)
+            {
+                pbrRoleUvPair = legacyPair;
+            }
         }
         const std::array<float, 6> drawGpuTexMat2x3 = (texMat != nullptr)
             ? extractGpuTexMatrix2x3(
@@ -1768,7 +2740,501 @@ namespace firedodo_d3d12_scene
         float activeSliceEffectiveAlpha = baseCol[3];
         std::array<float, 3> activeSliceExactWorldTrans{0.0f, 0.0f, 0.0f};
         bool activeSliceHasExactWorldTrans = false;
+        bool drawInfoGeomFurQueried = false;
+        firedodo_d3d12_fur_shell_class::FurShellFaceResult drawInfoGeomFur{};
+        std::shared_ptr<const firedodo_d3d12_fur_shell_class::FurShellCollapseData> drawInfoGeomFurCollapse;
+        auto evaluateDrawInfoGeomFurShell = [&]() noexcept -> const firedodo_d3d12_fur_shell_class::FurShellFaceResult& {
+            if (drawInfoGeomFurQueried)
+            {
+                return drawInfoGeomFur;
+            }
+            drawInfoGeomFurQueried = true;
+            if (isFoliageDrawPool || vCount < 8u || vb == nullptr)
+            {
+                return drawInfoGeomFur;
+            }
+            firedodo_d3d12_fur_shell_class::Affine3x4 vboToMeters =
+                firedodo_d3d12_fur_shell_class::Affine3x4::identity();
+            float riggedMetricScale = 1.0f;
+            std::uint64_t scaleMix = 0u;
+            if (isAnyRiggedSurface && info->mSkinInfo.notNull())
+            {
+                // NOTE: Rigged LLVertexBuffer positions/normals already have mBindShapeMatrix baked
+                // in by LLFace::getGeometryVolume (llface.cpp). Only the residual bind-shape-to-meters
+                // skinning scale (mInvBindMatrix * jointWorld, e.g. 0.01 for cm-scale Maya exports or
+                // LLControlAvatar::mGlobalScale for resized Animesh) applies to posBase; raw LLVolumeFace
+                // fallback below applies mBindShapeMatrix * riggedMetricScale.
+                riggedMetricScale = resolveRiggedBindToMetersScaleCached(
+                    info->mSkinInfo.get(),
+                    resolvedAvatar,
+                    frameNum,
+                    skinPalette,
+                    skinPaletteCount,
+                    drawWeightedJointMask.anyWeighted ? &drawWeightedJointMask : nullptr);
+                if (std::fabs(riggedMetricScale - 1.0f) > 0.03f)
+                {
+                    vboToMeters = firedodo_d3d12_fur_shell_class::Affine3x4::fromScale(
+                        riggedMetricScale, riggedMetricScale, riggedMetricScale);
+                }
+                scaleMix =
+                    (info->mSkinInfo->mHash * 0x9E3779B97F4A7C15ULL) ^
+                    (static_cast<std::uint64_t>(
+                         firedodo_d3d12_fur_shell_class::quantizeScaleForCacheKey(riggedMetricScale)) << 1u) ^
+                    1ULL;
+            }
+            else if (!isAnyRiggedSurface && info->mModelMatrix != nullptr)
+            {
+                const F32* mm = &info->mModelMatrix->mMatrix[0][0];
+                const float c0 = std::sqrt(mm[0] * mm[0] + mm[1] * mm[1] + mm[2] * mm[2]);
+                const float c1 = std::sqrt(mm[4] * mm[4] + mm[5] * mm[5] + mm[6] * mm[6]);
+                const float c2 = std::sqrt(mm[8] * mm[8] + mm[9] * mm[9] + mm[10] * mm[10]);
+                if (std::isfinite(c0) && std::isfinite(c1) && std::isfinite(c2) &&
+                    (std::fabs(c0 - 1.0f) > 0.01f || std::fabs(c1 - 1.0f) > 0.01f || std::fabs(c2 - 1.0f) > 0.01f))
+                {
+                    vboToMeters = firedodo_d3d12_fur_shell_class::Affine3x4::fromSlRowMajor16(
+                        mm, 1.0f, true /* zeroTranslation */);
+                    scaleMix =
+                        (static_cast<std::uint64_t>(firedodo_d3d12_fur_shell_class::quantizeScaleForCacheKey(c0)) << 22u) ^
+                        (static_cast<std::uint64_t>(firedodo_d3d12_fur_shell_class::quantizeScaleForCacheKey(c1)) << 12u) ^
+                        (static_cast<std::uint64_t>(firedodo_d3d12_fur_shell_class::quantizeScaleForCacheKey(c2)) << 2u);
+                }
+            }
+            std::uint64_t fKey = (vboSerial != 0u)
+                ? vboSerial
+                : static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(vb));
+            fKey ^= static_cast<std::uint64_t>(vboEpoch) * 0x9E3779B97F4A7C15ULL;
+            fKey ^= (static_cast<std::uint64_t>(vStart) << 32u) | static_cast<std::uint64_t>(vCount);
+            fKey ^= scaleMix * 0xBF58476D1CE4E5B9ULL;
+            if (hasMapTexIndex)
+            {
+                fKey ^= 0x243F6A8885A308D3ULL;
+            }
+            if (fKey == 0u) fKey = 1u;
+
+            struct CachedDrawInfoFurShellEntry
+            {
+                firedodo_d3d12_fur_shell_class::FurShellFaceResult faceRes{};
+                std::shared_ptr<const firedodo_d3d12_fur_shell_class::FurShellCollapseData> collapse;
+            };
+            static thread_local firedodo_d3d12_fur_shell_class::FixedFurShellCache<
+                CachedDrawInfoFurShellEntry, 16384u> sDrawInfoFurShellCache{};
+            if (const auto* cached = sDrawInfoFurShellCache.find(fKey))
+            {
+                drawInfoGeomFur = cached->faceRes;
+                drawInfoGeomFurCollapse = cached->collapse;
+                return drawInfoGeomFur;
+            }
+
+            // Pace fresh fur-shell geometry analyses during dense club teleports so Step 2a
+            // never spikes when hundreds of new alpha meshes stream in on a single frame.
+            static thread_local U32 sFurBudgetFrame = 0xFFFFFFFFu;
+            static thread_local U32 sFurBudgetUsed = 0u;
+            static thread_local double sFurBudgetMs = 0.0;
+            if (sFurBudgetFrame != frameNum)
+            {
+                sFurBudgetFrame = frameNum;
+                sFurBudgetUsed = 0u;
+                sFurBudgetMs = 0.0;
+            }
+            constexpr U32 kMaxFreshFurGeomAnalysesPerFrame = 24u;
+            constexpr double kMaxFreshFurGeomMsPerFrame = 2.5;
+            if (!isSelfRiggedSurface &&
+                (sFurBudgetUsed >= kMaxFreshFurGeomAnalysesPerFrame || sFurBudgetMs >= kMaxFreshFurGeomMsPerFrame))
+            {
+                return drawInfoGeomFur;
+            }
+            // Defer heavy non-avatar static alpha meshes during camera motion so turning past
+            // large foliage/curtain/overlay meshes never blocks the main thread.
+            if (!isSelfRiggedSurface && !isAvatarAttachmentOrRigged && !isAnyRiggedSurface &&
+                isCameraMovingForBudget && vCount >= 16384u)
+            {
+                return drawInfoGeomFur;
+            }
+            ++sFurBudgetUsed;
+            struct ScopedFurBudgetTimer
+            {
+                std::chrono::steady_clock::time_point start;
+                double& budgetMs;
+                ~ScopedFurBudgetTimer() noexcept
+                {
+                    const double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - start).count();
+                    budgetMs += ms;
+                    sStep2aMeshStages.furMs += ms;
+                    ++sStep2aMeshStages.furAnalyses;
+                }
+            } furBudgetTimer{std::chrono::steady_clock::now(), sFurBudgetMs};
+
+            const bool vboReadable =
+                (posBase != nullptr && normBase != nullptr && uvBase != nullptr &&
+                 vStart + vCount <= vb->getNumVerts());
+            bool didAnalyzeGeometry = vboReadable;
+            if (vboReadable)
+            {
+                // Multi-face sibling VBO scanning (up to 262k verts) targets rigged Animesh & clothes;
+                // skip it for large non-avatar static alpha meshes to avoid double-running analyzeFurShellMesh.
+                const bool allowMultiFaceVboScan =
+                    isAvatarAttachmentOrRigged || isAnyRiggedSurface ||
+                    (vb->getNumVerts() <= 65536u && vCount < 16384u);
+                drawInfoGeomFur = firedodo_d3d12_fur_shell_class::analyzeFurShellVboSlice(
+                    posBase, sizeof(LLVector4a),
+                    normBase, sizeof(LLVector4a),
+                    uvBase, sizeof(LLVector2),
+                    vb->getNumVerts(),
+                    vStart,
+                    vCount,
+                    vboToMeters,
+                    allowMultiFaceVboScan);
+            }
+
+            bool deferCacheStore = false;
+            LLVOVolume* furOwnerVol = nullptr;
+            std::uint32_t furMatchedTeMask = 0u;
+            const bool allowVolFallback =
+                (isAnyRiggedSurface && info->mSkinInfo.notNull()) ||
+                (!isAnyRiggedSurface && isAvatarAttachmentSurface && info->mFiredodoOwnerID.notNull());
+            if (allowVolFallback && (!vboReadable || !drawInfoGeomFur.isFurShell))
+            {
+                LLVOVolume* ownerVol = findOwningRiggedVolumeForSlice(
+                    info, resolvedAvatar, vb, vStart, vEnd, furMatchedTeMask);
+                if (ownerVol != nullptr)
+                {
+                    furOwnerVol = ownerVol;
+                    const auto volRes = analyzeRiggedVolumeFurShell(
+                        ownerVol,
+                        isAnyRiggedSurface ? info->mSkinInfo.get() : nullptr,
+                        resolvedAvatar,
+                        frameNum,
+                        skinPalette,
+                        skinPaletteCount,
+                        riggedMetricScale,
+                        drawWeightedJointMask.anyWeighted,
+                        furMatchedTeMask,
+                        deferCacheStore);
+                    if (!deferCacheStore)
+                    {
+                        didAnalyzeGeometry = true;
+                    }
+                    if (volRes.isFurShell ||
+                        (!drawInfoGeomFur.isFurShell &&
+                         (volRes.diagMaxLayers > drawInfoGeomFur.diagMaxLayers ||
+                          (volRes.diagMaxLayers == drawInfoGeomFur.diagMaxLayers && volRes.confidence > drawInfoGeomFur.confidence) ||
+                          drawInfoGeomFur.rejectReason == firedodo_d3d12_fur_shell_class::FurShellRejectReason::None)))
+                    {
+                        drawInfoGeomFur = volRes;
+                    }
+                }
+            }
+
+            if (drawInfoGeomFur.isFurShell &&
+                drawInfoGeomFur.confidence >= firedodo_d3d12_fur_shell_class::kFurUpsampleMinConfidence)
+            {
+                const void* rawIdxSlice = idxPtr16
+                    ? static_cast<const void*>(idxPtr16 + iOffset)
+                    : (idxPtr32 ? static_cast<const void*>(idxPtr32 + iOffset) : nullptr);
+                const std::size_t rawIdxStride = idxPtr16 ? sizeof(U16) : sizeof(U32);
+                if (vboReadable && rawIdxSlice != nullptr && iCount >= 3u &&
+                    vCount <= firedodo_d3d12_fur_shell_class::kMaxFurCollapseVerts)
+                {
+                    std::vector<std::array<float, 3>> sibPos;
+                    std::vector<std::array<float, 3>> sibNorm;
+                    std::vector<std::array<float, 2>> sibUv;
+                    const U32 totalVbVerts = vb->getNumVerts();
+                    if (drawInfoGeomFur.isMultiFaceVbo && totalVbVerts > vCount && totalVbVerts <= 262144u)
+                    {
+                        auto toMeterPt = [&](const F32* p, float outM[3]) noexcept -> bool {
+                            if (vboToMeters.isIdentity)
+                            {
+                                outM[0] = p[0]; outM[1] = p[1]; outM[2] = p[2];
+                                return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]);
+                            }
+                            outM[0] = vboToMeters.m[0] * p[0] + vboToMeters.m[1] * p[1] + vboToMeters.m[2] * p[2] + vboToMeters.m[3];
+                            outM[1] = vboToMeters.m[4] * p[0] + vboToMeters.m[5] * p[1] + vboToMeters.m[6] * p[2] + vboToMeters.m[7];
+                            outM[2] = vboToMeters.m[8] * p[0] + vboToMeters.m[9] * p[1] + vboToMeters.m[10] * p[2] + vboToMeters.m[11];
+                            return std::isfinite(outM[0]) && std::isfinite(outM[1]) && std::isfinite(outM[2]);
+                        };
+                        float minX = 1e30f, minY = 1e30f, minZ = 1e30f;
+                        float maxX = -1e30f, maxY = -1e30f, maxZ = -1e30f;
+                        for (U32 si = 0u; si < vCount; ++si)
+                        {
+                            float mp[3]{};
+                            if (!toMeterPt(posBase[vStart + si].getF32ptr(), mp)) continue;
+                            minX = std::min(minX, mp[0]); minY = std::min(minY, mp[1]); minZ = std::min(minZ, mp[2]);
+                            maxX = std::max(maxX, mp[0]); maxY = std::max(maxY, mp[1]); maxZ = std::max(maxZ, mp[2]);
+                        }
+                        if (minX <= maxX)
+                        {
+                            constexpr float kPadM = 0.040f;
+                            minX -= kPadM; minY -= kPadM; minZ -= kPadM;
+                            maxX += kPadM; maxY += kPadM; maxZ += kPadM;
+                            const std::size_t capSib = std::min<std::size_t>(totalVbVerts - vCount, 32768u);
+                            sibPos.reserve(std::min<std::size_t>(capSib, 4096u));
+                            sibNorm.reserve(std::min<std::size_t>(capSib, 4096u));
+                            sibUv.reserve(std::min<std::size_t>(capSib, 4096u));
+                            for (U32 svi = 0u; svi < totalVbVerts && sibPos.size() < capSib; ++svi)
+                            {
+                                if (svi >= vStart && svi < vStart + vCount) continue;
+                                const F32* sp = posBase[svi].getF32ptr();
+                                float mp[3]{};
+                                if (!toMeterPt(sp, mp)) continue;
+                                if (mp[0] < minX || mp[0] > maxX ||
+                                    mp[1] < minY || mp[1] > maxY ||
+                                    mp[2] < minZ || mp[2] > maxZ)
+                                {
+                                    continue;
+                                }
+                                const F32* sn = normBase[svi].getF32ptr();
+                                const LLVector2& suv = uvBase[svi];
+                                sibPos.push_back({sp[0], sp[1], sp[2]});
+                                sibNorm.push_back({sn[0], sn[1], sn[2]});
+                                sibUv.push_back({suv.mV[0], suv.mV[1]});
+                            }
+                        }
+                    }
+                    std::vector<std::uint8_t> vertGroups;
+                    if (hasMapTexIndex && numTexList > 1u)
+                    {
+                        vertGroups.resize(vCount);
+                        for (U32 si = 0u; si < vCount; ++si)
+                        {
+                            const U32 rawTexIdx = reinterpret_cast<const U32*>(posBase[vStart + si].getF32ptr())[3];
+                            vertGroups[si] = static_cast<std::uint8_t>(std::min(rawTexIdx, numTexList - 1u));
+                        }
+                    }
+                    auto col = std::make_shared<firedodo_d3d12_fur_shell_class::FurShellCollapseData>(
+                        firedodo_d3d12_fur_shell_class::extractFurShellCollapse(
+                            posBase + vStart, sizeof(LLVector4a),
+                            normBase + vStart, sizeof(LLVector4a),
+                            uvBase + vStart, sizeof(LLVector2),
+                            vCount,
+                            rawIdxSlice, rawIdxStride, iCount, vStart,
+                            vboToMeters,
+                            isAnyRiggedSurface,
+                            drawInfoGeomFur,
+                            sibPos.empty() ? nullptr : sibPos.data(), sizeof(std::array<float, 3>),
+                            sibNorm.empty() ? nullptr : sibNorm.data(), sizeof(std::array<float, 3>),
+                            sibUv.empty() ? nullptr : sibUv.data(), sizeof(std::array<float, 2>),
+                            static_cast<std::uint32_t>(sibPos.size()),
+                            vertGroups.empty() ? nullptr : vertGroups.data()));
+                    if (col->isValid)
+                    {
+                        drawInfoGeomFurCollapse = std::move(col);
+                    }
+                }
+                if ((!drawInfoGeomFurCollapse || !drawInfoGeomFurCollapse->isValid) &&
+                    !vboReadable && furOwnerVol != nullptr && furMatchedTeMask != 0u &&
+                    (furMatchedTeMask & (furMatchedTeMask - 1u)) == 0u &&
+                    vCount <= firedodo_d3d12_fur_shell_class::kMaxFurCollapseVerts)
+                {
+                    // Cold-evicted single-face rigged/attachment VBO: extract full single-face collapse
+                    // and per-vertex tangent-frame comb directly from the matching LLVolumeFace!
+                    const LLVolume* volMesh = furOwnerVol->getVolume();
+                    S32 singleTe = -1;
+                    for (S32 bi = 0; bi < static_cast<S32>(firedodo_d3d12_fur_shell_class::kMaxTrackedFaces); ++bi)
+                    {
+                        if ((furMatchedTeMask & (1u << static_cast<std::uint32_t>(bi))) != 0u)
+                        {
+                            singleTe = bi;
+                            break;
+                        }
+                    }
+                    if (volMesh && volMesh->isMeshAssetLoaded() &&
+                        singleTe >= 0 && singleTe < volMesh->getNumVolumeFaces())
+                    {
+                        const LLVolumeFace& vf = volMesh->getVolumeFace(singleTe);
+                        if (vf.mPositions && vf.mNormals && vf.mTexCoords && vf.mIndices &&
+                            vf.mNumVertices > 0 && static_cast<U32>(vf.mNumVertices) == vCount &&
+                            vf.mNumIndices >= 3 && static_cast<U32>(vf.mNumIndices) == iCount)
+                        {
+                            const LLVector3 objScale = furOwnerVol->getScale();
+                            const auto volToMeters = (isAnyRiggedSurface && info->mSkinInfo.notNull())
+                                ? firedodo_d3d12_fur_shell_class::Affine3x4::fromSlRowMajor16(
+                                      info->mSkinInfo->mBindShapeMatrix.getF32ptr(), riggedMetricScale)
+                                : firedodo_d3d12_fur_shell_class::Affine3x4::fromScale(
+                                      objScale.mV[0], objScale.mV[1], objScale.mV[2]);
+                            auto col = std::make_shared<firedodo_d3d12_fur_shell_class::FurShellCollapseData>(
+                                firedodo_d3d12_fur_shell_class::extractFurShellCollapse(
+                                    vf.mPositions, sizeof(LLVector4a),
+                                    vf.mNormals, sizeof(LLVector4a),
+                                    vf.mTexCoords, sizeof(LLVector2),
+                                    vCount,
+                                    vf.mIndices, sizeof(U16), iCount, 0u,
+                                    volToMeters,
+                                    isAnyRiggedSurface,
+                                    drawInfoGeomFur));
+                            if (col->isValid)
+                            {
+                                drawInfoGeomFurCollapse = std::move(col);
+                            }
+                        }
+                    }
+                }
+                if (!drawInfoGeomFurCollapse || !drawInfoGeomFurCollapse->isValid)
+                {
+                    // Cold/evicted or volume-fallback: valid multi-face sub-shell span using detected thickness & layer count.
+                    auto col = std::make_shared<firedodo_d3d12_fur_shell_class::FurShellCollapseData>();
+                    const std::uint8_t authoredK = std::max<std::uint8_t>(
+                        drawInfoGeomFur.shellCount,
+                        static_cast<std::uint8_t>(firedodo_d3d12_fur_shell_class::kMinShellLayers));
+                    const float totalH = (drawInfoGeomFur.medianThicknessM > firedodo_d3d12_fur_shell_class::kMinStackThicknessM)
+                        ? drawInfoGeomFur.medianThicknessM
+                        : firedodo_d3d12_fur_shell_class::tierRepresentativeThicknessM(drawInfoGeomFur.tier);
+                    col->isValid = true;
+                    col->isCollapsedSingleFace = false;
+                    col->authoredShellCount = authoredK;
+                    col->tier = drawInfoGeomFur.tier;
+                    if (drawInfoGeomFur.medianRelH >= 0.0f)
+                    {
+                        if (!drawInfoGeomFur.isOutermostFace &&
+                            drawInfoGeomFur.medianNextStepM >= firedodo_d3d12_fur_shell_class::kMinStepThicknessM)
+                        {
+                            col->hStart = std::clamp(drawInfoGeomFur.medianRelH, drawInfoGeomFur.hasOpaqueCore ? 0.22f : 0.16f, 0.85f);
+                            col->medianThicknessM = std::clamp(
+                                drawInfoGeomFur.medianNextStepM,
+                                firedodo_d3d12_fur_shell_class::kMinStepThicknessM,
+                                firedodo_d3d12_fur_shell_class::kMaxStackThicknessM * 0.65f);
+                            col->hEnd = std::clamp(
+                                col->hStart + col->medianThicknessM / std::max(totalH, 0.0008f),
+                                std::min(col->hStart + 0.25f, 1.0f),
+                                1.0f);
+                        }
+                        else
+                        {
+                            col->hStart = std::clamp(drawInfoGeomFur.medianRelH * 0.68f, 0.55f, 0.72f);
+                            col->hEnd = 1.0f;
+                            col->medianThicknessM = std::clamp(
+                                std::max(totalH * 0.55f, 0.0028f),
+                                0.0022f,
+                                0.0085f);
+                        }
+                    }
+                    else
+                    {
+                        col->medianThicknessM = std::clamp(totalH * 0.65f, 0.0025f, 0.0080f);
+                        col->hStart = 0.28f;
+                        col->hEnd = 1.0f;
+                    }
+                    col->sourceVertexCount = vCount;
+                    drawInfoGeomFurCollapse = std::move(col);
+                }
+            }
+
+            if (didAnalyzeGeometry && !deferCacheStore)
+            {
+                sDrawInfoFurShellCache.store(fKey, CachedDrawInfoFurShellEntry{drawInfoGeomFur, drawInfoGeomFurCollapse});
+            }
+            return drawInfoGeomFur;
+        };
+
         auto appendOrdinaryDraw = [&](D3D12NativeMeshDrawItem& draw, U32 velocitySubIdx = 0u, LLViewerTexture* subDrawTex = nullptr) {
+            if (isAvatarAttachmentSurface)
+            {
+                draw.isAttachment = true;
+            }
+            const bool isRiggedMatForClass = ((draw.materialFlags & 128u) != 0u);
+            const bool isEyeByBone = isRiggedMatForClass &&
+                (drawRigWeightSummary.hasWeights()
+                    ? drawRigWeightSummary.isEyeBallRigCandidate()
+                    : drawRigJointSummary.isEyeBallOnlyRig());
+            const bool isTeethByBone = isRiggedMatForClass &&
+                (drawRigWeightSummary.hasWeights()
+                    ? drawRigWeightSummary.isTeethRigCandidate()
+                    : drawRigJointSummary.isTeethOnlyRig());
+            const bool isEyeByAttach = !isRiggedMatForClass && draw.isAttachment &&
+                firedodo_d3d12_hair_class::isEyeAttachPoint(drawAttachPointId);
+            draw.isKnownNonSkinOrgan = false;
+            if (isRiggedMatForClass)
+            {
+                draw.skinClass = skinClassOfTex(subDrawTex ? subDrawTex : primaryTex);
+                if (isEyeByBone)
+                {
+                    draw.skinClass = firedodo_d3d12_skin_class::SkinClass::Eye;
+                }
+                else if (isTeethByBone && draw.skinClass != firedodo_d3d12_skin_class::SkinClass::Skin)
+                {
+                    draw.isKnownNonSkinOrgan = true;
+                }
+            }
+            else if (draw.isAttachment)
+            {
+                if (isEyeByAttach ||
+                    skinClassOfTex(subDrawTex ? subDrawTex : primaryTex) == firedodo_d3d12_skin_class::SkinClass::Eye)
+                {
+                    draw.skinClass = firedodo_d3d12_skin_class::SkinClass::Eye;
+                }
+            }
+            const auto candidateHairClass = hairClassOfDraw(draw, subDrawTex ? subDrawTex : primaryTex);
+            firedodo_d3d12_fur_shell_class::MaterialEligibilityInput furMat{};
+            const bool drawIsPbrMat = ((draw.materialFlags & 32u) != 0u);
+            const bool drawIsAlphaBlend = (draw.pipelineKind == 2u) || ((draw.materialFlags & 16u) != 0u);
+            const bool drawIsFullbright =
+                ((draw.materialFlags & kMatFlagUnlitFullbright) != 0u) ||
+                (!drawIsPbrMat && draw.materialParams[2] > 0.5f);
+            draw.isEyeCorneaOverlayCandidate =
+                (draw.skinClass == firedodo_d3d12_skin_class::SkinClass::Eye) &&
+                firedodo_d3d12_skin_class::isEyeCorneaOverlayMaterial(
+                    drawIsAlphaBlend,
+                    drawIsPbrMat,
+                    drawIsFullbright,
+                    draw.materialParams[0],
+                    draw.materialParams[1],
+                    1.0f - draw.materialParams[0],
+                    draw.materialParams[1]);
+            const auto furBakedIdx = bakedIndexOfTex(subDrawTex ? subDrawTex : primaryTex);
+            const bool drawIsBomSkinBake =
+                (draw.skinClass == firedodo_d3d12_skin_class::SkinClass::Skin) ||
+                (furBakedIdx != LLAvatarAppearanceDefines::BAKED_NUM_INDICES &&
+                 firedodo_d3d12_skin_class::classOfTexture(static_cast<int>(furBakedIdx)) ==
+                     firedodo_d3d12_skin_class::SkinClass::Skin);
+            furMat.isAlphaSurface = (draw.pipelineKind == 2u) || (draw.pipelineKind == 1u);
+            furMat.isGltfPbr = drawIsPbrMat;
+            furMat.skinClass = draw.skinClass;
+            furMat.isBomSkinBake = drawIsBomSkinBake;
+            furMat.isWater = draw.isWater;
+            furMat.isTerrain = draw.isTerrain;
+            furMat.isParticle = activeHarvestIsParticle || draw.isParticle;
+            furMat.isHud = false;
+            furMat.isMirror = ((draw.materialFlags & kMatFlagPlanarMirrorReceiver) != 0u);
+            furMat.isFullbright = drawIsFullbright;
+            furMat.pbrRoughness = draw.materialParams[0];
+            furMat.pbrMetallic = draw.materialParams[1];
+            furMat.legacyGloss = 1.0f - draw.materialParams[0];
+            furMat.legacyEnvIntensity = draw.materialParams[1];
+
+            firedodo_d3d12_fur_shell_class::FurShellFaceResult geomFur{};
+            if (!isFoliageDrawPool &&
+                firedodo_d3d12_fur_shell_class::isMaterialEligibleForFurShell(furMat))
+            {
+                geomFur = evaluateDrawInfoGeomFurShell();
+            }
+            firedodo_d3d12_fur_shell_class::resolveSurfaceFurAndHair(
+                geomFur,
+                furMat,
+                candidateHairClass,
+                draw.isFurShell,
+                draw.furShellTier,
+                draw.hairClass);
+            recordAndMaybeFlushRiggedFurDiag(
+                frameNum,
+                isSelfRiggedSurface,
+                isAnyRiggedSurface,
+                isFoliageDrawPool,
+                draw.isFurShell,
+                vCount,
+                draw.indexCount,
+                furMat,
+                geomFur);
+            if (draw.isFurShell && drawInfoGeomFurCollapse && drawInfoGeomFurCollapse->isValid &&
+                (draw.dxrSliceVertexCount == 0u || draw.dxrSliceVertexCount == drawInfoGeomFurCollapse->sourceVertexCount))
+            {
+                draw.furShellCollapse = drawInfoGeomFurCollapse;
+                draw.furShellMultiTexSubDraw = (subDrawTex != nullptr);
+            }
+            else
+            {
+                draw.furShellCollapse.reset();
+                draw.furShellMultiTexSubDraw = false;
+            }
             draw.blendMode = (draw.pipelineKind == 2u) ? drawBlendMode : 0u;
             draw.texMatrix2x3 = drawGpuTexMat2x3;
             draw.hasTexMatrix2x3 = drawHasNonIdentityGpuTexMat;
@@ -1791,44 +3257,88 @@ namespace firedodo_d3d12_scene
             }
             if (debugAlphaForDraw && !draw.isWater && !draw.isTerrain)
             {
-                LLViewerTexture* effTex = subDrawTex ? subDrawTex : primaryTex;
-                const bool isDebugRedInvisible =
-                    activeHarvestDebugInvisibleRed ||
-                    (!authoredPbrMask && !blendIgnoresSrcAlpha && activeSliceEffectiveAlpha < 0.02f) ||
-                    (info->mGLTFMaterial.isNull() &&
-                     (draw.pipelineKind != 0u || canAutoPromoteTexMask) &&
-                     isBuiltInInvisibleTexture(effTex)) ||
-                    (info->mGLTFMaterial.isNull() &&
-                     !blendIgnoresSrcAlpha &&
-                     (draw.pipelineKind != 0u || canAutoPromoteTexMask) &&
-                     firedodoIsWorldTexSrvSlot(draw.textureSlot) &&
-                     texSlotIsFullyTransparent(draw.textureSlot));
-                if (isDebugRedInvisible)
+                const bool isRiggedDebugDraw = isRiggedDraw || hasRiggedSkin || ((draw.materialFlags & 128u) != 0u);
+                if (!isRiggedDebugDraw || LLDrawPoolAlpha::sShowDebugAlphaRigged)
                 {
-                    draw.pipelineKind = 2u;
-                    draw.blendMode = kFiredodoBlendAlphaInvSrcAlpha;
-                    draw.materialFlags |= (kMatFlagDebugAlphaRed | kSceneMatFlagUnlitFullbright);
-                    draw.debugAlphaMode = 1u;
-                    draw.baseColor = {1.0f, 0.02f, 0.02f, 0.38f};
-                    draw.texCoordScaleBias[2] = 0.0f;
-                    draw.texCoordScaleBias[3] = 1.0f;
-                }
-                else if (draw.pipelineKind == 2u ||
-                         poolType == LLDrawPool::POOL_ALPHA ||
+                    LLViewerTexture* effTex = subDrawTex ? subDrawTex : primaryTex;
+                    const bool isDebugRedInvisible =
+                        activeHarvestDebugInvisibleRed ||
+                        (!authoredPbrMask && !blendIgnoresSrcAlpha && activeSliceEffectiveAlpha < 0.02f) ||
+                        (info->mGLTFMaterial.isNull() &&
+                         (draw.pipelineKind != 0u || canAutoPromoteTexMask) &&
+                         isBuiltInInvisibleTexture(effTex)) ||
+                        (info->mGLTFMaterial.isNull() &&
+                         !blendIgnoresSrcAlpha &&
+                         (draw.pipelineKind != 0u || canAutoPromoteTexMask) &&
+                         firedodoIsWorldTexSrvSlot(draw.textureSlot) &&
+                         texSlotIsFullyTransparent(draw.textureSlot));
+                    const bool isDebugAlphaBlend =
+                        draw.pipelineKind == 2u ||
+                        poolType == LLDrawPool::POOL_ALPHA ||
+                        (info->mMaterial.notNull() &&
+                         info->mMaterial->getDiffuseAlphaMode() == LLMaterial::DIFFUSE_ALPHA_MODE_BLEND) ||
+                        (info->mGLTFMaterial.notNull() &&
+                         info->mGLTFMaterial->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_BLEND);
+                    const bool isDebugAlphaMask =
+                        !isDebugAlphaBlend &&
+                        (draw.pipelineKind == 1u ||
+                         authoredPbrMask ||
                          (info->mMaterial.notNull() &&
-                          info->mMaterial->getDiffuseAlphaMode() == LLMaterial::DIFFUSE_ALPHA_MODE_BLEND) ||
-                         (info->mGLTFMaterial.notNull() &&
-                          info->mGLTFMaterial->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_BLEND))
-                {
-                    draw.pipelineKind = 2u;
-                    draw.blendMode = drawBlendMode;
-                    draw.materialFlags |= (kMatFlagDebugAlphaBlue | kSceneMatFlagUnlitFullbright);
-                    draw.debugAlphaMode = 2u;
-                    draw.texCoordScaleBias[2] = 0.0f;
-                    draw.texCoordScaleBias[3] = 1.0f;
+                          info->mMaterial->getDiffuseAlphaMode() == LLMaterial::DIFFUSE_ALPHA_MODE_MASK));
+                    if (isDebugRedInvisible)
+                    {
+                        // Match Firestorm renderDebugAlpha: red for non-rigged invisible, green for rigged invisible.
+                        draw.pipelineKind = 2u;
+                        draw.blendMode = kFiredodoBlendAlphaInvSrcAlpha;
+                        draw.materialFlags |= (kMatFlagWorldHighlight | kSceneMatFlagUnlitFullbright);
+                        draw.debugAlphaMode = 3u;
+                        draw.baseColor = isRiggedDebugDraw
+                            ? std::array<float, 4>{0.02f, 1.0f, 0.02f, 0.42f}
+                            : std::array<float, 4>{1.0f, 0.02f, 0.02f, 0.42f};
+                        draw.texCoordScaleBias[2] = 0.0f;
+                        draw.texCoordScaleBias[3] = 1.0f;
+                    }
+                    else if (isDebugAlphaBlend)
+                    {
+                        // Match Firestorm renderAlphaHighlight: red for static alpha-blend, orange for rigged alpha-blend.
+                        draw.pipelineKind = 2u;
+                        draw.blendMode = kFiredodoBlendAlphaInvSrcAlpha;
+                        draw.materialFlags |= (kMatFlagWorldHighlight | kSceneMatFlagUnlitFullbright);
+                        draw.debugAlphaMode = 3u;
+                        draw.baseColor = isRiggedDebugDraw
+                            ? std::array<float, 4>{1.0f, 0.50f, 0.02f, 0.42f}
+                            : std::array<float, 4>{1.0f, 0.02f, 0.02f, 0.42f};
+                        draw.texCoordScaleBias[2] = 0.0f;
+                        draw.texCoordScaleBias[3] = 1.0f;
+                    }
+                    else if (isDebugAlphaMask)
+                    {
+                        // Match Firestorm renderDebugAlpha: material/PBR alpha-mask -> blue (cyan if rigged),
+                        // plain alpha-mask -> red (green if rigged).
+                        const bool isMaterialOrPbrMask =
+                            info->mMaterial.notNull() || info->mGLTFMaterial.notNull();
+                        draw.pipelineKind = 2u;
+                        draw.blendMode = kFiredodoBlendAlphaInvSrcAlpha;
+                        draw.materialFlags |= (kMatFlagWorldHighlight | kSceneMatFlagUnlitFullbright);
+                        draw.debugAlphaMode = 3u;
+                        if (isMaterialOrPbrMask)
+                        {
+                            draw.baseColor = isRiggedDebugDraw
+                                ? std::array<float, 4>{0.02f, 1.0f, 1.0f, 0.42f}
+                                : std::array<float, 4>{0.02f, 0.15f, 1.0f, 0.42f};
+                        }
+                        else
+                        {
+                            draw.baseColor = isRiggedDebugDraw
+                                ? std::array<float, 4>{0.02f, 1.0f, 0.02f, 0.42f}
+                                : std::array<float, 4>{1.0f, 0.02f, 0.02f, 0.42f};
+                        }
+                        draw.texCoordScaleBias[2] = 0.0f;
+                        draw.texCoordScaleBias[3] = 1.0f;
+                    }
                 }
             }
-            if (pbrRoleUvPair && draw.pipelineKind <= 2u && (draw.materialFlags & 32u) != 0u)
+            if (pbrRoleUvPair && draw.pipelineKind <= 2u && (draw.materialFlags & (32u | 1u | 8u)) != 0u)
             {
                 if (pbrRoleUvIndex == 0u && mergedPbrRoleUvPairs.size() < kMaxPbrRoleUvPairs)
                 {
@@ -2582,8 +4092,11 @@ namespace firedodo_d3d12_scene
                      ? (static_cast<float>(cachedSlice.maxVertAlpha) * (1.0f / 255.0f))
                      : 1.0f);
             activeSliceEffectiveAlpha = effectiveFaceAlpha;
+            // A blended glTF material keeps its own pass, and the cards of trees and grass are lit as leaves on purpose.
             const bool canDemoteOpaqueBc1Alpha =
-                info->mGLTFMaterial.isNull() &&
+                (info->mGLTFMaterial.isNull() ||
+                 info->mGLTFMaterial->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_MASK) &&
+                !isFoliageDrawPool &&
                 !activeHarvestIsParticle &&
                 !isRiggedDraw &&
                 !hasRiggedSkin &&
@@ -2679,6 +4192,7 @@ namespace firedodo_d3d12_scene
             }
             const bool batchDynamicCaster =
                 activeHarvestDynamicShadowCaster ||
+                activeHarvestIsFlexible ||
                 (ownerDecIdx > 0u) ||
                 (rawBatchMmPtr != nullptr && sFrameMovingMatPtrs.contains(rawBatchMmPtr)) ||
                 (info->mTextureMatrix != nullptr) ||
@@ -2820,6 +4334,37 @@ namespace firedodo_d3d12_scene
             cachedSlice.cachedBaseColor = baseCol;
             cachedSlice.cachedMaterialParams = {roughness, metallic, emissive, 0.0f};
             cachedSlice.cachedPbrEmissiveRgb = pbrEmissiveRgb;
+            firedodo_d3d12_fur_shell_class::MaterialEligibilityInput sliceFurMat{};
+            sliceFurMat.isAlphaSurface = (effectiveDrawMode == 1u || effectiveDrawMode == 2u);
+            sliceFurMat.isGltfPbr = isPbrMatDraw;
+            sliceFurMat.skinClass = firedodo_d3d12_skin_class::SkinClass::NotSkin;
+            sliceFurMat.isWater = (effectiveDrawMode == 3u);
+            sliceFurMat.isTerrain = (poolType == LLDrawPool::POOL_TERRAIN);
+            sliceFurMat.isParticle = activeHarvestIsParticle;
+            sliceFurMat.isHud = false;
+            sliceFurMat.isMirror = ((matFlags & kMatFlagPlanarMirrorReceiver) != 0u);
+            sliceFurMat.isFullbright =
+                info->mFullbright ||
+                ((matFlags & kMatFlagUnlitFullbright) != 0u) ||
+                (!isPbrMatDraw && emissive > 0.5f);
+            sliceFurMat.pbrRoughness = roughness;
+            sliceFurMat.pbrMetallic = metallic;
+            sliceFurMat.legacyGloss = 1.0f - roughness;
+            sliceFurMat.legacyEnvIntensity = metallic;
+            if (!isFoliageDrawPool &&
+                firedodo_d3d12_fur_shell_class::isMaterialEligibleForFurShell(sliceFurMat))
+            {
+                const auto& sliceGeomFur = evaluateDrawInfoGeomFurShell();
+                cachedSlice.cachedGeomFurShell = sliceGeomFur.isFurShell;
+                cachedSlice.cachedGeomFurShellTier = sliceGeomFur.tier;
+                cachedSlice.cachedFurShellCollapse = sliceGeomFur.isFurShell ? drawInfoGeomFurCollapse : nullptr;
+            }
+            else
+            {
+                cachedSlice.cachedGeomFurShell = false;
+                cachedSlice.cachedGeomFurShellTier = firedodo_d3d12_fur_shell_class::FurShellTier::FineKnit;
+                cachedSlice.cachedFurShellCollapse.reset();
+            }
 
             auto inspectTexForFastDesc = [&](
                 LLViewerTexture* texObj,
@@ -2894,7 +4439,7 @@ namespace firedodo_d3d12_scene
 
             cachedSlice.ownerAvatarLocalId = ownerAvatarLocalId;
             meshClock.next(&sStep2aMeshStages.arenaMs);
-            const bool canAdmit = canAdmitSliceToStaticArena(cachedSlice);
+            const bool canAdmit = !activeHarvestIsFlexible && canAdmitSliceToStaticArena(cachedSlice);
             if (canAdmit && cachedSlice.arenaGeneration != sStaticArenaGeneration &&
                 cachedSlice.localVerts.size() >= 3u && cachedSlice.localIndices.size() >= 3u)
             {
@@ -3070,11 +4615,8 @@ namespace firedodo_d3d12_scene
                             bucketAlphaCutoff = 0.01f;
                         }
                     }
-                    else if (bucketDrawMode == 2u &&
-                             canDemoteOpaqueBc1Alpha &&
-                             bucketTex != nullptr &&
-                             !isBuiltInInvisibleTexture(bucketTex) &&
-                             texSlotIsVerifiedOpaqueBc1(bucketSlot, bucketTex))
+                    else if (canDemoteOpaqueBc1Alpha &&
+                             alphaDrawIsSolid(bucketDrawMode, bucketAlphaCutoff, bucketSlot, bucketTex))
                     {
                         bucketDrawMode = 0u;
                         bucketAlphaCutoff = 0.0f;
@@ -3232,6 +4774,12 @@ namespace firedodo_d3d12_scene
                         bucketAlphaCutoff,
                         (bucketDrawMode == 2u) ? 1.0f : 0.0f};
                     appendOrdinaryDraw(draw, sbEmitOrd, bucketTex);
+                    if (drawInfoGeomFurQueried && draw.isFurShell && !cachedSlice.cachedGeomFurShell)
+                    {
+                        cachedSlice.cachedGeomFurShell = true;
+                        cachedSlice.cachedGeomFurShellTier = drawInfoGeomFur.tier;
+                        cachedSlice.cachedFurShellCollapse = drawInfoGeomFurCollapse;
+                    }
                     anyCachedSubBatchBakeEmitted = true;
                     if (bucketDrawMode == 3u)
                     {
@@ -3382,11 +4930,8 @@ namespace firedodo_d3d12_scene
                                         bucketAlphaCutoff = 0.01f;
                                     }
                                 }
-                                else if (bucketDrawMode == 2u &&
-                                         canDemoteOpaqueBc1Alpha &&
-                                         bucketTex != nullptr &&
-                                         !isBuiltInInvisibleTexture(bucketTex) &&
-                                         texSlotIsVerifiedOpaqueBc1(sb.cachedTexSlot, bucketTex))
+                                else if (canDemoteOpaqueBc1Alpha &&
+                                         alphaDrawIsSolid(bucketDrawMode, bucketAlphaCutoff, sb.cachedTexSlot, bucketTex))
                                 {
                                     bucketDrawMode = 0u;
                                     bucketAlphaCutoff = 0.0f;
@@ -3498,6 +5043,9 @@ namespace firedodo_d3d12_scene
                             desc.doubleSidedMaterialOrTree =
                                 (info->mGLTFMaterial.notNull() && info->mGLTFMaterial->mDoubleSided) ||
                                 (poolType == LLDrawPool::POOL_TREE);
+                            desc.geomFurShell = cachedSlice.cachedGeomFurShell;
+                            desc.geomFurShellTier = cachedSlice.cachedGeomFurShellTier;
+                            desc.furShellCollapse = cachedSlice.cachedFurShellCollapse;
                             desc.baseMatFlags = matFlags & ~kPbrSingleSidedBlend;
                             desc.basePipelineKind = preTexBaseDrawMode;
                             desc.baseAlphaCutoff = preTexBaseAlphaCutoff;
@@ -3701,6 +5249,9 @@ namespace firedodo_d3d12_scene
                     desc.doubleSidedMaterialOrTree =
                         (info->mGLTFMaterial.notNull() && info->mGLTFMaterial->mDoubleSided) ||
                         (poolType == LLDrawPool::POOL_TREE);
+                    desc.geomFurShell = cachedSlice.cachedGeomFurShell;
+                    desc.geomFurShellTier = cachedSlice.cachedGeomFurShellTier;
+                    desc.furShellCollapse = cachedSlice.cachedFurShellCollapse;
                     desc.baseMatFlags = matFlags & ~kPbrSingleSidedBlend;
                     desc.basePipelineKind = preTexBaseDrawMode;
                     desc.baseAlphaCutoff = preTexBaseAlphaCutoff;
@@ -3830,11 +5381,8 @@ namespace firedodo_d3d12_scene
                     resolvedAlphaCutoff = 0.01f;
                 }
             }
-            else if (effectiveDrawMode == 2u &&
-                     canDemoteOpaqueBc1Alpha &&
-                     primaryTex != nullptr &&
-                     !isBuiltInInvisibleTexture(primaryTex) &&
-                     texSlotIsVerifiedOpaqueBc1(resolvedTexSlot, primaryTex))
+            else if (canDemoteOpaqueBc1Alpha &&
+                     alphaDrawIsSolid(effectiveDrawMode, resolvedAlphaCutoff, resolvedTexSlot, primaryTex))
             {
                 effectiveDrawMode = 0u;
                 resolvedAlphaCutoff = 0.0f;
@@ -3984,6 +5532,12 @@ namespace firedodo_d3d12_scene
                     resolvedAlphaCutoff,
                     (effectiveDrawMode == 2u) ? 1.0f : 0.0f};
                 appendOrdinaryDraw(draw);
+                if (drawInfoGeomFurQueried && draw.isFurShell && !cachedSlice.cachedGeomFurShell)
+                {
+                    cachedSlice.cachedGeomFurShell = true;
+                    cachedSlice.cachedGeomFurShellTier = drawInfoGeomFur.tier;
+                    cachedSlice.cachedFurShellCollapse = drawInfoGeomFurCollapse;
+                }
                 if (effectiveDrawMode == 3u)
                 {
                     ++waterDrawsEmitted;
@@ -4182,10 +5736,10 @@ namespace firedodo_d3d12_scene
                 const U32 pollMask = (srcExt <= 128u) ? 1u : 3u;
                 cachedSlotReusable = !(srcExt < targetExt && ((frameNum + wi) & pollMask) == 0u);
             }
-            if (isPriorityRiggedSurface && primaryTex != nullptr && effectiveDrawMode == 0u && !isFoliageDrawPool)
+            if (isAvatarBc7QualitySurface && primaryTex != nullptr && !isFoliageDrawPool)
             {
-                // Preserve 8-bit BC7 quality for close/self opaque rigged avatar skin & BoM surfaces
-                // instead of RGB565 BC1, preventing green/pink contour banding on smooth skin tones.
+                // Preserve 8-bit BC7 quality (including Mode 5 for alpha cutout/blend clothing & hair)
+                // for self and close avatar surfaces instead of RGB565 BC1/BC3.
                 firedodo_d3d12_cutover::noteWorldTexBc7MaterialQuality(curPrimaryRiggedTexKey);
             }
             preResolvedTexSlot = cachedSlotReusable
@@ -4463,12 +6017,8 @@ namespace firedodo_d3d12_scene
                 const float ownerAvDistMeters = hasOwnerDecForLod
                     ? sRoFrameAvatarDecisions[ownerDecIdx].distMeters
                     : -1.0f;
-                const std::uint8_t prevGenLevel =
-                    (rSourceValid && preFetchedRiggedSlice != nullptr)
-                        ? preFetchedRiggedSlice->genLodLevel
-                        : genlod::kNoLevel;
-                genDesiredLevel = genlod::applyNearAvatarAndAlphaLodGuard(
-                    rawGenDesiredLevel, ownerAvDistMeters, isAlphaOrMaskDraw, prevGenLevel, 0.0f);
+                genDesiredLevel = genlod::applyAlphaHairLodGuard(
+                    rawGenDesiredLevel, ownerAvDistMeters, isAlphaOrMaskDraw);
                 static thread_local std::vector<genlod::SliceSource::HiddenRange> sGenLodHiddenScratch;
                 genlod::SliceSource genSrc{};
                 if (genLodSourceReadable)
@@ -5863,7 +7413,7 @@ namespace firedodo_d3d12_scene
                             continue;
                         }
                         const U64 bucketTexKey = worldTextureKeyForTex(bucketTex);
-                        if (isPriorityRiggedSurface && bucketTex != nullptr && effectiveDrawMode == 0u && !isFoliageDrawPool)
+                        if (isAvatarBc7QualitySurface && bucketTex != nullptr && !isFoliageDrawPool)
                         {
                             firedodo_d3d12_cutover::noteWorldTexBc7MaterialQuality(bucketTexKey);
                         }
@@ -6269,7 +7819,10 @@ namespace firedodo_d3d12_scene
                         info->mSkinInfo.get(),
                         curSkinHash,
                         localObjId);
-                if (effectiveDrawMode == 0u && !sBakeRedirect.active &&
+                const bool isSelfOrCloseHeroAvatar =
+                    (ownerDecIdx > 0u && ownerDecIdx < sRoFrameAvatarDecisions.size()) &&
+                    (sRoFrameAvatarDecisions[ownerDecIdx].isSelf || sRoFrameAvatarDecisions[ownerDecIdx].crowdRank < 2u);
+                if (effectiveDrawMode == 0u && !sBakeRedirect.active && !isSelfOrCloseHeroAvatar &&
                     rSlice.genLodLevel == 0u && rSlice.riggedShadowIdxCount == 0u && !rSlice.riggedShadowLodTried)
                 {
                     tryAttachRiggedShadowLodSpan(rSlice);
@@ -6279,7 +7832,9 @@ namespace firedodo_d3d12_scene
                 draw.firstIndex = rSlice.riggedArenaFirstIdx;
                 draw.indexCount = rSlice.emittedIndexCount;
                 draw.baseVertex = static_cast<S32>(outSkinnedBaseVert);
-                if (effectiveDrawMode == 0u && rSlice.riggedShadowIdxCount >= 3u)
+                // Keep full LOD-0 geometry for self-avatar and close hero shadows so decimated LOD-2
+                // proxy triangles never cast jagged low-poly self-shadows onto smooth avatar skin.
+                if (effectiveDrawMode == 0u && !isSelfOrCloseHeroAvatar && rSlice.riggedShadowIdxCount >= 3u)
                 {
                     draw.shadowFirstIndex = rSlice.riggedShadowFirstIdx;
                     draw.shadowIndexCount = rSlice.riggedShadowIdxCount;
@@ -6775,7 +8330,7 @@ namespace firedodo_d3d12_scene
                 {
                     bucketTex = primaryTex;
                 }
-                if (isPriorityRiggedSurface && bucketTex != nullptr && effectiveDrawMode == 0u && !isFoliageDrawPool)
+                if (isAvatarBc7QualitySurface && bucketTex != nullptr && !isFoliageDrawPool)
                 {
                     firedodo_d3d12_cutover::noteWorldTexBc7MaterialQuality(worldTextureKeyForTex(bucketTex));
                 }
@@ -7075,38 +8630,6 @@ namespace firedodo_d3d12_scene
                     sUncachedDynStagingVerts.resize(stagingVertStart);
                     markVbRangeRendered(vb, vStart, info->mEnd, 0u);
                     return;
-                }
-            }
-            else if (effectiveDrawMode == 2u &&
-                     info->mGLTFMaterial.isNull() &&
-                     !activeHarvestIsParticle &&
-                     !isRiggedDraw &&
-                     !hasRiggedSkin &&
-                     skinPalette == nullptr &&
-                     !debugAlphaForDraw &&
-                     !allowUntexturedGlassBlend &&
-                     drawBlendMode == kFiredodoBlendAlphaInvSrcAlpha &&
-                     baseCol[3] >= 0.995f &&
-                     primaryTex != nullptr &&
-                     !isBuiltInInvisibleTexture(primaryTex) &&
-                     texSlotIsVerifiedOpaqueBc1(resolvedTexSlot, primaryTex))
-            {
-                bool allUncachedVertsOpaque = true;
-                if (vertexColorAlphaIsTransparency && colBase != nullptr)
-                {
-                    for (std::size_t svi = stagingVertStart; svi < sUncachedDynStagingVerts.size(); ++svi)
-                    {
-                        if (sUncachedDynStagingVerts[svi].color[3] < 254u)
-                        {
-                            allUncachedVertsOpaque = false;
-                            break;
-                        }
-                    }
-                }
-                if (allUncachedVertsOpaque)
-                {
-                    effectiveDrawMode = 0u;
-                    resolvedAlphaCutoff = 0.0f;
                 }
             }
             if ((resolvedTexSlot == 2u || resolvedTexSlot == 0u) &&

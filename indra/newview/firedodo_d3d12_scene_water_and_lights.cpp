@@ -10,14 +10,26 @@
 #include "firedodo_d3d12_scene_drawinfo_cache_internal.h"
 #include "firedodo_d3d12_scene_rigged_helpers_internal.h"
 #include "firedodo_weather_director.h"
+#include "firedodo_weather_audio.h"
+#include "firedodo_d3d12_weather_snow_trails.h"
 #include "llagent.h"
+#include "llcharacter.h"
+#include "llcontrolavatar.h"
+#include "llmodel.h"
 #include "llsurface.h"
 #include "llviewerregion.h"
+#include "llvoavatar.h"
+#include "llvoavatarself.h"
 #include "llwind.h"
 #include "llenvironment.h"
 
 extern void firedodoPublishDxrActivePunctualLightCount(std::uint32_t activeCount) noexcept;
 extern void firedodoPublishDxrLightSlotSpan(std::uint32_t slotSpan) noexcept;
+namespace firedodo_d3d12_cutover
+{
+    void firedodoPublishWaterWakeStampsPacked(const float* packed12, std::uint32_t count, std::uint64_t regionHandle) noexcept;
+    void firedodoPublishWaterAvatarNoFoamPacked(const float* packed4, std::uint32_t count, std::uint64_t regionHandle) noexcept;
+}
 #include "llframetimer.h"
 #include "llmaniprotate.h"
 #include "llmanipscale.h"
@@ -40,12 +52,128 @@ extern void firedodoPublishDxrLightSlotSpan(std::uint32_t slotSpan) noexcept;
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 extern bool gSnapshot;
 
 namespace firedodo_d3d12_scene
 {
+    namespace
+    {
+        // Keeps the maps of the land around the camera up to date, a few rows for each picture. Only when nothing is
+        // known of the land here, as after a teleport, a whole map is made at once.
+        void surveySeaLand(
+            std::array<firedodo_d3d12_cutover::SeaLandMap, 2>& land, float camX, float camY, float waterZ, U32 frameNum)
+        {
+            using namespace firedodo_d3d12_cutover;
+            struct Work
+            {
+                std::shared_ptr<std::vector<float>> heights; // none = nothing to do
+                std::array<double, 2> corner{};
+                int row = 0;
+            };
+            static thread_local std::array<Work, 2> sWork;
+            constexpr std::array<int, 2> kRowsPerPicture = {24, 8};
+            constexpr std::array<U32, 2> kPicturesBetween = {90u, 360u};
+            constexpr std::size_t kHeights = static_cast<std::size_t>(kSeaLandTexels * kSeaLandTexels);
+
+            if (!LLWorld::instanceExists())
+            {
+                return;
+            }
+            const auto& regions = LLWorld::getInstance()->getRegionList();
+            const U32 regionCount = static_cast<U32>(regions.size());
+            const LLVector3d agentOrigin = gAgent.getPosGlobalFromAgent(LLVector3(0.f, 0.f, 0.f));
+            const std::array<double, 2> origin = {agentOrigin.mdV[VX], agentOrigin.mdV[VY]};
+            const std::array<double, 2> camera = {origin[0] + camX, origin[1] + camY};
+
+            const auto surveyRows = [&](std::size_t m, const std::array<double, 2>& corner, int from, int to, std::vector<float>& heights) {
+                const double texel = static_cast<double>(kSeaLandSpanM[m]) / kSeaLandTexels;
+                // The far map keeps the highest of four places in a square, so that no wave washes over a narrow strip of land.
+                const int places = (m == 0u) ? 1 : 2;
+                std::fill(heights.begin() + from * kSeaLandTexels, heights.begin() + to * kSeaLandTexels, waterZ - 20.0f);
+                for (LLViewerRegion* region : regions)
+                {
+                    if (!region || region->getLand().getGridsPerEdge() < 2)
+                    {
+                        continue;
+                    }
+                    const LLSurface& surface = region->getLand();
+                    const LLVector3d at = region->getOriginGlobal();
+                    const double width = std::max(static_cast<double>(region->getWidth()), 16.0);
+                    const auto texelAt = [&](double global, int axis) {
+                        return std::clamp(static_cast<int>(std::floor((global - corner[axis]) / texel)), 0, kSeaLandTexels - 1);
+                    };
+                    if (at.mdV[VX] >= corner[0] + kSeaLandSpanM[m] || at.mdV[VX] + width <= corner[0])
+                    {
+                        continue;
+                    }
+                    const int firstColumn = texelAt(at.mdV[VX], 0), lastColumn = texelAt(at.mdV[VX] + width, 0);
+                    for (int row = from; row < to; ++row)
+                    {
+                        for (int place = 0; place < places * places; ++place)
+                        {
+                            const double y = corner[1] + (row + (0.5 + place / places) / places) * texel - at.mdV[VY];
+                            if (y < 0.0 || y >= width)
+                            {
+                                continue;
+                            }
+                            float* line = heights.data() + static_cast<std::size_t>(row) * kSeaLandTexels;
+                            for (int column = firstColumn; column <= lastColumn; ++column)
+                            {
+                                const double x = corner[0] + (column + (0.5 + place % places) / places) * texel - at.mdV[VX];
+                                if (x >= 0.0 && x < width)
+                                {
+                                    const float height = surface.resolveHeightRegion(static_cast<F32>(x), static_cast<F32>(y));
+                                    line[column] = std::isfinite(height) ? std::max(line[column], height) : line[column];
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            for (std::size_t m = 0u; m < land.size(); ++m)
+            {
+                SeaLandMap& map = land[m];
+                Work& work = sWork[m];
+                const double span = kSeaLandSpanM[m], hop = kSeaLandHopM[m];
+                std::array<double, 2> wanted{};
+                bool lost = !map.heights;
+                bool old = map.regions != regionCount || frameNum - map.madeAtFrame >= kPicturesBetween[m];
+                for (std::size_t a = 0u; a < 2u; ++a)
+                {
+                    wanted[a] = std::floor((camera[a] - 0.5 * span) / hop) * hop;
+                    const double off = std::fabs(wanted[a] - map.cornerGlobal[a]);
+                    lost = lost || off > 0.25 * span;
+                    old = old || off > 0.5;
+                }
+                if (lost || (old && !work.heights))
+                {
+                    work.heights = std::make_shared<std::vector<float>>(kHeights);
+                    work.corner = wanted;
+                    work.row = 0;
+                }
+                if (work.heights)
+                {
+                    const int to = lost ? kSeaLandTexels : std::min(work.row + kRowsPerPicture[m], kSeaLandTexels);
+                    surveyRows(m, work.corner, work.row, to, *work.heights);
+                    work.row = to;
+                    if (to == kSeaLandTexels)
+                    {
+                        map.cornerGlobal = work.corner;
+                        map.heights = std::move(work.heights);
+                        map.madeAtFrame = frameNum;
+                        map.regions = regionCount;
+                        ++map.version;
+                    }
+                }
+                map.corner = {
+                    static_cast<float>(map.cornerGlobal[0] - origin[0]), static_cast<float>(map.cornerGlobal[1] - origin[1])};
+            }
+        }
+    } // namespace
+
     void firedodoSceneHarvestWaterSkyAndLights(
         const SceneWaterSkyLightsInput& in,
         SceneWaterSkyLightsOutput& out)
@@ -187,6 +315,11 @@ namespace firedodo_d3d12_scene
                 wantWaterNormId = LLSettingsWater::GetDefaultWaterNormalAssetId();
             }
         }
+        static thread_local U32 sCachedWaterNormalFullExtent = 0u;
+        if (wantWaterNormId != sCachedWaterNormalAssetId)
+        {
+            sCachedWaterNormalFullExtent = 0u;
+        }
         bool needWaterNormResolve =
             wantWaterNormId != sCachedWaterNormalAssetId ||
             !firedodoIsWorldTexSrvSlot(sCachedWaterNormalSlot) ||
@@ -194,8 +327,12 @@ namespace firedodo_d3d12_scene
         if (!needWaterNormResolve)
         {
             const U32 wi = firedodoWorldTexSrvSlotToPoolIdx(sCachedWaterNormalSlot);
+            const U32 targetWaterExtent = (sCachedWaterNormalFullExtent >= 64u)
+                ? std::min<U32>(sCachedWaterNormalFullExtent, 1024u)
+                : 1024u;
             if (wi < kDirectNativeWorldTexSlotCount &&
-                nativeCutoverState().directPresentWorldTexSrcExtentAtomic[wi].load(std::memory_order_relaxed) < 256u)
+                nativeCutoverState().directPresentWorldTexSrcExtentAtomic[wi].load(std::memory_order_relaxed) < targetWaterExtent &&
+                ((frameNum & 3u) == 0u))
             {
                 needWaterNormResolve = true;
             }
@@ -217,9 +354,16 @@ namespace firedodo_d3d12_scene
                     {
                         waterNormTex->setBoostLevel(LLGLTexture::BOOST_HIGH);
                     }
+                    const U32 fullExt = static_cast<U32>(std::max<S32>(waterNormTex->getFullWidth(), waterNormTex->getFullHeight()));
+                    if (fullExt >= 64u && (waterNormTex->getDiscardLevel() == 0 || !waterNormTex->isFetching() || fullExt >= 512u))
+                    {
+                        sCachedWaterNormalFullExtent = std::max<U32>(sCachedWaterNormalFullExtent, fullExt);
+                    }
                     waterNormTex->addTextureStats(1024.0f * 1024.0f);
                     waterNormalExpectedKey = worldTextureKeyForTex(waterNormTex);
-                    waterNormalTexSlot = resolveWorldTextureSrvSlot(waterNormTex, 3u, true, 0u, true);
+                    firedodo_d3d12_cutover::noteWorldTexBc7MaterialQuality(waterNormalExpectedKey);
+                    firedodo_d3d12_cutover::noteWorldTexLinearData(waterNormalExpectedKey);
+                    waterNormalTexSlot = resolveWorldTextureSrvSlot(waterNormTex, 3u, true, 1024u, true);
                 }
             }
             sCachedWaterNormalAssetId = wantWaterNormId;
@@ -236,51 +380,1049 @@ namespace firedodo_d3d12_scene
     {
         auto& stWater = nativeCutoverState();
         stWater.waterHeight = waterHeight;
+        stWater.seaSurface.moves = false;
         stWater.eepWaterFogColorAndDensity = {
             sCachedWaterFogColor[0],
             sCachedWaterFogColor[1],
             sCachedWaterFogColor[2],
             sCachedWaterFogDensity};
 
-        // Region Water 9C Step 3: Lazily stage 256x256 terrain heightfield for GPU SRV 8255u shallow-wave damping.
-        static thread_local LLViewerRegion* sLastWaterTerrainRegion = nullptr;
-        static thread_local U32 sLastWaterTerrainFrame = 0u;
-        LLViewerRegion* curReg = gAgent.getRegion();
-        if (curReg)
+        const auto weatherNow = firedodo_weather::readGlobalWeatherSnapshot();
+        if (weatherNow.hasEnhancedWater())
         {
-            const LLVector3 regOrig = curReg->getOriginAgent();
-            const float regW = std::max(curReg->getWidth(), 16.0f);
-            const bool originMoved =
-                std::fabs(regOrig.mV[VX] - stWater.waterTerrainRegionOriginXY[0]) > 0.5f ||
-                std::fabs(regOrig.mV[VY] - stWater.waterTerrainRegionOriginXY[1]) > 0.5f ||
-                std::fabs(regW - stWater.waterTerrainRegionSizeM) > 0.5f;
-            if (curReg != sLastWaterTerrainRegion || regionChangedOrUnloaded || originMoved ||
-                stWater.waterTerrainHeightsCpu.size() != 65536u ||
-                (frameNum - sLastWaterTerrainFrame) >= 90u)
+            surveySeaLand(stWater.seaSurface.land, camOriginArr[0], camOriginArr[1], waterHeight, frameNum);
+        }
+        else if (stWater.seaSurface.land[0].heights || stWater.seaSurface.land[1].heights)
+        {
+            // Nobody asks without the waves of the weather, and what is known here grows old.
+            stWater.seaSurface.land[0].heights.reset();
+            stWater.seaSurface.land[1].heights.reset();
+        }
+
+        // Harvest standing/swimming avatars near the waterline so PSWaterMain suppresses shoreline contact foam around avatars.
+        {
+            const U64 curAvRegionHandle = (gAgent.getRegion() ? gAgent.getRegion()->getHandle() : 0u);
+            if (weatherNow.hasEnhancedWater() || weatherNow.active || weatherNow.enhancedEepActive)
             {
-                LLSurface& land = curReg->getLand();
-                const S32 grids = land.getGridsPerEdge();
-                if (grids >= 2)
+                struct AvatarNoFoamCand
                 {
-                    stWater.waterTerrainHeightsCpu.resize(65536u);
-                    const float inv255 = 1.0f / 255.0f;
-                    for (U32 ty = 0u; ty < 256u; ++ty)
+                    float distSq = 0.0f;
+                    std::array<float, 4> packed{};
+                };
+                std::vector<AvatarNoFoamCand> avCands;
+                avCands.reserve(16u);
+                const float maxAvDistSq = 145.0f * 145.0f;
+                for (LLCharacter* charp : LLCharacter::sInstances)
+                {
+                    LLVOAvatar* av = dynamic_cast<LLVOAvatar*>(charp);
+                    if (!av || av->isDead() || av->isSitting())
                     {
-                        const float ry = static_cast<float>(ty) * inv255 * (regW - 1.0f);
-                        const U32 rowOff = ty * 256u;
-                        for (U32 tx = 0u; tx < 256u; ++tx)
+                        continue;
+                    }
+                    const LLVector3 avPos = av->getRenderPosition();
+                    if (!std::isfinite(avPos.mV[VX]) || !std::isfinite(avPos.mV[VY]) || !std::isfinite(avPos.mV[VZ]))
+                    {
+                        continue;
+                    }
+                    if ((avPos.mV[VZ] - 0.35f) > (waterHeight + 0.25f) || (avPos.mV[VZ] + 1.85f) < (waterHeight - 0.25f))
+                    {
+                        continue;
+                    }
+                    const float dxCam = avPos.mV[VX] - camOriginArr[0];
+                    const float dyCam = avPos.mV[VY] - camOriginArr[1];
+                    const float dSq = dxCam * dxCam + dyCam * dyCam;
+                    if (dSq > maxAvDistSq)
+                    {
+                        continue;
+                    }
+                    avCands.push_back({dSq + (av->isSelf() ? -1e6f : 0.0f), {avPos.mV[VX], avPos.mV[VY], 1.0f, 1.0f}});
+                }
+                if (avCands.size() > 16u)
+                {
+                    std::partial_sort(
+                        avCands.begin(), avCands.begin() + 16u, avCands.end(),
+                        [](const AvatarNoFoamCand& a, const AvatarNoFoamCand& b) { return a.distSq < b.distSq; });
+                    avCands.resize(16u);
+                }
+                std::array<std::array<float, 4>, 16> avPacked{};
+                for (std::size_t i = 0u; i < avCands.size(); ++i)
+                {
+                    avPacked[i] = avCands[i].packed;
+                }
+                firedodoPublishWaterAvatarNoFoamPacked(
+                    avCands.empty() ? nullptr : avPacked[0].data(),
+                    static_cast<U32>(avCands.size()),
+                    curAvRegionHandle);
+            }
+            else
+            {
+                firedodoPublishWaterAvatarNoFoamPacked(nullptr, 0u, 0u);
+            }
+        }
+
+        // Boat, watercraft, and swimmer wake harvest for CSOceanFoamSim (SRV 8193u near 160m map).
+        if (weatherNow.hasWaterWakes())
+        {
+            struct PrevWakePt
+            {
+                std::array<float, 3> pos{0.0f, 0.0f, 0.0f};
+                U32 lastFrame = 0u;
+                double timeSec = 0.0;
+            };
+            static thread_local std::unordered_map<std::uint64_t, PrevWakePt> sPrevWakePtMap;
+            const double nowSec = LLTimer::getElapsedSeconds();
+            const U64 curRegionHandle = (gAgent.getRegion() ? gAgent.getRegion()->getHandle() : 0u);
+            auto hashUuid = [](const LLUUID& id) noexcept -> std::uint64_t {
+                std::uint64_t lo = 0u, hi = 0u;
+                std::memcpy(&lo, id.mData, sizeof(std::uint64_t));
+                std::memcpy(&hi, id.mData + 8u, sizeof(std::uint64_t));
+                return lo ^ (hi * 0x9E3779B97F4A7C15ull);
+            };
+            if (sPrevWakePtMap.size() > 512u)
+            {
+                for (auto it = sPrevWakePtMap.begin(); it != sPrevWakePtMap.end(); )
+                {
+                    if ((frameNum - it->second.lastFrame) > 60u) it = sPrevWakePtMap.erase(it);
+                    else ++it;
+                }
+            }
+            static constexpr std::size_t kMaxWaterWakeStamps = 32u;
+            struct WakeCand
+            {
+                float distSq = 0.0f;
+                std::array<float, 12> packed{};
+            };
+            std::vector<WakeCand> cands;
+            cands.reserve(kMaxWaterWakeStamps);
+            std::vector<LLUUID> seenRoots;
+            seenRoots.reserve(16u);
+            const float maxWakeDistSq = 88.0f * 88.0f;
+
+            auto emitTrackedWake = [&](const LLUUID& id, float cx, float cy, float cz,
+                                       float fallbackFwdX, float fallbackFwdY,
+                                       float halfW, float halfL, float kindBoat, float minSpeed, float prioBias) {
+                const float dxCam = cx - camOriginArr[0];
+                const float dyCam = cy - camOriginArr[1];
+                const float dSq = dxCam * dxCam + dyCam * dyCam;
+                if (dSq > maxWakeDistSq)
+                {
+                    return;
+                }
+                const std::uint64_t key = hashUuid(id);
+                float px = cx, py = cy, pz = cz;
+                float dtStep = 0.016f;
+                bool hadPrev = false;
+                auto it = sPrevWakePtMap.find(key);
+                if (it != sPrevWakePtMap.end() && (frameNum - it->second.lastFrame) <= 6u)
+                {
+                    const float stepX = cx - it->second.pos[0];
+                    const float stepY = cy - it->second.pos[1];
+                    const double elapsed = nowSec - it->second.timeSec;
+                    if (elapsed > 0.001 && elapsed < 0.5 && (stepX * stepX + stepY * stepY) <= (4.0f * 4.0f))
+                    {
+                        px = it->second.pos[0];
+                        py = it->second.pos[1];
+                        pz = it->second.pos[2];
+                        dtStep = static_cast<float>(elapsed);
+                        hadPrev = true;
+                    }
+                }
+                sPrevWakePtMap[key] = {{cx, cy, cz}, frameNum, nowSec};
+                if (!hadPrev)
+                {
+                    return;
+                }
+                const float vx = (cx - px) / dtStep;
+                const float vy = (cy - py) / dtStep;
+                const float vz = (cz - pz) / dtStep;
+                const float speedXY = std::sqrt(vx * vx + vy * vy);
+                const float maxAbsVz = (kindBoat > 0.5f) ? 8.0f : 2.5f;
+                if (!std::isfinite(speedXY) || speedXY < minSpeed || std::fabs(vz) > maxAbsVz)
+                {
+                    return;
+                }
+                float fwdX = (speedXY > 0.25f) ? (vx / speedXY) : fallbackFwdX;
+                float fwdY = (speedXY > 0.25f) ? (vy / speedXY) : fallbackFwdY;
+                const float fl = std::sqrt(fwdX * fwdX + fwdY * fwdY);
+                if (fl > 1e-3f) { fwdX /= fl; fwdY /= fl; }
+                else { fwdX = 1.0f; fwdY = 0.0f; }
+
+                // Pack downward landing/slam intensity [0..1] in sizeStrength.w for GPU bow/splash spray.
+                const float impact01 = (kindBoat > 0.5f)
+                    ? std::clamp((-vz - 0.15f) / 1.8f, 0.0f, 1.0f)
+                    : std::clamp((-vz - 0.10f) / 1.2f, 0.0f, 1.0f);
+                std::array<float, 12> s{px, py, cx, cy, fwdX, fwdY, speedXY, kindBoat, halfW, halfL, 1.0f, impact01};
+                cands.push_back({dSq + prioBias, s});
+            };
+
+            auto considerBoatRoot = [&](LLViewerObject* rootObj, bool isSelfBoat) {
+                if (!rootObj || rootObj->isDead() || !rootObj->isRoot() || rootObj->isAvatar() || rootObj->isAttachment())
+                {
+                    return;
+                }
+                const LLUUID rid = rootObj->getID();
+                if (std::find(seenRoots.begin(), seenRoots.end(), rid) != seenRoots.end())
+                {
+                    return;
+                }
+                const LLVector3 vp = rootObj->getPositionAgent();
+                if (!std::isfinite(vp.mV[VX]) || !std::isfinite(vp.mV[VY]) || !std::isfinite(vp.mV[VZ]))
+                {
+                    return;
+                }
+                const LLVector3 scale = rootObj->getScale();
+                const float minHalfZ = std::max(0.25f, scale.mV[VZ] * 0.5f);
+                // Check bounding box crossing waterline (generous for linked boat hulls whose root may sit slightly high)
+                if ((vp.mV[VZ] - std::max(minHalfZ, 1.2f)) > (waterHeight + 0.15f) ||
+                    (vp.mV[VZ] + std::max(minHalfZ, 1.8f)) < (waterHeight - 0.15f))
+                {
+                    return;
+                }
+                const LLVector3 vel = rootObj->getVelocity();
+                const float vSq = vel.mV[VX] * vel.mV[VX] + vel.mV[VY] * vel.mV[VY];
+                const bool hasTracker = (sPrevWakePtMap.find(hashUuid(rid)) != sPrevWakePtMap.end());
+                if (!isSelfBoat && !hasTracker && vSq < (0.35f * 0.35f))
+                {
+                    // Still seed tracking for nearby moving boats via delta position next frame
+                    if (std::fabs(vp.mV[VX] - camOriginArr[0]) > 48.0f || std::fabs(vp.mV[VY] - camOriginArr[1]) > 48.0f)
+                    {
+                        return;
+                    }
+                }
+                const LLVector3 fwd3 = LLVector3::x_axis * rootObj->getRotation();
+                const float sx = std::max(scale.mV[VX], 0.5f);
+                const float sy = std::max(scale.mV[VY], 0.5f);
+                const float halfW = std::clamp(std::min(sx, sy) * 0.5f, 0.35f, 6.0f);
+                const float halfL = std::clamp(std::max(sx, sy) * 0.5f, 0.50f, 18.0f);
+                seenRoots.push_back(rid);
+                emitTrackedWake(rid, vp.mV[VX], vp.mV[VY], vp.mV[VZ], fwd3.mV[VX], fwd3.mV[VY], halfW, halfL, 1.0f, 0.35f, isSelfBoat ? -1e6f : 0.0f);
+            };
+
+            for (LLCharacter* charp : LLCharacter::sInstances)
+            {
+                LLVOAvatar* av = dynamic_cast<LLVOAvatar*>(charp);
+                if (!av || av->isDead())
+                {
+                    continue;
+                }
+                if (av->isSitting())
+                {
+                    if (LLViewerObject* seatRoot = av->getRootEdit())
+                    {
+                        considerBoatRoot(seatRoot, av->isSelf());
+                    }
+                    continue;
+                }
+                const LLVector3 avPos = av->getRenderPosition();
+                if (!std::isfinite(avPos.mV[VX]) || !std::isfinite(avPos.mV[VY]) || !std::isfinite(avPos.mV[VZ]))
+                {
+                    continue;
+                }
+                if ((avPos.mV[VZ] - 0.35f) > (waterHeight + 0.15f) || (avPos.mV[VZ] + 1.85f) < (waterHeight - 0.15f))
+                {
+                    continue;
+                }
+                const LLVector3 avFwd3 = LLVector3::x_axis * av->getRenderRotation();
+                emitTrackedWake(av->getID(), avPos.mV[VX], avPos.mV[VY], avPos.mV[VZ], avFwd3.mV[VX], avFwd3.mV[VY], 0.32f, 0.35f, 0.0f, 0.15f, av->isSelf() ? -1e6f : 0.0f);
+            }
+
+            // Also scan nearby physical moving root objects (unmanned/drifting boats, buoys)
+            const S32 numObjs = std::min<S32>(gObjectList.getNumObjects(), 4096);
+            for (S32 oi = 0; oi < numObjs && seenRoots.size() < 48u; ++oi)
+            {
+                LLViewerObject* obj = gObjectList.getObject(oi);
+                if (!obj || obj->isDead() || !obj->isRoot() || !obj->flagUsePhysics() ||
+                    obj->isAvatar() || obj->isAttachment())
+                {
+                    continue;
+                }
+                considerBoatRoot(obj, false);
+            }
+
+            if (cands.size() > kMaxWaterWakeStamps)
+            {
+                std::partial_sort(
+                    cands.begin(), cands.begin() + kMaxWaterWakeStamps, cands.end(),
+                    [](const WakeCand& a, const WakeCand& b) { return a.distSq < b.distSq; });
+                cands.resize(kMaxWaterWakeStamps);
+            }
+            std::array<std::array<float, 12>, kMaxWaterWakeStamps> stamps{};
+            for (std::size_t i = 0u; i < cands.size(); ++i)
+            {
+                stamps[i] = cands[i].packed;
+            }
+            firedodoPublishWaterWakeStampsPacked(
+                cands.empty() ? nullptr : stamps[0].data(),
+                static_cast<U32>(cands.size()),
+                curRegionHandle);
+        }
+        else
+        {
+            firedodoPublishWaterWakeStampsPacked(nullptr, 0u, 0u);
+        }
+
+        // Weather Phase 5 + Stage 2C: Harvest ground-contacting avatar footprints, quadruped Animesh
+        // animal paws/hooves, and physical/seated vehicle tracks for the GPU Snow Trail Map (SRV 8199u).
+        {
+            const auto snowSnap = firedodo_weather::readGlobalWeatherSnapshot();
+            if (snowSnap.hasSnowTrails())
+            {
+                struct PrevTrailPt
+                {
+                    std::array<float, 3> pos{0.0f, 0.0f, 0.0f};
+                    U32 lastFrame = 0u;
+                };
+                static thread_local std::unordered_map<std::uint64_t, PrevTrailPt> sPrevTrailPtMap;
+
+                auto hashUuidWithSlot = [](const LLUUID& id, std::uint64_t slotSalt) noexcept -> std::uint64_t {
+                    std::uint64_t lo = 0u, hi = 0u;
+                    std::memcpy(&lo, id.mData, sizeof(std::uint64_t));
+                    std::memcpy(&hi, id.mData + 8u, sizeof(std::uint64_t));
+                    return (lo ^ (hi * 0x9E3779B97F4A7C15ull)) ^ (slotSalt * 0xBF58476D1CE4E5B9ull);
+                };
+
+                struct CandAv
+                {
+                    LLVOAvatar* av = nullptr;
+                    float distSq = 0.0f;
+                    bool isSelf = false;
+                    bool isAnimesh = false;
+                };
+                struct CandVehicle
+                {
+                    LLViewerObject* root = nullptr;
+                    float distSq = 0.0f;
+                    bool isSelfDriven = false;
+                };
+                std::vector<CandAv> candidates;
+                candidates.reserve(24u);
+                std::vector<CandVehicle> vehCandidates;
+                vehCandidates.reserve(8u);
+                std::vector<LLUUID> seenVehIds;
+                seenVehIds.reserve(8u);
+
+                const bool allowVehAnimesh = snowSnap.vehicleAnimeshTracksEnabled;
+                const float maxRadiusM = (snowSnap.snowTrailQuality >= 1u) ? 12.5f : 10.5f;
+                const float maxRadiusSq = maxRadiusM * maxRadiusM;
+
+                auto addVehicleCandidate = [&](LLViewerObject* rootObj, bool isSelfDriven) {
+                    if (!rootObj || rootObj->isDead() || rootObj->isAvatar() || rootObj->isAttachment())
+                    {
+                        return;
+                    }
+                    const LLUUID rid = rootObj->getID();
+                    for (const LLUUID& seen : seenVehIds)
+                    {
+                        if (seen == rid) return;
+                    }
+                    const LLVector3 vp = rootObj->getPositionAgent();
+                    if (!std::isfinite(vp.mV[VX]) || !std::isfinite(vp.mV[VY]) || !std::isfinite(vp.mV[VZ]))
+                    {
+                        return;
+                    }
+                    const float dx = vp.mV[VX] - camOriginArr[0];
+                    const float dy = vp.mV[VY] - camOriginArr[1];
+                    const float dSq = dx * dx + dy * dy;
+                    if (!isSelfDriven && dSq > maxRadiusSq)
+                    {
+                        return;
+                    }
+                    if (isSelfDriven && dSq > (maxRadiusM + 8.0f) * (maxRadiusM + 8.0f))
+                    {
+                        return;
+                    }
+                    seenVehIds.push_back(rid);
+                    vehCandidates.push_back({rootObj, isSelfDriven ? -1.0f : dSq, isSelfDriven});
+                };
+
+                for (LLCharacter* charp : LLCharacter::sInstances)
+                {
+                    LLVOAvatar* av = dynamic_cast<LLVOAvatar*>(charp);
+                    if (!av || av->isDead() || av->mBelowWater)
+                    {
+                        continue;
+                    }
+                    const bool isAnimesh = av->isControlAvatar();
+                    const bool isSelf = av->isSelf();
+                    if (av->isSitting())
+                    {
+                        if (allowVehAnimesh)
                         {
-                            const float rx = static_cast<float>(tx) * inv255 * (regW - 1.0f);
-                            const float h = land.resolveHeightRegion(rx, ry);
-                            stWater.waterTerrainHeightsCpu[rowOff + tx] = std::isfinite(h) ? h : 0.0f;
+                            if (LLViewerObject* seatRoot = av->getRootEdit())
+                            {
+                                addVehicleCandidate(seatRoot, isSelf);
+                            }
+                        }
+                        continue;
+                    }
+                    if (isAnimesh && !allowVehAnimesh)
+                    {
+                        continue;
+                    }
+                    if (!isAnimesh && av->mInAir)
+                    {
+                        continue;
+                    }
+                    const LLVector3 avPos = av->getRenderPosition();
+                    if (!std::isfinite(avPos.mV[VX]) || !std::isfinite(avPos.mV[VY]) || !std::isfinite(avPos.mV[VZ]))
+                    {
+                        continue;
+                    }
+                    const float dx = avPos.mV[VX] - camOriginArr[0];
+                    const float dy = avPos.mV[VY] - camOriginArr[1];
+                    const float dSq = dx * dx + dy * dy;
+                    if (!isSelf && dSq > maxRadiusSq)
+                    {
+                        continue;
+                    }
+                    if (isSelf && dSq > (maxRadiusM + 8.0f) * (maxRadiusM + 8.0f))
+                    {
+                        continue;
+                    }
+                    candidates.push_back({av, isSelf ? -1.0f : dSq, isSelf, isAnimesh});
+                }
+
+                // Also pick up up to 4 driverless moving physical root objects (rolling carts/sleds/vehicles)
+                if (allowVehAnimesh && vehCandidates.size() < 6u)
+                {
+                    const S32 numObjs = std::min<S32>(gObjectList.getNumObjects(), 4096);
+                    for (S32 oi = 0; oi < numObjs && vehCandidates.size() < 8u; ++oi)
+                    {
+                        LLViewerObject* obj = gObjectList.getObject(oi);
+                        if (!obj || obj->isDead() || !obj->isRoot() || !obj->flagUsePhysics() ||
+                            obj->isAvatar() || obj->isAttachment())
+                        {
+                            continue;
+                        }
+                        const LLVector3 vel = obj->getVelocity();
+                        const float horizVelSq = vel.mV[VX] * vel.mV[VX] + vel.mV[VY] * vel.mV[VY];
+                        if (horizVelSq > 0.16f && std::fabs(vel.mV[VZ]) < 2.2f)
+                        {
+                            addVehicleCandidate(obj, false);
                         }
                     }
-                    stWater.waterTerrainRegionOriginXY = {regOrig.mV[VX], regOrig.mV[VY]};
-                    stWater.waterTerrainRegionSizeM = regW;
-                    ++stWater.waterTerrainCpuGen;
-                    sLastWaterTerrainRegion = curReg;
-                    sLastWaterTerrainFrame = frameNum;
                 }
+
+                if (candidates.size() > 16u)
+                {
+                    std::partial_sort(
+                        candidates.begin(), candidates.begin() + 16u, candidates.end(),
+                        [](const CandAv& a, const CandAv& b) { return a.distSq < b.distSq; });
+                    candidates.resize(16u);
+                }
+                if (vehCandidates.size() > 6u)
+                {
+                    std::partial_sort(
+                        vehCandidates.begin(), vehCandidates.begin() + 6u, vehCandidates.end(),
+                        [](const CandVehicle& a, const CandVehicle& b) { return a.distSq < b.distSq; });
+                    vehCandidates.resize(6u);
+                }
+
+                std::array<FiredodoD3D12NativeCutoverState::SnowTrailStampCpu48, kDirectNativeMaxSnowTrailStamps> stamps{};
+                U32 stampCount = 0u;
+                const float snowDepthScale = std::clamp(snowSnap.snowDepthCm * (1.0f / 6.0f), 0.25f, 1.65f);
+
+                auto trackPrevPos = [&](std::uint64_t ptKey, float cx, float cy, float cz,
+                                        float maxStepM, float& outPx, float& outPy, float& outPz, bool& outHadPrev) {
+                    outPx = cx;
+                    outPy = cy;
+                    outPz = cz;
+                    outHadPrev = false;
+                    auto it = sPrevTrailPtMap.find(ptKey);
+                    if (it != sPrevTrailPtMap.end() && (frameNum - it->second.lastFrame) <= 6u)
+                    {
+                        const float dx = cx - it->second.pos[0];
+                        const float dy = cy - it->second.pos[1];
+                        if ((dx * dx + dy * dy) <= (maxStepM * maxStepM))
+                        {
+                            outPx = it->second.pos[0];
+                            outPy = it->second.pos[1];
+                            outPz = it->second.pos[2];
+                            outHadPrev = true;
+                        }
+                    }
+                    sPrevTrailPtMap[ptKey] = {{cx, cy, cz}, frameNum};
+                };
+
+                // 1. Emit avatar & Animesh animal/NPC footprints
+                for (const CandAv& c : candidates)
+                {
+                    if (stampCount + 2u > kDirectNativeMaxSnowTrailStamps)
+                    {
+                        break;
+                    }
+                    LLVOAvatar* av = c.av;
+                    const LLVector3 fallbackPos = av->getRenderPosition();
+                    const LLVector3 avFwd3 = LLVector3::x_axis * av->getRenderRotation();
+                    float fallbackFwdX = avFwd3.mV[VX];
+                    float fallbackFwdY = avFwd3.mV[VY];
+                    const float fbLen = std::sqrt(fallbackFwdX * fallbackFwdX + fallbackFwdY * fallbackFwdY);
+                    if (fbLen > 1e-3f) { fallbackFwdX /= fbLen; fallbackFwdY /= fbLen; }
+                    else { fallbackFwdX = 1.0f; fallbackFwdY = 0.0f; }
+
+                    const LLUUID avId = av->getID();
+
+                    struct LimbSample
+                    {
+                        LLVector3 pos;
+                        LLJoint* refJoint = nullptr;
+                        U32 slotIdx = 0u;
+                        float halfW = 0.095f;
+                        float halfL = 0.165f;
+                        bool valid = false;
+                    };
+                    std::array<LimbSample, 4> limbs{};
+                    U32 limbCount = 0u;
+
+                    if (c.isAnimesh)
+                    {
+                        // Probe quadruped Bento limbs ONLY when an animated rigged mesh on this Animesh
+                        // actually binds to mHindLimb* joints (every standard Bento skeleton defines
+                        // mHindLimb4Left/Right even on humanoid biped Animesh!).
+                        bool meshUsesHindLimb = false;
+                        if (LLControlAvatar* ctrlAv = dynamic_cast<LLControlAvatar*>(av))
+                        {
+                            std::vector<LLVOVolume*> animVols;
+                            ctrlAv->getAnimatedVolumes(animVols);
+                            for (LLVOVolume* animVol : animVols)
+                            {
+                                if (!animVol) continue;
+                                const LLMeshSkinInfo* skinInfo = animVol->getSkinInfo();
+                                if (!skinInfo) continue;
+                                for (const std::string& jName : skinInfo->mJointNames)
+                                {
+                                    if (jName.rfind("mHindLimb", 0) == 0)
+                                    {
+                                        meshUsesHindLimb = true;
+                                        break;
+                                    }
+                                }
+                                if (meshUsesHindLimb) break;
+                            }
+                        }
+                        if (meshUsesHindLimb)
+                        {
+                            LLJoint* hindL = av->getJoint("mHindLimb4Left");
+                            if (!hindL) hindL = av->getJoint("mHindLimb3Left");
+                            LLJoint* hindR = av->getJoint("mHindLimb4Right");
+                            if (!hindR) hindR = av->getJoint("mHindLimb3Right");
+                            if (hindL != nullptr || hindR != nullptr)
+                            {
+                                LLJoint* frontL = av->getJoint("mHandLeft");
+                                if (!frontL) frontL = av->getJoint("mWristLeft");
+                                LLJoint* frontR = av->getJoint("mHandRight");
+                                if (!frontR) frontR = av->getJoint("mWristRight");
+                                LLJoint* quadJoints[4] = {hindL, hindR, frontL, frontR};
+                                for (U32 qi = 0u; qi < 4u; ++qi)
+                                {
+                                    if (!quadJoints[qi]) continue;
+                                    const LLVector3 jp = quadJoints[qi]->getWorldPosition();
+                                    if (std::isfinite(jp.mV[VX]) && std::isfinite(jp.mV[VY]) && std::isfinite(jp.mV[VZ]))
+                                    {
+                                        limbs[limbCount++] = {jp, nullptr, qi, 0.072f, 0.105f, true};
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (limbCount == 0u)
+                    {
+                        LLJoint* leftFoot = av->mFootLeftp ? av->mFootLeftp : av->mAnkleLeftp;
+                        LLJoint* rightFoot = av->mFootRightp ? av->mFootRightp : av->mAnkleRightp;
+                        if (leftFoot)
+                        {
+                            const LLVector3 lp = leftFoot->getWorldPosition();
+                            if (std::isfinite(lp.mV[VX]) && std::isfinite(lp.mV[VY]) && std::isfinite(lp.mV[VZ]))
+                            {
+                                limbs[limbCount++] = {lp, av->mAnkleLeftp, 0u, 0.095f, 0.165f, true};
+                            }
+                        }
+                        if (rightFoot)
+                        {
+                            const LLVector3 rp = rightFoot->getWorldPosition();
+                            if (std::isfinite(rp.mV[VX]) && std::isfinite(rp.mV[VY]) && std::isfinite(rp.mV[VZ]))
+                            {
+                                limbs[limbCount++] = {rp, av->mAnkleRightp, 1u, 0.095f, 0.165f, true};
+                            }
+                        }
+                    }
+
+                    if (limbCount > 0u)
+                    {
+                        float minLimbZ = limbs[0].pos.mV[VZ];
+                        for (U32 li = 1u; li < limbCount; ++li)
+                        {
+                            minLimbZ = std::min(minLimbZ, limbs[li].pos.mV[VZ]);
+                        }
+                        for (U32 li = 0u; li < limbCount && stampCount < kDirectNativeMaxSnowTrailStamps; ++li)
+                        {
+                            const auto& lm = limbs[li];
+                            const float cx = lm.pos.mV[VX];
+                            const float cy = lm.pos.mV[VY];
+                            const float cz = lm.pos.mV[VZ];
+                            const float liftDz = std::max(0.0f, cz - minLimbZ);
+                            const float tLift = std::clamp((liftDz - 0.06f) / 0.22f, 0.0f, 1.0f);
+                            const float contactW = 1.0f - (tLift * tLift * (3.0f - 2.0f * tLift));
+
+                            float px = cx, py = cy, pz = cz;
+                            bool hadPrev = false;
+                            trackPrevPos(hashUuidWithSlot(avId, 1u + lm.slotIdx), cx, cy, cz, 2.2f, px, py, pz, hadPrev);
+                            if (contactW <= 0.04f)
+                            {
+                                continue;
+                            }
+
+                            float fwdX = fallbackFwdX;
+                            float fwdY = fallbackFwdY;
+                            if (lm.refJoint)
+                            {
+                                const LLVector3 aPos = lm.refJoint->getWorldPosition();
+                                const float ax = cx - aPos.mV[VX];
+                                const float ay = cy - aPos.mV[VY];
+                                const float aLen = std::sqrt(ax * ax + ay * ay);
+                                if (std::isfinite(aLen) && aLen > 0.025f && aLen < 0.65f)
+                                {
+                                    fwdX = ax / aLen;
+                                    fwdY = ay / aLen;
+                                }
+                            }
+                            const float moveDx = cx - px;
+                            const float moveDy = cy - py;
+                            const float moveDist = std::sqrt(moveDx * moveDx + moveDy * moveDy);
+                            if (moveDist > 0.03f && !lm.refJoint)
+                            {
+                                fwdX = moveDx / moveDist;
+                                fwdY = moveDy / moveDist;
+                            }
+                            const float furrowAmt = std::clamp((moveDist - 0.045f) * 6.5f, 0.0f, 1.0f);
+
+                            auto& dst = stamps[stampCount++];
+                            dst.currAndPrevXY = {cx, cy, px, py};
+                            dst.geomAndStrength = {
+                                cz - 0.04f,
+                                lm.halfW + 0.022f * furrowAmt,
+                                contactW * std::clamp(0.78f + 0.22f * snowDepthScale, 0.55f, 1.0f),
+                                std::clamp(0.85f + 0.35f * snowDepthScale + 0.25f * furrowAmt, 0.5f, 1.5f)};
+                            dst.dirAndShape = {fwdX, fwdY, lm.halfL, furrowAmt};
+                        }
+                    }
+                    else if (c.isAnimesh && stampCount < kDirectNativeMaxSnowTrailStamps)
+                    {
+                        // Non-standard Animesh creature fallback: stamp soft moving ground contact from bounding box
+                        const LLBBox ab = av->getBoundingBoxAgent();
+                        const LLVector3 ac = ab.getCenterAgent();
+                        const LLVector3 aExt = ab.getExtentLocal();
+                        const float cx = ac.mV[VX];
+                        const float cy = ac.mV[VY];
+                        const float cz = ac.mV[VZ] - 0.5f * std::max(aExt.mV[VZ], 0.2f);
+                        float px = cx, py = cy, pz = cz;
+                        bool hadPrev = false;
+                        trackPrevPos(hashUuidWithSlot(avId, 9u), cx, cy, cz, 2.5f, px, py, pz, hadPrev);
+                        const float mdx = cx - px;
+                        const float mdy = cy - py;
+                        const float mDist = std::sqrt(mdx * mdx + mdy * mdy);
+                        if (hadPrev && mDist > 0.015f && std::fabs(cz - pz) < 0.22f)
+                        {
+                            const float halfR = std::clamp(std::min(aExt.mV[VX], aExt.mV[VY]) * 0.28f, 0.08f, 0.26f);
+                            auto& dst = stamps[stampCount++];
+                            dst.currAndPrevXY = {cx, cy, px, py};
+                            dst.geomAndStrength = {cz, halfR, 0.85f, 1.10f};
+                            dst.dirAndShape = {mdx / mDist, mdy / mDist, halfR * 1.25f, 1.0f};
+                        }
+                    }
+                }
+
+                // 2. Stage 2C: Emit vehicle wheel / sled tracks (cars, wagons, motorcycles, snowmobiles)
+                if (allowVehAnimesh)
+                {
+                    for (const CandVehicle& vc : vehCandidates)
+                    {
+                        if (stampCount >= kDirectNativeMaxSnowTrailStamps)
+                        {
+                            break;
+                        }
+                        LLViewerObject* vObj = vc.root;
+                        const LLBBox bbox = vObj->getBoundingBoxAgent();
+                        const LLVector3 center = bbox.getCenterAgent();
+                        const LLVector3 ext = bbox.getExtentLocal();
+                        if (!std::isfinite(center.mV[VX]) || !std::isfinite(center.mV[VY]) || !std::isfinite(center.mV[VZ]))
+                        {
+                            continue;
+                        }
+                        const LLQuaternion rot = bbox.getRotation();
+                        const LLVector3 ax = LLVector3::x_axis * rot;
+                        const LLVector3 ay = LLVector3::y_axis * rot;
+                        const LLVector3 az = LLVector3::z_axis * rot;
+                        const float halfH = 0.5f * (
+                            std::fabs(ax.mV[VZ]) * ext.mV[VX] +
+                            std::fabs(ay.mV[VZ]) * ext.mV[VY] +
+                            std::fabs(az.mV[VZ]) * ext.mV[VZ]);
+                        const float bottomZ = center.mV[VZ] - halfH;
+                        if (bottomZ < (waterHeight - 0.12f))
+                        {
+                            continue; // Boat / submarine below waterline
+                        }
+
+                        const LLVector3 vel = vObj->getVelocity();
+                        if (std::fabs(vel.mV[VZ]) > 2.4f)
+                        {
+                            continue; // Climbing / diving aircraft or falling object
+                        }
+
+                        const LLUUID vid = vObj->getID();
+                        float prevCx = center.mV[VX], prevCy = center.mV[VY], prevBz = bottomZ;
+                        bool hadPrevVeh = false;
+                        trackPrevPos(hashUuidWithSlot(vid, 100u), center.mV[VX], center.mV[VY], bottomZ, 5.0f, prevCx, prevCy, prevBz, hadPrevVeh);
+                        const float mdx = center.mV[VX] - prevCx;
+                        const float mdy = center.mV[VY] - prevCy;
+                        const float moveDist = std::sqrt(mdx * mdx + mdy * mdy);
+                        const float velHoriz = std::sqrt(vel.mV[VX] * vel.mV[VX] + vel.mV[VY] * vel.mV[VY]);
+                        if (!hadPrevVeh || (moveDist < 0.012f && velHoriz < 0.15f))
+                        {
+                            continue;
+                        }
+                        if (std::fabs(bottomZ - prevBz) > 0.25f)
+                        {
+                            continue; // Airborne jump or vertical lift
+                        }
+
+                        float fwdX = (moveDist > 0.012f) ? (mdx / moveDist) : (vel.mV[VX] / std::max(velHoriz, 1e-3f));
+                        float fwdY = (moveDist > 0.012f) ? (mdy / moveDist) : (vel.mV[VY] / std::max(velHoriz, 1e-3f));
+                        const float rightX = -fwdY;
+                        const float rightY = fwdX;
+                        const LLVector3 right3(rightX, rightY, 0.0f);
+
+                        // Compute true lateral width perpendicular to travel direction (independent of SL root-prim orientation)
+                        const float projWidth =
+                            std::fabs(ax * right3) * ext.mV[VX] +
+                            std::fabs(ay * right3) * ext.mV[VY] +
+                            std::fabs(az * right3) * ext.mV[VZ];
+                        if (projWidth < 0.22f || projWidth > 4.4f)
+                        {
+                            continue; // Ignore tiny props or giant skyships/platforms
+                        }
+
+                        const float vehStrength = std::clamp(0.86f + 0.14f * snowDepthScale, 0.70f, 1.0f);
+                        const float vehRimGain = std::clamp(1.05f + 0.30f * snowDepthScale, 0.85f, 1.55f);
+                        if (projWidth >= 1.10f && (stampCount + 2u <= kDirectNativeMaxSnowTrailStamps))
+                        {
+                            // Wide vehicle (car, truck, wagon, ATV, sleigh): twin parallel tracks with raised center snow ridge
+                            const float trackHalfSpan = std::clamp(projWidth * 0.36f, 0.42f, 1.35f);
+                            const float tireHalfW = std::clamp(projWidth * 0.085f, 0.11f, 0.22f);
+                            for (int side = -1; side <= 1; side += 2)
+                            {
+                                const float sx = center.mV[VX] + rightX * (trackHalfSpan * static_cast<float>(side));
+                                const float sy = center.mV[VY] + rightY * (trackHalfSpan * static_cast<float>(side));
+                                float psx = sx, psy = sy, psz = bottomZ;
+                                bool hadSide = false;
+                                trackPrevPos(hashUuidWithSlot(vid, side < 0 ? 101u : 102u), sx, sy, bottomZ, 5.0f, psx, psy, psz, hadSide);
+                                auto& dst = stamps[stampCount++];
+                                dst.currAndPrevXY = {sx, sy, psx, psy};
+                                dst.geomAndStrength = {bottomZ, tireHalfW, vehStrength, vehRimGain};
+                                dst.dirAndShape = {fwdX, fwdY, tireHalfW * 1.25f, 1.0f};
+                            }
+                        }
+                        else
+                        {
+                            // Narrow vehicle (motorcycle, snowmobile, bicycle, sled): single centered track
+                            const float trackHalfW = std::clamp(projWidth * 0.18f, 0.09f, 0.18f);
+                            auto& dst = stamps[stampCount++];
+                            dst.currAndPrevXY = {center.mV[VX], center.mV[VY], prevCx, prevCy};
+                            dst.geomAndStrength = {bottomZ, trackHalfW, vehStrength, vehRimGain};
+                            dst.dirAndShape = {fwdX, fwdY, trackHalfW * 1.25f, 1.0f};
+                        }
+                    }
+                }
+
+                // Prune stale trail point history periodically
+                if ((frameNum & 63u) == 0u && sPrevTrailPtMap.size() > 64u)
+                {
+                    for (auto it = sPrevTrailPtMap.begin(); it != sPrevTrailPtMap.end(); )
+                    {
+                        if ((frameNum - it->second.lastFrame) > 180u)
+                        {
+                            it = sPrevTrailPtMap.erase(it);
+                        }
+                        else
+                        {
+                            ++it;
+                        }
+                    }
+                }
+                firedodoPublishWeatherSnowTrailStamps(stamps.data(), stampCount);
+                if (isAgentAvatarValid() && !gAgentAvatarp->isDead())
+                {
+                    const LLVector3 avPos = gAgentAvatarp->getRenderPosition();
+                    const bool finitePos =
+                        std::isfinite(avPos.mV[VX]) && std::isfinite(avPos.mV[VY]) && std::isfinite(avPos.mV[VZ]);
+                    firedodoPublishWeatherSnowTrailAnchor(avPos.mV[VX], avPos.mV[VY], avPos.mV[VZ], finitePos);
+                }
+                else
+                {
+                    firedodoPublishWeatherSnowTrailAnchor(0.0f, 0.0f, 0.0f, false);
+                }
+            }
+            else
+            {
+                firedodoPublishWeatherSnowTrailStamps(nullptr, 0u);
+                firedodoPublishWeatherSnowTrailAnchor(0.0f, 0.0f, 0.0f, false);
+            }
+
+            // Phase 5+ B1: Own-avatar snow/slush footstep crunch trigger (gait touchdown + gliding-AO fallback).
+            if (snowSnap.hasSnowFootstepAudio() && isAgentAvatarValid() &&
+                !gAgentAvatarp->isDead() && !gAgentAvatarp->isSitting() &&
+                !gAgentAvatarp->mInAir && !gAgentAvatarp->mBelowWater)
+            {
+                struct SelfSnowStepTracker
+                {
+                    bool initialized = false;
+                    bool footWasLifted[2]{false, false};
+                    std::array<float, 2> prevRootXY{0.0f, 0.0f};
+                    std::array<float, 2> lastStrideXY{0.0f, 0.0f};
+                    double lastEvalSec = 0.0;
+                    double lastFootStepSec[2]{-10.0, -10.0};
+                    double lastAnyStepSec = -10.0;
+                    int nextStrideFoot = 0;
+                };
+                static thread_local SelfSnowStepTracker sStepTrack{};
+
+                const LLVector3 rootPos = gAgentAvatarp->getRenderPosition();
+                if (std::isfinite(rootPos.mV[VX]) && std::isfinite(rootPos.mV[VY]) && std::isfinite(rootPos.mV[VZ]) &&
+                    rootPos.mV[VZ] > waterHeight + 0.15f)
+                {
+                    const double nowSec = static_cast<double>(LLFrameTimer::getElapsedSeconds());
+                    if (!sStepTrack.initialized || (nowSec - sStepTrack.lastEvalSec) > 0.75)
+                    {
+                        sStepTrack.initialized = true;
+                        sStepTrack.footWasLifted[0] = false;
+                        sStepTrack.footWasLifted[1] = false;
+                        sStepTrack.prevRootXY = {rootPos.mV[VX], rootPos.mV[VY]};
+                        sStepTrack.lastStrideXY = {rootPos.mV[VX], rootPos.mV[VY]};
+                        sStepTrack.lastEvalSec = nowSec;
+                    }
+                    else
+                    {
+                        const float dt = std::max(1e-3f, static_cast<float>(nowSec - sStepTrack.lastEvalSec));
+                        const float rdx = rootPos.mV[VX] - sStepTrack.prevRootXY[0];
+                        const float rdy = rootPos.mV[VY] - sStepTrack.prevRootXY[1];
+                        const float rDist = std::sqrt(rdx * rdx + rdy * rdy);
+                        const float avSpeed = (rDist < 4.0f) ? (rDist / dt) : 0.0f;
+                        sStepTrack.prevRootXY = {rootPos.mV[VX], rootPos.mV[VY]};
+                        sStepTrack.lastEvalSec = nowSec;
+
+                        const float frontWake = snowSnap.evalCoastalFrontSurfaceWakeAtXY(rootPos.mV[VX], rootPos.mV[VY]);
+                        const float effSnowCov = snowSnap.snowCover * frontWake;
+                        if (effSnowCov > 0.14f)
+                        {
+                            const float depthBoost = std::clamp(0.65f + snowSnap.snowDepthCm * 0.055f, 0.55f, 1.15f);
+                            const float speedGain = std::clamp(0.45f + avSpeed * 0.16f, 0.45f, 1.0f);
+                            const float stepIntensity = std::clamp(effSnowCov * depthBoost * speedGain, 0.15f, 1.0f);
+                            const bool isSlush = !snowSnap.keepSnowActive && ((snowSnap.temperatureC >= 0.5f) ||
+                                (snowSnap.wetness > 0.28f && snowSnap.rainIntensity > 0.04f));
+
+                            LLJoint* feet[2] = {
+                                gAgentAvatarp->mFootLeftp ? gAgentAvatarp->mFootLeftp : gAgentAvatarp->mAnkleLeftp,
+                                gAgentAvatarp->mFootRightp ? gAgentAvatarp->mFootRightp : gAgentAvatarp->mAnkleRightp
+                            };
+                            bool triggeredThisFrame = false;
+                            if (feet[0] && feet[1])
+                            {
+                                const LLVector3 fp0 = feet[0]->getWorldPosition();
+                                const LLVector3 fp1 = feet[1]->getWorldPosition();
+                                if (std::isfinite(fp0.mV[VZ]) && std::isfinite(fp1.mV[VZ]))
+                                {
+                                    const float minZ = std::min(fp0.mV[VZ], fp1.mV[VZ]);
+                                    const float liftDz[2] = {
+                                        std::max(0.0f, fp0.mV[VZ] - minZ),
+                                        std::max(0.0f, fp1.mV[VZ] - minZ)
+                                    };
+                                    for (int fi = 0; fi < 2; ++fi)
+                                    {
+                                        if (liftDz[fi] > 0.045f)
+                                        {
+                                            sStepTrack.footWasLifted[fi] = true;
+                                        }
+                                        else if (sStepTrack.footWasLifted[fi] && liftDz[fi] <= 0.028f)
+                                        {
+                                            sStepTrack.footWasLifted[fi] = false;
+                                            if (avSpeed > 0.25f &&
+                                                (nowSec - sStepTrack.lastFootStepSec[fi]) >= 0.24 &&
+                                                (nowSec - sStepTrack.lastAnyStepSec) >= 0.14)
+                                            {
+                                                sStepTrack.lastFootStepSec[fi] = nowSec;
+                                                sStepTrack.lastAnyStepSec = nowSec;
+                                                sStepTrack.lastStrideXY = {rootPos.mV[VX], rootPos.mV[VY]};
+                                                sStepTrack.nextStrideFoot = 1 - fi;
+                                                const float panR = (fi == 0) ? 0.42f : 0.58f;
+                                                firedodo_weather::publishWeatherSnowFootstepEvent(stepIntensity, panR, isSlush);
+                                                triggeredThisFrame = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Gliding-AO fallback: trigger natural alternating snow crunch when walking with minimal foot lift
+                            if (!triggeredThisFrame && avSpeed > 0.42f && (nowSec - sStepTrack.lastAnyStepSec) >= 0.30)
+                            {
+                                const float sdx = rootPos.mV[VX] - sStepTrack.lastStrideXY[0];
+                                const float sdy = rootPos.mV[VY] - sStepTrack.lastStrideXY[1];
+                                const float strideDist = std::sqrt(sdx * sdx + sdy * sdy);
+                                if (strideDist >= 0.62f && strideDist < 4.5f)
+                                {
+                                    const int fi = sStepTrack.nextStrideFoot;
+                                    sStepTrack.nextStrideFoot = 1 - fi;
+                                    sStepTrack.lastFootStepSec[fi] = nowSec;
+                                    sStepTrack.lastAnyStepSec = nowSec;
+                                    sStepTrack.lastStrideXY = {rootPos.mV[VX], rootPos.mV[VY]};
+                                    const float panR = (fi == 0) ? 0.42f : 0.58f;
+                                    firedodo_weather::publishWeatherSnowFootstepEvent(stepIntensity, panR, isSlush);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Phase 5+ B5: Harvest up to 8 nearest outdoor avatars' mouth positions & breath cadence for Cold Breath Vapor.
+            if (snowSnap.hasColdBreath())
+            {
+                struct PrevBreathAv
+                {
+                    std::array<float, 2> xy{0.0f, 0.0f};
+                    double lastSec = 0.0;
+                    float lastWeatherTimeSec = 0.0f;
+                    float smoothSpeed = 0.0f;
+                    float accumPhase01 = -1.0f;
+                    U32 lastFrame = 0u;
+                };
+                static thread_local std::unordered_map<std::uint64_t, PrevBreathAv> sPrevBreathMap;
+
+                struct BreathCand
+                {
+                    LLVOAvatar* av = nullptr;
+                    float distSq = 0.0f;
+                    bool isSelf = false;
+                };
+                std::vector<BreathCand> bCands;
+                bCands.reserve(16u);
+
+                constexpr float kMaxBreathDistSq = 22.0f * 22.0f;
+                for (LLCharacter* charp : LLCharacter::sInstances)
+                {
+                    LLVOAvatar* av = dynamic_cast<LLVOAvatar*>(charp);
+                    if (!av || av->isDead() || av->mBelowWater || av->isControlAvatar() || !av->mHeadp)
+                    {
+                        continue;
+                    }
+                    const LLVector3 hp = av->mHeadp->getWorldPosition();
+                    if (!std::isfinite(hp.mV[VX]) || !std::isfinite(hp.mV[VY]) || !std::isfinite(hp.mV[VZ]))
+                    {
+                        continue;
+                    }
+                    if (hp.mV[VZ] < waterHeight + 0.12f)
+                    {
+                        continue;
+                    }
+                    const float dx = hp.mV[VX] - camOriginArr[0];
+                    const float dy = hp.mV[VY] - camOriginArr[1];
+                    const float dz = hp.mV[VZ] - camOriginArr[2];
+                    const float dSq = dx * dx + dy * dy + dz * dz;
+                    const bool isSelf = av->isSelf();
+                    if (!isSelf && dSq > kMaxBreathDistSq)
+                    {
+                        continue;
+                    }
+                    bCands.push_back({av, isSelf ? -1.0f : dSq, isSelf});
+                }
+
+                std::sort(bCands.begin(), bCands.end(), [](const BreathCand& a, const BreathCand& b) noexcept {
+                    return a.distSq < b.distSq;
+                });
+
+                std::array<WeatherBreathEmitterCpu32, kDirectNativeMaxWeatherBreathEmitters> bEmitters{};
+                U32 bCount = 0u;
+                const double nowSec = static_cast<double>(LLFrameTimer::getElapsedSeconds());
+                for (const BreathCand& bc : bCands)
+                {
+                    if (bCount >= kDirectNativeMaxWeatherBreathEmitters)
+                    {
+                        break;
+                    }
+                    LLVOAvatar* av = bc.av;
+                    const LLVector3 headPos = av->mHeadp->getWorldPosition();
+                    const LLQuaternion headRot = av->mHeadp->getWorldRotation();
+                    LLVector3 headFwd = LLVector3(1.0f, 0.0f, 0.0f) * headRot;
+                    if (!headFwd.isFinite() || headFwd.normalize() < 1e-4f)
+                    {
+                        headFwd.setVec(1.0f, 0.0f, 0.0f);
+                    }
+                    // SL head joint mouth/nose exhale origin: +13.5cm forward, -2.5cm below head pivot (7.5cm below eye line)
+                    const LLVector3 mouthPos = headPos + LLVector3(0.135f, 0.0f, -0.025f) * headRot;
+                    if (!std::isfinite(mouthPos.mV[VX]) || !std::isfinite(mouthPos.mV[VY]) || !std::isfinite(mouthPos.mV[VZ]))
+                    {
+                        continue;
+                    }
+
+                    const LLUUID avId = av->getID();
+                    std::uint64_t lo = 0u, hi = 0u;
+                    std::memcpy(&lo, avId.mData, sizeof(std::uint64_t));
+                    std::memcpy(&hi, avId.mData + 8u, sizeof(std::uint64_t));
+                    const std::uint64_t key = lo ^ (hi * 0x9E3779B97F4A7C15ull);
+                    auto& prev = sPrevBreathMap[key];
+                    float speedMs = 0.0f;
+                    if (prev.lastFrame != 0u && (nowSec - prev.lastSec) > 1e-3 && (nowSec - prev.lastSec) < 0.75)
+                    {
+                        const float dt = static_cast<float>(nowSec - prev.lastSec);
+                        const float mdx = mouthPos.mV[VX] - prev.xy[0];
+                        const float mdy = mouthPos.mV[VY] - prev.xy[1];
+                        const float dist = std::sqrt(mdx * mdx + mdy * mdy);
+                        const float rawSpd = (dist < 4.0f) ? (dist / dt) : 0.0f;
+                        prev.smoothSpeed = prev.smoothSpeed * 0.85f + rawSpd * 0.15f;
+                        speedMs = prev.smoothSpeed;
+                    }
+                    else
+                    {
+                        prev.smoothSpeed = 0.0f;
+                    }
+                    const float rateHz = std::clamp(0.25f + speedMs * 0.045f, 0.25f, 0.46f);
+                    const float weatherDt =
+                        (prev.lastFrame != 0u && snowSnap.weatherTimeSec >= prev.lastWeatherTimeSec)
+                            ? std::clamp(snowSnap.weatherTimeSec - prev.lastWeatherTimeSec, 0.0f, 0.5f)
+                            : 0.0f;
+                    if (prev.accumPhase01 < 0.0f)
+                    {
+                        prev.accumPhase01 = static_cast<float>((key ^ (key >> 23u)) & 0xFFFFu) * (1.0f / 65536.0f);
+                    }
+                    else if (weatherDt > 0.0f)
+                    {
+                        prev.accumPhase01 = std::fmod(prev.accumPhase01 + rateHz * weatherDt, 1.0f);
+                        if (prev.accumPhase01 < 0.0f) prev.accumPhase01 += 1.0f;
+                    }
+                    prev.xy = {mouthPos.mV[VX], mouthPos.mV[VY]};
+                    prev.lastSec = nowSec;
+                    prev.lastWeatherTimeSec = snowSnap.weatherTimeSec;
+                    prev.lastFrame = frameNum;
+
+                    auto& dst = bEmitters[bCount++];
+                    dst.mouthPosAndRate = {mouthPos.mV[VX], mouthPos.mV[VY], mouthPos.mV[VZ], rateHz};
+                    dst.fwdDirAndPhase = {headFwd.mV[VX], headFwd.mV[VY], headFwd.mV[VZ], prev.accumPhase01};
+                }
+
+                if ((frameNum & 127u) == 0u && sPrevBreathMap.size() > 32u)
+                {
+                    for (auto it = sPrevBreathMap.begin(); it != sPrevBreathMap.end(); )
+                    {
+                        if ((frameNum - it->second.lastFrame) > 240u) it = sPrevBreathMap.erase(it);
+                        else ++it;
+                    }
+                }
+                firedodoPublishWeatherBreathEmitters(bEmitters.data(), bCount);
+            }
+            else
+            {
+                firedodoPublishWeatherBreathEmitters(nullptr, 0u);
             }
         }
     }
@@ -373,13 +1515,8 @@ namespace firedodo_d3d12_scene
 
         if (waterDiscontinuitiesThisFrame > 0u && !sFrameRegionWaterEntries.empty())
         {
-            // Section 9D: Neighbor regions have different water heights -> disable dense geometric waves
-            // to guarantee zero vertical step tears across region boundaries.
-            {
-                auto& stWaterDisc = nativeCutoverState();
-                stWaterDisc.denseWaterGridActive = false;
-                stWaterDisc.denseWaterHalfExtentM = 0.0f;
-            }
+            // Section 9D: Neighbor regions have different water heights -> no water that moves (seaSurface.moves stays
+            // false), so that nothing tears along the borders.
             // Multi-height regions present: emit exact non-overlapping per-region water patches
             // (zero cross-region Z interpolation, zero flooding of lower-water neighbor regions)
             // plus non-overlapping 256m void-ocean cells outside loaded regions.
@@ -431,8 +1568,8 @@ namespace firedodo_d3d12_scene
         }
         else
         {
-            // Flat water plane has zero vertex wave displacement (waves are computed per-pixel in PSWaterMain);
-            // a 9x9 grid (81 vertices, 384 indices) covering the camera & active same-level neighbor regions keeps PCIe upload minimal.
+            // Flat water out to the horizon, 9x9 corners. The waves of the weather lie in grids of their own around the
+            // camera (below), and the pixels of this one leave out the place where those are.
             const float kWaterOrigStep = std::max(4.0f, std::ceil(zFar / 24.0f));
             float maxNeighborWaterHalfSpan = 32.0f * kWaterOrigStep;
             for (const auto& rws : sActiveRegionWaterSpans)
@@ -589,118 +1726,71 @@ namespace firedodo_d3d12_scene
                 ++waterDrawsEmitted;
             }
 
-            // Region Water 9C Step 2 & 9D: Dense camera-following 161x161 (~1m spacing, +/-80m, 25,921 verts)
-            // geometric wave grid uploaded ONCE to static GPU arena and translated in exact integer 1m steps.
+            // The surface that the waves of the weather move: three grids inside each other (firedodo_d3d12_water_grid.h),
+            // uploaded once and drawn as one. The vertex shader puts them around the camera.
+            SeaSurfaceFrame& seaSurface = nativeCutoverState().seaSurface;
             const auto weatherWaterSnap = firedodo_weather::readGlobalWeatherSnapshot();
-            const bool wantDenseWaves =
-                (weatherWaterSnap.active || weatherWaterSnap.enhancedEepActive) &&
-                (weatherWaterSnap.waterWaveStrength > 1e-3f) &&
-                (weatherWaterSnap.waterGeoWaveScale > 1e-3f);
-            auto& stWaterDense = nativeCutoverState();
-            if (wantDenseWaves)
+            if (weatherWaterSnap.hasEnhancedWater() &&
+                weatherWaterSnap.waterWaveStrength > 1e-3f && weatherWaterSnap.waterGeoWaveScale > 1e-3f)
             {
-                constexpr U32 kDenseGrid = 161u; // 161x161 = 25,921 vertices, exact 1.0m spacing
-                constexpr float kDenseHalfExtentM = 80.0f;
-                const U32 kDenseVertCount = kDenseGrid * kDenseGrid;
-                const U32 kDenseIdxCount = (kDenseGrid - 1u) * (kDenseGrid - 1u) * 6u;
-                const float denseSnapX = std::floor(camOriginArr[0]);
-                const float denseSnapY = std::floor(camOriginArr[1]);
-
-                static thread_local std::uint64_t sDenseArenaGen = 0u;
-                static thread_local S32 sDenseArenaBaseVert = 0;
-                static thread_local U32 sDenseArenaFirstIdx = 0u;
-                static thread_local U32 sDenseArenaIdxCount = 0u;
-
-                bool denseInArena = (sDenseArenaGen == sStaticArenaGeneration && sDenseArenaIdxCount == kDenseIdxCount);
-                if (!denseInArena)
+                static thread_local std::uint64_t sSeaArenaGen = 0u;
+                static thread_local S32 sSeaArenaBaseVert = 0;
+                static thread_local U32 sSeaArenaFirstIdx = 0u;
+                static thread_local U32 sSeaArenaIdxCount = 0u;
+                static thread_local U32 sSeaArenaTriedAt = 0u; // when there was no room for it
+                if (sSeaArenaGen != sStaticArenaGeneration ||
+                    (sSeaArenaIdxCount == 0u && frameNum - sSeaArenaTriedAt >= 120u))
                 {
-                    std::vector<D3D12NativeSceneVertex> denseVerts;
-                    std::vector<U32> denseIndices;
-                    denseVerts.reserve(kDenseVertCount);
-                    denseIndices.reserve(kDenseIdxCount);
-                    for (U32 wy = 0u; wy < kDenseGrid; ++wy)
+                    const SeaGridMesh mesh = buildSeaGridMesh();
+                    std::vector<D3D12NativeSceneVertex> seaVerts(mesh.corners.size());
+                    for (std::size_t i = 0u; i < mesh.corners.size(); ++i)
                     {
-                        const float ly = -kDenseHalfExtentM + static_cast<float>(wy);
-                        for (U32 wx = 0u; wx < kDenseGrid; ++wx)
-                        {
-                            const float lx = -kDenseHalfExtentM + static_cast<float>(wx);
-                            D3D12NativeSceneVertex dv{};
-                            dv.position[0] = lx;
-                            dv.position[1] = ly;
-                            dv.position[2] = 0.0f;
-                            dv.normal[0] = 0.0f;
-                            dv.normal[1] = 0.0f;
-                            dv.normal[2] = 1.0f;
-                            dv.uv[0] = lx * 0.0625f;
-                            dv.uv[1] = ly * 0.0625f;
-                            dv.color[0] = 20u; dv.color[1] = 87u; dv.color[2] = 133u; dv.color[3] = 215u;
-                            denseVerts.push_back(dv);
-                        }
+                        D3D12NativeSceneVertex& v = seaVerts[i];
+                        v.position[0] = mesh.corners[i].xM;
+                        v.position[1] = mesh.corners[i].yM;
+                        v.uv[0] = mesh.corners[i].level;
                     }
-                    for (U32 wy = 0u; wy + 1u < kDenseGrid; ++wy)
-                    {
-                        for (U32 wx = 0u; wx + 1u < kDenseGrid; ++wx)
-                        {
-                            const U32 i00 = wy * kDenseGrid + wx;
-                            const U32 i10 = i00 + 1u;
-                            const U32 i01 = (wy + 1u) * kDenseGrid + wx;
-                            const U32 i11 = i01 + 1u;
-                            denseIndices.push_back(i00); denseIndices.push_back(i10); denseIndices.push_back(i11);
-                            denseIndices.push_back(i00); denseIndices.push_back(i11); denseIndices.push_back(i01);
-                        }
-                    }
-                    if (allocStaticArenaRawSpan(
-                            denseVerts.data(), kDenseVertCount,
-                            denseIndices.data(), kDenseIdxCount,
-                            sDenseArenaBaseVert, sDenseArenaFirstIdx))
-                    {
-                        sDenseArenaGen = sStaticArenaGeneration;
-                        sDenseArenaIdxCount = kDenseIdxCount;
-                        denseInArena = true;
-                    }
+                    sSeaArenaGen = sStaticArenaGeneration;
+                    sSeaArenaTriedAt = frameNum;
+                    sSeaArenaIdxCount = allocStaticArenaRawSpan(
+                                            seaVerts.data(), static_cast<U32>(seaVerts.size()),
+                                            mesh.indices.data(), static_cast<U32>(mesh.indices.size()),
+                                            sSeaArenaBaseVert, sSeaArenaFirstIdx)
+                        ? static_cast<U32>(mesh.indices.size())
+                        : 0u;
                 }
-
-                if (denseInArena && mergedDraws.size() < kMaxDirectNativeSceneDraws)
+                if (sSeaArenaIdxCount > 0u && mergedDraws.size() < kMaxDirectNativeSceneDraws)
                 {
-                    D3D12NativeMeshDrawItem denseDraw{};
-                    denseDraw.drawId = 0u;
-                    denseDraw.firstIndex = sDenseArenaFirstIdx;
-                    denseDraw.indexCount = sDenseArenaIdxCount;
-                    denseDraw.baseVertex = sDenseArenaBaseVert;
-                    denseDraw.textureSlot = waterNormalTexSlot;
-                    denseDraw.normalTextureSlot = firedodoIsWorldTexSrvSlot(waterNormalTexSlot) ? waterNormalTexSlot : 0u;
-                    denseDraw.materialFlags = firedodoIsWorldTexSrvSlot(waterNormalTexSlot) ? 1u : 0u;
-                    denseDraw.pipelineKind = 3u;
-                    denseDraw.isWater = true;
-                    denseDraw.useStaticArena = true;
-                    denseDraw.hasLocalCenter = true;
-                    denseDraw.localCenter = {0.0f, 0.0f, 0.0f};
-                    denseDraw.worldHalfExtents = {kDenseHalfExtentM, kDenseHalfExtentM, 1.0f};
-                    denseDraw.worldMatrixCamRel = {
-                        1.0f, 0.0f, 0.0f, denseSnapX - camOriginArr[0],
-                        0.0f, 1.0f, 0.0f, denseSnapY - camOriginArr[1],
+                    const float anchorX = std::floor(camOriginArr[0]);
+                    const float anchorY = std::floor(camOriginArr[1]);
+                    constexpr float kReachM = kSeaGridHalfM + 2.0f * kSeaGridLevels.back().stepM;
+                    D3D12NativeMeshDrawItem seaDraw{};
+                    seaDraw.drawId = 0u;
+                    seaDraw.firstIndex = sSeaArenaFirstIdx;
+                    seaDraw.indexCount = sSeaArenaIdxCount;
+                    seaDraw.baseVertex = sSeaArenaBaseVert;
+                    seaDraw.textureSlot = waterNormalTexSlot;
+                    seaDraw.normalTextureSlot = firedodoIsWorldTexSrvSlot(waterNormalTexSlot) ? waterNormalTexSlot : 0u;
+                    seaDraw.materialFlags = firedodoIsWorldTexSrvSlot(waterNormalTexSlot) ? 1u : 0u;
+                    seaDraw.pipelineKind = 3u;
+                    seaDraw.isWater = true;
+                    seaDraw.useStaticArena = true;
+                    seaDraw.hasLocalCenter = true;
+                    seaDraw.localCenter = {0.0f, 0.0f, 0.0f};
+                    seaDraw.worldHalfExtents = {kReachM, kReachM, 2.5f};
+                    seaDraw.worldMatrixCamRel = {
+                        1.0f, 0.0f, 0.0f, anchorX - camOriginArr[0],
+                        0.0f, 1.0f, 0.0f, anchorY - camOriginArr[1],
                         0.0f, 0.0f, 1.0f, waterHeight - camOriginArr[2],
                         0.0f, 0.0f, 0.0f, 1.0f};
-                    denseDraw.baseColor = waterFogColor;
-                    // materialParams[0] = 1.0f tags this draw as the dense geometric wave grid in VS & PS!
-                    denseDraw.materialParams = {1.0f, 0.02f, waterFogDensity, waterHeight};
-                    pushMergedDraw(denseDraw, 0u);
+                    seaDraw.baseColor = waterFogColor;
+                    // The first number tells the water shaders that these are the grids that move.
+                    seaDraw.materialParams = {1.0f, 0.02f, waterFogDensity, waterHeight};
+                    pushMergedDraw(seaDraw, 0u);
                     ++waterDrawsEmitted;
-
-                    stWaterDense.denseWaterAnchorXY = {denseSnapX, denseSnapY};
-                    stWaterDense.denseWaterHalfExtentM = kDenseHalfExtentM;
-                    stWaterDense.denseWaterGridActive = true;
+                    seaSurface.anchor = {anchorX, anchorY};
+                    seaSurface.moves = true;
                 }
-                else
-                {
-                    stWaterDense.denseWaterGridActive = false;
-                    stWaterDense.denseWaterHalfExtentM = 0.0f;
-                }
-            }
-            else
-            {
-                stWaterDense.denseWaterGridActive = false;
-                stWaterDense.denseWaterHalfExtentM = 0.0f;
             }
         }
     }
@@ -1013,23 +2103,56 @@ namespace firedodo_d3d12_scene
             float cldRawG = std::clamp(sanitizeNonNeg(rawCloudCol.mV[1], 0.41f), 0.0f, 1.0f);
             float cldRawB = std::clamp(sanitizeNonNeg(rawCloudCol.mV[2], 0.41f), 0.0f, 1.0f);
 
+            firedodo_weather::WeatherDaylight& daylight = out.weatherDaylight;
+            if (weatherSnap.active && in.surfaceLight)
+            {
+                const auto& light = *in.surfaceLight;
+                firedodo_weather::RegionLight region{};
+                region.sunRgb = light.sunlight;
+                region.ambientRgb = light.ambient;
+                region.blueDensity = light.blueDensity;
+                region.hazeDensity = light.hazeDensity;
+                region.densityMultiplier = light.densityMultiplier;
+                region.maxY = light.maxY;
+                region.lightNormY = light.lightNorm[1];
+                region.lightUp = light.lightDirection[2];
+                region.cloudShadow = std::clamp(light.cloudShadow, 0.0f, 1.0f);
+                region.sunScale = light.skySunlightScale;
+                region.ambientScale = light.skyAmbientScale;
+                region.probeAmbiance = skyProbeAmb;
+                region.skyScale = std::max(skyHdrScale, 0.05f);
+                region.sunUp = isSunUp;
+                region.classic = light.classicMode > 0.5f;
+                // There is less light down in the fog than up above it. The camera often looks down at the avatar from
+                // above, and the ground must not get lighter because it does.
+                float lightZ = camOriginArr[2];
+                if (isAgentAvatarValid() && !gAgentAvatarp->isDead())
+                {
+                    const float avatarZ = gAgentAvatarp->getRenderPosition().mV[VZ];
+                    if (std::isfinite(avatarZ))
+                    {
+                        lightZ = std::clamp(avatarZ, lightZ - 40.0f, lightZ);
+                    }
+                }
+                daylight = firedodo_weather::weatherDaylight(
+                    weatherSnap.cloudCoverage * weatherSnap.cloudBlendWeight,
+                    weatherSnap.cloudDarkness,
+                    weatherSnap.sunlightScale,
+                    weatherSnap.snowCover,
+                    firedodo_weather::fogAbove(
+                        weatherSnap.fogExtinction, weatherSnap.fogBaseZ, weatherSnap.fogScaleHeight, lightZ),
+                    region);
+            }
+
             if (weatherSnap.active)
             {
                 firedodo_weather::EepLightingBlendValues weatherBlend{};
-                weatherBlend.sunRgb = {sunR, sunG, sunB};
-                weatherBlend.moonRgb = {moonR, moonG, moonB};
                 weatherBlend.ambientRgb = {ambR, ambG, ambB};
                 weatherBlend.cloudRawRgb = {cldRawR, cldRawG, cldRawB};
                 weatherBlend.cloudShadow = cloudShadow;
                 weatherBlend.cloudScale = cldScale;
                 weatherBlend.cloudDensity1 = cldDens1;
                 firedodo_weather::applyWeatherToEepLighting(weatherSnap, weatherBlend);
-                sunR = weatherBlend.sunRgb[0];
-                sunG = weatherBlend.sunRgb[1];
-                sunB = weatherBlend.sunRgb[2];
-                moonR = weatherBlend.moonRgb[0];
-                moonG = weatherBlend.moonRgb[1];
-                moonB = weatherBlend.moonRgb[2];
                 ambR = weatherBlend.ambientRgb[0];
                 ambG = weatherBlend.ambientRgb[1];
                 ambB = weatherBlend.ambientRgb[2];
@@ -1149,9 +2272,14 @@ namespace firedodo_d3d12_scene
                     std::clamp(colB * 2.0f, 0.0f, 5.0f)};
             };
 
-            const auto zenSkySrgb = evalStockSkySrgb2x(1.0f, std::clamp(sCachedSunDirection[2] * 0.45f, -1.0f, 1.0f), false);
-            const auto horSkySrgb = evalStockSkySrgb2x(0.025f, 0.0f, false);
-            const auto midSkySrgb = evalStockSkySrgb2x(0.42f, 0.0f, false);
+            const auto underClouds = [&](const std::array<float, 3>& srgb, float up) noexcept {
+                return firedodo_weather::skyColourUnder(daylight, srgb, up, skyHdrScale);
+            };
+            const auto zenSkySrgb = underClouds(
+                evalStockSkySrgb2x(1.0f, std::clamp(sCachedSunDirection[2] * 0.45f, -1.0f, 1.0f), false), 1.0f);
+            const auto horSkySrgb = underClouds(
+                evalStockSkySrgb2x(firedodo_weather::kHorizonUp, 0.0f, false), firedodo_weather::kHorizonUp);
+            const auto midSkySrgb = underClouds(evalStockSkySrgb2x(0.42f, 0.0f, false), 0.42f);
             const auto probeSkyNeutSrgb = evalStockSkySrgb2x(0.42f, 0.0f, true);
 
             // Direct surface sun/moonlight matching setupHWLights + atmosphericsFuncs.glsl
@@ -1192,9 +2320,21 @@ namespace firedodo_d3d12_scene
             const float cldIllumR = (isSunUp ? (directR + ambR) : (directR + ambR * 0.65f)) * 2.0f;
             const float cldIllumG = (isSunUp ? (directG + ambG) : (directG + ambG * 0.65f)) * 2.0f;
             const float cldIllumB = (isSunUp ? (directB + ambB) : (directB + ambB * 0.65f)) * 2.0f;
-            const float cldR = std::clamp(cldRawR * cldIllumR, 0.0f, 5.0f);
-            const float cldG = std::clamp(cldRawG * cldIllumG, 0.0f, 5.0f);
-            const float cldB = std::clamp(cldRawB * cldIllumB, 0.0f, 5.0f);
+            const auto cloudSrgb = underClouds({
+                std::clamp(cldRawR * cldIllumR, 0.0f, 5.0f),
+                std::clamp(cldRawG * cldIllumG, 0.0f, 5.0f),
+                std::clamp(cldRawB * cldIllumB, 0.0f, 5.0f)}, 0.60f);
+            const float cldR = cloudSrgb[0];
+            const float cldG = cloudSrgb[1];
+            const float cldB = cloudSrgb[2];
+            if (daylight.sun < 1.0f)
+            {
+                using firedodo_weather::daylight_detail::toLinear;
+                using firedodo_weather::daylight_detail::toSrgb;
+                directR = toSrgb(toLinear(directR) * daylight.sun);
+                directG = toSrgb(toLinear(directG) * daylight.sun);
+                directB = toSrgb(toLinear(directB) * daylight.sun);
+            }
 
             const float fogStrength = std::clamp(hazeDensity * distanceMult * 0.90f, 0.0f, 5.0f);
             const float signedSkyHdrScale = isSunUp
@@ -1211,7 +2351,10 @@ namespace firedodo_d3d12_scene
             const float sunScaleHdr = static_cast<bool>(hdrEnabledCtrl)
                 ? std::max(0.1f, static_cast<float>(sunlightHdrScaleCtrl))
                 : std::max(0.1f, static_cast<float>(sunlightSdrScaleCtrl));
-            const float probeSkyNeutLin = srgbToLinearCh(probeSkyNeutSrgb[0]) * skyHdrScale;
+            const float greyUnderClouds = firedodo_weather::daylight_detail::luminance(daylight.onWhite);
+            const float probeSkyNeutLin = firedodo_weather::daylight_detail::mix(
+                srgbToLinearCh(probeSkyNeutSrgb[0]) * skyHdrScale,
+                greyUnderClouds * firedodo_weather::overcastDome(0.42f), daylight.closed);
             const float midSkyLinR = srgbToLinearCh(midSkySrgb[0]) * skyHdrScale;
             const float midSkyLinG = srgbToLinearCh(midSkySrgb[1]) * skyHdrScale;
             const float midSkyLinB = srgbToLinearCh(midSkySrgb[2]) * skyHdrScale;
@@ -1541,15 +2684,18 @@ namespace firedodo_d3d12_scene
             sVisitedLightVols.insert(vov);
             if (vov->isAttachment())
             {
+                if (!LLPipeline::sRenderAttachedLights) return;
                 LLVOAvatar* av = vov->getAvatar();
-                if (av && (av->isDead() || av->isVisuallyMuted() || av->isInMuteList() || av->isRlvSilhouette() || !av->isVisible())) return;
+                if (av && (av->isDead() || av->isVisuallyMuted() || av->isInMuteList() || av->isRlvSilhouette())) return;
             }
             const bool hasLiveDr = vov->mDrawable.notNull() && !vov->mDrawable->isDead();
             if (hasLiveDr && vov->mDrawable->isState(LLDrawable::FORCE_INVISIBLE)) return;
 
             const bool isSpot = vov->isLightSpotlight();
             const float rawRadius = vov->getLightRadius();
-            const float radius = std::clamp(isSpot ? (rawRadius * 1.5f) : rawRadius, 0.05f, 64.0f);
+            // Match Firestorm OpenGL pipeline.cpp:16537 (s = volume->getLightRadius() * 1.5f) for both
+            // omni point lights and spotlights so indoor club lights match Firestorm's reach and fill.
+            const float radius = std::clamp(rawRadius * 1.5f, 0.05f, 64.0f);
             if (!std::isfinite(radius) || radius <= 0.05f) return;
 
             const LLColor3 linCol = vov->getLightLinearColor();
@@ -1816,7 +2962,8 @@ namespace firedodo_d3d12_scene
             gl.colorLinearAndFalloff[0] = lc.linR;
             gl.colorLinearAndFalloff[1] = lc.linG;
             gl.colorLinearAndFalloff[2] = lc.linB;
-            gl.colorLinearAndFalloff[3] = std::clamp(vov->getLightFalloff(), 0.0f, 4.0f);
+            // Match Firestorm OpenGL pipeline.cpp:386,16581 (DEFERRED_LIGHT_FALLOFF = 0.5f).
+            gl.colorLinearAndFalloff[3] = std::clamp(vov->getLightFalloff(0.5f), 0.0f, 4.0f);
             gl.spotDirAndCosCutoff[0] = 0.0f;
             gl.spotDirAndCosCutoff[1] = 0.0f;
             gl.spotDirAndCosCutoff[2] = -1.0f;
@@ -1987,12 +3134,12 @@ namespace firedodo_d3d12_scene
         // immediately signal slotChangedMask so ReSTIR DI refreshes beam shadows with zero lag.
         static thread_local std::array<U64, kFiredodoMaxPunctualLights> sPrevLightSlotKeys{};
         static thread_local std::array<U64, kFiredodoMaxPunctualLights> sPrevLightSlotStateHashes{};
-        std::array<U32, 4> slotChangedMask{0u, 0u, 0u, 0u};
+        std::array<U32, kFiredodoPunctualLightMaskWords> slotChangedMask{};
         if (regionChangedOrUnloaded)
         {
             sPrevLightSlotKeys.fill(0u);
             sPrevLightSlotStateHashes.fill(0u);
-            slotChangedMask = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+            slotChangedMask.fill(0xFFFFFFFFu);
         }
         std::array<U64, kFiredodoMaxPunctualLights> newSlotKeys{};
         std::array<U64, kFiredodoMaxPunctualLights> newSlotStateHashes{};
@@ -2019,14 +3166,44 @@ namespace firedodo_d3d12_scene
             h = mix64(h, qVal(static_cast<double>(gl.projParams[3]), 1.0));
             return (h != 0u) ? h : 1ull;
         };
+        // O(N) open-addressed lookup table for persistent slot assignment across up to 512 lights.
+        static constexpr std::size_t kPrevSlotHashCap = 1024u;
+        static constexpr std::size_t kPrevSlotHashMask = kPrevSlotHashCap - 1u;
+        struct PrevSlotHashEntry
+        {
+            U64 key = 0u;
+            U16 slot = 0xFFFFu;
+        };
+        std::array<PrevSlotHashEntry, kPrevSlotHashCap> prevHashTable{};
+        for (std::size_t s = 0u; s < kFiredodoMaxPunctualLights; ++s)
+        {
+            const U64 pk = sPrevLightSlotKeys[s];
+            if (pk == 0u) continue;
+            std::size_t hIdx = static_cast<std::size_t>((pk ^ (pk >> 30u)) * 0xBF58476D1CE4E5B9ull) & kPrevSlotHashMask;
+            for (std::size_t p = 0u; p < kPrevSlotHashCap; ++p)
+            {
+                auto& e = prevHashTable[(hIdx + p) & kPrevSlotHashMask];
+                if (e.key == 0u)
+                {
+                    e.key = pk;
+                    e.slot = static_cast<U16>(s);
+                    break;
+                }
+            }
+        }
         const std::size_t nBuilt = std::min<std::size_t>(sBuiltPriorityLights.size(), kFiredodoMaxPunctualLights);
         for (std::size_t ci = 0u; ci < nBuilt; ++ci)
         {
             const U64 key = sLightCands[ci].stableKey;
-            for (std::size_t s = 0u; s < kFiredodoMaxPunctualLights; ++s)
+            if (key == 0u) continue;
+            std::size_t hIdx = static_cast<std::size_t>((key ^ (key >> 30u)) * 0xBF58476D1CE4E5B9ull) & kPrevSlotHashMask;
+            for (std::size_t p = 0u; p < kPrevSlotHashCap; ++p)
             {
-                if (sPrevLightSlotKeys[s] == key && newSlotKeys[s] == 0u)
+                const auto& e = prevHashTable[(hIdx + p) & kPrevSlotHashMask];
+                if (e.key == 0u) break;
+                if (e.key == key && newSlotKeys[e.slot] == 0u)
                 {
+                    const std::size_t s = e.slot;
                     newSlotKeys[s] = key;
                     slottedLights[s] = sBuiltPriorityLights[ci];
                     newSlotStateHashes[s] = computeLightStateHash(slottedLights[s]);
@@ -2035,20 +3212,22 @@ namespace firedodo_d3d12_scene
                 }
             }
         }
+        std::size_t freeCursor = 0u;
         for (std::size_t ci = 0u; ci < nBuilt; ++ci)
         {
             if (candPlaced[ci]) continue;
             const U64 key = sLightCands[ci].stableKey;
-            for (std::size_t s = 0u; s < kFiredodoMaxPunctualLights; ++s)
+            while (freeCursor < kFiredodoMaxPunctualLights && newSlotKeys[freeCursor] != 0u)
             {
-                if (newSlotKeys[s] == 0u)
-                {
-                    newSlotKeys[s] = key;
-                    slottedLights[s] = sBuiltPriorityLights[ci];
-                    newSlotStateHashes[s] = computeLightStateHash(slottedLights[s]);
-                    candPlaced[ci] = true;
-                    break;
-                }
+                ++freeCursor;
+            }
+            if (freeCursor < kFiredodoMaxPunctualLights)
+            {
+                newSlotKeys[freeCursor] = key;
+                slottedLights[freeCursor] = sBuiltPriorityLights[ci];
+                newSlotStateHashes[freeCursor] = computeLightStateHash(slottedLights[freeCursor]);
+                candPlaced[ci] = true;
+                ++freeCursor;
             }
         }
         std::size_t maxUsedPlus1 = 0u;

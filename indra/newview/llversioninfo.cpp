@@ -40,7 +40,8 @@
  || ! defined(LL_VIEWER_VERSION_MAJOR) \
  || ! defined(LL_VIEWER_VERSION_MINOR) \
  || ! defined(LL_VIEWER_VERSION_PATCH) \
- || ! defined(LL_VIEWER_VERSION_BUILD)
+ || ! defined(LL_VIEWER_VERSION_BUILD) \
+ || ! defined(LL_VIEWER_GENERATION_MAJOR)
  #error "Channel or Version information is undefined"
 #endif
 
@@ -129,6 +130,16 @@ std::string LLVersionInfo::getBuildVersion() const
 std::string LLVersionInfo::getShortVersion() const
 {
     return short_version;
+}
+
+std::string LLVersionInfo::getFSViewerVersion() const
+{
+    return LL_VIEWER_VERSION_FS;
+}
+
+S32 LLVersionInfo::getFSViewerMajor() const
+{
+    return LL_VIEWER_GENERATION_MAJOR;
 }
 
 // <FS:PP>

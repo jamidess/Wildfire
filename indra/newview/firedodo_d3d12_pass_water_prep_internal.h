@@ -77,10 +77,26 @@ namespace firedodo_d3d12_cutover
         D3D12_CPU_DESCRIPTOR_HANDLE worldRtv{};
         D3D12_CPU_DESCRIPTOR_HANDLE dsv{};
         bool zeroGlStartupOrDisconnected = false;
+        ID3D12Resource* glassPreAlphaHdrTex = nullptr;
     };
 
     void recordDirectNativeCopyOpaqueShoreDepthLocked(
         const DirectNativeCopyShoreDepthContext& ctx,
+        ID3D12GraphicsCommandList* recList,
+        WorkerSceneRecordStats& ls) noexcept;
+
+    // The glass that is drawn after the water bends the picture as it is then. The copy that the water itself reads is
+    // from before the water, so glass that kept to it would show the bare bottom.
+    struct DirectNativeGlassBackdropContext
+    {
+        FiredodoD3D12NativeCutoverState& st;
+        ID3D12Resource* backdrop = nullptr;
+        D3D12_CPU_DESCRIPTOR_HANDLE worldRtv{};
+        D3D12_CPU_DESCRIPTOR_HANDLE dsv{};
+    };
+
+    void recordDirectNativeGlassBackdropLocked(
+        const DirectNativeGlassBackdropContext& ctx,
         ID3D12GraphicsCommandList* recList,
         WorkerSceneRecordStats& ls) noexcept;
 } // namespace firedodo_d3d12_cutover

@@ -11,8 +11,10 @@
 #include "firedodo_d3d12_arenas_internal.h"
 #include "firedodo_rr_guide_probe.h"
 #include "firedodo_dxr_quality_tier.h"
+#include "firedodo_weather_director.h"
 #include "llviewercontrol.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -757,6 +759,8 @@ bool firedodoQueryDirectNativeFrameGenInputsV2(FiredodoFrameGenInputsV2* outInpu
         outInputs->cameraFwd[2] = -vm[10];
 
         std::memcpy(outInputs->currProj, ng.exportedCurrProj.data(), sizeof(outInputs->currProj));
+        // Streamline sl_consts.h requires unjittered cameraViewToClip (jitter passed separately via jitterOffset). The
+        // scene's projection holds none; its offset is the camera's place in the window and has to stay.
         std::memcpy(outInputs->clipToPrevClip, ng.exportedClipToPrevClip.data(), sizeof(outInputs->clipToPrevClip));
         return true;
     }
@@ -794,6 +798,44 @@ bool firedodoQueryDirectNativeDxrRestirDiEnabled() noexcept
         const bool restirOn = !gSavedSettings.controlExists("RenderDXRRestirDi") ||
                               gSavedSettings.getBOOL("RenderDXRRestirDi");
         return dxrOn && restirOn;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+bool firedodoQueryDirectNativeDxrRestirGiEnabled() noexcept
+{
+    try
+    {
+        const char* env = std::getenv("FIREDODO_D3D12_DXR_RESTIR_GI");
+        if (env && env[0] != '\0')
+        {
+            if (_stricmp(env, "enabled") == 0 || _stricmp(env, "1") == 0 ||
+                _stricmp(env, "true") == 0 || _stricmp(env, "on") == 0)
+            {
+                return true;
+            }
+            if (_stricmp(env, "disabled") == 0 || _stricmp(env, "0") == 0 ||
+                _stricmp(env, "false") == 0 || _stricmp(env, "off") == 0)
+            {
+                return false;
+            }
+        }
+        if (tActiveRenderFramePacket != nullptr)
+        {
+            return tActiveRenderFramePacket->settings.renderDirectXRaytracing &&
+                   tActiveRenderFramePacket->settings.renderRtxIndirectLighting &&
+                   tActiveRenderFramePacket->settings.renderDxrRestirGi;
+        }
+        const bool dxrOn = gSavedSettings.controlExists("RenderDirectXRaytracing") &&
+                           gSavedSettings.getBOOL("RenderDirectXRaytracing");
+        const bool indirectOn = gSavedSettings.controlExists("RenderRTXIndirectLighting") &&
+                                gSavedSettings.getBOOL("RenderRTXIndirectLighting");
+        const bool restirGiOn = !gSavedSettings.controlExists("RenderDXRRestirGi") ||
+                                gSavedSettings.getBOOL("RenderDXRRestirGi");
+        return dxrOn && indirectOn && restirGiOn;
     }
     catch (...)
     {
@@ -897,12 +939,130 @@ bool firedodoQueryDirectNativeDxrSkipHandDenoiseForRr() noexcept
         {
             return tActiveRenderFramePacket->settings.renderRtxSkipHandDenoiseForRr;
         }
-        return gSavedSettings.controlExists("RenderRTXSkipHandDenoiseForRR") &&
+        return !gSavedSettings.controlExists("RenderRTXSkipHandDenoiseForRR") ||
                static_cast<bool>(gSavedSettings.getBOOL("RenderRTXSkipHandDenoiseForRR"));
     }
     catch (...)
     {
+        return true;
+    }
+}
+
+bool firedodoQueryDirectNativeDxrRestirTemporalDenoise() noexcept
+{
+    try
+    {
+        const char* env = std::getenv("FIREDODO_DXR_RESTIR_TEMPORAL_DENOISE");
+        if (env && env[0] != '\0')
+        {
+            if (_stricmp(env, "enabled") == 0 || _stricmp(env, "1") == 0 ||
+                _stricmp(env, "true") == 0 || _stricmp(env, "on") == 0)
+            {
+                return true;
+            }
+            if (_stricmp(env, "disabled") == 0 || _stricmp(env, "0") == 0 ||
+                _stricmp(env, "false") == 0 || _stricmp(env, "off") == 0)
+            {
+                return false;
+            }
+        }
+        if (tActiveRenderFramePacket != nullptr)
+        {
+            return tActiveRenderFramePacket->settings.renderDxrRestirTemporalDenoise;
+        }
+        return !gSavedSettings.controlExists("RenderDXRRestirTemporalDenoise") ||
+               static_cast<bool>(gSavedSettings.getBOOL("RenderDXRRestirTemporalDenoise"));
+    }
+    catch (...)
+    {
+        return true;
+    }
+}
+
+bool firedodoQueryDirectNativeDxrNeuralRadianceCacheEnabled() noexcept
+{
+    try
+    {
+        const char* env = std::getenv("FIREDODO_DXR_NRC");
+        if (env && env[0] != '\0')
+        {
+            if (_stricmp(env, "enabled") == 0 || _stricmp(env, "1") == 0 ||
+                _stricmp(env, "true") == 0 || _stricmp(env, "on") == 0)
+            {
+                return true;
+            }
+            if (_stricmp(env, "disabled") == 0 || _stricmp(env, "0") == 0 ||
+                _stricmp(env, "false") == 0 || _stricmp(env, "off") == 0)
+            {
+                return false;
+            }
+        }
+        if (tActiveRenderFramePacket != nullptr)
+        {
+            return tActiveRenderFramePacket->settings.renderDxrNeuralRadianceCache;
+        }
+        return gSavedSettings.controlExists("RenderDXRNeuralRadianceCache") &&
+               static_cast<bool>(gSavedSettings.getBOOL("RenderDXRNeuralRadianceCache"));
+    }
+    catch (...)
+    {
         return false;
+    }
+}
+
+bool firedodoQueryDirectNativeDxrEmissiveLightsEnabled() noexcept
+{
+    try
+    {
+        const char* env = std::getenv("FIREDODO_D3D12_DXR_EMISSIVE_LIGHTS");
+        if (env && env[0] != '\0')
+        {
+            if (_stricmp(env, "enabled") == 0 || _stricmp(env, "1") == 0 ||
+                _stricmp(env, "true") == 0 || _stricmp(env, "on") == 0)
+            {
+                return true;
+            }
+            if (_stricmp(env, "disabled") == 0 || _stricmp(env, "0") == 0 ||
+                _stricmp(env, "false") == 0 || _stricmp(env, "off") == 0)
+            {
+                return false;
+            }
+        }
+        if (tActiveRenderFramePacket != nullptr)
+        {
+            return tActiveRenderFramePacket->settings.renderDxrEmissiveLights;
+        }
+        return !gSavedSettings.controlExists("RenderDXREmissiveLights") ||
+               static_cast<bool>(gSavedSettings.getBOOL("RenderDXREmissiveLights"));
+    }
+    catch (...)
+    {
+        return true;
+    }
+}
+
+float firedodoQueryDirectNativeDxrEmissiveLightStrength() noexcept
+{
+    try
+    {
+        float val = 0.85f;
+        if (tActiveRenderFramePacket != nullptr)
+        {
+            val = tActiveRenderFramePacket->settings.renderDxrEmissiveLightStrength;
+        }
+        else if (gSavedSettings.controlExists("RenderDXREmissiveLightStrength"))
+        {
+            val = static_cast<float>(gSavedSettings.getF32("RenderDXREmissiveLightStrength"));
+        }
+        if (!std::isfinite(val))
+        {
+            return 0.85f;
+        }
+        return std::clamp(val, 0.0f, 2.0f);
+    }
+    catch (...)
+    {
+        return 0.85f;
     }
 }
 
@@ -987,7 +1147,8 @@ void firedodoUpdateDxrQualityTierForFrame(
     bool teleportWarmupActive,
     bool includesDenoiseAndRrOverhead,
     double lastFrameTotalGpuMs,
-    bool rrActiveThisFrame) noexcept
+    bool rrActiveThisFrame,
+    bool autoReduce) noexcept
 {
     try
     {
@@ -1003,6 +1164,7 @@ void firedodoUpdateDxrQualityTierForFrame(
         in.teleportWarmupActive = teleportWarmupActive;
         in.lastFrameTotalGpuMs = lastFrameTotalGpuMs;
         in.rrActiveThisFrame = rrActiveThisFrame;
+        in.autoReduce = autoReduce;
 
         firedodo_dxr_tier::QualityTierUpdateResult res{};
         {
@@ -1194,6 +1356,23 @@ bool firedodoQueryDirectNativeDxrClusteredReady() noexcept
     }
 }
 
+// The light under the clouds of the weather, in the frame that is being drawn.
+static firedodo_weather::WeatherDaylight firedodoWeatherDaylightNow()
+{
+    if (const auto* slot = firedodo_d3d12_cutover::activeCutoverScenePacketSlot())
+    {
+        return slot->weatherDaylight;
+    }
+    std::lock_guard<std::recursive_mutex> renderLock(firedodoUiCoreRenderFrameMutex());
+    return nativeCutoverState().weatherDaylight;
+}
+
+// Traced sunlight does not ask the map of cloud shadows. Under closed clouds it takes the mean of that map instead.
+static float firedodoCloudMapMean(const firedodo_weather::WeatherDaylight& daylight) noexcept
+{
+    return 1.0f + (firedodo_weather::kCloudMapSunMean - 1.0f) * daylight.closed;
+}
+
 void firedodoQueryDirectNativeDxrSunRadianceRgb(float outRgb[3]) noexcept
 {
     if (!outRgb)
@@ -1249,7 +1428,9 @@ void firedodoQueryDirectNativeDxrSunRadianceRgb(float outRgb[3]) noexcept
             const auto& pbr = slot->pbrSkyLighting;
             const float maxY = std::max(pbr.maxY, 1.0f);
             const float aboveHorizon = 1.0f / std::max(1e-6f, pbr.lightNorm[1]);
-            const float classicMultPbr = (pbr.classicMode > 0.5f) ? 1.35f : 1.0f;
+            const bool classic = pbr.classicMode > 0.5f;
+            const float classicMultPbr = (classic ? 1.35f : 1.0f) * firedodoCloudMapMean(slot->weatherDaylight) *
+                firedodo_weather::linearSunLeft(slot->weatherDaylight, classic);
             const float attR = (pbr.blueDensity[0] + pbr.hazeDensity * 0.25f) * (pbr.densityMultiplier * maxY);
             const float attG = (pbr.blueDensity[1] + pbr.hazeDensity * 0.25f) * (pbr.densityMultiplier * maxY);
             const float attB = (pbr.blueDensity[2] + pbr.hazeDensity * 0.25f) * (pbr.densityMultiplier * maxY);
@@ -1282,6 +1463,275 @@ void firedodoQueryDirectNativeDxrSunRadianceRgb(float outRgb[3]) noexcept
     }
 }
 
+// Path tracing replaces the flat ambient light with traced light. This is the smallest share of the
+// ambient light that stays, in the direct view and in what mirrors and water show.
+float firedodoQueryDirectNativeDxrMinSkyLightShare() noexcept
+{
+    constexpr float kNightShare = 0.16f;
+    try
+    {
+        float compSunRgb[3] = { 0.0f, 0.0f, 0.0f };
+        firedodoQueryDirectNativeDxrSunRadianceRgb(compSunRgb);
+        const float maxCompSun = std::max(compSunRgb[0], std::max(compSunRgb[1], compSunRgb[2]));
+        // Undo Personal Weather overcast/snow sun dimming when classifying daytime sky presence so
+        // snowy/cloudy daytime shadows never collapse down to the midnight ambient floor, while
+        // gating by true EEP sun elevation/isSunUp so midnight moonlight storms stay genuinely dark.
+        const auto daylight = firedodoWeatherDaylightNow();
+        bool sunUpNow = true;
+        float sunElevZ = 0.0f;
+        const auto readSun = [&](const auto& from) noexcept
+        {
+            sunUpNow = !from.eepSkyParamsReady || (from.eepSkyParams.isSunUp != 0u);
+            sunElevZ = from.eepSkyParamsReady ? from.eepSkyParams.lightNorm[2] : from.sunDirection[2];
+        };
+        if (const auto* slot = firedodo_d3d12_cutover::activeCutoverScenePacketSlot())
+        {
+            readSun(*slot);
+        }
+        else
+        {
+            std::lock_guard<std::recursive_mutex> renderLock(firedodoUiCoreRenderFrameMutex());
+            readSun(nativeCutoverState());
+        }
+        const float sunElevT = sunUpNow ? std::clamp(sunElevZ / 0.12f, 0.0f, 1.0f) : 0.0f;
+        const float sunElevDayGate = sunElevT * sunElevT * (3.0f - 2.0f * sunElevT);
+        const float rawWeatherRestore = 1.0f / std::max(daylight.sun * firedodoCloudMapMean(daylight), 1e-3f);
+        const float weatherSunRestore = 1.0f + (rawWeatherRestore - 1.0f) * sunElevDayGate;
+        const float effCompSun = maxCompSun * weatherSunRestore;
+        const float sunT = std::clamp((effCompSun - 0.05f) / 0.20f, 0.0f, 1.0f);
+        const float compSunPresence = sunT * sunT * (3.0f - 2.0f * sunT);
+        // Multi-bounce PT + NRC fills daylight shadows with genuine sky and bounced radiance;
+        // lower the flat-ambient floor (0.26 in PT Full / 0.32 otherwise, 0.16 at night) so
+        // shadows and colored GI bounce retain full depth instead of washing out at 52% flat ambient.
+        const float maxDayFloor =
+            (firedodoQueryDirectNativeDxrMultiBounceGiEnabled() && firedodoGetActiveDxrQualityTier() >= 3u)
+                ? 0.26f
+                : 0.32f;
+        const float minDiffRatio = kNightShare + (maxDayFloor - kNightShare) * compSunPresence;
+        return std::isfinite(minDiffRatio) ? minDiffRatio : kNightShare;
+    }
+    catch (...)
+    {
+        return kNightShare;
+    }
+}
+
+extern bool firedodoQueryCurrentFramePtReplaceIndirectActive() noexcept;
+void firedodoQueryDirectNativeDxrSkyAmbient(float outSkyAmbAndMode[4], float outSkyTintAndValid[4]) noexcept;
+float firedodoQueryDirectNativeDxrProbeAmbScale() noexcept;
+
+// "Room Light": the share of the ambient light that dark places are raised to, 0 for none. There is something to
+// raise only when the traced light has taken the place of the ambient light.
+float firedodoQueryDirectNativeDxrRoomLightLevel() noexcept
+{
+    constexpr float kMostShare = 0.97f;
+    try
+    {
+        FiredodoRenderSettingsSnapshot fallback{};
+        const float wanted = firedodoCoreActiveRenderSettings(fallback).roomLightStrength();
+        if (!(wanted > 0.0f) || !firedodoQueryCurrentFramePtReplaceIndirectActive())
+        {
+            return 0.0f;
+        }
+        // A level below the least share of the ambient light would show nothing, so the slider starts there.
+        const float leastShare = firedodoQueryDirectNativeDxrMinSkyLightShare();
+        return leastShare + (kMostShare - leastShare) * std::pow(wanted, 1.2f);
+    }
+    catch (...)
+    {
+        return 0.0f;
+    }
+}
+
+// How light the screen shows a grey surface that sends out this much light. The same steps as in PSWorldTonemap: old
+// skies have a gamma of their own, and under the newer ones the picture gets lighter by itself in a room, up to
+// exposureMax, and then goes through a tone curve. The user's own exposure is left out: whoever turns it up wants
+// lighter rooms too.
+static float firedodoGreyOnScreen(
+    const firedodo_d3d12_cutover::CutoverDisplayAndExposurePolicy& policy, float light) noexcept
+{
+    if (policy.legacy)
+    {
+        const float lit = std::clamp(light, 0.0f, 1.0f);
+        const float color = (lit <= 0.0031308f) ? (lit * 12.92f) : (1.055f * std::pow(lit, 1.0f / 2.4f) - 0.055f);
+        const float shown = 1.0f - std::pow(std::max(1.0f - color, 0.0f), std::max(policy.legacyGamma, 0.01f));
+        return (shown <= 0.04045f) ? (shown / 12.92f) : std::pow((shown + 0.055f) / 1.055f, 2.4f);
+    }
+    if (policy.noPost || policy.transfer == 5u)
+    {
+        return light;
+    }
+    const float x = light * std::max({policy.exposureMin, policy.exposureMax, 0.0f});
+    float curve = 0.0f;
+    if (policy.transfer == 6u) // AgX Punchy
+    {
+        const float v = std::max(x, 0.0f) * 1.30f;
+        const float t = (std::clamp(std::log2(std::max(v, 1e-10f)), -10.2f, 2.4f) + 10.2f) / 12.6f;
+        const float t2 = t * t;
+        const float t4 = t2 * t2;
+        const float s = std::clamp(
+            15.5f * t4 * t2 - 40.14f * t4 * t + 31.96f * t4 - 6.868f * t2 * t + 0.4298f * t2 + 0.1191f * t - 0.00232f,
+            0.0f, 1.0f);
+        curve = std::pow(s, 1.45f * 2.2f);
+    }
+    else if (policy.transfer == 4u) // ACES
+    {
+        curve = (x * (x + 0.0245786f) - 0.000090537f) / (x * (0.983729f * x + 0.4329510f) + 0.238081f);
+    }
+    else // PBR Neutral
+    {
+        curve = (x < 0.08f) ? (6.25f * x * x) : (x - 0.04f);
+        curve = (curve < 0.76f) ? curve : (1.0f - 0.24f * 0.24f / (curve + 0.24f - 0.76f));
+    }
+    return x + (std::clamp(curve, 0.0f, 1.0f) - x) * std::clamp(policy.tonemapMix, 0.0f, 1.0f);
+}
+
+// What a grey card (18 %) that faces the sun out in the open sends out under this sky, before the exposure. The local
+// exposure measures dark places against it, so that a night does not turn into a day.
+float firedodoQueryGreyInTheOpen() noexcept
+{
+    float sun[3], ambient[4], tint[4];
+    firedodoQueryDirectNativeDxrSunRadianceRgb(sun);
+    firedodoQueryDirectNativeDxrSkyAmbient(ambient, tint);
+    const float light = 0.2126f * (sun[0] + ambient[0]) + 0.7152f * (sun[1] + ambient[1]) + 0.0722f * (sun[2] + ambient[2]);
+    return std::isfinite(light) ? 0.18f * std::max(light, 0.0f) : 0.18f;
+}
+
+// The ambient light that is enough for the room light. Raised to the level of the slider in it, an ordinary surface,
+// one that gives back half of what falls on it, looks well lit on the screen. The slider moves that brightness too,
+// and at its right end there is no limit.
+float firedodoQueryDirectNativeDxrRoomLightEnough() noexcept
+{
+    constexpr float kNoLimit = 1e4f; // more than any sky gives
+    try
+    {
+        const float level = firedodoQueryDirectNativeDxrRoomLightLevel();
+        FiredodoRenderSettingsSnapshot fallback{};
+        const float wanted = firedodoCoreActiveRenderSettings(fallback).roomLightStrength();
+        const float onScreen = 0.0625f / std::max(1.0f - wanted * wanted * wanted, 1e-4f); // 0.13 with the slider at 80
+        firedodo_d3d12_cutover::CutoverDisplayAndExposurePolicy policy{};
+        if (const auto* slot = firedodo_d3d12_cutover::activeCutoverScenePacketSlot())
+        {
+            policy = slot->displayAndExposurePolicy;
+        }
+        else
+        {
+            std::lock_guard<std::recursive_mutex> renderLock(firedodoUiCoreRenderFrameMutex());
+            policy = nativeCutoverState().displayAndExposurePolicy;
+        }
+        if (!(firedodoGreyOnScreen(policy, 0.5f * level * kNoLimit) > onScreen))
+        {
+            return kNoLimit;
+        }
+        float low = -14.0f, high = std::log2(kNoLimit);
+        for (int step = 0; step < 20; ++step)
+        {
+            const float middle = 0.5f * (low + high);
+            ((firedodoGreyOnScreen(policy, 0.5f * level * std::exp2(middle)) < onScreen) ? low : high) = middle;
+        }
+        return std::exp2(high);
+    }
+    catch (...)
+    {
+        return kNoLimit;
+    }
+}
+
+// One line in the log when the light that the room light has to work with changes a lot, such as after a teleport
+// or when a region gets another sky.
+static void firedodoLogRoomLight(float level, float enough) noexcept
+{
+    static float sAmbient = -1.0f;
+    static float sEnough = 0.0f;
+    static float sLevel = 0.0f;
+    static std::chrono::steady_clock::time_point sWhen{};
+    try
+    {
+        float ambient[4], tint[4];
+        firedodoQueryDirectNativeDxrSkyAmbient(ambient, tint);
+        const float luma = 0.2126f * ambient[0] + 0.7152f * ambient[1] + 0.0722f * ambient[2];
+        const auto differs = [](float now, float before) noexcept
+        {
+            return now > 1.35f * before + 0.002f || before > 1.35f * now + 0.002f;
+        };
+        const auto now = std::chrono::steady_clock::now();
+        if (sAmbient >= 0.0f &&
+            (now - sWhen < std::chrono::seconds(5) ||
+             (!differs(luma, sAmbient) && !differs(enough, sEnough) && std::fabs(level - sLevel) < 0.05f)))
+        {
+            return;
+        }
+        sWhen = now;
+        sAmbient = luma;
+        sEnough = enough;
+        sLevel = level;
+        const auto* slot = firedodo_d3d12_cutover::activeCutoverScenePacketSlot();
+        const auto& policy = slot ? slot->displayAndExposurePolicy : nativeCutoverState().displayAndExposurePolicy;
+        LL_INFOS("Firedodo") << "[RoomLight] sky=" << (policy.legacy ? "old" : "new")
+            << " ambient=" << luma << " probes=" << firedodoQueryDirectNativeDxrProbeAmbScale()
+            << " gamma=" << policy.legacyGamma << " exposureMax=" << policy.exposureMax
+            << " share=" << level << " enough=" << enough << LL_ENDL;
+    }
+    catch (...)
+    {
+    }
+}
+
+void firedodoQueryDirectNativeDxrHitLight(float outHitLight[4]) noexcept
+{
+    std::fill_n(outHitLight, 4, 0.0f);
+    outHitLight[0] = (firedodoGetActiveDxrQualityTier() >= 2u && firedodoQueryDirectNativeDxrEmissiveLightsEnabled())
+        ? firedodoQueryDirectNativeDxrEmissiveLightStrength()
+        : 0.0f;
+    outHitLight[1] = firedodoQueryDirectNativeDxrMinSkyLightShare();
+    outHitLight[2] = firedodoQueryDirectNativeDxrRoomLightLevel();
+    outHitLight[3] = firedodoQueryDirectNativeDxrRoomLightEnough();
+    if (outHitLight[2] > 0.0f)
+    {
+        firedodoLogRoomLight(outHitLight[2], outHitLight[3]);
+    }
+}
+
+void firedodoQueryDirectNativeDxrSkinLook(float outSkinLook[4]) noexcept
+{
+    std::fill_n(outSkinLook, 4, 0.0f);
+    try
+    {
+        FiredodoRenderSettingsSnapshot fallback{};
+        const auto& settings = firedodoCoreActiveRenderSettings(fallback);
+        outSkinLook[0] = settings.skinScatterStrength();
+        outSkinLook[1] = settings.skinGlossStrength();
+        outSkinLook[2] = settings.leafScatterStrength();
+        outSkinLook[3] = settings.skinPeachFuzzStrength();
+    }
+    catch (...)
+    {
+    }
+}
+
+std::uint32_t firedodoQueryDirectNativeDxrLookFlagsBits() noexcept
+{
+    try
+    {
+        FiredodoRenderSettingsSnapshot fallback{};
+        const auto& settings = firedodoCoreActiveRenderSettings(fallback);
+        auto packQ8 = [](float v) noexcept -> std::uint32_t {
+            const float c = std::clamp(v, 0.0f, 2.0f);
+            return static_cast<std::uint32_t>(std::lround(c * 127.5f)) & 0xFFu;
+        };
+        const std::uint32_t hairQ8  = packQ8(settings.hairAnisoStrength());
+        const std::uint32_t sheenQ8 = packQ8(settings.skinPeachFuzzStrength());
+        const std::uint32_t transQ8 = packQ8(settings.skinEarTransmissionStrength());
+        const std::uint32_t sharpFloorBit = settings.renderSkinSharpShadowFloor ? 2u : 0u;
+        const std::uint32_t sharpBlurBit = settings.skinSharpShadowBlurActive() ? 4u : 0u;
+        return sharpFloorBit | sharpBlurBit | (hairQ8 << 8u) | (sheenQ8 << 16u) | (transQ8 << 24u);
+    }
+    catch (...)
+    {
+        return 0u;
+    }
+}
+
 float firedodoQueryDirectNativeDxrProbeAmbScale() noexcept
 {
     try
@@ -1304,15 +1754,231 @@ float firedodoQueryDirectNativeDxrProbeAmbScale() noexcept
             probeAmb = st.eepAmbientColorAndProbeAmb[3];
             classicMode = st.pbrSkyLightingReady && (st.pbrSkyLighting.classicMode > 0.5f);
         }
-        if (classicMode || !std::isfinite(probeAmb) || probeAmb <= 0.001f)
+        if (classicMode || !std::isfinite(probeAmb) || probeAmb < 0.0f)
         {
             return -1.0f;
         }
-        return std::clamp(probeAmb, 0.0f, 4.0f);
+        // What the probe sees of closed clouds is already as bright as the light that they give. The region's own
+        // factor belongs to its clear sky.
+        const auto daylight = firedodoWeatherDaylightNow();
+        probeAmb = std::clamp(probeAmb, 0.0f, 4.0f);
+        return probeAmb + (daylight.fromSky - probeAmb) * daylight.closed;
     }
     catch (...)
     {
         return -1.0f;
+    }
+}
+
+void firedodoQueryDirectNativeDxrSkyAmbient(float outSkyAmbAndMode[4], float outSkyTintAndValid[4]) noexcept
+{
+    if (outSkyAmbAndMode)
+    {
+        outSkyAmbAndMode[0] = 0.0f;
+        outSkyAmbAndMode[1] = 0.0f;
+        outSkyAmbAndMode[2] = 0.0f;
+        outSkyAmbAndMode[3] = 0.0f;
+    }
+    if (outSkyTintAndValid)
+    {
+        outSkyTintAndValid[0] = 0.0f;
+        outSkyTintAndValid[1] = 0.0f;
+        outSkyTintAndValid[2] = 0.0f;
+        outSkyTintAndValid[3] = 0.0f;
+    }
+    if (!outSkyAmbAndMode || !outSkyTintAndValid)
+    {
+        return;
+    }
+    try
+    {
+        auto srgbToLinearCh = [](float v) noexcept -> float {
+            if (!std::isfinite(v) || v <= 0.0f)
+            {
+                return 0.0f;
+            }
+            return (v <= 0.04045f) ? (v / 12.92f) : std::pow((v + 0.055f) / 1.055f, 2.4f);
+        };
+        firedodo_native::TerrainLightingParameters pbr{};
+        bool pbrReady = false;
+        std::array<float, 4> eepSun{};
+        std::array<float, 4> eepZen{};
+        std::array<float, 4> eepHor{};
+        if (const auto* slot = firedodo_d3d12_cutover::activeCutoverScenePacketSlot())
+        {
+            pbr = slot->pbrSkyLighting;
+            pbrReady = slot->pbrSkyLightingReady;
+            eepSun = slot->eepSunColorAndIntensity;
+            eepZen = slot->eepSkyZenithAndMoon;
+            eepHor = slot->eepSkyHorizonAndHaze;
+        }
+        else
+        {
+            std::lock_guard<std::recursive_mutex> renderLock(firedodoUiCoreRenderFrameMutex());
+            const auto& st = nativeCutoverState();
+            pbr = st.pbrSkyLighting;
+            pbrReady = st.pbrSkyLightingReady;
+            eepSun = st.eepSunColorAndIntensity;
+            eepZen = st.eepSkyZenithAndMoon;
+            eepHor = st.eepSkyHorizonAndHaze;
+        }
+        if (!pbrReady)
+        {
+            return;
+        }
+        const bool isClassic = (pbr.classicMode > 0.5f);
+        const float cloudShadow = std::isfinite(pbr.cloudShadow) ? std::clamp(pbr.cloudShadow, 0.0f, 1.0f) : 0.0f;
+        const float ambScale = std::isfinite(pbr.skyAmbientScale) ? std::max(0.0f, pbr.skyAmbientScale) : 1.0f;
+        // Hemisphere mean of PSLitOpaqueMain's (1 - (0.5 * |dot(N, L)|)^2) = 1 - 0.25/3 = 0.9167.
+        constexpr float kHemiAmbAngleMean = 0.9167f;
+        float ambSrgb[3] = {0.0f, 0.0f, 0.0f};
+        for (int c = 0; c < 3; ++c)
+        {
+            const float a = std::isfinite(pbr.ambient[c]) ? std::max(0.0f, pbr.ambient[c]) : 0.0f;
+            const float tmp = a + (1.0f - a) * (cloudShadow * 0.5f);
+            ambSrgb[c] = std::pow(std::max(tmp, 0.0f), 0.9f) * 0.57f * kHemiAmbAngleMean;
+        }
+        if (!isClassic)
+        {
+            const float lr = srgbToLinearCh(ambSrgb[0]);
+            const float lg = srgbToLinearCh(ambSrgb[1]);
+            const float lb = srgbToLinearCh(ambSrgb[2]);
+            const float lum = std::max(0.0f, (0.2126f * lr + 0.7152f * lg + 0.0722f * lb) * ambScale);
+            if (std::isfinite(lum))
+            {
+                outSkyAmbAndMode[0] = lum;
+                outSkyAmbAndMode[1] = lum;
+                outSkyAmbAndMode[2] = lum;
+                outSkyAmbAndMode[3] = 0.0f;
+            }
+        }
+        else
+        {
+            // Match PSLitOpaqueMain classic ambient: firedodoSrgbToLinearRgb(irradiance * 0.9f)
+            const float r = srgbToLinearCh(ambSrgb[0] * ambScale * 0.9f);
+            const float g = srgbToLinearCh(ambSrgb[1] * ambScale * 0.9f);
+            const float b = srgbToLinearCh(ambSrgb[2] * ambScale * 0.9f);
+            if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b))
+            {
+                outSkyAmbAndMode[0] = std::max(0.0f, r);
+                outSkyAmbAndMode[1] = std::max(0.0f, g);
+                outSkyAmbAndMode[2] = std::max(0.0f, b);
+                outSkyAmbAndMode[3] = 1.0f;
+            }
+        }
+        const auto daylight = firedodoWeatherDaylightNow();
+        for (int c = 0; c < 3 && daylight.closed > 0.0f; ++c)
+        {
+            // dxrEvalSkyEnvironmentIrradiance gives a level surface 1.075 times this. Old skies are drawn 1.1 times
+            // as bright in the end (lit *= 1.1).
+            const float deck = daylight.onWhite[c] * daylight.fromSky * (isClassic ? 0.93f / 1.1f : 0.93f);
+            outSkyAmbAndMode[c] += (deck - outSkyAmbAndMode[c]) * daylight.closed;
+        }
+        const float skyHdrScale = std::isfinite(eepSun[3]) ? std::max(std::fabs(eepSun[3]), 0.05f) : 1.0f;
+        for (int c = 0; c < 3; ++c)
+        {
+            const float zLin = srgbToLinearCh(std::clamp(eepZen[c], 0.0f, 5.0f)) * skyHdrScale;
+            const float hLin = srgbToLinearCh(std::clamp(eepHor[c], 0.0f, 5.0f)) * skyHdrScale;
+            const float avg = hLin * 0.55f + zLin * 0.45f;
+            outSkyTintAndValid[c] = (std::isfinite(avg) && avg > 0.0f) ? avg : 0.0f;
+        }
+        outSkyTintAndValid[3] = 1.0f;
+    }
+    catch (...)
+    {
+    }
+}
+
+void firedodoQueryDirectNativeDxrSkyDome(
+    float outZenithAndOvercast[4],
+    float outHorizonAndHaze[4],
+    float outCloudColorAndCov[4],
+    float outOvercastDaylightAndScale[4],
+    float outCloudScrollScaleAndSunUp[4]) noexcept
+{
+    auto zero4 = [](float p[4]) noexcept {
+        if (p) { p[0] = 0.0f; p[1] = 0.0f; p[2] = 0.0f; p[3] = 0.0f; }
+    };
+    zero4(outZenithAndOvercast);
+    zero4(outHorizonAndHaze);
+    zero4(outCloudColorAndCov);
+    zero4(outOvercastDaylightAndScale);
+    zero4(outCloudScrollScaleAndSunUp);
+    if (!outZenithAndOvercast || !outHorizonAndHaze || !outCloudColorAndCov ||
+        !outOvercastDaylightAndScale || !outCloudScrollScaleAndSunUp)
+    {
+        return;
+    }
+    try
+    {
+        auto srgbToLin = [](float v) noexcept -> float {
+            if (!std::isfinite(v) || v <= 0.0f) return 0.0f;
+            const float c = std::clamp(v, 0.0f, 5.0f);
+            return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+        };
+        std::array<float, 4> eepSun{};
+        std::array<float, 4> eepZen{};
+        std::array<float, 4> eepHor{};
+        std::array<float, 4> eepCloud{};
+        std::array<float, 2> cloudScroll{};
+        float cloudScale = 0.42f;
+        bool pbrReady = false;
+        if (const auto* slot = firedodo_d3d12_cutover::activeCutoverScenePacketSlot())
+        {
+            pbrReady = slot->pbrSkyLightingReady;
+            eepSun = slot->eepSunColorAndIntensity;
+            eepZen = slot->eepSkyZenithAndMoon;
+            eepHor = slot->eepSkyHorizonAndHaze;
+            eepCloud = slot->eepCloudColorAndDensity;
+            cloudScroll = slot->cloudScrollXY;
+            if (slot->eepSkyParamsReady && std::isfinite(slot->eepSkyParams.cloudScale) && slot->eepSkyParams.cloudScale > 0.01f)
+            {
+                cloudScale = slot->eepSkyParams.cloudScale;
+            }
+        }
+        else
+        {
+            std::lock_guard<std::recursive_mutex> renderLock(firedodoUiCoreRenderFrameMutex());
+            const auto& st = nativeCutoverState();
+            pbrReady = st.pbrSkyLightingReady;
+            eepSun = st.eepSunColorAndIntensity;
+            eepZen = st.eepSkyZenithAndMoon;
+            eepHor = st.eepSkyHorizonAndHaze;
+            eepCloud = st.eepCloudColorAndDensity;
+            cloudScroll = st.cloudScrollXY;
+            if (st.eepSkyParamsReady && std::isfinite(st.eepSkyParams.cloudScale) && st.eepSkyParams.cloudScale > 0.01f)
+            {
+                cloudScale = st.eepSkyParams.cloudScale;
+            }
+        }
+        const auto dl = firedodoWeatherDaylightNow();
+        const float rawSkyMag =
+            std::max({0.0f, eepZen[0], eepZen[1], eepZen[2], eepHor[0], eepHor[1], eepHor[2]});
+        if (!pbrReady && rawSkyMag <= 1e-4f && dl.closed <= 1e-3f)
+        {
+            return;
+        }
+        const float rawSignedHdr = eepSun[3];
+        const float skyHdr = std::isfinite(rawSignedHdr) ? std::max(std::fabs(rawSignedHdr), 0.05f) : 1.0f;
+        const bool sunUp = (!std::isfinite(rawSignedHdr) || rawSignedHdr >= 0.0f);
+        for (int c = 0; c < 3; ++c)
+        {
+            outZenithAndOvercast[c] = srgbToLin(eepZen[c]) * skyHdr;
+            outHorizonAndHaze[c] = srgbToLin(eepHor[c]) * skyHdr;
+            outCloudColorAndCov[c] = srgbToLin(eepCloud[c]) * skyHdr;
+            outOvercastDaylightAndScale[c] = std::isfinite(dl.onWhite[c]) ? std::max(0.0f, dl.onWhite[c]) : 0.0f;
+        }
+        outZenithAndOvercast[3] = std::clamp(dl.closed, 0.0f, 1.0f);
+        outHorizonAndHaze[3] = std::isfinite(eepHor[3]) ? std::clamp(eepHor[3], 0.0f, 5.0f) : 0.0f;
+        outCloudColorAndCov[3] = std::isfinite(eepCloud[3]) ? std::clamp(eepCloud[3], 0.0f, 1.0f) : 0.0f;
+        outOvercastDaylightAndScale[3] = skyHdr;
+        outCloudScrollScaleAndSunUp[0] = std::isfinite(cloudScroll[0]) ? cloudScroll[0] : 0.0f;
+        outCloudScrollScaleAndSunUp[1] = std::isfinite(cloudScroll[1]) ? cloudScroll[1] : 0.0f;
+        outCloudScrollScaleAndSunUp[2] = std::clamp(cloudScale, 0.05f, 8.0f);
+        outCloudScrollScaleAndSunUp[3] = sunUp ? 1.0f : 0.0f;
+    }
+    catch (...)
+    {
     }
 }
 
@@ -1365,9 +2031,10 @@ void firedodoQueryDirectNativeDxrWaterParams(float outWaterParams[4], float outW
                 const float c = std::clamp(v, 0.0f, 1.0f);
                 return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
             };
-            outWaterFogColor[0] = srgbToLin(waterFog[0]);
-            outWaterFogColor[1] = srgbToLin(waterFog[1]);
-            outWaterFogColor[2] = srgbToLin(waterFog[2]);
+            const float share = firedodo_weather::waterColourShare(firedodoWeatherDaylightNow());
+            outWaterFogColor[0] = srgbToLin(waterFog[0]) * share;
+            outWaterFogColor[1] = srgbToLin(waterFog[1]) * share;
+            outWaterFogColor[2] = srgbToLin(waterFog[2]) * share;
             outWaterFogColor[3] = std::isfinite(waterFog[3]) ? std::clamp(waterFog[3], 0.0f, 4.0f) : 0.0625f;
         }
     }
@@ -1561,18 +2228,34 @@ bool firedodoQueryDirectNativeDxrBindlessSceneV1(
         outScene->restirOpaqueActive = ng.restirDiOpaqueHandledThisFrame ? 1u : 0u;
         outScene->camNearZ = ng.lastFrameCamNearZ;
         outScene->camFarZ = ng.lastFrameCamFarZ;
-        for (int mi = 0; mi < 4; ++mi)
+        for (U32 mi = 0u; mi < kFiredodoPunctualLightMaskWords; ++mi)
         {
             outScene->restirLightSlotChangedMask[mi] = ng.lastFramePunctualLightSlotChangedMask[mi];
         }
+        outScene->restirTop4SrvLogicalSlot = kUnifiedPostPassesBase + kUnifiedDxrRestirTop4Offset;
+        outScene->restirTop4UavLogicalSlot = kUnifiedPostPassesBase + kUnifiedDxrRestirTop4Offset + 1u;
+        outScene->airLightSrvLogicalSlot = kUnifiedPostPassesBase + kUnifiedDxrAirLightOffset + 1u;
+        outScene->airLightUavLogicalSlot = kUnifiedPostPassesBase + kUnifiedDxrAirLightOffset + 2u;
+        outScene->restirGiSlotBase = kUnifiedPostPassesBase + kUnifiedDxrRestirGiOffset;
+        outScene->skyAndDynamicSlotBase = kUnifiedPostPassesBase + kUnifiedDxrSkyAndDynamicOffset;
 
         const auto& slotInvVp = ng.dxrSlotInvViewProj[renderedSlot];
+        const auto& slotVp = ng.dxrSlotViewProj[renderedSlot];
         double slotInvNormSq = 0.0;
         for (float v : slotInvVp) slotInvNormSq += static_cast<double>(v) * static_cast<double>(v);
+        double slotVpNormSq = 0.0;
+        for (float v : slotVp) slotVpNormSq += static_cast<double>(v) * static_cast<double>(v);
         const auto* pktSlot = activeCutoverScenePacketSlot();
         const auto& activeInvVp = pktSlot ? pktSlot->invViewProjMatrix : st.invViewProjMatrix;
+        const auto& activeVp = pktSlot ? pktSlot->viewProjMatrix : st.viewProjMatrix;
         const auto& activeSunDir = pktSlot ? pktSlot->sunDirection : st.sunDirection;
         const auto& activeCamOrigin = pktSlot ? pktSlot->cameraOrigin : st.cameraOrigin;
+        const float rawFrameDt = pktSlot
+            ? pktSlot->displayAndExposurePolicy.frameDeltaSeconds
+            : st.displayAndExposurePolicy.frameDeltaSeconds;
+        outScene->frameDeltaSeconds = (std::isfinite(rawFrameDt) && rawFrameDt > 0.0f)
+            ? std::clamp(rawFrameDt, 1.0f / 240.0f, 1.0f / 10.0f)
+            : (1.0f / 60.0f);
         if (slotInvNormSq > 1e-12)
         {
             std::memcpy(outScene->invViewProj, slotInvVp.data(), sizeof(outScene->invViewProj));
@@ -1580,6 +2263,14 @@ bool firedodoQueryDirectNativeDxrBindlessSceneV1(
         else
         {
             std::memcpy(outScene->invViewProj, activeInvVp.data(), sizeof(outScene->invViewProj));
+        }
+        if (slotVpNormSq > 1e-12)
+        {
+            std::memcpy(outScene->viewProj, slotVp.data(), sizeof(outScene->viewProj));
+        }
+        else
+        {
+            std::memcpy(outScene->viewProj, activeVp.data(), sizeof(outScene->viewProj));
         }
         outScene->sunDirWorld[0] = activeSunDir[0];
         outScene->sunDirWorld[1] = activeSunDir[1];
@@ -1776,21 +2467,31 @@ bool firedodoQueryDirectNativeDxrSkinnedPartsV1(
     uint64_t* outSceneSerial,
     uint64_t* outWorldFence,
     ID3D12Resource** outSkinnedVbResource,
-    ID3D12Resource** outRiggedIbResource) noexcept
+    ID3D12Resource** outRiggedIbResource,
+    std::vector<FiredodoGpuInstanceMetaV1>* outProxySubMeta,
+    std::vector<std::array<float, 4>>* outProxySubExtras,
+    ID3D12Resource** outDynamicVbResource,
+    ID3D12Resource** outDynamicIbResource) noexcept
 {
     if (outParts) outParts->clear();
     if (outSliceKeys) outSliceKeys->clear();
     if (outPoseHashes) outPoseHashes->clear();
+    if (outProxySubMeta) outProxySubMeta->clear();
+    if (outProxySubExtras) outProxySubExtras->clear();
     if (outSceneSerial) *outSceneSerial = 0u;
     if (outWorldFence) *outWorldFence = 0u;
     if (outSkinnedVbResource) *outSkinnedVbResource = nullptr;
     if (outRiggedIbResource) *outRiggedIbResource = nullptr;
+    if (outDynamicVbResource) *outDynamicVbResource = nullptr;
+    if (outDynamicIbResource) *outDynamicIbResource = nullptr;
     try
     {
         auto& st = nativeCutoverState();
         std::lock_guard<std::recursive_mutex> renderLock(firedodoUiCoreRenderFrameMutex());
         auto& ng = nextGenState();
         const U64 effectiveSerial = st.dxrPrePostActiveSlotValid ? st.dxrPrePostTargetSerial : st.directPresentFrameSerial;
+        const bool hasSkinnedBufs = (ng.submittedDxrSkinnedVbResource != nullptr && ng.submittedDxrRiggedIbResource != nullptr);
+        const bool hasDynamicBufs = (ng.submittedDxrDynamicVbResource != nullptr && ng.submittedDxrDynamicIbResource != nullptr);
         if (!consumerQueue || consumerQueue != st.directPresentQueue || !st.directPresentFence ||
             (!st.dxrPrePostActiveSlotValid && st.directPresentSubmissionUnfenced) ||
             st.submittedDxrStaticSceneSerial == 0u ||
@@ -1798,18 +2499,21 @@ bool firedodoQueryDirectNativeDxrSkinnedPartsV1(
             st.submittedDxrStaticWorldFence == 0u ||
             st.directPresentFence->GetCompletedValue() == UINT64_MAX ||
             ng.submittedDxrSkinnedParts.empty() ||
-            !ng.submittedDxrSkinnedVbResource ||
-            !ng.submittedDxrRiggedIbResource)
+            (!hasSkinnedBufs && !hasDynamicBufs))
         {
             return false;
         }
         if (outParts) *outParts = ng.submittedDxrSkinnedParts;
         if (outSliceKeys) *outSliceKeys = ng.submittedDxrSkinnedSliceKeys;
         if (outPoseHashes) *outPoseHashes = ng.submittedDxrSkinnedPoseHashes;
+        if (outProxySubMeta) *outProxySubMeta = ng.submittedDxrProxySubMeta;
+        if (outProxySubExtras) *outProxySubExtras = ng.submittedDxrProxySubExtras;
         if (outSceneSerial) *outSceneSerial = st.submittedDxrStaticSceneSerial;
         if (outWorldFence) *outWorldFence = st.submittedDxrStaticWorldFence;
         if (outSkinnedVbResource) *outSkinnedVbResource = ng.submittedDxrSkinnedVbResource;
         if (outRiggedIbResource) *outRiggedIbResource = ng.submittedDxrRiggedIbResource;
+        if (outDynamicVbResource) *outDynamicVbResource = ng.submittedDxrDynamicVbResource;
+        if (outDynamicIbResource) *outDynamicIbResource = ng.submittedDxrDynamicIbResource;
         return true;
     }
     catch (...)

@@ -39,12 +39,7 @@
 			</text>
 		</panel>
 		<panel label="Lokalizacje" name="tab-dir">
-			<text name="cache_size_label_l">
-				Pamięć podręczna tekstur ([https://wiki.firestormviewer.org/cache potrzebujesz sugestii?]):
-			</text>
-			<text name="asset_cache_size_label_l">
-				Pamięć podręczna zasobów danych (assetów):
-			</text>
+			<text name="one_cache_size_label">Rozmiar pamięci podręcznej:</text>
 			<button label="Wyczyść bufor Szafy" name="ClearInventoryCache"/>
 			<text name="Cache location">
 				Położenie głównego buforu pamięci podr. (cache):

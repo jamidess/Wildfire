@@ -21,6 +21,10 @@ indra/newview/res/firedodo_pbr_brdf_lut.bin binary
 *.rtf binary
 *.ttf binary
 
+# Audio and films. A changed byte would break the mark that says how a film was made
+*.ogg binary
+*.mp4 binary
+
 # Executables
 *.dll binary
 *.exe binary

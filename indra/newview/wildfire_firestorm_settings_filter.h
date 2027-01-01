@@ -23,10 +23,16 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
+#include <ctime>
 #include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_set>
 #include <vector>
 
 #ifdef _WIN32
@@ -342,14 +348,44 @@ enum class SettingFilterReason
     BlockedPathOrIsolation,
     BlockedWildfireSpecific,
     BlockedRendererOrGraphics,
-    BlockedSessionOrUpdater
+    BlockedSessionOrUpdater,
+    BlockedCredentialOrSecret
 };
 
-inline SettingFilterReason classifyFirestormSetting(std::string_view key, bool /*isPerAccount*/)
+inline SettingFilterReason classifyFirestormSetting(
+    std::string_view key,
+    bool /*isPerAccount*/,
+    bool allowCredentialKeys = false)
 {
     if (key.empty())
     {
         return SettingFilterReason::BlockedSessionOrUpdater;
+    }
+
+    // 0. Command-line / plaintext login credentials are NEVER imported or re-persisted,
+    //    and third-party API keys / OAuth tokens require explicit credentials opt-in.
+    if (startsWith(key, "UserLoginInfo"))
+    {
+        return SettingFilterReason::BlockedCredentialOrSecret;
+    }
+    static constexpr std::string_view kCredentialSecretKeys[] = {
+        "GoogleTranslateAPIKey",
+        "AzureTranslateAPIKey",
+        "DeepLTranslateAPIKey",
+        "FSPrimfeedViewerApiKey",
+        "FSPrimfeedOAuthToken",
+        "ExodusFlickrToken",
+        "ExodusFlickrTokenSecret"
+    };
+    if (!allowCredentialKeys)
+    {
+        for (std::string_view secretKey : kCredentialSecretKeys)
+        {
+            if (key == secretKey)
+            {
+                return SettingFilterReason::BlockedCredentialOrSecret;
+            }
+        }
     }
 
     // 1. Paths, cache, log locations, and profile-isolation controls (NEVER imported)
@@ -405,6 +441,7 @@ inline SettingFilterReason classifyFirestormSetting(std::string_view key, bool /
         "RenderGTAO",
         "RenderSSGI",
         "RenderSSS",
+        "RenderSkinGloss",
         "RenderPlanarMirror",
         "RenderScreenSpaceReflection",
         "RenderVolumetric",
@@ -430,6 +467,15 @@ inline SettingFilterReason classifyFirestormSetting(std::string_view key, bool /
         "RenderUseGTAO",
         "RenderUseSSGI",
         "RenderUseSSS",
+        "RenderUseScreenSpaceSSS",
+        "RenderSkinPeachFuzzStrength",
+        "RenderSkinEarTransmissionStrength",
+        "RenderEyeEnhancement",
+        "RenderSkinSharpShadowFloor",
+        "RenderSkinDirectSpecLayer",
+        "RenderSkinPlanarMirrorParity",
+        "RenderDlssRrSssGuide",
+        "RenderUseFoliageSSS",
         "RenderWaterMaterials",
         "RenderWaterPBRFresnel",
         "RenderCinematicEyeAdaptation",
@@ -526,6 +572,21 @@ inline SettingFilterReason classifyFirestormSetting(std::string_view key, bool /
         "RenderDisableVintageMode",
         "RenderEnableEmissiveBuffer",
         "RenderLitParticles",
+        "RenderSoftParticles",
+        "RenderSmoothLodTransitions",
+        "RenderColorLutName",
+        "RenderColorLutStrength",
+        "RenderColorGradeTemperature",
+        "RenderColorGradeTint",
+        "RenderColorGradeContrast",
+        "RenderColorGradeSaturation",
+        "RenderColorGradeVibrance",
+        "RenderHairAnisotropicSpecular",
+        "RenderHairAnisoIntensity",
+        "RenderGlassRefraction",
+        "RenderFurFluffEnhancement",
+        "RenderFurFluffIntensity",
+        "RenderFurShellUpsample",
         "RenderBalanceInSnapshot",
         "RenderCameraJitter",
         "RenderCPUBasis",
@@ -572,9 +633,12 @@ inline SettingFilterReason classifyFirestormSetting(std::string_view key, bool /
     return SettingFilterReason::Allowed;
 }
 
-inline bool isFirestormSettingAllowed(std::string_view key, bool isPerAccount)
+inline bool isFirestormSettingAllowed(
+    std::string_view key,
+    bool isPerAccount,
+    bool allowCredentialKeys = false)
 {
-    return classifyFirestormSetting(key, isPerAccount) == SettingFilterReason::Allowed;
+    return classifyFirestormSetting(key, isPerAccount, allowCredentialKeys) == SettingFilterReason::Allowed;
 }
 
 // ---------------------------------------------------------------------------
@@ -637,6 +701,127 @@ inline std::string formatImportedAOSetFolderName(std::string_view rawFolderName,
 // ---------------------------------------------------------------------------
 // Safe file-copy & pre-import backup helpers (strictly read-only on source)
 // ---------------------------------------------------------------------------
+
+inline std::filesystem::path createTimestampedPreImportBackupDir(
+    const std::filesystem::path& userSettingsDir,
+    std::string* errorOut = nullptr)
+{
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    std::tm tmBuf{};
+#ifdef _WIN32
+    localtime_s(&tmBuf, &tt);
+#else
+    localtime_r(&tt, &tmBuf);
+#endif
+    std::ostringstream oss;
+    oss << std::put_time(&tmBuf, "%Y%m%d_%H%M%S");
+    const std::string baseName = oss.str();
+
+    const std::filesystem::path backupRoot = userSettingsDir / "pre_import_backups";
+    std::error_code ec;
+    std::filesystem::create_directories(backupRoot, ec);
+    if (ec)
+    {
+        if (errorOut)
+        {
+            *errorOut = "Could not create backup root directory: " + ec.message();
+        }
+        return {};
+    }
+
+    for (unsigned suffix = 0u; suffix < 100u; ++suffix)
+    {
+        const std::string dirName = (suffix == 0u) ? baseName : (baseName + "_" + std::to_string(suffix));
+        const std::filesystem::path candidate = backupRoot / utf8ToFsPath(dirName);
+        if (!std::filesystem::exists(candidate, ec) && !ec)
+        {
+            std::filesystem::create_directories(candidate, ec);
+            if (!ec)
+            {
+                return candidate;
+            }
+            if (errorOut)
+            {
+                *errorOut = "Could not create timestamped backup directory: " + ec.message();
+            }
+            return {};
+        }
+    }
+
+    if (errorOut)
+    {
+        *errorOut = "Could not allocate unique timestamped backup directory";
+    }
+    return {};
+}
+
+inline bool backupExistingFileIntoDir(
+    const std::filesystem::path& existingFile,
+    const std::filesystem::path& backupDestFile,
+    std::string* errorOut = nullptr)
+{
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(existingFile, ec) || ec)
+    {
+        return true; // Nothing currently exists to overwrite
+    }
+    const auto parent = backupDestFile.parent_path();
+    if (!parent.empty())
+    {
+        std::filesystem::create_directories(parent, ec);
+        if (ec)
+        {
+            if (errorOut)
+            {
+                *errorOut = ec.message();
+            }
+            return false;
+        }
+    }
+    const bool ok = std::filesystem::copy_file(
+        existingFile, backupDestFile, std::filesystem::copy_options::overwrite_existing, ec);
+    if (!ok || ec)
+    {
+        if (errorOut)
+        {
+            *errorOut = ec ? ec.message() : "Failed to back up existing file";
+        }
+        return false;
+    }
+    return true;
+}
+
+inline bool backupExistingFlatDirIntoDir(
+    const std::filesystem::path& existingDir,
+    const std::filesystem::path& backupDestDir,
+    std::string* errorOut = nullptr)
+{
+    std::error_code ec;
+    if (!std::filesystem::is_directory(existingDir, ec) || ec)
+    {
+        return true; // Nothing currently exists to overwrite
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(existingDir, ec))
+    {
+        if (ec)
+        {
+            if (errorOut)
+            {
+                *errorOut = ec.message();
+            }
+            return false;
+        }
+        if (entry.is_regular_file(ec) && !ec)
+        {
+            if (!backupExistingFileIntoDir(entry.path(), backupDestDir / entry.path().filename(), errorOut))
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
 
 inline bool createPreImportBackup(const std::filesystem::path& targetFile, std::string* errorOut = nullptr)
 {
@@ -735,6 +920,404 @@ inline size_t copyDirectoryFilesFlat(
         }
     }
     return copied;
+}
+
+inline constexpr std::string_view kCreatedFilesManifestName = "created_files.txt";
+
+inline bool isSafeRelativeManifestPath(const std::filesystem::path& rel)
+{
+    if (rel.empty() || rel.is_absolute() || rel.has_root_name() || rel.has_root_directory())
+    {
+        return false;
+    }
+    size_t parts = 0;
+    for (const auto& part : rel)
+    {
+        const std::string p = fsPathToUtf8(part);
+        if (p.empty() || p == "." || p == "..")
+        {
+            return false;
+        }
+        ++parts;
+    }
+    return parts > 0;
+}
+
+inline std::string normalizeManifestPathSlashes(std::string path)
+{
+    std::replace(path.begin(), path.end(), '\\', '/');
+    return path;
+}
+
+inline bool copyFileReadOnlyFromSourceTrackingCreated(
+    const std::filesystem::path& srcFile,
+    const std::filesystem::path& dstFile,
+    std::string_view manifestEntry,
+    std::vector<std::string>& createdEntriesOut,
+    std::string* errorOut = nullptr)
+{
+    std::error_code preEc;
+    const bool existedBefore = std::filesystem::exists(dstFile, preEc) && !preEc;
+    if (!copyFileReadOnlyFromSource(srcFile, dstFile, errorOut))
+    {
+        return false;
+    }
+    if (!existedBefore && !manifestEntry.empty())
+    {
+        createdEntriesOut.push_back(normalizeManifestPathSlashes(std::string(manifestEntry)));
+    }
+    return true;
+}
+
+inline size_t copyDirectoryFilesFlatTrackingCreated(
+    const std::filesystem::path& srcDir,
+    const std::filesystem::path& dstDir,
+    std::string_view manifestPrefix,
+    std::vector<std::string>& createdEntriesOut)
+{
+    std::error_code ec;
+    if (!std::filesystem::is_directory(srcDir, ec) || ec)
+    {
+        return 0;
+    }
+    std::filesystem::create_directories(dstDir, ec);
+    if (ec)
+    {
+        return 0;
+    }
+
+    size_t copied = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(srcDir, ec))
+    {
+        if (ec)
+        {
+            break;
+        }
+        if (entry.is_regular_file(ec) && !ec)
+        {
+            const std::string fname = fsPathToUtf8(entry.path().filename());
+            const std::string mEntry = manifestPrefix.empty()
+                ? std::string{}
+                : (std::string(manifestPrefix) + "/" + fname);
+            if (copyFileReadOnlyFromSourceTrackingCreated(
+                    entry.path(),
+                    dstDir / entry.path().filename(),
+                    mEntry,
+                    createdEntriesOut))
+            {
+                ++copied;
+            }
+        }
+    }
+    return copied;
+}
+
+inline bool recordCreatedFilesManifest(
+    const std::filesystem::path& backupDir,
+    const std::vector<std::string>& createdEntries,
+    std::string* errorOut = nullptr)
+{
+    if (backupDir.empty() || createdEntries.empty())
+    {
+        return true;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(backupDir, ec);
+    if (ec)
+    {
+        if (errorOut)
+        {
+            *errorOut = ec.message();
+        }
+        return false;
+    }
+
+    const std::filesystem::path manifestPath = backupDir / utf8ToFsPath(kCreatedFilesManifestName);
+    std::ofstream out(manifestPath, std::ios::binary | std::ios::trunc);
+    if (!out.is_open())
+    {
+        if (errorOut)
+        {
+            *errorOut = "Could not write created-files manifest: " + fsPathToUtf8(manifestPath);
+        }
+        return false;
+    }
+
+    std::unordered_set<std::string> seen;
+    for (const std::string& raw : createdEntries)
+    {
+        const std::string norm = normalizeManifestPathSlashes(raw);
+        if (!norm.empty() && seen.insert(norm).second)
+        {
+            out.write(norm.data(), static_cast<std::streamsize>(norm.size()));
+            out.put('\n');
+        }
+    }
+    out.flush();
+    if (!out.good())
+    {
+        if (errorOut)
+        {
+            *errorOut = "Failed flushing created-files manifest: " + fsPathToUtf8(manifestPath);
+        }
+        return false;
+    }
+    return true;
+}
+
+inline bool removeCreatedFilesFromManifest(
+    const std::filesystem::path& backupDir,
+    const std::filesystem::path& wfUserSettingsDir,
+    const std::filesystem::path& wfAppDir,
+    size_t& filesRemovedOut,
+    std::string* errorOut = nullptr)
+{
+    const std::filesystem::path manifestPath = backupDir / utf8ToFsPath(kCreatedFilesManifestName);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(manifestPath, ec) || ec)
+    {
+        return true; // Optional manifest absent (legacy backup)
+    }
+
+    std::ifstream in(manifestPath, std::ios::binary);
+    if (!in.is_open())
+    {
+        if (errorOut)
+        {
+            *errorOut = "Could not open created-files manifest: " + fsPathToUtf8(manifestPath);
+        }
+        return false;
+    }
+
+    std::string line;
+    while (std::getline(in, line))
+    {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
+        {
+            line.pop_back();
+        }
+        if (line.empty())
+        {
+            continue;
+        }
+        std::filesystem::path baseRoot;
+        std::filesystem::path relPath;
+        if (startsWith(line, "global/"))
+        {
+            baseRoot = wfUserSettingsDir;
+            relPath = utf8ToFsPath(line.substr(7));
+        }
+        else if (startsWith(line, "account/"))
+        {
+            const std::string rest = line.substr(8);
+            const size_t slash = rest.find('/');
+            if (slash == std::string::npos || slash == 0 || slash + 1 >= rest.size())
+            {
+                continue;
+            }
+            const std::filesystem::path acctDir = utf8ToFsPath(rest.substr(0, slash));
+            const std::filesystem::path acctRel = utf8ToFsPath(rest.substr(slash + 1));
+            if (!isSafeRelativeManifestPath(acctDir) || !isSafeRelativeManifestPath(acctRel))
+            {
+                continue;
+            }
+            baseRoot = wfAppDir / acctDir;
+            relPath = acctRel;
+        }
+        else
+        {
+            continue;
+        }
+
+        if (baseRoot.empty() || !isSafeRelativeManifestPath(relPath))
+        {
+            continue;
+        }
+        const std::filesystem::path target = baseRoot / relPath;
+        if (!isSameOrSubpath(target, baseRoot))
+        {
+            continue;
+        }
+        std::error_code rmEc;
+        if (std::filesystem::is_regular_file(target, rmEc) && !rmEc)
+        {
+            if (!std::filesystem::remove(target, rmEc) || rmEc)
+            {
+                if (errorOut)
+                {
+                    *errorOut = rmEc ? rmEc.message() : ("Failed to remove created file: " + fsPathToUtf8(target));
+                }
+                return false;
+            }
+            ++filesRemovedOut;
+        }
+    }
+    return true;
+}
+
+inline bool isTimestampedBackupFolderName(std::string_view name)
+{
+    if (name.size() < 15 || name[8] != '_')
+    {
+        return false;
+    }
+    for (size_t i = 0; i < 15; ++i)
+    {
+        if (i == 8)
+        {
+            continue;
+        }
+        if (!std::isdigit(static_cast<unsigned char>(name[i])))
+        {
+            return false;
+        }
+    }
+    if (name.size() == 15)
+    {
+        return true;
+    }
+    // Also allow optional "_<digits>" disambiguation suffix from same-second backups
+    if (name[15] != '_' || name.size() == 16)
+    {
+        return false;
+    }
+    for (size_t i = 16; i < name.size(); ++i)
+    {
+        if (!std::isdigit(static_cast<unsigned char>(name[i])))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline std::filesystem::path findLatestPreImportBackupDir(const std::filesystem::path& userSettingsDir)
+{
+    if (userSettingsDir.empty())
+    {
+        return {};
+    }
+    const std::filesystem::path backupsRoot = userSettingsDir / "pre_import_backups";
+    std::error_code rootEc;
+    if (!std::filesystem::is_directory(backupsRoot, rootEc) || rootEc)
+    {
+        return {};
+    }
+
+    std::string bestName;
+    std::filesystem::path bestPath;
+    std::error_code iterEc;
+    for (const auto& entry : std::filesystem::directory_iterator(backupsRoot, iterEc))
+    {
+        if (iterEc)
+        {
+            break;
+        }
+        std::error_code itemEc;
+        if (!entry.is_directory(itemEc) || itemEc)
+        {
+            continue;
+        }
+        const std::string name = fsPathToUtf8(entry.path().filename());
+        if (!isTimestampedBackupFolderName(name))
+        {
+            continue;
+        }
+        std::error_code globalEc;
+        std::error_code accountEc;
+        std::error_code manifestEc;
+        const bool hasGlobal = std::filesystem::is_directory(entry.path() / "global", globalEc) && !globalEc;
+        const bool hasAccount = std::filesystem::is_directory(entry.path() / "account", accountEc) && !accountEc;
+        const bool hasManifest =
+            std::filesystem::is_regular_file(entry.path() / utf8ToFsPath(kCreatedFilesManifestName), manifestEc) &&
+            !manifestEc;
+        if (!hasGlobal && !hasAccount && !hasManifest)
+        {
+            continue;
+        }
+        if (bestName.empty() || name > bestName)
+        {
+            bestName = name;
+            bestPath = entry.path();
+        }
+    }
+    return bestPath;
+}
+
+inline bool restoreDirectoryTree(
+    const std::filesystem::path& srcDir,
+    const std::filesystem::path& dstDir,
+    size_t& filesRestoredOut,
+    std::string* errorOut = nullptr)
+{
+    std::error_code rootEc;
+    if (!std::filesystem::is_directory(srcDir, rootEc) || rootEc)
+    {
+        return true; // Optional backup subtree absent
+    }
+    std::filesystem::create_directories(dstDir, rootEc);
+    if (rootEc)
+    {
+        if (errorOut)
+        {
+            *errorOut = rootEc.message();
+        }
+        return false;
+    }
+
+    std::error_code iterEc;
+    for (std::filesystem::recursive_directory_iterator it(srcDir, iterEc), end; it != end && !iterEc; it.increment(iterEc))
+    {
+        const auto& entry = *it;
+        std::error_code itemEc;
+        if (!entry.is_regular_file(itemEc) || itemEc)
+        {
+            continue;
+        }
+        const auto rel = std::filesystem::relative(entry.path(), srcDir, itemEc);
+        if (itemEc || rel.empty())
+        {
+            if (errorOut)
+            {
+                *errorOut = itemEc ? itemEc.message() : "Failed to compute relative backup path";
+            }
+            return false;
+        }
+        const auto targetPath = dstDir / rel;
+        const auto parent = targetPath.parent_path();
+        if (!parent.empty())
+        {
+            std::filesystem::create_directories(parent, itemEc);
+            if (itemEc)
+            {
+                if (errorOut)
+                {
+                    *errorOut = itemEc.message();
+                }
+                return false;
+            }
+        }
+        const bool ok = std::filesystem::copy_file(
+            entry.path(), targetPath, std::filesystem::copy_options::overwrite_existing, itemEc);
+        if (!ok || itemEc)
+        {
+            if (errorOut)
+            {
+                *errorOut = itemEc ? itemEc.message() : ("Failed to restore file: " + fsPathToUtf8(targetPath));
+            }
+            return false;
+        }
+        ++filesRestoredOut;
+    }
+    if (iterEc)
+    {
+        if (errorOut)
+        {
+            *errorOut = iterEc.message();
+        }
+        return false;
+    }
+    return true;
 }
 
 } // namespace wildfire_firestorm_import

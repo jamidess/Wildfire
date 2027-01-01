@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<panel name="panel_login">
+  <panel.string name="forgot_password_url">http://secondlife.com/account/request.php?lang=fr</panel.string>
+  <panel.string name="ServerComboTooltip">Une grille connue ou l'URI d'une grille</panel.string>
+  <panel name="login">
+    <panel.string name="another_account">Autre compte</panel.string>
+    <panel.string name="welcome">Bienvenue</panel.string>
+    <panel.string name="password_needed">mot de passe requis</panel.string>
+    <panel.string name="ask_username">Saisissez votre nom de résident(e) pour vous connecter.</panel.string>
+    <panel.string name="ask_password">Saisissez le mot de passe de ce compte pour vous connecter.</panel.string>
+    <panel.string name="new_password">Nouveau mot de passe</panel.string>
+    <panel.string name="saved_password">Utiliser le mot de passe enregistré</panel.string>
+    <panel.string name="add_grid">Ajouter une grille...</panel.string>
+    <panel.string name="mode">Mode :</panel.string>
+    <panel.string name="version">Version [VERSION]</panel.string>
+    <panel.string name="pause_film">Mettre le film en pause</panel.string>
+    <panel.string name="play_film">Lire le film</panel.string>
+    <wildfire_field label="Nom de résident(e)" name="username_edit" tool_tip="Le nom de compte que vous avez choisi lors de votre inscription, par exemple, bobsmith420 ou Steller Sunshine" />
+    <wildfire_field label="Mot de passe" name="password_edit" />
+    <wildfire_button label="Afficher" name="password_show_btn" tool_tip="Afficher le mot de passe" />
+    <wildfire_button label="Masquer" name="password_hide_btn" tool_tip="Masquer le mot de passe" />
+    <wildfire_button label="Enregistrer le nom" name="remember_username_check" />
+    <wildfire_button label="Enregistrer le mot de passe" name="remember_check" />
+    <wildfire_button label="Connexion" name="connect_btn" />
+    <panel name="start_location_panel">
+      <wildfire_pick label="Nom de la région" name="start_location_combo" tool_tip="Lieu de départ">
+        <wildfire_pick.item label="Dernier emplacement" name="MyLastLocation" />
+        <wildfire_pick.item label="Mon domicile" name="MyHome" />
+        <wildfire_pick.item label="Saisir le nom de la région..." name="Typeregionname" />
+      </wildfire_pick>
+    </panel>
+    <panel name="grid_panel">
+      <wildfire_pick label="Adresse de la grille" name="server_combo" />
+    </panel>
+    <wildfire_button label="Nouveau mot de passe" name="password_new_btn" />
+    <wildfire_button label="Retirer le compte" name="remove_user_btn" tool_tip="Supprimer ce nom de résident(e)" />
+    <wildfire_button label="Autre compte" name="another_account_btn" />
+    <wildfire_button label="Comptes enregistrés" name="saved_accounts_btn" />
+    <wildfire_button label="Préférences" name="preferences_btn" />
+    <wildfire_button label="État de la grille" name="grid_status_btn" />
+    <wildfire_button label="Mot de passe oublié ?" name="forgot_password_btn" />
+    <wildfire_button label="Créer un compte" name="create_account_btn" />
+    <wildfire_pick name="mode_combo" tool_tip="Sélectionnez quel style de client vous sied le mieux pour régler vos paramètres par défaut de manière appropriée.">
+      <wildfire_pick.item label="Moderne" name="Modern" />
+      <wildfire_pick.item label="Hybride" name="Hybrid" />
+      <wildfire_pick.item label="Texte" name="Text" />
+    </wildfire_pick>
+    <wildfire_button label="Écran de connexion classique" name="firestorm_login_btn" />
+  </panel>
+</panel>

@@ -43,8 +43,9 @@ constexpr const char* kAOFolderName = "#AO";
 constexpr const char* kWearableFavoritesFolderName = "#Wearable Favorites";
 
 constexpr F32 kPollIntervalSeconds = 0.5f;
-constexpr U32 kMaxFetchTicks = 60;  // 30 seconds
-constexpr U32 kMaxCloneTicks = 120; // 60 seconds
+constexpr U32 kMaxFetchTicks = 60;       // 30 seconds
+constexpr U32 kMaxCloneStallTicks = 120; // 60 seconds without progress (reset on every callback)
+constexpr U32 kMaxCloneTotalTicks = 1200; // 10 minutes overall safety ceiling
 
 } // namespace
 
@@ -215,6 +216,12 @@ WildfireFirestormInvImporter::~WildfireFirestormInvImporter()
     mEventTimer.stop();
 }
 
+void WildfireFirestormInvImporter::cleanupSingleton()
+{
+    // Restore AO / Favorite Wearables folder locks cleanly before shutdown persists per-account settings.
+    cancel();
+}
+
 bool WildfireFirestormInvImporter::startImport(
     const InventoryImportOptions& options,
     ProgressCallback onProgress,
@@ -266,6 +273,7 @@ bool WildfireFirestormInvImporter::startImport(
     mCreatingWildfireWearables = false;
     mPendingOps = 0;
     mPhaseTicks = 0;
+    mCloneTotalTicks = 0;
     mPhase = Phase::FetchingRoot;
 
     emitProgress("Searching for #Firestorm inventory folder...");
@@ -291,6 +299,12 @@ void WildfireFirestormInvImporter::cancel()
 
 bool WildfireFirestormInvImporter::tick()
 {
+    if (mPhase != Phase::Idle && (LLApp::isExiting() || !gInventory.isInventoryUsable()))
+    {
+        cancel();
+        return false;
+    }
+
     ++mPhaseTicks;
 
     switch (mPhase)
@@ -330,16 +344,27 @@ bool WildfireFirestormInvImporter::tick()
             break;
 
         case Phase::Cloning:
+            ++mCloneTotalTicks;
             if (mPendingOps == 0)
             {
                 finish(true);
             }
-            else if (mPhaseTicks > kMaxCloneTicks)
+            else if (mPhaseTicks > kMaxCloneStallTicks || mCloneTotalTicks > kMaxCloneTotalTicks)
             {
                 mResult.timedOut = true;
-                LL_WARNS("FirestormImport") << "Timed out waiting for " << mPendingOps
-                                            << " inventory link/folder callback(s); finishing with partial completion." << LL_ENDL;
-                finish(true);
+                const bool stalled = (mPhaseTicks > kMaxCloneStallTicks);
+                LL_WARNS("FirestormImport") << "Timed out (" << (stalled ? "60s without progress" : "10min total limit")
+                                            << ") waiting for " << mPendingOps
+                                            << " inventory link/folder callback(s) (created "
+                                            << mResult.aoLinksCreated << " AO link(s), "
+                                            << mResult.wearableLinksCreated << " wearable link(s) so far)." << LL_ENDL;
+                const std::string msg =
+                    std::string(stalled ? "Timed out after 60s without inventory progress (waiting for " : "Timed out waiting for ") +
+                    std::to_string(mPendingOps) +
+                    " inventory server callback(s)). " +
+                    std::to_string(mResult.aoLinksCreated + mResult.wearableLinksCreated) +
+                    " link(s) were created so far; re-running Import will safely fill in any remaining items without duplicates.";
+                finish(false, msg);
             }
             break;
     }
@@ -538,8 +563,45 @@ void WildfireFirestormInvImporter::advanceFetchTrees()
     beginCloning();
 }
 
-void WildfireFirestormInvImporter::snapshotAOSubtree(const LLUUID& srcCatID, FolderCloneNode& outNode)
+void WildfireFirestormInvImporter::snapshotAOSubtree(
+    const LLUUID& srcCatID,
+    const LLUUID& existingDstCatID,
+    FolderCloneNode& outNode)
 {
+    outNode.existingDestCategoryID = existingDstCatID;
+
+    std::set<LLUUID> existingLinkedTargets;
+    std::map<std::string, LLUUID> existingSubfolders;
+
+    if (existingDstCatID.notNull())
+    {
+        LLInventoryModel::cat_array_t* dstCats = nullptr;
+        LLInventoryModel::item_array_t* dstItems = nullptr;
+        gInventory.getDirectDescendentsOf(existingDstCatID, dstCats, dstItems);
+        if (dstItems)
+        {
+            for (const auto& item : *dstItems)
+            {
+                if (!item)
+                {
+                    continue;
+                }
+                const LLUUID targetID = item->getLinkedUUID().notNull() ? item->getLinkedUUID() : item->getUUID();
+                existingLinkedTargets.insert(targetID);
+            }
+        }
+        if (dstCats)
+        {
+            for (const auto& cat : *dstCats)
+            {
+                if (cat && !cat->getName().empty())
+                {
+                    existingSubfolders.emplace(cat->getName(), cat->getUUID());
+                }
+            }
+        }
+    }
+
     LLInventoryModel::cat_array_t* cats = nullptr;
     LLInventoryModel::item_array_t* items = nullptr;
     gInventory.getDirectDescendentsOf(srcCatID, cats, items);
@@ -565,8 +627,12 @@ void WildfireFirestormInvImporter::snapshotAOSubtree(const LLUUID& srcCatID, Fol
                 ++mResult.brokenLinksSkipped;
                 continue;
             }
+            const LLUUID targetID = item->getLinkedUUID().notNull() ? item->getLinkedUUID() : item->getUUID();
+            if (!existingLinkedTargets.insert(targetID).second)
+            {
+                continue;
+            }
             outNode.sourceItemIDs.push_back(item->getUUID());
-            ++mResult.aoLinksCreated;
         }
     }
 
@@ -578,10 +644,22 @@ void WildfireFirestormInvImporter::snapshotAOSubtree(const LLUUID& srcCatID, Fol
             {
                 continue;
             }
+            LLUUID matchingDstID;
+            if (auto it = existingSubfolders.find(childCat->getName()); it != existingSubfolders.end())
+            {
+                matchingDstID = it->second;
+            }
+
             FolderCloneNode childNode;
             childNode.folderName = childCat->getName();
-            snapshotAOSubtree(childCat->getUUID(), childNode);
-            outNode.children.push_back(std::move(childNode));
+            childNode.kind = NodeKind::AOSubfolder;
+            snapshotAOSubtree(childCat->getUUID(), matchingDstID, childNode);
+
+            // Keep child if we need to create the subfolder or populate missing links/descendants
+            if (matchingDstID.isNull() || !childNode.sourceItemIDs.empty() || !childNode.children.empty())
+            {
+                outNode.children.push_back(std::move(childNode));
+            }
         }
     }
 }
@@ -593,7 +671,8 @@ void WildfireFirestormInvImporter::snapshotAOPlan(std::vector<FolderCloneNode>& 
         return;
     }
 
-    std::set<std::string> existingSetBaseNames;
+    std::map<std::string, LLUUID> existingSetByBaseName;
+    std::set<std::string> seenSourceBaseNames;
     bool targetHasDefault = false;
 
     LLInventoryModel::cat_array_t* wfCats = nullptr;
@@ -610,7 +689,7 @@ void WildfireFirestormInvImporter::snapshotAOPlan(std::vector<FolderCloneNode>& 
             const std::string baseName = extractAOSetBaseName(cat->getName());
             if (!baseName.empty())
             {
-                existingSetBaseNames.insert(baseName);
+                existingSetByBaseName.emplace(baseName, cat->getUUID());
             }
             if (hasAOSetDefaultMarker(cat->getName()))
             {
@@ -634,27 +713,41 @@ void WildfireFirestormInvImporter::snapshotAOPlan(std::vector<FolderCloneNode>& 
             continue;
         }
         const std::string baseName = extractAOSetBaseName(setCat->getName());
-        if (baseName.empty())
+        if (baseName.empty() || !seenSourceBaseNames.insert(baseName).second)
         {
             continue;
         }
-        if (existingSetBaseNames.count(baseName) > 0)
+
+        if (auto it = existingSetByBaseName.find(baseName); it != existingSetByBaseName.end())
         {
-            ++mResult.aoSetsSkipped;
+            // Inspect existing AO set folder and repair any missing animation subfolders/links
+            // (e.g. from an earlier interrupted/timed-out import) without duplicating existing ones.
+            FolderCloneNode repairNode;
+            repairNode.folderName = setCat->getName();
+            repairNode.kind = NodeKind::AOSetRoot;
+            repairNode.isRepair = true;
+            snapshotAOSubtree(setCat->getUUID(), it->second, repairNode);
+            if (repairNode.sourceItemIDs.empty() && repairNode.children.empty())
+            {
+                ++mResult.aoSetsSkipped;
+            }
+            else
+            {
+                outNodes.push_back(std::move(repairNode));
+            }
             continue;
         }
-        existingSetBaseNames.insert(baseName);
 
         FolderCloneNode setNode;
         setNode.folderName = formatImportedAOSetFolderName(setCat->getName(), !targetHasDefault);
+        setNode.kind = NodeKind::AOSetRoot;
         if (hasAOSetDefaultMarker(setNode.folderName))
         {
             targetHasDefault = true;
         }
 
-        snapshotAOSubtree(setCat->getUUID(), setNode);
+        snapshotAOSubtree(setCat->getUUID(), LLUUID::null, setNode);
         outNodes.push_back(std::move(setNode));
-        ++mResult.aoSetsImported;
     }
 }
 
@@ -726,7 +819,6 @@ void WildfireFirestormInvImporter::snapshotWearablesSubtree(
                 continue;
             }
             outNode.sourceItemIDs.push_back(item->getUUID());
-            ++mResult.wearableLinksCreated;
         }
     }
 
@@ -743,13 +835,10 @@ void WildfireFirestormInvImporter::snapshotWearablesSubtree(
             {
                 matchingDstID = it->second;
             }
-            else
-            {
-                ++mResult.wearableFoldersCreated;
-            }
 
             FolderCloneNode childNode;
             childNode.folderName = srcSubCat->getName();
+            childNode.kind = NodeKind::WearablesSubfolder;
             snapshotWearablesSubtree(srcSubCat->getUUID(), matchingDstID, childNode, false);
 
             // Keep child if it creates a new folder or adds any links/nested folders
@@ -769,6 +858,7 @@ void WildfireFirestormInvImporter::snapshotWearablesPlan(FolderCloneNode& outRoo
         return;
     }
     outRootNode.folderName = kWearableFavoritesFolderName;
+    outRootNode.kind = NodeKind::WearablesRoot;
     snapshotWearablesSubtree(mFirestormWearablesID, mWildfireWearablesID, outRootNode, true);
 }
 
@@ -796,6 +886,7 @@ void WildfireFirestormInvImporter::beginCloning()
 
     mPhase = Phase::Cloning;
     mPhaseTicks = 0;
+    mCloneTotalTicks = 0;
     mPendingOps = 0;
     disableFolderLocks();
     emitProgress("Cloning AO sets and Favorite Wearables into #Wildfire...");
@@ -817,11 +908,18 @@ void WildfireFirestormInvImporter::beginCloning()
 
 void WildfireFirestormInvImporter::dispatchNode(
     const LLUUID& parentCatID,
-    std::shared_ptr<FolderCloneNode> node)
+    std::shared_ptr<FolderCloneNode> node,
+    std::shared_ptr<bool> repairTracked)
 {
     if (!node || parentCatID.isNull())
     {
         return;
+    }
+
+    const bool isAO = (node->kind == NodeKind::AOSetRoot || node->kind == NodeKind::AOSubfolder);
+    if (!repairTracked && node->kind == NodeKind::AOSetRoot && node->isRepair)
+    {
+        repairTracked = std::make_shared<bool>(false);
     }
 
     if (node->existingDestCategoryID.notNull())
@@ -829,11 +927,11 @@ void WildfireFirestormInvImporter::dispatchNode(
         const LLUUID dstID = node->existingDestCategoryID;
         if (!node->sourceItemIDs.empty())
         {
-            dispatchLinks(dstID, node->sourceItemIDs);
+            dispatchLinks(dstID, node->sourceItemIDs, isAO, repairTracked);
         }
         for (auto& child : node->children)
         {
-            dispatchNode(dstID, std::make_shared<FolderCloneNode>(std::move(child)));
+            dispatchNode(dstID, std::make_shared<FolderCloneNode>(std::move(child)), repairTracked);
         }
         return;
     }
@@ -844,7 +942,7 @@ void WildfireFirestormInvImporter::dispatchNode(
         parentCatID,
         LLFolderType::FT_NONE,
         node->folderName,
-        [this, gen, node](const LLUUID& newCatID)
+        [this, gen, node, isAO, repairTracked](const LLUUID& newCatID)
         {
             if (mGeneration != gen)
             {
@@ -852,17 +950,32 @@ void WildfireFirestormInvImporter::dispatchNode(
             }
             if (newCatID.notNull())
             {
+                if (node->kind == NodeKind::AOSetRoot)
+                {
+                    ++mResult.aoSetsImported;
+                }
+                else if (node->kind == NodeKind::WearablesSubfolder)
+                {
+                    ++mResult.wearableFoldersCreated;
+                }
+                else if (node->kind == NodeKind::AOSubfolder && repairTracked && !*repairTracked)
+                {
+                    *repairTracked = true;
+                    ++mResult.aoSetsRepaired;
+                }
+
                 if (!node->sourceItemIDs.empty())
                 {
-                    dispatchLinks(newCatID, node->sourceItemIDs);
+                    dispatchLinks(newCatID, node->sourceItemIDs, isAO, repairTracked);
                 }
                 for (auto& child : node->children)
                 {
-                    dispatchNode(newCatID, std::make_shared<FolderCloneNode>(std::move(child)));
+                    dispatchNode(newCatID, std::make_shared<FolderCloneNode>(std::move(child)), repairTracked);
                 }
             }
             else
             {
+                ++mResult.failedOps;
                 LL_WARNS("FirestormImport") << "Failed to create inventory folder '" << node->folderName << "'" << LL_ENDL;
             }
             onOperationComplete();
@@ -871,7 +984,9 @@ void WildfireFirestormInvImporter::dispatchNode(
 
 void WildfireFirestormInvImporter::dispatchLinks(
     const LLUUID& dstCatID,
-    const std::vector<LLUUID>& sourceItemIDs)
+    const std::vector<LLUUID>& sourceItemIDs,
+    bool isAO,
+    std::shared_ptr<bool> repairTracked)
 {
     LLInventoryObject::const_object_list_t objArray;
     for (const LLUUID& srcID : sourceItemIDs)
@@ -890,35 +1005,89 @@ void WildfireFirestormInvImporter::dispatchLinks(
         return;
     }
 
-    // AIS3 (Second Life) fires the callback once for the whole batch;
-    // legacy UDP (OpenSim) fires it once per item in the batch.
-    const size_t expectedCallbacks = AISAPI::isAvailable() ? 1u : objArray.size();
+    // Both AIS3 (llaisapi.cpp CREATEINVENTORY loops over _created_items) and legacy UDP invoke
+    // the callback ONCE PER CREATED LINK on success; on an AIS3 batch error a single null UUID
+    // callback fires instead, so track remainingInBatch to handle both paths accurately.
+    const size_t expectedCallbacks = objArray.size();
+    const bool isAis3 = AISAPI::isAvailable();
+    auto remainingInBatch = std::make_shared<size_t>(expectedCallbacks);
     const U32 gen = mGeneration;
     mPendingOps += expectedCallbacks;
 
     LLPointer<LLInventoryCallback> cb = new LLBoostFuncInventoryCallback(
-        [this, gen](const LLUUID& /*newItemID*/)
+        [this, gen, isAO, isAis3, remainingInBatch, repairTracked](const LLUUID& newItemID)
         {
-            if (mGeneration != gen)
+            if (mGeneration != gen || *remainingInBatch == 0u)
             {
                 return;
             }
-            onOperationComplete();
+            if (newItemID.notNull())
+            {
+                --(*remainingInBatch);
+                if (isAO)
+                {
+                    ++mResult.aoLinksCreated;
+                    if (repairTracked && !*repairTracked)
+                    {
+                        *repairTracked = true;
+                        ++mResult.aoSetsRepaired;
+                    }
+                }
+                else
+                {
+                    ++mResult.wearableLinksCreated;
+                }
+                completePendingOps(1u);
+            }
+            else if (isAis3)
+            {
+                // AIS3 batch failure fires one null callback for the whole batch
+                const size_t failedCount = *remainingInBatch;
+                *remainingInBatch = 0u;
+                mResult.failedOps += failedCount;
+                LL_WARNS("FirestormImport") << "AIS3 link batch failed (" << failedCount << " link(s) not created)" << LL_ENDL;
+                completePendingOps(failedCount);
+            }
+            else
+            {
+                --(*remainingInBatch);
+                ++mResult.failedOps;
+                completePendingOps(1u);
+            }
         });
 
     link_inventory_array(dstCatID, objArray, cb);
 }
 
+void WildfireFirestormInvImporter::completePendingOps(size_t count)
+{
+    if (mPhase == Phase::Cloning && count > 0u)
+    {
+        // Fynd 3: Reset the 60s inactivity stall timer on every completed folder/link callback
+        // so large AO / Favorite Wearable imports that make steady progress never abort at 60s.
+        mPhaseTicks = 0u;
+    }
+    if (count >= mPendingOps)
+    {
+        mPendingOps = 0u;
+    }
+    else
+    {
+        mPendingOps -= count;
+    }
+    if (mPhase == Phase::Cloning && mPendingOps == 0u)
+    {
+        finish(mResult.failedOps == 0u,
+               mResult.failedOps > 0u
+                   ? ("Inventory import finished with " + std::to_string(mResult.failedOps) +
+                      " failed operation(s); re-running Import will safely retry missing items.")
+                   : std::string());
+    }
+}
+
 void WildfireFirestormInvImporter::onOperationComplete()
 {
-    if (mPendingOps > 0)
-    {
-        --mPendingOps;
-    }
-    if (mPhase == Phase::Cloning && mPendingOps == 0)
-    {
-        finish(true);
-    }
+    completePendingOps(1u);
 }
 
 void WildfireFirestormInvImporter::disableFolderLocks()
@@ -972,19 +1141,21 @@ void WildfireFirestormInvImporter::finish(bool success, const std::string& error
         mResult.errorMessage = errorMessage;
     }
 
-    if (success && mResult.aoSetsImported > 0)
+    if (mResult.aoSetsImported > 0 || mResult.aoSetsRepaired > 0 || mResult.aoLinksCreated > 0)
     {
         AOEngine::instance().reload(false);
     }
 
     LL_INFOS("FirestormImport") << "Inventory import finished (success=" << success
                                 << ", aoSetsImported=" << mResult.aoSetsImported
+                                << ", aoSetsRepaired=" << mResult.aoSetsRepaired
                                 << ", aoSetsSkipped=" << mResult.aoSetsSkipped
                                 << ", aoLinks=" << mResult.aoLinksCreated
                                 << ", wearableFolders=" << mResult.wearableFoldersCreated
                                 << ", wearableLinks=" << mResult.wearableLinksCreated
                                 << ", wearableSkipped=" << mResult.wearableLinksSkipped
-                                << ", brokenSkipped=" << mResult.brokenLinksSkipped << ")" << LL_ENDL;
+                                << ", brokenSkipped=" << mResult.brokenLinksSkipped
+                                << ", failedOps=" << mResult.failedOps << ")" << LL_ENDL;
 
     CompletionCallback cb = std::move(mCompletionCallback);
     mProgressCallback = nullptr;

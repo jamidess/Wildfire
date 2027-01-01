@@ -27,7 +27,9 @@
 #ifndef LL_LLVOLUME_H
 #define LL_LLVOLUME_H
 
+#include <atomic>
 #include <iostream>
+#include <memory>
 
 class LLProfileParams;
 class LLPathParams;
@@ -42,6 +44,8 @@ class LLVolumeFace;
 class LLVolume;
 class LLVolumeTriangle;
 class LLVolumeOctree;
+
+namespace wildfire { class PackedFace; }
 
 #include "lluuid.h"
 #include "v4color.h"
@@ -878,6 +882,30 @@ public:
     bool create(LLVolume* volume, bool partial_build = false);
     void createTangents();
 
+    // The meshes of the world are kept as they came, pressed together, and their arrays (mPositions, mNormals, mTangents,
+    // mTexCoords, mIndices and mWeights) are only there while somebody reads them. LLVolume::getVolumeFace() sees to that they
+    // are. The counts, the extents and the joint table are always there. See wildfire_packed_face.h.
+    void setPacked(std::shared_ptr<const wildfire::PackedFace> packed);
+    bool isPacked() const { return mPacked != nullptr; }
+    // Without opening it
+    bool hasWeights() const;
+    // Several threads may do this at once. But a thread that reads a face of the world while the main thread goes on to the next
+    // picture needs a copy of it: closeUnused() does not wait for anybody.
+    void open() const { if (mPacked) openPacked(); }
+    // For those who change the arrays: from now on they are all there is.
+    void own();
+
+    // Once in a frame, from the main thread, when nobody has the arrays of a face in use: lets go of those that have not been
+    // read for a while. If there are many the ones that nobody has read for the longest time go first.
+    static void closeUnused(F64 now);
+    struct MemoryUse
+    {
+        S64 mPackedBytes;
+        S64 mOpenBytes;
+        S32 mOpened; // how many times a face has been opened
+    };
+    static MemoryUse getMemoryUse();
+
     void resizeVertices(S32 num_verts);
     void allocateTangents(S32 num_verts);
     void allocateWeights(S32 num_verts);
@@ -999,8 +1027,23 @@ public:
     LLVector3 mNormalizedScale = LLVector3(1,1,1);
 
 private:
+    friend class LLVolume;
+
     LLVolumeOctree* mOctree;
     LLVolumeTriangle* mOctreeTriangles;
+
+    void openPacked() const;
+    void closePacked();
+    void forgetPacked();
+    void enterWorld();
+    void leaveList();
+    S64 openBytes() const;
+
+    std::shared_ptr<const wildfire::PackedFace> mPacked;
+    mutable std::atomic<bool> mIsOpen{ false };
+    mutable std::atomic<U32> mLastUse{ 0 }; // the frame
+    bool mInWorld = false;                  // may be closed when nobody uses it
+    S32 mPlace = -1;                        // in the list of open faces of the world
 
     bool createUnCutCubeCap(LLVolume* volume, bool partial_build = false);
     bool createCap(LLVolume* volume, bool partial_build = false);
@@ -1091,11 +1134,17 @@ public:
     friend std::ostream& operator<<(std::ostream &s, const LLVolume &volume);
     friend std::ostream& operator<<(std::ostream &s, const LLVolume *volumep);      // HACK to bypass Windoze confusion over
                                                                                 // conversion if *(LLVolume*) to LLVolume&
-    const LLVolumeFace &getVolumeFace(const S32 f) const {return mVolumeFaces[f];} // DO NOT DELETE VOLUME WHILE USING THIS REFERENCE, OR HOLD A POINTER TO THIS VOLUMEFACE
+    // The arrays of the face are there until the next frame.
+    const LLVolumeFace &getVolumeFace(const S32 f) const { mVolumeFaces[f].open(); return mVolumeFaces[f]; } // DO NOT DELETE VOLUME WHILE USING THIS REFERENCE, OR HOLD A POINTER TO THIS VOLUMEFACE
 
-    LLVolumeFace &getVolumeFace(const S32 f) {return mVolumeFaces[f];} // DO NOT DELETE VOLUME WHILE USING THIS REFERENCE, OR HOLD A POINTER TO THIS VOLUMEFACE
+    LLVolumeFace &getVolumeFace(const S32 f) { mVolumeFaces[f].open(); return mVolumeFaces[f]; } // DO NOT DELETE VOLUME WHILE USING THIS REFERENCE, OR HOLD A POINTER TO THIS VOLUMEFACE
 
-    face_list_t& getVolumeFaces() { return mVolumeFaces; }
+    // For those who only want its counts, extents or joint table: the arrays of a mesh may not be there, and it takes time and memory to
+    // open them. LLVolumeFace::open() does it if they turn out to be needed.
+    const LLVolumeFace &peekVolumeFace(const S32 f) const { return mVolumeFaces[f]; }
+    LLVolumeFace &peekVolumeFace(const S32 f) { return mVolumeFaces[f]; }
+
+    face_list_t& getVolumeFaces() { for (const LLVolumeFace& face : mVolumeFaces) { face.open(); } return mVolumeFaces; }
 
     U32                 mFaceMask;          // bit array of which faces exist in this volume
     LLVector3           mLODScaleBias;      // vector for biasing LOD based on scale
@@ -1107,6 +1156,8 @@ public:
     // NaCl End
 
     void copyVolumeFaces(const LLVolume* volume);
+    // For a mesh that has arrived: from now on they belong to this volume, and what is packed is only open when it is read.
+    void takeVolumeFaces(LLVolume& volume);
     void copyFacesTo(std::vector<LLVolumeFace> &faces) const;
     void copyFacesFrom(const std::vector<LLVolumeFace> &faces);
 
@@ -1126,8 +1177,11 @@ protected:
 public:
     bool unpackVolumeFaces(std::istream& is, S32 size);
     bool unpackVolumeFaces(U8* in_data, S32 size);
+    // The same for a mesh of the world: its faces are kept packed. They have no tangents until genTangents() is asked for them.
+    bool unpackVolumeFacesPacked(U8* in_data, S32 size);
 private:
     bool unpackVolumeFacesInternal(const LLSD& mdl);
+    bool packVolumeFaces(const LLSD& mdl);
 
 public:
     virtual void setMeshAssetLoaded(bool loaded);

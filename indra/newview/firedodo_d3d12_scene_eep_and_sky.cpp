@@ -10,6 +10,8 @@
 #include "firedodo_display_environment_profile.h"
 #include "firedodo_native_display_policy.h"
 #include "firedodo_native_exposure_capture.h"
+#include "firedodo_color_lut.h"
+#include "lldir.h"
 #include "llenvironment.h"
 #include "llsettingssky.h"
 #include "llviewershadermgr.h"
@@ -318,13 +320,14 @@ bool snapshotNativeDisplayAndExposurePolicy(
         displayInput.legacy = skyClassicMode && (probeAmbiance <= 1e-4f);
         const bool snapshotNoPostActive =
             gSnapshotNoPost || (gSnapshot && static_cast<bool>(renderSnapshotNoPostCtrl));
-        displayInput.noPost = snapshotNoPostActive || displayInput.legacy ||
+        const bool postTurnedOff = snapshotNoPostActive ||
             (static_cast<bool>(disablePostProcessing) && gFloaterTools && gFloaterTools->isAvailable());
+        displayInput.noPost = postTurnedOff || displayInput.legacy;
         displayInput.gamma = llclamp(sky->getGamma(), 0.01f, 8.0f);
         displayInput.manualExposure = renderExposure;
         displayInput.tonemapMix = llclamp(sky->getTonemapMix(autoAdjust), 0.0f, 1.0f);
         const U32 rawTonemapType = renderTonemapType;
-        displayInput.tonemapType = (rawTonemapType == 0u || rawTonemapType == 1u) ? rawTonemapType : 1u;
+        displayInput.tonemapType = (rawTonemapType <= 2u) ? rawTonemapType : 1u;
 
         firedodo_native::NativeDisplayPolicy displayPolicy{};
         if (!firedodo_native::selectNativeDisplayPolicy(displayInput, displayPolicy))
@@ -336,7 +339,9 @@ bool snapshotNativeDisplayAndExposurePolicy(
         candidate.transfer = displayPolicy.transfer;
         candidate.hdr = displayInput.hdr;
         candidate.legacy = displayInput.legacy;
-        candidate.noPost = displayInput.noPost;
+        // Legacy skies use transfer==1 (legacy gamma, skipping HDR tonemapping, dynamic exposure,
+        // and color grading/LUT) without turning off AA, CAS sharpness, bloom, DoF, GTAO, or lens FX.
+        candidate.noPost = postTurnedOff;
         candidate.legacyGamma = displayPolicy.gamma;
         candidate.manualExposure = displayPolicy.manualExposure;
         candidate.tonemapMix = displayPolicy.tonemapMix;
@@ -385,8 +390,8 @@ bool snapshotNativeDisplayAndExposurePolicy(
             : (1.0f / 60.0f);
 
         static LLCachedControl<bool> renderGlowCtrl(gSavedSettings, "RenderGlow", true);
-        static LLCachedControl<F32> renderGlowStrengthCtrl(gSavedSettings, "RenderGlowStrength", 0.25f);
-        static LLCachedControl<F32> renderGlowMinLumCtrl(gSavedSettings, "RenderGlowMinLuminance", 0.75f);
+        static LLCachedControl<F32> renderGlowStrengthCtrl(gSavedSettings, "RenderGlowStrength", 0.325f);
+        static LLCachedControl<F32> renderGlowMinLumCtrl(gSavedSettings, "RenderGlowMinLuminance", 1.25f);
         static LLCachedControl<S32> renderGlowIterationsCtrl(gSavedSettings, "RenderGlowIterations", 2);
         static LLCachedControl<LLVector3> renderGlowLumWeightsCtrl(
             gSavedSettings, "RenderGlowLumWeights", LLVector3(0.2126f, 0.7152f, 0.0722f));
@@ -395,26 +400,23 @@ bool snapshotNativeDisplayAndExposurePolicy(
         const float lumWeightSum = (std::isfinite(lumW.mV[0]) && std::isfinite(lumW.mV[1]) && std::isfinite(lumW.mV[2]))
             ? std::clamp(lumW.mV[0] + lumW.mV[1] + lumW.mV[2], 0.25f, 2.0f)
             : 1.0f;
-        const float rawGlowStrength = std::isfinite(LLPipeline::RenderGlowStrength) && LLPipeline::RenderGlowStrength > 0.0f
-            ? LLPipeline::RenderGlowStrength
-            : static_cast<float>(renderGlowStrengthCtrl);
+        const float rawGlowStrength = static_cast<float>(renderGlowStrengthCtrl);
         const float rawMinLum = static_cast<float>(renderGlowMinLumCtrl);
         const S32 rawGlowIter = static_cast<S32>(renderGlowIterationsCtrl);
         candidate.bloomEnabled = !candidate.noPost && glowSettingOn && (rawGlowStrength > 0.001f);
         candidate.bloomIntensity = candidate.bloomEnabled
-            ? std::clamp(rawGlowStrength * 0.28f * lumWeightSum, 0.02f, 1.50f)
+            ? std::clamp(rawGlowStrength * 0.28f * lumWeightSum, 0.01f, 1.50f)
             : 0.0f;
-        // R78 (A3) + R109: Map SL's SDR-era RenderGlowMinLuminance (default 1.0, which stock SL bypasses
-        // via 9999 so ordinary diffuse surfaces never bloom) into true HDR post-exposure radiance space
-        // (1.0 -> 2.20 linear with 0.18 knee -> 1.80 onset). Prevents auto-exposed bright diffuse objects
-        // (like sunlit yellow bamboo in dark ponds) from blooming while keeping Sun/HDR peaks & A4 prim glow vivid.
+        // Direct 1:1 post-exposure linear HDR luminance threshold matching the Preferences slider & tooltip
+        // (no hidden multiplier so 1.25 triggers bloom at 1.25 linear luminance, letting neon signs &
+        // emissive fixtures glow while keeping ordinary diffuse daylight surfaces un-bloomed).
         candidate.bloomThreshold = std::isfinite(rawMinLum)
-            ? std::clamp(rawMinLum * 2.2f, 0.55f, 4.0f)
-            : 2.2f;
+            ? std::clamp(rawMinLum, 0.25f, 4.0f)
+            : 1.25f;
         candidate.bloomKnee = 0.18f;
-        // R80 (A3) + R107: Map RenderGlowIterations (0..5 -> 3..5 bloom pyramid mips; default 2 -> all 5 mips
-        // 1/2..1/32) so SL glowing prims produce a wide multi-mip halo matching stock Second Life.
-        candidate.bloomIterations = static_cast<U32>(std::clamp<S32>(rawGlowIter + 3, 3, 5));
+        // Map RenderGlowIterations (0..3) cleanly across all 4 distinct bloom pyramid widths (2..5 mips)
+        // so Width 0=tight (2 mips), 1=medium (3 mips), 2=wide (4 mips), 3=extra wide (5 mips).
+        candidate.bloomIterations = static_cast<U32>(std::clamp<S32>(rawGlowIter + 2, 2, 5));
 
         // Wave C (5.1B): RenderFSAAType (0=Off, 1=FXAA, 2=SMAA; 3=DLSS).
         // When DLSS is selected (3) but unavailable (AMD/Intel/GTX or optional BYO-DLLs not installed),
@@ -449,8 +451,10 @@ bool snapshotNativeDisplayAndExposurePolicy(
         static LLCachedControl<F32> renderLookFilmGrainCtrl(gSavedSettings, "RenderLookFilmGrain", 0.0f);
         const U32 rawLookProfile = static_cast<U32>(renderLookProfileCtrl);
         candidate.lookProfile = (rawLookProfile <= 3u) ? rawLookProfile : 0u;
+        const bool isTiledSnapshot =
+            gSnapshot && LLViewerCamera::instanceExists() && LLViewerCamera::instance().getZoomFactor() > 1.0f;
         const float rawLookVignette = static_cast<float>(renderLookVignetteCtrl);
-        candidate.lookVignette = std::isfinite(rawLookVignette)
+        candidate.lookVignette = (!isTiledSnapshot && std::isfinite(rawLookVignette))
             ? std::clamp(rawLookVignette, 0.0f, 1.0f)
             : 0.0f;
         const float rawLookFilmGrain = static_cast<float>(renderLookFilmGrainCtrl);
@@ -458,6 +462,51 @@ bool snapshotNativeDisplayAndExposurePolicy(
             ? std::clamp(rawLookFilmGrain, 0.0f, 1.0f)
             : 0.0f;
         candidate.lookFrameIndex = static_cast<U32>(gFrameCount & 0xFFFFFFFFu);
+
+        // Fas 3: 3D LUT (.cube) + linear HDR color grading snapshot (off/neutral by default)
+        {
+            static LLCachedControl<std::string> renderColorLutNameCtrl(gSavedSettings, "RenderColorLutName", std::string());
+            static LLCachedControl<F32> renderColorLutStrengthCtrl(gSavedSettings, "RenderColorLutStrength", 1.0f);
+            static LLCachedControl<F32> renderColorGradeTempCtrl(gSavedSettings, "RenderColorGradeTemperature", 0.0f);
+            static LLCachedControl<F32> renderColorGradeTintCtrl(gSavedSettings, "RenderColorGradeTint", 0.0f);
+            static LLCachedControl<F32> renderColorGradeContrastCtrl(gSavedSettings, "RenderColorGradeContrast", 1.0f);
+            static LLCachedControl<F32> renderColorGradeSatCtrl(gSavedSettings, "RenderColorGradeSaturation", 1.0f);
+            static LLCachedControl<F32> renderColorGradeVibCtrl(gSavedSettings, "RenderColorGradeVibrance", 0.0f);
+
+            const bool gradeBlocked = postTurnedOff || gCubeSnapshot;
+            const std::string appLutsDir = gDirUtilp
+                ? gDirUtilp->getExpandedFilename(LL_PATH_APP_SETTINGS, "luts")
+                : std::string();
+            const std::string userLutsDir = gDirUtilp
+                ? gDirUtilp->getExpandedFilename(LL_PATH_USER_SETTINGS, "luts")
+                : std::string();
+            firedodo_color_lut::updateAndPublishColorGradeSnapshot(
+                gradeBlocked ? std::string_view() : std::string_view(renderColorLutNameCtrl()),
+                appLutsDir,
+                userLutsDir,
+                gradeBlocked ? 0.0f : static_cast<float>(renderColorLutStrengthCtrl),
+                gradeBlocked ? 0.0f : static_cast<float>(renderColorGradeTempCtrl),
+                gradeBlocked ? 0.0f : static_cast<float>(renderColorGradeTintCtrl),
+                gradeBlocked ? 1.0f : static_cast<float>(renderColorGradeContrastCtrl),
+                gradeBlocked ? 1.0f : static_cast<float>(renderColorGradeSatCtrl),
+                gradeBlocked ? 0.0f : static_cast<float>(renderColorGradeVibCtrl));
+        }
+
+        static LLCachedControl<F32> renderLocalExposureCtrl(gSavedSettings, "RenderLocalExposure", 50.0f);
+        const float rawLocalExposure = static_cast<float>(renderLocalExposureCtrl);
+        candidate.localExposure = (!postTurnedOff && !gCubeSnapshot && std::isfinite(rawLocalExposure))
+            ? std::clamp(rawLocalExposure * 0.01f, 0.0f, 1.0f)
+            : 0.0f;
+        if (isTiledSnapshot)
+        {
+            // The tiles are counted from the lower left corner and the picture from the upper left one.
+            const float zoom = LLViewerCamera::instance().getZoomFactor();
+            const S32 across = llceil(zoom);
+            const S32 tile = llmax<S32>(LLViewerCamera::instance().getZoomSubRegion(), 0);
+            candidate.localExposurePart[0] = static_cast<float>(tile % across) / zoom;
+            candidate.localExposurePart[1] = (zoom - 1.0f - static_cast<float>(tile / across)) / zoom;
+            candidate.localExposurePart[2] = 1.0f / zoom;
+        }
 
         // Wave C (4.3B): Phototools Depth-of-Field camera parameters & focus tracking
         const bool inBuildSkipDof =

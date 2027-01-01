@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<panel name="panel_login">
+  <panel.string name="forgot_password_url">https://secondlife.com/my/account/request.php?lang=ja-JP</panel.string>
+  <panel.string name="ServerComboTooltip">既存のグリッドまたはＵＲＩ</panel.string>
+  <panel name="login">
+    <panel.string name="another_account">別のアカウント</panel.string>
+    <panel.string name="welcome">ようこそ</panel.string>
+    <panel.string name="password_needed">パスワードが必要</panel.string>
+    <panel.string name="ask_username">ログインするにはユーザ名を入力してください。</panel.string>
+    <panel.string name="ask_password">ログインするにはこのアカウントのパスワードを入力してください。</panel.string>
+    <panel.string name="new_password">新しいパスワード</panel.string>
+    <panel.string name="saved_password">保存したパスワードを使う</panel.string>
+    <panel.string name="add_grid">グリッドを追加…</panel.string>
+    <panel.string name="mode">モード：</panel.string>
+    <panel.string name="version">バージョン [VERSION]</panel.string>
+    <panel.string name="pause_film">映像を一時停止</panel.string>
+    <panel.string name="play_film">映像を再生</panel.string>
+    <wildfire_field label="ユーザ名" name="username_edit" tool_tip="登録時に自分で選んだユーザ名（例：bobsmith12、Steller Sunshineなど）" />
+    <wildfire_field label="パスワード" name="password_edit" />
+    <wildfire_button label="表示" name="password_show_btn" tool_tip="パスワードテキストを表示する。" />
+    <wildfire_button label="隠す" name="password_hide_btn" tool_tip="パスワードテキストを隠す。" />
+    <wildfire_button label="ユーザ名を記憶" name="remember_username_check" />
+    <wildfire_button label="パスワードを記憶" name="remember_check" />
+    <wildfire_button label="ログイン" name="connect_btn" />
+    <panel name="start_location_panel">
+      <wildfire_pick label="リージョン名" name="start_location_combo" tool_tip="開始地点">
+        <wildfire_pick.item label="最後にログアウトした場所" name="MyLastLocation" />
+        <wildfire_pick.item label="ホーム" name="MyHome" />
+        <wildfire_pick.item label="リージョン名を入力…" name="Typeregionname" />
+      </wildfire_pick>
+    </panel>
+    <panel name="grid_panel">
+      <wildfire_pick label="グリッドのアドレス" name="server_combo" />
+    </panel>
+    <wildfire_button label="新しいパスワード" name="password_new_btn" />
+    <wildfire_button label="アカウントを削除" name="remove_user_btn" tool_tip="このユーザ名を削除" />
+    <wildfire_button label="別のアカウント" name="another_account_btn" />
+    <wildfire_button label="保存したアカウント" name="saved_accounts_btn" />
+    <wildfire_button label="初期設定" name="preferences_btn" />
+    <wildfire_button label="グリッドの状態" name="grid_status_btn" />
+    <wildfire_button label="パスワードを忘れましたか？" name="forgot_password_btn" />
+    <wildfire_button label="アカウントを作成" name="create_account_btn" />
+    <wildfire_pick name="mode_combo" tool_tip="最も使い慣れているビューアのスタイルを選択して、デフォルトを適切に設定します。">
+      <wildfire_pick.item label="モダン" name="Modern" />
+      <wildfire_pick.item label="ハイブリッド" name="Hybrid" />
+      <wildfire_pick.item label="テキスト" name="Text" />
+    </wildfire_pick>
+    <wildfire_button label="従来のログイン画面" name="firestorm_login_btn" />
+  </panel>
+</panel>

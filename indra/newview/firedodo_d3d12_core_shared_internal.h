@@ -107,6 +107,7 @@ extern std::string firedodoBuildSpecializedLitMeshPsHlsl(
     bool alphaMaskDiscard,
     bool pbrEmissiveRgb);
 extern const char* firedodoGetGpuSkinningComputeHlsl() noexcept;
+extern const char* firedodoGetSkinnedTangentComputeHlsl() noexcept;
 extern const char* firedodoGetDepthThinGBufferVelocityPrepassHlsl() noexcept;
 extern const char* firedodoGetHiZPyramidAndPredicationComputeHlsl() noexcept;
 extern const char* firedodoGetComputeAutoExposureHlsl() noexcept;
@@ -114,6 +115,7 @@ extern const char* firedodoGetGpuBcnMipAndCompressComputeHlsl() noexcept;
 extern const char* firedodoGetDlssReactiveMaskComputeHlsl() noexcept;
 extern const char* firedodoGetDxrHdrReflectionCompositeHlsl() noexcept;
 extern const char* firedodoGetWboitResolveHlsl() noexcept;
+extern const char* firedodoGetPpllOitResolveAndClearHlsl() noexcept;
 extern const char* firedodoGetDxrDenoiseHlsl() noexcept;
 extern const char* firedodoGetNativeVrsComputeHlsl() noexcept;
 extern const char* firedodoGetNativeTaaResolveComputeHlsl() noexcept;
@@ -122,6 +124,7 @@ extern const char* firedodoGetNativeSsgiComputeHlsl() noexcept;
 extern const char* firedodoGetNativeSsrComputeHlsl() noexcept;
 extern const char* firedodoGetNativeSsrMinHiZComputeHlsl() noexcept;
 extern const char* firedodoGetNativeContactShadowsComputeHlsl() noexcept;
+extern const char* firedodoGetNativeSkinSeparableSssComputeHlsl() noexcept;
 extern const char* firedodoGetNativeVolumetricFogComputeHlsl() noexcept;
 extern const char* firedodoGetScreenSpaceSunShadowComputeHlsl() noexcept;
 extern bool firedodoSupportsD3D12Sm66Bindless(ID3D12Device* dev) noexcept;
@@ -164,6 +167,9 @@ extern bool firedodoPrepareNativeD3D12DlssFrame(
     bool* outResetHistory,
     bool hasEngineExposureTexture = false) noexcept;
 
+// The smallest size the DLSS level in use takes, 0 x 0 when it takes only one.
+extern void firedodoGetNativeD3D12DlssLeastSize(std::uint32_t& outWidth, std::uint32_t& outHeight) noexcept;
+
 extern bool firedodoRecordNativeD3D12DlssEvaluateHdr(
     ID3D12GraphicsCommandList* cmdList,
     ID3D12Resource* worldHdrInput,
@@ -199,7 +205,11 @@ extern void firedodoSetCurrentFrameDlssRrEvalDecision(bool willEvaluate) noexcep
 extern bool firedodoQueryCurrentFrameDlssRrEvalDecision() noexcept;
 extern void firedodoSetCurrentFrameSkipHandDenoiseForRr(bool skipHandDenoise) noexcept;
 extern bool firedodoQueryCurrentFrameSkipHandDenoiseForRr() noexcept;
+extern void firedodoSetCurrentFrameRestirTemporalDenoiseActive(bool active) noexcept;
+extern bool firedodoQueryCurrentFrameRestirTemporalDenoiseActive() noexcept;
 extern bool firedodoIsDxrRestirDiReadyForFrame(std::uint32_t renderWidth, std::uint32_t renderHeight) noexcept;
+extern bool firedodoWasLastDxrRestirGiDispatched() noexcept;
+extern void firedodoSetDxrTeleportBlasBurstActive(bool active) noexcept;
 extern void firedodoResetDxrRestirHistoryForSnapshot() noexcept;
 extern void firedodoPublishDxrActivePunctualLightCount(std::uint32_t activeCount) noexcept;
 extern std::uint32_t firedodoQueryDxrActivePunctualLightCount() noexcept;
@@ -235,9 +245,18 @@ extern bool firedodoEvaluateNativeD3D12DlssRrPreTonemap(
     ID3D12Resource* hitDistanceGuide = nullptr,
     ID3D12GraphicsCommandList* cmdList = nullptr,
     ID3D12Resource* transparencyHintInput = nullptr,
-    D3D12_RESOURCE_STATES transparencyHintInputState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) noexcept;
+    D3D12_RESOURCE_STATES transparencyHintInputState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    ID3D12Resource* sssGuideInput = nullptr,
+    D3D12_RESOURCE_STATES sssGuideInputState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) noexcept;
 extern bool firedodoIsNativeRtxBudgetSuppressed() noexcept;
 extern bool firedodoIsNativePtVramSoftPressure() noexcept;
+extern std::uint64_t firedodoQueryBridgeDeferredReleaseBytes() noexcept;
+extern std::uint64_t firedodoQueryDxrReservedVramForResumeBytes() noexcept;
+extern bool firedodoIsUrgentSlabReclaimRequested() noexcept;
+namespace firedodo_streamline
+{
+    extern bool hasDlssRrPendingRetryReady() noexcept;
+}
 extern void firedodoSetAsyncDxrDeferWaitForDirectOverlap(bool defer) noexcept;
 extern bool firedodoHasPendingAsyncDxrCompute() noexcept;
 extern bool firedodoFinishPendingAsyncDxrComputeOnDirectQueue() noexcept;
@@ -461,9 +480,11 @@ namespace firedodo_d3d12_cutover
     {
         U64 lastTransformHash = 0u;
         U64 lastSliceRevision = 0u;
+        U64 lastArenaGeneration = 0u;
         std::array<float, 12> lastWorldAffine3x4{};
         U64 lastSeenFrame = 0u;
         U32 cooldownRemaining = 0u;
+        U8 mapsWithout = 0x0Fu; // one bit per cascade whose stored map was drawn without this caster
         bool hasLastTransform = false;
     };
 
@@ -472,23 +493,34 @@ namespace firedodo_d3d12_cutover
     public:
         static constexpr U32 kCooldownFrames = 12u;
         static constexpr U64 kEvictUnseenFrames = 240u;
+        static constexpr U8 kAllMaps = static_cast<U8>((1u << kDirectNativeCsmStaticCacheCascadeCount) - 1u);
 
         void clear() noexcept
         {
             slots.clear();
+            drawDupOrdinals.clear();
+            mapDrawnAt.fill(0u);
             liveCount = 0u;
             usedCount = 0u;
             frameCounter = 0u;
         }
 
+        // Tells for every draw whether it counts as moving, and which stored cascade maps were drawn
+        // without it. Those cascades must draw it on top of the stored map: a caster that comes to rest
+        // leaves the moving ones at once, but the stored maps are redrawn one after the other.
         void prepareFrame(
             const std::vector<D3D12NativeMeshDrawItem>& draws,
             const std::array<float, 3>& cameraOrigin,
-            std::vector<U8>& outEffectiveDynamic)
+            U64 arenaGeneration,
+            std::vector<U8>& outEffectiveDynamic,
+            std::vector<U8>& outMapsWithout)
         {
             ++frameCounter;
             outEffectiveDynamic.assign(draws.size(), 0u);
+            outMapsWithout.assign(draws.size(), 0u);
+            drawDupOrdinals.assign(draws.size(), kUntracked);
             const U64 curFrame = frameCounter;
+            const U64 lastMapDrawnAt = *std::max_element(mapDrawnAt.begin(), mapDrawnAt.end());
 
             const std::size_t minNeeded = std::max<std::size_t>(256u, draws.size() * 2u);
             if (slots.empty() || ((usedCount + draws.size()) * 10u >= slots.size() * 7u && slots.size() < minNeeded * 2u))
@@ -527,9 +559,12 @@ namespace firedodo_d3d12_cutover
                     outEffectiveDynamic[di] = 1u;
                     continue;
                 }
+                // Leaves and netting drawn with blending cast shadows from this opacity on. They never count
+                // as moving here, but a stored map can lack them like any other caster.
+                const bool isBlendedCaster = draw.pipelineKind == 2u && draw.baseColor[3] >= 0.65f;
                 if (draw.isTerrain || draw.isWater || draw.isWaterExclusion ||
                     draw.isParticle || draw.isHudAttachment || draw.riggedAvatarId != 0u ||
-                    draw.pipelineKind >= 2u)
+                    (draw.pipelineKind >= 2u && !isBlendedCaster))
                 {
                     if (draw.isDynamicShadowCaster)
                     {
@@ -538,12 +573,7 @@ namespace firedodo_d3d12_cutover
                     continue;
                 }
 
-                StaticCasterTrackerKey key{
-                    draw.drawId,
-                    draw.firstIndex,
-                    draw.indexCount,
-                    draw.baseVertex,
-                    0u};
+                StaticCasterTrackerKey key = trackerKey(draw, 0u);
 
                 Slot* found = findSlot(key);
                 while (found != nullptr && found->entry.lastSeenFrame == curFrame)
@@ -551,6 +581,7 @@ namespace firedodo_d3d12_cutover
                     ++key.dupOrdinal;
                     found = findSlot(key);
                 }
+                drawDupOrdinals[di] = key.dupOrdinal;
 
                 // R106: Treat texture-animated foliage (kPbrAuthoredTextureAnimation = 8192u) and
                 // in-place static-arena vertex revisions as dynamic shadow casters so animated trees
@@ -561,7 +592,9 @@ namespace firedodo_d3d12_cutover
                     auto& entry = found->entry;
                     const bool canUseHashCompare =
                         draw.staticWorldTransformHash != 0u && entry.lastTransformHash != 0u;
+                    // A repack of the arena gives every slice a new revision without changing its shape.
                     if (!movedNow &&
+                        arenaGeneration == entry.lastArenaGeneration &&
                         draw.dxrSliceRevision != 0u &&
                         entry.lastSliceRevision != 0u &&
                         draw.dxrSliceRevision != entry.lastSliceRevision)
@@ -592,33 +625,53 @@ namespace firedodo_d3d12_cutover
                     if (movedNow)
                     {
                         entry.cooldownRemaining = kCooldownFrames;
+                        entry.mapsWithout = kAllMaps;
                     }
-                    else if (entry.cooldownRemaining > 0u)
+                    else
                     {
-                        --entry.cooldownRemaining;
+                        if (entry.cooldownRemaining > 0u)
+                        {
+                            --entry.cooldownRemaining;
+                        }
+                        if (lastMapDrawnAt > entry.lastSeenFrame)
+                        {
+                            for (std::size_t ci = 0u; ci < mapDrawnAt.size(); ++ci)
+                            {
+                                if (mapDrawnAt[ci] > entry.lastSeenFrame)
+                                {
+                                    entry.mapsWithout |= static_cast<U8>(1u << ci);
+                                }
+                            }
+                        }
                     }
 
                     entry.lastTransformHash = draw.staticWorldTransformHash;
                     entry.lastSliceRevision = draw.dxrSliceRevision;
+                    entry.lastArenaGeneration = arenaGeneration;
                     if (!useFastHashPath || !canUseHashCompare)
                     {
                         entry.lastWorldAffine3x4 = buildCurAffine(draw);
                     }
                     entry.lastSeenFrame = curFrame;
                     entry.hasLastTransform = true;
-                    outEffectiveDynamic[di] = (movedNow || entry.cooldownRemaining > 0u) ? 1u : 0u;
+                    outMapsWithout[di] = entry.mapsWithout;
+                    outEffectiveDynamic[di] = (isBlendedCaster
+                        ? draw.isDynamicShadowCaster
+                        : (movedNow || entry.cooldownRemaining > 0u)) ? 1u : 0u;
                 }
                 else
                 {
                     StaticCasterMotionEntry fresh{};
                     fresh.lastTransformHash = draw.staticWorldTransformHash;
                     fresh.lastSliceRevision = draw.dxrSliceRevision;
+                    fresh.lastArenaGeneration = arenaGeneration;
                     fresh.lastWorldAffine3x4 = buildCurAffine(draw);
                     fresh.lastSeenFrame = curFrame;
                     fresh.cooldownRemaining = movedNow ? kCooldownFrames : 0u;
                     fresh.hasLastTransform = true;
                     insertEntry(key, fresh, curFrame);
-                    outEffectiveDynamic[di] = movedNow ? 1u : 0u;
+                    outMapsWithout[di] = fresh.mapsWithout;
+                    outEffectiveDynamic[di] = (isBlendedCaster ? draw.isDynamicShadowCaster : movedNow) ? 1u : 0u;
                 }
             }
 
@@ -633,13 +686,57 @@ namespace firedodo_d3d12_cutover
             }
         }
 
+        // Stored maps have been drawn anew this frame, one bit each in drawnMaps. isInThem(di) tells
+        // whether draw di went into them. mapsWithout is what prepareFrame gave for the same draws.
+        template <typename IsInThemFn>
+        void noteStoredMapsDrawn(
+            const std::vector<D3D12NativeMeshDrawItem>& draws,
+            const std::vector<U8>& mapsWithout,
+            U8 drawnMaps,
+            IsInThemFn&& isInThem) noexcept
+        {
+            for (std::size_t ci = 0u; ci < mapDrawnAt.size(); ++ci)
+            {
+                if ((drawnMaps & (1u << ci)) != 0u)
+                {
+                    mapDrawnAt[ci] = frameCounter;
+                }
+            }
+            const std::size_t drawCount = std::min({draws.size(), mapsWithout.size(), drawDupOrdinals.size()});
+            for (std::size_t di = 0u; di < drawCount; ++di)
+            {
+                if (drawDupOrdinals[di] == kUntracked)
+                {
+                    continue;
+                }
+                const U8 nowWithout = static_cast<U8>(isInThem(di)
+                    ? (mapsWithout[di] & ~drawnMaps)
+                    : (mapsWithout[di] | drawnMaps));
+                if (nowWithout == mapsWithout[di])
+                {
+                    continue;
+                }
+                if (Slot* const slot = findSlot(trackerKey(draws[di], drawDupOrdinals[di])))
+                {
+                    slot->entry.mapsWithout = nowWithout;
+                }
+            }
+        }
+
     private:
+        static constexpr U32 kUntracked = 0xFFFFFFFFu;
+
         struct Slot
         {
             StaticCasterTrackerKey key{};
             StaticCasterMotionEntry entry{};
             U8 state = 0u; // 0 = empty, 1 = occupied
         };
+
+        static StaticCasterTrackerKey trackerKey(const D3D12NativeMeshDrawItem& draw, U32 dupOrdinal) noexcept
+        {
+            return {draw.drawId, draw.firstIndex, draw.indexCount, draw.baseVertex, dupOrdinal};
+        }
 
         static std::size_t hashKey(const StaticCasterTrackerKey& k) noexcept
         {
@@ -721,6 +818,8 @@ namespace firedodo_d3d12_cutover
         }
 
         std::vector<Slot> slots;
+        std::vector<U32> drawDupOrdinals; // per draw of the current frame
+        std::array<U64, kDirectNativeCsmStaticCacheCascadeCount> mapDrawnAt{}; // in frames of frameCounter
         std::size_t liveCount = 0u;
         std::size_t usedCount = 0u;
         U64 frameCounter = 0u;
@@ -893,6 +992,7 @@ namespace firedodo_d3d12_cutover
     extern U64 sRiggedAlphaOrderedDraws;
     extern U64 sRiggedAlphaTwoPassDraws;
     extern U64 sRiggedAlphaWboitDraws;
+    extern U64 sRiggedAlphaPpllDraws;
     extern U64 sRiggedPbrGeometricAlphaDraws;
     extern U64 sLegacyAlphaNearGeometryDraws;
 
@@ -1077,6 +1177,13 @@ namespace firedodo_d3d12_cutover
             ? kLargeGpuHeadroomFloorBytes
             : kVramPressureTierHeadroomBytes;
         return dxgiUsage + headroomFloor > dxgiBudget;
+    }
+
+    // What counts against the world texture budget. Holes in the memory blocks are closed by moving textures together:
+    // throwing textures out only makes more of them. They count when the card itself runs short.
+    inline U64 worldTexBytesAgainstBudget(U64 residentBytes, U64 blockBytes, U64 dxgiBudget, U64 dxgiUsage) noexcept
+    {
+        return worldTexVramPressureTierActive(dxgiBudget, dxgiUsage) ? std::max(residentBytes, blockBytes) : residentBytes;
     }
 
     inline bool worldTexVramPressureTierAccepts(const WorldTexEvictionRank& rank, U64 curViewerFrame) noexcept
@@ -1324,6 +1431,7 @@ namespace firedodo_d3d12_cutover
     bool legacyAlphaNearGeometryEnabled() noexcept;
     bool riggedAlphaOrderedTrialEnabled() noexcept;
     bool riggedAlphaWboitEnabled() noexcept;
+    bool exactRiggedOitEnabled() noexcept;
     const FiredodoRenderSettingsSnapshot& activeRenderSettings(
         FiredodoRenderSettingsSnapshot& fallbackStorage) noexcept;
     U32 activeViewerFrameCount32() noexcept;
@@ -1334,6 +1442,8 @@ namespace firedodo_d3d12_cutover
     bool worldTexRequiresLegacyEmissiveRgb(U64 key) noexcept;
     bool worldTexWantsBc7MaterialQuality(U64 key) noexcept;
     void noteWorldTexBc7MaterialQuality(U64 key) noexcept;
+    bool worldTexIsLinearData(U64 key) noexcept;
+    void noteWorldTexLinearData(U64 key) noexcept;
     WorldTexRole worldTexRoleOf(U64 key) noexcept;
     U32 worldTexRoleSlotOf(U64 key) noexcept;
     U32 worldTexTrackedRoleCount() noexcept;
@@ -1367,7 +1477,8 @@ namespace firedodo_d3d12_cutover
         bool isAlphaOnlyFormat,
         U64 frameStamp,
         const WorldTextureSlotOwner& owner,
-        bool forceCpuOnly = false) noexcept;
+        bool forceCpuOnly = false,
+        LLImageRaw* decoded = nullptr) noexcept;
 
     // Exports from firedodo_d3d12_core_world_tex_commit.cpp
     void clearWorldTextureMipRestoreLocked() noexcept;

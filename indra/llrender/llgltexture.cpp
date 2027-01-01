@@ -183,7 +183,14 @@ bool LLGLTexture::createGLTexture()
 
 bool LLGLTexture::createGLTexture(S32 discard_level, const LLImageRaw* imageraw, S32 usename, bool to_create, S32 category, bool defer_copy, LLGLuint* tex_name)
 {
-    llassert(mGLTexturep.notNull());
+    if (mGLTexturep.isNull())
+    {
+        generateGLTexture();
+    }
+    if (mGLTexturep.isNull())
+    {
+        return false;
+    }
 
     bool ret = mGLTexturep->createGLTexture(discard_level, imageraw, usename, to_create, category, defer_copy, tex_name) ;
 

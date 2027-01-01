@@ -444,6 +444,7 @@ void firedodoLogD3D12TextureFetchProgress()
         << " transitionOtherStateTotal=" << progress.transitionOtherStateTotal
         << " rawNotifyAcceptedTotal=" << sD3D12RawNotifyAccepted.load(std::memory_order_relaxed)
         << " rawNotifyRejectedTotal=" << sD3D12RawNotifyRejected.load(std::memory_order_relaxed)
+        << " rawNotNeededTotal=" << firedodoWorldRawNotNeededTotal()
         << " worldRawReferencesClearedTotal=" << sD3D12WorldRawReferencesCleared.load(std::memory_order_relaxed)
         << LL_ENDL;
 }
@@ -1896,19 +1897,30 @@ void LLViewerFetchedTexture::cleanup()
 }
 
 //access the fast cache
-void LLViewerFetchedTexture::loadFromFastCache()
+bool LLViewerFetchedTexture::loadFromFastCache(bool allowDefer)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
     if(!mInFastCacheList)
     {
-        return; //no need to access the fast cache.
+        return true; //no need to access the fast cache.
     }
-    mInFastCacheList = false;
-
-    add(LLTextureFetch::sCacheAttempt, 1.0);
 
     LLTimer fastCacheTimer;
-    mRawImage = LLAppViewer::getTextureCache()->readFromFastCache(getID(), mRawDiscardLevel);
+    if (allowDefer)
+    {
+        const auto status = LLAppViewer::getTextureCache()->tryReadPreview(getID(), mRawImage, mRawDiscardLevel);
+        if (status == LLTextureCache::PreviewReadStatus::Pending)
+        {
+            return false; // stay in mFastCacheList until the background preview reader finishes
+        }
+    }
+    else
+    {
+        mRawImage = LLAppViewer::getTextureCache()->readPreview(getID(), mRawDiscardLevel);
+    }
+
+    mInFastCacheList = false;
+    add(LLTextureFetch::sCacheAttempt, 1.0);
     if(mRawImage.notNull())
     {
         F32 cachReadTime = fastCacheTimer.getElapsedTimeF32();
@@ -1917,6 +1929,7 @@ void LLViewerFetchedTexture::loadFromFastCache()
         record(LLTextureFetch::sCacheHitRate, LLUnits::Ratio::fromValue(1));
         sample(LLTextureFetch::sCacheReadLatency, cachReadTime);
 
+        mRawIsThumbnail = true;
         mFullWidth = mRawImage->getWidth() << mRawDiscardLevel;
         mFullHeight = mRawImage->getHeight() << mRawDiscardLevel;
         setTexelsPerImage();
@@ -1978,6 +1991,7 @@ void LLViewerFetchedTexture::loadFromFastCache()
     {
         record(LLTextureFetch::sCacheHitRate, LLUnits::Ratio::fromValue(0));
     }
+    return true;
 }
 
 void LLViewerFetchedTexture::setForSculpt()
@@ -3102,6 +3116,7 @@ bool LLViewerFetchedTexture::processFetchResults(S32& desired_discard, S32 curre
             tester->updateTextureLoadingStats(this, mRawImage, LLAppViewer::getTextureFetch()->isFromLocalCache(mID));
         }
         mRawDiscardLevel = fetch_discard;
+        mRawIsThumbnail = false;
         if ((mRawImage->getDataSize() > 0 && mRawDiscardLevel >= 0) &&
             (current_discard < 0 || mRawDiscardLevel < current_discard))
         {
@@ -3625,8 +3640,23 @@ bool LLViewerFetchedTexture::updateFetch()
             mD3D12RejectedRawDiscard = mRequestedDiscardLevel;
         }
         bool nativeRawAccepted = false;
-        if (!processFetchResults(desired_discard, current_discard, fetch_discard, decode_priority,
-                                (finishingForcedRawRecovery || mipRestoreDiscard >= 0) ? &nativeRawAccepted : nullptr))
+        const bool delivered = finished && completedWithResult && mRawImage.notNull() &&
+            !finishingForcedRawRecovery && mipRestoreDiscard < 0;
+        const bool processed = processFetchResults(desired_discard, current_discard, fetch_discard, decode_priority,
+                                (finishingForcedRawRecovery || mipRestoreDiscard >= 0) ? &nativeRawAccepted : nullptr);
+        if (delivered && mHasFetcher && !mIsFetching && (mNeedsCreateTexture || !processed) &&
+            !needsToSaveRawImage() && mLoadedCallbackList.empty() && firedodoIsNativeD3D12FullCutoverActive())
+        {
+            // The picture is here, so the request only keeps others out of the window. The other list can share it.
+            const ETexListType otherList = getTextureListType() == TEX_LIST_STANDARD ? TEX_LIST_SCALE : TEX_LIST_STANDARD;
+            const LLViewerFetchedTexture* other = gTextureList.findImage(mID, otherList);
+            if (!other || !other->hasFetcher())
+            {
+                LLAppViewer::getTextureFetch()->deleteRequest(getID(), true);
+                mHasFetcher = false;
+            }
+        }
+        if (!processed)
         {
             return false;
         }
@@ -3868,7 +3898,10 @@ bool LLViewerFetchedTexture::updateFetch()
             mBoostLevel == LLGLTexture::BOOST_NONE && getType() == LLViewerTexture::LOD_TEXTURE &&
             mMaxVirtualSize > 256.f * 256.f && getTotalNumFaces() > 0;
         const U32 activeRequests = static_cast<U32>(LLAppViewer::getTextureFetch()->getNumRequests());
-        const U32 outstandingRequests = activeRequests;
+        // Pictures that wait to be taken over hold memory but no request: past a few dozen they count too.
+        constexpr U32 kFreeWaitingPictures = 32u;
+        const U32 waitingPictures = static_cast<U32>(gTextureList.mCreateTextureList.size());
+        const U32 outstandingRequests = activeRequests + (waitingPictures > kFreeWaitingPictures ? waitingPictures - kFreeWaitingPictures : 0u);
         const bool isHighPrioHudOrUi =
             (mBoostLevel >= LLGLTexture::BOOST_HUD && mBoostLevel < LLGLTexture::BOOST_MAX_LEVEL);
         const bool missingOrPreviewOnly =
@@ -3912,16 +3945,24 @@ bool LLViewerFetchedTexture::updateFetch()
         U32 effectiveRequestLimit = isHighPrioHudOrUi
             ? std::max<U32>(requestLimit, 80u)
             : requestLimit;
+        const bool isRemoteAvatarHighPrio =
+            !isSelfAvatarHighPrio &&
+            (mBoostLevel == LLGLTexture::BOOST_AVATAR ||
+             mBoostLevel == LLGLTexture::BOOST_AVATAR_BAKED);
         if (isSelfAvatarHighPrio || isCloudParticleTex)
         {
             effectiveRequestLimit = std::max<U32>(effectiveRequestLimit, 96u);
+        }
+        else if (isRemoteAvatarHighPrio)
+        {
+            effectiveRequestLimit = std::max<U32>(effectiveRequestLimit, 88u);
         }
         if (urgentVisibleAlphaMaskBaseMip)
         {
             effectiveRequestLimit = std::max<U32>(effectiveRequestLimit, 88u);
         }
         const bool exemptWorldBacklog =
-            isHighPrioHudOrUi || isSelfAvatarHighPrio || isCloudParticleTex || rawConsumer || urgentVisibleAlphaMaskBaseMip ||
+            isHighPrioHudOrUi || isSelfAvatarHighPrio || isRemoteAvatarHighPrio || isCloudParticleTex || rawConsumer || urgentVisibleAlphaMaskBaseMip ||
             (outstandingRequests < 32u) || initialBaseMipFetch || bypassMissingOrPreviewStall;
         const bool inspectWorldBacklog = outstandingRequests < effectiveRequestLimit && !exemptWorldBacklog;
         firedodo_d3d12_texture_flow::Backlog backlog{};
@@ -4752,8 +4793,14 @@ void LLViewerFetchedTexture::destroyRawImage(bool* nativeRawAccepted)
                             : static_cast<U64>(reinterpret_cast<std::uintptr_t>(static_cast<LLViewerTexture*>(this)));
                         const bool isFastCacheOrCoarseMip =
                             mRawImage->getWidth() <= 64 && mRawImage->getHeight() <= 64;
-                        const bool isCoarsePreviewPlaceholder =
-                            isFastCacheOrCoarseMip && (mRawDiscardLevel > 2 || mFullWidth <= 0 || mFullHeight <= 0);
+                        const bool fullSizeUnknown = mFullWidth <= 0 || mFullHeight <= 0;
+                        // A small picture of a large texture is not worth a file in the disk cache.
+                        const bool isFarMip = isFastCacheOrCoarseMip && (mRawDiscardLevel > 2 || fullSizeUnknown);
+                        // Only the thumbnail stands in for a picture that is still to come. What the fetcher delivers is
+                        // the real one, however small: far away the scene asks for 64 x 64. When that answer passed for a
+                        // stand-in too, it was dropped, the 16 x 16 thumbnail stayed on the wall and the same picture was
+                        // loaded again every 24 frames for as long as it was in view.
+                        const bool isCoarsePreviewPlaceholder = isFarMip && (mRawIsThumbnail || fullSizeUnknown);
                         const U16 taggedFullWidth = (isCoarsePreviewPlaceholder || mFullWidth <= 0)
                             ? 0u
                             : static_cast<U16>(std::min<U32>(static_cast<U32>(mFullWidth), 65535u));
@@ -4790,7 +4837,7 @@ void LLViewerFetchedTexture::destroyRawImage(bool* nativeRawAccepted)
                             mID.mData,
                             taggedFullWidth,
                             taggedFullHeight,
-                            !isCoarsePreviewPlaceholder &&
+                            !isFarMip &&
                                 taggedFullWidth > 0u &&
                                 taggedFullHeight > 0u &&
                                 (mFTType == FTT_DEFAULT && mUrl.empty() && mID.notNull() && !mForSculpt));
@@ -4803,7 +4850,7 @@ void LLViewerFetchedTexture::destroyRawImage(bool* nativeRawAccepted)
                             mRawImage->getData(),
                             static_cast<U32>(mRawImage->getComponents()),
                             mGLTexturep && (mGLTexturep->getPrimaryFormat() == GL_ALPHA),
-                            allowNewSlot, role, earlyTrial, observeBc5Raw);
+                            allowNewSlot, role, earlyTrial, observeBc5Raw, mRawImage);
                         rawHandoffStatus = accepted;
                         (accepted ? sD3D12RawNotifyAccepted : sD3D12RawNotifyRejected).fetch_add(1u, std::memory_order_relaxed);
                         if (nativeRawAccepted)
@@ -4921,7 +4968,8 @@ void LLViewerFetchedTexture::destroyRawImage(bool* nativeRawAccepted)
                         /*allowNewSlotAllocation=*/true,
                         firedodo_d3d12_bc5::RawRole::Unknown,
                         earlyTrial,
-                        false);
+                        false,
+                        mRawImage);
                     (accepted ? sD3D12RawNotifyAccepted : sD3D12RawNotifyRejected).fetch_add(1u, std::memory_order_relaxed);
                     if (nativeRawAccepted)
                     {
@@ -4957,6 +5005,7 @@ void LLViewerFetchedTexture::destroyRawImage(bool* nativeRawAccepted)
 
         mIsRawImageValid = false;
         mRawDiscardLevel = INVALID_DISCARD_LEVEL;
+        mRawIsThumbnail = false;
     }
 }
 
@@ -5112,6 +5161,7 @@ void LLViewerFetchedTexture::readbackRawImage()
         {
             mIsRawImageValid = true;
             mRawDiscardLevel = mGLTexturep->getDiscardLevel();
+            mRawIsThumbnail = false;
         }
     }
 }

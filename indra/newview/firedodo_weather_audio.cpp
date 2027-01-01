@@ -36,7 +36,7 @@ namespace firedodo_weather
     {
         constexpr float kPi = 3.14159265358979323846f;
         constexpr float kTwoPi = 6.28318530717958647692f;
-        constexpr std::size_t kChunkFrames = 2048u; // ~46.4 ms at 44.1 kHz
+        constexpr std::size_t kChunkFrames = 1024u; // ~23.2 ms at 44.1 kHz (cuts footstep latency in half)
 
         inline float clamp01(float v) noexcept
         {
@@ -171,6 +171,10 @@ namespace firedodo_weather
         std::atomic<float> gWeatherAudioUnderRoof{0.0f};
         std::atomic<float> gWeatherAudioEnclosure{0.0f};
         std::atomic<float> gWeatherAudioRoofDistM{32.0f};
+        std::atomic<std::uint64_t> gWeatherSnowStepSerial{0u};
+        std::atomic<float> gWeatherSnowStepIntensity{0.0f};
+        std::atomic<float> gWeatherSnowStepPanR{0.5f};
+        std::atomic<bool> gWeatherSnowStepIsSlush{false};
     } // namespace
 
     void publishWeatherAudioShelterMetrics(
@@ -191,6 +195,29 @@ namespace firedodo_weather
         outUnderRoof = gWeatherAudioUnderRoof.load(std::memory_order_relaxed);
         outEnclosure = gWeatherAudioEnclosure.load(std::memory_order_relaxed);
         outRoofDistM = gWeatherAudioRoofDistM.load(std::memory_order_relaxed);
+    }
+
+    void publishWeatherSnowFootstepEvent(
+        float intensity,
+        float panR,
+        bool isSlush) noexcept
+    {
+        gWeatherSnowStepIntensity.store(clamp01(intensity), std::memory_order_relaxed);
+        gWeatherSnowStepPanR.store(sanitizeF(panR, 0.10f, 0.90f, 0.5f), std::memory_order_relaxed);
+        gWeatherSnowStepIsSlush.store(isSlush, std::memory_order_relaxed);
+        gWeatherSnowStepSerial.fetch_add(1u, std::memory_order_release);
+    }
+
+    void readWeatherSnowFootstepEvent(
+        std::uint64_t& outSerial,
+        float& outIntensity,
+        float& outPanR,
+        bool& outIsSlush) noexcept
+    {
+        outSerial = gWeatherSnowStepSerial.load(std::memory_order_acquire);
+        outIntensity = gWeatherSnowStepIntensity.load(std::memory_order_relaxed);
+        outPanR = gWeatherSnowStepPanR.load(std::memory_order_relaxed);
+        outIsSlush = gWeatherSnowStepIsSlush.load(std::memory_order_relaxed);
     }
 
     float WeatherAudioSynth::PinkState::process(float white) noexcept
@@ -251,14 +278,26 @@ namespace firedodo_weather
         mCurUnderwater = 0.0f;
         mCurOutdoorCutoffHz = 17500.0f;
         mCurWindPanR = 0.5f;
+        mCurWetness = 0.0f;
+        mCurSleet = 0.0f;
+        mCurHail = 0.0f;
+        mCurWaterProx = 0.0f;
+        mCurOceanEnergy = 0.0f;
+        mGustCooldownSec = 6.0f;
         mLfoPhaseA = 0.0f;
         mLfoPhaseB = 1.73f;
+        mOceanWavePhaseA = 0.0f;
+        mOceanWavePhaseB = 2.15f;
         mPinkRainL = {};
         mPinkRainR = {};
         mPinkWindL = {};
         mPinkWindR = {};
         mPinkRoofL = {};
         mPinkRoofR = {};
+        mPinkOceanL = {};
+        mPinkOceanR = {};
+        mPinkUnderwL = {};
+        mPinkUnderwR = {};
         mRainToneL = {};
         mRainToneR = {};
         mWindBpLowL = {};
@@ -267,12 +306,23 @@ namespace firedodo_weather
         mWindBpHighR = {};
         mRoofToneL = {};
         mRoofToneR = {};
+        mOceanLpL = {};
+        mOceanLpR = {};
+        mOceanFoamBpL = {};
+        mOceanFoamBpR = {};
+        mUnderwLpL = {};
+        mUnderwLpR = {};
         mOutdoorOccLpL = {};
         mOutdoorOccLpR = {};
         for (auto& d : mDrops) d = {};
+        for (auto& s : mSnowSteps) s = {};
+        mNextSnowStepSlot = 0u;
+        mLastSnowStepSerial = 0u;
+        mLastThunderCancelSerial = 0u;
         mThunderDuckEnv = 0.0f;
         mPendingThunders.clear();
         mActiveThunders.clear();
+        mActiveGusts.clear();
     }
 
     void WeatherAudioSynth::setSampleRate(std::uint32_t sampleRate) noexcept
@@ -296,7 +346,19 @@ namespace firedodo_weather
             "wind",
             "snow_wind",
             "thunder_close",
-            "thunder_distant"
+            "thunder_distant",
+            "snow_step",
+            "rain_roof_light",
+            "rain_drip",
+            "sleet_roof",
+            "wind_indoor",
+            "wind_gust",
+            "ocean_calm",
+            "ocean_storm",
+            "underwater",
+            "snow_step_slush",
+            "hail_outdoor",
+            "hail_roof"
         };
         const std::string sep = (!directoryPath.empty() && (directoryPath.back() == '/' || directoryPath.back() == '\\'))
             ? ""
@@ -351,6 +413,18 @@ namespace firedodo_weather
         if (mUserThunderDistantVariants.empty())
         {
             scanVariants("thunder_distant", mUserThunderDistantVariants);
+        }
+        if (mUserSnowStepVariants.empty())
+        {
+            scanVariants("snow_step", mUserSnowStepVariants);
+        }
+        if (mUserSnowStepSlushVariants.empty())
+        {
+            scanVariants("snow_step_slush", mUserSnowStepSlushVariants);
+        }
+        if (mUserWindGustVariants.empty())
+        {
+            scanVariants("wind_gust", mUserWindGustVariants);
         }
     }
 
@@ -410,6 +484,100 @@ namespace firedodo_weather
         }
     }
 
+    void WeatherAudioSynth::triggerSnowStepVoice(
+        float intensity,
+        float panR,
+        bool isSlush,
+        float temperatureC) noexcept
+    {
+        const float effInt = clamp01(intensity);
+        if (effInt <= 0.02f) return;
+
+        auto rand01 = [this]() noexcept -> float {
+            return clamp01(nextWhite() * 0.5f + 0.5f);
+        };
+        SnowStepVoice& sv = mSnowSteps[mNextSnowStepSlot];
+        mNextSnowStepSlot = (mNextSnowStepSlot + 1u) % mSnowSteps.size();
+        sv = {};
+        sv.active = true;
+        sv.isSlush = isSlush;
+        sv.ageSec = 0.0f;
+        sv.intensity = effInt;
+        sv.panR = sanitizeF(panR, 0.15f, 0.85f, 0.5f);
+
+        if (isSlush && (!mUserSnowStepSlushVariants.empty() || hasUserLayer(LayerId::SnowStepSlush)))
+        {
+            sv.useUserClip = true;
+            if (!mUserSnowStepSlushVariants.empty())
+            {
+                sv.clipVariantIdx = (static_cast<std::size_t>(rand01() * static_cast<float>(mUserSnowStepSlushVariants.size()))
+                    % mUserSnowStepSlushVariants.size()) + 1u;
+            }
+            else
+            {
+                sv.clipVariantIdx = 0u;
+            }
+            sv.durationSec = 1.10f;
+        }
+        else if (!mUserSnowStepVariants.empty())
+        {
+            sv.useUserClip = true;
+            sv.clipVariantIdx = (static_cast<std::size_t>(rand01() * static_cast<float>(mUserSnowStepVariants.size()))
+                % mUserSnowStepVariants.size()) + 1u;
+            sv.durationSec = 1.10f;
+        }
+        else if (hasUserLayer(LayerId::SnowStep))
+        {
+            sv.useUserClip = true;
+            sv.clipVariantIdx = 0u;
+            sv.durationSec = 1.10f;
+        }
+        else
+        {
+            // Phase 6: Deep sub-zero snow (-8..-20 C) produces a crisper, higher-pitched brittle crystal squeak;
+            // near-freezing snow (-1..+1 C) softens; wet slush (>= 0.5 C) squishes low.
+            const float coldPowder01 = clamp01((-2.0f - sanitizeF(temperatureC, -25.0f, 45.0f, -4.0f)) / 14.0f);
+            sv.useUserClip = false;
+            sv.durationSec = isSlush ? (0.165f + rand01() * 0.055f) : (0.145f + rand01() * 0.055f);
+            sv.toeDelaySec = 0.052f + rand01() * 0.026f;
+            sv.crunchFreqHz = isSlush
+                ? (1150.0f + rand01() * 950.0f)
+                : ((2450.0f + coldPowder01 * 1450.0f) + rand01() * (2100.0f + coldPowder01 * 650.0f));
+            sv.thumpFreqHz = isSlush
+                ? (140.0f + rand01() * 75.0f)
+                : (170.0f + coldPowder01 * 40.0f + rand01() * 95.0f);
+            sv.grainRateHz = isSlush
+                ? (130.0f + rand01() * 90.0f)
+                : ((215.0f + coldPowder01 * 95.0f) + rand01() * (185.0f + coldPowder01 * 55.0f));
+            sv.grainEnv = 0.85f;
+        }
+    }
+
+    void WeatherAudioSynth::triggerGustVoice(float windEnergy, float gustiness, float panR) noexcept
+    {
+        if (mActiveGusts.size() >= 2u) return;
+        const bool hasVariants = !mUserWindGustVariants.empty();
+        const bool hasBase = hasUserLayer(LayerId::WindGust);
+        auto rand01 = [this]() noexcept -> float {
+            return clamp01(nextWhite() * 0.5f + 0.5f);
+        };
+        ActiveGustVoice gv{};
+        gv.useVariant = hasVariants;
+        // V17: Synthesize a procedural stereo band-passed wind whoosh when no external gust clips exist.
+        gv.useProcedural = (!hasVariants && !hasBase);
+        gv.variantIdx = hasVariants
+            ? (static_cast<std::size_t>(rand01() * static_cast<float>(mUserWindGustVariants.size())) % mUserWindGustVariants.size())
+            : 0u;
+        gv.cursorFrame = 0u;
+        gv.ageSec = 0.0f;
+        gv.durationSec = 1.9f + rand01() * 1.4f;
+        gv.baseFreqHz = 140.0f + rand01() * 90.0f;
+        gv.peakFreqHz = 360.0f + windEnergy * 240.0f + rand01() * 120.0f;
+        gv.panR = std::clamp(panR + (rand01() - 0.5f) * 0.30f, 0.12f, 0.88f);
+        gv.gain = std::clamp(0.45f + 0.45f * windEnergy * (0.5f + 0.5f * gustiness), 0.35f, 0.95f);
+        mActiveGusts.push_back(gv);
+    }
+
     void WeatherAudioSynth::triggerThunderVoice(
         const PendingThunder& pt,
         const WeatherAudioControlState& ctrl) noexcept
@@ -433,17 +601,28 @@ namespace firedodo_weather
 
         // Pick user clip (multi-variant if present, else base layer)
         const auto& variants = v.isClose ? mUserThunderCloseVariants : mUserThunderDistantVariants;
+        const LoadedClip* chosenClip = nullptr;
         if (!variants.empty())
         {
             v.useUserClip = true;
-            v.clipVariantIdx = static_cast<std::size_t>(rand01() * static_cast<float>(variants.size())) % variants.size();
-            v.clipVariantIdx += 1u; // 1-based indicates variant vector; 0 indicates base mUserClips
+            const std::size_t idx = static_cast<std::size_t>(rand01() * static_cast<float>(variants.size())) % variants.size();
+            v.clipVariantIdx = idx + 1u; // 1-based indicates variant vector; 0 indicates base mUserClips
+            chosenClip = &variants[idx];
         }
         else
         {
             const LayerId clipId = v.isClose ? LayerId::ThunderClose : LayerId::ThunderDistant;
             v.useUserClip = hasUserLayer(clipId);
             v.clipVariantIdx = 0u;
+            if (v.useUserClip)
+            {
+                chosenClip = &mUserClips[static_cast<std::size_t>(clipId)];
+            }
+        }
+        if (chosenClip && !chosenClip->stereoPcm.empty())
+        {
+            const float clipSec = static_cast<float>(chosenClip->stereoPcm.size() / 2u) / static_cast<float>(mSampleRate);
+            v.durationSec = std::clamp(clipSec + 0.05f, 1.0f, 14.0f);
         }
         v.clipCursor = 0u;
 
@@ -506,6 +685,24 @@ namespace firedodo_weather
         const float dtSample = 1.0f / sr;
         const float blockSec = static_cast<float>(frameCount) * dtSample;
 
+        // Detect newly triggered snow/slush footsteps (suppressed indoors under roof or underwater)
+        if (ctrl.active && ctrl.snowStepSerial != 0u && ctrl.snowStepSerial != mLastSnowStepSerial)
+        {
+            mLastSnowStepSerial = ctrl.snowStepSerial;
+            if (clamp01(ctrl.underRoof) < 0.65f && clamp01(ctrl.underwaterFactor) < 0.35f)
+            {
+                triggerSnowStepVoice(ctrl.snowStepIntensity, ctrl.snowStepPanR, ctrl.snowStepIsSlush, ctrl.temperatureC);
+            }
+        }
+
+        // Flush queued delayed thunder immediately when user leaves a thunderstorm preset
+        if (ctrl.thunderCancelSerial != mLastThunderCancelSerial)
+        {
+            mLastThunderCancelSerial = ctrl.thunderCancelSerial;
+            mPendingThunders.clear();
+            mActiveThunders.clear();
+        }
+
         // Detect newly triggered lightning bolts and queue distance-delayed thunder (v_sound = 343 m/s)
         if (ctrl.active && ctrl.lightningBoltId != 0u && ctrl.lightningBoltId != mLastBoltId)
         {
@@ -546,6 +743,11 @@ namespace firedodo_weather
         const float tgtUnderRoof = clamp01(ctrl.underRoof);
         const float tgtEnclosure = clamp01(ctrl.enclosure);
         const float tgtUnderwater = clamp01(ctrl.underwaterFactor);
+        const float tgtWetness = ctrl.active ? clamp01(ctrl.wetness) : 0.0f;
+        const float tgtSleet = ctrl.active ? clamp01(ctrl.sleetFactor) : 0.0f;
+        const float tgtHail = ctrl.active ? clamp01(ctrl.hailIntensity) : 0.0f;
+        const float tgtWaterProx = ctrl.active ? clamp01(ctrl.waterProximity01) : 0.0f;
+        const float tgtOceanEnergy = ctrl.active ? clamp01(ctrl.oceanEnergy01) : 0.0f;
         const float roofDistM = sanitizeF(ctrl.roofDistM, 1.0f, 32.0f, 32.0f);
 
         // Compute listener-relative stereo pan for wind direction
@@ -568,8 +770,36 @@ namespace firedodo_weather
         const bool hasUserRainL = hasUserLayer(LayerId::RainLight);
         const bool hasUserRainH = hasUserLayer(LayerId::RainHeavy);
         const bool hasUserRoof  = hasUserLayer(LayerId::RainRoof);
+        const bool hasUserRoofL = hasUserLayer(LayerId::RainRoofLight);
+        const bool hasUserDrip  = hasUserLayer(LayerId::RainDrip);
+        const bool hasUserSleet = hasUserLayer(LayerId::SleetRoof);
+        const bool hasUserHailOut = hasUserLayer(LayerId::HailOutdoor);
+        const bool hasUserHailRoof = hasUserLayer(LayerId::HailRoof);
         const bool hasUserWind  = hasUserLayer(LayerId::Wind);
+        const bool hasUserWindIn = hasUserLayer(LayerId::WindIndoor);
         const bool hasUserSnowW = hasUserLayer(LayerId::SnowWind);
+        const bool hasUserOceanC = hasUserLayer(LayerId::OceanCalm);
+        const bool hasUserOceanS = hasUserLayer(LayerId::OceanStorm);
+        const bool hasUserUnderW = hasUserLayer(LayerId::Underwater);
+        const bool hasAnyGust = hasUserLayer(LayerId::WindGust) || !mUserWindGustVariants.empty();
+
+        // Schedule occasional one-shot wind gusts synchronized with live gustiness (only during strong wind > 7.5 m/s).
+        // V17: Always available via procedural DSP fallback even without external user audio files.
+        (void)hasAnyGust;
+        if (ctrl.active && (tgtWind * 16.0f) > 7.5f && tgtGust > 0.25f)
+        {
+            mGustCooldownSec -= blockSec;
+            if (mGustCooldownSec <= 0.0f)
+            {
+                triggerGustVoice(clamp01(tgtWind * 0.85f), tgtGust, tgtWindPanR);
+                const float r = clamp01(nextWhite() * 0.5f + 0.5f);
+                mGustCooldownSec = std::clamp((14.0f - tgtGust * 7.5f) * (0.65f + 0.70f * r), 4.5f, 18.0f);
+            }
+        }
+        else if (mGustCooldownSec < 3.5f)
+        {
+            mGustCooldownSec = 3.5f;
+        }
 
         for (std::size_t fi = 0u; fi < frameCount; ++fi)
         {
@@ -581,10 +811,15 @@ namespace firedodo_weather
             mCurUnderRoof += (tgtUnderRoof - mCurUnderRoof) * smoothOcc;
             mCurEnclosure += (tgtEnclosure - mCurEnclosure) * smoothOcc;
             mCurUnderwater += (tgtUnderwater - mCurUnderwater) * smoothFast;
+            mCurWetness += (tgtWetness - mCurWetness) * smoothOcc;
+            mCurSleet += (tgtSleet - mCurSleet) * smoothFast;
+            mCurHail += (tgtHail - mCurHail) * smoothFast;
+            mCurWaterProx += (tgtWaterProx - mCurWaterProx) * smoothOcc;
+            mCurOceanEnergy += (tgtOceanEnergy - mCurOceanEnergy) * smoothOcc;
             mCurOutdoorCutoffHz += (tgtCutoffHz - mCurOutdoorCutoffHz) * smoothOcc;
             mCurWindPanR += (tgtWindPanR - mCurWindPanR) * smoothOcc;
 
-            if (mCurMaster <= 1e-4f && mActiveThunders.empty())
+            if (mCurMaster <= 1e-4f && mActiveThunders.empty() && mActiveGusts.empty())
             {
                 outInterleavedLR[fi * 2u + 0u] = 0.0f;
                 outInterleavedLR[fi * 2u + 1u] = 0.0f;
@@ -654,10 +889,34 @@ namespace firedodo_weather
                 // --- 2. Indoor roof-patter layer (activated smoothly when under roof) ---
                 if (mCurUnderRoof > 0.02f)
                 {
-                    if (hasUserRoof)
+                    if (hasUserRoof || hasUserRoofL || hasUserSleet)
                     {
                         float rfL = 0.0f, rfR = 0.0f;
-                        sampleLoopClip(LayerId::RainRoof, rfL, rfR);
+                        const float heavyRoofMix = clamp01((mCurRain - 0.18f) / 0.48f);
+                        if (hasUserRoofL && hasUserRoof)
+                        {
+                            float rlL = 0.0f, rlR = 0.0f, rhL = 0.0f, rhR = 0.0f;
+                            sampleLoopClip(LayerId::RainRoofLight, rlL, rlR);
+                            sampleLoopClip(LayerId::RainRoof, rhL, rhR);
+                            rfL = rlL * (1.0f - heavyRoofMix) + rhL * heavyRoofMix;
+                            rfR = rlR * (1.0f - heavyRoofMix) + rhR * heavyRoofMix;
+                        }
+                        else if (hasUserRoof)
+                        {
+                            sampleLoopClip(LayerId::RainRoof, rfL, rfR);
+                        }
+                        else if (hasUserRoofL)
+                        {
+                            sampleLoopClip(LayerId::RainRoofLight, rfL, rfR);
+                        }
+                        if (hasUserSleet && mCurSleet > 0.02f)
+                        {
+                            float slL = 0.0f, slR = 0.0f;
+                            sampleLoopClip(LayerId::SleetRoof, slL, slR);
+                            const float slW = clamp01(mCurSleet * 0.85f);
+                            rfL = rfL * (1.0f - slW) + slL * slW;
+                            rfR = rfR * (1.0f - slW) + slR * slW;
+                        }
                         const float rfGain = 0.55f * std::sqrt(mCurRain) * mCurUnderRoof;
                         outRoofL += rfL * rfGain;
                         outRoofR += rfR * rfGain;
@@ -678,6 +937,60 @@ namespace firedodo_weather
                         if ((nextWhite() * 0.5f + 0.5f) < roofDropProb)
                         {
                             spawnDrop(true, mCurRain, roofDistM);
+                        }
+                    }
+                }
+            }
+
+            // --- 2b. Post-rain eaves/roof dripping during the drying phase ---
+            if (hasUserDrip && mCurWetness > 0.10f && mCurRain < 0.28f)
+            {
+                float drL = 0.0f, drR = 0.0f;
+                sampleLoopClip(LayerId::RainDrip, drL, drR);
+                const float dryFadeIn = clamp01((0.28f - mCurRain) / 0.22f);
+                const float wetFade = clamp01((mCurWetness - 0.10f) / 0.55f);
+                const float roofBoost = 0.45f + 0.55f * mCurUnderRoof;
+                const float drGain = 0.46f * wetFade * dryFadeIn * roofBoost;
+                outRoofL += drL * drGain;
+                outRoofR += drR * drGain;
+            }
+
+            // --- 2c. Hard icy hail clatter outdoors & hammering on roofs ---
+            if (mCurHail > 0.005f)
+            {
+                if (hasUserHailOut)
+                {
+                    float hOL = 0.0f, hOR = 0.0f;
+                    sampleLoopClip(LayerId::HailOutdoor, hOL, hOR);
+                    const float hGain = 0.72f * std::sqrt(mCurHail);
+                    outOutdoorL += hOL * hGain;
+                    outOutdoorR += hOR * hGain;
+                }
+                else
+                {
+                    // Procedural icy hailstone transient sparks when no WAV is installed
+                    const float hailProb = (38.0f + 195.0f * mCurHail) * dtSample;
+                    if ((nextWhite() * 0.5f + 0.5f) < hailProb)
+                    {
+                        spawnDrop(false, mCurHail * 1.15f, roofDistM);
+                    }
+                }
+                if (mCurUnderRoof > 0.02f)
+                {
+                    if (hasUserHailRoof)
+                    {
+                        float hRL = 0.0f, hRR = 0.0f;
+                        sampleLoopClip(LayerId::HailRoof, hRL, hRR);
+                        const float hrGain = 0.70f * std::sqrt(mCurHail) * mCurUnderRoof;
+                        outRoofL += hRL * hrGain;
+                        outRoofR += hRR * hrGain;
+                    }
+                    else
+                    {
+                        const float hRoofProb = (26.0f + 130.0f * mCurHail) * dtSample;
+                        if ((nextWhite() * 0.5f + 0.5f) < hRoofProb)
+                        {
+                            spawnDrop(true, mCurHail * 1.25f, roofDistM);
                         }
                     }
                 }
@@ -704,12 +1017,24 @@ namespace firedodo_weather
                 }
             }
 
-            // --- 3. Dynamic wind & blizzard howl ---
-            const float effWindEnergy = clamp01(mCurWind * 0.85f + mCurSnow * 0.30f);
-            if (effWindEnergy > 0.03f)
+            // --- 3. Dynamic wind & blizzard howl (strictly silent below ~3.2 m/s, never forced by calm snow) ---
+            const float curWindMs = mCurWind * 16.0f;
+            const float windT = clamp01((curWindMs - 3.2f) / (15.0f - 3.2f));
+            const float effWindEnergy = windT * windT * (3.0f - 2.0f * windT);
+            if (effWindEnergy > 0.01f)
             {
                 float wL = 0.0f, wR = 0.0f;
-                if (hasUserSnowW && mCurSnow > 0.35f)
+                if (hasUserSnowW && hasUserWind && mCurSnow > 0.15f)
+                {
+                    const float snowMix = clamp01((mCurSnow - 0.15f) / 0.40f);
+                    float wAL = 0.0f, wAR = 0.0f, wBL = 0.0f, wBR = 0.0f;
+                    sampleLoopClip(LayerId::Wind, wAL, wAR);
+                    sampleLoopClip(LayerId::SnowWind, wBL, wBR);
+                    const float g = (0.45f * (1.0f - snowMix) + 0.48f * snowMix) * effWindEnergy * (0.75f + 0.35f * gustLfo);
+                    wL = (wAL * (1.0f - snowMix) + wBL * snowMix) * g;
+                    wR = (wAR * (1.0f - snowMix) + wBR * snowMix) * g;
+                }
+                else if (hasUserSnowW && mCurSnow > 0.35f)
                 {
                     sampleLoopClip(LayerId::SnowWind, wL, wR);
                     const float g = 0.48f * effWindEnergy * (0.75f + 0.35f * gustLfo);
@@ -727,16 +1052,17 @@ namespace firedodo_weather
                 {
                     const float pWL = mPinkWindL.process(nextWhite());
                     const float pWR = mPinkWindR.process(nextWhite());
+                    const float icyWind01 = clamp01((-5.0f - sanitizeF(ctrl.temperatureC, -25.0f, 45.0f, 16.0f)) / 14.0f);
                     const float lowFc  = 110.0f + effWindEnergy * 240.0f + gustLfo * 140.0f * mCurGust;
-                    const float highFc = 520.0f + effWindEnergy * 780.0f + gustLfo * 480.0f * (0.35f + mCurSnow * 0.65f);
+                    const float highFc = 520.0f + effWindEnergy * 780.0f + icyWind01 * 280.0f + gustLfo * 480.0f * (0.35f + std::max(mCurSnow, icyWind01 * 0.6f) * 0.65f);
                     float lp1L, bp1L, hp1L, lp1R, bp1R, hp1R;
                     float lp2L, bp2L, hp2L, lp2R, bp2R, hp2R;
                     mWindBpLowL.process(pWL, lowFc, 2.2f + mCurGust * 1.4f, sr, lp1L, bp1L, hp1L);
                     mWindBpLowR.process(pWR, lowFc * 1.04f, 2.2f + mCurGust * 1.4f, sr, lp1R, bp1R, hp1R);
-                    mWindBpHighL.process(pWL, highFc, 3.1f + mCurSnow * 1.8f, sr, lp2L, bp2L, hp2L);
-                    mWindBpHighR.process(pWR, highFc * 0.96f, 3.1f + mCurSnow * 1.8f, sr, lp2R, bp2R, hp2R);
+                    mWindBpHighL.process(pWL, highFc, 3.1f + mCurSnow * 1.8f + icyWind01 * 0.75f, sr, lp2L, bp2L, hp2L);
+                    mWindBpHighR.process(pWR, highFc * 0.96f, 3.1f + mCurSnow * 1.8f + icyWind01 * 0.75f, sr, lp2R, bp2R, hp2R);
 
-                    const float howlW = 0.14f + 0.28f * mCurSnow + 0.22f * mCurGust;
+                    const float howlW = 0.14f + 0.28f * mCurSnow + 0.22f * mCurGust + 0.11f * icyWind01;
                     const float windGain = 0.38f * effWindEnergy * (0.65f + 0.55f * gustLfo);
                     wL = (bp1L * 0.72f + bp2L * howlW) * windGain;
                     wR = (bp1R * 0.72f + bp2R * howlW) * windGain;
@@ -745,6 +1071,120 @@ namespace firedodo_weather
                 const float panR = std::sqrt(std::max(0.0f, mCurWindPanR)) * 1.4142f;
                 outOutdoorL += wL * panL;
                 outOutdoorR += wR * panR;
+
+                // --- 3b. Cozy indoor structural wind draft/howl when enclosed during high wind ---
+                if (hasUserWindIn && mCurEnclosure > 0.15f && effWindEnergy > 0.22f)
+                {
+                    float wiL = 0.0f, wiR = 0.0f;
+                    sampleLoopClip(LayerId::WindIndoor, wiL, wiR);
+                    const float encW = clamp01((mCurEnclosure - 0.15f) / 0.65f);
+                    const float wiGain = 0.48f * effWindEnergy * encW * (0.72f + 0.42f * gustLfo);
+                    outRoofL += wiL * wiGain;
+                    outRoofR += wiR * wiGain;
+                }
+            }
+
+            // --- 3c. One-shot stereo wind gusts (user clips or V17 procedural fallback) ---
+            for (std::size_t gi = 0u; gi < mActiveGusts.size(); )
+            {
+                auto& gv = mActiveGusts[gi];
+                if (gv.useProcedural)
+                {
+                    gv.ageSec += dtSample;
+                    if (gv.ageSec < gv.durationSec)
+                    {
+                        const float u = clamp01(gv.ageSec / std::max(gv.durationSec, 0.2f));
+                        const float bell = std::sin(u * 3.14159265f);
+                        const float env = bell * std::sqrt(std::max(0.0f, bell));
+                        const float freq = gv.baseFreqHz + (gv.peakFreqHz - gv.baseFreqHz) * env;
+                        float lpL, bpL, hpL, lpR, bpR, hpR;
+                        gv.bpL.process(nextWhite() * 0.35f, freq, 2.2f, sr, lpL, bpL, hpL);
+                        gv.bpR.process(nextWhite() * 0.35f, freq * 1.04f, 2.2f, sr, lpR, bpR, hpR);
+                        const float pL = std::sqrt(std::max(0.0f, 1.0f - gv.panR)) * 1.4142f;
+                        const float pR = std::sqrt(std::max(0.0f, gv.panR)) * 1.4142f;
+                        const float gScale = env * gv.gain * 0.28f;
+                        outOutdoorL += (bpL * 0.75f + lpL * 0.25f) * pL * gScale;
+                        outOutdoorR += (bpR * 0.75f + lpR * 0.25f) * pR * gScale;
+                        ++gi;
+                    }
+                    else
+                    {
+                        mActiveGusts.erase(mActiveGusts.begin() + static_cast<std::ptrdiff_t>(gi));
+                    }
+                }
+                else
+                {
+                    const LoadedClip* gClip = gv.useVariant
+                        ? ((gv.variantIdx < mUserWindGustVariants.size()) ? &mUserWindGustVariants[gv.variantIdx] : nullptr)
+                        : &mUserClips[static_cast<std::size_t>(LayerId::WindGust)];
+                    if (gClip && gv.cursorFrame < (gClip->stereoPcm.size() / 2u))
+                    {
+                        const float pL = std::sqrt(std::max(0.0f, 1.0f - gv.panR)) * 1.4142f;
+                        const float pR = std::sqrt(std::max(0.0f, gv.panR)) * 1.4142f;
+                        outOutdoorL += gClip->stereoPcm[gv.cursorFrame * 2u + 0u] * pL * gv.gain;
+                        outOutdoorR += gClip->stereoPcm[gv.cursorFrame * 2u + 1u] * pR * gv.gain;
+                        ++gv.cursorFrame;
+                        ++gi;
+                    }
+                    else
+                    {
+                        mActiveGusts.erase(mActiveGusts.begin() + static_cast<std::ptrdiff_t>(gi));
+                    }
+                }
+            }
+
+            // --- 3d. Dynamic ocean / shoreline surf driven by live wave/swell energy & water proximity ---
+            if (mCurWaterProx > 0.01f && mCurUnderwater < 0.95f)
+            {
+                float oL = 0.0f, oR = 0.0f;
+                const float stormMix = clamp01((mCurOceanEnergy - 0.25f) / 0.65f);
+                if (hasUserOceanC || hasUserOceanS)
+                {
+                    if (hasUserOceanC && hasUserOceanS)
+                    {
+                        float cL = 0.0f, cR = 0.0f, stL = 0.0f, stR = 0.0f;
+                        sampleLoopClip(LayerId::OceanCalm, cL, cR);
+                        sampleLoopClip(LayerId::OceanStorm, stL, stR);
+                        oL = cL * (1.0f - stormMix) + stL * stormMix;
+                        oR = cR * (1.0f - stormMix) + stR * stormMix;
+                    }
+                    else if (hasUserOceanS)
+                    {
+                        sampleLoopClip(LayerId::OceanStorm, oL, oR);
+                        oL *= (0.35f + 0.65f * stormMix);
+                        oR *= (0.35f + 0.65f * stormMix);
+                    }
+                    else
+                    {
+                        sampleLoopClip(LayerId::OceanCalm, oL, oR);
+                    }
+                }
+                else
+                {
+                    // V17: Procedural stereo shoreline surf & breaking-foam wash when no external WAV/OGG is present.
+                    mOceanWavePhaseA += dtSample * (0.68f + 0.42f * stormMix);
+                    mOceanWavePhaseB += dtSample * (0.43f + 0.28f * stormMix);
+                    if (mOceanWavePhaseA > 6.2831853f) mOceanWavePhaseA -= 6.2831853f;
+                    if (mOceanWavePhaseB > 6.2831853f) mOceanWavePhaseB -= 6.2831853f;
+                    const float surfRollL = 0.55f + 0.45f * std::sin(mOceanWavePhaseA) * (0.65f + 0.35f * std::sin(mOceanWavePhaseB));
+                    const float surfRollR = 0.55f + 0.45f * std::sin(mOceanWavePhaseA + 0.55f) * (0.65f + 0.35f * std::sin(mOceanWavePhaseB - 0.40f));
+                    const float pL = mPinkOceanL.process(nextWhite());
+                    const float pR = mPinkOceanR.process(nextWhite());
+                    float swLpL, swBpL, swHpL, swLpR, swBpR, swHpR;
+                    const float swellHz = 220.0f + 260.0f * stormMix;
+                    mOceanLpL.process(pL, swellHz, 0.72f, sr, swLpL, swBpL, swHpL);
+                    mOceanLpR.process(pR, swellHz, 0.72f, sr, swLpR, swBpR, swHpR);
+                    float fmLpL, fmBpL, fmHpL, fmLpR, fmBpR, fmHpR;
+                    const float foamHz = 980.0f + 1250.0f * stormMix;
+                    mOceanFoamBpL.process(pL, foamHz, 0.85f, sr, fmLpL, fmBpL, fmHpL);
+                    mOceanFoamBpR.process(pR, foamHz, 0.85f, sr, fmLpR, fmBpR, fmHpR);
+                    const float foamAmt = 0.14f + 0.34f * stormMix;
+                    oL = (swLpL * 0.65f + fmBpL * foamAmt) * (0.45f + 0.55f * surfRollL);
+                    oR = (swLpR * 0.65f + fmBpR * foamAmt) * (0.45f + 0.55f * surfRollR);
+                }
+                const float oGain = (0.32f + 0.30f * mCurOceanEnergy) * mCurWaterProx;
+                outOutdoorL += oL * oGain;
+                outOutdoorR += oR * oGain;
             }
 
             // --- 4. Distance-delayed 4-layer physical stereo thunder (whip-crack + sub-bass N-wave + tearing mid-body + rolling 8-tap sub rumble) ---
@@ -792,8 +1232,17 @@ namespace firedodo_weather
                     }
                     const float pL = std::sqrt(std::max(0.0f, 1.0f - tv.panR)) * 1.4142f;
                     const float pR = std::sqrt(std::max(0.0f, tv.panR)) * 1.4142f;
-                    thunderL += sL * pL;
-                    thunderR += sR * pR;
+                    const float fullL = sL * pL;
+                    const float fullR = sR * pR;
+                    // Phase-coherent ~160 Hz sub-bass crossover so real thunder WAVs rumble strongly
+                    // through roofs/walls indoors (exact sum outdoors -> zero coloration!).
+                    const float subAlpha = 1.0f - std::exp(-kTwoPi * 160.0f * dtSample);
+                    tv.lpStateL += (fullL - tv.lpStateL) * subAlpha;
+                    tv.lpStateR += (fullR - tv.lpStateR) * subAlpha;
+                    thunderSubL += tv.lpStateL;
+                    thunderSubR += tv.lpStateR;
+                    thunderL += (fullL - tv.lpStateL);
+                    thunderR += (fullR - tv.lpStateR);
                 }
                 else
                 {
@@ -937,6 +1386,89 @@ namespace firedodo_weather
             mThunderDuckEnv += (thunderPeak - mThunderDuckEnv) * duckAlpha;
             const float rainWindDuck = 1.0f / (1.0f + mThunderDuckEnv * 0.52f);
 
+            // --- 4b. Synthesized powdery snow / wet slush footstep crunch voices ---
+            float snowStepL = 0.0f;
+            float snowStepR = 0.0f;
+            const float stepOutdoorMask = clamp01(1.0f - mCurUnderRoof * 1.45f) * (1.0f - mCurUnderwater);
+            if (stepOutdoorMask > 1e-3f)
+            {
+                for (auto& sv : mSnowSteps)
+                {
+                    if (!sv.active) continue;
+                    sv.ageSec += dtSample;
+                    if (sv.ageSec >= sv.durationSec)
+                    {
+                        sv.active = false;
+                        continue;
+                    }
+                    const float pL = std::sqrt(std::max(0.0f, 1.0f - sv.panR)) * 1.4142f;
+                    const float pR = std::sqrt(std::max(0.0f, sv.panR)) * 1.4142f;
+                    if (sv.useUserClip)
+                    {
+                        const LoadedClip* clipPtr = nullptr;
+                        if (sv.isSlush && (!mUserSnowStepSlushVariants.empty() || hasUserLayer(LayerId::SnowStepSlush)))
+                        {
+                            clipPtr = (sv.clipVariantIdx > 0u && (sv.clipVariantIdx - 1u) < mUserSnowStepSlushVariants.size())
+                                ? &mUserSnowStepSlushVariants[sv.clipVariantIdx - 1u]
+                                : &mUserClips[static_cast<std::size_t>(LayerId::SnowStepSlush)];
+                        }
+                        else
+                        {
+                            clipPtr = (sv.clipVariantIdx > 0u && (sv.clipVariantIdx - 1u) < mUserSnowStepVariants.size())
+                                ? &mUserSnowStepVariants[sv.clipVariantIdx - 1u]
+                                : &mUserClips[static_cast<std::size_t>(LayerId::SnowStep)];
+                        }
+                        if (clipPtr && sv.clipCursor < (clipPtr->stereoPcm.size() / 2u))
+                        {
+                            const float gain = sv.intensity * 0.65f * stepOutdoorMask;
+                            snowStepL += clipPtr->stereoPcm[sv.clipCursor * 2u + 0u] * pL * gain;
+                            snowStepR += clipPtr->stereoPcm[sv.clipCursor * 2u + 1u] * pR * gain;
+                            ++sv.clipCursor;
+                        }
+                        else
+                        {
+                            sv.active = false;
+                        }
+                    }
+                    else
+                    {
+                        const float a = sv.ageSec;
+                        const float tailFade = clamp01((sv.durationSec - a) * 28.0f);
+                        // Two-stage heel-to-toe snowpack compression envelope
+                        const float heelEnv = std::min(a / 0.011f, 1.0f) * std::exp(-a * 24.0f);
+                        const float dtToe = a - sv.toeDelaySec;
+                        const float toeEnv = (dtToe > 0.0f)
+                            ? (std::min(dtToe / 0.016f, 1.0f) * std::exp(-dtToe * 18.5f))
+                            : 0.0f;
+                        const float bodyEnv = (heelEnv * 0.92f + toeEnv * 0.78f) * tailFade;
+
+                        // Stochastic micro-grain ice-crystal fracture spikes (crisp powdery snow squeak/crunch)
+                        const float uGrain = nextWhite() * 0.5f + 0.5f;
+                        if (uGrain < (sv.grainRateHz * dtSample * (0.45f + 0.85f * bodyEnv)))
+                        {
+                            sv.grainEnv = std::min(1.35f, sv.grainEnv + 0.55f + 0.45f * uGrain);
+                        }
+                        sv.grainEnv *= std::exp(-dtSample / (sv.isSlush ? 0.0065f : 0.0032f));
+
+                        const float wn = nextWhite();
+                        // Bandpass-shaped granular crystal crackle (higher & sharper for dry frost, wetter mid-squish for slush)
+                        const float fcShift = sv.crunchFreqHz * (0.85f + 0.30f * heelEnv);
+                        float cLp, cBp, cHp;
+                        sv.crunchBp.process(wn, fcShift, sv.isSlush ? 1.4f : 2.1f, sr, cLp, cBp, cHp);
+                        // Soft muffled low-end snowpack compression thump
+                        float tLp, tBp, tHp;
+                        sv.thumpBp.process(wn, sv.thumpFreqHz, 1.15f, sr, tLp, tBp, tHp);
+
+                        const float crystalPart = cBp * (0.35f + 1.25f * sv.grainEnv) * bodyEnv;
+                        const float thumpPart = tBp * bodyEnv * (sv.isSlush ? 1.25f : 0.95f);
+                        const float sample = std::tanh((crystalPart * 1.45f + thumpPart * 0.75f) * sv.intensity * 1.15f)
+                            * 0.38f * stepOutdoorMask;
+                        snowStepL += sample * pL;
+                        snowStepR += sample * pR;
+                    }
+                }
+            }
+
             // --- 5. Smooth indoor & underwater low-pass occlusion filter ---
             const float indoorFactorCur = std::max(mCurEnclosure, mCurUnderRoof * 0.55f);
             const float outdoorGain = (1.0f - indoorFactorCur * 0.68f) * (1.0f - mCurUnderwater * 0.92f);
@@ -948,8 +1480,32 @@ namespace firedodo_weather
             const float subThruGain = (1.0f - indoorFactorCur * 0.32f) * (1.0f - mCurUnderwater * 0.85f);
             const float roofGain = (1.0f - mCurUnderwater);
 
-            const float mixL = (occLpL * outdoorGain + outRoofL * roofGain + thunderSubL * subThruGain) * mCurMaster;
-            const float mixR = (occLpR * outdoorGain + outRoofR * roofGain + thunderSubR * subThruGain) * mCurMaster;
+            float uwL = 0.0f, uwR = 0.0f;
+            if (mCurUnderwater > 0.01f)
+            {
+                if (hasUserUnderW)
+                {
+                    sampleLoopClip(LayerId::Underwater, uwL, uwR);
+                    const float uwGain = 0.58f * mCurUnderwater;
+                    uwL *= uwGain;
+                    uwR *= uwGain;
+                }
+                else
+                {
+                    // V17: Procedural submerged low-frequency pressure & muffled current ambience.
+                    const float driftMod = 0.78f + 0.22f * std::sin(mLfoPhaseA * 0.65f + 0.8f);
+                    const float uwCutoff = 125.0f + 85.0f * driftMod;
+                    float uLpL, uBpL, uHpL, uLpR, uBpR, uHpR;
+                    mUnderwLpL.process(mPinkUnderwL.process(nextWhite()), uwCutoff, 0.78f, sr, uLpL, uBpL, uHpL);
+                    mUnderwLpR.process(mPinkUnderwR.process(nextWhite()), uwCutoff * 1.05f, 0.78f, sr, uLpR, uBpR, uHpR);
+                    const float uwGain = 0.42f * mCurUnderwater * driftMod;
+                    uwL = uLpL * uwGain;
+                    uwR = uLpR * uwGain;
+                }
+            }
+
+            const float mixL = (occLpL * outdoorGain + outRoofL * roofGain + thunderSubL * subThruGain + snowStepL + uwL) * mCurMaster;
+            const float mixR = (occLpR * outdoorGain + outRoofR * roofGain + thunderSubR * subThruGain + snowStepR + uwR) * mCurMaster;
 
             // Gentle soft limiter (zero digital clipping!)
             outInterleavedLR[fi * 2u + 0u] = std::tanh(mixL * 0.92f);
@@ -1002,7 +1558,14 @@ namespace firedodo_weather
                 alSourcei(src, AL_SOURCE_RELATIVE, AL_TRUE);
                 alSourcef(src, AL_GAIN, 1.0f);
                 mOpenAlReady = true;
-                LL_INFOS("WeatherAudio") << "Firedodo LGPL hybrid weather audio initialized on OpenAL Soft." << LL_ENDL;
+                std::size_t loadedBase = 0u;
+                for (std::size_t li = 0u; li < static_cast<std::size_t>(WeatherAudioSynth::LayerId::Count); ++li)
+                {
+                    if (mSynth.hasUserLayer(static_cast<WeatherAudioSynth::LayerId>(li))) ++loadedBase;
+                }
+                LL_INFOS("WeatherAudio") << "Firedodo LGPL hybrid weather audio initialized on OpenAL Soft"
+                                         << " (baseLayers=" << loadedBase << "/" << static_cast<std::size_t>(WeatherAudioSynth::LayerId::Count)
+                                         << ", userDir='" << userSoundDir << "')." << LL_ENDL;
             }
             else
             {

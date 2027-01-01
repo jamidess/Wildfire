@@ -280,8 +280,10 @@ namespace firedodo_d3d12_csm_indirect
         bool useStaticArena,
         std::uint32_t actualArenaMode,
         std::uint8_t candFlags,
-        bool hasExistingMainViewBounds) noexcept
+        bool hasExistingMainViewBounds,
+        std::uint8_t mapsWithout) noexcept
     {
+        constexpr std::uint32_t kOwnBits = kCullFlagShadowAllBitsMask | kCullFlagShadowMapsWithoutMask;
         if (!hasExistingMainViewBounds)
         {
             inoutBounds.indexCount = indexCount;
@@ -292,7 +294,7 @@ namespace firedodo_d3d12_csm_indirect
 
         if ((candFlags & kCsmCandEligible) == 0u)
         {
-            inoutBounds.cullFlags &= ~kCullFlagShadowAllBitsMask;
+            inoutBounds.cullFlags &= ~kOwnBits;
             return;
         }
 
@@ -307,6 +309,10 @@ namespace firedodo_d3d12_csm_indirect
         if (isRigged) shFlags |= kCullFlagShadowRigged;
         if (isSelfOrNear3D) shFlags |= kCullFlagShadowSelfOrNear3D;
         if (hasLocalCenter) shFlags |= kCullFlagShadowHasLocalCenter;
+        if (actualArenaMode == 1u && !isEffDynamic)
+        {
+            shFlags |= (static_cast<std::uint32_t>(mapsWithout) & 0x0Fu) << kCullFlagShadowMapsWithoutShift;
+        }
 
         const bool hasShadowBounds = useStaticArena || hasLocalCenter || isRigged;
         if (hasExistingMainViewBounds && ((inoutBounds.cullFlags & 1u) != 0u))
@@ -370,7 +376,7 @@ namespace firedodo_d3d12_csm_indirect
             }
         }
 
-        inoutBounds.cullFlags = (inoutBounds.cullFlags & ~kCullFlagShadowAllBitsMask) | shFlags;
+        inoutBounds.cullFlags = (inoutBounds.cullFlags & ~kOwnBits) | shFlags;
     }
 
     void fillCsmClassifyCb(
@@ -439,8 +445,12 @@ namespace firedodo_d3d12_csm_indirect
         if (actualArena == 2u && (cb.flags & 8u) == 0u) return 0u;
 
         const std::uint32_t lane = resolveCsmLane(actualArena, isEffDynamic);
+        const std::uint32_t onTopCascadeMask = (lane == 0u)
+            ? ((b.cullFlags >> kCullFlagShadowMapsWithoutShift) & cb.activeDynamicCascadeMask &
+               ~cb.activeStaticCascadeMask & 0x0Fu)
+            : 0u;
         const std::uint32_t activeLaneCascadeMask =
-            (lane == 0u) ? cb.activeStaticCascadeMask : cb.activeDynamicCascadeMask;
+            (lane == 0u) ? (cb.activeStaticCascadeMask | onTopCascadeMask) : cb.activeDynamicCascadeMask;
         if (activeLaneCascadeMask == 0u)
         {
             return 0u;
@@ -578,7 +588,8 @@ namespace firedodo_d3d12_csm_indirect
         {
             if ((csmMask & (1u << ci)) != 0u)
             {
-                bucketMask |= (1u << csmBucketIndex(lane, ci, psoKind));
+                const std::uint32_t laneCi = ((onTopCascadeMask & (1u << ci)) != 0u) ? 1u : lane;
+                bucketMask |= (1u << csmBucketIndex(laneCi, ci, psoKind));
             }
         }
         return bucketMask;
@@ -953,7 +964,15 @@ namespace firedodo_d3d12_csm_indirect
         std::uint32_t chosenContentFarBakeCi = kCsmCascadeCount;
         if (!anyMandatoryFarBake)
         {
-            if (!rawHit[1] && digest.movedStaticCount > 0u)
+            // While C1 changes in every frame, C2 and C3 get every other turn. Otherwise they would keep
+            // the shadows of parts that have moved away for as long as that lasts.
+            const auto hasWaited = [&](std::uint32_t ci) noexcept
+            {
+                return !rawHit[ci] && curFrameSerial - prevSlices[ci].lastBakeFrame >= 4u;
+            };
+            const bool othersTurn =
+                curFrameSerial == prevSlices[1].lastBakeFrame + 1u && (hasWaited(2u) || hasWaited(3u));
+            if (!rawHit[1] && digest.movedStaticCount > 0u && !othersTurn)
             {
                 // Prioritize C1 immediately when a previously-static caster becomes moving
                 // so C1 never retains a stale ghost shadow behind C2/C3 stagger order.
@@ -1095,6 +1114,7 @@ namespace firedodo_d3d12_csm_indirect
             }
         }
 
+        bool onItsWay = false;
         auto makePso = [&](const char* cacheTag, const char* entryPoint, ID3D12PipelineState*& outPso) noexcept -> bool {
             if (outPso) return true;
             std::uint8_t* bytesPtr = nullptr;
@@ -1131,6 +1151,11 @@ namespace firedodo_d3d12_csm_indirect
                     __uuidof(ID3D12PipelineState),
                     reinterpret_cast<void**>(&outPso));
             }
+            if (hrPso == E_PENDING)
+            {
+                onItsWay = true; // written down: this is asked again when it is made
+                return true;
+            }
             return SUCCEEDED(hrPso) && outPso != nullptr;
         };
 
@@ -1141,6 +1166,7 @@ namespace firedodo_d3d12_csm_indirect
             mPipelineInitFailed = true;
             return false;
         }
+        if (onItsWay) return false;
 
         if (mSrvDescStride == 0u)
         {
@@ -1622,7 +1648,9 @@ namespace firedodo_d3d12_csm_indirect
                 if (arenaMode == 0 && (!in.dynamicBuffersReady || !in.dynamicVbv || !in.dynamicIbv)) continue;
 
                 ID3D12PipelineState* lanePso = targetPso;
-                if (psoKind == 0u && (arenaMode == 2 || arenaMode == 0) && in.shadowOpaqueDoubleSidedPso)
+                // Two-sided parts of the still lane are drawn once more by the caller; the other lanes are not.
+                if (psoKind == 0u && lane != static_cast<std::uint32_t>(CsmBucketLane::StaticBaked) &&
+                    in.shadowOpaqueDoubleSidedPso)
                 {
                     lanePso = in.shadowOpaqueDoubleSidedPso;
                 }

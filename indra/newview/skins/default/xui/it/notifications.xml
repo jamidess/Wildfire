@@ -5408,4 +5408,10 @@ Il nome verrà verificato prima di salvare l'assegnazione.
 		<usetemplate name="okbutton" yestext="OK"/>
 	</notification>
 
+	<notification name="WildfireLoginStopped">
+L'ultima volta [APP_NAME] si è chiuso mentre si apriva la nuova schermata di accesso, quindi ora vedi quella classica.
+
+Puoi riprovare quella nuova: scegli «Nuova schermata di accesso» nel menu Viewer.
+	</notification>
+
 </notifications>

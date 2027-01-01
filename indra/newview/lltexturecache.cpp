@@ -26,6 +26,7 @@
 
 #include "llviewerprecompiledheaders.h"
 
+#include <bit>
 #include <chrono>
 #include <cstdlib>
 #include <string_view>
@@ -39,6 +40,7 @@
 #include "llimagej2c.h" // for version control
 #include "lllfsthread.h"
 #include "llviewercontrol.h"
+#include "wildfire_picture_cache.h"
 #if LL_WINDOWS
 #include "llwin32headers.h"
 #endif
@@ -299,6 +301,106 @@ private:
     };
 
     e_state mState;
+    LLPointer<LLImageRaw> mRawImage;
+    S32 mRawDiscardLevel;
+};
+
+static WildfireTexturePreviews::Id previewId(const LLUUID& id)
+{
+    return std::bit_cast<WildfireTexturePreviews::Id>(id.mData);
+}
+
+// The picture, small enough for a preview: 16x16 with four colours, or what fits in another shape. In front of it is what
+// S32 head[4] has in the fast cache.
+static bool makePreview(LLPointer<LLImageRaw> raw, S32 discardlevel, WildfireTexturePreviews::Preview& preview)
+{
+    static_assert(sizeof(preview) == TEXTURE_FAST_CACHE_ENTRY_SIZE);
+    const LLImageDataSharedLock lock(raw);
+    const S32 components = raw->getComponents();
+    S32 width = raw->getWidth();
+    S32 height = raw->getHeight();
+    S32 halvings = 0;
+    while ((width >> halvings) * (height >> halvings) * components > TEXTURE_FAST_CACHE_DATA_SIZE)
+    {
+        ++halvings;
+    }
+    width >>= halvings;
+    height >>= halvings;
+    if (width <= 0 || height <= 0)
+    {
+        return false; // much too long and narrow
+    }
+    if (halvings > 0)
+    {
+        raw = raw->duplicate(); // somebody else may be using the one that was given
+        if (raw->isBufferInvalid() || !raw->scale(width, height))
+        {
+            return false;
+        }
+    }
+    const S32 head[4] = { width, height, components, discardlevel + halvings };
+    preview = {};
+    memcpy(preview.data(), head, sizeof(head));
+    memcpy(preview.data() + sizeof(head), raw->getData(), width * height * components);
+    return true;
+}
+
+// Used instead of LLTextureCacheRemoteWorker when there is one cache for all pictures.
+class WildfirePictureCacheWorker final : public LLTextureCacheWorker
+{
+public:
+    WildfirePictureCacheWorker(LLTextureCache* cache, const LLUUID& id,
+                               const U8* data, S32 datasize, S32 offset,
+                               S32 imagesize, // for writes
+                               LLPointer<LLImageRaw> raw, S32 discardlevel,
+                               LLTextureCache::Responder* responder)
+        : LLTextureCacheWorker(cache, id, data, datasize, offset, imagesize, responder),
+          mRawImage(raw),
+          mRawDiscardLevel(discardlevel)
+    {
+    }
+
+    bool doRead() override
+    {
+        LL_PROFILE_ZONE_SCOPED;
+        const wildfire_picture_cache::Download download = wildfire_picture_cache::read(mID, mOffset, mDataSize);
+        mReadData = download.data;
+        mDataSize = download.bytes;
+        mImageSize = download.pictureBytes;
+        return true;
+    }
+
+    bool doWrite() override
+    {
+        LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
+        // What could not be decoded is not kept.
+        bool written = mRawDiscardLevel >= 0 && !mRawImage->isBufferInvalid();
+        if (written)
+        {
+            WildfireTexturePreviews& previews = wildfire_picture_cache::previews();
+            WildfireTexturePreviews::Preview preview;
+            if (!previews.has(previewId(mID)) && makePreview(mRawImage, mRawDiscardLevel, preview))
+            {
+                previews.write(previewId(mID), preview);
+            }
+            previews.saveNowAndThen();
+
+            // All the data gives the picture in full, even if it was only decoded in part.
+            const S32 doublings = mDataSize >= mImageSize ? mRawDiscardLevel : 0;
+            written = wildfire_picture_cache::write(mID, mRawImage->getWidth() << doublings, mRawImage->getHeight() << doublings,
+                                                    mWriteData, mDataSize, mImageSize);
+        }
+        if (!written)
+        {
+            LL_WARNS_ONCE("TextureCache") << "Could not keep image: " << mID << " Size: " << mImageSize << " DataSize: "
+                                          << mDataSize << " Discard: " << mRawDiscardLevel << LL_ENDL;
+            mDataSize = 0;
+        }
+        mRawImage = nullptr;
+        return true;
+    }
+
+private:
     LLPointer<LLImageRaw> mRawImage;
     S32 mRawDiscardLevel;
 };
@@ -1052,6 +1154,7 @@ LLTextureCache::LLTextureCache(bool threaded)
 #if LL_WINDOWS
       mBodyOpenWatchdogEnabled(threaded && cacheBodyOpenWatchdogEnabled()),
 #endif
+      mOneCache(wildfire_picture_cache::isTheOnlyOne()),
       mWorkersMutex(),
       mHeaderMutex(),
       mListMutex(),
@@ -1248,6 +1351,25 @@ void LLTextureCache::purgeCache(ELLPath location, bool remove_dir)
 {
     LLMutexLock lock(&mHeaderMutex);
 
+    if (mOneCache)
+    {
+        if (mReadOnly)
+        {
+            return; // the other viewer is using it
+        }
+        setDirNames(location);
+        if (LLFile::isdir(mTexturesDirName))
+        {
+            purgeAllTextures(true); // from before there was one cache
+        }
+        wildfire_picture_cache::throwOutEverything();
+        if (!remove_dir)
+        {
+            wildfire_picture_cache::open(mReadOnly); // the viewer goes on with an empty one
+        }
+        return;
+    }
+
     if (!mReadOnly)
     {
         setDirNames(location);
@@ -1287,6 +1409,15 @@ S64 LLTextureCache::initCache(ELLPath location, S64 max_size, bool texture_cache
     LL_PROFILE_ZONE_SCOPED;
 
     llassert_always(getPending() == 0) ; //should not start accessing the texture cache before initialized.
+
+    if (mOneCache)
+    {
+        // Pictures as they were downloaded do not get old when the viewer or its decoder changes.
+        setDirNames(location);
+        wildfire_picture_cache::open(mReadOnly);
+        takeOverOldPreviews();
+        return 0;
+    }
 
     S64 entries_size = (max_size * 36) / 100; //0.36 * max_size
     S64 max_entries = entries_size / (TEXTURE_CACHE_ENTRY_SIZE + TEXTURE_FAST_CACHE_ENTRY_SIZE);
@@ -2294,9 +2425,17 @@ LLTextureCache::handle_t LLTextureCache::readFromCache(const LLUUID& id,
     // Note: checking to see if an entry exists can cause a stall,
     //  so let the thread handle it
     LLMutexLock lock(&mWorkersMutex);
-    LLTextureCacheWorker* worker = new LLTextureCacheRemoteWorker(this, id,
-                                                                  NULL, size, offset,
-                                                                  0, NULL, 0, responder);
+    LLTextureCacheWorker* worker = nullptr;
+    if (mOneCache)
+    {
+        worker = new WildfirePictureCacheWorker(this, id, nullptr, size, offset, 0, nullptr, 0, responder);
+    }
+    else
+    {
+        worker = new LLTextureCacheRemoteWorker(this, id,
+                                                NULL, size, offset,
+                                                0, NULL, 0, responder);
+    }
     handle_t handle = worker->read();
     mReaders[handle] = worker;
     return handle;
@@ -2361,12 +2500,126 @@ LLTextureCache::handle_t LLTextureCache::writeToCache(const LLUUID& id,
     // </FS:ND>
 
     LLMutexLock lock(&mWorkersMutex);
-    LLTextureCacheWorker* worker = new LLTextureCacheRemoteWorker(this, id,
-                                                                  data, datasize, 0,
-                                                                  imagesize, rawimage, discardlevel, responder);
+    LLTextureCacheWorker* worker = nullptr;
+    if (mOneCache)
+    {
+        worker = new WildfirePictureCacheWorker(this, id, data, datasize, 0, imagesize, rawimage, discardlevel, responder);
+    }
+    else
+    {
+        worker = new LLTextureCacheRemoteWorker(this, id,
+                                                data, datasize, 0,
+                                                imagesize, rawimage, discardlevel, responder);
+    }
     handle_t handle = worker->write();
     mWriters[handle] = worker;
     return handle;
+}
+
+static LLPointer<LLImageRaw> decodePreviewRaw(const WildfireTexturePreviews::Preview& preview, S32& discardlevel)
+{
+    S32 head[4];
+    memcpy(head, preview.data(), sizeof(head));
+    const auto [width, height, components, discard] = head;
+    // It comes from the disk, so it is checked before anything is multiplied or shifted.
+    if (width < 1 || height < 1 || width > TEXTURE_FAST_CACHE_DATA_SIZE || height > TEXTURE_FAST_CACHE_DATA_SIZE ||
+        components < 1 || components > MAX_IMAGE_COMPONENTS ||
+        width * height * components > TEXTURE_FAST_CACHE_DATA_SIZE ||
+        discard < 0 || discard > MAX_IMAGE_MIP ||
+        width > (MAX_IMAGE_SIZE >> discard) || height > (MAX_IMAGE_SIZE >> discard))
+    {
+        return nullptr;
+    }
+    LLPointer<LLImageRaw> raw = new LLImageRaw(preview.data() + sizeof(head), width, height, components);
+    if (raw->isBufferInvalid())
+    {
+        return nullptr;
+    }
+    // The decoder cannot go on from a smaller one than this.
+    discardlevel = llmin(discard, MAX_DISCARD_LEVEL);
+    if (discard > discardlevel && !raw->scale(width << (discard - discardlevel), height << (discard - discardlevel)))
+    {
+        return nullptr;
+    }
+    return raw;
+}
+
+//called in the main thread
+LLPointer<LLImageRaw> LLTextureCache::readPreview(const LLUUID& id, S32& discardlevel)
+{
+    if (!mOneCache)
+    {
+        return readFromFastCache(id, discardlevel);
+    }
+
+    WildfireTexturePreviews::Preview preview;
+    if (!wildfire_picture_cache::previews().read(previewId(id), preview))
+    {
+        return nullptr;
+    }
+    return decodePreviewRaw(preview, discardlevel);
+}
+
+void LLTextureCache::prefetchPreview(const LLUUID& id)
+{
+    if (!mOneCache)
+    {
+        return;
+    }
+    wildfire_picture_cache::previews().prefetch(previewId(id));
+}
+
+LLTextureCache::PreviewReadStatus LLTextureCache::tryReadPreview(
+    const LLUUID& id, LLPointer<LLImageRaw>& outRaw, S32& discardlevel)
+{
+    outRaw = nullptr;
+    if (!mOneCache)
+    {
+        outRaw = readFromFastCache(id, discardlevel);
+        return outRaw.notNull() ? PreviewReadStatus::Ready : PreviewReadStatus::Missing;
+    }
+
+    WildfireTexturePreviews::Preview preview;
+    const auto status = wildfire_picture_cache::previews().tryRead(previewId(id), preview);
+    if (status == WildfireTexturePreviews::ReadStatus::Pending)
+    {
+        return PreviewReadStatus::Pending;
+    }
+    if (status == WildfireTexturePreviews::ReadStatus::Ready)
+    {
+        outRaw = decodePreviewRaw(preview, discardlevel);
+        return outRaw.notNull() ? PreviewReadStatus::Ready : PreviewReadStatus::Missing;
+    }
+    return PreviewReadStatus::Missing;
+}
+
+// The first time, the previews of the cache from before come along. Most of its pictures are there ready-made too, so
+// they are not downloaded again, and would never get one.
+void LLTextureCache::takeOverOldPreviews()
+{
+    WildfireTexturePreviews& previews = wildfire_picture_cache::previews();
+    if (mReadOnly || previews.size() != 0)
+    {
+        return;
+    }
+    llifstream list(mHeaderEntriesFileName.c_str(), std::ios::binary);
+    llifstream pictures(mFastCacheFileName.c_str(), std::ios::binary);
+    EntriesInfo info;
+    if (!list.read(reinterpret_cast<char*>(&info), sizeof(info)) || !pictures)
+    {
+        return;
+    }
+    Entry entry;
+    WildfireTexturePreviews::Preview preview;
+    for (U32 i = 0; i < info.mEntries && list.read(reinterpret_cast<char*>(&entry), sizeof(entry)) &&
+                    pictures.read(reinterpret_cast<char*>(preview.data()), preview.size()); ++i)
+    {
+        if (entry.mImageSize > 0)
+        {
+            previews.write(previewId(entry.mID), preview, entry.mTime / (24 * 60 * 60));
+        }
+    }
+    LL_INFOS("TextureCache") << "Previews taken over from the old cache: " << previews.size() << LL_ENDL;
 }
 
 //called in the main thread
@@ -2698,9 +2951,29 @@ void LLTextureCache::removeEntry(S32 idx, Entry& entry, std::string& filename)
     }
 }
 
+S64Bytes LLTextureCache::getUsage()
+{
+    return S64Bytes(mOneCache ? static_cast<S64>(wildfire_picture_cache::usage().bytes) : mTexturesSizeTotal);
+}
+
+S64Bytes LLTextureCache::getMaxUsage()
+{
+    return S64Bytes(mOneCache ? static_cast<S64>(wildfire_picture_cache::usage().mostBytes) : sCacheMaxTexturesSize);
+}
+
+U32 LLTextureCache::getEntries()
+{
+    return mOneCache ? wildfire_picture_cache::usage().files : mHeaderEntriesInfo.mEntries;
+}
+
 bool LLTextureCache::removeFromCache(const LLUUID& id)
 {
     //LL_WARNS() << "Removing texture from cache: " << id << LL_ENDL;
+    if (mOneCache)
+    {
+        wildfire_picture_cache::forget(id);
+        return true;
+    }
     bool ret = false ;
     if (!mReadOnly)
     {

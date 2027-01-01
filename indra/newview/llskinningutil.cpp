@@ -34,6 +34,7 @@
 #include "llvolume.h"
 #include "llrigginginfo.h"
 
+#include <array>
 #include <atomic>
 #include <mutex>
 
@@ -356,14 +357,14 @@ void LLSkinningUtil::updateRiggingInfo(const LLMeshSkinInfo* skin, LLVOAvatar *a
     {
         S32 num_verts = vol_face.mNumVertices;
         S32 num_joints = static_cast<S32>(skin->mJointNames.size());
-        if (num_verts > 0 && vol_face.mWeights && num_joints > 0)
+        if (num_verts > 0 && vol_face.hasWeights() && num_joints > 0)
         {
             LL_PROFILE_ZONE_SCOPED_CATEGORY_AVATAR;
             initJointNums(const_cast<LLMeshSkinInfo*>(skin), avatar);
             if (vol_face.mJointRiggingInfoTab.size()==0)
             {
-                vol_face.mJointRiggingInfoTab.resize(LL_CHARACTER_MAX_ANIMATED_JOINTS);
-                LLJointRiggingInfoTab &rig_info_tab = vol_face.mJointRiggingInfoTab;
+                vol_face.open();
+                std::array<LLJointRiggingInfo, LL_CHARACTER_MAX_ANIMATED_JOINTS> rig_info_tab;
                 for (S32 i=0; i<vol_face.mNumVertices; i++)
                 {
                     LLVector4a& pos = vol_face.mPositions[i];
@@ -401,6 +402,7 @@ void LLSkinningUtil::updateRiggingInfo(const LLMeshSkinInfo* skin, LLVOAvatar *a
                         }
                     }
                 }
+                vol_face.mJointRiggingInfoTab.assign(rig_info_tab.data(), LL_CHARACTER_MAX_ANIMATED_JOINTS);
                 vol_face.mJointRiggingInfoTab.setNeedsUpdate(false);
             }
         }

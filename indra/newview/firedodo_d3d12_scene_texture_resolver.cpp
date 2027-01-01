@@ -454,7 +454,7 @@ namespace firedodo_d3d12_scene
             const float dist = std::sqrt(distSq);
             const float surfaceDist = std::max(0.25f, dist - worldRadius * 0.35f);
             const float projDiameterPx =
-                (2.0f * std::max(0.15f, worldRadius) / surfaceDist) * screenProjPixelsPerMeterAt1m * 1.25f;
+                (2.0f * std::max(0.15f, worldRadius) / surfaceDist) * screenProjPixelsPerMeterAt1m * 1.85f;
             if (!std::isfinite(projDiameterPx) || projDiameterPx >= 1025.0f)
             {
                 return applyGpuMipFeedbackGoalAdjustment(
@@ -647,7 +647,10 @@ namespace firedodo_d3d12_scene
                 {
                     winGoal = std::min<U32>(winGoal, activeDrawScreenGoalDim);
                 }
-                if (!isTerrain && winOwner != kWorldTexOwnerBitSelfAvatar && wi < kDirectNativeWorldTexSlotCount)
+                if (!isTerrain &&
+                    winOwner != kWorldTexOwnerBitSelfAvatar &&
+                    winOwner != kWorldTexOwnerBitOtherAvatar &&
+                    wi < kDirectNativeWorldTexSlotCount)
                 {
                     const U32 resExt =
                         nativeCutoverState().directPresentWorldTexSrcExtentAtomic[wi].load(std::memory_order_relaxed);
@@ -682,7 +685,15 @@ namespace firedodo_d3d12_scene
                 const std::uint8_t gpuMinMip = (feedbackPoolIdx < kDirectNativeWorldTexSlotCount)
                     ? firedodoQueryWorldTexPoolGpuMipFeedback(feedbackPoolIdx)
                     : 0xFFu;
-                if (fetchedTex->getBoostLevel() != LLGLTexture::BOOST_TERRAIN &&
+                const S32 texBoost = fetchedTex->getBoostLevel();
+                const bool isAvatarQualityTex =
+                    activeDrawOwnerBit == kWorldTexOwnerBitSelfAvatar ||
+                    activeDrawOwnerBit == kWorldTexOwnerBitOtherAvatar ||
+                    texBoost == LLGLTexture::BOOST_AVATAR ||
+                    texBoost == LLGLTexture::BOOST_AVATAR_SELF ||
+                    texBoost == LLGLTexture::BOOST_AVATAR_BAKED ||
+                    texBoost == LLGLTexture::BOOST_AVATAR_BAKED_SELF;
+                if (texBoost != LLGLTexture::BOOST_TERRAIN &&
                     residentExt >= 64u &&
                     gpuMinMip < 16u)
                 {
@@ -694,7 +705,7 @@ namespace firedodo_d3d12_scene
                             64u,
                             kDirectNativeWorldTexDim);
                     }
-                    else if (gpuMinMip >= 2u)
+                    else if (gpuMinMip >= 2u && !isAvatarQualityTex)
                     {
                         const U32 neededDim = std::max<U32>(64u, residentExt >> (gpuMinMip - 1u));
                         desiredDim = std::clamp<U32>(
@@ -744,7 +755,10 @@ namespace firedodo_d3d12_scene
                 {
                     winGoal = std::min<U32>(winGoal, activeDrawScreenGoalDim);
                 }
-                if (!isTerrain && winOwner != kWorldTexOwnerBitSelfAvatar && wi < kDirectNativeWorldTexSlotCount)
+                if (!isTerrain &&
+                    winOwner != kWorldTexOwnerBitSelfAvatar &&
+                    winOwner != kWorldTexOwnerBitOtherAvatar &&
+                    wi < kDirectNativeWorldTexSlotCount)
                 {
                     const U32 resExt =
                         nativeCutoverState().directPresentWorldTexSrcExtentAtomic[wi].load(std::memory_order_relaxed);
@@ -943,16 +957,23 @@ namespace firedodo_d3d12_scene
             const bool postTeleportArrivalBoost = inInitialWarmupWindow && interactiveMotion;
             const bool steadyInteractiveTexBudget = !allowWarmupBurst && !gSnapshot && !gHeadlessClient;
             const bool enforceMovingTexColdBudget = isCameraMovingForBudget && steadyInteractiveTexBudget && !postTeleportArrivalBoost;
+            // Give all avatar & animesh draws (including >4m animesh that keep distance-scaled goal
+            // dims) the avatar admission/wall-time lane so static world scenery earlier in Step 2a
+            // cannot exhaust coldMissWallLimitMs or warmBcnRequestsThisFrame before rigged models run.
+            const bool isAvatarPriorityAdmission =
+                isPriorityAvatarTex ||
+                (activeDrawOwnerBit == kWorldTexOwnerBitSelfAvatar) ||
+                (activeDrawOwnerBit == kWorldTexOwnerBitOtherAvatar);
             const double upgradeWallLimitMs = postTeleportArrivalBoost
-                ? (isPriorityAvatarTex ? 3.5 : 2.5)
+                ? (isAvatarPriorityAdmission ? 3.5 : 2.5)
                 : (enforceMovingTexColdBudget
-                    ? (isPriorityAvatarTex ? 2.0 : 1.2)
-                    : (isPriorityAvatarTex ? 3.2 : 2.4));
+                    ? (isAvatarPriorityAdmission ? 2.0 : 1.2)
+                    : (isAvatarPriorityAdmission ? 3.2 : 2.4));
             const double coldMissWallLimitMs = postTeleportArrivalBoost
-                ? (isPriorityAvatarTex ? 7.0 : 5.0)
+                ? (isAvatarPriorityAdmission ? 7.0 : 5.0)
                 : (enforceMovingTexColdBudget
-                    ? (isPriorityAvatarTex ? 4.0 : 2.5)
-                    : (isPriorityAvatarTex ? 6.5 : 4.5));
+                    ? (isAvatarPriorityAdmission ? 4.0 : 2.5)
+                    : (isAvatarPriorityAdmission ? 6.5 : 4.5));
             if (cachedSlot == 0u && !persistMissBackoffHit && !bc5RoleConflictDetected)
             {
                 if (steadyInteractiveTexBudget && frameTexResolveWallMs >= coldMissWallLimitMs)
@@ -973,7 +994,7 @@ namespace firedodo_d3d12_scene
                     : std::chrono::steady_clock::time_point{};
                 {
                     std::unique_lock<std::mutex> lock(st.mutex, std::defer_lock);
-                    if (interactiveMotion && !isPriorityAvatarTex && !requiresAlphaChannel && !activeDrawIsAlphaMaskOrFoliage)
+                    if (interactiveMotion && !isAvatarPriorityAdmission && !requiresAlphaChannel && !activeDrawIsAlphaMaskOrFoliage)
                     {
                         if (!lock.try_lock())
                         {
@@ -1148,15 +1169,22 @@ namespace firedodo_d3d12_scene
             // Fast-Path A (#117 Section 4): Request warm pre-encoded disk BCn load for immutable grid assets
             // when resident slot extent < requestedGoalDim, bypassing JPEG2000 decode & CPU BCn encode.
             bool warmBcnLoadRequested = false;
-            const U32 maxWarmBcnReqs = (allowWarmupBurst || gSnapshot || gHeadlessClient)
+            bool pressureCappedWarmSkip = false;
+            const U32 baseMaxWarmBcnReqs = (allowWarmupBurst || gSnapshot || gHeadlessClient)
                 ? 0xFFFFFFFFu
                 : (postTeleportArrivalBoost
-                    ? (isPriorityAvatarTex ? 64u : 32u)
+                    ? (isAvatarPriorityAdmission ? 64u : 32u)
                     : (enforceMovingTexColdBudget
-                        ? (isPriorityAvatarTex ? 16u : 12u)
-                        : (isPriorityAvatarTex ? 48u : 32u)));
+                        ? (isAvatarPriorityAdmission ? 16u : 12u)
+                        : (isAvatarPriorityAdmission ? 48u : 32u)));
+            // Reserve dedicated headroom for completely missing slots (cachedSlot == 0, e.g. evicted
+            // animesh/avatar/world textures) so resident mip-upgrade requests can never starve them.
+            const U32 maxWarmBcnReqs =
+                (baseMaxWarmBcnReqs == 0xFFFFFFFFu || cachedSlot != 0u)
+                    ? baseMaxWarmBcnReqs
+                    : (baseMaxWarmBcnReqs + (enforceMovingTexColdBudget ? 16u : 32u));
+            const U32 activePressureMaxDim = firedodoGetD3D12WorldTexPressureMaxDim();
             if (!gSnapshot &&
-                warmBcnRequestsThisFrame < maxWarmBcnReqs &&
                 fetchedTex != nullptr &&
                 cachedExtent < requestedGoalDim &&
                 fetchedTex->getFTType() == FTT_DEFAULT &&
@@ -1165,17 +1193,40 @@ namespace firedodo_d3d12_scene
                 fetchedTex->getID().notNull() &&
                 !LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::isBakedImageId(fetchedTex->getID()))
             {
-                ++warmBcnRequestsThisFrame;
-                warmBcnLoadRequested = firedodoRequestD3D12WorldBcnDiskCacheWarmLoad(
-                    fetchedTex->getID().mData,
-                    texKey,
-                    fetchedTex,
-                    static_cast<S32>(requestedGoalDim),
-                    isNormalRole);
+                if (cachedSlot != 0u &&
+                    activePressureMaxDim < kDirectNativeWorldTexDim &&
+                    cachedExtent >= std::max<U32>(256u, activePressureMaxDim))
+                {
+                    // Already resident at or above the active VRAM pressure cap: skip no-op warm
+                    // disk-cache calls and avoid burning warm-read budget or re-downloading J2C.
+                    warmBcnLoadRequested = true;
+                    pressureCappedWarmSkip = true;
+                }
+                else if (warmBcnRequestsThisFrame < maxWarmBcnReqs)
+                {
+                    bool enqueuedNewWarmRead = false;
+                    warmBcnLoadRequested = firedodoRequestD3D12WorldBcnDiskCacheWarmLoad(
+                        fetchedTex->getID().mData,
+                        texKey,
+                        fetchedTex,
+                        static_cast<S32>(requestedGoalDim),
+                        isNormalRole,
+                        &enqueuedNewWarmRead);
+                    // Only charge actually newly enqueued disk reads against the per-frame budget;
+                    // already-satisfied or already-in-flight warm holds must never starve missing slots.
+                    if (enqueuedNewWarmRead) ++warmBcnRequestsThisFrame;
+                }
+                else
+                {
+                    // Its turn comes in a later frame. Left out, it would be downloaded and decoded although it is
+                    // there ready-made.
+                    warmBcnLoadRequested = firedodoMayHaveD3D12WorldBcnDiskCacheFile(
+                        fetchedTex->getID().mData, texKey, isNormalRole);
+                }
             }
 
             const bool usesReservedMaskParticleZoomQuota =
-                isPriorityAvatarTex ||
+                isAvatarPriorityAdmission ||
                 requiresAlphaChannel ||
                 activeDrawIsAlphaMaskOrFoliage ||
                 activeDrawIsParticle ||
@@ -1184,8 +1235,8 @@ namespace firedodo_d3d12_scene
                  ((mIsZoomOrOrbitInspect && requestedGoalDim >= 256u) ||
                   (mCamZoomFactor > 1.15f && requestedGoalDim >= 512u)));
             if (enforceMovingTexColdBudget &&
-                ((!isPriorityAvatarTex && movingTexColdResolveMs >= 2.0) ||
-                 (isPriorityAvatarTex && cachedSlot != 0u && movingTexColdResolveMs >= 2.5)))
+                ((!isAvatarPriorityAdmission && movingTexColdResolveMs >= 2.0) ||
+                 (isAvatarPriorityAdmission && cachedSlot != 0u && movingTexColdResolveMs >= 2.5)))
             {
                 const U32 deferWi = (cachedSlot != 0u) ? firedodoWorldTexSrvSlotToPoolIdx(cachedSlot) : 0xFFFFFFFFu;
                 const U32 persistIdx = (deferWi < kDirectNativeWorldTexSlotCount) ? deferWi : 0xFFFFFFFFu;
@@ -1219,17 +1270,17 @@ namespace firedodo_d3d12_scene
                 }
             } movingTexColdScope(enforceMovingTexColdBudget, &movingTexColdResolveMs);
             const U32 maxUploadsAllowed = postTeleportArrivalBoost
-                ? (isPriorityAvatarTex ? 48u : 32u)
+                ? (isAvatarPriorityAdmission ? 48u : 32u)
                 : (enforceMovingTexColdBudget
-                    ? (isPriorityAvatarTex ? 24u : 16u)
+                    ? (isAvatarPriorityAdmission ? 24u : 16u)
                     : (steadyInteractiveTexBudget
-                        ? (isPriorityAvatarTex ? 32u : (usesReservedMaskParticleZoomQuota ? 28u : 24u))
-                        : (isPriorityAvatarTex
+                        ? (isAvatarPriorityAdmission ? 32u : (usesReservedMaskParticleZoomQuota ? 28u : 24u))
+                        : (isAvatarPriorityAdmission
                             ? (mMaxTextureUploadsPerFrame + 16u)
                             : (usesReservedMaskParticleZoomQuota ? mMaxTextureUploadsPerFrame : kBaseOpaqueUploadsPerFrame))));
             const U32 maxPollsAllowed = enforceMovingTexColdBudget
-                ? (isPriorityAvatarTex ? 1536u : 512u)
-                : (isPriorityAvatarTex
+                ? (isAvatarPriorityAdmission ? 1536u : 512u)
+                : (isAvatarPriorityAdmission
                     ? (mMaxTexturePollsPerFrame + 512u)
                     : (usesReservedMaskParticleZoomQuota ? mMaxTexturePollsPerFrame : kBaseOpaquePollsPerFrame));
             const bool isAlphaOnlyFormat = (tex->getPrimaryFormat() == GL_ALPHA);
@@ -1632,10 +1683,13 @@ namespace firedodo_d3d12_scene
             if (warmBcnLoadRequested)
             {
                 const U32 warmPoolIdx = firedodoWorldTexSrvSlotToPoolIdx(cachedSlot);
+                const U32 warmRetryDelay = pressureCappedWarmSkip
+                    ? (30u + static_cast<U32>(texKey & 15u))
+                    : (fastWarmupRetry ? 2u : 4u);
                 sPersistentTexKeyToSlotIdx[texKey] = {
                     (warmPoolIdx < kDirectNativeWorldTexSlotCount) ? warmPoolIdx : 0xFFFFFFFFu,
                     0u,
-                    mFrameNum + (fastWarmupRetry ? 2u : 4u),
+                    mFrameNum + warmRetryDelay,
                     st.worldTexCommitSerialAtomic.load(std::memory_order_acquire),
                     std::max<U32>(baseRequestedGoalDim, requestedGoalDim),
                     isNormalRole,
@@ -1820,7 +1874,10 @@ namespace firedodo_d3d12_scene
                            : (qualityGoalDim != 0u
                                   ? std::clamp<U32>(qualityGoalDim, 64u, kDirectNativeWorldTexDim)
                                   : 1024u));
-                if (!isTerrain && winOwner != kWorldTexOwnerBitSelfAvatar && wi < kDirectNativeWorldTexSlotCount)
+                if (!isTerrain &&
+                    winOwner != kWorldTexOwnerBitSelfAvatar &&
+                    winOwner != kWorldTexOwnerBitOtherAvatar &&
+                    wi < kDirectNativeWorldTexSlotCount)
                 {
                     const U32 resExt =
                         nativeCutoverState().directPresentWorldTexSrcExtentAtomic[wi].load(std::memory_order_relaxed);
@@ -1985,7 +2042,8 @@ namespace firedodo_d3d12_scene
             return hasAlphaFmt && stAlpha.directPresentWorldTexKeyAtomic[wi].load(std::memory_order_acquire) == curKey;
     }
 
-    bool SceneWorldTexResolver::texSlotIsVerifiedOpaqueBc1ByKey(U32 srvSlot, U64 expectedKey, const LLViewerTexture* optTex) noexcept
+    bool SceneWorldTexResolver::texSlotIsVerifiedOpaqueBc1ByKey(
+        U32 srvSlot, U64 expectedKey, const LLViewerTexture* optTex, bool versionInUseIsEnough) noexcept
     {
             if (srvSlot <= 2u)
             {
@@ -2002,17 +2060,20 @@ namespace firedodo_d3d12_scene
             {
                 return false;
             }
-            const U32 srcExt = stAlpha.directPresentWorldTexSrcExtentAtomic[wi].load(std::memory_order_acquire);
-            if (srcExt == 0u)
+            if (!versionInUseIsEnough)
             {
-                return false;
-            }
-            const U32 fullExt = optTex
-                ? static_cast<U32>(std::max<S32>(optTex->getFullWidth(), optTex->getFullHeight()))
-                : 0u;
-            if (srcExt < 128u && (fullExt == 0u || srcExt < fullExt))
-            {
-                return false;
+                const U32 srcExt = stAlpha.directPresentWorldTexSrcExtentAtomic[wi].load(std::memory_order_acquire);
+                if (srcExt == 0u)
+                {
+                    return false;
+                }
+                const U32 fullExt = optTex
+                    ? static_cast<U32>(std::max<S32>(optTex->getFullWidth(), optTex->getFullHeight()))
+                    : 0u;
+                if (srcExt < 128u && (fullExt == 0u || srcExt < fullExt))
+                {
+                    return false;
+                }
             }
             const std::uint16_t fmt = stAlpha.directPresentWorldTexFormat[wi];
             const bool isOpaqueCapableFmt =
@@ -2033,6 +2094,40 @@ namespace firedodo_d3d12_scene
                 return false;
             }
             return stAlpha.directPresentWorldTexKeyAtomic[wi].load(std::memory_order_acquire) == curKey;
+    }
+
+    bool SceneWorldTexResolver::alphaDrawIsSolidByKey(
+        U32 kind, float cutoff, U32 srvSlot, U64 expectedKey, const LLViewerTexture* tex) noexcept
+    {
+            if (tex == nullptr || isBuiltInInvisibleTexture(tex))
+            {
+                return false;
+            }
+            if (kind == 2u)
+            {
+                return texSlotIsVerifiedOpaqueBc1ByKey(srvSlot, expectedKey, tex);
+            }
+            // The least a texel without a hole can come to: 252/255 from the texture, 0.995 from the face and
+            // 254/255 from the vertices. A material may ask for more, even for more than 1, and cut everything.
+            constexpr float kLeastSolidAlpha = 0.979f;
+            // The alpha test reads the version in the slot, so that version decides, also while it is still small.
+            // The surface then does not change its light when the full version arrives.
+            return kind == 1u && cutoff <= kLeastSolidAlpha &&
+                texSlotIsVerifiedOpaqueBc1ByKey(srvSlot, expectedKey, tex, true);
+    }
+
+    bool SceneWorldTexResolver::worldTextureIsSolid(const LLViewerTexture* tex) noexcept
+    {
+            const U64 texKey = worldTextureKeyForTex(tex);
+            if (texKey == 0u || isBuiltInInvisibleTexture(tex))
+            {
+                return false;
+            }
+            const auto known = sPersistentTexKeyToSlotIdx.find(texKey);
+            return known != sPersistentTexKeyToSlotIdx.end() &&
+                known->second.slotIdx < kDirectNativeWorldTexSlotCount &&
+                texSlotIsVerifiedOpaqueBc1ByKey(
+                    firedodoWorldTexPoolIdxToSrvSlot(known->second.slotIdx), texKey, tex, true);
     }
 
     bool SceneWorldTexResolver::texSlotIsMasked(U32 srvSlot) const noexcept
@@ -2098,7 +2193,8 @@ namespace firedodo_d3d12_scene
             return texSlotHasAlphaChannelByKey(srvSlot, curKey, optTex);
     }
 
-    bool SceneWorldTexResolver::texSlotIsVerifiedOpaqueBc1(U32 srvSlot, const LLViewerTexture* optTex) const noexcept
+    bool SceneWorldTexResolver::alphaDrawIsSolid(
+        U32 kind, float cutoff, U32 srvSlot, const LLViewerTexture* tex) const noexcept
     {
             if (srvSlot <= 2u)
             {
@@ -2115,7 +2211,7 @@ namespace firedodo_d3d12_scene
             {
                 return false;
             }
-            return texSlotIsVerifiedOpaqueBc1ByKey(srvSlot, curKey, optTex);
+            return alphaDrawIsSolidByKey(kind, cutoff, srvSlot, curKey, tex);
     }
 
     bool SceneWorldTexResolver::isBuiltInInvisibleTexture(const LLViewerTexture* tex) noexcept

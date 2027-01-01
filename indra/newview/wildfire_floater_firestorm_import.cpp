@@ -59,6 +59,7 @@ bool WildfireFloaterFirestormImport::postBuild()
 
     mProgressText = getChild<LLTextBox>("import_progress_text");
     mImportBtn = getChild<LLButton>("import_btn");
+    mRestoreBackupBtn = findChild<LLButton>("restore_backup_btn");
     mCloseBtn = getChild<LLButton>("close_btn");
 
     mBrowseSourceBtn->setCommitCallback([this](LLUICtrl*, const LLSD&) { onClickBrowseSource(); });
@@ -82,6 +83,10 @@ bool WildfireFloaterFirestormImport::postBuild()
     hookCheck(mImportGraphicsPresetsCheck);
 
     mImportBtn->setCommitCallback([this](LLUICtrl*, const LLSD&) { onClickImport(); });
+    if (mRestoreBackupBtn)
+    {
+        mRestoreBackupBtn->setCommitCallback([this](LLUICtrl*, const LLSD&) { onClickRestoreBackup(); });
+    }
     mCloseBtn->setCommitCallback([this](LLUICtrl*, const LLSD&) { onClickClose(); });
 
     return LLFloater::postBuild();
@@ -181,6 +186,10 @@ void WildfireFloaterFirestormImport::updateSourceStatus()
                         ? " (matching account found)"
                         : " (no matching account folder found)");
         }
+        if (isFirestormViewerRunning())
+        {
+            oss << " — Warning: Firestorm is running; close it first for clean settings.";
+        }
         mSourceStatusText->setText(oss.str());
     }
     else if (pathText.empty())
@@ -214,7 +223,16 @@ void WildfireFloaterFirestormImport::updateActionEnabled()
     if (mBusy)
     {
         mImportBtn->setEnabled(false);
+        if (mRestoreBackupBtn)
+        {
+            mRestoreBackupBtn->setEnabled(false);
+        }
         return;
+    }
+
+    if (mRestoreBackupBtn)
+    {
+        mRestoreBackupBtn->setEnabled(!getLatestPreImportBackupPath().empty());
     }
 
     const bool anyInv = mLoggedIn &&
@@ -288,6 +306,95 @@ void WildfireFloaterFirestormImport::onClickClose()
     if (!mBusy)
     {
         closeFloater();
+    }
+}
+
+void WildfireFloaterFirestormImport::onClickRestoreBackup()
+{
+    if (mBusy)
+    {
+        return;
+    }
+    const std::string latestBackup = getLatestPreImportBackupPath();
+    if (latestBackup.empty())
+    {
+        if (mProgressText)
+        {
+            mProgressText->setText(std::string("No pre-import backup found to restore."));
+        }
+        updateActionEnabled();
+        return;
+    }
+
+    LLSD args;
+    args["BACKUP_PATH"] = latestBackup;
+    LLHandle<LLFloater> handle = getHandle();
+    LLNotificationsUtil::add(
+        "WildfireFirestormRestoreBackupConfirm",
+        args,
+        LLSD(),
+        [handle](const LLSD& notification, const LLSD& response)
+        {
+            if (auto* self = dynamic_cast<WildfireFloaterFirestormImport*>(handle.get()))
+            {
+                self->onRestoreBackupConfirmed(notification, response);
+            }
+        });
+}
+
+void WildfireFloaterFirestormImport::onRestoreBackupConfirmed(const LLSD& notification, const LLSD& response)
+{
+    const S32 option = LLNotificationsUtil::getSelectedOption(notification, response);
+    if (option != 0 || mBusy)
+    {
+        return;
+    }
+
+    setControlsBusy(true);
+    if (mProgressText)
+    {
+        mProgressText->setText(std::string("Restoring latest pre-import backup..."));
+    }
+    const LocalImportResult res = restoreLatestPreImportBackup();
+    setControlsBusy(false);
+
+    if (!res.success)
+    {
+        if (mProgressText)
+        {
+            mProgressText->setText(res.errorMessage);
+        }
+        LLSD args;
+        args["ERROR"] = res.errorMessage;
+        LLNotificationsUtil::add("WildfireFirestormImportFailed", args);
+        return;
+    }
+
+    std::ostringstream summary;
+    summary << "Restored " << res.filesCopied << " file(s) from:\n" << res.backupDirPath;
+    if (mProgressText)
+    {
+        mProgressText->setText(std::string("Pre-import backup restored."));
+    }
+
+    LLSD args;
+    args["SUMMARY"] = summary.str();
+    if (res.requiresRestart)
+    {
+        if (auto* prefFloater = LLFloaterReg::findTypedInstance<LLFloaterPreference>("preferences"))
+        {
+            prefFloater->closeFloater();
+        }
+        closeFloater();
+        LLNotificationsUtil::add(
+            "WildfireFirestormRestoreRestartRequired",
+            args,
+            LLSD(),
+            boost::bind(&WildfireFloaterFirestormImport::onQuitConfirmed, _1, _2));
+    }
+    else
+    {
+        LLNotificationsUtil::add("WildfireFirestormImportDone", args);
     }
 }
 
@@ -422,9 +529,13 @@ void WildfireFloaterFirestormImport::finishCombinedImport(
             {
                 summary << "  - AO: " << invResult.aoSetsImported << " set(s) imported ("
                         << invResult.aoLinksCreated << " animation link(s))";
+                if (invResult.aoSetsRepaired > 0)
+                {
+                    summary << ", " << invResult.aoSetsRepaired << " partial set(s) repaired";
+                }
                 if (invResult.aoSetsSkipped > 0)
                 {
-                    summary << ", " << invResult.aoSetsSkipped << " existing set(s) skipped";
+                    summary << ", " << invResult.aoSetsSkipped << " complete set(s) skipped";
                 }
                 summary << "\n";
             }
@@ -463,6 +574,10 @@ void WildfireFloaterFirestormImport::finishCombinedImport(
                     << " (" << localResult.perAccountKeysFiltered << " protected/filtered)\n";
         }
         summary << "  - Profile/UI files copied: " << localResult.filesCopied << "\n";
+        if (!localResult.backupDirPath.empty())
+        {
+            summary << "  - Pre-import backup saved to: " << localResult.backupDirPath << "\n";
+        }
     }
 
     const std::string summaryStr = summary.str();

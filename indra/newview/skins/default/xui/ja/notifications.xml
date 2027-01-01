@@ -5958,4 +5958,10 @@ https://wiki.firestormviewer.org/antivirus_whitelisting
 	</notification>
 	<!-- </FS:minerjr> [FIRE-36763] -->
 
+	<notification name="WildfireLoginStopped">
+前回、新しいログイン画面を開いている途中で [APP_NAME] が終了したため、従来の画面を表示しています。
+
+「ファイル」メニューの「新しいログイン画面」を選ぶと、もう一度試せます。
+	</notification>
+
 </notifications>

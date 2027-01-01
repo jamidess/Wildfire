@@ -151,6 +151,7 @@
 #include "llviewernetwork.h"    // [FS:CR] isInSecondlife()
 #include "firedodo_d3d12_avatar_impostor_policy_internal.h"
 #include "firedodo_d3d12_avatar_body_diag_internal.h" // Firedodo Round 39: attachment arrivals
+#include "firedodo_d3d12_skin_class_internal.h"
 
 
 extern bool gHeadlessClient;
@@ -2212,7 +2213,7 @@ void LLVOAvatar::calculateSpatialExtents(LLVector4a& newMin, LLVector4a& newMax)
         for (S32 joint_num = 0; joint_num < LL_CHARACTER_MAX_ANIMATED_JOINTS; joint_num++)
         {
             LLJoint *joint = getJoint(joint_num);
-            LLJointRiggingInfo *rig_info = NULL;
+            const LLJointRiggingInfo *rig_info = NULL;
             if (joint_num < mJointRiggingInfoTab.size())
             {
                 rig_info = &mJointRiggingInfoTab[joint_num];
@@ -2435,7 +2436,7 @@ void LLVOAvatar::renderBones(const std::string &selected_joint)
     for (S32 joint_num = 0; joint_num < LL_CHARACTER_MAX_ANIMATED_JOINTS; joint_num++)
     {
         LLJoint* joint = getJoint(joint_num);
-        LLJointRiggingInfo* rig_info = NULL;
+        const LLJointRiggingInfo* rig_info = NULL;
         if (joint_num < mJointRiggingInfoTab.size())
         {
             rig_info = &mJointRiggingInfoTab[joint_num];
@@ -2704,7 +2705,7 @@ void LLVOAvatar::renderOnlySelectedBones(const std::vector<std::string> &selecte
 }
 void LLVOAvatar::renderBoxAroundJointAttachments(LLJoint * joint)
 {
-    LLJointRiggingInfo* rig_info = NULL;
+    const LLJointRiggingInfo* rig_info = NULL;
     
     if (joint->getJointNum() < mJointRiggingInfoTab.size())
     {
@@ -4682,8 +4683,8 @@ void LLVOAvatar::idleUpdateMisc(bool detailed_update)
                         }
                     }
 
-                    // if selecting any attachments, update all of them as non-damped
-                    if (attachment_selected)
+                    // if selecting any attachments (or for HUD attachments), update as non-damped
+                    if (attachment_selected || attachment->getIsHUDAttachment())
                     {
                         gPipeline.updateMoveNormalAsync(attached_object->mDrawable);
                     }
@@ -6674,13 +6675,13 @@ void LLVOAvatar::computeUpdatePeriod()
                 if (d3d12_active && !shouldImpostor() && mDrawable->mDistanceWRTCamera >= 1.f + mag)
                 {
                     const bool moving = getVelocity().lengthSquared() > 0.01f;
-                    if (mDrawable->mDistanceWRTCamera <= 16.f
-                        && (moving || mVisibilityRank < 12 || sNumVisibleAvatars <= 12))
+                    if (mDrawable->mDistanceWRTCamera <= 20.f
+                        && (moving || mVisibilityRank < 20 || sNumVisibleAvatars <= 24))
                     {
                         mUpdatePeriod = 1;
                     }
-                    else if (mDrawable->mDistanceWRTCamera <= 32.f
-                        && (moving || mVisibilityRank < 24))
+                    else if (mDrawable->mDistanceWRTCamera <= 36.f
+                        && (moving || mVisibilityRank < 32))
                     {
                         mUpdatePeriod = moving ? 1 : 2;
                     }
@@ -11699,10 +11700,8 @@ bool LLVOAvatar::processFullyLoadedChange(bool loading)
 
             const bool near_cloud_priority =
                 !isFullyLoaded() &&
-                ((getRenderPosition() - LLViewerCamera::getInstance()->getOrigin()).lengthSquared() <= (16.0f * 16.0f));
-            if (!near_cloud_priority &&
-                (shouldImpostor() ||
-                 (firedodoIsNativeD3D12ZeroGlModeActive() && firedodoIsAvatarD3D12Suppressed3D(mID))))
+                ((getRenderPosition() - LLViewerCamera::getInstance()->getOrigin()).lengthSquared() <= (32.0f * 32.0f));
+            if (!near_cloud_priority && shouldImpostor())
             {
                 // Impostors are less of a priority,
                 // let them stay cloud longer
@@ -12123,6 +12122,23 @@ void LLVOAvatar::updateMeshVisibility()
     }
 
     //LL_INFOS() << "head " << bake_flag[BAKED_HEAD] << "eyes " << bake_flag[BAKED_EYES] << "hair " << bake_flag[BAKED_HAIR] << "lower " << bake_flag[BAKED_LOWER] << "upper " << bake_flag[BAKED_UPPER] << "skirt " << bake_flag[BAKED_SKIRT] << LL_ENDL;
+
+    {
+        // The native renderer uses the mask to tell skin from clothes.
+        namespace skin = firedodo_d3d12_skin_class;
+        static_assert(skin::kHeadBake == (1u << BAKED_HEAD) && skin::kUpperBake == (1u << BAKED_UPPER) &&
+                      skin::kLowerBake == (1u << BAKED_LOWER) && skin::kEyesBake == (1u << BAKED_EYES) &&
+                      skin::kLeftArmBake == (1u << BAKED_LEFT_ARM) && skin::kLeftLegBake == (1u << BAKED_LEFT_LEG) &&
+                      skin::kAux1Bake == (1u << BAKED_AUX1) && skin::kAux2Bake == (1u << BAKED_AUX2) &&
+                      skin::kAux3Bake == (1u << BAKED_AUX3),
+                      "firedodo_d3d12_skin_class bits must follow EBakedTextureIndex");
+        U32 worn_bakes = 0;
+        for (U32 i = 0; i < BAKED_NUM_INDICES; i++)
+        {
+            worn_bakes |= bake_flag[i] ? (1u << i) : 0u;
+        }
+        mAttachmentBakeMask = worn_bakes;
+    }
 
     for (S32 i = 0; i < mMeshLOD.size(); i++)
     {
@@ -14004,7 +14020,7 @@ void LLVOAvatar::dumpArchetypeXMLCallback(const std::vector<std::string>& filena
             LLJoint *joint = getJoint(joint_num);
             if (joint_num < mJointRiggingInfoTab.size())
             {
-                LLJointRiggingInfo& rig_info = mJointRiggingInfoTab[joint_num];
+                const LLJointRiggingInfo& rig_info = mJointRiggingInfoTab[joint_num];
                 if (rig_info.isRiggedTo())
                 {
                     LLMatrix4a mat;
@@ -14416,7 +14432,7 @@ void LLVOAvatar::upgradeNearD3D12CoarseRiggedAttachments(F32 cameraDistance)
     }
 }
 
-void showRigInfoTabExtents(LLVOAvatar *avatar, LLJointRiggingInfoTab& tab, S32& count_rigged, S32& count_box)
+void showRigInfoTabExtents(LLVOAvatar *avatar, const LLJointRiggingInfoTab& tab, S32& count_rigged, S32& count_box)
 {
     count_rigged = count_box = 0;
     LLVector4a zero_vec;

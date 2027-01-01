@@ -180,7 +180,7 @@ namespace firedodo_d3d12_scene
                 const S32 faceCount = vol->getNumVolumeFaces();
                 for (S32 fi = 0; fi < faceCount; ++fi)
                 {
-                    const LLVolumeFace& vf = vol->getVolumeFace(fi);
+                    const LLVolumeFace& vf = vol->peekVolumeFace(fi);
                     const double faceVerts = static_cast<double>(std::max<S32>(0, vf.mNumVertices));
                     verts += faceVerts;
                     tris += static_cast<double>(std::max<S32>(0, vf.mNumIndices) / 3);

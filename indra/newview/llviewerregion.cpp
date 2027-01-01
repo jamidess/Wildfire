@@ -3871,7 +3871,11 @@ bool LLViewerRegion::requestDelCapability(const std::string &capName, httpCallba
         return false;
     }
 
-    LLCoreHttpUtil::HttpCoroutineAdapter::callbackHttpDel(url, gAgent.getAgentPolicy(), cbSuccess, cbFailure);
+    // Wildfire: a DEL to a region capability is a command. The simulator carries out "start the
+    // interest list over" but never answers it, so with the default five retries one reset became six.
+    LLCore::HttpOptions::ptr_t options = std::make_shared<LLCore::HttpOptions>();
+    options->setRetries(0);
+    LLCoreHttpUtil::HttpCoroutineAdapter::callbackHttpDel(url, gAgent.getAgentPolicy(), cbSuccess, cbFailure, options);
     return true;
 }
 

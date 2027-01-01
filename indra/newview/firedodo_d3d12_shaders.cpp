@@ -8,6 +8,8 @@
 #include "llviewerprecompiledheaders.h"
 #include "firedodo_d3d12_cutover_internal.h"
 #include "firedodo_d3d12_pso_library_internal.h"
+#define XXH_INLINE_ALL
+#include "xxhash/xxhash.h"
 
 namespace
 {
@@ -383,8 +385,9 @@ namespace
             const std::wstring wName = utf8AsciiToWideLocal(virtualName);
             const std::wstring wEntry = isLibProfile ? std::wstring() : utf8AsciiToWideLocal(entryPoint);
             const std::wstring wProfile = utf8AsciiToWideLocal(targetProfile);
-            // Match D3DCompile's default column-major packing unless explicit row_major is present in HLSL.
-            LPCWSTR args[] = {L"-O3", L"-Zpc"};
+            // Match D3DCompile's default column-major packing unless explicit row_major is present in HLSL,
+            // and pin HLSL 2021 semantics (-HV 2021) for short-circuiting ternary/logical ops across DXC versions.
+            LPCWSTR args[] = {L"-O3", L"-Zpc", L"-HV", L"2021"};
 
             IDxcOperationResultLocal* opResult = nullptr;
             const HRESULT compHr = dxcCompiler->Compile(
@@ -393,7 +396,7 @@ namespace
                 wEntry.c_str(),
                 wProfile.c_str(),
                 args,
-                2u,
+                4u,
                 dxcDefines.empty() ? nullptr : dxcDefines.data(),
                 static_cast<UINT32>(dxcDefines.size()),
                 nullptr,
@@ -575,9 +578,34 @@ namespace
                 mixBytes(val, std::strlen(val));
             }
         }
-        mixBytes(hlslSource, hlslLength);
+        h = XXH3_64bits_withSeed(hlslSource, hlslLength, h); // some are over 500 kB, and the thread that draws asks for them all
         return (h == 0u) ? 1u : h;
     }
+
+    // What a compile was asked for, kept until a worker thread gets to it.
+    struct ShaderAsk
+    {
+        ShaderAsk(
+            const std::string& name, const char* hlsl, std::size_t hlslLength,
+            const std::string& entryPoint, const char* targetProfile, const D3D_SHADER_MACRO* defines)
+            : tag(name), source(hlsl, hlslLength), entry(entryPoint), profile(targetProfile)
+        {
+            for (const D3D_SHADER_MACRO* m = defines; m && m->Name && m->Name[0] != '\0'; ++m)
+            {
+                names.emplace_back(m->Name, m->Definition ? m->Definition : "1");
+            }
+        }
+        std::vector<D3D_SHADER_MACRO> macros() const
+        {
+            std::vector<D3D_SHADER_MACRO> out;
+            for (const auto& name : names) out.push_back({name.first.c_str(), name.second.c_str()});
+            if (!out.empty()) out.push_back({nullptr, nullptr});
+            return out;
+        }
+
+        std::string tag, source, entry, profile;
+        std::vector<std::pair<std::string, std::string>> names;
+    };
 
     static std::uint64_t computeSignedDxilCacheKeyLocal(
         const std::string& virtualName,
@@ -703,8 +731,20 @@ bool firedodoCompileD3D12Sm66BindlessBytecode(
             return true;
         }
         candidateDxil.clear();
-        firedodo_d3d12_cutover::firedodoNotifyShaderCompileProgress(
-            !entryStr.empty() ? entryStr.c_str() : vName.c_str());
+        if (auto* collector = firedodo_d3d12_cutover::FiredodoPipelineCollector::active())
+        {
+            if (collector->takeShader(cacheKey, [dev, ask = ShaderAsk(
+                    vName, hlslSrc, hlslLen, entryStr, targetProfile, defines)]() {
+                    const std::vector<D3D_SHADER_MACRO> macros = ask.macros();
+                    std::vector<std::uint8_t> unused;
+                    (void)firedodoCompileD3D12Sm66BindlessBytecode(
+                        dev, ask.tag.c_str(), ask.source.data(), ask.source.size(), ask.entry.c_str(),
+                        ask.profile.c_str(), macros.empty() ? nullptr : macros.data(), unused, nullptr);
+                }, outBytecode))
+            {
+                return true;
+            }
+        }
 
         if (!bridge.compileSignedDxilEx(
                 vName, entryStr, dxilProfile, defines, hlslSrc, hlslLen, candidateDxil, outError) ||
@@ -811,8 +851,20 @@ bool firedodoCompileD3D12Sm69BindlessBytecode(
             return true;
         }
         candidateDxil.clear();
-        firedodo_d3d12_cutover::firedodoNotifyShaderCompileProgress(
-            !entryStr.empty() ? entryStr.c_str() : vName.c_str());
+        if (auto* collector = firedodo_d3d12_cutover::FiredodoPipelineCollector::active())
+        {
+            if (collector->takeShader(cacheKey, [dev, ask = ShaderAsk(
+                    vName, hlslSrc, hlslLen, entryStr, targetProfile, defines)]() {
+                    const std::vector<D3D_SHADER_MACRO> macros = ask.macros();
+                    std::vector<std::uint8_t> unused;
+                    (void)firedodoCompileD3D12Sm69BindlessBytecode(
+                        dev, ask.tag.c_str(), ask.source.data(), ask.source.size(), ask.entry.c_str(),
+                        ask.profile.c_str(), macros.empty() ? nullptr : macros.data(), unused, nullptr);
+                }, outBytecode))
+            {
+                return true;
+            }
+        }
 
         if (!bridge.compileSignedDxilEx(
                 vName, entryStr, dxilProfile, defines, hlslSrc, hlslLen, candidateDxil, outError) ||
@@ -885,6 +937,17 @@ bool firedodoCompileD3D12HlslBytecode(
             : std::string("firedodo_d3d12_inline.hlsl");
         const std::string entryStr = (entryPoint != nullptr) ? std::string(entryPoint) : std::string();
 
+        const auto takeForLater = [&](std::uint64_t key) {
+            auto* collector = firedodo_d3d12_cutover::FiredodoPipelineCollector::active();
+            return collector && collector->takeShader(key, [device, preferSm66Dxil, ask = ShaderAsk(
+                vName, hlslSource, hlslLength, entryStr, targetStage, nullptr)]() {
+                std::vector<std::uint8_t> unused;
+                (void)firedodoCompileD3D12HlslBytecode(
+                    device, ask.tag.c_str(), ask.source.data(), ask.source.size(), ask.entry.c_str(),
+                    ask.profile.c_str(), preferSm66Dxil, unused);
+            }, outBytecode);
+        };
+
         if ((preferSm66Dxil || stage == "lib") && device != nullptr)
         {
             const auto caps = firedodo_d3d12_caps::queryD3D12CapsForDevice(device);
@@ -909,8 +972,7 @@ bool firedodoCompileD3D12HlslBytecode(
                     return true;
                 }
                 candidateDxil.clear();
-                firedodo_d3d12_cutover::firedodoNotifyShaderCompileProgress(
-                    !entryStr.empty() ? entryStr.c_str() : vName.c_str());
+                if (takeForLater(signedDxilCacheKey)) return true;
 
                 if (bridge.compileSignedDxil(vName, entryStr, dxilProfile, hlslSource, hlslLength, candidateDxil) &&
                     isSignedDxbcContainerLocal(candidateDxil.data(), candidateDxil.size()))
@@ -939,8 +1001,7 @@ bool firedodoCompileD3D12HlslBytecode(
         {
             return true;
         }
-        firedodo_d3d12_cutover::firedodoNotifyShaderCompileProgress(
-            !entryStr.empty() ? entryStr.c_str() : vName.c_str());
+        if (takeForLater(dxbcCacheKey)) return true;
 
         ID3DBlob* codeBlob = nullptr;
         ID3DBlob* errBlob = nullptr;

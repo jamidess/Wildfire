@@ -291,14 +291,23 @@ float2 evalParticleReactivityAt(int2 coord, int2 maxCoord, float scale)
     const float maxBrightRaw = max(brightAdd.r, max(brightAdd.g, brightAdd.b));
     const float maxBrightRel = max(brightRel.r, max(brightRel.g, brightRel.b));
     const float maxBrightPerc = max(brightPerc.r, max(brightPerc.g, brightPerc.b));
-    const float brightReact = saturate(max(maxBrightRel, max(maxBrightPerc * 7.5f, maxBrightRaw * 1.8f)) * scale);
+    const float postPeak = max(post.r, max(post.g, post.b));
+    // Distant-alpha SR/FSR fix: Reserve full reactivity + 3x3 dilation for genuine HDR sparks,
+    // emissive particles, and water specular glints; keep normal LDR lit alpha foliage/lace/light
+    // hair center-only (<= 0.30) so DLSS-SR / FSR 3 retain crisp subpixel temporal reconstruction.
+    const float hdrSparkGate = max(
+        smoothstep(0.85f, 1.35f, postPeak),
+        smoothstep(0.55f, 0.95f, maxBrightRaw));
+    const float rawBrightReact = saturate(max(maxBrightRel, max(maxBrightPerc * 7.5f, maxBrightRaw * 1.8f)) * scale);
+    const float brightReact = rawBrightReact * hdrSparkGate;
+    const float ldrLitAlphaReact = min(rawBrightReact * 0.32f, 0.30f);
 
     const float3 darkCover = max(pre - post, float3(0.0f, 0.0f, 0.0f));
     const float3 darkPerc = max(preRein - postRein, float3(0.0f, 0.0f, 0.0f));
     const float maxDarkPerc = max(darkPerc.r, max(darkPerc.g, darkPerc.b));
     const float maxDarkRaw = max(darkCover.r, max(darkCover.g, darkCover.b));
     const float darkReact = min(saturate(max(maxDarkPerc * 0.65f, maxDarkRaw * 0.18f) * scale), 0.20f);
-    return float2(brightReact, darkReact);
+    return float2(brightReact, max(darkReact, ldrLitAlphaReact));
 }
 
 [numthreads(8, 8, 1)]
@@ -346,18 +355,34 @@ void CSBuildDlssReactiveMask(
     }
 
     float brightNeighborMax = 0.0f;
+    float brightNeighborSum = 0.0f;
     [unroll]
     for (uint dy = 0u; dy < 3u; ++dy)
     {
         [unroll]
         for (uint dx = 0u; dx < 3u; ++dx)
         {
-            brightNeighborMax = max(brightNeighborMax, sBrightReact[gtid.y + dy][gtid.x + dx]);
+            const float nb = sBrightReact[gtid.y + dy][gtid.x + dx];
+            brightNeighborMax = max(brightNeighborMax, nb);
+            if (dx != 1u || dy != 1u)
+            {
+                brightNeighborSum += nb;
+            }
         }
     }
     const float centerBright = sBrightReact[gtid.y + 1u][gtid.x + 1u];
     const float centerDark = sDarkReact[gtid.y + 1u][gtid.x + 1u];
-    gReactiveMaskOut[dtid.xy] = saturate(max(max(centerBright, brightNeighborMax * 0.90f), centerDark));
+    // Distant 1-2px emissive lights / fairy-light beads must keep DLSS-SR / FSR 3 / TAA temporal
+    // anti-aliasing instead of receiving reactive=1.0 + 3x3 dilation (which exposes raw Halton jitter
+    // strobing). Gate full reactivity + 3x3 dilation by 8-neighbor bright support so isolated tiny
+    // lights stay calm (<= 0.18, center-only) while broad moving sparks/glints remain ghost-free.
+    const float neighborSupport = brightNeighborSum * (1.0f / 8.0f);
+    const float broadOverlayGate = smoothstep(0.18f, 0.48f, neighborSupport);
+    const float compactCenterReact = min(centerBright * 0.22f, 0.18f);
+    const float broadCenterReact = min(centerBright, 0.72f);
+    const float effectiveBrightCenter = lerp(compactCenterReact, broadCenterReact, broadOverlayGate);
+    const float effectiveBrightDilated = min(brightNeighborMax * 0.72f, 0.65f) * broadOverlayGate;
+    gReactiveMaskOut[dtid.xy] = saturate(max(max(effectiveBrightCenter, effectiveBrightDilated), centerDark));
     // Fas 3 S4: Export exact physical water/glass/alpha coverage (1 - T) from unified optical depth to DLSS-RR TransparencyHint.
     if ((gFlags & 2u) != 0u)
     {
@@ -421,6 +446,263 @@ float4 PSWboitResolve(float4 pos : SV_Position) : SV_Target0
 }
 )";
     return kWboitResolveHlsl;
+}
+
+const char* firedodoGetPpllOitResolveAndClearHlsl() noexcept
+{
+    static const char* const kPpllOitResolveAndClearHlsl = R"(
+Texture2D<float4>         tWboitAccum    : register(t0);
+Texture2D<float>          tWboitReveal   : register(t1);
+RWTexture2D<uint>         uAlphaOptDepth : register(u0);
+RWTexture2D<uint>         gPpllHead      : register(u1);
+RWStructuredBuffer<uint4> gPpllNodes     : register(u2);
+
+cbuffer PpllOitCB : register(b0)
+{
+    // Clear CS:   x=mode (0=full head clear + counter init, 1=counter-only reset), y=width, z=height, w=maxNodes
+    // Resolve PS: x=enableOptDepth, y=reverseZ, z=maxNodes, w=reserved
+    uint4 uPpllParams;
+};
+
+[numthreads(8, 8, 1)]
+void CSPpllClearMain(uint3 dtid : SV_DispatchThreadID)
+{
+    const uint mode     = uPpllParams.x;
+    const uint width    = uPpllParams.y;
+    const uint height   = uPpllParams.z;
+    const uint maxNodes = uPpllParams.w;
+
+    if (dtid.x == 0u && dtid.y == 0u)
+    {
+        gPpllNodes[0] = uint4(0u, maxNodes, 0u, 0u);
+    }
+    if (mode != 0u)
+    {
+        return;
+    }
+    if (dtid.x < width && dtid.y < height)
+    {
+        gPpllHead[dtid.xy] = 0u;
+    }
+}
+
+float4 VSPpllResolveFullScreen(uint vid : SV_VertexID) : SV_Position
+{
+    float2 uv = float2((vid << 1u) & 2u, vid & 2u);
+    return float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
+}
+
+float4 PSPpllResolve(float4 pos : SV_Position) : SV_Target0
+{
+    const int2 center = int2(pos.xy);
+    const uint2 px = uint2(center);
+    const uint head = gPpllHead[px];
+    if (head != 0u)
+    {
+        // Clear head pointer in-place within the exact gather scissor so subsequent brackets/frames
+        // start at 0u with zero full-screen clear cost.
+        gPpllHead[px] = 0u;
+    }
+
+    const uint enableOptDepth = uPpllParams.x;
+    const uint reverseZ       = uPpllParams.y;
+    const uint maxNodes       = uPpllParams.z;
+    const bool ppllOverflow   = (gPpllNodes[0].x > maxNodes);
+
+    if (head == 0u && !ppllOverflow)
+    {
+        discard;
+    }
+
+    const float wboitReveal = ppllOverflow ? saturate(tWboitReveal.Load(int3(center, 0))) : 1.0f;
+    if (head == 0u && wboitReveal >= 0.9999f)
+    {
+        discard;
+    }
+
+    // Fast single-layer path: skips the 64-register insertion-sort arrays on pixels with 1 fragment
+    // and zero overflow (common on avatar clothing edges and sparse hair strands).
+    if (head != 0u && head <= maxNodes && !ppllOverflow)
+    {
+        const uint4 firstNode = gPpllNodes[head];
+        if (firstNode.w == 0u)
+        {
+            const float3 rgb0 = float3(
+                f16tof32(firstNode.x & 0xFFFFu),
+                f16tof32(firstNode.x >> 16u),
+                f16tof32(firstNode.y & 0xFFFFu));
+            const float a0 = saturate(f16tof32(firstNode.y >> 16u));
+            const float trans0 = saturate(1.0f - a0);
+            if (trans0 >= 0.9999f)
+            {
+                discard;
+            }
+            if (enableOptDepth != 0u && trans0 < 0.9995f)
+            {
+                const uint tauQ0 = min(uint(-log(max(trans0, 1e-4f)) * 4096.0f + 0.5f), 40960u);
+                if (tauQ0 > 0u)
+                {
+                    InterlockedAdd(uAlphaOptDepth[px], tauQ0);
+                }
+            }
+            const float3 premul0 = rgb0 * a0;
+            const float3 safe0 = all(isfinite(premul0)) ? max(premul0, float3(0.0f, 0.0f, 0.0f)) : float3(0.0f, 0.0f, 0.0f);
+            return float4(safe0, a0);
+        }
+    }
+
+    static const uint kMaxSorted = 16u;
+    static const uint kMaxWalk   = 48u;
+    uint  sRg[kMaxSorted];
+    uint  sBa[kMaxSorted];
+    float sZ[kMaxSorted];
+    uint  sOrder[kMaxSorted]; // Monotonic nodeIdx tie-breaker so coplanar makeup/clothing layers never flicker (#19)
+    uint  sCount = 0u;
+
+    float3 tailAccumRgb = float3(0.0f, 0.0f, 0.0f);
+    float  tailAccumW   = 0.0f;
+    float  tailReveal   = 1.0f;
+
+    uint curr = head;
+    uint walked = 0u;
+    [loop]
+    while (curr != 0u && curr <= maxNodes && walked < kMaxWalk)
+    {
+        const uint4 node = gPpllNodes[curr];
+        const uint nodeOrder = curr;
+        const float z = asfloat(node.z);
+        const uint next = node.w;
+        ++walked;
+
+        bool insertHere = (sCount < kMaxSorted);
+        if (!insertHere)
+        {
+            const float farthestZ = sZ[kMaxSorted - 1u];
+            insertHere = (z != farthestZ)
+                ? ((reverseZ != 0u) ? (z > farthestZ) : (z < farthestZ))
+                : (nodeOrder > sOrder[kMaxSorted - 1u]);
+        }
+
+        if (insertHere)
+        {
+            if (sCount == kMaxSorted)
+            {
+                const uint evRg = sRg[kMaxSorted - 1u];
+                const uint evBa = sBa[kMaxSorted - 1u];
+                const float3 evRgb = float3(
+                    f16tof32(evRg & 0xFFFFu),
+                    f16tof32(evRg >> 16u),
+                    f16tof32(evBa & 0xFFFFu));
+                const float evA = saturate(f16tof32(evBa >> 16u));
+                tailAccumRgb += evRgb * evA;
+                tailAccumW   += evA;
+                tailReveal   *= (1.0f - evA);
+            }
+            else
+            {
+                ++sCount;
+            }
+
+            uint ins = sCount - 1u;
+            [loop]
+            while (ins > 0u)
+            {
+                const float prevZ = sZ[ins - 1u];
+                const bool closerThanPrev = (z != prevZ)
+                    ? ((reverseZ != 0u) ? (z > prevZ) : (z < prevZ))
+                    : (nodeOrder > sOrder[ins - 1u]);
+                if (!closerThanPrev)
+                {
+                    break;
+                }
+                sRg[ins]    = sRg[ins - 1u];
+                sBa[ins]    = sBa[ins - 1u];
+                sZ[ins]     = prevZ;
+                sOrder[ins] = sOrder[ins - 1u];
+                --ins;
+            }
+            sRg[ins]    = node.x;
+            sBa[ins]    = node.y;
+            sZ[ins]     = z;
+            sOrder[ins] = nodeOrder;
+        }
+        else
+        {
+            const float3 evRgb = float3(
+                f16tof32(node.x & 0xFFFFu),
+                f16tof32(node.x >> 16u),
+                f16tof32(node.y & 0xFFFFu));
+            const float evA = saturate(f16tof32(node.y >> 16u));
+            tailAccumRgb += evRgb * evA;
+            tailAccumW   += evA;
+            tailReveal   *= (1.0f - evA);
+        }
+        curr = next;
+    }
+
+    // Exact front-to-back Porter-Duff OVER compositing of the top 16 closest layers.
+    float3 accumRgb = float3(0.0f, 0.0f, 0.0f);
+    float  trans    = 1.0f;
+    [loop]
+    for (uint i = 0u; i < sCount; ++i)
+    {
+        const float3 rgb = float3(
+            f16tof32(sRg[i] & 0xFFFFu),
+            f16tof32(sRg[i] >> 16u),
+            f16tof32(sBa[i] & 0xFFFFu));
+        const float a = saturate(f16tof32(sBa[i] >> 16u));
+        accumRgb += trans * (rgb * a);
+        trans    *= (1.0f - a);
+        if (trans < 1e-3f)
+        {
+            trans = 0.0f;
+            break;
+        }
+    }
+
+    // Merge evicted layers #17..#48 behind the 16 exact layers.
+    if (trans > 1e-4f && tailAccumW > 1e-5f && tailReveal < 0.9999f)
+    {
+        const float3 tailAvg = max(tailAccumRgb / max(tailAccumW, 1e-5f), float3(0.0f, 0.0f, 0.0f));
+        const float tailA = saturate(1.0f - tailReveal);
+        accumRgb += trans * (tailAvg * tailA);
+        trans    *= tailReveal;
+    }
+
+    // Merge any WBOIT pool-overflow tail behind the exact PPLL layers so zero fragments drop.
+    if (trans > 1e-4f && wboitReveal < 0.9999f)
+    {
+        const float4 wboitAccum = tWboitAccum.Load(int3(center, 0));
+        if (all(isfinite(wboitAccum)) && wboitAccum.a > 1e-5f)
+        {
+            const float3 wboitAvg = max(wboitAccum.rgb / max(wboitAccum.a, 1e-5f), float3(0.0f, 0.0f, 0.0f));
+            const float wboitA = saturate(1.0f - wboitReveal);
+            accumRgb += trans * (wboitAvg * wboitA);
+            trans    *= wboitReveal;
+        }
+    }
+
+    if (trans >= 0.9999f)
+    {
+        discard;
+    }
+
+    if (enableOptDepth != 0u && trans < 0.9995f)
+    {
+        const uint tauQ = min(uint(-log(max(trans, 1e-4f)) * 4096.0f + 0.5f), 40960u);
+        if (tauQ > 0u)
+        {
+            InterlockedAdd(uAlphaOptDepth[px], tauQ);
+        }
+    }
+
+    const float outCov = saturate(1.0f - trans);
+    const float3 safeOut = all(isfinite(accumRgb)) ? max(accumRgb, float3(0.0f, 0.0f, 0.0f)) : float3(0.0f, 0.0f, 0.0f);
+    // Premultiplied RGB + coverage alpha; blended onto worldHdr with SrcBlend=ONE, DestBlend=INV_SRC_ALPHA.
+    return float4(safeOut, outCov);
+}
+)";
+    return kPpllOitResolveAndClearHlsl;
 }
 
 const char* firedodoGetNativeVrsComputeHlsl() noexcept
@@ -1053,7 +1335,9 @@ void CSSsgiTrace(uint3 dtid : SV_DispatchThreadID)
     float3 bounceIrradiance = (accumBounce / accumWeight) * coverage;
     const float maxClamp = 0.85f + 0.65f * clamp(uEmissiveBounce, 0.0f, 2.5f);
     bounceIrradiance = clamp(bounceIrradiance, 0.0f, maxClamp) * (clamp(uBounceIntensity, 0.0f, 3.0f) * 0.55f * distFade);
-    gHalfOutUav[dtid.xy] = float4(bounceIrradiance, 1.0f);
+    // Pack directional hemisphere occlusion coverage in .a so CSSsgiComposite can subtract
+    // the occluded fraction of base ambient/IBL before adding bounce light (energy conservation).
+    gHalfOutUav[dtid.xy] = float4(bounceIrradiance, saturate(coverage * distFade));
 }
 )"
 R"(
@@ -1080,10 +1364,10 @@ void CSSsgiTemporalDenoise(uint3 dtid : SV_DispatchThreadID)
     const float3 centerN = ssgiDecodeOctahedral(gThinGBuffer.Load(int3(fullPx, 0)).xy);
     const float invRelDepthScale = 1.0f / max(0.35f, centerDist * 0.08f);
 
-    float3 sumSpatial = float3(0.0f, 0.0f, 0.0f);
+    float4 sumSpatial = float4(0.0f, 0.0f, 0.0f, 0.0f);
     float sumW = 0.0f;
-    float3 m1 = float3(0.0f, 0.0f, 0.0f);
-    float3 m2 = float3(0.0f, 0.0f, 0.0f);
+    float4 m1 = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 m2 = float4(0.0f, 0.0f, 0.0f, 0.0f);
     [unroll]
     for (int dy = -1; dy <= 1; ++dy)
     {
@@ -1094,7 +1378,8 @@ void CSSsgiTemporalDenoise(uint3 dtid : SV_DispatchThreadID)
             const float2 sUv = (float2(sHalfPx) + 0.5f) / float2(max(uHalfWidth, 1u), max(uHalfHeight, 1u));
             const int2 sFullPx = clamp(int2(sUv * float2(uFullWidth, uFullHeight)), int2(0, 0), maxFull);
             const float sD = gDepth.Load(int3(sFullPx, 0));
-            const float3 sCol = ssgiSanitizeHdr(gSsgiRawHalfSrv.Load(int3(sHalfPx, 0)).rgb);
+            const float4 sRaw = gSsgiRawHalfSrv.Load(int3(sHalfPx, 0));
+            const float4 sCol = float4(ssgiSanitizeHdr(sRaw.rgb), saturate(sRaw.a));
             m1 += sCol;
             m2 += sCol * sCol;
             if (isSsgiSkyDepth(sD))
@@ -1111,29 +1396,31 @@ void CSSsgiTemporalDenoise(uint3 dtid : SV_DispatchThreadID)
             sumW += w;
         }
     }
-    const float3 spatialCol = (sumW > 1e-4f)
+    const float4 centerRaw = gSsgiRawHalfSrv.Load(int3(halfPx, 0));
+    const float4 spatialCol = (sumW > 1e-4f)
         ? (sumSpatial / sumW)
-        : ssgiSanitizeHdr(gSsgiRawHalfSrv.Load(int3(halfPx, 0)).rgb);
+        : float4(ssgiSanitizeHdr(centerRaw.rgb), saturate(centerRaw.a));
 
     const float2 vel = gVelocity.Load(int3(fullPx, 0)).xy;
     const float2 prevUv = uv + vel * float2(uMotionScaleX, uMotionScaleY);
-    float3 outBounce = spatialCol;
+    float4 outBounce = spatialCol;
     if (uHistoryValid != 0u &&
         !any(isnan(prevUv)) && !any(isinf(prevUv)) &&
         prevUv.x >= 0.001f && prevUv.x <= 0.999f &&
         prevUv.y >= 0.001f && prevUv.y <= 0.999f)
     {
-        const float3 meanCol = m1 * (1.0f / 9.0f);
-        const float3 varCol = max(m2 * (1.0f / 9.0f) - meanCol * meanCol, 0.0f);
-        const float3 stdCol = sqrt(varCol);
-        const float3 clipMin = max(float3(0.0f, 0.0f, 0.0f), meanCol - 1.50f * stdCol);
-        const float3 clipMax = meanCol + 1.50f * stdCol;
-        const float3 histCol = clamp(ssgiSanitizeHdr(gSsgiHistorySrv.SampleLevel(gLinearClamp, prevUv, 0.0f).rgb), clipMin, clipMax);
+        const float4 meanCol = m1 * (1.0f / 9.0f);
+        const float4 varCol = max(m2 * (1.0f / 9.0f) - meanCol * meanCol, 0.0f);
+        const float4 stdCol = sqrt(varCol);
+        const float4 clipMin = max(float4(0.0f, 0.0f, 0.0f, 0.0f), meanCol - 1.50f * stdCol);
+        const float4 clipMax = meanCol + 1.50f * stdCol;
+        const float4 histRaw = gSsgiHistorySrv.SampleLevel(gLinearClamp, prevUv, 0.0f);
+        const float4 histCol = clamp(float4(ssgiSanitizeHdr(histRaw.rgb), saturate(histRaw.a)), clipMin, clipMax);
         const float motionPx = length(vel);
         const float alpha = lerp(0.14f, 0.45f, saturate(motionPx * 0.04f));
         outBounce = lerp(histCol, spatialCol, alpha);
     }
-    gHalfOutUav[halfPx] = float4(max(outBounce, 0.0f), 1.0f);
+    gHalfOutUav[halfPx] = float4(max(outBounce.rgb, 0.0f), saturate(outBounce.a));
 }
 
 [numthreads(8, 8, 1)]
@@ -1156,6 +1443,17 @@ void CSSsgiDownsamplePrevHdr(uint3 dtid : SV_DispatchThreadID)
     const float w11 = rcp(1.0f + dot(c11, float3(0.2126f, 0.7152f, 0.0722f)));
     const float wSum = max(w00 + w10 + w01 + w11, 1e-5f);
     gHalfOutUav[dtid.xy] = float4((c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11) / wSum, 1.0f);
+}
+
+float3 ssgiSrgbToLinearRgb(float3 c)
+{
+    c = saturate(c);
+    const float3 low = c / 12.92f;
+    const float3 high = pow(max((c + 0.055f) / 1.055f, 0.0f), 2.4f);
+    return float3(
+        c.r <= 0.04045f ? low.r : high.r,
+        c.g <= 0.04045f ? low.g : high.g,
+        c.b <= 0.04045f ? low.b : high.b);
 }
 
 [numthreads(8, 8, 1)]
@@ -1189,7 +1487,7 @@ void CSSsgiComposite(uint3 dtid : SV_DispatchThreadID)
     const int2 maxHalf = int2(max(int(uHalfWidth) - 1, 0), max(int(uHalfHeight) - 1, 0));
     const int2 baseHalf = clamp(int2(floor(uv * float2(uHalfWidth, uHalfHeight) - 0.5f)), int2(0, 0), maxHalf);
 
-    float3 accumCol = float3(0.0f, 0.0f, 0.0f);
+    float4 accumCol = float4(0.0f, 0.0f, 0.0f, 0.0f);
     float accumW = 0.0f;
     [unroll]
     for (int dy = -1; dy <= 1; ++dy)
@@ -1213,32 +1511,58 @@ void CSSsgiComposite(uint3 dtid : SV_DispatchThreadID)
             const float w = wSpatial * wDepth * wNormal;
             if (w > 1e-4f)
             {
-                accumCol += ssgiSanitizeHdr(gSsgiRawHalfSrv.Load(int3(hPx, 0)).rgb) * w;
+                const float4 hRaw = gSsgiRawHalfSrv.Load(int3(hPx, 0));
+                accumCol += float4(ssgiSanitizeHdr(hRaw.rgb), saturate(hRaw.a)) * w;
                 accumW += w;
             }
         }
     }
 
-    const float3 sampledBounce = (accumW > 1e-4f)
+    const float4 fallbackSample = gSsgiRawHalfSrv.SampleLevel(gLinearClamp, uv, 0.0f);
+    const float4 sampledRgba = (accumW > 1e-4f)
         ? (accumCol / accumW)
-        : ssgiSanitizeHdr(gSsgiRawHalfSrv.SampleLevel(gLinearClamp, uv, 0.0f).rgb);
+        : float4(ssgiSanitizeHdr(fallbackSample.rgb), saturate(fallbackSample.a));
+    const float3 sampledBounce = sampledRgba.rgb;
+    const float sampledCov = saturate(sampledRgba.a);
     const float4 dst = gWorldHdrUav[fullPx];
     const float3 sanitizedDst = ssgiSanitizeHdr(dst.rgb);
-    // R81 (B6) + R83 (B7): Preserve foreground transparent alpha/water/particles (t3), and remove the inverted
-    // dark-surface gate so shadowed crevices properly receive indirect diffuse bounce weighted by a conservative
-    // albedo estimate (with subtle ambient overlap damping to prevent double-counting probe irradiance).
+    // R81 (B6) + R83 (B7): Preserve foreground transparent alpha/water/particles (t3), and multiply
+    // indirect diffuse bounce by the true prepass primary linear albedo (t5) so pure black surfaces
+    // (black latex, black legacy cubes/tiles) stay deep black instead of lifting into grey fog.
     const float alphaOverlay = saturate(gPrevHdrOrWorld.Load(int3(fullPx, 0)).r);
     const float opaqueKeep = saturate(1.0f - alphaOverlay);
-    const float dstLuma = dot(sanitizedDst, float3(0.2126f, 0.7152f, 0.0722f));
-    const float3 dstChroma = (dstLuma > 1e-4f)
-        ? clamp(sanitizedDst / max(dstLuma, 1e-4f), float3(0.25f, 0.25f, 0.25f), float3(1.85f, 1.85f, 1.85f))
-        : float3(1.0f, 1.0f, 1.0f);
-    const float litReflectance = lerp(0.28f, 0.62f, saturate(dstLuma / (dstLuma + 0.35f)));
-    const float3 estDiffuseAlbedo = clamp(dstChroma * litReflectance, float3(0.10f, 0.10f, 0.10f), float3(0.80f, 0.80f, 0.80f));
-    const float3 bounce = min(max(sampledBounce * diffuseMask * estDiffuseAlbedo * opaqueKeep, 0.0f), float3(1.5f, 1.5f, 1.5f));
+    const float4 primAlbSample = gSsgiHistorySrv.Load(int3(fullPx, 0));
+    const uint primFlags8 = uint(primAlbSample.a * 255.0f + 0.5f);
+    const bool hasValidPrimaryAlbedo = ((primFlags8 & 1u) != 0u);
+    const bool isUnlitFullbright = hasValidPrimaryAlbedo &&
+        ((primFlags8 & 2u) == 0u) && ((primFlags8 & 32u) != 0u) && ((primFlags8 >> 6u) == 3u);
+    if (isUnlitFullbright)
+    {
+        return;
+    }
+    float3 diffuseAlbedoLin;
+    if (hasValidPrimaryAlbedo)
+    {
+        diffuseAlbedoLin = ssgiSrgbToLinearRgb(primAlbSample.rgb);
+    }
+    else
+    {
+        const float dstLuma = dot(sanitizedDst, float3(0.2126f, 0.7152f, 0.0722f));
+        const float3 dstChroma = (dstLuma > 1e-4f)
+            ? clamp(sanitizedDst / max(dstLuma, 1e-4f), float3(0.25f, 0.25f, 0.25f), float3(1.85f, 1.85f, 1.85f))
+            : float3(1.0f, 1.0f, 1.0f);
+        const float litReflectance = saturate(dstLuma / (dstLuma + 0.18f)) * 0.55f;
+        diffuseAlbedoLin = clamp(dstChroma * litReflectance, float3(0.0f, 0.0f, 0.0f), float3(0.80f, 0.80f, 0.80f));
+    }
+    const float3 bounce = min(max(sampledBounce * diffuseMask * diffuseAlbedoLin * opaqueKeep, 0.0f), float3(1.5f, 1.5f, 1.5f));
+    // Energy conservation in corners: replace the occluded hemisphere fraction of base ambient/IBL
+    // rather than stacking bounce light additively on top of full unoccluded room ambient.
     const float bounceLuma = dot(bounce, float3(0.2126f, 0.7152f, 0.0722f));
-    const float ambientOverlapDamp = lerp(1.0f, 0.88f, saturate(bounceLuma * 1.4f) * opaqueKeep * diffuseMask);
-    gWorldHdrUav[fullPx] = float4(sanitizedDst * ambientOverlapDamp + bounce, dst.a);
+    const float dstLuma = dot(sanitizedDst, float3(0.2126f, 0.7152f, 0.0722f));
+    const float occlFrac = saturate(sampledCov * 0.52f) * opaqueKeep * diffuseMask;
+    const float maxSubLuma = max(bounceLuma * 1.28f, dstLuma * (occlFrac * 0.30f));
+    const float subFrac = (dstLuma > 1e-5f) ? min(occlFrac, maxSubLuma / dstLuma) : 0.0f;
+    gWorldHdrUav[fullPx] = float4(max(sanitizedDst * (1.0f - subFrac), 0.0f) + bounce, dst.a);
 }
 )";
     return kNativeSsgiComputeHlsl;
@@ -1708,14 +2032,16 @@ R"(    if (!usedHiZ)
         return;
     }
 
-    const float2 edge = smoothstep(0.0f, 0.12f, hitUv) * (1.0f - smoothstep(0.88f, 1.0f, hitUv));
+    const float2 edge = smoothstep(0.0f, 0.06f, hitUv) * (1.0f - smoothstep(0.94f, 1.0f, hitUv));
     const float roughWeight = saturate(1.0f - roughness / max(uMaxRoughness, 0.05f));
     const float NdotV = saturate(dot(N, V));
+    // Physically-based dielectric F0=0.04 keeps flat straight-on black cubes/latex deep black while
+    // Schlick grazing Fresnel (1 - NdotV)^5 delivers crisp room reflections along curved grazing flanks.
     const float f0 = lerp(0.04f, 0.88f, metallic);
     const float fresnel = f0 + (1.0f - f0) * pow(1.0f - NdotV, 5.0f);
-    const float confidence = saturate(edge.x * edge.y * roughWeight * fresnel * 0.78f);
-    // Roughness-scaled 5-tap prefilter blur so glossy surfaces soften reflections proportionally to cone spread.
-    const float blurPx = roughness * clamp(hitDist3d * 0.65f, 0.5f, 6.0f);
+    const float confidence = saturate(edge.x * edge.y * roughWeight * fresnel * lerp(0.68f, 0.90f, metallic));
+    // Keep mirror-smooth surfaces (roughness <= 0.06) razor-sharp; prefilter only rougher cones.
+    const float blurPx = max(0.0f, roughness - 0.06f) * clamp(hitDist3d * 0.55f, 0.5f, 5.0f);
     const float2 blurUv = blurPx * invFullDims;
     float3 hitHdr = ssrSanitize(gWorldHdrSrv.SampleLevel(gLinearClamp, hitUv, 0.0f).rgb);
     if (blurPx > 0.35f)
@@ -1949,7 +2275,7 @@ void CSSsrComposite(uint3 dtid : SV_DispatchThreadID)
         : float3(1.0f, 1.0f, 1.0f);
     const float3 specTint = lerp(float3(1.0f, 1.0f, 1.0f), metalChroma, isMirrorGlass ? 0.0f : metallic);
     const float specReplace = w * (1.0f - 0.35f * smoothstep(0.15f, 0.55f, roughness));
-    const float baseRetain = 1.0f - specReplace * lerp(0.32f, 0.82f, metallic);
+    const float baseRetain = 1.0f - specReplace * lerp(0.50f, 0.85f, metallic);
     const float3 outHdr = baseHdr * baseRetain + reflHdr * specTint * specReplace;
     gWorldHdrUav[fullPx] = float4(outHdr, dst.a);
 }
@@ -2020,12 +2346,12 @@ void CSContactShadowsMain(uint3 dtid : SV_DispatchThreadID)
     {
         return;
     }
-    // Paket 3: Skip rigged avatar geometry (bit 4 in PrimaryAlbedo.a flags8) so screen-space
-    // contact shadows never crush eyes/eyelids/faces below OpenGL parity.
+    // Paket 3 + 4.11: Skip rigged avatar geometry (bit 4) and unlit fullbright / emissive surfaces (bit 32)
+    // in PrimaryAlbedo.a flags8 so screen-space contact shadows never crush eyes/faces or darken glowing signs.
     if ((uReverseZ & 2u) != 0u)
     {
         const uint albFlags8 = uint(gPrimaryAlbedo.Load(int3(px, 0)).a * 255.0f + 0.5f);
-        if ((albFlags8 & 4u) != 0u)
+        if ((albFlags8 & (4u | 32u)) != 0u)
         {
             return;
         }
@@ -2190,6 +2516,10 @@ struct VolFogCsmData
     float4 coastalFrontParams;    // xy=originXY, zw=dirXY
     float4 coastalFrontTiming;    // x=posAlongDir(m), y=halfWidth(m), z=frontActive(0/1), w=camWorldY(m)
     float4 cloudMapParams;        // xy=cloudMapOriginXY, z=invSpan(1/2048), w=cloudShadowStrength[0..1]
+    float4 weatherFogLight;       // rgb=light in the weather's fog without the glow around the sun (linear)
+    float4 weatherRoofs;          // xyz=place of the map of roofs that the inject pass has in t5 (bit 9), w=1 while roofs keep the weather out
+    float4 airLightRow[3];        // clip x, y and w of a camera-relative place, in the view the grid in t2 was filled in (bit 10)
+    float4 indoorDustParams;      // x=indoorDustStrength(0..2), y=elapsedTimeSec, z=dustOnlyMode(0/1), w=reserved
 };
 
 cbuffer VolFogCB : register(b0)
@@ -2204,7 +2534,7 @@ cbuffer VolFogCB : register(b0)
     uint   uLightCount;
     uint   uReverseZ;
     uint   uFrameIndex;
-    uint   uFlags; // bit0=hasCsmShadow, bit1=hasHistory, bit3=hasProjectorShadows, bit4=hasForwardAlphaAtten, bit5=hasWeatherHeightFog, bit6=hasWeatherCloudMap, bit7=hasWaterPlaneClamp
+    uint   uFlags; // bit0=hasCsmShadow, bit1=hasHistory, bit3=hasProjectorShadows, bit4=hasForwardAlphaAtten, bit5=hasWeatherHeightFog, bit6=hasWeatherCloudMap, bit7=hasWaterPlaneClamp, bit8=hasPerPixelWaterExclMask, bit9=hasWeatherRoofs, bit10=hasAirLight
     float  uFroxelNearM;
     float  uFroxelFarM;
     float  uNearZ;
@@ -2248,6 +2578,138 @@ float vfHash3D(uint3 px, uint frameIdx)
                      float2(float(frameIdx % 16u) * 3.17f, float((frameIdx * 5u) % 16u) * 2.41f);
     return frac(magic.z * frac(dot(j, magic.xy)));
 }
+
+// Which share of the air here lies under a roof. In the inject pass t5 is the map of roofs (bit 9): how far below the top
+// of the map each of them lies. It is 64 m wide and 192 m high, and its last 8 m fade out.
+float vfUnderRoof(float3 worldPos, float3 mapPlace)
+{
+    const float2 at = float2(worldPos.x - mapPlace.x, mapPlace.y - worldPos.y) * 8.0f + 256.0f;
+    const float inside = saturate((min(min(at.x, at.y), min(512.0f - at.x, 512.0f - at.y)) - 4.0f) * (1.0f / 64.0f));
+    if (inside <= 0.0f)
+    {
+        return 0.0f;
+    }
+    const float fromTop = mapPlace.z - worldPos.z;
+    float under = 0.0f;
+    [unroll]
+    for (int i = 0; i < 4; ++i)
+    {
+        const int2 cell = int2(at) + int2(((i & 1) == 0) ? -2 : 2, (i < 2) ? -2 : 2);
+        const float roof = gReactiveMask.Load(int3(cell, 0));
+        const float above = fromTop - roof * 192.0f;
+        // Where the map is empty there is no roof, also below its lower end, 96 m under the camera. And a platform high
+        // up in the air does not keep the fog away.
+        under += (roof < 0.999f) ? (0.25f * saturate(above * 8.0f) * (1.0f - smoothstep(15.0f, 40.0f, above))) : 0.0f;
+    }
+    return under * inside;
+}
+)"
+R"(
+// Traced light in the air (CSDxrAirLightMain). In the inject pass t2 is that grid (bit 10), and these numbers are the
+// same as in firedodo_d3d12_dxr_air_light_internal.h.
+static const float kAirNear = 0.25f;
+static const float kAirFar = 96.0f;
+static const float kAirCellsZ = 48.0f;
+static const float kAirPages = 10.0f;
+// The glow around a lamp comes from the damp and the dust of the open air. In a room this much of it is left.
+static const float kIndoorGlow = 0.20f;
+
+struct VfAir
+{
+    float trust;      // 0 where the grid knows nothing
+    float open;       // how much of the sky is open above, 0 in a closed room
+    float3 bounced;   // light that has bounced, the mean from all directions
+    float3 lampShare; // how much of the light of the lamps gets here
+};
+
+VfAir vfReadAir(float3 posCamRel, bool wantBounced, bool wantLamps, VolFogCsmData csm)
+{
+    VfAir air;
+    air.trust = 0.0f;
+    air.open = 1.0f;
+    air.bounced = float3(0.0f, 0.0f, 0.0f);
+    air.lampShare = float3(1.0f, 1.0f, 1.0f);
+    const float4 pos = float4(posCamRel, 1.0f);
+    const float depth = dot(csm.airLightRow[2], pos);
+    if ((uFlags & 1024u) == 0u || depth <= 0.05f)
+    {
+        return air;
+    }
+    const float2 uv = 0.5f + 0.5f * float2(dot(csm.airLightRow[0], pos), -dot(csm.airLightRow[1], pos)) / depth;
+    const float oneCell = 1.0f / kAirCellsZ;
+    float place = clamp(
+        log2(max(depth, kAirNear) / kAirNear) / log2(kAirFar / kAirNear), 0.5f * oneCell, 1.0f - 0.5f * oneCell);
+    float4 known = gVolFogIntegratedSrv.SampleLevel(gLinearClamp, float3(uv, (9.0f + place) / kAirPages), 0.0f);
+    if (known.x < 0.08f)
+    {
+        // Behind a solid surface the grid knows nothing. But on a wall the last slice of the fog in front of it is mixed
+        // with the first one behind it, so that one takes what the grid knows one cell closer: the air of the room.
+        place = max(place - oneCell, 0.5f * oneCell);
+        known = gVolFogIntegratedSrv.SampleLevel(gLinearClamp, float3(uv, (9.0f + place) / kAirPages), 0.0f);
+    }
+    air.trust = smoothstep(0.01f, 0.06f, known.x) * (1.0f - smoothstep(0.8f * kAirFar, kAirFar, depth));
+    if (air.trust <= 0.0f)
+    {
+        return air;
+    }
+    air.open = saturate(known.w / known.x);
+    [unroll]
+    for (uint c = 0u; c < 3u; ++c)
+    {
+        if (wantBounced)
+        {
+            air.bounced[c] = max(gVolFogIntegratedSrv.SampleLevel(
+                gLinearClamp, float3(uv, (float(c) + place) / kAirPages), 0.0f).x, 0.0f) / known.x;
+        }
+        if (wantLamps)
+        {
+            const float through = gVolFogIntegratedSrv.SampleLevel(
+                gLinearClamp, float3(uv, (3.0f + float(c) + place) / kAirPages), 0.0f).x;
+            const float unblocked = gVolFogIntegratedSrv.SampleLevel(
+                gLinearClamp, float3(uv, (6.0f + float(c) + place) / kAirPages), 0.0f).x;
+            air.lampShare[c] = (unblocked > 1e-6f) ? saturate(through / unblocked) : 1.0f;
+        }
+    }
+    air.lampShare = lerp(float3(1.0f, 1.0f, 1.0f), air.lampShare, air.trust);
+    return air;
+}
+
+float vfDustHash3(int3 c)
+{
+    uint h = uint(c.x) * 374761393u + uint(c.y) * 668265263u + uint(c.z) * 2147483647u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    return float((h ^ (h >> 16u)) & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+}
+
+float vfDustNoise3(float3 p)
+{
+    const int3 i = int3(floor(p));
+    const float3 f = frac(p);
+    const float3 u = f * f * (3.0f - 2.0f * f);
+    const float n000 = vfDustHash3(i + int3(0, 0, 0));
+    const float n100 = vfDustHash3(i + int3(1, 0, 0));
+    const float n010 = vfDustHash3(i + int3(0, 1, 0));
+    const float n110 = vfDustHash3(i + int3(1, 1, 0));
+    const float n001 = vfDustHash3(i + int3(0, 0, 1));
+    const float n101 = vfDustHash3(i + int3(1, 0, 1));
+    const float n011 = vfDustHash3(i + int3(0, 1, 1));
+    const float n111 = vfDustHash3(i + int3(1, 1, 1));
+    const float nx00 = lerp(n000, n100, u.x);
+    const float nx10 = lerp(n010, n110, u.x);
+    const float nx01 = lerp(n001, n101, u.x);
+    const float nx11 = lerp(n011, n111, u.x);
+    return lerp(lerp(nx00, nx10, u.y), lerp(nx01, nx11, u.y), u.z);
+}
+
+// Slow drifting indoor air currents that give sunbeams and spotlight cones organic floating dust texture.
+float vfIndoorDustSwirl(float3 worldPos, float timeSec)
+{
+    const float3 p0 = worldPos * 0.52f + float3(0.030f, -0.021f, -0.016f) * timeSec;
+    const float3 p1 = worldPos * 1.28f + float3(-0.024f, 0.036f, -0.028f) * timeSec;
+    return 0.64f * vfDustNoise3(p0) + 0.36f * vfDustNoise3(p1);
+}
+)"
+R"(
 
 float vfSliceToDist(float sliceF, float nearM, float farM, float depthSlices)
 {
@@ -2546,41 +3008,82 @@ void CSVolumetricFogHalfRes(uint3 dtid : SV_DispatchThreadID)
     const float3 p = rayDir * dSample;
 
     const bool hasWeatherFog = ((uFlags & 32u) != 0u) && (csmData.weatherFogOptions.z > 0.5f);
+    const float3 worldPos = p + float3(
+        csmData.fogBankScaleHAndBaseZ.w, csmData.coastalFrontTiming.w, csmData.weatherFogParams.w);
+    // Whether this air is under open sky or in a room. The grid of traced light tells, and the map of roofs where the grid
+    // knows nothing. There the map is asked a little closer to the camera, for the reason that stands in vfReadAir.
+    const VfAir air = vfReadAir(p, csmData.fogBankScaleHAndBaseZ.z > 0.5f, uLightCount > 0u, csmData);
+    const float roofs = ((uFlags & 512u) != 0u)
+        ? vfUnderRoof(worldPos - rayDir * (1.5f * (1.0f - air.trust) * (d1 - d0)), csmData.weatherRoofs.xyz)
+        : 0.0f;
+    const float open = lerp(1.0f - roofs, air.open, air.trust);
     const float enhHazeBoost = max(csmData.weatherFogOptions.w, 0.0f);
     const float baseR91Scale = (hasWeatherFog || enhHazeBoost > 1e-3f)
         ? max(csmData.weatherFogOptions.x, 0.0f)
         : max(uFogColorAndDensity.w, 0.0f);
-    const float heightFactor = exp(-clamp(p.z * 0.045f + 0.25f, -0.5f, 4.0f));
+    // Keep vertical height falloff non-negative in camera-relative Z so tilting the camera downward
+    // never thickens foreground fog, while preserving natural altitude fade looking up into the sky.
+    const float heightFactor = exp(-clamp(max(p.z, 0.0f) * 0.035f + 0.15f, 0.0f, 3.5f));
     const float eepHazeDensInit = saturate(csmData.eepHazeColorAndDensity.w);
+    // Keep Enhanced EEP atmospheric perspective strictly in the distance (>22 m) so foreground
+    // avatars, indoor rooms, and close-up RT/PT contrast never get veiled by milky near-field haze.
+    const float enhDistFade = smoothstep(22.0f, 95.0f, dSample);
     const float enhSigma = (enhHazeBoost > 1e-3f)
-        ? (enhHazeBoost * eepHazeDensInit * (0.0018f + 0.0020f * heightFactor))
+        ? (enhHazeBoost * eepHazeDensInit * (0.0011f + 0.0012f * heightFactor) * enhDistFade * open)
         : 0.0f;
-    const float r91Sigma = baseR91Scale * (0.0036f + 0.0048f * heightFactor) + enhSigma;
-    float weatherSigma = 0.0f;
+    // Separate R91 volumetric fog into three physical roles so outdoor sunlight scattering looks
+    // natural and crisp even without RT/PT while preserving near-field club spotlight cones:
+    //  1) Sunbeam scattering starts past immediate foreground (5..22 m) and is CSM shadow-gated.
+    //  2) Global ambient aerial haze starts in the mid/far field (18..85 m) and stays thin/shadow-gated.
+    //  3) Punctual spotlights/projectors keep clean near-field dust density without darkening scenes.
+    const float r91SunDistFade = smoothstep(5.0f, 22.0f, dSample);
+    const float r91AmbDistFade = smoothstep(18.0f, 85.0f, dSample);
+    const float denseT = saturate((baseR91Scale - 0.75f) / 1.75f);
+    const float outdoorScale = baseR91Scale * (1.0f + 0.55f * max(baseR91Scale - 0.75f, 0.0f));
+    const float effAmbDistFade = lerp(r91AmbDistFade, smoothstep(5.0f, 32.0f, dSample), denseT);
+    const float dustStr = max(csmData.indoorDustParams.x, 0.0f);
+    const float indoorMask = saturate(1.0f - open);
+    const float indoorDustW = saturate(dustStr) * indoorMask;
+    const float dustSwirl = (dustStr > 1e-3f && indoorMask > 0.02f)
+        ? vfIndoorDustSwirl(worldPos, csmData.indoorDustParams.y)
+        : 0.5f;
+    const float dustBeamMod = lerp(1.0f, lerp(0.55f, 1.55f, dustSwirl), indoorDustW);
+    const bool hasCsmShadowsInit = ((uFlags & 1u) != 0u);
+    const float indoorSunDistFade = hasCsmShadowsInit
+        ? lerp(r91SunDistFade, max(r91SunDistFade, smoothstep(0.60f, 3.8f, dSample)), indoorDustW)
+        : r91SunDistFade;
+    const float sunDustScale = max(
+        baseR91Scale * (1.0f + 0.25f * max(baseR91Scale - 0.75f, 0.0f)),
+        hasCsmShadowsInit ? (dustStr * 0.85f * indoorMask) : 0.0f);
+    const float r91SunSigma = sunDustScale * (0.0015f + 0.0021f * heightFactor) * indoorSunDistFade *
+        (1.0f + 0.55f * dustStr * indoorMask) * dustBeamMod;
+    const float r91AmbSigma = outdoorScale * (0.0014f + 0.0020f * heightFactor) * effAmbDistFade * open;
+    const float r91SpotSigma = baseR91Scale * (0.0032f + 0.0028f * heightFactor);
+    const float r91ConeSigma = max(baseR91Scale, dustStr * 0.75f * indoorMask) *
+        (0.0032f + 0.0028f * heightFactor) * (1.0f + 0.35f * dustStr * indoorMask) * dustBeamMod;
+    const float r91ExtSigma = r91AmbSigma + enhSigma;
+    float globalWeatherSigma = 0.0f;
+    float bankSigma = 0.0f;
     if (hasWeatherFog)
     {
-        const float3 camWorldPos = float3(
-            csmData.fogBankScaleHAndBaseZ.w,
-            csmData.coastalFrontTiming.w,
-            csmData.weatherFogParams.w);
-        const float3 worldPos = p + camWorldPos;
         const float frontW = vfEvalCoastalFrontWeight(worldPos.xy, csmData);
         const float hAbove = max(worldPos.z - csmData.weatherFogParams.y, 0.0f);
         const float scaleH = max(csmData.weatherFogParams.z, 0.5f);
-        const float globalWeatherSigma =
-            max(csmData.weatherFogParams.x, 0.0f) * exp(-min(hAbove / scaleH, 20.0f)) * frontW;
+        // The fog of the weather stays outdoors. The map knows roofs of glass, which the rays of the grid go through. The
+        // grid knows rooms further away than the map reaches, and leaves nothing in them. A fog bank that somebody has
+        // placed may well be in a room.
+        globalWeatherSigma = max(csmData.weatherFogParams.x, 0.0f) * exp(-min(hAbove / scaleH, 20.0f)) * frontW *
+            min(1.0f - roofs, lerp(1.0f, air.open, air.trust * csmData.weatherRoofs.w));
 
         const float bankW = vfEvalFogBankWeight(worldPos, csmData);
-        float bankSigma = 0.0f;
         if (bankW > 1e-4f)
         {
             const float bankHAbove = max(worldPos.z - csmData.fogBankScaleHAndBaseZ.y, 0.0f);
             const float bankScaleH = max(csmData.fogBankScaleHAndBaseZ.x, 0.5f);
             bankSigma = csmData.fogBankExtentsAndExt.w * bankW * exp(-min(bankHAbove / bankScaleH, 20.0f));
         }
-        weatherSigma = globalWeatherSigma + bankSigma;
     }
-    const float localSigma = r91Sigma + weatherSigma;
+    const float localSigma = r91ExtSigma + globalWeatherSigma + bankSigma;
 
     const float sunLenSq = dot(uSunDirAndVis.xyz, uSunDirAndVis.xyz);
     const float3 sunDir = (sunLenSq > 1e-6f) ? (uSunDirAndVis.xyz * rsqrt(sunLenSq)) : float3(0.0f, 0.0f, 1.0f);
@@ -2589,7 +3092,12 @@ void CSVolumetricFogHalfRes(uint3 dtid : SV_DispatchThreadID)
     const float3 eepHazeRgb = max(csmData.eepHazeColorAndDensity.rgb, float3(0.01f, 0.01f, 0.01f));
     const float eepHazeDens = saturate(csmData.eepHazeColorAndDensity.w);
     const float3 sunScatterCol = max(uFogColorAndDensity.rgb, float3(0.0f, 0.0f, 0.0f));
+    // Convert sRGB-encoded EEP horizon haze and direct sun colors to linear HDR so volumetric
+    // scattering matches scene color saturation and never lifts dark/night scenes into milky grey.
+    const float3 eepHazeLin = pow(min(eepHazeRgb * 0.5f, float3(2.0f, 2.0f, 2.0f)), float3(2.2f, 2.2f, 2.2f));
+    const float3 sunScatterLin = vfSrgbToLinearRgb(sunScatterCol);
 
+    const bool hasCsmShadows = ((uFlags & 1u) != 0u);
     float sunShadowVis = vfSampleCsmSunVisibility(p, csmData);
     // Weather Phase 4 (Section 5D): Project world-space 2D Cloud Coverage Map along sunDir
     // into the froxel injection pass so volumetric god-rays/sunbeams move with clouds!
@@ -2607,12 +3115,29 @@ void CSVolumetricFogHalfRes(uint3 dtid : SV_DispatchThreadID)
         const float cloudCov = saturate(gDepth.SampleLevel(gLinearClamp, cmUv, 0.0f));
         sunShadowVis *= (1.0f - cloudCov * saturate(csmData.cloudMapParams.w) * 0.78f);
     }
-    const float3 r91BaseLight = eepHazeRgb * (0.09f * (1.0f - 0.35f * eepHazeDens)) +
-                                sunScatterCol * (0.60f * saturate(uSunDirAndVis.w) * sunShadowVis * sunPhase);
-    const float3 weatherBaseLight = vfSrgbToLinearRgb(eepHazeRgb * 0.5f) * 0.85f +
-                                    sunScatterCol * (0.35f * saturate(uSunDirAndVis.w) * sunShadowVis * sunPhase);
-    float3 punctualLight = float3(0.0f, 0.0f, 0.0f);
-
+    const float enhAmbShadowGate = !hasWeatherFog
+        ? (hasCsmShadows ? (0.40f + 0.60f * sunShadowVis) : 0.70f)
+        : 1.0f;
+    const float r91AmbShadowGate = hasCsmShadows ? (0.35f + 0.65f * sunShadowVis) : 0.55f;
+    // Taper direct sunbeams beyond the active CSM cascade range so distant unshadowed interiors
+    // never glow falsely, and keep sun scattering subtle/far-only when CSM shadows are OFF.
+    const float csmFarM = max(csmData.csmSplits.z, 48.0f);
+    const float r91SunCsmGate = hasCsmShadows
+        ? lerp(1.0f, 0.30f, smoothstep(csmFarM * 0.80f, csmFarM * 1.25f, dSample))
+        : (0.22f * smoothstep(24.0f, 90.0f, dSample));
+    const float sunVisTerm = saturate(uSunDirAndVis.w) * sunShadowVis;
+    const float3 r91AmbLight =
+        eepHazeLin * (0.42f * (1.0f - 0.20f * eepHazeDens) * r91AmbShadowGate) +
+        csmData.weatherFogLight.rgb * (0.20f * r91AmbShadowGate * (0.35f + 0.65f * denseT));
+    const float3 r91SunLight = sunScatterLin * (0.72f * sunVisTerm * (0.04f + sunPhase) * r91SunCsmGate);
+    const float3 enhBaseLight = eepHazeLin * (0.13f * (1.0f - 0.35f * eepHazeDens) * enhAmbShadowGate) +
+                                sunScatterLin * (0.55f * sunVisTerm * sunPhase * r91SunCsmGate);
+    const float3 weatherBaseLight = csmData.weatherFogLight.rgb +
+                                    sunScatterLin * (0.35f * sunVisTerm * sunPhase);
+    float3 coneLight = float3(0.0f, 0.0f, 0.0f); // beams, which show in the air of a club as well
+    float3 glowLight = float3(0.0f, 0.0f, 0.0f); // the glow around lamps that shine in every direction
+)"
+R"(
     const uint maxLights = min(uLightCount, 64u);
     [loop]
     for (uint li = 0u; li < maxLights; ++li)
@@ -2702,12 +3227,32 @@ void CSVolumetricFogHalfRes(uint3 dtid : SV_DispatchThreadID)
         }
 
         const float phase = vfHenyeyGreenstein(dot(-rayDir, L_to_p), 0.48f);
-        punctualLight += max(colFall.rgb, 0.0f) * projCookieRgb * (dAtten * coneAtten * projShadowVis * (0.35f + phase) * 0.85f);
+        // Walls stop a lamp in the air as on a surface. A lamp with a shadow map of its own is not in the grid.
+        const float3 lampLight = max(colFall.rgb, 0.0f) * projCookieRgb *
+            (((projCode & 6u) != 0u) ? float3(1.0f, 1.0f, 1.0f) : air.lampShare) *
+            (dAtten * coneAtten * projShadowVis * (0.35f + phase) * 0.85f);
+        if (isProjector || isSpot)
+        {
+            coneLight += lampLight;
+        }
+        else
+        {
+            glowLight += lampLight;
+        }
     }
+    const float3 glowIndoorLight = glowLight * lerp(kIndoorGlow, 1.0f, open);
+    const float3 punctualLight = coneLight + glowIndoorLight;
+    // A fog bank in a room is lit by the room and not by the sky, and the lamps glow in full there.
+    const float3 bankLight = lerp(weatherBaseLight, air.bounced, air.trust * (1.0f - air.open)) + coneLight + glowLight;
 
     const float3 totalScatterPerM =
-        min(r91BaseLight + punctualLight, float3(4.5f, 4.5f, 4.5f)) * r91Sigma +
-        min(weatherBaseLight + punctualLight, float3(4.5f, 4.5f, 4.5f)) * weatherSigma;
+        min(r91AmbLight, float3(4.5f, 4.5f, 4.5f)) * r91AmbSigma +
+        min(r91SunLight, float3(4.5f, 4.5f, 4.5f)) * r91SunSigma +
+        min(enhBaseLight, float3(4.5f, 4.5f, 4.5f)) * enhSigma +
+        min(coneLight, float3(4.5f, 4.5f, 4.5f)) * max(r91ConeSigma, enhSigma) +
+        min(glowIndoorLight, float3(4.5f, 4.5f, 4.5f)) * max(r91SpotSigma, enhSigma) +
+        min(weatherBaseLight + punctualLight, float3(4.5f, 4.5f, 4.5f)) * globalWeatherSigma +
+        min(bankLight, float3(4.5f, 4.5f, 4.5f)) * bankSigma;
     float4 curCell = float4(totalScatterPerM, localSigma);
 
     // True 3D froxel temporal reprojection using unjittered froxel center + prevViewProjForCurrCamRel.
@@ -2760,9 +3305,10 @@ void CSVolumetricFogAccumulate(uint3 dtid : SV_DispatchThreadID)
         ? max(csmData.weatherFogOptions.x, 0.0f)
         : max(uFogColorAndDensity.w, 0.0f);
     const float eepHazeDens = saturate(csmData.eepHazeColorAndDensity.w);
+    const float denseTAccum = saturate((densityScale - 0.75f) / 1.5f);
     const float extraExtScale = hasWeatherFog
         ? 1.0f
-        : saturate(max(densityScale * 0.42f, enhHazeBoost * 0.35f) * (1.0f - 0.45f * eepHazeDens));
+        : saturate(max(densityScale * 0.42f, enhHazeBoost * 0.22f) * lerp(1.0f - 0.45f * eepHazeDens, 1.0f, denseTAccum));
 
     float3 accumScatter = float3(0.0f, 0.0f, 0.0f);
     float transmittance = 1.0f;
@@ -2773,6 +3319,12 @@ void CSVolumetricFogAccumulate(uint3 dtid : SV_DispatchThreadID)
     {
         const float nextD = vfSliceToDist(float(z + 1u), froxelNear, froxelFar, float(froxelD));
         const float dt = max(nextD - prevD, 0.01f);
+        // Whoever reads the volume takes this for the fog up to the middle of the slice. The fog of the weather goes on
+        // beyond the volume, so there it has to be just that: with the fog up to the far edge there was too much of it
+        // near the end, and the last six metres went missing at 128 m. From above that was a ring around the camera.
+        const float upTo = hasWeatherFog
+            ? max(vfSliceToDist(float(z) + 0.5f, froxelNear, froxelFar, float(froxelD)) - prevD, 0.005f)
+            : dt;
         prevD = nextD;
 
         const float4 cell = gVolFogFroxelSrv.Load(int4(int(dtid.x), int(dtid.y), int(z), 0));
@@ -2783,13 +3335,17 @@ void CSVolumetricFogAccumulate(uint3 dtid : SV_DispatchThreadID)
             ? (scatterPerM * (1.0f - sliceTrans) / sigma)
             : (scatterPerM * dt);
 
+        const float upToTrans = exp(-sigma * upTo);
+        const float3 upToInteg = (sigma > 1e-4f)
+            ? (scatterPerM * (1.0f - upToTrans) / sigma)
+            : (scatterPerM * upTo);
+        const float outTrans = lerp(1.0f, transmittance * upToTrans, extraExtScale);
+        gVolFogFroxelUav[uint3(dtid.xy, z)] = float4(
+            min(accumScatter + transmittance * upToInteg, float3(3.5f, 3.5f, 3.5f)),
+            saturate(outTrans));
+
         accumScatter += transmittance * sliceInteg;
         transmittance *= sliceTrans;
-
-        const float outTrans = lerp(1.0f, transmittance, extraExtScale);
-        gVolFogFroxelUav[uint3(dtid.xy, z)] = float4(
-            min(accumScatter, float3(3.5f, 3.5f, 3.5f)),
-            saturate(outTrans));
     }
 }
 
@@ -2825,7 +3381,7 @@ void CSVolumetricFogComposite(uint3 dtid : SV_DispatchThreadID)
             rayDirValid = true;
         }
     }
-    else if (hasWeatherFog || hasWaterPlane)
+    else
     {
         const float farD = (uReverseZ != 0u) ? 0.004f : 0.996f;
         const float3 farPos = vfReconstructCamRel(uv, farD);
@@ -2842,8 +3398,11 @@ void CSVolumetricFogComposite(uint3 dtid : SV_DispatchThreadID)
     }
     // Clamp air-fog distance to the region water surface for above-water downward rays so ocean water
     // and submerged shorelines share exact unified 0..512m froxel + height fog with opaque & PBR alpha.
+    // When bit 8 is set, gProjectorCookie0 holds the full-res per-pixel WaterExclusion mask so dry boat
+    // hulls / underwater rooms skip the water clamp locally without toggling fog across the entire ocean.
+    const bool pxWaterExcluded = ((uFlags & 256u) != 0u) && (gProjectorCookie0.Load(int3(fullPx, 0)).r > 0.5f);
     bool hitWaterPlane = false;
-    if (hasWaterPlane && rayDirValid && rayDir.z < -1e-4f)
+    if (hasWaterPlane && !pxWaterExcluded && rayDirValid && rayDir.z < -1e-4f)
     {
         const float camWorldZ = csmData.weatherFogParams.w;
         const float waterZ = csmData.csmSplits.w;
@@ -2887,10 +3446,25 @@ void CSVolumetricFogComposite(uint3 dtid : SV_DispatchThreadID)
     }
 
     float3 totalScatter = max(fogSample.rgb, 0.0f);
-    float totalTrans = clamp(fogSample.a, hasWeatherFog ? 0.02f : 0.25f, 1.0f);
+    const float baseDensityComp = (hasWeatherFog || csmData.weatherFogOptions.w > 1e-3f)
+        ? max(csmData.weatherFogOptions.x, 0.0f)
+        : max(uFogColorAndDensity.w, 0.0f);
+    const float minTransNonWeather = lerp(0.25f, 0.06f, saturate((baseDensityComp - 0.75f) / 1.75f));
+    float totalTrans = clamp(fogSample.a, hasWeatherFog ? 0.02f : minTransNonWeather, 1.0f);
+    if (isSkyRay && !hasWeatherFog)
+    {
+        // Smoothly release baseline volumetric fog transmittance and temper scatter above the
+        // horizon so the EEP sky dome stays clear without a hard discontinuity at distant silhouettes.
+        const float skyElevBlend = rayDirValid ? smoothstep(0.0f, 0.18f, max(rayDir.z, 0.0f)) : 1.0f;
+        totalTrans = lerp(totalTrans, 1.0f, skyElevBlend);
+        totalScatter *= lerp(1.0f, 0.40f, skyElevBlend);
+    }
 
-    // Seamless analytical height-fog + distant OBB fog-bank continuation beyond the 128 m froxel range.
-    if (hasWeatherFog && rayDirValid && endDist > froxelFar + 0.1f)
+    // Seamless analytical height-fog + distant OBB fog-bank continuation beyond the 128 m froxel range. The volume knows
+    // the fog up to the middle of its last slice (CSVolumetricFogAccumulate).
+    const float froxelD = float(clamp(uint(csmData.prevCamDeltaAndFroxelDepth.w + 0.5f), 1u, 128u));
+    const float knownTo = vfSliceToDist(froxelD - 0.5f, froxelNear, froxelFar, froxelD);
+    if (hasWeatherFog && rayDirValid && endDist > knownTo)
     {
         const float farMaxDist = max(csmData.weatherFogOptions.y, froxelFar + 1.0f);
         const float farEnd = isSkyRay ? farMaxDist : min(endDist, farMaxDist);
@@ -2901,15 +3475,15 @@ void CSVolumetricFogComposite(uint3 dtid : SV_DispatchThreadID)
         float farFrontW = 1.0f;
         if (csmData.coastalFrontTiming.z > 0.5f)
         {
-            const float f0 = vfEvalCoastalFrontWeight(camWorldPos.xy + rayDir.xy * lerp(froxelFar, farEnd, 0.15f), csmData);
-            const float f1 = vfEvalCoastalFrontWeight(camWorldPos.xy + rayDir.xy * lerp(froxelFar, farEnd, 0.40f), csmData);
-            const float f2 = vfEvalCoastalFrontWeight(camWorldPos.xy + rayDir.xy * lerp(froxelFar, farEnd, 0.65f), csmData);
-            const float f3 = vfEvalCoastalFrontWeight(camWorldPos.xy + rayDir.xy * lerp(froxelFar, farEnd, 0.90f), csmData);
+            const float f0 = vfEvalCoastalFrontWeight(camWorldPos.xy + rayDir.xy * lerp(knownTo, farEnd, 0.15f), csmData);
+            const float f1 = vfEvalCoastalFrontWeight(camWorldPos.xy + rayDir.xy * lerp(knownTo, farEnd, 0.40f), csmData);
+            const float f2 = vfEvalCoastalFrontWeight(camWorldPos.xy + rayDir.xy * lerp(knownTo, farEnd, 0.65f), csmData);
+            const float f3 = vfEvalCoastalFrontWeight(camWorldPos.xy + rayDir.xy * lerp(knownTo, farEnd, 0.90f), csmData);
             const float elevFade = isSkyRay ? (1.0f - smoothstep(0.05f, 0.35f, rayDir.z)) : 1.0f;
             farFrontW = 0.25f * (f0 + f1 + f2 + f3) * elevFade;
         }
         const float tauGlobalFar = vfIntegrateHeightFogOpticalDepth(
-            froxelFar,
+            knownTo,
             farEnd,
             camWorldPos.z,
             rayDir.z,
@@ -2917,7 +3491,7 @@ void CSVolumetricFogComposite(uint3 dtid : SV_DispatchThreadID)
             csmData.weatherFogParams.y,
             csmData.weatherFogParams.z);
         const float tauBankFar = vfIntegrateFarFogBankOpticalDepth(
-            froxelFar,
+            knownTo,
             farEnd,
             camWorldPos,
             rayDir,
@@ -2926,14 +3500,13 @@ void CSVolumetricFogComposite(uint3 dtid : SV_DispatchThreadID)
         if (tauFar > 1e-5f)
         {
             const float farTrans = exp(-min(tauFar, 8.0f));
-            const float3 eepHazeRgb = max(csmData.eepHazeColorAndDensity.rgb, float3(0.01f, 0.01f, 0.01f));
             const float3 sunScatterCol = max(uFogColorAndDensity.rgb, float3(0.0f, 0.0f, 0.0f));
             const float sunLenSq = dot(uSunDirAndVis.xyz, uSunDirAndVis.xyz);
             const float3 sunDir = (sunLenSq > 1e-6f) ? (uSunDirAndVis.xyz * rsqrt(sunLenSq)) : float3(0.0f, 0.0f, 1.0f);
             const float sunPhase = vfHenyeyGreenstein(dot(rayDir, sunDir), 0.65f);
-            const float3 weatherFarLight = vfSrgbToLinearRgb(eepHazeRgb * 0.5f) * 0.85f +
-                                           sunScatterCol * (0.35f * saturate(uSunDirAndVis.w) * sunPhase);
-            const float3 farScatter = min(weatherFarLight, float3(4.5f, 4.5f, 4.5f)) * (1.0f - farTrans);
+            const float3 weatherFarLight = csmData.weatherFogLight.rgb +
+                                           vfSrgbToLinearRgb(sunScatterCol) * (0.35f * saturate(uSunDirAndVis.w) * sunPhase);
+            const float3 farScatter = min(weatherFarLight, float3(16.0f, 16.0f, 16.0f)) * (1.0f - farTrans);
             totalScatter = totalScatter + totalTrans * farScatter;
             totalTrans = clamp(totalTrans * farTrans, 0.02f, 1.0f);
         }
@@ -2974,7 +3547,7 @@ struct ScreenShadowFrameData
     float4   csmSplits;         // w=maxDist
     float4   shadowParams;      // x=enabled, y=bias, z=softness, w=shadowDim
     float4   rtxShadowParams;   // x=clarity, y=penumbraScale, z=dxrMaxDist, w=dxrBlendWeight
-    float4   camNearFar;        // x=nearZ, y=farZ
+    float4   camNearFar;        // x=nearZ, y=farZ, z=avatarShadowFloorM (0.11 sharp SSSS / 0.32 legacy)
 };
 
 Texture2D<float>                       gDepth            : register(t0);
@@ -2984,6 +3557,7 @@ Texture2D<float4>                      gPrevDxrShadow    : register(t3);
 Texture2D<float2>                      gVelocity         : register(t4);
 StructuredBuffer<ScreenShadowFrameData> gShadowData      : register(t5);
 Texture2D<float>                       gPrevLinDepth     : register(t6);
+Texture2D<float4>                      gPrimaryAlbedo    : register(t7);
 RWTexture2D<float>                     gOutShadowMask    : register(u0);
 RWTexture2D<float>                     gOutCurLinDepth   : register(u1);
 
@@ -3046,7 +3620,9 @@ float ssSampleCascadePcss(
     float shadowDim,
     float2 screenPx,
     float clarityScale,
-    bool allowPcss)
+    float penumbraScale,
+    bool allowPcss,
+    bool isRiggedAvatar = false)
 {
     const float2 uv = float2(proj.x * 0.5f + 0.5f, 0.5f - proj.y * 0.5f);
     const float invDim = rcp(max(shadowDim, 256.0f));
@@ -3064,22 +3640,36 @@ float ssSampleCascadePcss(
     const float texelMeters = (2.0f * rcp(cascadeInvRad)) * invDim;
     const float zScaleNdcPerMeter = max(length(csmVp[2].xyz), 1e-6f);
     const float sinTheta = sqrt(max(1.0f - NdotL * NdotL, 0.0f));
-    const float slopeFactor = min(sinTheta / max(NdotL, 0.16f), 4.0f);
-    const float biasMeters = max(texelMeters * (2.50f + 4.50f * slopeFactor) + 0.015f, 0.025f);
-    const float baseBias = clamp(biasMeters * zScaleNdcPerMeter, 0.00004f, 0.0045f);
+    const float slopeFactor = min(sinTheta / max(NdotL, 0.22f), 2.5f);
+    const float cascadeScale = (cascadeIdx == 0) ? 1.0f
+        : ((cascadeIdx == 1) ? 0.55f : ((cascadeIdx == 2) ? 0.38f : 0.30f));
+    const float rawBiasMeters = isRiggedAvatar
+        ? max(texelMeters * (1.15f + 1.50f * slopeFactor) * cascadeScale + 0.004f, 0.008f)
+        : max(texelMeters * (1.25f + 1.85f * slopeFactor) * cascadeScale + 0.008f, 0.012f);
+    const float maxBiasMeters = (cascadeIdx == 0) ? 0.045f
+        : ((cascadeIdx == 1) ? 0.085f : ((cascadeIdx == 2) ? 0.22f : 0.40f));
+    const float biasMeters = min(rawBiasMeters, maxBiasMeters);
+    const float baseBias = clamp(biasMeters * zScaleNdcPerMeter, 0.000025f, 0.0018f);
     const float cmpZ = saturate(proj.z - (baseBias + extraBias));
     const float blockerEps = max(baseBias * 0.65f, 0.00025f);
     const float clarityInv = clamp(rcp(max(clarityScale, 0.5f)), 0.35f, 1.5f);
 
-    float filterTexels = (cascadeIdx == 0) ? 2.15f : ((cascadeIdx == 1) ? 1.85f : ((cascadeIdx == 2) ? 1.55f : 1.35f));
+    const float effPenumbra = clamp(penumbraScale, 0.0f, 2.5f);
+    // 4.13: Honor Soft Sun Shadows (allowPcss) & Shadow Softness (penumbraScale) without RT too:
+    // when Soft Sun Shadows is unchecked or Shadow Softness == 0, keep tight crisp hardware PCF.
+    float filterTexels = allowPcss
+        ? (((cascadeIdx == 0) ? 2.15f : ((cascadeIdx == 1) ? 1.85f : ((cascadeIdx == 2) ? 1.55f : 1.35f))) * clamp(effPenumbra, 0.45f, 2.25f))
+        : ((cascadeIdx == 0) ? 1.05f : ((cascadeIdx == 1) ? 0.95f : 0.85f));
     filterTexels *= clarityInv;
 
-    if (allowPcss && cascadeIdx < 3)
+    if (allowPcss && effPenumbra >= 0.05f && cascadeIdx < 3)
     {
         // R109: Coherent unrotated 8-tap blocker search + center texel load (no IGN rotation noise
         // and no bilinear depth smearing) over tighter radius so thin alpha-masked grass/foliage
         // shadows never miss all 8 sparse taps and strobe 1.0 <-> 0.4 under DLSS/TAA subpixel jitter.
+        const float penSearchMul = clamp(effPenumbra, 0.35f, 1.50f);
         const float searchRadius = ((cascadeIdx == 0) ? 4.5f : ((cascadeIdx == 1) ? 3.5f : 2.75f)) * invDim * clarityInv;
+        const float effSearchRadius = min(searchRadius * penSearchMul, 7.5f * invDim);
         const int maxTexelB = max(int(shadowDim) - 1, 0);
         float blockerSum = 0.0f;
         float blockerCount = 0.0f;
@@ -3093,7 +3683,7 @@ float ssSampleCascadePcss(
         [unroll]
         for (uint bi = 0u; bi < 8u; ++bi)
         {
-            const float2 bOff = ssVogelDisk(bi, 8u, 0.0f) * searchRadius;
+            const float2 bOff = ssVogelDisk(bi, 8u, 0.0f) * effSearchRadius;
             const float2 bUv = clamp(uv + bOff, float2(margin, margin), float2(1.0f - margin, 1.0f - margin));
             const int2 bPx = clamp(int2(bUv * shadowDim), int2(0, 0), int2(maxTexelB, maxTexelB));
             const float occD = gCsmArray.Load(int4(bPx, cascadeIdx, 0));
@@ -3105,18 +3695,26 @@ float ssSampleCascadePcss(
         }
         if (blockerCount < 0.5f)
         {
-            if (gCsmArray.SampleCmpLevelZero(sShadowCmp, float3(uv, float(cascadeIdx)), cmpZ) >= 0.999f)
+            if (!(isRiggedAvatar && cascadeIdx == 0) &&
+                gCsmArray.SampleCmpLevelZero(sShadowCmp, float3(uv, float(cascadeIdx)), cmpZ) >= 0.999f)
             {
                 return 1.0f;
             }
-            filterTexels = 1.15f * clarityInv;
+            filterTexels = 1.05f * clarityInv;
         }
         else
         {
             const float avgBlocker = blockerSum / blockerCount;
             const float penumbraNorm = saturate((cmpZ - avgBlocker) * ((cascadeIdx == 0) ? 46.0f : ((cascadeIdx == 1) ? 34.0f : 22.0f)));
             filterTexels = lerp(0.95f, (cascadeIdx == 0) ? 4.6f : ((cascadeIdx == 1) ? 3.5f : 2.6f), penumbraNorm) * clarityInv;
+            filterTexels = min(filterTexels * clamp(effPenumbra, 0.25f, 1.65f), 7.5f);
         }
+    }
+    // Keep 16-tap unrotated Vogel PCF both Nyquist-dense and smooth on close-contact avatar skin shadows
+    // when soft shadows are active, while still letting users disable Soft Sun Shadows cleanly.
+    if (isRiggedAvatar && cascadeIdx == 0 && allowPcss && effPenumbra >= 0.05f)
+    {
+        filterTexels = clamp(filterTexels, 1.65f, max(2.35f, 2.35f * min(effPenumbra, 1.8f)));
     }
 
     const float filterRadius = filterTexels * invDim;
@@ -3188,6 +3786,7 @@ void CSScreenSpaceSunShadowMaskMain(uint3 dtid : SV_DispatchThreadID)
     const float3 L = fd.sunDirAndMaxDist.xyz;
     const float rawNdotL = dot(N, L);
     const float NdotL = saturate(rawNdotL);
+    const bool isRiggedAvatar = ((uint(gPrimaryAlbedo.Load(int3(px, 0)).a * 255.0f + 0.5f) & 5u) == 5u);
     // Keep shadow visibility continuous across the dot(N, L) == 0 terminator in full shadow:
     // returning 1.0f for back-facing pixels injects fake unshadowed sunlight into skin SSS wrap,
     // envShadowAtten, IBL sun specular, and normal-mapped crevices. Evaluate smooth CSM across
@@ -3195,15 +3794,18 @@ void CSScreenSpaceSunShadowMaskMain(uint3 dtid : SV_DispatchThreadID)
     const float csmNdotL = max(abs(rawNdotL), 0.20f);
     const float smoothSunFace = saturate(rawNdotL * 4.0f);
     const float3 baseOffsetWS = N * (0.040f * smoothSunFace) + L * (0.022f + 0.016f * (1.0f - smoothSunFace));
-    const float offsetScales[4] = { 0.85f, 1.15f, 2.40f, 4.00f };
-    const float cascadeExtraBiases[4] = { 0.0f, 0.00016f, 0.00055f, 0.00110f };
+    const float3 effBaseOffsetWS = isRiggedAvatar
+        ? (N * (0.015f * smoothSunFace) + L * (0.010f + 0.008f * (1.0f - smoothSunFace)))
+        : baseOffsetWS;
+    const float offsetScales[4] = { 0.65f, 0.85f, 1.40f, 2.00f };
+    const float cascadeExtraBiases[4] = { 0.0f, 0.00003f, 0.00008f, 0.00015f };
     float3 csmProjs[4];
     float  csmMaxHalf[4];
     bool   csmValid[4];
     [unroll]
     for (int ci = 0; ci < 4; ++ci)
     {
-        const float3 samplePos = worldCamRel + baseOffsetWS * offsetScales[ci];
+        const float3 samplePos = worldCamRel + effBaseOffsetWS * offsetScales[ci];
         const float4 pr4 = mul(fd.csmViewProj[ci], float4(samplePos, 1.0f));
         const float3 pr = pr4.xyz;
         const float2 cuv = float2(pr.x * 0.5f + 0.5f, 0.5f - pr.y * 0.5f);
@@ -3230,17 +3832,18 @@ void CSScreenSpaceSunShadowMaskMain(uint3 dtid : SV_DispatchThreadID)
 
     const float shadowDim = max(uShadowDim, 256.0f);
     const float clarityScale = clamp(fd.rtxShadowParams.x, 0.5f, 4.0f);
+    const float penumbraScale = clamp(fd.rtxShadowParams.y, 0.0f, 2.5f);
     const bool allowPcss = ((uFlags & 8u) != 0u);
 
     float vis = ssSampleCascadePcss(
-        csmProjs[sel], fd.csmViewProj[sel], sel, csmNdotL, cascadeExtraBiases[sel], shadowDim, float2(px), clarityScale, allowPcss);
+        csmProjs[sel], fd.csmViewProj[sel], sel, csmNdotL, cascadeExtraBiases[sel], shadowDim, float2(px), clarityScale, penumbraScale, allowPcss, isRiggedAvatar);
     if (sel < 3 && csmMaxHalf[sel] > 0.432f)
     {
         const int nextIdx = sel + 1;
         if (csmMaxHalf[nextIdx] < 0.495f && csmProjs[nextIdx].z > 0.001f && csmProjs[nextIdx].z < 0.999f)
         {
             const float visNext = ssSampleCascadePcss(
-                csmProjs[nextIdx], fd.csmViewProj[nextIdx], nextIdx, csmNdotL, cascadeExtraBiases[nextIdx], shadowDim, float2(px), clarityScale, allowPcss);
+                csmProjs[nextIdx], fd.csmViewProj[nextIdx], nextIdx, csmNdotL, cascadeExtraBiases[nextIdx], shadowDim, float2(px), clarityScale, penumbraScale, allowPcss, isRiggedAvatar);
             const float blendT = smoothstep(0.432f, 0.480f, csmMaxHalf[sel]);
             vis = lerp(vis, visNext, blendT);
         }
@@ -3252,7 +3855,10 @@ void CSScreenSpaceSunShadowMaskMain(uint3 dtid : SV_DispatchThreadID)
     const float dxrMaxDist = max(fd.rtxShadowParams.z, 32.0f);
     if (((uFlags & 4u) != 0u) && camDist < dxrMaxDist)
     {
-        const float2 velPx = gVelocity.Load(int3(px, 0));
+        // Animated rigged avatars: skip gVelocity reprojection of the 1-frame-lagged DXR sun shadow
+        // mask so limb/body skinning motion never causes shadow jumping or ghosting across the torso;
+        // 2x2 gPrevLinDepth and neighbor velEdgeStab still fall back cleanly to CSM on camera orbits.
+        const float2 velPx = isRiggedAvatar ? float2(0.0f, 0.0f) : gVelocity.Load(int3(px, 0));
         const float2 prevUv = uv + velPx * float2(uMotionScaleX, uMotionScaleY);
         if (prevUv.x > 0.002f && prevUv.x < 0.998f && prevUv.y > 0.002f && prevUv.y < 0.998f)
         {
@@ -3285,8 +3891,19 @@ void CSScreenSpaceSunShadowMaskMain(uint3 dtid : SV_DispatchThreadID)
                 }
                 else
                 {
-                    zTolLo = max(expectedPrevLinZ * 0.055f, 0.09f);
-                    zTolHi = max(expectedPrevLinZ * 0.145f, 0.28f);
+                    const float surfNdotV = saturate(abs(dot(N, -worldCamRel * rcp(max(camDist, 1e-4f)))));
+                    const float grazingSlopeZ = expectedPrevLinZ * clamp(rcp(max(surfNdotV, 0.25f)) - 1.0f, 0.0f, 3.0f) * 0.012f;
+                    zTolLo = max(expectedPrevLinZ * 0.012f, 0.025f) + grazingSlopeZ * 0.5f;
+                    zTolHi = max(expectedPrevLinZ * 0.030f, 0.065f) + grazingSlopeZ;
+                    if (isRiggedAvatar)
+                    {
+                        // Motion-tracked rigged avatars move relative to prevViewProjForCurrCamRel
+                        // (walking/running/limbs shift ~7-15 cm/frame at 30-50 fps); widen depth
+                        // tolerance so moving limbs do not trip foreground-occlusion rejection and
+                        // strobe between 1-frame-lagged DXR and current-frame CSM shadows.
+                        zTolLo = max(zTolLo, max(expectedPrevLinZ * 0.045f, 0.14f));
+                        zTolHi = max(zTolHi, max(expectedPrevLinZ * 0.095f, 0.30f));
+                    }
                     float bestZErr = 1e9f;
                     float bestCornerVis = dxrCenter;
                     float bestCornerHitT = centerHitT;
@@ -3295,6 +3912,7 @@ void CSScreenSpaceSunShadowMaskMain(uint3 dtid : SV_DispatchThreadID)
                     float hitTSum = 0.0f;
                     float hitTWSum = 0.0f;
                     bool anyValidPrevZ = false;
+                    bool anyCornerFgOcc = false;
                     [unroll]
                     for (int dy = 0; dy <= 1; ++dy)
                     {
@@ -3307,6 +3925,10 @@ void CSScreenSpaceSunShadowMaskMain(uint3 dtid : SV_DispatchThreadID)
                             const float pz = gPrevLinDepth.Load(int3(sp, 0));
                             if (isfinite(pz) && pz > 1e-3f && pz < 1e5f)
                             {
+                                if (pz < expectedPrevLinZ - zTolHi)
+                                {
+                                    anyCornerFgOcc = true;
+                                }
                                 const float zErr = abs(pz - expectedPrevLinZ);
                                 const float2 cornerRG = gPrevDxrShadow.Load(int3(sp, 0)).rg;
                                 const float cornerVis = saturate(cornerRG.r);
@@ -3337,15 +3959,23 @@ void CSScreenSpaceSunShadowMaskMain(uint3 dtid : SV_DispatchThreadID)
                     else
                     {
                         depthDisoccStab = 1.0f - smoothstep(zTolLo, zTolHi, bestZErr);
+                        if (anyCornerFgOcc)
+                        {
+                            depthDisoccStab *= smoothstep(0.15f, 0.65f, bilinWSum);
+                        }
                         if (bilinWSum > 1e-4f)
                         {
                             dxrCenter = saturate(bilinSum / bilinWSum);
                             centerHitT = (hitTWSum > 1e-4f) ? (hitTSum / hitTWSum) : 0.0f;
                         }
-                        else if (bestZErr < zTolHi)
+                        else if (!anyCornerFgOcc && bestZErr < zTolHi)
                         {
                             dxrCenter = bestCornerVis;
                             centerHitT = bestCornerHitT;
+                        }
+                        else
+                        {
+                            depthDisoccStab = 0.0f;
                         }
                         prevDepthReady = true;
                     }
@@ -3411,8 +4041,8 @@ R"(
                         // +-1 px Halton jitter snapping of the bilateral filter stencil on sharp shadow edges.
                         const int2 nbBasePrevPx = prevBasePx + int2(ox, oy);
                         const float nbExpectedPrevZ = max(expectedPrevLinZ + (nbDist - camDist), 1e-3f);
-                        const float nbZTolLo = zTolLo + nbDepthDelta;
-                        const float nbZTolHi = zTolHi + nbDepthDelta * 1.75f;
+                        const float nbZTolLo = zTolLo + nbDepthDelta * 0.5f;
+                        const float nbZTolHi = zTolHi + nbDepthDelta;
                         float nbBilinSum = 0.0f;
                         float nbBilinWSum = 0.0f;
                         float nbHitSum = 0.0f;
@@ -3511,13 +4141,14 @@ R"(
             // penumbra filter driven by RenderRTXShadowPenumbra (fd.rtxShadowParams.y) and per-pixel blocker
             // distance (abs(gPrevDxrShadow.g)), using true physical solar half-angle + IGN disk rotation.
             const float penumbraScale = clamp(fd.rtxShadowParams.y, 0.0f, 2.5f);
+            const float zoomPrevScale = prevDepthReady ? clamp(camDist / max(expectedPrevLinZ, 0.05f), 0.5f, 2.0f) : 1.0f;
             const float localPenSpread = saturate(dxrMax - dxrMin);
             bool nearPenumbraEdge = (dxrVis < 0.995f || localPenSpread > 0.005f || blockerHitTWSum > 1e-4f);
             if (!nearPenumbraEdge && penumbraScale > 0.05f && camDist < dxrMaxDist * 0.85f)
             {
                 // Fast 8-tap isotropic +-7px probe (cardinals +-7px + diagonals +-5px = 7.07px) so lit
                 // pixels out to the full max blurPx=8px Vogel disk radius enter penumbra filtering cleanly
-                // without any diagonal or outer-edge cutoff step.
+                // without pulling blockers across foreground depth discontinuities during fast camera zoom.
                 static const int2 kPenFastProbes[8] = {
                     int2(7, 0), int2(-7, 0), int2(0, 7), int2(0, -7),
                     int2(5, 5), int2(-5, 5), int2(5, -5), int2(-5, -5)
@@ -3525,7 +4156,15 @@ R"(
                 [unroll]
                 for (uint fi = 0u; fi < 8u; ++fi)
                 {
-                    const int2 fp = clamp(prevBasePx + kPenFastProbes[fi], int2(0, 0), maxPx);
+                    const int2 fp = clamp(prevBasePx + int2(round(float2(kPenFastProbes[fi]) * zoomPrevScale)), int2(0, 0), maxPx);
+                    if (prevDepthReady)
+                    {
+                        const float fpZ = gPrevLinDepth.Load(int3(fp, 0));
+                        if (!isfinite(fpZ) || abs(fpZ - expectedPrevLinZ) > zTolHi * 1.25f)
+                        {
+                            continue;
+                        }
+                    }
                     const float2 fSh = gPrevDxrShadow.Load(int3(fp, 0)).rg;
                     if (fSh.x < 0.99f || abs(fSh.y) > 0.01f)
                     {
@@ -3540,7 +4179,8 @@ R"(
                 if (blockerHitT <= 0.01f)
                 {
                     // Probe 12 isotropic directions out to 8px (matching max blurPx=8px) so the lit side
-                    // of a soft penumbra detects nearby blockers with C0-continuous falloff at every angle.
+                    // of a soft penumbra detects nearby blockers with C0-continuous falloff at every angle,
+                    // depth-validated against gPrevLinDepth so foreground furniture never bleeds blockerHitT.
                     static const int2 kPenProbes[12] = {
                         int2(4, 0), int2(-4, 0), int2(0, 4), int2(0, -4),
                         int2(8, 0), int2(-8, 0), int2(0, 8), int2(0, -8),
@@ -3556,7 +4196,16 @@ R"(
                             const float pDist = length(ssReconstructCamRel((float2(pPx) + 0.5f) * invDims, pRawD, fd.invViewProj));
                             if (abs(pDist - camDist) <= depthTol * 2.0f)
                             {
-                                const int2 pPrev = clamp(prevBasePx + kPenProbes[pi], int2(0, 0), maxPx);
+                                const int2 pPrev = clamp(prevBasePx + int2(round(float2(kPenProbes[pi]) * zoomPrevScale)), int2(0, 0), maxPx);
+                                if (prevDepthReady)
+                                {
+                                    const float pPrevZ = gPrevLinDepth.Load(int3(pPrev, 0));
+                                    const float pExpZ = max(expectedPrevLinZ + (pDist - camDist), 1e-3f);
+                                    if (!isfinite(pPrevZ) || abs(pPrevZ - pExpZ) > zTolHi * 1.25f)
+                                    {
+                                        continue;
+                                    }
+                                }
                                 const float pHitT = abs(gPrevDxrShadow.Load(int3(pPrev, 0)).g);
                                 if (pHitT > blockerHitT)
                                 {
@@ -3565,6 +4214,16 @@ R"(
                             }
                         }
                     }
+                }
+                // Light spreads a few mm sideways in skin; keep the old 2.5 mm (0.32 m) floor on unknown non-PBR
+                // Guess avatars (where SSSS does not run), and use the tighter ~0.86 mm (0.11 m) floor on BoM/PBR
+                // avatars (and clothing worn on them) so SSSS renders the chromatic red/blue edge cleanly.
+                const uint surface = uint(gPrimaryAlbedo.Load(int3(px, 0)).a * 255.0f + 0.5f);
+                if (blockerHitT > 0.01f && (surface & 5u) == 5u) // 1 = valid, 4 = avatar
+                {
+                    const bool isLegacyGuessAvatar = ((surface & 2u) == 0u) && (((surface >> 6u) & 3u) == 2u);
+                    const float avatarFloorM = (fd.camNearFar.z > 0.01f) ? fd.camNearFar.z : 0.11f;
+                    blockerHitT = max(blockerHitT, isLegacyGuessAvatar ? 0.32f : avatarFloorM);
                 }
                 if (blockerHitT > 0.04f)
                 {
@@ -3604,7 +4263,7 @@ R"(
                             {
                                 continue;
                             }
-                            const float2 tapPrevUv = clamp(prevUv + pxOff * invDims, 0.002f, 0.998f);
+                            const float2 tapPrevUv = clamp(prevUv + (pxOff * zoomPrevScale) * invDims, 0.002f, 0.998f);
                             float tapVis = 0.0f;
                             if (prevDepthReady)
                             {
@@ -3612,7 +4271,7 @@ R"(
                                 const int2 tapBasePx = int2(floor(tapPrevPos));
                                 const float2 tapFrac = saturate(tapPrevPos - float2(tapBasePx));
                                 const float tapExpZ = max(expectedPrevLinZ + (tapDist - camDist), 1e-3f);
-                                const float tapZTol = zTolHi * 1.6f;
+                                const float tapZTol = zTolHi;
                                 float tbSum = 0.0f;
                                 float tbWSum = 0.0f;
                                 [unroll]
@@ -3670,7 +4329,9 @@ R"(
                 ? (1.0f - smoothstep(18.0f, 64.0f, motionNormPx) * saturate(float(depthRejectedNbCount) * 0.08f))
                 : (1.0f - smoothstep(1.5f, 6.0f, motionNormPx) * saturate(float(depthRejectedNbCount) * 0.25f));
             const float distFade = 1.0f - smoothstep(dxrMaxDist * 0.78f, dxrMaxDist, camDist);
-            const float terminatorConf = smoothstep(0.02f, 0.14f, NdotL);
+            const float terminatorConf = isRiggedAvatar
+                ? smoothstep(0.004f, 0.055f, NdotL)
+                : smoothstep(0.02f, 0.14f, NdotL);
             // Wildfire R150 + R159c + R159f: With depth-validated 2x2 center reprojection (prevDepthReady),
             // never collapse dxrW on bumpy close-range surfaces just because bump-map neighbors disagree.
             const float dxrSpread = saturate(dxrMax - dxrMin);
@@ -3692,4 +4353,310 @@ R"(
 }
 )";
     return kScreenSpaceSunShadowComputeHlsl;
+}
+
+const char* firedodoGetNativeSkinSeparableSssComputeHlsl() noexcept
+{
+    static const char* const kSkinSeparableSssComputeHlsl = R"(
+cbuffer SkinSsssConsts : register(b0)
+{
+    row_major float4x4 uInvViewProj;
+    uint  uWidth;
+    uint  uHeight;
+    uint  uFlags;        // bit 0: reverseZ, bit 1: reactiveAlphaMaskValid, bit 2: skinDirectSpecOverlayValid, bit 3: writeRrSssGuide
+    float uSssStrength;  // clamped [0..1.5]
+    float uProjScaleY;   // 1 / tan(fovY * 0.5)
+    float uNearClip;
+    float uFarClip;
+    float uPad0;
+};
+
+Texture2D<float>    gDepth           : register(t0);
+Texture2D<float4>   gThinGBuffer     : register(t1);
+Texture2D<float4>   gPrimaryAlbedo   : register(t2);
+Texture2D<float4>   gInHdr           : register(t3);
+Texture2D<float>    gReactiveMask    : register(t4);
+Texture2D<float3>   gSkinSpecOverlay : register(t5);
+RWTexture2D<float4> gOutHdr          : register(u0);
+RWTexture2D<float>  gOutRrSssGuide   : register(u1);
+
+groupshared uint gTileHasSkin;
+
+float3 ssssLoadDirectSpec(int2 p)
+{
+    const float3 s = gSkinSpecOverlay.Load(int3(p, 0));
+    return all(isfinite(s)) ? max(s, float3(0.0f, 0.0f, 0.0f)) : float3(0.0f, 0.0f, 0.0f);
+}
+
+bool isSsssSkyDepth(float rawD)
+{
+    return ((uFlags & 1u) != 0u) ? (rawD <= 1e-6f) : (rawD >= 0.999995f);
+}
+
+// Strict avatar skin predicate:
+//  - Blinn BoM skin: isRigged(4), !isPbr(2), !isCutout(8), skinMark(bits 6..7) == 1
+//  - PBR BoM skin:   isRigged(4), isPbr(2), !isCutout(8), pbrSkinMark(16), metallic2Bit == 0, roughness > 0.18
+bool isSsssSkinPixel(uint flags8, float roughness)
+{
+    if ((flags8 & 1u) == 0u)
+    {
+        return false;
+    }
+    const uint top2 = (flags8 >> 6u) & 3u;
+    if ((flags8 & 14u) == 4u && top2 == 1u)
+    {
+        return true;
+    }
+    if ((flags8 & 30u) == 22u && top2 == 0u && roughness > 0.18f)
+    {
+        return true;
+    }
+    return false;
+}
+
+float3 ssssDecodeOctahedral(float2 enc)
+{
+    float2 f = enc * 2.0f - 1.0f;
+    float3 n = float3(f.x, f.y, 1.0f - abs(f.x) - abs(f.y));
+    const float t = saturate(-n.z);
+    n.xy += float2(n.x >= 0.0f ? -t : t, n.y >= 0.0f ? -t : t);
+    return normalize(n);
+}
+
+float ssssSrgbToLinCh(float c)
+{
+    const float x = saturate(c);
+    return (x <= 0.04045f) ? (x * (1.0f / 12.92f)) : pow((x + 0.055f) * (1.0f / 1.055f), 2.4f);
+}
+
+float3 ssssSrgbToLin(float3 c)
+{
+    return float3(ssssSrgbToLinCh(c.r), ssssSrgbToLinCh(c.g), ssssSrgbToLinCh(c.b));
+}
+
+float ssssReconstructDist(float2 uv, float rawD)
+{
+    const float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
+    const float4 h = mul(uInvViewProj, float4(ndc, rawD, 1.0f));
+    const float invW = (abs(h.w) > 1e-7f) ? (1.0f / h.w) : 1e7f;
+    return length(h.xyz * invW);
+}
+
+// Jimenez 2015 / UE5 Burley-calibrated 7-tap separable human dermis kernel.
+// Red diffuses widest (~2.2 mm dermal haemoglobin), green tight, blue near-sharp so shadows never bleach grey.
+static const float  kSsssOffsets[7] = { -1.00f, -0.55f, -0.22f, 0.00f, +0.22f, +0.55f, +1.00f };
+static const float3 kSsssWeights[7] = {
+    float3(0.045f, 0.006f, 0.001f),
+    float3(0.105f, 0.032f, 0.009f),
+    float3(0.140f, 0.092f, 0.050f),
+    float3(0.420f, 0.740f, 0.880f),
+    float3(0.140f, 0.092f, 0.050f),
+    float3(0.105f, 0.032f, 0.009f),
+    float3(0.045f, 0.006f, 0.001f)
+};
+
+void runSkinSsssPass(uint3 dtid, uint groupIndex, float2 axisDir, bool isVertical)
+{
+    if (groupIndex == 0u)
+    {
+        gTileHasSkin = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    const bool inBounds = (dtid.x < uWidth) && (dtid.y < uHeight);
+    const int2 px = int2(min(dtid.x, max(uWidth, 1u) - 1u), min(dtid.y, max(uHeight, 1u) - 1u));
+    float rawD = 0.0f;
+    float4 thin = float4(0.5f, 0.5f, 0.5f, 0.0f);
+    float4 primAlb = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    bool isSkin = false;
+    if (inBounds)
+    {
+        rawD = gDepth.Load(int3(px, 0));
+        if (!isSsssSkyDepth(rawD))
+        {
+            thin = gThinGBuffer.Load(int3(px, 0));
+            primAlb = gPrimaryAlbedo.Load(int3(px, 0));
+            const uint flags8 = uint(primAlb.a * 255.0f + 0.5f);
+            isSkin = isSsssSkinPixel(flags8, thin.b);
+        }
+    }
+    if (isSkin)
+    {
+        InterlockedOr(gTileHasSkin, 1u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (!inBounds)
+    {
+        return;
+    }
+    const bool writeRrSssGuide = isVertical && ((uFlags & 8u) != 0u);
+    if (gTileHasSkin == 0u || !isSkin)
+    {
+        if (!isVertical)
+        {
+            gOutHdr[px] = gInHdr.Load(int3(px, 0));
+        }
+        else if (writeRrSssGuide)
+        {
+            gOutRrSssGuide[px] = 0.0f;
+        }
+        return;
+    }
+
+    const float4 centerHdr = gInHdr.Load(int3(px, 0));
+    if (!all(isfinite(centerHdr.rgb)))
+    {
+        if (!isVertical) { gOutHdr[px] = centerHdr; }
+        else if (writeRrSssGuide) { gOutRrSssGuide[px] = 0.0f; }
+        return;
+    }
+
+    float alphaOverlayGuard = 1.0f;
+    if ((uFlags & 2u) != 0u)
+    {
+        const float react = saturate(gReactiveMask.Load(int3(px, 0)));
+        alphaOverlayGuard = 1.0f - smoothstep(0.04f, 0.25f, react);
+    }
+
+    const float2 invDims = 1.0f / float2(max(uWidth, 1u), max(uHeight, 1u));
+    const float2 uv = (float2(px) + 0.5f) * invDims;
+    const float centerDist = ssssReconstructDist(uv, rawD);
+    const float distFade = 1.0f - smoothstep(6.0f, 10.5f, centerDist);
+    const float pxPerMeter = (float(uHeight) * 0.5f * max(uProjScaleY, 0.5f)) / max(centerDist, 0.12f);
+    const float maxStepPx = clamp(0.0022f * saturate(uSssStrength) * pxPerMeter, 0.0f, 9.0f);
+    if (maxStepPx < 0.35f || distFade <= 1e-3f || alphaOverlayGuard <= 1e-3f)
+    {
+        if (!isVertical) { gOutHdr[px] = centerHdr; }
+        else if (writeRrSssGuide) { gOutRrSssGuide[px] = 0.0f; }
+        return;
+    }
+
+    const bool hasDirectSpec = ((uFlags & 4u) != 0u);
+    const float3 centerN = ssssDecodeOctahedral(thin.xy);
+    const float3 centerAlbLin = ssssSrgbToLin(primAlb.rgb);
+    const float3 centerDemod = max(centerAlbLin, float3(0.06f, 0.06f, 0.06f));
+    const float3 centerRgbRaw = max(centerHdr.rgb, float3(0.0f, 0.0f, 0.0f));
+    // Skin Steg 4: Strip direct sun + raster lamp skin specular & peach fuzz in H-pass so dermal diffusion
+    // blurs only underlying diffuse light; V-pass reads already-stripped scratch and adds center direct spec back.
+    const float3 centerDirectSpec = (!isVertical && hasDirectSpec)
+        ? (ssssLoadDirectSpec(px) * alphaOverlayGuard)
+        : float3(0.0f, 0.0f, 0.0f);
+    const float3 centerRgb = max(centerRgbRaw - min(centerDirectSpec, centerRgbRaw), float3(0.0f, 0.0f, 0.0f));
+    const float3 centerIrr = centerRgb / centerDemod;
+    const float centerIrrL = dot(centerIrr, float3(0.2126f, 0.7152f, 0.0722f));
+    const float depthTol = max(0.012f, centerDist * 0.014f);
+    const int2 maxPx = int2(int(uWidth) - 1, int(uHeight) - 1);
+
+    float3 accumIrr = centerIrr * kSsssWeights[3];
+    float3 accumW = kSsssWeights[3];
+    [unroll]
+    for (uint ti = 0u; ti < 7u; ++ti)
+    {
+        if (ti == 3u)
+        {
+            continue;
+        }
+        const int2 tapPx = clamp(px + int2(round(axisDir * (kSsssOffsets[ti] * maxStepPx))), int2(0, 0), maxPx);
+        const float tapD = gDepth.Load(int3(tapPx, 0));
+        if (isSsssSkyDepth(tapD))
+        {
+            continue;
+        }
+        const float4 tapThin = gThinGBuffer.Load(int3(tapPx, 0));
+        const float4 tapAlb = gPrimaryAlbedo.Load(int3(tapPx, 0));
+        const uint tapFlags8 = uint(tapAlb.a * 255.0f + 0.5f);
+        if (!isSsssSkinPixel(tapFlags8, tapThin.b))
+        {
+            continue;
+        }
+        const float tapDist = ssssReconstructDist((float2(tapPx) + 0.5f) * invDims, tapD);
+        const float depthErr = abs(tapDist - centerDist);
+        if (depthErr > depthTol)
+        {
+            continue;
+        }
+        const float3 tapN = ssssDecodeOctahedral(tapThin.xy);
+        const float nAlign = dot(tapN, centerN);
+        if (nAlign < 0.45f)
+        {
+            continue;
+        }
+        float tapReactGuard = 1.0f;
+        if ((uFlags & 2u) != 0u)
+        {
+            tapReactGuard = 1.0f - smoothstep(0.04f, 0.25f, saturate(gReactiveMask.Load(int3(tapPx, 0))));
+            if (tapReactGuard <= 0.05f)
+            {
+                continue;
+            }
+        }
+        const float3 rawTapHdr = max(gInHdr.Load(int3(tapPx, 0)).rgb, float3(0.0f, 0.0f, 0.0f));
+        if (!all(isfinite(rawTapHdr)))
+        {
+            continue;
+        }
+        const float3 tapDirectSpec = (!isVertical && hasDirectSpec)
+            ? (ssssLoadDirectSpec(tapPx) * tapReactGuard)
+            : float3(0.0f, 0.0f, 0.0f);
+        const float3 tapHdr = max(rawTapHdr - min(tapDirectSpec, rawTapHdr), float3(0.0f, 0.0f, 0.0f));
+        const float3 tapDemod = max(ssssSrgbToLin(tapAlb.rgb), float3(0.06f, 0.06f, 0.06f));
+        // Demodulate by albedo (keeping painted brows, freckles & eyeliner crisp), reject specular spikes,
+        // and prevent bright lit areas from washing out or lifting deep umbra shadows.
+        const float3 rawTapIrr = tapHdr / tapDemod;
+        const float tapIrrL = dot(rawTapIrr, float3(0.2126f, 0.7152f, 0.0722f));
+        const float maxTapL = min(max(centerIrrL * 1.85f + 0.04f, 0.06f), 2.0f);
+        const float tapScale = (tapIrrL > maxTapL && tapIrrL > 1e-5f) ? (maxTapL / tapIrrL) : 1.0f;
+        const float3 tapIrr = rawTapIrr * tapScale;
+        const float bilatW = (1.0f - smoothstep(depthTol * 0.35f, depthTol, depthErr)) *
+            saturate((nAlign - 0.45f) * (1.0f / 0.55f)) * tapReactGuard;
+        const float3 w = kSsssWeights[ti] * bilatW;
+        accumIrr += tapIrr * w;
+        accumW += w;
+    }
+
+    const float3 filteredRgb = (accumIrr / max(accumW, float3(1e-4f, 1e-4f, 1e-4f))) * centerDemod;
+    const float centerLuma = dot(centerRgb, float3(0.2126f, 0.7152f, 0.0722f));
+    const float albLuma = max(dot(centerAlbLin, float3(0.2126f, 0.7152f, 0.0722f)), 0.06f);
+    // Keep specPreserve for creator-authored gloss, ReSTIR DI lamp specular, and DXR reflections.
+    const float specPreserve = smoothstep(1.35f, 3.2f, centerLuma / albLuma);
+    const float effBlend = saturate(uSssStrength) * distFade * alphaOverlayGuard * (1.0f - specPreserve * 0.75f);
+    float3 finalOutRgb = max(lerp(centerRgb, filteredRgb, effBlend), float3(0.0f, 0.0f, 0.0f));
+    if (isVertical && (hasDirectSpec || writeRrSssGuide))
+    {
+        const float3 origPreSssRaw = gOutHdr[px].rgb;
+        const bool origFinite = all(isfinite(origPreSssRaw));
+        const float3 origPreSssHdr = origFinite ? max(origPreSssRaw, float3(0.0f, 0.0f, 0.0f)) : float3(0.0f, 0.0f, 0.0f);
+        if (hasDirectSpec)
+        {
+            const float3 addDirectSpec = ssssLoadDirectSpec(px) * alphaOverlayGuard;
+            finalOutRgb += origFinite ? min(addDirectSpec, origPreSssHdr) : addDirectSpec;
+        }
+        if (writeRrSssGuide)
+        {
+            // NVIDIA DLSS-RR Guide 4.1.12 (kBufferTypeScreenSpaceSubsurfaceScatteringGuide = 58):
+            // signed 1-channel FP16 lum(colorAfterSSS - colorBeforeSSS) with lum(s) = (r + 2g + b) / 4.
+            const float3 sssDiff = finalOutRgb - origPreSssHdr;
+            const float sssGuideLum = (origFinite && all(isfinite(sssDiff)))
+                ? clamp((sssDiff.r + 2.0f * sssDiff.g + sssDiff.b) * 0.25f, -65000.0f, 65000.0f)
+                : 0.0f;
+            gOutRrSssGuide[px] = sssGuideLum;
+        }
+    }
+    gOutHdr[px] = float4(finalOutRgb, centerHdr.a);
+}
+
+[numthreads(8, 8, 1)]
+void CSSkinSeparableSssH(uint3 dtid : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
+{
+    runSkinSsssPass(dtid, groupIndex, float2(1.0f, 0.0f), false);
+}
+
+[numthreads(8, 8, 1)]
+void CSSkinSeparableSssV(uint3 dtid : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
+{
+    runSkinSsssPass(dtid, groupIndex, float2(0.0f, 1.0f), true);
+}
+)";
+    return kSkinSeparableSssComputeHlsl;
 }

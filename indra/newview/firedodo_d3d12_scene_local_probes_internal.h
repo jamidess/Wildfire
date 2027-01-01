@@ -37,7 +37,12 @@ namespace firedodo_d3d12_scene
         std::array<float, 3> probeLinearSun{};
         std::array<float, 3> probeLinearAmb{};
         std::array<float, 3> probeLinearSky{};
+        std::array<float, 4> eepSunColorAndIntensity{};
+        std::array<float, 4> eepSkyZenithAndMoon{};
+        std::array<float, 4> eepSkyHorizonAndHaze{};
+        std::array<float, 4> eepCloudColorAndDensity{};
         std::array<float, 4> waterFogColor{};
+        const std::vector<firedodo_d3d12_cutover::FiredodoGpuPunctualLight>* punctualLights = nullptr;
         ScenePassCallbacks cb{};
     };
 

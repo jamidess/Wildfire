@@ -47,6 +47,12 @@ struct FiredodoCameraLateralProjection
     S16 zoomSubregion = 0;
     U64 publishRevision = 0;
     bool mainWorld = false;
+    // The part of the window that the camera fills, as shares of the window from its lower left corner. The menu bar
+    // lies outside it, but the renderer draws the world behind the menu bar as well (widenProjectionToWindow).
+    F32 windowLeft = 0.f;
+    F32 windowBottom = 0.f;
+    F32 windowWide = 1.f;
+    F32 windowHigh = 1.f;
 };
 const bool FOR_SELECTION = true;
 const bool NOT_FOR_SELECTION = false;

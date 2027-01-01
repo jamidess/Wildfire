@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<panel name="panel_login">
+  <panel.string name="ServerComboTooltip">已知的類比網路或類比網路URI</panel.string>
+  <panel name="login">
+    <panel.string name="another_account">其他帳戶</panel.string>
+    <panel.string name="welcome">歡迎</panel.string>
+    <panel.string name="password_needed">需要密碼</panel.string>
+    <panel.string name="ask_username">請輸入使用者名稱以登入。</panel.string>
+    <panel.string name="ask_password">請輸入此帳戶的密碼以登入。</panel.string>
+    <panel.string name="new_password">新密碼</panel.string>
+    <panel.string name="saved_password">使用已儲存的密碼</panel.string>
+    <panel.string name="add_grid">新增類比網格…</panel.string>
+    <panel.string name="mode">模式:</panel.string>
+    <panel.string name="version">版本 [VERSION]</panel.string>
+    <panel.string name="pause_film">暫停影片</panel.string>
+    <panel.string name="play_film">播放影片</panel.string>
+    <wildfire_field label="使用者名稱" name="username_edit" tool_tip="在註冊時選擇的使用者名稱，例如「berndschmidt12」或「Liebe Sonne」" />
+    <wildfire_field label="密碼" name="password_edit" />
+    <wildfire_button label="顯示" name="password_show_btn" tool_tip="顯示密碼文字" />
+    <wildfire_button label="隱藏" name="password_hide_btn" tool_tip="隱藏密碼文字" />
+    <wildfire_button label="儲存使用者名稱" name="remember_username_check" />
+    <wildfire_button label="儲存密碼" name="remember_check" />
+    <wildfire_button label="登入" name="connect_btn" />
+    <panel name="start_location_panel">
+      <wildfire_pick label="區域名稱" name="start_location_combo" tool_tip="開始位置">
+        <wildfire_pick.item label="我上一次的位置" name="MyLastLocation" />
+        <wildfire_pick.item label="我的家" name="MyHome" />
+        <wildfire_pick.item label="輸入區域名稱…" name="Typeregionname" />
+      </wildfire_pick>
+    </panel>
+    <panel name="grid_panel">
+      <wildfire_pick label="類比網格位址" name="server_combo" />
+    </panel>
+    <wildfire_button label="新密碼" name="password_new_btn" />
+    <wildfire_button label="移除帳戶" name="remove_user_btn" tool_tip="刪除此使用者名稱" />
+    <wildfire_button label="其他帳戶" name="another_account_btn" />
+    <wildfire_button label="已儲存的帳戶" name="saved_accounts_btn" />
+    <wildfire_button label="偏好設定" name="preferences_btn" />
+    <wildfire_button label="網格狀態" name="grid_status_btn" />
+    <wildfire_button label="忘記密碼？" name="forgot_password_btn" />
+    <wildfire_button label="註冊新帳戶" name="create_account_btn" />
+    <wildfire_pick name="mode_combo" tool_tip="選擇您最熟悉的檢視器樣式，以便根據您的需求進行調整。">
+      <wildfire_pick.item label="現代" name="Modern" />
+      <wildfire_pick.item label="混合" name="Hybrid" />
+      <wildfire_pick.item label="文字" name="Text" />
+    </wildfire_pick>
+    <wildfire_button label="傳統登入畫面" name="firestorm_login_btn" />
+  </panel>
+</panel>

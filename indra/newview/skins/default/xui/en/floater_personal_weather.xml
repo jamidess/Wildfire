@@ -3,12 +3,12 @@
          name="personal_weather"
          save_rect="true"
          title="Personal Weather &amp; Enhanced EEP"
-         width="426"
+         width="440"
          height="712"
-         min_width="416"
-         min_height="702"
+         min_width="440"
+         min_height="360"
          single_instance="true"
-         can_resize="false">
+         can_resize="true">
     <text follows="left|top"
           font="SansSerifBold"
           height="16"
@@ -30,6 +30,7 @@
                     layout="topleft"
                     left="0"
                     name="mode_shared"
+                    tool_tip="The sky, the light and the flat water of the region, as everybody else sees them"
                     top="0"
                     value="0"
                     width="390"/>
@@ -38,6 +39,7 @@
                     layout="topleft"
                     left="0"
                     name="mode_enhanced_eep"
+                    tool_tip="The sky of the region, with cloud shadows, haze and waves added"
                     top="20"
                     value="1"
                     width="390"/>
@@ -46,23 +48,23 @@
                     layout="topleft"
                     left="0"
                     name="mode_personal"
+                    tool_tip="A weather of your own. Only you see it."
                     top="40"
                     value="2"
                     width="390"/>
     </radio_group>
 
-    <tab_container follows="left|top"
+    <tab_container follows="all"
                    halign="center"
                    height="532"
                    layout="topleft"
                    left="10"
                    name="weather_tabs"
                    tab_group="1"
-                   tab_min_width="76"
+                   tab_min_width="64"
                    tab_position="top"
-                   tab_width="99"
                    top_pad="6"
-                   width="406">
+                   width="420">
         <panel follows="all"
                height="506"
                label="Weather"
@@ -70,7 +72,21 @@
                left="0"
                name="panel_weather_controls"
                top="0"
-               width="404">
+               width="418">
+            <scroll_container follows="all"
+                              height="506"
+                              layout="topleft"
+                              left="0"
+                              name="scroll_weather_controls"
+                              top="0"
+                              width="418">
+            <panel follows="left|top"
+                   height="506"
+                   layout="topleft"
+                   left="0"
+                   name="content_weather_controls"
+                   top="0"
+                   width="400">
             <slider can_edit_text="true"
                     decimal_digits="2"
                     follows="left|top"
@@ -85,6 +101,7 @@
                     min_val="0.0"
                     name="slider_enh_eep_strength"
                     show_text="true"
+                    tool_tip="How strong the cloud shadows and the haze of Enhanced EEP are (0 = off). Only for the Enhanced EEP mode."
                     top="8"
                     width="386"/>
 
@@ -155,6 +172,7 @@
                        layout="topleft"
                        left_pad="4"
                        name="combo_weather_preset"
+                       tool_tip="The weather. The wind of the weather also decides how high the sea goes, unless you have picked a sea yourself in the Waves tab."
                        top_delta="-3"
                        width="140">
                 <combo_box.item label="Clear" name="clear" value="clear"/>
@@ -169,6 +187,7 @@
                 <combo_box.item label="Light Snow" name="light_snow" value="light_snow"/>
                 <combo_box.item label="Heavy Snow" name="heavy_snow" value="heavy_snow"/>
                 <combo_box.item label="Blizzard" name="blizzard" value="blizzard"/>
+                <combo_box.item label="Hail" name="hail" value="hail"/>
             </combo_box>
 
             <text follows="left|top"
@@ -183,13 +202,52 @@
                        layout="topleft"
                        left_pad="4"
                        name="combo_climate_profile"
+                       tool_tip="The kind of place: decides the temperature, and makes the sea a little higher or lower"
                        top_delta="-3"
                        width="126">
                 <combo_box.item label="Manual" name="manual" value="manual"/>
                 <combo_box.item label="Nordic Coast" name="nordic_coast" value="nordic_coast"/>
                 <combo_box.item label="Temperate" name="temperate" value="temperate"/>
                 <combo_box.item label="Alpine Winter" name="alpine_winter" value="alpine_winter"/>
+                <combo_box.item label="Arid / Heat" name="arid_heat" value="arid_heat"/>
             </combo_box>
+
+            <slider can_edit_text="true"
+                    decimal_digits="1"
+                    follows="left|top"
+                    height="18"
+                    increment="0.5"
+                    initial_value="16.0"
+                    label="Temp (C):"
+                    label_width="74"
+                    layout="topleft"
+                    left="8"
+                    max_val="45.0"
+                    min_val="-25.0"
+                    name="slider_weather_temp_c"
+                    show_text="true"
+                    tool_tip="Local air temperature (-25..+45 C). Dragging switches to manual override; click Auto to follow Climate Profile, Preset, and EEP sun elevation."
+                    top_pad="6"
+                    width="284"/>
+            <button follows="left|top"
+                    height="20"
+                    is_toggle="true"
+                    label="Auto"
+                    layout="topleft"
+                    left_pad="4"
+                    name="btn_temp_auto"
+                    tool_tip="Automatically compute temperature from Climate Profile, Weather Preset, and EEP sun elevation"
+                    top_delta="-1"
+                    width="52"/>
+            <button follows="left|top"
+                    height="20"
+                    label="C/F"
+                    layout="topleft"
+                    left_pad="4"
+                    name="btn_temp_unit"
+                    tool_tip="Toggle temperature readout between Celsius (C) and Fahrenheit (F)"
+                    top_delta="0"
+                    width="42"/>
 
             <text follows="left|top"
                   font="SansSerifBold"
@@ -197,7 +255,7 @@
                   layout="topleft"
                   left="8"
                   name="lbl_fog_header"
-                  top_pad="7"
+                  top_pad="6"
                   width="386">Height Fog, Precipitation &amp; Shelter</text>
 
             <slider can_edit_text="true"
@@ -210,12 +268,23 @@
                     label_width="125"
                     layout="topleft"
                     left="8"
-                    max_val="1500"
+                    max_val="3000"
                     min_val="15"
                     name="slider_visibility"
                     show_text="true"
-                    top_pad="3"
-                    width="386"/>
+                    tool_tip="How far you see at the base of the fog, in metres. Dragging sets your own value; click Auto to let every weather have its own."
+                    top_pad="2"
+                    width="328"/>
+            <button follows="left|top"
+                    height="20"
+                    is_toggle="true"
+                    label="Auto"
+                    layout="topleft"
+                    left_pad="4"
+                    name="btn_visibility_auto"
+                    tool_tip="Let the weather decide how far you see"
+                    top_delta="-1"
+                    width="54"/>
 
             <slider can_edit_text="true"
                     decimal_digits="1"
@@ -231,7 +300,8 @@
                     min_val="-20"
                     name="slider_fog_base_z"
                     show_text="true"
-                    top_pad="3"
+                    tool_tip="The height where the fog is thickest, in metres. It thins out above it."
+                    top_pad="2"
                     width="272"/>
             <button follows="left|top"
                     height="20"
@@ -266,7 +336,8 @@
                     min_val="2"
                     name="slider_fog_scale_h"
                     show_text="true"
-                    top_pad="3"
+                    tool_tip="How fast the fog thins out with height: at this many metres above the base, about a third of it is left"
+                    top_pad="2"
                     width="386"/>
 
             <slider can_edit_text="true"
@@ -283,7 +354,8 @@
                     min_val="0.0"
                     name="slider_rain_scale"
                     show_text="true"
-                    top_pad="3"
+                    tool_tip="How much rain, snow and hail falls (0 = none, 1 = as the weather has it, 2 = up to twice as much)"
+                    top_pad="2"
                     width="386"/>
 
             <slider can_edit_text="true"
@@ -301,7 +373,7 @@
                     name="slider_wetness_scale"
                     show_text="true"
                     tool_tip="PBR porous darkening, glossy wet reflections, puddles, and animated raindrop ripples (respects Roof Shelter Map)"
-                    top_pad="3"
+                    top_pad="2"
                     width="386"/>
 
             <slider can_edit_text="true"
@@ -318,8 +390,8 @@
                     min_val="0.0"
                     name="slider_snow_cover_scale"
                     show_text="true"
-                    tool_tip="Dynamic PBR surface snow accumulation with micro-sparkle (masked off indoors and on avatars)"
-                    top_pad="3"
+                    tool_tip="Master snow accumulation multiplier (0..1.5) controlling both PBR surface snow and the 3D snow blanket &amp; footprint trails (0 disables ground snow and the 3D snow blanket)"
+                    top_pad="2"
                     width="386"/>
 
             <slider can_edit_text="true"
@@ -337,7 +409,7 @@
                     name="slider_wind_scale"
                     show_text="true"
                     tool_tip="Scales weather wind strength (0 = calm vertical rain/snow, 1 = preset default, 2 = strong gusts)"
-                    top_pad="3"
+                    top_pad="2"
                     width="386"/>
 
             <slider can_edit_text="true"
@@ -345,17 +417,17 @@
                     follows="left|top"
                     height="18"
                     increment="5"
-                    initial_value="-1"
+                    initial_value="-5"
                     label="Wind Dir (deg):"
                     label_width="125"
                     layout="topleft"
                     left="8"
                     max_val="360"
-                    min_val="-1"
+                    min_val="-5"
                     name="slider_wind_dir"
                     show_text="true"
-                    tool_tip="Wind travel direction in degrees (0=East, 90=North, 180=West, 270=South; -1 = Region Wind)"
-                    top_pad="3"
+                    tool_tip="Wind travel direction in degrees (0=East, 90=North, 180=West, 270=South; negative = Region Wind Auto)"
+                    top_pad="2"
                     width="328"/>
             <button follows="left|top"
                     height="20"
@@ -381,7 +453,8 @@
                     min_val="0"
                     name="slider_transition_sec"
                     show_text="true"
-                    top_pad="3"
+                    tool_tip="How many seconds it takes to go from one weather to the next"
+                    top_pad="2"
                     width="386"/>
 
             <check_box follows="left|top"
@@ -390,7 +463,8 @@
                        layout="topleft"
                        left="8"
                        name="chk_shelter_occlusion"
-                       top_pad="4"
+                       tool_tip="Keep rain, snow, fog and wet floors out of buildings, and let less daylight in under a roof when the sky is grey"
+                       top_pad="3"
                        width="386"/>
 
             <check_box follows="left|top"
@@ -400,7 +474,7 @@
                        left="8"
                        name="chk_avatar_weather"
                        tool_tip="Apply rain-slicked sheen and upward-facing snow dusting to own and other avatars outdoors (respects Roof Shelter Map)"
-                       top_pad="3"
+                       top_pad="2"
                        width="386"/>
 
             <check_box follows="left|top"
@@ -410,7 +484,7 @@
                        left="8"
                        name="chk_volumetric_clouds"
                        tool_tip="Quarter-res Nubis-style 3D clouds synced with ground cloud shadows, VolFog sunbeams, and water reflections"
-                       top_pad="3"
+                       top_pad="2"
                        width="386"/>
 
             <check_box follows="left|top"
@@ -420,7 +494,7 @@
                        left="8"
                        name="chk_weather_audio"
                        tool_tip="LGPL hybrid local weather audio (rain, roof patter, wind, snow, delayed thunder; supports local .ogg/.wav drop-ins)"
-                       top_pad="3"
+                       top_pad="2"
                        width="240"/>
             <button follows="left|top"
                     height="20"
@@ -446,8 +520,11 @@
                     min_val="0.0"
                     name="slider_weather_audio_vol"
                     show_text="true"
-                    top_pad="4"
+                    tool_tip="How loud the rain, the wind, the sea and the thunder are"
+                    top_pad="3"
                     width="386"/>
+            </panel>
+            </scroll_container>
         </panel>
 
         <panel follows="all"
@@ -457,78 +534,166 @@
                left="0"
                name="panel_weather_waves"
                top="0"
-               width="404">
+               width="418">
+            <scroll_container follows="all"
+                              height="506"
+                              layout="topleft"
+                              left="0"
+                              name="scroll_weather_waves"
+                              top="0"
+                              width="418">
+            <panel follows="left|top"
+                   height="506"
+                   layout="topleft"
+                   left="0"
+                   name="content_weather_waves"
+                   top="0"
+                   width="400">
             <text follows="left|top"
                   font="SansSerifBold"
                   height="16"
                   layout="topleft"
                   left="8"
-                  name="lbl_water_surface_header"
+                  name="lbl_sea_header"
                   top="10"
-                  width="386">Water Surface Height &amp; Foam</text>
+                  width="386">The Sea</text>
+
+            <check_box follows="left|top"
+                       height="18"
+                       label="Enhanced Water (3D Waves)"
+                       layout="topleft"
+                       left="8"
+                       name="chk_water_enhanced"
+                       tool_tip="Enable 3D ocean waves, shoreline foam, whitecaps, and wakes in any mode, including Shared Environment."
+                       top_pad="4"
+                       width="216"/>
+
+            <check_box follows="left|top"
+                       height="18"
+                       label="Boat &amp; Swimmer Wakes"
+                       layout="topleft"
+                       left_pad="6"
+                       name="chk_water_wakes"
+                       tool_tip="Generate client-local bow foam, Kelvin V-wakes, and swimmer ripples from moving boats, watercraft, and avatars."
+                       top_delta="0"
+                       width="164"/>
+
+            <slider can_edit_text="false"
+                    decimal_digits="0"
+                    follows="left|top"
+                    height="18"
+                    increment="1"
+                    initial_value="0"
+                    label="Sea:"
+                    label_width="128"
+                    layout="topleft"
+                    left="8"
+                    max_val="5"
+                    min_val="0"
+                    name="slider_water_sea_state"
+                    show_text="false"
+                    tool_tip="Pick a sea yourself, for example a storm at sea under a clear sky: Calm, Moderate, Fresh, Rough, Storm or Severe Storm. Click Auto to let the wind of the weather decide."
+                    top_pad="6"
+                    width="238"/>
+            <text follows="left|top"
+                  height="16"
+                  layout="topleft"
+                  left_pad="6"
+                  name="txt_water_sea_state"
+                  top_delta="2"
+                  width="80">Calm</text>
+            <button follows="left|top"
+                    height="20"
+                    is_toggle="true"
+                    label="Auto"
+                    layout="topleft"
+                    left_pad="4"
+                    name="btn_water_sea_auto"
+                    tool_tip="Let the wind of the weather decide how high the sea goes"
+                    top_delta="-3"
+                    width="54"/>
 
             <slider can_edit_text="true"
                     decimal_digits="2"
                     follows="left|top"
                     height="18"
                     increment="0.05"
-                    initial_value="0.50"
-                    label="Water Waves (Light):"
+                    initial_value="1.00"
+                    label="White Foam (x):"
                     label_width="128"
                     layout="topleft"
                     left="8"
-                    max_val="1.5"
-                    min_val="0.0"
+                    max_val="2.00"
+                    min_val="0.00"
+                    name="slider_water_whitecaps"
+                    show_text="true"
+                    tool_tip="Foam on the waves and spray off their crests (0 = none, 1 = as much as a real sea has in the same wind, 2 = twice as much). A calm sea has none."
+                    top_pad="6"
+                    width="386"/>
+
+            <text follows="left|top"
+                  font="SansSerifSmall"
+                  height="16"
+                  layout="topleft"
+                  left="8"
+                  name="txt_waves_status_1"
+                  top_pad="10"
+                  width="386">Flat water (Shared Environment)</text>
+
+            <text follows="left|top"
+                  font="SansSerifSmall"
+                  height="16"
+                  layout="topleft"
+                  left="8"
+                  name="txt_waves_status_2"
+                  top_pad="3"
+                  width="386"/>
+
+            <text follows="left|top"
+                  font="SansSerifSmall"
+                  height="58"
+                  layout="topleft"
+                  left="8"
+                  name="txt_waves_hint"
+                  top_pad="8"
+                  width="386"
+                  word_wrap="true">The sea follows the wind of the weather. Only you see it: for everybody else, and for boats and swimmers, the water of the region is flat. That is why even the waves of a storm are kept low, about a metre.</text>
+
+            <check_box follows="left|top"
+                       height="18"
+                       label="Advanced"
+                       layout="topleft"
+                       left="8"
+                       name="chk_water_advanced"
+                       tool_tip="Show the finer settings of the sea"
+                       top_pad="8"
+                       width="386"/>
+
+            <panel follows="left|top"
+                   height="206"
+                   layout="topleft"
+                   left="0"
+                   name="panel_water_advanced"
+                   top_pad="4"
+                   width="400">
+
+            <slider can_edit_text="true"
+                    decimal_digits="2"
+                    follows="left|top"
+                    height="18"
+                    increment="0.05"
+                    initial_value="1.00"
+                    label="Wave Height (x):"
+                    label_width="128"
+                    layout="topleft"
+                    left="8"
+                    max_val="1.60"
+                    min_val="0.00"
                     name="slider_water_wave_strength"
                     show_text="true"
-                    tool_tip="SL Region Water deep-water swells in lighting/reflections (0 = exact flat water)"
-                    top_pad="6"
+                    tool_tip="How high the waves are compared with what the wind gives (0 = flat water, 1 = as the wind has them)"
+                    top="4"
                     width="386"/>
-
-            <slider can_edit_text="true"
-                    decimal_digits="2"
-                    follows="left|top"
-                    height="18"
-                    increment="0.05"
-                    initial_value="0.75"
-                    label="Wave Geometry:"
-                    label_width="128"
-                    layout="topleft"
-                    left="8"
-                    max_val="1.5"
-                    min_val="0.0"
-                    name="slider_water_geo_wave_scale"
-                    show_text="true"
-                    tool_tip="Dense ~1m geometric water wave displacement out to 80m (0 = exact flat water)"
-                    top_pad="6"
-                    width="386"/>
-
-            <slider can_edit_text="true"
-                    decimal_digits="2"
-                    follows="left|top"
-                    height="18"
-                    increment="0.05"
-                    initial_value="0.85"
-                    label="Foam &amp; Whitecaps:"
-                    label_width="128"
-                    layout="topleft"
-                    left="8"
-                    max_val="1.5"
-                    min_val="0.0"
-                    name="slider_water_shore_foam"
-                    show_text="true"
-                    tool_tip="Depth-driven shoreline foam plus Beaufort wind-driven wave-crest whitecaps and storm foam streaks"
-                    top_pad="6"
-                    width="386"/>
-
-            <text follows="left|top"
-                  font="SansSerifBold"
-                  height="16"
-                  layout="topleft"
-                  left="8"
-                  name="lbl_wave_shape_header"
-                  top_pad="16"
-                  width="386">Wave Length, Interval &amp; Sea Character</text>
 
             <slider can_edit_text="true"
                     decimal_digits="2"
@@ -540,11 +705,11 @@
                     label_width="128"
                     layout="topleft"
                     left="8"
-                    max_val="2.50"
-                    min_val="0.40"
+                    max_val="2.00"
+                    min_val="0.50"
                     name="slider_water_wave_length"
                     show_text="true"
-                    tool_tip="Shifts energy between short chop (~6-10m) and long ocean swell (~32-62m) seamlessly on a 256m grid (1.00 = Weather / EEP auto)"
+                    tool_tip="How far it is between the crests compared with what the wind gives. Shorter waves are steeper, and very short ones are lower."
                     top_pad="6"
                     width="386"/>
 
@@ -562,7 +727,7 @@
                     min_val="0.25"
                     name="slider_water_wave_speed"
                     show_text="true"
-                    tool_tip="Controls wave tempo / interval (lower = longer calm gaps between waves, higher = faster tighter intervals; zero phase jump)"
+                    tool_tip="How fast the waves go (1 = as in nature)"
                     top_pad="6"
                     width="386"/>
 
@@ -580,7 +745,7 @@
                     min_val="0.20"
                     name="slider_water_wave_steepness"
                     show_text="true"
-                    tool_tip="Multiplies Gerstner crest sharpening and Jacobian breaking compression (1.00 = Weather / EEP auto)"
+                    tool_tip="How sharp the crests are (0.2 = round, 1 = as the wind has them, 2 = as sharp as they can be)"
                     top_pad="6"
                     width="386"/>
 
@@ -589,25 +754,27 @@
                     follows="left|top"
                     height="18"
                     increment="0.05"
-                    initial_value="-1.00"
-                    label="Cross-Swell:"
+                    initial_value="0.25"
+                    label="Old Swell:"
                     label_width="128"
                     layout="topleft"
                     left="8"
-                    max_val="1.00"
-                    min_val="-1.00"
+                    max_val="0.75"
+                    min_val="0.00"
                     name="slider_water_wave_cross_swell"
                     show_text="true"
-                    tool_tip="Secondary crossing wave train driven by EEP wave2 direction (-1.00 = Auto from Weather / EEP, 0.00..1.00 = manual override)"
+                    tool_tip="Long, smooth waves from another direction, left by a wind that has died down: their share of the height of the waves"
                     top_pad="6"
                     width="328"/>
+
             <button follows="left|top"
                     height="20"
+                    is_toggle="true"
                     label="Auto"
                     layout="topleft"
                     left_pad="4"
                     name="btn_water_cross_auto"
-                    tool_tip="Use Weather / EEP Wave2 cross-swell automatically (-1.00)"
+                    tool_tip="As much old swell as usual"
                     top_delta="-1"
                     width="54"/>
 
@@ -616,75 +783,42 @@
                     follows="left|top"
                     height="18"
                     increment="0.05"
-                    initial_value="-1.00"
-                    label="Wave Sets:"
+                    initial_value="0.85"
+                    label="Shore Foam:"
                     label_width="128"
                     layout="topleft"
                     left="8"
-                    max_val="1.00"
-                    min_val="-1.00"
-                    name="slider_water_wave_groups"
+                    max_val="1.50"
+                    min_val="0.00"
+                    name="slider_water_shore_foam"
                     show_text="true"
-                    tool_tip="Travelling wave-set / calm-interval grouping (3-5 bigger crests followed by lulls; -1.00 = Auto from Weather preset)"
+                    tool_tip="Foam where the water meets a beach, a pier or a boat (0 = none)"
                     top_pad="6"
-                    width="328"/>
-            <button follows="left|top"
-                    height="20"
-                    label="Auto"
-                    layout="topleft"
-                    left_pad="4"
-                    name="btn_water_groups_auto"
-                    tool_tip="Use Weather preset wave-set grouping automatically (-1.00)"
-                    top_delta="-1"
-                    width="54"/>
+                    width="386"/>
+
+            <check_box follows="left|top"
+                       height="18"
+                       label="Real Waves (the water itself moves)"
+                       layout="topleft"
+                       left="8"
+                       name="chk_water_real_waves"
+                       tool_tip="Off: the waves are only drawn on flat water. That is lighter for the graphics card and keeps the water level around piers and boats."
+                       top_pad="8"
+                       width="386"/>
 
             <button follows="left|top"
                     height="22"
-                    label="Reset Wave Shape to Weather / EEP Auto"
+                    label="Reset the Advanced Settings"
                     layout="topleft"
                     left="8"
                     name="btn_water_reset_auto"
-                    tool_tip="Reset Length, Pace, Choppiness to 1.00x and Cross-Swell &amp; Wave Sets to Auto (-1.00)"
-                    top_pad="12"
+                    tool_tip="Set everything under Advanced back to what the weather gives"
+                    top_pad="10"
                     width="386"/>
 
-            <text follows="left|top"
-                  font="SansSerifBold"
-                  height="16"
-                  layout="topleft"
-                  left="8"
-                  name="lbl_waves_telemetry_hdr"
-                  top_pad="18"
-                  width="386">Live Effective Wave State</text>
-
-            <text follows="left|top"
-                  font="SansSerifSmall"
-                  height="16"
-                  layout="topleft"
-                  left="8"
-                  name="txt_waves_status_1"
-                  top_pad="6"
-                  width="386">Active: Flat water (Shared Environment)</text>
-            <text follows="left|top"
-                  font="SansSerifSmall"
-                  height="16"
-                  layout="topleft"
-                  left="8"
-                  name="txt_waves_status_2"
-                  top_pad="3"
-                  width="386">Bands (Long/Mid/Chop): - | Cross: - | Sets: -</text>
-
-            <text follows="left|top"
-                  font="SansSerifSmall"
-                  height="88"
-                  layout="topleft"
-                  left="8"
-                  name="txt_waves_hint"
-                  top_pad="14"
-                  width="386"
-                  word_wrap="true">Each weather preset and Climate Profile now shapes wave length, pace, choppiness, crossing swell (from EEP Wave2), wave sets, and slow post-storm swell memory.
-
-Sliders act smoothly with zero phase jumps or region-border seams (exact 256m periodic bands). Photo Preview locks wave motion deterministically.</text>
+            </panel>
+            </panel>
+            </scroll_container>
         </panel>
 
         <panel follows="all"
@@ -694,7 +828,21 @@ Sliders act smoothly with zero phase jumps or region-border seams (exact 256m pe
                left="0"
                name="panel_weather_schedule"
                top="0"
-               width="404">
+               width="418">
+            <scroll_container follows="all"
+                              height="506"
+                              layout="topleft"
+                              left="0"
+                              name="scroll_weather_schedule"
+                              top="0"
+                              width="418">
+            <panel follows="left|top"
+                   height="506"
+                   layout="topleft"
+                   left="0"
+                   name="content_weather_schedule"
+                   top="0"
+                   width="400">
             <check_box follows="left|top"
                        height="18"
                        label="Enable Personal Schedule (Local Opt-In)"
@@ -764,6 +912,7 @@ Sliders act smoothly with zero phase jumps or region-border seams (exact 256m pe
                        layout="topleft"
                        left_pad="4"
                        name="combo_schedule_saved"
+                       tool_tip="The schedules you have saved. Pick one and click Load."
                        top_delta="-3"
                        width="206"/>
             <button follows="left|top"
@@ -798,6 +947,7 @@ Sliders act smoothly with zero phase jumps or region-border seams (exact 256m pe
                          left_pad="4"
                          max_length_bytes="60"
                          name="edit_schedule_name"
+                         tool_tip="The name the schedule is saved under"
                          top_delta="-3"
                          width="206"/>
             <button follows="left|top"
@@ -830,11 +980,12 @@ Sliders act smoothly with zero phase jumps or region-border seams (exact 256m pe
 
             <scroll_list draw_heading="true"
                          follows="left|top"
-                         height="94"
+                         height="76"
                          layout="topleft"
                          left="8"
                          multi_select="false"
                          name="list_schedule_slots"
+                         tool_tip="Which weather begins when. Click a row to change it below."
                          top_pad="3"
                          width="386">
                 <scroll_list.column label="Time" name="col_time" width="54"/>
@@ -848,50 +999,72 @@ Sliders act smoothly with zero phase jumps or region-border seams (exact 256m pe
                   left="8"
                   name="lbl_slot_time"
                   top_pad="7"
-                  width="36">Time:</text>
+                  width="34">Time:</text>
             <spinner decimal_digits="0"
                      follows="left|top"
                      height="20"
                      increment="1"
                      initial_value="6"
                      layout="topleft"
-                     left_pad="4"
+                     left_pad="2"
                      max_val="23"
                      min_val="0"
                      name="spin_slot_hour"
                      tool_tip="Start hour (0..23)"
                      top_delta="-2"
-                     width="54"/>
+                     width="46"/>
             <text follows="left|top"
                   halign="center"
                   height="16"
                   layout="topleft"
-                  left_pad="2"
+                  left_pad="1"
                   name="lbl_slot_colon"
                   top_delta="2"
-                  width="10">:</text>
+                  width="8">:</text>
             <spinner decimal_digits="0"
                      follows="left|top"
                      height="20"
                      increment="5"
                      initial_value="0"
                      layout="topleft"
-                     left_pad="2"
+                     left_pad="1"
                      max_val="59"
                      min_val="0"
                      name="spin_slot_minute"
                      tool_tip="Start minute (0..59)"
                      top_delta="-2"
-                     width="54"/>
+                     width="46"/>
             <check_box follows="left|top"
                        height="18"
-                       label="Random Weather Slot"
+                       label="Random"
                        layout="topleft"
-                       left_pad="12"
+                       left_pad="6"
                        name="chk_slot_random"
                        tool_tip="When checked, rolls random presets from the selected pool until the next scheduled slot"
                        top_delta="1"
-                       width="196"/>
+                       width="78"/>
+            <check_box follows="left|top"
+                       height="18"
+                       label="Temp (C):"
+                       layout="topleft"
+                       left_pad="4"
+                       name="chk_slot_temp"
+                       tool_tip="Optional target temperature override for this schedule slot (unchecked = Auto)"
+                       top_delta="0"
+                       width="82"/>
+            <spinner decimal_digits="0"
+                     follows="left|top"
+                     height="20"
+                     increment="1"
+                     initial_value="16"
+                     layout="topleft"
+                     left_pad="2"
+                     max_val="45"
+                     min_val="-25"
+                     name="spin_slot_temp_c"
+                     tool_tip="Target temperature in Celsius (-25..+45) when slot Temp is enabled"
+                     top_delta="-1"
+                     width="54"/>
 
             <text follows="left|top"
                   height="16"
@@ -905,6 +1078,7 @@ Sliders act smoothly with zero phase jumps or region-border seams (exact 256m pe
                        layout="topleft"
                        left_pad="4"
                        name="combo_slot_preset"
+                       tool_tip="The weather that begins at this time"
                        top_delta="-3"
                        width="140">
                 <combo_box.item label="Clear" name="clear" value="clear"/>
@@ -919,6 +1093,7 @@ Sliders act smoothly with zero phase jumps or region-border seams (exact 256m pe
                 <combo_box.item label="Light Snow" name="light_snow" value="light_snow"/>
                 <combo_box.item label="Heavy Snow" name="heavy_snow" value="heavy_snow"/>
                 <combo_box.item label="Blizzard" name="blizzard" value="blizzard"/>
+                <combo_box.item label="Hail" name="hail" value="hail"/>
             </combo_box>
 
             <text follows="left|top"
@@ -933,6 +1108,7 @@ Sliders act smoothly with zero phase jumps or region-border seams (exact 256m pe
                        layout="topleft"
                        left_pad="4"
                        name="combo_slot_pool"
+                       tool_tip="The weathers a random slot picks from"
                        top_delta="-3"
                        width="146">
                 <combo_box.item label="Nordic Coast" name="nordic_coast" value="nordic_coast"/>
@@ -1070,6 +1246,15 @@ Sliders act smoothly with zero phase jumps or region-border seams (exact 256m pe
                        top_delta="0"
                        width="126"/>
 
+            <check_box follows="left|top"
+                       height="16"
+                       label="Hail"
+                       layout="topleft"
+                       left="8"
+                       name="chk_custom_preset_12"
+                       top_pad="1"
+                       width="126"/>
+
             <button follows="left|top"
                     height="22"
                     label="Add / Update Slot"
@@ -1117,12 +1302,296 @@ Sliders act smoothly with zero phase jumps or region-border seams (exact 256m pe
                   width="386">Schedule disabled (enable above in Personal Weather mode)</text>
             <text follows="left|top"
                   font="SansSerifSmall"
-                  height="16"
+                  height="32"
                   layout="topleft"
                   left="8"
                   name="txt_schedule_status_2"
                   top_pad="2"
-                  width="386">Tip: Add slots like 06:00 Fog, 09:00 Random, 17:30 Clear, then Save.</text>
+                  width="386"
+                  word_wrap="true">Tip: Add slots like 06:00 Fog, 09:00 Random, 17:30 Clear, then Save.</text>
+            </panel>
+            </scroll_container>
+        </panel>
+
+        <panel follows="all"
+               height="506"
+               label="Surfaces"
+               layout="topleft"
+               left="0"
+               name="panel_weather_surfaces"
+               top="0"
+               width="418">
+            <scroll_container follows="all"
+                              height="506"
+                              layout="topleft"
+                              left="0"
+                              name="scroll_weather_surfaces"
+                              top="0"
+                              width="418">
+            <panel follows="left|top"
+                   height="506"
+                   layout="topleft"
+                   left="0"
+                   name="content_weather_surfaces"
+                   top="0"
+                   width="400">
+            <text follows="left|top"
+                  font="SansSerifBold"
+                  height="16"
+                  layout="topleft"
+                  left="8"
+                  name="lbl_surfaces_rain_header"
+                  top="10"
+                  width="386">Flowing Rain (3-Zone Surface Water)</text>
+
+            <check_box follows="left|top"
+                       height="18"
+                       label="Flowing Rain (Walls, Slopes &amp; Wind Sheet Flow)"
+                       layout="topleft"
+                       left="8"
+                       name="chk_flowing_rain"
+                       tool_tip="Animated stick-slip rain rivulets on walls, steepest-descent streams on slopes, and wind-driven sheet flow + puddle runoff on flat SL roads (respects Roof Shelter Map)"
+                       top_pad="6"
+                       width="386"/>
+
+            <slider can_edit_text="true"
+                    decimal_digits="2"
+                    follows="left|top"
+                    height="18"
+                    increment="0.05"
+                    initial_value="1.00"
+                    label="Rain Flow Strength:"
+                    label_width="132"
+                    layout="topleft"
+                    left="8"
+                    max_val="1.50"
+                    min_val="0.00"
+                    name="slider_flowing_rain_strength"
+                    show_text="true"
+                    tool_tip="Scales raindrop bead refraction, slope water streams, wind-driven sheet flow, and heavy-rain puddle expansion"
+                    top_pad="6"
+                    width="386"/>
+
+            <check_box follows="left|top"
+                       height="18"
+                       label="Window / Glass Raindrops (Exterior Glass)"
+                       layout="topleft"
+                       left="8"
+                       name="chk_window_rain_drops"
+                       tool_tip="Animated stick-slip raindrop beads and trails on exterior semi-transparent glass windows"
+                       top_pad="5"
+                       width="386"/>
+
+            <check_box follows="left|top"
+                       height="18"
+                       label="Rain Impact Splashes &amp; Roof Eave Drips"
+                       layout="topleft"
+                       left="8"
+                       name="chk_rain_splashes_drips"
+                       tool_tip="Bouncing crown splashes &amp; impact spray mist on roofs/roads/water plus glistening water droplets dripping off roof eaves during and after rain"
+                       top_pad="4"
+                       width="386"/>
+
+            <text follows="left|top"
+                  font="SansSerifSmall"
+                  height="32"
+                  layout="topleft"
+                  left="8"
+                  name="txt_surfaces_rain_hint"
+                  top_pad="3"
+                  width="386"
+                  word_wrap="true">Walls &amp; glass get stick-slip drops, slopes stream downhill, flat roads get wind sheet flow, and roof edges drip via Shelter Map.</text>
+
+            <text follows="left|top"
+                  font="SansSerifBold"
+                  height="16"
+                  layout="topleft"
+                  left="8"
+                  name="lbl_surfaces_snow_header"
+                  top_pad="6"
+                  width="386">Deep Snow, Footprints &amp; Winter FX</text>
+
+            <check_box follows="left|top"
+                       height="18"
+                       label="Deep Snow Depth &amp; Avatar Footprints"
+                       layout="topleft"
+                       left="8"
+                       name="chk_snow_trails"
+                       tool_tip="Parallax Occlusion Mapped snow thickness (0-30 cm) with persistent avatar-centered GPU footprints, raised snow rims, self-shadowing, and snowfall refilling for self and nearby avatars"
+                       top_pad="3"
+                       width="386"/>
+
+            <slider can_edit_text="true"
+                    decimal_digits="1"
+                    follows="left|top"
+                    height="18"
+                    increment="1.0"
+                    initial_value="8.0"
+                    label="Snow Depth (cm):"
+                    label_width="132"
+                    layout="topleft"
+                    left="8"
+                    max_val="30.0"
+                    min_val="0.0"
+                    name="slider_snow_depth_cm"
+                    show_text="true"
+                    tool_tip="Target 3D snow blanket &amp; trail thickness (0..30 cm) for deep winter snowdrifts, POM relief, carved boot trenches, pushed-up rims, calf snow cuffs, and 3D terrain snow lift (requires Snow Cover &gt; 0 on the Weather tab)"
+                    top_pad="3"
+                    width="386"/>
+
+            <text follows="left|top"
+                  height="16"
+                  layout="topleft"
+                  left="8"
+                  name="lbl_snow_trail_quality"
+                  top_pad="6"
+                  width="126">Trail Quality:</text>
+            <combo_box follows="left|top"
+                       height="22"
+                       layout="topleft"
+                       left_pad="6"
+                       name="combo_snow_trail_quality"
+                       tool_tip="GPU Snow Trail Map resolution and radius anchored around your avatar (switches cleanly at runtime)"
+                       top_delta="-3"
+                       width="254">
+                <combo_box.item label="Standard (512 / 24m, 4.7cm texels)" name="standard" value="0"/>
+                <combo_box.item label="Ultra (1024 / 36m, 3.5cm texels)" name="ultra" value="1"/>
+            </combo_box>
+
+            <check_box follows="left|top"
+                       height="18"
+                       label="3D Snow Blanket &amp; Terrain Lift (Roads, Roofs &amp; Boot Sink)"
+                       layout="topleft"
+                       left="8"
+                       name="chk_terrain_snow_lift"
+                       tool_tip="True 3D draped snow blanket (0..30 cm billowing drifts, curb banking, and carved 3D boot trenches within ~28 m) over mesh roads, plazas, sidewalks, docks, roofs, and SL terrain — synced across Prepass, XeGTAO, and DLSS/FSR"
+                       top_pad="3"
+                       width="386"/>
+
+            <check_box follows="left|top"
+                       height="18"
+                       label="Vehicle Wheel &amp; Animesh Animal Tracks"
+                       layout="topleft"
+                       left="8"
+                       name="chk_veh_animesh_tracks"
+                       tool_tip="Stamp twin parallel wheel tracks for cars/wagons, centerline tracks for motorcycles/sleds, and 4-legged paw/hoof prints for nearby Bento Animesh animals"
+                       top_pad="2"
+                       width="386"/>
+
+            <check_box follows="left|top"
+                       height="18"
+                       label="Blizzard Ground Spindrift &amp; Cold Breath Vapor"
+                       layout="topleft"
+                       left="8"
+                       name="chk_snow_spindrift_breath"
+                       tool_tip="Wind-swept ground-skimming snow drift ribbons in heavy blizzards and cold breath condensation plumes from nearby outdoor avatars whenever temp &lt;= 5 C or in snow"
+                       top_pad="2"
+                       width="386"/>
+
+            <check_box follows="left|top"
+                       height="18"
+                       label="Snow Footstep Crunch Audio (Outdoors)"
+                       layout="topleft"
+                       left="8"
+                       name="chk_snow_footstep_audio"
+                       tool_tip="Real-time synthesized powdery snow crunch (and wet slush squish in Sleet) synced to your avatar's footsteps outdoors (requires Weather Audio)"
+                       top_pad="2"
+                       width="386"/>
+
+            <check_box follows="left|top"
+                       height="18"
+                       label="Keep Accumulated Snow (Prevent Melting in Clear)"
+                       layout="topleft"
+                       left="8"
+                       name="chk_keep_snow"
+                       tool_tip="Preserves existing snow cover and 3D snow blanket when switching to Clear, Partly Cloudy, Overcast, or Fog for sunny winter scenes (rain still melts snow)"
+                       top_pad="2"
+                       width="386"/>
+
+            <text follows="left|top"
+                  font="SansSerifBold"
+                  height="16"
+                  layout="topleft"
+                  left="8"
+                  name="lbl_thermal_fx_header"
+                  top_pad="6"
+                  width="386">Thermal FX (Frost, Ice &amp; Heat)</text>
+
+            <check_box follows="left|top"
+                       height="18"
+                       label="Thermal Surface FX (Frost, Window Ice, Frozen Puddles &amp; Steam)"
+                       layout="topleft"
+                       left="8"
+                       name="chk_thermal_surface_fx"
+                       tool_tip="Hoarfrost on outdoor surfaces, frost crystals on exterior glass windows, frozen puddles (black ice), calm shore rim ice, post-rain heat steam, and cold sunlit diamond dust"
+                       top_pad="2"
+                       width="386"/>
+
+            <check_box follows="left|top"
+                       height="18"
+                       label="Thermal Phase Coupling (Temp Converts Rain &lt;-&gt; Snow &amp; Melt)"
+                       layout="topleft"
+                       left="8"
+                       name="chk_thermal_phase_coupling"
+                       tool_tip="Sub-zero temperatures turn Rain into Sleet/Snow and preserve snow naturally; warm temperatures thaw snow into meltwater and dry wet roads faster"
+                       top_pad="2"
+                       width="386"/>
+
+            <check_box follows="left|top"
+                       height="18"
+                       label="Heat Haze (&gt; 28 C)"
+                       layout="topleft"
+                       left="8"
+                       name="chk_heat_haze"
+                       tool_tip="Daytime sunlit distant thermal air shimmer over hot ground/horizon (never blurs nearby avatars or UI)"
+                       top_pad="2"
+                       width="148"/>
+            <slider can_edit_text="true"
+                    decimal_digits="2"
+                    follows="left|top"
+                    height="18"
+                    increment="0.05"
+                    initial_value="1.00"
+                    label="Strength:"
+                    label_width="58"
+                    layout="topleft"
+                    left_pad="4"
+                    max_val="1.50"
+                    min_val="0.00"
+                    name="slider_heat_haze_strength"
+                    show_text="true"
+                    tool_tip="Scales daytime heat haze refraction strength (0.00..1.50)"
+                    top_delta="0"
+                    width="234"/>
+
+            <text follows="left|top"
+                  font="SansSerifBold"
+                  height="16"
+                  layout="topleft"
+                  left="8"
+                  name="lbl_surfaces_status_header"
+                  top_pad="6"
+                  width="386">Live Surface &amp; Thermal Status</text>
+
+            <text follows="left|top"
+                  font="SansSerifSmall"
+                  height="16"
+                  layout="topleft"
+                  left="8"
+                  name="txt_surfaces_status_1"
+                  top_pad="2"
+                  width="386">Flowing Rain: Standby (Personal Weather required)</text>
+
+            <text follows="left|top"
+                  font="SansSerifSmall"
+                  height="16"
+                  layout="topleft"
+                  left="8"
+                  name="txt_surfaces_status_2"
+                  top_pad="2"
+                  width="386">Snow Trails: Standby (Personal Weather snow required)</text>
+            </panel>
+            </scroll_container>
         </panel>
 
         <panel follows="all"
@@ -1132,7 +1601,21 @@ Sliders act smoothly with zero phase jumps or region-border seams (exact 256m pe
                left="0"
                name="panel_weather_zones_photo"
                top="0"
-               width="404">
+               width="418">
+            <scroll_container follows="all"
+                              height="506"
+                              layout="topleft"
+                              left="0"
+                              name="scroll_weather_zones_photo"
+                              top="0"
+                              width="418">
+            <panel follows="left|top"
+                   height="506"
+                   layout="topleft"
+                   left="0"
+                   name="content_weather_zones_photo"
+                   top="0"
+                   width="400">
             <text follows="left|top"
                   font="SansSerifBold"
                   height="16"
@@ -1148,6 +1631,7 @@ Sliders act smoothly with zero phase jumps or region-border seams (exact 256m pe
                        layout="topleft"
                        left="8"
                        name="chk_fog_bank"
+                       tool_tip="A bank of thick fog that stays in one place, for example over a lake or in a valley"
                        top_pad="6"
                        width="202"/>
             <button follows="left|top"
@@ -1174,6 +1658,7 @@ Sliders act smoothly with zero phase jumps or region-border seams (exact 256m pe
                     min_val="10"
                     name="slider_fog_bank_vis"
                     show_text="true"
+                    tool_tip="How far you see inside the bank of fog, in metres"
                     top_pad="6"
                     width="386"/>
 
@@ -1183,6 +1668,7 @@ Sliders act smoothly with zero phase jumps or region-border seams (exact 256m pe
                        layout="topleft"
                        left="8"
                        name="chk_coastal_front"
+                       tool_tip="Let the rain or snow of the weather come in as a belt that moves over the land, instead of falling everywhere at once"
                        top_pad="10"
                        width="202"/>
             <button follows="left|top"
@@ -1210,6 +1696,7 @@ Sliders act smoothly with zero phase jumps or region-border seams (exact 256m pe
                        layout="topleft"
                        left="8"
                        name="chk_preview_locked"
+                       tool_tip="Hold the weather still at one point between gathering clouds, rain and drying, for photographs"
                        top_pad="6"
                        width="386"/>
 
@@ -1227,6 +1714,7 @@ Sliders act smoothly with zero phase jumps or region-border seams (exact 256m pe
                     min_val="0.0"
                     name="slider_preview_timeline"
                     show_text="true"
+                    tool_tip="The point where the weather is held (0 = the clouds gather, 0.5 = it rains or snows, 1 = everything dries)"
                     top_pad="6"
                     width="386"/>
 
@@ -1236,6 +1724,7 @@ Sliders act smoothly with zero phase jumps or region-border seams (exact 256m pe
                        layout="topleft"
                        left="8"
                        name="chk_pause_clouds"
+                       tool_tip="Hold the clouds of the sky still"
                        top_pad="8"
                        width="386"/>
 
@@ -1248,25 +1737,27 @@ Sliders act smoothly with zero phase jumps or region-border seams (exact 256m pe
                   top_pad="14"
                   width="386"
                   word_wrap="true">Locking Photo Preview temporarily pauses any active Personal Schedule so you can scrub deterministically across Gathering, Precipitation, and Drying for photography.</text>
+            </panel>
+            </scroll_container>
         </panel>
     </tab_container>
 
-    <text follows="left|top"
+    <text follows="left|right|bottom"
           font="SansSerifSmall"
           height="16"
           layout="topleft"
           left="12"
           name="txt_weather_phase"
           top_pad="6"
-          width="402">Mode: Shared Environment (EEP Default)</text>
-    <text follows="left|top"
+          width="416">Mode: Shared Environment (EEP Default)</text>
+    <text follows="left|right|bottom"
           font="SansSerifSmall"
           height="16"
           layout="topleft"
           left="12"
           name="txt_weather_metrics"
           top_pad="2"
-          width="402">Weather effects inactive (0.00 ms)</text>
+          width="416">Weather effects inactive (0.00 ms)</text>
 
     <button follows="left|bottom"
             height="24"
@@ -1274,6 +1765,7 @@ Sliders act smoothly with zero phase jumps or region-border seams (exact 256m pe
             layout="topleft"
             left="12"
             name="btn_reset_shared"
+            tool_tip="Go back to the sky and the flat water of the region, as everybody else sees them"
             top_pad="6"
-            width="402"/>
+            width="416"/>
 </floater>

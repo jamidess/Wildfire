@@ -226,6 +226,33 @@ namespace firedodo_d3d12_split_crowd_regulator
         {
         }
 
+        void setSeatBounds(
+            std::uint32_t minCap,
+            std::uint32_t maxCap,
+            std::uint32_t cpuOverflowFloor) noexcept
+        {
+            const std::uint32_t safeMax = (maxCap < 1u) ? 1u : maxCap;
+            const std::uint32_t safeMin = (minCap > safeMax) ? safeMax : ((minCap < 1u) ? 1u : minCap);
+            const std::uint32_t safeFloor = (cpuOverflowFloor > safeMax) ? safeMax : cpuOverflowFloor;
+            const bool maxIncreased = (safeMax > mCfg.gpuMaxSeatCap);
+            const bool atPrevMax = (mGpuSeatCap >= mCfg.gpuMaxSeatCap);
+            mCfg.gpuMinSeatCap = safeMin;
+            mCfg.gpuMaxSeatCap = safeMax;
+            mCfg.cpuOverflowSeatFloor = safeFloor;
+            if (maxIncreased && atPrevMax && mGpuProxyLodBias == 0u)
+            {
+                mGpuSeatCap = safeMax;
+            }
+            else if (mGpuSeatCap > safeMax)
+            {
+                mGpuSeatCap = safeMax;
+            }
+            else if (mGpuSeatCap < safeMin)
+            {
+                mGpuSeatCap = safeMin;
+            }
+        }
+
         void reset() noexcept
         {
             mGpuSeatCap = mCfg.gpuMaxSeatCap;

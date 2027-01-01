@@ -1,0 +1,252 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes" ?>
+<!-- Wildfire's own login screen. Only what there is on it is written here: WildfireLoginView (wildfire_login_view.cpp) places
+     and draws it, and FSPanelLogin finds the fields by the same names as in panel_fs_nui_login.xml. -->
+<panel
+  follows="all"
+  height="768"
+  layout="topleft"
+  name="panel_login"
+  focus_root="true"
+  width="1024">
+  <panel.string
+    name="forgot_password_url">
+    http://secondlife.com/account/request.php
+  </panel.string>
+  <panel.string
+    name="ServerComboTooltip">
+    An existing grid or a grid URI
+  </panel.string>
+  <panel
+    class="wildfire_login_view"
+    follows="all"
+    height="768"
+    layout="topleft"
+    left="0"
+    top="0"
+    name="login"
+    width="1024">
+    <panel.string name="another_account">Another account</panel.string>
+    <panel.string name="welcome">Welcome</panel.string>
+    <panel.string name="password_needed">password needed</panel.string>
+    <panel.string name="ask_username">Enter your username to log in.</panel.string>
+    <panel.string name="ask_password">Enter the password for this account to log in.</panel.string>
+    <panel.string name="new_password">New password</panel.string>
+    <panel.string name="saved_password">Use the saved password</panel.string>
+    <panel.string name="add_grid">Add a grid...</panel.string>
+    <panel.string name="mode">Mode:</panel.string>
+    <panel.string name="version">Version [VERSION]</panel.string>
+    <panel.string name="pause_film">Pause film</panel.string>
+    <panel.string name="play_film">Play film</panel.string>
+    <combo_box
+      allow_text_entry="true"
+      combo_editor.commit_on_focus_lost="false"
+      combo_editor.prevalidator="ascii"
+      force_disable_fulltext_search="true"
+      height="24"
+      layout="topleft"
+      left="0"
+      max_chars="128"
+      name="username_combo"
+      top="0"
+      visible="false"
+      width="200" />
+    <wildfire_button
+      commit_on_return="false"
+      layout="topleft"
+      look="title"
+      name="chosen_account" />
+    <!-- Esc belongs to the screen, see WildfireLoginView::handleKeyHere(). The way back that a field has of its own would
+         put the stars of a saved password in place of a new one, and they would be sent as they are. -->
+    <wildfire_field
+      commit_on_focus_lost="false"
+      height="48"
+      label="Username"
+      layout="topleft"
+      max_length_chars="128"
+      name="username_edit"
+      prevalidator="ascii"
+      revert_on_esc="false"
+      select_on_focus="true"
+      show_label_focused="true"
+      text_pad_left="16"
+      text_pad_right="16"
+      tool_tip="The username you chose when you registered, like bobsmith12 or Steller Sunshine"
+      width="300" />
+    <!-- The max length might be changed in FSPanelLogin.cpp for Opensim! -->
+    <wildfire_field
+      commit_on_focus_lost="false"
+      height="48"
+      is_password="true"
+      label="Password"
+      layout="topleft"
+      max_length_chars="16"
+      name="password_edit"
+      revert_on_esc="false"
+      select_on_focus="true"
+      show_label_focused="true"
+      text_pad_left="16"
+      text_pad_right="70"
+      width="300" />
+    <wildfire_button
+      label="Show"
+      layout="topleft"
+      name="password_show_btn"
+      tab_stop="false"
+      tool_tip="Show password text" />
+    <wildfire_button
+      label="Hide"
+      layout="topleft"
+      name="password_hide_btn"
+      tab_stop="false"
+      tool_tip="Hide password text"
+      visible="false" />
+    <wildfire_button
+      control_name="FSRememberUsername"
+      is_toggle="true"
+      label="Remember username"
+      layout="topleft"
+      look="check"
+      name="remember_username_check" />
+    <wildfire_button
+      control_name="RememberPassword"
+      enabled_control="FSRememberUsername"
+      is_toggle="true"
+      label="Remember password"
+      layout="topleft"
+      look="check"
+      name="remember_check" />
+    <wildfire_button
+      label="Log In"
+      layout="topleft"
+      look="fire"
+      name="connect_btn" />
+    <panel
+      height="52"
+      layout="topleft"
+      name="start_location_panel"
+      width="260">
+      <wildfire_pick
+        allow_text_entry="true"
+        control_name="NextLoginLocation"
+        follows="all"
+        height="52"
+        label="Region name"
+        layout="topleft"
+        left="0"
+        max_chars="128"
+        name="start_location_combo"
+        tool_tip="Start location"
+        top="0"
+        width="260">
+        <wildfire_pick.item
+          label="Last location"
+          name="MyLastLocation"
+          value="last" />
+        <wildfire_pick.item
+          label="Home"
+          name="MyHome"
+          value="home" />
+        <wildfire_pick.item
+          label="Type region name..."
+          name="Typeregionname"
+          value="" />
+      </wildfire_pick>
+    </panel>
+    <panel
+      height="52"
+      layout="topleft"
+      name="grid_panel"
+      width="260">
+      <wildfire_pick
+        allow_text_entry="true"
+        combo_editor.commit_on_focus_lost="false"
+        combo_editor.prevalidator="ascii"
+        follows="all"
+        force_disable_fulltext_search="true"
+        height="52"
+        label="Grid address"
+        layout="topleft"
+        left="0"
+        max_chars="256"
+        name="server_combo"
+        top="0"
+        width="260" />
+    </panel>
+    <wildfire_button
+      label="New password"
+      layout="topleft"
+      name="password_new_btn" />
+    <wildfire_button
+      label="Remove account"
+      layout="topleft"
+      name="remove_user_btn"
+      tool_tip="Remove this username" />
+    <wildfire_button
+      label="Another account"
+      layout="topleft"
+      name="another_account_btn" />
+    <wildfire_button
+      label="Saved accounts"
+      layout="topleft"
+      name="saved_accounts_btn" />
+    <wildfire_button
+      label="Preferences"
+      layout="topleft"
+      name="preferences_btn" />
+    <wildfire_button
+      label="Grid status"
+      layout="topleft"
+      name="grid_status_btn" />
+    <wildfire_button
+      label="Forgot password?"
+      layout="topleft"
+      name="forgot_password_btn" />
+    <wildfire_button
+      label="Create an account"
+      layout="topleft"
+      name="create_account_btn" />
+    <wildfire_button
+      layout="topleft"
+      name="version_btn" />
+    <wildfire_pick
+      height="20"
+      layout="topleft"
+      max_chars="128"
+      name="mode_combo"
+      tool_tip="Select which style of viewer you are most familiar with to set your defaults to appropriately."
+      width="120">
+      <wildfire_pick.item
+        label="Firestorm"
+        name="Firestorm"
+        value="settings_firestorm.xml" />
+      <wildfire_pick.item
+        label="Phoenix"
+        name="Phoenix"
+        value="settings_phoenix.xml" />
+      <wildfire_pick.item
+        label="Modern"
+        name="Modern"
+        value="settings_modern.xml" />
+      <wildfire_pick.item
+        label="[VIEWER_GENERATION]"
+        name="V3"
+        value="settings_v3.xml" />
+      <wildfire_pick.item
+        label="Hybrid"
+        name="Hybrid"
+        value="settings_hybrid.xml" />
+      <wildfire_pick.item
+        label="Text"
+        name="Text"
+        value="settings_text.xml" />
+    </wildfire_pick>
+    <wildfire_button
+      label="Classic login screen"
+      layout="topleft"
+      name="firestorm_login_btn" />
+    <wildfire_button
+      layout="topleft"
+      look="film"
+      name="film_btn" />
+  </panel>
+</panel>

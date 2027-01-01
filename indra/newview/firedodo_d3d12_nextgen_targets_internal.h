@@ -48,8 +48,8 @@ namespace firedodo_d3d12_cutover
 
     struct WaveCGtaoConstants
     {
-        float viewRow0[4];   // upper-left 3x3 row 0 of viewMatrix (world -> right-handed GL view space)
-        float viewRow1[4];   // upper-left 3x3 row 1 of viewMatrix
+        float viewRow0[4];   // upper-left 3x3 row 0 of viewMatrix (world -> right-handed GL view space); [3] = projMatrix[2]
+        float viewRow1[4];   // upper-left 3x3 row 1 of viewMatrix; [3] = projMatrix[6], the picture's middle is not the camera's
         float viewRow2[4];   // upper-left 3x3 row 2 of viewMatrix
         float projScaleX;    // abs(projMatrix[0])
         float projScaleY;    // abs(projMatrix[5])
@@ -82,6 +82,12 @@ namespace firedodo_d3d12_cutover
         bool needIndirectSplit) noexcept;
 
     bool ensureDirectNativeWboitReadyLocked(
+        FiredodoD3D12NativeCutoverState& st,
+        U32 width,
+        U32 height,
+        U32 slot) noexcept;
+
+    bool ensureDirectNativePpllOitReadyLocked(
         FiredodoD3D12NativeCutoverState& st,
         U32 width,
         U32 height,
@@ -136,6 +142,15 @@ namespace firedodo_d3d12_cutover
         const char* entryPoint,
         ID3D12PipelineState*& ioPso) noexcept;
 
+    // The same with the older compiler (cs_5_0), for the sea and the weather.
+    bool compileAndCreateSm50ComputePsoLocked(
+        ID3D12Device* dev,
+        ID3D12RootSignature* rootSig,
+        const char* cacheTag,
+        const char* hlslSrc,
+        const char* entryPoint,
+        ID3D12PipelineState*& ioPso) noexcept;
+
     bool ensureDirectNativeVrsTargetsLocked(
         FiredodoD3D12NativeCutoverState& st,
         U32 width,
@@ -161,6 +176,14 @@ namespace firedodo_d3d12_cutover
         U32 width,
         U32 height) noexcept;
 
+    bool ensureDirectNativeDxrRestirDenoiseReadyLocked(
+        FiredodoD3D12NativeCutoverState& st,
+        U32 width,
+        U32 height) noexcept;
+
+    void retireDirectNativeDxrRestirDenoiseTargetsLocked(
+        FiredodoD3D12NativeCutoverState& st) noexcept;
+
     bool ensureDirectNativeSsrTargetsLocked(
         FiredodoD3D12NativeCutoverState& st,
         U32 fullWidth,
@@ -168,6 +191,23 @@ namespace firedodo_d3d12_cutover
 
     bool ensureDirectNativeContactShadowsReadyLocked(
         FiredodoD3D12NativeCutoverState& st) noexcept;
+    bool ensureDirectNativeSkinSsssTargetsLocked(
+        FiredodoD3D12NativeCutoverState& st,
+        U32 fullWidth,
+        U32 fullHeight) noexcept;
+
+    bool ensureDirectNativeSkinDirectSpecTargetLocked(
+        FiredodoD3D12NativeCutoverState& st,
+        U32 fullWidth,
+        U32 fullHeight) noexcept;
+
+    void retireDirectNativeSkinDirectSpecTargetLocked(
+        FiredodoD3D12NativeCutoverState& st) noexcept;
+
+    bool ensureDirectNativeRrSssGuideTargetLocked(
+        FiredodoD3D12NativeCutoverState& st,
+        U32 fullWidth,
+        U32 fullHeight) noexcept;
 
     bool ensureDirectNativeVolFogTargetsLocked(
         FiredodoD3D12NativeCutoverState& st,

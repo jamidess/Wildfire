@@ -4,6 +4,7 @@
 		<menu_item_call label="Seçimlər..." name="Preferences..."/>
 		<menu_item_call label="Pəncərəni bağla" name="Close Window"/>
 		<menu_item_check label="Grid seçimini göstər" name="Show Grid Picker"/>
+		<menu_item_check label="Yeni giriş ekranı" name="New Login Screen"/>
 		<menu_item_call label="[APP_NAME]-dan çıxış" name="Quit"/>
 	</menu>
 	<menu label="Kömək" name="Help">

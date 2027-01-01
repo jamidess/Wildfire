@@ -19,6 +19,7 @@
 
 #include "wildfire_firestorm_local_importer.h"
 
+#include "alfloaterregiontracker.h"
 #include "exogroupmutelist.h"
 #include "fsavatarrenderpersistence.h"
 #include "llappviewer.h"
@@ -31,9 +32,14 @@
 #include "lltoolbarview.h"
 #include "llviewercontrol.h"
 #include "llviewernetwork.h"
+#include "llvoiceclient.h"
+#include "omnifilterengine.h"
 
 #include <array>
 #include <fstream>
+#ifdef _WIN32
+#include <tlhelp32.h>
+#endif
 
 namespace wildfire_firestorm_import
 {
@@ -69,6 +75,7 @@ bool mergeFilteredSettingsXml(
     LLControlGroup& targetGroup,
     const std::filesystem::path& dstXmlPath,
     bool isPerAccount,
+    bool allowCredentialKeys,
     size_t& importedOut,
     size_t& filteredOut,
     std::string& errorOut)
@@ -101,15 +108,17 @@ bool mergeFilteredSettingsXml(
     // never fire UI/renderer/skin commit callbacks on the running viewer before restart.
     LLControlGroup mergedGroup(isPerAccount ? "WildfireImportMergedPerAccount" : "WildfireImportMergedGlobal");
 
-    // 1. Seed with all currently non-default persisted settings in Wildfire so
+    // 1. Seed with all currently non-default SAVED settings in Wildfire so
     //    existing Wildfire customizations (D3D12, DLSS, FSR, DXR, Weather, etc.) are preserved.
+    //    IMPORTANT: Use shouldSave(true) + getSaveValue() and block UserLoginInfo* so temporary
+    //    command-line overrides such as --login plaintext passwords are NEVER persisted to settings.xml!
     struct CopyCurrentFunctor : public LLControlGroup::ApplyFunctor
     {
         LLControlGroup* dest;
         explicit CopyCurrentFunctor(LLControlGroup* g) : dest(g) {}
         void apply(const std::string& name, LLControlVariable* control) override
         {
-            if (!control || !control->isPersisted() || control->isDefault())
+            if (!control || !control->shouldSave(true) || startsWith(name, "UserLoginInfo"))
             {
                 return;
             }
@@ -126,7 +135,7 @@ bool mergeFilteredSettingsXml(
                 control->isHiddenFromSettingsEditor());
             if (copy)
             {
-                copy->setValue(control->getValue(), true);
+                copy->setValue(control->getSaveValue(), true);
             }
         }
     } copyCurrent(&mergedGroup);
@@ -151,7 +160,7 @@ bool mergeFilteredSettingsXml(
             continue;
         }
 
-        if (!isFirestormSettingAllowed(key, isPerAccount))
+        if (!isFirestormSettingAllowed(key, isPerAccount, allowCredentialKeys))
         {
             ++filteredOut;
             continue;
@@ -192,13 +201,6 @@ bool mergeFilteredSettingsXml(
     if (importedOut == 0)
     {
         return false;
-    }
-
-    std::string backupErr;
-    if (!createPreImportBackup(dstXmlPath, &backupErr))
-    {
-        LL_WARNS("FirestormImport") << "Could not create pre-import backup for "
-                                    << fsPathToUtf8(dstXmlPath) << ": " << backupErr << LL_ENDL;
     }
 
     const auto dstParent = dstXmlPath.parent_path();
@@ -266,24 +268,200 @@ LocalImportResult executeLocalFirestormImport(const LocalImportOptions& options)
     const std::filesystem::path wfUserSettingsDir =
         utf8ToFsPath(gDirUtilp->getExpandedFilename(LL_PATH_USER_SETTINGS, ""));
 
+    static constexpr std::array<std::string_view, 8> kGlobalFiles = {
+        "colors.xml",
+        "ignorable_dialogs.xml",
+        "grids.user.xml",
+        "autoreplace.xml",
+        "quick_preferences.xml",
+        "stored_favorites.xml",
+        "key_bindings.xml",
+        "omnifilter.xml"
+    };
+    static constexpr std::array<std::string_view, 3> kGlobalFolders = {
+        "beams",
+        "beamsColors",
+        "dictionaries"
+    };
+#ifdef OPENSIM
+    static constexpr std::array<std::string_view, 3> kWindlightFolders = {
+        "windlight/days",
+        "windlight/skies",
+        "windlight/water"
+    };
+#endif
+    static constexpr std::array<std::string_view, 11> kPerAccountFiles = {
+        "asset_blacklist.xml",
+        "settings_friends_groups.xml",
+        "filters.xml",
+        "medialist.xml",
+        "toolbars.xml",
+        "volume_settings.xml",
+        "teleport_history.txt",
+        "tracked_regions.json",
+        "muted_groups.xml",
+        "avatar_render_settings.xml",
+        "region_group_titles.xml"
+    };
+
+    const std::string dstGlobalFile = gSavedSettings.getString("ClientSettingsFile");
+    const std::filesystem::path dstGlobalPath = dstGlobalFile.empty()
+        ? (wfUserSettingsDir / "settings.xml")
+        : utf8ToFsPath(dstGlobalFile);
+
+    const std::string accountFolder = getCurrentAccountFolderName();
+    const bool hasPerAccountMatch = !accountFolder.empty() && src.hasPerAccountDir(accountFolder);
+    const std::filesystem::path wfAccountDir = hasPerAccountMatch
+        ? utf8ToFsPath(gDirUtilp->getLindenUserDir())
+        : std::filesystem::path{};
+    const std::string dstPerAccountFile = hasPerAccountMatch
+        ? gDirUtilp->getExpandedFilename(
+              LL_PATH_PER_SL_ACCOUNT,
+              LLAppViewer::instance()->getSettingsFilename("Default", "PerAccount"))
+        : std::string{};
+
+    // 0. Create a complete, timestamped, fail-closed pre-import backup of EVERY existing Wildfire file/folder
+    //    that this import may overwrite so repeated imports never clobber an earlier backup and failures never leave
+    //    unbacked partial writes.
+    std::string backupErr;
+    const std::filesystem::path backupDir = createTimestampedPreImportBackupDir(wfUserSettingsDir, &backupErr);
+    if (backupDir.empty())
+    {
+        result.errorMessage = "Could not create pre-import backup directory: " + backupErr;
+        return result;
+    }
+    const std::filesystem::path backupGlobalDir = backupDir / "global";
+    const std::filesystem::path backupAccountDir = backupDir / "account" / utf8ToFsPath(accountFolder);
+
+    auto failBackup = [&](const std::string& label, const std::string& err) -> LocalImportResult {
+        result.errorMessage = "Aborted import because pre-import backup failed for " + label + ": " + err;
+        LL_WARNS("FirestormImport") << result.errorMessage << LL_ENDL;
+        return result;
+    };
+
+    if (options.importGlobalSettings && src.hasGlobalSettings)
+    {
+        if (!backupExistingFileIntoDir(dstGlobalPath, backupGlobalDir / dstGlobalPath.filename(), &backupErr))
+        {
+            return failBackup(fsPathToUtf8(dstGlobalPath), backupErr);
+        }
+    }
+    if (options.importGlobalFiles)
+    {
+        for (std::string_view fname : kGlobalFiles)
+        {
+            const auto rel = utf8ToFsPath(fname);
+            if (!backupExistingFileIntoDir(wfUserSettingsDir / rel, backupGlobalDir / rel, &backupErr))
+            {
+                return failBackup(std::string(fname), backupErr);
+            }
+        }
+        for (std::string_view folder : kGlobalFolders)
+        {
+            const auto rel = utf8ToFsPath(folder);
+            if (!backupExistingFlatDirIntoDir(wfUserSettingsDir / rel, backupGlobalDir / rel, &backupErr))
+            {
+                return failBackup(std::string(folder), backupErr);
+            }
+        }
+#ifdef OPENSIM
+        for (std::string_view folder : kWindlightFolders)
+        {
+            const auto rel = utf8ToFsPath(folder);
+            if (!backupExistingFlatDirIntoDir(wfUserSettingsDir / rel, backupGlobalDir / rel, &backupErr))
+            {
+                return failBackup(std::string(folder), backupErr);
+            }
+        }
+#endif
+        const auto camRel = std::filesystem::path(PRESETS_DIR) / PRESETS_CAMERA;
+        if (!backupExistingFlatDirIntoDir(wfUserSettingsDir / camRel, backupGlobalDir / camRel, &backupErr))
+        {
+            return failBackup("camera presets", backupErr);
+        }
+    }
+    if (options.importLoginCredentials)
+    {
+        if (!backupExistingFileIntoDir(wfUserSettingsDir / "bin_conf.dat", backupGlobalDir / "bin_conf.dat", &backupErr))
+        {
+            return failBackup("bin_conf.dat", backupErr);
+        }
+    }
+    if (options.importGraphicsPresets)
+    {
+        const auto gfxRel = std::filesystem::path(PRESETS_DIR) / PRESETS_GRAPHIC;
+        if (!backupExistingFlatDirIntoDir(wfUserSettingsDir / gfxRel, backupGlobalDir / gfxRel, &backupErr))
+        {
+            return failBackup("graphic presets", backupErr);
+        }
+    }
+    if (hasPerAccountMatch)
+    {
+        if (options.importPerAccountSettings && !dstPerAccountFile.empty())
+        {
+            const auto dstPerAccountPath = utf8ToFsPath(dstPerAccountFile);
+            if (!backupExistingFileIntoDir(dstPerAccountPath, backupAccountDir / dstPerAccountPath.filename(), &backupErr))
+            {
+                return failBackup(dstPerAccountFile, backupErr);
+            }
+        }
+        if (options.importPerAccountFiles)
+        {
+            for (std::string_view fname : kPerAccountFiles)
+            {
+                const auto rel = utf8ToFsPath(fname);
+                if (!backupExistingFileIntoDir(wfAccountDir / rel, backupAccountDir / rel, &backupErr))
+                {
+                    return failBackup(std::string(fname), backupErr);
+                }
+            }
+        }
+    }
+    result.backupDirPath = fsPathToUtf8(backupDir);
+    LL_INFOS("FirestormImport") << "Created dated pre-import backup in " << result.backupDirPath << LL_ENDL;
+
+    // Fynd 18: Track every newly-created file (absent from Wildfire before import, such as
+    // bin_conf.dat) in a manifest inside the backup folder so Restore Backup cleanly removes them.
+    std::vector<std::string> createdEntries;
+    struct CreatedManifestGuard
+    {
+        const std::filesystem::path& backupDir;
+        const std::vector<std::string>& entries;
+        ~CreatedManifestGuard()
+        {
+            std::string manifestErr;
+            if (!recordCreatedFilesManifest(backupDir, entries, &manifestErr))
+            {
+                LL_WARNS("FirestormImport") << "Failed to write created-files manifest: " << manifestErr << LL_ENDL;
+            }
+        }
+    } createdManifestGuard{backupDir, createdEntries};
+
     // 1. Global settings.xml (filtered merge)
     if (options.importGlobalSettings && src.hasGlobalSettings)
     {
-        const std::string dstGlobalFile = gSavedSettings.getString("ClientSettingsFile");
-        const std::filesystem::path dstGlobalPath = dstGlobalFile.empty()
-            ? (wfUserSettingsDir / "settings.xml")
-            : utf8ToFsPath(dstGlobalFile);
-
+        std::error_code preGlobalEc;
+        const bool globalSettingsExisted = std::filesystem::exists(dstGlobalPath, preGlobalEc) && !preGlobalEc;
         std::string mergeErr;
         if (mergeFilteredSettingsXml(
                 src.globalSettingsFile,
                 gSavedSettings,
                 dstGlobalPath,
                 false,
+                options.importLoginCredentials,
                 result.globalKeysImported,
                 result.globalKeysFiltered,
                 mergeErr))
         {
+            if (!globalSettingsExisted)
+            {
+                std::error_code relEc;
+                const auto relGlobal = std::filesystem::relative(dstGlobalPath, wfUserSettingsDir, relEc);
+                if (!relEc && isSafeRelativeManifestPath(relGlobal))
+                {
+                    createdEntries.push_back("global/" + normalizeManifestPathSlashes(fsPathToUtf8(relGlobal)));
+                }
+            }
             result.anyWritten = true;
         }
         else if (!mergeErr.empty())
@@ -293,26 +471,18 @@ LocalImportResult executeLocalFirestormImport(const LocalImportOptions& options)
         }
     }
 
-    // 2. Global preference files & folders (including stored_favorites.xml)
+    // 2. Global preference files & folders (including stored_favorites.xml & omnifilter.xml)
     bool copiedStoredFavorites = false;
+    bool copiedOmnifilter = false;
     if (options.importGlobalFiles)
     {
-        static constexpr std::array<std::string_view, 8> kGlobalFiles = {
-            "colors.xml",
-            "ignorable_dialogs.xml",
-            "grids.user.xml",
-            "autoreplace.xml",
-            "quick_preferences.xml",
-            "stored_favorites.xml",
-            "key_bindings.xml",
-            "omnifilter.xml"
-        };
-
         for (std::string_view fname : kGlobalFiles)
         {
-            if (copyFileReadOnlyFromSource(
+            if (copyFileReadOnlyFromSourceTrackingCreated(
                     src.globalFilesDir / utf8ToFsPath(fname),
-                    wfUserSettingsDir / utf8ToFsPath(fname)))
+                    wfUserSettingsDir / utf8ToFsPath(fname),
+                    "global/" + std::string(fname),
+                    createdEntries))
             {
                 ++result.filesCopied;
                 result.anyWritten = true;
@@ -320,20 +490,21 @@ LocalImportResult executeLocalFirestormImport(const LocalImportOptions& options)
                 {
                     copiedStoredFavorites = true;
                 }
+                else if (fname == "omnifilter.xml")
+                {
+                    copiedOmnifilter = true;
+                }
             }
         }
 
         // Flat folders (matching FSPanelPreferenceBackup)
-        static constexpr std::array<std::string_view, 3> kGlobalFolders = {
-            "beams",
-            "beamsColors",
-            "dictionaries"
-        };
         for (std::string_view folder : kGlobalFolders)
         {
-            const size_t n = copyDirectoryFilesFlat(
+            const size_t n = copyDirectoryFilesFlatTrackingCreated(
                 src.globalFilesDir / utf8ToFsPath(folder),
-                wfUserSettingsDir / utf8ToFsPath(folder));
+                wfUserSettingsDir / utf8ToFsPath(folder),
+                "global/" + std::string(folder),
+                createdEntries);
             if (n > 0)
             {
                 result.filesCopied += n;
@@ -342,16 +513,13 @@ LocalImportResult executeLocalFirestormImport(const LocalImportOptions& options)
         }
 
 #ifdef OPENSIM
-        static constexpr std::array<std::string_view, 3> kWindlightFolders = {
-            "windlight/days",
-            "windlight/skies",
-            "windlight/water"
-        };
         for (std::string_view folder : kWindlightFolders)
         {
-            const size_t n = copyDirectoryFilesFlat(
+            const size_t n = copyDirectoryFilesFlatTrackingCreated(
                 src.globalFilesDir / utf8ToFsPath(folder),
-                wfUserSettingsDir / utf8ToFsPath(folder));
+                wfUserSettingsDir / utf8ToFsPath(folder),
+                "global/" + std::string(folder),
+                createdEntries);
             if (n > 0)
             {
                 result.filesCopied += n;
@@ -361,9 +529,13 @@ LocalImportResult executeLocalFirestormImport(const LocalImportOptions& options)
 #endif
 
         // Camera presets (safe across OpenGL/D3D12)
-        const size_t camCopied = copyDirectoryFilesFlat(
+        const std::string camManifestPrefix =
+            "global/" + std::string(PRESETS_DIR) + "/" + std::string(PRESETS_CAMERA);
+        const size_t camCopied = copyDirectoryFilesFlatTrackingCreated(
             src.globalFilesDir / PRESETS_DIR / PRESETS_CAMERA,
-            wfUserSettingsDir / PRESETS_DIR / PRESETS_CAMERA);
+            wfUserSettingsDir / PRESETS_DIR / PRESETS_CAMERA,
+            camManifestPrefix,
+            createdEntries);
         if (camCopied > 0)
         {
             result.filesCopied += camCopied;
@@ -374,9 +546,11 @@ LocalImportResult executeLocalFirestormImport(const LocalImportOptions& options)
     // 3. Opt-in: Login credentials (bin_conf.dat)
     if (options.importLoginCredentials)
     {
-        if (copyFileReadOnlyFromSource(
+        if (copyFileReadOnlyFromSourceTrackingCreated(
                 src.globalFilesDir / "bin_conf.dat",
-                wfUserSettingsDir / "bin_conf.dat"))
+                wfUserSettingsDir / "bin_conf.dat",
+                "global/bin_conf.dat",
+                createdEntries))
         {
             ++result.filesCopied;
             result.anyWritten = true;
@@ -386,9 +560,13 @@ LocalImportResult executeLocalFirestormImport(const LocalImportOptions& options)
     // 4. Opt-in: Graphics presets (presets/graphic)
     if (options.importGraphicsPresets)
     {
-        const size_t gfxCopied = copyDirectoryFilesFlat(
+        const std::string gfxManifestPrefix =
+            "global/" + std::string(PRESETS_DIR) + "/" + std::string(PRESETS_GRAPHIC);
+        const size_t gfxCopied = copyDirectoryFilesFlatTrackingCreated(
             src.globalFilesDir / PRESETS_DIR / PRESETS_GRAPHIC,
-            wfUserSettingsDir / PRESETS_DIR / PRESETS_GRAPHIC);
+            wfUserSettingsDir / PRESETS_DIR / PRESETS_GRAPHIC,
+            gfxManifestPrefix,
+            createdEntries);
         if (gfxCopied > 0)
         {
             result.filesCopied += gfxCopied;
@@ -397,30 +575,39 @@ LocalImportResult executeLocalFirestormImport(const LocalImportOptions& options)
     }
 
     // 5. Per-account settings & files (only when logged in)
-    const std::string accountFolder = getCurrentAccountFolderName();
-    if (!accountFolder.empty() && src.hasPerAccountDir(accountFolder))
+    if (hasPerAccountMatch)
     {
         result.perAccountDirFound = true;
         const std::filesystem::path srcAccountDir = src.perAccountDir(accountFolder);
-        const std::filesystem::path wfAccountDir = utf8ToFsPath(gDirUtilp->getLindenUserDir());
 
         if (options.importPerAccountSettings)
         {
-            const std::string dstPerAccountFile = gDirUtilp->getExpandedFilename(
-                LL_PATH_PER_SL_ACCOUNT,
-                LLAppViewer::instance()->getSettingsFilename("Default", "PerAccount"));
             if (!dstPerAccountFile.empty())
             {
+                const auto dstPerAccountPath = utf8ToFsPath(dstPerAccountFile);
+                std::error_code preAcctEc;
+                const bool acctSettingsExisted = std::filesystem::exists(dstPerAccountPath, preAcctEc) && !preAcctEc;
                 std::string mergeErr;
                 if (mergeFilteredSettingsXml(
                         src.perAccountSettingsFile(accountFolder),
                         gSavedPerAccountSettings,
-                        utf8ToFsPath(dstPerAccountFile),
+                        dstPerAccountPath,
                         true,
+                        options.importLoginCredentials,
                         result.perAccountKeysImported,
                         result.perAccountKeysFiltered,
                         mergeErr))
                 {
+                    if (!acctSettingsExisted)
+                    {
+                        std::error_code relEc;
+                        const auto relAcct = std::filesystem::relative(dstPerAccountPath, wfAccountDir, relEc);
+                        if (!relEc && isSafeRelativeManifestPath(relAcct))
+                        {
+                            createdEntries.push_back(
+                                "account/" + accountFolder + "/" + normalizeManifestPathSlashes(fsPathToUtf8(relAcct)));
+                        }
+                    }
                     result.anyWritten = true;
                 }
                 else if (!mergeErr.empty())
@@ -433,30 +620,20 @@ LocalImportResult executeLocalFirestormImport(const LocalImportOptions& options)
 
         if (options.importPerAccountFiles)
         {
-            static constexpr std::array<std::string_view, 11> kPerAccountFiles = {
-                "asset_blacklist.xml",
-                "settings_friends_groups.xml",
-                "filters.xml",
-                "medialist.xml",
-                "toolbars.xml",
-                "volume_settings.xml",
-                "teleport_history.txt",
-                "tracked_regions.json",
-                "muted_groups.xml",
-                "avatar_render_settings.xml",
-                "region_group_titles.xml"
-            };
-
             bool copiedToolbars = false;
             bool copiedFilters = false;
             bool copiedMutedGroups = false;
             bool copiedAvatarRender = false;
+            bool copiedVolumeSettings = false;
+            bool copiedTrackedRegions = false;
 
             for (std::string_view fname : kPerAccountFiles)
             {
-                if (copyFileReadOnlyFromSource(
+                if (copyFileReadOnlyFromSourceTrackingCreated(
                         srcAccountDir / utf8ToFsPath(fname),
-                        wfAccountDir / utf8ToFsPath(fname)))
+                        wfAccountDir / utf8ToFsPath(fname),
+                        "account/" + accountFolder + "/" + std::string(fname),
+                        createdEntries))
                 {
                     ++result.filesCopied;
                     result.anyWritten = true;
@@ -475,6 +652,14 @@ LocalImportResult executeLocalFirestormImport(const LocalImportOptions& options)
                     else if (fname == "avatar_render_settings.xml")
                     {
                         copiedAvatarRender = true;
+                    }
+                    else if (fname == "volume_settings.xml")
+                    {
+                        copiedVolumeSettings = true;
+                    }
+                    else if (fname == "tracked_regions.json")
+                    {
+                        copiedTrackedRegions = true;
                     }
                 }
             }
@@ -499,6 +684,14 @@ LocalImportResult executeLocalFirestormImport(const LocalImportOptions& options)
             {
                 LLPanelMainInventory::sSaveFilters = false;
             }
+            if (copiedVolumeSettings)
+            {
+                LLSpeakerVolumeStorage::sSaveOnExit = false;
+            }
+            if (copiedTrackedRegions)
+            {
+                ALFloaterRegionTracker::sSaveOnExit = false;
+            }
         }
     }
 
@@ -506,10 +699,156 @@ LocalImportResult executeLocalFirestormImport(const LocalImportOptions& options)
     {
         LLFavoritesOrderStorage::mSaveOnExit = false;
     }
+    if (copiedOmnifilter)
+    {
+        OmnifilterEngine::sSaveOnExit = false;
+    }
 
     if (result.anyWritten)
     {
         // Prevent the exiting viewer from overwriting the newly imported settings files.
+        LLAppViewer::instance()->setSaveSettingsOnExit(false);
+        result.requiresRestart = true;
+    }
+
+    result.success = true;
+    return result;
+}
+
+bool isFirestormViewerRunning()
+{
+#ifdef _WIN32
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE)
+    {
+        return false;
+    }
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    bool found = false;
+    if (Process32FirstW(snap, &entry))
+    {
+        do
+        {
+            const std::string exeLower = toLowerAscii(fsPathToUtf8(std::filesystem::path(entry.szExeFile)));
+            if (startsWith(exeLower, "firestorm"))
+            {
+                found = true;
+                break;
+            }
+        } while (Process32NextW(snap, &entry));
+    }
+    CloseHandle(snap);
+    return found;
+#else
+    return false;
+#endif
+}
+
+std::string getLatestPreImportBackupPath()
+{
+    if (!gDirUtilp)
+    {
+        return {};
+    }
+    const std::filesystem::path wfSettingsDir =
+        utf8ToFsPath(gDirUtilp->getExpandedFilename(LL_PATH_USER_SETTINGS, ""));
+    const std::filesystem::path dirToScan =
+        wfSettingsDir.empty() ? (getWildfireUserAppDir() / "user_settings") : wfSettingsDir;
+    const std::filesystem::path latest = findLatestPreImportBackupDir(dirToScan);
+    return fsPathToUtf8(latest);
+}
+
+LocalImportResult restoreLatestPreImportBackup()
+{
+    LocalImportResult result;
+    if (!gDirUtilp)
+    {
+        result.errorMessage = "Directory utilities are unavailable.";
+        return result;
+    }
+
+    const std::filesystem::path wfAppDir = getWildfireUserAppDir();
+    const std::filesystem::path wfUserSettingsDir =
+        utf8ToFsPath(gDirUtilp->getExpandedFilename(LL_PATH_USER_SETTINGS, ""));
+    if (wfAppDir.empty() || wfUserSettingsDir.empty())
+    {
+        result.errorMessage = "Wildfire user settings directory is unavailable.";
+        return result;
+    }
+
+    const std::filesystem::path latestBackup = findLatestPreImportBackupDir(wfUserSettingsDir);
+    if (latestBackup.empty())
+    {
+        result.errorMessage = "No pre-import backup was found under user_settings/pre_import_backups.";
+        return result;
+    }
+
+    result.backupDirPath = fsPathToUtf8(latestBackup);
+    size_t restoredFiles = 0;
+    size_t removedFiles = 0;
+    std::string restoreErr;
+
+    // Fynd 18: First delete any newly-created files (such as imported bin_conf.dat) that did not exist
+    // in Wildfire prior to the import, then restore all backed-up overwritten files.
+    if (!removeCreatedFilesFromManifest(latestBackup, wfUserSettingsDir, wfAppDir, removedFiles, &restoreErr))
+    {
+        result.errorMessage = "Failed to remove newly-imported files during restore: " + restoreErr;
+        return result;
+    }
+
+    const std::filesystem::path globalBackupDir = latestBackup / "global";
+    if (!restoreDirectoryTree(globalBackupDir, wfUserSettingsDir, restoredFiles, &restoreErr))
+    {
+        result.errorMessage = "Failed to restore global settings backup: " + restoreErr;
+        return result;
+    }
+
+    const std::filesystem::path accountBackupRoot = latestBackup / "account";
+    std::error_code ec;
+    if (std::filesystem::is_directory(accountBackupRoot, ec) && !ec)
+    {
+        for (const auto& entry : std::filesystem::directory_iterator(accountBackupRoot, ec))
+        {
+            if (ec)
+            {
+                result.errorMessage = "Failed to enumerate account backup directory: " + ec.message();
+                return result;
+            }
+            if (!entry.is_directory(ec) || ec)
+            {
+                continue;
+            }
+            const auto accountSubdirName = entry.path().filename();
+            if (accountSubdirName.empty())
+            {
+                continue;
+            }
+            result.perAccountDirFound = true;
+            if (!restoreDirectoryTree(entry.path(), wfAppDir / accountSubdirName, restoredFiles, &restoreErr))
+            {
+                result.errorMessage = "Failed to restore per-account settings backup: " + restoreErr;
+                return result;
+            }
+        }
+    }
+
+    result.filesCopied = restoredFiles + removedFiles;
+    result.anyWritten = (restoredFiles > 0 || removedFiles > 0);
+
+    if (result.anyWritten)
+    {
+        if (gToolBarView)
+        {
+            gToolBarView->clearToolbars();
+            gToolBarView->loadToolbars(false);
+        }
+        FSAvatarRenderPersistence::instance().init();
+        LLFavoritesOrderStorage::mSaveOnExit = false;
+        OmnifilterEngine::sSaveOnExit = false;
+        LLPanelMainInventory::sSaveFilters = false;
+        LLSpeakerVolumeStorage::sSaveOnExit = false;
+        ALFloaterRegionTracker::sSaveOnExit = false;
         LLAppViewer::instance()->setSaveSettingsOnExit(false);
         result.requiresRestart = true;
     }

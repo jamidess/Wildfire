@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<panel name="panel_login">
+  <panel.string name="ServerComboTooltip">Var olan bir ağ veya ağ URI'si</panel.string>
+  <panel name="login">
+    <panel.string name="another_account">Başka bir hesap</panel.string>
+    <panel.string name="welcome">Hoş geldiniz</panel.string>
+    <panel.string name="password_needed">parola gerekli</panel.string>
+    <panel.string name="ask_username">Oturum açmak için kullanıcı adınızı girin.</panel.string>
+    <panel.string name="ask_password">Oturum açmak için bu hesabın parolasını girin.</panel.string>
+    <panel.string name="new_password">Yeni parola</panel.string>
+    <panel.string name="saved_password">Kayıtlı parolayı kullan</panel.string>
+    <panel.string name="add_grid">Ağ ekle...</panel.string>
+    <panel.string name="mode">Mod:</panel.string>
+    <panel.string name="version">Sürüm [VERSION]</panel.string>
+    <panel.string name="pause_film">Filmi duraklat</panel.string>
+    <panel.string name="play_film">Filmi oynat</panel.string>
+    <wildfire_field label="Kullanıcı adı" name="username_edit" tool_tip="Kaydolduğunuzda seçtiğiniz kullanıcı adı, örn. mustafayalcin12 veya Faruk Gungoren" />
+    <wildfire_field label="Parola" name="password_edit" />
+    <wildfire_button label="Göster" name="password_show_btn" tool_tip="Parolayı göster" />
+    <wildfire_button label="Gizle" name="password_hide_btn" tool_tip="Parolayı gizle" />
+    <wildfire_button label="Kullanıcı adını hatırla" name="remember_username_check" />
+    <wildfire_button label="Parolayı hatırla" name="remember_check" />
+    <wildfire_button label="Oturum Aç" name="connect_btn" />
+    <panel name="start_location_panel">
+      <wildfire_pick label="Bölge adı" name="start_location_combo" tool_tip="Başlangıç konumu">
+        <wildfire_pick.item label="Son konumum" name="MyLastLocation" />
+        <wildfire_pick.item label="Ana konumum" name="MyHome" />
+        <wildfire_pick.item label="Bölge adı yazın..." name="Typeregionname" />
+      </wildfire_pick>
+    </panel>
+    <panel name="grid_panel">
+      <wildfire_pick label="Ağ adresi" name="server_combo" />
+    </panel>
+    <wildfire_button label="Yeni parola" name="password_new_btn" />
+    <wildfire_button label="Hesabı kaldır" name="remove_user_btn" tool_tip="Bu kullanıcı adını kaldır" />
+    <wildfire_button label="Başka bir hesap" name="another_account_btn" />
+    <wildfire_button label="Kayıtlı hesaplar" name="saved_accounts_btn" />
+    <wildfire_button label="Tercihler" name="preferences_btn" />
+    <wildfire_button label="Ağ durumu" name="grid_status_btn" />
+    <wildfire_button label="Parolanızı mı unuttunuz?" name="forgot_password_btn" />
+    <wildfire_button label="Hesap oluştur" name="create_account_btn" />
+    <wildfire_pick name="mode_combo" tool_tip="Varsayılan ayarların size uyması için en iyi bildiğiniz görüntüleyici stilini seçin.">
+      <wildfire_pick.item label="Modern" name="Modern" />
+      <wildfire_pick.item label="Karma" name="Hybrid" />
+      <wildfire_pick.item label="Metin" name="Text" />
+    </wildfire_pick>
+    <wildfire_button label="Klasik oturum açma ekranı" name="firestorm_login_btn" />
+  </panel>
+</panel>

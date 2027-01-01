@@ -973,7 +973,7 @@ bool LLFace::genVolumeBBoxes(const LLVolume &volume, S32 f,
             f = 0;
         }
 
-        const LLVolumeFace &face = volume.getVolumeFace(f);
+        const LLVolumeFace &face = volume.peekVolumeFace(f);
 
         // MAINT-8264 - stray vertices, especially in low LODs, cause bounding box errors.
         if (face.mNumVertices < 3)
@@ -1039,7 +1039,7 @@ LLVector2 LLFace::surfaceToTexture(LLVector2 surface_coord, const LLVector4a& po
     U8 texgen = tep->getTexGen();
     if (texgen != LLTextureEntry::TEX_GEN_DEFAULT)
     {
-        LLVector4a& center = *(mDrawablep->getVOVolume()->getVolume()->getVolumeFace(mTEOffset).mCenter);
+        LLVector4a& center = *(mDrawablep->getVOVolume()->getVolume()->peekVolumeFace(mTEOffset).mCenter);
 
         LLVector4a volume_position;
         LLVector3 v_position(position.getF32ptr());
@@ -1103,6 +1103,7 @@ void LLFace::getPlanarProjectedParams(LLQuaternion* face_rot, LLVector3* face_po
         return;
     }
 
+    getViewerObject()->getVolume()->genTangents(mTEOffset);
     const LLVolumeFace& vf = getViewerObject()->getVolume()->getVolumeFace(mTEOffset);
     if (! (vf.mNormals && vf.mTangents))
     {
@@ -2689,9 +2690,9 @@ bool LLFace::calcPixelArea(F32& cos_angle_to_view_dir, F32& radius)
                 LLVolume* volume = mVObjp->getVolume();
                 if (volume)
                 {
-                    LLVolumeFace& face = volume->getVolumeFace(mTEOffset);
+                    LLVolumeFace& face = volume->peekVolumeFace(mTEOffset);
 
-                    auto& rigInfo = face.mJointRiggingInfoTab;
+                    const auto& rigInfo = face.mJointRiggingInfoTab;
 
                     if (rigInfo.needsUpdate())
                     {
@@ -3037,7 +3038,8 @@ S32 LLFace::getColors(LLStrider<LLColor4U> &colors)
     }
 
     // llassert(mGeomIndex >= 0);
-    if (!bindMappedAttrStriderNoEpochBump(*mVertexBuffer, LLVertexBuffer::TYPE_COLOR, colors, mGeomIndex, mGeomCount))
+    bool bumpedEpoch = false;
+    if (!bindMutatingAttrStriderSingleEpochBump(*mVertexBuffer, LLVertexBuffer::TYPE_COLOR, colors, mGeomIndex, mGeomCount, bumpedEpoch))
     {
         return -1;
     }
@@ -3050,7 +3052,8 @@ S32 LLFace::getIndices(LLStrider<U16> &indicesp)
     {
         return -1;
     }
-    if (!bindMappedIndexStriderNoEpochBump(*mVertexBuffer, indicesp, mIndicesIndex, mIndicesCount))
+    bool bumpedEpoch = false;
+    if (!bindMutatingIndexStriderSingleEpochBump(*mVertexBuffer, indicesp, mIndicesIndex, mIndicesCount, bumpedEpoch))
     {
         return -1;
     }

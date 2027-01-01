@@ -51,6 +51,8 @@ private:
     void onSourceDirPicked(const std::vector<std::string>& filenames);
     void onCheckboxChanged();
     void onClickImport();
+    void onClickRestoreBackup();
+    void onRestoreBackupConfirmed(const LLSD& notification, const LLSD& response);
     void onClickClose();
 
     void onInventoryProgress(const std::string& status);
@@ -80,6 +82,7 @@ private:
 
     LLTextBox* mProgressText = nullptr;
     LLButton* mImportBtn = nullptr;
+    LLButton* mRestoreBackupBtn = nullptr;
     LLButton* mCloseBtn = nullptr;
 
     bool mBusy = false;

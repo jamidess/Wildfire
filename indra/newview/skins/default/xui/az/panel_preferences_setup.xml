@@ -40,18 +40,7 @@
 			</text>
 		</panel>
 		<panel label="Kataloqlar" name="tab-dir">
-			<text name="cache_size_label_l">
-				Tekstur keşinin ölçüsü ([https://wiki.firestormviewer.org/cache İpuculara ehtiyac var?] (İngiliscə)):
-			</text>
-			<text name="text_box5">
-				MB
-			</text>
-			<text name="asset_cache_size_label_l">
-				Aktivlər keşinin ölçüsü:
-			</text>
-			<text name="asset_text_box5">
-				MB
-			</text>
+			<text name="one_cache_size_label">Keşin ölçüsü:</text>
 			<button label="İnventar Keşini Təmizləyin" name="ClearInventoryCache" left="370" width="160"/>
 			<text name="Cache location">
 				Keş yerləşməsi:

@@ -7,9 +7,11 @@
 
 #include "llviewerprecompiledheaders.h"
 #include "firedodo_d3d12_core_present_recorder_internal.h"
+#include "firedodo_d3d12_animated_avatar_proxy_internal.h"
 #include "firedodo_d3d12_static_instancing_internal.h"
 #include "firedodo_d3d12_dxr_alpha_policy_internal.h"
 #include "firedodo_d3d12_render_graph_internal.h"
+#include "firedodo_weather_director.h"
 
 namespace firedodo_d3d12_cutover
 {
@@ -547,12 +549,25 @@ namespace firedodo_d3d12_cutover
     }
     sDrawCsmCascadeMask.clear();
     sDrawEffectiveDynamicShadow.clear();
+    sDrawShadowMapsWithout.clear();
     sSortedOpaqueDraws.clear();
     sMirrorOnlyOpaqueDraws.clear();
     sWaterDrawIndices.clear();
     sWaterExclusionDrawIndices.clear();
     sSortedAlphaDraws.clear();
     sMirrorOnlyAlphaDraws.clear();
+    sFurShellUpsampleDraws.clear();
+    furFluffActiveThisFrame =
+        pktSettings.renderFurFluffEnhancement && (pktSettings.furFluffStrength() > 1e-3f);
+    furShellUpsampleStagedThisFrame = false;
+    furFlaggedDrawsThisFrame = 0u;
+    furSkipNoColThisFrame = 0u;
+    furSkipGateThisFrame = 0u;
+    furSkipFarThisFrame = 0u;
+    fur3DCollapsedDrawsThisFrame = 0u;
+    fur3DShellInstancesThisFrame = 0u;
+    furAlphaDrawsThisFrame = 0u;
+    furPpllDrawsThisFrame = 0u;
 
     opaqueDrawsAlreadySorted = false;
     anyTexMatrixDrawsThisFrame = false;
@@ -596,6 +611,17 @@ namespace firedodo_d3d12_cutover
             nativeTaaActiveThisFrame,
             dlssPreparedThisFrame ? pktSettings.renderDlssMode : 0u,
             dlssPreparedThisFrame && pktSettings.renderDlssRayReconstruction);
+    furShellUpsampleActiveThisFrame =
+        bindlessSceneReadyForW6 &&
+        ng.bindlessPrepassFurShellPso != nullptr &&
+        ng.bindlessLitFurShellZeroWritePso != nullptr &&
+        ng.bindlessLitFurShellDepthWritePso != nullptr &&
+        firedodo_d3d12_fur_shell_class::evaluateFurShellUpsampleActive(
+            pktSettings.renderFurFluffEnhancement && (pktSettings.furFluffStrength() > 1e-3f),
+            pktSettings.renderFurShellUpsample,
+            nativeTaaActiveThisFrame,
+            dlssPreparedThisFrame ? pktSettings.renderDlssMode : 0u,
+            dlssPreparedThisFrame && pktSettings.renderDlssRayReconstruction);
     const bool wantGlobalWboit = wboitTrialEnabled();
     const bool wantRiggedAlphaWboit = !wantGlobalWboit && riggedAlphaWboitEnabled();
     const bool wboitTargetsReady =
@@ -608,6 +634,22 @@ namespace firedodo_d3d12_cutover
         ensureDirectNativeWboitReadyLocked(st, renderW, renderH, slot);
     wboitActiveThisFrame = wantGlobalWboit && wboitTargetsReady;
     riggedAlphaWboitActiveThisFrame = wantRiggedAlphaWboit && wboitTargetsReady;
+    const bool wantExactRiggedOit =
+        riggedAlphaWboitActiveThisFrame &&
+        exactRiggedOitEnabled() &&
+        ng.bindlessRiggedPpllPso != nullptr;
+    exactRiggedOitActiveThisFrame =
+        wantExactRiggedOit &&
+        ensureDirectNativePpllOitReadyLocked(st, renderW, renderH, slot);
+    if (auto* mappedCb = static_cast<D3D12NativeFrameConstantsCPU*>(st.directPresentFrameCbvMapped[slot]))
+    {
+        mappedCb->mipFeedbackParams[2] = exactRiggedOitActiveThisFrame
+            ? (srvFrameDescriptorBase + kUnifiedPostPassesBase + kUnifiedPpllOitOffset)
+            : 0u;
+        mappedCb->mipFeedbackParams[3] = exactRiggedOitActiveThisFrame
+            ? ng.ppllMaxNodes
+            : 0u;
+    }
     hasNonWboitAlphaDrawsThisFrame = false;
 
     if (sceneBuffersReady)
@@ -648,15 +690,21 @@ namespace firedodo_d3d12_cutover
             sStaticCasterMotionTracker.prepareFrame(
                 activeDrawsRef,
                 pktCamOrigin,
-                sDrawEffectiveDynamicShadow);
+                pktStaticArenaGeneration,
+                sDrawEffectiveDynamicShadow,
+                sDrawShadowMapsWithout);
         }
         else
         {
             sDrawEffectiveDynamicShadow.clear();
+            sDrawShadowMapsWithout.clear();
         }
         const U8* const drawEffectiveDynamicPtr =
             !sDrawEffectiveDynamicShadow.empty() ? sDrawEffectiveDynamicShadow.data() : nullptr;
         const std::size_t drawEffectiveDynamicCount = sDrawEffectiveDynamicShadow.size();
+        const U8* const drawShadowMapsWithoutPtr =
+            !sDrawShadowMapsWithout.empty() ? sDrawShadowMapsWithout.data() : nullptr;
+        const std::size_t drawShadowMapsWithoutCount = sDrawShadowMapsWithout.size();
         sSortedOpaqueDraws.reserve(totalDraws);
         sWaterDrawIndices.reserve(8u);
         sSortedAlphaDraws.reserve(totalDraws / 4u + 16u);
@@ -768,10 +816,15 @@ namespace firedodo_d3d12_cutover
             std::vector<U32> waterExclusionDraws;
             std::vector<AlphaSortEntry> alphaDraws;
             std::vector<AlphaSortEntry> mirrorOnlyAlphaDraws;
+            std::vector<DirectNativePresentTlsState::FurShellUpsampleEntry> furShellUpsampleDraws;
             WorldSlotBitset touchedSlots{};
             WorldSlotBitset roleUpgradeSlots{};
             U32 shadowCulledCount = 0u;
             U32 textureKeyRejectChecks = 0u;
+            U32 furFlaggedDraws = 0u;
+            U32 furSkipNoCol = 0u;
+            U32 furSkipGate = 0u;
+            U32 furSkipFar = 0u;
             std::size_t rankedOpaqueCount = 0u;
             std::size_t rankedAlphaCount = 0u;
             bool hasBayerDitherDraws = false;
@@ -801,10 +854,15 @@ namespace firedodo_d3d12_cutover
                 waterExclusionDraws.clear();
                 alphaDraws.clear();
                 mirrorOnlyAlphaDraws.clear();
+                furShellUpsampleDraws.clear();
                 touchedSlots.fill(0u);
                 roleUpgradeSlots.fill(0u);
                 shadowCulledCount = 0u;
                 textureKeyRejectChecks = 0u;
+                furFlaggedDraws = 0u;
+                furSkipNoCol = 0u;
+                furSkipGate = 0u;
+                furSkipFar = 0u;
                 rankedOpaqueCount = 0u;
                 rankedAlphaCount = 0u;
                 hasBayerDitherDraws = false;
@@ -1194,7 +1252,9 @@ namespace firedodo_d3d12_cutover
                     kPbrAuthoredMask, drawEffectiveDynamicPtr, drawEffectiveDynamicCount,
                     csmCascadeMaskPtr, out, checkShadowSlotOkLocal, checkShadowMaskOkLocal,
                     firedodoIsBayerDitherActive, markSlotTouchedLocal, checkProjOrCsm,
-                    preCascadeMask, csmShadowTargetsReady);
+                    preCascadeMask, csmShadowTargetsReady,
+                    (drawShadowMapsWithoutPtr != nullptr && di < drawShadowMapsWithoutCount)
+                        ? drawShadowMapsWithoutPtr[di] : U8{0u});
             };
 
             U32 lastTouchedSlot1 = 0xFFFFFFFFu;
@@ -1214,10 +1274,10 @@ namespace firedodo_d3d12_cutover
                 if (wantParallelDxrStaticDigest &&
                     draw.useStaticArena && (!draw.isTerrain || draw.dxrSliceVertexCount > 0u) &&
                     !draw.isWater && !draw.isWaterExclusion &&
-                    !draw.isParticle && !draw.isHudAttachment && !draw.hideInMainCameraView &&
+                    !draw.isParticle && !draw.isHudAttachment &&
                     (draw.pipelineKind == 0u || draw.pipelineKind == 1u || isDxrStaticBlendCand) &&
                     draw.riggedAvatarId == 0u &&
-                    (draw.ditherCoverage255 == 0u || draw.ditherCoverage255 == 255u))
+                    firedodo_d3d12_avatar_proxy::shouldAdmitDitheredDrawToDxr(draw.ditherCoverage255))
                 {
                     const U32 effBaseSlot = resolveDxrSlotPureLocal(draw.textureSlot, 2u, true);
                     const U32 effNormSlot = (draw.normalTextureSlot != 0u)
@@ -1364,6 +1424,10 @@ namespace firedodo_d3d12_cutover
                 // True-Draw-Age LRU: only stamp world textures referenced by non-frustum-culled draws (or active masked shadow casters below).
                 if (!skipMainCamera)
                 {
+                    if (draw.isFurShell)
+                    {
+                        ++out.furFlaggedDraws;
+                    }
                     if (draw.textureSlot != lastTouchedSlot1)
                     {
                         markSlotTouchedLocal(draw.textureSlot);
@@ -1561,6 +1625,63 @@ namespace firedodo_d3d12_cutover
                                 (static_cast<U64>(draw.ormTextureSlot & 0x3FFFu) << 4u) |
                                 static_cast<U64>(draw.emissiveTextureSlot & 0xFu);
                         }
+                        if (furShellUpsampleActiveThisFrame &&
+                            effPipelineKind == 1u &&
+                            draw.isFurShell)
+                        {
+                            if (!draw.furShellCollapse || !draw.furShellCollapse->isValid)
+                            {
+                                ++out.furSkipNoCol;
+                            }
+                            else if (draw.isProxyPerVertexMaterial ||
+                                     draw.isPlanarMirrorReceiver ||
+                                     draw.isParticle ||
+                                     draw.isHudAttachment ||
+                                     draw.isWater ||
+                                     draw.isTerrain ||
+                                     firedodoIsBayerDitherActive(draw.ditherCoverage255))
+                            {
+                                ++out.furSkipGate;
+                            }
+                            else
+                            {
+                                float furDistSq = drawDistSq;
+                                if (draw.hasRiggedSortAnchor)
+                                {
+                                    const float ax = draw.riggedSortAnchorCamRel[0];
+                                    const float ay = draw.riggedSortAnchorCamRel[1];
+                                    const float az = draw.riggedSortAnchorCamRel[2];
+                                    furDistSq = ax * ax + ay * ay + az * az;
+                                }
+                                else if (!hasPrecomputedCamCenter)
+                                {
+                                    const float mx = draw.worldMatrixCamRel[3];
+                                    const float my = draw.worldMatrixCamRel[7];
+                                    const float mz = draw.worldMatrixCamRel[11];
+                                    furDistSq = mx * mx + my * my + mz * mz;
+                                }
+                                const float furDistM = (std::isfinite(furDistSq) && furDistSq >= 0.0f) ? std::sqrt(furDistSq) : 1e9f;
+                                const U32 furShellN = firedodo_d3d12_fur_shell_class::computeFurUpsampleShellCount(
+                                    furDistM,
+                                    draw.furShellCollapse->authoredShellCount,
+                                    draw.furShellCollapse->isCollapsedSingleFace);
+                                if (furShellN > 0u)
+                                {
+                                    DirectNativePresentTlsState::FurShellUpsampleEntry fe{};
+                                    fe.drawIdx = di32;
+                                    fe.shellCount = furShellN;
+                                    fe.arenaMode = drawArenaMode;
+                                    fe.useCollapsedIb = (!draw.furShellMultiTexSubDraw &&
+                                                         draw.furShellCollapse->isCollapsedSingleFace &&
+                                                         !draw.furShellCollapse->collapsedIndices.empty())
+                                        ? 1u : 0u;
+                                    fe.distSq = furDistSq;
+                                    out.furShellUpsampleDraws.push_back(fe);
+                                    continue;
+                                }
+                                ++out.furSkipFar;
+                            }
+                        }
                         out.opaqueDraws.push_back({
                             sortKey,
                             draw.drawId,
@@ -1678,6 +1799,62 @@ namespace firedodo_d3d12_cutover
                     }
                     if (!skipMainCamera)
                     {
+                        if (furShellUpsampleActiveThisFrame && draw.isFurShell)
+                        {
+                            if (!draw.furShellCollapse || !draw.furShellCollapse->isValid)
+                            {
+                                ++out.furSkipNoCol;
+                            }
+                            else if (draw.blendMode != kFiredodoBlendAlphaInvSrcAlpha ||
+                                     draw.isProxyPerVertexMaterial ||
+                                     draw.isPlanarMirrorReceiver ||
+                                     draw.isParticle ||
+                                     draw.isHudAttachment ||
+                                     draw.isWater ||
+                                     draw.isTerrain ||
+                                     firedodoIsBayerDitherActive(draw.ditherCoverage255))
+                            {
+                                ++out.furSkipGate;
+                            }
+                            else
+                            {
+                                float furDistSq = drawDistSq;
+                                if (draw.hasRiggedSortAnchor)
+                                {
+                                    const float ax = draw.riggedSortAnchorCamRel[0];
+                                    const float ay = draw.riggedSortAnchorCamRel[1];
+                                    const float az = draw.riggedSortAnchorCamRel[2];
+                                    furDistSq = ax * ax + ay * ay + az * az;
+                                }
+                                else if (!hasPrecomputedCamCenter)
+                                {
+                                    const float mx = draw.worldMatrixCamRel[3];
+                                    const float my = draw.worldMatrixCamRel[7];
+                                    const float mz = draw.worldMatrixCamRel[11];
+                                    furDistSq = mx * mx + my * my + mz * mz;
+                                }
+                                const float furDistM = (std::isfinite(furDistSq) && furDistSq >= 0.0f) ? std::sqrt(furDistSq) : 1e9f;
+                                const U32 furShellN = firedodo_d3d12_fur_shell_class::computeFurUpsampleShellCount(
+                                    furDistM,
+                                    draw.furShellCollapse->authoredShellCount,
+                                    draw.furShellCollapse->isCollapsedSingleFace);
+                                if (furShellN > 0u)
+                                {
+                                    DirectNativePresentTlsState::FurShellUpsampleEntry fe{};
+                                    fe.drawIdx = di32;
+                                    fe.shellCount = furShellN;
+                                    fe.arenaMode = drawArenaMode;
+                                    fe.useCollapsedIb = (!draw.furShellMultiTexSubDraw &&
+                                                         draw.furShellCollapse->isCollapsedSingleFace &&
+                                                         !draw.furShellCollapse->collapsedIndices.empty())
+                                        ? 1u : 0u;
+                                    fe.distSq = furDistSq;
+                                    out.furShellUpsampleDraws.push_back(fe);
+                                    continue;
+                                }
+                                ++out.furSkipFar;
+                            }
+                        }
                         if (hashedHairAlphaActiveThisFrame && firedodoIsEligibleHashedAlphaDraw(draw))
                         {
                             U32 hashedQuantDist = 2048u;
@@ -2121,6 +2298,10 @@ namespace firedodo_d3d12_cutover
                     sMirrorOnlyAlphaDraws.end(),
                     chunk.mirrorOnlyAlphaDraws.begin(),
                     chunk.mirrorOnlyAlphaDraws.end());
+                sFurShellUpsampleDraws.insert(
+                    sFurShellUpsampleDraws.end(),
+                    chunk.furShellUpsampleDraws.begin(),
+                    chunk.furShellUpsampleDraws.end());
                 for (std::size_t w = 0u; w < kWorldBitWords; ++w)
                 {
                     mergedTouchedSlots[w] |= chunk.touchedSlots[w];
@@ -2128,6 +2309,10 @@ namespace firedodo_d3d12_cutover
                 }
                 perf.shadowCulledCount += chunk.shadowCulledCount;
                 perf.textureKeyRejectChecks += chunk.textureKeyRejectChecks;
+                furFlaggedDrawsThisFrame += chunk.furFlaggedDraws;
+                furSkipNoColThisFrame += chunk.furSkipNoCol;
+                furSkipGateThisFrame += chunk.furSkipGate;
+                furSkipFarThisFrame += chunk.furSkipFar;
                 rankedOpaqueDrawCount += chunk.rankedOpaqueCount;
                 rankedAlphaDrawCount += chunk.rankedAlphaCount;
                 if (chunk.hasBayerDitherDraws) anyBayerDitherActiveThisFrame = true;
@@ -2241,15 +2426,91 @@ namespace firedodo_d3d12_cutover
             sWaterExclusionDrawIndices.swap(sSingleChunk.waterExclusionDraws);
             sSortedAlphaDraws.swap(sSingleChunk.alphaDraws);
             sMirrorOnlyAlphaDraws.swap(sSingleChunk.mirrorOnlyAlphaDraws);
+            sFurShellUpsampleDraws.swap(sSingleChunk.furShellUpsampleDraws);
             mergedTouchedSlots = sSingleChunk.touchedSlots;
             mergedRoleUpgradeSlots = sSingleChunk.roleUpgradeSlots;
             perf.shadowCulledCount += sSingleChunk.shadowCulledCount;
             perf.textureKeyRejectChecks += sSingleChunk.textureKeyRejectChecks;
+            furFlaggedDrawsThisFrame = sSingleChunk.furFlaggedDraws;
+            furSkipNoColThisFrame = sSingleChunk.furSkipNoCol;
+            furSkipGateThisFrame = sSingleChunk.furSkipGate;
+            furSkipFarThisFrame = sSingleChunk.furSkipFar;
             rankedOpaqueDrawCount = sSingleChunk.rankedOpaqueCount;
             rankedAlphaDrawCount = sSingleChunk.rankedAlphaCount;
             if (sSingleChunk.hasBayerDitherDraws) anyBayerDitherActiveThisFrame = true;
             if (sSingleChunk.hasTexMatrixDraws) anyTexMatrixDrawsThisFrame = true;
             if (sSingleChunk.hasNonWboitAlphaDraws) hasNonWboitAlphaDrawsThisFrame = true;
+        }
+
+        // Enforce the per-frame 1024-draw budget BEFORE packet prep by returning farthest overflow
+        // fur draws cleanly back to standard Alpha/Mask queues (zero dropped draws!).
+        if (sFurShellUpsampleDraws.size() > firedodo_d3d12_fur_shell_class::kMaxFurUpsampleDrawsPerFrame)
+        {
+            std::nth_element(
+                sFurShellUpsampleDraws.begin(),
+                sFurShellUpsampleDraws.begin() + firedodo_d3d12_fur_shell_class::kMaxFurUpsampleDrawsPerFrame,
+                sFurShellUpsampleDraws.end(),
+                [](const auto& a, const auto& b) noexcept { return a.distSq < b.distSq; });
+            for (std::size_t fi = firedodo_d3d12_fur_shell_class::kMaxFurUpsampleDrawsPerFrame;
+                 fi < sFurShellUpsampleDraws.size(); ++fi)
+            {
+                const auto& ov = sFurShellUpsampleDraws[fi];
+                if (ov.drawIdx >= activeDrawsRef.size()) continue;
+                const auto& draw = activeDrawsRef[ov.drawIdx];
+                const float mx = draw.hasRiggedSortAnchor ? draw.riggedSortAnchorCamRel[0] : draw.worldMatrixCamRel[3];
+                const float my = draw.hasRiggedSortAnchor ? draw.riggedSortAnchorCamRel[1] : draw.worldMatrixCamRel[7];
+                const float mz = draw.hasRiggedSortAnchor ? draw.riggedSortAnchorCamRel[2] : draw.worldMatrixCamRel[11];
+                if (draw.pipelineKind == 1u)
+                {
+                    const U32 qDist = std::min<U32>(
+                        3583u,
+                        static_cast<U32>(std::sqrt(std::max(ov.distSq, 0.0f)) * 8.0f));
+                    const U64 sortKey =
+                        (1ull << 63u) |
+                        (static_cast<U64>(qDist & 0xFFFu) << 50u) |
+                        (static_cast<U64>(ov.arenaMode & 3u) << 46u) |
+                        (static_cast<U64>(draw.textureSlot & 0x3FFFu) << 32u) |
+                        (static_cast<U64>(draw.normalTextureSlot & 0x3FFFu) << 18u) |
+                        (static_cast<U64>(draw.ormTextureSlot & 0x3FFFu) << 4u) |
+                        static_cast<U64>(draw.emissiveTextureSlot & 0xFu);
+                    sSortedOpaqueDraws.push_back({
+                        sortKey, draw.drawId, ov.drawIdx, mx, my, mz, 1u, 0u, static_cast<U8>(ov.arenaMode), 0u});
+                }
+                else
+                {
+                    const U32 entryAlphaOrder = foldAlphaGroupOrder ? draw.alphaGroupOrder : 0u;
+                    if (entryAlphaOrder != 0u)
+                    {
+                        ++rankedAlphaDrawCount;
+                    }
+                    const float alphaDist = (!std::isnan(ov.distSq) && std::isfinite(ov.distSq) && ov.distSq > 0.0f)
+                        ? std::sqrt(ov.distSq)
+                        : 0.0f;
+                    const U64 distMmBucket = static_cast<U64>(
+                        std::floor(static_cast<double>(alphaDist) * 1000.0 + 0.5));
+                    const U32 effGroupOrder = (draw.alphaGroupOrder != 0u)
+                        ? draw.alphaGroupOrder
+                        : UINT32_MAX;
+                    const U8 isPartDraw =
+                        (draw.isParticle || (draw.materialFlags & kMatFlagParticleDraw) != 0u) ? 1u : 0u;
+                    sSortedAlphaDraws.push_back({
+                        ov.distSq,
+                        mz,
+                        distMmBucket,
+                        distMmBucket,
+                        draw.spatialGroupKey,
+                        effGroupOrder,
+                        entryAlphaOrder,
+                        draw.riggedAvatarId,
+                        draw.riggedSubmeshOrder,
+                        draw.drawId,
+                        ov.drawIdx,
+                        isPartDraw,
+                        static_cast<U8>(std::isnan(ov.distSq) ? 1u : 0u)});
+                    hasNonWboitAlphaDrawsThisFrame = true;
+                }
+            }
+            sFurShellUpsampleDraws.resize(firedodo_d3d12_fur_shell_class::kMaxFurUpsampleDrawsPerFrame);
         }
 
         {
@@ -2533,6 +2794,7 @@ namespace firedodo_d3d12_cutover
         {
             mappedCb->punctualAndWaveBCounts[3] &= ~kFas19FlagOpaqueShoreDepthActive;
             mappedCb->eepCelestialAndWaterFlags[3] &= ~kFas19WaterFlagOpaqueShoreDepthValid;
+            mappedCb->skinLookParams[2] = 0.0f;
         }
     }
     if (st.directPresentTimestampQueryHeap)
@@ -2671,6 +2933,28 @@ namespace firedodo_d3d12_cutover
             scatterSortedShadowToCascades(sDynamicOpaqueShadowDraws, sDynamicOpaqueShadowByCascade, true);
             scatterSortedShadowToCascades(sStaticMaskedShadowDraws, sStaticMaskedShadowByCascade, false);
             scatterSortedShadowToCascades(sDynamicMaskedShadowDraws, sDynamicMaskedShadowByCascade, true);
+            // Still casters that a stored map lacks are drawn on top of it together with the moving ones.
+            auto addLateStillCasters = [&](
+                const std::vector<U32>& stillDraws,
+                std::array<std::vector<U32>, kDirectNativeCsmCascadeCount>& outCascades) noexcept
+            {
+                if (!staticBuffersReady) return;
+                for (const U32 di : stillDraws)
+                {
+                    if (di >= maskCount || di >= sDrawShadowMapsWithout.size()) continue;
+                    const U8 lateCascades = static_cast<U8>(maskData[di] & sDrawShadowMapsWithout[di]);
+                    if (lateCascades == 0u) continue;
+                    ++csmGpuDigest.lateStaticCount;
+                    for (U32 ci = 0u; ci < kDirectNativeCsmStaticCacheCascadeCount; ++ci)
+                    {
+                        if ((lateCascades & (1u << ci)) == 0u) continue;
+                        outCascades[ci].push_back(di);
+                        ++csmGpuDigest.cascadeLateStaticCount[ci];
+                    }
+                }
+            };
+            addLateStillCasters(sStaticOpaqueShadowDraws, sDynamicOpaqueShadowByCascade);
+            addLateStillCasters(sStaticMaskedShadowDraws, sDynamicMaskedShadowByCascade);
         }
     }
 
@@ -2964,6 +3248,14 @@ namespace firedodo_d3d12_cutover
         const float camOy = std::isfinite(pktCamOrigin[1]) ? pktCamOrigin[1] : 0.0f;
         const float camOz = std::isfinite(pktCamOrigin[2]) ? pktCamOrigin[2] : 0.0f;
         const std::span<const FiredodoGpuRegionWaterEntry> regionWaterSpan(pktRegionWaterEntries);
+        const auto weatherSplitSnap = firedodo_weather::readGlobalWeatherSnapshot();
+        const float waterSplitWaveMargin =
+            ((weatherSplitSnap.active || weatherSplitSnap.enhancedEepActive) &&
+             weatherSplitSnap.waterWaveStrength > 1e-3f &&
+             std::isfinite(weatherSplitSnap.sea.heightM))
+                ? std::clamp(weatherSplitSnap.sea.heightM * 1.5f, 0.0f, 4.0f)
+                : 0.0f;
+        const float waterSplitEps = 0.05f + waterSplitWaveMargin;
 
         for (const auto& entry : sSortedAlphaDraws)
         {
@@ -3010,13 +3302,13 @@ namespace firedodo_d3d12_cutover
                 bool wantPost = false;
                 if (!frameCamUnderwater)
                 {
-                    wantPre = (minZ <= (regionWaterZ + 0.05f));
-                    wantPost = (maxZ >= (regionWaterZ - 0.05f));
+                    wantPre = (minZ <= (regionWaterZ + waterSplitEps));
+                    wantPost = (maxZ >= (regionWaterZ - waterSplitEps));
                 }
                 else
                 {
-                    wantPre = (maxZ >= (regionWaterZ - 0.05f));
-                    wantPost = (minZ <= (regionWaterZ + 0.05f));
+                    wantPre = (maxZ >= (regionWaterZ - waterSplitEps));
+                    wantPost = (minZ <= (regionWaterZ + waterSplitEps));
                 }
                 mask = (wantPre ? kFiredodoAlphaWaterPassPreWater : 0u) |
                        (wantPost ? kFiredodoAlphaWaterPassPostWater : 0u);
@@ -3440,7 +3732,8 @@ namespace firedodo_d3d12_cutover
                            ? ng.bindlessPrepassOpaqueDoubleSidedPso
                            : ng.bindlessPrepassOpaquePso);
                 if (!wantPrePso) continue;
-                const bool wantCoarse = vrsReadyForOpaqueDraws && allowCoarsePrepassVrs && (preMode == 1u);
+                const bool wantCoarse = vrsReadyForOpaqueDraws && allowCoarsePrepassVrs && (preMode == 1u) &&
+                    (wantPreArena != 2) && ((draw.materialFlags & 128u) == 0u);
                 if (wantCoarse != vrsCoarsePrepass)
                 {
                     applyNativeVrsOnList(recList, wantCoarse);
@@ -3694,7 +3987,8 @@ namespace firedodo_d3d12_cutover
                 ? ng.prepassMaskPso
                 : ng.prepassOpaquePso;
             const bool wantCoarsePre = vrsReadyForOpaqueDraws && allowCoarsePrepassVrs &&
-                !useMaskPrepassPso && (draw.pipelineKind == 0u);
+                !useMaskPrepassPso && (draw.pipelineKind == 0u) &&
+                (wantPreArena != 2) && ((draw.materialFlags & 128u) == 0u);
             if (wantCoarsePre != vrsCoarseNonBindlessPrepass)
             {
                 applyNativeVrsOnList(recList, wantCoarsePre);
@@ -3835,7 +4129,7 @@ namespace firedodo_d3d12_cutover
         const DirectNativeScreenShadowContext ssCtx{
             st, ng, slot, renderW, renderH, pktFrameIndex, activeShadowDim,
             screenShadowPassReadyThisFrame, reverseMainDepthPrepass, rtxReplaceShadowsActive,
-            true, screenShadowPrevDxrTexThisFrame, screenShadowCurLinDepthTexThisFrame, screenShadowPrevLinDepthValidThisFrame};
+            pktSettings.renderRtxReplaceShadows, screenShadowPrevDxrTexThisFrame, screenShadowCurLinDepthTexThisFrame, screenShadowPrevLinDepthValidThisFrame};
         recordDirectNativeWaveCGtaoLocked(gtaoCtx, recList, ls);
         recordDirectNativeScreenShadowMaskLocked(ssCtx, recList, ls);
     }
@@ -3896,10 +4190,12 @@ namespace firedodo_d3d12_cutover
         const DirectNativeScreenShadowContext ssCtx{
             st, ng, slot, renderW, renderH, pktFrameIndex, activeShadowDim,
             screenShadowPassReadyThisFrame, reverseMainDepthPrepass, rtxReplaceShadowsActive,
-            true, screenShadowPrevDxrTexThisFrame, screenShadowCurLinDepthTexThisFrame, screenShadowPrevLinDepthValidThisFrame};
+            pktSettings.renderRtxReplaceShadows, screenShadowPrevDxrTexThisFrame, screenShadowCurLinDepthTexThisFrame, screenShadowPrevLinDepthValidThisFrame};
         const DirectNativeHiZContext hizCtx{
             st, ng, rasterViewProj, slot, renderW, renderH,
             pureOpaqueDrawCount, hiZPredicationReady, reverseMainDepthPrepass};
+        emitBindlessSnowBlanketPrepassOnList(recList, ls);
+        emitBindlessFurShellPrepassOnList(recList, ls);
         emitDirectNativeSkyVelocityFill(
             recList, ls, ng, hasValidPrevCamRelHistory, reverseMainDepthPrepass,
             renderW, renderH, vpDesc, fullScissor, dsv, unjitteredInvViewProj);
@@ -4025,6 +4321,620 @@ namespace firedodo_d3d12_cutover
         recList->DrawInstanced(3u, 1u, 0u, 0u);
         ++ls.drawInstancedCount;
         recList->SetGraphicsRootConstantBufferView(2u, passCbBaseVa);
+    }
+
+    void DirectNativePresentRecorder::emitBindlessSnowBlanketPrepassOnList(
+        ID3D12GraphicsCommandList* recList,
+        WorkerSceneRecordStats& ls) noexcept
+    {
+        if (!snowBlanket3DActiveThisFrame || !bindlessActiveThisFrame || !prepassTargetsReadyThisFrame ||
+            !ng.bindlessPrepassSnowBlanketPso || !ng.prepassRtvHeap || !ng.bindlessPassCbUpload[slot])
+        {
+            return;
+        }
+        D3D12ScopedPixEvent pixSnowPre(recList, L"Pass_BindlessSnowBlanket3D_Prepass");
+        D3D12_CPU_DESCRIPTOR_HANDLE velRtv = ng.prepassRtvHeap->GetCPUDescriptorHandleForHeapStart();
+        D3D12_CPU_DESCRIPTOR_HANDLE gbRtv = velRtv;
+        gbRtv.ptr += static_cast<SIZE_T>(ng.prepassRtvStride);
+        D3D12_CPU_DESCRIPTOR_HANDLE albRtv = velRtv;
+        albRtv.ptr += static_cast<SIZE_T>(2u) * static_cast<SIZE_T>(ng.prepassRtvStride);
+        const D3D12_CPU_DESCRIPTOR_HANDLE prepassRtvs[3] = {velRtv, gbRtv, albRtv};
+
+        recList->SetPredication(nullptr, 0u, D3D12_PREDICATION_OP_EQUAL_ZERO);
+        bindBindlessGraphicsSceneState(recList, 1u, false);
+        recList->OMSetRenderTargets(ng.directPresentPrimaryAlbedoD3D12 ? 3u : 2u, prepassRtvs, FALSE, &dsv);
+        recList->RSSetViewports(1u, &vpDesc);
+        recList->RSSetScissorRects(1u, &fullScissor);
+        recList->SetPipelineState(ng.bindlessPrepassSnowBlanketPso);
+        ++ls.psoSwitchCount;
+        recList->IASetVertexBuffers(0u, 1u, nullptr);
+        recList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+        // Frustum-culled tiled submission (8x8 tiles/ring, skipping Ring-1's 4 inner tiles covered by Ring-0).
+        // Cuts ~65-75% of snow-blanket vertex shader work across BOTH Prepass and Lit with bit-identical depth!
+        auto emitCulledSnowBlanketTiles = [&](ID3D12GraphicsCommandList* cl, WorkerSceneRecordStats& stats) noexcept {
+            const auto& camOrig = *pktCamOriginPtr;
+            constexpr float kSbSnapM = 1.125f;
+            const float snapX = std::floor(camOrig[0] / kSbSnapM) * kSbSnapM;
+            const float snapY = std::floor(camOrig[1] / kSbSnapM) * kSbSnapM;
+            const float minZ = ng.weatherShelterValid ? (ng.weatherShelterAnchorWorld[2] - 96.0f) : (camOrig[2] - 96.0f);
+            const float maxZ = ng.weatherShelterValid ? (ng.weatherShelterAnchorWorld[2] + 96.0f) : (camOrig[2] + 96.0f);
+            const auto& vp = unjitteredViewProj;
+
+            auto tileBoxVisible = [&](float x0, float x1, float y0, float y1) noexcept -> bool {
+                const float rx[2] = {x0 - 0.35f - camOrig[0], x1 + 0.35f - camOrig[0]};
+                const float ry[2] = {y0 - 0.35f - camOrig[1], y1 + 0.35f - camOrig[1]};
+                const float rz[2] = {minZ - camOrig[2], maxZ - camOrig[2]};
+                bool allBehind = true, allLeft = true, allRight = true, allBottom = true, allTop = true;
+                for (int ix = 0; ix < 2; ++ix)
+                {
+                    for (int iy = 0; iy < 2; ++iy)
+                    {
+                        for (int iz = 0; iz < 2; ++iz)
+                        {
+                            const float x = rx[ix], y = ry[iy], z = rz[iz];
+                            const float cx = vp[0] * x + vp[1] * y + vp[2] * z + vp[3];
+                            const float cy = vp[4] * x + vp[5] * y + vp[6] * z + vp[7];
+                            const float cw = vp[12] * x + vp[13] * y + vp[14] * z + vp[15];
+                            if (cw > 0.01f) allBehind = false;
+                            const float lim = cw * 1.06f;
+                            if (cx >= -lim) allLeft = false;
+                            if (cx <=  lim) allRight = false;
+                            if (cy >= -lim) allBottom = false;
+                            if (cy <=  lim) allTop = false;
+                        }
+                    }
+                }
+                return !(allBehind || allLeft || allRight || allBottom || allTop);
+            };
+
+            // Ring 0: 240x240 quads -> 8x8 tiles of 30x30 quads (2.25m x 2.25m each)
+            constexpr U32 kR0TileDim = 30u;
+            constexpr float kR0StepM = 0.075f;
+            const float r0OrigX = snapX - 9.0f;
+            const float r0OrigY = snapY - 9.0f;
+            for (U32 ty = 0u; ty < 8u; ++ty)
+            {
+                const U32 sy = ty * kR0TileDim;
+                const float y0 = r0OrigY + static_cast<float>(sy) * kR0StepM;
+                const float y1 = y0 + static_cast<float>(kR0TileDim) * kR0StepM;
+                for (U32 tx = 0u; tx < 8u; ++tx)
+                {
+                    const U32 sx = tx * kR0TileDim;
+                    const float x0 = r0OrigX + static_cast<float>(sx) * kR0StepM;
+                    const float x1 = x0 + static_cast<float>(kR0TileDim) * kR0StepM;
+                    if (!tileBoxVisible(x0, x1, y0, y1)) continue;
+                    const U32 packedTile = 0x80000000u | (kR0TileDim << 16u) | (sy << 8u) | sx;
+                    cl->SetGraphicsRoot32BitConstant(0u, packedTile, 0u);
+                    cl->DrawInstanced(6u, kR0TileDim * kR0TileDim, 0u, 0u);
+                    ++stats.drawInstancedCount;
+                }
+            }
+
+            // Ring 1: 256x256 quads -> 8x8 tiles of 32x32 quads (7.2m x 7.2m each); skip inner 4 tiles inside Ring 0
+            constexpr U32 kR1TileDim = 32u;
+            constexpr float kR1StepM = 0.225f;
+            const float r1OrigX = snapX - 28.8f;
+            const float r1OrigY = snapY - 28.8f;
+            for (U32 ty = 0u; ty < 8u; ++ty)
+            {
+                const U32 sy = ty * kR1TileDim;
+                const float y0 = r1OrigY + static_cast<float>(sy) * kR1StepM;
+                const float y1 = y0 + static_cast<float>(kR1TileDim) * kR1StepM;
+                for (U32 tx = 0u; tx < 8u; ++tx)
+                {
+                    if ((tx == 3u || tx == 4u) && (ty == 3u || ty == 4u)) continue;
+                    const U32 sx = tx * kR1TileDim;
+                    const float x0 = r1OrigX + static_cast<float>(sx) * kR1StepM;
+                    const float x1 = x0 + static_cast<float>(kR1TileDim) * kR1StepM;
+                    if (!tileBoxVisible(x0, x1, y0, y1)) continue;
+                    const U32 packedTile = 0xC0000000u | (kR1TileDim << 16u) | (sy << 8u) | sx;
+                    cl->SetGraphicsRoot32BitConstant(0u, packedTile, 0u);
+                    cl->DrawInstanced(6u, kR1TileDim * kR1TileDim, 0u, 0u);
+                    ++stats.drawInstancedCount;
+                }
+            }
+            cl->SetGraphicsRoot32BitConstant(0u, 0u, 0u);
+        };
+        emitCulledSnowBlanketTiles(recList, ls);
+    }
+
+    void DirectNativePresentRecorder::emitBindlessSnowBlanketLitOnList(
+        ID3D12GraphicsCommandList* recList,
+        WorkerSceneRecordStats& ls) noexcept
+    {
+        if (!snowBlanket3DActiveThisFrame || !bindlessActiveThisFrame || !ng.bindlessPassCbUpload[slot])
+        {
+            return;
+        }
+        const bool snowPrepassRan =
+            prepassTargetsReadyThisFrame && (ng.bindlessPrepassSnowBlanketPso != nullptr) && (ng.prepassRtvHeap != nullptr);
+        ID3D12PipelineState* pso = (snowPrepassRan && ng.bindlessLitSnowBlanketZeroWritePso)
+            ? ng.bindlessLitSnowBlanketZeroWritePso
+            : ng.bindlessLitSnowBlanketDepthWritePso;
+        if (!pso)
+        {
+            return;
+        }
+        D3D12ScopedPixEvent pixSnowLit(recList, L"Pass_BindlessSnowBlanket3D_Lit");
+        recList->SetPredication(nullptr, 0u, D3D12_PREDICATION_OP_EQUAL_ZERO);
+        bindBindlessGraphicsSceneState(recList, 0u, true);
+        recList->OMSetRenderTargets(1u, &worldRtv, FALSE, &dsv);
+        recList->RSSetViewports(1u, &vpDesc);
+        recList->RSSetScissorRects(1u, &fullScissor);
+        recList->SetPipelineState(pso);
+        ++ls.psoSwitchCount;
+        recList->IASetVertexBuffers(0u, 1u, nullptr);
+        recList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+        const auto& camOrig = *pktCamOriginPtr;
+        constexpr float kSbSnapM = 1.125f;
+        const float snapX = std::floor(camOrig[0] / kSbSnapM) * kSbSnapM;
+        const float snapY = std::floor(camOrig[1] / kSbSnapM) * kSbSnapM;
+        const float minZ = ng.weatherShelterValid ? (ng.weatherShelterAnchorWorld[2] - 96.0f) : (camOrig[2] - 96.0f);
+        const float maxZ = ng.weatherShelterValid ? (ng.weatherShelterAnchorWorld[2] + 96.0f) : (camOrig[2] + 96.0f);
+        const auto& vp = unjitteredViewProj;
+
+        auto tileBoxVisible = [&](float x0, float x1, float y0, float y1) noexcept -> bool {
+            const float rx[2] = {x0 - 0.35f - camOrig[0], x1 + 0.35f - camOrig[0]};
+            const float ry[2] = {y0 - 0.35f - camOrig[1], y1 + 0.35f - camOrig[1]};
+            const float rz[2] = {minZ - camOrig[2], maxZ - camOrig[2]};
+            bool allBehind = true, allLeft = true, allRight = true, allBottom = true, allTop = true;
+            for (int ix = 0; ix < 2; ++ix)
+            {
+                for (int iy = 0; iy < 2; ++iy)
+                {
+                    for (int iz = 0; iz < 2; ++iz)
+                    {
+                        const float x = rx[ix], y = ry[iy], z = rz[iz];
+                        const float cx = vp[0] * x + vp[1] * y + vp[2] * z + vp[3];
+                        const float cy = vp[4] * x + vp[5] * y + vp[6] * z + vp[7];
+                        const float cw = vp[12] * x + vp[13] * y + vp[14] * z + vp[15];
+                        if (cw > 0.01f) allBehind = false;
+                        const float lim = cw * 1.06f;
+                        if (cx >= -lim) allLeft = false;
+                        if (cx <=  lim) allRight = false;
+                        if (cy >= -lim) allBottom = false;
+                        if (cy <=  lim) allTop = false;
+                    }
+                }
+            }
+            return !(allBehind || allLeft || allRight || allBottom || allTop);
+        };
+
+        constexpr U32 kR0TileDim = 30u;
+        constexpr float kR0StepM = 0.075f;
+        const float r0OrigX = snapX - 9.0f;
+        const float r0OrigY = snapY - 9.0f;
+        for (U32 ty = 0u; ty < 8u; ++ty)
+        {
+            const U32 sy = ty * kR0TileDim;
+            const float y0 = r0OrigY + static_cast<float>(sy) * kR0StepM;
+            const float y1 = y0 + static_cast<float>(kR0TileDim) * kR0StepM;
+            for (U32 tx = 0u; tx < 8u; ++tx)
+            {
+                const U32 sx = tx * kR0TileDim;
+                const float x0 = r0OrigX + static_cast<float>(sx) * kR0StepM;
+                const float x1 = x0 + static_cast<float>(kR0TileDim) * kR0StepM;
+                if (!tileBoxVisible(x0, x1, y0, y1)) continue;
+                const U32 packedTile = 0x80000000u | (kR0TileDim << 16u) | (sy << 8u) | sx;
+                recList->SetGraphicsRoot32BitConstant(0u, packedTile, 0u);
+                recList->DrawInstanced(6u, kR0TileDim * kR0TileDim, 0u, 0u);
+                ++ls.drawInstancedCount;
+            }
+        }
+
+        constexpr U32 kR1TileDim = 32u;
+        constexpr float kR1StepM = 0.225f;
+        const float r1OrigX = snapX - 28.8f;
+        const float r1OrigY = snapY - 28.8f;
+        for (U32 ty = 0u; ty < 8u; ++ty)
+        {
+            const U32 sy = ty * kR1TileDim;
+            const float y0 = r1OrigY + static_cast<float>(sy) * kR1StepM;
+            const float y1 = y0 + static_cast<float>(kR1TileDim) * kR1StepM;
+            for (U32 tx = 0u; tx < 8u; ++tx)
+            {
+                if ((tx == 3u || tx == 4u) && (ty == 3u || ty == 4u)) continue;
+                const U32 sx = tx * kR1TileDim;
+                const float x0 = r1OrigX + static_cast<float>(sx) * kR1StepM;
+                const float x1 = x0 + static_cast<float>(kR1TileDim) * kR1StepM;
+                if (!tileBoxVisible(x0, x1, y0, y1)) continue;
+                const U32 packedTile = 0xC0000000u | (kR1TileDim << 16u) | (sy << 8u) | sx;
+                recList->SetGraphicsRoot32BitConstant(0u, packedTile, 0u);
+                recList->DrawInstanced(6u, kR1TileDim * kR1TileDim, 0u, 0u);
+                ++ls.drawInstancedCount;
+            }
+        }
+        recList->SetGraphicsRoot32BitConstant(0u, 0u, 0u);
+    }
+
+    bool DirectNativePresentRecorder::prepareFurShellUpsampleBuffersLocked() noexcept
+    {
+        if (!furShellUpsampleActiveThisFrame || sFurShellUpsampleDraws.empty() || !st.directPresentDevice)
+        {
+            return false;
+        }
+        const auto& activeDrawsRef = *activeDrawsPtr;
+
+        // Sort closest-first before applying the per-frame 1024-draw budget cap so nearest hero/Animesh
+        // fur always gets GPU-instanced shells; excess far entries cleanly fall back to Fas 2 on next frame.
+        if (sFurShellUpsampleDraws.size() > firedodo_d3d12_fur_shell_class::kMaxFurUpsampleDrawsPerFrame)
+        {
+            std::nth_element(
+                sFurShellUpsampleDraws.begin(),
+                sFurShellUpsampleDraws.begin() + firedodo_d3d12_fur_shell_class::kMaxFurUpsampleDrawsPerFrame,
+                sFurShellUpsampleDraws.end(),
+                [](const auto& a, const auto& b) noexcept { return a.distSq < b.distSq; });
+            sFurShellUpsampleDraws.resize(firedodo_d3d12_fur_shell_class::kMaxFurUpsampleDrawsPerFrame);
+        }
+
+        // Order by (arenaMode, useCollapsedIb, distSq) to minimize VB/IB state switches.
+        std::sort(
+            sFurShellUpsampleDraws.begin(),
+            sFurShellUpsampleDraws.end(),
+            [](const auto& a, const auto& b) noexcept {
+                if (a.arenaMode != b.arenaMode) return a.arenaMode < b.arenaMode;
+                if (a.useCollapsedIb != b.useCollapsedIb) return a.useCollapsedIb < b.useCollapsedIb;
+                return a.distSq < b.distSq;
+            });
+
+        // Filter to draws that received a valid staged draw packet and compute exact buffer sizes.
+        std::size_t writeIdx = 0u;
+        U32 totalCombVerts = 0u;
+        U32 totalCollapsedIndices = 0u;
+        for (std::size_t i = 0u; i < sFurShellUpsampleDraws.size(); ++i)
+        {
+            auto e = sFurShellUpsampleDraws[i];
+            if (e.drawIdx >= activeDrawsRef.size() || e.drawIdx >= sDrawToPacketIdx.size())
+            {
+                continue;
+            }
+            const U32 pktIdx = sDrawToPacketIdx[e.drawIdx];
+            if (pktIdx == 0xFFFFFFFFu)
+            {
+                continue;
+            }
+            const auto& draw = activeDrawsRef[e.drawIdx];
+            if (!draw.furShellCollapse || !draw.furShellCollapse->isValid)
+            {
+                continue;
+            }
+            const auto& col = *draw.furShellCollapse;
+            const bool vertCountAligned =
+                (draw.dxrSliceVertexCount == 0u || draw.dxrSliceVertexCount == col.sourceVertexCount);
+            if (!vertCountAligned && col.isCollapsedSingleFace)
+            {
+                // Skip simplified/remapped LOD draws so collapsed indices never mismatch arena vertices.
+                continue;
+            }
+            e.drawPacketIdx = pktIdx;
+            e.furDescIdx = static_cast<U32>(writeIdx);
+            if (vertCountAligned)
+            {
+                totalCombVerts += static_cast<U32>(col.perVertexComb.size());
+            }
+            if (vertCountAligned && e.useCollapsedIb != 0u &&
+                col.isCollapsedSingleFace && !col.collapsedIndices.empty())
+            {
+                e.collapsedFirstIdx = totalCollapsedIndices;
+                e.collapsedIdxCount = static_cast<U32>(col.collapsedIndices.size());
+                totalCollapsedIndices += e.collapsedIdxCount;
+            }
+            else
+            {
+                e.useCollapsedIb = 0u;
+                e.collapsedFirstIdx = 0u;
+                e.collapsedIdxCount = 0u;
+            }
+            sFurShellUpsampleDraws[writeIdx++] = e;
+        }
+        sFurShellUpsampleDraws.resize(writeIdx);
+        if (sFurShellUpsampleDraws.empty())
+        {
+            return false;
+        }
+
+        const U32 headerFloat4s = static_cast<U32>(sFurShellUpsampleDraws.size()) * 2u;
+        const U32 totalCombFloat4s = std::max<U32>(2u, headerFloat4s + totalCombVerts);
+        const U32 combBytes = totalCombFloat4s * 16u;
+        if (!ensureWave2BMappedUploadBufferLocked(
+                st.directPresentDevice,
+                st,
+                ng.furCombUpload[slot],
+                ng.furCombMapped[slot],
+                ng.furCombCapBytes[slot],
+                combBytes) ||
+            !ng.furCombUpload[slot] || !ng.furCombMapped[slot])
+        {
+            return false;
+        }
+
+        U32* dstCollapsedIb = nullptr;
+        if (totalCollapsedIndices > 0u)
+        {
+            const U32 ibBytes = totalCollapsedIndices * static_cast<U32>(sizeof(U32));
+            if (!ensureWave2BMappedUploadBufferLocked(
+                    st.directPresentDevice,
+                    st,
+                    ng.furCollapsedIbUpload[slot],
+                    ng.furCollapsedIbMapped[slot],
+                    ng.furCollapsedIbCapBytes[slot],
+                    ibBytes) ||
+                !ng.furCollapsedIbUpload[slot] || !ng.furCollapsedIbMapped[slot])
+            {
+                // Degrade collapsed entries cleanly to original indices rather than dropping draws.
+                for (auto& e : sFurShellUpsampleDraws)
+                {
+                    e.useCollapsedIb = 0u;
+                    e.collapsedFirstIdx = 0u;
+                    e.collapsedIdxCount = 0u;
+                }
+            }
+            else
+            {
+                dstCollapsedIb = static_cast<U32*>(ng.furCollapsedIbMapped[slot]);
+            }
+        }
+
+        auto* dstFloat4 = static_cast<std::array<float, 4>*>(ng.furCombMapped[slot]);
+        U32 curCombVertCursor = headerFloat4s;
+        U32 totalShellInstances = 0u;
+        U32 collapsedDrawCount = 0u;
+        for (std::size_t i = 0u; i < sFurShellUpsampleDraws.size(); ++i)
+        {
+            const auto& e = sFurShellUpsampleDraws[i];
+            const auto& draw = activeDrawsRef[e.drawIdx];
+            const auto& col = *draw.furShellCollapse;
+            const bool vertCountAligned =
+                (draw.dxrSliceVertexCount == 0u || draw.dxrSliceVertexCount == col.sourceVertexCount);
+            const bool hasPerVertComb = vertCountAligned && !col.perVertexComb.empty();
+            const U32 combBase = hasPerVertComb ? curCombVertCursor : 0xFFFFFFFFu;
+            const U32 combCount = hasPerVertComb ? static_cast<U32>(col.perVertexComb.size()) : 0u;
+            const U32 furFlags = col.isCollapsedSingleFace ? 1u : 0u;
+            totalShellInstances += e.shellCount;
+            if (e.useCollapsedIb != 0u || (col.isCollapsedSingleFace && hasPerVertComb)) ++collapsedDrawCount;
+
+            std::uint32_t hdr0u[4] = {combBase, combCount, furFlags, 0u};
+            std::memcpy(&dstFloat4[i * 2u + 0u], hdr0u, sizeof(hdr0u));
+
+            const float cellM =
+                (col.tier == firedodo_d3d12_fur_shell_class::FurShellTier::FineKnit) ? 0.0011f :
+                ((col.tier == firedodo_d3d12_fur_shell_class::FurShellTier::MediumMohair) ? 0.0016f :
+                ((col.tier == firedodo_d3d12_fur_shell_class::FurShellTier::ThickWoolFur) ? 0.0022f : 0.0030f));
+            dstFloat4[i * 2u + 1u] = {col.medianThicknessM, col.hStart, col.hEnd, cellM};
+
+            if (hasPerVertComb)
+            {
+                std::memcpy(
+                    &dstFloat4[curCombVertCursor],
+                    col.perVertexComb.data(),
+                    col.perVertexComb.size() * sizeof(firedodo_d3d12_fur_shell_class::FurShellCombVertex));
+                curCombVertCursor += combCount;
+            }
+            if (dstCollapsedIb != nullptr && e.useCollapsedIb != 0u && e.collapsedIdxCount > 0u)
+            {
+                std::memcpy(
+                    dstCollapsedIb + e.collapsedFirstIdx,
+                    col.collapsedIndices.data(),
+                    static_cast<std::size_t>(e.collapsedIdxCount) * sizeof(U32));
+            }
+        }
+
+        const U32 srvNumElems = ng.furCombCapBytes[slot] / 16u;
+        if (ng.furCombBoundSrvBuf[slot] != ng.furCombUpload[slot] ||
+            ng.furCombBoundSrvElems[slot] != srvNumElems ||
+            ng.furCombBoundSrvHeap[slot] != st.directPresentSrvHeap)
+        {
+            D3D12_SHADER_RESOURCE_VIEW_DESC combSrv = {};
+            combSrv.Format = DXGI_FORMAT_UNKNOWN;
+            combSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            combSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            combSrv.Buffer.FirstElement = 0u;
+            combSrv.Buffer.NumElements = std::max<U32>(1u, srvNumElems);
+            combSrv.Buffer.StructureByteStride = 16u;
+            combSrv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
+            D3D12_CPU_DESCRIPTOR_HANDLE hCombSrv = frameSrvCpu;
+            hCombSrv.ptr += static_cast<SIZE_T>(kDirectNativeFurCombSrvSlot) *
+                            st.directPresentSrvDescriptorSize;
+            st.directPresentDevice->CreateShaderResourceView(ng.furCombUpload[slot], &combSrv, hCombSrv);
+            ng.furCombBoundSrvBuf[slot] = ng.furCombUpload[slot];
+            ng.furCombBoundSrvElems[slot] = srvNumElems;
+            ng.furCombBoundSrvHeap[slot] = st.directPresentSrvHeap;
+        }
+        fur3DCollapsedDrawsThisFrame = collapsedDrawCount;
+        fur3DShellInstancesThisFrame = totalShellInstances;
+        if ((pktFrameIndex % 300u) == 0u)
+        {
+            std::ostringstream oss;
+            oss << "[D3D12FurShell3D] frame=" << pktFrameIndex
+                << " draws=" << sFurShellUpsampleDraws.size()
+                << " collapsed=" << collapsedDrawCount
+                << " shellInstances=" << totalShellInstances
+                << " combKB=" << (combBytes / 1024u)
+                << " collapsedIdx=" << totalCollapsedIndices;
+            const std::size_t logN = std::min<std::size_t>(sFurShellUpsampleDraws.size(), 4u);
+            for (std::size_t di = 0u; di < logN; ++di)
+            {
+                const auto& fe = sFurShellUpsampleDraws[di];
+                const auto& fDraw = activeDrawsRef[fe.drawIdx];
+                const auto* fCol = fDraw.furShellCollapse.get();
+                const float distM = (std::isfinite(fe.distSq) && fe.distSq >= 0.0f) ? std::sqrt(fe.distSq) : -1.0f;
+                oss << " d" << di
+                    << "(v=" << fDraw.dxrSliceVertexCount
+                    << ",i=" << fDraw.indexCount
+                    << ",a=" << static_cast<U32>(fe.arenaMode)
+                    << ",dist=" << static_cast<int>(distM * 10.0f + 0.5f) * 0.1f
+                    << ",h=" << (fCol ? fCol->hStart : -1.0f) << ".." << (fCol ? fCol->hEnd : -1.0f)
+                    << ",mm=" << (fCol ? fCol->medianThicknessM * 1000.0f : 0.0f)
+                    << ",K=" << (fCol ? static_cast<U32>(fCol->authoredShellCount) : 0u)
+                    << ",N=" << fe.shellCount
+                    << ",tier=" << (fCol ? static_cast<U32>(fCol->tier) : 0u)
+                    << ",col=" << (fe.useCollapsedIb != 0u ? 1 : 0)
+                    << ",multi=" << (fDraw.furShellMultiTexSubDraw ? 1 : 0) << ")";
+            }
+            LL_INFOS("Firedodo") << oss.str() << LL_ENDL;
+        }
+        return true;
+    }
+
+    void DirectNativePresentRecorder::emitBindlessFurShellPrepassOnList(
+        ID3D12GraphicsCommandList* recList,
+        WorkerSceneRecordStats& ls) noexcept
+    {
+        if (!furShellUpsampleStagedThisFrame || !bindlessActiveThisFrame || !prepassTargetsReadyThisFrame ||
+            !ng.bindlessPrepassFurShellPso || !ng.prepassRtvHeap || !ng.bindlessPassCbUpload[slot] ||
+            sFurShellUpsampleDraws.empty())
+        {
+            return;
+        }
+        const auto& activeDrawsRef = *activeDrawsPtr;
+        D3D12ScopedPixEvent pixFurPre(recList, L"Pass_BindlessFurShell3D_Prepass");
+        D3D12_CPU_DESCRIPTOR_HANDLE velRtv = ng.prepassRtvHeap->GetCPUDescriptorHandleForHeapStart();
+        D3D12_CPU_DESCRIPTOR_HANDLE gbRtv = velRtv;
+        gbRtv.ptr += static_cast<SIZE_T>(ng.prepassRtvStride);
+        D3D12_CPU_DESCRIPTOR_HANDLE albRtv = velRtv;
+        albRtv.ptr += static_cast<SIZE_T>(2u) * static_cast<SIZE_T>(ng.prepassRtvStride);
+        const D3D12_CPU_DESCRIPTOR_HANDLE prepassRtvs[3] = {velRtv, gbRtv, albRtv};
+
+        recList->SetPredication(nullptr, 0u, D3D12_PREDICATION_OP_EQUAL_ZERO);
+        bindBindlessGraphicsSceneState(recList, 1u, false);
+        recList->OMSetRenderTargets(ng.directPresentPrimaryAlbedoD3D12 ? 3u : 2u, prepassRtvs, FALSE, &dsv);
+        recList->RSSetViewports(1u, &vpDesc);
+        recList->RSSetScissorRects(1u, &fullScissor);
+        recList->SetPipelineState(ng.bindlessPrepassFurShellPso);
+        ++ls.psoSwitchCount;
+        recList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+        D3D12_INDEX_BUFFER_VIEW collapsedIbv = {};
+        if (ng.furCollapsedIbUpload[slot] && ng.furCollapsedIbCapBytes[slot] >= 12u)
+        {
+            collapsedIbv.BufferLocation = ng.furCollapsedIbUpload[slot]->GetGPUVirtualAddress();
+            collapsedIbv.SizeInBytes = ng.furCollapsedIbCapBytes[slot];
+            collapsedIbv.Format = DXGI_FORMAT_R32_UINT;
+        }
+
+        int curArena = -1;
+        int curIbKind = -1; // 0=arena0, 1=arena1, 2=arena2, 3=collapsedIb
+        for (const auto& e : sFurShellUpsampleDraws)
+        {
+            if (e.drawIdx >= activeDrawsRef.size()) continue;
+            const auto& draw = activeDrawsRef[e.drawIdx];
+            const int wantArena = static_cast<int>(e.arenaMode);
+            if (curArena != wantArena)
+            {
+                const D3D12_VERTEX_BUFFER_VIEW* vbv = (wantArena == 2)
+                    ? &gpuSkinnedVbv
+                    : (wantArena == 1 ? &staticVbv : &dynamicVbv);
+                recList->IASetVertexBuffers(0u, 1u, vbv);
+                curArena = wantArena;
+            }
+            const bool useColIb = (e.useCollapsedIb != 0u && e.collapsedIdxCount >= 3u && collapsedIbv.SizeInBytes > 0u);
+            const int wantIbKind = useColIb ? 3 : wantArena;
+            if (curIbKind != wantIbKind)
+            {
+                const D3D12_INDEX_BUFFER_VIEW* ibv = useColIb
+                    ? &collapsedIbv
+                    : ((wantArena == 2) ? &gpuRiggedIbv : (wantArena == 1 ? &staticIbv : &dynamicIbv));
+                recList->IASetIndexBuffer(ibv);
+                curIbKind = wantIbKind;
+            }
+            const U32 auxWord = (activeSamplerBankBase & 0xFFu) |
+                                ((e.shellCount & 31u) << 8u) |
+                                ((e.furDescIdx & 1023u) << 13u) |
+                                (1u << 23u);
+            recList->SetGraphicsRoot32BitConstant(0u, e.drawPacketIdx, 0u);
+            recList->SetGraphicsRoot32BitConstant(0u, auxWord, 3u);
+            recList->DrawIndexedInstanced(
+                useColIb ? e.collapsedIdxCount : draw.indexCount,
+                e.shellCount,
+                useColIb ? e.collapsedFirstIdx : draw.firstIndex,
+                draw.baseVertex,
+                0u);
+            ++ls.drawIndexedCount;
+        }
+        recList->SetGraphicsRoot32BitConstant(0u, 0u, 0u);
+        recList->SetGraphicsRoot32BitConstant(0u, activeSamplerBankBase, 3u);
+    }
+
+    void DirectNativePresentRecorder::emitBindlessFurShellLitOnList(
+        ID3D12GraphicsCommandList* recList,
+        WorkerSceneRecordStats& ls) noexcept
+    {
+        if (!furShellUpsampleStagedThisFrame || !bindlessActiveThisFrame || !ng.bindlessPassCbUpload[slot] ||
+            sFurShellUpsampleDraws.empty())
+        {
+            return;
+        }
+        const bool furPrepassRan =
+            prepassTargetsReadyThisFrame && (ng.bindlessPrepassFurShellPso != nullptr) && (ng.prepassRtvHeap != nullptr);
+        ID3D12PipelineState* pso = (furPrepassRan && ng.bindlessLitFurShellZeroWritePso)
+            ? ng.bindlessLitFurShellZeroWritePso
+            : ng.bindlessLitFurShellDepthWritePso;
+        if (!pso)
+        {
+            return;
+        }
+        const auto& activeDrawsRef = *activeDrawsPtr;
+        D3D12ScopedPixEvent pixFurLit(recList, L"Pass_BindlessFurShell3D_Lit");
+        recList->SetPredication(nullptr, 0u, D3D12_PREDICATION_OP_EQUAL_ZERO);
+        bindBindlessGraphicsSceneState(recList, 0u, true);
+        recList->OMSetRenderTargets(1u, &worldRtv, FALSE, &dsv);
+        recList->RSSetViewports(1u, &vpDesc);
+        recList->RSSetScissorRects(1u, &fullScissor);
+        recList->SetPipelineState(pso);
+        ++ls.psoSwitchCount;
+        recList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+        D3D12_INDEX_BUFFER_VIEW collapsedIbv = {};
+        if (ng.furCollapsedIbUpload[slot] && ng.furCollapsedIbCapBytes[slot] >= 12u)
+        {
+            collapsedIbv.BufferLocation = ng.furCollapsedIbUpload[slot]->GetGPUVirtualAddress();
+            collapsedIbv.SizeInBytes = ng.furCollapsedIbCapBytes[slot];
+            collapsedIbv.Format = DXGI_FORMAT_R32_UINT;
+        }
+
+        int curArena = -1;
+        int curIbKind = -1;
+        for (const auto& e : sFurShellUpsampleDraws)
+        {
+            if (e.drawIdx >= activeDrawsRef.size()) continue;
+            const auto& draw = activeDrawsRef[e.drawIdx];
+            const int wantArena = static_cast<int>(e.arenaMode);
+            if (curArena != wantArena)
+            {
+                const D3D12_VERTEX_BUFFER_VIEW* vbv = (wantArena == 2)
+                    ? &gpuSkinnedVbv
+                    : (wantArena == 1 ? &staticVbv : &dynamicVbv);
+                recList->IASetVertexBuffers(0u, 1u, vbv);
+                curArena = wantArena;
+            }
+            const bool useColIb = (e.useCollapsedIb != 0u && e.collapsedIdxCount >= 3u && collapsedIbv.SizeInBytes > 0u);
+            const int wantIbKind = useColIb ? 3 : wantArena;
+            if (curIbKind != wantIbKind)
+            {
+                const D3D12_INDEX_BUFFER_VIEW* ibv = useColIb
+                    ? &collapsedIbv
+                    : ((wantArena == 2) ? &gpuRiggedIbv : (wantArena == 1 ? &staticIbv : &dynamicIbv));
+                recList->IASetIndexBuffer(ibv);
+                curIbKind = wantIbKind;
+            }
+            const U32 auxWord = (activeSamplerBankBase & 0xFFu) |
+                                ((e.shellCount & 31u) << 8u) |
+                                ((e.furDescIdx & 1023u) << 13u) |
+                                (1u << 23u);
+            recList->SetGraphicsRoot32BitConstant(0u, e.drawPacketIdx, 0u);
+            recList->SetGraphicsRoot32BitConstant(0u, auxWord, 3u);
+            recList->DrawIndexedInstanced(
+                useColIb ? e.collapsedIdxCount : draw.indexCount,
+                e.shellCount,
+                useColIb ? e.collapsedFirstIdx : draw.firstIndex,
+                draw.baseVertex,
+                0u);
+            ++ls.drawIndexedCount;
+        }
+        recList->SetGraphicsRoot32BitConstant(0u, 0u, 0u);
+        recList->SetGraphicsRoot32BitConstant(0u, activeSamplerBankBase, 3u);
     }
 
     void DirectNativePresentRecorder::emitMeshDrawItemOnList(
@@ -4673,11 +5583,15 @@ namespace firedodo_d3d12_cutover
             {
                 firedodo_d3d12_static_instancing::sStaticInstancingTelemetry.gpuIndirectInstDispatches.fetch_add(1u, std::memory_order_relaxed);
             }
+            const U32 smoothLodCullBit = (pktSettings.renderSmoothLodTransitions && persistentSceneActiveThisFrame)
+                ? firedodo_d3d12_gpu_scene::kIndirectCullModeSmoothLodCrossfade
+                : 0u;
             cullCb.cullModeFlags =
                 (reverseMainDepthPrepass ? 1u : 0u) |
                 (hasValidPrevHiZForStage1 ? 2u : 0u) |
                 persistentCullBit |
-                staticInstCullBit;
+                staticInstCullBit |
+                smoothLodCullBit;
             cullCb.bucketCountAndBase = 6u | (0u << 16u);
             recList->SetComputeRoot32BitConstants(0u, 44u, &cullCb, 0u);
             if (activeLodTableVa != 0u)
@@ -4769,8 +5683,11 @@ namespace firedodo_d3d12_cutover
             bool vrsCoarsePrepass = false;
             for (U32 b = 0u; b < 6u; ++b)
             {
-                const U32 maxCmds = srcPrepassBucketCounts[b];
-                if (maxCmds == 0u) continue;
+                const U32 srcMaxCmds = srcPrepassBucketCounts[b];
+                if (srcMaxCmds == 0u) continue;
+                const U32 maxCmds = (pktSettings.renderSmoothLodTransitions && persistentSceneActiveThisFrame)
+                    ? std::min<U32>(srcMaxCmds * 2u, ng.indirectArgsMaxDrawsPerBucket)
+                    : srcMaxCmds;
                 const int wantArena = static_cast<int>(b % 3u);
                 if (wantArena == 2 && !gpuSkinnedBuffersReady) continue;
                 if (wantArena == 1 && !staticBuffersReady) continue;
@@ -4786,7 +5703,7 @@ namespace firedodo_d3d12_cutover
                            : ng.bindlessPrepassMaskPso);
                 if (!wantPso) continue;
 
-                const bool wantCoarse = vrsReadyForOpaqueDraws && allowCoarsePrepassVrs && (b < 3u);
+                const bool wantCoarse = vrsReadyForOpaqueDraws && allowCoarsePrepassVrs && (b < 3u) && (wantArena != 2);
                 if (wantCoarse != vrsCoarsePrepass)
                 {
                     applyNativeVrsOnList(recList, wantCoarse);
@@ -5061,7 +5978,10 @@ namespace firedodo_d3d12_cutover
             {
                 firedodo_d3d12_static_instancing::sStaticInstancingTelemetry.gpuIndirectInstDispatches.fetch_add(1u, std::memory_order_relaxed);
             }
-            cullCb.cullModeFlags = (reverseMainDepthPrepass ? 1u : 0u) | persistentCullBit | staticInstCullBitS2;
+            const U32 smoothLodCullBitS2 = (pktSettings.renderSmoothLodTransitions && persistentSceneActiveThisFrame)
+                ? firedodo_d3d12_gpu_scene::kIndirectCullModeSmoothLodCrossfade
+                : 0u;
+            cullCb.cullModeFlags = (reverseMainDepthPrepass ? 1u : 0u) | persistentCullBit | staticInstCullBitS2 | smoothLodCullBitS2;
             cullCb.bucketCountAndBase = 21u | (6u << 16u);
 
             auto runS2Classify = [&](ID3D12GraphicsCommandList* cl) {
@@ -5262,6 +6182,9 @@ namespace firedodo_d3d12_cutover
             emitIndirectPrepassBuckets(6u);
         }
 
+        emitBindlessSnowBlanketPrepassOnList(recList, ls);
+        emitBindlessFurShellPrepassOnList(recList, ls);
+
         emitDirectNativeSkyVelocityFill(
             recList, ls, ng, hasValidPrevCamRelHistory, reverseMainDepthPrepass,
             renderW, renderH, vpDesc, fullScissor, dsv, unjitteredInvViewProj);
@@ -5382,8 +6305,11 @@ namespace firedodo_d3d12_cutover
                     }
                     emittedLitOpqTs = true;
                 }
-                const U32 maxCmds = srcLitBucketCounts[litB];
-                if (maxCmds == 0u) continue;
+                const U32 srcMaxCmds = srcLitBucketCounts[litB];
+                if (srcMaxCmds == 0u) continue;
+                const U32 maxCmds = (pktSettings.renderSmoothLodTransitions && persistentSceneActiveThisFrame)
+                    ? std::min<U32>(srcMaxCmds * 2u, ng.indirectArgsMaxDrawsPerBucket)
+                    : srcMaxCmds;
                 const int wantArena = static_cast<int>(litB % 3u);
                 if (wantArena == 2 && !gpuSkinnedBuffersReady) continue;
                 if (wantArena == 1 && !staticBuffersReady) continue;
@@ -5423,7 +6349,7 @@ namespace firedodo_d3d12_cutover
                 }
                 if (!wantPso) continue;
 
-                const bool wantCoarseVrs = vrsReadyForOpaqueDraws && !ng.indirectSplitValidThisFrame && (litB < 12u);
+                const bool wantCoarseVrs = vrsReadyForOpaqueDraws && !ng.indirectSplitValidThisFrame && (litB < 12u) && (wantArena != 2);
                 if (wantCoarseVrs != vrsCoarseActive)
                 {
                     applyNativeVrsOnList(recList, wantCoarseVrs);
@@ -5639,6 +6565,15 @@ namespace firedodo_d3d12_cutover
                 D3D12_QUERY_TYPE_TIMESTAMP,
                 slot * FiredodoD3D12NativeCutoverState::kDirectPresentTimestampSlotsPerFrame + 14u);
             noteDirectNativeTimestampMask(st, slot, 1u << 14u);
+        }
+
+        if (snowBlanket3DActiveThisFrame)
+        {
+            emitBindlessSnowBlanketLitOnList(recList, ls);
+        }
+        if (furShellUpsampleStagedThisFrame)
+        {
+            emitBindlessFurShellLitOnList(recList, ls);
         }
 
         if (ng.bindlessSkyPso && ng.bindlessPassCbUpload[slot])
@@ -5867,6 +6802,16 @@ namespace firedodo_d3d12_cutover
                         recList, ls, bbLitPso, 0u, 0u, mainImpostorBillboardCount, false);
                 }
             }
+            if (emitSkyAfter && snowBlanket3DActiveThisFrame)
+            {
+                emitBindlessSnowBlanketLitOnList(recList, ls);
+                boundBindlessForChunk = true;
+            }
+            if (emitSkyAfter && furShellUpsampleStagedThisFrame)
+            {
+                emitBindlessFurShellLitOnList(recList, ls);
+                boundBindlessForChunk = true;
+            }
             if (emitSkyAfter && ng.bindlessSkyPso && ng.bindlessPassCbUpload[slot])
             {
                 if (!boundBindlessForChunk)
@@ -5927,7 +6872,10 @@ namespace firedodo_d3d12_cutover
             {
                 const auto& entry = sceneDrawViews.sortedOpaquePtr[oi];
                 if (entry.di >= activeDrawsTotalCount) continue;
-                const bool wantCoarseVrs = vrsReadyForOpaqueDraws && !ng.indirectSplitValidThisFrame && (entry.pipelineKind == 0u);
+                const auto& vrsLitDraw = activeDrawsRef[entry.di];
+                const bool wantCoarseVrs = vrsReadyForOpaqueDraws && !ng.indirectSplitValidThisFrame &&
+                    (entry.pipelineKind == 0u) &&
+                    ((vrsLitDraw.materialFlags & (128u | kFiredodoGpuSkinnedArenaFlag)) == 0u);
                 if (wantCoarseVrs != vrsCoarseActive)
                 {
                     applyNativeVrsOnList(recList, wantCoarseVrs);

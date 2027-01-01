@@ -1576,12 +1576,27 @@ void deleteCacheDirectory( std::wstring aDir )
     if( aDir[ aDir.size() -1 ] != '\\' || aDir[ aDir.size() -1 ] != '/' )
         aDir += L"\\";
 
-    wchar_t aCacheDirs[] = L"0123456789abcdef";
-
-    for( int i = 0; i < _countof( aCacheDirs ); ++i )
+    // The texture cache from before has sixteen folders, the one cache for all pictures has 256.
+    std::vector< std::wstring > vctDirs;
+    WIN32_FIND_DATA oFindData;
+    HANDLE hFindHandle = ::FindFirstFile( (aDir + L"*").c_str(), &oFindData );
+    if( INVALID_HANDLE_VALUE != hFindHandle )
     {
-        deleteFilesInDirectory( aDir + aCacheDirs[i] );
-        ::RemoveDirectory( (aDir + aCacheDirs[i]).c_str() );
+        do
+        {
+            const std::wstring strName = oFindData.cFileName;
+            const bool bIsLink = oFindData.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT;
+            if( ( oFindData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ) && !bIsLink && strName != L"." && strName != L".." )
+                vctDirs.push_back( aDir + strName );
+        } while( ::FindNextFile( hFindHandle, &oFindData ) );
+
+        ::FindClose( hFindHandle );
+    }
+
+    for( const auto& strDir : vctDirs )
+    {
+        deleteFilesInDirectory( strDir );
+        ::RemoveDirectory( strDir.c_str() );
     }
 
     deleteFilesInDirectory( aDir );
@@ -1590,6 +1605,8 @@ void deleteCacheDirectory( std::wstring aDir )
 
 DWORD WINAPI purgeThread( LPVOID lpParameter )
 {
+    ::SetThreadPriority( ::GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN ); // only the thread itself can ask for this
+
     wchar_t *pDir = reinterpret_cast< wchar_t* >( lpParameter );
     if( !pDir )
         return 0;
@@ -1642,7 +1659,7 @@ void LLAppViewerWin32::startCachePurge()
         LL_WARNS("LLDiskCache") << "CreateThread failed: "  << GetLastError() << LL_ENDL; // <FS:Beq/> consistent tagging to help searching log files
     }
     else
-        SetThreadPriority( hThread, THREAD_MODE_BACKGROUND_BEGIN );
+        ::CloseHandle( hThread );
 }
 // </FS:ND>
 

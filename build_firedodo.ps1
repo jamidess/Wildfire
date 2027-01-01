@@ -102,13 +102,24 @@ function Sync-DirectXAgilityAndDxcRuntime {
     }
 }
 
-# Keep MSBuild and the compiler toolset from the same Visual Studio instance.
-# The generated solution may contain paths from the Community installation; using
-# Build Tools MSBuild against it mixes CRT headers from two installations.
-$vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+# Keep MSBuild and the compiler toolset from the same Visual Studio instance
+# that generated CMakeCache.txt; otherwise Community and Build Tools headers mix.
 $msbuild = $null
 $vsInstall = $null
-if (Test-Path $vswhere) {
+$cmakeCache = Join-Path $buildDir "CMakeCache.txt"
+if (Test-Path -LiteralPath $cmakeCache) {
+    $genLine = Select-String -LiteralPath $cmakeCache -Pattern '^CMAKE_GENERATOR_INSTANCE:INTERNAL=(.+)$' | Select-Object -First 1
+    if ($genLine) {
+        $genPath = $genLine.Matches[0].Groups[1].Value.Trim() -replace '/', '\'
+        $genMsbuild = Join-Path $genPath "MSBuild\Current\Bin\amd64\MSBuild.exe"
+        if (Test-Path -LiteralPath $genMsbuild) {
+            $msbuild = $genMsbuild
+            $vsInstall = $genPath
+        }
+    }
+}
+$vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+if (-not $msbuild -and (Test-Path $vswhere)) {
     $community = & $vswhere -latest -products Microsoft.VisualStudio.Product.Community -requires Microsoft.Component.MSBuild -property installationPath
     if ($community) {
         $candidate = Join-Path $community "MSBuild\Current\Bin\amd64\MSBuild.exe"

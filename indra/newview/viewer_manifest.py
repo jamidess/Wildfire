@@ -42,6 +42,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import uuid
 
 sys.dont_write_bytecode = True # <FS:Ansariel> Prevents creating __pycache__ directory
 
@@ -68,6 +69,19 @@ class ViewerManifest(LLManifest,FSViewerManifest):
         # files during the build (see copy_w_viewer_manifest
         # and copy_l_viewer_manifest targets)
         return ('package' in self.args['actions']) or (os.environ.get('WILDFIRE_STAGE_PORTABLE') == '1')
+
+    def films_with_their_mark(self):
+        """Wildfire's films were made with AI models and carry an open mark that says so (C2PA). Whoever cuts or converts
+        a film removes it, and nothing shows. So a release stops here if a film is without. What lies beside a film as .png
+        only says which parts of it are seen."""
+        open_mark = b"uuid" + uuid.UUID("d8fec3d6-1b0e-483c-9297-5828877ec481").bytes
+        for film in glob.glob(self.src_path_of("*/films/*")):
+            if film.endswith(".png"):
+                continue
+            with open(film, "rb") as file:
+                if open_mark not in file.read():
+                    raise ManifestError("This film has lost the mark that says how it was made: " + film)
+        self.path("*/films/*")
 
     def construct(self):
         super(ViewerManifest, self).construct()
@@ -115,6 +129,12 @@ class ViewerManifest(LLManifest,FSViewerManifest):
 
                 # ... and the entire image filters directory
                 self.path("filters")
+
+                # ... and the built-in 3D color grading LUTs (.cube)
+                self.path("luts")
+
+                # ... and the bundled Personal Weather audio assets (.ogg + LICENSE.txt)
+                self.path("sounds")
 
                 # ... and the included spell checking dictionaries
                 # <FS:LO> Copy dictionaries to a place where the viewer can find them if ran from visual studio
@@ -211,6 +231,7 @@ class ViewerManifest(LLManifest,FSViewerManifest):
                             self.path("*.jpg") # <FS:Ansariel> Needed for Firestorm
                             self.path("*.png")
                             self.path("textures.xml")
+                    self.films_with_their_mark()
                     self.path("*/xui/*/*.xml")
                     self.path("*/xui/*/widgets/*.xml")
                     self.path("*/themes/*/colors.xml")
@@ -627,26 +648,11 @@ class Windows_x86_64_Manifest(ViewerManifest):
         super().construct()
         self.path("app_settings/shaders_hlsl/ui/d3d12_ui_batch_uber.hlsl")
         if not self.is_packaging_viewer():
-            self.path("app_settings/settings.xml")
-            self.path("app_settings/grids.xml")
-            self.path("skins/default/textures/textures.xml")
-            self.path("skins/default/textures/windows/login_fs_logo.png")
-            self.path("skins/default/textures/windows/wildfire_login_hero.jpg")
-            self.path("skins/default/xui/en/panel_preferences_graphics1.xml")
-            self.path("skins/default/xui/en/panel_preferences_backup.xml")
-            self.path("skins/default/xui/en/floater_wildfire_firestorm_import.xml")
-            self.path("skins/default/xui/en/notifications.xml")
-            self.path("skins/default/xui/en/strings.xml")
-            self.path("skins/default/xui/en/floater_about.xml")
-            self.path("skins/default/xui/en/panel_fs_login.xml")
-            self.path("skins/default/xui/en/panel_fs_nui_login.xml")
-            self.path("skins/starlight/xui/en/panel_fs_login.xml")
-            self.path("skins/starlight/xui/en/panel_fs_nui_login.xml")
-            self.path("skins/starlightcui/xui/en/panel_fs_login.xml")
-            self.path("skins/starlightcui/xui/en/panel_fs_nui_login.xml")
-            self.path("skins/default/html/common/wildfire_login/index.html")
-            self.path("skins/default/html/common/wildfire_login/hero.jpg")
-            self.path("skins/default/html/common/wildfire_login/logo.png")
+            # A dev build runs from its own folder. All of these three folders goes there, and files that are already the
+            # same are skipped. A list by hand stood here before and forgot files: a finished slider was never seen.
+            self.path("skins")
+            self.path("app_settings")
+            self.path("fonts")
 
         pkgdir = os.path.join(self.args['build'], os.pardir, 'packages')
         relpkgdir = os.path.join(pkgdir, "lib", "release")

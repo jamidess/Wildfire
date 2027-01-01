@@ -215,6 +215,7 @@ namespace firedodo_d3d12_cutover
                                 st.directPresentWorldTexSubmittedExtent[chosenIdx] = 0u;
                                 st.directPresentWorldTexFirstResidentMip[chosenIdx] = 0u;
                                 st.worldTexLastSubmittedFrame[chosenIdx] = 0u;
+                                st.worldTexLastHudSubmittedFrame[chosenIdx] = 0u;
                                 st.worldTexUploadedFrame[chosenIdx] = curTexFrame;
                                 if (evictedKey != 0u)
                                 {
@@ -328,7 +329,15 @@ namespace firedodo_d3d12_cutover
         U64 keyEvictEpoch = 0u;
         WorldTextureSlotOwner owner;
         TaggedWorldTexAssetMeta assetMeta{};
-        std::vector<std::uint8_t> rawBytes;
+        bool diskFirst = false; // the disk cache seems to have it
+        bool gpuRoute = false;  // the graphics card may compress it
+        LLPointer<LLImageRaw> decoded;      // the pixels: the decoded picture itself,
+        std::vector<std::uint8_t> rawBytes; // or a copy
+
+        U64 bytes() const noexcept
+        {
+            return decoded.notNull() ? static_cast<U64>(width) * height * srcComponents : static_cast<U64>(rawBytes.size());
+        }
     };
 
     static std::mutex sAsyncTexEncodeMutex;
@@ -355,6 +364,36 @@ namespace firedodo_d3d12_cutover
         }
     };
 
+    // False: the processor has to compress it.
+    static bool queueForGpuBcn(const AsyncWorldTexEncodeJob& job, const std::uint8_t* pixels) noexcept
+    {
+        PendingGpuBcnRawJob gpuJob;
+        if (sPendingGpuBcnQueuedBytes.load(std::memory_order_relaxed) + job.bytes() > kGpuBcnMaxQueuedRawBytes ||
+            !preClassifyWorldTextureForGpuBcn(
+                job.textureKey,
+                nullptr,
+                job.assetMeta.isImmutable ? job.assetMeta.assetUuid.data() : nullptr,
+                job.assetMeta.fullWidth,
+                job.assetMeta.fullHeight,
+                job.width,
+                job.height,
+                pixels,
+                false,
+                job.srcComponents,
+                job.isAlphaOnlyFormat,
+                gpuJob))
+        {
+            return false;
+        }
+        gpuJob.enqueueEpoch = job.globalEpoch;
+        if (job.owner.slot < kDirectNativeWorldTexSlotCount)
+        {
+            gpuJob.preReservedSlotIdx = job.owner.slot;
+            gpuJob.preReservedSlotGen = job.owner.generation;
+        }
+        return enqueuePendingGpuBcnRawJob(std::move(gpuJob));
+    }
+
     static void asyncWorldTexEncoderWorkerProc() noexcept
     {
         for (;;)
@@ -371,7 +410,7 @@ namespace firedodo_d3d12_cutover
                 }
                 job = std::move(sAsyncTexEncodeQueue.front());
                 sAsyncTexEncodeQueue.pop_front();
-                const U64 popBytes = static_cast<U64>(job.rawBytes.size());
+                const U64 popBytes = job.bytes();
                 sAsyncTexEncodeQueuedBytes = (sAsyncTexEncodeQueuedBytes >= popBytes)
                     ? (sAsyncTexEncodeQueuedBytes - popBytes)
                     : 0u;
@@ -379,9 +418,9 @@ namespace firedodo_d3d12_cutover
                 sAsyncTexEncodeActiveBytes += popBytes;
             }
             // Keep the raw-byte reservation until encode and commit have ended.
-            const AsyncWorldTexActiveScope activeScope{static_cast<U64>(job.rawBytes.size())};
+            const AsyncWorldTexActiveScope activeScope{job.bytes()};
 
-            if (job.textureKey == 0u || job.rawBytes.empty())
+            if (job.textureKey == 0u || job.bytes() == 0u)
             {
                 continue;
             }
@@ -426,9 +465,15 @@ namespace firedodo_d3d12_cutover
             }
             else
             {
+                // Nobody writes to a decoded picture. One that has been scaled since then no longer fits the job.
+                const LLImageDataSharedLock decodedLock(job.decoded.get());
+                const LLImageRaw* decoded = job.decoded.get();
+                const bool sameShape = decoded && decoded->getWidth() == job.width && decoded->getHeight() == job.height &&
+                    static_cast<U32>(decoded->getComponents()) == job.srcComponents;
+                const std::uint8_t* pixels = !decoded ? job.rawBytes.data() : sameShape ? decoded->getData() : nullptr;
                 const bool useDiskCache = !job.owner.restoreMip && job.assetMeta.isImmutable &&
                     !worldTexRequiresLegacyEmissiveRgb(job.textureKey);
-                if (useDiskCache)
+                if (useDiskCache && (job.diskFirst || !job.gpuRoute))
                 {
                     const U32 targetW = worldTextureTargetDimension(job.width);
                     const U32 targetH = worldTextureTargetDimension(job.height);
@@ -445,13 +490,17 @@ namespace firedodo_d3d12_cutover
                         &diskHitFullH);
                     encodedOk = fromDiskCache;
                 }
-                if (!encodedOk)
+                if (!encodedOk && pixels && job.gpuRoute && queueForGpuBcn(job, pixels))
+                {
+                    continue;
+                }
+                if (!encodedOk && pixels)
                 {
                     encodedOk = encodeDirectNativeWorldTexturePayload(
                         job.textureKey,
                         job.width,
                         job.height,
-                        job.rawBytes.data(),
+                        pixels,
                         false,
                         job.srcComponents,
                         job.isAlphaOnlyFormat,
@@ -467,6 +516,7 @@ namespace firedodo_d3d12_cutover
                 }
             }
             std::vector<std::uint8_t>().swap(job.rawBytes);
+            job.decoded = nullptr;
             if (!encodedOk && !job.owner.restoreMip)
             {
                 continue;
@@ -579,7 +629,8 @@ namespace firedodo_d3d12_cutover
         bool isAlphaOnlyFormat,
         U64 frameStamp,
         const WorldTextureSlotOwner& owner,
-        bool forceCpuOnly) noexcept
+        bool forceCpuOnly,
+        LLImageRaw* decoded) noexcept
     {
         const std::size_t byteCount =
             static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * static_cast<std::size_t>(srcComponents);
@@ -609,13 +660,14 @@ namespace firedodo_d3d12_cutover
                     taggedMeta.assetUuid.data(), targetW, targetH, wantBc5);
         }
 
-        if (!forceCpuOnly &&
+        const bool gpuRoute = !forceCpuOnly &&
             !owner.restoreMip &&
-            !preferWorkerDiskRead &&
             gpuBcnEnabled() &&
             !nextGenState().bcnComputeInitFailed &&
             !sAsyncTexEncodeStop.load(std::memory_order_relaxed) &&
-            sHasLiveDirectPresentDevice.load(std::memory_order_acquire) &&
+            sHasLiveDirectPresentDevice.load(std::memory_order_acquire);
+        // With the decoded picture at hand a worker does this. Copying a picture of 1024 x 1024 takes 1.5 ms here.
+        if (gpuRoute && !decoded && !preferWorkerDiskRead &&
             (sPendingGpuBcnQueuedBytes.load(std::memory_order_relaxed) + byteCount <= kGpuBcnMaxQueuedRawBytes))
         {
             PendingGpuBcnRawJob gpuJob;
@@ -648,7 +700,7 @@ namespace firedodo_d3d12_cutover
         // A successfully queued GPU job already owns a copy. Allocate a CPU
         // input only if this request still needs the CPU encoder.
         std::vector<std::uint8_t> rawCopy;
-        try
+        if (!decoded) try
         {
             Span copy(Stage::CpuOwnedCopy);
             rawCopy.assign(rawPixels, rawPixels + byteCount);
@@ -694,8 +746,8 @@ namespace firedodo_d3d12_cutover
                     if (ownerChanged || existing.keyEvictEpoch != curKeyEvictEpoch ||
                         std::max(width, height) >= std::max(existing.width, existing.height))
                     {
-                        const U64 oldBytes = static_cast<U64>(existing.rawBytes.size());
-                        const U64 newBytes = static_cast<U64>(rawCopy.size());
+                        const U64 oldBytes = existing.bytes();
+                        const U64 newBytes = static_cast<U64>(byteCount);
                         const U64 projectedQueued =
                             ((sAsyncTexEncodeQueuedBytes >= oldBytes) ? (sAsyncTexEncodeQueuedBytes - oldBytes) : 0u) + newBytes;
                         if (projectedQueued > kMaxAsyncEncodeQueuedBytes)
@@ -713,6 +765,9 @@ namespace firedodo_d3d12_cutover
                         existing.assetMeta = taggedMeta;
                         existing.globalEpoch = curGlobalEpoch;
                         existing.keyEvictEpoch = curKeyEvictEpoch;
+                        existing.diskFirst = preferWorkerDiskRead;
+                        existing.gpuRoute = gpuRoute;
+                        existing.decoded = decoded;
                         existing.rawBytes = std::move(rawCopy);
                         queue.replaced();
                     }
@@ -731,7 +786,7 @@ namespace firedodo_d3d12_cutover
                     return true;
                 }
             }
-            const U64 newJobBytes = static_cast<U64>(rawCopy.size());
+            const U64 newJobBytes = static_cast<U64>(byteCount);
             if (sAsyncTexEncodeQueue.size() >= 768u ||
                 (sAsyncTexEncodeQueuedBytes + newJobBytes) > kMaxAsyncEncodeQueuedBytes ||
                 (sAsyncTexEncodeActiveBytes + sAsyncTexEncodeQueuedBytes + newJobBytes) > (320ull * 1024ull * 1024ull))
@@ -750,6 +805,9 @@ namespace firedodo_d3d12_cutover
             job.keyEvictEpoch = curKeyEvictEpoch;
             job.owner = owner;
             job.assetMeta = taggedMeta;
+            job.diskFirst = preferWorkerDiskRead;
+            job.gpuRoute = gpuRoute;
+            job.decoded = decoded;
             job.rawBytes = std::move(rawCopy);
             sAsyncTexEncodeQueuedBytes += newJobBytes;
             sAsyncTexEncodeQueue.push_back(std::move(job));
@@ -1191,6 +1249,11 @@ namespace firedodo_d3d12_cutover
         return riggedAlphaWboitEnabled();
     }
 
+    bool firedodoCoreExactRiggedOitEnabled() noexcept
+    {
+        return exactRiggedOitEnabled();
+    }
+
     bool firedodoCoreGpuBc7Enabled() noexcept
     {
         return gpuBc7Enabled();
@@ -1211,6 +1274,11 @@ namespace firedodo_d3d12_cutover
         return worldTexRequiresLegacyEmissiveRgb(key);
     }
 
+    bool firedodoCoreWorldTexIsLinearData(U64 key) noexcept
+    {
+        return worldTexIsLinearData(key);
+    }
+
     U32 firedodoCoreWorldTextureTargetDimension(U32 sourceDimension) noexcept
     {
         return worldTextureTargetDimension(sourceDimension);
@@ -1225,6 +1293,7 @@ namespace firedodo_d3d12_cutover
     std::atomic<bool> sLastFrameDlssEvaluated{false};
     std::atomic<bool> sLastFrameDirectSwapChainComposite{false};
     std::atomic<bool> sSuppressSwapChainPresentForSnapshot{false};
+std::atomic<bool> sSnapshotThumbnailPass{false};
 
     void firedodoCoreTraceWorldTextureGpu(U64 key, const char* stage, S32 extent, S32 detail) noexcept
     {
@@ -1744,6 +1813,13 @@ firedodo_d3d12_texture_flow::Backlog firedodoGetD3D12TextureBacklog() noexcept
     return result;
 }
 
+static std::atomic<U64> sWorldRawNotNeededTotal{0u};
+
+std::uint64_t firedodoWorldRawNotNeededTotal() noexcept
+{
+    return sWorldRawNotNeededTotal.load(std::memory_order_relaxed);
+}
+
 bool firedodoNotifyWorldTextureRawCreated(
     U64 textureKey,
     U32 width,
@@ -1754,7 +1830,8 @@ bool firedodoNotifyWorldTextureRawCreated(
     bool allowNewSlotAllocation,
     firedodo_d3d12_bc5::RawRole role,
     U32& earlyTrial,
-    bool observeBc5Raw) noexcept
+    bool observeBc5Raw,
+    LLImageRaw* decoded) noexcept
 {
     using firedodo_d3d12_bc5::RawRole;
     earlyTrial = 0xFFFFFFFFu;
@@ -1799,6 +1876,7 @@ bool firedodoNotifyWorldTextureRawCreated(
             const bool needsTrialFormat = trialKey && (stagedBc5 != wantsBc5);
             if (!needsTrialFormat && effectiveSrcExtent <= mirrorInfo.srcExtent)
             {
+                sWorldRawNotNeededTotal.fetch_add(1u, std::memory_order_relaxed);
                 return true;
             }
         }
@@ -1840,6 +1918,7 @@ bool firedodoNotifyWorldTextureRawCreated(
                 if (!restoreRaw && (cappedSrcExtent < stagedExtent ||
                     (cappedSrcExtent == stagedExtent && !needsTrialFormat)))
                 {
+                    sWorldRawNotNeededTotal.fetch_add(1u, std::memory_order_relaxed);
                     return true;
                 }
                 if (!allowNewSlotAllocation && !restoreRaw &&
@@ -1935,7 +2014,9 @@ bool firedodoNotifyWorldTextureRawCreated(
                 srcComponents,
                 isAlphaOnlyFormat,
                 curTexFrame,
-                owner))
+                owner,
+                false,
+                decoded))
         {
             if (owner.restoreMip)
             {
@@ -2305,7 +2386,9 @@ namespace
             slot.pbrSkyLighting = st.pbrSkyLighting;
             slot.pbrSkyLightingFrame = st.pbrSkyLightingFrame;
             slot.pbrSkyLightingReady = st.pbrSkyLightingReady;
+            slot.weatherDaylight = st.weatherDaylight;
             slot.waterHeight = st.waterHeight;
+            slot.seaSurface = st.seaSurface;
             slot.cameraInsideWaterExclusion = st.cameraInsideWaterExclusion;
             slot.planarMirrorActive = st.planarMirrorActive;
             slot.planarMirrorViewProj = st.planarMirrorViewProj;
@@ -2711,6 +2794,36 @@ bool firedodoReleaseDirectNativeD3D12PresentResources() noexcept
     return true;
 }
 
+// The picture in its place on the card stays in view until the next one is offered, which is taken even if it is no larger.
+static void takeAnyWorldTextureNext(U64 textureKey, bool forLegacyEmissive) noexcept
+{
+    auto& st = nativeCutoverState();
+    {
+        WorldTexRegistryLockGuard regLock(st);
+        if (forLegacyEmissive) requireWorldBc5TrialColorLocked(st, textureKey);
+        U32 slot = kDirectNativeWorldTexSlotCount;
+        const auto entry = st.directPresentWorldTexKeyToSlotIdx.find(static_cast<std::uintptr_t>(textureKey));
+        if (entry != st.directPresentWorldTexKeyToSlotIdx.end() &&
+            entry->second < kDirectNativeWorldTexSlotCount &&
+            st.directPresentWorldTexKey[entry->second] == textureKey)
+        {
+            slot = entry->second;
+            clearWorldTexSlotDirtyLocked(st, slot);
+            std::vector<std::uint8_t>().swap(st.directPresentWorldTexCpuStaging[slot]);
+            st.directPresentWorldTexSrcExtent[slot] = 0u;
+            st.directPresentWorldTexSrcExtentAtomic[slot].store(0u, std::memory_order_release);
+        }
+        // What was encoded before this is not taken.
+        bumpWorldTexSlotGenerationLocked(st, slot, textureKey);
+    }
+    firedodo_d3d12_cutover::eraseWorldTexStagedMirrorKey(textureKey);
+}
+
+void firedodoFetchWorldTextureAnew(U64 textureKey) noexcept
+{
+    if (textureKey) takeAnyWorldTextureNext(textureKey, false);
+}
+
 bool firedodoRequireLegacyEmissiveDiffuseRgb(U64 textureKey) noexcept
 {
     if (!textureKey) return false;
@@ -2724,27 +2837,22 @@ bool firedodoRequireLegacyEmissiveDiffuseRgb(U64 textureKey) noexcept
         return false;
     }
 
-    auto& st = nativeCutoverState();
-    {
-        WorldTexRegistryLockGuard regLock(st);
-        requireWorldBc5TrialColorLocked(st, textureKey);
-        U32 slot = kDirectNativeWorldTexSlotCount;
-        const auto entry = st.directPresentWorldTexKeyToSlotIdx.find(static_cast<std::uintptr_t>(textureKey));
-        if (entry != st.directPresentWorldTexKeyToSlotIdx.end() &&
-            entry->second < kDirectNativeWorldTexSlotCount &&
-            st.directPresentWorldTexKey[entry->second] == textureKey)
-        {
-            slot = entry->second;
-            clearWorldTexSlotDirtyLocked(st, slot);
-            std::vector<std::uint8_t>().swap(st.directPresentWorldTexCpuStaging[slot]);
-            st.directPresentWorldTexSrcExtent[slot] = 0u;
-            st.directPresentWorldTexSrcExtentAtomic[slot].store(0u, std::memory_order_release);
-        }
-        // Permit a same-size raw reoffer and reject encodes started before the material arrived.
-        bumpWorldTexSlotGenerationLocked(st, slot, textureKey);
-    }
-    firedodo_d3d12_cutover::eraseWorldTexStagedMirrorKey(textureKey);
+    takeAnyWorldTextureNext(textureKey, true);
     return true;
+}
+
+bool firedodoRequestD3D12WorldBcnDiskCacheWarmLoad(
+    const U8 assetUuidBytes[16],
+    U64 textureKey,
+    LLViewerFetchedTexture* ownerTex,
+    S32 requestedGoalDim,
+    bool wantBc5Normal,
+    bool* outEnqueuedNewRead)
+{
+    if (outEnqueuedNewRead) *outEnqueuedNewRead = false;
+    if (worldTexRequiresLegacyEmissiveRgb(textureKey)) return false;
+    return firedodo_d3d12_cutover::FiredodoD3D12DiskBcnCache::instance().requestWarmLoad(
+        assetUuidBytes, textureKey, ownerTex, requestedGoalDim, wantBc5Normal, outEnqueuedNewRead);
 }
 
 bool firedodoRequestD3D12WorldBcnDiskCacheWarmLoad(
@@ -2754,9 +2862,24 @@ bool firedodoRequestD3D12WorldBcnDiskCacheWarmLoad(
     S32 requestedGoalDim,
     bool wantBc5Normal)
 {
-    if (worldTexRequiresLegacyEmissiveRgb(textureKey)) return false;
-    return firedodo_d3d12_cutover::FiredodoD3D12DiskBcnCache::instance().requestWarmLoad(
-        assetUuidBytes, textureKey, ownerTex, requestedGoalDim, wantBc5Normal);
+    return firedodoRequestD3D12WorldBcnDiskCacheWarmLoad(
+        assetUuidBytes, textureKey, ownerTex, requestedGoalDim, wantBc5Normal, nullptr);
+}
+
+U32 firedodoGetD3D12WorldTexPressureMaxDim() noexcept
+{
+    return firedodo_d3d12_cutover::sWorldTexPressureMaxDimAtomic.load(std::memory_order_relaxed);
+}
+
+// Never waits for the list of files, for those whose turn to ask for one has not come. True as well when nobody knows.
+bool firedodoMayHaveD3D12WorldBcnDiskCacheFile(
+    const U8 assetUuidBytes[16],
+    U64 textureKey,
+    bool wantBc5Normal) noexcept
+{
+    return !worldTexRequiresLegacyEmissiveRgb(textureKey) &&
+        !firedodo_d3d12_cutover::FiredodoD3D12DiskBcnCache::instance().knownToBeMissing(
+            assetUuidBytes, textureKey, wantBc5Normal);
 }
 
 bool firedodoShouldHoldD3D12WorldBcnCacheFetch(
@@ -2970,6 +3093,16 @@ void firedodoSetSuppressSwapChainPresentForSnapshot(bool suppress) noexcept
 bool firedodoIsSuppressSwapChainPresentForSnapshot() noexcept
 {
     return sSuppressSwapChainPresentForSnapshot.load(std::memory_order_acquire);
+}
+
+void firedodoSetSnapshotThumbnailPass(bool thumbnail) noexcept
+{
+    sSnapshotThumbnailPass.store(thumbnail, std::memory_order_release);
+}
+
+bool firedodoIsSnapshotThumbnailPass() noexcept
+{
+    return sSnapshotThumbnailPass.load(std::memory_order_acquire);
 }
 
 ID3D12Resource* firedodoAcquireDirectNativeD3D12PresentTarget(
@@ -3582,7 +3715,9 @@ bool firedodoDeferReleaseD3D12ObjectOnNativeFence(
     {
         return false;
     }
-    const U64 fenceTarget = sLatestKnownFenceTargetAtomic.load(std::memory_order_acquire) + 2u;
+    // Wait +4 frames so all 3 descriptor-ring slices cycle through NULL overwrites + 1 async overlap frame
+    // before any retired GPU VA (e.g. NRC/RadCache/ReSTIR on live DXR tier switch) is unmapped.
+    const U64 fenceTarget = sLatestKnownFenceTargetAtomic.load(std::memory_order_acquire) + 4u;
     try
     {
         sExternalDeferredReleaseStaging.push_back(

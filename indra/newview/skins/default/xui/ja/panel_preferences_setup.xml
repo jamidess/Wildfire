@@ -45,18 +45,8 @@
 			</text>
 		</panel>
 		<panel label="ディレクトリ" name="tab-dir">
-			<text name="cache_size_label_l">
-				テクスチャのキャッシュサイズ（[https://wiki.firestormviewer.org/cache 推奨設定を確認しますか？]）：
-			</text>
-			<text name="text_box5">
-				㎆
-			</text>
-			<text name="asset_cache_size_label_l">
-				アセットキャッシュのサイズ：
-			</text>
-			<text name="asset_text_box5">
-				㎆
-			</text>
+			<text name="one_cache_size_label">キャッシュサイズ：</text>
+			<text name="one_cache_size_unit">㎇</text>
 			<button label="インベントリのキャッシュクリア" width="190" left="338" name="ClearInventoryCache"/>
 			<text name="Cache location">
 				キャッシュの場所：

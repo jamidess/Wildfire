@@ -120,119 +120,68 @@ void FSManipTranslateJoint::destroyGL()
 //static
 void FSManipTranslateJoint::restoreGL()
 {
-    //generate grid texture
-    U32 rez = 512;
-    U32 mip = 0;
+    constexpr U32 kGridRez = 512u;
 
     destroyGL();
-    sGridTex = LLViewerTextureManager::getLocalTexture();
-    if (!sGridTex->createGLTexture())
+    LLPointer<LLImageRaw> rawGrid = new LLImageRaw(kGridRez, kGridRez, 4);
+    if (!rawGrid || !rawGrid->getData())
+    {
+        return;
+    }
+
+    auto* d = reinterpret_cast<U32*>(rawGrid->getData());
+    for (U32 i = 0u; i < kGridRez * kGridRez; ++i)
+    {
+        d[i] = 0x00FFFFFFu;
+    }
+
+    for (U32 i = 0u; i < kGridRez; ++i)
+    {
+        const U32 subcol = 0xFFFFFFFFu;
+        for (U32 b = 0u; b < 3u; ++b)
+        {
+            d[i * kGridRez + b] = subcol;
+            d[b * kGridRez + i] = subcol;
+            d[i * kGridRez + (kGridRez - 1u - b)] = subcol;
+            d[(kGridRez - 1u - b) * kGridRez + i] = subcol;
+        }
+    }
+
+    {
+        const U32 subcol = 0x68B0B0B0u;
+        for (U32 i = 8u; i < kGridRez; i += 8u)
+        {
+            for (U32 j = 3u; j < kGridRez - 3u; ++j)
+            {
+                d[i * kGridRez + j] = subcol;
+                d[j * kGridRez + i] = subcol;
+            }
+        }
+    }
+
+    {
+        const U32 subcol = 0xC0E0E0E0u;
+        for (U32 i = 32u; i < kGridRez; i += 32u)
+        {
+            const U32 pi = i - 1u;
+            for (U32 j = 3u; j < kGridRez - 3u; ++j)
+            {
+                d[i * kGridRez + j] = subcol;
+                d[j * kGridRez + i] = subcol;
+                d[pi * kGridRez + j] = subcol;
+                d[j * kGridRez + pi] = subcol;
+            }
+        }
+    }
+
+    sGridTex = LLViewerTextureManager::getLocalTexture(false, true);
+    if (!sGridTex || !sGridTex->createGLTexture(0, rawGrid, 0, true, LLGLTexture::BOOST_UI))
     {
         sGridTex = nullptr;
         return;
     }
-
-    GLuint* d = new GLuint[rez * rez];
-
-    gGL.getTexUnit(0)->bindManual(LLTexUnit::TT_TEXTURE, sGridTex->getTexName(), true);
-    gGL.getTexUnit(0)->setTextureFilteringOption(LLTexUnit::TFO_TRILINEAR);
-
-    while (rez >= 1)
-    {
-        for (U32 i = 0; i < rez * rez; i++)
-        {
-            d[i] = 0x00FFFFFF;
-        }
-
-        U32 subcol = 0xFFFFFFFF;
-        if (rez >= 4)
-        {   //large grain grid
-            for (U32 i = 0; i < rez; i++)
-            {
-                if (rez == 16)
-                {
-                    subcol = 0xA0FFFFFF;
-                }
-                else if (rez == 8)
-                {
-                    subcol = 0x80FFFFFF;
-                }
-                else if (rez < 16)
-                {
-                    subcol = 0x40FFFFFF;
-                }
-                else
-                {
-                    subcol = 0xFFFFFFFF;
-                }
-
-                d[i         *rez+ 0      ] = subcol;
-                d[0         *rez+ i      ] = subcol;
-                if (rez >= 32)
-                {
-                    d[i         *rez+ (rez-1)] = subcol;
-                    d[(rez-1)   *rez+ i      ] = subcol;
-                }
-
-                if (rez >= 64)
-                {
-                    subcol = 0xFFFFFFFF;
-
-                    if (i > 0 && i < (rez-1))
-                    {
-                        d[i         *rez+ 1      ] = subcol;
-                        d[i         *rez+ (rez-2)] = subcol;
-                        d[1         *rez+ i      ] = subcol;
-                        d[(rez-2)   *rez+ i      ] = subcol;
-                    }
-                }
-            }
-        }
-
-        subcol = 0x50A0A0A0;
-        if (rez >= 128)
-        { //small grain grid
-            for (U32 i = 8; i < rez; i+=8)
-            {
-                for (U32 j = 2; j < rez-2; j++)
-                {
-                    d[i *rez+ j] = subcol;
-                    d[j *rez+ i] = subcol;
-                }
-            }
-        }
-        if (rez >= 64)
-        { //medium grain grid
-            if (rez == 64)
-            {
-                subcol = 0x50A0A0A0;
-            }
-            else
-            {
-                subcol = 0xA0D0D0D0;
-            }
-
-            for (U32 i = 32; i < rez; i+=32)
-            {
-                U32 pi = i-1;
-                for (U32 j = 2; j < rez-2; j++)
-                {
-                    d[i     *rez+ j] = subcol;
-                    d[j     *rez+ i] = subcol;
-
-                    if (rez > 128)
-                    {
-                        d[pi    *rez+ j] = subcol;
-                        d[j     *rez+ pi] = subcol;
-                    }
-                }
-            }
-        }
-        LLImageGL::setManualImage(GL_TEXTURE_2D, mip, GL_RGBA, rez, rez, GL_RGBA, GL_UNSIGNED_BYTE, d);
-        rez = rez >> 1;
-        mip++;
-    }
-    delete[] d;
+    sGridTex->setAddressMode(LLTexUnit::TAM_WRAP);
+    sGridTex->setFilteringOption(LLTexUnit::TFO_TRILINEAR);
 }
 
 void FSManipTranslateJoint::handleSelect()

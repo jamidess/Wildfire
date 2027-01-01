@@ -29,6 +29,8 @@
 
 static LLPanelInjector<LLPopupView> r("popup_holder");
 
+bool LLPopupView::sDrawing = false;
+
 bool view_visible_and_enabled(LLView* viewp)
 {
     return viewp->getVisible() && viewp->getEnabled();
@@ -92,7 +94,9 @@ void LLPopupView::draw()
             {
                 LLUI::translate( (F32) screen_x, (F32) screen_y);
                 noteActualDraw(this, *popup);
+                sDrawing = true;
                 popup->draw();
+                sDrawing = false;
             }
             LLUI::popMatrix();
         }

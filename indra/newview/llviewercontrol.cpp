@@ -89,6 +89,7 @@
 #include "llstartup.h"
 #include "llperfstats.h"
 #include "firedodo_viewer_d3d12_scopes_internal.h"
+#include "wildfire_picture_cache.h"
 // [RLVa:KB] - Checked: 2015-12-27 (RLVa-1.5.0)
 #include "llvisualeffect.h"
 #include "rlvactions.h"
@@ -796,6 +797,13 @@ bool handleForceShowGrid(const LLSD& newvalue)
     return true;
 }
 
+bool handleWildfireInterfaceChanged(const LLSD& newvalue)
+{
+    // The choice is made on the login screen itself, which cannot be taken down while one of its buttons is being pressed.
+    LLAppViewer::instance()->postToMainCoro([] { FSPanelLogin::changeLook(); });
+    return true;
+}
+
 bool handleLoginLocationChanged()
 {
     /*
@@ -1189,6 +1197,7 @@ void handlePlayBentoIdleAnimationChanged(const LLSD& newValue)
 // <FS:Ansariel> Better asset cache size control
 void handleDiskCacheSizeChanged(const LLSD& newValue)
 {
+    if (wildfire_picture_cache::isTheOnlyOne()) return; // its share of WildfireCacheSizeGB comes from there
     const unsigned int disk_cache_mb = gSavedSettings.getU32("FSDiskCacheSize");
     const U64 disk_cache_bytes = disk_cache_mb * 1024ULL * 1024ULL;
     LLDiskCache::getInstance()->setMaxSizeBytes(disk_cache_bytes);
@@ -1528,6 +1537,7 @@ void settings_setup_listeners()
     setting_setup_signal_listener(gSavedSettings, "ForceShowGrid", handleForceShowGrid);
     // <FS:Ansariel> Show start location setting has no effect on login
     setting_setup_signal_listener(gSavedSettings, "ShowStartLocation", handleForceShowGrid);
+    setting_setup_signal_listener(gSavedSettings, "WildfireInterface", handleWildfireInterfaceChanged);
     setting_setup_signal_listener(gSavedSettings, "RenderTransparentWater", handleRenderTransparentWaterChanged);
     setting_setup_signal_listener(gSavedSettings, "SpellCheck", handleSpellCheckChanged);
     setting_setup_signal_listener(gSavedSettings, "SpellCheckDictionary", handleSpellCheckChanged);

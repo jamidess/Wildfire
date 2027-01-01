@@ -45,12 +45,7 @@
 			</text>
 		</panel>
 		<panel label="Cartelle" name="tab-dir">
-			<text name="cache_size_label_l">
-				Dimensioni cache ([https://wiki.firestormviewer.org/cache serve un consiglio?]):
-			</text>
-			<text name="asset_cache_size_label_l">
-				Dimensione cache delle risorse:
-			</text>
+			<text name="one_cache_size_label">Dimensioni cache:</text>
 			<button label="Cancella cache inventario" name="ClearInventoryCache" left="368" width="160"/>
 			<text name="Cache location">
 				Posizione cache:

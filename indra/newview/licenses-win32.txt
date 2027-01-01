@@ -1063,3 +1063,16 @@ SOFTWARE.
 
 AMD, the AMD Arrow logo, Radeon, FidelityFX, and AMD FSR are trademarks of
 Advanced Micro Devices, Inc.
+
+
+========================================================================
+Wildfire Personal Weather Audio Assets (app_settings/sounds/weather/)
+========================================================================
+
+The standalone Ogg Vorbis weather sound assets bundled under
+app_settings/sounds/weather/ are separate non-code media files ("mere
+aggregation" under LGPL v2.1 Section 6). They comprise 7 locally synthesized
+wind layers (CC0 / project-authored) and 27 weather sound effects generated
+via Google AI Studio / Gemini API (Paid Services tier; redistributed as
+standalone media assets, not claimed as human-authored or LGPL-2.1 code).
+See app_settings/sounds/weather/LICENSE.txt for the full file list and terms.

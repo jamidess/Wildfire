@@ -1228,6 +1228,24 @@ bool LLSpatialPartition::remove(LLDrawable *drawablep, LLSpatialGroup *curp)
     return true;
 }
 
+// True when the prim is on screen now, drawn by this group.
+static bool isDrawnFrom(const LLDrawable& drawable, LLSpatialGroup* group)
+{
+    if (!group || group->mDrawMap.empty() || !group->isRecentlyVisible() || drawable.isSpatialBridge() || !drawable.getVOVolume())
+    {
+        return false;
+    }
+    for (S32 i = 0; i < drawable.getNumFaces(); ++i)
+    {
+        const LLFace* face = drawable.getFace(i);
+        if (face && face->getVertexBuffer())
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 void LLSpatialPartition::move(LLDrawable *drawablep, LLSpatialGroup *curp, bool immediate)
 {
     LL_PROFILE_ZONE_SCOPED;
@@ -1240,6 +1258,7 @@ void LLSpatialPartition::move(LLDrawable *drawablep, LLSpatialGroup *curp, bool 
     }
 
     bool was_visible = curp ? curp->isVisible() : false;
+    const LLPointer<LLSpatialGroup> left = isDrawnFrom(*drawablep, curp) ? curp : nullptr;
 
     if (curp && curp->getSpatialPartition() != this)
     {
@@ -1247,7 +1266,8 @@ void LLSpatialPartition::move(LLDrawable *drawablep, LLSpatialGroup *curp, bool 
         LLPointer<LLDrawable> ptr = drawablep;
         if (curp->getSpatialPartition()->remove(drawablep, curp))
         {
-            put(drawablep, was_visible);
+            LLSpatialGroup* entered = put(drawablep, was_visible);
+            if (left.notNull()) gPipeline.markHandover(left, entered);
             return;
         }
         else
@@ -1270,7 +1290,8 @@ void LLSpatialPartition::move(LLDrawable *drawablep, LLSpatialGroup *curp, bool 
         OCT_ERRS << "Move couldn't find existing spatial group!" << LL_ENDL;
     }
 
-    put(drawablep, was_visible);
+    LLSpatialGroup* entered = put(drawablep, was_visible);
+    if (left.notNull()) gPipeline.markHandover(left, entered);
 }
 
 class LLSpatialShift : public OctreeTraveler

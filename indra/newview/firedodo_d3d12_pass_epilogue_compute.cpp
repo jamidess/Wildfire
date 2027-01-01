@@ -8,8 +8,10 @@
 
 #include "llviewerprecompiledheaders.h"
 #include "firedodo_d3d12_pass_epilogue_compute_internal.h"
+#include "firedodo_d3d12_dxr_air_light_internal.h"
 #include "firedodo_d3d12_nextgen_targets_internal.h"
 #include "firedodo_d3d12_weather_clouds.h"
+#include "firedodo_weather_director.h"
 
 #include <algorithm>
 #include <array>
@@ -23,6 +25,7 @@ namespace firedodo_d3d12_cutover
         DirectNativeEpilogueComputeContext& ctx) noexcept
     {
         if (!ctx.runContactShadowsThisFrame &&
+            !ctx.runSkinSsssThisFrame &&
             !ctx.runSsgiThisFrame &&
             !ctx.runSsrThisFrame &&
             !ctx.runVolRaysThisFrame &&
@@ -51,6 +54,20 @@ namespace firedodo_d3d12_cutover
             U32 reverseZ;
             U32 frameIndex;
         };
+
+        struct SkinSsssConsts
+        {
+            std::array<float, 16> invViewProj;
+            U32 width;
+            U32 height;
+            U32 flags;
+            float sssStrength;
+            float projScaleY;
+            float nearClip;
+            float farClip;
+            float pad0;
+        };
+        static_assert(sizeof(SkinSsssConsts) == 24u * 4u, "SkinSsssConsts must be 24 DWORDs");
 
         struct SsgiConsts
         {
@@ -152,6 +169,8 @@ namespace firedodo_d3d12_cutover
             DirectNativeEpilogueComputeContext* ctx = nullptr;
             ContactShadowsConsts csConsts{};
             D3D12_GPU_DESCRIPTOR_HANDLE csGpu{};
+            SkinSsssConsts skinSsssConsts{};
+            D3D12_GPU_DESCRIPTOR_HANDLE skinSsssGpu[2]{};
             SsgiConsts ssgiConsts{};
             D3D12_GPU_DESCRIPTOR_HANDLE ssgiGpu[4]{};
             bool runSsgiTrace = false;
@@ -167,6 +186,108 @@ namespace firedodo_d3d12_cutover
         execState.ctx = &ctx;
 
         // 1. Pre-populate per-pass shader-visible descriptors and root constant payloads.
+        if (ctx.runSkinSsssThisFrame && ctx.ng.skinSsssScratchD3D12 && ctx.ng.directPresentPrimaryAlbedoD3D12)
+        {
+            auto ssssCpu = [&](U32 setIdx, U32 localIdx) noexcept -> D3D12_CPU_DESCRIPTOR_HANDLE {
+                return unifiedSvCpuHandle(
+                    ctx.st.directPresentSrvHeap,
+                    ctx.st.directPresentSrvDescriptorSize,
+                    ctx.slot,
+                    kUnifiedPostPassesBase + kUnifiedSkinSsssOffset,
+                    setIdx * 8u + localIdx);
+            };
+            for (U32 si = 0u; si < 2u; ++si)
+            {
+                execState.skinSsssGpu[si] = unifiedSvGpuHandle(
+                    ctx.st.directPresentSrvHeap,
+                    ctx.st.directPresentSrvDescriptorSize,
+                    ctx.slot,
+                    kUnifiedPostPassesBase + kUnifiedSkinSsssOffset,
+                    si * 8u);
+            }
+
+            D3D12_SHADER_RESOURCE_VIEW_DESC depthSrv = {};
+            depthSrv.Format = DXGI_FORMAT_R32_FLOAT;
+            depthSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            depthSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            depthSrv.Texture2D.MipLevels = 1u;
+
+            D3D12_SHADER_RESOURCE_VIEW_DESC gbufSrv = depthSrv;
+            const DXGI_FORMAT rawThinFmt = ctx.ng.directPresentThinGBufferD3D12->GetDesc().Format;
+            gbufSrv.Format = (rawThinFmt != DXGI_FORMAT_UNKNOWN && rawThinFmt != DXGI_FORMAT_R10G10B10A2_TYPELESS)
+                ? rawThinFmt
+                : DXGI_FORMAT_R10G10B10A2_UNORM;
+
+            D3D12_SHADER_RESOURCE_VIEW_DESC albSrv = depthSrv;
+            albSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+
+            D3D12_SHADER_RESOURCE_VIEW_DESC hdrSrv = depthSrv;
+            hdrSrv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+
+            D3D12_SHADER_RESOURCE_VIEW_DESC reactSrv = depthSrv;
+            reactSrv.Format = DXGI_FORMAT_R8_UNORM;
+
+            const bool skinDirectSpecActive =
+                ctx.ng.skinDirectSpecValidThisFrame &&
+                ctx.ng.skinDirectSpecOverlayD3D12 != nullptr &&
+                ctx.ng.skinDirectSpecWidth == ctx.renderW &&
+                ctx.ng.skinDirectSpecHeight == ctx.renderH;
+            D3D12_SHADER_RESOURCE_VIEW_DESC directSpecSrv = depthSrv;
+            directSpecSrv.Format = DXGI_FORMAT_R11G11B10_FLOAT;
+
+            D3D12_UNORDERED_ACCESS_VIEW_DESC hdrUav = {};
+            hdrUav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            hdrUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+
+            const bool rrSssGuideActive =
+                ctx.writeRrSssGuideThisFrame &&
+                ctx.ng.rrSssGuideD3D12 != nullptr &&
+                ctx.ng.rrSssGuideWidth == ctx.renderW &&
+                ctx.ng.rrSssGuideHeight == ctx.renderH;
+            D3D12_UNORDERED_ACCESS_VIEW_DESC rrSssGuideUav = {};
+            rrSssGuideUav.Format = DXGI_FORMAT_R16_FLOAT;
+            rrSssGuideUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+
+            // Set 0: Horizontal SSSS (WorldHdr SRV -> skinSsssScratch UAV)
+            ctx.st.directPresentDevice->CreateShaderResourceView(ctx.st.directPresentDepthD3D12, &depthSrv, ssssCpu(0u, 0u));
+            ctx.st.directPresentDevice->CreateShaderResourceView(ctx.ng.directPresentThinGBufferD3D12, &gbufSrv, ssssCpu(0u, 1u));
+            ctx.st.directPresentDevice->CreateShaderResourceView(ctx.ng.directPresentPrimaryAlbedoD3D12, &albSrv, ssssCpu(0u, 2u));
+            ctx.st.directPresentDevice->CreateShaderResourceView(ctx.st.directPresentWorldHdrD3D12, &hdrSrv, ssssCpu(0u, 3u));
+            ctx.st.directPresentDevice->CreateShaderResourceView(ctx.reactiveMaskTex, &reactSrv, ssssCpu(0u, 4u));
+            ctx.st.directPresentDevice->CreateShaderResourceView(
+                skinDirectSpecActive ? ctx.ng.skinDirectSpecOverlayD3D12 : nullptr, &directSpecSrv, ssssCpu(0u, 5u));
+            ctx.st.directPresentDevice->CreateUnorderedAccessView(ctx.ng.skinSsssScratchD3D12, nullptr, &hdrUav, ssssCpu(0u, 6u));
+            ctx.st.directPresentDevice->CreateUnorderedAccessView(nullptr, nullptr, &rrSssGuideUav, ssssCpu(0u, 7u));
+
+            // Set 1: Vertical SSSS (skinSsssScratch SRV -> WorldHdr UAV + optional DLSS-RR SSS Guide UAV)
+            ctx.st.directPresentDevice->CreateShaderResourceView(ctx.st.directPresentDepthD3D12, &depthSrv, ssssCpu(1u, 0u));
+            ctx.st.directPresentDevice->CreateShaderResourceView(ctx.ng.directPresentThinGBufferD3D12, &gbufSrv, ssssCpu(1u, 1u));
+            ctx.st.directPresentDevice->CreateShaderResourceView(ctx.ng.directPresentPrimaryAlbedoD3D12, &albSrv, ssssCpu(1u, 2u));
+            ctx.st.directPresentDevice->CreateShaderResourceView(ctx.ng.skinSsssScratchD3D12, &hdrSrv, ssssCpu(1u, 3u));
+            ctx.st.directPresentDevice->CreateShaderResourceView(ctx.reactiveMaskTex, &reactSrv, ssssCpu(1u, 4u));
+            ctx.st.directPresentDevice->CreateShaderResourceView(
+                skinDirectSpecActive ? ctx.ng.skinDirectSpecOverlayD3D12 : nullptr, &directSpecSrv, ssssCpu(1u, 5u));
+            ctx.st.directPresentDevice->CreateUnorderedAccessView(ctx.st.directPresentWorldHdrD3D12, nullptr, &hdrUav, ssssCpu(1u, 6u));
+            ctx.st.directPresentDevice->CreateUnorderedAccessView(
+                rrSssGuideActive ? ctx.ng.rrSssGuideD3D12 : nullptr, nullptr, &rrSssGuideUav, ssssCpu(1u, 7u));
+
+            const U32 ssssFlags =
+                (ctx.reverseMainDepthPrepass ? 1u : 0u) |
+                (ctx.reactiveMaskTex != nullptr ? 2u : 0u) |
+                (skinDirectSpecActive ? 4u : 0u) |
+                (rrSssGuideActive ? 8u : 0u);
+            execState.skinSsssConsts = {
+                ctx.rasterInvViewProj,
+                ctx.renderW,
+                ctx.renderH,
+                ssssFlags,
+                std::clamp(ctx.clampedSkinSsssStrength, 0.0f, 1.5f),
+                ctx.skinSsssProjScaleY,
+                ctx.frameCamNearZ,
+                ctx.frameCamFarZ,
+                0.0f};
+        }
+
         if (ctx.runContactShadowsThisFrame)
         {
             auto csCpu = [&](U32 localIdx) noexcept -> D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -311,15 +432,19 @@ namespace firedodo_d3d12_cutover
             ctx.st.directPresentDevice->CreateUnorderedAccessView(ctx.ng.ssgiPrevHdrD3D12, nullptr, &hdrUav, ssgiCpu(2u, 6u));
             ctx.st.directPresentDevice->CreateUnorderedAccessView(nullptr, nullptr, &hdrUav, ssgiCpu(2u, 7u));
 
-            // Set 3: CSSsgiComposite — R81 (B6): bind alpha/water/particle overlay mask at t3.
+            // Set 3: CSSsgiComposite — R81 (B6): bind alpha/water/particle overlay mask at t3
+            // and true prepass PrimaryAlbedo (R8G8B8A8_UNORM sRGB + flags8) at t5 so SSGI bounce
+            // multiplies by real diffuse albedo (0.0 on pure black latex/cubes instead of grey fog).
             D3D12_SHADER_RESOURCE_VIEW_DESC ssgiReactSrv = depthSrv;
             ssgiReactSrv.Format = DXGI_FORMAT_R8_UNORM;
+            D3D12_SHADER_RESOURCE_VIEW_DESC ssgiAlbSrv = depthSrv;
+            ssgiAlbSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
             ctx.st.directPresentDevice->CreateShaderResourceView(ctx.st.directPresentDepthD3D12, &depthSrv, ssgiCpu(3u, 0u));
             ctx.st.directPresentDevice->CreateShaderResourceView(ctx.ng.directPresentThinGBufferD3D12, &gbufSrv, ssgiCpu(3u, 1u));
             ctx.st.directPresentDevice->CreateShaderResourceView(nullptr, &velSrv, ssgiCpu(3u, 2u));
             ctx.st.directPresentDevice->CreateShaderResourceView(ctx.reactiveMaskTex, &ssgiReactSrv, ssgiCpu(3u, 3u));
             ctx.st.directPresentDevice->CreateShaderResourceView(currHistTex, &hdrSrv, ssgiCpu(3u, 4u));
-            ctx.st.directPresentDevice->CreateShaderResourceView(nullptr, &hdrSrv, ssgiCpu(3u, 5u));
+            ctx.st.directPresentDevice->CreateShaderResourceView(ctx.ng.directPresentPrimaryAlbedoD3D12, &ssgiAlbSrv, ssgiCpu(3u, 5u));
             ctx.st.directPresentDevice->CreateUnorderedAccessView(nullptr, nullptr, &hdrUav, ssgiCpu(3u, 6u));
             ctx.st.directPresentDevice->CreateUnorderedAccessView(ctx.st.directPresentWorldHdrD3D12, nullptr, &hdrUav, ssgiCpu(3u, 7u));
 
@@ -600,8 +725,22 @@ namespace firedodo_d3d12_cutover
                 std::array<float, 4> coastalFrontParams;
                 std::array<float, 4> coastalFrontTiming;
                 std::array<float, 4> cloudMapParams;
+                std::array<float, 4> weatherFogLight;
+                std::array<float, 4> weatherRoofs;
+                std::array<std::array<float, 4>, 3> airLightRows;
+                std::array<float, 4> indoorDustParams;
             };
-            static_assert(sizeof(VolFogCsmDataCpu) == 448u, "VolFogCsmDataCpu must match HLSL layout (448B <= 512B)");
+            static_assert(sizeof(VolFogCsmDataCpu) == 544u, "VolFogCsmDataCpu must match HLSL layout (544B <= 1024B)");
+
+            // The grid of traced light tells the fog where it is, under open sky or in a room, and which lamps get there.
+            firedodo_dxr_air_light::View vfAirView{};
+            ID3D12Resource* vfAirGrid =
+                ctx.ng.ptReplaceIndirectActiveThisFrame ? firedodoGetDxrAirLight(vfAirView) : nullptr;
+            if (vfAirGrid != nullptr &&
+                !firedodo_dxr_air_light::cameraStayedNear(vfAirView, ctx.camWorldPos[0], ctx.camWorldPos[1], ctx.camWorldPos[2]))
+            {
+                vfAirGrid = nullptr;
+            }
 
             // R89 (B9): Validate up to 4 active projector cookie textures so VolFog samples real gobos/cookies.
             std::array<U32, 4> boundProjCookieSlots{0u, 0u, 0u, 0u};
@@ -636,10 +775,36 @@ namespace firedodo_d3d12_cutover
                     ctx.prevCamDelta[1],
                     ctx.prevCamDelta[2],
                     static_cast<float>(std::max<U32>(1u, ctx.ng.volFogDepth))};
+                float hazeR = std::clamp(ctx.pktEepHorizonHaze[0], 0.01f, 2.5f);
+                float hazeG = std::clamp(ctx.pktEepHorizonHaze[1], 0.01f, 2.5f);
+                float hazeB = std::clamp(ctx.pktEepHorizonHaze[2], 0.01f, 2.5f);
+                if (ctx.weatherFogActive)
+                {
+                    const auto wSnapVf = firedodo_weather::readGlobalWeatherSnapshot();
+                    if (wSnapVf.active)
+                    {
+                        // Subtle thermal atmospheric haze tint: warm golden summer air (>= 28 C),
+                        // crisp cool arctic air (<= -10 C), strictly preserving user EEP sky mood.
+                        if (wSnapVf.temperatureC > 28.0f)
+                        {
+                            const float warmW = std::clamp((wSnapVf.temperatureC - 28.0f) / 14.0f, 0.0f, 1.0f) * 0.18f;
+                            hazeR *= (1.0f + 0.14f * warmW);
+                            hazeG *= (1.0f + 0.02f * warmW);
+                            hazeB *= (1.0f - 0.18f * warmW);
+                        }
+                        else if (wSnapVf.temperatureC < -10.0f)
+                        {
+                            const float coldW = std::clamp((-10.0f - wSnapVf.temperatureC) / 12.0f, 0.0f, 1.0f) * 0.16f;
+                            hazeR *= (1.0f - 0.08f * coldW);
+                            hazeG *= (1.0f + 0.01f * coldW);
+                            hazeB *= (1.0f + 0.12f * coldW);
+                        }
+                    }
+                }
                 csmCpu.eepHazeColorAndDensity = {
-                    std::clamp(ctx.pktEepHorizonHaze[0], 0.01f, 2.5f),
-                    std::clamp(ctx.pktEepHorizonHaze[1], 0.01f, 2.5f),
-                    std::clamp(ctx.pktEepHorizonHaze[2], 0.01f, 2.5f),
+                    std::clamp(hazeR, 0.01f, 2.5f),
+                    std::clamp(hazeG, 0.01f, 2.5f),
+                    std::clamp(hazeB, 0.01f, 2.5f),
                     std::clamp(ctx.pktEepHorizonHaze[3], 0.0f, 1.0f)};
                 const bool vfHasWaterPlane =
                     ctx.volFogWaterPlaneActive && std::isfinite(ctx.waterHeightZ);
@@ -692,6 +857,30 @@ namespace firedodo_d3d12_cutover
                     ctx.ng.weatherCloudMapOriginXY[1],
                     vfHasCloudMap ? (1.0f / 2048.0f) : 0.0f,
                     vfHasCloudMap ? std::clamp(ctx.cloudShadowStrength, 0.0f, 1.0f) : 0.0f};
+                const std::array<float, 3> fogLight = firedodo_weather::lightInFog(
+                    ctx.weatherDaylight, {hazeR, hazeG, hazeB}, std::fabs(ctx.pktEepSunColor[3]));
+                csmCpu.weatherFogLight = {fogLight[0], fogLight[1], fogLight[2], 0.0f};
+                csmCpu.weatherRoofs = {
+                    ctx.ng.weatherShelterAnchorWorld[0],
+                    ctx.ng.weatherShelterAnchorWorld[1],
+                    ctx.ng.weatherShelterAnchorWorld[2] + 96.0f,
+                    ctx.weatherSnap.shelterOcclusionEnabled ? 1.0f : 0.0f};
+                if (vfAirGrid != nullptr)
+                {
+                    csmCpu.airLightRows = firedodo_dxr_air_light::rowsForCamera(
+                        vfAirView, ctx.camWorldPos[0], ctx.camWorldPos[1], ctx.camWorldPos[2]);
+                }
+                const float clampedDust = std::clamp(ctx.indoorDustStrength, 0.0f, 2.0f);
+                const bool dustOnlyMode =
+                    (clampedDust > 1e-3f) &&
+                    (ctx.weatherFogBaseR91Density <= 1e-3f) &&
+                    !ctx.weatherFogActive &&
+                    (ctx.enhancedEepHazeBoost <= 1e-3f);
+                csmCpu.indoorDustParams = {
+                    clampedDust,
+                    ctx.elapsedTimeSec,
+                    dustOnlyMode ? 1.0f : 0.0f,
+                    0.0f};
                 std::memcpy(ctx.ng.volFogCsmMapped[ctx.slot], &csmCpu, sizeof(VolFogCsmDataCpu));
             }
 
@@ -797,10 +986,20 @@ namespace firedodo_d3d12_cutover
                 vfBindCloudMap ? &cloudMapR16Srv : &depthSrv,
                 vfCpu(0u, 0u));
             ctx.st.directPresentDevice->CreateShaderResourceView(ctx.ng.punctualLightsUpload[ctx.slot], &lightsSrv, vfCpu(0u, 1u));
-            ctx.st.directPresentDevice->CreateShaderResourceView(nullptr, &froxel3dSrv, vfCpu(0u, 2u));
+            // t2 is the finished fog in the last pass. Here it is the grid of traced light, which has the same format and
+            // rests in COMMON between the passes that use it, so it needs no barrier.
+            ctx.st.directPresentDevice->CreateShaderResourceView(vfAirGrid, &froxel3dSrv, vfCpu(0u, 2u));
             ctx.st.directPresentDevice->CreateShaderResourceView(vfCsmRes, &csmSrv, vfCpu(0u, 3u));
             ctx.st.directPresentDevice->CreateShaderResourceView(ctx.ng.volFogCsmUpload[ctx.slot], &csmDataSrv, vfCpu(0u, 4u));
-            ctx.st.directPresentDevice->CreateShaderResourceView(nullptr, &reactSrv, vfCpu(0u, 5u));
+            // The mask of t5 is for the composite pass. Here it is the map of roofs, which keeps the fog out of the rooms.
+            const bool vfBindRoofs =
+                ctx.weatherShelterCurrentThisFrame &&
+                ctx.weatherSnap.shelterOcclusionEnabled &&
+                ctx.ng.weatherShelterValid && ctx.ng.weatherShelterActiveSrvD3D12 != nullptr;
+            ctx.st.directPresentDevice->CreateShaderResourceView(
+                vfBindRoofs ? ctx.ng.weatherShelterActiveSrvD3D12 : nullptr,
+                vfBindRoofs ? &depthSrv : &reactSrv,
+                vfCpu(0u, 5u));
             ctx.st.directPresentDevice->CreateShaderResourceView(vfPrevHistTex, &froxel3dSrv, vfCpu(0u, 6u));
             ctx.st.directPresentDevice->CreateShaderResourceView(vfProjRes, &projShadowSrv, vfCpu(0u, 7u));
             const D3D12_CPU_DESCRIPTOR_HANDLE masterHeapStart =
@@ -851,9 +1050,29 @@ namespace firedodo_d3d12_cutover
             ctx.st.directPresentDevice->CreateShaderResourceView(ctx.reactiveMaskTex, &reactSrv, vfCpu(2u, 5u));
             ctx.st.directPresentDevice->CreateShaderResourceView(nullptr, &froxel3dSrv, vfCpu(2u, 6u));
             ctx.st.directPresentDevice->CreateShaderResourceView(nullptr, &projShadowSrv, vfCpu(2u, 7u));
-            for (U32 ci = 0u; ci < 4u; ++ci)
+            const bool vfHasWaterPlane =
+                ctx.volFogWaterPlaneActive && std::isfinite(ctx.waterHeightZ);
+            const bool vfHasWaterExclMask =
+                vfHasWaterPlane && (ctx.waterExclusionMaskTex != nullptr);
+            if (vfHasWaterExclMask)
             {
-                ctx.st.directPresentDevice->CreateShaderResourceView(nullptr, &nullCookieSrv, vfCpu(2u, 8u + ci));
+                D3D12_SHADER_RESOURCE_VIEW_DESC exclSrv{};
+                exclSrv.Format = DXGI_FORMAT_R8_UNORM;
+                exclSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                exclSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                exclSrv.Texture2D.MipLevels = 1u;
+                ctx.st.directPresentDevice->CreateShaderResourceView(ctx.waterExclusionMaskTex, &exclSrv, vfCpu(2u, 8u));
+                for (U32 ci = 1u; ci < 4u; ++ci)
+                {
+                    ctx.st.directPresentDevice->CreateShaderResourceView(nullptr, &nullCookieSrv, vfCpu(2u, 8u + ci));
+                }
+            }
+            else
+            {
+                for (U32 ci = 0u; ci < 4u; ++ci)
+                {
+                    ctx.st.directPresentDevice->CreateShaderResourceView(nullptr, &nullCookieSrv, vfCpu(2u, 8u + ci));
+                }
             }
             ctx.st.directPresentDevice->CreateUnorderedAccessView(nullptr, nullptr, &froxel3dUav, vfCpu(2u, 12u));
             ctx.st.directPresentDevice->CreateUnorderedAccessView(ctx.st.directPresentWorldHdrD3D12, nullptr, &hdrUav, vfCpu(2u, 13u));
@@ -875,9 +1094,8 @@ namespace firedodo_d3d12_cutover
             // DLSS reactivity mask, so skipping composite fog where gReactiveMask > 0 caused opaque PBR geometry with
             // PBR alpha overlays (grass, snow, decals, shoreline water, glass) to punch straight through fog with blocky
             // edges. Instead, unified CSVolumetricFogComposite fogs opaque, PBR alpha, and water-plane rays (bit 7) in
-            // one pass without double-fogging water (bit 4 stays wired in HLSL for the R95 GPU test suite).
-            const bool vfHasWaterPlane =
-                ctx.volFogWaterPlaneActive && std::isfinite(ctx.waterHeightZ);
+            // one pass without double-fogging water (bit 4 stays wired in HLSL for the R95 GPU test suite);
+            // bit 8 binds per-pixel waterExclusionMaskTex so boat hulls/docks exclude water clamp locally without ocean flicker.
             (void)ctx.volFogFroxelForwardAlphaActive;
             const U32 vfFlags =
                 ((vfCsmRes != nullptr && ctx.ng.volFogCsmUpload[ctx.slot] != nullptr) ? 1u : 0u) |
@@ -885,7 +1103,10 @@ namespace firedodo_d3d12_cutover
                 ((vfProjRes != nullptr) ? 8u : 0u) |
                 (ctx.weatherFogActive ? 32u : 0u) |
                 (vfBindCloudMap ? 64u : 0u) |
-                (vfHasWaterPlane ? 128u : 0u);
+                (vfHasWaterPlane ? 128u : 0u) |
+                (vfHasWaterExclMask ? 256u : 0u) |
+                (vfBindRoofs ? 512u : 0u) |
+                (vfAirGrid != nullptr ? 1024u : 0u);
 
             execState.vfConsts = {
                 ctx.pktInvViewProjMatrix,
@@ -919,6 +1140,7 @@ namespace firedodo_d3d12_cutover
 
         const bool anyHdrUavWrite =
             ctx.runContactShadowsThisFrame ||
+            ctx.runSkinSsssThisFrame ||
             (ctx.runSsgiThisFrame && execState.runSsgiTrace) ||
             ctx.runSsrThisFrame ||
             ctx.runVolRaysThisFrame ||
@@ -988,7 +1210,7 @@ namespace firedodo_d3d12_cutover
 
         std::uint32_t rgReactiveMask = UINT32_MAX;
         if (ctx.reactiveMaskTex != nullptr &&
-            (ctx.runContactShadowsThisFrame || ctx.runSsgiThisFrame || ctx.runSsrThisFrame ||
+            (ctx.runContactShadowsThisFrame || ctx.runSkinSsssThisFrame || ctx.runSsgiThisFrame || ctx.runSsrThisFrame ||
              ctx.runWeatherVolCloudsThisFrame || vfUseFroxel3d))
         {
             RgResourceDesc reactDesc{};
@@ -999,6 +1221,73 @@ namespace firedodo_d3d12_cutover
             reactDesc.isPersistentHistory = true;
             reactDesc.isAliasEligible = false;
             rgReactiveMask = rg.declareResource(reactDesc);
+        }
+
+        ID3D12Resource* const volCloudsAlphaOptDepthTex =
+            (ctx.runWeatherVolCloudsThisFrame &&
+             ctx.ng.alphaOpticalDepthValidThisFrame &&
+             ctx.ng.alphaOpticalDepthD3D12 != nullptr &&
+             ctx.ng.phase2TargetsWidth == ctx.renderW &&
+             ctx.ng.phase2TargetsHeight == ctx.renderH)
+                ? ctx.ng.alphaOpticalDepthD3D12
+                : nullptr;
+        std::uint32_t rgVolCloudsAlphaOptDepth = UINT32_MAX;
+        if (volCloudsAlphaOptDepthTex != nullptr)
+        {
+            RgResourceDesc optDesc{};
+            optDesc.name = "EpilogueVolCloudsAlphaOptDepth";
+            optDesc.resource = volCloudsAlphaOptDepthTex;
+            optDesc.initialAccess = ctx.canAsyncEpilogueCompute
+                ? RgResourceAccess::ShaderReadCS
+                : RgResourceAccess::ShaderReadPS;
+            optDesc.finalAccess = optDesc.initialAccess;
+            optDesc.isPersistentHistory = true;
+            optDesc.isAliasEligible = false;
+            rgVolCloudsAlphaOptDepth = rg.declareResource(optDesc);
+        }
+
+        std::uint32_t rgSkinSsssScratch = UINT32_MAX;
+        std::uint32_t rgSkinDirectSpec = UINT32_MAX;
+        std::uint32_t rgRrSssGuide = UINT32_MAX;
+        if (ctx.runSkinSsssThisFrame && ctx.ng.skinSsssScratchD3D12 != nullptr)
+        {
+            RgResourceDesc scratchDesc{};
+            scratchDesc.name = "EpilogueSkinSsssScratch";
+            scratchDesc.resource = ctx.ng.skinSsssScratchD3D12;
+            scratchDesc.initialAccess = RgResourceAccess::Common;
+            scratchDesc.finalAccess = RgResourceAccess::Common;
+            scratchDesc.isPersistentHistory = true;
+            scratchDesc.isAliasEligible = false;
+            rgSkinSsssScratch = rg.declareResource(scratchDesc);
+
+            if (ctx.ng.skinDirectSpecValidThisFrame &&
+                ctx.ng.skinDirectSpecOverlayD3D12 != nullptr &&
+                ctx.ng.skinDirectSpecWidth == ctx.renderW &&
+                ctx.ng.skinDirectSpecHeight == ctx.renderH)
+            {
+                RgResourceDesc specDesc{};
+                specDesc.name = "EpilogueSkinDirectSpec";
+                specDesc.resource = ctx.ng.skinDirectSpecOverlayD3D12;
+                specDesc.initialAccess = RgResourceAccess::ShaderReadCS;
+                specDesc.finalAccess = RgResourceAccess::ShaderReadCS;
+                specDesc.isPersistentHistory = true;
+                specDesc.isAliasEligible = false;
+                rgSkinDirectSpec = rg.declareResource(specDesc);
+            }
+            if (ctx.writeRrSssGuideThisFrame &&
+                ctx.ng.rrSssGuideD3D12 != nullptr &&
+                ctx.ng.rrSssGuideWidth == ctx.renderW &&
+                ctx.ng.rrSssGuideHeight == ctx.renderH)
+            {
+                RgResourceDesc rrGuideDesc{};
+                rrGuideDesc.name = "EpilogueDlssRrSssGuide";
+                rrGuideDesc.resource = ctx.ng.rrSssGuideD3D12;
+                rrGuideDesc.initialAccess = RgResourceAccess::ShaderReadCS;
+                rrGuideDesc.finalAccess = RgResourceAccess::ShaderReadCS;
+                rrGuideDesc.isPersistentHistory = true;
+                rrGuideDesc.isAliasEligible = false;
+                rgRrSssGuide = rg.declareResource(rrGuideDesc);
+            }
         }
 
         std::uint32_t rgSsrMinHiZ = UINT32_MAX;
@@ -1026,8 +1315,15 @@ namespace firedodo_d3d12_cutover
 
         std::uint32_t rgVolFogCurrHist = UINT32_MAX;
         std::uint32_t rgVolFogIntegrated = UINT32_MAX;
+        // Rests in PS|NON_PS on Direct queue (for forward alpha/water slot 8225u), or in NON_PS on Async Compute queue
+        // (bracketed by stageABars/stageBBars on Direct queue). A pixel shader state there fails the whole list, and
+        // everything that is made only once in it (the noise of the clouds) is then lost for the session.
+        const RgResourceAccess vfIntegratedRest = ctx.canAsyncEpilogueCompute
+            ? RgResourceAccess::ShaderReadCS
+            : RgResourceAccess::ShaderReadAll;
         std::uint32_t rgVolFogCsmShadow = UINT32_MAX;
         std::uint32_t rgVolFogProjShadow = UINT32_MAX;
+        std::uint32_t rgWaterExclMask = UINT32_MAX;
         if (ctx.runSsrThisFrame)
         {
             ctx.ng.ssrHistoryPingPongIdx = ssrCurrHistIdx;
@@ -1051,10 +1347,8 @@ namespace firedodo_d3d12_cutover
             RgResourceDesc vfIntDesc{};
             vfIntDesc.name = "EpilogueVolFogIntegrated3D";
             vfIntDesc.resource = vfIntegratedTex;
-            // Rests in PS|NON_PS on Direct queue (for forward alpha/water slot 8225u),
-            // or NON_PS on Async Compute queue (bracketed by stageABars/stageBBars on Direct queue).
-            vfIntDesc.initialAccess = RgResourceAccess::ShaderReadAll;
-            vfIntDesc.finalAccess = RgResourceAccess::ShaderReadAll;
+            vfIntDesc.initialAccess = vfIntegratedRest;
+            vfIntDesc.finalAccess = vfIntegratedRest;
             vfIntDesc.isPersistentHistory = true;
             vfIntDesc.isAliasEligible = false;
             rgVolFogIntegrated = rg.declareResource(vfIntDesc);
@@ -1083,6 +1377,18 @@ namespace firedodo_d3d12_cutover
                 vfProjDesc.isAliasEligible = false;
                 rgVolFogProjShadow = rg.declareResource(vfProjDesc);
             }
+            if (ctx.volFogWaterPlaneActive && std::isfinite(ctx.waterHeightZ) &&
+                ctx.waterExclusionMaskTex != nullptr)
+            {
+                RgResourceDesc exclDesc{};
+                exclDesc.name = "EpilogueVolFogWaterExclMask";
+                exclDesc.resource = ctx.waterExclusionMaskTex;
+                exclDesc.initialAccess = RgResourceAccess::Common;
+                exclDesc.finalAccess = RgResourceAccess::Common;
+                exclDesc.isPersistentHistory = true;
+                exclDesc.isAliasEligible = false;
+                rgWaterExclMask = rg.declareResource(exclDesc);
+            }
         }
 
         std::uint32_t lastPassId = UINT32_MAX;
@@ -1101,6 +1407,28 @@ namespace firedodo_d3d12_cutover
         };
 
         // Pass callbacks
+        auto execSkinSsssH = [](void* raw, ID3D12GraphicsCommandList* cl) {
+            auto& es = *static_cast<EpilogueGraphExecState*>(raw);
+            auto& c = *es.ctx;
+            D3D12ScopedPixEvent pix(cl, L"Pass_NativeSkinSeparableSssH");
+            cl->SetComputeRootSignature(c.ng.skinSsssRootSig);
+            cl->SetComputeRoot32BitConstants(0u, 24u, &es.skinSsssConsts, 0u);
+            cl->SetPipelineState(c.ng.skinSsssHPso);
+            cl->SetComputeRootDescriptorTable(1u, es.skinSsssGpu[0]);
+            cl->Dispatch((c.renderW + 7u) / 8u, (c.renderH + 7u) / 8u, 1u);
+        };
+
+        auto execSkinSsssV = [](void* raw, ID3D12GraphicsCommandList* cl) {
+            auto& es = *static_cast<EpilogueGraphExecState*>(raw);
+            auto& c = *es.ctx;
+            D3D12ScopedPixEvent pix(cl, L"Pass_NativeSkinSeparableSssV");
+            cl->SetComputeRootSignature(c.ng.skinSsssRootSig);
+            cl->SetComputeRoot32BitConstants(0u, 24u, &es.skinSsssConsts, 0u);
+            cl->SetPipelineState(c.ng.skinSsssVPso);
+            cl->SetComputeRootDescriptorTable(1u, es.skinSsssGpu[1]);
+            cl->Dispatch((c.renderW + 7u) / 8u, (c.renderH + 7u) / 8u, 1u);
+        };
+
         auto execContactShadows = [](void* raw, ID3D12GraphicsCommandList* cl) {
             auto& es = *static_cast<EpilogueGraphExecState*>(raw);
             auto& c = *es.ctx;
@@ -1250,11 +1578,20 @@ namespace firedodo_d3d12_cutover
             auto& es = *static_cast<EpilogueGraphExecState*>(raw);
             auto& c = *es.ctx;
             D3D12ScopedPixEvent pix(cl, L"Pass_WeatherVolumetricClouds");
+            ID3D12Resource* const alphaOptRes =
+                (c.ng.alphaOpticalDepthValidThisFrame &&
+                 c.ng.alphaOpticalDepthD3D12 != nullptr &&
+                 c.ng.phase2TargetsWidth == c.renderW &&
+                 c.ng.phase2TargetsHeight == c.renderH)
+                    ? c.ng.alphaOpticalDepthD3D12
+                    : nullptr;
             const DirectNativeWeatherVolCloudsContext vcCtx{
                 c.st, c.ng, c.perf, cl,
                 c.slot, c.renderW, c.renderH,
                 c.st.directPresentDepthD3D12,
                 c.reactiveMaskTex,
+                alphaOptRes,
+                c.preAlphaHdrTex,
                 c.st.directPresentWorldHdrD3D12,
                 c.pktInvViewProjMatrix,
                 c.prevViewProjForCurrCamRel,
@@ -1273,7 +1610,9 @@ namespace firedodo_d3d12_cutover
                 c.hasValidPrevCamRelHistory,
                 c.worldTeleportedThisFrame,
                 true,
-                c.canAsyncEpilogueCompute};
+                c.canAsyncEpilogueCompute,
+                c.regionHandle,
+                c.weatherDaylight};
             (void)recordDirectNativeWeatherVolCloudsPassLocked(vcCtx);
         };
 
@@ -1312,6 +1651,48 @@ namespace firedodo_d3d12_cutover
             cl->SetComputeRootDescriptorTable(1u, es.vfGpu[2]);
             cl->Dispatch((c.renderW + 7u) / 8u, (c.renderH + 7u) / 8u, 1u);
         };
+
+        if (ctx.runSkinSsssThisFrame && rgSkinSsssScratch != UINT32_MAX)
+        {
+            RgPassAccess hAcc[5] = {
+                {rgDepth, RgResourceAccess::ShaderReadCS},
+                {rgWorldHdr, RgResourceAccess::ShaderReadCS},
+                {rgSkinSsssScratch, RgResourceAccess::UnorderedAccess},
+                {0u, RgResourceAccess::Common},
+                {0u, RgResourceAccess::Common}};
+            std::uint32_t hN = 3u;
+            if (rgReactiveMask != UINT32_MAX)
+            {
+                hAcc[hN++] = {rgReactiveMask, RgResourceAccess::ShaderReadCS};
+            }
+            if (rgSkinDirectSpec != UINT32_MAX)
+            {
+                hAcc[hN++] = {rgSkinDirectSpec, RgResourceAccess::ShaderReadCS};
+            }
+            chainPass("Epilogue_SkinSsssH", hAcc, hN, execSkinSsssH);
+
+            RgPassAccess vAcc[6] = {
+                {rgDepth, RgResourceAccess::ShaderReadCS},
+                {rgSkinSsssScratch, RgResourceAccess::ShaderReadCS},
+                {rgWorldHdr, RgResourceAccess::UnorderedAccess},
+                {0u, RgResourceAccess::Common},
+                {0u, RgResourceAccess::Common},
+                {0u, RgResourceAccess::Common}};
+            std::uint32_t vN = 3u;
+            if (rgReactiveMask != UINT32_MAX)
+            {
+                vAcc[vN++] = {rgReactiveMask, RgResourceAccess::ShaderReadCS};
+            }
+            if (rgSkinDirectSpec != UINT32_MAX)
+            {
+                vAcc[vN++] = {rgSkinDirectSpec, RgResourceAccess::ShaderReadCS};
+            }
+            if (rgRrSssGuide != UINT32_MAX)
+            {
+                vAcc[vN++] = {rgRrSssGuide, RgResourceAccess::UnorderedAccess};
+            }
+            chainPass("Epilogue_SkinSsssV", vAcc, vN, execSkinSsssV);
+        }
 
         if (ctx.runContactShadowsThisFrame)
         {
@@ -1409,14 +1790,19 @@ namespace firedodo_d3d12_cutover
         }
         if (ctx.runWeatherVolCloudsThisFrame)
         {
-            RgPassAccess vcAcc[3] = {
+            RgPassAccess vcAcc[4] = {
                 {rgDepth, RgResourceAccess::ShaderReadCS},
                 {rgWorldHdr, RgResourceAccess::UnorderedAccess},
+                {0u, RgResourceAccess::Common},
                 {0u, RgResourceAccess::Common}};
             std::uint32_t vcN = 2u;
             if (rgReactiveMask != UINT32_MAX)
             {
                 vcAcc[vcN++] = {rgReactiveMask, RgResourceAccess::ShaderReadCS};
+            }
+            if (rgVolCloudsAlphaOptDepth != UINT32_MAX)
+            {
+                vcAcc[vcN++] = {rgVolCloudsAlphaOptDepth, RgResourceAccess::ShaderReadCS};
             }
             chainPass("Epilogue_WeatherVolClouds", vcAcc, vcN, execWeatherVolClouds);
         }
@@ -1443,21 +1829,26 @@ namespace firedodo_d3d12_cutover
                 {rgVolFogIntegrated, RgResourceAccess::UnorderedAccess}};
             chainPass("Epilogue_VolFogAccumulate", accumAcc, 2u, execVolFogAccumulate);
 
-            RgPassAccess compAcc[4] = {
+            RgPassAccess compAcc[5] = {
                 {rgDepth, RgResourceAccess::ShaderReadCS},
                 {rgVolFogIntegrated, RgResourceAccess::ShaderReadCS},
                 {rgWorldHdr, RgResourceAccess::UnorderedAccess},
+                {0u, RgResourceAccess::Common},
                 {0u, RgResourceAccess::Common}};
             std::uint32_t compN = 3u;
             if (rgReactiveMask != UINT32_MAX)
             {
                 compAcc[compN++] = {rgReactiveMask, RgResourceAccess::ShaderReadCS};
             }
+            if (rgWaterExclMask != UINT32_MAX)
+            {
+                compAcc[compN++] = {rgWaterExclMask, RgResourceAccess::ShaderReadCS};
+            }
             chainPass("Epilogue_VolFogComposite", compAcc, compN, execVolFogComposite);
         }
 
         // Finalize pass returns all persistent external resources to their exact post-epilogue states.
-        RgPassAccess finAcc[12] = {};
+        RgPassAccess finAcc[16] = {};
         std::uint32_t finN = 0u;
         finAcc[finN++] = {rgWorldHdr, hdrFinal};
         finAcc[finN++] = {rgDepth, depthFinal};
@@ -1473,6 +1864,12 @@ namespace firedodo_d3d12_cutover
         {
             finAcc[finN++] = {rgReactiveMask, RgResourceAccess::Common};
         }
+        if (rgVolCloudsAlphaOptDepth != UINT32_MAX)
+        {
+            finAcc[finN++] = {
+                rgVolCloudsAlphaOptDepth,
+                ctx.canAsyncEpilogueCompute ? RgResourceAccess::ShaderReadCS : RgResourceAccess::ShaderReadPS};
+        }
         if (rgSsrMinHiZ != UINT32_MAX)
         {
             finAcc[finN++] = {rgSsrMinHiZ, RgResourceAccess::ShaderReadCS};
@@ -1487,7 +1884,7 @@ namespace firedodo_d3d12_cutover
         }
         if (rgVolFogIntegrated != UINT32_MAX)
         {
-            finAcc[finN++] = {rgVolFogIntegrated, RgResourceAccess::ShaderReadAll};
+            finAcc[finN++] = {rgVolFogIntegrated, vfIntegratedRest};
         }
         if (rgVolFogCsmShadow != UINT32_MAX)
         {
@@ -1498,6 +1895,10 @@ namespace firedodo_d3d12_cutover
         if (rgVolFogProjShadow != UINT32_MAX)
         {
             finAcc[finN++] = {rgVolFogProjShadow, RgResourceAccess::ShaderReadCS};
+        }
+        if (rgWaterExclMask != UINT32_MAX)
+        {
+            finAcc[finN++] = {rgWaterExclMask, RgResourceAccess::Common};
         }
         chainPass("Epilogue_Finalize", finAcc, finN, nullptr);
 

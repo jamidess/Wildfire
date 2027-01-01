@@ -44,6 +44,7 @@
 const S32 OmnifilterEngine::VERSION = 4; // Current version of Omnifilter xml format.
 const std::string OmnifilterEngine::HEADER = "omnifilter_rule_set"; // Header used to verify the notecard xml data is valid
 const std::string OmnifilterEngine::FILTER_NAME = "[Omnifilter]"; // Item name filter used to show only Omnifilter Notecards
+bool OmnifilterEngine::sSaveOnExit = true;
 
 OmnifilterEngine::OmnifilterEngine()
     : LLSingleton<OmnifilterEngine>()
@@ -61,7 +62,10 @@ OmnifilterEngine::~OmnifilterEngine()
 {
     // If the user changed a setting and quickly closed the viewer, the changes would not be saved, but
     // the changes to the settings.xml would, which would cause issues. So save upon close just in case.
-    saveNeedles();
+    if (sSaveOnExit)
+    {
+        saveNeedles();
+    }
 }
 
 void OmnifilterEngine::init()

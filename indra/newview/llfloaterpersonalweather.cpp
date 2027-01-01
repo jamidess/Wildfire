@@ -15,18 +15,46 @@
 #include "llcombobox.h"
 #include "llenvironment.h"
 #include "lllineeditor.h"
+#include "llpanel.h"
 #include "llradiogroup.h"
 #include "llscrolllistctrl.h"
 #include "llsliderctrl.h"
 #include "llspinctrl.h"
+#include "lltabcontainer.h"
 #include "lltextbox.h"
 #include "lltimer.h"
 #include "llviewercontrol.h"
 #include "llviewerregion.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
+
+namespace
+{
+    // What lies under "Advanced" in the Waves tab, together with WildfireWaterGeoWaveScale, which is only on or off there
+    constexpr std::array<const char*, 6> kAdvancedSeaSettings = {
+        "WildfireWaterWaveStrength",
+        "WildfireWaterWaveLengthScale",
+        "WildfireWaterWaveSpeedScale",
+        "WildfireWaterWaveSteepnessScale",
+        "WildfireWaterWaveCrossSwell",
+        "WildfireWaterShoreFoamStrength"};
+
+    bool wavesMoveTheWater()
+    {
+        return gSavedSettings.getF32("WildfireWaterGeoWaveScale") > 1.0e-3f;
+    }
+
+    bool advancedSeaSettingsAreChanged()
+    {
+        return !wavesMoveTheWater() || std::any_of(kAdvancedSeaSettings.begin(), kAdvancedSeaSettings.end(), [](const char* name) {
+            const LLControlVariablePtr control = gSavedSettings.getControl(name);
+            return control.notNull() && std::fabs(control->getValue().asReal() - control->getDefault().asReal()) > 1.0e-3;
+        });
+    }
+}
 
 LLFloaterPersonalWeather::LLFloaterPersonalWeather(const LLSD& key)
     : LLFloater(key)
@@ -37,16 +65,22 @@ bool LLFloaterPersonalWeather::postBuild()
 {
     mModeRadio = getChild<LLRadioGroup>("weather_mode_radio");
     mEnhEepStrengthSlider = getChild<LLSliderCtrl>("slider_enh_eep_strength");
+    mWaterEnhancedCheck = getChild<LLCheckBoxCtrl>("chk_water_enhanced");
+    mWaterWakesCheck = getChild<LLCheckBoxCtrl>("chk_water_wakes");
+    mWaterSeaSlider = getChild<LLSliderCtrl>("slider_water_sea_state");
+    mWaterSeaText = getChild<LLTextBox>("txt_water_sea_state");
+    mWaterSeaAutoBtn = getChild<LLButton>("btn_water_sea_auto");
+    mWaterAdvancedCheck = getChild<LLCheckBoxCtrl>("chk_water_advanced");
+    mWaterAdvancedPanel = getChild<LLPanel>("panel_water_advanced");
+    mWaterRealWavesCheck = getChild<LLCheckBoxCtrl>("chk_water_real_waves");
     mWaterWaveSlider = getChild<LLSliderCtrl>("slider_water_wave_strength");
-    mWaterGeoWaveSlider = getChild<LLSliderCtrl>("slider_water_geo_wave_scale");
     mWaterShoreFoamSlider = getChild<LLSliderCtrl>("slider_water_shore_foam");
+    mWaterWhitecapSlider = findChild<LLSliderCtrl>("slider_water_whitecaps");
     mWaterWaveLengthSlider = findChild<LLSliderCtrl>("slider_water_wave_length");
     mWaterWaveSpeedSlider = findChild<LLSliderCtrl>("slider_water_wave_speed");
     mWaterWaveSteepnessSlider = findChild<LLSliderCtrl>("slider_water_wave_steepness");
     mWaterWaveCrossSwellSlider = findChild<LLSliderCtrl>("slider_water_wave_cross_swell");
-    mWaterWaveGroupSlider = findChild<LLSliderCtrl>("slider_water_wave_groups");
     mWaterCrossAutoBtn = findChild<LLButton>("btn_water_cross_auto");
-    mWaterGroupsAutoBtn = findChild<LLButton>("btn_water_groups_auto");
     mWaterResetAutoBtn = findChild<LLButton>("btn_water_reset_auto");
     mWavesStatus1Text = findChild<LLTextBox>("txt_waves_status_1");
     mWavesStatus2Text = findChild<LLTextBox>("txt_waves_status_2");
@@ -57,7 +91,11 @@ bool LLFloaterPersonalWeather::postBuild()
     mBtnBlizzard = getChild<LLButton>("btn_preset_blizzard");
     mPresetCombo = getChild<LLComboBox>("combo_weather_preset");
     mProfileCombo = getChild<LLComboBox>("combo_climate_profile");
+    mTempCSlider = findChild<LLSliderCtrl>("slider_weather_temp_c");
+    mTempAutoBtn = findChild<LLButton>("btn_temp_auto");
+    mTempUnitBtn = findChild<LLButton>("btn_temp_unit");
     mVisibilitySlider = getChild<LLSliderCtrl>("slider_visibility");
+    mVisibilityAutoBtn = getChild<LLButton>("btn_visibility_auto");
     mFogBaseZSlider = getChild<LLSliderCtrl>("slider_fog_base_z");
     mFogScaleHSlider = getChild<LLSliderCtrl>("slider_fog_scale_h");
     mRainScaleSlider = getChild<LLSliderCtrl>("slider_rain_scale");
@@ -68,6 +106,24 @@ bool LLFloaterPersonalWeather::postBuild()
     mTransitionSlider = getChild<LLSliderCtrl>("slider_transition_sec");
     mShelterCheck = getChild<LLCheckBoxCtrl>("chk_shelter_occlusion");
     mAvatarWeatherCheck = findChild<LLCheckBoxCtrl>("chk_avatar_weather");
+    mFlowingRainCheck = findChild<LLCheckBoxCtrl>("chk_flowing_rain");
+    mFlowingRainStrengthSlider = findChild<LLSliderCtrl>("slider_flowing_rain_strength");
+    mWindowRainDropsCheck = findChild<LLCheckBoxCtrl>("chk_window_rain_drops");
+    mSnowTrailsCheck = findChild<LLCheckBoxCtrl>("chk_snow_trails");
+    mSnowDepthCmSlider = findChild<LLSliderCtrl>("slider_snow_depth_cm");
+    mSnowTrailQualityCombo = findChild<LLComboBox>("combo_snow_trail_quality");
+    mTerrainSnowLiftCheck = findChild<LLCheckBoxCtrl>("chk_terrain_snow_lift");
+    mVehAnimeshTracksCheck = findChild<LLCheckBoxCtrl>("chk_veh_animesh_tracks");
+    mRainSplashesDripsCheck = findChild<LLCheckBoxCtrl>("chk_rain_splashes_drips");
+    mSnowSpindriftBreathCheck = findChild<LLCheckBoxCtrl>("chk_snow_spindrift_breath");
+    mSnowFootstepAudioCheck = findChild<LLCheckBoxCtrl>("chk_snow_footstep_audio");
+    mKeepSnowCheck = findChild<LLCheckBoxCtrl>("chk_keep_snow");
+    mThermalSurfaceFxCheck = findChild<LLCheckBoxCtrl>("chk_thermal_surface_fx");
+    mThermalPhaseCouplingCheck = findChild<LLCheckBoxCtrl>("chk_thermal_phase_coupling");
+    mHeatHazeCheck = findChild<LLCheckBoxCtrl>("chk_heat_haze");
+    mHeatHazeStrengthSlider = findChild<LLSliderCtrl>("slider_heat_haze_strength");
+    mSurfacesStatus1Text = findChild<LLTextBox>("txt_surfaces_status_1");
+    mSurfacesStatus2Text = findChild<LLTextBox>("txt_surfaces_status_2");
     mVolCloudsCheck = getChild<LLCheckBoxCtrl>("chk_volumetric_clouds");
     mWeatherAudioCheck = getChild<LLCheckBoxCtrl>("chk_weather_audio");
     mWeatherAudioVolSlider = getChild<LLSliderCtrl>("slider_weather_audio_vol");
@@ -96,6 +152,8 @@ bool LLFloaterPersonalWeather::postBuild()
     mSlotHourSpin = findChild<LLSpinCtrl>("spin_slot_hour");
     mSlotMinuteSpin = findChild<LLSpinCtrl>("spin_slot_minute");
     mSlotRandomCheck = findChild<LLCheckBoxCtrl>("chk_slot_random");
+    mSlotTempCheck = findChild<LLCheckBoxCtrl>("chk_slot_temp");
+    mSlotTempCSpin = findChild<LLSpinCtrl>("spin_slot_temp_c");
     mSlotPresetCombo = findChild<LLComboBox>("combo_slot_preset");
     mSlotPoolCombo = findChild<LLComboBox>("combo_slot_pool");
     mSlotRandomIntervalSlider = findChild<LLSliderCtrl>("slider_slot_random_interval");
@@ -154,23 +212,32 @@ bool LLFloaterPersonalWeather::postBuild()
     {
         mProfileCombo->setCommitCallback([this](LLUICtrl*, const LLSD&) { onProfileComboChanged(); });
     }
+    if (mTempCSlider)
+    {
+        mTempCSlider->setCommitCallback([this](LLUICtrl*, const LLSD&) { onTempSliderChanged(); });
+    }
+    if (mTempAutoBtn)
+    {
+        mTempAutoBtn->setClickedCallback([this](LLUICtrl*, const LLSD&) { onTempAutoClicked(); });
+    }
+    if (mTempUnitBtn)
+    {
+        mTempUnitBtn->setClickedCallback([this](LLUICtrl*, const LLSD&) { onTempUnitClicked(); });
+    }
 
     auto bindSlider = [this](LLSliderCtrl* s) {
         if (s)
         {
-            s->setCommitCallback([this](LLUICtrl*, const LLSD&) { onSliderParameterChanged(); });
+            s->setCommitCallback([this](LLUICtrl* moved, const LLSD&) { onSliderParameterChanged(moved); });
         }
     };
     bindSlider(mEnhEepStrengthSlider);
     bindSlider(mWaterWaveSlider);
-    bindSlider(mWaterGeoWaveSlider);
     bindSlider(mWaterShoreFoamSlider);
+    bindSlider(mWaterWhitecapSlider);
     bindSlider(mWaterWaveLengthSlider);
     bindSlider(mWaterWaveSpeedSlider);
     bindSlider(mWaterWaveSteepnessSlider);
-    bindSlider(mWaterWaveCrossSwellSlider);
-    bindSlider(mWaterWaveGroupSlider);
-    bindSlider(mVisibilitySlider);
     bindSlider(mFogBaseZSlider);
     bindSlider(mFogScaleHSlider);
     bindSlider(mRainScaleSlider);
@@ -182,6 +249,21 @@ bool LLFloaterPersonalWeather::postBuild()
     bindSlider(mWeatherAudioVolSlider);
     bindSlider(mFogBankVisSlider);
 
+    // The sliders with an Auto button of their own
+    mVisibilitySlider->setCommitCallback([this](LLUICtrl*, const LLSD&) { onVisibilityChanged(); });
+    mVisibilityAutoBtn->setClickedCallback([this](LLUICtrl*, const LLSD&) { onVisibilityAutoClicked(); });
+    mWaterSeaSlider->setCommitCallback([this](LLUICtrl*, const LLSD&) { onWaterSeaChanged(); });
+    mWaterSeaAutoBtn->setClickedCallback([this](LLUICtrl*, const LLSD&) { onWaterSeaAutoClicked(); });
+    if (mWaterWaveCrossSwellSlider)
+    {
+        mWaterWaveCrossSwellSlider->setCommitCallback([this](LLUICtrl*, const LLSD&) { onWaterSwellChanged(); });
+    }
+    mWaterRealWavesCheck->setCommitCallback([this](LLUICtrl*, const LLSD&) { onWaterRealWavesChanged(); });
+    mWaterEnhancedCheck->setCommitCallback([this](LLUICtrl*, const LLSD&) { onWaterEnhancedChanged(); });
+    mWaterWakesCheck->setCommitCallback([this](LLUICtrl*, const LLSD&) { onWaterWakesChanged(); });
+    mWaterAdvancedCheck->setCommitCallback(
+        [this](LLUICtrl*, const LLSD&) { mWaterAdvancedPanel->setVisible(mWaterAdvancedCheck->get()); });
+
     if (mShelterCheck)
     {
         mShelterCheck->setCommitCallback([this](LLUICtrl*, const LLSD&) { onShelterCheckChanged(); });
@@ -189,6 +271,70 @@ bool LLFloaterPersonalWeather::postBuild()
     if (mAvatarWeatherCheck)
     {
         mAvatarWeatherCheck->setCommitCallback([this](LLUICtrl*, const LLSD&) { onAvatarWeatherCheckChanged(); });
+    }
+    if (mFlowingRainCheck)
+    {
+        mFlowingRainCheck->setCommitCallback([this](LLUICtrl*, const LLSD&) { onSurfaceControlsChanged(); });
+    }
+    if (mFlowingRainStrengthSlider)
+    {
+        mFlowingRainStrengthSlider->setCommitCallback([this](LLUICtrl*, const LLSD&) { onSurfaceControlsChanged(); });
+    }
+    if (mWindowRainDropsCheck)
+    {
+        mWindowRainDropsCheck->setCommitCallback([this](LLUICtrl*, const LLSD&) { onSurfaceControlsChanged(); });
+    }
+    if (mSnowTrailsCheck)
+    {
+        mSnowTrailsCheck->setCommitCallback([this](LLUICtrl*, const LLSD&) { onSurfaceControlsChanged(); });
+    }
+    if (mSnowDepthCmSlider)
+    {
+        mSnowDepthCmSlider->setCommitCallback([this](LLUICtrl*, const LLSD&) { onSurfaceControlsChanged(); });
+    }
+    if (mSnowTrailQualityCombo)
+    {
+        mSnowTrailQualityCombo->setCommitCallback([this](LLUICtrl*, const LLSD&) { onSurfaceControlsChanged(); });
+    }
+    if (mTerrainSnowLiftCheck)
+    {
+        mTerrainSnowLiftCheck->setCommitCallback([this](LLUICtrl*, const LLSD&) { onSurfaceControlsChanged(); });
+    }
+    if (mVehAnimeshTracksCheck)
+    {
+        mVehAnimeshTracksCheck->setCommitCallback([this](LLUICtrl*, const LLSD&) { onSurfaceControlsChanged(); });
+    }
+    if (mRainSplashesDripsCheck)
+    {
+        mRainSplashesDripsCheck->setCommitCallback([this](LLUICtrl*, const LLSD&) { onSurfaceControlsChanged(); });
+    }
+    if (mSnowSpindriftBreathCheck)
+    {
+        mSnowSpindriftBreathCheck->setCommitCallback([this](LLUICtrl*, const LLSD&) { onSurfaceControlsChanged(); });
+    }
+    if (mSnowFootstepAudioCheck)
+    {
+        mSnowFootstepAudioCheck->setCommitCallback([this](LLUICtrl*, const LLSD&) { onSurfaceControlsChanged(); });
+    }
+    if (mKeepSnowCheck)
+    {
+        mKeepSnowCheck->setCommitCallback([this](LLUICtrl*, const LLSD&) { onSurfaceControlsChanged(); });
+    }
+    if (mThermalSurfaceFxCheck)
+    {
+        mThermalSurfaceFxCheck->setCommitCallback([this](LLUICtrl*, const LLSD&) { onSurfaceControlsChanged(); });
+    }
+    if (mThermalPhaseCouplingCheck)
+    {
+        mThermalPhaseCouplingCheck->setCommitCallback([this](LLUICtrl*, const LLSD&) { onSurfaceControlsChanged(); });
+    }
+    if (mHeatHazeCheck)
+    {
+        mHeatHazeCheck->setCommitCallback([this](LLUICtrl*, const LLSD&) { onSurfaceControlsChanged(); });
+    }
+    if (mHeatHazeStrengthSlider)
+    {
+        mHeatHazeStrengthSlider->setCommitCallback([this](LLUICtrl*, const LLSD&) { onSurfaceControlsChanged(); });
     }
     if (mVolCloudsCheck)
     {
@@ -217,10 +363,6 @@ bool LLFloaterPersonalWeather::postBuild()
     if (mWaterCrossAutoBtn)
     {
         mWaterCrossAutoBtn->setClickedCallback([this](LLUICtrl*, const LLSD&) { onWaterCrossAutoClicked(); });
-    }
-    if (mWaterGroupsAutoBtn)
-    {
-        mWaterGroupsAutoBtn->setClickedCallback([this](LLUICtrl*, const LLSD&) { onWaterGroupsAutoClicked(); });
     }
     if (mWaterResetAutoBtn)
     {
@@ -304,6 +446,10 @@ bool LLFloaterPersonalWeather::postBuild()
     {
         mSlotRandomCheck->setCommitCallback([this](LLUICtrl*, const LLSD&) { onSlotRandomCheckChanged(); });
     }
+    if (mSlotTempCheck)
+    {
+        mSlotTempCheck->setCommitCallback([this](LLUICtrl*, const LLSD&) { onSlotTempCheckChanged(); });
+    }
     if (mSlotPoolCombo)
     {
         mSlotPoolCombo->setCommitCallback([this](LLUICtrl*, const LLSD&) { onSlotPoolComboChanged(); });
@@ -328,6 +474,7 @@ bool LLFloaterPersonalWeather::postBuild()
     loadInitialScheduleIntoEditor();
     syncControlsFromSettings();
     updateStatusReadout();
+    showAdvancedSea(advancedSeaSettingsAreChanged());
     return true;
 }
 
@@ -337,6 +484,16 @@ void LLFloaterPersonalWeather::onOpen(const LLSD& key)
     refreshSavedSchedulesCombo(mEditingSchedule.name);
     syncControlsFromSettings();
     updateStatusReadout();
+    if (advancedSeaSettingsAreChanged())
+    {
+        showAdvancedSea(true); // or nobody would see why the sea is not as the weather has it
+    }
+}
+
+void LLFloaterPersonalWeather::showAdvancedSea(bool show)
+{
+    mWaterAdvancedCheck->set(show);
+    mWaterAdvancedPanel->setVisible(show);
 }
 
 void LLFloaterPersonalWeather::draw()
@@ -352,7 +509,6 @@ void LLFloaterPersonalWeather::syncControlsFromSettings()
     const bool personalActive = (rawMode == 2);
     const std::string presetKey = gSavedSettings.getString("WildfireWeatherPreset");
     const auto presetId = firedodo_weather::parseWeatherPresetKey(presetKey);
-    const auto& presetParams = firedodo_weather::getWeatherPresetParams(presetId);
 
     if (mModeRadio)
     {
@@ -363,50 +519,52 @@ void LLFloaterPersonalWeather::syncControlsFromSettings()
         mEnhEepStrengthSlider->setValue(gSavedSettings.getF32("WildfireEnhancedEepStrength"));
         mEnhEepStrengthSlider->setEnabled(enhancedActive);
     }
+    // The sea. What is on Auto gets its value in showAutoValues().
     if (mWaterWaveSlider)
     {
-        mWaterWaveSlider->setValue(gSavedSettings.getF32("WildfireWaterWaveStrength"));
-        mWaterWaveSlider->setEnabled(enhancedActive || personalActive);
-    }
-    if (mWaterGeoWaveSlider)
-    {
-        mWaterGeoWaveSlider->setValue(gSavedSettings.getF32("WildfireWaterGeoWaveScale"));
-        mWaterGeoWaveSlider->setEnabled(enhancedActive || personalActive);
+        mWaterWaveSlider->setValue(firedodo_weather::seaHeightFactor(gSavedSettings.getF32("WildfireWaterWaveStrength")));
     }
     if (mWaterShoreFoamSlider)
     {
         mWaterShoreFoamSlider->setValue(gSavedSettings.getF32("WildfireWaterShoreFoamStrength"));
-        mWaterShoreFoamSlider->setEnabled(enhancedActive || personalActive);
     }
-    const bool wavesUiEnabled = (enhancedActive || personalActive);
+    if (mWaterWhitecapSlider)
+    {
+        mWaterWhitecapSlider->setValue(gSavedSettings.getF32("WildfireWaterWhitecapStrength"));
+    }
     if (mWaterWaveLengthSlider)
     {
         mWaterWaveLengthSlider->setValue(gSavedSettings.getF32("WildfireWaterWaveLengthScale"));
-        mWaterWaveLengthSlider->setEnabled(wavesUiEnabled);
     }
     if (mWaterWaveSpeedSlider)
     {
         mWaterWaveSpeedSlider->setValue(gSavedSettings.getF32("WildfireWaterWaveSpeedScale"));
-        mWaterWaveSpeedSlider->setEnabled(wavesUiEnabled);
     }
     if (mWaterWaveSteepnessSlider)
     {
         mWaterWaveSteepnessSlider->setValue(gSavedSettings.getF32("WildfireWaterWaveSteepnessScale"));
-        mWaterWaveSteepnessSlider->setEnabled(wavesUiEnabled);
     }
-    if (mWaterWaveCrossSwellSlider)
+    const bool waterEnhanced = gSavedSettings.getBOOL("WildfireWaterEnhanced");
+    mWaterEnhancedCheck->set(waterEnhanced);
+    mWaterWakesCheck->set(gSavedSettings.getBOOL("WildfireWaterWakesEnabled"));
+    mWaterWakesCheck->setEnabled(waterEnhanced);
+    mWaterRealWavesCheck->set(wavesMoveTheWater());
+    mWaterSeaAutoBtn->setToggleState(gSavedSettings.getF32("WildfireWaterSeaState") < 0.0f);
+    if (mWaterCrossAutoBtn)
     {
-        mWaterWaveCrossSwellSlider->setValue(gSavedSettings.getF32("WildfireWaterWaveCrossSwell"));
-        mWaterWaveCrossSwellSlider->setEnabled(wavesUiEnabled);
+        mWaterCrossAutoBtn->setToggleState(gSavedSettings.getF32("WildfireWaterWaveCrossSwell") < 0.0f);
     }
-    if (mWaterWaveGroupSlider)
+    const std::array<LLUICtrl*, 12> seaControls = {
+        mWaterSeaSlider, mWaterSeaAutoBtn, mWaterWhitecapSlider, mWaterWaveSlider, mWaterWaveLengthSlider, mWaterWaveSpeedSlider,
+        mWaterWaveSteepnessSlider, mWaterWaveCrossSwellSlider, mWaterCrossAutoBtn, mWaterShoreFoamSlider, mWaterRealWavesCheck,
+        mWaterResetAutoBtn};
+    for (LLUICtrl* control : seaControls)
     {
-        mWaterWaveGroupSlider->setValue(gSavedSettings.getF32("WildfireWaterWaveGroupStrength"));
-        mWaterWaveGroupSlider->setEnabled(wavesUiEnabled);
+        if (control)
+        {
+            control->setEnabled(waterEnhanced);
+        }
     }
-    if (mWaterCrossAutoBtn) mWaterCrossAutoBtn->setEnabled(wavesUiEnabled);
-    if (mWaterGroupsAutoBtn) mWaterGroupsAutoBtn->setEnabled(wavesUiEnabled);
-    if (mWaterResetAutoBtn) mWaterResetAutoBtn->setEnabled(wavesUiEnabled);
 
     if (mBtnClear)        mBtnClear->setToggleState(personalActive && presetId == firedodo_weather::WeatherPresetId::Clear);
     if (mBtnFog)          mBtnFog->setToggleState(personalActive && presetId == firedodo_weather::WeatherPresetId::Fog);
@@ -424,14 +582,33 @@ void LLFloaterPersonalWeather::syncControlsFromSettings()
         mProfileCombo->setValue(LLSD(gSavedSettings.getString("WildfireWeatherClimateProfile")));
         mProfileCombo->setEnabled(personalActive);
     }
-
-    const F32 visOverride = gSavedSettings.getF32("WildfireWeatherVisibilityM");
-    const F32 displayVis = (visOverride > 1.0f) ? visOverride : presetParams.fogVisibilityM;
-    if (mVisibilitySlider)
+    const bool tempAuto = gSavedSettings.getBOOL("WildfireWeatherTempAuto");
+    const bool tempUnitF = gSavedSettings.getBOOL("WildfireWeatherTempUnitF");
+    if (mTempCSlider)
     {
-        mVisibilitySlider->setValue(displayVis);
-        mVisibilitySlider->setEnabled(personalActive && presetId != firedodo_weather::WeatherPresetId::Clear);
+        const auto curSnap = firedodo_weather::readGlobalWeatherSnapshot();
+        const F32 displayC = (tempAuto && curSnap.active)
+            ? curSnap.temperatureC
+            : gSavedSettings.getF32("WildfireWeatherTempC");
+        mTempCSlider->setValue(displayC);
+        mTempCSlider->setEnabled(personalActive);
     }
+    if (mTempAutoBtn)
+    {
+        mTempAutoBtn->setToggleState(tempAuto);
+        mTempAutoBtn->setEnabled(personalActive);
+    }
+    if (mTempUnitBtn)
+    {
+        mTempUnitBtn->setLabel(tempUnitF ? "F" : "C");
+        mTempUnitBtn->setEnabled(personalActive);
+    }
+
+    // Clear weather has no fog to look through.
+    const bool fogUiEnabled = personalActive && presetId != firedodo_weather::WeatherPresetId::Clear;
+    mVisibilitySlider->setEnabled(fogUiEnabled);
+    mVisibilityAutoBtn->setEnabled(fogUiEnabled);
+    mVisibilityAutoBtn->setToggleState(gSavedSettings.getBOOL("WildfireWeatherVisibilityAuto"));
     if (mFogBaseZSlider)
     {
         mFogBaseZSlider->setValue(gSavedSettings.getF32("WildfireWeatherFogBaseZ"));
@@ -464,7 +641,10 @@ void LLFloaterPersonalWeather::syncControlsFromSettings()
     }
     if (mWindDirSlider)
     {
-        mWindDirSlider->setValue(gSavedSettings.getF32("WildfireWeatherWindDirectionDeg"));
+        // Fynd 21: Slider min_val is -5 with increment 5; map negative saved Auto (-1) to -5 so
+        // touching any other slider never rounds -1 up to 0 and locks Wind Dir to 0 deg!
+        const F32 savedWindDir = gSavedSettings.getF32("WildfireWeatherWindDirectionDeg");
+        mWindDirSlider->setValue((savedWindDir < 0.0f) ? -5.0f : savedWindDir);
         mWindDirSlider->setEnabled(enhancedActive || personalActive);
     }
     if (mTransitionSlider)
@@ -472,9 +652,10 @@ void LLFloaterPersonalWeather::syncControlsFromSettings()
         mTransitionSlider->setValue(gSavedSettings.getF32("WildfireWeatherTransitionSec"));
         mTransitionSlider->setEnabled(personalActive && !gSavedSettings.getBOOL("WildfireWeatherPreviewLocked"));
     }
+    const bool shelterEnabled = gSavedSettings.getBOOL("WildfireWeatherShelterOcclusion");
     if (mShelterCheck)
     {
-        mShelterCheck->set(gSavedSettings.getBOOL("WildfireWeatherShelterOcclusion"));
+        mShelterCheck->set(shelterEnabled);
         mShelterCheck->setEnabled(personalActive);
     }
     if (mAvatarWeatherCheck)
@@ -482,12 +663,96 @@ void LLFloaterPersonalWeather::syncControlsFromSettings()
         mAvatarWeatherCheck->set(gSavedSettings.getBOOL("WildfireWeatherAvatarSurface"));
         mAvatarWeatherCheck->setEnabled(personalActive);
     }
+    const bool flowRainEnabled = gSavedSettings.getBOOL("WildfireWeatherFlowingRain");
+    if (mFlowingRainCheck)
+    {
+        mFlowingRainCheck->set(flowRainEnabled);
+        mFlowingRainCheck->setEnabled(personalActive);
+    }
+    if (mFlowingRainStrengthSlider)
+    {
+        mFlowingRainStrengthSlider->setValue(gSavedSettings.getF32("WildfireWeatherFlowingRainStrength"));
+        mFlowingRainStrengthSlider->setEnabled(personalActive && flowRainEnabled);
+    }
+    if (mWindowRainDropsCheck)
+    {
+        mWindowRainDropsCheck->set(gSavedSettings.getBOOL("WildfireWeatherWindowRainDrops"));
+        mWindowRainDropsCheck->setEnabled(personalActive && flowRainEnabled);
+    }
+    const bool snowTrailsEnabled = gSavedSettings.getBOOL("WildfireWeatherSnowTrails");
+    if (mSnowTrailsCheck)
+    {
+        mSnowTrailsCheck->set(snowTrailsEnabled);
+        mSnowTrailsCheck->setEnabled(personalActive);
+    }
+    if (mSnowDepthCmSlider)
+    {
+        mSnowDepthCmSlider->setValue(gSavedSettings.getF32("WildfireWeatherSnowDepthCm"));
+        mSnowDepthCmSlider->setEnabled(personalActive && snowTrailsEnabled);
+    }
+    if (mSnowTrailQualityCombo)
+    {
+        const U32 qual = (gSavedSettings.getU32("WildfireWeatherSnowTrailQuality") >= 1u) ? 1u : 0u;
+        mSnowTrailQualityCombo->setValue(LLSD(qual == 1u ? "1" : "0"));
+        mSnowTrailQualityCombo->setEnabled(personalActive && snowTrailsEnabled);
+    }
+    if (mTerrainSnowLiftCheck)
+    {
+        mTerrainSnowLiftCheck->set(gSavedSettings.getBOOL("WildfireWeatherTerrainSnowLift"));
+        mTerrainSnowLiftCheck->setEnabled(personalActive && snowTrailsEnabled && shelterEnabled);
+    }
+    if (mVehAnimeshTracksCheck)
+    {
+        mVehAnimeshTracksCheck->set(gSavedSettings.getBOOL("WildfireWeatherVehicleAnimeshTracks"));
+        mVehAnimeshTracksCheck->setEnabled(personalActive && snowTrailsEnabled);
+    }
+    if (mRainSplashesDripsCheck)
+    {
+        mRainSplashesDripsCheck->set(gSavedSettings.getBOOL("WildfireWeatherRainSplashesAndDrips"));
+        mRainSplashesDripsCheck->setEnabled(personalActive && shelterEnabled);
+    }
+    if (mSnowSpindriftBreathCheck)
+    {
+        mSnowSpindriftBreathCheck->set(gSavedSettings.getBOOL("WildfireWeatherSnowSpindriftAndBreath"));
+        mSnowSpindriftBreathCheck->setEnabled(personalActive && shelterEnabled);
+    }
+    const bool audioEnabled = gSavedSettings.getBOOL("WildfireWeatherAudioEnabled");
+    if (mSnowFootstepAudioCheck)
+    {
+        mSnowFootstepAudioCheck->set(gSavedSettings.getBOOL("WildfireWeatherSnowFootstepAudio"));
+        mSnowFootstepAudioCheck->setEnabled(personalActive && audioEnabled);
+    }
+    if (mKeepSnowCheck)
+    {
+        mKeepSnowCheck->set(gSavedSettings.getBOOL("WildfireWeatherKeepSnow"));
+        mKeepSnowCheck->setEnabled(personalActive);
+    }
+    if (mThermalSurfaceFxCheck)
+    {
+        mThermalSurfaceFxCheck->set(gSavedSettings.getBOOL("WildfireWeatherThermalSurfaceFx"));
+        mThermalSurfaceFxCheck->setEnabled(personalActive);
+    }
+    if (mThermalPhaseCouplingCheck)
+    {
+        mThermalPhaseCouplingCheck->set(gSavedSettings.getBOOL("WildfireWeatherTempPhaseCoupling"));
+        mThermalPhaseCouplingCheck->setEnabled(personalActive);
+    }
+    const bool heatHazeOn = gSavedSettings.getBOOL("WildfireWeatherHeatHaze");
+    if (mHeatHazeCheck)
+    {
+        mHeatHazeCheck->set(heatHazeOn);
+        mHeatHazeCheck->setEnabled(personalActive);
+    }
+    if (mHeatHazeStrengthSlider)
+    {
+        mHeatHazeStrengthSlider->setValue(gSavedSettings.getF32("WildfireWeatherHeatHazeStrength"));
+        mHeatHazeStrengthSlider->setEnabled(personalActive && heatHazeOn);
+    }
     if (mVolCloudsCheck)
     {
         mVolCloudsCheck->set(gSavedSettings.getBOOL("WildfireWeatherVolumetricClouds"));
         mVolCloudsCheck->setEnabled(enhancedActive || personalActive);
     }
-    const bool audioEnabled = gSavedSettings.getBOOL("WildfireWeatherAudioEnabled");
     if (mWeatherAudioCheck)
     {
         mWeatherAudioCheck->set(audioEnabled);
@@ -535,12 +800,39 @@ void LLFloaterPersonalWeather::syncControlsFromSettings()
     {
         mPauseCloudsCheck->set(LLEnvironment::instance().isCloudScrollPaused());
     }
+    showAutoValues(firedodo_weather::readGlobalWeatherSnapshot());
     syncScheduleControlsFromState();
+}
+
+// The sea, the old swell and the visibility: what the user has set, or on Auto what the weather gives right now
+void LLFloaterPersonalWeather::showAutoValues(const firedodo_weather::FiredodoWeatherFrameSnapshot& snap)
+{
+    const auto show = [](LLSliderCtrl* slider, F32 value) {
+        if (slider && !slider->hasFocus() && std::fabs(slider->getValueF32() - value) > 0.51f * slider->getIncrement())
+        {
+            slider->setValue(value);
+        }
+    };
+    const F32 ownSea = gSavedSettings.getF32("WildfireWaterSeaState");
+    const std::size_t sea = firedodo_weather::seaLevelForWind((ownSea >= 0.0f) ? firedodo_weather::seaWindForLevel(ownSea) : snap.seaWindMs);
+    show(mWaterSeaSlider, static_cast<F32>(sea));
+    mWaterSeaText->setText(std::string(snap.hasEnhancedWater() ? firedodo_weather::kSeaLevelName[sea] : "Flat"));
+
+    const F32 ownSwell = gSavedSettings.getF32("WildfireWaterWaveCrossSwell");
+    show(mWaterWaveCrossSwellSlider, (ownSwell >= 0.0f) ? ownSwell : snap.sea.swellShare);
+
+    F32 visibility = gSavedSettings.getF32("WildfireWeatherVisibilityM");
+    if (gSavedSettings.getBOOL("WildfireWeatherVisibilityAuto") || visibility <= 1.0f)
+    {
+        visibility = (snap.fogExtinction > 1e-5f) ? (3.912023f / snap.fogExtinction) : mVisibilitySlider->getMaxValue();
+    }
+    show(mVisibilitySlider, llclamp(visibility, mVisibilitySlider->getMinValue(), mVisibilitySlider->getMaxValue()));
 }
 
 void LLFloaterPersonalWeather::updateStatusReadout()
 {
     const auto snap = firedodo_weather::readGlobalWeatherSnapshot();
+    showAutoValues(snap);
     if (mStatusPhaseText)
     {
         if (snap.enhancedEepActive)
@@ -548,9 +840,9 @@ void LLFloaterPersonalWeather::updateStatusReadout()
             char buf[160] = {};
             std::snprintf(
                 buf, sizeof(buf),
-                "Mode: Enhanced EEP (Strength: %d%% | Water Waves: %d%%)",
+                "Mode: Enhanced EEP (Strength: %d%% | Sea: %s)",
                 static_cast<int>(snap.enhancedEepStrength * 100.0f + 0.5f),
-                static_cast<int>(snap.waterWaveStrength * 100.0f + 0.5f));
+                firedodo_weather::kSeaLevelName[firedodo_weather::seaLevelForWind(snap.seaWindMs)]);
             mStatusPhaseText->setText(std::string(buf));
         }
         else if (!snap.active)
@@ -560,15 +852,23 @@ void LLFloaterPersonalWeather::updateStatusReadout()
         else
         {
             const auto& p = firedodo_weather::getWeatherPresetParams(snap.targetPreset);
-            char buf[224] = {};
+            const bool useF = gSavedSettings.getBOOL("WildfireWeatherTempUnitF");
+            const float dispTemp = useF ? (snap.temperatureC * 1.8f + 32.0f) : snap.temperatureC;
+            const float dispFeels = useF ? (snap.feelsLikeC * 1.8f + 32.0f) : snap.feelsLikeC;
+            const char* unitTag = useF ? "F" : "C";
+            if (mTempCSlider && gSavedSettings.getBOOL("WildfireWeatherTempAuto") && !mTempCSlider->hasFocus())
+            {
+                mTempCSlider->setValue(snap.temperatureC);
+            }
+            char buf[240] = {};
             std::snprintf(
-                buf, sizeof(buf), "Preset: %s | Phase: %s (%d%%)%s%s%s",
+                buf, sizeof(buf), "Preset: %s | %.1f%s (Feels %.0f%s) | %s%s%s",
                 p.displayName,
+                dispTemp, unitTag,
+                dispFeels, unitTag,
                 firedodo_weather::weatherPhaseDisplayName(snap.phase),
-                static_cast<int>(snap.phaseProgress * 100.0f + 0.5f),
-                snap.scheduleActive ? " | Schedule" : "",
-                snap.fogBankActive ? " | Bank" : "",
-                snap.coastalFrontActive ? " | Squall Front" : "");
+                snap.scheduleActive ? " | Sched" : "",
+                snap.coastalFrontActive ? " | Squall" : (snap.fogBankActive ? " | Bank" : ""));
             mStatusPhaseText->setText(std::string(buf));
         }
     }
@@ -620,38 +920,130 @@ void LLFloaterPersonalWeather::updateStatusReadout()
     // Update Waves tab live telemetry
     if (mWavesStatus1Text && mWavesStatus2Text)
     {
-        if (!snap.active && !snap.enhancedEepActive)
+        if (!snap.hasEnhancedWater())
         {
-            mWavesStatus1Text->setText(std::string("Active: Flat water (Shared Environment)"));
-            mWavesStatus2Text->setText(std::string("Bands (Long/Mid/Chop): - | Cross: - | Sets: -"));
+            mWavesStatus1Text->setText(std::string("Flat water (Enhanced Water is off)"));
+            mWavesStatus2Text->setText(std::string());
         }
         else if (snap.waterWaveStrength <= 1e-3f)
         {
-            mWavesStatus1Text->setText(std::string("Active: Flat water (Water Waves = 0.00)"));
-            mWavesStatus2Text->setText(std::string("Bands (Long/Mid/Chop): 0.00 / 0.00 / 0.00"));
+            mWavesStatus1Text->setText(std::string(snap.hasWaterWakes() ? "Flat water (Wave Height is 0 | Wakes active)" : "Flat water (Wave Height is 0)"));
+            mWavesStatus2Text->setText(std::string());
         }
         else
         {
+            const bool manualSea = gSavedSettings.getF32("WildfireWaterSeaState") >= 0.0f;
             char w1[224] = {};
             std::snprintf(
                 w1, sizeof(w1),
-                "Effective: Length %.2fx | Pace %.2fx | Steep %.2f | Swell %d%%",
-                snap.waterWaveEffLengthScale,
-                snap.waterWaveEffSpeedScale,
-                snap.waterWaveSteepness,
-                static_cast<int>(snap.waterWaveSwellEnergy * 100.0f + 0.5f));
+                "Sea wind: %.1f m/s (%s) | Waves: %.1f m high, %.0f m long",
+                snap.seaWindMs, manualSea ? "Manual" : "Auto", snap.sea.heightM, snap.sea.lengthM);
             mWavesStatus1Text->setText(std::string(w1));
 
             char w2[224] = {};
             std::snprintf(
                 w2, sizeof(w2),
-                "Bands (L/M/C): %.2f / %.2f / %.2f | Cross %d%% | Sets %d%%",
-                snap.waterWaveLongWeight,
-                snap.waterWaveMidWeight,
-                snap.waterWaveChopWeight,
-                static_cast<int>(snap.waterWaveCrossSwell * 100.0f + 0.5f),
-                static_cast<int>(snap.waterWaveGroupStrength * 100.0f + 0.5f));
+                "White foam: %.1f%% of the open water%s",
+                snap.sea.foamShare * 100.0f,
+                (!snap.active && !snap.enhancedEepActive) ? " (Shared Env sky)" : "");
             mWavesStatus2Text->setText(std::string(w2));
+        }
+    }
+
+    // Update Surfaces tab live telemetry
+    if (mSurfacesStatus1Text && mSurfacesStatus2Text)
+    {
+        if (!snap.active)
+        {
+            mSurfacesStatus1Text->setText(std::string("Flowing Rain: Inactive (switch Mode to Personal Weather)"));
+            mSurfacesStatus2Text->setText(std::string("Snow Trails: Inactive (switch Mode to Personal Weather)"));
+        }
+        else
+        {
+            char s1[224] = {};
+            if (snap.frostCover > 0.02f || snap.iceFreeze > 0.02f)
+            {
+                std::snprintf(
+                    s1, sizeof(s1),
+                    "Thermal: Frost %d%% | Ice %d%% | Flow:%s | Wet:%d%%",
+                    static_cast<int>(snap.frostCover * 100.0f + 0.5f),
+                    static_cast<int>(snap.iceFreeze * 100.0f + 0.5f),
+                    snap.hasFlowingRain() ? "On" : "Off",
+                    static_cast<int>(snap.wetness * 100.0f + 0.5f));
+            }
+            else if (snap.hasHeatHaze() || snap.hasHeatSteam())
+            {
+                std::snprintf(
+                    s1, sizeof(s1),
+                    "Thermal: Heat Haze %d%% | Steam %d%% | Wet:%d%%",
+                    static_cast<int>(snap.heatHazeIntensity * 100.0f + 0.5f),
+                    static_cast<int>(snap.heatSteamIntensity * 100.0f + 0.5f),
+                    static_cast<int>(snap.wetness * 100.0f + 0.5f));
+            }
+            else if (!snap.flowingRainEnabled)
+            {
+                std::snprintf(s1, sizeof(s1), "Flowing Rain: Disabled");
+            }
+            else if (snap.hasFlowingRain())
+            {
+                std::snprintf(
+                    s1, sizeof(s1),
+                    "Flowing Rain: Active (%d%%) | Window Drops: %s | Wet: %d%%",
+                    static_cast<int>(snap.flowingRainStrength * 100.0f + 0.5f),
+                    snap.windowRainDropsEnabled ? "On" : "Off",
+                    static_cast<int>(snap.wetness * 100.0f + 0.5f));
+            }
+            else
+            {
+                std::snprintf(
+                    s1, sizeof(s1),
+                    "Flowing Rain: Ready (%d%%, waiting for rain/wetness)",
+                    static_cast<int>(snap.flowingRainStrength * 100.0f + 0.5f));
+            }
+            mSurfacesStatus1Text->setText(std::string(s1));
+
+            char s2[256] = {};
+            const char* qTag = (snap.snowTrailQuality >= 1u) ? "Ultra 1024 / 36m" : "Standard 512 / 24m";
+            const F32 snowCoverScaleVal = gSavedSettings.getF32("WildfireWeatherSnowCoverScale");
+            if (!snap.snowTrailsEnabled)
+            {
+                std::snprintf(s2, sizeof(s2), "Snow Trails: Disabled");
+            }
+            else if (snap.hasSnowTrails())
+            {
+                const bool blanket3DOn =
+                    snap.terrainSnowLiftEnabled && snap.shelterOcclusionEnabled &&
+                    (snap.snowDepthCm > 0.3f) && (snap.snowCover > 0.04f);
+                std::snprintf(
+                    s2, sizeof(s2),
+                    "Snow: %.1fcm | Cover:%d%% | 3D Blanket:%s | %s | Veh/Ani:%s",
+                    snap.snowDepthCm,
+                    static_cast<int>(snap.snowCover * 100.0f + 0.5f),
+                    blanket3DOn ? "On" : "Wait",
+                    (snap.snowTrailQuality >= 1u) ? "1024" : "512",
+                    snap.vehicleAnimeshTracksEnabled ? "On" : "Off");
+            }
+            else if (snowCoverScaleVal <= 0.02f && snap.snowDepthCm > 0.1f)
+            {
+                std::snprintf(
+                    s2, sizeof(s2),
+                    "3D Snow Blanket/Trails: Off (Snow Cover slider is 0%% on Weather tab)");
+            }
+            else if (snap.snowDepthCm <= 0.3f)
+            {
+                std::snprintf(
+                    s2, sizeof(s2),
+                    "3D Snow Blanket/Trails: Off (Snow Depth is 0.0 cm)");
+            }
+            else
+            {
+                std::snprintf(
+                    s2, sizeof(s2),
+                    "3D Snow Blanket/Trails: Ready (%.1f cm | %s, waiting for snow)",
+                    snap.snowDepthCm,
+                    qTag);
+            }
+            mSurfacesStatus2Text->setText(std::string(s2));
         }
     }
 
@@ -762,7 +1154,14 @@ void LLFloaterPersonalWeather::applyPresetSelection(firedodo_weather::WeatherPre
     const auto& preset = firedodo_weather::getWeatherPresetParams(presetId);
     gSavedSettings.setS32("WildfireWeatherMode", 2);
     gSavedSettings.setString("WildfireWeatherPreset", preset.key);
-    gSavedSettings.setF32("WildfireWeatherVisibilityM", preset.fogVisibilityM);
+    const auto curProfile = firedodo_weather::parseWeatherClimateProfileKey(
+        gSavedSettings.getString("WildfireWeatherClimateProfile"));
+    if (!firedodo_weather::isWeatherPresetCompatibleWithClimate(presetId, curProfile))
+    {
+        const auto nextProfile = firedodo_weather::recommendedClimateForPreset(presetId);
+        gSavedSettings.setString("WildfireWeatherClimateProfile", firedodo_weather::weatherClimateProfileKey(nextProfile));
+    }
+    gSavedSettings.setBOOL("WildfireWeatherVisibilityAuto", TRUE);
     gSavedSettings.setF32("WildfireWeatherFogScaleHeight", preset.fogScaleHeightM);
     // Selecting a manual preset pauses any active Personal Schedule and clears temporary overrides
     // so the chosen weather stays steady until the user changes it or re-enables the schedule.
@@ -830,93 +1229,109 @@ void LLFloaterPersonalWeather::onProfileComboChanged()
     {
         return;
     }
-    gSavedSettings.setString("WildfireWeatherClimateProfile", mProfileCombo->getValue().asString());
-    firedodo_weather::globalWeatherDirector().requestTemporalHistoryReset();
+    const std::string profileKey = mProfileCombo->getValue().asString();
+    gSavedSettings.setString("WildfireWeatherClimateProfile", profileKey);
+    const auto newProfile = firedodo_weather::parseWeatherClimateProfileKey(profileKey);
+    const auto curPreset = firedodo_weather::parseWeatherPresetKey(
+        gSavedSettings.getString("WildfireWeatherPreset"));
+    if (!firedodo_weather::isWeatherPresetCompatibleWithClimate(curPreset, newProfile))
+    {
+        const auto safePresetId = firedodo_weather::recommendedPresetForClimate(newProfile, curPreset);
+        const auto& safePreset = firedodo_weather::getWeatherPresetParams(safePresetId);
+        gSavedSettings.setString("WildfireWeatherPreset", safePreset.key);
+        gSavedSettings.setBOOL("WildfireWeatherVisibilityAuto", TRUE);
+        gSavedSettings.setF32("WildfireWeatherFogScaleHeight", safePreset.fogScaleHeightM);
+        firedodo_weather::globalWeatherDirector().requestTemporalHistoryReset();
+    }
+    syncControlsFromSettings();
+    updateStatusReadout();
 }
 
-void LLFloaterPersonalWeather::onSliderParameterChanged()
+void LLFloaterPersonalWeather::onTempSliderChanged()
 {
-    if (mEnhEepStrengthSlider)
+    if (!mTempCSlider)
     {
-        gSavedSettings.setF32("WildfireEnhancedEepStrength", static_cast<F32>(mEnhEepStrengthSlider->getValue().asReal()));
+        return;
     }
-    if (mWaterWaveSlider)
+    const F32 cVal = std::clamp<F32>(static_cast<F32>(mTempCSlider->getValue().asReal()), -25.0f, 45.0f);
+    gSavedSettings.setBOOL("WildfireWeatherTempAuto", FALSE);
+    gSavedSettings.setF32("WildfireWeatherTempC", cVal);
+    if (mTempAutoBtn)
     {
-        gSavedSettings.setF32("WildfireWaterWaveStrength", static_cast<F32>(mWaterWaveSlider->getValue().asReal()));
+        mTempAutoBtn->setToggleState(FALSE);
     }
-    if (mWaterGeoWaveSlider)
+    updateStatusReadout();
+}
+
+void LLFloaterPersonalWeather::onTempAutoClicked()
+{
+    const bool newAuto = !gSavedSettings.getBOOL("WildfireWeatherTempAuto");
+    gSavedSettings.setBOOL("WildfireWeatherTempAuto", newAuto);
+    if (!newAuto)
     {
-        gSavedSettings.setF32("WildfireWaterGeoWaveScale", static_cast<F32>(mWaterGeoWaveSlider->getValue().asReal()));
+        const auto curSnap = firedodo_weather::readGlobalWeatherSnapshot();
+        if (curSnap.active)
+        {
+            gSavedSettings.setF32("WildfireWeatherTempC", curSnap.temperatureC);
+        }
     }
-    if (mWaterShoreFoamSlider)
+    syncControlsFromSettings();
+    updateStatusReadout();
+}
+
+void LLFloaterPersonalWeather::onTempUnitClicked()
+{
+    const bool newUnitF = !gSavedSettings.getBOOL("WildfireWeatherTempUnitF");
+    gSavedSettings.setBOOL("WildfireWeatherTempUnitF", newUnitF);
+    syncControlsFromSettings();
+    updateStatusReadout();
+}
+
+// Stores the slider that the user has moved, and only that one: the others may show what the weather gives right now.
+void LLFloaterPersonalWeather::onSliderParameterChanged(LLUICtrl* moved)
+{
+    const auto store = [moved](const LLSliderCtrl* slider, const char* setting) {
+        if (slider && slider == moved)
+        {
+            gSavedSettings.setF32(setting, slider->getValueF32());
+        }
+    };
+    store(mEnhEepStrengthSlider, "WildfireEnhancedEepStrength");
+    store(mWaterShoreFoamSlider, "WildfireWaterShoreFoamStrength");
+    store(mWaterWhitecapSlider, "WildfireWaterWhitecapStrength");
+    store(mWaterWaveLengthSlider, "WildfireWaterWaveLengthScale");
+    store(mWaterWaveSpeedSlider, "WildfireWaterWaveSpeedScale");
+    store(mWaterWaveSteepnessSlider, "WildfireWaterWaveSteepnessScale");
+    store(mFogBaseZSlider, "WildfireWeatherFogBaseZ");
+    store(mFogScaleHSlider, "WildfireWeatherFogScaleHeight");
+    store(mRainScaleSlider, "WildfireWeatherRainScale");
+    store(mWetnessScaleSlider, "WildfireWeatherWetnessScale");
+    store(mSnowCoverScaleSlider, "WildfireWeatherSnowCoverScale");
+    store(mWindScaleSlider, "WildfireWeatherWindScale");
+    const bool manualSea = gSavedSettings.getF32("WildfireWaterSeaState") >= 0.0f;
+    if (manualSea && mWindScaleSlider && mWindScaleSlider == moved)
     {
-        gSavedSettings.setF32("WildfireWaterShoreFoamStrength", static_cast<F32>(mWaterShoreFoamSlider->getValue().asReal()));
+        // Moving Wind Strength hands sea control back to Auto so Wind Strength never feels overridden.
+        gSavedSettings.setF32("WildfireWaterSeaState", -1.0f);
+        if (mWaterSeaAutoBtn)
+        {
+            mWaterSeaAutoBtn->setToggleState(true);
+        }
     }
-    if (mWaterWaveLengthSlider)
+    store(mTransitionSlider, "WildfireWeatherTransitionSec");
+    store(mWeatherAudioVolSlider, "WildfireWeatherAudioVolume");
+    store(mFogBankVisSlider, "WildfireWeatherFogBankVisibilityM");
+    if (mWaterWaveSlider && mWaterWaveSlider == moved)
     {
-        gSavedSettings.setF32("WildfireWaterWaveLengthScale", static_cast<F32>(mWaterWaveLengthSlider->getValue().asReal()));
+        gSavedSettings.setF32("WildfireWaterWaveStrength", firedodo_weather::seaWavesForHeightFactor(mWaterWaveSlider->getValueF32()));
     }
-    if (mWaterWaveSpeedSlider)
+    if (mWindDirSlider && mWindDirSlider == moved)
     {
-        gSavedSettings.setF32("WildfireWaterWaveSpeedScale", static_cast<F32>(mWaterWaveSpeedSlider->getValue().asReal()));
+        const F32 uiWindDir = mWindDirSlider->getValueF32();
+        gSavedSettings.setF32("WildfireWeatherWindDirectionDeg", (uiWindDir < 0.0f) ? -1.0f : uiWindDir);
     }
-    if (mWaterWaveSteepnessSlider)
-    {
-        gSavedSettings.setF32("WildfireWaterWaveSteepnessScale", static_cast<F32>(mWaterWaveSteepnessSlider->getValue().asReal()));
-    }
-    if (mWaterWaveCrossSwellSlider)
-    {
-        gSavedSettings.setF32("WildfireWaterWaveCrossSwell", static_cast<F32>(mWaterWaveCrossSwellSlider->getValue().asReal()));
-    }
-    if (mWaterWaveGroupSlider)
-    {
-        gSavedSettings.setF32("WildfireWaterWaveGroupStrength", static_cast<F32>(mWaterWaveGroupSlider->getValue().asReal()));
-    }
-    if (mVisibilitySlider)
-    {
-        gSavedSettings.setF32("WildfireWeatherVisibilityM", static_cast<F32>(mVisibilitySlider->getValue().asReal()));
-    }
-    if (mFogBaseZSlider)
-    {
-        gSavedSettings.setF32("WildfireWeatherFogBaseZ", static_cast<F32>(mFogBaseZSlider->getValue().asReal()));
-    }
-    if (mFogScaleHSlider)
-    {
-        gSavedSettings.setF32("WildfireWeatherFogScaleHeight", static_cast<F32>(mFogScaleHSlider->getValue().asReal()));
-    }
-    if (mRainScaleSlider)
-    {
-        gSavedSettings.setF32("WildfireWeatherRainScale", static_cast<F32>(mRainScaleSlider->getValue().asReal()));
-    }
-    if (mWetnessScaleSlider)
-    {
-        gSavedSettings.setF32("WildfireWeatherWetnessScale", static_cast<F32>(mWetnessScaleSlider->getValue().asReal()));
-    }
-    if (mSnowCoverScaleSlider)
-    {
-        gSavedSettings.setF32("WildfireWeatherSnowCoverScale", static_cast<F32>(mSnowCoverScaleSlider->getValue().asReal()));
-    }
-    if (mWindScaleSlider)
-    {
-        gSavedSettings.setF32("WildfireWeatherWindScale", static_cast<F32>(mWindScaleSlider->getValue().asReal()));
-    }
-    if (mWindDirSlider)
-    {
-        gSavedSettings.setF32("WildfireWeatherWindDirectionDeg", static_cast<F32>(mWindDirSlider->getValue().asReal()));
-    }
-    if (mTransitionSlider)
-    {
-        gSavedSettings.setF32("WildfireWeatherTransitionSec", static_cast<F32>(mTransitionSlider->getValue().asReal()));
-    }
-    if (mWeatherAudioVolSlider)
-    {
-        gSavedSettings.setF32("WildfireWeatherAudioVolume", static_cast<F32>(mWeatherAudioVolSlider->getValue().asReal()));
-    }
-    if (mFogBankVisSlider)
-    {
-        gSavedSettings.setF32("WildfireWeatherFogBankVisibilityM", static_cast<F32>(mFogBankVisSlider->getValue().asReal()));
-    }
-    firedodo_weather::globalWeatherDirector().requestTemporalHistoryReset();
+    // Parameter sliders take effect continuously without wiping persistent snow trails,
+    // ocean foam, cloud, or volumetric fog history (mode/preset/preview switches still reset).
 }
 
 void LLFloaterPersonalWeather::onShelterCheckChanged()
@@ -926,6 +1341,7 @@ void LLFloaterPersonalWeather::onShelterCheckChanged()
         return;
     }
     gSavedSettings.setBOOL("WildfireWeatherShelterOcclusion", mShelterCheck->get());
+    syncControlsFromSettings();
 }
 
 void LLFloaterPersonalWeather::onAvatarWeatherCheckChanged()
@@ -935,6 +1351,77 @@ void LLFloaterPersonalWeather::onAvatarWeatherCheckChanged()
         return;
     }
     gSavedSettings.setBOOL("WildfireWeatherAvatarSurface", mAvatarWeatherCheck->get());
+}
+
+void LLFloaterPersonalWeather::onSurfaceControlsChanged()
+{
+    if (mFlowingRainCheck)
+    {
+        gSavedSettings.setBOOL("WildfireWeatherFlowingRain", mFlowingRainCheck->get());
+    }
+    if (mFlowingRainStrengthSlider)
+    {
+        gSavedSettings.setF32("WildfireWeatherFlowingRainStrength", static_cast<F32>(mFlowingRainStrengthSlider->getValue().asReal()));
+    }
+    if (mWindowRainDropsCheck)
+    {
+        gSavedSettings.setBOOL("WildfireWeatherWindowRainDrops", mWindowRainDropsCheck->get());
+    }
+    if (mSnowTrailsCheck)
+    {
+        gSavedSettings.setBOOL("WildfireWeatherSnowTrails", mSnowTrailsCheck->get());
+    }
+    if (mSnowDepthCmSlider)
+    {
+        gSavedSettings.setF32("WildfireWeatherSnowDepthCm", static_cast<F32>(mSnowDepthCmSlider->getValue().asReal()));
+    }
+    if (mSnowTrailQualityCombo)
+    {
+        const U32 q = (mSnowTrailQualityCombo->getValue().asInteger() >= 1) ? 1u : 0u;
+        gSavedSettings.setU32("WildfireWeatherSnowTrailQuality", q);
+    }
+    if (mTerrainSnowLiftCheck)
+    {
+        gSavedSettings.setBOOL("WildfireWeatherTerrainSnowLift", mTerrainSnowLiftCheck->get());
+    }
+    if (mVehAnimeshTracksCheck)
+    {
+        gSavedSettings.setBOOL("WildfireWeatherVehicleAnimeshTracks", mVehAnimeshTracksCheck->get());
+    }
+    if (mRainSplashesDripsCheck)
+    {
+        gSavedSettings.setBOOL("WildfireWeatherRainSplashesAndDrips", mRainSplashesDripsCheck->get());
+    }
+    if (mSnowSpindriftBreathCheck)
+    {
+        gSavedSettings.setBOOL("WildfireWeatherSnowSpindriftAndBreath", mSnowSpindriftBreathCheck->get());
+    }
+    if (mSnowFootstepAudioCheck)
+    {
+        gSavedSettings.setBOOL("WildfireWeatherSnowFootstepAudio", mSnowFootstepAudioCheck->get());
+    }
+    if (mKeepSnowCheck)
+    {
+        gSavedSettings.setBOOL("WildfireWeatherKeepSnow", mKeepSnowCheck->get());
+    }
+    if (mThermalSurfaceFxCheck)
+    {
+        gSavedSettings.setBOOL("WildfireWeatherThermalSurfaceFx", mThermalSurfaceFxCheck->get());
+    }
+    if (mThermalPhaseCouplingCheck)
+    {
+        gSavedSettings.setBOOL("WildfireWeatherTempPhaseCoupling", mThermalPhaseCouplingCheck->get());
+    }
+    if (mHeatHazeCheck)
+    {
+        gSavedSettings.setBOOL("WildfireWeatherHeatHaze", mHeatHazeCheck->get());
+    }
+    if (mHeatHazeStrengthSlider)
+    {
+        gSavedSettings.setF32("WildfireWeatherHeatHazeStrength", static_cast<F32>(mHeatHazeStrengthSlider->getValue().asReal()));
+    }
+    syncControlsFromSettings();
+    updateStatusReadout();
 }
 
 void LLFloaterPersonalWeather::onVolCloudsCheckChanged()
@@ -993,25 +1480,98 @@ void LLFloaterPersonalWeather::onWindDirAutoClicked()
     syncControlsFromSettings();
 }
 
-void LLFloaterPersonalWeather::onWaterCrossAutoClicked()
+// Moving a slider that is on Auto takes it over from the weather. Clicking Auto hands it back, or keeps what it shows.
+void LLFloaterPersonalWeather::onVisibilityChanged()
 {
-    gSavedSettings.setF32("WildfireWaterWaveCrossSwell", -1.0f);
+    gSavedSettings.setF32("WildfireWeatherVisibilityM", mVisibilitySlider->getValueF32());
+    gSavedSettings.setBOOL("WildfireWeatherVisibilityAuto", FALSE);
     syncControlsFromSettings();
 }
 
-void LLFloaterPersonalWeather::onWaterGroupsAutoClicked()
+void LLFloaterPersonalWeather::onVisibilityAutoClicked()
 {
-    gSavedSettings.setF32("WildfireWaterWaveGroupStrength", -1.0f);
+    if (gSavedSettings.getBOOL("WildfireWeatherVisibilityAuto"))
+    {
+        onVisibilityChanged();
+        return;
+    }
+    gSavedSettings.setBOOL("WildfireWeatherVisibilityAuto", TRUE);
+    syncControlsFromSettings();
+}
+
+void LLFloaterPersonalWeather::onWaterSeaChanged()
+{
+    gSavedSettings.setF32("WildfireWaterSeaState", mWaterSeaSlider->getValueF32());
+    syncControlsFromSettings();
+}
+
+void LLFloaterPersonalWeather::onWaterSeaAutoClicked()
+{
+    const bool wasAuto = gSavedSettings.getF32("WildfireWaterSeaState") < 0.0f;
+    gSavedSettings.setF32("WildfireWaterSeaState", wasAuto ? mWaterSeaSlider->getValueF32() : -1.0f);
+    syncControlsFromSettings();
+}
+
+void LLFloaterPersonalWeather::onWaterSwellChanged()
+{
+    gSavedSettings.setF32("WildfireWaterWaveCrossSwell", mWaterWaveCrossSwellSlider->getValueF32());
+    syncControlsFromSettings();
+}
+
+void LLFloaterPersonalWeather::onWaterCrossAutoClicked()
+{
+    const bool wasAuto = gSavedSettings.getF32("WildfireWaterWaveCrossSwell") < 0.0f;
+    gSavedSettings.setF32("WildfireWaterWaveCrossSwell", (wasAuto && mWaterWaveCrossSwellSlider) ? mWaterWaveCrossSwellSlider->getValueF32() : -1.0f);
+    syncControlsFromSettings();
+}
+
+void LLFloaterPersonalWeather::onWaterRealWavesChanged()
+{
+    if (mWaterRealWavesCheck->get())
+    {
+        gSavedSettings.getControl("WildfireWaterGeoWaveScale")->resetToDefault(true);
+    }
+    else
+    {
+        gSavedSettings.setF32("WildfireWaterGeoWaveScale", 0.0f);
+    }
+}
+
+void LLFloaterPersonalWeather::selectWavesTab()
+{
+    if (LLTabContainer* tabs = findChild<LLTabContainer>("weather_tabs"))
+    {
+        tabs->selectTabByName("panel_weather_waves");
+    }
+}
+
+void LLFloaterPersonalWeather::onWaterEnhancedChanged()
+{
+    if (!mWaterEnhancedCheck)
+    {
+        return;
+    }
+    gSavedSettings.setBOOL("WildfireWaterEnhanced", mWaterEnhancedCheck->get());
+    syncControlsFromSettings();
+}
+
+void LLFloaterPersonalWeather::onWaterWakesChanged()
+{
+    if (!mWaterWakesCheck)
+    {
+        return;
+    }
+    gSavedSettings.setBOOL("WildfireWaterWakesEnabled", mWaterWakesCheck->get());
     syncControlsFromSettings();
 }
 
 void LLFloaterPersonalWeather::onWaterResetAutoClicked()
 {
-    gSavedSettings.setF32("WildfireWaterWaveLengthScale", 1.0f);
-    gSavedSettings.setF32("WildfireWaterWaveSpeedScale", 1.0f);
-    gSavedSettings.setF32("WildfireWaterWaveSteepnessScale", 1.0f);
-    gSavedSettings.setF32("WildfireWaterWaveCrossSwell", -1.0f);
-    gSavedSettings.setF32("WildfireWaterWaveGroupStrength", -1.0f);
+    for (const char* name : kAdvancedSeaSettings)
+    {
+        gSavedSettings.getControl(name)->resetToDefault(true);
+    }
+    gSavedSettings.getControl("WildfireWaterGeoWaveScale")->resetToDefault(true);
     syncControlsFromSettings();
 }
 
@@ -1062,11 +1622,31 @@ void LLFloaterPersonalWeather::onStartCoastalFrontHere()
     {
         gSavedSettings.setS32("WildfireWeatherMode", 2);
         const std::string curPreset = gSavedSettings.getString("WildfireWeatherPreset");
-        if (curPreset == "clear")
+        const auto curPresetId = firedodo_weather::parseWeatherPresetKey(curPreset);
+        const auto& curPresetParams = firedodo_weather::getWeatherPresetParams(curPresetId);
+        // V7: Any dry preset (Clear, Partly Cloudy, Overcast, Fog, Mist) has zero rain/snow/hail;
+        // switch to Rain when starting a squall so the approaching front visibly precipitates.
+        if (curPresetParams.rainRate <= 0.02f && curPresetParams.snowRate <= 0.02f && curPresetParams.hailRate <= 0.02f)
         {
             applyPresetSelection(firedodo_weather::WeatherPresetId::Rain);
         }
-        const F32 headingDeg = gSavedSettings.getF32("WildfireWeatherCoastalFrontHeading");
+        // V7: Align the squall approach direction with active Wind Dir (or current wind vector when Auto).
+        F32 headingDeg = gSavedSettings.getF32("WildfireWeatherWindDirectionDeg");
+        if (!std::isfinite(headingDeg) || headingDeg < 0.0f)
+        {
+            const auto snap = firedodo_weather::readGlobalWeatherSnapshot();
+            const float wLenSq = snap.windXY[0] * snap.windXY[0] + snap.windXY[1] * snap.windXY[1];
+            if (wLenSq > 1e-4f)
+            {
+                headingDeg = std::atan2(snap.windXY[1], snap.windXY[0]) * 57.2957795f;
+                if (headingDeg < 0.0f) headingDeg += 360.0f;
+            }
+            else
+            {
+                headingDeg = gSavedSettings.getF32("WildfireWeatherCoastalFrontHeading");
+            }
+        }
+        gSavedSettings.setF32("WildfireWeatherCoastalFrontHeading", headingDeg);
         const F32 rad = headingDeg * 0.017453292519943295f;
         // Anchor 55m upwind of the camera so the squall visually sweeps across the view.
         gSavedSettings.setF32("WildfireWeatherCoastalFrontX", camPos.mV[VX] - std::cos(rad) * 55.0f);
@@ -1195,6 +1775,7 @@ void LLFloaterPersonalWeather::refreshScheduleSlotsList(int selectRowIndex)
         row["columns"][0]["column"] = "col_time";
         row["columns"][0]["value"] = firedodo_weather::formatScheduleDayMinuteHHMM(static_cast<float>(e.startMinute));
         row["columns"][1]["column"] = "col_weather";
+        std::string weatherDesc;
         if (e.isRandom)
         {
             if (e.randomPool == firedodo_weather::WeatherRandomPool::CustomMask)
@@ -1202,17 +1783,17 @@ void LLFloaterPersonalWeather::refreshScheduleSlotsList(int selectRowIndex)
                 const std::uint32_t effMask =
                     firedodo_weather::weatherRandomPoolPresetMask(e.randomPool, e.customPresetMask);
                 unsigned count = 0u;
-                for (unsigned bi = 0u; bi < 12u; ++bi)
+                for (unsigned bi = 0u; bi < static_cast<unsigned>(firedodo_weather::WeatherPresetId::Count); ++bi)
                 {
                     if ((effMask & (1u << bi)) != 0u) ++count;
                 }
                 char cBuf[64] = {};
                 std::snprintf(cBuf, sizeof(cBuf), "Random: Custom (%u presets)", count);
-                row["columns"][1]["value"] = std::string(cBuf);
+                weatherDesc = cBuf;
             }
             else
             {
-                row["columns"][1]["value"] =
+                weatherDesc =
                     std::string("Random: ") + firedodo_weather::weatherRandomPoolDisplayName(e.randomPool);
             }
             char ivBuf[24] = {};
@@ -1222,11 +1803,18 @@ void LLFloaterPersonalWeather::refreshScheduleSlotsList(int selectRowIndex)
         }
         else
         {
-            row["columns"][1]["value"] =
+            weatherDesc =
                 std::string(firedodo_weather::getWeatherPresetParams(e.fixedPreset).displayName);
             row["columns"][2]["column"] = "col_interval";
             row["columns"][2]["value"] = std::string("-");
         }
+        if (e.hasTempOverride)
+        {
+            char tBuf[24] = {};
+            std::snprintf(tBuf, sizeof(tBuf), " (%.0fC)", e.targetTempC);
+            weatherDesc += tBuf;
+        }
+        row["columns"][1]["value"] = weatherDesc;
         mScheduleSlotsList->addElement(row, ADD_BOTTOM);
     }
 
@@ -1279,6 +1867,11 @@ void LLFloaterPersonalWeather::syncScheduleControlsFromState()
     if (mSlotPoolCombo)
     {
         mSlotPoolCombo->setEnabled(isRandomSlot);
+    }
+    if (mSlotTempCSpin)
+    {
+        const bool slotTempOn = mSlotTempCheck ? static_cast<bool>(mSlotTempCheck->get()) : false;
+        mSlotTempCSpin->setEnabled(slotTempOn);
     }
     const bool isCustomPool = isRandomSlot && mSlotPoolCombo &&
         (firedodo_weather::parseWeatherRandomPoolKey(mSlotPoolCombo->getValue().asString()) ==
@@ -1342,8 +1935,34 @@ void LLFloaterPersonalWeather::onScheduleRollNowClicked()
     gSavedSettings.setBOOL("WildfireWeatherScheduleEnabled", TRUE);
     gSavedSettings.setBOOL("WildfireWeatherPreviewLocked", FALSE);
     pushEditingScheduleLive();
-    firedodo_weather::globalWeatherDirector().requestScheduleRandomRollNow();
-    mScheduleToastText = "Rolled new random weather for active Random slot.";
+    // V21: Check whether the active slot is actually Random before claiming weather was rolled.
+    const auto curSnap = firedodo_weather::globalWeatherDirector().currentSnapshot();
+    bool activeIsRandom = curSnap.scheduleActive ? curSnap.scheduleIsRandomSlot : false;
+    if (!curSnap.scheduleActive && !mEditingSchedule.entries.empty())
+    {
+        S32 selIdx = 0;
+        if (mScheduleSlotsList)
+        {
+            if (LLScrollListItem* item = mScheduleSlotsList->getFirstSelected())
+            {
+                const S32 idx = item->getValue().asInteger();
+                if (idx >= 0 && static_cast<std::size_t>(idx) < mEditingSchedule.entries.size())
+                {
+                    selIdx = idx;
+                }
+            }
+        }
+        activeIsRandom = mEditingSchedule.entries[static_cast<std::size_t>(selIdx)].isRandom;
+    }
+    if (activeIsRandom)
+    {
+        firedodo_weather::globalWeatherDirector().requestScheduleRandomRollNow();
+        mScheduleToastText = "Rolled new random weather for active Random slot.";
+    }
+    else
+    {
+        mScheduleToastText = "Active slot is fixed (not Random) - select or enable a Random slot to roll.";
+    }
     mScheduleToastExpireSec = LLTimer::getElapsedSeconds() + 3.5;
     syncControlsFromSettings();
     updateStatusReadout();
@@ -1482,9 +2101,9 @@ void LLFloaterPersonalWeather::onScheduleNewClicked()
     mEditingSchedule.cycleHours = std::clamp<F32>(
         gSavedSettings.getF32("WildfireWeatherScheduleCycleHours"), 0.25f, 24.0f);
     mEditingSchedule.entries = {
-        {360u,  false, firedodo_weather::WeatherPresetId::Fog,   firedodo_weather::WeatherRandomPool::NordicCoast, 0x0FFFu, 15u},
-        {540u,  true,  firedodo_weather::WeatherPresetId::Clear, firedodo_weather::WeatherRandomPool::NordicCoast, 0x0FFFu, 15u},
-        {1080u, false, firedodo_weather::WeatherPresetId::Clear, firedodo_weather::WeatherRandomPool::NordicCoast, 0x0FFFu, 15u},
+        {360u,  false, firedodo_weather::WeatherPresetId::Fog,   firedodo_weather::WeatherRandomPool::NordicCoast, 0x1FFFu, 15u},
+        {540u,  true,  firedodo_weather::WeatherPresetId::Clear, firedodo_weather::WeatherRandomPool::NordicCoast, 0x1FFFu, 15u},
+        {1080u, false, firedodo_weather::WeatherPresetId::Clear, firedodo_weather::WeatherRandomPool::NordicCoast, 0x1FFFu, 15u},
     };
     if (mScheduleNameEdit)
     {
@@ -1529,6 +2148,14 @@ void LLFloaterPersonalWeather::onScheduleSlotSelected()
     {
         mSlotRandomCheck->set(e.isRandom);
     }
+    if (mSlotTempCheck)
+    {
+        mSlotTempCheck->set(e.hasTempOverride);
+    }
+    if (mSlotTempCSpin)
+    {
+        mSlotTempCSpin->setValue(static_cast<F32>(e.targetTempC));
+    }
     if (mSlotPresetCombo)
     {
         mSlotPresetCombo->setValue(LLSD(firedodo_weather::weatherPresetKey(e.fixedPreset)));
@@ -1558,6 +2185,11 @@ void LLFloaterPersonalWeather::onSlotRandomCheckChanged()
     syncScheduleControlsFromState();
 }
 
+void LLFloaterPersonalWeather::onSlotTempCheckChanged()
+{
+    syncScheduleControlsFromState();
+}
+
 void LLFloaterPersonalWeather::onSlotPoolComboChanged()
 {
     if (mSlotPoolCombo)
@@ -1565,7 +2197,7 @@ void LLFloaterPersonalWeather::onSlotPoolComboChanged()
         const auto pool = firedodo_weather::parseWeatherRandomPoolKey(mSlotPoolCombo->getValue().asString());
         if (pool != firedodo_weather::WeatherRandomPool::CustomMask)
         {
-            const std::uint32_t mask = firedodo_weather::weatherRandomPoolPresetMask(pool, 0x0FFFu);
+            const std::uint32_t mask = firedodo_weather::weatherRandomPoolPresetMask(pool, 0x1FFFu);
             for (std::size_t ci = 0u; ci < mCustomPoolChecks.size(); ++ci)
             {
                 if (mCustomPoolChecks[ci])
@@ -1605,6 +2237,10 @@ void LLFloaterPersonalWeather::onSlotAddUpdateClicked()
     entry.randomIntervalMin = mSlotRandomIntervalSlider
         ? static_cast<std::uint16_t>(std::clamp<S32>(static_cast<S32>(mSlotRandomIntervalSlider->getValue().asReal() + 0.5), 1, 180))
         : 15u;
+    entry.hasTempOverride = mSlotTempCheck ? static_cast<bool>(mSlotTempCheck->get()) : false;
+    entry.targetTempC = mSlotTempCSpin
+        ? std::clamp<F32>(static_cast<F32>(mSlotTempCSpin->getValue().asReal()), -25.0f, 45.0f)
+        : 16.0f;
 
     mEditingSchedule.entries.push_back(entry);
     pushEditingScheduleLive();

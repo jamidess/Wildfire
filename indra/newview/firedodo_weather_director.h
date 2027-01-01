@@ -14,6 +14,9 @@
 
 #pragma once
 
+#include "firedodo_weather_daylight.h"
+#include "firedodo_weather_sea_state.h"
+
 #include <array>
 #include <cstdint>
 #include <mutex>
@@ -30,6 +33,13 @@ namespace firedodo_weather
         PersonalWeather = 2u
     };
 
+    enum class EnhancedWaterChoice : std::uint8_t
+    {
+        FollowWeather = 0u, // Default for headless configs/tests: off in SharedEnvironment, on otherwise.
+        Off = 1u,
+        On = 2u
+    };
+
     enum class WeatherPresetId : std::uint8_t
     {
         Clear = 0u,
@@ -44,7 +54,8 @@ namespace firedodo_weather
         HeavySnow = 9u,
         Blizzard = 10u,
         Thunderstorm = 11u,
-        Count = 12u
+        Hail = 12u,
+        Count = 13u
     };
 
     enum class WeatherClimateProfile : std::uint8_t
@@ -53,7 +64,8 @@ namespace firedodo_weather
         NordicCoast = 1u,
         Temperate = 2u,
         AlpineWinter = 3u,
-        Count = 4u
+        AridHeat = 4u,
+        Count = 5u
     };
 
     enum class WeatherPhase : std::uint8_t
@@ -91,8 +103,10 @@ namespace firedodo_weather
         bool isRandom = false;
         WeatherPresetId fixedPreset = WeatherPresetId::Clear;
         WeatherRandomPool randomPool = WeatherRandomPool::NordicCoast;
-        std::uint32_t customPresetMask = 0x0FFFu; // bits [0..11] = WeatherPresetId
+        std::uint32_t customPresetMask = 0x1FFFu; // bits [0..12] = WeatherPresetId
         std::uint16_t randomIntervalMin = 15u;    // real minutes between random rolls [1..180]
+        bool hasTempOverride = false;             // optional per-slot target temperature override
+        float targetTempC = 16.0f;                // [-25..+45] C when hasTempOverride is true
     };
 
     struct WeatherSchedule
@@ -122,17 +136,12 @@ namespace firedodo_weather
         float wetnessTarget = 0.0f;      // [0..1]
         float snowCoverTarget = 0.0f;    // [0..1]
         float thunderRate = 0.0f;        // [0..1]
-        float sunlightDim = 0.0f;        // [0..1] fraction of direct sunlight attenuated
-        float ambientBoost = 0.0f;       // [0..1] fraction of ambient boost under overcast sky
-        // Per-weather wave profile (Section 9B+ spectral bands, intervals, steepness & swell memory)
-        float waveLengthScale = 1.0f;    // [0.4..2.5] shifts energy across long swell / mid / chop bands
-        float waveSpeedScale = 1.0f;     // [0.25..2.5] pace/interval multiplier on deep-water omega
-        float waveSteepness = 0.60f;     // [0.2..1.4] Gerstner crest pinch / choppiness
-        float waveCrossSwell = 0.12f;    // [0..1] secondary cross-swell train weight (uses EEP w2Dir)
-        float waveGroupStrength = 0.32f; // [0..1] slow wave-set / calm-interval envelope strength
-        float waveSpreadExp = 8.5f;      // [2..14] directional cone sharpness (lower = wider storm sea)
-        float waveSwellTarget = 0.35f;   // [0..1.5] slow-decaying swell memory target
-        float waveEnergyFloor = 0.0f;    // [0..1.5] min effective wave strength in severe storms
+        float sunlightDim = 0.0f;        // [0..1] what the clouds take of the sun's colour (firedodo_weather_daylight.h)
+        // The wind that has built the sea in this weather. It has blown over open water for hours, so it is
+        // stronger than the wind on land. It decides the waves and the foam (firedodo_weather_sea_state.h).
+        float seaWindMs = 1.5f;          // [0..24] m/s
+        float baseTempC = 16.0f;         // [-25..+45] typical air temperature (C) for Auto mode
+        float hailRate = 0.0f;           // [0..1] hard ice hailstone intensity (Hail preset)
     };
 
     struct WeatherDirectorConfig
@@ -143,18 +152,20 @@ namespace firedodo_weather
         std::uint32_t localSeed = 4815u;
 
         // Enhanced EEP & Region Water waves (Section 5B & 9B/9C/9E)
+        EnhancedWaterChoice enhancedWater = EnhancedWaterChoice::FollowWeather;
+        bool waterWakesEnabled = true;          // client-local boat, watercraft, and swimmer wake foam
         float enhancedEepStrength = 0.75f;      // [0..1.5]
-        float waterWaveStrength = 0.0f;         // [0..1.5], 0 = exact flat water (normal slope)
-        float waterGeoWaveScale = 0.75f;        // [0..1.5], 0 = exact flat water (geometric displacement)
+        float waterSeaState = -1.0f;            // < 0 = follows the weather, 0..5 = Calm .. Violent storm
+        float waterWaveStrength = 0.0f;         // [0..1.5], 0 = exact flat water, 0.5 = as the weather has it
+        float waterGeoWaveScale = 0.75f;        // 0 = waves are only drawn on flat water, more = the water itself moves
         float waterShoreFoamStrength = 0.85f;   // [0..1.5], depth-driven shoreline foam
-        float waterWaveLengthScale = 1.0f;      // [0.4..2.5], multiplier around weather/EEP wavelength
-        float waterWaveSpeedScale = 1.0f;       // [0.25..2.5], multiplier on wave pace/interval
-        float waterWaveSteepnessScale = 1.0f;   // [0.2..2.0], multiplier on crest sharpness/choppiness
-        float waterWaveCrossSwell = -1.0f;      // < 0 = auto (weather/EEP w2Dir), [0..1] = manual override
-        float waterWaveGroupStrength = -1.0f;   // < 0 = auto (weather preset), [0..1] = manual wave-set override
+        float waterWhitecapStrength = 1.0f;     // [0..2.0], foam of breaking waves, 1 = as much as in nature
+        float waterWaveLengthScale = 1.0f;      // [0.5..2.0], how far it is between the crests, 1 = as the weather has it
+        float waterWaveSpeedScale = 1.0f;       // [0.25..2.5], multiplier on the pace of the waves, 1 = real time
+        float waterWaveSteepnessScale = 1.0f;   // [0.2..2.0], how sharp the crests are, 1 = as the weather has it
+        float waterWaveCrossSwell = -1.0f;      // < 0 = auto, [0..0.75] = share of old swell from another direction
         float eepWaveletScale = 2.0f;           // EEP LLSettingsWater normalScale.x hint
-        float eepWave1Speed = 1.13f;            // EEP |wave1_dir| speed/energy hint
-        float eepWave2Speed = 1.61f;            // EEP |wave2_dir| cross-swell hint
+        std::array<float, 2> eepWaveDirXY{0.0f, 0.0f}; // EEP LLSettingsWater wave1Dir hint
 
         // Phase 4: Volumetric 3D Clouds & LGPL Hybrid Weather Audio
         bool volumetricCloudsEnabled = true;   // quarter-res 3D Perlin-Worley clouds + 2D cloud map
@@ -174,6 +185,30 @@ namespace firedodo_weather
         bool shelterOcclusionEnabled = true;   // top-down roof shelter map occlusion
         bool avatarWeatherEnabled = true;      // rain wetness & snow dusting on own + other avatars outdoors
 
+        // Phase 5: 3-Zone Flowing Rain (walls/windows/slopes/flat) & RDR2-Style Deep Snow + Footprints
+        bool flowingRainEnabled = true;        // animated rain rivulets, slope streams & wind-driven sheet flow
+        float flowingRainStrength = 1.0f;      // [0..1.5] flowing rain strength multiplier
+        bool windowRainDropsEnabled = true;    // stick-slip raindrop streaks on exterior glass/windows
+        bool snowTrailsEnabled = true;         // persistent GPU snow trail map + POM snow depth & footprints
+        float snowDepthCm = 8.0f;              // [0..30] cm target deep snow cover thickness
+        std::uint32_t snowTrailQuality = 0u;   // 0 = Standard (512 / 24m), 1 = Ultra (1024 / 36m)
+        bool terrainSnowLiftEnabled = true;    // Stage 2C: synced 3D terrain snow silhouette lift
+        bool vehicleAnimeshTracksEnabled = true; // Stage 2C: physical vehicle wheel tracks & Animesh animal tracks
+        // Phase 5+: AAA Weather Atmosphere FX & Snow Footstep Audio
+        bool rainSplashesAndDripsEnabled = true;    // B2 rain impact splashes + B3 roof eave drips
+        bool snowSpindriftAndBreathEnabled = true;  // B4 blizzard ground spindrift + B5 cold breath vapor
+        bool snowFootstepAudioEnabled = true;       // B1 synthesized snow crunch footsteps outdoors
+        bool keepSnow = false;                      // preserve accumulated snow cover when switching to Clear/Fog
+
+        // Phase 6: Physical Temperature Axis (-25..+45 C), Frost/Ice, Phase Coupling & Heat Haze
+        bool temperatureAuto = true;                // true = profile + preset + EEP sun elevation diurnal curve
+        float temperatureManualC = 16.0f;           // [-25..+45] C when temperatureAuto == false
+        bool thermalPhaseCoupling = true;           // temp drives Rain <-> Sleet <-> Snow phase & melt/freeze
+        bool thermalSurfaceFxEnabled = true;        // hoarfrost, window frost, frozen puddles, shore rim ice, heat steam
+        bool heatHazeEnabled = true;                // daytime sunlit thermal shimmer (> 28 C)
+        float heatHazeStrength = 1.0f;              // [0..1.5] heat haze intensity multiplier
+        float sunElevationSin = 0.50f;              // [-1..1] Z component of unit EEP sun direction (diurnal & haze gate)
+
         // Local OBB Fog Bank (Section 3 & 5C)
         bool fogBankEnabled = false;
         std::array<float, 3> fogBankCenter{128.0f, 128.0f, 22.0f};
@@ -192,6 +227,7 @@ namespace firedodo_weather
         // Photo preview reproducible timeline
         bool previewLocked = false;            // photo-preview reproducible timeline lock
         float previewTimeline01 = 0.5f;        // [0..1] scrub position across full weather arc
+        bool cloudsPaused = false;             // V9: pauses 3D volumetric clouds & cloud map drift alongside EEP clouds
         std::array<float, 2> regionWindXY{1.0f, 0.25f}; // region wind hint (m/s)
         std::array<float, 3> camWorldPos{128.0f, 128.0f, 22.0f}; // camera world pos for 3D bolt placement
         std::array<float, 2> camForwardXY{0.0f, 1.0f};           // camera horizontal look dir for FOV bolt placement
@@ -211,27 +247,23 @@ namespace firedodo_weather
     {
         bool active = false;                   // true only in PersonalWeather mode
         bool enhancedEepActive = false;        // true in EnhancedEep mode (never starts rain/snow!)
+        bool enhancedWaterActive = false;      // true whenever Enhanced Water (3D waves/foam/wakes) is enabled
+        bool waterWakesEnabled = false;        // true when boat/swimmer wakes run under Enhanced Water
         WeatherMode mode = WeatherMode::SharedEnvironment;
         WeatherPresetId targetPreset = WeatherPresetId::Clear;
         WeatherClimateProfile climateProfile = WeatherClimateProfile::Manual;
         WeatherPhase phase = WeatherPhase::Clear;
         float phaseProgress = 0.0f;            // [0..1]
         float weatherTimeSec = 0.0f;           // monotonic (live) or deterministic (photo preview)
+        float cloudTimeSec = 0.0f;             // V9: monotonic cloud evolution time frozen when Pause EEP Clouds is on
         float enhancedEepStrength = 0.0f;      // [0..1.5]
-        float waterWaveStrength = 0.0f;        // [0..1.5], 0 = exact flat water (normal slope)
-        float waterGeoWaveScale = 0.0f;        // [0..1.5], 0 = exact flat water (vertex displacement)
+        float waterWaveStrength = 0.0f;        // [0..1.5], 0 = exact flat water
+        float waterGeoWaveScale = 0.0f;        // 0 = waves are only drawn on flat water, more = the water itself moves
         float waterShoreFoamStrength = 0.0f;   // [0..1.5], depth-driven shoreline foam
-        float waterWaveLongWeight = 0.55f;     // [0..2.0], ~32-62m long swell band weight
-        float waterWaveMidWeight = 1.05f;      // [0..2.0], ~12-23m mid wind-wave band weight
-        float waterWaveChopWeight = 0.90f;     // [0..2.0], ~6-9.5m short chop band weight
-        float waterWaveSteepness = 0.65f;      // [0.1..1.4], Gerstner crest sharpness
         float waterWavePhaseTimeSec = 0.0f;    // monotonically integrated phase clock (frozen in Photo Preview)
-        float waterWaveGroupStrength = 0.32f;  // [0..1.0], travelling wave-set / calm-interval envelope
-        float waterWaveCrossSwell = 0.12f;     // [0..1.0], secondary crossing swell weight (EEP w2Dir)
-        float waterWaveSpreadExp = 8.5f;       // [2.0..14.0], directional cone sharpness
-        float waterWaveSwellEnergy = 0.35f;    // [0..1.5], lagged post-storm swell memory (telemetry)
-        float waterWaveEffLengthScale = 1.0f;  // effective wavelength scale after preset/EEP/profile/user
-        float waterWaveEffSpeedScale = 1.0f;   // effective pace/interval scale after preset/EEP/profile/user
+        float seaWindMs = 0.0f;                // [0..24] m/s, the wind that has built this sea
+        std::array<float, 2> seaDirXY{1.0f, 0.0f}; // unit vector, where the waves go
+        RegionSeaState sea{};                  // how high, long, steep and white, after the user's sliders
         bool volumetricCloudsEnabled = false;  // Phase 4 quarter-res volumetric 3D clouds
         bool weatherAudioEnabled = false;      // Phase 4 local hybrid weather audio
         float weatherAudioVolume = 0.75f;      // [0..1.5] weather audio gain multiplier
@@ -244,8 +276,8 @@ namespace firedodo_weather
         std::array<float, 3> lightningEndWorld{128.0f, 380.0f, 20.0f};    // 3D world strike endpoint (water/ground/cloud)
         bool lightningIsCloudToGround = true;  // true = vertical CG/CW strike, false = high cloud-to-cloud fork
         std::uint64_t lightningBoltId = 0u;    // monotonic bolt serial incremented on each new strike
-        float sunlightScale = 1.0f;            // [0.1..1.0] multiplier on direct sun/moon light
-        float ambientScale = 1.0f;             // [0.5..1.5] multiplier on ambient sky light
+        std::uint64_t thunderCancelSerial = 0u; // incremented when leaving a thunder preset to flush audio queue
+        float sunlightScale = 1.0f;            // [0.1..1.0] what the clouds leave of the colour of the sun or the moon
         float cloudCoverage = 0.0f;            // [0..1] minimum/target cloud coverage blend
         float cloudDarkness = 0.0f;            // [0..1] cloud darkening factor
         float cloudBlendWeight = 0.0f;         // [0..1] overall atmosphere modulation strength
@@ -257,6 +289,8 @@ namespace firedodo_weather
         float rainDropSize = 1.0f;             // [0.3..1.8]
         float snowIntensity = 0.0f;            // [0..1]
         float snowSwirl = 0.0f;                // [0..1]
+        float hailIntensity = 0.0f;            // [0..1] hard falling ice pellets
+        float precipDensityScale = 1.0f;       // [0..2.0] user Precip Strength boost above 1.0 in heavy weather
         float wetness = 0.0f;                  // [0..1]
         float snowCover = 0.0f;                // [0..1]
         std::array<float, 2> windXY{0.0f, 0.0f}; // horizontal wind in m/s (Z-up)
@@ -265,10 +299,41 @@ namespace firedodo_weather
         // never reverse cloud or precipitation drift direction.
         std::array<float, 2> cloudDriftXY{0.0f, 0.0f};      // exact 2048m periodic cloud advection (m)
         std::array<float, 2> precipWindDriftXY{0.0f, 0.0f}; // cumulative horizontal wind advection (m)
+        std::array<float, 2> spindriftDriftXY{0.0f, 0.0f};  // cumulative 2080m-periodic spindrift advection (m)
+        std::array<float, 2> diamondDustDriftXY{0.0f, 0.0f}; // cumulative 2000m-periodic diamond-dust advection (m)
         float precipRainFallOffsetM = 0.0f;                 // cumulative rain fall distance (m)
         float precipSnowFallOffsetM = 0.0f;                 // cumulative snow fall distance (m)
+        float precipHailFallOffsetM = 0.0f;                 // cumulative hail fall distance (m)
+        bool keepSnowActive = false;                        // Fynd 26: true while Keep Snow is holding snow cold on ground
         bool shelterOcclusionEnabled = true;
         bool avatarWeatherEnabled = true;
+
+        // Phase 5: Flowing Rain & Deep Snow Footprints
+        bool flowingRainEnabled = true;
+        float flowingRainStrength = 1.0f;      // [0..1.5]
+        bool windowRainDropsEnabled = true;
+        bool snowTrailsEnabled = true;
+        float snowDepthCm = 8.0f;              // [0..30] cm
+        std::uint32_t snowTrailQuality = 0u;   // 0 = Standard (512 / 24m), 1 = Ultra (1024 / 36m)
+        bool terrainSnowLiftEnabled = true;
+        bool vehicleAnimeshTracksEnabled = true;
+        bool rainSplashesAndDripsEnabled = true;
+        bool snowSpindriftAndBreathEnabled = true;
+        bool snowFootstepAudioEnabled = true;
+
+        // Phase 6: Physical Temperature & Thermal FX telemetry / GPU state
+        float temperatureC = 16.0f;            // [-25..+45] C smoothed air temperature
+        float feelsLikeC = 16.0f;              // wind chill (<= 10 C) or apparent heat (>= 26 C)
+        float frostCover = 0.0f;               // [0..1] hoarfrost & window frost accumulation
+        float iceFreeze = 0.0f;                // [0..1] frozen puddles & calm shore rim ice freeze factor
+        float heatHazeIntensity = 0.0f;        // [0..1.5] daytime sunlit thermal shimmer intensity
+        float heatSteamIntensity = 0.0f;       // [0..1] rising evaporation steam from warm wet surfaces
+        float diamondDustIntensity = 0.0f;     // [0..1] sunlit floating ice crystals in deep cold (<= -10 C)
+        float snowPowderFactor = 0.5f;         // [0..1] 1 = dry crisp powder (-10 C), 0 = wet slush (+2 C)
+        float sunElevationSin = 0.5f;          // [-1..1] active EEP sun elevation sin
+        bool thermalSurfaceFxEnabled = true;
+        bool thermalPhaseCoupling = true;
+        bool heatHazeEnabled = true;
 
         // Local OBB Fog Bank
         bool fogBankActive = false;
@@ -304,14 +369,58 @@ namespace firedodo_weather
         std::uint64_t historyResetSerial = 0u; // incremented on scrub/jump to reset temporal froxel
 
         bool valid() const noexcept;
+        bool hasEnhancedWater() const noexcept { return enhancedWaterActive; }
+        bool hasWaterWakes() const noexcept { return enhancedWaterActive && waterWakesEnabled; }
         bool hasWeatherFog() const noexcept { return active && (fogExtinction > 1e-5f || fogBankActive); }
         bool hasAnyVolFogFeature() const noexcept { return hasWeatherFog() || (enhancedEepActive && enhancedEepStrength > 1e-3f); }
-        bool hasPrecipitation() const noexcept { return active && (rainIntensity > 1e-3f || snowIntensity > 1e-3f); }
+        bool hasPrecipitation() const noexcept { return active && (rainIntensity > 1e-3f || snowIntensity > 1e-3f || hailIntensity > 1e-3f); }
         bool hasActiveLightningBolt() const noexcept
         {
             return active && lightningBoltId > 0u && lightningAgeSec >= 0.0f && lightningAgeSec < 0.72f;
         }
-        bool hasSurfaceWeather() const noexcept { return active && (wetness > 1e-3f || snowCover > 1e-3f); }
+        // The first bolt may strike while the clouds gather, before any rain.
+        bool lightningComing() const noexcept { return active && targetPreset == WeatherPresetId::Thunderstorm; }
+        bool hasSurfaceWeather() const noexcept
+        {
+            return active && (wetness > 1e-3f || snowCover > 1e-3f ||
+                (thermalSurfaceFxEnabled && (frostCover > 1e-3f || iceFreeze > 1e-3f)));
+        }
+        // Clouds or fog are so thick that they change the light (closed in firedodo_weather_daylight.h)
+        bool hasOvercastLight() const noexcept
+        {
+            return active && (cloudCoverage * cloudBlendWeight > 0.55f || fogExtinction * fogScaleHeight > 0.0975f);
+        }
+        bool hasSnowTrails() const noexcept { return active && snowTrailsEnabled && snowCover > 0.01f && snowDepthCm > 0.1f; }
+        bool hasFlowingRain() const noexcept { return active && flowingRainEnabled && flowingRainStrength > 1e-3f && (wetness > 0.05f || rainIntensity > 0.02f); }
+        bool hasRainSplashesOrDrips() const noexcept { return active && rainSplashesAndDripsEnabled && (rainIntensity > 0.08f || wetness > 0.35f); }
+        bool hasSnowSpindrift() const noexcept
+        {
+            const float wSq = windXY[0] * windXY[0] + windXY[1] * windXY[1];
+            return active && snowSpindriftAndBreathEnabled &&
+                ((snowIntensity > 0.38f && wSq > 9.0f) || (snowCover > 0.40f && wSq > 30.0f));
+        }
+        bool hasColdBreath() const noexcept
+        {
+            return active && snowSpindriftAndBreathEnabled &&
+                (temperatureC <= 5.0f || snowIntensity > 0.04f || snowCover > 0.16f);
+        }
+        bool hasHeatSteam() const noexcept
+        {
+            return active && thermalSurfaceFxEnabled && heatSteamIntensity > 0.02f;
+        }
+        bool hasDiamondDust() const noexcept
+        {
+            return active && thermalSurfaceFxEnabled && diamondDustIntensity > 0.02f;
+        }
+        bool hasAtmoFx() const noexcept
+        {
+            return hasRainSplashesOrDrips() || hasSnowSpindrift() || hasColdBreath() || hasHeatSteam() || hasDiamondDust();
+        }
+        bool hasHeatHaze() const noexcept
+        {
+            return active && heatHazeEnabled && heatHazeIntensity > 0.01f;
+        }
+        bool hasSnowFootstepAudio() const noexcept { return hasWeatherAudio() && snowFootstepAudioEnabled && snowCover > 0.14f; }
         bool hasCloudMap() const noexcept { return active || (enhancedEepActive && enhancedEepStrength > 1e-3f); }
         bool hasVolumetricClouds() const noexcept
         {
@@ -323,52 +432,14 @@ namespace firedodo_weather
         float evalCoastalFrontSurfaceWakeAtXY(float worldX, float worldY) const noexcept;
     };
 
-    // Section 9B/9E: Exact CPU mirror of the 256m-periodic 3-band 24-wave Gerstner ocean solver
-    // (omega = sqrt(g * |k|)) used by VSWaterMain / PSWaterMain and Section 9E waterline audio/view transition.
-    struct RegionWaterWaveParams
-    {
-        float longWeight = 0.55f;
-        float midWeight = 1.05f;
-        float chopWeight = 0.90f;
-        float steepness = 0.65f;
-        float groupStrength = 0.0f;
-        float crossSwell = 0.0f;
-        float spreadExp = 8.0f;
-    };
-
-    inline RegionWaterWaveParams makeRegionWaterWaveParams(const FiredodoWeatherFrameSnapshot& snap) noexcept
-    {
-        RegionWaterWaveParams p{};
-        p.longWeight = snap.waterWaveLongWeight;
-        p.midWeight = snap.waterWaveMidWeight;
-        p.chopWeight = snap.waterWaveChopWeight;
-        p.steepness = snap.waterWaveSteepness;
-        p.groupStrength = snap.waterWaveGroupStrength;
-        p.crossSwell = snap.waterWaveCrossSwell;
-        p.spreadExp = snap.waterWaveSpreadExp;
-        return p;
-    }
-
-    float evalRegionWaterWaveHeightCpu(
-        float worldX,
-        float worldY,
-        float timeSec,
-        float wave1DirX,
-        float wave1DirY,
-        float wave2DirX,
-        float wave2DirY,
-        float windX,
-        float windY,
-        float waveletScale,
-        float waveStrength,
-        float geoWaveScale,
-        const RegionWaterWaveParams* waveParams = nullptr) noexcept;
-
     const WeatherPresetParams& getWeatherPresetParams(WeatherPresetId id) noexcept;
     WeatherPresetId parseWeatherPresetKey(std::string_view key) noexcept;
     const char* weatherPresetKey(WeatherPresetId id) noexcept;
     WeatherClimateProfile parseWeatherClimateProfileKey(std::string_view key) noexcept;
     const char* weatherClimateProfileKey(WeatherClimateProfile id) noexcept;
+    bool isWeatherPresetCompatibleWithClimate(WeatherPresetId preset, WeatherClimateProfile profile) noexcept;
+    WeatherClimateProfile recommendedClimateForPreset(WeatherPresetId preset) noexcept;
+    WeatherPresetId recommendedPresetForClimate(WeatherClimateProfile profile, WeatherPresetId currentPreset) noexcept;
     const char* weatherPhaseDisplayName(WeatherPhase phase) noexcept;
 
     // Personal Weather Schedule helpers (pure C++20, client-local)
@@ -378,7 +449,7 @@ namespace firedodo_weather
     const char* weatherRandomPoolKey(WeatherRandomPool pool) noexcept;
     const char* weatherRandomPoolDisplayName(WeatherRandomPool pool) noexcept;
     WeatherRandomPool parseWeatherRandomPoolKey(std::string_view key) noexcept;
-    std::uint32_t weatherRandomPoolPresetMask(WeatherRandomPool pool, std::uint32_t customMask = 0x0FFFu) noexcept;
+    std::uint32_t weatherRandomPoolPresetMask(WeatherRandomPool pool, std::uint32_t customMask = 0x1FFFu) noexcept;
     void normalizeWeatherSchedule(WeatherSchedule& ioSchedule) noexcept;
     WeatherSchedule makeBuiltInWeatherSchedule(std::string_view templateName);
     std::vector<std::string> getBuiltInWeatherScheduleNames();
@@ -413,10 +484,13 @@ namespace firedodo_weather
         void requestTemporalHistoryReset() noexcept;
         void restartCoastalFront() noexcept;
         void requestManualLightning() noexcept;
+        void shiftLocalZonesForRegionCrossing(float shiftX, float shiftY) noexcept;
+        void clearLocalZoneShifts() noexcept;
 
         // Personal Weather Schedule management (thread-safe against evaluate())
         void setActiveSchedule(WeatherSchedule schedule);
         WeatherSchedule getActiveSchedule() const;
+        bool hasActiveSchedule() const noexcept;
         void requestScheduleRandomRollNow() noexcept;
         void jumpLocalCycleToMinute(float dayMinute) noexcept;
 
@@ -426,9 +500,24 @@ namespace firedodo_weather
         FiredodoWeatherFrameSnapshot currentSnapshot() const noexcept;
 
     private:
+        FiredodoWeatherFrameSnapshot evaluateSharedWaterOnly(const WeatherDirectorConfig& cfg, float dtSec) noexcept;
         FiredodoWeatherFrameSnapshot evaluateEnhancedEep(const WeatherDirectorConfig& cfg, float dtSec) noexcept;
-        FiredodoWeatherFrameSnapshot evaluatePhotoPreview(const WeatherDirectorConfig& cfg) noexcept;
+        void populateRegionSeaFromEep(
+            const WeatherDirectorConfig& cfg,
+            const std::array<float, 2>& effWindXY,
+            float windScale,
+            float dt,
+            bool snapAtOnce,
+            FiredodoWeatherFrameSnapshot& ioSnap) noexcept;
+        FiredodoWeatherFrameSnapshot evaluatePhotoPreview(const WeatherDirectorConfig& cfg, float dtSec) noexcept;
         FiredodoWeatherFrameSnapshot evaluateLive(const WeatherDirectorConfig& cfg, float dtSec) noexcept;
+        void triggerLightningBolt(
+            const WeatherDirectorConfig& cfg,
+            const WeatherPresetParams& preset,
+            bool wasManual,
+            float effThunderRate) noexcept;
+        void advanceWavePhase(const WeatherDirectorConfig& cfg, float dt) noexcept;
+        void turnSea(FiredodoWeatherFrameSnapshot& ioSnap, bool atOnce, float dt) noexcept;
         void applyLocalProfileAndZones(
             const WeatherDirectorConfig& cfg,
             float evalTimeSec,
@@ -466,22 +555,34 @@ namespace firedodo_weather
         float mPrecipFactor = 0.0f;
         float mWetness = 0.0f;
         float mSnowCover = 0.0f;
-        float mSwellEnergy = 0.35f; // slow-decaying ocean swell memory after storms
+        float mCurrentTempC = 16.0f;
+        bool  mTempInitialized = false;
+        float mFrostCover = 0.0f;
+        float mIceFreeze = 0.0f;
         float mLiveTimeSec = 0.0f;
+        float mCloudTimeSec = 0.0f;
         double mAccumWavePhaseTimeSec = 0.0; // monotonic phase clock preventing jumps on speed/interval changes
         float mCoastalFrontElapsedSec = 0.0f;
+        mutable std::mutex mLocalZoneShiftMutex;
+        std::array<float, 2> mFogBankRegionShiftXY{0.0f, 0.0f};
+        std::array<float, 2> mFrontRegionShiftXY{0.0f, 0.0f};
+        std::array<float, 2> mLastRawFogBankXY{128.0f, 128.0f};
+        std::array<float, 2> mLastRawFrontXY{128.0f, 128.0f};
+        bool mHasLastRawZoneOrigins = false;
 
         // Monotonically integrated advection accumulators (m)
         std::array<float, 2> mAccumCloudDriftXY{0.0f, 0.0f};
         std::array<float, 2> mAccumPrecipWindDriftXY{0.0f, 0.0f};
+        std::array<float, 2> mAccumSpindriftDriftXY{0.0f, 0.0f};
+        std::array<float, 2> mAccumDiamondDustDriftXY{0.0f, 0.0f};
         float mAccumRainFallOffsetM = 0.0f;
         float mAccumSnowFallOffsetM = 0.0f;
+        float mAccumHailFallOffsetM = 0.0f;
 
         // Tracked smoothed target parameters for smooth preset-to-preset morphing
         float mCurCloudCoverage = 0.10f;
         float mCurCloudDarkness = 0.0f;
         float mCurSunlightDim = 0.0f;
-        float mCurAmbientBoost = 0.0f;
         float mCurWindSpeed = 1.0f;
         float mCurWindGust = 0.05f;
         float mCurFogExtinction = 0.0f;
@@ -489,14 +590,11 @@ namespace firedodo_weather
         float mCurRainDropSize = 0.75f;
         float mCurSnowRate = 0.0f;
         float mCurSnowSwirl = 0.0f;
+        float mCurHailRate = 0.0f;
         float mCurThunderRate = 0.0f;
-        float mCurWaveLengthScale = 1.30f;
-        float mCurWaveSpeedScale = 0.80f;
-        float mCurWaveSteepness = 0.45f;
-        float mCurWaveCrossSwell = 0.08f;
-        float mCurWaveGroupStrength = 0.30f;
-        float mCurWaveSpreadExp = 10.5f;
-        float mCurWaveEnergyFloor = 0.0f;
+        float mCurSeaWind = 1.5f;       // m/s, rises with the weather and falls slower, as a real sea does
+        float mSeaAngle = 0.4636f;      // where the waves go (rad), turns slowly after the wind
+        bool mHasSeaAngle = false;
 
         // Phase 4: Client-private Poisson/cluster lightning trigger, 3D world strike coords & flash decay
         float mLightningCooldownSec = 6.0f;
@@ -507,6 +605,7 @@ namespace firedodo_weather
         std::array<float, 3> mLightningEndWorld{128.0f, 380.0f, 20.0f};
         bool mLightningIsCloudToGround = true;
         std::uint64_t mLightningBoltId = 0u;
+        std::uint64_t mThunderCancelSerial = 0u;
         std::uint64_t mLightningRngState = 0u;
         bool mManualLightningPending = false;
 
@@ -517,7 +616,12 @@ namespace firedodo_weather
         bool mLastScheduleEnabled = false;
         WeatherScheduleClockMode mLastScheduleClockMode = WeatherScheduleClockMode::LocalRealTime;
         float mScheduleCycleMinute = 330.0f; // starts at first slot when LocalCycle is enabled
+        bool mScheduleCycleExplicitJump = false; // V10: preserve user's Jump Cycle target on first enable
         std::int32_t mScheduleLastSlotIndex = -1;
+        std::uint16_t mScheduleLastSlotStartMin = 0u;
+        bool mScheduleLastSlotIsRandom = false;
+        WeatherRandomPool mScheduleLastSlotPool = WeatherRandomPool::NordicCoast;
+        std::uint32_t mScheduleLastSlotCustomMask = 0u;
         WeatherPresetId mScheduleRolledPreset = WeatherPresetId::Clear;
         float mScheduleRandomTimerSec = 0.0f;
         bool mScheduleRollNowPending = false;

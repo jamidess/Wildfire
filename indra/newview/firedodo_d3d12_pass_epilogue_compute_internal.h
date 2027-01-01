@@ -104,6 +104,17 @@ namespace firedodo_d3d12_cutover
         U32 weatherFrameIndex = 0u;
         bool volFogWaterPlaneActive = false;
         float waterHeightZ = 20.0f;
+        ID3D12Resource* waterExclusionMaskTex = nullptr;
+        U64 regionHandle = 0u;
+        firedodo_weather::WeatherDaylight weatherDaylight{};
+        // Phase 5: Two-pass Separable Screen-Space Subsurface Scattering (Jimenez / UE5 Burley)
+        bool runSkinSsssThisFrame = false;
+        bool writeRrSssGuideThisFrame = false;
+        float clampedSkinSsssStrength = 0.0f;
+        float skinSsssProjScaleY = 1.732f;
+        bool weatherShelterCurrentThisFrame = false;
+        float indoorDustStrength = 0.0f;
+        float elapsedTimeSec = 0.0f;
     };
 
     void recordDirectNativeEpilogueComputePassesLocked(

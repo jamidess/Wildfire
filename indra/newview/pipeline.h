@@ -344,6 +344,9 @@ public:
     void        markRebuild(LLDrawable *drawablep, LLDrawable::EDrawableFlags flag = LLDrawable::REBUILD_ALL);
     void        markPartitionMove(LLDrawable* drawablep);
     void        markMeshDirty(LLSpatialGroup* group);
+    // A prim on screen went from one group to another. Both are rebuilt in the same frame, outside the queue,
+    // so that the prim is always drawn, and drawn once.
+    void        markHandover(LLSpatialGroup* left, LLSpatialGroup* entered);
 
     //get the object between start and end that's closest to start.
     LLViewerObject* lineSegmentIntersectInWorld(const LLVector4a& start, const LLVector4a& end,
@@ -416,6 +419,7 @@ public:
     void updateGL(firedodo_display_geometry::Sample* profile);
     firedodo_display_geometry::Queues displayGeometryQueues() const noexcept;
     void rebuildPriorityGroups();
+    void rebuildHandoverGroups();
     void rebuildGroups();
     void clearRebuildGroups();
     void clearRebuildDrawables();
@@ -1094,6 +1098,8 @@ protected:
     LLSpatialGroup::sg_vector_t     mGroupSaveQ1; // a place to save mGroupQ1 until it is safe to unref
 
     LLSpatialGroup::sg_vector_t     mMeshDirtyGroup; //groups that need rebuildMesh called
+    LLSpatialGroup::sg_vector_t     mHandoverGroups; //see markHandover()
+    F32                             mHandoverGroupSec = 0.0001f; //what one of them takes to rebuild, on average
     U32 mMeshDirtyQueryObject;
 
     // <FS:ND> A vector is much better suited for the use case of mPartitionQ
@@ -1380,6 +1386,7 @@ public:
     static bool RenderCloudShadows;
     static F32  RenderCloudShadowStrength;
     static bool RenderLitParticles;
+    static bool RenderSoftParticles;
 };
 
 void render_bbox(const LLVector3 &min, const LLVector3 &max);

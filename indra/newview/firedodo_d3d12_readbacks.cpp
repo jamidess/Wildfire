@@ -9,6 +9,9 @@
 #include "firedodo_d3d12_readbacks_internal.h"
 #include "firedodo_d3d12_ui_engine_internal.h"
 #include "firedodo_d3d12_login_media_gpu.h"
+#include "llappviewer.h"
+#include "llviewercamera.h"
+#include "llviewercontrol.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -20,6 +23,7 @@ bool firedodoReadbackNativeD3D12PresentTargetRGB8(
 extern bool gCubeSnapshot;
 extern bool firedodoIsNativeRtxBudgetSuppressed() noexcept;
 extern void firedodoResetDxrRestirHistoryForSnapshot() noexcept;
+extern bool firedodoIsSnapshotThumbnailPass() noexcept;
 
 void firedodo_d3d12_login_media::captureComposed(U64 presentCount, U32 width, U32 height) noexcept
 {
@@ -455,11 +459,29 @@ static bool renderSnapshotWithOptionalDxrLocked(
     ng.dxrDenoiseHistoryValid = false;
     firedodoResetDxrRestirHistoryForSnapshot();
 
-    const U32 accumPasses = (dxrTier >= 2u) ? 8u : 4u;
+    const bool isThumbnailSnap = firedodoIsSnapshotThumbnailPass();
+    const bool isTiledSnap =
+        (LLViewerCamera::instanceExists() && LLViewerCamera::instance().getZoomFactor() > 1.0f) ||
+        (std::fabs(st.projMatrix[2]) > 0.05f || std::fabs(st.projMatrix[6]) > 0.05f);
+    const bool isHighResTarget = (static_cast<U64>(width) * static_cast<U64>(height)) >= 4000000ull;
+    static LLCachedControl<U32> sDxrSnapSamplesCtrl(gSavedSettings, "RenderDXRSnapshotSamples", 16u);
+    const U32 configuredPtSamples = std::clamp(static_cast<U32>(sDxrSnapSamplesCtrl), 4u, 32u);
+    const U32 accumPasses = isThumbnailSnap
+        ? 2u
+        : ((dxrTier < 2u)
+               ? 4u
+               : (isTiledSnap
+                      ? std::clamp(configuredPtSamples, 4u, 12u)
+                      : configuredPtSamples));
+    (void)isHighResTarget;
     U32 dxrSuccessPasses = 0u;
     bool ok = false;
     for (U32 pass = 0u; pass < accumPasses; ++pass)
     {
+        if (LLAppViewer::instance())
+        {
+            LLAppViewer::instance()->pingMainloopTimeout("D3D12SnapshotPt");
+        }
         const bool isFinalPass = (pass + 1u == accumPasses);
         snapCtx.lastDispatchSucceeded = false;
         bool dxrDispatched = false;
@@ -516,8 +538,7 @@ bool firedodoRenderFreshNativeD3D12WorldSnapshotRGB8(
     if (!st.directPresentWorldStarted || st.gbufferPassesRecorded != previousGeneration + 1u ||
         st.viewportWidth == 0u || st.viewportHeight == 0u ||
         st.viewportWidth > width + 4u || st.viewportHeight > height + 4u ||
-        !st.directPresentTargetD3D12 || !st.directPresentDepthD3D12 || !st.directPresentShadowDepthD3D12 ||
-        st.directPresentTargetWidth != width || st.directPresentTargetHeight != height) return false;
+        !st.directPresentTargetD3D12 || !st.directPresentDepthD3D12 || !st.directPresentShadowDepthD3D12) return false;
 
     const auto format = st.directPresentTargetD3D12->GetDesc().Format;
     const bool sdrWorldColor = format == DXGI_FORMAT_R8G8B8A8_TYPELESS &&
@@ -551,7 +572,8 @@ bool firedodoReadbackNativeD3D12DepthTargetRGB8(
     std::uint8_t* dstRgb8OrRgba8,
     std::uint32_t width,
     std::uint32_t height,
-    int channels) noexcept
+    int channels,
+    bool encode24Bit) noexcept
 {
     if (!dstRgb8OrRgba8 || width == 0u || height == 0u || channels < 1 || channels > 4)
     {
@@ -815,13 +837,27 @@ bool firedodoReadbackNativeD3D12DepthTargetRGB8(
                 }
             }
             const float normDepth = std::clamp((zLin - nearZ) * invDepthSpan, 0.0f, 1.0f);
-            const std::uint8_t gray = static_cast<std::uint8_t>(
-                std::clamp((1.0f - normDepth) * 255.0f + 0.5f, 0.0f, 255.0f));
             std::uint8_t* px = dstRow + static_cast<std::size_t>(outX) * chStride;
-            px[0] = gray;
-            if (channels >= 2) px[1] = gray;
-            if (channels >= 3) px[2] = gray;
-            if (channels >= 4) px[3] = 255u;
+            if (encode24Bit && channels >= 3)
+            {
+                // Match Firestorm FIRE-15667 24-bit linear depth encoding: near=0 (black), far=16777215 (white).
+                const std::uint32_t rgb24 = static_cast<std::uint32_t>(
+                    std::clamp(static_cast<double>(normDepth) * 16777215.0 + 0.5, 0.0, 16777215.0));
+                px[0] = static_cast<std::uint8_t>((rgb24 >> 16u) & 0xFFu);
+                px[1] = static_cast<std::uint8_t>((rgb24 >> 8u) & 0xFFu);
+                px[2] = static_cast<std::uint8_t>(rgb24 & 0xFFu);
+                if (channels >= 4) px[3] = 255u;
+            }
+            else
+            {
+                // Match Firestorm / SL 8-bit linear depth encoding: near=0 (black), far=255 (white).
+                const std::uint8_t gray = static_cast<std::uint8_t>(
+                    std::clamp(normDepth * 255.0f + 0.5f, 0.0f, 255.0f));
+                px[0] = gray;
+                if (channels >= 2) px[1] = gray;
+                if (channels >= 3) px[2] = gray;
+                if (channels >= 4) px[3] = 255u;
+            }
         }
     }
 

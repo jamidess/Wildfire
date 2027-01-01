@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<panel name="panel_login">
+  <panel.string name="ServerComboTooltip">Существующая сетка или URI сетки</panel.string>
+  <panel name="login">
+    <panel.string name="another_account">Другой аккаунт</panel.string>
+    <panel.string name="welcome">Добро пожаловать</panel.string>
+    <panel.string name="password_needed">нужен пароль</panel.string>
+    <panel.string name="ask_username">Чтобы войти, введите имя пользователя.</panel.string>
+    <panel.string name="ask_password">Чтобы войти, введите пароль этого аккаунта.</panel.string>
+    <panel.string name="new_password">Новый пароль</panel.string>
+    <panel.string name="saved_password">Использовать сохранённый пароль</panel.string>
+    <panel.string name="add_grid">Добавить сетку...</panel.string>
+    <panel.string name="mode">Режим:</panel.string>
+    <panel.string name="version">Версия [VERSION]</panel.string>
+    <panel.string name="pause_film">Приостановить видео</panel.string>
+    <panel.string name="play_film">Воспроизвести видео</panel.string>
+    <wildfire_field label="Имя пользователя" name="username_edit" tool_tip="Имя пользователя, которое вы выбирали при регистрации, например: bobsmith12 или Stellar Sunshine" />
+    <wildfire_field label="Пароль" name="password_edit" />
+    <wildfire_button label="Показать" name="password_show_btn" tool_tip="Показать пароль" />
+    <wildfire_button label="Скрыть" name="password_hide_btn" tool_tip="Скрыть пароль" />
+    <wildfire_button label="Запомнить пользователя" name="remember_username_check" />
+    <wildfire_button label="Запомнить пароль" name="remember_check" />
+    <wildfire_button label="Войти" name="connect_btn" />
+    <panel name="start_location_panel">
+      <wildfire_pick label="Название региона" name="start_location_combo" tool_tip="Стартовое место">
+        <wildfire_pick.item label="Прошлое место" name="MyLastLocation" />
+        <wildfire_pick.item label="Мой Дом" name="MyHome" />
+        <wildfire_pick.item label="Ввести название региона..." name="Typeregionname" />
+      </wildfire_pick>
+    </panel>
+    <panel name="grid_panel">
+      <wildfire_pick label="Адрес сетки" name="server_combo" />
+    </panel>
+    <wildfire_button label="Новый пароль" name="password_new_btn" />
+    <wildfire_button label="Убрать аккаунт" name="remove_user_btn" tool_tip="Удалить это имя пользователя" />
+    <wildfire_button label="Другой аккаунт" name="another_account_btn" />
+    <wildfire_button label="Сохранённые аккаунты" name="saved_accounts_btn" />
+    <wildfire_button label="Настройки" name="preferences_btn" />
+    <wildfire_button label="Состояние сетки" name="grid_status_btn" />
+    <wildfire_button label="Забыли пароль?" name="forgot_password_btn" />
+    <wildfire_button label="Создать аккаунт" name="create_account_btn" />
+    <wildfire_pick name="mode_combo" tool_tip="Выберите стиль просмотра, с которым вы наиболее знакомы, чтобы правильно установить значения по умолчанию.">
+      <wildfire_pick.item label="Современный" name="Modern" />
+      <wildfire_pick.item label="Гибридный" name="Hybrid" />
+      <wildfire_pick.item label="Текстовый" name="Text" />
+    </wildfire_pick>
+    <wildfire_button label="Классический экран входа" name="firestorm_login_btn" />
+  </panel>
+</panel>

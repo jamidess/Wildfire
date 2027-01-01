@@ -297,6 +297,28 @@ void noteObjectMarkedDead(
 
 std::uint64_t attachmentHierarchyRevision() noexcept;
 
+// Immediate DXR sticky static-cache eviction notifications for deleted, hidden, or TE-changed objects.
+struct DxrStaticEvictionEvent
+{
+    std::uint32_t localId = 0u;
+    float wx = 0.0f;
+    float wy = 0.0f;
+    float wz = 0.0f;
+    bool hasWorldPos = false;
+};
+
+void noteDxrStaticObjectEvicted(
+    std::uint32_t localId,
+    float wx = 0.0f,
+    float wy = 0.0f,
+    float wz = 0.0f,
+    bool hasWorldPos = false) noexcept;
+
+std::uint64_t dxrStaticEvictionSerial() noexcept;
+
+// Returns true if the eviction ring overflowed since the last drain (caller should clear stale entries).
+bool drainDxrStaticObjectEvictions(std::vector<DxrStaticEvictionEvent>& outEvents) noexcept;
+
 // ---------------------------------------------------------------------------
 // 4. Retained spatial-group helpers (screenGoal decoupling, texMatrix2x3, O(1) epoch)
 // ---------------------------------------------------------------------------

@@ -135,7 +135,17 @@ public:
     bool readComplete(handle_t handle, bool abort);
     handle_t writeToCache(const LLUUID& id, const U8* data, S32 datasize, S32 imagesize, LLPointer<LLImageRaw> rawimage, S32 discardlevel,
                           WriteResponder* responder);
+    enum class PreviewReadStatus : U8
+    {
+        Missing = 0u,
+        Pending = 1u,
+        Ready = 2u
+    };
+
     LLPointer<LLImageRaw> readFromFastCache(const LLUUID& id, S32& discardlevel);
+    LLPointer<LLImageRaw> readPreview(const LLUUID& id, S32& discardlevel);
+    void prefetchPreview(const LLUUID& id);
+    PreviewReadStatus tryReadPreview(const LLUUID& id, LLPointer<LLImageRaw>& outRaw, S32& discardlevel);
     bool writeComplete(handle_t handle, bool abort = false);
     void prioritizeWrite(handle_t handle);
 
@@ -157,9 +167,9 @@ public:
     }
     static bool d3d12FetchCensusEnabled();
     void logD3D12CacheTiming() const;
-    S64Bytes getUsage() { return S64Bytes(mTexturesSizeTotal); }
-    S64Bytes getMaxUsage() { return S64Bytes(sCacheMaxTexturesSize); }
-    U32 getEntries() { return mHeaderEntriesInfo.mEntries; }
+    S64Bytes getUsage();
+    S64Bytes getMaxUsage();
+    U32 getEntries();
     U32 getMaxEntries() { return sCacheMaxEntries; };
     bool isInCache(const LLUUID& id) ;
     bool isInLocal(const LLUUID& id) ; //not thread safe at the moment
@@ -204,6 +214,7 @@ private:
     void openFastCache(bool first_time = false);
     void closeFastCache(bool forced = false);
     bool writeToFastCache(LLUUID image_id, S32 cache_id, LLPointer<LLImageRaw> raw, S32 discardlevel);
+    void takeOverOldPreviews();
 
 private:
     enum class TimingStage : U8
@@ -237,6 +248,10 @@ private:
     bool mBodyOpenWatchdogStopping = false;
     std::thread mBodyOpenWatchdogThread;
 #endif
+
+    // There is one cache for all pictures, see wildfire_picture_cache.h. This class only passes on what is asked for,
+    // and has no files of its own.
+    const bool mOneCache;
 
     // Internal
     LLMutex mWorkersMutex;

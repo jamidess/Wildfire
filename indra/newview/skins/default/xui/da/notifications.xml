@@ -1907,4 +1907,10 @@ The region '[REGION]' could not be found. Please check the name and try again.
   </notification>
 <!-- Firestorm Region Group Titles -->
 
+	<notification name="WildfireLoginStopped">
+[APP_NAME] stoppede sidste gang, mens den nye login-skærm blev åbnet, så nu ser du den klassiske.
+
+Du kan prøve den nye igen: Vælg "Ny login-skærm" i menuen Mig.
+	</notification>
+
 </notifications>

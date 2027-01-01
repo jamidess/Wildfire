@@ -47,6 +47,7 @@ inline bool selectNativeDisplayPolicy(const NativeDisplayPolicyInput& input,
     else if(!input.hdr || input.noPost) candidate.transfer=5;
     else if(input.tonemapType==0) candidate.transfer=0;
     else if(input.tonemapType==1) candidate.transfer=4;
+    else if(input.tonemapType==2) candidate.transfer=6;
     else return false; // No native curve contract for the stock fallthrough.
 
     // This packet deliberately contains no dynamic exposure scale/history.

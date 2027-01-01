@@ -218,6 +218,179 @@ bool isBridgeD3D12SwapChainActive(const Bridge* bridge)
 {
     return isBridgeD3D12SwapChainActiveImpl(bridge, 0);
 }
+
+struct DxrBudgetSuppressionPolicy
+{
+    bool effectiveSuppressed = false;
+    bool runNativeDxr = false;
+    bool allowCacheRetireWhileSuppressed = false;
+};
+
+// Combines foreground VRAM pressure suppression with unfocused background WDDM pause.
+// While backgroundFocusVramPaused is true, DXR dispatch is paused AND reported suppressed so
+// raster local lights and planar mirrors remain active, while cache retirement stays disabled
+// so warm DXR BLAS/RT caches resume on Frame 1 when focus returns.
+inline DxrBudgetSuppressionPolicy evaluateDxrBudgetSuppressionPolicy(
+    bool nativeDxrRequested,
+    bool foregroundBudgetSuppressed,
+    bool backgroundFocusVramPaused,
+    bool probeControlled,
+    bool foregroundAllowCacheRetire) noexcept
+{
+    DxrBudgetSuppressionPolicy out{};
+    const bool effectiveBgPaused = nativeDxrRequested && backgroundFocusVramPaused;
+    out.effectiveSuppressed = foregroundBudgetSuppressed || effectiveBgPaused;
+    out.runNativeDxr =
+        nativeDxrRequested && !foregroundBudgetSuppressed && !effectiveBgPaused;
+    if (!nativeDxrRequested || probeControlled)
+    {
+        out.allowCacheRetireWhileSuppressed = true;
+    }
+    else if (effectiveBgPaused)
+    {
+        out.allowCacheRetireWhileSuppressed = false;
+    }
+    else if (foregroundBudgetSuppressed)
+    {
+        out.allowCacheRetireWhileSuppressed = foregroundAllowCacheRetire;
+    }
+    else
+    {
+        out.allowCacheRetireWhileSuppressed = false;
+    }
+    return out;
+}
+
+struct SinglePassSnapshotVramEval
+{
+    bool allowed = false;
+    std::uint64_t estimatedDeltaBytes = 0u;
+    std::uint64_t requiredHeadroomBytes = 0u;
+    std::uint64_t availableHeadroomBytes = 0u;
+    const char* reason = "unknown";
+};
+
+inline SinglePassSnapshotVramEval evaluateSinglePassHighResSnapshotVram(
+    std::uint32_t targetWidth,
+    std::uint32_t targetHeight,
+    std::uint32_t currentWindowWidth,
+    std::uint32_t currentWindowHeight,
+    bool dxrActive,
+    std::uint32_t dxrTier,
+    const BudgetSnapshot& budget) noexcept
+{
+    SinglePassSnapshotVramEval out{};
+    if (targetWidth == 0u || targetHeight == 0u)
+    {
+        out.reason = "invalid-dimensions";
+        return out;
+    }
+
+    const std::uint64_t targetPx =
+        static_cast<std::uint64_t>(targetWidth) * static_cast<std::uint64_t>(targetHeight);
+
+    // Production full-resolution offscreen render-target bytes/pixel:
+    //   - Raster-only (HDR/SDR + UI + composite + depth + UI depth + G-buffer + Hi-Z + post): ~104 B/px
+    //   - Hybrid DXR (Tier 1: + 120 B/px kNgGroupDxrDenoise + 48 B/px RT/Phase2 indirect split): ~272 B/px
+    //   - Path Tracing (Tier >= 2: + 168 B/px denoise/ReSTIR temporal + 48 B/px RT/Phase2
+    //                               + 56 B/px ReSTIR DI + 36 B/px ReSTIR GI): ~412 B/px
+    const std::uint64_t bytesPerPx = !dxrActive
+        ? 104ull
+        : ((dxrTier >= 2u) ? 412ull : 272ull);
+
+    if (targetPx > (UINT64_MAX / bytesPerPx))
+    {
+        out.requiredHeadroomBytes = UINT64_MAX;
+        out.reason = "target-size-overflow";
+        return out;
+    }
+
+    const std::uint64_t targetBytes = targetPx * bytesPerPx;
+    // Only an exact same-dimension target reuses live offscreen surfaces without allocating new ones.
+    // On any dimension change, kept_surfaces (dynamic resolution) and fence-deferred retirement
+    // (retireFenceSafe) keep the old window targets resident in VRAM while the new high-res targets
+    // are created, so peak transient allocation requires the full targetBytes (zero phantom credit).
+    const bool sameDimensions =
+        (targetWidth == currentWindowWidth) && (targetHeight == currentWindowHeight);
+    const std::uint64_t estimatedDeltaBytes = sameDimensions ? 0ull : targetBytes;
+    out.estimatedDeltaBytes = estimatedDeltaBytes;
+
+    // Reserve headroom for WDDM/D3D12 driver overhead, readback staging buffer, and texture streaming.
+    const std::uint64_t readbackStagingBytes = targetPx * 4ull;
+    const std::uint64_t baseReserveBytes =
+        dxrActive ? (512ull * 1024ull * 1024ull) : (384ull * 1024ull * 1024ull);
+    const std::uint64_t safetyReserveBytes =
+        (readbackStagingBytes <= UINT64_MAX - baseReserveBytes)
+            ? (baseReserveBytes + readbackStagingBytes)
+            : UINT64_MAX;
+    const std::uint64_t requiredHeadroomBytes =
+        (estimatedDeltaBytes <= UINT64_MAX - safetyReserveBytes)
+            ? (estimatedDeltaBytes + safetyReserveBytes)
+            : UINT64_MAX;
+    out.requiredHeadroomBytes = requiredHeadroomBytes;
+
+    const bool budgetValid =
+        budget.attempted &&
+        budget.scopeValid &&
+        std::isfinite(budget.ageSeconds) &&
+        budget.ageSeconds >= 0.0 &&
+        budget.ageSeconds <= TexturePressureController::maxAgeSeconds &&
+        budget.local.known &&
+        budget.local.result >= 0 &&
+        budget.local.budgetBytes > 0u;
+    if (!budgetValid)
+    {
+        // Without fresh live DXGI VRAM telemetry, only allow modest raster-only <= 4K single-pass
+        // captures; fall back cleanly to tiled capture for DXR/PT or >4K.
+        if (!dxrActive && targetPx <= (3840ull * 2160ull))
+        {
+            out.allowed = true;
+            out.reason = "budget-unavailable-modest-raster";
+        }
+        else
+        {
+            out.allowed = false;
+            out.reason = "budget-unavailable-fallback-tiled";
+        }
+        return out;
+    }
+
+    if (budget.local.overBudget() != 0)
+    {
+        out.availableHeadroomBytes = 0u;
+        out.allowed = false;
+        out.reason = "over-local-vram-budget";
+        return out;
+    }
+
+    static constexpr std::uint64_t kNonLocalSpillAllowanceBytes = 256ull * 1024ull * 1024ull;
+    const std::uint64_t effectiveNonLocalUsage =
+        (budget.nonLocal.usageBytes > budget.knownUploadRingBytes)
+            ? (budget.nonLocal.usageBytes - budget.knownUploadRingBytes)
+            : 0ull;
+    const std::uint64_t nonLocalSpill =
+        (budget.nonLocal.known && budget.nonLocal.result >= 0 &&
+         budget.nonLocal.budgetBytes >= kNonLocalSpillAllowanceBytes &&
+         effectiveNonLocalUsage > kNonLocalSpillAllowanceBytes)
+            ? (effectiveNonLocalUsage - kNonLocalSpillAllowanceBytes)
+            : 0ull;
+    const std::uint64_t rawHeadroom = budget.local.headroom();
+    const std::uint64_t effectiveHeadroom =
+        (rawHeadroom > nonLocalSpill) ? (rawHeadroom - nonLocalSpill) : 0ull;
+    out.availableHeadroomBytes = effectiveHeadroom;
+
+    if (effectiveHeadroom >= requiredHeadroomBytes)
+    {
+        out.allowed = true;
+        out.reason = "sufficient-vram-headroom";
+    }
+    else
+    {
+        out.allowed = false;
+        out.reason = "insufficient-vram-headroom";
+    }
+    return out;
+}
 }
 
 #endif

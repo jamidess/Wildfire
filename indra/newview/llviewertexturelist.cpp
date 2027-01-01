@@ -771,6 +771,10 @@ LLViewerFetchedTexture* LLViewerTextureList::createImage(const LLUUID &image_id,
     {
         mFastCacheList.insert(imagep);
         imagep->setInFastCacheList(true);
+        if (LLTextureCache* const texCache = LLAppViewer::getTextureCache())
+        {
+            texCache->prefetchPreview(imagep->getID());
+        }
     }
     // </FS:Ansariel>
     return imagep ;
@@ -1453,7 +1457,8 @@ F32 LLViewerTextureList::updateImagesCreateTextures(F32 max_time)
     const U32 max_popped_creates = d3d12_full_cutover ? (d3d12_warmup_drain ? 4096 : 2048) : (d3d12_swapchain_active ? 128 : 64);
     if (zero_gl_started)
     {
-        max_time = llmin(max_time, isD3D12TextureListWarmupWindow() ? 0.0025f : 0.0015f);
+        const bool heavyCreateBacklog = isD3D12TextureListWarmupWindow() || (mCreateTextureList.size() > 32u);
+        max_time = llmin(max_time, heavyCreateBacklog ? 0.0045f : 0.0030f);
     }
     else if (d3d12_full_cutover)
     {
@@ -1760,7 +1765,6 @@ F32 LLViewerTextureList::updateImagesLoadingFastCache(F32 max_time)
     //
 
     LLTimer timer;
-    image_list_t::iterator enditer = mFastCacheList.begin();
     {
         struct BoundedFastCacheTryLock
         {
@@ -1812,13 +1816,14 @@ F32 LLViewerTextureList::updateImagesLoadingFastCache(F32 max_time)
         const U32 fastCacheCap = firedodoIsD3D12WorldTextureUnderPressure()
             ? firedodo_d3d12_texture_flow::kMaxUploadsPerFrame
             : llmax<U32>(firedodo_d3d12_texture_flow::kMaxUploadsPerFrame, warmup_window ? 512u : 128u);
+        constexpr U32 kMaxFastCachePollsPerFrame = 512u;
+        U32 scanned = 0u;
         for (image_list_t::iterator iter = mFastCacheList.begin();
-            iter != mFastCacheList.end();)
+            iter != mFastCacheList.end() && scanned < kMaxFastCachePollsPerFrame;)
         {
             if (d3d12_cutover &&
                 mCreateTextureList.size() + firedodoGetD3D12TextureCreateJobCount() >= fastCacheCap)
             {
-                mFastCacheList.erase(mFastCacheList.begin(), enditer);
                 U32 urgent_alpha_fastcache = 0u;
                 for (image_list_t::iterator piter = mFastCacheList.begin();
                      piter != mFastCacheList.end() && urgent_alpha_fastcache < 16u &&
@@ -1827,31 +1832,41 @@ F32 LLViewerTextureList::updateImagesLoadingFastCache(F32 max_time)
                     LLPointer<LLViewerFetchedTexture> pimg = *piter;
                     if (pimg && isWantedByVisibleAlphaOrMask(pimg))
                     {
-                        pimg->loadFromFastCache();
-                        sNumFastCacheReads++;
-                        ++urgent_alpha_fastcache;
-                        piter = mFastCacheList.erase(piter);
+                        if (pimg->loadFromFastCache(true))
+                        {
+                            sNumFastCacheReads++;
+                            ++urgent_alpha_fastcache;
+                            piter = mFastCacheList.erase(piter);
+                        }
+                        else
+                        {
+                            ++piter;
+                        }
                     }
                     else
                     {
                         ++piter;
                     }
                 }
-                enditer = mFastCacheList.begin();
                 break;
             }
-            image_list_t::iterator curiter = iter++;
-            enditer = iter;
-            LLViewerFetchedTexture* imagep = *curiter;
-            imagep->loadFromFastCache();
-            // <FS:Ansariel> Fast cache stats
-            sNumFastCacheReads++;
-            // </FS:Ansariel>
+            LLViewerFetchedTexture* imagep = *iter;
+            ++scanned;
+            if (imagep->loadFromFastCache(true))
+            {
+                // <FS:Ansariel> Fast cache stats
+                sNumFastCacheReads++;
+                // </FS:Ansariel>
+                iter = mFastCacheList.erase(iter);
+            }
+            else
+            {
+                ++iter;
+            }
             if (timer.getElapsedTimeF32() > max_time)
                 break;
         }
     }
-    mFastCacheList.erase(mFastCacheList.begin(), enditer);
     return timer.getElapsedTimeF32();
 }
 

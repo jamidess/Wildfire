@@ -31,11 +31,16 @@
 #include "llerrorcontrol.h"
 #include "llsdutil.h"
 
+#include <atomic>
 #include <cctype>
+#include <condition_variable>
+#include <deque>
 #ifdef __GNUC__
 # include <cxxabi.h>
 #endif // __GNUC__
+#include <mutex>
 #include <sstream>
+#include <thread>
 #if !LL_WINDOWS
 # include <syslog.h>
 # include <unistd.h>
@@ -138,6 +143,7 @@ namespace {
             mFile.open(filename.c_str(), std::ios_base::out | std::ios_base::app);
             if (!mFile)
             {
+                mOpenOk.store(false, std::memory_order_release);
                 LL_INFOS() << "Error setting log file to " << filename << LL_ENDL;
             }
             else
@@ -146,11 +152,22 @@ namespace {
                 {
                     mFile.sync_with_stdio(false);
                 }
+                mOpenOk.store(true, std::memory_order_release);
+                mWriterThread = std::thread([this] { writerLoop(); });
             }
         }
 
         ~RecordToFile()
         {
+            {
+                std::lock_guard<std::mutex> lock(mQueueMutex);
+                mStop = true;
+            }
+            mQueueCv.notify_all();
+            if (mWriterThread.joinable())
+            {
+                mWriterThread.join();
+            }
             mFile.close();
         }
 
@@ -163,7 +180,7 @@ namespace {
 #endif
         }
 
-        bool okay() const { return mFile.good(); }
+        bool okay() const { return mOpenOk.load(std::memory_order_acquire); }
 
         std::string getFilename() const { return mName; }
 
@@ -171,19 +188,119 @@ namespace {
                                     const std::string& message) override
         {
             LL_PROFILE_ZONE_SCOPED_CATEGORY_LOGGING;
-            if (LLError::getAlwaysFlush())
+            if (!mOpenOk.load(std::memory_order_acquire))
             {
-                mFile << message << std::endl;
+                return;
             }
-            else
+            constexpr std::size_t kMaxQueuedBytes = 8u * 1024u * 1024u;
+            const bool urgent = (level >= LLError::LEVEL_ERROR);
+            // The settings may only be read here, where the log mutex is held: their reference counter is not made for
+            // several threads, and the writer thread could make them disappear while the main thread was reading them.
+            const bool alwaysFlush = LLError::getAlwaysFlush();
             {
-                mFile << message << "\n";
+                std::unique_lock<std::mutex> lock(mQueueMutex);
+                mAlwaysFlush = alwaysFlush;
+                if (mStop)
+                {
+                    return;
+                }
+                if (level < LLError::LEVEL_WARN && mQueuedBytes + message.size() + 1u > kMaxQueuedBytes)
+                {
+                    ++mDroppedMessages;
+                    return;
+                }
+                std::string line;
+                line.reserve(message.size() + 1u);
+                line.append(message);
+                line.push_back('\n');
+                mQueuedBytes += line.size();
+                mQueue.push_back(std::move(line));
+                if (urgent)
+                {
+                    mUrgentFlush = true;
+                }
+            }
+            mQueueCv.notify_one();
+            if (urgent)
+            {
+                // Fatal errors must reach disk before crash/abort handlers run.
+                std::unique_lock<std::mutex> lock(mQueueMutex);
+                mFlushCv.wait(lock, [this] {
+                    return mStop || (mQueue.empty() && !mWriting);
+                });
             }
         }
 
     private:
+        void writerLoop()
+        {
+            std::deque<std::string> batch;
+            for (;;)
+            {
+                bool flushNow = false;
+                std::size_t dropped = 0u;
+                {
+                    std::unique_lock<std::mutex> lock(mQueueMutex);
+                    mQueueCv.wait(lock, [this] { return mStop || !mQueue.empty(); });
+                    if (mQueue.empty())
+                    {
+                        mWriting = false;
+                        mFlushCv.notify_all();
+                        if (mStop) return;
+                        continue;
+                    }
+                    batch.swap(mQueue);
+                    mQueuedBytes = 0u;
+                    dropped = mDroppedMessages;
+                    mDroppedMessages = 0u;
+                    flushNow = mUrgentFlush || mStop || mAlwaysFlush;
+                    mUrgentFlush = false;
+                    mWriting = true;
+                }
+
+                if (dropped > 0u)
+                {
+                    mFile << "[LLError] dropped " << dropped << " low-priority log lines while disk was stalled\n";
+                }
+                for (const std::string& line : batch)
+                {
+                    mFile.write(line.data(), static_cast<std::streamsize>(line.size()));
+                }
+                batch.clear();
+                if (flushNow)
+                {
+                    mFile.flush();
+                }
+                if (!mFile.good())
+                {
+                    mOpenOk.store(false, std::memory_order_release);
+                }
+
+                {
+                    std::lock_guard<std::mutex> lock(mQueueMutex);
+                    mWriting = false;
+                    if (mQueue.empty())
+                    {
+                        mFlushCv.notify_all();
+                    }
+                }
+            }
+        }
+
         const std::string mName;
         llofstream mFile;
+        std::atomic<bool> mOpenOk{false};
+        std::mutex mQueueMutex;
+        std::condition_variable mQueueCv;
+        std::condition_variable mFlushCv;
+        std::deque<std::string> mQueue;
+        std::size_t mQueuedBytes = 0u;
+        std::size_t mDroppedMessages = 0u;
+        bool mWriting = false;
+        bool mUrgentFlush = false;
+        bool mAlwaysFlush = true;
+        bool mStop = false;
+        std::thread mWriterThread;
     };
 
 

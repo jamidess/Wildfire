@@ -511,14 +511,16 @@ struct LLSelectedTEGetmatId : public LLSelectedTEFunctor
                 mIdenticalMaterial = false;
             }
 
-            LLGLTFMaterial* te_mat = object->getTE(te_index)->getGLTFMaterial();
-            LLGLTFMaterial* te_override = object->getTE(te_index)->getGLTFMaterialOverride();
+            LLTextureEntry* te = object ? object->getTE(te_index) : nullptr;
+            if (!te)
+            {
+                return false;
+            }
+            LLGLTFMaterial* te_mat = te->getGLTFMaterial();
+            LLGLTFMaterial* te_override = te->getGLTFMaterialOverride();
 
             // copy base material values to the override material, so we can apply the override to it in the next steps
-            if (te_mat)
-            {
-                mMaterialOverride = *te_mat;
-            }
+            mMaterialOverride = te_mat ? *te_mat : LLGLTFMaterial();
 
             LL_DEBUGS("GET_GLTF_MATERIAL_PARAMS") << 10000005 << " te_override:" << te_override << LL_ENDL;
             for(U32 map = 0; map < LLGLTFMaterial::GLTF_TEXTURE_INFO_COUNT; map++)
@@ -552,17 +554,17 @@ struct LLSelectedTEGetmatId : public LLSelectedTEFunctor
 
             if (te_override)
             {
-                // copy values from base material to the override where the override has defaults
-                if (te_override->mBaseColor == LLGLTFMaterial::getDefaultBaseColor()) mMaterialOverride.mBaseColor = te_mat->mBaseColor;
-                if (te_override->mMetallicFactor == LLGLTFMaterial::getDefaultMetallicFactor()) mMaterialOverride.mMetallicFactor = te_mat->mMetallicFactor;
-                if (te_override->mRoughnessFactor == LLGLTFMaterial::getDefaultRoughnessFactor()) mMaterialOverride.mRoughnessFactor = te_mat->mRoughnessFactor;
-                if (te_override->mEmissiveColor == LLGLTFMaterial::getDefaultEmissiveColor()) mMaterialOverride.mEmissiveColor = te_mat->mEmissiveColor;
-                if (te_override->mDoubleSided == LLGLTFMaterial::getDefaultDoubleSided()) mMaterialOverride.mDoubleSided = te_mat->mDoubleSided;
-                if (te_override->mAlphaMode == LLGLTFMaterial::getDefaultAlphaMode()) mMaterialOverride.mAlphaMode = te_mat->mAlphaMode;
-                if (te_override->mAlphaCutoff == LLGLTFMaterial::getDefaultAlphaCutoff()) mMaterialOverride.mAlphaCutoff = te_mat->mAlphaCutoff;
+                // Apply non-default values from the override onto mMaterialOverride (which starts from te_mat if present)
+                if (te_override->mBaseColor != LLGLTFMaterial::getDefaultBaseColor()) mMaterialOverride.mBaseColor = te_override->mBaseColor;
+                if (te_override->mMetallicFactor != LLGLTFMaterial::getDefaultMetallicFactor()) mMaterialOverride.mMetallicFactor = te_override->mMetallicFactor;
+                if (te_override->mRoughnessFactor != LLGLTFMaterial::getDefaultRoughnessFactor()) mMaterialOverride.mRoughnessFactor = te_override->mRoughnessFactor;
+                if (te_override->mEmissiveColor != LLGLTFMaterial::getDefaultEmissiveColor()) mMaterialOverride.mEmissiveColor = te_override->mEmissiveColor;
+                if (te_override->mDoubleSided != LLGLTFMaterial::getDefaultDoubleSided()) mMaterialOverride.mDoubleSided = te_override->mDoubleSided;
+                if (te_override->mAlphaMode != LLGLTFMaterial::getDefaultAlphaMode()) mMaterialOverride.setAlphaMode(te_override->getAlphaMode());
+                if (te_override->mAlphaCutoff != LLGLTFMaterial::getDefaultAlphaCutoff()) mMaterialOverride.mAlphaCutoff = te_override->mAlphaCutoff;
             }
 
-            LL_DEBUGS("GET_GLTF_MATERIAL_PARAMS") << "10000018c" << " te_mat->mEmissiveColor:" << te_mat->mEmissiveColor << LL_ENDL;
+            LL_DEBUGS("GET_GLTF_MATERIAL_PARAMS") << "10000018c" << " te_mat->mEmissiveColor:" << (te_mat ? te_mat->mEmissiveColor : LLColor3::black) << LL_ENDL;
 
             if (mMaterialOverride.mBaseColor != mMaterialSummary.mBaseColor) mIdenticalBaseColor = false;
             if (mMaterialOverride.mMetallicFactor != mMaterialSummary.mMetallicFactor) mIdenticalMetallic = false;
@@ -578,8 +580,13 @@ struct LLSelectedTEGetmatId : public LLSelectedTEFunctor
         {
             LL_DEBUGS("GET_GLTF_MATERIAL_PARAMS") << 10000013 << LL_ENDL;
 
-            LLGLTFMaterial* mat = object->getTE(te_index)->getGLTFMaterial();
-            LLGLTFMaterial* override = object->getTE(te_index)->getGLTFMaterialOverride();
+            LLTextureEntry* te = object ? object->getTE(te_index) : nullptr;
+            if (!te)
+            {
+                return false;
+            }
+            LLGLTFMaterial* mat = te->getGLTFMaterial();
+            LLGLTFMaterial* override = te->getGLTFMaterialOverride();
 
             mMaterialId = pbr_id;
             mMaterial = override;
@@ -587,10 +594,7 @@ struct LLSelectedTEGetmatId : public LLSelectedTEFunctor
             LL_DEBUGS("GET_GLTF_MATERIAL_PARAMS") << 10000014 << " override:" << override << LL_ENDL;
 
             // copy base material values to the "summary" material, so we can apply the override to it in the next step
-            if (mat)
-            {
-                mMaterialSummary = *mat;
-            }
+            mMaterialSummary = mat ? *mat : LLGLTFMaterial();
 
             for(U32 map = 0; map < LLGLTFMaterial::GLTF_TEXTURE_INFO_COUNT; map++)
             {

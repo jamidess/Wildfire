@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<panel name="panel_login">
+  <panel.string name="ServerComboTooltip">Istniejący świat lub URI świata</panel.string>
+  <panel name="login">
+    <panel.string name="another_account">Inne konto</panel.string>
+    <panel.string name="welcome">Witaj</panel.string>
+    <panel.string name="password_needed">wymagane hasło</panel.string>
+    <panel.string name="ask_username">Wpisz nazwę użytkownika, aby się zalogować.</panel.string>
+    <panel.string name="ask_password">Wpisz hasło do tego konta, aby się zalogować.</panel.string>
+    <panel.string name="new_password">Nowe hasło</panel.string>
+    <panel.string name="saved_password">Użyj zapisanego hasła</panel.string>
+    <panel.string name="add_grid">Dodaj świat...</panel.string>
+    <panel.string name="mode">Tryb:</panel.string>
+    <panel.string name="version">Wersja [VERSION]</panel.string>
+    <panel.string name="pause_film">Wstrzymaj film</panel.string>
+    <panel.string name="play_film">Odtwórz film</panel.string>
+    <wildfire_field label="Nazwa użytkownika" name="username_edit" tool_tip="Nazwa użytkownika wybrana przy rejestracji, np. bobsmith12 lub Steller Sunshine" />
+    <wildfire_field label="Hasło" name="password_edit" />
+    <wildfire_button label="Pokaż" name="password_show_btn" tool_tip="Pokaż hasło" />
+    <wildfire_button label="Ukryj" name="password_hide_btn" tool_tip="Ukryj hasło" />
+    <wildfire_button label="Zapamiętaj nazwę użytkownika" name="remember_username_check" />
+    <wildfire_button label="Zapamiętaj hasło" name="remember_check" />
+    <wildfire_button label="Zaloguj" name="connect_btn" />
+    <panel name="start_location_panel">
+      <wildfire_pick label="Nazwa regionu" name="start_location_combo" tool_tip="Miejsce startu">
+        <wildfire_pick.item label="Ostatnia lokalizacja" name="MyLastLocation" />
+        <wildfire_pick.item label="Moje Miejsce Startu" name="MyHome" />
+        <wildfire_pick.item label="Wpisz nazwę regionu..." name="Typeregionname" />
+      </wildfire_pick>
+    </panel>
+    <panel name="grid_panel">
+      <wildfire_pick label="Adres świata" name="server_combo" />
+    </panel>
+    <wildfire_button label="Nowe hasło" name="password_new_btn" />
+    <wildfire_button label="Usuń konto" name="remove_user_btn" tool_tip="Usuń tę nazwę użytkownika" />
+    <wildfire_button label="Inne konto" name="another_account_btn" />
+    <wildfire_button label="Zapisane konta" name="saved_accounts_btn" />
+    <wildfire_button label="Preferencje" name="preferences_btn" />
+    <wildfire_button label="Status świata" name="grid_status_btn" />
+    <wildfire_button label="Nie pamiętasz hasła?" name="forgot_password_btn" />
+    <wildfire_button label="Utwórz konto" name="create_account_btn" />
+    <wildfire_pick name="mode_combo" tool_tip="Wybierz ten tryb ustawień, który znasz najlepiej, aby dobrać odpowiednie ustawienia domyślne.">
+      <wildfire_pick.item label="Nowoczesny" name="Modern" />
+      <wildfire_pick.item label="Hybrydowy" name="Hybrid" />
+      <wildfire_pick.item label="Tekstowy" name="Text" />
+    </wildfire_pick>
+    <wildfire_button label="Klasyczny ekran logowania" name="firestorm_login_btn" />
+  </panel>
+</panel>

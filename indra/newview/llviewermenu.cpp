@@ -3505,15 +3505,18 @@ class LLEditParticleSource : public view_listener_t
 // <FS:Zi> Texture Refresh
 void destroy_texture(const LLUUID& id)      // will be used by the texture refresh functions below
 {
+    extern void firedodoFetchWorldTextureAnew(U64 textureKey) noexcept;
     if (id.isNull() || id == IMG_DEFAULT || FSCommon::isDefaultTexture(id))
     {
         return;
     }
 
-    LLViewerFetchedTexture* tx = LLViewerTextureManager::getFetchedTexture(id);
-    if (tx)
+    std::vector<LLViewerFetchedTexture*> textures;
+    gTextureList.findTexturesByID(id, textures); // an icon has one of its own
+    for (LLViewerFetchedTexture* tx : textures)
     {
         tx->clearFetchedResults();
+        firedodoFetchWorldTextureAnew(tx->getNativeCopyTextureResource());
     }
     LLAppViewer::getTextureCache()->removeFromCache(id);
 }

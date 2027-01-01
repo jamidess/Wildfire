@@ -20,15 +20,29 @@ inline constexpr std::uint32_t requestLimit(bool priority, bool residencyPressur
     return priority ? total : total - total / 4u;
 }
 
+// Making room stops at 92 % of the budget (firedodo_d3d12_pass_world_tex_upload.cpp). This lies above that: below it,
+// "memory is tight" stayed on for as long as the textures in sight filled the room, and halved the loading speed.
 inline constexpr std::uint64_t worldTextureBudgetLowWatermark(std::uint64_t budget) noexcept
 {
-    return (budget * 17u) / 20u;
+    return (budget * 19u) / 20u;
 }
 
 inline constexpr bool worldTextureResidencyPressure(bool current, std::uint64_t residentBytes,
     std::uint64_t budget) noexcept
 {
     return current ? residentBytes > worldTextureBudgetLowWatermark(budget) : residentBytes >= budget;
+}
+
+// A ready-made texture waits in the computer's memory until the graphics card has taken it: first in a queue, which stops the
+// disk readers at 96 MiB, then in the slot it has been given. The slots had no limit. In a full club, with the graphics card
+// full as well, 2,400 textures (1.8 GB) stood there and the rest of the viewer was pushed out to the disk.
+// Ten frames' worth of uploads is plenty. What does not fit stays in the queue, and behind the queue on the disk.
+// Only the bytes count: many small first versions may stand there, and the sharp ones that come later take their place.
+inline constexpr std::uint64_t kMostBytesInSlots = 160ull * 1024ull * 1024ull;
+
+inline constexpr std::uint64_t roomInSlots(std::uint64_t waitingBytes) noexcept
+{
+    return waitingBytes < kMostBytesInSlots ? kMostBytesInSlots - waitingBytes : 0u;
 }
 
 struct Backlog
@@ -59,6 +73,9 @@ bool firedodoIsD3D12WorldTextureUnderPressure() noexcept;
 // These two accessors read main-thread-owned texture-create state.
 std::uint32_t firedodoGetD3D12TextureCreateJobCount() noexcept;
 std::uint64_t firedodoGetD3D12TextureAdmissionDeferred() noexcept;
+// Decoded pictures that were turned down because the scene already had them that sharp or sharper. A few are normal.
+// When this climbs together with newCpuReloadTotal, textures are loaded over and over for nothing.
+std::uint64_t firedodoWorldRawNotNeededTotal() noexcept;
 
 bool firedodoRememberD3D12FastCachePreview(std::uint64_t textureKey, std::uint32_t width,
     std::uint32_t height, std::uint32_t components, const std::uint8_t* pixels,

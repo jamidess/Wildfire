@@ -66,6 +66,7 @@ extern const char* firedodoGetFallbackUiBatchHlsl() noexcept;
 extern const char* firedodoGetBindlessCutover3DAndSkyHlsl() noexcept;
 extern const char* firedodoGetBindlessSpecializedLitMeshPsHlsl(std::uint32_t specKind) noexcept;
 extern const char* firedodoGetGpuSkinningComputeHlsl() noexcept;
+extern const char* firedodoGetSkinnedTangentComputeHlsl() noexcept;
 extern const char* firedodoGetDepthThinGBufferVelocityPrepassHlsl() noexcept;
 extern const char* firedodoGetHiZPyramidAndPredicationComputeHlsl() noexcept;
 extern const char* firedodoGetBindlessPrepassHlsl() noexcept;
@@ -229,8 +230,40 @@ namespace firedodo_d3d12_cutover
         s.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
         dev->CreateSampler(&s, sampHandle(kDirectNativeSamplerSlotClampUnbiased));
 
-        // [9..15] Valid unbiased Linear Clamp padding so every descriptor in the 48-slot heap is initialized
-        for (U32 padIdx = 9u; padIdx < kDirectNativeSamplerBankDescriptors; ++padIdx)
+        // [9..13] Unbiased (MipLODBias = 0.0f) mirrors of world-material samplers [0..4] for Prepass normal/ORM
+        // maps so DLSS/FSR negative texture bias never oversharpens normal maps into distant specular shimmer.
+        s.MipLODBias = 0.0f;
+        s.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+        s.Filter = D3D12_FILTER_ANISOTROPIC;
+        s.MaxAnisotropy = 16u;
+        s.AddressU = s.AddressV = s.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        dev->CreateSampler(&s, sampHandle(9u));
+
+        s.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        s.MaxAnisotropy = 1u;
+        s.AddressU = s.AddressV = s.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        dev->CreateSampler(&s, sampHandle(10u));
+
+        s.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        s.MaxAnisotropy = 1u;
+        s.AddressU = s.AddressV = s.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        dev->CreateSampler(&s, sampHandle(11u));
+
+        s.Filter = D3D12_FILTER_ANISOTROPIC;
+        s.MaxAnisotropy = 16u;
+        s.AddressU = s.AddressV = s.AddressW = D3D12_TEXTURE_ADDRESS_MODE_MIRROR;
+        dev->CreateSampler(&s, sampHandle(12u));
+
+        s.Filter = D3D12_FILTER_ANISOTROPIC;
+        s.MaxAnisotropy = 16u;
+        s.AddressU = s.AddressV = s.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        dev->CreateSampler(&s, sampHandle(13u));
+
+        // [14..15] Valid unbiased Linear Clamp padding so every descriptor in the 48-slot heap is initialized
+        s.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        s.MaxAnisotropy = 1u;
+        s.AddressU = s.AddressV = s.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        for (U32 padIdx = 14u; padIdx < kDirectNativeSamplerBankDescriptors; ++padIdx)
         {
             dev->CreateSampler(&s, sampHandle(padIdx));
         }
@@ -917,6 +950,8 @@ namespace firedodo_d3d12_cutover
             relPso(ng.bindlessPrepassOpaqueDoubleSidedPso);
             relPso(ng.bindlessPrepassMaskPso);
             relPso(ng.bindlessPrepassMaskDoubleSidedPso);
+            relPso(ng.bindlessPrepassSnowBlanketPso);
+            relPso(ng.bindlessPrepassFurShellPso);
             relPso(ng.impostorBillboardShadowPso);
             relPso(ng.impostorBillboardPrepassPso);
         }
@@ -933,10 +968,23 @@ namespace firedodo_d3d12_cutover
         relPso(ng.bindlessPlanarMirrorOpaquePso);
         relPso(ng.bindlessPlanarMirrorAlphaMaskPso);
         relPso(ng.bindlessSkyPso);
+        relPso(ng.bindlessLitSnowBlanketZeroWritePso);
+        relPso(ng.bindlessLitSnowBlanketDepthWritePso);
+        relPso(ng.bindlessLitFurShellZeroWritePso);
+        relPso(ng.bindlessLitFurShellDepthWritePso);
         relPso(ng.bindlessWaterPso);
         relPso(ng.bindlessRiggedAlphaCorePso);
         relPso(ng.bindlessRiggedAlphaFringePso);
         relPso(ng.bindlessAlphaPso);
+        relPso(ng.bindlessAlphaUnlitPso);
+        relPso(ng.bindlessAlphaUnlitBackCullPso);
+        relPso(ng.bindlessAlphaUnlitAddSrcAlphaPso);
+        relPso(ng.bindlessAlphaUnlitAddOneOnePso);
+        relPso(ng.bindlessAlphaLegacyWorldPso);
+        relPso(ng.bindlessAlphaLegacyWorldBackCullPso);
+        relPso(ng.bindlessAlphaPbrWorldPso);
+        relPso(ng.bindlessAlphaPbrWorldBackCullPso);
+        relPso(ng.bindlessFurShellAlphaPso);
         relPso(ng.bindlessMirrorGlassAlphaPso);
         relPso(ng.bindlessAlphaAdditiveSrcAlphaPso);
         relPso(ng.bindlessAlphaAdditiveOneOnePso);
@@ -947,6 +995,8 @@ namespace firedodo_d3d12_cutover
         relPso(ng.bindlessPbrAlphaBackCullPso);
         relPso(ng.bindlessRiggedPbrGeometricAlphaPso);
         relPso(ng.bindlessWboitPso);
+        relPso(ng.bindlessRiggedPpllPso);
+        relPso(ng.bindlessRiggedFurShellPpllPso);
         relPso(ng.impostorBillboardLitZeroWritePso);
         relPso(ng.impostorBillboardLitDepthWritePso);
         ng.impostorPsoInitFailed = false;
@@ -1023,6 +1073,8 @@ namespace firedodo_d3d12_cutover
         const bool wantRiggedGeomAlpha = firedodoCoreRiggedPbrGeometricDepthTrialEnabled();
         const bool wantWboitPso =
             firedodoCoreWboitTrialEnabled() || firedodoCoreRiggedAlphaWboitEnabled();
+        const bool wantExactRiggedPpllPso =
+            firedodoCoreRiggedAlphaWboitEnabled() && firedodoCoreExactRiggedOitEnabled();
 
         const bool hasAnyBindlessPso =
             ng.bindlessShadowPso != nullptr ||
@@ -1110,6 +1162,8 @@ namespace firedodo_d3d12_cutover
             ng.bindlessShadowAlphaMaskPso &&
             ng.bindlessPrepassOpaquePso &&
             ng.bindlessPrepassMaskPso &&
+            ng.bindlessPrepassSnowBlanketPso &&
+            ng.bindlessPrepassFurShellPso &&
             ng.bindlessLitOpaqueZeroWritePso[0] &&
             ng.bindlessLitOpaqueZeroWritePso[1] &&
             ng.bindlessLitOpaqueZeroWritePso[2] &&
@@ -1121,11 +1175,24 @@ namespace firedodo_d3d12_cutover
             ng.bindlessPlanarMirrorOpaquePso &&
             ng.bindlessPlanarMirrorAlphaMaskPso &&
             ng.bindlessSkyPso &&
+            ng.bindlessLitSnowBlanketZeroWritePso &&
+            ng.bindlessLitSnowBlanketDepthWritePso &&
+            ng.bindlessLitFurShellZeroWritePso &&
+            ng.bindlessLitFurShellDepthWritePso &&
             ng.bindlessWaterPso &&
             st.bindlessPreWaterAlphaDepthPso &&
             ng.bindlessRiggedAlphaCorePso &&
             ng.bindlessRiggedAlphaFringePso &&
             ng.bindlessAlphaPso &&
+            ng.bindlessAlphaUnlitPso &&
+            ng.bindlessAlphaUnlitBackCullPso &&
+            ng.bindlessAlphaUnlitAddSrcAlphaPso &&
+            ng.bindlessAlphaUnlitAddOneOnePso &&
+            ng.bindlessAlphaLegacyWorldPso &&
+            ng.bindlessAlphaLegacyWorldBackCullPso &&
+            ng.bindlessAlphaPbrWorldPso &&
+            ng.bindlessAlphaPbrWorldBackCullPso &&
+            ng.bindlessFurShellAlphaPso &&
             ng.bindlessMirrorGlassAlphaPso &&
             ng.bindlessAlphaAdditiveSrcAlphaPso &&
             ng.bindlessAlphaAdditiveOneOnePso &&
@@ -1135,6 +1202,7 @@ namespace firedodo_d3d12_cutover
             (!wantAlphaSidedness || ng.bindlessPbrAlphaBackCullPso) &&
             (!wantRiggedGeomAlpha || ng.bindlessRiggedPbrGeometricAlphaPso) &&
             (!wantWboitPso || ng.bindlessWboitPso) &&
+            (!wantExactRiggedPpllPso || ng.ppllInitFailed || (ng.bindlessRiggedPpllPso && ng.bindlessRiggedFurShellPpllPso)) &&
             allImpostorReady;
 
         const bool wantIndirect = firedodoCoreExecuteIndirectTrialEnabled() && !ng.indirectPipelineInitFailed;
@@ -1350,9 +1418,9 @@ namespace firedodo_d3d12_cutover
                     buildDefines(shDefs, false, false, true, false, false, false);
                 std::vector<std::uint8_t> shVs, shMaskVs, shMaskPs;
                 char shMaskKey[96] = {};
-                std::snprintf(shMaskKey, sizeof(shMaskKey), "bindless_shadow_mask_ps_am%u_v1", pbrAuthoredMask ? 1u : 0u);
+                std::snprintf(shMaskKey, sizeof(shMaskKey), "bindless_shadow_mask_ps_am%u_v3", pbrAuthoredMask ? 1u : 0u);
                 if (!firedodoCompileD3D12Sm66BindlessBytecode(
-                        dev, "bindless_shadow_vs_v2", bindless3dHlsl, bindless3dLen,
+                        dev, "bindless_shadow_vs_v7", bindless3dHlsl, bindless3dLen,
                         "VSShadowBindlessMain", "vs_6_6", nullptr, shVs) ||
                     !firedodoCompileD3D12Sm66BindlessBytecode(
                         dev, "bindless_shadow_mask_vs_v2", bindless3dHlsl, bindless3dLen,
@@ -1430,11 +1498,11 @@ namespace firedodo_d3d12_cutover
                 const D3D_SHADER_MACRO* preMacroPtr =
                     buildDefines(preDefs, false, true, true, false, false, false);
                 char preVsKey[96] = {}, preOpKey[96] = {}, preMkKey[96] = {};
-                std::snprintf(preVsKey, sizeof(preVsKey), "bindless_prepass_vs_r%u_am%u_v3",
+                std::snprintf(preVsKey, sizeof(preVsKey), "bindless_prepass_vs_r%u_am%u_v11",
                     reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u);
-                std::snprintf(preOpKey, sizeof(preOpKey), "bindless_prepass_op_ps_r%u_v8",
+                std::snprintf(preOpKey, sizeof(preOpKey), "bindless_prepass_op_ps_r%u_v25",
                     reverseMainDepth ? 1u : 0u);
-                std::snprintf(preMkKey, sizeof(preMkKey), "bindless_prepass_mk_ps_r%u_am%u_v9",
+                std::snprintf(preMkKey, sizeof(preMkKey), "bindless_prepass_mk_ps_r%u_am%u_v26",
                     reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u);
 
                 std::vector<std::uint8_t> preVs, preOpPs, preMkPs;
@@ -1468,14 +1536,14 @@ namespace firedodo_d3d12_cutover
                 if (!ng.bindlessPrepassOpaquePso)
                 {
                     bindlessPsoBatch.enqueueGraphics(
-                        sOpaqueBackCullEnabled ? L"bindless_prepass_opaque_bc_v4" : L"bindless_prepass_opaque_v4",
+                        sOpaqueBackCullEnabled ? L"bindless_prepass_opaque_bc_v13" : L"bindless_prepass_opaque_v13",
                         preDesc, &ng.bindlessPrepassOpaquePso);
                 }
                 if (sOpaqueBackCullEnabled && !ng.bindlessPrepassOpaqueDoubleSidedPso)
                 {
                     preDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
                     bindlessPsoBatch.enqueueGraphics(
-                        L"bindless_prepass_opaque_v4", preDesc, &ng.bindlessPrepassOpaqueDoubleSidedPso);
+                        L"bindless_prepass_opaque_v13", preDesc, &ng.bindlessPrepassOpaqueDoubleSidedPso);
                 }
 
                 preDesc.RasterizerState.CullMode = opaqueCullMode;
@@ -1486,15 +1554,94 @@ namespace firedodo_d3d12_cutover
                 if (!ng.bindlessPrepassMaskPso)
                 {
                     bindlessPsoBatch.enqueueGraphics(
-                        sOpaqueBackCullEnabled ? L"bindless_prepass_mask_bc_v4" : L"bindless_prepass_mask_v4",
+                        sOpaqueBackCullEnabled ? L"bindless_prepass_mask_bc_v13" : L"bindless_prepass_mask_v13",
                         preDesc, &ng.bindlessPrepassMaskPso);
                 }
                 if (sOpaqueBackCullEnabled && !ng.bindlessPrepassMaskDoubleSidedPso)
                 {
                     preDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
                     bindlessPsoBatch.enqueueGraphics(
-                        L"bindless_prepass_mask_v4", preDesc, &ng.bindlessPrepassMaskDoubleSidedPso);
+                        L"bindless_prepass_mask_v13", preDesc, &ng.bindlessPrepassMaskDoubleSidedPso);
                 }
+            }
+
+            // Weather Phase 5++: True 3D Draped Snow Blanket Prepass PSO (320x320 procedural mesh, zero VB/IB)
+            if (!ng.bindlessPrepassSnowBlanketPso)
+            {
+                D3D_SHADER_MACRO sbPreDefs[10] = {};
+                const D3D_SHADER_MACRO* sbPreMacroPtr =
+                    buildDefines(sbPreDefs, false, true, false, false, false, false);
+                char sbPreVsKey[96] = {}, sbPrePsKey[96] = {};
+                std::snprintf(sbPreVsKey, sizeof(sbPreVsKey), "bindless_snow_blanket_prepass_vs_r%u_v6",
+                    reverseMainDepth ? 1u : 0u);
+                std::snprintf(sbPrePsKey, sizeof(sbPrePsKey), "bindless_snow_blanket_prepass_ps_r%u_v6",
+                    reverseMainDepth ? 1u : 0u);
+                std::vector<std::uint8_t> sbPreVs, sbPrePs;
+                if (!firedodoCompileD3D12Sm66BindlessBytecode(
+                        dev, sbPreVsKey, bindlessPreHlsl, bindlessPreLen,
+                        "VSSnowBlanketPrepassBindlessMain", "vs_6_6", sbPreMacroPtr, sbPreVs) ||
+                    !firedodoCompileD3D12Sm66BindlessBytecode(
+                        dev, sbPrePsKey, bindlessPreHlsl, bindlessPreLen,
+                        "PSDepthThinGBufferVelocitySnowBlanketBindlessMain", "ps_6_6", sbPreMacroPtr, sbPrePs))
+                {
+                    LL_WARNS("Firedodo") << "[BindlessInit] SnowBlanket prepass shader compile failed; disabling SM 6.6 bindless path." << LL_ENDL;
+                    ng.bindlessPipelineInitFailed = true;
+                    return true;
+                }
+                D3D12_GRAPHICS_PIPELINE_STATE_DESC sbPreDesc = {};
+                initBindlessPsoDesc(sbPreDesc);
+                sbPreDesc.InputLayout = {nullptr, 0u};
+                sbPreDesc.VS = {sbPreVs.data(), sbPreVs.size()};
+                sbPreDesc.PS = {sbPrePs.data(), sbPrePs.size()};
+                sbPreDesc.NumRenderTargets = 3u;
+                sbPreDesc.RTVFormats[0] = DXGI_FORMAT_R16G16_FLOAT;
+                sbPreDesc.RTVFormats[1] = DXGI_FORMAT_R10G10B10A2_UNORM;
+                sbPreDesc.RTVFormats[2] = DXGI_FORMAT_R8G8B8A8_UNORM;
+                sbPreDesc.BlendState.RenderTarget[1] = sbPreDesc.BlendState.RenderTarget[0];
+                sbPreDesc.BlendState.RenderTarget[2] = sbPreDesc.BlendState.RenderTarget[0];
+                sbPreDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+                sbPreDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+                bindlessPsoBatch.enqueueGraphics(
+                    L"bindless_prepass_snow_blanket_v6", sbPreDesc, &ng.bindlessPrepassSnowBlanketPso);
+            }
+
+            // Fas 3: Instanced Hashed-Alpha Fur Shell Prepass PSO (exact VS extrusion + velocity + ThinGBuffer)
+            if (!ng.bindlessPrepassFurShellPso)
+            {
+                D3D_SHADER_MACRO furPreDefs[10] = {};
+                const D3D_SHADER_MACRO* furPreMacroPtr =
+                    buildDefines(furPreDefs, false, true, true, false, false, false);
+                char furPreVsKey[96] = {}, furPrePsKey[96] = {};
+                std::snprintf(furPreVsKey, sizeof(furPreVsKey), "bindless_fur_shell_prepass_vs_r%u_am%u_v2",
+                    reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u);
+                std::snprintf(furPrePsKey, sizeof(furPrePsKey), "bindless_fur_shell_prepass_ps_r%u_am%u_v4",
+                    reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u);
+                std::vector<std::uint8_t> furPreVs, furPrePs;
+                if (!firedodoCompileD3D12Sm66BindlessBytecode(
+                        dev, furPreVsKey, bindlessPreHlsl, bindlessPreLen,
+                        "VSFurShellPrepassBindlessMain", "vs_6_6", furPreMacroPtr, furPreVs) ||
+                    !firedodoCompileD3D12Sm66BindlessBytecode(
+                        dev, furPrePsKey, bindlessPreHlsl, bindlessPreLen,
+                        "PSFurShellPrepassBindlessMain", "ps_6_6", furPreMacroPtr, furPrePs))
+                {
+                    LL_WARNS("Firedodo") << "[BindlessInit] FurShell prepass shader compile failed; disabling SM 6.6 bindless path." << LL_ENDL;
+                    ng.bindlessPipelineInitFailed = true;
+                    return true;
+                }
+                D3D12_GRAPHICS_PIPELINE_STATE_DESC furPreDesc = {};
+                initBindlessPsoDesc(furPreDesc);
+                furPreDesc.VS = {furPreVs.data(), furPreVs.size()};
+                furPreDesc.PS = {furPrePs.data(), furPrePs.size()};
+                furPreDesc.NumRenderTargets = 3u;
+                furPreDesc.RTVFormats[0] = DXGI_FORMAT_R16G16_FLOAT;
+                furPreDesc.RTVFormats[1] = DXGI_FORMAT_R10G10B10A2_UNORM;
+                furPreDesc.RTVFormats[2] = DXGI_FORMAT_R8G8B8A8_UNORM;
+                furPreDesc.BlendState.RenderTarget[1] = furPreDesc.BlendState.RenderTarget[0];
+                furPreDesc.BlendState.RenderTarget[2] = furPreDesc.BlendState.RenderTarget[0];
+                furPreDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+                furPreDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+                bindlessPsoBatch.enqueueGraphics(
+                    L"bindless_prepass_fur_shell_v4", furPreDesc, &ng.bindlessPrepassFurShellPso);
             }
 
             // Shared Bindless Lit / Water / Alpha Vertex + Pixel Bytecode
@@ -1504,14 +1651,38 @@ namespace firedodo_d3d12_cutover
             D3D_SHADER_MACRO litDefsArr[10] = {};
             const D3D_SHADER_MACRO* litPsDefs =
                 buildDefines(litDefsArr, true, true, true, true, true, true);
+            auto copyMacrosWithExtras = [](
+                const D3D_SHADER_MACRO* src,
+                D3D_SHADER_MACRO (&dst)[16],
+                std::initializer_list<D3D_SHADER_MACRO> extras) noexcept -> const D3D_SHADER_MACRO*
+            {
+                std::size_t n = 0u;
+                while (src && src[n].Name && n + 1u < 16u)
+                {
+                    dst[n] = src[n];
+                    ++n;
+                }
+                for (const auto& ex : extras)
+                {
+                    if (n + 1u < 16u && ex.Name)
+                    {
+                        dst[n++] = ex;
+                    }
+                }
+                dst[n] = {nullptr, nullptr};
+                return dst;
+            };
+            D3D_SHADER_MACRO alphaOnlyDefsArr[16] = {};
+            const D3D_SHADER_MACRO* alphaOnlyPsDefs = copyMacrosWithExtras(
+                litPsDefs, alphaOnlyDefsArr, {{"FIREDODO_ALPHA_PASS_ONLY", "1"}});
             D3D_SHADER_MACRO waterDefsArr[10] = {};
             const D3D_SHADER_MACRO* waterPsDefs =
                 buildDefines(waterDefsArr, true, true, false, false, false, false);
 
             char vsKey[96] = {}, waterVsKey[96] = {}, skyVsKey[96] = {}, skyPsKey[96] = {}, litOpKey[96] = {}, litMeshKey[96] = {}, waterKey[96] = {};
-            std::snprintf(vsKey, sizeof(vsKey), "bindless_mesh_vs_r%u_am%u_uv%u_v3",
+            std::snprintf(vsKey, sizeof(vsKey), "bindless_mesh_vs_r%u_am%u_uv%u_v11",
                 reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u, pbrRoleUv ? 1u : 0u);
-            std::snprintf(waterVsKey, sizeof(waterVsKey), "bindless_water_vs_r%u_am%u_uv%u_v7",
+            std::snprintf(waterVsKey, sizeof(waterVsKey), "bindless_water_vs_r%u_am%u_uv%u_v12",
                 reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u, pbrRoleUv ? 1u : 0u);
             std::snprintf(skyVsKey, sizeof(skyVsKey), "bindless_sky_vs_r%u_v1",
                 reverseMainDepth ? 1u : 0u);
@@ -1527,33 +1698,33 @@ namespace firedodo_d3d12_cutover
             }
             const char* bindlessOpaqueSource = csmDiagnostic ? csmBindlessOpaqueSource.c_str() : bindless3dHlsl;
             const std::size_t bindlessOpaqueLength = csmDiagnostic ? csmBindlessOpaqueSource.size() : bindless3dLen;
-            std::snprintf(litOpKey, sizeof(litOpKey), "bindless_lit_opaque_ps_%s_r%u_am%u_uv%u_e%u_i%u_v22%s",
+            std::snprintf(litOpKey, sizeof(litOpKey), "bindless_lit_opaque_ps_%s_r%u_am%u_uv%u_e%u_i%u_v55%s",
                 rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
                 pbrRoleUv ? 1u : 0u, pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u,
                 csmDiagnostic ? "_csm_probe2" : "");
-            std::snprintf(litMeshKey, sizeof(litMeshKey), "bindless_lit_mesh_ps_%s_r%u_am%u_uv%u_e%u_i%u_v25",
+            std::snprintf(litMeshKey, sizeof(litMeshKey), "bindless_lit_mesh_ps_%s_r%u_am%u_uv%u_e%u_i%u_v58",
                 rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
                 pbrRoleUv ? 1u : 0u, pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u);
             char litAlphaDualSrcKey[112] = {};
-            std::snprintf(litAlphaDualSrcKey, sizeof(litAlphaDualSrcKey), "bindless_lit_alpha_dualsrc_ps_%s_r%u_am%u_uv%u_e%u_i%u_v10",
+            std::snprintf(litAlphaDualSrcKey, sizeof(litAlphaDualSrcKey), "bindless_lit_alpha_dualsrc_ps_%s_r%u_am%u_uv%u_e%u_i%u_v45",
                 rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
                 pbrRoleUv ? 1u : 0u, pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u);
             char litAlphaDualSrcEarlyZKey[112] = {};
-            std::snprintf(litAlphaDualSrcEarlyZKey, sizeof(litAlphaDualSrcEarlyZKey), "bindless_lit_alpha_dualsrc_ez_ps_%s_r%u_am%u_uv%u_e%u_i%u_v5",
+            std::snprintf(litAlphaDualSrcEarlyZKey, sizeof(litAlphaDualSrcEarlyZKey), "bindless_lit_alpha_dualsrc_ez_ps_%s_r%u_am%u_uv%u_e%u_i%u_v40",
                 rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
                 pbrRoleUv ? 1u : 0u, pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u);
             char litAlphaDualSrcEarlyZNoOptKey[120] = {};
-            std::snprintf(litAlphaDualSrcEarlyZNoOptKey, sizeof(litAlphaDualSrcEarlyZNoOptKey), "bindless_lit_alpha_dualsrc_ez_noopt_ps_%s_r%u_am%u_uv%u_e%u_i%u_v4",
+            std::snprintf(litAlphaDualSrcEarlyZNoOptKey, sizeof(litAlphaDualSrcEarlyZNoOptKey), "bindless_lit_alpha_dualsrc_ez_noopt_ps_%s_r%u_am%u_uv%u_e%u_i%u_v39",
                 rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
                 pbrRoleUv ? 1u : 0u, pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u);
             char litAlphaSingleSrcEarlyZKey[112] = {};
-            std::snprintf(litAlphaSingleSrcEarlyZKey, sizeof(litAlphaSingleSrcEarlyZKey), "bindless_lit_alpha_singlesrc_ez_ps_%s_r%u_am%u_uv%u_e%u_i%u_v4",
+            std::snprintf(litAlphaSingleSrcEarlyZKey, sizeof(litAlphaSingleSrcEarlyZKey), "bindless_lit_alpha_singlesrc_ez_ps_%s_r%u_am%u_uv%u_e%u_i%u_v38",
                 rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
                 pbrRoleUv ? 1u : 0u, pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u);
             char riggedAlphaCoreDepthKey[112] = {};
-            std::snprintf(riggedAlphaCoreDepthKey, sizeof(riggedAlphaCoreDepthKey), "bindless_rigged_alpha_core_depth_ps_%s_r%u_am%u_uv%u_v1",
+            std::snprintf(riggedAlphaCoreDepthKey, sizeof(riggedAlphaCoreDepthKey), "bindless_rigged_alpha_core_depth_ps_%s_r%u_am%u_uv%u_v2",
                 rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u, pbrRoleUv ? 1u : 0u);
-            std::snprintf(waterKey, sizeof(waterKey), "bindless_water_ps_%s_r%u_v23",
+            std::snprintf(waterKey, sizeof(waterKey), "bindless_water_ps_%s_r%u_v39",
                 rtvTag, reverseMainDepth ? 1u : 0u);
 
             std::vector<std::uint8_t> meshVs, skyVs, skyPs, waterVs, litOpPs, litMeshPs, litAlphaDualSrcPs, litAlphaDualSrcEarlyZPs, litAlphaDualSrcEarlyZNoOptPs, litAlphaSingleSrcEarlyZPs, riggedAlphaCoreDepthPs, waterPs;
@@ -1603,19 +1774,19 @@ namespace firedodo_d3d12_cutover
             }
             else if (!firedodoCompileD3D12Sm66BindlessBytecode(
                     dev, litAlphaDualSrcEarlyZKey, bindless3dHlsl, bindless3dLen,
-                    "PSLitAlphaDualSrcEarlyZBindlessMain", "ps_6_6", litPsDefs, litAlphaDualSrcEarlyZPs))
+                    "PSLitAlphaDualSrcEarlyZBindlessMain", "ps_6_6", alphaOnlyPsDefs, litAlphaDualSrcEarlyZPs))
             {
                 failedCoreEntry = "PSLitAlphaDualSrcEarlyZBindlessMain";
             }
             else if (!firedodoCompileD3D12Sm66BindlessBytecode(
                     dev, litAlphaDualSrcEarlyZNoOptKey, bindless3dHlsl, bindless3dLen,
-                    "PSLitAlphaDualSrcEarlyZNoOptDepthBindlessMain", "ps_6_6", litPsDefs, litAlphaDualSrcEarlyZNoOptPs))
+                    "PSLitAlphaDualSrcEarlyZNoOptDepthBindlessMain", "ps_6_6", alphaOnlyPsDefs, litAlphaDualSrcEarlyZNoOptPs))
             {
                 failedCoreEntry = "PSLitAlphaDualSrcEarlyZNoOptDepthBindlessMain";
             }
             else if (!firedodoCompileD3D12Sm66BindlessBytecode(
                     dev, litAlphaSingleSrcEarlyZKey, bindless3dHlsl, bindless3dLen,
-                    "PSLitAlphaSingleSrcEarlyZBindlessMain", "ps_6_6", litPsDefs, litAlphaSingleSrcEarlyZPs))
+                    "PSLitAlphaSingleSrcEarlyZBindlessMain", "ps_6_6", alphaOnlyPsDefs, litAlphaSingleSrcEarlyZPs))
             {
                 failedCoreEntry = "PSLitAlphaSingleSrcEarlyZBindlessMain";
             }
@@ -1651,6 +1822,160 @@ namespace firedodo_d3d12_cutover
                 bindlessPsoBatch.enqueueGraphics(L"bindless_sky", skyDesc, &ng.bindlessSkyPso);
             }
 
+            // Weather Phase 5++: True 3D Draped Snow Blanket Lit PSOs (Zero-Write EQUAL + Depth-Write fallback)
+            if (!ng.bindlessLitSnowBlanketZeroWritePso || !ng.bindlessLitSnowBlanketDepthWritePso)
+            {
+                const char* sbLitSrc = firedodoGetBindlessSpecializedLitMeshPsHlsl(0u);
+                const std::size_t sbLitLen = sbLitSrc ? std::strlen(sbLitSrc) : 0u;
+                auto appendSnowBlanketMacro = [](D3D_SHADER_MACRO (&defs)[10]) noexcept {
+                    for (std::size_t i = 0u; i + 1u < 10u; ++i)
+                    {
+                        if (defs[i].Name == nullptr)
+                        {
+                            defs[i] = {"FIREDODO_SNOW_BLANKET_PASS", "1"};
+                            defs[i + 1u] = {nullptr, nullptr};
+                            break;
+                        }
+                    }
+                };
+                D3D_SHADER_MACRO sbVsDefs[10] = {};
+                (void)buildDefines(sbVsDefs, false, true, false, false, false, false);
+                appendSnowBlanketMacro(sbVsDefs);
+                D3D_SHADER_MACRO sbPsZwDefs[10] = {};
+                (void)buildDefines(sbPsZwDefs, true, true, false, false, false, true, true);
+                appendSnowBlanketMacro(sbPsZwDefs);
+                D3D_SHADER_MACRO sbPsDwDefs[10] = {};
+                (void)buildDefines(sbPsDwDefs, true, true, false, false, false, true, false);
+                appendSnowBlanketMacro(sbPsDwDefs);
+
+                char sbLitVsKey[112] = {}, sbLitZwPsKey[112] = {}, sbLitDwPsKey[112] = {};
+                std::snprintf(sbLitVsKey, sizeof(sbLitVsKey), "bindless_snow_blanket_lit_vs_r%u_v6",
+                    reverseMainDepth ? 1u : 0u);
+                std::snprintf(sbLitZwPsKey, sizeof(sbLitZwPsKey), "bindless_snow_blanket_lit_zw_ps_%s_r%u_i%u_v9",
+                    rtvTag, reverseMainDepth ? 1u : 0u, pbrCapturedIbl ? 1u : 0u);
+                std::snprintf(sbLitDwPsKey, sizeof(sbLitDwPsKey), "bindless_snow_blanket_lit_dw_ps_%s_r%u_i%u_v9",
+                    rtvTag, reverseMainDepth ? 1u : 0u, pbrCapturedIbl ? 1u : 0u);
+
+                std::vector<std::uint8_t> sbLitVs, sbLitZwPs, sbLitDwPs;
+                if (!firedodoCompileD3D12Sm66BindlessBytecode(
+                        dev, sbLitVsKey, sbLitSrc, sbLitLen,
+                        "VSSnowBlanketLitBindlessMain", "vs_6_6", sbVsDefs, sbLitVs) ||
+                    !firedodoCompileD3D12Sm66BindlessBytecode(
+                        dev, sbLitZwPsKey, sbLitSrc, sbLitLen,
+                        "PSSnowBlanketLitBindlessMain", "ps_6_6", sbPsZwDefs, sbLitZwPs) ||
+                    !firedodoCompileD3D12Sm66BindlessBytecode(
+                        dev, sbLitDwPsKey, sbLitSrc, sbLitLen,
+                        "PSSnowBlanketLitBindlessMain", "ps_6_6", sbPsDwDefs, sbLitDwPs))
+                {
+                    LL_WARNS("Firedodo") << "[BindlessInit] SnowBlanket lit shader compile failed; disabling SM 6.6 bindless path." << LL_ENDL;
+                    ng.bindlessPipelineInitFailed = true;
+                    return true;
+                }
+                if (!ng.bindlessLitSnowBlanketZeroWritePso)
+                {
+                    D3D12_GRAPHICS_PIPELINE_STATE_DESC sbZw = {};
+                    initBindlessPsoDesc(sbZw);
+                    sbZw.InputLayout = {nullptr, 0u};
+                    sbZw.VS = {sbLitVs.data(), sbLitVs.size()};
+                    sbZw.PS = {sbLitZwPs.data(), sbLitZwPs.size()};
+                    sbZw.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+                    sbZw.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+                    sbZw.DepthStencilState.DepthFunc = mainDepthCompare;
+                    bindlessPsoBatch.enqueueGraphics(
+                        L"bindless_lit_snow_blanket_zw_v9", sbZw, &ng.bindlessLitSnowBlanketZeroWritePso);
+                }
+                if (!ng.bindlessLitSnowBlanketDepthWritePso)
+                {
+                    D3D12_GRAPHICS_PIPELINE_STATE_DESC sbDw = {};
+                    initBindlessPsoDesc(sbDw);
+                    sbDw.InputLayout = {nullptr, 0u};
+                    sbDw.VS = {sbLitVs.data(), sbLitVs.size()};
+                    sbDw.PS = {sbLitDwPs.data(), sbLitDwPs.size()};
+                    sbDw.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+                    sbDw.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+                    sbDw.DepthStencilState.DepthFunc = mainDepthCompare;
+                    bindlessPsoBatch.enqueueGraphics(
+                        L"bindless_lit_snow_blanket_dw_v9", sbDw, &ng.bindlessLitSnowBlanketDepthWritePso);
+                }
+            }
+
+            // Fas 3: Instanced Hashed-Alpha Fur Shell Lit PSOs (Zero-Write EQUAL after Prepass + Depth-Write fallback)
+            if (!ng.bindlessLitFurShellZeroWritePso || !ng.bindlessLitFurShellDepthWritePso)
+            {
+                const char* furLitSrc = firedodoGetBindlessSpecializedLitMeshPsHlsl(0u);
+                const std::size_t furLitLen = std::strlen(furLitSrc);
+                auto appendFurShellMacro = [](D3D_SHADER_MACRO defs[10]) {
+                    for (int di = 0; di < 9; ++di)
+                    {
+                        if (!defs[di].Name)
+                        {
+                            defs[di] = {"FIREDODO_FUR_SHELL_PASS", "1"};
+                            defs[di + 1] = {nullptr, nullptr};
+                            break;
+                        }
+                    }
+                };
+                D3D_SHADER_MACRO furVsDefs[10] = {};
+                (void)buildDefines(furVsDefs, false, true, true, true, false, false);
+                appendFurShellMacro(furVsDefs);
+                D3D_SHADER_MACRO furPsZwDefs[10] = {};
+                (void)buildDefines(furPsZwDefs, true, true, true, true, true, true, true);
+                appendFurShellMacro(furPsZwDefs);
+                D3D_SHADER_MACRO furPsDwDefs[10] = {};
+                (void)buildDefines(furPsDwDefs, true, true, true, true, true, true, false);
+                appendFurShellMacro(furPsDwDefs);
+
+                char furLitVsKey[112] = {}, furLitZwPsKey[112] = {}, furLitDwPsKey[112] = {};
+                std::snprintf(furLitVsKey, sizeof(furLitVsKey), "bindless_fur_shell_lit_vs_r%u_am%u_uv%u_v2",
+                    reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u, pbrRoleUv ? 1u : 0u);
+                std::snprintf(furLitZwPsKey, sizeof(furLitZwPsKey), "bindless_fur_shell_lit_zw_ps_%s_r%u_am%u_uv%u_e%u_i%u_v4",
+                    rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
+                    pbrRoleUv ? 1u : 0u, pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u);
+                std::snprintf(furLitDwPsKey, sizeof(furLitDwPsKey), "bindless_fur_shell_lit_dw_ps_%s_r%u_am%u_uv%u_e%u_i%u_v4",
+                    rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
+                    pbrRoleUv ? 1u : 0u, pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u);
+
+                std::vector<std::uint8_t> furLitVs, furLitZwPs, furLitDwPs;
+                if (!firedodoCompileD3D12Sm66BindlessBytecode(
+                        dev, furLitVsKey, furLitSrc, furLitLen,
+                        "VSFurShellLitBindlessMain", "vs_6_6", furVsDefs, furLitVs) ||
+                    !firedodoCompileD3D12Sm66BindlessBytecode(
+                        dev, furLitZwPsKey, furLitSrc, furLitLen,
+                        "PSFurShellLitBindlessMain", "ps_6_6", furPsZwDefs, furLitZwPs) ||
+                    !firedodoCompileD3D12Sm66BindlessBytecode(
+                        dev, furLitDwPsKey, furLitSrc, furLitLen,
+                        "PSFurShellLitBindlessMain", "ps_6_6", furPsDwDefs, furLitDwPs))
+                {
+                    LL_WARNS("Firedodo") << "[BindlessInit] FurShell lit shader compile failed; disabling SM 6.6 bindless path." << LL_ENDL;
+                    ng.bindlessPipelineInitFailed = true;
+                    return true;
+                }
+                if (!ng.bindlessLitFurShellZeroWritePso)
+                {
+                    D3D12_GRAPHICS_PIPELINE_STATE_DESC furZw = {};
+                    initBindlessPsoDesc(furZw);
+                    furZw.VS = {furLitVs.data(), furLitVs.size()};
+                    furZw.PS = {furLitZwPs.data(), furLitZwPs.size()};
+                    furZw.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+                    furZw.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+                    furZw.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_EQUAL;
+                    bindlessPsoBatch.enqueueGraphics(
+                        L"bindless_lit_fur_shell_zw_v4", furZw, &ng.bindlessLitFurShellZeroWritePso);
+                }
+                if (!ng.bindlessLitFurShellDepthWritePso)
+                {
+                    D3D12_GRAPHICS_PIPELINE_STATE_DESC furDw = {};
+                    initBindlessPsoDesc(furDw);
+                    furDw.VS = {furLitVs.data(), furLitVs.size()};
+                    furDw.PS = {furLitDwPs.data(), furLitDwPs.size()};
+                    furDw.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+                    furDw.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+                    furDw.DepthStencilState.DepthFunc = mainDepthCompare;
+                    bindlessPsoBatch.enqueueGraphics(
+                        L"bindless_lit_fur_shell_dw_v4", furDw, &ng.bindlessLitFurShellDepthWritePso);
+                }
+            }
+
             // Specialized Zero-Write Lit-Mesh PSOs [0..3]
             for (U32 kind = 0u; kind < 4u; ++kind)
             {
@@ -1680,7 +2005,7 @@ namespace firedodo_d3d12_cutover
                 char specKey[112] = {};
                 std::snprintf(
                     specKey, sizeof(specKey),
-                    "bindless_spec_zw_k%u_%s_r%u_am%u_uv%u_e%u_i%u_v16%s",
+                    "bindless_spec_zw_k%u_%s_r%u_am%u_uv%u_e%u_i%u_v42%s",
                     kind, rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
                     pbrRoleUv ? 1u : 0u, pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u,
                     csmDiagnostic ? "_csm_probe2" : "");
@@ -1750,13 +2075,16 @@ namespace firedodo_d3d12_cutover
                 if (!ng.bindlessAlphaMaskZeroWritePso ||
                     (sOpaqueBackCullEnabled && !ng.bindlessAlphaMaskZeroWriteDoubleSidedPso))
                 {
-                    D3D_SHADER_MACRO litMeshZwDefsArr[10] = {};
-                    const D3D_SHADER_MACRO* litMeshZwDefs =
-                        buildDefines(litMeshZwDefsArr, true, true, true, true, true, true, true);
+                    D3D_SHADER_MACRO litMeshZwBaseArr[10] = {};
+                    const D3D_SHADER_MACRO* litMeshZwBase =
+                        buildDefines(litMeshZwBaseArr, true, true, true, true, true, true, true);
+                    D3D_SHADER_MACRO litMeshZwDefsArr[16] = {};
+                    const D3D_SHADER_MACRO* litMeshZwDefs = copyMacrosWithExtras(
+                        litMeshZwBase, litMeshZwDefsArr, {{"FIREDODO_OPAQUE_MASK_PASS_ONLY", "1"}});
                     char litMeshZwKey[112] = {};
                     std::snprintf(
                         litMeshZwKey, sizeof(litMeshZwKey),
-                        "bindless_lit_mesh_zw_ps_%s_r%u_am%u_uv%u_e%u_i%u_v21",
+                        "bindless_lit_mesh_zw_ps_%s_r%u_am%u_uv%u_e%u_i%u_v50",
                         rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
                         pbrRoleUv ? 1u : 0u, pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u);
                     if (!firedodoCompileD3D12Sm66BindlessBytecode(
@@ -1777,18 +2105,20 @@ namespace firedodo_d3d12_cutover
                 mkDesc.RasterizerState.DepthBiasClamp = mainDepthBiasFloatSign * (-0.000002f);
                 mkDesc.RasterizerState.SlopeScaledDepthBias = 0.0f;
                 mkDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-                mkDesc.DepthStencilState.DepthFunc = mainDepthCompare;
+                // Bit-exact match against bindlessPrepassMaskPso (same precise VS + DepthBias):
+                // EQUAL rejects 100% of transparent foliage/cutout pixels in Hardware Early-Z.
+                mkDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_EQUAL;
                 if (!ng.bindlessAlphaMaskZeroWritePso)
                 {
                     bindlessPsoBatch.enqueueGraphics(
-                        sOpaqueBackCullEnabled ? L"bindless_alpha_mask_zw_bc" : L"bindless_alpha_mask_zw",
+                        sOpaqueBackCullEnabled ? L"bindless_alpha_mask_zw_bc_v2" : L"bindless_alpha_mask_zw_v2",
                         mkDesc, &ng.bindlessAlphaMaskZeroWritePso);
                 }
                 if (sOpaqueBackCullEnabled && !ng.bindlessAlphaMaskZeroWriteDoubleSidedPso)
                 {
                     mkDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
                     bindlessPsoBatch.enqueueGraphics(
-                        L"bindless_alpha_mask_zw", mkDesc, &ng.bindlessAlphaMaskZeroWriteDoubleSidedPso);
+                        L"bindless_alpha_mask_zw_v2", mkDesc, &ng.bindlessAlphaMaskZeroWriteDoubleSidedPso);
                 }
                 mkDesc.PS = {litMeshPs.data(), litMeshPs.size()};
                 mkDesc.RasterizerState.CullMode = opaqueCullMode;
@@ -1819,7 +2149,7 @@ namespace firedodo_d3d12_cutover
                     char pmOpKey[112] = {};
                     std::snprintf(
                         pmOpKey, sizeof(pmOpKey),
-                        "bindless_planar_mirror_op_ps_%s_r%u_am%u_uv%u_e%u_i%u_v7%s",
+                        "bindless_planar_mirror_op_ps_%s_r%u_am%u_uv%u_e%u_i%u_v21%s",
                         rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
                         pbrRoleUv ? 1u : 0u, pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u,
                         csmDiagnostic ? "_csm_probe2" : "");
@@ -1942,7 +2272,7 @@ namespace firedodo_d3d12_cutover
                 auto& rt0 = apDesc.BlendState.RenderTarget[0];
                 rt0.BlendEnable = TRUE;
                 rt0.SrcBlend = D3D12_BLEND_SRC_ALPHA;
-                rt0.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+                rt0.DestBlend = D3D12_BLEND_SRC1_COLOR; // 1 - opacity, times what glass lets through
                 rt0.SrcBlendAlpha = D3D12_BLEND_SRC1_ALPHA;
                 rt0.DestBlendAlpha = D3D12_BLEND_ONE;
                 rt0.BlendOpAlpha = D3D12_BLEND_OP_ADD;
@@ -1961,8 +2291,17 @@ namespace firedodo_d3d12_cutover
                 }
             }
 
-            // Standard Alpha-Blend + Mirror Glass Premultiplied Alpha + PBR Geometric Alpha + PBR Back-Cull Alpha + Wave 2B Custom/Additive Blend PSOs
+            // Standard Alpha-Blend + Specialized Unlit/World-Legacy/World-PBR Alpha + Dedicated FurShell Alpha + Mirror Glass Premultiplied Alpha + PBR Geometric Alpha + PBR Back-Cull Alpha + Wave 2B Custom/Additive Blend PSOs
             if (!ng.bindlessAlphaPso ||
+                !ng.bindlessAlphaUnlitPso ||
+                !ng.bindlessAlphaUnlitBackCullPso ||
+                !ng.bindlessAlphaUnlitAddSrcAlphaPso ||
+                !ng.bindlessAlphaUnlitAddOneOnePso ||
+                !ng.bindlessAlphaLegacyWorldPso ||
+                !ng.bindlessAlphaLegacyWorldBackCullPso ||
+                !ng.bindlessAlphaPbrWorldPso ||
+                !ng.bindlessAlphaPbrWorldBackCullPso ||
+                !ng.bindlessFurShellAlphaPso ||
                 !ng.bindlessMirrorGlassAlphaPso ||
                 !st.bindlessPreWaterAlphaDepthPso ||
                 !ng.bindlessAlphaAdditiveSrcAlphaPso ||
@@ -1984,7 +2323,7 @@ namespace firedodo_d3d12_cutover
                 auto& rt0 = aDesc.BlendState.RenderTarget[0];
                 rt0.BlendEnable = TRUE;
                 rt0.SrcBlend = D3D12_BLEND_SRC_ALPHA;
-                rt0.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+                rt0.DestBlend = D3D12_BLEND_SRC1_COLOR; // 1 - opacity, times what glass lets through
                 // Wildfire R159c: Dual-source alpha blend writes outAlpha * hdrGlowMask into worldHdr.a
                 // while preserving existing opaque glow (src1.a == 0 on non-glowing transparent glass).
                 rt0.SrcBlendAlpha = D3D12_BLEND_SRC1_ALPHA;
@@ -1993,6 +2332,190 @@ namespace firedodo_d3d12_cutover
                 if (!ng.bindlessAlphaPso)
                 {
                     bindlessPsoBatch.enqueueGraphics(L"bindless_alpha", aDesc, &ng.bindlessAlphaPso);
+                }
+                if (!ng.bindlessAlphaUnlitPso ||
+                    !ng.bindlessAlphaUnlitBackCullPso ||
+                    !ng.bindlessAlphaUnlitAddSrcAlphaPso ||
+                    !ng.bindlessAlphaUnlitAddOneOnePso)
+                {
+                    // Compact (~34 KB vs 433 KB) Fullbright / Unlit Alpha PSOs for high SM wave occupancy
+                    // on club neon signs, light beams, glow halos, and unlit additive particles.
+                    D3D_SHADER_MACRO unlitDefsArr[16] = {};
+                    const D3D_SHADER_MACRO* unlitDefs = copyMacrosWithExtras(
+                        litPsDefs, unlitDefsArr,
+                        {{"FIREDODO_ALPHA_PASS_ONLY", "1"}, {"FIREDODO_ALPHA_UNLIT_FAST", "1"}});
+                    char unlitEzKey[120] = {}, unlitNoOptKey[128] = {};
+                    std::snprintf(
+                        unlitEzKey, sizeof(unlitEzKey),
+                        "bindless_alpha_unlit_ez_ps_%s_r%u_am%u_uv%u_e%u_i%u_v1",
+                        rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
+                        pbrRoleUv ? 1u : 0u, pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u);
+                    std::snprintf(
+                        unlitNoOptKey, sizeof(unlitNoOptKey),
+                        "bindless_alpha_unlit_ez_noopt_ps_%s_r%u_am%u_uv%u_e%u_i%u_v1",
+                        rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
+                        pbrRoleUv ? 1u : 0u, pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u);
+                    std::vector<std::uint8_t> unlitEzPs, unlitNoOptPs;
+                    if (!firedodoCompileD3D12Sm66BindlessBytecode(
+                            dev, unlitEzKey, bindless3dHlsl, bindless3dLen,
+                            "PSLitAlphaDualSrcEarlyZBindlessMain", "ps_6_6", unlitDefs, unlitEzPs) ||
+                        !firedodoCompileD3D12Sm66BindlessBytecode(
+                            dev, unlitNoOptKey, bindless3dHlsl, bindless3dLen,
+                            "PSLitAlphaDualSrcEarlyZNoOptDepthBindlessMain", "ps_6_6", unlitDefs, unlitNoOptPs))
+                    {
+                        LL_WARNS("Firedodo") << "[BindlessInit] Unlit alpha PS compile failed; disabling SM 6.6 bindless path." << LL_ENDL;
+                        ng.bindlessPipelineInitFailed = true;
+                        return true;
+                    }
+                    D3D12_GRAPHICS_PIPELINE_STATE_DESC uDesc = aDesc;
+                    uDesc.PS = {unlitEzPs.data(), unlitEzPs.size()};
+                    uDesc.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_SRC1_COLOR;
+                    if (!ng.bindlessAlphaUnlitPso)
+                    {
+                        bindlessPsoBatch.enqueueGraphics(L"bindless_alpha_unlit_v1", uDesc, &ng.bindlessAlphaUnlitPso);
+                    }
+                    if (!ng.bindlessAlphaUnlitBackCullPso)
+                    {
+                        D3D12_GRAPHICS_PIPELINE_STATE_DESC uBcDesc = uDesc;
+                        uBcDesc.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
+                        uBcDesc.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_SRC1_COLOR;
+                        bindlessPsoBatch.enqueueGraphics(L"bindless_alpha_unlit_backcull_v1", uBcDesc, &ng.bindlessAlphaUnlitBackCullPso);
+                    }
+                    if (!ng.bindlessAlphaUnlitAddSrcAlphaPso)
+                    {
+                        D3D12_GRAPHICS_PIPELINE_STATE_DESC uAddSrc = aDesc;
+                        uAddSrc.PS = {unlitNoOptPs.data(), unlitNoOptPs.size()};
+                        auto& uRt = uAddSrc.BlendState.RenderTarget[0];
+                        uRt.SrcBlend = D3D12_BLEND_SRC_ALPHA;
+                        uRt.DestBlend = D3D12_BLEND_ONE;
+                        uRt.SrcBlendAlpha = D3D12_BLEND_SRC1_ALPHA;
+                        uRt.DestBlendAlpha = D3D12_BLEND_ONE;
+                        uRt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+                        bindlessPsoBatch.enqueueGraphics(L"bindless_alpha_unlit_add_srcalpha_v1", uAddSrc, &ng.bindlessAlphaUnlitAddSrcAlphaPso);
+                    }
+                    if (!ng.bindlessAlphaUnlitAddOneOnePso)
+                    {
+                        D3D12_GRAPHICS_PIPELINE_STATE_DESC uAddOne = aDesc;
+                        uAddOne.PS = {unlitNoOptPs.data(), unlitNoOptPs.size()};
+                        auto& uRt = uAddOne.BlendState.RenderTarget[0];
+                        uRt.SrcBlend = D3D12_BLEND_ONE;
+                        uRt.DestBlend = D3D12_BLEND_ONE;
+                        uRt.SrcBlendAlpha = D3D12_BLEND_SRC1_ALPHA;
+                        uRt.DestBlendAlpha = D3D12_BLEND_ONE;
+                        uRt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+                        bindlessPsoBatch.enqueueGraphics(L"bindless_alpha_unlit_add_oneone_v1", uAddOne, &ng.bindlessAlphaUnlitAddOneOnePso);
+                    }
+                }
+                if (!ng.bindlessAlphaLegacyWorldPso || !ng.bindlessAlphaLegacyWorldBackCullPso)
+                {
+                    // Specialized Legacy Blinn-Phong non-rigged non-mirror world alpha PSO (~85-90% of world alpha):
+                    // strips glTF PBR/GGX/BRDF-LUT/SpecAA/PBR-Emissive + rigged/skin/hair/fur/mirror/opaque code for high occupancy.
+                    D3D_SHADER_MACRO legDefsArr[16] = {};
+                    const D3D_SHADER_MACRO* legDefs = copyMacrosWithExtras(
+                        litPsDefs, legDefsArr,
+                        {{"FIREDODO_ALPHA_PASS_ONLY", "1"},
+                         {"FIREDODO_ALPHA_NO_RIGGED", "1"},
+                         {"FIREDODO_ALPHA_NO_MIRROR", "1"},
+                         {"FIREDODO_ALPHA_MAT_KIND", "2"}});
+                    char legKey[128] = {};
+                    std::snprintf(
+                        legKey, sizeof(legKey),
+                        "bindless_alpha_leg_world_ez_ps_%s_r%u_am%u_uv%u_e%u_i%u_v4",
+                        rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
+                        pbrRoleUv ? 1u : 0u, pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u);
+                    std::vector<std::uint8_t> legPs;
+                    if (!firedodoCompileD3D12Sm66BindlessBytecode(
+                            dev, legKey, bindless3dHlsl, bindless3dLen,
+                            "PSLitAlphaDualSrcEarlyZBindlessMain", "ps_6_6", legDefs, legPs))
+                    {
+                        LL_WARNS("Firedodo") << "[BindlessInit] Legacy world alpha PS compile failed (" << legKey << "); disabling SM 6.6 bindless path." << LL_ENDL;
+                        ng.bindlessPipelineInitFailed = true;
+                        return true;
+                    }
+                    D3D12_GRAPHICS_PIPELINE_STATE_DESC lDesc = aDesc;
+                    lDesc.PS = {legPs.data(), legPs.size()};
+                    lDesc.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_SRC1_COLOR;
+                    if (!ng.bindlessAlphaLegacyWorldPso)
+                    {
+                        bindlessPsoBatch.enqueueGraphics(L"bindless_alpha_leg_world_v4", lDesc, &ng.bindlessAlphaLegacyWorldPso);
+                    }
+                    if (!ng.bindlessAlphaLegacyWorldBackCullPso)
+                    {
+                        D3D12_GRAPHICS_PIPELINE_STATE_DESC lBcDesc = lDesc;
+                        lBcDesc.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
+                        lBcDesc.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_SRC1_COLOR;
+                        bindlessPsoBatch.enqueueGraphics(L"bindless_alpha_leg_world_backcull_v4", lBcDesc, &ng.bindlessAlphaLegacyWorldBackCullPso);
+                    }
+                }
+                if (!ng.bindlessAlphaPbrWorldPso || !ng.bindlessAlphaPbrWorldBackCullPso)
+                {
+                    // Specialized glTF PBR non-rigged non-mirror world alpha PSO:
+                    // strips legacy Blinn-Phong + rigged/skin/hair/fur/mirror/opaque code and completes allBindlessGraphicsReady.
+                    D3D_SHADER_MACRO pbrWDefsArr[16] = {};
+                    const D3D_SHADER_MACRO* pbrWDefs = copyMacrosWithExtras(
+                        litPsDefs, pbrWDefsArr,
+                        {{"FIREDODO_ALPHA_PASS_ONLY", "1"},
+                         {"FIREDODO_ALPHA_NO_RIGGED", "1"},
+                         {"FIREDODO_ALPHA_NO_MIRROR", "1"},
+                         {"FIREDODO_ALPHA_MAT_KIND", "3"}});
+                    char pbrWKey[128] = {};
+                    std::snprintf(
+                        pbrWKey, sizeof(pbrWKey),
+                        "bindless_alpha_pbr_world_ez_ps_%s_r%u_am%u_uv%u_e%u_i%u_v4",
+                        rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
+                        pbrRoleUv ? 1u : 0u, pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u);
+                    std::vector<std::uint8_t> pbrWPs;
+                    if (!firedodoCompileD3D12Sm66BindlessBytecode(
+                            dev, pbrWKey, bindless3dHlsl, bindless3dLen,
+                            "PSLitAlphaDualSrcEarlyZBindlessMain", "ps_6_6", pbrWDefs, pbrWPs))
+                    {
+                        LL_WARNS("Firedodo") << "[BindlessInit] PBR world alpha PS compile failed (" << pbrWKey << "); disabling SM 6.6 bindless path." << LL_ENDL;
+                        ng.bindlessPipelineInitFailed = true;
+                        return true;
+                    }
+                    D3D12_GRAPHICS_PIPELINE_STATE_DESC pDesc = aDesc;
+                    pDesc.PS = {pbrWPs.data(), pbrWPs.size()};
+                    pDesc.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_SRC1_COLOR;
+                    if (!ng.bindlessAlphaPbrWorldPso)
+                    {
+                        bindlessPsoBatch.enqueueGraphics(L"bindless_alpha_pbr_world_v4", pDesc, &ng.bindlessAlphaPbrWorldPso);
+                    }
+                    if (!ng.bindlessAlphaPbrWorldBackCullPso)
+                    {
+                        D3D12_GRAPHICS_PIPELINE_STATE_DESC pBcDesc = pDesc;
+                        pBcDesc.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
+                        pBcDesc.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_SRC1_COLOR;
+                        bindlessPsoBatch.enqueueGraphics(L"bindless_alpha_pbr_world_backcull_v4", pBcDesc, &ng.bindlessAlphaPbrWorldBackCullPso);
+                    }
+                }
+                if (!ng.bindlessFurShellAlphaPso)
+                {
+                    // Dedicated Fas 2 FurShell Alpha PSO compiled with FIREDODO_ALPHA_PASS_ONLY=1 + FIREDODO_FUR_SHELL_PASS=1
+                    // so all standard alpha/PPLL/WBOIT PSOs carry zero FurShell DXIL/VGPR/compile overhead.
+                    D3D_SHADER_MACRO furAlphaDefs[16] = {};
+                    const D3D_SHADER_MACRO* furAlphaMacroPtr = copyMacrosWithExtras(
+                        litPsDefs, furAlphaDefs,
+                        {{"FIREDODO_ALPHA_PASS_ONLY", "1"}, {"FIREDODO_FUR_SHELL_PASS", "1"}});
+                    char furAlphaPsKey[120] = {};
+                    std::snprintf(
+                        furAlphaPsKey, sizeof(furAlphaPsKey),
+                        "bindless_fur_shell_alpha_ez_ps_%s_r%u_am%u_uv%u_e%u_i%u_v6",
+                        rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
+                        pbrRoleUv ? 1u : 0u, pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u);
+                    std::vector<std::uint8_t> furAlphaPs;
+                    if (!firedodoCompileD3D12Sm66BindlessBytecode(
+                            dev, furAlphaPsKey, bindless3dHlsl, bindless3dLen,
+                            "PSLitAlphaDualSrcEarlyZBindlessMain", "ps_6_6", furAlphaMacroPtr, furAlphaPs))
+                    {
+                        LL_WARNS("Firedodo") << "[BindlessInit] FurShell alpha PS compile failed (" << furAlphaPsKey << "); disabling SM 6.6 bindless path." << LL_ENDL;
+                        ng.bindlessPipelineInitFailed = true;
+                        return true;
+                    }
+                    D3D12_GRAPHICS_PIPELINE_STATE_DESC furAlphaDesc = aDesc;
+                    furAlphaDesc.PS = {furAlphaPs.data(), furAlphaPs.size()};
+                    furAlphaDesc.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_SRC1_COLOR;
+                    bindlessPsoBatch.enqueueGraphics(
+                        L"bindless_fur_shell_alpha_v3", furAlphaDesc, &ng.bindlessFurShellAlphaPso);
                 }
                 if (!ng.bindlessMirrorGlassAlphaPso)
                 {
@@ -2018,6 +2541,7 @@ namespace firedodo_d3d12_cutover
                     preWaterDepthDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
                     auto& pwRt0 = preWaterDepthDesc.BlendState.RenderTarget[0];
                     pwRt0.BlendEnable = FALSE;
+                    pwRt0.DestBlend = D3D12_BLEND_ZERO;
                     pwRt0.SrcBlendAlpha = D3D12_BLEND_ZERO;
                     pwRt0.DestBlendAlpha = D3D12_BLEND_ONE;
                     pwRt0.RenderTargetWriteMask = 0;
@@ -2086,13 +2610,13 @@ namespace firedodo_d3d12_cutover
             if (wantWboitPso && !ng.bindlessWboitPso)
             {
                 char wboitKey[112] = {};
-                std::snprintf(wboitKey, sizeof(wboitKey), "bindless_wboit_ps_%s_r%u_am%u_uv%u_e%u_i%u_v5",
+                std::snprintf(wboitKey, sizeof(wboitKey), "bindless_wboit_ps_%s_r%u_am%u_uv%u_e%u_i%u_v26",
                     rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
                     pbrRoleUv ? 1u : 0u, pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u);
                 std::vector<std::uint8_t> wboitPs;
                 if (!firedodoCompileD3D12Sm66BindlessBytecode(
                         dev, wboitKey, bindless3dHlsl, bindless3dLen,
-                        "PSWboitBindlessMain", "ps_6_6", litPsDefs, wboitPs))
+                        "PSWboitBindlessMain", "ps_6_6", alphaOnlyPsDefs, wboitPs))
                 {
                     LL_WARNS("Firedodo") << "[BindlessInit] WBOIT shader compile failed (" << wboitKey << "); disabling SM 6.6 bindless path." << LL_ENDL;
                     ng.bindlessPipelineInitFailed = true;
@@ -2131,6 +2655,104 @@ namespace firedodo_d3d12_cutover
                 wrt1.LogicOp = D3D12_LOGIC_OP_NOOP;
                 wrt1.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
                 bindlessPsoBatch.enqueueGraphics(L"bindless_wboit_gather", wboitDesc, &ng.bindlessWboitPso);
+            }
+
+            // Exact Per-Pixel Linked-List (PPLL / A-Buffer) OIT Gather PSOs for close-up rigged avatar alpha.
+            // Matches bindlessRiggedAlphaCorePso R109 depth bias & CullMode=NONE bit-for-bit so solid hair
+            // cores written by Pass 5 Depth-Only Prepass pass DepthFunc (>= / <=) without self-culling.
+            // Dedicated bindlessRiggedFurShellPpllPso keeps rigged fluffy clothing/Animesh fur inside the
+            // exact same per-pixel Z-sorted PPLL bracket as draped hair strands with zero FurShell DXIL
+            // overhead on standard bindlessRiggedPpllPso.
+            if (wantExactRiggedPpllPso && !ng.ppllInitFailed &&
+                (!ng.bindlessRiggedPpllPso || !ng.bindlessRiggedFurShellPpllPso))
+            {
+                D3D12_GRAPHICS_PIPELINE_STATE_DESC ppllBaseDesc = {};
+                initBindlessPsoDesc(ppllBaseDesc);
+                ppllBaseDesc.VS = {meshVs.data(), meshVs.size()};
+                ppllBaseDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+                ppllBaseDesc.RasterizerState.DepthBias = mainDepthBiasSign * (-1);
+                ppllBaseDesc.RasterizerState.DepthBiasClamp = mainDepthBiasFloatSign * (-0.000001f);
+                ppllBaseDesc.RasterizerState.SlopeScaledDepthBias = 0.0f;
+                ppllBaseDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+                ppllBaseDesc.NumRenderTargets = 2u;
+                ppllBaseDesc.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                ppllBaseDesc.RTVFormats[1] = DXGI_FORMAT_R8_UNORM;
+                ppllBaseDesc.BlendState.IndependentBlendEnable = TRUE;
+                auto& prt0 = ppllBaseDesc.BlendState.RenderTarget[0];
+                prt0.BlendEnable = TRUE;
+                prt0.SrcBlend = D3D12_BLEND_ONE;
+                prt0.DestBlend = D3D12_BLEND_ONE;
+                prt0.BlendOp = D3D12_BLEND_OP_ADD;
+                prt0.SrcBlendAlpha = D3D12_BLEND_ONE;
+                prt0.DestBlendAlpha = D3D12_BLEND_ONE;
+                prt0.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+                prt0.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                auto& prt1 = ppllBaseDesc.BlendState.RenderTarget[1];
+                prt1.BlendEnable = TRUE;
+                prt1.LogicOpEnable = FALSE;
+                prt1.SrcBlend = D3D12_BLEND_ZERO;
+                prt1.DestBlend = D3D12_BLEND_INV_SRC_COLOR;
+                prt1.BlendOp = D3D12_BLEND_OP_ADD;
+                prt1.SrcBlendAlpha = D3D12_BLEND_ZERO;
+                prt1.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+                prt1.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+                prt1.LogicOp = D3D12_LOGIC_OP_NOOP;
+                prt1.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+
+                if (!ng.bindlessRiggedPpllPso)
+                {
+                    D3D_SHADER_MACRO ppllDefsArr[16] = {};
+                    const D3D_SHADER_MACRO* ppllPsDefs = copyMacrosWithExtras(
+                        litPsDefs, ppllDefsArr,
+                        {{"FIREDODO_ALPHA_PASS_ONLY", "1"},
+                         {"FIREDODO_ALPHA_NO_MIRROR", "1"},
+                         {"FIREDODO_PPLL_GATHER_PASS", "1"}});
+                    char ppllKey[112] = {};
+                    std::snprintf(ppllKey, sizeof(ppllKey), "bindless_ppll_gather_ps_%s_r%u_am%u_uv%u_e%u_i%u_v19",
+                        rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
+                        pbrRoleUv ? 1u : 0u, pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u);
+                    std::vector<std::uint8_t> ppllPs;
+                    if (!firedodoCompileD3D12Sm66BindlessBytecode(
+                            dev, ppllKey, bindless3dHlsl, bindless3dLen,
+                            "PSPpllGatherBindlessMain", "ps_6_6", ppllPsDefs, ppllPs))
+                    {
+                        LL_WARNS("Firedodo") << "[BindlessInit] Exact PPLL OIT gather shader compile failed (" << ppllKey << "); falling back to Scoped Rigged WBOIT." << LL_ENDL;
+                        ng.ppllInitFailed = true;
+                    }
+                    else
+                    {
+                        D3D12_GRAPHICS_PIPELINE_STATE_DESC ppllDesc = ppllBaseDesc;
+                        ppllDesc.PS = {ppllPs.data(), ppllPs.size()};
+                        bindlessPsoBatch.enqueueGraphics(L"bindless_rigged_ppll_gather_v2", ppllDesc, &ng.bindlessRiggedPpllPso);
+                    }
+                }
+                if (!ng.ppllInitFailed && !ng.bindlessRiggedFurShellPpllPso)
+                {
+                    D3D_SHADER_MACRO furPpllDefsArr[16] = {};
+                    const D3D_SHADER_MACRO* furPpllPsDefs = copyMacrosWithExtras(
+                        litPsDefs, furPpllDefsArr,
+                        {{"FIREDODO_ALPHA_PASS_ONLY", "1"},
+                         {"FIREDODO_ALPHA_NO_MIRROR", "1"},
+                         {"FIREDODO_PPLL_GATHER_PASS", "1"},
+                         {"FIREDODO_FUR_SHELL_PASS", "1"}});
+                    char furPpllKey[120] = {};
+                    std::snprintf(furPpllKey, sizeof(furPpllKey), "bindless_rigged_fur_ppll_gather_ps_%s_r%u_am%u_uv%u_e%u_i%u_v3",
+                        rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
+                        pbrRoleUv ? 1u : 0u, pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u);
+                    std::vector<std::uint8_t> furPpllPs;
+                    if (!firedodoCompileD3D12Sm66BindlessBytecode(
+                            dev, furPpllKey, bindless3dHlsl, bindless3dLen,
+                            "PSPpllGatherBindlessMain", "ps_6_6", furPpllPsDefs, furPpllPs))
+                    {
+                        LL_WARNS("Firedodo") << "[BindlessInit] Exact PPLL FurShell gather shader compile failed (" << furPpllKey << "); rigged fur shells will fall back to bindlessFurShellAlphaPso." << LL_ENDL;
+                    }
+                    else
+                    {
+                        D3D12_GRAPHICS_PIPELINE_STATE_DESC furPpllDesc = ppllBaseDesc;
+                        furPpllDesc.PS = {furPpllPs.data(), furPpllPs.size()};
+                        bindlessPsoBatch.enqueueGraphics(L"bindless_rigged_fur_ppll_gather_v3", furPpllDesc, &ng.bindlessRiggedFurShellPpllPso);
+                    }
+                }
             }
 
             // Wave 1A: Multi-Angle Avatar Impostor Atlas Bake & Billboard PSOs
@@ -2285,7 +2907,7 @@ namespace firedodo_d3d12_cutover
                     std::snprintf(bbLitVsKey, sizeof(bbLitVsKey), "imp_bb_lit_vs_r%u_f17_v5", reverseMainDepth ? 1u : 0u);
                     std::snprintf(
                         bbLitPsKey, sizeof(bbLitPsKey),
-                        "imp_bb_lit_ps_%s_r%u_am%u_e%u_i%u_f17_v9",
+                        "imp_bb_lit_ps_%s_r%u_am%u_e%u_i%u_f17_v10",
                         rtvTag, reverseMainDepth ? 1u : 0u, pbrAuthoredMask ? 1u : 0u,
                         pbrEmissiveRgb ? 1u : 0u, pbrCapturedIbl ? 1u : 0u);
                     std::vector<std::uint8_t> bbLitVs, bbLitPs;
@@ -2460,10 +3082,10 @@ namespace firedodo_d3d12_cutover
                 indCsBatch.enqueueCompute(wKey[0] ? wKey : L"bindless_ind_cs", d, &outPso);
                 return true;
             };
-            if (!makeIndirectCsPso("bindless_ind_classify_s1_cs_v3", "CSCullClassifyStage1Main", ng.indirectClassifyStage1Pso) ||
-                !makeIndirectCsPso("bindless_ind_classify_s2_cs_v3", "CSCullClassifyStage2Main", ng.indirectClassifyStage2Pso) ||
+            if (!makeIndirectCsPso("bindless_ind_classify_s1_cs_v4", "CSCullClassifyStage1Main", ng.indirectClassifyStage1Pso) ||
+                !makeIndirectCsPso("bindless_ind_classify_s2_cs_v4", "CSCullClassifyStage2Main", ng.indirectClassifyStage2Pso) ||
                 !makeIndirectCsPso("bindless_ind_prefix_scan_cs_v2", "CSBucketPrefixScanMain", ng.indirectBucketPrefixScanPso) ||
-                !makeIndirectCsPso("bindless_ind_emit_ordered_cs_v3", "CSEmitIndirectOrderedMain", ng.indirectEmitOrderedPso) ||
+                !makeIndirectCsPso("bindless_ind_emit_ordered_cs_v4", "CSEmitIndirectOrderedMain", ng.indirectEmitOrderedPso) ||
                 !indCsBatch.executeAndJoin())
             {
                 ng.indirectPipelineInitFailed = true;
@@ -2535,16 +3157,17 @@ namespace firedodo_d3d12_cutover
                 const char* scHlsl = firedodoGetPersistentSceneScatterComputeHlsl();
                 const std::size_t scLen = scHlsl ? std::strlen(scHlsl) : 0u;
                 std::vector<std::uint8_t> scBytes;
+                HRESULT scHr = E_FAIL;
                 if (firedodoCompileD3D12Sm66BindlessBytecode(
                         dev, "w7_scatter_scene_cs_v1", scHlsl, scLen, "CSScatterSceneUpdatesMain", "cs_6_6", nullptr, scBytes))
                 {
                     D3D12_COMPUTE_PIPELINE_STATE_DESC scDesc = {};
                     scDesc.pRootSignature = ng.scatterSceneRootSig;
                     scDesc.CS = {scBytes.data(), scBytes.size()};
-                    (void)::firedodoLoadOrCreateComputePso(
+                    scHr = ::firedodoLoadOrCreateComputePso(
                         dev, L"w7_scatter_scene_cs_v1", scDesc, &ng.scatterScenePso);
                 }
-                if (!ng.scatterScenePso)
+                if (!ng.scatterScenePso && scHr != E_PENDING)
                 {
                     ng.scatterPipelineInitFailed = true;
                 }
@@ -2702,7 +3325,15 @@ namespace firedodo_d3d12_cutover
         weatherNull.Texture2D.MipLevels = 1u;
         weatherNull.Format = DXGI_FORMAT_R32_FLOAT;
         dev->CreateShaderResourceView(nullptr, &weatherNull, cpuAt(kDirectNativeWeatherShelterSrvSlot));
-        dev->CreateShaderResourceView(nullptr, &weatherNull, cpuAt(kDirectNativeWaterTerrainHeightSrvSlot));
+        {
+            D3D12_SHADER_RESOURCE_VIEW_DESC landNull = {};
+            landNull.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+            landNull.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            landNull.Texture2DArray.MipLevels = 1u;
+            landNull.Texture2DArray.ArraySize = static_cast<UINT>(kSeaLandSpanM.size());
+            landNull.Format = DXGI_FORMAT_R32_FLOAT;
+            dev->CreateShaderResourceView(nullptr, &landNull, cpuAt(kDirectNativeWaterTerrainHeightSrvSlot));
+        }
         weatherNull.Format = DXGI_FORMAT_R16_FLOAT;
         dev->CreateShaderResourceView(nullptr, &weatherNull, cpuAt(kDirectNativeWeatherCloudMapSrvSlot));
         weatherNull.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -2723,11 +3354,18 @@ namespace firedodo_d3d12_cutover
         waterFftNull.Texture2DArray.ArraySize = 6u;
         dev->CreateShaderResourceView(nullptr, &waterFftNull, cpuAt(kDirectNativeWaterFftAtlasSrvSlot));
         D3D12_SHADER_RESOURCE_VIEW_DESC waterFoamSimNull = {};
-        waterFoamSimNull.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        waterFoamSimNull.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
         waterFoamSimNull.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        waterFoamSimNull.Format = DXGI_FORMAT_R16G16_FLOAT;
-        waterFoamSimNull.Texture2D.MipLevels = 1u;
+        waterFoamSimNull.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        waterFoamSimNull.Texture2DArray.MipLevels = 1u;
+        waterFoamSimNull.Texture2DArray.ArraySize = 2u;
         dev->CreateShaderResourceView(nullptr, &waterFoamSimNull, cpuAt(kDirectNativeWaterFoamSimSrvSlot));
+        D3D12_SHADER_RESOURCE_VIEW_DESC snowTrailNull = {};
+        snowTrailNull.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        snowTrailNull.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        snowTrailNull.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        snowTrailNull.Texture2D.MipLevels = 1u;
+        dev->CreateShaderResourceView(nullptr, &snowTrailNull, cpuAt(kDirectNativeWeatherSnowTrailSrvSlot));
         firedodoCoreMarkMasterSrvDescriptorDirtyLocked(kDirectNativeWeatherShelterSrvSlot);
         firedodoCoreMarkMasterSrvDescriptorDirtyLocked(kDirectNativeWeatherCloudMapSrvSlot);
         firedodoCoreMarkMasterSrvDescriptorDirtyLocked(kDirectNativeWeatherVolCloudsSrvSlot);
@@ -2735,20 +3373,23 @@ namespace firedodo_d3d12_cutover
         firedodoCoreMarkMasterSrvDescriptorDirtyLocked(kDirectNativeWaterFoamSrvSlot);
         firedodoCoreMarkMasterSrvDescriptorDirtyLocked(kDirectNativeWaterFftAtlasSrvSlot);
         firedodoCoreMarkMasterSrvDescriptorDirtyLocked(kDirectNativeWaterFoamSimSrvSlot);
+        firedodoCoreMarkMasterSrvDescriptorDirtyLocked(kDirectNativeWeatherSnowTrailSrvSlot);
         nextGenState().lastBoundWeatherShelterDepth = nullptr;
         nextGenState().lastBoundWeatherShelterHeap = nullptr;
         nextGenState().lastBoundWeatherCloudMap = nullptr;
         nextGenState().lastBoundWeatherCloudMapHeap = nullptr;
         nextGenState().lastBoundWeatherVolClouds = nullptr;
         nextGenState().lastBoundWeatherVolCloudsHeap = nullptr;
-        nextGenState().lastBoundWaterTerrainHeight = nullptr;
-        nextGenState().lastBoundWaterTerrainHeightHeap = nullptr;
+        nextGenState().boundWaterLandD3D12 = nullptr;
+        nextGenState().boundWaterLandHeap = nullptr;
         nextGenState().lastBoundWaterFoam = nullptr;
         nextGenState().lastBoundWaterFoamHeap = nullptr;
         nextGenState().lastBoundWaterFftAtlas = nullptr;
         nextGenState().lastBoundWaterFftAtlasHeap = nullptr;
         nextGenState().lastBoundWaterFoamSim = nullptr;
         nextGenState().lastBoundWaterFoamSimHeap = nullptr;
+        nextGenState().lastBoundWeatherSnowTrail = nullptr;
+        nextGenState().lastBoundWeatherSnowTrailHeap = nullptr;
 
         // 8198u, 8205u & R86 8218u..8225u: Primary + 16-Probe TextureCubeArray (8218u/8222u) + Metadata StructuredBuffer (8219u)
         D3D12_SHADER_RESOURCE_VIEW_DESC nullCubeDesc = {};
@@ -2778,14 +3419,20 @@ namespace firedodo_d3d12_cutover
         dev->CreateShaderResourceView(nullptr, &bufNull, cpuAt(kDirectNativeMultiProbeMetaSrvSlot));
         firedodoCoreMarkMasterSrvDescriptorDirtyLocked(kDirectNativeMultiProbeMetaSrvSlot);
 
-        // Keep unused legacy probe gap slots (8223, 8224) valid null cubemaps
-        // (8220u is kDirectNativeWaterFoamSrvSlot; 8221u is kDirectNativeDxrDiffGiUavSlot;
-        //  8225u is kDirectNativeVolFogFroxelSrvSlot initialized above as Texture3D null SRV).
-        for (U32 unusedSlot : {8223u, 8224u})
-        {
-            dev->CreateShaderResourceView(nullptr, &nullCubeDesc, cpuAt(unusedSlot));
-            firedodoCoreMarkMasterSrvDescriptorDirtyLocked(unusedSlot);
-        }
+        // Initialize slot 8223 (kDirectNativeAlphaOpticalDepthUavSlot, RWTexture2D<uint>) and
+        // slot 8224 (kDirectNativeWaterRtSurfUavSlot, RWTexture2D<float4>) with matching null 2D UAVs
+        // instead of null TextureCube SRVs so D3D12 validation matches shader UAV declarations before first bind.
+        D3D12_UNORDERED_ACCESS_VIEW_DESC nullOptDepthUav = {};
+        nullOptDepthUav.Format = DXGI_FORMAT_R32_UINT;
+        nullOptDepthUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        dev->CreateUnorderedAccessView(nullptr, nullptr, &nullOptDepthUav, cpuAt(kDirectNativeAlphaOpticalDepthUavSlot));
+        firedodoCoreMarkMasterSrvDescriptorDirtyLocked(kDirectNativeAlphaOpticalDepthUavSlot);
+
+        D3D12_UNORDERED_ACCESS_VIEW_DESC nullWaterSurfUav = {};
+        nullWaterSurfUav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        nullWaterSurfUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        dev->CreateUnorderedAccessView(nullptr, nullptr, &nullWaterSurfUav, cpuAt(kDirectNativeWaterRtSurfUavSlot));
+        firedodoCoreMarkMasterSrvDescriptorDirtyLocked(kDirectNativeWaterRtSurfUavSlot);
 
         masterSrvCacheState().lastBoundLocalProbeRadRes = nullptr;
         masterSrvCacheState().lastBoundLocalProbeRadGen = 0u;
@@ -2808,6 +3455,113 @@ namespace firedodo_d3d12_cutover
         masterSrvCacheState().lastBoundPlanarMirrorHeap = nullptr;
         masterSrvCacheState().lastBoundGtaoTargetsHeap = nullptr;
         masterSrvCacheState().lastWave2BFallbackInitMasterHeap = heap;
+    }
+
+    static void initDirectNativePsoDesc(
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC& pso,
+        ID3D12RootSignature* rootSignature,
+        DXGI_FORMAT colorFormat) noexcept
+    {
+        std::memset(&pso, 0, sizeof(pso));
+        pso.pRootSignature = rootSignature;
+        pso.BlendState.AlphaToCoverageEnable = FALSE;
+        pso.BlendState.IndependentBlendEnable = FALSE;
+        auto& rt0 = pso.BlendState.RenderTarget[0];
+        rt0.BlendEnable = FALSE;
+        rt0.LogicOpEnable = FALSE;
+        rt0.SrcBlend = D3D12_BLEND_ONE;
+        rt0.DestBlend = D3D12_BLEND_ZERO;
+        rt0.BlendOp = D3D12_BLEND_OP_ADD;
+        rt0.SrcBlendAlpha = D3D12_BLEND_ONE;
+        rt0.DestBlendAlpha = D3D12_BLEND_ZERO;
+        rt0.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        rt0.LogicOp = D3D12_LOGIC_OP_NOOP;
+        rt0.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        pso.SampleMask = UINT_MAX;
+        pso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        pso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        pso.RasterizerState.FrontCounterClockwise = TRUE;
+        pso.RasterizerState.DepthBias = D3D12_DEFAULT_DEPTH_BIAS;
+        pso.RasterizerState.DepthBiasClamp = D3D12_DEFAULT_DEPTH_BIAS_CLAMP;
+        pso.RasterizerState.SlopeScaledDepthBias = D3D12_DEFAULT_SLOPE_SCALED_DEPTH_BIAS;
+        pso.RasterizerState.DepthClipEnable = TRUE;
+        pso.RasterizerState.MultisampleEnable = FALSE;
+        pso.RasterizerState.AntialiasedLineEnable = FALSE;
+        pso.RasterizerState.ForcedSampleCount = 0u;
+        pso.RasterizerState.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+        pso.DepthStencilState.DepthEnable = FALSE;
+        pso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        pso.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+        pso.DepthStencilState.StencilEnable = FALSE;
+        pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pso.NumRenderTargets = 1u;
+        pso.RTVFormats[0] = colorFormat;
+        pso.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+        pso.SampleDesc.Count = 1u;
+        pso.SampleDesc.Quality = 0u;
+    }
+
+    // The start screen needs this one and no other, so it is made at once and before the rest.
+    static bool ensureDirectNativeUiPipelineLocked(FiredodoD3D12NativeCutoverState& st) noexcept
+    {
+        if (st.directPresentUiBatchPso) return true;
+        const FiredodoPipelineCollector::OnThisThread atOnce(nullptr);
+        ID3D12Device* dev = st.directPresentDevice;
+
+        std::string uiBatchHlslSrc;
+        {
+            const char* candidatePaths[] = {
+                "app_settings/shaders_hlsl/ui/d3d12_ui_batch_uber.hlsl",
+                "indra/newview/app_settings/shaders_hlsl/ui/d3d12_ui_batch_uber.hlsl",
+                "../../indra/newview/app_settings/shaders_hlsl/ui/d3d12_ui_batch_uber.hlsl"};
+            for (const char* p : candidatePaths)
+            {
+                std::ifstream ifs(p, std::ios::binary);
+                if (ifs.is_open())
+                {
+                    uiBatchHlslSrc.assign(
+                        (std::istreambuf_iterator<char>(ifs)),
+                        std::istreambuf_iterator<char>());
+                    if (uiBatchHlslSrc.size() > 64u) break;
+                }
+            }
+            if (uiBatchHlslSrc.size() <= 64u)
+            {
+                uiBatchHlslSrc = firedodoGetFallbackUiBatchHlsl();
+            }
+        }
+
+        std::vector<std::uint8_t> uiVs, uiPs;
+        const char* const uiTag = "ui/d3d12_ui_batch_uber_v29.hlsl";
+        if (!firedodoCompileD3D12HlslBytecode(
+                dev, uiTag, uiBatchHlslSrc.c_str(), uiBatchHlslSrc.size(), "VSMain", "vs", true, uiVs) ||
+            !firedodoCompileD3D12HlslBytecode(
+                dev, uiTag, uiBatchHlslSrc.c_str(), uiBatchHlslSrc.size(), "PSMain", "ps", true, uiPs))
+        {
+            return false;
+        }
+
+        D3D12_INPUT_ELEMENT_DESC uiInputElems[3] = {
+            {"POSITION", 0u, DXGI_FORMAT_R32G32_FLOAT,   0u, 0u,  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0u},
+            {"TEXCOORD", 0u, DXGI_FORMAT_R32G32_FLOAT,   0u, 8u,  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0u},
+            {"COLOR",    0u, DXGI_FORMAT_R8G8B8A8_UNORM, 0u, 16u, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0u},
+        };
+
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC uiPso = {};
+        initDirectNativePsoDesc(uiPso, st.directPresentRootSig, DXGI_FORMAT_R8G8B8A8_UNORM);
+        uiPso.InputLayout = {uiInputElems, 3u};
+        uiPso.VS = {uiVs.data(), uiVs.size()};
+        uiPso.PS = {uiPs.data(), uiPs.size()};
+        auto& rt0 = uiPso.BlendState.RenderTarget[0];
+        rt0.BlendEnable = TRUE;
+        rt0.SrcBlend = D3D12_BLEND_SRC_ALPHA;
+        rt0.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        rt0.SrcBlendAlpha = D3D12_BLEND_ONE;
+        rt0.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+        rt0.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        return SUCCEEDED(::firedodoLoadOrCreateGraphicsPso(
+                   dev, L"direct_ui_batch", uiPso, &st.directPresentUiBatchPso)) &&
+            st.directPresentUiBatchPso != nullptr;
     }
 
     bool ensureDirectNativePipelineStatesLocked(
@@ -2895,6 +3649,10 @@ namespace firedodo_d3d12_cutover
             ng.litOpaqueZeroWritePso[3] &&
             ng.skinCsRootSig &&
             ng.skinCsPso &&
+            ng.skinnedTangentCsRootSig &&
+            ng.skinnedTangentClearCsPso &&
+            ng.skinnedTangentAccumCsPso &&
+            ng.skinnedTangentFinalizeCsPso &&
             ng.prepassRootSig &&
             ng.prepassOpaquePso &&
             ng.prepassMaskPso &&
@@ -3337,8 +4095,9 @@ namespace firedodo_d3d12_cutover
 
         updateDirectNativeShadowSrvLocked(st);
 
+        if (!ensureDirectNativeUiPipelineLocked(st)) return false;
+
         const char* kNativeCutover3DAndSkyHlsl = firedodoGetNativeCutover3DAndSkyHlsl();
-        const char* kFallbackUiBatchHlsl = firedodoGetFallbackUiBatchHlsl();
         std::string reverseDepthHlsl;
         const char* worldDepthShaderSource = kNativeCutover3DAndSkyHlsl;
         if (reverseMainDepth)
@@ -3409,29 +4168,6 @@ namespace firedodo_d3d12_cutover
             litShaderSource = litMaterialHlsl.c_str();
         }
 
-        std::string uiBatchHlslSrc;
-        {
-            const char* candidatePaths[] = {
-                "app_settings/shaders_hlsl/ui/d3d12_ui_batch_uber.hlsl",
-                "indra/newview/app_settings/shaders_hlsl/ui/d3d12_ui_batch_uber.hlsl",
-                "../../indra/newview/app_settings/shaders_hlsl/ui/d3d12_ui_batch_uber.hlsl"};
-            for (const char* p : candidatePaths)
-            {
-                std::ifstream ifs(p, std::ios::binary);
-                if (ifs.is_open())
-                {
-                    uiBatchHlslSrc.assign(
-                        (std::istreambuf_iterator<char>(ifs)),
-                        std::istreambuf_iterator<char>());
-                    if (uiBatchHlslSrc.size() > 64u) break;
-                }
-            }
-            if (uiBatchHlslSrc.size() <= 64u)
-            {
-                uiBatchHlslSrc = kFallbackUiBatchHlsl;
-            }
-        }
-
         const char* skyPsCacheKey = hdrWorldColor
             ? "native_cutover_sky_ps_v30_hdr"
             : (sdrWorldColor ? "native_cutover_sky_ps_v30_sdr" : "native_cutover_sky_ps_v30");
@@ -3445,14 +4181,14 @@ namespace firedodo_d3d12_cutover
         }
         const char* classicOpaqueSource = csmDiagnostic ? csmClassicOpaqueSource.c_str() : litShaderSource;
         const char* meshOpaquePsCacheKey = hdrWorldColor
-            ? (csmDiagnostic ? "native_cutover_mesh_opaque_v41_hdr_csm_probe2" : "native_cutover_mesh_opaque_v41_hdr")
-            : (sdrWorldColor ? "native_cutover_mesh_opaque_v41_sdr" : "native_cutover_mesh_opaque_v41");
+            ? (csmDiagnostic ? "native_cutover_mesh_opaque_v57_hdr_csm_probe2" : "native_cutover_mesh_opaque_v57_hdr")
+            : (sdrWorldColor ? "native_cutover_mesh_opaque_v57_sdr" : "native_cutover_mesh_opaque_v57");
         const char* meshPsCacheKey = hdrWorldColor
-            ? "native_cutover_mesh_v42_hdr"
-            : (sdrWorldColor ? "native_cutover_mesh_v42_sdr" : "native_cutover_mesh_v42");
+            ? "native_cutover_mesh_v58_hdr"
+            : (sdrWorldColor ? "native_cutover_mesh_v58_sdr" : "native_cutover_mesh_v58");
         const char* waterPsCacheKey = hdrWorldColor
-            ? "native_cutover_water_v45_hdr"
-            : (sdrWorldColor ? "native_cutover_water_v45_sdr" : "native_cutover_water_v45");
+            ? "native_cutover_water_v56_hdr"
+            : (sdrWorldColor ? "native_cutover_water_v56_sdr" : "native_cutover_water_v56");
 
         auto compileSm66OrFallback = [&](const char* cacheKey,
                                          const char* src,
@@ -3463,15 +4199,15 @@ namespace firedodo_d3d12_cutover
                 dev, cacheKey, src, src ? std::strlen(src) : 0u, entry, stage, true, outBytes);
         };
 
-        std::vector<std::uint8_t> shadowVs, shadowMaskVs, shadowMaskPs, skyVs, skyPs, meshVs, meshOpaquePs, meshPs, waterPs, uiVs, uiPs;
+        std::vector<std::uint8_t> shadowVs, shadowMaskVs, shadowMaskPs, skyVs, skyPs, meshVs, meshOpaquePs, meshPs, waterPs;
         std::vector<std::uint8_t> selectionVs, selectionGs, selectionPs;
         std::vector<std::uint8_t> faceSelectionVs, faceSelectionPs;
-        if (!compileSm66OrFallback("native_cutover_shadow_v30", kNativeCutover3DAndSkyHlsl, "VSShadowMain", "vs", shadowVs) ||
+        if (!compileSm66OrFallback("native_cutover_shadow_v34", kNativeCutover3DAndSkyHlsl, "VSShadowMain", "vs", shadowVs) ||
             !compileSm66OrFallback("native_cutover_shadow_mask_vs_v30", kNativeCutover3DAndSkyHlsl, "VSShadowMaskMain", "vs", shadowMaskVs) ||
-            !compileSm66OrFallback("native_cutover_shadow_mask_ps_v29", alphaMaskShaderSource, "PSShadowMaskMain", "ps", shadowMaskPs) ||
+            !compileSm66OrFallback("native_cutover_shadow_mask_ps_v30", alphaMaskShaderSource, "PSShadowMaskMain", "ps", shadowMaskPs) ||
             !compileSm66OrFallback("native_cutover_sky_vs_v29", worldDepthShaderSource, "VSSkyMain", "vs", skyVs) ||
             !compileSm66OrFallback(skyPsCacheKey, skyPixelShaderSource, "PSSkyMain", "ps", skyPs) ||
-            !compileSm66OrFallback("native_cutover_mesh_vs_v30", meshVertexShaderSource, "VSLitMeshMain", "vs", meshVs) ||
+            !compileSm66OrFallback("native_cutover_mesh_vs_v34", meshVertexShaderSource, "VSLitMeshMain", "vs", meshVs) ||
             !compileSm66OrFallback(meshOpaquePsCacheKey, classicOpaqueSource, "PSLitOpaqueMain", "ps", meshOpaquePs) ||
             !compileSm66OrFallback(meshPsCacheKey, litShaderSource, "PSLitMeshMain", "ps", meshPs) ||
             !compileDirectNativeHlslCached("native_cutover_selection_outline", worldDepthShaderSource, "VSSelectionOutlineMain", "vs_5_0", selectionVs) ||
@@ -3479,9 +4215,7 @@ namespace firedodo_d3d12_cutover
             !compileDirectNativeHlslCached("native_cutover_selection_outline", kNativeCutover3DAndSkyHlsl, "PSSelectionOutlineMain", "ps_5_0", selectionPs) ||
             !compileSm66OrFallback("native_cutover_face_selection_v29", worldDepthShaderSource, "VSFaceSelectionMain", "vs", faceSelectionVs) ||
             !compileSm66OrFallback("native_cutover_face_selection_v29", kNativeCutover3DAndSkyHlsl, "PSFaceSelectionMain", "ps", faceSelectionPs) ||
-            !compileSm66OrFallback(waterPsCacheKey, waterPixelShaderSource, "PSWaterMain", "ps", waterPs) ||
-            !compileSm66OrFallback("ui/d3d12_ui_batch_uber_v29.hlsl", uiBatchHlslSrc.c_str(), "VSMain", "vs", uiVs) ||
-            !compileSm66OrFallback("ui/d3d12_ui_batch_uber_v29.hlsl", uiBatchHlslSrc.c_str(), "PSMain", "ps", uiPs))
+            !compileSm66OrFallback(waterPsCacheKey, waterPixelShaderSource, "PSWaterMain", "ps", waterPs))
         {
             return false;
         }
@@ -3493,50 +4227,9 @@ namespace firedodo_d3d12_cutover
             {"COLOR",        0u, DXGI_FORMAT_R8G8B8A8_UNORM,     0u, 32u, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0u},
         };
 
-        D3D12_INPUT_ELEMENT_DESC uiInputElems[3] = {
-            {"POSITION", 0u, DXGI_FORMAT_R32G32_FLOAT,   0u, 0u,  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0u},
-            {"TEXCOORD", 0u, DXGI_FORMAT_R32G32_FLOAT,   0u, 8u,  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0u},
-            {"COLOR",    0u, DXGI_FORMAT_R8G8B8A8_UNORM, 0u, 16u, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0u},
-        };
 
         auto initCommonPsoDesc = [&](D3D12_GRAPHICS_PIPELINE_STATE_DESC& pso, bool worldColor = false) {
-            std::memset(&pso, 0, sizeof(pso));
-            pso.pRootSignature = st.directPresentRootSig;
-            pso.BlendState.AlphaToCoverageEnable = FALSE;
-            pso.BlendState.IndependentBlendEnable = FALSE;
-            auto& rt0 = pso.BlendState.RenderTarget[0];
-            rt0.BlendEnable = FALSE;
-            rt0.LogicOpEnable = FALSE;
-            rt0.SrcBlend = D3D12_BLEND_ONE;
-            rt0.DestBlend = D3D12_BLEND_ZERO;
-            rt0.BlendOp = D3D12_BLEND_OP_ADD;
-            rt0.SrcBlendAlpha = D3D12_BLEND_ONE;
-            rt0.DestBlendAlpha = D3D12_BLEND_ZERO;
-            rt0.BlendOpAlpha = D3D12_BLEND_OP_ADD;
-            rt0.LogicOp = D3D12_LOGIC_OP_NOOP;
-            rt0.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-            pso.SampleMask = UINT_MAX;
-            pso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-            pso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-            pso.RasterizerState.FrontCounterClockwise = TRUE;
-            pso.RasterizerState.DepthBias = D3D12_DEFAULT_DEPTH_BIAS;
-            pso.RasterizerState.DepthBiasClamp = D3D12_DEFAULT_DEPTH_BIAS_CLAMP;
-            pso.RasterizerState.SlopeScaledDepthBias = D3D12_DEFAULT_SLOPE_SCALED_DEPTH_BIAS;
-            pso.RasterizerState.DepthClipEnable = TRUE;
-            pso.RasterizerState.MultisampleEnable = FALSE;
-            pso.RasterizerState.AntialiasedLineEnable = FALSE;
-            pso.RasterizerState.ForcedSampleCount = 0u;
-            pso.RasterizerState.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
-            pso.DepthStencilState.DepthEnable = FALSE;
-            pso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-            pso.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
-            pso.DepthStencilState.StencilEnable = FALSE;
-            pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-            pso.NumRenderTargets = 1u;
-            pso.RTVFormats[0] = worldColor ? expectedWorldRtvFormat : rtvFormat;
-            pso.DSVFormat = DXGI_FORMAT_D32_FLOAT;
-            pso.SampleDesc.Count = 1u;
-            pso.SampleDesc.Quality = 0u;
+            initDirectNativePsoDesc(pso, st.directPresentRootSig, worldColor ? expectedWorldRtvFormat : rtvFormat);
         };
 
         // Round 66: Batch classic/fallback/specialized-zero-write graphics PSOs across parallel workers.
@@ -3782,35 +4475,6 @@ namespace firedodo_d3d12_cutover
                 modRt0.DestBlendAlpha = D3D12_BLEND_ONE;
                 directPsoBatch.enqueueGraphics(L"fallback_alpha_modulate", modDesc, &ng.fallbackAlphaModulatePso);
             }
-            if (!ng.waterExclusionPso)
-            {
-                static const char kWaterExclPsHlsl[] =
-                    "float4 PSWaterExclusionMaskMain() : SV_Target { return float4(1.0, 1.0, 1.0, 1.0); }\n";
-                std::vector<std::uint8_t> waterExclPs;
-                if (!compileSm66OrFallback(
-                        "native_cutover_water_exclusion_ps_v1",
-                        kWaterExclPsHlsl,
-                        "PSWaterExclusionMaskMain",
-                        "ps",
-                        waterExclPs))
-                {
-                    return false;
-                }
-                D3D12_GRAPHICS_PIPELINE_STATE_DESC exclDesc = {};
-                initCommonPsoDesc(exclDesc, false);
-                exclDesc.InputLayout = {meshInputElems, 4u};
-                exclDesc.VS = {shadowVs.data(), shadowVs.size()};
-                exclDesc.PS = {waterExclPs.data(), waterExclPs.size()};
-                exclDesc.NumRenderTargets = 1u;
-                exclDesc.RTVFormats[0] = DXGI_FORMAT_R8_UNORM;
-                exclDesc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
-                exclDesc.DepthStencilState.DepthEnable = TRUE;
-                exclDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-                exclDesc.DepthStencilState.DepthFunc = mainDepthCompare;
-                exclDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-                directPsoBatch.enqueueGraphics(L"direct_water_exclusion", exclDesc, &ng.waterExclusionPso);
-                ng.waterExclusionReverseZ = reverseMainDepth;
-            }
             if (needPbrGeometricAlpha)
             {
                 // Ordinary glTF blend already uses geometric clip depth in VSLitMeshMain.
@@ -3830,6 +4494,38 @@ namespace firedodo_d3d12_cutover
                 alphaPso.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
                 directPsoBatch.enqueueGraphics(L"direct_pbr_alpha_back_cull", alphaPso, &st.directPresentPbrAlphaBackCullPso);
             }
+        }
+
+        // On its own: with an empty shader cache it is ready one round later than the alpha pipelines, and a piece that
+        // is never made sends every frame of the session through all of this function.
+        if (!ng.waterExclusionPso)
+        {
+            static const char kWaterExclPsHlsl[] =
+                "float4 PSWaterExclusionMaskMain() : SV_Target { return float4(1.0, 1.0, 1.0, 1.0); }\n";
+            std::vector<std::uint8_t> waterExclPs;
+            if (!compileSm66OrFallback(
+                    "native_cutover_water_exclusion_ps_v1",
+                    kWaterExclPsHlsl,
+                    "PSWaterExclusionMaskMain",
+                    "ps",
+                    waterExclPs))
+            {
+                return false;
+            }
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC exclDesc = {};
+            initCommonPsoDesc(exclDesc, false);
+            exclDesc.InputLayout = {meshInputElems, 4u};
+            exclDesc.VS = {shadowVs.data(), shadowVs.size()};
+            exclDesc.PS = {waterExclPs.data(), waterExclPs.size()};
+            exclDesc.NumRenderTargets = 1u;
+            exclDesc.RTVFormats[0] = DXGI_FORMAT_R8_UNORM;
+            exclDesc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+            exclDesc.DepthStencilState.DepthEnable = TRUE;
+            exclDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+            exclDesc.DepthStencilState.DepthFunc = mainDepthCompare;
+            exclDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+            directPsoBatch.enqueueGraphics(L"direct_water_exclusion", exclDesc, &ng.waterExclusionPso);
+            ng.waterExclusionReverseZ = reverseMainDepth;
         }
 
         if (!st.directPresentRiggedAlphaCorePso || !st.directPresentRiggedAlphaFringePso)
@@ -3893,24 +4589,6 @@ namespace firedodo_d3d12_cutover
             directPsoBatch.enqueueGraphics(L"direct_water", waterPso, &st.directPresentWaterPso);
         }
 
-        if (!st.directPresentUiBatchPso)
-        {
-            D3D12_GRAPHICS_PIPELINE_STATE_DESC uiPso = {};
-            initCommonPsoDesc(uiPso);
-            uiPso.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-            uiPso.InputLayout = {uiInputElems, 3u};
-            uiPso.VS = {uiVs.data(), uiVs.size()};
-            uiPso.PS = {uiPs.data(), uiPs.size()};
-            auto& rt0 = uiPso.BlendState.RenderTarget[0];
-            rt0.BlendEnable = TRUE;
-            rt0.SrcBlend = D3D12_BLEND_SRC_ALPHA;
-            rt0.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
-            rt0.SrcBlendAlpha = D3D12_BLEND_ONE;
-            rt0.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
-            rt0.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-            directPsoBatch.enqueueGraphics(L"direct_ui_batch", uiPso, &st.directPresentUiBatchPso);
-        }
-
         // Specialized Zero-Overdraw Lit-Mesh PSOs (0=UberFallback, 1=TerrainPso, 2=LegacyLitPso, 3=GltfPbrPso)
         if (!ng.litOpaqueZeroWritePso[0] ||
             !ng.litOpaqueZeroWritePso[1] ||
@@ -3950,7 +4628,7 @@ namespace firedodo_d3d12_cutover
                 char keyBuf[96] = {};
                 std::snprintf(
                     keyBuf, sizeof(keyBuf),
-                    "native_cutover_spec_lit_zw_k%u_%s_r%u_e%u_v6%s",
+                    "native_cutover_spec_lit_zw_k%u_%s_r%u_e%u_v21%s",
                     kind,
                     hdrWorldColor ? "hdr" : (sdrWorldColor ? "sdr" : "raw"),
                     reverseMainDepth ? 1u : 0u,
@@ -4033,6 +4711,7 @@ namespace firedodo_d3d12_cutover
             }
         }
 
+        FiredodoParallelPsoBatch computeAndPrepassBatch(dev);
         if (!ng.skinCsPso)
         {
             const char* skinHlsl = firedodoGetGpuSkinningComputeHlsl();
@@ -4045,8 +4724,68 @@ namespace firedodo_d3d12_cutover
             D3D12_COMPUTE_PIPELINE_STATE_DESC csDesc = {};
             csDesc.pRootSignature = ng.skinCsRootSig;
             csDesc.CS = {skinCsBytes.data(), skinCsBytes.size()};
-            if (FAILED(::firedodoLoadOrCreateComputePso(
-                    dev, L"direct_gpu_skin_cs_v2", csDesc, &ng.skinCsPso)) || !ng.skinCsPso)
+            computeAndPrepassBatch.enqueueCompute(L"direct_gpu_skin_cs_v2", csDesc, &ng.skinCsPso);
+        }
+
+        // Post-skin smooth MikkTSpace vertex tangent compute pipeline (Root SRVs/UAVs, zero heap descriptors)
+        if (!ng.skinnedTangentCsRootSig)
+        {
+            D3D12_ROOT_PARAMETER tanParams[6] = {};
+            tanParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            tanParams[0].Constants.ShaderRegister = 0u; // b0=SkinnedTangentCB
+            tanParams[0].Constants.Num32BitValues = 4u;
+            tanParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+            tanParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+            tanParams[1].Descriptor.ShaderRegister = 0u; // t0=gTangentJobs
+            tanParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+            tanParams[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+            tanParams[2].Descriptor.ShaderRegister = 1u; // t1=gSkinnedVerts36B
+            tanParams[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+            tanParams[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+            tanParams[3].Descriptor.ShaderRegister = 2u; // t2=gRiggedIndices
+            tanParams[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+            tanParams[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+            tanParams[4].Descriptor.ShaderRegister = 0u; // u0=gTangentAccum
+            tanParams[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+            tanParams[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+            tanParams[5].Descriptor.ShaderRegister = 1u; // u1=gOutPrevPosAndTangent
+            tanParams[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+            D3D12_ROOT_SIGNATURE_DESC tanRsDesc = {};
+            tanRsDesc.NumParameters = 6u;
+            tanRsDesc.pParameters = tanParams;
+            tanRsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+            if (!firedodo_d3d12_root_sig::createRootSignature1_1OrFallback(
+                    dev, tanRsDesc, L"Firedodo_SkinnedTangentCsRootSig", ng.skinnedTangentCsRootSig))
+            {
+                return false;
+            }
+        }
+        if (!ng.skinnedTangentClearCsPso || !ng.skinnedTangentAccumCsPso || !ng.skinnedTangentFinalizeCsPso)
+        {
+            const char* tanHlsl = firedodoGetSkinnedTangentComputeHlsl();
+            auto buildTanCs = [&](const char* cacheKey, const char* entry, const wchar_t* label, ID3D12PipelineState** outPso) -> bool {
+                if (*outPso) return true;
+                std::vector<std::uint8_t> csBytes;
+                if (!compileSm66OrFallback(cacheKey, tanHlsl, entry, "cs", csBytes))
+                {
+                    return false;
+                }
+                D3D12_COMPUTE_PIPELINE_STATE_DESC csDesc = {};
+                csDesc.pRootSignature = ng.skinnedTangentCsRootSig;
+                csDesc.CS = {csBytes.data(), csBytes.size()};
+                computeAndPrepassBatch.enqueueCompute(label, csDesc, outPso);
+                return true;
+            };
+            if (!buildTanCs("native_cutover_skinned_tan_clear_cs_v1", "CSSkinnedTangentClearMain", L"direct_skinned_tan_clear_cs_v1", &ng.skinnedTangentClearCsPso) ||
+                !buildTanCs("native_cutover_skinned_tan_accum_cs_v1", "CSSkinnedTangentAccumMain", L"direct_skinned_tan_accum_cs_v1", &ng.skinnedTangentAccumCsPso) ||
+                !buildTanCs("native_cutover_skinned_tan_final_cs_v1", "CSSkinnedTangentFinalizeMain", L"direct_skinned_tan_final_cs_v1", &ng.skinnedTangentFinalizeCsPso))
             {
                 return false;
             }
@@ -4117,9 +4856,9 @@ namespace firedodo_d3d12_cutover
             if (!compileSm66OrFallback(
                     "native_cutover_prepass_vs_v1", preHlsl, "VSDepthVelocityMain", "vs", preVs) ||
                 !compileSm66OrFallback(
-                    "native_cutover_prepass_opaque_ps_v5", preHlsl, "PSDepthThinGBufferVelocityOpaqueMain", "ps", preOpaquePs) ||
+                    "native_cutover_prepass_opaque_ps_v8", preHlsl, "PSDepthThinGBufferVelocityOpaqueMain", "ps", preOpaquePs) ||
                 !compileSm66OrFallback(
-                    "native_cutover_prepass_mask_ps_v4", preHlsl, "PSDepthThinGBufferVelocityMaskMain", "ps", preMaskPs))
+                    "native_cutover_prepass_mask_ps_v7", preHlsl, "PSDepthThinGBufferVelocityMaskMain", "ps", preMaskPs))
             {
                 return false;
             }
@@ -4140,22 +4879,18 @@ namespace firedodo_d3d12_cutover
             preDesc.DepthStencilState.DepthEnable = TRUE;
             preDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
             preDesc.DepthStencilState.DepthFunc = mainDepthCompare;
-            if (!ng.prepassOpaquePso &&
-                (FAILED(::firedodoLoadOrCreateGraphicsPso(
-                     dev, L"direct_prepass_opaque_v2", preDesc, &ng.prepassOpaquePso)) || !ng.prepassOpaquePso))
+            if (!ng.prepassOpaquePso)
             {
-                return false;
+                computeAndPrepassBatch.enqueueGraphics(L"direct_prepass_opaque_v2", preDesc, &ng.prepassOpaquePso);
             }
 
             preDesc.PS = {preMaskPs.data(), preMaskPs.size()};
             preDesc.RasterizerState.DepthBias = mainDepthBiasSign * (-1);
             preDesc.RasterizerState.DepthBiasClamp = mainDepthBiasFloatSign * (-0.000002f);
             preDesc.RasterizerState.SlopeScaledDepthBias = 0.0f;
-            if (!ng.prepassMaskPso &&
-                (FAILED(::firedodoLoadOrCreateGraphicsPso(
-                     dev, L"direct_prepass_mask_v2", preDesc, &ng.prepassMaskPso)) || !ng.prepassMaskPso))
+            if (!ng.prepassMaskPso)
             {
-                return false;
+                computeAndPrepassBatch.enqueueGraphics(L"direct_prepass_mask_v2", preDesc, &ng.prepassMaskPso);
             }
             ng.builtPrepassReverseZ = reverseMainDepth;
         }
@@ -4224,19 +4959,20 @@ namespace firedodo_d3d12_cutover
             {
                 return false;
             }
-            auto makeHizCsPso = [&](const wchar_t* psoName, const std::vector<std::uint8_t>& csBytes, ID3D12PipelineState*& outPso) -> bool {
-                if (outPso) return true;
+            auto enqueueHizCsPso = [&](const wchar_t* psoName, const std::vector<std::uint8_t>& csBytes, ID3D12PipelineState*& outPso) {
+                if (outPso) return;
                 D3D12_COMPUTE_PIPELINE_STATE_DESC d = {};
                 d.pRootSignature = ng.hiZCsRootSig;
                 d.CS = {csBytes.data(), csBytes.size()};
-                return SUCCEEDED(::firedodoLoadOrCreateComputePso(dev, psoName, d, &outPso)) && outPso;
+                computeAndPrepassBatch.enqueueCompute(psoName, d, &outPso);
             };
-            if (!makeHizCsPso(L"direct_hiz_mip0_cs", mip0Bytes, ng.hiZMip0CsPso) ||
-                !makeHizCsPso(L"direct_hiz_down_cs", downBytes, ng.hiZDownCsPso) ||
-                !makeHizCsPso(L"direct_hiz_cull_cs", cullBytes, ng.hiZCullCsPso))
-            {
-                return false;
-            }
+            enqueueHizCsPso(L"direct_hiz_mip0_cs", mip0Bytes, ng.hiZMip0CsPso);
+            enqueueHizCsPso(L"direct_hiz_down_cs", downBytes, ng.hiZDownCsPso);
+            enqueueHizCsPso(L"direct_hiz_cull_cs", cullBytes, ng.hiZCullCsPso);
+        }
+        if (!computeAndPrepassBatch.executeAndJoin())
+        {
+            return false;
         }
 
         if (!ng.prepassRtvHeap)
@@ -4258,5 +4994,22 @@ namespace firedodo_d3d12_cutover
 
         return ensureDirectNativeBindlessAndIndirectPipelinesLocked(
             st, expectedWorldRtvFormat, sdrWorldColor, hdrWorldColor);
+    }
+
+    bool ensureDirectNativePipelinesLocked(
+        FiredodoD3D12NativeCutoverState& st,
+        DXGI_FORMAT rtvFormat, bool sdrWorldColor, bool hdrWorldColor,
+        bool startScreen) noexcept
+    {
+        const bool behindThePicture = startScreen && firedodoPipelinesBuiltBehindThePicture();
+        const auto ask = [&]() noexcept {
+            return ensureDirectNativePipelineStatesLocked(st, rtvFormat, sdrWorldColor, hdrWorldColor);
+        };
+        // The shader probe of the tests answers on this thread only.
+        if (tCsmShaderProbe || !firedodoParallelPsoCompileEnabled()) return ask();
+        static FiredodoPipelineBuild* const sBuild = new FiredodoPipelineBuild();
+        bool answer = false;
+        if (sBuild->step(ask, !behindThePicture, answer)) return answer;
+        return st.directPresentUiBatchPso != nullptr;
     }
 } // namespace firedodo_d3d12_cutover

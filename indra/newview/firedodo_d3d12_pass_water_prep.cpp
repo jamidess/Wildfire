@@ -10,6 +10,8 @@
 #include "firedodo_d3d12_dxr_alpha_policy_internal.h"
 #include "firedodo_d3d12_render_graph_internal.h"
 
+#include <utility>
+
 namespace firedodo_d3d12_cutover
 {
     void recordDirectNativePreAlphaHdrSnapshotLocked(
@@ -377,6 +379,10 @@ namespace firedodo_d3d12_cutover
         const D3D12_CPU_DESCRIPTOR_HANDLE worldRtv = ctx.worldRtv;
         const D3D12_CPU_DESCRIPTOR_HANDLE dsv = ctx.dsv;
         const bool zeroGlStartupOrDisconnected = ctx.zeroGlStartupOrDisconnected;
+        ID3D12Resource* const glassPreAlphaHdrTex =
+            (!zeroGlStartupOrDisconnected && st.directPresentWorldHdrD3D12 != nullptr)
+                ? ctx.glassPreAlphaHdrTex
+                : nullptr;
 
         if (!st.waterOpaqueShoreDepthD3D12 || !st.directPresentDepthD3D12)
         {
@@ -385,6 +391,11 @@ namespace firedodo_d3d12_cutover
         D3D12ScopedPixEvent pixShoreCopy(recList, L"Pass_CopyOpaqueShoreDepth");
         auto runShoreCopy = [&](ID3D12GraphicsCommandList* cl) noexcept {
             cl->CopyResource(st.waterOpaqueShoreDepthD3D12, st.directPresentDepthD3D12);
+            if (glassPreAlphaHdrTex != nullptr)
+            {
+                cl->CopyResource(glassPreAlphaHdrTex, st.directPresentWorldHdrD3D12);
+                ++ls.waterPreAlphaCopies;
+            }
         };
         if (firedodo_d3d12_dxr_alpha_and_rg::mainRenderGraphPassesEnabled())
         {
@@ -410,19 +421,50 @@ namespace firedodo_d3d12_cutover
             shoreDesc.isAliasEligible = false;
             const std::uint32_t rShore = sShoreCopyRg.declareResource(shoreDesc);
 
-            const RgPassAccess copyAcc[2] = {
+            RgPassAccess copyAcc[4] = {
                 {rDepth, RgResourceAccess::CopySrc},
-                {rShore, RgResourceAccess::CopyDst}};
-            const RgPassAccess finAcc[2] = {
+                {rShore, RgResourceAccess::CopyDst},
+                {},
+                {}};
+            RgPassAccess finAcc[4] = {
                 {rDepth, RgResourceAccess::DepthWrite},
-                {rShore, RgResourceAccess::ShaderReadPS}};
+                {rShore, RgResourceAccess::ShaderReadPS},
+                {},
+                {}};
+            std::uint32_t accCount = 2u;
+            if (glassPreAlphaHdrTex != nullptr)
+            {
+                RgResourceDesc hdrDesc{};
+                hdrDesc.name = "GlassPreAlphaWorldHdr";
+                hdrDesc.resource = st.directPresentWorldHdrD3D12;
+                hdrDesc.initialAccess = RgResourceAccess::RenderTarget;
+                hdrDesc.finalAccess = RgResourceAccess::RenderTarget;
+                hdrDesc.isPersistentHistory = true;
+                hdrDesc.isAliasEligible = false;
+                const std::uint32_t rHdr = sShoreCopyRg.declareResource(hdrDesc);
+
+                RgResourceDesc glassDstDesc{};
+                glassDstDesc.name = "GlassPreAlphaHdrDst";
+                glassDstDesc.resource = glassPreAlphaHdrTex;
+                glassDstDesc.initialAccess = RgResourceAccess::ShaderReadPS;
+                glassDstDesc.finalAccess = RgResourceAccess::ShaderReadPS;
+                glassDstDesc.isPersistentHistory = true;
+                glassDstDesc.isAliasEligible = false;
+                const std::uint32_t rGlass = sShoreCopyRg.declareResource(glassDstDesc);
+
+                copyAcc[2] = {rHdr, RgResourceAccess::CopySrc};
+                copyAcc[3] = {rGlass, RgResourceAccess::CopyDst};
+                finAcc[2] = {rHdr, RgResourceAccess::RenderTarget};
+                finAcc[3] = {rGlass, RgResourceAccess::ShaderReadPS};
+                accCount = 4u;
+            }
             auto tramp = +[](void* raw, ID3D12GraphicsCommandList* cl) {
                 (*static_cast<decltype(&runShoreCopy)>(raw))(cl);
             };
             const std::uint32_t pCopy = sShoreCopyRg.addPass(
-                "Main_CopyOpaqueShoreDepth", RgQueueKind::Direct, copyAcc, 2u, tramp, &runShoreCopy);
+                "Main_CopyOpaqueShoreDepth", RgQueueKind::Direct, copyAcc, accCount, tramp, &runShoreCopy);
             const std::uint32_t pFin = sShoreCopyRg.addPass(
-                "Main_CopyOpaqueShoreDepthFinalize", RgQueueKind::Direct, finAcc, 2u, nullptr, nullptr);
+                "Main_CopyOpaqueShoreDepthFinalize", RgQueueKind::Direct, finAcc, accCount, nullptr, nullptr);
             sShoreCopyRg.addDependency(pCopy, pFin);
             if (sShoreCopyRg.compile(false))
             {
@@ -436,7 +478,8 @@ namespace firedodo_d3d12_cutover
         }
         else
         {
-            D3D12_RESOURCE_BARRIER preShoreBars[2] = {};
+            D3D12_RESOURCE_BARRIER preShoreBars[4] = {};
+            U32 barCount = 2u;
             preShoreBars[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             preShoreBars[0].Transition.pResource = st.directPresentDepthD3D12;
             preShoreBars[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
@@ -448,13 +491,28 @@ namespace firedodo_d3d12_cutover
             preShoreBars[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
             preShoreBars[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
             preShoreBars[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-            recList->ResourceBarrier(2u, preShoreBars);
+            if (glassPreAlphaHdrTex != nullptr)
+            {
+                preShoreBars[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                preShoreBars[2].Transition.pResource = st.directPresentWorldHdrD3D12;
+                preShoreBars[2].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                preShoreBars[2].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                preShoreBars[2].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+
+                preShoreBars[3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                preShoreBars[3].Transition.pResource = glassPreAlphaHdrTex;
+                preShoreBars[3].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                preShoreBars[3].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                preShoreBars[3].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                barCount = 4u;
+            }
+            recList->ResourceBarrier(barCount, preShoreBars);
             ++ls.resourceBarrierCalls;
-            ls.resourceTransitionsCount += 2u;
+            ls.resourceTransitionsCount += barCount;
 
             runShoreCopy(recList);
 
-            D3D12_RESOURCE_BARRIER postShoreBars[2] = {};
+            D3D12_RESOURCE_BARRIER postShoreBars[4] = {};
             postShoreBars[0] = preShoreBars[0];
             postShoreBars[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
             postShoreBars[0].Transition.StateAfter = D3D12_RESOURCE_STATE_DEPTH_WRITE;
@@ -462,14 +520,60 @@ namespace firedodo_d3d12_cutover
             postShoreBars[1] = preShoreBars[1];
             postShoreBars[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
             postShoreBars[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-            recList->ResourceBarrier(2u, postShoreBars);
+            if (glassPreAlphaHdrTex != nullptr)
+            {
+                postShoreBars[2] = preShoreBars[2];
+                postShoreBars[2].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                postShoreBars[2].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+
+                postShoreBars[3] = preShoreBars[3];
+                postShoreBars[3].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                postShoreBars[3].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            }
+            recList->ResourceBarrier(barCount, postShoreBars);
             ++ls.resourceBarrierCalls;
-            ls.resourceTransitionsCount += 2u;
+            ls.resourceTransitionsCount += barCount;
         }
 
         recList->OMSetRenderTargets(
             1u, zeroGlStartupOrDisconnected ? &rtv : &worldRtv, FALSE, &dsv);
         st.waterOpaqueShoreDepthValidThisFrame = true;
         ls.shoreDepthSaved = true;
+    }
+
+    void recordDirectNativeGlassBackdropLocked(
+        const DirectNativeGlassBackdropContext& ctx,
+        ID3D12GraphicsCommandList* recList,
+        WorkerSceneRecordStats& ls) noexcept
+    {
+        ID3D12Resource* const picture = ctx.st.directPresentWorldHdrD3D12;
+        if (!picture || !ctx.backdrop)
+        {
+            return;
+        }
+        D3D12ScopedPixEvent pixGlass(recList, L"Pass_GlassBackdropAfterWater");
+        D3D12_RESOURCE_BARRIER bars[2] = {};
+        for (D3D12_RESOURCE_BARRIER& bar : bars)
+        {
+            bar.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            bar.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        }
+        bars[0].Transition.pResource = picture;
+        bars[0].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        bars[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        bars[1].Transition.pResource = ctx.backdrop;
+        bars[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        bars[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+        recList->ResourceBarrier(2u, bars);
+        recList->CopyResource(ctx.backdrop, picture);
+        for (D3D12_RESOURCE_BARRIER& bar : bars)
+        {
+            std::swap(bar.Transition.StateBefore, bar.Transition.StateAfter);
+        }
+        recList->ResourceBarrier(2u, bars);
+        recList->OMSetRenderTargets(1u, &ctx.worldRtv, FALSE, &ctx.dsv);
+        ++ls.waterPreAlphaCopies;
+        ls.resourceBarrierCalls += 2u;
+        ls.resourceTransitionsCount += 4u;
     }
 } // namespace firedodo_d3d12_cutover

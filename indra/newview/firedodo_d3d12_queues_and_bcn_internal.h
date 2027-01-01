@@ -118,6 +118,7 @@ namespace firedodo_d3d12_cutover
         bool hasAlphaMaskPixels = false;
         bool isFullyTransparentTex = false;
         bool preserveBc7Material = false;
+        bool priorityAvatarTex = false;
         U64 enqueueEpoch = 0u;
         U32 preReservedSlotIdx = UINT32_MAX;
         U64 preReservedSlotGen = 0u;

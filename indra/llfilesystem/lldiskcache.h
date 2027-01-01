@@ -63,7 +63,10 @@
 #define _LLDISKCACHE
 
 #include "llsingleton.h"
+#include <atomic>
 #include <chrono>
+#include <mutex>
+#include <unordered_set>
 using namespace std::chrono;
 
 
@@ -123,15 +126,29 @@ class LLDiskCache :
         /**
          * Purge the oldest items in the cache so that the combined size of all files
          * is no bigger than mMaxSizeBytes.
-         *
-         * WARNING: purge() is called by LLPurgeDiskCacheThread. As such it must
-         * NOT touch any LLDiskCache data without introducing and locking a mutex!
-         *
-         * Purging the disk cache involves nontrivial work on the viewer's
-         * filesystem. If called on the main thread, this causes a noticeable
-         * freeze.
          */
         void purge();
+
+        /**
+         * Background-thread entry point: skips the directory walk entirely when
+         * the tracked byte estimate is safely below the high-water mark and a
+         * recent scan has already established the baseline.
+         */
+        void purgeIfNeeded();
+
+        /**
+         * Thread-safe lock-free byte accounting updated by LLFileSystem on writes
+         * and removals so periodic background checks do zero disk I/O when below
+         * the high-water threshold.
+         */
+        void noteBytesDelta(S64 delta_bytes) noexcept;
+
+        U64 getScanCount() const noexcept { return mScanCount.load(std::memory_order_relaxed); }
+        uintmax_t getEstimatedBytes() const noexcept
+        {
+            const S64 est = mEstimatedBytes.load(std::memory_order_relaxed);
+            return est > 0 ? static_cast<uintmax_t>(est) : 0u;
+        }
 
         // <FS:Beq>
         // copy from distribution into cache to replace static content
@@ -153,10 +170,10 @@ class LLDiskCache :
         void removeOldVFSFiles();
 
         // <FS:Ansariel> Better asset cache size control
-        void setMaxSizeBytes(uintmax_t size) { mMaxSizeBytes = size; }
+        void setMaxSizeBytes(uintmax_t size);
         // <FS:Beq> High/Low water control
-        void setHighWaterPercentage(F32 HiPct) { mHighPercent = llclamp(HiPct, mLowPercent, 100.0);  };
-        void setLowWaterPercentage(F32 LowPct) { mLowPercent = llclamp(LowPct, 0.0, mHighPercent);  };
+        void setHighWaterPercentage(F32 HiPct);
+        void setLowWaterPercentage(F32 LowPct);
         // </FS:Beq>
 
     private:
@@ -170,10 +187,14 @@ class LLDiskCache :
 
         /**
          * cache the directory size cos it takes forever to calculate it
-         * 
          */
-        uintmax_t mStoredCacheSize{ 0 };
+        std::atomic<uintmax_t> mStoredCacheSize{ 0 };
+        std::atomic<S64> mEstimatedBytes{ 0 };
+        std::atomic<bool> mHasScanned{ false };
+        std::atomic<bool> mForceScan{ false };
+        std::atomic<U64> mScanCount{ 0 };
         time_point<system_clock> mLastScanTime{ };
+        time_point<steady_clock> mLastFullScanSteady{ };
 
     private:
         /**
@@ -181,10 +202,10 @@ class LLDiskCache :
          * total size of the cache files in the cache directory will be
          * less than this value
          */
-        uintmax_t mMaxSizeBytes;
+        std::atomic<uintmax_t> mMaxSizeBytes;
         // <FS:Beq> High/Low water control
-        F32 mHighPercent { 95.0 };
-        F32 mLowPercent { 70.0 };
+        std::atomic<F32> mHighPercent { 95.0f };
+        std::atomic<F32> mLowPercent { 70.0f };
         // </FS:Beq>
 
         /**
@@ -200,8 +221,10 @@ class LLDiskCache :
          * various parts of the code
          */
         bool mEnableCacheDebugInfo;
-        
-        std::vector<std::string> mSkipList;  // <FS:Beq/> Vector of "static" untouchable assets that should never be purged
+
+        mutable std::mutex mConfigMutex;
+        std::mutex mPurgeMutex;
+        std::unordered_set<std::string> mSkipSet; // <FS:Beq/> Set of "static" untouchable assets that should never be purged
 };
 
 class LLPurgeDiskCacheThread : public LLThread

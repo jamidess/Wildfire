@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<panel name="panel_login">
+  <panel.string name="ServerComboTooltip">Et eksisterende grid eller en grid-URI</panel.string>
+  <panel name="login">
+    <panel.string name="another_account">En anden konto</panel.string>
+    <panel.string name="welcome">Velkommen</panel.string>
+    <panel.string name="password_needed">mangler password</panel.string>
+    <panel.string name="ask_username">Indtast dit brugernavn for at logge på.</panel.string>
+    <panel.string name="ask_password">Indtast passwordet til denne konto for at logge på.</panel.string>
+    <panel.string name="new_password">Nyt password</panel.string>
+    <panel.string name="saved_password">Brug det gemte password</panel.string>
+    <panel.string name="add_grid">Tilføj et grid...</panel.string>
+    <panel.string name="mode">Tilstand:</panel.string>
+    <panel.string name="version">Version [VERSION]</panel.string>
+    <panel.string name="pause_film">Sæt filmen på pause</panel.string>
+    <panel.string name="play_film">Afspil filmen</panel.string>
+    <wildfire_field label="Brugernavn" name="username_edit" tool_tip="Brugernavnet du valgte da du registrerede dig, som f.eks. bobsmith12 eller Steller Sunshine" />
+    <wildfire_field label="Password" name="password_edit" />
+    <wildfire_button label="Vis" name="password_show_btn" tool_tip="Vis password" />
+    <wildfire_button label="Skjul" name="password_hide_btn" tool_tip="Skjul password" />
+    <wildfire_button label="Husk brugernavn" name="remember_username_check" />
+    <wildfire_button label="Husk password" name="remember_check" />
+    <wildfire_button label="Log på" name="connect_btn" />
+    <panel name="start_location_panel">
+      <wildfire_pick label="Regionsnavn" name="start_location_combo" tool_tip="Startsted">
+        <wildfire_pick.item label="Min sidste lokation" name="MyLastLocation" />
+        <wildfire_pick.item label="Hjem" name="MyHome" />
+        <wildfire_pick.item label="Indtast regionsnavn..." name="Typeregionname" />
+      </wildfire_pick>
+    </panel>
+    <panel name="grid_panel">
+      <wildfire_pick label="Grid-adresse" name="server_combo" />
+    </panel>
+    <wildfire_button label="Nyt password" name="password_new_btn" />
+    <wildfire_button label="Fjern konto" name="remove_user_btn" tool_tip="Fjern dette brugernavn" />
+    <wildfire_button label="En anden konto" name="another_account_btn" />
+    <wildfire_button label="Gemte konti" name="saved_accounts_btn" />
+    <wildfire_button label="Indstillinger" name="preferences_btn" />
+    <wildfire_button label="Grid-status" name="grid_status_btn" />
+    <wildfire_button label="Glemt password?" name="forgot_password_btn" />
+    <wildfire_button label="Opret konto" name="create_account_btn" />
+    <wildfire_pick name="mode_combo" tool_tip="Vælg den slags viewer du kender bedst, så standardindstillingerne passer til dig.">
+      <wildfire_pick.item label="Moderne" name="Modern" />
+      <wildfire_pick.item label="Hybrid" name="Hybrid" />
+      <wildfire_pick.item label="Tekst" name="Text" />
+    </wildfire_pick>
+    <wildfire_button label="Klassisk login-skærm" name="firestorm_login_btn" />
+  </panel>
+</panel>

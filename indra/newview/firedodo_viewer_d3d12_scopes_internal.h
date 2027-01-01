@@ -310,12 +310,13 @@ struct FiredodoNativeRttGltfPreviewMaterialScope
 // tracker beacons — depth-tested against upsampled world uiDsv) and attached HUD rendering (clean depth).
 extern void firedodoMarkNativeUi3DWorldOverlayEndBeforeHud() noexcept;
 
-// Depth snapshot readback (near=255 -> far=0 grayscale RGB8/RGBA8) & silent offscreen snapshot present suppression.
+// Depth snapshot readback (near=0 -> far=255 grayscale RGB8/RGBA8, or 24-bit RGB depth) & silent offscreen snapshot present suppression.
 extern bool firedodoReadbackNativeD3D12DepthTargetRGB8(
     uint8_t* dstRgb8OrRgba8,
     uint32_t width,
     uint32_t height,
-    int channels = 3) noexcept;
+    int channels = 3,
+    bool encode24Bit = false) noexcept;
 extern void firedodoSetSuppressSwapChainPresentForSnapshot(bool suppress) noexcept;
 extern bool firedodoIsSuppressSwapChainPresentForSnapshot() noexcept;
 
@@ -344,6 +345,23 @@ struct FiredodoSuppressSwapChainPresentScope
 
     FiredodoSuppressSwapChainPresentScope(const FiredodoSuppressSwapChainPresentScope&) = delete;
     FiredodoSuppressSwapChainPresentScope& operator=(const FiredodoSuppressSwapChainPresentScope&) = delete;
+};
+
+// The loading screen is not the world, whatever the login has come to. The login sets STATE_STARTED and may then draw
+// the loading screen twice more. Such a picture has nothing collected; handed over as the world, it started every pass
+// of the world on nothing, and the next picture met what that left behind. Main thread only.
+extern void firedodoSetLoadingScreenPicture(bool loadingScreen) noexcept;
+extern bool firedodoIsLoadingScreenPicture() noexcept;
+
+struct FiredodoLoadingScreenPictureScope
+{
+    const bool before = firedodoIsLoadingScreenPicture();
+
+    FiredodoLoadingScreenPictureScope() noexcept { firedodoSetLoadingScreenPicture(true); }
+    ~FiredodoLoadingScreenPictureScope() noexcept { firedodoSetLoadingScreenPicture(before); }
+
+    FiredodoLoadingScreenPictureScope(const FiredodoLoadingScreenPictureScope&) = delete;
+    FiredodoLoadingScreenPictureScope& operator=(const FiredodoLoadingScreenPictureScope&) = delete;
 };
 
 #endif // FIREDODO_WAVEC_VIEWER_RTT_SNAPSHOT_BRIDGE_DEFINED

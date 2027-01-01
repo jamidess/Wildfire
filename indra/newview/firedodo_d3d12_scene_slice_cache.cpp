@@ -20,6 +20,7 @@
 #include "firedodo_d3d12_shadow_opt_internal.h"
 #include "firedodo_d3d12_cpu_c6_opt_internal.h"
 #include "firedodo_d3d12_compact_rigged_vb_internal.h"
+#include "firedodo_d3d12_dxr_arena_moves_internal.h"
 #include "firedodo_d3d12_reserved_compact_internal.h"
 #include "firedodo_d3d12_residency_guard_internal.h"
 #include "firedodo_render_bridge.h"
@@ -4777,12 +4778,9 @@ namespace firedodo_d3d12_scene
                         sliceReplayAlphaCutoff = 0.01f;
                     }
                 }
-                if (!cachedSlice.isPbrSurface &&
-                    sliceReplayPipelineKind == 2u &&
-                    cachedSlice.canDemoteOpaqueBc1Alpha &&
-                    cachedSlice.cachedPrimaryTex.handle.get() != nullptr &&
-                    !isBuiltInInvisibleTexture(cachedSlice.cachedPrimaryTex.handle.get()) &&
-                    texSlotIsVerifiedOpaqueBc1(cachedSlice.cachedTexSlot, cachedSlice.cachedPrimaryTex.handle.get()))
+                if (cachedSlice.canDemoteOpaqueBc1Alpha &&
+                    alphaDrawIsSolid(sliceReplayPipelineKind, sliceReplayAlphaCutoff,
+                        cachedSlice.cachedTexSlot, cachedSlice.cachedPrimaryTex.handle.get()))
                 {
                     sliceReplayPipelineKind = 0u;
                     sliceReplayAlphaCutoff = 0.0f;
@@ -4936,17 +4934,12 @@ namespace firedodo_d3d12_scene
                             sbAlphaCutoff = 0.01f;
                         }
                     }
-                    if (!cachedSlice.isPbrSurface &&
-                        sbPipelineKind == 2u &&
-                        cachedSlice.canDemoteOpaqueBc1Alpha &&
-                        firedodoIsWorldTexSrvSlot(sbSlot))
+                    if (cachedSlice.canDemoteOpaqueBc1Alpha && firedodoIsWorldTexSrvSlot(sbSlot))
                     {
                         LLViewerTexture* sbOpaqueTex = sb.cachedTex.handle.get()
                             ? sb.cachedTex.handle.get()
                             : cachedSlice.cachedPrimaryTex.handle.get();
-                        if (sbOpaqueTex != nullptr &&
-                            !isBuiltInInvisibleTexture(sbOpaqueTex) &&
-                            texSlotIsVerifiedOpaqueBc1(sbSlot, sbOpaqueTex))
+                        if (alphaDrawIsSolid(sbPipelineKind, sbAlphaCutoff, sbSlot, sbOpaqueTex))
                         {
                             sbPipelineKind = 0u;
                             sbAlphaCutoff = 0.0f;
@@ -5049,6 +5042,24 @@ namespace firedodo_d3d12_scene
                         cachedSlice.cachedNormScaleV,
                         sbAlphaCutoff,
                         (draw.pipelineKind == 2u) ? 1.0f : 0.0f};
+                    firedodo_d3d12_fur_shell_class::resolveStaticCachedFurShell(
+                        cachedSlice.cachedGeomFurShell,
+                        cachedSlice.cachedGeomFurShellTier,
+                        draw.pipelineKind,
+                        (draw.materialFlags & 32u) != 0u,
+                        draw.materialParams[0],
+                        draw.materialParams[1],
+                        draw.materialParams[2],
+                        draw.isWater,
+                        draw.isTerrain,
+                        draw.isParticle,
+                        false,
+                        (draw.materialFlags & kMatFlagPlanarMirrorReceiver) != 0u,
+                        (draw.materialFlags & kMatFlagUnlitFullbright) != 0u,
+                        draw.isFurShell,
+                        draw.furShellTier);
+                    draw.furShellCollapse = draw.isFurShell ? cachedSlice.cachedFurShellCollapse : nullptr;
+                    draw.furShellMultiTexSubDraw = (draw.furShellCollapse != nullptr);
                     const std::uint64_t replayBaseId = isStaticRegReplay
                         ? 0u
                         : computeStaticVboSliceKey(
@@ -5182,6 +5193,23 @@ namespace firedodo_d3d12_scene
                 cachedSlice.cachedNormScaleV,
                 cachedSlice.cachedAlphaCutoff,
                 (draw.pipelineKind == 2u) ? 1.0f : 0.0f};
+            firedodo_d3d12_fur_shell_class::resolveStaticCachedFurShell(
+                cachedSlice.cachedGeomFurShell,
+                cachedSlice.cachedGeomFurShellTier,
+                draw.pipelineKind,
+                (draw.materialFlags & 32u) != 0u,
+                draw.materialParams[0],
+                draw.materialParams[1],
+                draw.materialParams[2],
+                draw.isWater,
+                draw.isTerrain,
+                draw.isParticle,
+                false,
+                (draw.materialFlags & kMatFlagPlanarMirrorReceiver) != 0u,
+                (draw.materialFlags & kMatFlagUnlitFullbright) != 0u,
+                draw.isFurShell,
+                draw.furShellTier);
+            draw.furShellCollapse = draw.isFurShell ? cachedSlice.cachedFurShellCollapse : nullptr;
             const std::uint64_t replayBaseId = isStaticRegReplay
                 ? 0u
                 : computeStaticVboSliceKey(
@@ -6439,6 +6467,18 @@ namespace firedodo_d3d12_scene
                 sCompactionRemapMap.clear();
                 sCompactionRemapMap.reserve(plan.sliceRemaps.size());
 
+                // The ray tracing caches follow the same moves instead of building every BLAS again.
+                std::shared_ptr<firedodo_dxr_static::ArenaMoves> dxrArenaMoves;
+                try
+                {
+                    dxrArenaMoves = std::make_shared<firedodo_dxr_static::ArenaMoves>(
+                        oldGen, newGen, plan.sliceRemaps.size());
+                }
+                catch (...)
+                {
+                    dxrArenaMoves.reset();
+                }
+
                 for (const auto& remap : plan.sliceRemaps)
                 {
                     auto itSl = staticVboSliceCache.find(remap.sliceKey);
@@ -6447,6 +6487,7 @@ namespace firedodo_d3d12_scene
                         const S32 prevBaseVert = itSl->second.arenaBaseVert;
                         const U32 prevFirstIdx = itSl->second.arenaFirstIdx;
                         const U32 prevIdxCount = itSl->second.emittedIndexCount;
+                        const U64 prevDxrRangeRevision = itSl->second.dxrRangeRevision;
                         itSl->second.arenaBaseVert = static_cast<S32>(remap.newBaseVert);
                         itSl->second.arenaFirstIdx = remap.newFirstIdx;
                         itSl->second.arenaShadowFirstIdx = 0u;
@@ -6463,8 +6504,21 @@ namespace firedodo_d3d12_scene
                                 static_cast<S32>(remap.newBaseVert),
                                 remap.newFirstIdx,
                                 sDxrRangeRevision});
+                        if (dxrArenaMoves)
+                        {
+                            dxrArenaMoves->add(
+                                prevDxrRangeRevision,
+                                firedodo_dxr_static::ArenaMove{
+                                    prevBaseVert,
+                                    prevFirstIdx,
+                                    prevIdxCount,
+                                    static_cast<S32>(remap.newBaseVert),
+                                    remap.newFirstIdx,
+                                    sDxrRangeRevision});
+                        }
                     }
                 }
+                firedodo_dxr_static::arenaMoveJournal().publish(std::move(dxrArenaMoves));
                 sStaticArenaTotalVerts = plan.compactedVerts;
                 sStaticArenaTotalIndices = plan.compactedIndices;
                 sStaticArenaDeadVerts = 0u;

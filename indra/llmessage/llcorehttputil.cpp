@@ -1390,19 +1390,19 @@ void HttpCoroutineAdapter::trivialPostCoro(std::string url, LLCore::HttpRequest:
 
 /*static*/
 void HttpCoroutineAdapter::callbackHttpDel(const std::string &url, LLCore::HttpRequest::policy_t policyId, completionCallback_t success,
-                                           completionCallback_t failure)
+                                           completionCallback_t failure, LLCore::HttpOptions::ptr_t options)
 {
     LLCoros::instance().launch("HttpCoroutineAdapter::genericDelCoro",
-                               boost::bind(&HttpCoroutineAdapter::trivialDelCoro, url, policyId, success, failure));
+                               boost::bind(&HttpCoroutineAdapter::trivialDelCoro, url, policyId, success, failure, options));
 }
 
 /*static*/
 void HttpCoroutineAdapter::trivialDelCoro(std::string url, LLCore::HttpRequest::policy_t policyId, completionCallback_t success,
-                                          completionCallback_t failure)
+                                          completionCallback_t failure, LLCore::HttpOptions::ptr_t options)
 {
     LLCoreHttpUtil::HttpCoroutineAdapter::ptr_t httpAdapter = std::make_shared<LLCoreHttpUtil::HttpCoroutineAdapter>("genericDelCoro", policyId);
     LLCore::HttpRequest::ptr_t                  httpRequest = std::make_shared<LLCore::HttpRequest>();
-    LLCore::HttpOptions::ptr_t                  httpOpts = std::make_shared<LLCore::HttpOptions>();
+    LLCore::HttpOptions::ptr_t                  httpOpts = options ? options : std::make_shared<LLCore::HttpOptions>();
 
     httpOpts->setWantHeaders(true);
 

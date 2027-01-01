@@ -2024,8 +2024,7 @@ void LLVolume::regen()
 
 void LLVolume::genTangents(S32 face)
 {
-    // generate legacy tangents for the specified face
-    llassert(!isMeshAssetLoaded() || mVolumeFaces[face].mTangents != nullptr); // if this is a complete mesh asset, we should already have tangents
+    // generate legacy tangents for the specified face, if it has none
     mVolumeFaces[face].createTangents();
 }
 
@@ -3765,7 +3764,7 @@ S32 LLVolume::getNumTriangles(S32* vcount) const
 
     for (S32 i = 0; i < getNumVolumeFaces(); ++i)
     {
-        const LLVolumeFace& face = getVolumeFace(i);
+        const LLVolumeFace& face = peekVolumeFace(i);
         triangle_count += face.mNumIndices/3;
 
         vertex_count += face.mNumVertices;
@@ -4304,6 +4303,8 @@ S32 LLVolume::lineSegmentIntersect(const LLVector4a& start, const LLVector4a& en
 
         if (LLLineSegmentBoxIntersect(start, end, box_center, box_size))
         {
+            face.open();
+
             if (tangent_out != NULL) // if the caller wants tangents, we may need to generate them
             {
                 genTangents(i);
@@ -5012,6 +5013,9 @@ LLVolumeFace& LLVolumeFace::operator=(const LLVolumeFace& src)
         return *this;
     }
 
+    // A copy has arrays of its own, for whoever wants to change them.
+    src.open();
+
     mID = src.mID;
     mTypeMask = src.mTypeMask;
     mBeginS = src.mBeginS;
@@ -5119,6 +5123,8 @@ LLVolumeFace::~LLVolumeFace()
 
 void LLVolumeFace::freeData()
 {
+    forgetPacked();
+
     ll_aligned_free<64>(mPositions);
     mPositions = NULL;
 
@@ -5149,6 +5155,7 @@ bool LLVolumeFace::create(LLVolume* volume, bool partial_build)
 
     //tree for this face is no longer valid
     destroyOctree();
+    own();
 
     LL_CHECK_MEMORY
     bool ret = false ;
@@ -5216,6 +5223,8 @@ bool LLVolumeFace::VertexMapData::ComparePosition::operator()(const LLVector3& a
 
 void LLVolumeFace::remap()
 {
+    own();
+
     // Generate a remap buffer
     // Documentation for meshopt_generateVertexRemapMulti claims that remap should use vertice count
     // but all examples use indice count. There are out of bounds crashes when using vertice count.
@@ -5263,6 +5272,8 @@ void LLVolumeFace::remap()
 
 void LLVolumeFace::optimize(F32 angle_cutoff)
 {
+    own();
+
     LLVolumeFace new_face;
 
     //map of points to vector of vertices at that point
@@ -5723,6 +5734,7 @@ bool LLVolumeFace::cacheOptimize(bool gen_tangents)
 { //optimize for vertex cache according to Forsyth method:
     LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME;
     llassert(!mOptimized);
+    own();
     mOptimized = true;
 
     if (gen_tangents && mNormals && mTexCoords)
@@ -5893,6 +5905,7 @@ void LLVolumeFace::createOctree(F32 scaler, const LLVector4a& center, const LLVe
     {
         return;
     }
+    open();
 
     ND_OCTREE_LOG << "Creating octree with scale " << scaler << " mNumIndices " << mNumIndices << ND_OCTREE_LOG_END;
     llassert(mNumIndices % 3 == 0);
@@ -5986,6 +5999,9 @@ const LLVolumeOctree* LLVolumeFace::getOctree() const
 
 void LLVolumeFace::swapData(LLVolumeFace& rhs)
 {
+    own();
+    rhs.own();
+
     llswap(rhs.mPositions, mPositions);
     llswap(rhs.mNormals, mNormals);
     llswap(rhs.mTangents, mTangents);
@@ -6600,6 +6616,7 @@ void LLVolumeFace::createTangents()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME;
 
+    open();
     if (!mTangents)
     {
         allocateTangents(mNumVertices);
@@ -6629,6 +6646,7 @@ void LLVolumeFace::resizeVertices(S32 num_verts)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME;
 
+    own();
     ll_aligned_free<64>(mPositions);
     //DO NOT free mNormals and mTexCoords as they are part of mPositions buffer
     ll_aligned_free_16(mTangents);
@@ -6677,6 +6695,7 @@ void LLVolumeFace::pushVertex(const LLVolumeFace::VertexData& cv)
 
 void LLVolumeFace::pushVertex(const LLVector4a& pos, const LLVector4a& norm, const LLVector2& tc)
 {
+    own();
     S32 new_verts = mNumVertices+1;
 
     if (new_verts > mNumAllocatedVertices)
@@ -6753,6 +6772,7 @@ void LLVolumeFace::resizeIndices(S32 num_indices)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME;
 
+    own();
     ll_aligned_free_16(mIndices);
     llassert(num_indices % 3 == 0);
 
@@ -6781,6 +6801,7 @@ void LLVolumeFace::resizeIndices(S32 num_indices)
 
 void LLVolumeFace::pushIndex(const U16& idx)
 {
+    own();
     S32 new_count = mNumIndices + 1;
     S32 new_size = ((new_count*2)+0xF) & ~0xF;
 

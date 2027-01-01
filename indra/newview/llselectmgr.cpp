@@ -6933,7 +6933,7 @@ std::uint64_t LLSelectMgr::collectNativeD3D12WorldSelection(const LLVector3& cam
                 if ((faceMask & (1u << te)) != 0u)
                 {
                     selectedIndices += static_cast<std::uint64_t>(
-                        std::max(0, volume->getVolumeFace(te).mNumIndices));
+                        std::max(0, volume->peekVolumeFace(te).mNumIndices));
                 }
             }
             if (selectedIndices == 0 || selectedIndices > remainingPrimSourceIndices)

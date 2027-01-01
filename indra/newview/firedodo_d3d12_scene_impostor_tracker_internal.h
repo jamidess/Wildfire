@@ -214,6 +214,12 @@ namespace firedodo_d3d12_scene
         std::uint64_t poseHash = 1u;
         bool isSelf = false;
         bool isInvisible = false;
+        // The whole body is shown through Bakes on Mesh, so skin can be told from clothes
+        // (firedodo_d3d12_skin_class).
+        bool bodyIsBaked = false;
+        // Creator-made glossy transparent cornea overlay detected on this avatar's eyes (1-frame cache + same-frame observation).
+        bool hasEyeCorneaOverlay = false;
+        bool observedEyeCorneaOverlayThisFrame = false;
         bool isJellyDoll = false;
         bool isCloudUnready = false;
         bool culledOffFrustum = false;
@@ -238,6 +244,7 @@ namespace firedodo_d3d12_scene
         bool useAnimatedProxy = false; // Round 128 (Step 2B): distant/overflow avatar rendered as Animated Merged 3D Proxy
         bool hasReadyAnimatedProxy = false; // Round 132: proxyMgr has a ready built proxy for this avatar
         bool proxyDiscoveryHold = false; // Round 132: emit live Animated Proxy while Step 2b discovers cold 3D slices
+        bool proxyCrossfadeActive = false; // Fynd 8: emit both Full 3D (cov) and Proxy (255-cov) with complementary Bayer dither
         bool wantAnimatedProxyCandidate = false; // Round 134: wantImpostor policy flag before keepsMain3DSeat/classicKeep3D bypass
     };
 
@@ -255,6 +262,7 @@ namespace firedodo_d3d12_scene
             std::uintptr_t key = 0u;
             U32 gen = 0u;
             std::uint16_t decIdx = 0u;
+            std::uint8_t attachPoint = 0u;
         };
         struct U32Slot
         {
@@ -325,7 +333,8 @@ namespace firedodo_d3d12_scene
             std::array<PtrSlot, N>& table,
             const void* ptr,
             std::size_t preHash,
-            std::uint16_t decIdx) noexcept
+            std::uint16_t decIdx,
+            std::uint8_t attachPoint = 0u) noexcept
         {
             const std::uintptr_t k = reinterpret_cast<std::uintptr_t>(ptr);
             if (k == 0u || decIdx == 0u) return;
@@ -336,9 +345,14 @@ namespace firedodo_d3d12_scene
                 auto& s = table[idx];
                 if (s.gen != curGen || s.key == 0u || s.key == k)
                 {
+                    const bool sameLive = (s.gen == curGen && s.key == k);
                     s.key = k;
                     s.gen = curGen;
                     s.decIdx = decIdx;
+                    if (!sameLive || attachPoint != 0u)
+                    {
+                        s.attachPoint = attachPoint;
+                    }
                     return;
                 }
                 idx = (idx + 1u) & mask;
@@ -346,11 +360,15 @@ namespace firedodo_d3d12_scene
         }
 
         template <std::size_t N>
-        void insertPtr(std::array<PtrSlot, N>& table, const void* ptr, std::uint16_t decIdx) noexcept
+        void insertPtr(
+            std::array<PtrSlot, N>& table,
+            const void* ptr,
+            std::uint16_t decIdx,
+            std::uint8_t attachPoint = 0u) noexcept
         {
             const std::uintptr_t k = reinterpret_cast<std::uintptr_t>(ptr);
             if (k == 0u || decIdx == 0u) return;
-            insertPtrPrehashed(table, ptr, hashPtr(k), decIdx);
+            insertPtrPrehashed(table, ptr, hashPtr(k), decIdx, attachPoint);
         }
 
         template <std::size_t N>
@@ -370,6 +388,29 @@ namespace firedodo_d3d12_scene
                 if (s.key == k)
                 {
                     return s.decIdx;
+                }
+                idx = (idx + 1u) & mask;
+            }
+            return 0u;
+        }
+
+        template <std::size_t N>
+        std::uint8_t findPtrAttachPoint(const std::array<PtrSlot, N>& table, const void* ptr) const noexcept
+        {
+            const std::uintptr_t k = reinterpret_cast<std::uintptr_t>(ptr);
+            if (k == 0u) return 0u;
+            const std::size_t mask = N - 1u;
+            std::size_t idx = hashPtr(k) & mask;
+            for (std::size_t pr = 0u; pr < kMaxProbe; ++pr)
+            {
+                const auto& s = table[idx];
+                if (s.gen != curGen || s.key == 0u)
+                {
+                    return 0u;
+                }
+                if (s.key == k)
+                {
+                    return s.attachPoint;
                 }
                 idx = (idx + 1u) & mask;
             }

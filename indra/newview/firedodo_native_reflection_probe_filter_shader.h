@@ -118,7 +118,13 @@ float4 irradiance(float3 N) {
         lod=clamp(lod+2,0,maxProbeLOD);
         color+=sourceCube.SampleLevel(clampTrilinear,H,lod);
     }
-    return color/32;
+    float4 irr=color/32;
+    // Keep specular reflections vivid blue sky + clouds while keeping diffuse sky irradiance
+    // neutral-balanced (desaturating only strong blue-over-warm sky cast, leaving indoor colored walls intact).
+    float luma=dot(irr.rgb,float3(.2126,.7152,.0722));
+    float blueExcess=saturate((irr.b-max(irr.r,irr.g))/max(irr.b,1e-4));
+    irr.rgb=lerp(irr.rgb,luma.xxx,blueExcess*.68);
+    return irr;
 }
 float4 ps(Varying input):SV_Target {
     if(mode<2) {

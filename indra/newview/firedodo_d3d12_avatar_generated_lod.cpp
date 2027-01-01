@@ -59,7 +59,7 @@ namespace firedodo_d3d12_avatar_generated_lod
         constexpr std::uint32_t kAvatarForgetFrames = 600u;
         constexpr std::uint32_t kEvictMinIdleFrames = 2u;
         constexpr std::size_t kMaxHeaderCacheEntries = 65536u;
-        constexpr std::uint32_t kMaxArrivalWaitFrames = 90u;
+        constexpr std::uint32_t kMaxArrivalWaitFrames = 15u;
         constexpr std::uint32_t kArrivalEpisodeGapFrames = 30u;
         constexpr std::uint32_t kPinFrames = 8u;
 
@@ -1303,6 +1303,31 @@ namespace firedodo_d3d12_avatar_generated_lod
         g.frameChosenTris += tris[a.level];
         g.frameChosenReducibleTris += reducible[a.level];
         return a.level;
+    }
+
+    float queryAvatarDrawnRatio(std::uint32_t avatarId) noexcept
+    {
+        if (!activeThisFrame() || avatarId == 0u)
+        {
+            return 1.0f;
+        }
+        const GeneratedLods& g = GeneratedLods::instance();
+        const auto it = g.avatars.find(avatarId);
+        if (it == g.avatars.end())
+        {
+            return 1.0f;
+        }
+        const AvatarLevels& a = it->second;
+        if (a.level == 0u || a.level > kMaxLevel)
+        {
+            return 1.0f;
+        }
+        const LevelTriangles& tris = (a.currentFrame != 0u && a.current[0] > 0.0f) ? a.current : a.latest;
+        if (tris[0] > 0.0f && tris[a.level] > 0.0f)
+        {
+            return std::clamp(tris[a.level] / tris[0], 0.05f, 1.0f);
+        }
+        return std::clamp(kLevelTriangleShare[a.level], 0.05f, 1.0f);
     }
 
     void endAvatarSelection(std::uint32_t frameNum) noexcept

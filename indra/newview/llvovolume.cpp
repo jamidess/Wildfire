@@ -71,6 +71,7 @@
 #include "llselectmgr.h"
 #include "pipeline.h"
 #include "firedodo_d3d12_gpu_scene_internal.h"
+#include "firedodo_d3d12_step2a_cache_internal.h"
 #include "llsdutil.h"
 #include "llmatrix4a.h"
 #include "llmediaentry.h"
@@ -611,6 +612,13 @@ U32 LLVOVolume::processUpdateMessage(LLMessageSystem *mesgsys,
             }
         }
         // </FS:Beq>
+        if (result & teDirtyBits)
+        {
+            const LLVector3 tePos = getPositionAgent();
+            const bool validPos = std::isfinite(tePos.mV[0]) && std::isfinite(tePos.mV[1]) && std::isfinite(tePos.mV[2]);
+            firedodo_step2a_cache::noteDxrStaticObjectEvicted(
+                getLocalID(), tePos.mV[0], tePos.mV[1], tePos.mV[2], validPos);
+        }
         if (result & TEM_CHANGE_MEDIA)
         {
             retval |= MEDIA_FLAGS_CHANGED;
@@ -667,8 +675,19 @@ U32 LLVOVolume::processUpdateMessage(LLMessageSystem *mesgsys,
             if (setVolume(volume_params, 0))
             {
                 markForUpdate();
+                const LLVector3 volPos = getPositionAgent();
+                const bool validPos = std::isfinite(volPos.mV[0]) && std::isfinite(volPos.mV[1]) && std::isfinite(volPos.mV[2]);
+                firedodo_step2a_cache::noteDxrStaticObjectEvicted(
+                    getLocalID(), volPos.mV[0], volPos.mV[1], volPos.mV[2], validPos);
             }
             S32 res2 = unpackTEMessage(*dp);
+            if ((res2 != TEM_INVALID) && (res2 & teDirtyBits))
+            {
+                const LLVector3 tePos = getPositionAgent();
+                const bool validPos = std::isfinite(tePos.mV[0]) && std::isfinite(tePos.mV[1]) && std::isfinite(tePos.mV[2]);
+                firedodo_step2a_cache::noteDxrStaticObjectEvicted(
+                    getLocalID(), tePos.mV[0], tePos.mV[1], tePos.mV[2], validPos);
+            }
             if (TEM_INVALID == res2)
             {
                 // There's something bogus in the data that we're unpacking.
@@ -773,6 +792,10 @@ U32 LLVOVolume::processUpdateMessage(LLMessageSystem *mesgsys,
                 S32 result = unpackTEMessage(tdp);
                 if (result & teDirtyBits)
                 {
+                    const LLVector3 tePos = getPositionAgent();
+                    const bool validPos = std::isfinite(tePos.mV[0]) && std::isfinite(tePos.mV[1]) && std::isfinite(tePos.mV[2]);
+                    firedodo_step2a_cache::noteDxrStaticObjectEvicted(
+                        getLocalID(), tePos.mV[0], tePos.mV[1], tePos.mV[2], validPos);
                     if (mDrawable)
                     { //on the fly TE updates break batches, isolate in octree
                         shrinkWrap();
@@ -2413,7 +2436,7 @@ bool LLVOVolume::hasStaleMeshFaceGeometry() const
         {
             continue;
         }
-        const LLVolumeFace& vf = cur_vol->getVolumeFace(fi);
+        const LLVolumeFace& vf = cur_vol->peekVolumeFace(fi);
         if (vf.mNumVertices > 0 && vf.mNumIndices > 0)
         {
             const U16 expected_verts = static_cast<U16>((vf.mNumVertices + 0x3) & ~0x3);
@@ -2643,7 +2666,7 @@ bool LLVOVolume::setDrawableParent(LLDrawable* parentp)
         {
             parentp->makeActive();
         }
-        else if (mDrawable->isStatic() && parentp->isActive())
+        else if (mDrawable->isStatic() && parentp->movesChildren())
         {
             mDrawable->makeActive();
         }
@@ -2693,7 +2716,12 @@ bool LLVOVolume::setParent(LLViewerObject* parent)
         ret = LLViewerObject::setParent(parent);
         if (ret && mDrawable)
         {
-            gPipeline.markMoved(mDrawable);
+            // Linked to a root that stands still, the prim got its place already in setDrawableParent().
+            const LLDrawable* root = mDrawable->getParent();
+            if (!parent || !root || root != parent->mDrawable || root->movesChildren() || mDrawable->isActive())
+            {
+                gPipeline.markMoved(mDrawable);
+            }
             gPipeline.markRebuild(mDrawable, LLDrawable::REBUILD_VOLUME);
         }
         onReparent(old_parent, parent);
@@ -3229,7 +3257,7 @@ void LLVOVolume::updateFaceSize(S32 idx)
         }
         else
         {
-            const LLVolumeFace& vol_face = getVolume()->getVolumeFace(idx);
+            const LLVolumeFace& vol_face = getVolume()->peekVolumeFace(idx);
             facep->setSize(vol_face.mNumVertices, vol_face.mNumIndices,
                             true); // <--- volume faces should be padded for 16-byte alignment
 
@@ -5010,7 +5038,7 @@ void LLVOVolume::updateRiggingInfo()
                 mJointRiggingInfoTab.clear();
                 for (S32 f = 0; f < volume->getNumVolumeFaces(); ++f)
                 {
-                    LLVolumeFace& vol_face = volume->getVolumeFace(f);
+                    LLVolumeFace& vol_face = volume->peekVolumeFace(f);
                     LLSkinningUtil::updateRiggingInfo(skin, avatar, vol_face);
                     if (vol_face.mJointRiggingInfoTab.size()>0)
                     {
@@ -6262,8 +6290,8 @@ void LLRiggedVolume::update(
 
     for (S32 i = 0; i < volume->getNumVolumeFaces() && !copy; ++i)
     {
-        const LLVolumeFace& src_face = volume->getVolumeFace(i);
-        const LLVolumeFace& dst_face = getVolumeFace(i);
+        const LLVolumeFace& src_face = volume->peekVolumeFace(i);
+        const LLVolumeFace& dst_face = peekVolumeFace(i);
 
         if (src_face.mNumIndices != dst_face.mNumIndices ||
             src_face.mNumVertices != dst_face.mNumVertices)
@@ -6593,6 +6621,17 @@ void LLVolumeGeometryManager::freeFaces()
         sNormSpecFaces[i] = NULL;
         sPbrFaces[i] = NULL;
         sAlphaFaces[i] = NULL;
+    }
+}
+
+namespace
+{
+    // Nothing that draws the world reads tangents out of the vertex buffers: the shaders find them from the texture coordinates.
+    // They took a fifth of each vertex, and had to be worked out for every mesh. The HUDs are drawn together with the user
+    // interface, which does read them.
+    bool wantsTangents(const LLSpatialGroup* group)
+    {
+        return !firedodoIsNativeD3D12ZeroGlModeActive() || group->isHUDGroup();
     }
 }
 
@@ -6991,13 +7030,13 @@ void LLVolumeGeometryManager::registerFace(LLSpatialGroup* group, LLFace* facep,
     firedodoCaptureLegacyMaterial(pObj, facep->getTEOffset(), facep, info, passType);
 #endif
 
-    llassert(info->mGLTFMaterial == nullptr || (info->mVertexBuffer->getTypeMask() & LLVertexBuffer::MAP_TANGENT) != 0);
+    llassert(info->mGLTFMaterial == nullptr || !wantsTangents(group) || (info->mVertexBuffer->getTypeMask() & LLVertexBuffer::MAP_TANGENT) != 0);
     llassert(type != LLPipeline::RENDER_TYPE_PASS_GLTF_PBR || info->mGLTFMaterial != nullptr);
     llassert(type != LLPipeline::RENDER_TYPE_PASS_GLTF_PBR_RIGGED || info->mGLTFMaterial != nullptr);
     llassert(type != LLPipeline::RENDER_TYPE_PASS_GLTF_PBR_ALPHA_MASK || info->mGLTFMaterial != nullptr);
     llassert(type != LLPipeline::RENDER_TYPE_PASS_GLTF_PBR_ALPHA_MASK_RIGGED || info->mGLTFMaterial != nullptr);
 
-    llassert(type != LLRenderPass::PASS_BUMP || (info->mVertexBuffer->getTypeMask() & LLVertexBuffer::MAP_TANGENT) != 0);
+    llassert(type != LLRenderPass::PASS_BUMP || !wantsTangents(group) || (info->mVertexBuffer->getTypeMask() & LLVertexBuffer::MAP_TANGENT) != 0);
     llassert(type != LLRenderPass::PASS_NORMSPEC || info->mNormalMap.notNull());
     llassert(type != LLRenderPass::PASS_SPECMAP || (info->mVertexBuffer->getTypeMask() & LLVertexBuffer::MAP_TEXCOORD2) != 0);
 }
@@ -7574,11 +7613,12 @@ void LLVolumeGeometryManager::rebuildGeom(LLSpatialGroup* group)
     U32 bump_mask = LLVertexBuffer::MAP_TEXCOORD0 | LLVertexBuffer::MAP_TEXCOORD1 | LLVertexBuffer::MAP_NORMAL | LLVertexBuffer::MAP_VERTEX | LLVertexBuffer::MAP_COLOR;
     U32 fullbright_mask = LLVertexBuffer::MAP_TEXCOORD0 | LLVertexBuffer::MAP_VERTEX | LLVertexBuffer::MAP_COLOR;
 
-    U32 norm_mask = simple_mask | LLVertexBuffer::MAP_TEXCOORD1 | LLVertexBuffer::MAP_TANGENT;
+    const U32 tangent_mask = wantsTangents(group) ? LLVertexBuffer::MAP_TANGENT : 0u;
+    U32 norm_mask = simple_mask | LLVertexBuffer::MAP_TEXCOORD1 | tangent_mask;
     U32 normspec_mask = norm_mask | LLVertexBuffer::MAP_TEXCOORD2;
     U32 spec_mask = simple_mask | LLVertexBuffer::MAP_TEXCOORD2;
 
-    U32 pbr_mask = LLVertexBuffer::MAP_TEXCOORD0 | LLVertexBuffer::MAP_NORMAL | LLVertexBuffer::MAP_VERTEX | LLVertexBuffer::MAP_COLOR | LLVertexBuffer::MAP_TANGENT;
+    U32 pbr_mask = LLVertexBuffer::MAP_TEXCOORD0 | LLVertexBuffer::MAP_NORMAL | LLVertexBuffer::MAP_VERTEX | LLVertexBuffer::MAP_COLOR | tangent_mask;
 
     if (emissive)
     { //emissive faces are present, include emissive byte to preserve batching
@@ -7597,9 +7637,9 @@ void LLVolumeGeometryManager::rebuildGeom(LLSpatialGroup* group)
     // add extra vertex data for deferred rendering (not necessarily for batching textures)
     if (batch_textures)
     {
-        bump_mask = bump_mask | LLVertexBuffer::MAP_TANGENT;
+        bump_mask = bump_mask | tangent_mask;
         simple_mask = simple_mask | LLVertexBuffer::MAP_TEXTURE_INDEX;
-        alpha_mask = alpha_mask | LLVertexBuffer::MAP_TEXTURE_INDEX | LLVertexBuffer::MAP_TANGENT | LLVertexBuffer::MAP_TEXCOORD1 | LLVertexBuffer::MAP_TEXCOORD2;
+        alpha_mask = alpha_mask | LLVertexBuffer::MAP_TEXTURE_INDEX | tangent_mask | LLVertexBuffer::MAP_TEXCOORD1 | LLVertexBuffer::MAP_TEXCOORD2;
         fullbright_mask = fullbright_mask | LLVertexBuffer::MAP_TEXTURE_INDEX;
     }
 
@@ -8274,7 +8314,7 @@ U32 LLVolumeGeometryManager::genDrawInfo(LLSpatialGroup* group, U32 mask, LLFace
                 }
                 else if (use_legacy_bump)
                 {
-                    llassert(mask & LLVertexBuffer::MAP_TANGENT);
+                    llassert(!wantsTangents(group) || (mask & LLVertexBuffer::MAP_TANGENT));
                     // we have a material AND legacy bump settings, but no normal map
                     registerFace(group, facep, LLRenderPass::PASS_BUMP);
                 }
@@ -8408,7 +8448,7 @@ U32 LLVolumeGeometryManager::genDrawInfo(LLSpatialGroup* group, U32 mask, LLFace
                     }
                     else if (use_legacy_bump)
                     { //register in deferred bump pass
-                        llassert(mask& LLVertexBuffer::MAP_TANGENT);
+                        llassert(!wantsTangents(group) || (mask & LLVertexBuffer::MAP_TANGENT));
                         registerFace(group, facep, LLRenderPass::PASS_BUMP);
                     }
                     else
@@ -8454,7 +8494,7 @@ U32 LLVolumeGeometryManager::genDrawInfo(LLSpatialGroup* group, U32 mask, LLFace
                 {
                     if (use_legacy_bump)
                     { //non-shiny or fullbright deferred bump
-                        llassert(mask& LLVertexBuffer::MAP_TANGENT);
+                        llassert(!wantsTangents(group) || (mask & LLVertexBuffer::MAP_TANGENT));
                         registerFace(group, facep, LLRenderPass::PASS_BUMP);
                     }
                     else
@@ -8488,7 +8528,7 @@ U32 LLVolumeGeometryManager::genDrawInfo(LLSpatialGroup* group, U32 mask, LLFace
 
                 if (!force_simple && use_legacy_bump)
                 {
-                    llassert(mask & LLVertexBuffer::MAP_TANGENT);
+                    llassert(!wantsTangents(group) || (mask & LLVertexBuffer::MAP_TANGENT));
                     registerFace(group, facep, LLRenderPass::PASS_BUMP);
                 }
             }

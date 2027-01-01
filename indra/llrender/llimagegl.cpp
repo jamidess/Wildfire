@@ -1917,6 +1917,17 @@ void LLImageGL::analyzeAlpha(const void* data_in, U32 w, U32 h)
     {
         midrangetotal += sample[i];
     }
+    // Guard sparse-coverage soft AO/shadow overlays (e.g. 95% a==0, 3% soft fade, 2% dark core)
+    // where midrangetotal/length is diluted below 1/48 by the empty background, yet >25% of all
+    // visible pixels (a >= 16) are semi-transparent gradient transitions rather than a 1-bit cutout.
+    U32 visibleMidTotal = 0;
+    for (U32 i = 1; i < 14; i++)
+    {
+        visibleMidTotal += sample[i];
+    }
+    const U32 visibleTotal = visibleMidTotal + sample[14] + sample[15];
+    const bool sparseSoftGradient = (visibleTotal > 0) && (visibleMidTotal * 4 > visibleTotal);
+
     U32 lowerhalftotal = 0;
     for (U32 i = 0; i < 8; i++)
     {
@@ -1929,6 +1940,7 @@ void LLImageGL::analyzeAlpha(const void* data_in, U32 w, U32 h)
     }
 
     if (midrangetotal > length/48 || // lots of midrange, or
+        sparseSoftGradient || // sparse soft AO/shadow gradient over mostly empty background, or
         (lowerhalftotal == length && alphatotal != 0) || // all close to transparent but not all totally transparent, or
         (upperhalftotal == length && alphatotal != 255*length)) // all close to opaque but not all totally opaque
     {

@@ -22,12 +22,14 @@
 	<string name="StartupClearingCache">Clearing cache...</string>
 	<string name="StartupClearingTextureCache">Clearing texture cache...</string>
 	<string name="StartupInitializingTextureCache">Initializing texture cache...</string>
+	<string name="StartupStartingGraphics">Starting graphics...</string>
 	<string name="StartupRequireDriverUpdate">Graphics initialization failed. Please update your graphics driver!</string>
 
 	<!-- about dialog/support string-->
 	<string name="AboutHeader">
 [APP_NAME] [VIEWER_VERSION_0].[VIEWER_VERSION_1].[VIEWER_VERSION_2] ([VIEWER_VERSION_3]) [BUILD_DATE] [BUILD_TIME] ([ADDRESS_SIZE]bit / [SIMD]) ([CHANNEL]) [BUILD_TYPE]
 [[VIEWER_RELEASE_NOTES_URL] [ReleaseNotes]]
+Based on Firestorm: [VIEWER_VERSION_FS]
 Parity with Second Life Viewer: [VIEWER_VERSION_LL]
 	</string>
 	<string name="AboutCompiler">Built with [COMPILER] version [COMPILER_VERSION]</string>
@@ -108,6 +110,7 @@ Voice Server Version: [VOICE_VERSION]
 	<string name="LoginMaintenance">Performing account maintenance...</string>
 	<string name="LoginAttempt">Previous login attempt failed. Logging in, attempt [NUMBER]</string>
 	<string name="LoginPrecaching">Loading world...</string>
+	<string name="LoginPreparingGraphics">Preparing graphics: [DONE] of [TOTAL]</string>
 	<string name="LoginInitializingBrowser">Initializing embedded web browser...</string>
 	<string name="LoginInitializingMultimedia">Initializing multimedia...</string>
 	<string name="LoginInitializingFonts">Loading fonts...</string>

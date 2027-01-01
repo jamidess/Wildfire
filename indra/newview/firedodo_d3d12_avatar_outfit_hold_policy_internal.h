@@ -23,13 +23,13 @@ namespace firedodo_d3d12_avatar_outfit_hold
 // cloud (44 of 147 avatars took longer than 30 s to load): those were shown the moment they
 // rezzed, often as a bare system body, with no time left for their outfit.
 
-inline constexpr double kMaxHoldSeconds = 30.0;
+inline constexpr double kMaxHoldSeconds = 4.0;
 // Frames in a row with a complete main-view sample once the outfit data is complete.
-inline constexpr std::uint32_t kStableSampleFrames = 12u;
+inline constexpr std::uint32_t kStableSampleFrames = 3u;
 // Once the outfit data is complete the avatar is shown after this many frames in view even
 // without a complete sample (draws the sample cannot identify). Frames out of view do not count:
 // an avatar that arrived behind the camera stays hidden until it has been drawn complete.
-inline constexpr std::uint32_t kMaxSettleFrames = 90u;
+inline constexpr std::uint32_t kMaxSettleFrames = 20u;
 // An avatar unseen this long, in seconds and in frames, has left; its next appearance is an
 // arrival again. Both must pass, so a long hitch is not mistaken for a departure.
 inline constexpr double kForgetSeconds = 5.0;

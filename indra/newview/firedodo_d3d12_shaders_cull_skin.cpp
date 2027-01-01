@@ -7,6 +7,8 @@
 
 #include "llviewerprecompiledheaders.h"
 #include "firedodo_d3d12_cutover_internal.h"
+#include "firedodo_d3d12_weather_hlsl_shared_internal.h"
+#include "firedodo_d3d12_skin_look_hlsl_internal.h"
 
 const char* firedodoGetGpuSkinningComputeHlsl() noexcept
 {
@@ -235,6 +237,190 @@ void CSSkinRiggedVerticesMain(
 }
 )";
     return kGpuSkinningComputeHlsl;
+}
+
+const char* firedodoGetSkinnedTangentComputeHlsl() noexcept
+{
+    static const char* const kSkinnedTangentComputeHlsl = R"(
+cbuffer SkinnedTangentCB : register(b0)
+{
+    uint gJobCount;
+    uint gJobOffset;
+    uint gTotalVerts;
+    uint gTotalIndices;
+};
+
+struct GpuTangentJob16
+{
+    uint baseVert;
+    uint count;       // Clear/Finalize: vertexCount; Accum: triCount
+    uint firstIndex;  // Accum: starting index in gRiggedIndices
+    uint subJobsPerRow;
+};
+
+StructuredBuffer<GpuTangentJob16> gTangentJobs          : register(t0);
+ByteAddressBuffer                 gSkinnedVerts36B      : register(t1);
+StructuredBuffer<uint>            gRiggedIndices        : register(t2);
+RWByteAddressBuffer               gTangentAccum         : register(u0);
+RWByteAddressBuffer               gOutPrevPosAndTangent : register(u1);
+
+uint encodeOctTangent15x2SignValid(float3 t, bool posSign)
+{
+    const float invL1 = rcp(max(abs(t.x) + abs(t.y) + abs(t.z), 1e-8f));
+    float2 e = t.xy * invL1;
+    if (t.z < 0.0f)
+    {
+        const float2 s = float2(e.x >= 0.0f ? 1.0f : -1.0f, e.y >= 0.0f ? 1.0f : -1.0f);
+        e = (1.0f - abs(e.yx)) * s;
+    }
+    const int qx = clamp(int(round(e.x * 16383.0f)), -16383, 16383);
+    const int qy = clamp(int(round(e.y * 16383.0f)), -16383, 16383);
+    return 0x80000000u |
+        (posSign ? 0x40000000u : 0u) |
+        ((uint(qy) & 0x7FFFu) << 15u) |
+        (uint(qx) & 0x7FFFu);
+}
+
+[numthreads(64, 1, 1)]
+void CSSkinnedTangentClearMain(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
+{
+    const uint subJobsPerRow = 16384u;
+    const uint localJobIdx = groupId.y * subJobsPerRow + (groupId.x >> 2u);
+    if (localJobIdx >= gJobCount)
+    {
+        return;
+    }
+    const GpuTangentJob16 job = gTangentJobs[gJobOffset + localJobIdx];
+    const uint localIdx = ((groupId.x & 3u) * 64u) + groupThreadId.x;
+    if (localIdx >= job.count)
+    {
+        return;
+    }
+    const uint v = job.baseVert + localIdx;
+    if (v >= gTotalVerts)
+    {
+        return;
+    }
+    gTangentAccum.Store4(v * 16u, uint4(0u, 0u, 0u, 0u));
+}
+
+[numthreads(64, 1, 1)]
+void CSSkinnedTangentAccumMain(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
+{
+    const uint subJobsPerRow = 16384u;
+    const uint localJobIdx = groupId.y * subJobsPerRow + (groupId.x >> 2u);
+    if (localJobIdx >= gJobCount)
+    {
+        return;
+    }
+    const GpuTangentJob16 job = gTangentJobs[gJobOffset + localJobIdx];
+    const uint localTri = ((groupId.x & 3u) * 64u) + groupThreadId.x;
+    if (localTri >= job.count)
+    {
+        return;
+    }
+    const uint idxBase = job.firstIndex + localTri * 3u;
+    if (idxBase + 2u >= gTotalIndices)
+    {
+        return;
+    }
+    const uint v0 = job.baseVert + gRiggedIndices[idxBase + 0u];
+    const uint v1 = job.baseVert + gRiggedIndices[idxBase + 1u];
+    const uint v2 = job.baseVert + gRiggedIndices[idxBase + 2u];
+    if (v0 >= gTotalVerts || v1 >= gTotalVerts || v2 >= gTotalVerts)
+    {
+        return;
+    }
+    const uint off0 = v0 * 36u;
+    const uint off1 = v1 * 36u;
+    const uint off2 = v2 * 36u;
+    const float3 p0 = asfloat(gSkinnedVerts36B.Load3(off0 + 0u));
+    const float3 p1 = asfloat(gSkinnedVerts36B.Load3(off1 + 0u));
+    const float3 p2 = asfloat(gSkinnedVerts36B.Load3(off2 + 0u));
+    const float2 uv0 = asfloat(gSkinnedVerts36B.Load2(off0 + 24u));
+    const float2 uv1 = asfloat(gSkinnedVerts36B.Load2(off1 + 24u));
+    const float2 uv2 = asfloat(gSkinnedVerts36B.Load2(off2 + 24u));
+
+    const float3 e1 = p1 - p0;
+    const float3 e2 = p2 - p0;
+    const float2 d1 = uv1 - uv0;
+    const float2 d2 = uv2 - uv0;
+    const float det = d1.x * d2.y - d2.x * d1.y;
+    const float3 faceN = cross(e1, e2);
+    const float area2Sq = dot(faceN, faceN);
+    if (abs(det) <= 1e-12f || area2Sq <= 1e-16f || !isfinite(det) || !isfinite(area2Sq))
+    {
+        return;
+    }
+    const float invDet = rcp(det);
+    const float3 tTri = (e1 * d2.y - e2 * d1.y) * invDet;
+    const float3 bTri = (e2 * d1.x - e1 * d2.x) * invDet;
+    const float tLenSq = dot(tTri, tTri);
+    if (tLenSq <= 1e-12f || !isfinite(tLenSq))
+    {
+        return;
+    }
+    const float3 tUnit = tTri * rsqrt(tLenSq);
+    const float3 n0 = asfloat(gSkinnedVerts36B.Load3(off0 + 12u));
+    const float3 refN = (dot(faceN, n0) < 0.0f) ? -faceN : faceN;
+    const float signF = (dot(cross(refN, tUnit), bTri) < 0.0f) ? -1.0f : 1.0f;
+    const float w = clamp(sqrt(area2Sq) * 5000.0f, 0.25f, 16.0f);
+    const uint qTx = asuint(int(round(tUnit.x * (w * 4096.0f))));
+    const uint qTy = asuint(int(round(tUnit.y * (w * 4096.0f))));
+    const uint qTz = asuint(int(round(tUnit.z * (w * 4096.0f))));
+    const uint qS  = asuint(int(round(signF * (w * 256.0f))));
+
+    uint dummyOld = 0u;
+    const uint verts[3] = { v0, v1, v2 };
+    [unroll]
+    for (uint k = 0u; k < 3u; ++k)
+    {
+        const uint aOff = verts[k] * 16u;
+        gTangentAccum.InterlockedAdd(aOff + 0u,  qTx, dummyOld);
+        gTangentAccum.InterlockedAdd(aOff + 4u,  qTy, dummyOld);
+        gTangentAccum.InterlockedAdd(aOff + 8u,  qTz, dummyOld);
+        gTangentAccum.InterlockedAdd(aOff + 12u, qS,  dummyOld);
+    }
+}
+
+[numthreads(64, 1, 1)]
+void CSSkinnedTangentFinalizeMain(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
+{
+    const uint subJobsPerRow = 16384u;
+    const uint localJobIdx = groupId.y * subJobsPerRow + (groupId.x >> 2u);
+    if (localJobIdx >= gJobCount)
+    {
+        return;
+    }
+    const GpuTangentJob16 job = gTangentJobs[gJobOffset + localJobIdx];
+    const uint localIdx = ((groupId.x & 3u) * 64u) + groupThreadId.x;
+    if (localIdx >= job.count)
+    {
+        return;
+    }
+    const uint v = job.baseVert + localIdx;
+    if (v >= gTotalVerts)
+    {
+        return;
+    }
+    const int4 acc = asint(gTangentAccum.Load4(v * 16u));
+    float3 n = asfloat(gSkinnedVerts36B.Load3(v * 36u + 12u));
+    const float nLenSq = dot(n, n);
+    n = (nLenSq > 1e-12f && isfinite(nLenSq)) ? (n * rsqrt(nLenSq)) : float3(0.0f, 0.0f, 1.0f);
+    float3 t = float3(float(acc.x), float(acc.y), float(acc.z));
+    t -= n * dot(t, n);
+    const float tLenSq = dot(t, t);
+    uint packed = 0u;
+    if (tLenSq > 1e-4f && isfinite(tLenSq))
+    {
+        t *= rsqrt(tLenSq);
+        packed = encodeOctTangent15x2SignValid(t, acc.w >= 0);
+    }
+    // Preserve bytes 0..11 (prevSkinnedPos.xyz for DLSS motion vectors); update only .w (bytes 12..15).
+    gOutPrevPosAndTangent.Store(v * 16u + 12u, packed);
+}
+)";
+    return kSkinnedTangentComputeHlsl;
 }
 
 const char* firedodoGetDepthThinGBufferVelocityPrepassHlsl() noexcept
@@ -719,6 +905,22 @@ cbuffer NativeD3D12FrameConstants : register(b1, space0)
     float4 uWeatherVolCloudAndLightningParams;
     float4 uWaterDenseGridParams;
     float4 uWaterTerrainHeightParams;
+    float4 uDxrPhase2Params;
+    float4 uWaterSeaShape;
+    float4 uWaterSeaLook;
+    float4 uWaterGlintAndFftParams;
+    float4 uWaterFoamMiddle;
+    float4 uWeatherSnowTrailParams;
+    float4 uWeatherFlowRainParams;
+    float4 uWaterRegionWaveUvOffset;
+    float4 uWeatherTempParams;
+    float4 uWeatherThermalExtraParams;
+    float4 uWeatherRegionOriginXY;
+    float4 uSkinLookParams;
+    float4 uAirAndSeaElsewhere[9];
+    float4 uWeatherDaylight;
+    float4 uWeatherDaylightShares;
+    float4 uSkinDetailParams;
 };
 
 cbuffer BindlessPassFrameCB : register(b2, space0)
@@ -749,7 +951,39 @@ struct FiredodoGpuDrawPacket
 };
 
 StructuredBuffer<FiredodoGpuDrawPacket> gDrawPackets    : register(t0, space1);
-StructuredBuffer<float4>                gPrevSkinnedPos : register(t1, space1);
+StructuredBuffer<uint4>                 gPrevSkinnedPos : register(t1, space1);
+
+float firedodoPrepassGetMipGradScale()
+{
+    return (uMipFeedbackParams.y != 0u) ? clamp(asfloat(uMipFeedbackParams.y), 0.125f, 1.0f) : 1.0f;
+}
+
+bool firedodoPrepassDecodeOctTangent15x2(uint packed, out float3 outT, out float outSign)
+{
+    outT = float3(0.0f, 0.0f, 0.0f);
+    outSign = 0.0f;
+    if ((packed & 0x80000000u) == 0u)
+    {
+        return false;
+    }
+    const int sx = int((packed & 0x7FFFu) << 17u) >> 17;
+    const int sy = int(((packed >> 15u) & 0x7FFFu) << 17u) >> 17;
+    float2 e = clamp(float2(float(sx), float(sy)) * (1.0f / 16383.0f), -1.0f, 1.0f);
+    float3 t = float3(e.x, e.y, 1.0f - abs(e.x) - abs(e.y));
+    if (t.z < 0.0f)
+    {
+        const float2 s = float2(t.x >= 0.0f ? 1.0f : -1.0f, t.y >= 0.0f ? 1.0f : -1.0f);
+        t.xy = (1.0f - abs(t.yx)) * s;
+    }
+    const float lenSq = dot(t, t);
+    if (lenSq <= 1e-12f || !isfinite(lenSq))
+    {
+        return false;
+    }
+    outT = t * rsqrt(lenSq);
+    outSign = ((packed & 0x40000000u) != 0u) ? 1.0f : -1.0f;
+    return true;
+}
 
 struct FiredodoGpuRegionWaterEntry
 {
@@ -825,6 +1059,8 @@ struct VSPrepassBindlessOut
     float4 vertColor   : TEXCOORD4;
     float3 worldCamRel : TEXCOORD5;
     nointerpolation uint drawPktIdx : TEXCOORD6;
+    nointerpolation uint lodDitherBits : TEXCOORD7;
+    float4 tangentWS   : TEXCOORD8;
 };
 
 struct PSPrepassMrtOut
@@ -913,16 +1149,28 @@ float firedodoHash3d(int3 p)
     return float(h & 0x00FFFFFFu) * (1.0f / 16777216.0f);
 }
 
-float firedodoHashedAlphaThreshold(float3 worldPos, uint frameIndex)
+int3 firedodoHashedAlphaCell(float3 worldCamRel, float3 cameraOrigin, float scale)
 {
-    const float3 fw = fwidth(worldPos);
-    const float maxDeriv = max(max(fw.x, max(fw.y, fw.z)), 1e-6f);
-    const float pixScale = clamp(1.0f / maxDeriv, 1.0f, 1048576.0f);
+    // Exact power-of-two modular reduction into [0, 4096) cells so Hashed Alpha keeps full FP32
+    // sub-millimeter precision even in Z=4000m skyboxes and at extreme close-up zoom.
+    const float invPeriod = scale * (1.0f / 4096.0f);
+    const float3 u = frac(worldCamRel * invPeriod + frac(cameraOrigin * invPeriod));
+    return int3(floor(u * 4096.0f)) & 4095;
+}
+
+float firedodoHashedAlphaThreshold(float3 worldCamRel, float3 cameraOrigin, uint frameIndex)
+{
+    const float lenX = length(ddx(worldCamRel));
+    const float lenY = length(ddy(worldCamRel));
+    // Use the narrower screen-space tangent footprint (capped at 20x anisotropy) so grazing curved
+    // hair partings keep 1-pixel stochastic cells instead of stretching into coarse blocky strips.
+    const float effDeriv = max(max(min(lenX, lenY), max(lenX, lenY) * 0.05f), 1e-6f);
+    const float pixScale = clamp(1.5f / effDeriv, 1.0f, 1048576.0f);
     const float log2Scale = log2(pixScale);
     const float2 pixScales = float2(exp2(floor(log2Scale)), exp2(ceil(log2Scale)));
     const float2 hashPair = float2(
-        firedodoHash3d(int3(floor(pixScales.x * worldPos))),
-        firedodoHash3d(int3(floor(pixScales.y * worldPos))));
+        firedodoHash3d(firedodoHashedAlphaCell(worldCamRel, cameraOrigin, pixScales.x)),
+        firedodoHash3d(firedodoHashedAlphaCell(worldCamRel, cameraOrigin, pixScales.y)));
     const float lerpFactor = frac(log2Scale);
     const float x = lerp(hashPair.x, hashPair.y, lerpFactor);
     const float a = min(lerpFactor, 1.0f - lerpFactor);
@@ -982,20 +1230,24 @@ float2 encodeOctahedralUnorm(float3 n)
     }
     return saturate(n.xy * 0.5f + 0.5f);
 }
-)") + std::string(R"(
+)") + firedodo_d3d12_cutover::firedodoBuildWeatherTerrainSnowLiftHlsl("firedodoPrepassEvalTerrainSnowLiftMeters", "(uPassAux & 0x30u)", false) + std::string(R"(
 VSPrepassBindlessOut VSDepthVelocityBindlessMain(VSPrepassBindlessIn input)
 {
     VSPrepassBindlessOut o;
-    uint drawPktIdx = uDrawPacketIndex + input.instanceId;
+    const uint packedDrawPkt = uDrawPacketIndex + input.instanceId;
+    const uint lodDitherBits = packedDrawPkt & 0xFF800000u;
+    const uint baseDrawPktIdx = uDrawPacketIndex & 0x007FFFFFu;
+    uint drawPktIdx = packedDrawPkt & 0x007FFFFFu;
     const bool isProxyMergedMat = ((gDrawPackets[drawPktIdx].metaPacked.w & 0x80000000u) != 0u);
     if (isProxyMergedMat)
     {
         const uint matOff =
             (uint)(input.color.r * 255.0f + 0.5f) |
             ((uint)(input.color.g * 255.0f + 0.5f) << 8u);
-        drawPktIdx = uDrawPacketIndex + matOff;
+        drawPktIdx = baseDrawPktIdx + matOff;
     }
     o.drawPktIdx = drawPktIdx;
+    o.lodDitherBits = lodDitherBits;
     const FiredodoGpuDrawPacket pkt = gDrawPackets[drawPktIdx];
     uint matFlags = 0u;
     float litCutoff = 0.0f;
@@ -1004,6 +1256,15 @@ VSPrepassBindlessOut VSDepthVelocityBindlessMain(VSPrepassBindlessIn input)
     // Bit-for-bit depth invariance with VSLitMeshMain (Zero-Write Opaque Lit PSOs).
     precise float4 localPos4 = float4(input.position, 1.0f);
     precise float3 worldPos = firedodoWorldPosCamRel(pkt, localPos4);
+    float terrainSnowLift = 0.0f;
+    if ((matFlags & 2048u) != 0u)
+    {
+        const float3 worldPosAbs = ((uPassModeAndFlags & 524288u) != 0u)
+            ? (worldPos + uFrameCameraOriginAndTime.xyz)
+            : worldPos;
+        terrainSnowLift = firedodoPrepassEvalTerrainSnowLiftMeters(worldPosAbs);
+        worldPos.z += terrainSnowLift;
+    }
     precise float4 basePosCS = mul(uUnjitteredViewProj, float4(worldPos, 1.0f));
 
     o.positionCS = applyBindlessClipDepthBias(basePosCS, matFlags, litCutoff, isMainReverseZActive());
@@ -1011,11 +1272,20 @@ VSPrepassBindlessOut VSDepthVelocityBindlessMain(VSPrepassBindlessIn input)
     o.worldCamRel = worldPos;
 
     const uint arenaMode = (pkt.metaPacked.z >> 30u);
-    const uint skinnedBaseVert = (pkt.metaPacked.z & 0x1FFFFFFFu);
+    const uint skinnedBaseVert = (pkt.metaPacked.z & 0x0FFFFFFFu);
     float3 prevLocalPos = input.position;
-    if (arenaMode == 2u)
+    uint packedVertTangent = 0u;
+    if (arenaMode >= 2u)
     {
-        prevLocalPos = gPrevSkinnedPos[skinnedBaseVert + input.vertexId].xyz;
+        const uint4 prevEntry = gPrevSkinnedPos[skinnedBaseVert + input.vertexId];
+        if (arenaMode == 2u)
+        {
+            prevLocalPos = asfloat(prevEntry.xyz);
+        }
+        if ((pkt.metaPacked.x & 4096u) == 0u)
+        {
+            packedVertTangent = prevEntry.w;
+        }
     }
     const float4 prevLocalPos4 = float4(prevLocalPos, 1.0f);
     float4 prevR0 = pkt.prevWorldRow0;
@@ -1027,15 +1297,20 @@ VSPrepassBindlessOut VSDepthVelocityBindlessMain(VSPrepassBindlessIn input)
         prevR1.w -= uFrameCameraOriginAndTime.y;
         prevR2.w -= uFrameCameraOriginAndTime.z;
     }
-    const float3 prevWorldCamRel = float3(
+    float3 prevWorldCamRel = float3(
         dot(prevR0, prevLocalPos4),
         dot(prevR1, prevLocalPos4),
         dot(prevR2, prevLocalPos4));
+    if ((matFlags & 2048u) != 0u)
+    {
+        prevWorldCamRel.z += terrainSnowLift;
+    }
     o.prevClip = mul(uPrevViewProjForCurrCamRel, float4(prevWorldCamRel, 1.0f));
 
     if ((matFlags & 0x00300000u) != 0u)
     {
         o.normalWS = float3(0.0f, 0.0f, 1.0f);
+        o.tangentWS = float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
     else
     {
@@ -1044,6 +1319,22 @@ VSPrepassBindlessOut VSDepthVelocityBindlessMain(VSPrepassBindlessIn input)
             dot(pkt.worldRow1.xyz, input.normal),
             dot(pkt.worldRow2.xyz, input.normal));
         o.normalWS = nWS * rsqrt(max(dot(nWS, nWS), 1e-10f));
+        o.tangentWS = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float3 tLocal = float3(0.0f, 0.0f, 0.0f);
+        float tSign = 0.0f;
+        if (packedVertTangent != 0u && firedodoPrepassDecodeOctTangent15x2(packedVertTangent, tLocal, tSign))
+        {
+            const float3 tWS = float3(
+                dot(pkt.worldRow0.xyz, tLocal),
+                dot(pkt.worldRow1.xyz, tLocal),
+                dot(pkt.worldRow2.xyz, tLocal));
+            const float tLenSq = dot(tWS, tWS);
+            if (tLenSq > 1e-10f && isfinite(tLenSq))
+            {
+                const float wDet = dot(cross(pkt.worldRow0.xyz, pkt.worldRow1.xyz), pkt.worldRow2.xyz);
+                o.tangentWS = float4(tWS * rsqrt(tLenSq), (wDet < 0.0f) ? -tSign : tSign);
+            }
+        }
     }
 
     const float2 animUv = firedodoApplyDrawTexMatrix2x3(pkt, input.uv);
@@ -1188,12 +1479,39 @@ float firedodoPrepassWeatherNoise2D(float2 p)
 {
     const float2 i = floor(p);
     const float2 f = frac(p);
-    const float2 u = f * f * (3.0f - 2.0f * f);
+    const float2 u = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
     const float a = firedodoPrepassWeatherHash21(i);
     const float b = firedodoPrepassWeatherHash21(i + float2(1.0f, 0.0f));
     const float c = firedodoPrepassWeatherHash21(i + float2(0.0f, 1.0f));
     const float d = firedodoPrepassWeatherHash21(i + float2(1.0f, 1.0f));
     return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
+}
+
+// V1: Exact 2048m region-border-seamless periodic noise matching firedodoWeatherNoise2DPeriodic
+// and firedodoWeatherEvalPuddleNoise in firedodo_d3d12_shaders_lit_bindless.cpp so ThinGBuffer
+// reflections/GI align 1:1 with lit puddle and snow patches everywhere including region crossings.
+float firedodoPrepassWeatherNoise2DPeriodic(float2 p, float period)
+{
+    const float2 i = floor(p);
+    const float2 f = frac(p);
+    const float2 u = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
+    const float2 i0  = i - floor(i / period) * period;
+    const float2 i1x = (i + float2(1.0f, 0.0f)) - floor((i + float2(1.0f, 0.0f)) / period) * period;
+    const float2 i1y = (i + float2(0.0f, 1.0f)) - floor((i + float2(0.0f, 1.0f)) / period) * period;
+    const float2 i11 = (i + float2(1.0f, 1.0f)) - floor((i + float2(1.0f, 1.0f)) / period) * period;
+    const float a = firedodoPrepassWeatherHash21(i0);
+    const float b = firedodoPrepassWeatherHash21(i1x);
+    const float c = firedodoPrepassWeatherHash21(i1y);
+    const float d = firedodoPrepassWeatherHash21(i11);
+    return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
+}
+
+float firedodoPrepassWeatherEvalPuddleNoise(float2 worldXY)
+{
+    const float2 gUv = frac((worldXY + uWeatherRegionOriginXY.xy) * (1.0f / 2048.0f));
+    const float2x2 rotPudInt = float2x2(12.0f, -5.0f, 5.0f, 12.0f);
+    return 0.65f * firedodoPrepassWeatherNoise2DPeriodic(gUv * 288.0f, 288.0f) +
+           0.35f * firedodoPrepassWeatherNoise2DPeriodic(mul(rotPudInt, gUv * 64.0f), 64.0f);
 }
 
 float2 firedodoPrepassSurfRainRipples(float2 worldXY, float timeSec, float strength)
@@ -1214,10 +1532,10 @@ float2 firedodoPrepassSurfRainRipples(float2 worldXY, float timeSec, float stren
         const float h1 = firedodoPrepassWeatherHash21(cell + float2(37.1f, 17.3f));
         const float h2 = firedodoPrepassWeatherHash21(cell + float2(91.7f, 53.9f));
         const float age = frac(timeSec * (1.20f + 0.45f * h2) + h0);
-        const float2 center = float2(0.22f + 0.56f * h1, 0.22f + 0.56f * h2);
+        const float2 center = float2(0.32f + 0.36f * h1, 0.32f + 0.36f * h2);
         const float2 d = f - center;
         const float r = length(d);
-        const float ringR = age * 0.46f;
+        const float ringR = age * 0.28f;
         const float band = exp(-pow((r - ringR) * 19.0f, 2.0f));
         const float wave = sin((r - ringR) * 34.0f) * band * (1.0f - age) * (1.0f - age);
         const float2 dir = (r > 1e-4f) ? (d / r) : float2(0.0f, 0.0f);
@@ -1272,25 +1590,41 @@ float firedodoPrepassEvalShelterExposure(float3 worldPos)
     }
     const float smoothExp = saturate(visSum * (1.0f / 9.4f));
     const float2 edgeD = min(sUv, 1.0f - sUv);
-    const float boxW = saturate(min(edgeD.x, edgeD.y) * 14.0f);
+    // V4: Wider smooth feather along the 32m shelter perimeter instead of an abrupt 4.5m cutoff.
+    const float boxW = smoothstep(0.01f, 0.18f, min(edgeD.x, edgeD.y));
     return lerp(1.0f, smoothExp, boxW);
 }
 )") + std::string(R"(
+float preSbEvalSnowMicroH(float2 xy, float2 wDir, float2 wPerp)
+{
+    const float2x2 rot37 = float2x2(0.7986f, -0.6018f, 0.6018f, 0.7986f);
+    const float2x2 rot61 = float2x2(0.4848f, -0.8746f, 0.8746f, 0.4848f);
+    // 3-scale crisp powdery snow micro-relief: wind sastrugi (~35cm) + soft powder clumps (~9cm) + fine crystal grain (~2.2cm)
+    const float sastrugi = firedodoPrepassWeatherNoise2D(float2(dot(xy, wDir) * 1.45f, dot(xy, wPerp) * 3.60f) + float2(2.3f, 6.1f));
+    const float clumps   = firedodoPrepassWeatherNoise2D(mul(rot37, xy * 11.0f) + float2(-5.7f, 3.4f));
+    const float grain    = firedodoPrepassWeatherNoise2D(mul(rot61, xy * 44.0f) + float2(9.1f, -7.2f));
+    return sastrugi * 0.46f + clumps * 0.34f + grain * 0.20f;
+}
+
 void firedodoPrepassApplyWeatherSurface(
     float3 worldPos,
+    float3 geomN,
     float camDist,
     bool isRiggedAvatar,
     float metallic,
     inout float3 ioLinAlbedo,
     inout float ioRoughness,
-    inout float3 ioN)
+    inout float3 ioN,
+    uint avatarSkinClass = 0u)
 {
     const uint surfFlags = uint(uWeatherSurfaceParams.w + 0.5f);
     if (isRiggedAvatar && (surfFlags & 4u) == 0u)
     {
         return;
     }
-    const float shelterExp = firedodoPrepassEvalShelterExposure(worldPos);
+    // Only what faces up can be the roof itself (the same as in firedodoApplyWeatherSurfacePbr).
+    const float shelterExp = firedodoPrepassEvalShelterExposure(
+        worldPos - float3(0.0f, 0.0f, 0.35f * (1.0f - smoothstep(0.0f, 0.35f, geomN.z))));
     if (shelterExp <= 1e-3f)
     {
         return;
@@ -1317,99 +1651,208 @@ void firedodoPrepassApplyWeatherSurface(
         frontActiveRain = 1.0f - smoothstep(max(halfW - edgeSoft, 0.0f), halfW + edgeSoft, abs(proj - uWeatherFrontTiming.x));
     }
 
-    const float rawWet = saturate(uWeatherSurfaceParams.x) * shelterExp * frontWake;
-    if (rawWet > 0.004f)
+    const uint preThermalFlags = uint(uWeatherTempParams.w + 0.5f);
+    const float preIceFreeze = ((preThermalFlags & 4u) != 0u) ? saturate(uWeatherTempParams.z) : 0.0f;
+    // What lies under water is as dark as wet ground, but no rain lies on it: there it is the surface of the water that shines (the same as in
+    // firedodoApplyWeatherSurfacePbr).
+    const float overWater = smoothstep(-0.12f, 0.02f, worldPos.z - uLocalProbeCountAndParams.w);
+    const float soaked = saturate(uWeatherSurfaceParams.x) * shelterExp * frontWake;
+    const float rawWet = soaked * overWater;
+    if (soaked > 0.004f)
     {
         if (isRiggedAvatar)
         {
-            const float avUpBias = smoothstep(-0.22f, 0.32f, ioN.z) * lerp(0.70f, 1.0f, saturate(ioN.z));
+            const float avUpBias = lerp(0.78f, 1.0f, smoothstep(-0.25f, 0.45f, ioN.z)) *
+                                   smoothstep(-0.82f, -0.22f, ioN.z);
             const float avWet = rawWet * avUpBias;
-            ioLinAlbedo *= lerp(1.0f, 0.68f, avWet * (1.0f - metallic) * saturate(ioRoughness * 1.15f + 0.15f));
-            ioRoughness = lerp(ioRoughness, max(0.11f, ioRoughness * 0.36f), avWet * 0.92f);
-            const float avRainRate = saturate(uWeatherSurfaceParams.z) * frontActiveRain * shelterExp;
-            if (avRainRate > 0.02f && camDist < 22.0f && abs(ioN.z) < 0.88f)
+            const float avDarkenTarget = (avatarSkinClass == 1u) ? 0.80f : 0.66f;
+            ioLinAlbedo *= lerp(1.0f, avDarkenTarget, soaked * avUpBias * (1.0f - metallic) * saturate(ioRoughness * 1.05f + 0.15f));
+            const float avFilm = smoothstep(0.04f, 0.52f, avWet * 0.90f);
+            const float avTargetRough = lerp(0.06f, 0.12f, saturate(ioRoughness));
+            ioRoughness = lerp(ioRoughness, min(ioRoughness, avTargetRough), saturate(avFilm * 0.96f));
+            const float avRainRate = saturate(uWeatherSurfaceParams.z) * frontActiveRain * shelterExp * overWater;
+            if (avRainRate > 0.02f && camDist < 24.0f && abs(ioN.z) < 0.92f)
             {
-                const float beadFade = saturate(1.0f - camDist * (1.0f / 22.0f)) * avRainRate * avWet;
-                const float2 streakCoord = float2((worldPos.x + worldPos.y) * 14.0f, worldPos.z * 5.5f + uWeatherWaterAndWaveParams.w * 2.2f);
-                const float beadN = firedodoPrepassWeatherNoise2D(streakCoord) - 0.5f;
-                const float beadSlope = beadN * beadFade * 0.065f;
-                ioN = normalize(ioN + float3(beadSlope, -beadSlope * 0.7f, beadSlope * 0.4f));
+                const float beadFade = saturate(1.0f - camDist * (1.0f / 24.0f)) * avRainRate * avFilm;
+                const float2 streakCoord = float2((worldPos.x + worldPos.y) * 16.0f, worldPos.z * 6.5f + uWeatherWaterAndWaveParams.w * 2.6f);
+                const float2 dropCoord = float2((worldPos.x - worldPos.y) * 34.0f, worldPos.z * 28.0f + uWeatherWaterAndWaveParams.w * 1.4f);
+                const float beadN = (firedodoPrepassWeatherNoise2D(streakCoord) - 0.5f) * 0.65f +
+                                    (firedodoPrepassWeatherNoise2D(dropCoord) - 0.5f) * 0.35f;
+                const float beadSlope = beadN * beadFade * 0.22f;
+                ioN = normalize(ioN + float3(beadSlope, -beadSlope * 0.75f, beadSlope * 0.45f));
             }
         }
         else
         {
-            const float upBias = smoothstep(-0.15f, 0.30f, ioN.z) * lerp(0.58f, 1.0f, saturate(ioN.z));
+            const float upBias = smoothstep(-0.15f, 0.30f, geomN.z) * lerp(0.58f, 1.0f, saturate(geomN.z));
             const float surfWet = rawWet * upBias;
-            const float porousDark = lerp(1.0f, 0.46f, surfWet * (1.0f - metallic) * saturate(ioRoughness * 1.45f));
+            const float porousDark = lerp(1.0f, 0.65f, soaked * upBias * (1.0f - metallic) * saturate(ioRoughness * 1.45f));
             ioLinAlbedo *= porousDark;
-            ioRoughness = lerp(ioRoughness, max(0.06f, ioRoughness * 0.24f), surfWet);
-
-            if (ioN.z > 0.72f && surfWet > 0.15f)
+            ioRoughness = lerp(ioRoughness, max(0.12f, ioRoughness * 0.30f), surfWet);
+            const float flatFilmW = surfWet * smoothstep(0.76f, 0.92f, geomN.z);
+            if (flatFilmW > 0.01f)
             {
-                const float puddleN = 0.65f * firedodoPrepassWeatherNoise2D(worldPos.xy * 0.14f) +
-                                      0.35f * firedodoPrepassWeatherNoise2D(worldPos.xy * 0.42f);
-                const float puddleMask = smoothstep(0.72f, 0.90f, ioN.z) *
-                                         smoothstep(0.56f - surfWet * 0.28f, 0.76f - surfWet * 0.22f, puddleN) *
+                ioN = normalize(lerp(ioN, geomN, flatFilmW * 0.42f));
+            }
+
+            if (geomN.z > 0.72f && surfWet > 0.15f)
+            {
+                const float rainRate = saturate(uWeatherSurfaceParams.z) * frontActiveRain * shelterExp * overWater;
+                const uint p5PreWetFlags = uint(uWeatherFlowRainParams.w + 0.5f);
+                const bool flowPreOn = ((p5PreWetFlags & 4u) != 0u) && (uWeatherFlowRainParams.x > 1e-3f);
+                const float stormExpand = flowPreOn ? (rainRate * saturate(uWeatherFlowRainParams.x) * 0.08f) : 0.0f;
+                const float puddleN = firedodoPrepassWeatherEvalPuddleNoise(worldPos.xy);
+                const float puddleMask = smoothstep(0.72f, 0.90f, geomN.z) *
+                                         smoothstep(0.56f - surfWet * 0.28f - stormExpand, 0.76f - surfWet * 0.22f - stormExpand * 0.6f, puddleN) *
                                          smoothstep(0.16f, 0.55f, surfWet);
                 if (puddleMask > 0.01f)
                 {
-                    ioN = normalize(lerp(ioN, float3(0.0f, 0.0f, 1.0f), puddleMask * 0.85f));
+                    ioN = normalize(lerp(ioN, float3(0.0f, 0.0f, 1.0f), smoothstep(0.0f, 0.48f, puddleMask)));
                     ioRoughness = lerp(ioRoughness, 0.045f, puddleMask);
+                    if (preIceFreeze > 0.02f)
+                    {
+                        const float iceRimP = smoothstep(0.02f, 0.32f, puddleMask) * (1.0f - smoothstep(0.45f, 0.88f, puddleMask)) * preIceFreeze;
+                        const float iceCrackP = 1.0f - smoothstep(0.0f, 0.032f, abs(firedodoPrepassWeatherNoise2D(worldPos.xy * 4.8f + float2(1.7f, -2.3f)) - 0.5f));
+                        const float iceMaskP = saturate(iceRimP * 0.62f + iceCrackP * puddleMask * preIceFreeze * 0.55f + puddleMask * preIceFreeze * 0.14f);
+                        ioLinAlbedo = lerp(ioLinAlbedo, float3(0.56f, 0.68f, 0.80f), iceMaskP);
+                        ioRoughness = lerp(ioRoughness, lerp(0.065f, 0.24f, saturate(iceRimP * 0.85f + iceCrackP * preIceFreeze * 0.65f)), puddleMask * preIceFreeze);
+                    }
                 }
-                const float rainRate = saturate(uWeatherSurfaceParams.z) * frontActiveRain * shelterExp;
-                if (rainRate > 0.02f && camDist < 42.0f)
+                if (rainRate > 0.02f && camDist < 42.0f && preIceFreeze < 0.96f)
                 {
-                    const float ripDistFade = saturate(1.0f - camDist * (1.0f / 42.0f));
-                    const float ripWeight = ripDistFade * rainRate * max(puddleMask, smoothstep(0.78f, 0.94f, ioN.z) * surfWet * 0.42f);
+                    const float ripDistFade = saturate(1.0f - camDist * (1.0f / 42.0f)) * (1.0f - preIceFreeze);
+                    const float ripWeight = ripDistFade * rainRate * max(puddleMask, smoothstep(0.78f, 0.94f, geomN.z) * surfWet * 0.42f);
                     const float2 ripSlope = firedodoPrepassSurfRainRipples(worldPos.xy, uWeatherWaterAndWaveParams.w, ripWeight);
                     ioN = normalize(ioN + float3(ripSlope.x, ripSlope.y, 0.0f));
                 }
             }
         }
     }
-
+)") + std::string(R"(
     const float rawSnow = saturate(uWeatherSurfaceParams.y) * shelterExp * frontWake;
     if (rawSnow > 0.004f)
     {
-        const float3 snowCol = float3(0.76f, 0.80f, 0.86f);
+        const float3 snowCol = float3(0.86f, 0.89f, 0.94f);
         if (isRiggedAvatar)
         {
-            const float2 avCoord = worldPos.xy * 1.45f + float2(worldPos.z * 0.90f, -worldPos.z * 0.70f);
-            const float avSnowN = 0.62f * firedodoPrepassWeatherNoise2D(avCoord) +
-                                  0.38f * firedodoPrepassWeatherNoise2D(avCoord * 2.6f + float2(4.3f, -2.7f));
-            const float avAngleThresh = lerp(0.66f, 0.36f, rawSnow);
-            const float avSnowMask = saturate(((ioN.z - avAngleThresh) * 3.1f + (avSnowN - 0.5f) * 0.44f) *
-                                              smoothstep(0.03f, 0.32f, rawSnow));
-            const float avSnow = avSnowMask * rawSnow * 0.72f;
+            const float2 avCoord = worldPos.xy * 1.65f + float2(worldPos.z * 1.05f, -worldPos.z * 0.85f);
+            const float avSnowN = 0.60f * firedodoPrepassWeatherNoise2D(avCoord) +
+                                  0.40f * firedodoPrepassWeatherNoise2D(avCoord * 2.8f + float2(4.3f, -2.7f));
+            float avSkinSuppress = 0.0f;
+            if (avatarSkinClass == 1u)
+            {
+                avSkinSuppress = 0.88f;
+            }
+            else if (avatarSkinClass == 0u)
+            {
+                const float avLuma = dot(max(ioLinAlbedo, 0.0f), float3(0.2126f, 0.7152f, 0.0722f));
+                const float isPeachHue =
+                    smoothstep(0.06f, 0.16f, ioLinAlbedo.r - ioLinAlbedo.b) *
+                    smoothstep(0.01f, 0.07f, ioLinAlbedo.r - ioLinAlbedo.g) *
+                    smoothstep(0.01f, 0.08f, ioLinAlbedo.g - ioLinAlbedo.b) *
+                    smoothstep(0.08f, 0.22f, avLuma) *
+                    (1.0f - smoothstep(0.58f, 0.82f, avLuma));
+                avSkinSuppress = isPeachHue * (1.0f - metallic) * 0.82f;
+            }
+            const float avAngleThresh = lerp(0.68f, 0.38f, rawSnow);
+            const float avSnowMask = smoothstep(-0.08f, 0.26f, (ioN.z - avAngleThresh) + (avSnowN - 0.5f) * 0.24f) *
+                                     smoothstep(0.03f, 0.30f, rawSnow);
+            const float avSnow = avSnowMask * lerp(0.45f, 0.86f, rawSnow) * (1.0f - avSkinSuppress);
             if (avSnow > 0.004f)
             {
                 ioLinAlbedo = lerp(ioLinAlbedo, snowCol, avSnow);
-                ioN = normalize(lerp(ioN, float3(0.0f, 0.0f, 1.0f), avSnow * 0.25f));
-                const float avGlintDist = saturate(1.0f - camDist * (1.0f / 16.0f));
-                const float avGlint = step(0.955f, firedodoPrepassWeatherHash21(floor(avCoord * 16.0f))) * avGlintDist;
-                ioRoughness = lerp(ioRoughness, lerp(0.58f, 0.20f, avGlint), avSnow);
+                ioN = normalize(lerp(ioN, float3(0.0f, 0.0f, 1.0f), avSnow * 0.30f));
+                ioRoughness = lerp(ioRoughness, 0.48f, avSnow);
             }
         }
         else
         {
-            const float snowNoise = 0.65f * firedodoPrepassWeatherNoise2D(worldPos.xy * 0.18f + float2(3.7f, -1.9f)) +
-                                    0.35f * firedodoPrepassWeatherNoise2D(worldPos.xy * 0.85f);
+            const float2 gSnowUvPre = frac((worldPos.xy + uWeatherRegionOriginXY.xy) * (1.0f / 2048.0f));
+            const float snowNoise = 0.62f * firedodoPrepassWeatherNoise2DPeriodic(gSnowUvPre * 410.0f + float2(3.7f, -1.9f), 410.0f) +
+                                    0.38f * firedodoPrepassWeatherNoise2DPeriodic(gSnowUvPre * 1884.0f + float2(-2.1f, 5.4f), 1884.0f);
+            const float shoreNoisePre =
+                0.58f * firedodoPrepassWeatherNoise2DPeriodic(gSnowUvPre * 860.0f + float2(-8.3f, 4.7f), 860.0f) +
+                0.42f * firedodoPrepassWeatherNoise2DPeriodic(gSnowUvPre * 3380.0f + float2(3.1f, -9.2f), 3380.0f);
+            const float surfAboveWaterPre = (worldPos.z - uLocalProbeCountAndParams.w) + (shoreNoisePre - 0.5f) * 0.28f;
+            const float shoreSnowFadePre = smoothstep(-0.02f, 0.36f, surfAboveWaterPre);
+            const float shoreWetBandPre = (1.0f - smoothstep(-0.04f, 0.42f, surfAboveWaterPre)) *
+                                          smoothstep(-0.20f, 0.02f, worldPos.z - uLocalProbeCountAndParams.w) *
+                                          smoothstep(0.10f, 0.45f, rawSnow) * smoothstep(0.35f, 0.75f, geomN.z);
+            if (shoreWetBandPre > 0.01f)
+            {
+                ioLinAlbedo *= lerp(1.0f, 0.62f, shoreWetBandPre * (1.0f - metallic));
+                ioRoughness = lerp(ioRoughness, min(ioRoughness, 0.24f), shoreWetBandPre * 0.75f);
+            }
             const float angleThresh = lerp(0.72f, 0.28f, rawSnow);
-            const float snowFactor = saturate(((ioN.z - angleThresh) * 3.4f + (snowNoise - 0.5f) * 0.55f) *
-                                              smoothstep(0.02f, 0.35f, rawSnow)) * rawSnow;
+            const float snowField = (ioN.z - angleThresh) + (snowNoise - 0.5f) * 0.24f;
+            const float snowFactor = smoothstep(-0.06f, 0.28f, snowField) *
+                                     smoothstep(0.02f, 0.35f, rawSnow) * rawSnow * shoreSnowFadePre;
             if (snowFactor > 0.004f)
             {
-                ioLinAlbedo = lerp(ioLinAlbedo, snowCol, snowFactor);
-                ioN = normalize(lerp(ioN, float3(0.0f, 0.0f, 1.0f), snowFactor * 0.45f));
-                const float glintDist = saturate(1.0f - camDist * (1.0f / 24.0f));
-                const float glint = step(0.965f, firedodoPrepassWeatherHash21(floor(worldPos.xy * 18.0f))) * glintDist;
-                ioRoughness = lerp(ioRoughness, lerp(0.54f, 0.16f, glint), snowFactor);
+                float3 effSnowCol = snowCol;
+                float effRough = 0.44f;
+                const float microFadePre = (1.0f - smoothstep(4.5f, 18.0f, camDist)) * smoothstep(0.15f, 0.65f, snowFactor);
+                float2 microGradPre = float2(0.0f, 0.0f);
+                if (microFadePre > 0.01f)
+                {
+                    const float2 wRawP = uWeatherWindAndFrontParams.xy;
+                    const float wLenP = length(wRawP);
+                    const float2 wDirP = (wLenP > 0.15f) ? (wRawP / wLenP) : float2(0.766f, 0.643f);
+                    const float2 wPerpP = float2(-wDirP.y, wDirP.x);
+                    const float mEpsP = 0.014f;
+                    const float hCP = preSbEvalSnowMicroH(worldPos.xy, wDirP, wPerpP);
+                    const float hXP = preSbEvalSnowMicroH(worldPos.xy + float2(mEpsP, 0.0f), wDirP, wPerpP);
+                    const float hYP = preSbEvalSnowMicroH(worldPos.xy + float2(0.0f, mEpsP), wDirP, wPerpP);
+                    microGradPre = float2(hXP - hCP, hYP - hCP) * (0.016f * microFadePre / mEpsP);
+                    effSnowCol *= (0.965f + 0.070f * hCP * microFadePre);
+                }
+                const uint p5PreFlags = uint(uWeatherFlowRainParams.w + 0.5f);
+                if ((p5PreFlags & 1u) != 0u && uWeatherSnowTrailParams.z > 1e-6f && camDist < 28.0f && ioN.z > 0.58f)
+                {
+                    const float2 tUv = (worldPos.xy - uWeatherSnowTrailParams.xy) * uWeatherSnowTrailParams.z + 0.5f;
+                    if (tUv.x > 0.01f && tUv.x < 0.99f && tUv.y > 0.01f && tUv.y < 0.99f)
+                    {
+                        Texture2D<float4> trailTexPre = ResourceDescriptorHeap[uSrvHeapFrameBase + 8199u];
+                        SamplerState sClampPre = SamplerDescriptorHeap[(uPassAux & 0x30u) + 8u];
+                        const float4 rawPre = trailTexPre.SampleLevel(sClampPre, tUv, 0.0f);
+                        const float sigWPre = rawPre.r + rawPre.g;
+                        const float stampZPre = (sigWPre > 1e-4f) ? ((rawPre.b / sigWPre) + uWeatherFrontTiming.w) : (worldPos.z + 10.0f);
+                        const float zMaskPre = 1.0f - smoothstep(0.45f, 0.92f, abs(worldPos.z - stampZPre));
+                        const float compPre = saturate(rawPre.r) * zMaskPre * saturate(uWeatherFlowRainParams.z);
+                        effSnowCol = lerp(effSnowCol, effSnowCol * float3(0.54f, 0.70f, 0.91f), compPre * 0.62f);
+                        effRough = lerp(0.44f, 0.22f, compPre);
+                    }
+                }
+                const float depthNormPre = saturate(uWeatherSnowTrailParams.w * (1.0f / 0.24f));
+                const float blanketFlatPre = lerp(0.30f, 0.96f, saturate(depthNormPre * 1.05f));
+                ioLinAlbedo = lerp(ioLinAlbedo, effSnowCol, snowFactor);
+                ioN = normalize(lerp(ioN, float3(0.0f, 0.0f, 1.0f), snowFactor * blanketFlatPre) + float3(-microGradPre.x, -microGradPre.y, 0.0f));
+                ioRoughness = lerp(ioRoughness, effRough, snowFactor);
+            }
+        }
+    }
+
+    // Weather Phase 6: Hoarfrost ThinGBuffer parity (strictly outdoors, non-avatar)
+    if (!isRiggedAvatar && (preThermalFlags & 1u) != 0u && uWeatherTempParams.y > 0.01f)
+    {
+        const float frostAmtP = saturate(uWeatherTempParams.y) * shelterExp * frontWake * (1.0f - saturate(rawSnow * 1.45f));
+        const float aboveWaterP = smoothstep(-0.02f, 0.28f, worldPos.z - uLocalProbeCountAndParams.w);
+        if (frostAmtP * aboveWaterP > 0.01f)
+        {
+            const float fN0 = firedodoPrepassWeatherNoise2D(worldPos.xy * 0.55f + float2(4.1f, -3.3f));
+            const float fN1 = firedodoPrepassWeatherNoise2D(worldPos.xy * 2.80f + float2(worldPos.z * 1.70f, -worldPos.z * 1.30f));
+            const float fField = fN0 * 0.60f + fN1 * 0.40f + (smoothstep(-0.18f, 0.65f, ioN.z) * 0.78f + 0.22f) * 0.28f;
+            const float fMask = smoothstep(0.46f - frostAmtP * 0.34f, 0.84f - frostAmtP * 0.16f, fField) * frostAmtP * aboveWaterP;
+            const float effFrostP = saturate(fMask * 0.66f);
+            if (effFrostP > 0.004f)
+            {
+                ioLinAlbedo = lerp(ioLinAlbedo, float3(0.80f, 0.86f, 0.93f), effFrostP);
+                ioRoughness = lerp(ioRoughness, 0.38f, effFrostP * 0.55f);
             }
         }
     }
 }
-)") + std::string(R"(
-
+)") + std::string(firedodo_d3d12_cutover::firedodoGetSkinReliefHlsl()) + std::string(R"(
 PSPrepassMrtOut buildBindlessPrepassMrtOutput(
     VSPrepassBindlessOut input,
     FiredodoGpuDrawPacket pkt,
@@ -1444,9 +1887,11 @@ PSPrepassMrtOut buildBindlessPrepassMrtOutput(
         : float3(0.0f, 0.0f, 1.0f);
     // R79c + Wildfire R158: Flip true backfaces and inverted normals, but project front-facing curved
     // grazing silhouettes into the front view hemisphere instead of negating 180 deg into solid meshes.
+    const float camDistSqPre = dot(input.worldCamRel, input.worldCamRel);
+    const float invCamDistPre = rsqrt(max(camDistSqPre, 1e-8f));
+    const float3 preV = -input.worldCamRel * invCamDistPre;
+    const float preCamDist = camDistSqPre * invCamDistPre;
     {
-        const float camDistSqPre = dot(input.worldCamRel, input.worldCamRel);
-        const float3 preV = -input.worldCamRel * rsqrt(max(camDistSqPre, 1e-8f));
         const float worldDet = dot(cross(pkt.worldRow0.xyz, pkt.worldRow1.xyz), pkt.worldRow2.xyz);
         const bool mirrorPassFlipped = ((uPassModeAndFlags & 262144u) != 0u);
         unitN = firedodoOrientPrepassNormal(
@@ -1458,7 +1903,6 @@ PSPrepassMrtOut buildBindlessPrepassMrtOutput(
             worldDet,
             0.04f);
     }
-    float2 octNormal = encodeOctahedralUnorm(unitN);
 
     const bool isUnlitFullbright = (matFlags & 0x00300000u) != 0u;
     const bool isTerrainMat = (matFlags & 2048u) != 0u;
@@ -1505,7 +1949,9 @@ PSPrepassMrtOut buildBindlessPrepassMrtOutput(
                 const float2 dWorldXYDy = ddy(input.worldCamRel.xy);
                 const float2 regionLocalXY = (input.worldCamRel.xy + uFrameCameraOriginAndTime.xy) - reg.regionParams.xy;
                 SamplerState terrSamp = SamplerDescriptorHeap[NonUniformResourceIndex((uPassAux & 0x30u) + (pkt.metaPacked.x & 7u))];
+                const float terrNormDistFade = 1.0f - saturate((preCamDist - 16.0f) * 0.018f) * 0.65f;
                 float3 linSum = float3(0.0f, 0.0f, 0.0f);
+                float2 terrNormXYSum = float2(0.0f, 0.0f);
                 float roughSum = 0.0f;
                 float metalSum = 0.0f;
                 float activeW = 0.0f;
@@ -1516,6 +1962,7 @@ PSPrepassMrtOut buildBindlessPrepassMrtOutput(
                     if (w > 0.004f)
                     {
                         const uint albSlot = min(reg.albedoSrvSlots[li], 32767u);
+                        const uint normSlot = min(reg.normalSrvSlots[li], 32767u);
                         const uint ormSlot = min(reg.ormSrvSlots[li], 32767u);
                         const uint lFlags = reg.layerFlags[li];
                         const float4 uvSO = reg.uvScaleOffset[li];
@@ -1536,6 +1983,12 @@ PSPrepassMrtOut buildBindlessPrepassMrtOutput(
                             layerRough = clamp(layerRough * ormSample.g, 0.04f, 1.0f);
                             layerMetal = layerPbr ? saturate(layerMetal * ormSample.b) : 0.0f;
                         }
+                        if ((lFlags & 2u) != 0u && normSlot > 0u)
+                        {
+                            Texture2D<float4> tNormTex = ResourceDescriptorHeap[NonUniformResourceIndex(uSrvHeapFrameBase + normSlot)];
+                            const float2 tNxy = (tNormTex.SampleGrad(terrSamp, lUv, dLUvDx, dLUvDy).xy * 2.0f - 1.0f) * (reg.normalScales[li] * terrNormDistFade);
+                            terrNormXYSum += tNxy * w;
+                        }
                         linSum += lLin * w;
                         roughSum += layerRough * w;
                         metalSum += layerMetal * w;
@@ -1551,6 +2004,28 @@ PSPrepassMrtOut buildBindlessPrepassMrtOutput(
                     resolvedTerrainIsPbr = (reg.regionParams.w > 0.5f);
                     resolvedTerrainAlbedo = true;
                     resolvedTerrainMat = true;
+                    const float2 avgTerrNormXY = terrNormXYSum * invW;
+                    if (dot(avgTerrNormXY, avgTerrNormXY) > 1e-6f)
+                    {
+                        const float tNormZ = sqrt(saturate(1.0f - dot(avgTerrNormXY, avgTerrNormXY)));
+                        float3 tTerr = float3(1.0f, 0.0f, 0.0f) - preGeomN * preGeomN.x;
+                        const float tLenSq = dot(tTerr, tTerr);
+                        tTerr = (tLenSq > 1e-6f) ? (tTerr * rsqrt(tLenSq)) : float3(0.0f, 1.0f, 0.0f);
+                        const float3 bTerr = normalize(cross(preGeomN, tTerr));
+                        const float3 pertTerrN = preGeomN * max(tNormZ, 0.25f) + tTerr * avgTerrNormXY.x + bTerr * avgTerrNormXY.y;
+                        const float pLenSq = dot(pertTerrN, pertTerrN);
+                        if (pLenSq > 1e-6f && isfinite(pLenSq))
+                        {
+                            unitN = pertTerrN * rsqrt(pLenSq);
+                            const float nvTerr = dot(unitN, preV);
+                            if (nvTerr < 0.04f)
+                            {
+                                const float3 projN = unitN - preV * (nvTerr - 0.04f);
+                                const float projLenSq = dot(projN, projN);
+                                unitN = (projLenSq > 1e-8f && isfinite(projLenSq)) ? (projN * rsqrt(projLenSq)) : preGeomN;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1563,9 +2038,10 @@ PSPrepassMrtOut buildBindlessPrepassMrtOutput(
         }
         else if (pkt.srvHeapIndices.x != 0u)
         {
+            const float preGradScale = firedodoPrepassGetMipGradScale();
             Texture2D<float4> baseTex = ResourceDescriptorHeap[NonUniformResourceIndex(uSrvHeapFrameBase + min(pkt.srvHeapIndices.x, 32767u))];
             SamplerState baseSamp = SamplerDescriptorHeap[NonUniformResourceIndex((uPassAux & 0x30u) + (pkt.metaPacked.x & 7u))];
-            rawBaseTexSrgb = saturate(baseTex.SampleGrad(baseSamp, input.uv, uvDx, uvDy).rgb);
+            rawBaseTexSrgb = saturate(baseTex.SampleGrad(baseSamp, input.uv, uvDx * preGradScale, uvDy * preGradScale).rgb);
         }
         const float3 vcRgb = max(input.vertColor.rgb, 0.0f);
         const float3 bcfRgb = max(pkt.baseColorFactor.rgb, 0.0f);
@@ -1577,6 +2053,7 @@ PSPrepassMrtOut buildBindlessPrepassMrtOutput(
     float roughness = 1.0f;
     float metallic = 0.0f;
     float rawPbrMetallic = 0.0f;
+    float legacyEnvHint = 0.0f;
     bool encodeMirrorHint = false;
     if (!isUnlitFullbright)
     {
@@ -1588,24 +2065,102 @@ PSPrepassMrtOut buildBindlessPrepassMrtOutput(
         }
         else
         {
-            roughness = isGltfPbr
-            ? saturate(pkt.materialParams.x)
-            : clamp(pkt.materialParams.x, 0.04f, 1.0f);
+            roughness = saturate(pkt.materialParams.x);
         float legacyGloss = isGltfPbr ? 0.0f : saturate(1.0f - roughness);
-        float legacyEnvHint = saturate(pkt.materialParams.y);
-        if (!isGltfPbr && (matFlags & 1u) != 0u && pkt.srvHeapIndices.y != 0u)
+        legacyEnvHint = saturate(pkt.materialParams.y);
+        if ((matFlags & 1u) != 0u && pkt.srvHeapIndices.y != 0u)
         {
+            const float2 normScale = (abs(pkt.texCoordScaleBias.x) + abs(pkt.texCoordScaleBias.y) > 1e-8f)
+                ? pkt.texCoordScaleBias.xy
+                : float2(1.0f, 1.0f);
+            const float2 normUv = input.uv * normScale;
+            const float2 dNormUvDx = uvDx * normScale;
+            const float2 dNormUvDy = uvDy * normScale;
             Texture2D<float4> normTex = ResourceDescriptorHeap[NonUniformResourceIndex(uSrvHeapFrameBase + min(pkt.srvHeapIndices.y, 32767u))];
-            SamplerState normSamp = SamplerDescriptorHeap[NonUniformResourceIndex((uPassAux & 0x30u) + (pkt.metaPacked.x & 7u))];
-            const float normGlossA = saturate(normTex.SampleGrad(normSamp, input.uv, uvDx, uvDy).a);
-            legacyGloss = saturate(legacyGloss * normGlossA);
-            roughness = clamp(1.0f - legacyGloss, 0.04f, 1.0f);
+            const uint normSampLocal = pkt.metaPacked.x & 7u;
+            const uint normSampUnbiased = (normSampLocal <= 4u) ? (normSampLocal + 9u) : normSampLocal;
+            SamplerState normSamp = SamplerDescriptorHeap[NonUniformResourceIndex((uPassAux & 0x30u) + normSampUnbiased)];
+            const float preGradScaleN = firedodoPrepassGetMipGradScale();
+            const float4 normSample = normTex.SampleGrad(normSamp, normUv, dNormUvDx * preGradScaleN, dNormUvDy * preGradScaleN);
+            if (!isGltfPbr)
+            {
+                const float normGlossA = saturate(normSample.a);
+                legacyGloss = saturate(legacyGloss * normGlossA);
+                roughness = saturate(1.0f - legacyGloss);
+            }
+            // Apply authored PBR / Legacy tangent-space normal maps into Thin G-Buffer so ReSTIR DI,
+            // DXR reflections/GI, DLSS Ray Reconstruction, and XeGTAO see true surface relief.
+            const float2 normSampleXY = normSample.xy * 2.0f - 1.0f;
+            const float normZ = sqrt(saturate(1.0f - dot(normSampleXY, normSampleXY)));
+            const float3 nSample = normalize(float3(normSampleXY, max(normZ, 0.05f)));
+            if (dot(nSample.xy, nSample.xy) > 1e-5f)
+            {
+                bool usedPreSmoothTangent = false;
+                if (abs(input.tangentWS.w) > 0.5f)
+                {
+                    float3 vT = input.tangentWS.xyz - unitN * dot(input.tangentWS.xyz, unitN);
+                    const float vTLenSq = dot(vT, vT);
+                    if (vTLenSq > 1e-8f && isfinite(vTLenSq))
+                    {
+                        vT *= rsqrt(vTLenSq);
+                        const float nFlippedSign = (dot(unitN, input.normalWS) < 0.0f) ? -1.0f : 1.0f;
+                        const float scaleUSign = (normScale.x < 0.0f) ? -1.0f : 1.0f;
+                        const float scaleVSign = (normScale.y < 0.0f) ? -1.0f : 1.0f;
+                        const float3 vB = cross(unitN, vT) * (input.tangentWS.w * nFlippedSign * scaleVSign);
+                        const float3 perturbedN = unitN * nSample.z + (vT * scaleUSign) * nSample.x + vB * nSample.y;
+                        const float pLenSq = dot(perturbedN, perturbedN);
+                        if (pLenSq > 1e-6f && isfinite(pLenSq))
+                        {
+                            unitN = perturbedN * rsqrt(pLenSq);
+                            const float nvPerturbed = dot(unitN, preV);
+                            if (nvPerturbed < 0.04f)
+                            {
+                                const float3 projN = unitN - preV * (nvPerturbed - 0.04f);
+                                const float projLenSq = dot(projN, projN);
+                                unitN = (projLenSq > 1e-8f && isfinite(projLenSq)) ? (projN * rsqrt(projLenSq)) : preGeomN;
+                            }
+                        }
+                        usedPreSmoothTangent = true;
+                    }
+                }
+                if (!usedPreSmoothTangent)
+                {
+                    const float3 dp2perp = cross(dPosDy, unitN);
+                    const float3 dp1perp = cross(unitN, dPosDx);
+                    const float3 T = dp2perp * dNormUvDx.x + dp1perp * dNormUvDy.x;
+                    const float3 B = dp2perp * dNormUvDx.y + dp1perp * dNormUvDy.y;
+                    const float tLenSq = dot(T, T);
+                    const float bLenSq = dot(B, B);
+                    const float maxTB = max(tLenSq, bLenSq);
+                    const bool hasUsableFrame = (maxTB > 1e-34f && isfinite(maxTB));
+                    if (hasUsableFrame)
+                    {
+                        const float invMax = rsqrt(maxTB);
+                        const float invT = (tLenSq > maxTB * 1e-6f) ? rsqrt(tLenSq) : invMax;
+                        const float invB = (bLenSq > maxTB * 1e-6f) ? rsqrt(bLenSq) : invMax;
+                        const float chartOrientation =
+                            (dot(preGeomN, cross(dPosDx, dPosDy)) < 0.0f) ? -1.0f : 1.0f;
+                        const float3 perturbedN = unitN * nSample.z +
+                            (T * (nSample.x * invT) + B * (nSample.y * invB)) * chartOrientation;
+                        const float pLenSq = dot(perturbedN, perturbedN);
+                        if (pLenSq > 1e-6f && isfinite(pLenSq))
+                        {
+                            unitN = perturbedN * rsqrt(pLenSq);
+                            const float nvPerturbed = dot(unitN, preV);
+                            if (nvPerturbed < 0.04f)
+                            {
+                                const float3 projN = unitN - preV * (nvPerturbed - 0.04f);
+                                const float projLenSq = dot(projN, projN);
+                                unitN = (projLenSq > 1e-8f && isfinite(projLenSq)) ? (projN * rsqrt(projLenSq)) : preGeomN;
+                            }
+                        }
+                    }
+                }
+            }
         }
         metallic = isGltfPbr
             ? saturate(pkt.materialParams.y)
-            : ((roughness <= 0.32f && legacyEnvHint >= 0.25f)
-                ? min(max(legacyEnvHint * 1.45f, legacyGloss * 0.65f), 0.75f)
-                : saturate(legacyEnvHint * 0.25f));
+            : saturate(legacyEnvHint);
         float authoredPbrMetallic = isGltfPbr ? saturate(pkt.materialParams.y) : 0.0f;
         const float maxPrimLinAlb = max(primaryLinAlbedo.r, max(primaryLinAlbedo.g, primaryLinAlbedo.b));
         if ((matFlags & 2u) != 0u && pkt.srvHeapIndices.z != 0u)
@@ -1622,8 +2177,11 @@ PSPrepassMrtOut buildBindlessPrepassMrtOutput(
                 ormDy = float2(dot(rTf.rowU.xy, uvDy), dot(rTf.rowV.xy, uvDy));
             }
             Texture2D<float4> ormTex = ResourceDescriptorHeap[NonUniformResourceIndex(uSrvHeapFrameBase + min(pkt.srvHeapIndices.z, 32767u))];
-            SamplerState ormSamp = SamplerDescriptorHeap[NonUniformResourceIndex((uPassAux & 0x30u) + (pkt.metaPacked.x & 7u))];
-            const float4 ormSample = ormTex.SampleGrad(ormSamp, ormUv, ormDx, ormDy);
+            const uint ormSampLocal = (pkt.metaPacked.x >> 16u) & 7u;
+            const uint ormSampUnbiased = (ormSampLocal <= 4u) ? (ormSampLocal + 9u) : ormSampLocal;
+            SamplerState ormSamp = SamplerDescriptorHeap[NonUniformResourceIndex((uPassAux & 0x30u) + ormSampUnbiased)];
+            const float preGradScaleOrm = firedodoPrepassGetMipGradScale();
+            const float4 ormSample = ormTex.SampleGrad(ormSamp, ormUv, ormDx * preGradScaleOrm, ormDy * preGradScaleOrm);
             roughness = isGltfPbr
                 ? saturate(roughness * ormSample.g)
                 : clamp(roughness * ormSample.g, 0.04f, 1.0f);
@@ -1643,16 +2201,16 @@ PSPrepassMrtOut buildBindlessPrepassMrtOutput(
         else if ((matFlags & 8u) != 0u && pkt.srvHeapIndices.z != 0u)
         {
             Texture2D<float4> specTex = ResourceDescriptorHeap[NonUniformResourceIndex(uSrvHeapFrameBase + min(pkt.srvHeapIndices.z, 32767u))];
-            SamplerState specSamp = SamplerDescriptorHeap[NonUniformResourceIndex((uPassAux & 0x30u) + (pkt.metaPacked.x & 7u))];
-            const float4 specSample = specTex.SampleGrad(specSamp, input.uv, uvDx, uvDy);
+            const uint specSampLocal = (pkt.metaPacked.x >> 16u) & 7u;
+            const uint specSampUnbiased = (specSampLocal <= 4u) ? (specSampLocal + 9u) : specSampLocal;
+            SamplerState specSamp = SamplerDescriptorHeap[NonUniformResourceIndex((uPassAux & 0x30u) + specSampUnbiased)];
+            const float preGradScaleSp = firedodoPrepassGetMipGradScale();
+            const float4 specSample = specTex.SampleGrad(specSamp, input.uv, uvDx * preGradScaleSp, uvDy * preGradScaleSp);
             // Paket 3: In SL legacy Blinn-Phong (materialF.glsl:360), specSample.a modulates envIntensity ONLY,
             // never glossiness (which comes from specular_color.a * bumpMap.a).
             legacyEnvHint = saturate(legacyEnvHint * specSample.a);
-            roughness = clamp(1.0f - legacyGloss, 0.04f, 1.0f);
-            const float specPeak = max(specSample.r, max(specSample.g, specSample.b));
-            metallic = (roughness <= 0.32f)
-                ? min(max(legacyEnvHint * 1.35f, specPeak * legacyGloss * 0.75f), 0.75f)
-                : saturate(legacyEnvHint * 0.25f);
+            roughness = saturate(1.0f - legacyGloss);
+            metallic = saturate(legacyEnvHint);
         }
         // Encode true authored PBR metallic into PrimaryAlbedo flags8 (0.0 for dark dielectric / legacy .dae
         // ORM mirrors so DXR distinguishes untinted dark-glass mirrors from textured metallic PBR mirrors!).
@@ -1693,37 +2251,149 @@ PSPrepassMrtOut buildBindlessPrepassMrtOutput(
         }
     }
 
+    // Distant/grazing normal-variance Specular AA (Kaplanyan/Toksvig) on ThinGBuffer roughness:
+    // Derivatives evaluated unconditionally at quad scope; depth-gradient gate suppresses cross-object
+    // silhouettes while deadzone (0.002) leaves close-up smooth floors & gentle curves 100% untouched.
+    {
+        const float3 preDndu = ddx(unitN);
+        const float3 preDndv = ddy(unitN);
+        const float preZGrad = abs(ddx(preCamDist)) + abs(ddy(preCamDist));
+        if (!isUnlitFullbright && !resolvedTerrainMat && isGltfPbr && !explicitMirrorFrag && !encodeMirrorHint)
+        {
+            const float sameSurfGate = 1.0f - smoothstep(
+                max(preCamDist * 0.06f, 0.08f),
+                max(preCamDist * 0.16f, 0.22f),
+                preZGrad);
+            const float preNormVar = (dot(preDndu, preDndu) + dot(preDndv, preDndv)) * sameSurfGate;
+            const float preAaVar = max(preNormVar - 0.002f, 0.0f);
+            if (preAaVar > 1e-6f)
+            {
+                const float kernelR2 = min(preAaVar * 0.22f, 0.045f);
+                const float rA = roughness * roughness;
+                roughness = clamp(max(roughness, sqrt(sqrt(saturate(rA * rA + kernelR2)))), 0.04f, 1.0f);
+            }
+        }
+    }
+)") + std::string(R"(
     const uint arenaMode = (pkt.metaPacked.z >> 30u);
-    const bool isRiggedSurf = (arenaMode == 2u) || ((matFlags & 128u) != 0u);
-    if ((uPunctualAndWaveBCounts.w & 67108864u) != 0u && !isUnlitFullbright && !explicitMirrorFrag)
+    const bool isRiggedSurf = (arenaMode >= 2u) || ((matFlags & 128u) != 0u);
+    // V13: Exclude unrigged avatar attachments (bit 28: hair, hats, shoes) from ground snow & puddles
+    // in ThinGBuffer/PrimaryAlbedo too, matching firedodo_d3d12_shaders_lit_bindless.cpp.
+    const bool isAvatarOrAttachmentSurf = isRiggedSurf || ((pkt.metaPacked.z & 268435456u) != 0u);
+    const uint preAvatarSkinClass = ((matFlags & 2048u) == 0u)
+        ? (isRiggedSurf
+            ? ((pkt.metaPacked.x >> 3u) & 3u)
+            : (isAvatarOrAttachmentSurf
+                ? ((((pkt.metaPacked.x >> 3u) & 3u) == 3u) ? 3u : 2u)
+                : 0u))
+        : 0u;
+    const uint preHairClassRaw = ((matFlags & 2048u) == 0u && (pkt.metaPacked.x & 128u) == 0u) ? ((pkt.metaPacked.x >> 5u) & 3u) : 0u;
+    const uint preHairClass = (preAvatarSkinClass == 3u) ? 0u : preHairClassRaw;
+    if ((uPunctualAndWaveBCounts.w & 67108864u) != 0u && !isUnlitFullbright && !explicitMirrorFrag && preAvatarSkinClass != 3u)
     {
         firedodoPrepassApplyWeatherSurface(
             input.worldCamRel + uFrameCameraOriginAndTime.xyz,
-            length(input.worldCamRel),
-            isRiggedSurf,
+            preGeomN,
+            preCamDist,
+            isAvatarOrAttachmentSurf,
             rawPbrMetallic,
             primaryLinAlbedo,
             roughness,
-            unitN);
-        octNormal = encodeOctahedralUnorm(unitN);
+            unitN,
+            preAvatarSkinClass);
     }
-    // Only genuine alpha-blend / 2-pass hair / hashed-alpha rigged cards are cutouts; solid BoM alpha-masked
-    // mesh bodies (eBODY Reborn, Maitreya, Legacy) shade identically to opaque addons and stay stable when walking.
-    const bool isRiggedCut = isRiggedSurf && ((matFlags & (16u | 256u | 512u | 16384u)) != 0u);
+    // Genuine alpha-blend / 2-pass hair / hashed-alpha / PBR alpha-masked hair cards (preHairClass == 1u)
+    // are cutouts; solid BoM alpha-masked mesh bodies (preAvatarSkinClass == 1u) stay non-cutout.
+    const bool isRiggedCut = isRiggedSurf &&
+        (((matFlags & (16u | 256u | 512u | 16384u)) != 0u) ||
+         (preHairClass == 1u && preAvatarSkinClass != 1u));
+    // What the traced lamps need to know about rigged surfaces:
+    //  - Legacy Blinn: metal2Bit holds skinMark (1 = BoM skin, 2 = Guess, 0 = not skin).
+    //  - glTF PBR skin (non-cutout, non-metallic, roughness > 0.18, never an explicit mirror):
+    //    bit 4 (16u) marks verified PBR skin so ReSTIR DI and Screen-Space SSS treat PBR bodies
+    //    on par with Blinn bodies while keeping metallic/mirror buckets strictly disjoint.
+    uint skinMark = 0u;
+    bool isPbrSkinMark = false;
+    if ((matFlags & (128u | 2048u)) == 128u && !isUnlitFullbright && !isRiggedCut)
+    {
+        const uint skinClass = (pkt.metaPacked.x >> 3u) & 3u;
+        if (!isGltfPbr)
+        {
+            skinMark = (skinClass == 1u) ? 1u : ((skinClass == 0u) ? 2u : 0u);
+        }
+        else if (skinClass == 1u && rawPbrMetallic < 0.15f && roughness > 0.18f && !encodeMirrorHint)
+        {
+            isPbrSkinMark = true;
+        }
+    }
+    if (skinMark == 1u && roughness > 0.85f && uSkinLookParams.x > 1e-3f && (uPassModeAndFlags & 262144u) == 0u &&
+        (uPunctualAndWaveBCounts.w & 33554432u) != 0u) // kWaveDFlagRestirDiOpaqueActive
+    {
+        // Painted brows have no shine. A roughness of 0.85 tells the traced lamps so.
+        Texture2D<float4> skinTex = ResourceDescriptorHeap[NonUniformResourceIndex(uSrvHeapFrameBase + min(pkt.srvHeapIndices.x, 32767u))];
+        SamplerState skinSamp = SamplerDescriptorHeap[NonUniformResourceIndex((uPassAux & 0x30u) + (pkt.metaPacked.x & 7u))];
+        const float bare = firedodoSkinBareness(
+            prepassSrgbToLinearRgb(rawBaseTexSrgb),
+            prepassSrgbToLinearRgb(saturate(firedodoSkinAround(skinTex, skinSamp, input.uv))));
+        roughness = min(roughness, lerp(0.85f, 1.0f, bare));
+        // Pores for the traced lamps' shine. This normal also shades their diffuse light, hence half the tilt.
+        float hiddenVar;
+        unitN = firedodoSkinPoreNormal(
+            unitN, dPosDx, dPosDy, input.uv, uvDx, uvDy, 0.5f * saturate(uSkinLookParams.x) * bare, hiddenVar);
+    }
     const bool hasEmissive = isUnlitFullbright ||
         (pkt.pbrEmissiveRgb.w > 0.0f) ||
         (!isGltfPbr && pkt.materialParams.z > 0.0f && (matFlags & 1024u) != 0u);
+    // Synthetic wet cornea in ThinGBuffer (for ReSTIR DI catchlights & DXR reflections) on opaque non-emissive
+    // eyeballs that lack both an external creator cornea overlay and high-gloss cornea authoring. Roughness 0.035
+    // with smooth preGeomN feeds deterministic cornea reflection rays (primIsEyeCornea) and crisp dielectric catchlights.
+    // Both legacy and PBR synthetic eyeballs share the unused tag (!effPbrFlag && !hasEmissive && metal2Bit == 3u)
+    // so DXR and ReSTIR DI identify them unambiguously without colliding with glossy dielectric PBR clothing/latex.
+    const bool preEyeHasExternalCornea = (preAvatarSkinClass == 3u) && ((pkt.metaPacked.x & 32u) != 0u);
+    const bool preEyeHasAuthoredGloss = isGltfPbr
+        ? (roughness < 0.18f)
+        : ((1.0f - roughness) > 0.78f || legacyEnvHint > 0.25f);
+    const bool preSyntheticEyeCornea =
+        (preAvatarSkinClass == 3u) && !preEyeHasExternalCornea && !preEyeHasAuthoredGloss &&
+        !isUnlitFullbright && !hasEmissive && !isRiggedCut &&
+        (!isGltfPbr || rawPbrMetallic < 0.15f) && uSkinDetailParams.w > 1e-3f;
+    if (preSyntheticEyeCornea)
+    {
+        unitN = preGeomN;
+        roughness = 0.035f;
+        metallic = 0.0f;
+        encodeMirrorHint = false;
+        isPbrSkinMark = false;
+        skinMark = 3u;
+    }
+    const float2 octNormal = encodeOctahedralUnorm(unitN);
     // Wildfire R154b: Encode pure isUnlitFullbright distinctly using (!effPbrFlag && hasEmissive && metal2Bit == 3u),
-    // which never occurs for any lit surface (metal2Bit == 0 when !effPbrFlag), so ReSTIR DI skips fullbright/neon/lamp
+    // which never occurs for any lit surface (metal2Bit <= 2 when !effPbrFlag), so ReSTIR DI skips fullbright/neon/lamp
     // surfaces just like PSLitMain while CSDxrBindlessTraceMain still gets valid albedo + hasEmissive + metallic=0.
-    const bool effPbrFlag = isGltfPbr && !isUnlitFullbright;
-    const uint metal2Bit = isUnlitFullbright ? 3u : (effPbrFlag ? min(uint(rawPbrMetallic * 3.0f + 0.5f), 3u) : 0u);
+    // Synthetic eye corneas use the complementary unused slot (!effPbrFlag && !hasEmissive && metal2Bit == 3u).
+    const bool effPbrFlag = isGltfPbr && !isUnlitFullbright && !preSyntheticEyeCornea;
+    const uint metal2Bit = (isUnlitFullbright || preSyntheticEyeCornea)
+        ? 3u
+        : (effPbrFlag ? min(uint(rawPbrMetallic * 3.0f + 0.5f), 3u) : skinMark);
+    // Bit 8 on a surface that is not rigged: a cut-out sheet such as a leaf, which lamps light from behind too.
+    const float cutoff = pkt.texCoordScaleBias.z;
+    bool isLeafCard = !isRiggedSurf && !isUnlitFullbright && !preSyntheticEyeCornea && !resolvedTerrainMat && pkt.srvHeapIndices.x != 0u &&
+        (isGltfPbr ? (cutoff >= 0.02f || usesAuthoredPbrMask(matFlags)) : (cutoff > 0.001f));
+    if (isLeafCard)
+    {
+        // Many walls are drawn as cut-outs only because their texture has an alpha channel, with no holes in it.
+        // The smallest mip level tells them apart: it is solid when less than about a tenth of the texture is holes.
+        Texture2D<float4> leafTex = ResourceDescriptorHeap[NonUniformResourceIndex(uSrvHeapFrameBase + min(pkt.srvHeapIndices.x, 32767u))];
+        uint leafW, leafH, leafMips;
+        leafTex.GetDimensions(0u, leafW, leafH, leafMips);
+        isLeafCard = leafTex.Load(int3(0, 0, int(max(leafMips, 1u)) - 1)).a < 0.998f;
+    }
     const uint flags8 =
         1u |
         (effPbrFlag ? 2u : 0u) |
         (isRiggedSurf ? 4u : 0u) |
-        (isRiggedCut ? 8u : 0u) |
-        (encodeMirrorHint ? 16u : 0u) |
+        ((isRiggedCut || isLeafCard) ? 8u : 0u) |
+        ((encodeMirrorHint || isPbrSkinMark) ? 16u : 0u) |
         (hasEmissive ? 32u : 0u) |
         (metal2Bit << 6u);
 
@@ -1737,7 +2407,7 @@ PSPrepassMrtOut buildBindlessPrepassMrtOutput(
 PSPrepassMrtOut PSDepthThinGBufferVelocityOpaqueBindlessMain(VSPrepassBindlessOut input, bool isFrontFace : SV_IsFrontFace)
 {
     const FiredodoGpuDrawPacket pkt = gDrawPackets[input.drawPktIdx];
-    firedodoApplyBayerDitherClip(input.positionCS.xy, pkt.metaPacked.y);
+    firedodoApplyBayerDitherClip(input.positionCS.xy, (input.lodDitherBits != 0u) ? input.lodDitherBits : pkt.metaPacked.y);
     uint matFlags = 0u;
     float litCutoff = 0.0f;
     bindlessResolvePrepassFlagsAndLitCutoff(pkt, matFlags, litCutoff);
@@ -1754,13 +2424,14 @@ PSPrepassMrtOut PSDepthThinGBufferVelocityMaskBindlessMain(VSPrepassBindlessOut 
     const float2 uvDx = ddx(input.uv);
     const float2 uvDy = ddy(input.uv);
     const FiredodoGpuDrawPacket pkt = gDrawPackets[input.drawPktIdx];
-    firedodoApplyBayerDitherClip(input.positionCS.xy, pkt.metaPacked.y);
+    const uint effDitherMetaY = (input.lodDitherBits != 0u) ? input.lodDitherBits : pkt.metaPacked.y;
+    firedodoApplyBayerDitherClip(input.positionCS.xy, effDitherMetaY);
     const uint passMode = (uPassModeAndFlags & 0xFFu);
     uint matFlags = 0u;
     float litCutoff = 0.0f;
     bindlessResolvePrepassFlagsAndLitCutoff(pkt, matFlags, litCutoff);
 
-    const uint ditherCov255 = (pkt.metaPacked.y >> 23u) & 0xFFu;
+    const uint ditherCov255 = (effDitherMetaY >> 23u) & 0xFFu;
     const bool bayerActive = (ditherCov255 >= 1u && ditherCov255 <= 254u);
     const float fp16Cut = (passMode != 5u && passMode != 6u)
         ? f16tof32(pkt.metaPacked.w & 0xFFFFu)
@@ -1779,26 +2450,26 @@ PSPrepassMrtOut PSDepthThinGBufferVelocityMaskBindlessMain(VSPrepassBindlessOut 
     float3 sampledAlbedoRgb = float3(1.0f, 1.0f, 1.0f);
     if (hasAlphaTest)
     {
+        const float preMaskGradScale = firedodoPrepassGetMipGradScale();
         Texture2D<float4> albedoTex = ResourceDescriptorHeap[NonUniformResourceIndex(uSrvHeapFrameBase + min(pkt.srvHeapIndices.x, 32767u))];
         SamplerState samp = SamplerDescriptorHeap[NonUniformResourceIndex((uPassAux & 0x30u) + (pkt.metaPacked.x & 7u))];
-        const float4 texSample = albedoTex.SampleGrad(samp, input.uv, uvDx, uvDy);
+        const float4 texSample = albedoTex.SampleGrad(samp, input.uv, uvDx * preMaskGradScale, uvDy * preMaskGradScale);
         hasSampledAlbedo = true;
         sampledAlbedoRgb = texSample.rgb;
 
         if (isHashedAlpha)
         {
             const float alpha = texSample.a * input.vertColor.a * pkt.baseColorFactor.a;
-            const float3 hashedWorldPos = input.worldCamRel + uFrameCameraOriginAndTime.xyz;
-            const float threshold = firedodoHashedAlphaThreshold(hashedWorldPos, (uint)uWaveDVisualParams.w);
+            const float threshold = firedodoHashedAlphaThreshold(input.worldCamRel, uFrameCameraOriginAndTime.xyz, (uint)uWaveDVisualParams.w);
             clip(alpha - threshold);
         }
         else
         {
-            float prepassCutoff = (fp16Cut > 0.0f) ? fp16Cut : litCutoff;
-            if (prepassCutoff <= 0.0f)
-            {
-                prepassCutoff = 0.5f;
-            }
+            // Match Zero-Write Lit Mask bit-for-bit: prefer exact FP32 litCutoff over FP16-quantized fp16Cut
+            // and never coerce an authored PBR mask with litCutoff == 0.0f up to 0.5f.
+            float prepassCutoff = (litCutoff > 0.0f)
+                ? litCutoff
+                : ((fp16Cut > 0.0f) ? fp16Cut : (usesAuthoredPbrMask(matFlags) ? 0.0f : 0.5f));
             if (passMode != 5u && passMode != 6u && prepassCutoff >= 0.02f && (matFlags & (256u | 512u)) == 0u)
             {
                 uint texW = 0u, texH = 0u;
@@ -1815,7 +2486,7 @@ PSPrepassMrtOut PSDepthThinGBufferVelocityMaskBindlessMain(VSPrepassBindlessOut 
 
             if (usesAuthoredPbrMask(matFlags))
             {
-                precise float authoredAlpha = texSample.a * pkt.baseColorFactor.a;
+                precise float authoredAlpha = texSample.a * input.vertColor.a * pkt.baseColorFactor.a;
                 if (authoredAlpha < prepassCutoff)
                 {
                     discard;
@@ -1839,6 +2510,350 @@ PSPrepassMrtOut PSDepthThinGBufferVelocityMaskBindlessMain(VSPrepassBindlessOut 
 PSPrepassMrtOut PSDepthThinGBufferVelocityMaskMain(VSPrepassBindlessOut input, bool isFrontFace : SV_IsFrontFace)
 {
     return PSDepthThinGBufferVelocityMaskBindlessMain(input, isFrontFace);
+}
+)") + std::string(firedodo_d3d12_cutover::firedodoGetWeatherSnowBlanketSharedVsEvalHlsl()) + std::string(R"(
+// ============================================================================
+// Weather Phase 5++: Compute-Baked 2-Ring 3D Draped Snow Blanket (Prepass)
+// ============================================================================
+VSPrepassBindlessOut VSSnowBlanketPrepassBindlessMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
+{
+    VSPrepassBindlessOut o;
+    o.positionCS = float4(2.0f, 2.0f, 2.0f, 1.0f);
+    o.currClip = o.positionCS;
+    o.prevClip = o.positionCS;
+    o.normalWS = float3(0.0f, 0.0f, 1.0f);
+    o.uv = float2(0.0f, 0.0f);
+    o.worldCamRel = float3(0.0f, 0.0f, 0.0f);
+    o.vertColor = float4(1.0f, 1.0f, 1.0f, 1.0f);
+    o.drawPktIdx = 0u;
+    o.lodDitherBits = 0u;
+    o.tangentWS = float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    float3 worldPos;
+    float4 posCS;
+    float3 nWS;
+    float2 myXY;
+    if (!firedodoEvalBakedSnowBlanketVertex(vertexId, instanceId, worldPos, posCS, nWS, myXY))
+    {
+        return o;
+    }
+
+    o.positionCS = posCS;
+    o.currClip = posCS;
+    o.prevClip = mul(uPrevViewProjForCurrCamRel, float4(worldPos, 1.0f));
+    o.normalWS = nWS;
+    o.uv = myXY * 0.25f;
+    o.worldCamRel = worldPos;
+    o.vertColor = float4(1.0f, 1.0f, 1.0f, 1.0f);
+    o.drawPktIdx = 0u;
+    o.lodDitherBits = 0u;
+    o.tangentWS = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    return o;
+}
+
+float2 preSbQuinticTrailUv(Texture2D<float4> trailTex, float2 tUv)
+{
+    float2 texDim;
+    trailTex.GetDimensions(texDim.x, texDim.y);
+    const float2 pTex = tUv * texDim - 0.5f;
+    const float2 fTex = frac(pTex);
+    const float2 smoothF = fTex * fTex * fTex * (fTex * (fTex * 6.0f - 15.0f) + 10.0f);
+    return (floor(pTex) + smoothF + 0.5f) / max(texDim, float2(1.0f, 1.0f));
+}
+
+float preSbSampleTrailHeightZMasked(Texture2D<float4> trailTex, SamplerState sClamp, float2 tUv, float surfZ)
+{
+    const float4 rawT = trailTex.SampleLevel(sClamp, preSbQuinticTrailUv(trailTex, tUv), 0.0f);
+    const float sigW = rawT.r + rawT.g;
+    if (sigW <= 1e-4f)
+    {
+        return 0.0f;
+    }
+    const float stampZ = (rawT.b / sigW) + uWeatherFrontTiming.w;
+    const float zMask = 1.0f - smoothstep(0.45f, 0.92f, abs(surfZ - stampZ));
+    return (saturate(rawT.g) * 0.35f - saturate(rawT.r)) * zMask;
+}
+
+PSPrepassMrtOut PSDepthThinGBufferVelocitySnowBlanketBindlessMain(VSPrepassBindlessOut input)
+{
+    PSPrepassMrtOut outMrt;
+    float2 motionPx = float2(0.0f, 0.0f);
+    if (input.currClip.w > 1e-5f && input.prevClip.w > 1e-5f)
+    {
+        const float2 currNdc = input.currClip.xy / input.currClip.w;
+        const float2 prevNdc = input.prevClip.xy / input.prevClip.w;
+        const float2 effViewport = (uViewportAndNearZ.x > 0.5f && uViewportAndNearZ.y > 0.5f)
+            ? uViewportAndNearZ.xy
+            : float2(1920.0f, 1080.0f);
+        motionPx = (currNdc - prevNdc) * float2(0.5f, -0.5f) * effViewport;
+        if (any(isnan(motionPx)) || any(isinf(motionPx)))
+        {
+            motionPx = float2(0.0f, 0.0f);
+        }
+    }
+    const float3 worldPosAbs = ((uPassModeAndFlags & 524288u) != 0u)
+        ? (input.worldCamRel + uFrameCameraOriginAndTime.xyz)
+        : input.worldCamRel;
+    const float camDist = length(input.worldCamRel);
+    const float microFade = 1.0f - smoothstep(4.5f, 18.0f, camDist);
+
+    const float2 wRaw = uWeatherWindAndFrontParams.xy;
+    const float wLen = length(wRaw);
+    const float2 wDir = (wLen > 0.15f) ? (wRaw / wLen) : float2(0.766f, 0.643f);
+    const float2 wPerp = float2(-wDir.y, wDir.x);
+
+    const float slushMixPre = saturate(uWeatherSurfaceParams.x * 1.15f) * smoothstep(0.02f, 0.35f, saturate(uWeatherSurfaceParams.y));
+    float3 unitN = normalize(input.normalWS);
+    float3 snowAlb = float3(0.86f, 0.89f, 0.94f);
+    float rough = 0.44f;
+
+    if (microFade > 0.01f)
+    {
+        const float mEps = 0.014f;
+        const float hC = preSbEvalSnowMicroH(worldPosAbs.xy, wDir, wPerp);
+        const float hX = preSbEvalSnowMicroH(worldPosAbs.xy + float2(mEps, 0.0f), wDir, wPerp);
+        const float hY = preSbEvalSnowMicroH(worldPosAbs.xy + float2(0.0f, mEps), wDir, wPerp);
+        const float2 mGrad = float2(hX - hC, hY - hC) * (0.016f * microFade / mEps);
+        unitN = normalize(unitN + float3(-mGrad.x, -mGrad.y, 0.0f));
+        // Subtle crisp powder micro-cavity shading in PrimaryAlbedo keeps DLSS-RR & DXR razor-sharp
+        snowAlb *= (0.965f + 0.070f * hC * microFade);
+    }
+
+    const uint p5Flags = uint(uWeatherFlowRainParams.w + 0.5f);
+    if ((p5Flags & 1u) != 0u && uWeatherSnowTrailParams.z > 1e-6f && uWeatherFlowRainParams.z > 1e-3f)
+    {
+        const float2 tUv = (worldPosAbs.xy - uWeatherSnowTrailParams.xy) * uWeatherSnowTrailParams.z + 0.5f;
+        if (tUv.x > 0.01f && tUv.x < 0.99f && tUv.y > 0.01f && tUv.y < 0.99f)
+        {
+            Texture2D<float4> trailTexPre = ResourceDescriptorHeap[uSrvHeapFrameBase + 8199u];
+            SamplerState sClampPre = SamplerDescriptorHeap[(uPassAux & 0x30u) + 8u];
+            const float4 rawPre = trailTexPre.SampleLevel(sClampPre, preSbQuinticTrailUv(trailTexPre, tUv), 0.0f);
+            const float sigWPre = rawPre.r + rawPre.g;
+            if (sigWPre > 1e-4f)
+            {
+                const float stampZPre = (rawPre.b / sigWPre) + uWeatherFrontTiming.w;
+                const float zMaskPre = 1.0f - smoothstep(0.45f, 0.92f, abs(worldPosAbs.z - stampZPre));
+                const float wPre = zMaskPre * saturate(uWeatherFlowRainParams.z);
+                const float compPre = saturate(rawPre.r) * wPre;
+                const float rimPre = saturate(rawPre.g) * wPre;
+                const float freshPre = saturate(rawPre.a) * wPre;
+                if (camDist < 20.0f && (compPre + rimPre) > 0.01f)
+                {
+                    const float tStepUv = 0.024f * uWeatherSnowTrailParams.z;
+                    const float tHR = preSbSampleTrailHeightZMasked(trailTexPre, sClampPre, tUv + float2( tStepUv, 0.0f), worldPosAbs.z);
+                    const float tHL = preSbSampleTrailHeightZMasked(trailTexPre, sClampPre, tUv + float2(-tStepUv, 0.0f), worldPosAbs.z);
+                    const float tHU = preSbSampleTrailHeightZMasked(trailTexPre, sClampPre, tUv + float2(0.0f,  tStepUv), worldPosAbs.z);
+                    const float tHD = preSbSampleTrailHeightZMasked(trailTexPre, sClampPre, tUv + float2(0.0f, -tStepUv), worldPosAbs.z);
+                    const float tScale = clamp(uWeatherSnowTrailParams.w * 4.5f, 0.25f, 1.45f) * zMaskPre * saturate(1.0f - camDist * 0.05f);
+                    unitN = normalize(unitN + float3(-(tHR - tHL) * tScale, -(tHU - tHD) * tScale, 0.0f));
+                }
+                snowAlb = lerp(snowAlb, snowAlb * float3(0.54f, 0.70f, 0.91f), compPre * 0.62f) * (1.0f + rimPre * 0.08f);
+                rough = lerp(0.44f, 0.22f, compPre * (0.55f + 0.45f * freshPre));
+            }
+        }
+    }
+    snowAlb *= lerp(float3(1.0f, 1.0f, 1.0f), float3(0.78f, 0.82f, 0.88f), slushMixPre * 0.65f);
+    rough = lerp(rough, 0.18f, slushMixPre * 0.78f);
+    const float2 octNormal = encodeOctahedralUnorm(unitN);
+    outMrt.velocityPx = motionPx;
+    outMrt.thinGBuffer = float4(octNormal.x, octNormal.y, rough, 0.0f);
+    outMrt.primaryAlbedo = float4(prepassLinearToSrgbRgb(saturate(snowAlb)), 3.0f * (1.0f / 255.0f));
+    return outMrt;
+}
+)") + firedodo_d3d12_fur_shell_class::firedodoBuildFurShellSharedHlsl(
+    firedodo_d3d12_cutover::kDirectNativeFurCombSrvSlot, true) + std::string(R"(
+// ============================================================================
+// Fas 3: GPU-Instanced Hashed-Alpha Fur Shells (Prepass + Velocity + ThinGBuffer)
+// ============================================================================
+struct VSFurShellPrepassOut
+{
+    VSPrepassBindlessOut base;
+    float4 furShellParams : TEXCOORD9; // x=hGlobal, y=shellIdx, z=solidCollarFlag, w=cellM
+};
+
+VSFurShellPrepassOut VSFurShellPrepassBindlessMain(VSPrepassBindlessIn input)
+{
+    VSFurShellPrepassOut fo;
+    fo.base.positionCS = float4(2.0f, 2.0f, 2.0f, 1.0f);
+    fo.base.currClip = fo.base.positionCS;
+    fo.base.prevClip = fo.base.positionCS;
+    fo.base.normalWS = float3(0.0f, 0.0f, 1.0f);
+    fo.base.uv = float2(0.0f, 0.0f);
+    fo.base.worldCamRel = float3(0.0f, 0.0f, 0.0f);
+    fo.base.vertColor = float4(1.0f, 1.0f, 1.0f, 1.0f);
+    fo.base.drawPktIdx = 0u;
+    fo.base.lodDitherBits = 0u;
+    fo.base.tangentWS = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    fo.furShellParams = float4(0.0f, 0.0f, 0.0f, 0.0016f);
+
+    // Fixed uDrawPacketIndex (SV_InstanceID is shellIdx in [0..N-1]).
+    const uint lodDitherBits = uDrawPacketIndex & 0xFF800000u;
+    const uint drawPktIdx = uDrawPacketIndex & 0x007FFFFFu;
+    const FiredodoGpuDrawPacket pkt = gDrawPackets[drawPktIdx];
+    uint matFlags = 0u;
+    float litCutoff = 0.0f;
+    bindlessResolvePrepassFlagsAndLitCutoff(pkt, matFlags, litCutoff);
+
+    precise float4 localPos4 = float4(input.position, 1.0f);
+    precise float3 baseCurrWorldPos = firedodoWorldPosCamRel(pkt, localPos4);
+
+    const uint arenaMode = (pkt.metaPacked.z >> 30u);
+    const uint skinnedBaseVert = (pkt.metaPacked.z & 0x0FFFFFFFu);
+    float3 prevLocalPos = input.position;
+    uint packedVertTangent = 0u;
+    if (arenaMode >= 2u)
+    {
+        const uint4 prevEntry = gPrevSkinnedPos[skinnedBaseVert + input.vertexId];
+        if (arenaMode == 2u)
+        {
+            prevLocalPos = asfloat(prevEntry.xyz);
+        }
+        if ((pkt.metaPacked.x & 4096u) == 0u)
+        {
+            packedVertTangent = prevEntry.w;
+        }
+    }
+    const float4 prevLocalPos4 = float4(prevLocalPos, 1.0f);
+    float4 prevR0 = pkt.prevWorldRow0;
+    float4 prevR1 = pkt.prevWorldRow1;
+    float4 prevR2 = pkt.prevWorldRow2;
+    if ((uPassModeAndFlags & 524288u) != 0u)
+    {
+        prevR0.w -= uFrameCameraOriginAndTime.x;
+        prevR1.w -= uFrameCameraOriginAndTime.y;
+        prevR2.w -= uFrameCameraOriginAndTime.z;
+    }
+    const float3 basePrevWorldPos = float3(
+        dot(prevR0, prevLocalPos4),
+        dot(prevR1, prevLocalPos4),
+        dot(prevR2, prevLocalPos4));
+
+    float3 tWS = float3(0.0f, 0.0f, 0.0f);
+    float tSign = 0.0f;
+    bool hasValidTan = false;
+    float3 tLocal = float3(0.0f, 0.0f, 0.0f);
+    float tLocalSign = 0.0f;
+    if (packedVertTangent != 0u && firedodoPrepassDecodeOctTangent15x2(packedVertTangent, tLocal, tLocalSign))
+    {
+        const float3 tRaw = float3(
+            dot(pkt.worldRow0.xyz, tLocal),
+            dot(pkt.worldRow1.xyz, tLocal),
+            dot(pkt.worldRow2.xyz, tLocal));
+        const float tLenSq = dot(tRaw, tRaw);
+        if (tLenSq > 1e-10f && isfinite(tLenSq))
+        {
+            const float wDet = dot(cross(pkt.worldRow0.xyz, pkt.worldRow1.xyz), pkt.worldRow2.xyz);
+            tWS = tRaw * rsqrt(tLenSq);
+            tSign = (wDet < 0.0f) ? -tLocalSign : tLocalSign;
+            hasValidTan = true;
+        }
+    }
+
+    precise float3 worldPos = baseCurrWorldPos;
+    float3 prevWorldPos = basePrevWorldPos;
+    float3 nWS = float3(0.0f, 0.0f, 1.0f);
+    float shellH = 0.0f;
+    float solidCollar = 0.0f;
+    float cellM = 0.0016f;
+    if (!firedodoFurShellEvalExtrusion(
+            input.vertexId, input.instanceId, pkt, input.normal,
+            baseCurrWorldPos, basePrevWorldPos, tWS, tSign, hasValidTan,
+            worldPos, prevWorldPos, nWS, shellH, solidCollar, cellM))
+    {
+        const float cullNan = asfloat(0x7FC00000u);
+        fo.base.positionCS = float4(cullNan, cullNan, cullNan, cullNan);
+        return fo;
+    }
+
+    precise float4 posCS = mul(uUnjitteredViewProj, float4(worldPos, 1.0f));
+    fo.base.positionCS = posCS;
+    fo.base.currClip = posCS;
+    fo.base.prevClip = mul(uPrevViewProjForCurrCamRel, float4(prevWorldPos, 1.0f));
+    fo.base.worldCamRel = worldPos;
+    fo.base.normalWS = nWS;
+    fo.base.tangentWS = hasValidTan ? float4(tWS, tSign) : float4(0.0f, 0.0f, 0.0f, 0.0f);
+    fo.base.uv = firedodoApplyDrawTexMatrix2x3(pkt, input.uv);
+    fo.base.vertColor = input.color;
+    fo.base.drawPktIdx = drawPktIdx;
+    fo.base.lodDitherBits = lodDitherBits;
+    fo.furShellParams = float4(shellH, float(input.instanceId), solidCollar, cellM);
+    return fo;
+}
+
+PSPrepassMrtOut PSFurShellPrepassBindlessMain(VSFurShellPrepassOut input, bool isFrontFace : SV_IsFrontFace)
+{
+    const FiredodoGpuDrawPacket pkt = gDrawPackets[input.base.drawPktIdx];
+    uint matFlags = 0u;
+    float litCutoff = 0.0f;
+    bindlessResolvePrepassFlagsAndLitCutoff(pkt, matFlags, litCutoff);
+    matFlags |= 16384u; // Hashed Alpha cutout bit for ThinGBuffer/DXR/DLSS-RR parity
+
+    Texture2D<float4> baseTex = ResourceDescriptorHeap[NonUniformResourceIndex(uSrvHeapFrameBase + min(pkt.srvHeapIndices.x, 32767u))];
+    SamplerState baseSamp = SamplerDescriptorHeap[NonUniformResourceIndex((uPassAux & 0x30u) + (pkt.metaPacked.x & 7u))];
+    const float4 texSample = baseTex.Sample(baseSamp, input.base.uv);
+    const float authoredAlpha = saturate(texSample.a * input.base.vertColor.a * pkt.baseColorFactor.a);
+
+    const float3 dPdx = ddx(input.base.worldCamRel);
+    const float3 dPdy = ddy(input.base.worldCamRel);
+    const float2 dUvDx = ddx(input.base.uv);
+    const float2 dUvDy = ddy(input.base.uv);
+    const float3 rawN = normalize(input.base.normalWS);
+    const float3 geomN = isFrontFace ? rawN : -rawN;
+
+    float2 furSlope = float2(0.0f, 0.0f);
+    float furLodW = 0.0f;
+    const float furStrength = clamp(uSkinDetailParams.z, 0.0f, 2.0f);
+    if (!firedodoFurShellInstancedAlphaTest(
+            input.base.uv, dUvDx, dUvDy, dPdx, dPdy, geomN,
+            input.furShellParams.x, uint(input.furShellParams.y + 0.5f),
+            input.furShellParams.z, input.furShellParams.w,
+            authoredAlpha, furStrength,
+            input.base.worldCamRel, uFrameCameraOriginAndTime.xyz,
+            uint(uWaveDVisualParams.w), furSlope, furLodW))
+    {
+        discard;
+    }
+
+    float3 furPreAlbedoSrgb = texSample.rgb;
+    VSPrepassBindlessOut preOutIn = input.base;
+    if (input.furShellParams.z < 0.5f && furStrength > 1e-3f)
+    {
+        // Bake root-to-tip fur AO + multiple-scatter tint into PrimaryAlbedo so DXR GI / DLSS-RR
+        // preserve rich depth between deep yarn roots and bright outer fiber tips even in full shade.
+        const float hPre = saturate(input.furShellParams.x);
+        const float rootAo = lerp(1.0f, lerp(0.34f, 1.0f, pow(hPre, 0.72f)), saturate(furStrength));
+        const float3 linAlb = pow(saturate(texSample.rgb), 2.2f);
+        const float luma = dot(linAlb, float3(0.2126f, 0.7152f, 0.0722f));
+        const float3 ratio = clamp(linAlb / max(luma, 0.02f), 0.04f, 4.0f);
+        const float3 satAlb = linAlb * pow(ratio, 0.32f);
+        const float rootW = (1.0f - hPre) * saturate(furStrength) * 0.42f;
+        const float3 shadedLin = lerp(linAlb, min(satAlb, linAlb * 1.35f), rootW) * rootAo;
+        furPreAlbedoSrgb = pow(saturate(shadedLin), 1.0f / 2.2f);
+
+        const float slopeLenSq = dot(furSlope, furSlope);
+        const float uvDet = dUvDx.x * dUvDy.y - dUvDx.y * dUvDy.x;
+        if (slopeLenSq > 1e-6f && abs(uvDet) > 1e-18f && furLodW > 1e-4f)
+        {
+            const float3 tDirRaw = dPdx * dUvDy.y - dPdy * dUvDx.y;
+            const float3 bDirRaw = dPdy * dUvDx.x - dPdx * dUvDy.x;
+            const float tLenSq = dot(tDirRaw, tDirRaw);
+            const float bLenSq = dot(bDirRaw, bDirRaw);
+            if (tLenSq > 1e-14f && bLenSq > 1e-14f)
+            {
+                const float uvSign = (uvDet < 0.0f) ? -1.0f : 1.0f;
+                const float3 tU = tDirRaw * (rsqrt(tLenSq) * uvSign);
+                const float3 tV = bDirRaw * (rsqrt(bLenSq) * uvSign);
+                const float3 nudgedN = preOutIn.normalWS + (tU * furSlope.x + tV * furSlope.y) * (0.24f * furLodW * saturate(furStrength));
+                const float nLenSq = dot(nudgedN, nudgedN);
+                if (nLenSq > 1e-6f && isfinite(nLenSq))
+                {
+                    preOutIn.normalWS = nudgedN * rsqrt(nLenSq);
+                }
+            }
+        }
+    }
+
+    return buildBindlessPrepassMrtOutput(preOutIn, pkt, matFlags, true, furPreAlbedoSrgb, isFrontFace);
 }
 )");
     return kBindlessPrepassHlsl.c_str();
@@ -2108,6 +3123,159 @@ uint resolveGpuLodForDraw(
     }
     return chosenLod;
 }
+)") + std::string(R"(
+uint resolveAvailableLodFromMask(uint availMask, uint targetLod)
+{
+    const uint avail = availMask & 15u;
+    uint chosenLod = targetLod;
+    bool found = (avail == 0u) || ((avail & (1u << targetLod)) != 0u);
+    [unroll]
+    for (uint d = 1u; d <= 3u; ++d)
+    {
+        if (!found && targetLod + d <= 3u && (avail & (1u << (targetLod + d))) != 0u)
+        {
+            chosenLod = targetLod + d;
+            found = true;
+        }
+        if (!found && targetLod >= d && (avail & (1u << (targetLod - d))) != 0u)
+        {
+            chosenLod = targetLod - d;
+            found = true;
+        }
+    }
+    return chosenLod;
+}
+
+// Wildfire Smooth Static LOD Transitions: within a +-22% band around each SL LOD threshold
+// (0.03, 0.06, 0.24), emits complementary Bayer 4x4 dither masks (covA + covB == 254, invert=0/1)
+// so adjacent LODs partition every 4x4 pixel block without holes or overlap.
+bool resolveGpuLodCrossfadeForDraw(
+    FiredodoGpuCullBounds rawWorldOrCamBounds,
+    out uint outIndexCountA,
+    out uint outFirstIndexA,
+    out int  outBaseVertexA,
+    out uint outDitherBitsA,
+    out uint outIndexCountB,
+    out uint outFirstIndexB,
+    out int  outBaseVertexB,
+    out uint outDitherBitsB)
+{
+    outIndexCountA = rawWorldOrCamBounds.indexCount;
+    outFirstIndexA = rawWorldOrCamBounds.firstIndex;
+    outBaseVertexA = rawWorldOrCamBounds.baseVertex;
+    outDitherBitsA = 0u;
+    outIndexCountB = 0u;
+    outFirstIndexB = 0u;
+    outBaseVertexB = 0;
+    outDitherBitsB = 0u;
+
+    if ((uCullModeFlags & 256u) == 0u || (rawWorldOrCamBounds.cullFlags & 1u) == 0u)
+    {
+        return false;
+    }
+    const FiredodoGpuLodEntry lodEntry = gLodTable[rawWorldOrCamBounds.drawPacketIdx];
+    if ((lodEntry.sceneFlags & 1u) == 0u)
+    {
+        return false;
+    }
+
+    const float3 camRelCenter = 0.5f * (rawWorldOrCamBounds.minCamRel + rawWorldOrCamBounds.maxCamRel) - uCameraOriginWorld;
+    const float3 aabbNearest = clamp(uCameraOriginWorld, rawWorldOrCamBounds.minCamRel, rawWorldOrCamBounds.maxCamRel);
+    const float aabbSurfDist = length(aabbNearest - uCameraOriginWorld);
+    const float camDist = (aabbSurfDist <= 4.0f)
+        ? aabbSurfDist
+        : min(length(camRelCenter), aabbSurfDist + max(lodEntry.lodRadius * 0.5f, 1.0f));
+    float effDist = max(camDist, 0.01f);
+    const float rampDist = max(uLodFactor * 2.0f, 0.01f);
+    if (effDist < rampDist)
+    {
+        const float r = effDist / rampDist;
+        effDist = r * r * rampDist;
+    }
+    effDist *= 1.04719755f; // Match LLVOVolume::calcLOD() F_PI / 3.0f
+    const float tanAngle = (uLodFactor * lodEntry.lodRadius) / max(effDist, 0.01f);
+    const uint avail = lodEntry.availLodMask & 15u;
+
+    const bool allowSmooth =
+        ((uCullModeFlags & 2048u) != 0u) &&
+        ((rawWorldOrCamBounds.cullFlags & (4u | 8u)) == 0u) &&
+        (rawWorldOrCamBounds.drawPacketIdx <= 0x007FFFFFu);
+    if (allowSmooth)
+    {
+        static const float kThresholds[3] = {0.03f, 0.06f, 0.24f};
+        [unroll]
+        for (uint k = 0u; k < 3u; ++k)
+        {
+            const float thresh = kThresholds[k];
+            const float lo = thresh * 0.78f;
+            const float hi = thresh * 1.22f;
+            if (tanAngle > lo && tanAngle < hi)
+            {
+                const uint coarseLod = resolveAvailableLodFromMask(avail, k);
+                const uint fineLod = resolveAvailableLodFromMask(avail, k + 1u);
+                const uint icCoarse = lodEntry.lodIndexCount[coarseLod];
+                const uint icFine = lodEntry.lodIndexCount[fineLod];
+                const uint fiCoarse = lodEntry.lodFirstIndex[coarseLod];
+                const uint fiFine = lodEntry.lodFirstIndex[fineLod];
+                const int  bvCoarse = lodEntry.lodBaseVertex[coarseLod];
+                const int  bvFine = lodEntry.lodBaseVertex[fineLod];
+                if (coarseLod != fineLod &&
+                    icCoarse >= 3u && icFine >= 3u &&
+                    (fiCoarse != fiFine || icCoarse != icFine || bvCoarse != bvFine))
+                {
+                    const float t = smoothstep(lo, hi, tanAngle);
+                    const uint covA = uint(round((1.0f - t) * 254.0f));
+                    if (covA >= 8u && covA <= 246u)
+                    {
+                        const uint covB = 254u - covA;
+                        outIndexCountA = icCoarse;
+                        outFirstIndexA = fiCoarse;
+                        outBaseVertexA = bvCoarse;
+                        outDitherBitsA = (covA << 23u);
+                        outIndexCountB = icFine;
+                        outFirstIndexB = fiFine;
+                        outBaseVertexB = bvFine;
+                        outDitherBitsB = (covB << 23u) | 0x80000000u;
+                        return true;
+                    }
+                    const uint solidLod = (covA > 246u) ? coarseLod : fineLod;
+                    const uint icSolid = lodEntry.lodIndexCount[solidLod];
+                    if (icSolid >= 3u)
+                    {
+                        outIndexCountA = icSolid;
+                        outFirstIndexA = lodEntry.lodFirstIndex[solidLod];
+                        outBaseVertexA = lodEntry.lodBaseVertex[solidLod];
+                    }
+                    return false;
+                }
+            }
+        }
+    }
+
+    uint targetLod = 3u;
+    if (tanAngle <= 0.03f)
+    {
+        targetLod = 0u;
+    }
+    else if (tanAngle <= 0.06f)
+    {
+        targetLod = 1u;
+    }
+    else if (tanAngle <= 0.24f)
+    {
+        targetLod = 2u;
+    }
+    const uint chosenLod = resolveAvailableLodFromMask(avail, targetLod);
+    const uint ic = lodEntry.lodIndexCount[chosenLod];
+    if (ic >= 3u)
+    {
+        outIndexCountA = ic;
+        outFirstIndexA = lodEntry.lodFirstIndex[chosenLod];
+        outBaseVertexA = lodEntry.lodBaseVertex[chosenLod];
+    }
+    return false;
+}
+)") + std::string(R"(
 
 static const uint kMaxActiveBuckets = 24u;
 static const uint kVisStateFrustumCulled   = 0u;
@@ -2366,6 +3534,7 @@ bool isOccludedInHiZ(
 }
 
 groupshared uint sClassifyBucketMask[64];
+groupshared uint sClassifyCrossfadeMask[64];
 groupshared uint sClassifyWaveOr[16];
 groupshared uint sInstBucketMask[64];
 groupshared uint sInstFirstIdx[64];
@@ -2453,9 +3622,10 @@ void coalesceGroupStaticInstances(
     outExtraInst = runLen - 1u;
 }
 
-void writeGroupBucketCounts(uint tid, uint gidX, uint bucketMask)
+void writeGroupBucketCounts(uint tid, uint gidX, uint bucketMask, bool isCrossfading)
 {
     sClassifyBucketMask[tid] = bucketMask;
+    sClassifyCrossfadeMask[tid] = isCrossfading ? bucketMask : 0u;
 #if (__SHADER_TARGET_MAJOR >= 6) && !defined(FIREDODO_DISABLE_WAVE_INTRINSICS)
     const uint laneCount = WaveGetLaneCount();
     const uint waveIdx = tid / laneCount;
@@ -2485,13 +3655,17 @@ void writeGroupBucketCounts(uint tid, uint gidX, uint bucketMask)
 #endif
         uint lo = 0u;
         uint hi = 0u;
+        uint fadeLo = 0u;
+        uint fadeHi = 0u;
         [unroll]
         for (uint k = 0u; k < 32u; ++k)
         {
             lo |= (((sClassifyBucketMask[k] >> tid) & 1u) << k);
             hi |= (((sClassifyBucketMask[k + 32u] >> tid) & 1u) << k);
+            fadeLo |= (((sClassifyCrossfadeMask[k] >> tid) & 1u) << k);
+            fadeHi |= (((sClassifyCrossfadeMask[k + 32u] >> tid) & 1u) << k);
         }
-        const uint totalInGroup = countbits(lo) + countbits(hi);
+        const uint totalInGroup = countbits(lo) + countbits(hi) + countbits(fadeLo) + countbits(fadeHi);
         uGroupCountsOrOffsetsOut.Store((gidX * kMaxActiveBuckets + tid) * 4u, totalInGroup);
     }
 }
@@ -2511,6 +3685,7 @@ void CSCullClassifyStage1Main(
     int  effBaseVertex = 0;
     uint drawPktIdxForInst = 0u;
     bool staticInstEligible = false;
+    bool crossfadeActiveStage1 = false;
 
     if (drawIdx < uDrawCount)
     {
@@ -2530,7 +3705,18 @@ void CSCullClassifyStage1Main(
         staticInstEligible = ((b.cullFlags & (4u | 8u)) == 0u);
         if (!skipMain && effIndexCount > 0u)
         {
-            resolveGpuLodForDraw(bRaw, effIndexCount, effFirstIndex, effBaseVertex);
+            uint ditherBitsAUnused = 0u;
+            uint icBUnused = 0u;
+            uint fiBUnused = 0u;
+            int  bvBUnused = 0;
+            uint ditherBitsBUnused = 0u;
+            crossfadeActiveStage1 = resolveGpuLodCrossfadeForDraw(
+                bRaw, effIndexCount, effFirstIndex, effBaseVertex, ditherBitsAUnused,
+                icBUnused, fiBUnused, bvBUnused, ditherBitsBUnused);
+            if (crossfadeActiveStage1)
+            {
+                staticInstEligible = false;
+            }
         }
         const uint reqShadowCasterMask = (uCullModeFlags & (32u | 64u));
         const bool casterAllowed = (reqShadowCasterMask == 0u) ||
@@ -2612,12 +3798,18 @@ void CSCullClassifyStage1Main(
     uint extraInstStage1 = 0u;
     coalesceGroupStaticInstances(
         tid, bucketMask, staticInstEligible, effFirstIndex, effIndexCount, effBaseVertex, drawPktIdxForInst, extraInstStage1);
+    const bool emitCrossfadeS1 = crossfadeActiveStage1 && (bucketMask != 0u);
     if (drawIdx < uDrawCount)
     {
-        uVisFlagsOut.Store(drawIdx * 4u, bucketMask | ((extraInstStage1 & 0xFu) << 24u) | (visState << 28u));
+        uVisFlagsOut.Store(
+            drawIdx * 4u,
+            (bucketMask & 0x007FFFFFu) |
+            (emitCrossfadeS1 ? 0x00800000u : 0u) |
+            ((extraInstStage1 & 0xFu) << 24u) |
+            (visState << 28u));
     }
 
-    writeGroupBucketCounts(tid, gid.x, bucketMask);
+    writeGroupBucketCounts(tid, gid.x, bucketMask, emitCrossfadeS1);
 }
 
 [numthreads(64, 1, 1)]
@@ -2635,6 +3827,7 @@ void CSCullClassifyStage2Main(
     int  effBaseVertex = 0;
     uint drawPktIdxForInst = 0u;
     bool staticInstEligible = false;
+    bool crossfadeActiveStage2 = false;
 
     if (drawIdx < uDrawCount)
     {
@@ -2659,7 +3852,18 @@ void CSCullClassifyStage2Main(
             staticInstEligible = ((b.cullFlags & (4u | 8u)) == 0u);
             if (!skipMain && effIndexCount > 0u)
             {
-                resolveGpuLodForDraw(bRaw, effIndexCount, effFirstIndex, effBaseVertex);
+                uint ditherBitsAUnused = 0u;
+                uint icBUnused = 0u;
+                uint fiBUnused = 0u;
+                int  bvBUnused = 0;
+                uint ditherBitsBUnused = 0u;
+                crossfadeActiveStage2 = resolveGpuLodCrossfadeForDraw(
+                    bRaw, effIndexCount, effFirstIndex, effBaseVertex, ditherBitsAUnused,
+                    icBUnused, fiBUnused, bvBUnused, ditherBitsBUnused);
+                if (crossfadeActiveStage2)
+                {
+                    staticInstEligible = false;
+                }
             }
             const uint reqShadowCasterMask = (uCullModeFlags & (32u | 64u));
             const bool casterAllowed = (reqShadowCasterMask == 0u) ||
@@ -2731,12 +3935,18 @@ void CSCullClassifyStage2Main(
     uint extraInstStage2 = 0u;
     coalesceGroupStaticInstances(
         tid, bucketMask, staticInstEligible, effFirstIndex, effIndexCount, effBaseVertex, drawPktIdxForInst, extraInstStage2);
+    const bool emitCrossfadeS2 = crossfadeActiveStage2 && (bucketMask != 0u);
     if (drawIdx < uDrawCount)
     {
-        uVisFlagsOut.Store(drawIdx * 4u, bucketMask | ((extraInstStage2 & 0xFu) << 24u) | (visState << 28u));
+        uVisFlagsOut.Store(
+            drawIdx * 4u,
+            (bucketMask & 0x007FFFFFu) |
+            (emitCrossfadeS2 ? 0x00800000u : 0u) |
+            ((extraInstStage2 & 0xFu) << 24u) |
+            (visState << 28u));
     }
 
-    writeGroupBucketCounts(tid, gid.x, bucketMask);
+    writeGroupBucketCounts(tid, gid.x, bucketMask, emitCrossfadeS2);
 }
 )") + std::string(R"(
 groupshared uint sPrefixScan[256];
@@ -2853,7 +4063,9 @@ void CSBucketPrefixScanMain(uint3 gtid : SV_GroupThreadID)
 }
 
 groupshared uint  sEmitThreadMask[64];
+groupshared uint  sEmitCrossfadeMask[64];
 groupshared uint2 sEmitBucketBallot[24];
+groupshared uint2 sEmitCrossfadeBallot[24];
 
 [numthreads(64, 1, 1)]
 void CSEmitIndirectOrderedMain(
@@ -2873,21 +4085,28 @@ void CSEmitIndirectOrderedMain(
     {
         visWord = tVisFlagsIn.Load(drawIdx * 4u);
     }
-    const uint bucketMask = (visWord & ((1u << kMaxActiveBuckets) - 1u));
+    const uint bucketMask = (visWord & 0x007FFFFFu);
+    const bool isCrossfadeSlot = ((visWord & 0x00800000u) != 0u);
     sEmitThreadMask[tid] = bucketMask;
+    sEmitCrossfadeMask[tid] = isCrossfadeSlot ? bucketMask : 0u;
     GroupMemoryBarrierWithGroupSync();
 
     if (tid < activeBuckets)
     {
         uint lo = 0u;
         uint hi = 0u;
+        uint fadeLo = 0u;
+        uint fadeHi = 0u;
         [unroll]
         for (uint k = 0u; k < 32u; ++k)
         {
             lo |= (((sEmitThreadMask[k] >> tid) & 1u) << k);
             hi |= (((sEmitThreadMask[k + 32u] >> tid) & 1u) << k);
+            fadeLo |= (((sEmitCrossfadeMask[k] >> tid) & 1u) << k);
+            fadeHi |= (((sEmitCrossfadeMask[k + 32u] >> tid) & 1u) << k);
         }
         sEmitBucketBallot[tid] = uint2(lo, hi);
+        sEmitCrossfadeBallot[tid] = uint2(fadeLo, fadeHi);
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -2902,10 +4121,18 @@ void CSEmitIndirectOrderedMain(
         const FiredodoGpuCullBounds bnd = gCullBounds[slotIdx];
         uint effIndexCount = bnd.indexCount;
         uint effFirstIndex = bnd.firstIndex;
-        int effBaseVertex = bnd.baseVertex;
+        int  effBaseVertex = bnd.baseVertex;
+        uint ditherBitsA = 0u;
+        uint effIndexCountB = 0u;
+        uint effFirstIndexB = 0u;
+        int  effBaseVertexB = 0;
+        uint ditherBitsB = 0u;
+        bool crossfadeActive = false;
         if (effIndexCount > 0u)
         {
-            resolveGpuLodForDraw(bnd, effIndexCount, effFirstIndex, effBaseVertex);
+            crossfadeActive = resolveGpuLodCrossfadeForDraw(
+                bnd, effIndexCount, effFirstIndex, effBaseVertex, ditherBitsA,
+                effIndexCountB, effFirstIndexB, effBaseVertexB, ditherBitsB);
         }
         if (effIndexCount > 0u)
         {
@@ -2917,31 +4144,48 @@ void CSEmitIndirectOrderedMain(
                 if (b < activeBuckets)
                 {
                     const uint2 ballot = sEmitBucketBallot[b];
+                    const uint2 fadeBallot = sEmitCrossfadeBallot[b];
                     uint localRank = 0u;
                     if (tid < 32u)
                     {
                         const uint loMask = (tid == 0u) ? 0u : ((1u << tid) - 1u);
-                        localRank = countbits(ballot.x & loMask);
+                        localRank = countbits(ballot.x & loMask) + countbits(fadeBallot.x & loMask);
                     }
                     else
                     {
                         const uint hiBit = tid - 32u;
                         const uint hiMask = (hiBit == 0u) ? 0u : ((1u << hiBit) - 1u);
-                        localRank = countbits(ballot.x) + countbits(ballot.y & hiMask);
+                        localRank = countbits(ballot.x) + countbits(fadeBallot.x) +
+                                    countbits(ballot.y & hiMask) + countbits(fadeBallot.y & hiMask);
                     }
 
                     const uint groupBase = tGroupCountsIn.Load((gid.x * kMaxActiveBuckets + b) * 4u);
                     const uint dstCmdIdx = groupBase + localRank;
                     if (dstCmdIdx < effMaxDraws)
                     {
-                        const uint instCount = 1u + ((visWord >> 24u) & 0xFu);
+                        const uint cleanPktIdx = bnd.drawPacketIdx & 0x007FFFFFu;
+                        const uint instCount = (isCrossfadeSlot || crossfadeActive) ? 1u : (1u + ((visWord >> 24u) & 0xFu));
+                        const uint pktIdxA = crossfadeActive ? (cleanPktIdx | ditherBitsA) : bnd.drawPacketIdx;
                         const uint cmdByteOffset = ((firstBucketSlotBase + b) * effMaxDraws + dstCmdIdx) * 24u;
                         uOutIndirectArgs.Store4(
                             cmdByteOffset + 0u,
-                            uint4(bnd.drawPacketIdx, effIndexCount, instCount, effFirstIndex));
+                            uint4(pktIdxA, effIndexCount, instCount, effFirstIndex));
                         uOutIndirectArgs.Store2(
                             cmdByteOffset + 16u,
                             uint2(asuint(effBaseVertex), 0u));
+
+                        if (isCrossfadeSlot && (dstCmdIdx + 1u) < effMaxDraws)
+                        {
+                            const uint pktIdxB = cleanPktIdx | ditherBitsB;
+                            const uint icB = crossfadeActive ? effIndexCountB : 0u;
+                            const uint cmdByteOffsetB = ((firstBucketSlotBase + b) * effMaxDraws + dstCmdIdx + 1u) * 24u;
+                            uOutIndirectArgs.Store4(
+                                cmdByteOffsetB + 0u,
+                                uint4(pktIdxB, icB, 1u, effFirstIndexB));
+                            uOutIndirectArgs.Store2(
+                                cmdByteOffsetB + 16u,
+                                uint2(asuint(effBaseVertexB), 0u));
+                        }
                     }
                 }
             }
@@ -3032,6 +4276,7 @@ static const uint kCullFlagShadowSelfOrNear3D     = 2048u;  // 1u << 11u
 static const uint kCullFlagShadowHasLocalCenter   = 4096u;  // 1u << 12u
 static const uint kCullFlagShadowHasFiniteBounds  = 8192u;  // 1u << 13u
 static const uint kCullFlagShadowArenaShift       = 14u;
+static const uint kCullFlagShadowMapsWithoutShift = 17u;
 
 FiredodoGpuCullBounds toCsmCamRelBounds(FiredodoGpuCullBounds b)
 {
@@ -3148,7 +4393,13 @@ uint classifyCsmDrawBuckets(FiredodoGpuCullBounds b)
         lane = isEffDynamic ? 1u : 0u; // StaticEffectiveDynamic vs StaticBaked
     }
 
-    const uint activeLaneCascadeMask = (lane == 0u) ? uActiveStaticCascadeMask : uActiveDynamicCascadeMask;
+    // Cascades that keep a stored map drawn without this still caster draw it on top, in lane 1.
+    const uint onTopCascadeMask = (lane == 0u)
+        ? ((b.cullFlags >> kCullFlagShadowMapsWithoutShift) & uActiveDynamicCascadeMask &
+           ~uActiveStaticCascadeMask & 15u)
+        : 0u;
+    const uint activeLaneCascadeMask =
+        (lane == 0u) ? (uActiveStaticCascadeMask | onTopCascadeMask) : uActiveDynamicCascadeMask;
     bool alive =
         (b.indexCount >= 3u) &&
         ((b.cullFlags & kCullFlagShadowEligible) != 0u) &&
@@ -3300,7 +4551,8 @@ uint classifyCsmDrawBuckets(FiredodoGpuCullBounds b)
         {
             if ((csmMask & (1u << ci)) != 0u)
             {
-                const uint bIdx = (lane * 8u) + (ci * 2u) + psoKind;
+                const uint laneCi = ((onTopCascadeMask & (1u << ci)) != 0u) ? 1u : lane;
+                const uint bIdx = (laneCi * 8u) + (ci * 2u) + psoKind;
                 bucketMask |= (1u << bIdx);
             }
         }
@@ -3705,8 +4957,8 @@ cbuffer ClusterBuildCb : register(b0)
     uint   gClusterY;
     uint   gClusterZ;
     uint   gMaxIndices;
-    uint   gPad0;
-    uint   gPad1;
+    float  gProjOffsetX;
+    float  gProjOffsetY;
     uint   gPad2;
 };
 
@@ -3730,16 +4982,15 @@ float sqDistPointAabb(float3 p, float3 bMin, float3 bMax)
     return dot(d, d);
 }
 
+groupshared float4 sClusterLightPosRad[64];
+
 [numthreads(8, 8, 1)]
-void CSClusterLightBuildMain(uint3 dtid : SV_DispatchThreadID)
+void CSClusterLightBuildMain(uint3 dtid : SV_DispatchThreadID, uint gidx : SV_GroupIndex)
 {
-    if (dtid.x >= gClusterX || dtid.y >= gClusterY || dtid.z >= gClusterZ)
-    {
-        return;
-    }
-    const uint tx = dtid.x;
-    const uint ty = dtid.y;
-    const uint tz = dtid.z;
+    const bool inBounds = (dtid.x < gClusterX && dtid.y < gClusterY && dtid.z < gClusterZ);
+    const uint tx = min(dtid.x, max(gClusterX, 1u) - 1u);
+    const uint ty = min(dtid.y, max(gClusterY, 1u) - 1u);
+    const uint tz = min(dtid.z, max(gClusterZ, 1u) - 1u);
     const float invX = rcp(float(gClusterX));
     const float invY = rcp(float(gClusterY));
     const float padUvX = 1.0f / 64.0f;
@@ -3762,10 +5013,13 @@ void CSClusterLightBuildMain(uint3 dtid : SV_DispatchThreadID)
 
     const float pxScale = max(gProjScaleX, 0.1f);
     const float pyScale = max(gProjScaleY, 0.1f);
-    const float k0 = ndcX0 / pxScale;
-    const float k1 = ndcX1 / pxScale;
-    const float m0 = ndcY0 / pyScale;
-    const float m1 = ndcY1 / pyScale;
+    // Include off-center projection skew (proj[0][2], proj[1][2]) so high-res tiled snapshots
+    // (LLViewerCamera mZoomFactor > 1 sub-frustums) cull punctual lights against the active tile
+    // instead of the screen center (eliminating blocky 16x9 cluster-clipped lights/shadows).
+    const float k0 = (ndcX0 + gProjOffsetX) / pxScale;
+    const float k1 = (ndcX1 + gProjOffsetX) / pxScale;
+    const float m0 = (ndcY0 + gProjOffsetY) / pyScale;
+    const float m1 = (ndcY1 + gProjOffsetY) / pyScale;
 
     const float3 bMin = float3(min(k0 * d0, k0 * d1), min(m0 * d0, m0 * d1), -d1);
     const float3 bMax = float3(max(k1 * d0, k1 * d1), max(m1 * d0, m1 * d1), -d0);
@@ -3775,35 +5029,54 @@ void CSClusterLightBuildMain(uint3 dtid : SV_DispatchThreadID)
     const float3 nB = normalize(float3( 0.0f,  1.0f,  m0));
     const float3 nT = normalize(float3( 0.0f, -1.0f, -m1));
 
-    const uint count = min(gLightCount, 128u);
+    // Clustered 512-light build with 64-light LDS cooperative chunks and 128-light per-cluster cap.
+    const uint count = min(gLightCount, 512u);
     uint localList[128];
     uint localCount = 0u;
-    for (uint li = 0u; li < count; ++li)
+    for (uint batchBase = 0u; batchBase < count; batchBase += 64u)
     {
-        const float4 posRad = gPunctualLights[li].posCamRelAndRadius;
-        const float r = posRad.w;
-        if (r <= 1e-4f)
+        const uint loadIdx = batchBase + gidx;
+        sClusterLightPosRad[gidx] = (loadIdx < count)
+            ? gPunctualLights[loadIdx].posCamRelAndRadius
+            : float4(0.0f, 0.0f, 0.0f, 0.0f);
+        GroupMemoryBarrierWithGroupSync();
+
+        if (inBounds && localCount < 128u)
         {
-            continue;
+            const uint batchCount = min(64u, count - batchBase);
+            for (uint bi = 0u; bi < batchCount; ++bi)
+            {
+                const float4 posRad = sClusterLightPosRad[bi];
+                const float r = posRad.w;
+                if (r <= 1e-4f)
+                {
+                    continue;
+                }
+                const float3 cVs = float3(
+                    dot(gViewRow0.xyz, posRad.xyz),
+                    dot(gViewRow1.xyz, posRad.xyz),
+                    dot(gViewRow2.xyz, posRad.xyz));
+                const float dLight = -cVs.z;
+                if (dLight + r < d0 || dLight - r > d1)
+                {
+                    continue;
+                }
+                if (sqDistPointAabb(cVs, bMin, bMax) > r * r)
+                {
+                    continue;
+                }
+                if (dot(nL, cVs) < -r || dot(nR, cVs) < -r || dot(nB, cVs) < -r || dot(nT, cVs) < -r)
+                {
+                    continue;
+                }
+                localList[localCount++] = batchBase + bi;
+                if (localCount >= 128u)
+                {
+                    break;
+                }
+            }
         }
-        const float3 cVs = float3(
-            dot(gViewRow0.xyz, posRad.xyz),
-            dot(gViewRow1.xyz, posRad.xyz),
-            dot(gViewRow2.xyz, posRad.xyz));
-        const float dLight = -cVs.z;
-        if (dLight + r < d0 || dLight - r > d1)
-        {
-            continue;
-        }
-        if (sqDistPointAabb(cVs, bMin, bMax) > r * r)
-        {
-            continue;
-        }
-        if (dot(nL, cVs) < -r || dot(nR, cVs) < -r || dot(nB, cVs) < -r || dot(nT, cVs) < -r)
-        {
-            continue;
-        }
-        localList[localCount++] = li;
+        GroupMemoryBarrierWithGroupSync();
     }
 
     const uint clusterIdx = (tz * gClusterY + ty) * gClusterX + tx;
@@ -3817,14 +5090,17 @@ void CSClusterLightBuildMain(uint3 dtid : SV_DispatchThreadID)
         InterlockedAdd(uClusterStats[0], waveTotalLights, waveWriteBase);
     }
     const uint writeOff = WaveReadLaneFirst(waveWriteBase) + waveLightOffset;
-    const uint avail = (localCount > 0u && writeOff < gMaxIndices)
+    const uint avail = (inBounds && localCount > 0u && writeOff < gMaxIndices)
         ? min(localCount, gMaxIndices - writeOff)
         : 0u;
     for (uint i = 0u; i < avail; ++i)
     {
         uClusterIndices[writeOff + i] = localList[i];
     }
-    uClusterGrid[clusterIdx] = (avail > 0u) ? uint2(writeOff, avail) : uint2(0u, 0u);
+    if (inBounds)
+    {
+        uClusterGrid[clusterIdx] = (avail > 0u) ? uint2(writeOff, avail) : uint2(0u, 0u);
+    }
 
     const uint waveNonEmpty = WaveActiveCountBits(avail > 0u);
     const uint waveAvailSum = WaveActiveSum(avail);
@@ -3836,26 +5112,29 @@ void CSClusterLightBuildMain(uint3 dtid : SV_DispatchThreadID)
         InterlockedMax(uClusterStats[3], waveAvailMax);
     }
 #else
-    if (localCount > 0u)
+    if (inBounds)
     {
-        uint writeOff = 0u;
-        InterlockedAdd(uClusterStats[0], localCount, writeOff);
-        const uint avail = (writeOff < gMaxIndices) ? min(localCount, gMaxIndices - writeOff) : 0u;
-        for (uint i = 0u; i < avail; ++i)
+        if (localCount > 0u)
         {
-            uClusterIndices[writeOff + i] = localList[i];
+            uint writeOff = 0u;
+            InterlockedAdd(uClusterStats[0], localCount, writeOff);
+            const uint avail = (writeOff < gMaxIndices) ? min(localCount, gMaxIndices - writeOff) : 0u;
+            for (uint i = 0u; i < avail; ++i)
+            {
+                uClusterIndices[writeOff + i] = localList[i];
+            }
+            uClusterGrid[clusterIdx] = uint2(writeOff, avail);
+            if (avail > 0u)
+            {
+                InterlockedAdd(uClusterStats[1], 1u);
+                InterlockedAdd(uClusterStats[2], avail);
+                InterlockedMax(uClusterStats[3], avail);
+            }
         }
-        uClusterGrid[clusterIdx] = uint2(writeOff, avail);
-        if (avail > 0u)
+        else
         {
-            InterlockedAdd(uClusterStats[1], 1u);
-            InterlockedAdd(uClusterStats[2], avail);
-            InterlockedMax(uClusterStats[3], avail);
+            uClusterGrid[clusterIdx] = uint2(0u, 0u);
         }
-    }
-    else
-    {
-        uClusterGrid[clusterIdx] = uint2(0u, 0u);
     }
 #endif
 }

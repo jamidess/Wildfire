@@ -56,6 +56,7 @@ private:
 public:
     std::string getRegionLabelIfExists(const std::string& name);
     void onRegionAddedCallback(const LLSD& notification, const LLSD& response);
+    static bool sSaveOnExit;
 
 private:
     LLSD mRegionMap;

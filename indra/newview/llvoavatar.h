@@ -956,6 +956,12 @@ public:
     void            updateMeshData();
     void            updateMeshVisibility();
     LLViewerTexture*        getBakedTexture(const U8 te);
+    // One bit per EBakedTextureIndex that the attachments show (Bakes on Mesh); 0 for a jelly doll.
+    U32             getAttachmentBakeMask() const { return mAttachmentBakeMask; }
+private:
+    U32             mAttachmentBakeMask = 0;
+
+public:
 
     // Matrix palette cache entry
     class alignas(16) MatrixPaletteCache

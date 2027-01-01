@@ -45,12 +45,7 @@
 			</text>
 		</panel>
 		<panel label="Diretórios" name="tab-dir">
-			<text name="cache_size_label_l">
-				Tamanho do cache de texturas ([https://wiki.firestormviewer.org/cache Ver recomendações?]):
-			</text>
-			<text name="asset_cache_size_label_l">
-				Tamanho do cache de assets:
-			</text>
+			<text name="one_cache_size_label">Tamanho do cache:</text>
 			<button label="Limpar cache de inventário" width="170" name="ClearInventoryCache" left="358"/>
 			<text name="Cache location">
 				Local do cache:

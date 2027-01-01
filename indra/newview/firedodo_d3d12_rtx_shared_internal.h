@@ -57,6 +57,7 @@ extern bool firedodoDispatchRenderFrameViaRenderThread(
 extern bool firedodoQueryDirectNativeDxrIndirectBounceEnabled() noexcept;
 extern bool firedodoQueryDirectNativeDxrReflectionsEnabled() noexcept;
 extern bool firedodoQueryDirectNativeDxrRestirDiEnabled() noexcept;
+extern bool firedodoQueryDirectNativeDxrRestirGiEnabled() noexcept;
 extern bool firedodoQueryDirectNativeDxrMultiBounceGiEnabled() noexcept;
 extern bool firedodoQueryDirectNativeDxrOpacityMicromapsEnabled() noexcept;
 extern void firedodoSetDxrOmmRuntimeTelemetry(bool sm69Active, bool ommEnabled, std::uint32_t ommBlasCount, std::uint64_t ommBytes, bool serSupported, bool serDispatchActive = false) noexcept;
@@ -75,6 +76,8 @@ extern void firedodoSetCurrentFrameDlssRrEvalDecision(bool willEvaluate) noexcep
 extern bool firedodoQueryCurrentFrameDlssRrEvalDecision() noexcept;
 extern void firedodoSetCurrentFrameSkipHandDenoiseForRr(bool skipHandDenoise) noexcept;
 extern bool firedodoQueryCurrentFrameSkipHandDenoiseForRr() noexcept;
+extern void firedodoSetCurrentFrameRestirTemporalDenoiseActive(bool active) noexcept;
+extern bool firedodoQueryCurrentFrameRestirTemporalDenoiseActive() noexcept;
 extern void firedodoSetCurrentFramePtReplaceIndirectActive(bool active) noexcept;
 extern bool firedodoQueryCurrentFramePtReplaceIndirectActive() noexcept;
 extern void firedodoSetCurrentFrameIndirectSplitValid(bool active) noexcept;
@@ -82,6 +85,7 @@ extern bool firedodoQueryCurrentFrameIndirectSplitValid() noexcept;
 extern void firedodoSetCurrentFrameWaterRtHalfValid(bool active) noexcept;
 extern bool firedodoQueryCurrentFrameWaterRtHalfValid() noexcept;
 extern bool firedodoIsDxrRestirDiReadyForFrame(std::uint32_t renderWidth, std::uint32_t renderHeight) noexcept;
+extern bool firedodoWasLastDxrRestirGiDispatched() noexcept;
 extern void firedodoResetDxrRestirHistoryForSnapshot() noexcept;
 extern void firedodoPublishDxrActivePunctualLightCount(std::uint32_t activeCount) noexcept;
 extern std::uint32_t firedodoQueryDxrActivePunctualLightCount() noexcept;
@@ -92,12 +96,32 @@ extern void firedodoQueryDxrOmmCoverageCounts(std::uint32_t* outHasOmm, std::uin
 extern std::uint64_t firedodoQueryWorldTexHeapSlotOmmVersion(std::uint32_t srvSlot) noexcept;
 extern void firedodoQueryDirectNativeDxrSunRadianceRgb(float outRgb[3]) noexcept;
 extern float firedodoQueryDirectNativeDxrProbeAmbScale() noexcept;
+extern void firedodoQueryDirectNativeDxrSkinLook(float outSkinLook[4]) noexcept;
+extern std::uint32_t firedodoQueryDirectNativeDxrLookFlagsBits() noexcept;
+extern void firedodoQueryDirectNativeDxrHitLight(float outHitLight[4]) noexcept;
+extern void firedodoQueryDirectNativeDxrSkyAmbient(float outSkyAmbAndMode[4], float outSkyTintAndValid[4]) noexcept;
+extern void firedodoQueryDirectNativeDxrSkyDome(
+    float outZenithAndOvercast[4],
+    float outHorizonAndHaze[4],
+    float outCloudColorAndCov[4],
+    float outOvercastDaylightAndScale[4],
+    float outCloudScrollScaleAndSunUp[4]) noexcept;
 extern void firedodoQueryDirectNativeDxrWaterParams(float outWaterParams[4], float outWaterFogColor[4]) noexcept;
 extern U32 firedodoQueryDirectNativeDxrDrawTexMatrixCount() noexcept;
 
 namespace firedodo_streamline
 {
     extern bool applyReflexModeWithFrameLimit(int mode, std::uint32_t frameLimitUs) noexcept;
+    extern bool isDlssSrInRetryCooldown() noexcept;
+    extern bool isDlssRrInRetryCooldown() noexcept;
+    extern bool hasDlssRrPendingRetryReady() noexcept;
+    extern bool isDlssRrPermanentlyFailed() noexcept;
+    extern void resetDlssSrFault() noexcept;
+    extern void resetDlssRrFault() noexcept;
+}
+namespace firedodo_d3d12_rtx
+{
+    bool shouldRecoverDlssFaultOnEnable(bool dlssEnabledNow, bool hasActiveFault, bool deviceHealthy) noexcept;
 }
 extern bool firedodoIsStagedDlssRrRuntimeAvailable() noexcept;
 extern bool firedodoQueryDirectNativeRrGuideResourcesV1(
@@ -115,7 +139,11 @@ extern bool firedodoQueryDirectNativeDxrSkinnedPartsV1(
     uint64_t* outSceneSerial,
     uint64_t* outWorldFence,
     ID3D12Resource** outSkinnedVbResource,
-    ID3D12Resource** outRiggedIbResource) noexcept;
+    ID3D12Resource** outRiggedIbResource,
+    std::vector<FiredodoGpuInstanceMetaV1>* outProxySubMeta = nullptr,
+    std::vector<std::array<float, 4>>* outProxySubExtras = nullptr,
+    ID3D12Resource** outDynamicVbResource = nullptr,
+    ID3D12Resource** outDynamicIbResource = nullptr) noexcept;
 extern bool firedodoQueryDirectNativeDxrStaticSnapshotMetaV1(
     ID3D12CommandQueue* consumerQueue,
     std::uint64_t* outSnapshotEpoch,
@@ -133,6 +161,65 @@ bool firedodoFinishPendingAsyncDxrComputeOnDirectQueue() noexcept;
 void firedodoDiscardPendingAsyncDxrComputeOnDeviceLost() noexcept;
 std::uint32_t firedodoQueryLastDxrBlasCompactedCount() noexcept;
 std::uint64_t firedodoQueryDxrGpuVramBytes() noexcept;
+std::uint64_t firedodoQueryBridgeDeferredReleaseBytes() noexcept;
+std::uint64_t firedodoQueryDxrReservedVramForResumeBytes() noexcept;
+bool firedodoIsUrgentSlabReclaimRequested() noexcept;
+std::uint32_t firedodoQueryDxrResumeWarmupStage() noexcept;
+void firedodoSetDxrTeleportBlasBurstActive(bool active) noexcept;
+bool firedodoQueryDxrTeleportBlasBurstActive() noexcept;
+
+namespace firedodo_dxr_blas_budget
+{
+    struct ColdStaticBlasBudget
+    {
+        std::uint32_t maxBuilds = 32u;
+        std::uint32_t maxNearBuilds = 48u;
+        std::uint32_t maxTris = 220000u;
+        std::uint32_t maxNearTris = 320000u;
+        std::int64_t  budgetUs = 2200;
+        std::int64_t  nearBudgetUs = 3200;
+    };
+
+    inline constexpr ColdStaticBlasBudget computeColdStaticBlasBudget(
+        std::uint32_t resumeWarmupStage,
+        bool isBlasCamMoving,
+        bool teleportBurstActive,
+        bool vramSoftPressure) noexcept
+    {
+        // Priority 1: Post-VRAM-pause recovery throttling (NEVER overridden by teleport burst).
+        if (resumeWarmupStage >= 3u)
+        {
+            return { 8u, 12u, 60000u, 100000u, 1000, 1500 };
+        }
+        if (resumeWarmupStage >= 1u)
+        {
+            return {
+                16u,
+                24u,
+                isBlasCamMoving ? 100000u : 220000u,
+                isBlasCamMoving ? 180000u : 320000u,
+                isBlasCamMoving ? 1200 : 2200,
+                isBlasCamMoving ? 2200 : 3200
+            };
+        }
+        // Priority 2: Short post-teleport arrival burst when VRAM is healthy (PT Phase 3.3).
+        if (teleportBurstActive && !vramSoftPressure)
+        {
+            return { 128u, 192u, 320000u, 480000u, 3200, 4500 };
+        }
+        // Priority 3: Normal steady-state walking/flying vs stationary stutter guards.
+        if (isBlasCamMoving)
+        {
+            return { 16u, 24u, 100000u, 180000u, 1200, 2200 };
+        }
+        return { 32u, 48u, 220000u, 320000u, 2200, 3200 };
+    }
+} // namespace firedodo_dxr_blas_budget
+std::uint64_t firedodoEstimateDxrDenoiseTargetBytes(
+    std::uint32_t renderWidth,
+    std::uint32_t renderHeight,
+    bool restirEnabled) noexcept;
+extern std::uint64_t firedodoQueryWorldSlabSlackBytes() noexcept;
 std::uint64_t firedodoQueryNgxDlssGpuVramBytes() noexcept;
 std::uint64_t firedodoQuerySwapChainGpuVramBytes() noexcept;
 bool firedodoIsNativeRtxBudgetSuppressed() noexcept;
@@ -580,11 +667,67 @@ struct NativeRtxBudgetHysteresisState
 {
     std::chrono::steady_clock::time_point suppressedAt{};
     std::chrono::steady_clock::time_point lastEnteredAt{};
-    UINT64 retiredCacheBytes = 0u;
+    std::chrono::steady_clock::time_point healthyHeadroomSince{};
+    std::chrono::steady_clock::time_point userEnableGraceUntil{};
+    std::chrono::steady_clock::time_point focusRestoreGraceUntil{};
+    std::chrono::steady_clock::time_point backgroundFocusVramPauseHoldUntil{};
+    std::atomic<UINT64> retiredCacheBytes{0u};
+    std::atomic<UINT64> peakDxrFootprintBytes{0u};
+    std::atomic<UINT64> reservedVramForResumeBytes{0u};
+    std::atomic<U32> resumeWarmupFramesRemaining{0u};
     U32 suppressedFrames = 0u;
     U32 recentFlapCount = 0u;
+    U32 prePauseSlabReclaimFrames = 0u;
     bool holdCooldownActive = false;
-    bool cachesRetiredInEpisode = false;
+    bool lastUserDxrEnabled = false;
+    bool wasUnfocusedLastFrame = false;
+    bool backgroundFocusVramPaused = false;
+    std::atomic<bool> cachesRetiredInEpisode{false};
+    std::atomic<bool> urgentSlabReclaimRequested{false};
+
+    void recordRetiredBytes(UINT64 bytes) noexcept
+    {
+        UINT64 prev = retiredCacheBytes.load(std::memory_order_relaxed);
+        while (bytes > prev &&
+               !retiredCacheBytes.compare_exchange_weak(
+                   prev, bytes, std::memory_order_acq_rel, std::memory_order_relaxed))
+        {
+        }
+        cachesRetiredInEpisode.store(true, std::memory_order_release);
+    }
+
+    void recordPeakFootprint(UINT64 bytes) noexcept
+    {
+        UINT64 prev = peakDxrFootprintBytes.load(std::memory_order_relaxed);
+        while (bytes > prev &&
+               !peakDxrFootprintBytes.compare_exchange_weak(
+                   prev, bytes, std::memory_order_acq_rel, std::memory_order_relaxed))
+        {
+        }
+    }
+
+    void reset() noexcept
+    {
+        suppressedAt = {};
+        lastEnteredAt = {};
+        healthyHeadroomSince = {};
+        userEnableGraceUntil = {};
+        focusRestoreGraceUntil = {};
+        backgroundFocusVramPauseHoldUntil = {};
+        retiredCacheBytes.store(0u, std::memory_order_relaxed);
+        peakDxrFootprintBytes.store(0u, std::memory_order_relaxed);
+        reservedVramForResumeBytes.store(0u, std::memory_order_relaxed);
+        resumeWarmupFramesRemaining.store(0u, std::memory_order_relaxed);
+        suppressedFrames = 0u;
+        recentFlapCount = 0u;
+        prePauseSlabReclaimFrames = 0u;
+        holdCooldownActive = false;
+        lastUserDxrEnabled = false;
+        wasUnfocusedLastFrame = false;
+        backgroundFocusVramPaused = false;
+        cachesRetiredInEpisode.store(false, std::memory_order_release);
+        urgentSlabReclaimRequested.store(false, std::memory_order_release);
+    }
 };
 
     extern NativeRtxBudgetHysteresisState sNativeRtxBudgetHysteresis;
@@ -594,3 +737,4 @@ struct NativeRtxBudgetHysteresisState
 
 extern ID3D12Resource* firedodoGetPrevFrameDxrShadowMaskResource() noexcept;
 extern void firedodoInvalidatePrevFrameDxrShadowMaskResource() noexcept;
+extern void firedodoPublishPrevFrameDxrShadowMaskResource(ID3D12Resource* mask) noexcept;

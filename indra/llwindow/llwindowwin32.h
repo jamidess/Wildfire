@@ -261,6 +261,8 @@ protected:
 
     bool            mMouseVanish;
 
+    bool            mMaximizeWhenShown { false }; // told to fill the screen while it was hidden
+
     // Cached values of GetWindowRect and GetClientRect to be used by app thread
     void updateWindowRect();
     RECT mRect;

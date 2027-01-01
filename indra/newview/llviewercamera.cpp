@@ -469,6 +469,15 @@ void LLViewerCamera::setPerspective(bool for_selection,
         *camera_projection = {proj_mat[0][0], proj_mat[1][1], proj_mat[2][0], proj_mat[2][1],
                               proj_mat[2][3], mZoomFactor, mZoomSubregion,
                               get_current_projection_revision(), camera_projection->mainWorld};
+        const S32 window_width = gViewerWindow ? gViewerWindow->getWindowWidthRaw() : 0;
+        const S32 window_height = gViewerWindow ? gViewerWindow->getWindowHeightRaw() : 0;
+        if (camera_projection->mainWorld && window_width > 0 && window_height > 0 && width > 0 && height > 0)
+        {
+            camera_projection->windowLeft = (F32)x / (F32)window_width;
+            camera_projection->windowBottom = (F32)y_from_bot / (F32)window_height;
+            camera_projection->windowWide = (F32)width / (F32)window_width;
+            camera_projection->windowHigh = (F32)height / (F32)window_height;
+        }
     }
 
     gGL.matrixMode(LLRender::MM_MODELVIEW);

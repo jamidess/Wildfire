@@ -40,6 +40,7 @@
 
 #include "firedodo_d3d12_rtx_shared_internal.h"
 #include "firedodo_d3d12_rtx_dlss_and_reflex_internal.h"
+#include "wildfire_film.h"
 
 namespace firedodo_d3d12_rtx
 {
@@ -119,6 +120,8 @@ struct NativeDlssRrPreTonemapRequest
     D3D12_RESOURCE_STATES reactiveMaskInputState = D3D12_RESOURCE_STATE_COMMON;
     ID3D12Resource* transparencyHintInput = nullptr;
     D3D12_RESOURCE_STATES transparencyHintInputState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    ID3D12Resource* sssGuideInput = nullptr;
+    D3D12_RESOURCE_STATES sssGuideInputState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 };
 
 static thread_local const NativeDlssRrPreTonemapRequest* tNativeDlssRrPreTonemapReq = nullptr;
@@ -472,6 +475,10 @@ bool firedodoIsNativeD3D12StreamlineFrameGenActive() noexcept
     {
         return false;
     }
+    if (firedodo_streamline::isLiveFrameGenActive())
+    {
+        return true;
+    }
     const auto& sl = firedodo_sl::sRuntime;
     return sl.initialized &&
            sl.interposerHooksActive &&
@@ -705,6 +712,8 @@ struct NativeCutoverDlssOwnerState
     std::uint32_t optimalOutputHeight = 0u;
     std::uint32_t optimalRenderWidth = 0u;
     std::uint32_t optimalRenderHeight = 0u;
+    std::uint32_t leastRenderWidth = 0u; // the smallest size this level takes, 0 when it takes only the optimal one
+    std::uint32_t leastRenderHeight = 0u;
     bool optimalValid = false;
     bool resetPending = true;
 };
@@ -798,9 +807,13 @@ bool getDLSSOptimalRenderSize(
     std::uint32_t outputHeight,
     std::uint32_t& outRenderW,
     std::uint32_t& outRenderH,
-    F32& outOptSharpness) noexcept
+    F32& outOptSharpness,
+    std::uint32_t* outLeastW = nullptr,
+    std::uint32_t* outLeastH = nullptr) noexcept
 {
     (void)params;
+    if (outLeastW) *outLeastW = 0u;
+    if (outLeastH) *outLeastH = 0u;
     outOptSharpness = 0.0f;
     if (outputWidth < 64u || outputHeight < 64u || mode == EFiredodoDLSSMode::Disabled)
     {
@@ -828,13 +841,17 @@ bool getDLSSOptimalRenderSize(
     std::uint32_t slW = outputWidth;
     std::uint32_t slH = outputHeight;
     float slSharp = 0.0f;
+    std::uint32_t leastW = 0u;
+    std::uint32_t leastH = 0u;
     if (firedodo_streamline::queryDlssOptimalSettings(
-            static_cast<int>(mode), outputWidth, outputHeight, slW, slH, slSharp) &&
+            static_cast<int>(mode), outputWidth, outputHeight, slW, slH, slSharp, &leastW, &leastH) &&
         slW >= 64u && slH >= 64u && slW <= outputWidth && slH <= outputHeight)
     {
         outRenderW = slW;
         outRenderH = slH;
         outOptSharpness = std::isfinite(slSharp) ? slSharp : 0.0f;
+        if (outLeastW) *outLeastW = leastW;
+        if (outLeastH) *outLeastH = leastH;
         return true;
     }
 
@@ -1051,6 +1068,13 @@ bool firedodoQueryDlssModeConfigForTest(
             renderH == outputHeight;
     }
     return active;
+}
+
+void firedodoGetNativeD3D12DlssLeastSize(std::uint32_t& outWidth, std::uint32_t& outHeight) noexcept
+{
+    const bool known = sNativeCutoverDlssOwner.optimalValid;
+    outWidth = known ? sNativeCutoverDlssOwner.leastRenderWidth : 0u;
+    outHeight = known ? sNativeCutoverDlssOwner.leastRenderHeight : 0u;
 }
 
 bool firedodoPrepareNativeD3D12DlssFrame(
@@ -1293,6 +1317,28 @@ bool FiredodoRenderBridge::evaluateDLSS(const Firedodo3DGuidancePack& pack)
 
         const bool dlssDisabledByConfig =
             !fsaaAllowsDlss || mDLSSMode == EFiredodoDLSSMode::Disabled;
+        if (!dlssSnapshotBlocked)
+        {
+            const bool dlssDeviceHealthy =
+                mD3D12SwapChainActive && mD3D12Device && !mNGXCleanupFailed &&
+                !mMainWindowNativePresenterQuarantined && mSharedInteropLifetime.allowsCommands() &&
+                SUCCEEDED(static_cast<ID3D12Device*>(mD3D12Device)->GetDeviceRemovedReason());
+            if (firedodo_d3d12_rtx::shouldRecoverDlssFaultOnEnable(
+                    !dlssDisabledByConfig,
+                    mDLSSSessionFault == DLSSSessionFault::EvaluationError,
+                    dlssDeviceHealthy))
+            {
+                if (mDLSSSessionFault == DLSSSessionFault::EvaluationError)
+                {
+                    mDLSSSessionFault = DLSSSessionFault::None;
+                    mDLSSFeatureMode = EFiredodoDLSSMode::Disabled;
+                }
+                firedodo_streamline::resetDlssSrFault();
+                firedodo_streamline::resetDlssRrFault();
+                mDLSSResetPending = true;
+                LL_INFOS("Firedodo") << "[StreamlineDLSS] Recovered DLSS SR/RR session state after Off -> On toggle." << LL_ENDL;
+            }
+        }
         if (dlssDisabledByConfig && !dlssSnapshotBlocked && mPublicDLSSActive)
         {
             firedodo_streamline::disableDlssSr(false);
@@ -1313,6 +1359,7 @@ bool FiredodoRenderBridge::evaluateDLSS(const Firedodo3DGuidancePack& pack)
             dlssDisabledByConfig ||
             !mInitialized || !mIsNvidia ||
             !firedodo_streamline::isDlssSrSupported() ||
+            firedodo_streamline::isDlssSrInRetryCooldown() ||
             mDLSSSessionFault != DLSSSessionFault::None ||
             !mSharedInteropLifetime.allowsCommands())
         {
@@ -1336,8 +1383,11 @@ bool FiredodoRenderBridge::evaluateDLSS(const Firedodo3DGuidancePack& pack)
         }
         else
         {
+            std::uint32_t leastW = 0u;
+            std::uint32_t leastH = 0u;
             if (!getDLSSOptimalRenderSize(
-                    nullptr, mDLSSMode, req->outputWidth, req->outputHeight, renderW, renderH, optSharpness))
+                    nullptr, mDLSSMode, req->outputWidth, req->outputHeight, renderW, renderH, optSharpness,
+                    &leastW, &leastH))
             {
                 return disableDlssForFrame();
             }
@@ -1347,6 +1397,8 @@ bool FiredodoRenderBridge::evaluateDLSS(const Firedodo3DGuidancePack& pack)
             sNativeCutoverDlssOwner.optimalOutputHeight = req->outputHeight;
             sNativeCutoverDlssOwner.optimalRenderWidth = renderW;
             sNativeCutoverDlssOwner.optimalRenderHeight = renderH;
+            sNativeCutoverDlssOwner.leastRenderWidth = leastW;
+            sNativeCutoverDlssOwner.leastRenderHeight = leastH;
             sCachedDlssOptimalSharpness = optSharpness;
             sNativeCutoverDlssOwner.resetPending = true;
         }
@@ -1451,7 +1503,10 @@ bool FiredodoRenderBridge::evaluateDLSS(const Firedodo3DGuidancePack& pack)
     if (!evalOk)
     {
         mPublicDLSSActive = false;
-        mDLSSSessionFault = DLSSSessionFault::EvaluationError;
+        if (!firedodo_streamline::isDlssSrSupported())
+        {
+            mDLSSSessionFault = DLSSSessionFault::EvaluationError;
+        }
         sFas19Telemetry.dlssSrActiveWithoutDxrLastFrame.store(0u, std::memory_order_relaxed);
         return false;
     }
@@ -1717,13 +1772,12 @@ void FiredodoRenderBridge::sleepReflex()
 {
     sReflexPacer.pollCompletedPresentFences(reinterpret_cast<ID3D12Fence*>(mD3D12PresentFence));
 
-    if (!gSnapshot && !gCubeSnapshot && gDisplaySwapBuffers &&
-        !firedodo_streamline::isLiveFrameGenActive() &&
-        sReflexPacer.backend != ReflexBackendKind::Streamline)
+    // Only the thread that presents waits for the screen. While the login shows a film, the viewer waits for that thread here,
+    // before the input is read: if a picture waits when it is drawn already, what one types is seen several refreshes later.
+    // Not in the world, where both threads have much to do at the same time.
+    if (WildfireFilm::pace() > 0.)
     {
-        waitForSwapChainFrameLatencyTicket(
-            mD3D12SwapChainActive, mD3D12SwapChain, mSwapChainWidth, mSwapChainHeight,
-            mD3D12FrameCount, false);
+        firedodoFlushRenderThread();
     }
     if (mReflexSupported && mD3D12SwapChainActive && gSavedSettings.controlExists("RenderNVIDIAReflex"))
     {
@@ -2045,6 +2099,8 @@ bool FiredodoRenderBridge::evaluateDLSSRR(const Firedodo3DGuidancePack& pack)
     slRr.reactiveMaskInputState = rrReq->reactiveMaskInputState;
     slRr.transparencyHintInput = rrReq->transparencyHintInput;
     slRr.transparencyHintInputState = rrReq->transparencyHintInputState;
+    slRr.sssGuideInput = rrReq->sssGuideInput;
+    slRr.sssGuideInputState = rrReq->sssGuideInputState;
     slRr.exposureInput = rrReq->exposureInput;
     slRr.exposureInputState = rrReq->exposureInputState;
     slRr.exposureScale = rrReq->exposureScale;
@@ -2143,7 +2199,9 @@ bool firedodoEvaluateNativeD3D12DlssRrPreTonemap(
     ID3D12Resource* hitDistanceGuide,
     ID3D12GraphicsCommandList* cmdList,
     ID3D12Resource* transparencyHintInput,
-    D3D12_RESOURCE_STATES transparencyHintInputState) noexcept
+    D3D12_RESOURCE_STATES transparencyHintInputState,
+    ID3D12Resource* sssGuideInput,
+    D3D12_RESOURCE_STATES sssGuideInputState) noexcept
 {
     FiredodoRenderBridge* bridge = FiredodoRenderBridge::getExistingInstance();
     if (!bridge)
@@ -2172,6 +2230,8 @@ bool firedodoEvaluateNativeD3D12DlssRrPreTonemap(
     req.reactiveMaskInputState = reactiveMaskInputState;
     req.transparencyHintInput = transparencyHintInput;
     req.transparencyHintInputState = transparencyHintInputState;
+    req.sssGuideInput = sssGuideInput;
+    req.sssGuideInputState = sssGuideInputState;
     req.renderWidth = renderWidth;
     req.renderHeight = renderHeight;
     req.outputWidth = outputWidth;

@@ -11,6 +11,8 @@
 #include "firedodo_d3d12_rigged_async_pack_internal.h"
 #include "firedodo_d3d12_shadow_opt_internal.h"
 #include "firedodo_render_bridge.h"
+#include "firedodo_weather_director.h"
+#include "firedodo_weather_roofs.h"
 
 extern std::uint64_t firedodoGetD3D12SceneTextureDestroyEpoch() noexcept;
 extern bool firedodoHasDirectNativeDxrInitFailed() noexcept;
@@ -235,6 +237,17 @@ namespace firedodo_d3d12_scene
         };
 
         const std::size_t step2aDirectDraws = mergedDraws.size() - drawsBeforeStep2A;
+        const std::size_t drawsBeforeStep2b = mergedDraws.size();
+        static thread_local std::unordered_map<U32, U32> sStep2bColdFadeInStartFrame;
+        constexpr U32 kStep2bColdFadeInFrames = 12u;
+        const bool smoothLodFadeInEnabled =
+            !gSnapshot && !gCubeSnapshot && !gHeadlessClient &&
+            (!gSavedSettings.controlExists("RenderSmoothLodTransitions") ||
+             static_cast<bool>(gSavedSettings.getBOOL("RenderSmoothLodTransitions")));
+        if (!smoothLodFadeInEnabled && !sStep2bColdFadeInStartFrame.empty())
+        {
+            sStep2bColdFadeInStartFrame.clear();
+        }
         const U64 step2bFrameU64 = static_cast<U64>(LLFrameTimer::getFrameCount());
         static thread_local FiredodoStep2bVisibilityHistory step2bVisibilityHistory;
         static thread_local FiredodoStep2bVisibilityHistory snapshotStep2bVisibilityHistory;
@@ -741,10 +754,10 @@ namespace firedodo_d3d12_scene
                   makeNormalizedClipPlane(mirMaxY * planarMirrorViewProj[12] - planarMirrorViewProj[4], mirMaxY * planarMirrorViewProj[13] - planarMirrorViewProj[5], mirMaxY * planarMirrorViewProj[14] - planarMirrorViewProj[6], mirMaxY * planarMirrorViewProj[15] - planarMirrorViewProj[7])}
             : std::array<PlainFrustumPlane4, 5>{};
         // Balance DXR behind-camera mirror stability with fast octree harvest:
-        // 22m omni-room when a mirror probe is in view, 14m otherwise; steady 32m mirror frustum reach.
+        // 32m omni-room (walls/rooms behind camera) and 64m mirror frustum reach.
         const bool step2bHasMirrorProbe = planarMirrorActive || !sMatchedPlanarMirrors.empty();
-        const float step2bMirrorMaxDistSq = 32.0f * 32.0f;
-        const float step2bDxrOmniMaxDistSq = step2bHasMirrorProbe ? (22.0f * 22.0f) : (14.0f * 14.0f);
+        const float step2bMirrorMaxDistSq = 64.0f * 64.0f;
+        const float step2bDxrOmniMaxDistSq = step2bHasMirrorProbe ? (36.0f * 36.0f) : (28.0f * 28.0f);
         const bool step2bSunShadowActive = sunShadowSweepActive;
         const bool step2bDxrOmniRoomActive =
             !::firedodoIsNativeRtxBudgetSuppressed() &&
@@ -754,6 +767,19 @@ namespace firedodo_d3d12_scene
             FiredodoRenderBridge::getInstance().isDXRSupported();
         const std::array<float, 3> step2bSunToLight = sunShadowToLight;
         const float step2bMaxDistSq = zFar * zFar * 1.5f;
+        auto step2bIsRoofOverhead = [&](const Step2bPlainCandidate& c) noexcept -> bool {
+            if (!roofsWanted || c.isAttachment)
+            {
+                return false;
+            }
+            if (c.hasSpatialExtents)
+            {
+                return firedodo_weather::isRoofOverhead(c.extMin, c.extMax, camOriginArr.data());
+            }
+            const float low[3] = {c.cullPos[0] - c.baseRad, c.cullPos[1] - c.baseRad, c.cullPos[2] - c.baseRad};
+            const float high[3] = {c.cullPos[0] + c.baseRad, c.cullPos[1] + c.baseRad, c.cullPos[2] + c.baseRad};
+            return firedodo_weather::isRoofOverhead(low, high, camOriginArr.data());
+        };
         auto evaluateStep2bPlainCandidate = [&](const Step2bPlainCandidate& c, Step2bEvalResult& outRes) noexcept {
             const float dx = c.cullPos[0] - camOriginArr[0];
             const float dy = c.cullPos[1] - camOriginArr[1];
@@ -855,7 +881,7 @@ namespace firedodo_d3d12_scene
                                 }
                             }
                         }
-                        if (!inMirrorRefl)
+                        if (!inMirrorRefl && !step2bIsRoofOverhead(c))
                         {
                             outRes.distSq = distSq;
                             outRes.passed = 0u;
@@ -915,7 +941,7 @@ namespace firedodo_d3d12_scene
                                 }
                             }
                         }
-                        if (!inMirrorRefl)
+                        if (!inMirrorRefl && !step2bIsRoofOverhead(c))
                         {
                             outRes.distSq = distSq;
                             outRes.passed = 0u;
@@ -1730,7 +1756,7 @@ namespace firedodo_d3d12_scene
             if (!avDec.isSelf && avDec.avatarp != nullptr &&
                 (avDec.isInvisible || avDec.isCloudUnready || avDec.isJellyDoll ||
                  avDec.suppress3DInMainView || avDec.culledOffFrustum ||
-                 (avDec.useAnimatedProxy && !avDec.proxyDiscoveryHold)))
+                 (avDec.useAnimatedProxy && !avDec.proxyDiscoveryHold && !avDec.proxyCrossfadeActive)))
             {
                 sStep2bSuppressedAvPtrs.insert(avDec.avatarp);
                 anyStep2bSuppressedAv = true;
@@ -1789,7 +1815,7 @@ namespace firedodo_d3d12_scene
                 if ((!ownerDec.isSelf &&
                      (ownerDec.isInvisible || ownerDec.isCloudUnready || ownerDec.isJellyDoll ||
                       ownerDec.suppress3DInMainView || ownerDec.culledOffFrustum ||
-                      (ownerDec.useAnimatedProxy && !ownerDec.proxyDiscoveryHold))) ||
+                      (ownerDec.useAnimatedProxy && !ownerDec.proxyDiscoveryHold && !ownerDec.proxyCrossfadeActive))) ||
                     (ownerDec.isSelf && !sBakeRedirect.active && !retainMouselookHiddenSelfDraws && isSelfDrawInfoHiddenInMouselook(nullptr, objLocalId)))
                 {
                     markObjKey64Rendered(objKey64);
@@ -2276,7 +2302,20 @@ namespace firedodo_d3d12_scene
         U32 boostCalls = 0u;
         double boostMs = 0.0;
         double largestColdMs = 0.0;
-        auto harvestCold = [&](const ObjectDistEntry& entry, bool mirrorOnly) {
+        auto harvestCold = [&](const ObjectDistEntry& entry, bool mirrorOnly, bool allowFadeIn) {
+            if (allowFadeIn && smoothLodFadeInEnabled && coldBudget.enabled && coldBudget.moving &&
+                !inInitialWarmupWindow && !mirrorOnly &&
+                entry.obj != nullptr && !entry.obj->isAttachment() &&
+                entry.obj->getPCode() == LL_PCODE_VOLUME &&
+                (entry.obj->mDrawable.isNull() || !entry.obj->mDrawable->isActive()) &&
+                sStep2bColdFadeInStartFrame.size() < 2048u)
+            {
+                const U32 fadeLid = static_cast<U32>(entry.obj->getLocalID());
+                if (fadeLid != 0u)
+                {
+                    sStep2bColdFadeInStartFrame.try_emplace(fadeLid, frameNum);
+                }
+            }
             const auto start = ClubClock::now();
             harvestUnrenderedDrawableFaces(entry.obj, nullptr, entry.distSq);
             const double ms = std::chrono::duration<double, std::milli>(ClubClock::now() - start).count();
@@ -2732,7 +2771,7 @@ namespace firedodo_d3d12_scene
                                             if (tr.key == 0u) continue;
                                             if (!firedodoIsWorldTexSrvSlot(tr.slot))
                                             {
-                                                if (commitChanged)
+                                                if (commitChanged || (((frameNum + localId) & 7u) == 0u))
                                                 {
                                                     texSlotsStillValid = false;
                                                     break;
@@ -3201,12 +3240,8 @@ namespace firedodo_d3d12_scene
                                             sbEffCutoff = 0.01f;
                                         }
                                     }
-                                    else if (!sl.isPbrSurface &&
-                                             sbEffKind == 2u &&
-                                             sl.canDemoteOpaqueBc1Alpha &&
-                                             sbTexRef.handle.get() != nullptr &&
-                                             !isBuiltInInvisibleTexture(sbTexRef.handle.get()) &&
-                                             texSlotIsVerifiedOpaqueBc1ByKey(sbSlot, sbTexRef.key, sbTexRef.handle.get()))
+                                    else if (sl.canDemoteOpaqueBc1Alpha &&
+                                             alphaDrawIsSolidByKey(sbEffKind, sbEffCutoff, sbSlot, sbTexRef.key, sbTexRef.handle.get()))
                                     {
                                         sbEffKind = 0u;
                                         sbEffCutoff = 0.0f;
@@ -3269,6 +3304,7 @@ namespace firedodo_d3d12_scene
                                     draw.useStaticArena = true;
                                     draw.isDynamicShadowCaster =
                                         step2bDynamicCaster || ((replayMatFlags & kPbrAuthoredTextureAnimation) != 0u);
+                                    draw.isAttachment = isUnriggedAttachment;
                                     draw.staticWorldTransformHash = sliceWorldTransformHash;
                                     draw.hasLocalCenter = true;
                                     draw.localCenter = sb.localCenterOffset;
@@ -3333,12 +3369,8 @@ namespace firedodo_d3d12_scene
                                         effCutoff = 0.01f;
                                     }
                                 }
-                                else if (!sl.isPbrSurface &&
-                                         effKind == 2u &&
-                                         sl.canDemoteOpaqueBc1Alpha &&
-                                         sl.cachedPrimaryTex.handle.get() != nullptr &&
-                                         !isBuiltInInvisibleTexture(sl.cachedPrimaryTex.handle.get()) &&
-                                         texSlotIsVerifiedOpaqueBc1ByKey(primSlot, sl.cachedPrimaryTex.key, sl.cachedPrimaryTex.handle.get()))
+                                else if (sl.canDemoteOpaqueBc1Alpha &&
+                                         alphaDrawIsSolidByKey(effKind, effCutoff, primSlot, sl.cachedPrimaryTex.key, sl.cachedPrimaryTex.handle.get()))
                                 {
                                     effKind = 0u;
                                     effCutoff = 0.0f;
@@ -3401,6 +3433,7 @@ namespace firedodo_d3d12_scene
                                     draw.useStaticArena = true;
                                     draw.isDynamicShadowCaster =
                                         step2bDynamicCaster || ((replayMatFlags & kPbrAuthoredTextureAnimation) != 0u);
+                                    draw.isAttachment = isUnriggedAttachment;
                                     draw.staticWorldTransformHash = sliceWorldTransformHash;
                                     draw.hasLocalCenter = true;
                                     draw.localCenter = sl.localCenterOffset;
@@ -4078,7 +4111,7 @@ namespace firedodo_d3d12_scene
                         ++coldDeferred;
                         continue;
                     }
-                    harvestCold(entry, isMirrorOnlyCold);
+                    harvestCold(entry, isMirrorOnlyCold, !isMirrorOnlyCold && !isLegacyTreeOrGrassCold && !isWarmTexAnimCold);
                 }
             }
         }
@@ -4113,10 +4146,55 @@ namespace firedodo_d3d12_scene
                     ++coldDeferred;
                     continue;
                 }
-                harvestCold(entry, isMirrorOnlyCold);
+                harvestCold(entry, isMirrorOnlyCold, !isMirrorOnlyCold && !isLegacyTreeOrGrassObj && !isWarmTexAnimCold);
             }
         }
         t2bOctCommitEnd = step2bOctClockNow();
+        if (smoothLodFadeInEnabled && !sStep2bColdFadeInStartFrame.empty())
+        {
+            for (auto itFade = sStep2bColdFadeInStartFrame.begin(); itFade != sStep2bColdFadeInStartFrame.end();)
+            {
+                if (frameNum < itFade->second || (frameNum - itFade->second) >= kStep2bColdFadeInFrames)
+                {
+                    itFade = sStep2bColdFadeInStartFrame.erase(itFade);
+                }
+                else
+                {
+                    ++itFade;
+                }
+            }
+            if (!sStep2bColdFadeInStartFrame.empty())
+            {
+                for (std::size_t di = drawsBeforeStep2b; di < mergedDraws.size(); ++di)
+                {
+                    D3D12NativeMeshDrawItem& dr = mergedDraws[di];
+                    if (dr.drawId == 0u || dr.pipelineKind > 1u || dr.isWater || dr.isTerrain ||
+                        dr.isParticle || dr.isHudAttachment || dr.riggedAvatarId != 0u ||
+                        dr.hideInMainCameraView)
+                    {
+                        continue;
+                    }
+                    const auto itFade = sStep2bColdFadeInStartFrame.find(dr.drawId);
+                    if (itFade == sStep2bColdFadeInStartFrame.end())
+                    {
+                        continue;
+                    }
+                    const U32 age = frameNum - itFade->second;
+                    const float u = static_cast<float>(age + 1u) / static_cast<float>(kStep2bColdFadeInFrames + 1u);
+                    const float t = u * u * (3.0f - 2.0f * u);
+                    const U32 cov = std::clamp<U32>(static_cast<U32>(std::lround(t * 254.0f)), 24u, 240u);
+                    if (dr.ditherCoverage255 == 0u || dr.ditherCoverage255 == 255u)
+                    {
+                        dr.ditherCoverage255 = static_cast<std::uint8_t>(cov);
+                        dr.invertBayerDither = 0u;
+                        if (di < stagedPersistentMeta.size())
+                        {
+                            stagedPersistentMeta[di].isStaticPersistable = false;
+                        }
+                    }
+                }
+            }
+        }
         const auto commitStart = t2bOctParEnd == ClubClock::time_point{} ? t2bOctCandEnd : t2bOctParEnd;
         const double commitMs = std::chrono::duration<double, std::milli>(t2bOctCommitEnd - commitStart).count();
         static thread_local U32 lastSlowCommitFrame = 0u;
@@ -4252,6 +4330,7 @@ namespace firedodo_d3d12_scene
             U32 materialFlags = 0u;
             std::array<float, 6> texMatrix2x3{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
             bool hasTexMatrix2x3 = false;
+            bool isAttachment = false;
         };
 
         // Harvest nearby candidate objects on main thread with ref-counted LLVolume / LLVertexBuffer retention
@@ -4490,8 +4569,9 @@ namespace firedodo_d3d12_scene
                             continue;
                         }
 
-                        const LLVolumeFace& vface = vol->getVolumeFace(fIdx);
-                        if (!vface.mPositions || !vface.mIndices ||
+                        // Most of these are hidden on purpose, and those are not opened.
+                        const LLVolumeFace& vface = vol->peekVolumeFace(fIdx);
+                        if ((!vface.isPacked() && (!vface.mPositions || !vface.mIndices)) ||
                              vface.mNumVertices <= 0 || vface.mNumVertices > 65536 ||
                              vface.mNumIndices < 3 || vface.mNumIndices > 196608)
                         {
@@ -4533,6 +4613,7 @@ namespace firedodo_d3d12_scene
                         const U8 shiny = (!hasPbrMaterial && te) ? te->getShiny() : 0u;
 
                         CandidateVolumeFaceSlice slice{};
+                        vface.open();
                         slice.positions = vface.mPositions;
                         slice.normals = vface.mNormals;
                         slice.texCoords = vface.mTexCoords;
@@ -4546,6 +4627,7 @@ namespace firedodo_d3d12_scene
                         {
                             slice.materialFlags |= 128u;
                         }
+                        slice.isAttachment = (obj->isAttachment() && !obj->isHUDAttachment());
                         slice.baseColor = {teCol.mV[0], teCol.mV[1], teCol.mV[2], teCol.mV[3]};
                         slice.rgba = {255u, 255u, 255u, 255u};
                         slice.scaleS = teGltfMat
@@ -4613,7 +4695,7 @@ namespace firedodo_d3d12_scene
                             {
                                 slice.pbrEmissiveRgb = {step2bShinySpec, step2bShinySpec, step2bShinySpec, -1.0f};
                             }
-                            slice.roughness = std::clamp(1.0f - step2bLegGloss, 0.04f, 1.0f);
+                            slice.roughness = std::clamp(1.0f - step2bLegGloss, 0.0f, 1.0f);
                             slice.metallic = std::clamp(step2bLegEnv, 0.0f, 1.0f);
                         }
                         static LLCachedControl<bool> step2bRenderGlowCtrl(gSavedSettings, "RenderGlow", true);
@@ -4801,7 +4883,7 @@ namespace firedodo_d3d12_scene
                         }
                         const U32 sliceFallbackSlot = (hasPbrMaterial && faceTex == nullptr) ? 0u : 2u;
                         const bool sliceNeedsAlpha = (slice.pipelineKind == 1u || slice.pipelineKind == 2u);
-                        if (objSkinPalette != nullptr && faceTex != nullptr && slice.pipelineKind == 0u)
+                        if ((objSkinPalette != nullptr || isStep2bAvatarAtt) && faceTex != nullptr)
                         {
                             firedodo_d3d12_cutover::noteWorldTexBc7MaterialQuality(worldTextureKeyForTex(faceTex));
                         }
@@ -4856,6 +4938,9 @@ namespace firedodo_d3d12_scene
                                  fetchedGltf->mMetallicRoughnessTexture->isMissingAsset());
                             if (ormTex && !ormMissing)
                             {
+                                const U64 ormKey = worldTextureKeyForTex(ormTex);
+                                firedodo_d3d12_cutover::noteWorldTexBc7MaterialQuality(ormKey);
+                                firedodo_d3d12_cutover::noteWorldTexLinearData(ormKey);
                                 slice.ormTextureSlot = resolveWorldTextureSrvSlot(ormTex, 0u, objSkinPalette != nullptr);
                                 if (slice.ormTextureSlot != 0u) slice.materialFlags |= 2u;
                             }
@@ -4873,6 +4958,7 @@ namespace firedodo_d3d12_scene
                         {
                             if (LLViewerTexture* normTex = dFace->getTexture(LLRender::NORMAL_MAP))
                             {
+                                firedodo_d3d12_cutover::noteWorldTexLinearData(worldTextureKeyForTex(normTex));
                                 if ((teMat != nullptr && teMat->getSpecularID().notNull()) ||
                                     shiny != 0u ||
                                     objSkinPalette != nullptr)
@@ -4884,7 +4970,9 @@ namespace firedodo_d3d12_scene
                             }
                             if (LLViewerTexture* specTex = dFace->getTexture(LLRender::SPECULAR_MAP))
                             {
-                                firedodo_d3d12_cutover::noteWorldTexBc7MaterialQuality(worldTextureKeyForTex(specTex));
+                                const U64 specKey = worldTextureKeyForTex(specTex);
+                                firedodo_d3d12_cutover::noteWorldTexBc7MaterialQuality(specKey);
+                                firedodo_d3d12_cutover::noteWorldTexLinearData(specKey);
                                 slice.ormTextureSlot = resolveWorldTextureSrvSlot(specTex, 0u, objSkinPalette != nullptr);
                                 if (slice.ormTextureSlot != 0u) slice.materialFlags |= 8u;
                             }
@@ -5052,6 +5140,14 @@ namespace firedodo_d3d12_scene
                                 slice.pipelineKind = 2u;
                                 slice.alphaCutoff = 0.01f;
                             }
+                        }
+                        else if (objSkinPalette == nullptr && !isRiggedVolume &&
+                                 slice.baseColor[3] >= 0.995f &&
+                                 (teGltfMat == nullptr || teGltfMat->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_MASK) &&
+                                 alphaDrawIsSolid(slice.pipelineKind, slice.alphaCutoff, slice.textureSlot, faceTex))
+                        {
+                            slice.pipelineKind = 0u;
+                            slice.alphaCutoff = 0.0f;
                         }
                         if (faceTex != nullptr && slice.textureSlot == 2u && objSkinPalette != nullptr &&
                             (slice.pipelineKind == 1u || slice.pipelineKind == 2u))
@@ -5471,6 +5567,7 @@ namespace firedodo_d3d12_scene
                                 draw.ormTextureSlot = slice.ormTextureSlot;
                                 draw.emissiveTextureSlot = slice.emissiveTextureSlot;
                                 draw.materialFlags = slice.materialFlags;
+                                draw.isAttachment = slice.isAttachment;
                                 draw.pipelineKind = slice.pipelineKind;
                                 draw.worldMatrixCamRel = isSkinnedSlice ? identityCamRelMatrix : worldMatCamRel;
                                 draw.hideInMainCameraView = c.hideInMainCameraView;

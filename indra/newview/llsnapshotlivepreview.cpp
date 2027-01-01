@@ -578,22 +578,24 @@ void LLSnapshotLivePreview::generateThumbnailImage(bool force_update)
     // Invalidate the big thumbnail when we regenerate the small one
     mBigThumbnailUpToDate = false;
 
-    if(mThumbnailImage)
-    {
-        resetThumbnailImage() ;
-    }
-
     LLPointer<LLImageRaw> raw = new LLImageRaw;
 
     if (mThumbnailSubsampled)
     {
         // The thumbnail is be a subsampled version of the preview (used in SL Share previews, i.e. Flickr, Twitter)
-        raw->resize( mPreviewImage->getWidth(),
-                     mPreviewImage->getHeight(),
-                     mPreviewImage->getComponents());
-        raw->copy(mPreviewImage);
-        // Scale to the thumbnail size
-        if (!raw->scale(mThumbnailWidth, mThumbnailHeight))
+        if (mPreviewImage && !mPreviewImage->isBufferInvalid())
+        {
+            raw->resize( mPreviewImage->getWidth(),
+                         mPreviewImage->getHeight(),
+                         mPreviewImage->getComponents());
+            raw->copy(mPreviewImage);
+            // Scale to the thumbnail size
+            if (!raw->scale(mThumbnailWidth, mThumbnailHeight))
+            {
+                raw = NULL ;
+            }
+        }
+        else
         {
             raw = NULL ;
         }
@@ -622,12 +624,37 @@ void LLSnapshotLivePreview::generateThumbnailImage(bool force_update)
                                          gSavedSettings.getBOOL("RenderSnapshotNoPost"),
                                          mSnapshotBufferType) )
         {
-            raw = NULL ;
+            // Fallback to subsampling the freshly captured preview image if live thumbnail capture fails
+            // (e.g. transient VRAM/target resize), avoiding a blank preview window.
+            if (mPreviewImage && !mPreviewImage->isBufferInvalid() && width > 0 && height > 0)
+            {
+                raw = new LLImageRaw;
+                if (raw->resize(mPreviewImage->getWidth(), mPreviewImage->getHeight(), mPreviewImage->getComponents()))
+                {
+                    raw->copy(mPreviewImage);
+                    if (!raw->scale(width, height))
+                    {
+                        raw = NULL;
+                    }
+                }
+                else
+                {
+                    raw = NULL;
+                }
+            }
+            else
+            {
+                raw = NULL ;
+            }
         }
     }
 
     if (raw)
     {
+        if (mThumbnailImage)
+        {
+            resetThumbnailImage() ;
+        }
         // Filter the thumbnail
         // Note: filtering needs to be done *before* the scaling to power of 2 or the effect is distorted
         if (getFilter() != "")
@@ -647,6 +674,10 @@ void LLSnapshotLivePreview::generateThumbnailImage(bool force_update)
         raw->expandToPowerOfTwo();
         mThumbnailImage = LLViewerTextureManager::getLocalTexture(raw.get(), false);
         mThumbnailUpToDate = true ;
+    }
+    else
+    {
+        mThumbnailUpToDate = false ;
     }
 
     //unlock updating

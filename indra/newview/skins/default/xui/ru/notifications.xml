@@ -5726,4 +5726,10 @@ https://wiki.firestormviewer.org/antivirus_whitelisting
 		<usetemplate name="okbutton" yestext="OK"/>
 	</notification>
 
+	<notification name="WildfireLoginStopped">
+В прошлый раз [APP_NAME] закрылся при открытии нового экрана входа, поэтому сейчас вы видите классический.
+
+Новый можно попробовать ещё раз: выберите «Новый экран входа» в меню «Клиент».
+	</notification>
+
 </notifications>

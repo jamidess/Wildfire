@@ -32,15 +32,23 @@ LICENSE-logos.txt and Help -> About Wildfire for attributions. Independent
 Wildfire branding replaces Second Life and Firestorm trademarks.
 
 Wildfire Branding & Trademark Notice: The "Wildfire" name, Wildfire logos,
-application/installer icons, and login hero artwork are reserved branding of
-the Wildfire creators (Jamidess, Jasmine Ocean; Copyright (C) 2025-2026, All
-rights reserved). Unmodified official distributions may retain this branding;
+and application/installer icons are reserved branding of the Wildfire creators
+(Jamidess, Jasmine Ocean; Copyright (C) 2025-2026, All rights reserved).
+Unmodified official distributions may retain this branding;
 third-party forks or modified distributions must replace the Wildfire name,
 logos, and brand artwork so as not to imply official endorsement or
 affiliation. This notice does not restrict any rights granted under GNU
 LGPL v2.1 for the viewer source code. Functional procedural weather and water
 assets remain open under CC BY-SA 3.0 / LGPL-2.1-compatible terms (see
 NOTICE.txt).
+
+Login Picture: The background picture on the login screen may have been
+generated with an AI image tool (possibly Google's Nano Banana). There is no
+record of how it was made. The Wildfire creators claim no copyright in it, and
+it is not part of the reserved branding above. The picture and the film on the
+new login screen were generated with Google's AI models, and the picture was
+edited for Wildfire. No copyright is claimed in them either, and they are not
+part of the reserved branding (see NOTICE.txt).
 
 3. BUNDLED THIRD-PARTY RUNTIME COMPONENTS
 -----------------------------------------

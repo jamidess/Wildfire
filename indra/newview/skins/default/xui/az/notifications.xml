@@ -5315,4 +5315,11 @@ Ad təyinat saxlanmadan əvvəl yoxlanılacaq.
 		'[REGION]' bölgəsi tapılmadı. Zəhmət olmasa adı yoxlayın və yenidən cəhd edin.
 		<usetemplate name="okbutton" yestext="OK"/>
 	</notification>
+
+	<notification name="WildfireLoginStopped">
+[APP_NAME] keçən dəfə yeni giriş ekranı açılarkən dayandı, ona görə indi klassik ekranı görürsünüz.
+
+Yenisini yenidən sınaya bilərsiniz: Klient menyusunda "Yeni giriş ekranı" seçin.
+	</notification>
+
 </notifications>

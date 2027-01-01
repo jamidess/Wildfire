@@ -302,7 +302,9 @@ namespace firedodo_d3d12_cutover
             const float dCamY = pktCamOrigin[1] - ng.prevCameraOrigin[1];
             const float dCamZ = pktCamOrigin[2] - ng.prevCameraOrigin[2];
             const float dCamSq = dCamX * dCamX + dCamY * dCamY + dCamZ * dCamZ;
-            // R79 (C7): Also detect instant camera rotation cuts (>45 deg) and FOV/zoom jumps (>15%).
+            // R79 (C7): Flag hard camera cuts only on large teleports/snaps (>16m, >75 deg, >25% FOV)
+            // so normal fast mouse orbit turns, Alt-zoom pans, and brief hitches keep exact rigid-body
+            // reprojection without blinking DXR sun shadows off or hard-resetting ReBLUR/ReSTIR history.
             const float curFwdX = -pktViewMatrix[8];
             const float curFwdY = -pktViewMatrix[9];
             const float curFwdZ = -pktViewMatrix[10];
@@ -312,9 +314,9 @@ namespace firedodo_d3d12_cutover
                 curFwdZ * ng.prevCameraForward[2];
             const float curProjScaleY = std::fabs(pktProjMatrix[5]);
             const bool fovCut = (ng.prevProjScaleY > 1e-4f && curProjScaleY > 1e-4f) &&
-                (std::fabs(curProjScaleY - ng.prevProjScaleY) / std::max(curProjScaleY, 1e-4f) > 0.15f);
-            const bool rotCut = std::isfinite(fwdDot) && (fwdDot < 0.7071f);
-            if (std::isfinite(dCamSq) && dCamSq <= (4.0f * 4.0f) && !rotCut && !fovCut)
+                (std::fabs(curProjScaleY - ng.prevProjScaleY) / std::max(curProjScaleY, 1e-4f) > 0.25f);
+            const bool rotCut = std::isfinite(fwdDot) && (fwdDot < 0.2588f);
+            if (std::isfinite(dCamSq) && dCamSq <= (16.0f * 16.0f) && !rotCut && !fovCut)
             {
                 const std::array<float, 16> currToPrevCamTranslate = {
                     1.0f, 0.0f, 0.0f, dCamX,
@@ -448,7 +450,7 @@ namespace firedodo_d3d12_cutover
             ssData.rtxShadowParams[3] = 1.0f;
             ssData.camNearFar[0] = frameCamNearZ;
             ssData.camNearFar[1] = frameCamFarZ;
-            ssData.camNearFar[2] = 0.0f;
+            ssData.camNearFar[2] = pktSettings.avatarSunShadowFloorM();
             ssData.camNearFar[3] = 0.0f;
             std::memcpy(ng.screenShadowCbMapped[slot], &ssData, sizeof(ssData));
 
@@ -561,10 +563,14 @@ namespace firedodo_d3d12_cutover
             linDepthUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
             st.directPresentDevice->CreateUnorderedAccessView(curLinDepthTex, nullptr, &linDepthUav, ssCpu(8u));
 
+            D3D12_SHADER_RESOURCE_VIEW_DESC albedoSrv = dSrv;
+            albedoSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            st.directPresentDevice->CreateShaderResourceView(ng.directPresentPrimaryAlbedoD3D12, &albedoSrv, ssCpu(9u));
+
             screenShadowPassReadyThisFrame = true;
         }
     }
-    if (!screenShadowPassReadyThisFrame)
+    if (!screenShadowPassReadyThisFrame && !frameCubeSnapshotFlag)
     {
         ng.screenShadowLinDepthValid = false;
     }
@@ -989,7 +995,7 @@ namespace firedodo_d3d12_cutover
         sPrepassDrawMode.assign(totalPrepassDraws, 0u);
         sPacketBuildJobs.clear();
         sPacketBuildJobs.reserve(
-            totalPrepassDraws + sWaterDrawIndices.size() + sSortedAlphaDraws.size() + 64u);
+            totalPrepassDraws + sWaterDrawIndices.size() + sSortedAlphaDraws.size() + sFurShellUpsampleDraws.size() + 64u);
 
         auto canEmitArenaDraw = [&](const D3D12NativeMeshDrawItem& draw) noexcept -> bool {
             const bool isGpuSkinnedItem = (draw.materialFlags & kFiredodoGpuSkinnedArenaFlag) != 0u;
@@ -1120,6 +1126,17 @@ namespace firedodo_d3d12_cutover
                 }
             }
         }
+        for (const auto& entry : sFurShellUpsampleDraws)
+        {
+            if (entry.drawIdx < sDrawToPacketIdx.size() && sDrawToPacketIdx[entry.drawIdx] == 0xFFFFFFFFu)
+            {
+                const auto& furDraw = activeDrawsRef[entry.drawIdx];
+                if (canEmitCameraDraw(furDraw, 2u))
+                {
+                    allocAndEnqueueDrawJob(entry.drawIdx, 0u, allocExtraCsmBounds(entry.drawIdx), 2u);
+                }
+            }
+        }
 
         if (shadowsToRecord || projShadowsToRecord)
         {
@@ -1229,6 +1246,11 @@ namespace firedodo_d3d12_cutover
         const U8* const pktEffectiveDynamicPtr =
             !sDrawEffectiveDynamicShadow.empty() ? sDrawEffectiveDynamicShadow.data() : nullptr;
         const std::size_t pktEffectiveDynamicCount = sDrawEffectiveDynamicShadow.size();
+        const U8* const pktShadowMapsWithoutPtr = sDrawShadowMapsWithout.data();
+        const std::size_t pktShadowMapsWithoutCount = sDrawShadowMapsWithout.size();
+        auto shadowMapsWithout = [pktShadowMapsWithoutPtr, pktShadowMapsWithoutCount](std::size_t di) noexcept -> U8 {
+            return di < pktShadowMapsWithoutCount ? pktShadowMapsWithoutPtr[di] : U8{0u};
+        };
 
         auto makeWorldShadowDrawItem = [&](
             const D3D12NativeMeshDrawItem& d,
@@ -1352,20 +1374,47 @@ namespace firedodo_d3d12_cutover
                 pkt.srvHeapIndices[2] = boundOrmSlot;
                 pkt.srvHeapIndices[3] = boundEmissiveSlot;
 
+                const bool isProxySkinned = (draw.materialFlags & kFiredodoGpuSkinnedArenaFlag) != 0u;
                 const bool usePrevSkinned = (draw.flags & kProxyMatFlagUsePrevSkinnedPos) != 0u;
                 const U32 prevSkinArenaBits =
-                    ((draw.materialFlags & kFiredodoGpuSkinnedArenaFlag) != 0u &&
-                     usePrevSkinned && gpuPreviousSkinnedPositionsReady)
-                        ? 2u
+                    (isProxySkinned && gpuSkinBatch.plannedSkinnedPrevPos != nullptr)
+                        ? ((usePrevSkinned && gpuPreviousSkinnedPositionsReady) ? 2u : 3u)
                         : 0u;
-                const U32 skinnedBaseV = (prevSkinArenaBits == 2u)
+                const U32 skinnedBaseV = (prevSkinArenaBits >= 2u)
                     ? static_cast<U32>(std::max<S32>(0, draw.baseVertex))
                     : 0u;
                 pkt.metaPacked[0] = texMatMeta0Bits;
+                if ((effectiveMatFlags & 128u) != 0u)
+                {
+                    const auto pSkinClass = static_cast<firedodo_d3d12_skin_class::SkinClass>(
+                        (draw.flags >> kProxyMatSkinClassShift) & 3u);
+                    if (pSkinClass == firedodo_d3d12_skin_class::SkinClass::Eye)
+                    {
+                        pkt.metaPacked[0] |= firedodo_d3d12_skin_class::eyePacketBits(
+                            (draw.flags & kProxyMatFlagEyeHasCornea) != 0u);
+                    }
+                    else
+                    {
+                        pkt.metaPacked[0] |= firedodo_d3d12_skin_class::packetBits(pSkinClass);
+                        if ((draw.flags & kProxyMatFlagFurShell) != 0u)
+                        {
+                            pkt.metaPacked[0] |= firedodo_d3d12_fur_shell_class::packetBits(
+                                true,
+                                static_cast<firedodo_d3d12_fur_shell_class::FurShellTier>(
+                                    (draw.flags >> kProxyMatHairClassShift) & 3u));
+                        }
+                        else
+                        {
+                            pkt.metaPacked[0] |= firedodo_d3d12_hair_class::packetBits(
+                                static_cast<firedodo_d3d12_hair_class::HairClass>(
+                                    (draw.flags >> kProxyMatHairClassShift) & 3u));
+                        }
+                    }
+                }
                 pkt.metaPacked[1] = firedodoPackMetaPackedMatAndDither(
                     effectiveMatFlags, draw.ditherCoverage255, draw.invertBayerDither != 0u);
                 const bool pktDynamicShadowCaster =
-                    (prevSkinArenaBits == 2u) || ((effectiveMatFlags & 128u) != 0u);
+                    (prevSkinArenaBits >= 2u) || ((effectiveMatFlags & 128u) != 0u);
                 pkt.metaPacked[2] =
                     (prevSkinArenaBits << 30u) |
                     (pktDynamicShadowCaster ? kGpuMeta2DynamicShadowCasterBit : 0u) |
@@ -1463,6 +1512,7 @@ namespace firedodo_d3d12_cutover
                     pkt.metaPacked[2] =
                         (shArenaBits << 30u) |
                         (shDynamicCaster ? kGpuMeta2DynamicShadowCasterBit : 0u) |
+                        (draw.isAttachment ? kGpuMeta2AvatarAttachmentBit : 0u) |
                         (shSkinnedBaseV & kGpuMeta2SkinnedBaseVertMask);
                     pkt.metaPacked[3] =
                         static_cast<U32>(floatToFp16Bits(computeShadowMaskCutoff(draw))) << 16u;
@@ -1479,7 +1529,8 @@ namespace firedodo_d3d12_cutover
                             : draw;
                         firedodo_d3d12_csm_indirect::populateShadowCullBoundsFromDraw(
                             stagedCullBoundsPtr[job.csmBoundsIdx], job.pktIdx, shDraw,
-                            shSkinned ? 2u : (draw.useStaticArena ? 1u : 0u), csmCandPtr[job.di], false);
+                            shSkinned ? 2u : (draw.useStaticArena ? 1u : 0u), csmCandPtr[job.di], false,
+                            shadowMapsWithout(job.di));
                         if (usePersistentGpuScenePath)
                         {
                             stagedCullBoundsPtr[job.csmBoundsIdx].cullFlags |=
@@ -1691,13 +1742,13 @@ namespace firedodo_d3d12_cutover
                 pkt.srvHeapIndices[2] = boundOrmSlot;
                 pkt.srvHeapIndices[3] = boundEmissiveSlot;
 
-                // Tag only valid previous local positions. A retained pose uses the
-                // current local position with the previous world/camera transforms.
+                // Tag GPU-skinned draws with mode 2 (valid prevSkinnedPos) or mode 3 (retained pose:
+                // prevLocalPos == currLocalPos, while skinnedBaseV remains valid for smooth vertex tangents in .w).
                 const U32 prevSkinArenaBits =
-                    (wantArenaMode == 2 && draw.usePreviousSkinnedPosition && gpuPreviousSkinnedPositionsReady)
-                        ? 2u
+                    (wantArenaMode == 2 && gpuSkinBatch.plannedSkinnedPrevPos != nullptr)
+                        ? ((draw.usePreviousSkinnedPosition && gpuPreviousSkinnedPositionsReady) ? 2u : 3u)
                         : (wantArenaMode == 1 ? 1u : 0u);
-                const U32 skinnedBaseV = (prevSkinArenaBits == 2u)
+                const U32 skinnedBaseV = (prevSkinArenaBits >= 2u)
                     ? static_cast<U32>(std::max<S32>(0, draw.baseVertex))
                     : 0u;
                 U32 debugMetaBits = 0u;
@@ -1721,21 +1772,66 @@ namespace firedodo_d3d12_cutover
                     (draw.isParticle || (draw.materialFlags & kMatFlagParticleDraw) != 0u)
                         ? kGpuMeta0ParticleDraw
                         : 0u;
+                const U32 terrainRegionBits = ((effectiveMatFlags & 2048u) != 0u)
+                    ? ((static_cast<U32>(draw.terrainRegionIndex) & 31u) << 3u)
+                    : 0u;
                 pkt.metaPacked[0] =
-                    ((static_cast<U32>(draw.terrainRegionIndex) & 31u) << 3u) |
+                    terrainRegionBits |
                     debugMetaBits |
                     particleMetaBit |
                     texMatMeta0Bits;
+                if ((effectiveMatFlags & 2048u) == 0u)
+                {
+                    if ((effectiveMatFlags & 128u) != 0u)
+                    {
+                        // A rigged draw has no terrain region; bits 3..4 say skin/clothes/eye,
+                        // bits 5..7 hold either HairClass (bit 7 == 0), FurShell + tier (bit 7 == 1),
+                        // or bit 5 = external cornea overlay when SkinClass == Eye.
+                        const auto resolvedSkinClass = firedodo_d3d12_skin_class::classOnAvatar(
+                            draw.skinClass, draw.ownerBodyIsBaked, draw.isKnownNonSkinOrgan);
+                        if (resolvedSkinClass == firedodo_d3d12_skin_class::SkinClass::Eye)
+                        {
+                            pkt.metaPacked[0] |= firedodo_d3d12_skin_class::eyePacketBits(
+                                draw.ownerHasEyeCorneaOverlay || draw.isEyeCorneaOverlayCandidate);
+                        }
+                        else
+                        {
+                            pkt.metaPacked[0] |= firedodo_d3d12_skin_class::packetBits(resolvedSkinClass);
+                            if (draw.isFurShell)
+                            {
+                                pkt.metaPacked[0] |= firedodo_d3d12_fur_shell_class::packetBits(true, draw.furShellTier);
+                            }
+                            else
+                            {
+                                pkt.metaPacked[0] |= firedodo_d3d12_hair_class::packetBits(draw.hairClass);
+                            }
+                        }
+                    }
+                    else if (draw.isAttachment && draw.skinClass == firedodo_d3d12_skin_class::SkinClass::Eye)
+                    {
+                        pkt.metaPacked[0] |= firedodo_d3d12_skin_class::eyePacketBits(
+                            draw.ownerHasEyeCorneaOverlay || draw.isEyeCorneaOverlayCandidate);
+                    }
+                    else if (draw.isFurShell)
+                    {
+                        pkt.metaPacked[0] |= firedodo_d3d12_fur_shell_class::packetBits(true, draw.furShellTier);
+                    }
+                    else if (draw.isAttachment && draw.hairClass != firedodo_d3d12_hair_class::HairClass::None)
+                    {
+                        pkt.metaPacked[0] |= firedodo_d3d12_hair_class::packetBits(draw.hairClass);
+                    }
+                }
                 pkt.metaPacked[1] = firedodoPackMetaPackedMatAndDither(
                     effectiveMatFlags, draw.ditherCoverage255, draw.invertBayerDither != 0u);
                 const bool pktDynamicShadowCaster =
                     draw.isDynamicShadowCaster ||
                     (pktEffectiveDynamicPtr != nullptr && job.di < pktEffectiveDynamicCount && pktEffectiveDynamicPtr[job.di] != 0u) ||
-                    (prevSkinArenaBits == 2u) ||
+                    (prevSkinArenaBits >= 2u) ||
                     ((effectiveMatFlags & 128u) != 0u);
                 pkt.metaPacked[2] =
                     (prevSkinArenaBits << 30u) |
                     (pktDynamicShadowCaster ? kGpuMeta2DynamicShadowCasterBit : 0u) |
+                    (draw.isAttachment ? kGpuMeta2AvatarAttachmentBit : 0u) |
                     (skinnedBaseV & kGpuMeta2SkinnedBaseVertMask);
                 pkt.metaPacked[3] =
                     static_cast<U32>(floatToFp16Bits(prepassRawCutoff)) |
@@ -1934,7 +2030,8 @@ namespace firedodo_d3d12_cutover
                             ? makeWorldShadowDrawItem(draw, pkt)
                             : draw;
                         firedodo_d3d12_csm_indirect::populateShadowCullBoundsFromDraw(
-                            cbnd, job.pktIdx, shDraw, static_cast<U32>(wantArenaMode), csmCandPtr[job.di], true);
+                            cbnd, job.pktIdx, shDraw, static_cast<U32>(wantArenaMode), csmCandPtr[job.di], true,
+                            shadowMapsWithout(job.di));
                     }
                     stagedCullBoundsPtr[job.oiOrHint] = cbnd;
                 }
@@ -1945,7 +2042,8 @@ namespace firedodo_d3d12_cutover
                         : draw;
                     firedodo_d3d12_csm_indirect::populateShadowCullBoundsFromDraw(
                         stagedCullBoundsPtr[job.csmBoundsIdx], job.pktIdx, shDraw,
-                        static_cast<U32>(wantArenaMode), csmCandPtr[job.di], false);
+                        static_cast<U32>(wantArenaMode), csmCandPtr[job.di], false,
+                        shadowMapsWithout(job.di));
                     if (usePersistentGpuScenePath)
                     {
                         stagedCullBoundsPtr[job.csmBoundsIdx].cullFlags |=
@@ -2312,12 +2410,16 @@ namespace firedodo_d3d12_cutover
             }
         }
 
+        const U32 indirectMaxDrawsPerBucket =
+            (pktSettings.renderSmoothLodTransitions && persistentBufsReadyThisFrame)
+                ? std::min<U32>(maxDrawsPerBucket * 2u, 0x00400000u)
+                : maxDrawsPerBucket;
         const bool bindlessBuffersReady = ensureDirectNativeBindlessAndIndirectBuffersLocked(
             st,
             slot,
             persistentBufsReadyThisFrame ? 1u : std::max<U32>(1u, pktCount32),
             effectiveCullCount32,
-            maxDrawsPerBucket,
+            indirectMaxDrawsPerBucket,
             dxrMetaCount32,
             needIndirectBufs || persistentBufsReadyThisFrame,
             persistentBufsReadyThisFrame ? ng.gpuSceneCullBoundsDefault : nullptr,
@@ -2743,12 +2845,16 @@ namespace firedodo_d3d12_cutover
                     {
                         firedodo_d3d12_static_instancing::sStaticInstancingTelemetry.gpuIndirectInstDispatches.fetch_add(1u, std::memory_order_relaxed);
                     }
+                    const U32 asyncSmoothLodBit = pktSettings.renderSmoothLodTransitions
+                        ? firedodo_d3d12_gpu_scene::kIndirectCullModeSmoothLodCrossfade
+                        : 0u;
                     s1Cb.cullModeFlags =
                         (reverseMainDepthPrepass ? 1u : 0u) |
                         (hasValidPrevHiZForStage1 ? 2u : 0u) |
                         firedodo_d3d12_gpu_scene::kIndirectCullModeWorldSpaceAndLod |
                         firedodo_d3d12_gpu_scene::kIndirectCullModeOrderedSlotIndirection |
-                        asyncStaticInstBit;
+                        asyncStaticInstBit |
+                        asyncSmoothLodBit;
                     s1Cb.nearZ = 0.05f;
                     s1Cb.maxDrawsPerBucket = ng.indirectArgsMaxDrawsPerBucket;
                     s1Cb.bucketCountAndBase = 6u | (0u << 16u);
@@ -3254,6 +3360,256 @@ namespace firedodo_d3d12_cutover
 
     packetPreparationCpu.finish();
     preDrawSetupCpuStorage.emplace(cpuProbe, NativeSceneCpuPhase::PreDrawSetup);
+    // Compute smooth post-skinned per-vertex MikkTSpace tangents for active normal-mapped & hair rigged draws
+    // into plannedSkinnedPrevPos[v].w (preserving .xyz previous positions for DLSS motion vectors) so curved
+    // and tapered PBR hair ribbons / avatar meshes shade seamlessly across quad diagonals without facet seams.
+    if (bindlessActiveThisFrame &&
+        !zeroGlStartupOrDisconnected &&
+        gpuSkinBatch.activeSkinnedArena &&
+        gpuSkinBatch.plannedSkinnedCurrVb != nullptr &&
+        gpuSkinBatch.plannedSkinnedPrevPos != nullptr &&
+        gpuSkinBatch.plannedRiggedIb != nullptr &&
+        gpuSkinBatch.totalSkinnedOutVerts > 0u &&
+        gpuSkinBatch.totalRiggedIndices >= 3u &&
+        ng.skinnedTangentCsRootSig != nullptr &&
+        ng.skinnedTangentClearCsPso != nullptr &&
+        ng.skinnedTangentAccumCsPso != nullptr &&
+        ng.skinnedTangentFinalizeCsPso != nullptr)
+    {
+        struct GpuTangentJob16
+        {
+            U32 baseVert;
+            U32 count;
+            U32 firstIndex;
+            U32 subJobsPerRow;
+        };
+        struct TriRangeKey
+        {
+            U32 baseVert;
+            U32 firstIndex;
+            U32 indexCount;
+            bool operator<(const TriRangeKey& o) const noexcept
+            {
+                if (baseVert != o.baseVert) return baseVert < o.baseVert;
+                if (firstIndex != o.firstIndex) return firstIndex < o.firstIndex;
+                return indexCount < o.indexCount;
+            }
+            bool operator==(const TriRangeKey& o) const noexcept
+            {
+                return baseVert == o.baseVert && firstIndex == o.firstIndex && indexCount == o.indexCount;
+            }
+        };
+        struct VertInterval
+        {
+            U32 lo;
+            U32 hi;
+            bool operator<(const VertInterval& o) const noexcept
+            {
+                return (lo != o.lo) ? (lo < o.lo) : (hi < o.hi);
+            }
+        };
+        static thread_local std::vector<VertInterval> sTanVertRanges;
+        static thread_local std::vector<TriRangeKey> sTanTriRanges;
+        static thread_local std::vector<GpuTangentJob16> sTanJobs;
+        sTanVertRanges.clear();
+        sTanTriRanges.clear();
+        sTanJobs.clear();
+
+        const U32 totalSkinnedVerts = gpuSkinBatch.totalSkinnedOutVerts;
+        const U32 totalRigIndices = gpuSkinBatch.totalRiggedIndices;
+        for (const auto& draw : activeDrawsRef)
+        {
+            if ((draw.materialFlags & kFiredodoGpuSkinnedArenaFlag) == 0u) continue;
+            if (draw.baseVertex < 0 || draw.indexCount < 3u || draw.dxrSliceVertexCount == 0u) continue;
+            const bool needsSmoothTangent =
+                ((draw.materialFlags & 1u) != 0u) ||
+                (draw.normalTextureSlot != 0u) ||
+                (draw.hairClass != firedodo_d3d12_hair_class::HairClass::None) ||
+                draw.isFurShell ||
+                draw.isProxyPerVertexMaterial;
+            if (!needsSmoothTangent) continue;
+            const U32 baseV = static_cast<U32>(draw.baseVertex);
+            if (baseV >= totalSkinnedVerts || draw.firstIndex >= totalRigIndices) continue;
+            const U32 vEnd = std::min<U32>(totalSkinnedVerts, baseV + draw.dxrSliceVertexCount);
+            const U32 iCount = std::min<U32>(draw.indexCount, totalRigIndices - draw.firstIndex);
+            if (vEnd <= baseV || iCount < 3u) continue;
+            sTanVertRanges.push_back(VertInterval{baseV, vEnd});
+            sTanTriRanges.push_back(TriRangeKey{baseV, draw.firstIndex, (iCount / 3u) * 3u});
+        }
+
+        if (!sTanVertRanges.empty() && !sTanTriRanges.empty())
+        {
+            std::sort(sTanVertRanges.begin(), sTanVertRanges.end());
+            std::size_t mergedVertCount = 0u;
+            for (const auto& iv : sTanVertRanges)
+            {
+                if (mergedVertCount > 0u && iv.lo <= sTanVertRanges[mergedVertCount - 1u].hi)
+                {
+                    sTanVertRanges[mergedVertCount - 1u].hi = std::max(sTanVertRanges[mergedVertCount - 1u].hi, iv.hi);
+                }
+                else
+                {
+                    sTanVertRanges[mergedVertCount++] = iv;
+                }
+            }
+            sTanVertRanges.resize(mergedVertCount);
+
+            std::sort(sTanTriRanges.begin(), sTanTriRanges.end());
+            sTanTriRanges.erase(std::unique(sTanTriRanges.begin(), sTanTriRanges.end()), sTanTriRanges.end());
+
+            constexpr U32 kTanSubJobsPerRow = 16384u;
+            for (const auto& iv : sTanVertRanges)
+            {
+                const U32 span = iv.hi - iv.lo;
+                for (U32 off = 0u; off < span; off += 256u)
+                {
+                    sTanJobs.push_back(GpuTangentJob16{
+                        iv.lo + off,
+                        std::min<U32>(span - off, 256u),
+                        0u,
+                        kTanSubJobsPerRow});
+                }
+            }
+            const U32 vertSubJobCount = static_cast<U32>(sTanJobs.size());
+            for (const auto& tr : sTanTriRanges)
+            {
+                const U32 triCount = tr.indexCount / 3u;
+                for (U32 off = 0u; off < triCount; off += 256u)
+                {
+                    sTanJobs.push_back(GpuTangentJob16{
+                        tr.baseVert,
+                        std::min<U32>(triCount - off, 256u),
+                        tr.firstIndex + off * 3u,
+                        kTanSubJobsPerRow});
+                }
+            }
+            const U32 triSubJobCount = static_cast<U32>(sTanJobs.size()) - vertSubJobCount;
+
+            const U64 reqAccumBytes =
+                ((std::max<U64>(65536ull, static_cast<U64>(totalSkinnedVerts)) * 16ull) + 65535ull) & ~65535ull;
+            bool accumReady = (ng.skinnedTangentAccumDefault != nullptr && ng.skinnedTangentAccumCapBytes >= reqAccumBytes);
+            if (!accumReady && st.directPresentDevice != nullptr)
+            {
+                const U64 allocBytes = std::max<U64>(reqAccumBytes, ng.skinnedTangentAccumCapBytes * 2ull);
+                D3D12_HEAP_PROPERTIES hp = {};
+                hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+                D3D12_RESOURCE_DESC rd = {};
+                rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                rd.Width = allocBytes;
+                rd.Height = 1u;
+                rd.DepthOrArraySize = 1u;
+                rd.MipLevels = 1u;
+                rd.SampleDesc.Count = 1u;
+                rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                ID3D12Resource* freshAccum = nullptr;
+                if (SUCCEEDED(st.directPresentDevice->CreateCommittedResource(
+                        &hp,
+                        D3D12_HEAP_FLAG_NONE,
+                        &rd,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        nullptr,
+                        __uuidof(ID3D12Resource),
+                        reinterpret_cast<void**>(&freshAccum))) &&
+                    freshAccum != nullptr)
+                {
+                    if (ng.skinnedTangentAccumDefault != nullptr)
+                    {
+                        if (!firedodoDeferReleaseD3D12ObjectOnNativeFence(
+                                ng.skinnedTangentAccumDefault, ng.skinnedTangentAccumCapBytes))
+                        {
+                            ng.skinnedTangentAccumDefault->Release();
+                        }
+                    }
+                    ng.skinnedTangentAccumDefault = freshAccum;
+                    ng.skinnedTangentAccumCapBytes = allocBytes;
+                    ng.skinnedTangentAccumInUav = false;
+                    accumReady = true;
+                }
+            }
+
+            const U32 jobsBytes = static_cast<U32>(sTanJobs.size() * sizeof(GpuTangentJob16));
+            if (accumReady &&
+                vertSubJobCount > 0u &&
+                triSubJobCount > 0u &&
+                jobsBytes > 0u &&
+                ensureDirectNativeUploadBuffer(
+                    st.directPresentDevice,
+                    std::max<U32>(jobsBytes, 4096u),
+                    ng.skinnedTangentJobsUpload[slot],
+                    ng.skinnedTangentJobsCapBytes[slot],
+                    &ng.skinnedTangentJobsMapped[slot]) &&
+                ng.skinnedTangentJobsMapped[slot] != nullptr)
+            {
+                std::memcpy(ng.skinnedTangentJobsMapped[slot], sTanJobs.data(), jobsBytes);
+
+                D3D12ScopedPixEvent pixTan(cmdList, L"Pass_GpuComputeRiggedSmoothTangents");
+                D3D12_RESOURCE_BARRIER tanPre[3] = {};
+                UINT tanPreCount = 0u;
+                auto pushTanTrans = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES bef, D3D12_RESOURCE_STATES aft) {
+                    tanPre[tanPreCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    tanPre[tanPreCount].Transition.pResource = r;
+                    tanPre[tanPreCount].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    tanPre[tanPreCount].Transition.StateBefore = bef;
+                    tanPre[tanPreCount].Transition.StateAfter = aft;
+                    ++tanPreCount;
+                };
+                pushTanTrans(gpuSkinBatch.plannedRiggedIb, D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                pushTanTrans(gpuSkinBatch.plannedSkinnedPrevPos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                if (!ng.skinnedTangentAccumInUav)
+                {
+                    pushTanTrans(ng.skinnedTangentAccumDefault, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    ng.skinnedTangentAccumInUav = true;
+                }
+                cmdList->ResourceBarrier(tanPreCount, tanPre);
+                ++perf.resourceBarrierCalls;
+                perf.resourceTransitionsCount += tanPreCount;
+
+                cmdList->SetComputeRootSignature(ng.skinnedTangentCsRootSig);
+                cmdList->SetComputeRootShaderResourceView(1u, ng.skinnedTangentJobsUpload[slot]->GetGPUVirtualAddress());
+                cmdList->SetComputeRootShaderResourceView(2u, gpuSkinBatch.plannedSkinnedCurrVb->GetGPUVirtualAddress());
+                cmdList->SetComputeRootShaderResourceView(3u, gpuSkinBatch.plannedRiggedIb->GetGPUVirtualAddress());
+                cmdList->SetComputeRootUnorderedAccessView(4u, ng.skinnedTangentAccumDefault->GetGPUVirtualAddress());
+                cmdList->SetComputeRootUnorderedAccessView(5u, gpuSkinBatch.plannedSkinnedPrevPos->GetGPUVirtualAddress());
+
+                auto dispatchTanStage = [&](ID3D12PipelineState* pso, U32 count, U32 offset) noexcept {
+                    const U32 cb[4] = {count, offset, totalSkinnedVerts, totalRigIndices};
+                    cmdList->SetPipelineState(pso);
+                    cmdList->SetComputeRoot32BitConstants(0u, 4u, cb, 0u);
+                    const U32 groupsX = std::min<U32>(count, kTanSubJobsPerRow) * 4u;
+                    const U32 groupsY = (count + kTanSubJobsPerRow - 1u) / kTanSubJobsPerRow;
+                    cmdList->Dispatch(groupsX, groupsY, 1u);
+                    ++perf.psoSwitchCount;
+                };
+
+                D3D12_RESOURCE_BARRIER accumUav = {};
+                accumUav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                accumUav.UAV.pResource = ng.skinnedTangentAccumDefault;
+
+                dispatchTanStage(ng.skinnedTangentClearCsPso, vertSubJobCount, 0u);
+                cmdList->ResourceBarrier(1u, &accumUav);
+                dispatchTanStage(ng.skinnedTangentAccumCsPso, triSubJobCount, vertSubJobCount);
+                cmdList->ResourceBarrier(1u, &accumUav);
+                dispatchTanStage(ng.skinnedTangentFinalizeCsPso, vertSubJobCount, 0u);
+                perf.resourceBarrierCalls += 2u;
+
+                D3D12_RESOURCE_BARRIER tanPost[2] = {};
+                tanPost[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                tanPost[0].Transition.pResource = gpuSkinBatch.plannedRiggedIb;
+                tanPost[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                tanPost[0].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                tanPost[0].Transition.StateAfter = D3D12_RESOURCE_STATE_INDEX_BUFFER;
+                tanPost[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                tanPost[1].Transition.pResource = gpuSkinBatch.plannedSkinnedPrevPos;
+                tanPost[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                tanPost[1].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                tanPost[1].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                cmdList->ResourceBarrier(2u, tanPost);
+                ++perf.resourceBarrierCalls;
+                perf.resourceTransitionsCount += 2u;
+            }
+        }
+    }
     // Tier 2 (Fas 17 SL-Faithful): Execute 1-View 512x512 Camera-Perspective Avatar Impostor Atlas GPU Bakes
     // with Two-Pass Soft Alpha (Pass A opaque/masked depth-write + Pass B premultiplied soft-alpha hair/lashes)
     // on cmdList AFTER GPU skinning so SkinnedOutputArena has fresh vertices, BEFORE Prepass/Shadow/Lit!
@@ -4193,6 +4549,8 @@ namespace firedodo_d3d12_cutover
     sceneDrawViews.prepassDrawModeCount = sPrepassDrawMode.size();
     sceneDrawViews.drawCsmCascadeMaskPtr = sDrawCsmCascadeMask.data();
     sceneDrawViews.drawCsmCascadeMaskCount = sDrawCsmCascadeMask.size();
+
+    furShellUpsampleStagedThisFrame = prepareFurShellUpsampleBuffersLocked();
 
     return true;
     }

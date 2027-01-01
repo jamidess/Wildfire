@@ -13963,6 +13963,34 @@ Import from Firestorm could not be completed:
      name="okbutton"
      yestext="OK"/>
   </notification>
+
+  <notification
+   icon="alertmodal.tga"
+   name="WildfireFirestormRestoreBackupConfirm"
+   type="alertmodal">
+Restore your previous Wildfire settings from the latest pre-import backup?
+
+Backup folder:
+[BACKUP_PATH]
+
+This will replace the imported settings files with your pre-import backup and require restarting Wildfire.
+    <usetemplate
+     name="okcancelbuttons"
+     notext="Cancel"
+     yestext="Restore Backup"/>
+  </notification>
+
+  <notification
+   icon="alertmodal.tga"
+   name="WildfireFirestormRestoreRestartRequired"
+   type="alertmodal">
+Pre-import backup restored! Please restart Wildfire so the restored settings take effect.
+
+[SUMMARY]
+    <usetemplate
+     name="okbutton"
+     yestext="Quit"/>
+  </notification>
   <!-- </FS:Zi> -->
 
   <notification
@@ -15058,6 +15086,15 @@ Some antivirus programs may mistakenly block parts of [APP_NAME], slowing down i
 For more information or to report an antivirus false positive, please visit:
 
 https://github.com/jamidess/Wildfire/issues
+  </notification>
+
+  <notification
+    icon="notifytip.tga"
+    name="WildfireLoginStopped"
+    type="alertmodal">
+[APP_NAME] stopped the last time while the new login screen was coming up, so you now see the classic one.
+
+You can try the new one again: choose New Login Screen in the Viewer menu.
   </notification>
 
   <!-- <FS:TJ> Detect and notify if the viewer is trying to run as admin on Windows -->

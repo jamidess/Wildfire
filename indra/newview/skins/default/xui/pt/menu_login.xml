@@ -4,6 +4,7 @@
 		<menu_item_call label="Configurações..." name="Preferences..."/>
 		<menu_item_call label="Fechar janela" name="Close Window"/>
 		<menu_item_check label="Mostrar seletor de grid" name="Show Grid Picker"/>
+		<menu_item_check label="Nova tela de login" name="New Login Screen"/>
 		<menu_item_call label="Sair do [APP_NAME]" name="Quit"/>
 	</menu>
 	<menu label="Ajuda" name="Help">

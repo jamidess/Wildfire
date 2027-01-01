@@ -479,6 +479,47 @@ class TestWildfireTpvIsolation(unittest.TestCase):
             self.assertIn("SPDX-License-Identifier: LGPL-2.1-only", head, f"Missing SPDX header in {src_rel}")
             self.assertIn("Copyright (C) 2025-2026 Wildfire contributors", head, f"Missing copyright header in {src_rel}")
 
+    def test_11_wildfire_independent_versioning_and_upstream_parity(self) -> None:
+        # Wildfire uses its own semantic version file while keeping Firestorm/LL parity and generation labels
+        wf_ver_path = NEWVIEW / "VIEWER_VERSION_WILDFIRE.txt"
+        self.assertTrue(wf_ver_path.is_file(), "Missing VIEWER_VERSION_WILDFIRE.txt")
+        wf_ver = read_text_lf(wf_ver_path).strip()
+        self.assertRegex(wf_ver, r"^\d+\.\d+\.\d+$", f"Invalid Wildfire version: {wf_ver}")
+
+        fs_ver = read_text_lf(NEWVIEW / "VIEWER_VERSION_FS.txt").strip()
+        self.assertRegex(fs_ver, r"^\d+\.\d+\.\d+$")
+        self.assertNotEqual(wf_ver, fs_ver, "Wildfire version should be independent of Firestorm's version")
+
+        bv = read_text_lf(INDRA / "cmake" / "BuildVersion.cmake")
+        self.assertIn('set(VIEWER_VERSION_BASE_FILE "${CMAKE_CURRENT_SOURCE_DIR}/newview/VIEWER_VERSION_WILDFIRE.txt")', bv)
+        self.assertIn('set(VIEWER_VERSION_FS_FILE "${CMAKE_CURRENT_SOURCE_DIR}/newview/VIEWER_VERSION_FS.txt")', bv)
+        self.assertIn("VIEWER_VERSION_FS_MAJOR", bv)
+
+        cfg_sh = read_text_lf(REPO_ROOT / "scripts" / "configure_firestorm.sh")
+        self.assertIn("indra/newview/VIEWER_VERSION_WILDFIRE.txt", cfg_sh)
+        self.assertNotIn("indra/newview/VIEWER_VERSION_FS.txt", cfg_sh)
+
+        fsv = read_text_lf(NEWVIEW / "fsversionvalues.h.in")
+        self.assertIn('LL_VIEWER_VERSION_FS{"@VIEWER_VERSION_FS@"}', fsv)
+        self.assertIn("#define LL_VIEWER_GENERATION_MAJOR @VIEWER_VERSION_FS_MAJOR@", fsv)
+
+        app = read_text_lf(NEWVIEW / "llappviewer.cpp")
+        self.assertIn('gen_args["[VERSION]"] = llformat("%d", LLVersionInfo::getInstance()->getFSViewerMajor());', app)
+        self.assertIn('info["VIEWER_VERSION_FS"] = versionInfo.getFSViewerVersion();', app)
+
+        en_strings = read_text_lf(NEWVIEW / "skins" / "default" / "xui" / "en" / "strings.xml")
+        self.assertIn("Based on Firestorm: [VIEWER_VERSION_FS]", en_strings)
+        self.assertIn("Parity with Second Life Viewer: [VIEWER_VERSION_LL]", en_strings)
+
+        for rel_script in (
+            REPO_ROOT / "release_tools" / "build_windows_installer.ps1",
+            REPO_ROOT / "release_tools" / "package_beta_release.ps1",
+        ):
+            if rel_script.is_file():
+                txt = read_text_lf(rel_script)
+                self.assertIn('$channelSuffix = "-beta"', txt, f"Expected channel-based -beta suffix in {rel_script.name}")
+                self.assertNotIn("7.2.5-beta", txt, f"Stale Firestorm version in {rel_script.name}")
+
 
 if __name__ == "__main__":
     unittest.main()

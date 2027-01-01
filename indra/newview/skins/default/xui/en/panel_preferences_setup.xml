@@ -41,7 +41,7 @@
 		 mouse_opaque="false"
 		 top_pad="15"
 		 width="500">
-			Maximum bandwidth ([https://wiki.firestormviewer.org/fs_speedtest need a suggestion?]):
+			Maximum bandwidth (kbps):
 		</text>
 
 		<icon
@@ -392,24 +392,25 @@
 		 layout="topleft"
 		 left="15"
 		 mouse_opaque="false"
-		 name="cache_size_label_l"
+		 name="one_cache_size_label"
 		 top_pad="15"
 		 width="500">
-		   Texture Cache Size ([https://wiki.firestormviewer.org/cache need a suggestion?]):
+		   Cache Size:
 		</text>
 		<slider
 		 can_edit_text="true"
-		 control_name="CacheSize"
+		 control_name="WildfireCacheSizeGB"
 		 decimal_digits="0"
 		 follows="left|top"
 		 height="15"
-		 increment="64"
-		 initial_value="1024"
+		 increment="1"
+		 initial_value="20"
 		 layout="topleft"
-		 max_val="20000"
-		 min_val="256"
+		 max_val="200"
+		 min_val="4"
 		 top_pad="10"
-		 name="cache_size"
+		 name="one_cache_size"
+		 tool_tip="How much room the viewer may take on the disk for what it keeps from the places you have visited: pictures, meshes, sounds and animations. It was chosen by the space on your drive, and there is no need to change it. The larger it is, the more is there at once when you come back. When it is full, what you have not seen for the longest goes first."
 		 width="279" />
 		<text
 		 type="string"
@@ -420,49 +421,9 @@
 		 left_pad="6"
 		 top_delta="1"
 		 mouse_opaque="false"
-		 name="text_box5"
+		 name="one_cache_size_unit"
 		 width="40">
-			MB
-		</text>
-		<text
-		 type="string"
-		 length="1"
-		 follows="left|top"
-		 height="10"
-		 layout="topleft"
-		 left="15"
-		 mouse_opaque="false"
-		 name="asset_cache_size_label_l"
-		 top_pad="15"
-		 width="500">
-		   Asset Cache Size:
-		</text>
-		<slider
-		 can_edit_text="true"
-		 control_name="FSDiskCacheSize"
-		 decimal_digits="0"
-		 follows="left|top"
-		 height="15"
-		 increment="64"
-		 initial_value="1024"
-		 layout="topleft"
-		 max_val="20000"
-		 min_val="256"
-		 top_pad="10"
-		 name="asset_cache_size"
-		 width="279" />
-		<text
-		 type="string"
-		 length="1"
-		 follows="left|top"
-		 height="10"
-		 layout="topleft"
-		 left_pad="6"
-		 top_delta="1"
-		 mouse_opaque="false"
-		 name="asset_text_box5"
-		 width="40">
-			MB
+			GB
 		</text>
 		<button
 		 enabled="false"
@@ -485,7 +446,7 @@
 		 layout="topleft"
 		 left="15"
 		 name="Cache location"
-		 top_delta="25"
+		 top_delta="24"
 		 width="300">
 			Cache location:
 		</text>

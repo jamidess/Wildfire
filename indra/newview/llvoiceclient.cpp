@@ -1064,6 +1064,7 @@ class LLViewerParcelVoiceInfo : public LLHTTPNode
 };
 
 const std::string LLSpeakerVolumeStorage::SETTINGS_FILE_NAME = "volume_settings.xml";
+bool LLSpeakerVolumeStorage::sSaveOnExit = true;
 
 LLSpeakerVolumeStorage::LLSpeakerVolumeStorage()
 {
@@ -1077,7 +1078,10 @@ LLSpeakerVolumeStorage::~LLSpeakerVolumeStorage()
 //virtual
 void LLSpeakerVolumeStorage::cleanupSingleton()
 {
-    save();
+    if (sSaveOnExit)
+    {
+        save();
+    }
 }
 
 void LLSpeakerVolumeStorage::storeSpeakerVolume(const LLUUID& speaker_id, F32 volume)

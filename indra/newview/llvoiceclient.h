@@ -613,6 +613,7 @@ public:
      * @param[in] speaker_id - LLUUID of user to remove.
      */
     void removeSpeakerVolume(const LLUUID& speaker_id);
+    static bool sSaveOnExit;
 
 private:
     const static std::string SETTINGS_FILE_NAME;

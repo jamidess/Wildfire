@@ -40,18 +40,8 @@
 			</text>
 		</panel>
 		<panel label="Каталоги" name="tab-dir">
-			<text name="cache_size_label_l">
-				Размер кэша текстур ([https://wiki.firestormviewer.org/cache Нужны подсказки?] (На английском)):
-			</text>
-			<text name="text_box5">
-				МБ
-			</text>
-			<text name="asset_cache_size_label_l">
-				Размер кэша активов:
-			</text>
-			<text name="asset_text_box5">
-				МБ
-			</text>
+			<text name="one_cache_size_label">Размер кэша:</text>
+			<text name="one_cache_size_unit">ГБ</text>
 			<button label="Очистить кэш инвентаря" name="ClearInventoryCache" left="370" width="160"/>
 			<text name="Cache location">
 				Расположение кэша:

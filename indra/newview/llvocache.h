@@ -34,7 +34,12 @@
 #include "llapr.h"
 #include "llgltfmaterial.h"
 
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <unordered_map>
+#include <vector>
 
 //---------------------------------------------------------------------------
 // Cache entries
@@ -317,6 +322,26 @@ private:
     void purgeEntries(U32 size);
     bool updateEntry(const HeaderEntryInfo* entry);
 
+    struct AsyncWriteOp
+    {
+        enum class Kind : U8
+        {
+            WriteWholeFile = 0u,
+            UpdateHeaderEntry = 1u,
+            RemoveFile = 2u
+        };
+        Kind kind = Kind::WriteWholeFile;
+        std::string path;
+        std::vector<U8> data;
+        S64 offset = 0;
+        HeaderEntryInfo headerEntry{};
+    };
+
+    void enqueueWriteOp(AsyncWriteOp&& op);
+    void flushPendingWrites();
+    void stopWriterThread();
+    void writerThreadLoop();
+
 private:
     bool                 mEnabled;
     bool                 mInitialized ;
@@ -329,6 +354,14 @@ private:
     LLVolatileAPRPool*   mLocalAPRFilePoolp ;
     header_entry_queue_t mHeaderEntryQueue;
     handle_entry_map_t   mHandleEntryMap;
+
+    std::mutex              mWriteMutex;
+    std::condition_variable mWriteCv;
+    std::condition_variable mFlushCv;
+    std::deque<AsyncWriteOp> mWriteQueue;
+    std::thread             mWriteThread;
+    bool                    mWriteStop = false;
+    bool                    mWriteInFlight = false;
 };
 
 #endif

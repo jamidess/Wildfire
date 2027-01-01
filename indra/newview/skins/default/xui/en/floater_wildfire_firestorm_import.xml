@@ -197,7 +197,7 @@ Source:
      right="-15"
      height="38"
      word_wrap="true">
-Protected: Wildfire's D3D12/DLSS/FSR/DXR/Weather settings, cache/log paths, and #Wildfire LSL Bridge are never overwritten. Existing settings are backed up as .pre_import.bak.
+Protected: Wildfire's D3D12/DLSS/FSR/DXR/Weather settings, cache/log paths, and #Wildfire LSL Bridge are never overwritten. Existing settings and files are backed up to user_settings/pre_import_backups/.
     </text>
 
     <text
@@ -218,7 +218,18 @@ Protected: Wildfire's D3D12/DLSS/FSR/DXR/Weather settings, cache/log paths, and 
      follows="bottom|left"
      bottom="-14"
      left="15"
-     width="150"
+     width="145"
+     height="24" />
+
+    <button
+     name="restore_backup_btn"
+     label="Restore Backup"
+     tool_tip="Restore the most recent pre-import backup from user_settings/pre_import_backups/ (requires restart)"
+     layout="topleft"
+     follows="bottom|left"
+     bottom="-14"
+     left="170"
+     width="135"
      height="24" />
 
     <button

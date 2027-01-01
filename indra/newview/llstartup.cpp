@@ -28,6 +28,7 @@
 
 #include "llappviewer.h"
 #include "llstartup.h"
+#include "firedodo_pipeline_progress.h"
 
 #if LL_VELOPACK && LL_WINDOWS
 #include "llvelopack.h"
@@ -3220,8 +3221,18 @@ bool idle_startup()
         update_texture_fetch();
         gTextureList.updateImages(0.010f);
 
+        // The world's first picture needs all of the graphics, and would stand still until they are there.
+        const F32 MAX_GRAPHICS_TIME = 180.f;
+        std::string preparing;
+        F32 ready = 0.f;
+        if (timeout_frac > 1.f && timeout.getElapsedTimeF32() < MAX_GRAPHICS_TIME
+            && LLStartUp::isPreparingGraphics(preparing, ready))
+        {
+            set_startup_status(0.90f + 0.10f * ready, preparing, gAgent.mMOTD.c_str());
+            do_startup_frame();
+        }
         // wait precache-delay and for agent's avatar or a lot longer.
-        if ((timeout_frac > 1.f) && isAgentAvatarValid())
+        else if ((timeout_frac > 1.f) && isAgentAvatarValid())
         {
             LLStartUp::setStartupState( STATE_WEARABLES_WAIT );
         }
@@ -3769,6 +3780,21 @@ bool first_run_dialog_callback(const LLSD& notification, const LLSD& response)
 }
 
 
+
+bool LLStartUp::isPreparingGraphics(std::string& text, F32& ready)
+{
+    std::size_t done = 0, total = 0;
+    if (!firedodoPipelineBuildProgress(done, total))
+    {
+        return false;
+    }
+    LLStringUtil::format_map_t args;
+    args["[DONE]"] = std::to_string(done);
+    args["[TOTAL]"] = std::to_string(total);
+    text = LLTrans::getString("LoginPreparingGraphics", args);
+    ready = total > 0 ? (F32)done / (F32)total : 0.f;
+    return true;
+}
 
 void set_startup_status(const F32 frac, const std::string& string, const std::string& msg)
 {

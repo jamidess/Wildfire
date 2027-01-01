@@ -164,6 +164,9 @@ cbuffer NativeD3D12FrameConstants : register(b1, space0)
     float4 uWeatherVolCloudAndLightningParams;
     float4 uWaterDenseGridParams;
     float4 uWaterTerrainHeightParams;
+    float4 uTracingAndSeaElsewhere[21]; // nothing that is drawn here needs them
+    float4 uWeatherDaylight; // the light under the clouds of the weather: rgb=on a white level surface (linear), w=how closed they are (0: the region's own light)
+    float4 uWeatherDaylightShares; // x=share of it from the sky, y=share of the sun's disc that is seen, z=old skies: what is left of the sun where it is not sRGB, w=what the ground throws back
 };
 
 cbuffer BindlessPassFrameCB : register(b2, space0)
@@ -650,7 +653,10 @@ float firedodoSampleShadowCascadePcf(
     const float zScaleNdcPerMeter = max(length(uCsmViewProj[cascadeIdx][2].xyz), 1e-6f);
     const float cBiasNorm = (cascadeIdx == 0) ? 1.0f
         : ((cascadeIdx == 1) ? 0.45f : ((cascadeIdx == 2) ? 0.44f : 0.40f));
-    const float biasMeters = texelMeters * (0.75f + 1.50f * saturate(1.0f - NdotL)) + 0.004f;
+    const float maxBiasMeters = (cascadeIdx == 0) ? 0.08f
+        : ((cascadeIdx == 1) ? 0.14f : ((cascadeIdx == 2) ? 0.22f : 0.30f));
+    const float rawBiasMeters = texelMeters * (0.75f + 1.50f * saturate(1.0f - NdotL)) * cBiasNorm + 0.004f;
+    const float biasMeters = min(rawBiasMeters, maxBiasMeters);
     const float baseBiasNdc = clamp(biasMeters * zScaleNdcPerMeter, 0.00002f, 0.0025f);
     const float bias = baseBiasNdc + extraReceiverBias * cBiasNorm;
     if ((uPunctualAndWaveBCounts.w & 524288u) != 0u)
@@ -785,8 +791,8 @@ float computeDirectionalShadowFactorCsm(
         return 1.0f;
     }
     const float shadowDim = firedodoResolveShadowMapDim();
-    const float offsetScales[4] = { 0.85f, 1.15f, 2.40f, 4.00f };
-    const float cascadeExtraBiases[4] = { 0.0f, 0.00016f, 0.00055f, 0.00110f };
+    const float offsetScales[4] = { 0.65f, 0.85f, 1.40f, 2.00f };
+    const float cascadeExtraBiases[4] = { 0.0f, 0.00004f, 0.00012f, 0.00022f };
     float3 csmProjs[4];
     float  csmMaxHalf[4];
     bool   csmValid[4];
@@ -917,6 +923,142 @@ struct FiredodoGpuLocalProbeMeta
     float4 mipAndFlags;
 };
 
+)") + std::string(R"(
+// The light under the clouds of the weather, copied from firedodoGetWeatherDaylightSharedHlsl()
+#ifndef FIREDODO_SM66_BINDLESS
+#define FIREDODO_SM66_BINDLESS 1 // there is no other kind of this shader
+#endif
+// weather-deck-copy-begin
+// How bright a closed deck of clouds is in a direction, as a share of a white level surface below it
+float firedodoOvercastDome(float up)
+{
+    return 0.50f + 0.75f * saturate(up);
+}
+
+// What is seen in a direction under the deck: the deck, and below the horizon the ground that it lights
+float3 firedodoOvercastSky(float3 dir)
+{
+    const float share = (dir.z >= 0.0f)
+        ? firedodoOvercastDome(dir.z)
+        : lerp(0.50f, uWeatherDaylightShares.w, saturate(-dir.z * 2.5f));
+    return uWeatherDaylight.rgb * share;
+}
+
+// The light from all of that on a white surface, without what is left of the sun. up: z of its normal
+float3 firedodoOvercastLight(float up)
+{
+    const float fromDeck = 0.41f + up * (0.50f + 0.09f * up);
+    const float fromGround = uWeatherDaylightShares.w * 0.5f * (1.0f - up);
+    return uWeatherDaylight.rgb * (uWeatherDaylightShares.x * fromDeck + fromGround);
+}
+
+// How much a layer of the roof map covers of the sky over a place that is so far below it (x), and how much of a roof it
+// is there (y). rise: how fast the two come, per metre.
+float2 firedodoUnderLayer(float below, float share, float2 rise)
+{
+    // Something small and high up, a platform or a ship in the air, leaves the sky open at the sides.
+    return saturate(below * rise) * (share * (1.0f - smoothstep(20.0f, 60.0f, below)));
+}
+
+// x: how much of the sky is seen from here, 1 outdoors and 0 in a room. y: how much of a roof there is above, a pier or
+// a tree too. The roof map tells (CSWeatherSkyOpenness): finely up to 32 m from the camera, coarsely up to 90 m.
+// facing: the normal, so that the outside and the inside of a wall are told apart. leaves: a tree gets darker little by
+// little from its top. In a room the light is the same all the way up to the ceiling.
+float2 firedodoEvalSkyAndRoof(float3 worldPos, float3 facing, bool leaves)
+{
+#ifdef FIREDODO_SM66_BINDLESS
+    if ((uint(uWeatherSurfaceParams.w + 0.5f) & 8u) == 0u || uWeatherShelterBounds.w <= 1.0f)
+    {
+        return float2(1.0f, 0.0f);
+    }
+    const float2 fromMiddle = worldPos.xy - uWeatherShelterBounds.xy;
+    const float knownFar = saturate((90.0f - max(abs(fromMiddle.x), abs(fromMiddle.y))) * (1.0f / 8.0f));
+    if (knownFar <= 0.0f)
+    {
+        return float2(1.0f, 0.0f);
+    }
+    float2 at = float2(fromMiddle.x + facing.x * 1.1f, -fromMiddle.y - facing.y * 1.1f) * 2.0f + 63.5f;
+    const float known = saturate((63.5f - max(abs(at.x - 63.5f), abs(at.y - 63.5f))) * (1.0f / 12.0f));
+    // What faces up may be the roof itself. A wall is not, so it lies under the roof all the way up to the ceiling.
+    const float z = worldPos.z - 0.3f * (1.0f - saturate(facing.z));
+    const float2 rise = float2(4.0f, leaves ? 1.0f : 4.0f);
+    Texture2D<float> roofs = ResourceDescriptorHeap[uSrvHeapFrameBase + 8252u];
+    int2 corner = int2(floor(at));
+    float2 along = at - float2(corner);
+    float2 cover = float2(0.0f, 0.0f);
+    [branch]
+    if (known > 0.0f)
+    {
+        [unroll]
+        for (int i = 0; i < 4; ++i)
+        {
+            const int2 next = int2(i & 1, i >> 1);
+            const int2 cell = clamp(corner + next, int2(0, 0), int2(127, 127));
+            float2 above = float2(0.0f, 0.0f);
+            [unroll]
+            for (int layer = 0; layer < 3; ++layer)
+            {
+                const uint roof = uint(roofs.Load(int3(cell + int2(layer & 1, layer >> 1) * 128, 1)) + 0.5f);
+                const float height = uWeatherShelterBounds.z - float((roof >> 6u) & 4095u) * (192.0f / 4095.0f);
+                above = max(above, firedodoUnderLayer(height - float(roof & 63u) * (4.0f / 63.0f) - z, float(roof >> 18u) * (1.0f / 63.0f), rise));
+            }
+            const float weight = ((next.x == 0) ? (1.0f - along.x) : along.x) * ((next.y == 0) ? (1.0f - along.y) : along.y);
+            cover += weight * above;
+        }
+        cover = known * smoothstep(0.30f, 0.75f, cover);
+    }
+    [branch]
+    if (known < 1.0f)
+    {
+        // Places 2 m apart, at even metres in the region. Each has a layer that covers a part and one that covers all.
+        // Their heights are coarser too, so a ceiling needs more room to lie under its own roof.
+        const float zFar = z - 0.4f * saturate(-facing.z);
+        at = (worldPos.xy + facing.xy * 2.0f - 0.25f) * 0.5f - floor((uWeatherShelterBounds.xy + 0.03f) * 0.5f) + 64.0f;
+        corner = int2(floor(at));
+        along = at - float2(corner);
+        float2 further = float2(0.0f, 0.0f);
+        [unroll]
+        for (int j = 0; j < 4; ++j)
+        {
+            const int2 next = int2(j & 1, j >> 1);
+            const uint roof = uint(roofs.Load(int3(clamp(corner + next, int2(0, 0), int2(127, 127)) + 128, 1)) + 0.5f);
+            const float2 below = uWeatherShelterBounds.z - 48.0f - float2(float((roof >> 9u) & 511u), float(roof & 511u)) * 0.25f - zFar;
+            const float2 above = max(
+                firedodoUnderLayer(below.x, float(roof >> 18u) * (1.0f / 63.0f), rise),
+                firedodoUnderLayer(below.y, ((roof & 511u) != 0u) ? 1.0f : 0.0f, rise));
+            const float weight = ((next.x == 0) ? (1.0f - along.x) : along.x) * ((next.y == 0) ? (1.0f - along.y) : along.y);
+            further += weight * above;
+        }
+        // What is dark here reaches further out, or the places outside a wall would light up the corners of the room.
+        cover += (1.0f - known) * knownFar * smoothstep(0.30f, 0.60f, further);
+    }
+    return float2(1.0f - cover.x, cover.y);
+#else
+    return float2(1.0f, 0.0f);
+#endif
+}
+
+float firedodoEvalSkyOpenness(float3 worldPos, float3 facing)
+{
+    return firedodoEvalSkyAndRoof(worldPos, facing, false).x;
+}
+
+// Light that is the same everywhere (the region's own, or what a probe has caught) knows nothing of a roof. When it was
+// taken outdoors only the part that comes in from the sides gets in under one. Else the dry ground under a pier or a
+// tree shines beside the wet ground around it. Light that was taken in the room itself is right already.
+// roof: y from above, times how closed the sky is. taken: where the light was taken, in the region.
+float firedodoLightUnderRoof(float roof, float3 taken)
+{
+    float left = 1.0f;
+    [branch]
+    if (roof > 0.0f)
+    {
+        left -= 0.5f * roof * firedodoEvalSkyOpenness(taken, float3(0.0f, 0.0f, 0.0f));
+    }
+    return left;
+}
+// weather-deck-copy-end
+)") + std::string(R"(
 float firedodoEvaluateBindlessMultiProbes(
     float3 worldCamRel,
     float3 R_ibl,
@@ -925,6 +1067,7 @@ float firedodoEvaluateBindlessMultiProbes(
     float probeAmbScale,
     bool allowIrradiance,
     float3 amblitFallback,
+    float underRoof,
     inout float3 iblRadiance,
     inout float3 irradiance)
 {
@@ -987,7 +1130,7 @@ float firedodoEvaluateBindlessMultiProbes(
             const float effAmb = (mipFlags.w > 0.0f) ? mipFlags.w : probeAmbScale;
             const float3 sampIrr = max(0.0f, irrCubeArr.SampleLevel(sClampUnbiased, float4(irrDir, float(pi)), 0.0f).rgb) * max(effAmb, 0.0f);
             const float3 targetIrr = lerp(amblitFallback, sampIrr, saturate(max(effAmb, probeAmbScale)));
-            accumIrr += targetIrr * w;
+            accumIrr += targetIrr * (w * firedodoLightUnderRoof(underRoof, pCenter + uFrameCameraOriginAndTime.xyz));
             accumIrrW += w;
         }
     }
@@ -1013,7 +1156,7 @@ float3 firedodoEvaluateBindlessPunctualLights(
     bool useGltfPbrBrdf,
     bool isTwoSidedCard)
 {
-    const uint lightCount = min(uPunctualAndWaveBCounts.x, 128u);
+    const uint lightCount = min(uPunctualAndWaveBCounts.x, 512u);
     if (lightCount == 0u)
     {
         return float3(0.0f, 0.0f, 0.0f);
@@ -1026,7 +1169,7 @@ float3 firedodoEvaluateBindlessPunctualLights(
         ((uPunctualAndWaveBCounts.w & 131072u) != 0u) &&
         !isPlanarMirrorPass;
     uint clusterOffset = 0u;
-    uint iterCount = isPlanarMirrorPass ? min(lightCount, 6u) : lightCount;
+    uint iterCount = isPlanarMirrorPass ? min(lightCount, 6u) : min(lightCount, 128u);
     if (useClusteredLoop)
     {
         const float4 cClip = mul(uMainViewProj, float4(posCamRel, 1.0f));
@@ -2128,7 +2271,7 @@ float4 PSAvatarImpostorMain(VSAvatarImpostorOut input) : SV_Target0
 
             const float3 linAmbSky = a4ClassicMode ? (firedodoSrgbToLinearRgb(max(tmpAmbient, 0.0f)) * a4AmbScale) : amblit;
             const float3 linSunSky = a4ClassicMode
-                ? (firedodoSrgbToLinearRgb(max(a4Sunlight * exp(-lightAtten * aboveHorizonFactor), 0.0f)) * a4SunScale)
+                ? (firedodoSrgbToLinearRgb(max(a4Sunlight * exp(-lightAtten * aboveHorizonFactor), 0.0f)) * (a4SunScale * uWeatherDaylightShares.z))
                 : sunlit;
             a4LinearHorizonFog = linAmbSky * 0.95f + linSunSky * 0.08f;
 
@@ -2213,6 +2356,23 @@ float4 PSAvatarImpostorMain(VSAvatarImpostorOut input) : SV_Target0
                 iblRadiance = lerp(iblRadiance, skyRefl, min(probeAmbScale, 1.0f));
             }
 
+            // The same light under the clouds of the weather as on the avatars nearby (shadeLitMeshCommonWithGlow)
+            float deck = 0.0f;
+            float underRoof = 0.0f;
+            float3 deckLight = float3(0.0f, 0.0f, 0.0f);
+            if (uWeatherDaylight.w > 1e-3f)
+            {
+                const float2 skyAndRoof = firedodoEvalSkyAndRoof(input.worldCamRel + uFrameCameraOriginAndTime.xyz, N * 0.35f, false);
+                deck = uWeatherDaylight.w * skyAndRoof.x;
+                underRoof = uWeatherDaylight.w * skyAndRoof.y;
+                const float roofed = firedodoLightUnderRoof(underRoof, uFrameCameraOriginAndTime.xyz);
+                irradiance *= a4ClassicMode ? pow(lerp(1.0f - 0.5f * underRoof, roofed, 0.5f), 1.0f / 2.2f) : roofed;
+                deckLight = firedodoOvercastLight(N.z);
+                const float rough = smoothstep(0.28f, 0.72f, roughness) * 0.85f;
+                iblRadiance = lerp(iblRadiance, lerp(firedodoOvercastSky(R_ibl), deckLight, rough), deck);
+                a4LinearHorizonFog = lerp(a4LinearHorizonFog, uWeatherDaylight.rgb * 0.5f, uWeatherDaylight.w);
+            }
+
             if (isBindlessCapturedIblActive() && uReflectionProbePosRadius.w > 0.0f &&
                 isfinite(uReflectionProbePosRadius.w) &&
                 (uReflectionProbeParams.z > 0.5f || (!a4ClassicMode && uReflectionProbeParams.y > 0.5f)))
@@ -2240,7 +2400,8 @@ float4 PSAvatarImpostorMain(VSAvatarImpostorOut input) : SV_Target0
                         const float3 probeNormDir = probeOffset + exitN * N;
                         const float3 capturedIrr = max(0.0f, firedodoSampleIrrProbeCubeLevel(probeNormDir, 0.0f).rgb) * probeAmbScale;
                         const float3 targetIrr = lerp(amblit, capturedIrr, min(probeAmbScale, 1.0f));
-                        irradiance = lerp(irradiance, targetIrr, probeWeight);
+                        const float3 takenAt = uReflectionProbePosRadius.xyz + uFrameCameraOriginAndTime.xyz;
+                        irradiance = lerp(irradiance, targetIrr * firedodoLightUnderRoof(underRoof, takenAt), probeWeight);
                     }
                 }
             }
@@ -2254,8 +2415,14 @@ float4 PSAvatarImpostorMain(VSAvatarImpostorOut input) : SV_Target0
                     probeAmbScale,
                     !a4ClassicMode,
                     amblit,
+                    underRoof,
                     iblRadiance,
                     irradiance);
+            }
+            if (deck > 0.0f)
+            {
+                irradiance = lerp(irradiance,
+                    a4ClassicMode ? (firedodoLinearToSrgbRgb(deckLight * (1.0f / 1.1f)) * (1.0f / 0.9f)) : deckLight, deck);
             }
 )") + std::string(R"(
             if (isMetallic)

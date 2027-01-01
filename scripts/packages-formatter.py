@@ -199,8 +199,8 @@ print(
     "Second Life(TM) Viewer Artwork Copyright (C) 2008 Linden Research, Inc., "
     "licensed under Creative Commons Attribution-ShareAlike 3.0 (CC BY-SA 3.0); "
     "see LICENSE-logos.txt. Wildfire replaces Second Life and Firestorm logos "
-    "with independent Wildfire artwork. The Wildfire name, logos, icons, and "
-    "login hero artwork are reserved branding of the Wildfire project "
+    "with independent Wildfire artwork. The Wildfire name, logos, and icons "
+    "are reserved branding of the Wildfire project "
     "(All rights reserved; see NOTICE.txt and EULA.txt)."
 )
 print("See licenses.txt, NOTICE.txt, and EULA.txt in the installation folder for full texts.")

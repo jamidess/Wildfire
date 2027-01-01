@@ -8,6 +8,7 @@
 #include "firedodo_render_bridge_internal.h"
 #include "firedodo_d3d12_dxr_support_internal.h"
 #include "firedodo_d3d12_caps_internal.h"
+#include "firedodo_d3d12_rtx_shared_internal.h"
 #include "firedodo_streamline_runtime.h"
 #include "firedodo_fsr3_runtime.h"
 
@@ -25,6 +26,10 @@ namespace
 
 bool firedodoIsStagedDlssRrRuntimeAvailable() noexcept
 {
+    if (firedodo_streamline::isDlssRrPermanentlyFailed())
+    {
+        return false;
+    }
     return firedodo_streamline::isDlssRrSupported() ||
         gFiredodoStagedDlssRrRuntimeAvailable.load(std::memory_order_acquire);
 }
@@ -59,8 +64,31 @@ void FiredodoRenderBridge::setDLSSMode(EFiredodoDLSSMode mode)
         gSavedSettings.setU32("RenderDLSSMode", static_cast<U32>(sanitizedMode));
     }
 
+    const bool dlssDeviceHealthy =
+        mD3D12SwapChainActive && mD3D12Device && !mNGXCleanupFailed &&
+        !mMainWindowNativePresenterQuarantined && mSharedInteropLifetime.allowsCommands() &&
+        SUCCEEDED(static_cast<ID3D12Device*>(mD3D12Device)->GetDeviceRemovedReason());
+    auto runDlssRecoveryCheck = [&](bool enabledNow) noexcept {
+        if (firedodo_d3d12_rtx::shouldRecoverDlssFaultOnEnable(
+                enabledNow,
+                mDLSSSessionFault == DLSSSessionFault::EvaluationError,
+                dlssDeviceHealthy))
+        {
+            if (mDLSSSessionFault == DLSSSessionFault::EvaluationError)
+            {
+                mDLSSSessionFault = DLSSSessionFault::None;
+                mDLSSFeatureMode = EFiredodoDLSSMode::Disabled;
+            }
+            firedodo_streamline::resetDlssSrFault();
+            firedodo_streamline::resetDlssRrFault();
+            mDLSSResetPending = true;
+            LL_INFOS("Firedodo") << "[StreamlineDLSS] Recovered DLSS SR/RR session state after Off -> On toggle." << LL_ENDL;
+        }
+    };
+
     if (mDLSSMode == sanitizedMode)
     {
+        runDlssRecoveryCheck(sanitizedMode != EFiredodoDLSSMode::Disabled);
         return;
     }
 
@@ -77,17 +105,13 @@ void FiredodoRenderBridge::setDLSSMode(EFiredodoDLSSMode mode)
         }
     }
 
-    // An explicit Off/On permits one fresh feature after a returned SDK error.
-    // Prepare retires the old feature behind its queue fence before recreating it.
-    if (mDLSSSessionFault == DLSSSessionFault::EvaluationError &&
-        mDLSSMode == EFiredodoDLSSMode::Disabled && sanitizedMode != EFiredodoDLSSMode::Disabled &&
-        mD3D12SwapChainActive && mD3D12Device && !mNGXCleanupFailed &&
-        !mMainWindowNativePresenterQuarantined && mSharedInteropLifetime.allowsCommands() &&
-        SUCCEEDED(static_cast<ID3D12Device*>(mD3D12Device)->GetDeviceRemovedReason()))
+    // An explicit Off/On permits a fresh feature after a returned SDK error, regardless of whether
+    // presentD3D12() or setDLSSMode() observed the Disabled -> Enabled transition first.
+    if (mDLSSMode == EFiredodoDLSSMode::Disabled)
     {
-        mDLSSSessionFault = DLSSSessionFault::None;
-        mDLSSFeatureMode = EFiredodoDLSSMode::Disabled;
+        runDlssRecoveryCheck(false);
     }
+    runDlssRecoveryCheck(sanitizedMode != EFiredodoDLSSMode::Disabled);
 
     mDLSSMode = sanitizedMode;
     invalidateDLSSOptimalSettings();

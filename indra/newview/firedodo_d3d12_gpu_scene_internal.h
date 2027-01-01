@@ -19,6 +19,11 @@ namespace firedodo_d3d12_gpu_scene
 {
     // Exact Second Life volume LOD detail thresholds (LLVolumeLODGroup::mDetailThresholds).
     static constexpr float kSlLodThresholds[4] = {0.03f, 0.06f, 0.24f, 3.0f};
+    // +-22% smooth Bayer crossfade band around each threshold ([0.0234..0.0366], [0.0468..0.0732], [0.1872..0.2928]):
+    // strictly non-overlapping and centered on the exact SL threshold so transitions read smoothly instead of popping.
+    static constexpr float kSlLodCrossfadeHalfBandRatio = 0.22f;
+    static constexpr std::uint32_t kDrawPacketIndexMask  = 0x007FFFFFu; // bits 0..22 (up to 8.38M draw packets)
+    static constexpr std::uint32_t kDrawPacketDitherMask = 0xFF800000u; // bits 23..30 = ditherCov255, bit 31 = invert
 
     // Scene flags for FiredodoGpuLodEntry::sceneFlags.
     static constexpr std::uint32_t kSceneLodFlagMultiLodActive    = 1u;
@@ -29,6 +34,7 @@ namespace firedodo_d3d12_gpu_scene
     static constexpr std::uint32_t kCullFlagSkipMainIndirect                = (1u << 16u); // Skip main-view indirect prepass/lit (alpha/water/shadow-only)
     static constexpr std::uint32_t kIndirectCullModeWorldSpaceAndLod        = (1u << 8u);  // uCullModeFlags: world-space bounds + gLodTable active
     static constexpr std::uint32_t kIndirectCullModeOrderedSlotIndirection  = (1u << 9u);  // uCullModeFlags: gOrderedSceneSlots[drawIdx] indirection
+    static constexpr std::uint32_t kIndirectCullModeSmoothLodCrossfade      = (1u << 11u); // uCullModeFlags: Bayer 4x4 smooth static LOD crossfade
     static constexpr std::uint32_t kCsmPersistentFlagWorldSpaceAndLod       = 1u;          // uCsmPersistentFlags: world-space bounds + gCsmLodTable active
     static constexpr std::uint32_t kBindlessPassFlagWorldSpacePackets   = (1u << 19u); // BindlessPushCB::uPassModeAndFlags: subtract cameraOriginWorld in VS
 
@@ -215,6 +221,133 @@ namespace firedodo_d3d12_gpu_scene
             }
         }
         return targetLod;
+    }
+
+    inline std::uint32_t resolveAvailableLodFromMask(std::uint32_t availMask, std::uint32_t targetLod) noexcept
+    {
+        const std::uint32_t avail = availMask & 0xFu;
+        if (avail == 0u || (avail & (1u << targetLod)) != 0u)
+        {
+            return targetLod;
+        }
+        for (std::uint32_t d = 1u; d <= 3u; ++d)
+        {
+            if (targetLod + d <= 3u && (avail & (1u << (targetLod + d))) != 0u)
+            {
+                return targetLod + d;
+            }
+            if (targetLod >= d && (avail & (1u << (targetLod - d))) != 0u)
+            {
+                return targetLod - d;
+            }
+        }
+        return targetLod;
+    }
+
+    // Matches the GPU shader's near-surface distance ramp in CSCullClassify* so CPU fallback draws,
+    // planar mirrors, projector shadows, and DXR BLASes select the exact same LOD as the main GPU scene.
+    inline std::uint32_t selectGpuLodIndexCamRel(
+        const FiredodoGpuLodEntry& lod,
+        const float centerCamRel[3],
+        const float halfExtents[3],
+        float lodFactor) noexcept
+    {
+        const float hx = std::isfinite(halfExtents[0]) ? std::max(0.0f, halfExtents[0]) : 0.0f;
+        const float hy = std::isfinite(halfExtents[1]) ? std::max(0.0f, halfExtents[1]) : 0.0f;
+        const float hz = std::isfinite(halfExtents[2]) ? std::max(0.0f, halfExtents[2]) : 0.0f;
+        const float cx = std::isfinite(centerCamRel[0]) ? centerCamRel[0] : 0.0f;
+        const float cy = std::isfinite(centerCamRel[1]) ? centerCamRel[1] : 0.0f;
+        const float cz = std::isfinite(centerCamRel[2]) ? centerCamRel[2] : 0.0f;
+        const float nx = std::clamp(0.0f, cx - hx, cx + hx);
+        const float ny = std::clamp(0.0f, cy - hy, cy + hy);
+        const float nz = std::clamp(0.0f, cz - hz, cz + hz);
+        const float aabbSurfDist = std::sqrt(nx * nx + ny * ny + nz * nz);
+        const float centerDist = std::sqrt(cx * cx + cy * cy + cz * cz);
+        const float camDist = (aabbSurfDist <= 4.0f)
+            ? aabbSurfDist
+            : std::min(centerDist, aabbSurfDist + std::max(lod.lodRadius * 0.5f, 1.0f));
+        float effDist = std::max(camDist, 0.01f);
+        const float safeLodFactor = (std::isfinite(lodFactor) && lodFactor > 0.05f) ? lodFactor : 1.0f;
+        const float rampDist = std::max(safeLodFactor * 2.0f, 0.01f);
+        if (effDist < rampDist)
+        {
+            const float r = effDist / rampDist;
+            effDist = r * r * rampDist;
+        }
+        const float tanAngle = (safeLodFactor * lod.lodRadius) / std::max(effDist, 0.01f);
+        std::uint32_t targetLod = 3u;
+        if (tanAngle <= kSlLodThresholds[0]) targetLod = 0u;
+        else if (tanAngle <= kSlLodThresholds[1]) targetLod = 1u;
+        else if (tanAngle <= kSlLodThresholds[2]) targetLod = 2u;
+        return resolveAvailableLodFromMask(lod.availLodMask, targetLod);
+    }
+
+    struct FiredodoGpuLodCrossfadeResult
+    {
+        std::uint32_t lodA = 0u;
+        std::uint32_t lodB = 0u;
+        std::uint32_t ditherCovA = 0u; // 0 = solid (no crossfade); 8..246 = complementary Bayer 4x4 coverage
+        std::uint32_t ditherCovB = 0u; // 254 - ditherCovA with invert bit when crossfading
+        bool          crossfadeActive = false;
+    };
+
+    // Exact CPU reference mirror of HLSL resolveGpuLodCrossfadeForDraw in CSCullClassify* / CSEmitIndirectOrderedMain.
+    inline FiredodoGpuLodCrossfadeResult selectGpuLodCrossfade(
+        const FiredodoGpuLodEntry& lod,
+        float tanAngle,
+        bool enableSmoothCrossfade) noexcept
+    {
+        FiredodoGpuLodCrossfadeResult res{};
+        const std::uint32_t avail = lod.availLodMask & 0xFu;
+        std::uint32_t discreteTarget = 3u;
+        if (tanAngle <= kSlLodThresholds[0]) discreteTarget = 0u;
+        else if (tanAngle <= kSlLodThresholds[1]) discreteTarget = 1u;
+        else if (tanAngle <= kSlLodThresholds[2]) discreteTarget = 2u;
+        res.lodA = resolveAvailableLodFromMask(avail, discreteTarget);
+        res.lodB = res.lodA;
+
+        if (!enableSmoothCrossfade || (lod.sceneFlags & kSceneLodFlagMultiLodActive) == 0u)
+        {
+            return res;
+        }
+
+        for (std::uint32_t k = 0u; k < 3u; ++k)
+        {
+            const float thresh = kSlLodThresholds[k];
+            const float lo = thresh * (1.0f - kSlLodCrossfadeHalfBandRatio);
+            const float hi = thresh * (1.0f + kSlLodCrossfadeHalfBandRatio);
+            if (tanAngle > lo && tanAngle < hi)
+            {
+                const std::uint32_t coarseLod = resolveAvailableLodFromMask(avail, k);
+                const std::uint32_t fineLod = resolveAvailableLodFromMask(avail, k + 1u);
+                if (coarseLod != fineLod &&
+                    lod.lodIndexCount[coarseLod] >= 3u &&
+                    lod.lodIndexCount[fineLod] >= 3u &&
+                    (lod.lodFirstIndex[coarseLod] != lod.lodFirstIndex[fineLod] ||
+                     lod.lodIndexCount[coarseLod] != lod.lodIndexCount[fineLod] ||
+                     lod.lodBaseVertex[coarseLod] != lod.lodBaseVertex[fineLod]))
+                {
+                    const float u = std::clamp((tanAngle - lo) / (hi - lo), 0.0f, 1.0f);
+                    const float t = u * u * (3.0f - 2.0f * u);
+                    const std::uint32_t covA = static_cast<std::uint32_t>(std::lround((1.0f - t) * 254.0f));
+                    if (covA >= 8u && covA <= 246u)
+                    {
+                        res.lodA = coarseLod;
+                        res.lodB = fineLod;
+                        res.ditherCovA = covA;
+                        res.ditherCovB = 254u - covA;
+                        res.crossfadeActive = true;
+                    }
+                    else
+                    {
+                        res.lodA = (covA > 246u) ? coarseLod : fineLod;
+                        res.lodB = res.lodA;
+                    }
+                }
+                break;
+            }
+        }
+        return res;
     }
 
     // Convert camera-relative matrix into world-space matrix. When exactWorldTranslation != nullptr,

@@ -10,6 +10,7 @@
 #include "firedodo_d3d12_scene_drawinfo_cache_internal.h"
 #include "firedodo_d3d12_scene_material_and_trace_internal.h"
 #include "firedodo_d3d12_scene_rigged_helpers_internal.h"
+#include "firedodo_d3d12_scene_texture_resolver_internal.h"
 #include "llagent.h"
 #include "lldrawable.h"
 #include "llface.h"
@@ -24,6 +25,7 @@
 #include "llvovolume.h"
 #include "pipeline.h"
 #include "firedodo_d3d12_cutover_probe_scene.h"
+#include "firedodo_weather_daylight.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -39,6 +41,7 @@ extern bool gHeadlessClient;
 namespace firedodo_d3d12_cutover
 {
     extern bool firedodoHasCachedProbePublication(U64 probeKey, U64 region) noexcept;
+    extern U64 firedodoProbeLightingEpoch() noexcept;
 } // namespace firedodo_d3d12_cutover
 
 namespace firedodo_d3d12_scene
@@ -106,6 +109,7 @@ namespace firedodo_d3d12_scene
         const auto& sCachedProbeLinearAmb = in.probeLinearAmb;
         const auto& sCachedProbeLinearSky = in.probeLinearSky;
         const auto& sCachedWaterFogColor = in.waterFogColor;
+        const auto* const sFramePunctualLights = in.punctualLights;
 
         auto resolveStep2bCachedObj = [&](CachedStep2bCandidate& ce) noexcept -> LLViewerObject* {
             return in.cb.resolveStep2bCachedObj(in.cb.ctx, ce);
@@ -175,8 +179,8 @@ namespace firedodo_d3d12_scene
         (sCachedProbeDigestGltfEpoch != curGltfMatEpoch) &&
         (frameNum < sCachedProbeDigestFrame || (frameNum - sCachedProbeDigestFrame) >= 120u);
     const auto tHarvPostProbeStart = std::chrono::steady_clock::now();
-    constexpr auto kHarvPostProbeFrameBudget = std::chrono::microseconds(950);
-    constexpr auto kHarvPostDigestBudget = std::chrono::microseconds(350);
+    constexpr auto kHarvPostProbeFrameBudget = std::chrono::microseconds(3000);
+    constexpr auto kHarvPostDigestBudget = std::chrono::microseconds(450);
     const bool enforceInteractiveProbeBudget =
         !gSnapshot && !gCubeSnapshot && !gHeadlessClient && (sLocalProbeSeedProof == nullptr);
     auto harvPostProbeBudgetExpired = [&]() noexcept -> bool {
@@ -341,6 +345,8 @@ namespace firedodo_d3d12_scene
     }
     const S32 curProbeNumObjects = sCachedProbeStaticVolCount;
     const U32 curProbeDeadObjects = 0u;
+    // The light can change here before the renderer has thrown the old pictures away. Who asks in between is given an old
+    // one, so the epoch is part of the hash, and everybody asks again when that is done.
     const std::uint64_t curProbeLightingHash = [&]() noexcept -> std::uint64_t {
         auto sanitizeV = [](const std::array<float, 3>& v, const std::array<float, 3>& fb) noexcept -> std::array<float, 3> {
             return (std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2])) ? v : fb;
@@ -361,6 +367,14 @@ namespace firedodo_d3d12_scene
             h = (h ^ static_cast<std::uint64_t>(q)) * 1099511628211ULL;
         }
         h = (h ^ sCachedProbeGltfMatDigest) * 1099511628211ULL;
+        h = (h ^ static_cast<std::uint64_t>(firedodo_d3d12_cutover::firedodoProbeLightingEpoch())) * 1099511628211ULL;
+        // Include coarse arrival milestones for resident world textures and punctual light presence so
+        // probes captured right after teleport refresh once the room loads, without thrashing on blinking club lights.
+        const U32 residentTexBucket = std::min<U32>(st.residentWorldTexGpuCount >> 6u, 4u);
+        h = (h ^ static_cast<std::uint64_t>(residentTexBucket)) * 1099511628211ULL;
+        const std::size_t nPunctual = sFramePunctualLights ? sFramePunctualLights->size() : 0u;
+        const U32 punctualPresenceBucket = (nPunctual == 0u) ? 0u : ((nPunctual < 4u) ? 1u : ((nPunctual < 16u) ? 2u : 3u));
+        h = (h ^ static_cast<std::uint64_t>(punctualPresenceBucket)) * 1099511628211ULL;
         return (h != 0u) ? h : 1ULL;
     }();
 
@@ -497,12 +511,15 @@ namespace firedodo_d3d12_scene
                 ((probeDetail >= 2)
                     ? ((frameNum - sLastMultiProbeCaptureFrame) >= 30u)
                     : ((frameNum - sLastMultiProbeCaptureFrame) >= 120u));
+            const bool lightingOrSparseChanged =
+                sMultiProbeSlotSparse[si] ||
+                (sMultiProbeSlotLightHash[si] != curProbeLightingHash);
             const bool ttlExpired =
                 (sMultiProbeSlotFrames[si] == 0u) ||
-                (allowDynamicRecapture &&
+                ((allowDynamicRecapture || lightingOrSparseChanged) &&
                  (sMultiProbeSlotSparse[si] || worldOrOriginChanged) &&
                  cooldownElapsed &&
-                 ((frameNum - sMultiProbeSlotFrames[si]) >= ttlFrames || wantPrimaryProbeCapture));
+                 ((frameNum - sMultiProbeSlotFrames[si]) >= (lightingOrSparseChanged ? 180u : ttlFrames) || wantPrimaryProbeCapture));
             if (keyChanged || ttlExpired)
             {
                 multiSlotToCapture = static_cast<S32>(si);
@@ -628,22 +645,25 @@ namespace firedodo_d3d12_scene
                     static thread_local S32 sLastAutoProbeGridY = 0;
                     static thread_local S32 sLastAutoProbeGridZ = 0;
 
-                    S32 gridX = static_cast<S32>(std::round(anchorPosition.mV[0] / 16.0f));
-                    S32 gridY = static_cast<S32>(std::round(anchorPosition.mV[1] / 16.0f));
-                    S32 gridZ = static_cast<S32>(std::ceil(anchorPosition.mV[2] / 8.0f));
+                    // Snap automatic local probes to a 4m XY / 3m Z room grid centered at chest/room height
+                    // (+1.5m inside each 3m vertical band) so indoor clubs/rooms capture the actual room
+                    // interior instead of snapping through walls or above ceilings.
+                    S32 gridX = static_cast<S32>(std::round(anchorPosition.mV[0] / 4.0f));
+                    S32 gridY = static_cast<S32>(std::round(anchorPosition.mV[1] / 4.0f));
+                    S32 gridZ = static_cast<S32>(std::floor(anchorPosition.mV[2] / 3.0f));
                     if (sHasLastAutoProbeGrid && sLastAutoProbeRegion == probeRegionHandle)
                     {
-                        if (std::fabs(anchorPosition.mV[0] - static_cast<float>(sLastAutoProbeGridX) * 16.0f) <= 10.5f)
+                        if (std::fabs(anchorPosition.mV[0] - static_cast<float>(sLastAutoProbeGridX) * 4.0f) <= 2.75f)
                         {
                             gridX = sLastAutoProbeGridX;
                         }
-                        if (std::fabs(anchorPosition.mV[1] - static_cast<float>(sLastAutoProbeGridY) * 16.0f) <= 10.5f)
+                        if (std::fabs(anchorPosition.mV[1] - static_cast<float>(sLastAutoProbeGridY) * 4.0f) <= 2.75f)
                         {
                             gridY = sLastAutoProbeGridY;
                         }
-                        const float prevOriginZ = static_cast<float>(sLastAutoProbeGridZ) * 8.0f;
-                        if (anchorPosition.mV[2] <= prevOriginZ + 2.0f &&
-                            anchorPosition.mV[2] >= (prevOriginZ - 8.0f) - 2.0f)
+                        const float prevBandBaseZ = static_cast<float>(sLastAutoProbeGridZ) * 3.0f;
+                        if (anchorPosition.mV[2] <= prevBandBaseZ + 3.50f &&
+                            anchorPosition.mV[2] >= prevBandBaseZ - 0.50f)
                         {
                             gridZ = sLastAutoProbeGridZ;
                         }
@@ -662,10 +682,10 @@ namespace firedodo_d3d12_scene
                     }
                     outKey = key | kAutoProbeKeyBit;
                     outOrigin = {
-                        static_cast<float>(gridX) * 16.0f,
-                        static_cast<float>(gridY) * 16.0f,
-                        static_cast<float>(gridZ) * 8.0f};
-                    outRadius = 32.0f;
+                        static_cast<float>(gridX) * 4.0f,
+                        static_cast<float>(gridY) * 4.0f,
+                        static_cast<float>(gridZ) * 3.0f + 1.5f};
+                    outRadius = 24.0f;
                     outNear = 0.1f;
                     outFar = 64.0f;
                 }
@@ -674,7 +694,7 @@ namespace firedodo_d3d12_scene
 
             // The resolved source includes the current snapshot tile. Stale tiles retain the old visitor.
             const auto& probeGroups = finalGroups;
-            auto collectFastLocalProbeScene = [&camOriginArr, probeRegion, probeRegionHandle, waterHeight, frameNum, curProbeStaticGen, curProbeNumObjects, curProbeDeadObjects, curProbeLightingHash, &resolvePrimaryProbeAnchor, &resolveStep2bCachedObj, &probeGroups, tHarvPostProbeStart, kHarvPostProbeFrameBudget, enforceInteractiveProbeBudget, &harvPostProbeBudgetExpired, &sCachedStep2bCandidates, &sCachedProbeLinearAmb, &sFrameTerrainRegions, &sCachedWaterFogColor, sLocalProbeSeedProof](
+            auto collectFastLocalProbeScene = [&camOriginArr, probeRegion, probeRegionHandle, waterHeight, frameNum, curProbeStaticGen, curProbeNumObjects, curProbeDeadObjects, curProbeLightingHash, &resolvePrimaryProbeAnchor, &resolveStep2bCachedObj, &probeGroups, tHarvPostProbeStart, kHarvPostProbeFrameBudget, enforceInteractiveProbeBudget, &harvPostProbeBudgetExpired, &sCachedStep2bCandidates, &sCachedProbeLinearAmb, &sFrameTerrainRegions, &sCachedWaterFogColor, sFramePunctualLights, sLocalProbeSeedProof](
                 std::uint64_t overrideKey,
                 const std::array<float, 3>& overrideOrigin,
                 float overrideRadius,
@@ -795,7 +815,7 @@ namespace firedodo_d3d12_scene
                     if (sProbeVisitedVols.contains(object)) return;
                     sProbeVisitedVols.insert(object);
                     if (object->isAttachment() || object->isReflectionProbe() || object->flagUsePhysics() ||
-                        object->isRiggedMesh() || object->isFlexible() || object->isAnimatedObject() || object->mTexAnimMode)
+                        object->isRiggedMesh() || object->isFlexible() || object->isAnimatedObject())
                     {
                         return;
                     }
@@ -994,12 +1014,13 @@ namespace firedodo_d3d12_scene
                 scene->indices.reserve(std::min<std::size_t>(kFastProbeIdxCap, 49152u));
                 scene->draws.reserve(kFastProbeDrawCap);
 
+                const auto tDrawCollectStart = std::chrono::steady_clock::now();
                 const auto maxProbeCollectBudget = enforceInteractiveProbeBudget
-                    ? kHarvPostProbeFrameBudget
+                    ? std::chrono::microseconds(2500)
                     : ((scene->probeKey != 0u && sPrimaryProbeLastKey == scene->probeKey && !sPrimaryProbeWasSparse)
                            ? std::chrono::microseconds(4500)
                            : std::chrono::microseconds(12000));
-                const auto budgetOriginTime = enforceInteractiveProbeBudget ? tHarvPostProbeStart : tProbeStart;
+                const auto budgetOriginTime = enforceInteractiveProbeBudget ? tDrawCollectStart : tProbeStart;
                 bool anyDeferredProbeFaces = false;
                 for (S32 facePass = 0; facePass < 2 && scene->draws.size() < kFastProbePrimDrawCap; ++facePass)
                 {
@@ -1043,14 +1064,13 @@ namespace firedodo_d3d12_scene
                         const LLTextureEntry* entry = it->object->getTE(teIdx);
                         if (!entry) continue;
                         const LLFace* face = (fi < drawable->getNumFaces()) ? drawable->getFace(fi) : nullptr;
-                        const LLVolumeFace& geometry = volume->getVolumeFace(fi);
-                        if (!geometry.mPositions || !geometry.mNormals || !geometry.mTexCoords ||
-                            !geometry.mIndices || geometry.mWeights ||
-                            geometry.mNumVertices < 3 || geometry.mNumVertices > 32768 ||
-                            geometry.mNumIndices < 3 || geometry.mNumIndices > 98304 ||
+                        const LLVolumeFace& geometry = volume->peekVolumeFace(fi);
+                        if (geometry.hasWeights() ||
+                            geometry.mNumVertices < 3 || geometry.mNumVertices > 6144 ||
+                            geometry.mNumIndices < 3 || geometry.mNumIndices > 24576 ||
                             (geometry.mNumIndices % 3) != 0 ||
                             entry->hasMedia() || entry->getTexGen() != LLTextureEntry::TEX_GEN_DEFAULT ||
-                            (face && (face->isState(LLFace::RIGGED) || face->isState(LLFace::TEXTURE_ANIM))))
+                            (face && face->isState(LLFace::RIGGED)))
                         {
                             continue;
                         }
@@ -1070,6 +1090,12 @@ namespace firedodo_d3d12_scene
                                 : entry->getGLTFMaterial());
                         const LLViewerTexture* texture = nullptr;
                         LLColor4 color = entry->getColor();
+                        std::array<float, 4> drawEmissiveAndFullbright{0.0f, 0.0f, 0.0f, 0.0f};
+                        const auto srgbToLinDraw = [](float v) noexcept -> float {
+                            if (!std::isfinite(v) || v <= 0.0f) return 0.0f;
+                            const float c = std::clamp(v, 0.0f, 1.0f);
+                            return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+                        };
                         LLVector2 uvScale(entry->getScaleS(), entry->getScaleT());
                         LLVector2 uvOffset(entry->getOffsetS(), entry->getOffsetT());
                         float uvRotation = entry->getRotation();
@@ -1102,20 +1128,19 @@ namespace firedodo_d3d12_scene
                                 }
                             }
                             color = material->mBaseColor;
-                            if (material->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_EMISSIVE].isNull())
+                            const float emR = (std::isfinite(material->mEmissiveColor.mV[0]) && material->mEmissiveColor.mV[0] > 0.0f) ? material->mEmissiveColor.mV[0] : 0.0f;
+                            const float emG = (std::isfinite(material->mEmissiveColor.mV[1]) && material->mEmissiveColor.mV[1] > 0.0f) ? material->mEmissiveColor.mV[1] : 0.0f;
+                            const float emB = (std::isfinite(material->mEmissiveColor.mV[2]) && material->mEmissiveColor.mV[2] > 0.0f) ? material->mEmissiveColor.mV[2] : 0.0f;
+                            if (std::max({emR, emG, emB}) > 1e-4f)
                             {
-                                const float emR = (std::isfinite(material->mEmissiveColor.mV[0]) && material->mEmissiveColor.mV[0] > 0.0f) ? material->mEmissiveColor.mV[0] : 0.0f;
-                                const float emG = (std::isfinite(material->mEmissiveColor.mV[1]) && material->mEmissiveColor.mV[1] > 0.0f) ? material->mEmissiveColor.mV[1] : 0.0f;
-                                const float emB = (std::isfinite(material->mEmissiveColor.mV[2]) && material->mEmissiveColor.mV[2] > 0.0f) ? material->mEmissiveColor.mV[2] : 0.0f;
-                                if (std::max({emR, emG, emB}) > 1e-4f)
-                                {
-                                    const float ambR = std::isfinite(sCachedProbeLinearAmb[0]) ? std::max(sCachedProbeLinearAmb[0], 0.02f) : 0.42f;
-                                    const float ambG = std::isfinite(sCachedProbeLinearAmb[1]) ? std::max(sCachedProbeLinearAmb[1], 0.02f) : 0.43f;
-                                    const float ambB = std::isfinite(sCachedProbeLinearAmb[2]) ? std::max(sCachedProbeLinearAmb[2], 0.02f) : 0.45f;
-                                    color.mV[0] = std::clamp(color.mV[0] + emR / ambR, 0.0f, 128.0f);
-                                    color.mV[1] = std::clamp(color.mV[1] + emG / ambG, 0.0f, 128.0f);
-                                    color.mV[2] = std::clamp(color.mV[2] + emB / ambB, 0.0f, 128.0f);
-                                }
+                                const float emTexScale = material->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_EMISSIVE].isNull() ? 1.0f : 0.45f;
+                                drawEmissiveAndFullbright[0] = std::clamp(emR * emTexScale, 0.0f, 32.0f);
+                                drawEmissiveAndFullbright[1] = std::clamp(emG * emTexScale, 0.0f, 32.0f);
+                                drawEmissiveAndFullbright[2] = std::clamp(emB * emTexScale, 0.0f, 32.0f);
+                            }
+                            if (entry->getFullbright())
+                            {
+                                drawEmissiveAndFullbright[3] = 1.0f;
                             }
                             const auto& transform = material->mTextureTransform[role];
                             uvScale = transform.mScale;
@@ -1129,22 +1154,49 @@ namespace firedodo_d3d12_scene
                             if (color.mV[3] < 0.05f || (color.mV[3] < 0.999f && !allowGlassOrMirrorAlpha)) continue;
                             const LLMaterial* legacy = entry->getMaterialParams().get();
                             const auto alphaMode = legacy ? legacy->getDiffuseAlphaMode() : LLMaterial::DIFFUSE_ALPHA_MODE_DEFAULT;
-                            if (alphaMode == LLMaterial::DIFFUSE_ALPHA_MODE_BLEND && !allowGlassOrMirrorAlpha)
+                            const U32 pool = face ? face->getPoolType() : 0u;
+                            texture = it->object->getTEImage(teIdx);
+                            // A wall whose texture has an alpha channel but no holes is filed as a cut-out or as
+                            // blended. Without it the picture would look straight through the building.
+                            const bool solidInAlphaPool =
+                                (pool == LLDrawPool::POOL_ALPHA ||
+                                 pool == LLDrawPool::POOL_ALPHA_MASK ||
+                                 pool == LLDrawPool::POOL_FULLBRIGHT_ALPHA_MASK) &&
+                                color.mV[3] >= 0.999f &&
+                                SceneWorldTexResolver::worldTextureIsSolid(texture);
+                            if (alphaMode == LLMaterial::DIFFUSE_ALPHA_MODE_BLEND && !allowGlassOrMirrorAlpha &&
+                                !solidInAlphaPool)
                             {
                                 continue;
                             }
-                            const U32 pool = face ? face->getPoolType() : 0u;
                             if (face && alphaMode == LLMaterial::DIFFUSE_ALPHA_MODE_DEFAULT &&
                                 pool != LLDrawPool::POOL_SIMPLE && pool != LLDrawPool::POOL_FULLBRIGHT &&
                                 pool != LLDrawPool::POOL_BUMP && pool != LLDrawPool::POOL_MATERIALS &&
-                                !(pool == LLDrawPool::POOL_ALPHA && allowGlassOrMirrorAlpha))
+                                !(pool == LLDrawPool::POOL_ALPHA && allowGlassOrMirrorAlpha) &&
+                                !solidInAlphaPool)
                             {
                                 continue;
                             }
-                            texture = it->object->getTEImage(teIdx);
                             if (texture != nullptr && isBuiltInInvisibleTexId(texture->getID()))
                             {
                                 continue;
+                            }
+                            // Convert legacy sRGB tint to linear HDR to match probe sourceShader lighting.
+                            color.mV[0] = srgbToLinDraw(color.mV[0]);
+                            color.mV[1] = srgbToLinDraw(color.mV[1]);
+                            color.mV[2] = srgbToLinDraw(color.mV[2]);
+                            const bool isLegacyFullbright = entry->getFullbright() || (pool == LLDrawPool::POOL_FULLBRIGHT);
+                            const float legacyGlow = std::isfinite(entry->getGlow()) ? std::clamp(entry->getGlow(), 0.0f, 2.0f) : 0.0f;
+                            if (isLegacyFullbright)
+                            {
+                                drawEmissiveAndFullbright[3] = 1.0f;
+                            }
+                            if (legacyGlow > 1e-4f)
+                            {
+                                const float glowBoost = legacyGlow * 2.25f;
+                                drawEmissiveAndFullbright[0] = std::clamp(color.mV[0] * glowBoost, 0.0f, 32.0f);
+                                drawEmissiveAndFullbright[1] = std::clamp(color.mV[1] * glowBoost, 0.0f, 32.0f);
+                                drawEmissiveAndFullbright[2] = std::clamp(color.mV[2] * glowBoost, 0.0f, 32.0f);
                             }
                         }
                         if (texture && (texture->getType() == LLViewerTexture::MEDIA_TEXTURE ||
@@ -1154,6 +1206,11 @@ namespace firedodo_d3d12_scene
                         }
                         if (!uvScale.isFinite() || !uvOffset.isFinite() || !std::isfinite(uvRotation) ||
                             !std::all_of(color.mV, color.mV + 4, [](float c) { return std::isfinite(c); }))
+                        {
+                            continue;
+                        }
+                        geometry.open();
+                        if (!geometry.mPositions || !geometry.mNormals || !geometry.mTexCoords || !geometry.mIndices)
                         {
                             continue;
                         }
@@ -1210,6 +1267,7 @@ namespace firedodo_d3d12_scene
                         draw.indexCount = static_cast<U32>(indexCount);
                         draw.baseVertex = static_cast<S32>(firstVertex);
                         draw.baseColor = {color.mV[0], color.mV[1], color.mV[2], std::clamp(color.mV[3], 0.0f, 1.0f)};
+                        draw.emissiveAndFullbright = drawEmissiveAndFullbright;
                         if (texture)
                         {
                             draw.textureKey = texture->getNativeCopyTextureResource();
@@ -1346,6 +1404,71 @@ namespace firedodo_d3d12_scene
                 }
 
                 if (scene->draws.empty()) return {};
+
+                // Populate up to CutoverProbeScene::maxLights (24) closest/brightest local punctual lights
+                // affecting this probe volume so indoor rooms/clubs with colored point & spot lights capture
+                // rich walls/ceilings/floors instead of pitch-black reflections.
+                scene->lights.clear();
+                if (sFramePunctualLights && !sFramePunctualLights->empty())
+                {
+                    struct ProbeLightRank
+                    {
+                        float score = 0.0f;
+                        firedodo_native::CutoverProbeLight light{};
+                    };
+                    static thread_local std::vector<ProbeLightRank> sProbeLightRanks;
+                    sProbeLightRanks.clear();
+                    sProbeLightRanks.reserve(sFramePunctualLights->size());
+                    const float probeReach = std::max(scene->radius, maxCaptureDist);
+                    for (const auto& pl : *sFramePunctualLights)
+                    {
+                        const float lRad = pl.posCamRelAndRadius[3];
+                        if (!std::isfinite(lRad) || lRad <= 0.05f) continue;
+                        const float wx = pl.posCamRelAndRadius[0] + camOriginArr[0];
+                        const float wy = pl.posCamRelAndRadius[1] + camOriginArr[1];
+                        const float wz = pl.posCamRelAndRadius[2] + camOriginArr[2];
+                        if (!std::isfinite(wx) || !std::isfinite(wy) || !std::isfinite(wz)) continue;
+                        const float dx = wx - scene->origin[0];
+                        const float dy = wy - scene->origin[1];
+                        const float dz = wz - scene->origin[2];
+                        const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+                        if (!std::isfinite(d) || (d - lRad) > probeReach) continue;
+                        const float lr = std::isfinite(pl.colorLinearAndFalloff[0]) ? std::max(0.0f, pl.colorLinearAndFalloff[0]) : 0.0f;
+                        const float lg = std::isfinite(pl.colorLinearAndFalloff[1]) ? std::max(0.0f, pl.colorLinearAndFalloff[1]) : 0.0f;
+                        const float lb = std::isfinite(pl.colorLinearAndFalloff[2]) ? std::max(0.0f, pl.colorLinearAndFalloff[2]) : 0.0f;
+                        const float luma = std::max({lr, lg, lb});
+                        if (luma <= 1e-4f) continue;
+                        const float falloff = std::isfinite(pl.colorLinearAndFalloff[3])
+                            ? std::clamp(pl.colorLinearAndFalloff[3], 0.0f, 4.0f)
+                            : 1.0f;
+                        const float sdx = std::isfinite(pl.spotDirAndCosCutoff[0]) ? pl.spotDirAndCosCutoff[0] : 0.0f;
+                        const float sdy = std::isfinite(pl.spotDirAndCosCutoff[1]) ? pl.spotDirAndCosCutoff[1] : 0.0f;
+                        const float sdz = std::isfinite(pl.spotDirAndCosCutoff[2]) ? pl.spotDirAndCosCutoff[2] : -1.0f;
+                        const float scos = std::isfinite(pl.spotDirAndCosCutoff[3]) ? pl.spotDirAndCosCutoff[3] : -2.0f;
+                        ProbeLightRank r{};
+                        r.score = (luma * lRad) / std::max(1.0f, d);
+                        r.light.posAndRadius = {wx, wy, wz, lRad};
+                        r.light.colorLinearAndFalloff = {lr, lg, lb, falloff};
+                        r.light.spotDirAndCosCutoff = {sdx, sdy, sdz, scos};
+                        sProbeLightRanks.push_back(r);
+                    }
+                    if (sProbeLightRanks.size() > firedodo_native::CutoverProbeScene::maxLights)
+                    {
+                        std::partial_sort(
+                            sProbeLightRanks.begin(),
+                            sProbeLightRanks.begin() + firedodo_native::CutoverProbeScene::maxLights,
+                            sProbeLightRanks.end(),
+                            [](const ProbeLightRank& a, const ProbeLightRank& b) noexcept {
+                                return a.score > b.score;
+                            });
+                        sProbeLightRanks.resize(firedodo_native::CutoverProbeScene::maxLights);
+                    }
+                    scene->lights.reserve(sProbeLightRanks.size());
+                    for (const auto& r : sProbeLightRanks)
+                    {
+                        scene->lights.push_back(r.light);
+                    }
+                }
                 bool updatedExistingProbeCache = false;
                 for (auto& cp : sCachedProbeScenes)
                 {
@@ -1416,6 +1539,41 @@ namespace firedodo_d3d12_scene
                 dst.sunColor = sanitizeProbeVec3(sCachedProbeLinearSun, {0.32f, 0.34f, 0.40f});
                 dst.ambient = sanitizeProbeVec3(sCachedProbeLinearAmb, {0.42f, 0.43f, 0.45f});
                 dst.skyColor = sanitizeProbeVec3(sCachedProbeLinearSky, {0.75f, 0.84f, 1.12f});
+                auto srgbChToLin = [](float v) noexcept -> float {
+                    if (!std::isfinite(v) || v <= 0.0f) return 0.0f;
+                    const float c = std::clamp(v, 0.0f, 5.0f);
+                    return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+                };
+                const float rawSignedHdr = in.eepSunColorAndIntensity[3];
+                const float skyHdr = std::isfinite(rawSignedHdr) ? std::max(std::fabs(rawSignedHdr), 0.05f) : 1.0f;
+                const bool sunUp = (!std::isfinite(rawSignedHdr) || rawSignedHdr >= 0.0f);
+                const auto& dl = st.weatherDaylight;
+                dst.skyZenithAndOvercast = {
+                    srgbChToLin(in.eepSkyZenithAndMoon[0]) * skyHdr,
+                    srgbChToLin(in.eepSkyZenithAndMoon[1]) * skyHdr,
+                    srgbChToLin(in.eepSkyZenithAndMoon[2]) * skyHdr,
+                    std::clamp(dl.closed, 0.0f, 1.0f)};
+                dst.skyHorizonAndSunUp = {
+                    srgbChToLin(in.eepSkyHorizonAndHaze[0]) * skyHdr,
+                    srgbChToLin(in.eepSkyHorizonAndHaze[1]) * skyHdr,
+                    srgbChToLin(in.eepSkyHorizonAndHaze[2]) * skyHdr,
+                    sunUp ? 1.0f : 0.0f};
+                dst.skyCloudColorAndCov = {
+                    srgbChToLin(in.eepCloudColorAndDensity[0]) * skyHdr,
+                    srgbChToLin(in.eepCloudColorAndDensity[1]) * skyHdr,
+                    srgbChToLin(in.eepCloudColorAndDensity[2]) * skyHdr,
+                    std::isfinite(in.eepCloudColorAndDensity[3])
+                        ? std::clamp(in.eepCloudColorAndDensity[3], 0.0f, 1.0f)
+                        : 0.0f};
+                const float skySum =
+                    dst.skyZenithAndOvercast[0] + dst.skyZenithAndOvercast[1] + dst.skyZenithAndOvercast[2] +
+                    dst.skyHorizonAndSunUp[0] + dst.skyHorizonAndSunUp[1] + dst.skyHorizonAndSunUp[2];
+                const bool skyDomeValid = (skySum > 1e-4f) || (dl.closed > 1e-3f);
+                dst.skyOvercastDaylightAndValid = {
+                    std::max(0.0f, dl.onWhite[0]),
+                    std::max(0.0f, dl.onWhite[1]),
+                    std::max(0.0f, dl.onWhite[2]),
+                    skyDomeValid ? 1.0f : 0.0f};
             };
 
             if (wantPrimaryProbeCapture)

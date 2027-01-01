@@ -26,13 +26,25 @@ namespace firedodo_d3d12_rtx
         float    uDxrIndirectParams[4];
         float    uDxrWaterParams[4];
         float    uDxrWaterFogColor[4];
-        float    uDxrRestirParams0[4];       // x=punctualLightCount, y=historyValid(0/1), z=camNearZ, w=camFarZ
-        uint32_t uDxrRestirSlotChangedMask[4]; // 128-bit mask: bit s set iff punctual light slot s changed owner
-        float    uDxrMultiBounceParams[4];   // x=multiBounceEnabled, y=baseCellMeters, z=radCacheReset, w=bounce2Intensity
-        uint32_t uDxrRadCacheParams[4];      // x=cacheCapacity, y=maxAgeFrames, z=flags(1=rrHitDist,2=radCache,4=bounce2), w=frameIdx
-        float    uDxrSoftShadowParams[4];    // Paket 5: x=penumbraScale, y=tan(sunHalfAngleRad), z=activeLightCount, w=probeAmbScale (<0 if invalid/classic)
+        float    uDxrRestirParams0[4];          // x=punctualLightCount (<=512), y=historyValid(0/1), z=camNearZ, w=camFarZ
+        uint32_t uDxrRestirSlotChangedMask[4];  // low 128-bit mask: slots 0..127
+        float    uDxrMultiBounceParams[4];      // x=multiBounceEnabled, y=baseCellMeters, z=radCacheReset, w=bounce2Intensity
+        uint32_t uDxrRadCacheParams[4];         // x=cacheCapacity, y=maxAgeFrames, z=flags, w=frameIdx
+        float    uDxrSoftShadowParams[4];       // x=penumbraScale, y=tan(sunHalfAngleRad), z=activeLightCount, w=probeAmbScale
+        // Extended 256B block (bytes 256..511) for 512-light clustered DXR & ReSTIR DI:
+        float    uDxrViewProj[16];              // row-major camera-relative ViewProj for secondary-hit 16x9x24 cluster lookup
+        uint32_t uDxrRestirSlotChangedMask1[4]; // slots 128..255
+        uint32_t uDxrRestirSlotChangedMask2[4]; // slots 256..383
+        uint32_t uDxrRestirSlotChangedMask3[4]; // slots 384..511
+        uint32_t uDxrClusterAndExtraSlots[4];   // x=restirTop4SrvSlot, y=restirTop4UavSlot, z=maxPunctualLights(512), w=maxPerCluster(128)
+        float    uDxrSkyAmbientAndMode[4];      // xyz=linear raster-parity EEP amblit, w=classicMode (1.0/0.0)
+        float    uDxrSkyTintAndValid[4];        // xyz=linear EEP sky horizon/zenith tint, w=1.0 when sky ambient valid
+        float    uDxrSkinLook[4];               // x=light scattering in skin, y=shine of bare skin, z=light through leaves (0 = off)
+        float    uDxrHitLight[4];               // x=how strongly self-lit surfaces shine, y=smallest share of the sky light, z=room light, w=enough for it
+        float    uDxrAirOldRow[3][4];           // clip x, y and w in the view that the old grid of air light was filled in
+        float    uDxrAirLight[4];               // x=1 when the old grid can be used, y=its SRV slot, z=UAV slot of the new grid, w=ReSTIR GI slot base (6 consecutive slots, 0=off)
     };
-    static_assert(sizeof(DxrBindlessFrameCBData) == 256, "DxrBindlessFrameCBData must be 256B");
+    static_assert(sizeof(DxrBindlessFrameCBData) == 512, "DxrBindlessFrameCBData must be 512B");
 
     struct DxrBlasAllocation
     {
@@ -169,6 +181,7 @@ namespace firedodo_d3d12_rtx
         float initialAabbExtent = 0.0f;
         float prevAabbExtent = 0.0f;
         bool hasOmm = false;
+        bool isDynamicFlexi = false;
         bool ommBuilt = false;
         bool built = false;
         bool usedThisFrame = false;
@@ -212,6 +225,7 @@ namespace firedodo_d3d12_rtx
         bool built = false;
         bool usedThisFrame = false;
         bool hasOmm = false;
+        bool isDynamicFlexi = false;
         bool ommBuilt = false;
     };
 
@@ -351,8 +365,14 @@ namespace firedodo_d3d12_rtx
     extern ID3D12PipelineState*          sDxrRestirTemporalPso;
     extern ID3D12PipelineState*          sDxrRestirSpatialShadePso;
     extern ID3D12PipelineState*          sDxrRestirDenoisePso;
+    extern ID3D12PipelineState*          sDxrRestirGiTemporalPso;
+    extern ID3D12PipelineState*          sDxrRestirGiSpatialPso;
     extern ID3D12PipelineState*          sDxrRadCacheResolvePso;
     extern ID3D12PipelineState*          sDxrWaterReflPso;
+    extern ID3D12PipelineState*          sDxrAirLightPso;
+    extern ID3D12RootSignature*          sDxrNrcTrainRootSig;
+    extern ID3D12PipelineState*          sDxrNrcTrainGradPso;
+    extern ID3D12PipelineState*          sDxrNrcTrainOptPso;
     extern ID3D12RootSignature*          sDxrOmmBakeRootSig;
     extern ID3D12PipelineState*          sDxrOmmBakePso;
     extern ID3D12StateObject*            sDxrSerRtPso;
@@ -366,6 +386,8 @@ namespace firedodo_d3d12_rtx
     extern bool                          sDxrSerRtPsoActive;
     extern ID3D12Resource*               sDxrBindlessCbUpload;
     extern uint8_t*                      sDxrBindlessCbMapped;
+    extern ID3D12Resource*               sDxrSkyExtUpload;
+    extern uint8_t*                      sDxrSkyExtMapped;
     extern ID3D12Resource*               sDxrFallbackMetaUpload;
     extern uint8_t*                      sDxrFallbackMetaMapped;
     extern uint8_t*                      sDxrInstanceDescMapped;
@@ -455,6 +477,9 @@ namespace firedodo_d3d12_rtx
         U64& presentFenceValue,
         U64 presentCount) noexcept;
 
+    // True when everything ray tracing needs is made (or could not be made). In the viewer it is made behind the
+    // picture, and the answer is false until then. Only on the thread that draws.
+    bool dxrPipelinesSettled(ID3D12Device5* dev5) noexcept;
     bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept;
 
     bool isDxrPartEligibleForStaticOmm(const FiredodoDxrStaticPartV1& part) noexcept;
@@ -662,5 +687,7 @@ namespace firedodo_d3d12_rtx
         std::uint32_t& outRefitted,
         std::uint32_t& outReused,
         std::uint32_t& outRetired,
-        UINT64& outMaxScratchBytes) noexcept;
+        UINT64& outMaxScratchBytes,
+        ID3D12Resource* dynamicVbRes = nullptr,
+        ID3D12Resource* dynamicIbRes = nullptr) noexcept;
 } // namespace firedodo_d3d12_rtx

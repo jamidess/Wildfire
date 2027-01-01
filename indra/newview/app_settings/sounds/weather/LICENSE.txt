@@ -1,0 +1,58 @@
+Wildfire Personal Weather Audio Assets
+======================================
+
+These standalone Ogg Vorbis audio files in app_settings/sounds/weather/ are
+distributed alongside the Wildfire viewer as separate non-code media assets
+("mere aggregation" under LGPL v2.1 Section 6). They are NOT part of the
+LGPL v2.1 source code work and do not impose LGPL licensing on the audio
+assets themselves.
+
+Users may override any file locally by placing a custom .ogg or .wav file with
+the same base name in <user_settings>/weather_sounds/. If these files are
+removed, the viewer falls back cleanly to its built-in procedural C++ DSP
+weather audio synthesizer.
+
+1. Synthetically generated wind layers (7 files)
+------------------------------------------------
+Created locally using procedural broadband audio synthesis by Wildfire
+contributors (no third-party recordings or AI generation):
+  - snow_wind.ogg
+  - wind.ogg
+  - wind_gust_1.ogg
+  - wind_gust_2.ogg
+  - wind_gust_3.ogg
+  - wind_gust_4.ogg
+  - wind_indoor.ogg
+
+License: CC0 1.0 Universal / public domain dedication (or project default
+LGPL-2.1-only where applicable).
+
+2. AI-generated weather sound effects (27 files)
+------------------------------------------------
+Generated through Google AI Studio / Gemini API (Paid Services tier) and
+compressed from 44.1 kHz stereo WAV to Ogg Vorbis (q5) for distribution size.
+No exclusive human copyright or LGPL-2.1 copyright notice is claimed on these
+AI-generated media files; they are redistributed as standalone media assets
+under the Gemini API Additional Terms of Service ("Google won't claim
+ownership over that content"):
+  - hail_outdoor.ogg
+  - hail_roof.ogg
+  - ocean_calm.ogg
+  - ocean_storm.ogg
+  - rain_drip.ogg
+  - rain_heavy.ogg
+  - rain_light.ogg
+  - rain_roof.ogg
+  - rain_roof_light.ogg
+  - sleet_roof.ogg
+  - snow_step_1.ogg .. snow_step_4.ogg
+  - snow_step_slush_1.ogg .. snow_step_slush_4.ogg
+  - thunder_close_1.ogg .. thunder_close_4.ogg
+  - thunder_distant_1.ogg .. thunder_distant_4.ogg
+  - underwater.ogg
+
+Notes:
+  - These files are AI-generated sound effects, not human field recordings.
+  - Any embedded Google SynthID audio watermark (if present) is not stripped.
+  - Do not use these files to train competing AI models or in violation of
+    Google's Prohibited Use Policy.

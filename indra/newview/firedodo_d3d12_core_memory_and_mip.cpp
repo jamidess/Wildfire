@@ -140,7 +140,14 @@ namespace firedodo_d3d12_cutover
         U64 targetBudget = directNativeWorldTexBudgetBytes(dxgiBudget, dxgiUsage, worldResidentBytes);
         constexpr U64 kLargeGpuThresholdBytes = 11ULL * 1024ULL * 1024ULL * 1024ULL;
         const bool fsr3FgActiveOrWrapped = firedodo_fsr3::isFrameGenSwapChainWrapped();
-        const bool dxrActive = (firedodoQueryDxrGpuVramBytes() > (16ULL * 1024ULL * 1024ULL));
+#if defined(LL_WINDOWS)
+        const U64 dxrResumeReserveBytes = firedodoQueryDxrReservedVramForResumeBytes();
+#else
+        U64 dxrResumeReserveBytes = 0u;
+#endif
+        const bool dxrActive =
+            (firedodoQueryDxrGpuVramBytes() > (16ULL * 1024ULL * 1024ULL)) ||
+            (dxrResumeReserveBytes > 0u);
         const U64 safetyHeadroomMiB =
             1536ULL + (fsr3FgActiveOrWrapped ? 256ULL : 0ULL) + (dxrActive ? 512ULL : 0ULL);
         const U64 kLargeGpuSafetyHeadroomBytes = safetyHeadroomMiB * 1024ULL * 1024ULL;
@@ -158,11 +165,14 @@ namespace firedodo_d3d12_cutover
                 std::max(worldResidentBytes, textureSlabAllocator().worldBackedDxgiBytesFast());
             const U64 nonWorldBytes =
                 (dxgiUsage > worldBackedDxgiBytes) ? (dxgiUsage - worldBackedDxgiBytes) : 0u;
-            const U64 reservedBytes = nonWorldBytes + kLargeGpuSafetyHeadroomBytes;
+            // When user-enabled DXR/PT is temporarily VRAM-paused, keep reserving its rebuild
+            // footprint so world textures never grow into PT's vacated VRAM and lock PT out.
+            const U64 reservedBytes = nonWorldBytes + kLargeGpuSafetyHeadroomBytes + dxrResumeReserveBytes;
             const U64 strictHeadroomCap =
                 (dxgiBudget > reservedBytes) ? (dxgiBudget - reservedBytes) : kMinBudgetBytes;
             const U64 usagePctTrigger = (dxrActive || fsr3FgActiveOrWrapped) ? 86u : 89u;
             const bool pressured =
+                (dxrResumeReserveBytes > 0u) ||
                 (dxgiUsage >= (dxgiBudget * usagePctTrigger) / 100u) ||
                 (dxgiHeadroom < kLargeGpuPressureTriggerHeadroomBytes);
             if (pressured)
@@ -196,13 +206,20 @@ namespace firedodo_d3d12_cutover
         }
         if (targetBudget >= sSmoothedBudget)
         {
+            if (dxrResumeReserveBytes > 0u)
+            {
+                return sSmoothedBudget;
+            }
             // Round 113 (Punkt 4): require 128 MiB hysteresis above the 1.0 GiB large-GPU safety
             // margin (1.125 GiB = 1152 MiB free VRAM) before stepping the smoothed budget upward.
             // Keeping this below typical steady-state free VRAM (~1.2 GiB) prevents budget ratchet
             // lock-in after transient dips while deadband (256 MiB) + 250 ms pacing prevent oscillation.
+            // It has to stay below what the target itself leaves free. While it followed that margin (2 GiB with
+            // ray tracing), textures that kept to their target never left enough room to raise it: in a club it
+            // stood at 4.4 GB for a minute while the formula above said 5.8, and 1.4 GB in view went for nothing.
             constexpr U64 kLargeGpuUpwardHysteresisBytes = 128ULL * 1024ULL * 1024ULL;
-            if (dxgiBudget >= kLargeGpuThresholdBytes &&
-                dxgiHeadroom < (kLargeGpuSafetyHeadroomBytes + kLargeGpuUpwardHysteresisBytes))
+            constexpr U64 kRaiseHeadroomBytes = 1024ULL * 1024ULL * 1024ULL + kLargeGpuUpwardHysteresisBytes;
+            if (dxgiBudget >= kLargeGpuThresholdBytes && dxgiHeadroom < kRaiseHeadroomBytes)
             {
                 return sSmoothedBudget;
             }
@@ -1138,6 +1155,47 @@ namespace firedodo_d3d12_cutover
                 ++rtDepthCount;
             }
         }
+        for (ID3D12Resource* tcRes : ngMem.dxrDenoiseTileClassD3D12)
+        {
+            if (tcRes)
+            {
+                rtDepthBytes += static_cast<U64>(ngMem.dxrDenoiseTileGridW) * ngMem.dxrDenoiseTileGridH;
+                ++rtDepthCount;
+            }
+        }
+        if (ngMem.dxrDenoiseTileListsD3D12)
+        {
+            rtDepthBytes += static_cast<U64>(ngMem.dxrDenoiseTileGridW) * ngMem.dxrDenoiseTileGridH * 12u * 4u;
+            ++rtDepthCount;
+        }
+        if (ngMem.dxrDenoiseIndirectArgsD3D12)
+        {
+            rtDepthBytes += 256u;
+            ++rtDepthCount;
+        }
+        for (ID3D12Resource* dnRestirRes : {
+                 ngMem.dxrRestirHistoryD3D12[0],
+                 ngMem.dxrRestirHistoryD3D12[1],
+                 ngMem.dxrRestirFastHistD3D12[0],
+                 ngMem.dxrRestirFastHistD3D12[1],
+                 ngMem.dxrRestirOutScratch_D3D12})
+        {
+            if (dnRestirRes)
+            {
+                rtDepthBytes += static_cast<U64>(ngMem.dxrRestirDenoiseWidth) * ngMem.dxrRestirDenoiseHeight * 8u;
+                ++rtDepthCount;
+            }
+        }
+        for (ID3D12Resource* dnRestir4Res : {
+                 ngMem.dxrRestirMomentsD3D12[0],
+                 ngMem.dxrRestirMomentsD3D12[1]})
+        {
+            if (dnRestir4Res)
+            {
+                rtDepthBytes += static_cast<U64>(ngMem.dxrRestirDenoiseWidth) * ngMem.dxrRestirDenoiseHeight * 4u;
+                ++rtDepthCount;
+            }
+        }
         const U64 trackedShadowDim = std::max<U32>(512u, st.directPresentShadowMapDim);
         if (st.directPresentShadowDepthD3D12)
         {
@@ -1270,6 +1328,16 @@ namespace firedodo_d3d12_cutover
             rtDepthBytes += static_cast<U64>(kFiredodoAvatarImpostorTileWidth) * kFiredodoAvatarImpostorTileHeight * 4u;
             ++rtDepthCount;
         }
+        if (ngMem.ppllHeadTexD3D12)
+        {
+            rtDepthBytes += static_cast<U64>(ngMem.ppllTargetsWidth) * static_cast<U64>(ngMem.ppllTargetsHeight) * 4ull;
+            ++rtDepthCount;
+        }
+        if (ngMem.ppllNodesBufD3D12 && ngMem.ppllMaxNodes > 0u)
+        {
+            rtDepthBytes += (static_cast<U64>(ngMem.ppllMaxNodes) + 1ull) * 16ull;
+            ++rtDepthCount;
+        }
         rtDepthBytes += uiMem.rttGpuPhysicalBytes;
         rtDepthCount += uiMem.rttGpuCount;
         mem.renderTargetAndDepthBytes = rtDepthBytes;
@@ -1372,6 +1440,9 @@ namespace firedodo_d3d12_cutover
                 }
             }
         }
+        const U64 bridgeDeferredBytes = firedodoQueryBridgeDeferredReleaseBytes();
+        defBytes += bridgeDeferredBytes;
+        deferredNonSlabVramBytes += bridgeDeferredBytes;
         mem.deferredReleaseCount = defCount;
         mem.peakDeferredReleaseCount = std::max(mem.peakDeferredReleaseCount, defCount);
         mem.deferredReleaseBytes = defBytes;
@@ -1483,6 +1554,8 @@ namespace firedodo_d3d12_cutover
                 << " riggedAlphaTwoPassDraws=" << sRiggedAlphaTwoPassDraws
                 << " riggedAlphaWboitEnabled=" << (riggedAlphaWboitEnabled() && ngMem.bindlessWboitPso != nullptr)
                 << " riggedAlphaWboitDraws=" << sRiggedAlphaWboitDraws
+                << " exactRiggedOitEnabled=" << (exactRiggedOitEnabled() && ngMem.bindlessRiggedPpllPso != nullptr)
+                << " riggedAlphaPpllDraws=" << sRiggedAlphaPpllDraws
                 << " riggedAlphaOrderedEnabled=" << (riggedAlphaOrderedTrialEnabled() || riggedAlphaTwoPassActive)
                 << " riggedAlphaOrderedDraws=" << sRiggedAlphaOrderedDraws
                 << " riggedPbrGeometricAlphaEnabled=" << riggedPbrGeomAlphaActive
@@ -1895,11 +1968,36 @@ namespace firedodo_d3d12_cutover
                     << " corruptRejected=" << bcnDiskSnap.corruptRejected
                     << " entries=" << bcnDiskSnap.entryCount
                     << " cachedMB=" << (static_cast<double>(bcnDiskSnap.totalBytes) * kToMB)
+                    << " thrownOut=" << bcnDiskSnap.thrownOut
+                    << " comesBackMB=" << (static_cast<double>(bcnDiskSnap.comesBackBytes) * kToMB)
                     << " warmSliced=" << bcnDiskSnap.warmSliced
                     << " warmSliceSavedMB=" << (static_cast<double>(bcnDiskSnap.warmSliceSavedBytes) * kToMB)
                     << " diskReads=" << bcnDiskSnap.diskReads
                     << " readMsTot=" << (static_cast<double>(bcnDiskSnap.diskReadTotalUs) * 0.001)
                     << " readMsMax=" << (static_cast<double>(bcnDiskSnap.diskReadMaxUs) * 0.001)
+                    << " downloadsRead=" << bcnDiskSnap.downloadsRead
+                    << " downloadsNotThere=" << bcnDiskSnap.downloadsNotThere
+                    << " downloadsWritten=" << bcnDiskSnap.downloadsWritten
+                    << " downloadMB=" << (static_cast<double>(bcnDiskSnap.downloadBytes) * kToMB)
+                    << " writesDropped=" << bcnDiskSnap.writesDropped
+                    << " compQPeakJobs=" << bcnDiskSnap.compressQueuePeakJobs
+                    << " compQPeakMB=" << (static_cast<double>(bcnDiskSnap.compressQueuePeakBytes) * kToMB)
+                    << " writeQPeakJobs=" << bcnDiskSnap.writeQueuePeakJobs
+                    << " writeQPeakMB=" << (static_cast<double>(bcnDiskSnap.writeQueuePeakBytes) * kToMB)
+                    << " dlSuperseded=" << bcnDiskSnap.downloadsSuperseded
+                    << " dlThrownSpare=" << bcnDiskSnap.downloadsThrownOutSpare
+                    << " dlReadWithBcn=" << bcnDiskSnap.downloadsReadWithBcn
+                    << " dlCacheHits=" << bcnDiskSnap.downloadCacheHits
+                    << " bcnSuperseded=" << bcnDiskSnap.bcnSuperseded
+                    << " v2Reads=" << bcnDiskSnap.v2Reads
+                    << " v2Writes=" << bcnDiskSnap.v2Writes
+                    << " v2SkipMB=" << (static_cast<double>(bcnDiskSnap.v2PrefixBytesSkipped) * kToMB)
+                    << " v2Trim2048=" << bcnDiskSnap.v2Trimmed2048
+                    << " v2TrimSavedMB=" << (static_cast<double>(bcnDiskSnap.v2TrimSavedBytes) * kToMB)
+                    << " v1Mig=" << bcnDiskSnap.v1Migrated
+                    << " v1MigSavedMB=" << (static_cast<double>(bcnDiskSnap.v1MigratedSavedBytes) * kToMB)
+                    << " warm2048Reads=" << bcnDiskSnap.warm2048Reads
+                    << " warm2048TopMip=" << bcnDiskSnap.warm2048UsedTopMip
                     << LL_ENDL;
             }
             if (st.worldTexTrackedSubmissions != 0u)
@@ -2123,3 +2221,8 @@ namespace firedodo_d3d12_cutover
     }
 
 } // namespace firedodo_d3d12_cutover
+
+std::uint64_t firedodoQueryWorldSlabSlackBytes() noexcept
+{
+    return D3D12TextureSlabAllocator::instance().queryStats().worldSlabSlackBytes;
+}

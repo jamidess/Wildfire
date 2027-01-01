@@ -5031,4 +5031,10 @@ El nombre será verificado antes de guardar la asignación.
 		<usetemplate name="okbutton" yestext="Aceptar"/>
 	</notification>
 
+	<notification name="WildfireLoginStopped">
+La última vez, [APP_NAME] se cerró mientras se abría la nueva pantalla de inicio de sesión, así que ahora ves la clásica.
+
+Puedes volver a probar la nueva: elige «Nueva pantalla de inicio de sesión» en el menú Yo.
+	</notification>
+
 </notifications>

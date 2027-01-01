@@ -311,6 +311,9 @@ bool admitLevelSwitch(std::uint32_t switchVerts, std::uint32_t frameNum) noexcep
 // is not drawn in the main view (culled or suppressed) keeps its level.
 std::uint8_t selectAvatarLevel(std::uint32_t avatarId, float pxPerMeter, float viewHeightPx, std::uint32_t frameNum,
                                bool drawnInMainView, float avatarDistMeters = -1.0f) noexcept;
+// Drawn-to-source triangle ratio for this avatar's last chosen generated LOD level in [0.05, 1.0].
+// Returns 1.0 when unknown, level 0, or Generated LODs are inactive.
+float queryAvatarDrawnRatio(std::uint32_t avatarId) noexcept;
 // After all avatars of the frame: updates the global step.
 void endAvatarSelection(std::uint32_t frameNum) noexcept;
 

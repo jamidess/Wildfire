@@ -4,6 +4,7 @@
 		<menu_item_call label="Preferencje..." name="Preferences..."/>
 		<menu_item_call label="Zamknij okno" name="Close Window" />
 		<menu_item_check label="Pokaż wybór świata" name="Show Grid Picker"/>
+		<menu_item_check label="Nowy ekran logowania" name="New Login Screen"/>
 		<menu_item_call label="Wyłącz [APP_NAME]" name="Quit"/>
 	</menu>
 	<menu label="Pomoc" name="Help">

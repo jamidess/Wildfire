@@ -45,6 +45,7 @@
 
 const std::string TRACKER_FILE = "tracked_regions.json";
 const F64 REGION_UPDATE_TIMER = 60.0;
+bool ALFloaterRegionTracker::sSaveOnExit = true;
 
 ALFloaterRegionTracker::ALFloaterRegionTracker(const LLSD& key)
     : LLFloater(key),
@@ -60,7 +61,10 @@ ALFloaterRegionTracker::ALFloaterRegionTracker(const LLSD& key)
 
 ALFloaterRegionTracker::~ALFloaterRegionTracker()
 {
-    saveToJSON();
+    if (sSaveOnExit)
+    {
+        saveToJSON();
+    }
 }
 
 bool ALFloaterRegionTracker::postBuild()

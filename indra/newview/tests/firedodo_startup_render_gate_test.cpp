@@ -53,7 +53,16 @@ int main()
         gate.reset();
         require(gate.shouldRender(resumed), "Restoring a hidden window or starting a new login presents immediately.");
 
-        std::cout << "StartupRenderGate PASS: immediate first frame, safe 60 Hz boundary, dense progress requests, stall recovery, reset.\n";
+        // A film asks for an image for each refresh of a faster screen, and the usual limit is back when it has ended.
+        const auto after = [&](std::int64_t nanoseconds) { return resumed + Nanoseconds(nanoseconds); };
+        const Nanoseconds film(5000000);
+        require(!gate.shouldRender(after(4999999), film), "A film's images have a limit too.");
+        require(gate.shouldRender(after(5000000), film), "A film's next image does not wait for the 60 Hz boundary.");
+        require(gate.shouldRender(after(12000000), film), "Nor does the one after it.");
+        require(!gate.shouldRender(after(28666666)), "Without the film the 60 Hz boundary holds again.");
+        require(gate.shouldRender(after(28666667)), "It is counted from the film's last image.");
+
+        std::cout << "StartupRenderGate PASS: immediate first frame, safe 60 Hz boundary, dense progress requests, stall recovery, reset, films.\n";
         return 0;
     }
     catch (const std::exception& error)

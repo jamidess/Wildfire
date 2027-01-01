@@ -8,6 +8,7 @@
 #include "llviewerprecompiledheaders.h"
 #include "firedodo_d3d12_world_post_engine_internal.h"
 #include "firedodo_d3d12_pso_library_internal.h"
+#include "firedodo_color_lut.h"
 #include "llerror.h"
 
 #include <algorithm>
@@ -50,12 +51,22 @@ namespace firedodo_d3d12_cutover
         static constexpr U32 kAaTempSrvSlot = 22u;
         static constexpr U32 kDofDepthSrvBase = 23u;   // 23, 24, 25 (per frame slot)
         static constexpr U32 kGlowMaskSrvBase = 26u;   // 26, 27, 28 (per frame slot: render-res worldHdr .a glow mask)
-        static constexpr U32 kTotalDescCount = kGlowMaskSrvBase + 3u;
+        static constexpr U32 kSurroundingsSrvBase = 29u; // 29 = as collected, 30 = spread out (what the tone pass reads)
+        static constexpr U32 kSurroundingsUavBase = 31u; // 31, 32
+        static constexpr U32 kSurfacesSrvSlot = 33u;     // the base color and the marks of the surfaces, from the prepass
+        static constexpr U32 kColorLutSrvSlot = 34u;     // optional 3D color grading LUT (.cube, R16G16B16A16_FLOAT)
+        static constexpr U32 kBloomHistUavSlot = 35u;    // half-res temporal bloom mip 0 history UAV
+        static constexpr U32 kTotalDescCount = kBloomHistUavSlot + 1u;
         static_assert(kTotalDescCount <= kUnifiedPostEngineCount, "WorldPost descriptors must fit in kUnifiedPostEngineCount");
         static constexpr U32 kDofRtvSlot = kBloomMipCount + 0u;    // 5
         static constexpr U32 kAaTempRtvSlot = kBloomMipCount + 1u; // 6
         static constexpr U32 kTotalPostRtvCount = kBloomMipCount + 2u;
         static constexpr U32 kDefaultMaxTiles = 131072u; // Covers up to 8192x4096 (8K UHD) without reallocation
+        // Local exposure: how far each place wants to come up or go down, kept apart by how light the pixels are.
+        static constexpr U32 kSurroundingsWidth = 64u;
+        static constexpr U32 kSurroundingsHeight = 36u;
+        static constexpr U32 kSurroundingsLayers = 33u; // 32 steps of half a stop, and one for all of them
+        static constexpr float kLightPlacesBegin = 0.0f; // stops: the white of an ordinary screen
 
         struct WaveCPostConstants
         {
@@ -108,9 +119,28 @@ namespace firedodo_d3d12_cutover
         };
         static_assert(sizeof(PostConstants) == 96u, "PostConstants must be 24 DWORDs");
 
+        struct ColorGradeConstants
+        {
+            float temperature = 0.0f;
+            float tint = 0.0f;
+            float contrast = 1.0f;
+            float saturation = 1.0f;
+            float vibrance = 0.0f;
+            float lutStrength = 0.0f;
+            float lutSize = 0.0f;
+            U32   gradeFlags = 0u; // bit0=linearGradeActive, bit1=lut3dActive
+            float lutDomainMin[3] = {0.0f, 0.0f, 0.0f};
+            float pad0 = 0.0f;
+            float lutDomainInvSpan[3] = {1.0f, 1.0f, 1.0f};
+            float pad1 = 0.0f;
+        };
+        static_assert(sizeof(ColorGradeConstants) == 64u, "ColorGradeConstants must be 16 DWORDs");
+
         void resetHistory() noexcept
         {
             mHasHistory = false;
+            mHasBloomHist = false;
+            mPendingHasBloomHist = false;
             mLastEpoch = 0u;
             mWriteParity = 0u;
             mPendingCommit = false;
@@ -126,6 +156,8 @@ namespace firedodo_d3d12_cutover
             mWriteParity = mPendingWriteParity;
             mHasHistory = mPendingHasHistory;
             mLastEpoch = mPendingLastEpoch;
+            mHasSurroundings = mPendingHasSurroundings;
+            mHasBloomHist = mPendingHasBloomHist;
             mPendingCommit = false;
         }
 
@@ -162,15 +194,29 @@ namespace firedodo_d3d12_cutover
             if (mBloomPrefilterPso) { mBloomPrefilterPso->Release(); mBloomPrefilterPso = nullptr; }
             if (mBloomDownsamplePso) { mBloomDownsamplePso->Release(); mBloomDownsamplePso = nullptr; }
             if (mBloomUpsamplePso) { mBloomUpsamplePso->Release(); mBloomUpsamplePso = nullptr; }
+            if (mBloomTemporalCsPso) { mBloomTemporalCsPso->Release(); mBloomTemporalCsPso = nullptr; }
             if (mDofBokehPso) { mDofBokehPso->Release(); mDofBokehPso = nullptr; }
             if (mWorldTonemapPso) { mWorldTonemapPso->Release(); mWorldTonemapPso = nullptr; }
             if (mTonemapPsoHdr10) { mTonemapPsoHdr10->Release(); mTonemapPsoHdr10 = nullptr; }
+            if (mTonemapGradePsoSdr) { mTonemapGradePsoSdr->Release(); mTonemapGradePsoSdr = nullptr; }
+            if (mTonemapGradePsoHdr10) { mTonemapGradePsoHdr10->Release(); mTonemapGradePsoHdr10 = nullptr; }
+            if (mSurroundingsCollectPso) { mSurroundingsCollectPso->Release(); mSurroundingsCollectPso = nullptr; }
+            if (mSurroundingsSpreadPso) { mSurroundingsSpreadPso->Release(); mSurroundingsSpreadPso = nullptr; }
             if (mWorldFxaaPso) { mWorldFxaaPso->Release(); mWorldFxaaPso = nullptr; }
             if (mFxaaPsoHdr10) { mFxaaPsoHdr10->Release(); mFxaaPsoHdr10 = nullptr; }
             if (mDisplayCompositePsoSdr) { mDisplayCompositePsoSdr->Release(); mDisplayCompositePsoSdr = nullptr; }
             if (mDisplayCompositePsoHdr10) { mDisplayCompositePsoHdr10->Release(); mDisplayCompositePsoHdr10 = nullptr; }
             if (mComputeRootSig) { mComputeRootSig->Release(); mComputeRootSig = nullptr; }
+            if (mTonemapGradeRootSig) { mTonemapGradeRootSig->Release(); mTonemapGradeRootSig = nullptr; }
             if (mRootSig) { mRootSig->Release(); mRootSig = nullptr; }
+            if (mColorLutTex) { mColorLutTex->Release(); mColorLutTex = nullptr; }
+            if (mBloomHistTex) { mBloomHistTex->Release(); mBloomHistTex = nullptr; }
+            mBloomHistW = 0u;
+            mBloomHistH = 0u;
+            mHasBloomHist = false;
+            mPendingHasBloomHist = false;
+            mColorLutSize = 0u;
+            mUploadedLutRevision = 0u;
             mSyncedSrvHeap = nullptr;
             mSlotSyncedVersion.fill(0u);
             mPersistentTargetsVersion = 1u;
@@ -183,6 +229,12 @@ namespace firedodo_d3d12_cutover
             {
                 if (tex) { tex->Release(); tex = nullptr; }
             }
+            for (auto*& tex : mSurroundingsTex)
+            {
+                if (tex) { tex->Release(); tex = nullptr; }
+            }
+            mHasSurroundings = false;
+            mPendingHasSurroundings = false;
             {
                 auto& st = nativeCutoverState();
                 auto& ng = nextGenState();
@@ -260,6 +312,10 @@ namespace firedodo_d3d12_cutover
             {
                 retireOrReleasePso(mWorldTonemapPso);
             }
+            if (!wantHdr10Format && mTonemapGradePsoSdr && mTonemapFormat != targetFormat)
+            {
+                retireOrReleasePso(mTonemapGradePsoSdr);
+            }
             if (!wantHdr10Format && mWorldFxaaPso && mFxaaFormat != targetFormat)
             {
                 retireOrReleasePso(mWorldFxaaPso);
@@ -268,17 +324,21 @@ namespace firedodo_d3d12_cutover
             {
                 retireOrReleasePso(mDisplayCompositePsoSdr);
             }
-            const bool haveTonemapForFmt = wantHdr10Format ? (mTonemapPsoHdr10 != nullptr) : (mWorldTonemapPso != nullptr);
+            const bool haveTonemapForFmt = wantHdr10Format
+                ? (mTonemapPsoHdr10 != nullptr && mTonemapGradePsoHdr10 != nullptr)
+                : (mWorldTonemapPso != nullptr && mTonemapGradePsoSdr != nullptr);
             const bool haveFxaaForFmt = wantHdr10Format ? (mFxaaPsoHdr10 != nullptr) : (mWorldFxaaPso != nullptr);
             const bool haveCompForFmt = wantHdr10Format ? (mDisplayCompositePsoHdr10 != nullptr) : (mDisplayCompositePsoSdr != nullptr);
             const bool haveBloomPsos = (mBloomPrefilterPso != nullptr &&
                                         mBloomDownsamplePso != nullptr &&
-                                        mBloomUpsamplePso != nullptr);
+                                        mBloomUpsamplePso != nullptr &&
+                                        mBloomTemporalCsPso != nullptr);
             const bool haveWaveCPsos = (mDofBokehPso != nullptr && haveFxaaForFmt);
-            if (mDevice == dev && mRootSig && mComputeRootSig &&
+            if (mDevice == dev && mRootSig && mTonemapGradeRootSig && mComputeRootSig &&
                 mReduceLogLumCsPso && mAdaptExposureCsPso &&
                 haveBloomPsos && haveWaveCPsos && haveTonemapForFmt && haveCompForFmt &&
                 mTileLumBuffer && mExposureHistoryTex[0] && mExposureHistoryTex[1] &&
+                mSurroundingsCollectPso && mSurroundingsSpreadPso && mSurroundingsTex[0] && mSurroundingsTex[1] &&
                 mBloomRtvHeap)
             {
                 return true;
@@ -311,7 +371,10 @@ namespace firedodo_d3d12_cutover
                 D3D12_DESCRIPTOR_RANGE srvRange2 = srvRange0;
                 srvRange2.BaseShaderRegister = 2u;
 
-                D3D12_ROOT_PARAMETER params[4] = {};
+                D3D12_DESCRIPTOR_RANGE srvRange3 = srvRange0;
+                srvRange3.BaseShaderRegister = 3u;
+
+                D3D12_ROOT_PARAMETER params[5] = {};
                 params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
                 params[0].Constants.ShaderRegister = 0u;
                 params[0].Constants.Num32BitValues = 24u;
@@ -332,6 +395,11 @@ namespace firedodo_d3d12_cutover
                 params[3].DescriptorTable.pDescriptorRanges = &srvRange2;
                 params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
+                params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; // read by the tone pass alone
+                params[4].DescriptorTable.NumDescriptorRanges = 1u;
+                params[4].DescriptorTable.pDescriptorRanges = &srvRange3;
+                params[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
                 D3D12_STATIC_SAMPLER_DESC sampler = {};
                 sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
                 sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -344,7 +412,7 @@ namespace firedodo_d3d12_cutover
                 sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
                 D3D12_ROOT_SIGNATURE_DESC rsDesc = {};
-                rsDesc.NumParameters = 4u;
+                rsDesc.NumParameters = 5u;
                 rsDesc.pParameters = params;
                 rsDesc.NumStaticSamplers = 1u;
                 rsDesc.pStaticSamplers = &sampler;
@@ -352,6 +420,87 @@ namespace firedodo_d3d12_cutover
 
                 if (!firedodo_d3d12_root_sig::createRootSignature1_1OrFallback(
                         dev, rsDesc, L"Firedodo_WorldPostGraphicsRootSig", mRootSig))
+                {
+                    return false;
+                }
+            }
+
+            if (!mTonemapGradeRootSig)
+            {
+                D3D12_DESCRIPTOR_RANGE srvRange0 = {};
+                srvRange0.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+                srvRange0.NumDescriptors = 1u;
+                srvRange0.BaseShaderRegister = 0u;
+                srvRange0.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+                D3D12_DESCRIPTOR_RANGE srvRange1 = srvRange0;
+                srvRange1.BaseShaderRegister = 1u;
+
+                D3D12_DESCRIPTOR_RANGE srvRange2 = srvRange0;
+                srvRange2.BaseShaderRegister = 2u;
+
+                D3D12_DESCRIPTOR_RANGE srvRange3 = srvRange0;
+                srvRange3.BaseShaderRegister = 3u;
+
+                D3D12_DESCRIPTOR_RANGE srvRange4 = srvRange0;
+                srvRange4.BaseShaderRegister = 4u;
+
+                D3D12_ROOT_PARAMETER gParams[7] = {};
+                gParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                gParams[0].Constants.ShaderRegister = 0u;
+                gParams[0].Constants.Num32BitValues = 24u;
+                gParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+                gParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                gParams[1].DescriptorTable.NumDescriptorRanges = 1u;
+                gParams[1].DescriptorTable.pDescriptorRanges = &srvRange0;
+                gParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+                gParams[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                gParams[2].DescriptorTable.NumDescriptorRanges = 1u;
+                gParams[2].DescriptorTable.pDescriptorRanges = &srvRange1;
+                gParams[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+                gParams[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                gParams[3].DescriptorTable.NumDescriptorRanges = 1u;
+                gParams[3].DescriptorTable.pDescriptorRanges = &srvRange2;
+                gParams[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+                gParams[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                gParams[4].DescriptorTable.NumDescriptorRanges = 1u;
+                gParams[4].DescriptorTable.pDescriptorRanges = &srvRange3;
+                gParams[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+                gParams[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                gParams[5].DescriptorTable.NumDescriptorRanges = 1u;
+                gParams[5].DescriptorTable.pDescriptorRanges = &srvRange4;
+                gParams[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+                gParams[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                gParams[6].Constants.ShaderRegister = 1u;
+                gParams[6].Constants.Num32BitValues = 16u;
+                gParams[6].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+                D3D12_STATIC_SAMPLER_DESC gSampler = {};
+                gSampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+                gSampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+                gSampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+                gSampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+                gSampler.MaxAnisotropy = 1u;
+                gSampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+                gSampler.MaxLOD = D3D12_FLOAT32_MAX;
+                gSampler.ShaderRegister = 0u;
+                gSampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+                D3D12_ROOT_SIGNATURE_DESC gRsDesc = {};
+                gRsDesc.NumParameters = 7u;
+                gRsDesc.pParameters = gParams;
+                gRsDesc.NumStaticSamplers = 1u;
+                gRsDesc.pStaticSamplers = &gSampler;
+                gRsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+                if (!firedodo_d3d12_root_sig::createRootSignature1_1OrFallback(
+                        dev, gRsDesc, L"Firedodo_WorldPostTonemapGradeRootSig", mTonemapGradeRootSig))
                 {
                     return false;
                 }
@@ -368,13 +517,16 @@ namespace firedodo_d3d12_cutover
                 D3D12_DESCRIPTOR_RANGE srvRange1 = srvRange0;
                 srvRange1.BaseShaderRegister = 1u;
 
+                D3D12_DESCRIPTOR_RANGE srvRange2 = srvRange0;
+                srvRange2.BaseShaderRegister = 2u;
+
                 D3D12_DESCRIPTOR_RANGE uavRange0 = {};
                 uavRange0.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
                 uavRange0.NumDescriptors = 1u;
                 uavRange0.BaseShaderRegister = 0u;
                 uavRange0.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
 
-                D3D12_ROOT_PARAMETER csParams[4] = {};
+                D3D12_ROOT_PARAMETER csParams[5] = {};
                 csParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
                 csParams[0].Constants.ShaderRegister = 0u;
                 csParams[0].Constants.Num32BitValues = 16u;
@@ -395,11 +547,27 @@ namespace firedodo_d3d12_cutover
                 csParams[3].DescriptorTable.pDescriptorRanges = &uavRange0;
                 csParams[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
+                csParams[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; // read by CSSurroundingsCollect alone
+                csParams[4].DescriptorTable.NumDescriptorRanges = 1u;
+                csParams[4].DescriptorTable.pDescriptorRanges = &srvRange2;
+                csParams[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+                D3D12_STATIC_SAMPLER_DESC csSampler = {};
+                csSampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+                csSampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+                csSampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+                csSampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+                csSampler.MaxAnisotropy = 1u;
+                csSampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+                csSampler.MaxLOD = D3D12_FLOAT32_MAX;
+                csSampler.ShaderRegister = 0u;
+                csSampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
                 D3D12_ROOT_SIGNATURE_DESC csRsDesc = {};
-                csRsDesc.NumParameters = 4u;
+                csRsDesc.NumParameters = 5u;
                 csRsDesc.pParameters = csParams;
-                csRsDesc.NumStaticSamplers = 0u;
-                csRsDesc.pStaticSamplers = nullptr;
+                csRsDesc.NumStaticSamplers = 1u;
+                csRsDesc.pStaticSamplers = &csSampler;
                 csRsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
 
                 if (!firedodo_d3d12_root_sig::createRootSignature1_1OrFallback(
@@ -413,6 +581,25 @@ namespace firedodo_d3d12_cutover
 Texture2D<float4> tSource0 : register(t0);
 Texture2D<float4> tSource1 : register(t1);
 Texture2D<float4> tSource2 : register(t2);
+Texture3D<float2> tSurroundings : register(t3); // made by CSSurroundingsCollect and CSSurroundingsSpread
+#ifdef FIREDODO_ENABLE_COLOR_GRADE_LUT
+Texture3D<float4> tColorLut : register(t4);
+cbuffer ColorGradeCb : register(b1)
+{
+    float  gGradeTemperature;
+    float  gGradeTint;
+    float  gGradeContrast;
+    float  gGradeSaturation;
+    float  gGradeVibrance;
+    float  gLutStrength;
+    float  gLutSize;
+    uint   gGradeFlags;
+    float3 gLutDomainMin;
+    float  gGradePad0;
+    float3 gLutDomainInvSpan;
+    float  gGradePad1;
+};
+#endif
 SamplerState sLinearClamp  : register(s0);
 
 cbuffer PostConstants : register(b0)
@@ -508,10 +695,18 @@ float4 PSBloomPrefilterKaris(float4 p : SV_Position) : SV_Target
     float3 g3 = (F + G + K + L) * 0.25;
     float3 g4 = (G + H + L + M) * 0.25;
 
-    // R85 (A4) + R107 + Wildfire R159: Separate SL prim-glow / emissive mask channel in tSource2.a
-    // bypasses bloom luminance threshold AND Karis firefly attenuation. Sample the full 3x3 render-res
-    // footprint (center + 4 cardinals + 4 diagonals) and weight each glowing pixel by its own HDR color
-    // so tiny 1-3px fairy lights / lamp bulbs surrounded by dark background never average to black.
+    // Karis-weighted average of temporally stabilized tSource0 (post-DLSS/FSR/TAA when upscaling)
+    float wb0 = postKarisWeight(g0 * totalExp) * 0.5;
+    float wb1 = postKarisWeight(g1 * totalExp) * 0.125;
+    float wb2 = postKarisWeight(g2 * totalExp) * 0.125;
+    float wb3 = postKarisWeight(g3 * totalExp) * 0.125;
+    float wb4 = postKarisWeight(g4 * totalExp) * 0.125;
+    float3 stableHdr = (g0 * wb0 + g1 * wb1 + g2 * wb2 + g3 * wb3 + g4 * wb4) / max(wb0 + wb1 + wb2 + wb3 + wb4, 1e-6);
+
+    // R85 (A4) + R107 + Wildfire R159: Separate SL prim-glow / emissive mask channel in tSource2.a.
+    // Use Karis-weighted 3x3 tent averaging (no max-filter peakGlow / compactEmitter spike boost)
+    // and blend toward temporally stabilized tSource0 radiance when upscaling so distant 1-2px
+    // fairy lights and thin LED rings do not strobe on Halton sub-pixel jitter.
     float3 primOut = 0.0.xxx;
     if ((gFlags & 8u) != 0u)
     {
@@ -529,33 +724,49 @@ float4 PSBloomPrefilterKaris(float4 p : SV_Position) : SV_Target
         float4 sDL = tSource2.SampleLevel(sLinearClamp, uv + glowTexel * float2(-1.0,  1.0), 0.0);
         float4 sDR = tSource2.SampleLevel(sLinearClamp, uv + glowTexel * float2( 1.0,  1.0), 0.0);
 
-        float3 gC  = postSanitizeHdr(sC.rgb)  * saturate(sC.a);
-        float3 gL  = postSanitizeHdr(sL.rgb)  * saturate(sL.a);
-        float3 gR  = postSanitizeHdr(sR.rgb)  * saturate(sR.a);
-        float3 gU  = postSanitizeHdr(sU.rgb)  * saturate(sU.a);
-        float3 gDn = postSanitizeHdr(sDn.rgb) * saturate(sDn.a);
-        float3 gUL = postSanitizeHdr(sUL.rgb) * saturate(sUL.a);
-        float3 gUR = postSanitizeHdr(sUR.rgb) * saturate(sUR.a);
-        float3 gDL = postSanitizeHdr(sDL.rgb) * saturate(sDL.a);
-        float3 gDR = postSanitizeHdr(sDR.rgb) * saturate(sDR.a);
+        float mC  = saturate(sC.a);
+        float mL  = saturate(sL.a);
+        float mR  = saturate(sR.a);
+        float mU  = saturate(sU.a);
+        float mDn = saturate(sDn.a);
+        float mUL = saturate(sUL.a);
+        float mUR = saturate(sUR.a);
+        float mDL = saturate(sDL.a);
+        float mDR = saturate(sDR.a);
 
-        // Wildfire BUG-10 fix: Energy-conserving linear 3x3 tent filter eliminates 2x Halton-jitter
-        // max()-shimmer on subpixel fairy lights AND stops dense bulb clusters from dilating into a
-        // solid white veil, while preserving crisp starry visibility on isolated 1-3px emitters.
-        float primGlowGain = (gBloomIntensity > 1e-4) ? clamp(0.68 / gBloomIntensity, 0.85, 4.5) : 0.85;
-        float3 areaGlow = gC * 0.25 + (gL + gR + gU + gDn) * 0.125 + (gUL + gUR + gDL + gDR) * 0.0625;
-        float3 peakGlow = max(
-            gC,
-            max(
-                max(max(gL, gR), max(gU, gDn)) * 0.82,
-                max(max(gUL, gUR), max(gDL, gDR)) * 0.68));
-        float areaLuma = postLuma709(areaGlow);
-        float peakLuma = postLuma709(peakGlow);
-        float compactEmitter = (peakLuma > 1e-4) ? saturate((peakLuma - areaLuma) / peakLuma) : 0.0;
-        float3 primBase = max(areaGlow * (1.0 + compactEmitter * 0.35), peakGlow * 0.14);
+        float3 gC  = postSanitizeHdr(sC.rgb)  * mC;
+        float3 gL  = postSanitizeHdr(sL.rgb)  * mL;
+        float3 gR  = postSanitizeHdr(sR.rgb)  * mR;
+        float3 gU  = postSanitizeHdr(sU.rgb)  * mU;
+        float3 gDn = postSanitizeHdr(sDn.rgb) * mDn;
+        float3 gUL = postSanitizeHdr(sUL.rgb) * mUL;
+        float3 gUR = postSanitizeHdr(sUR.rgb) * mUR;
+        float3 gDL = postSanitizeHdr(sDL.rgb) * mDL;
+        float3 gDR = postSanitizeHdr(sDR.rgb) * mDR;
+
+        float kwC  = postKarisWeight(gC  * totalExp) * 0.25;
+        float kwL  = postKarisWeight(gL  * totalExp) * 0.125;
+        float kwR  = postKarisWeight(gR  * totalExp) * 0.125;
+        float kwU  = postKarisWeight(gU  * totalExp) * 0.125;
+        float kwDn = postKarisWeight(gDn * totalExp) * 0.125;
+        float kwUL = postKarisWeight(gUL * totalExp) * 0.0625;
+        float kwUR = postKarisWeight(gUR * totalExp) * 0.0625;
+        float kwDL = postKarisWeight(gDL * totalExp) * 0.0625;
+        float kwDR = postKarisWeight(gDR * totalExp) * 0.0625;
+        float kwSum = max(kwC + kwL + kwR + kwU + kwDn + kwUL + kwUR + kwDL + kwDR, 1e-6);
+        float3 areaGlow = (gC * kwC + gL * kwL + gR * kwR + gU * kwU + gDn * kwDn +
+                           gUL * kwUL + gUR * kwUR + gDL * kwDL + gDR * kwDR) / kwSum;
+        float avgMask = mC * 0.25 + (mL + mR + mU + mDn) * 0.125 + (mUL + mUR + mDL + mDR) * 0.0625;
+
+        float3 primBase = areaGlow;
+        if ((gFlags & 16u) != 0u)
+        {
+            primBase = lerp(areaGlow, stableHdr * avgMask, 0.55);
+        }
+        float primGlowGain = (gBloomIntensity > 1e-4) ? clamp(0.68 / gBloomIntensity, 0.85, 3.2) : 0.85;
         float3 primScaled = primBase * primGlowGain;
         float primLuma = postLuma709(primScaled);
-        primOut = min(primScaled / (1.0 + primLuma * 0.24), float3(3.2, 3.2, 3.2));
+        primOut = min(primScaled / (1.0 + primLuma * 0.28), float3(3.0, 3.0, 3.0));
     }
 
     g0 = postApplySoftBloomThreshold(g0 * totalExp, gBloomThreshold, gBloomKnee) * invTotalExp;
@@ -760,15 +971,17 @@ float3 postAgxDefaultContrastApprox(float3 x)
 
 float3 postToneMapAgXLinear(float3 color)
 {
-    // R152: Troy Sobotka AgX inset/outset + 6th-order sigmoid (exact inverse matrices: outset * inset == I).
-    // Smoothly rolls bright saturated club neons/skin/fire toward white without ACES hue skew.
-    float3 v = max(color, 0.0);
+    // R152 + AgX Punchy calibration: Troy Sobotka AgX inset/outset + 6th-order sigmoid (exact inverse matrices:
+    // outset * inset == I), calibrated with Punchy toe/white-point (1.30x exposure, [-10.2, +2.4] EV, 1.45 power,
+    // midtone chroma preservation) so blacks stay crisp, whites reach clean display brightness without milky haze,
+    // and saturated neons/fire/skin roll smoothly toward white without ACES hue skew.
+    float3 v = max(color, 0.0) * 1.30;
     float3 inset = float3(
         0.842479062253094  * v.r + 0.0784335999999992 * v.g + 0.0792237451477643 * v.b,
         0.0423282422610123 * v.r + 0.878468636469772  * v.g + 0.0791661274605434 * v.b,
         0.0423756549057051 * v.r + 0.0784336          * v.g + 0.879142973793104  * v.b);
-    const float minEv = -12.47393;
-    const float maxEv = 4.026069;
+    const float minEv = -10.2;
+    const float maxEv = 2.4;
     inset = clamp(log2(max(inset, 1e-10)), minEv, maxEv);
     inset = (inset - minEv) / (maxEv - minEv);
     float3 curved = postAgxDefaultContrastApprox(inset);
@@ -776,43 +989,53 @@ float3 postToneMapAgXLinear(float3 color)
          1.19687900512017   * curved.r - 0.0980208811401368 * curved.g - 0.0990297440797205 * curved.b,
         -0.0528968517574562 * curved.r + 1.15190312990417   * curved.g - 0.0989611768448433 * curved.b,
         -0.0529716355144438 * curved.r - 0.0980434501171241 * curved.g + 1.15107367264116   * curved.b);
-    return pow(saturate(outset), 2.2);
+    float3 lin = pow(saturate(outset), 1.45 * 2.2);
+    float luma = postLuma709(lin);
+    float peak = max(lin.r, max(lin.g, lin.b));
+    float satBoost = 1.0 + 0.14 * (1.0 - smoothstep(0.55, 0.98, peak));
+    return saturate(lerp(luma.xxx, lin, satBoost));
 }
 
-float3 postApplyLookToneAndGradeLinear(float3 exposed, uint lookProfile)
+float3 postApplyLookToneAndGradeLinear(float3 mappedIn, uint lookProfile)
 {
-    // R152: Camera look profiles (1=AgX Filmic, 2=Cinematic Club, 3=Vivid Daylight) in linear Rec.709.
-    float3 mapped = postToneMapAgXLinear(exposed);
-    float luma = postLuma709(mapped);
+    // Optional Camera Color Look grade layered cleanly ON TOP of the active Tone Mapper (Khronos Neutral,
+    // ACES, or AgX Punchy). Uses display-perceptual S-curve contrast that preserves crisp whites and deep
+    // blacks instead of dulling highlights or overriding the selected Tone Mapper.
+    float3 mapped = saturate(mappedIn);
+    float3 s = pow(mapped, 1.0 / 2.2);
+    float3 sCurve = s * s * (3.0 - 2.0 * s);
     if (lookProfile == 1u)
     {
-        // AgX Filmic (Balanced): subtle shadow depth + clean filmic saturation without 30% linear dilution
-        mapped = pow(max(mapped, 0.0), 1.04);
-        luma = postLuma709(mapped);
-        mapped = lerp(luma.xxx, mapped, 1.07);
+        // Natural Filmic: gentle perceptual S-contrast + clean subtle vibrance, zero highlight wash-out
+        mapped = pow(saturate(lerp(s, sCurve, 0.16)), 2.2);
+        float luma = postLuma709(mapped);
+        float maxC = max(mapped.r, max(mapped.g, mapped.b));
+        float minC = min(mapped.r, min(mapped.g, mapped.b));
+        float curSat = (maxC > 1e-4) ? ((maxC - minC) / maxC) : 0.0;
+        mapped = lerp(luma.xxx, mapped, 1.0 + 0.09 * (1.0 - curSat * 0.5));
         return saturate(mapped);
     }
     if (lookProfile == 2u)
     {
-        // Cinematic Club / Moody: velvety dark anchor, cool-slate shadows, warm-amber highlights
-        mapped = pow(max(mapped, 0.0), 1.10);
-        luma = postLuma709(mapped);
-        float shW = pow(saturate(1.0 - luma * 1.35), 2.0);
-        float hiW = smoothstep(0.28, 0.92, luma);
+        // Cinematic Club / Moody: crisp shadow anchor, cool-slate shadows, warm-amber highlights
+        mapped = pow(saturate(lerp(s, sCurve, 0.24)), 2.2);
+        float luma = postLuma709(mapped);
+        float shW = pow(saturate(1.0 - luma * 1.45), 2.0);
+        float hiW = smoothstep(0.30, 0.90, luma);
         float3 splitTint = lerp(float3(1.0, 1.0, 1.0), float3(0.94, 0.99, 1.07), shW * 0.85);
-        splitTint = lerp(splitTint, float3(1.06, 1.01, 0.95), hiW * 0.65);
+        splitTint = lerp(splitTint, float3(1.05, 1.01, 0.95), hiW * 0.65);
         mapped *= splitTint;
         luma = postLuma709(mapped);
-        mapped = lerp(luma.xxx, mapped, 1.12);
+        mapped = lerp(luma.xxx, mapped, 1.10);
         return saturate(mapped);
     }
-    // Profile 3: Vivid Daylight: crisp midtone clarity, warm sun highlights, vibrance-weighted chroma
-    mapped = pow(max(mapped, 0.0), 1.03) * 1.03;
-    luma = postLuma709(mapped);
+    // Profile 3: Vivid Daylight: crisp midtone clarity, warm sun highlights, skin-safe vibrance
+    mapped = pow(saturate(lerp(s, sCurve, 0.14)), 2.2);
+    float luma = postLuma709(mapped);
     float maxC = max(mapped.r, max(mapped.g, mapped.b));
     float minC = min(mapped.r, min(mapped.g, mapped.b));
     float curSat = (maxC > 1e-4) ? ((maxC - minC) / maxC) : 0.0;
-    float vibranceScale = 1.0 + 0.16 * (1.0 - curSat);
+    float vibranceScale = 1.0 + 0.18 * (1.0 - curSat);
     mapped = lerp(luma.xxx, mapped, vibranceScale);
     float hiWarm = smoothstep(0.35, 0.95, luma);
     mapped *= lerp(float3(1.0, 1.0, 1.0), float3(1.03, 1.01, 0.98), hiWarm * 0.65);
@@ -844,24 +1067,120 @@ float3 postApplyFilmGrainDisplay(float3 displayRgb, float2 pixelXy, float grainS
 
 float3 postHdrSharedToneCurve(float3 exposed, uint transfer, float tonemapMix, float paperWhiteNits, float peakNits, uint lookProfile)
 {
-    // R83 (B13 / Sec 4 #15) + R152: Shared SDR/HDR filmic tone curve with optional Camera Look profiles.
-    // Preserves the selected ACES / PBR Neutral / AgX Look toe/midtone contrast & hue rendering in the SDR core
-    // while smoothly extending specular highlights into display HDR headroom up to peakNits.
-    float mixAmt = (lookProfile > 0u) ? 1.0 : saturate(tonemapMix);
+    // R83 (B13 / Sec 4 #15) + R152: Shared SDR/HDR filmic tone curve (Khronos Neutral / ACES / AgX Punchy)
+    // with optional Camera Look grade layered cleanly on top.
+    float mixAmt = saturate(tonemapMix);
     float hdrRatio = max(peakNits / max(paperWhiteNits, 80.0), 1.25);
     float peakIn = max(exposed.r, max(exposed.g, exposed.b));
-    float3 sdrMapped = (lookProfile > 0u)
-        ? postApplyLookToneAndGradeLinear(exposed, lookProfile)
+    float3 sdrMapped = (transfer == 6u)
+        ? postToneMapAgXLinear(exposed)
         : ((transfer == 4u)
             ? postToneMapACES_Hill(exposed)
             : postPbrNeutralToneMapping(exposed));
     float3 sdrBlended = lerp(exposed, sdrMapped, mixAmt);
+    if (lookProfile > 0u)
+    {
+        sdrBlended = postApplyLookToneAndGradeLinear(sdrBlended, lookProfile);
+    }
     float hiBlend = smoothstep(0.65, 2.0, peakIn);
     float sdrPeak = max(sdrBlended.r, max(sdrBlended.g, sdrBlended.b));
     float3 chromaDir = (sdrPeak > 1e-4) ? (sdrBlended / sdrPeak) : float3(1.0, 1.0, 1.0);
     float3 hdrExtended = lerp(sdrBlended, chromaDir * peakIn, hiBlend * mixAmt);
     return postHdr10RollOffNits(min(hdrExtended, (hdrRatio * 8.0).xxx), paperWhiteNits, peakNits);
 }
+
+// Local exposure: dark places are shown lighter and light ones darker, so that a room and the view through its window can
+// both be seen. By how much, a pixel hears from those around it that are about as light as it is (CSSurroundingsCollect):
+// no light rim grows along the window frame, and textures keep nearly all of their contrast.
+// Its numbers travel in constants that the tone pass has no other use for:
+//   gCoefficient = the share of it that is done, 0 = off
+//   gDtSeconds, gBloomThreshold, gBloomKnee = place and size of this picture in the live one
+float postLocalExposure(float3 c, float exposure, float2 uv)
+{
+    if (!(gCoefficient > 0.0)) return 1.0;
+    float3 lit = c * exposure;
+    // Half way to the strongest of the three colors: blue light is light, too.
+    float own = clamp(log2(max(lerp(postLuma709(lit), max(lit.r, max(lit.g, lit.b)), 0.5), 1e-6)), -12.0, 3.5);
+    float2 at = float2(gDtSeconds, gBloomThreshold) + uv * gBloomKnee;
+    float2 said = tSurroundings.SampleLevel(sLinearClamp, float3(at, ((own + 12.0) * 2.0 + 0.5) / 33.0), 0.0);
+    // What is small gets little: a lamp keeps its glow, and black hair stays black. A window counts in full.
+    float2 most = tSurroundings.SampleLevel(sLinearClamp, float3(at, 32.5 / 33.0), 0.0) * float2(5.0, 12.0);
+    float stops = clamp(said.x / max(said.y, 1e-4), -most.y, most.x);
+    return exp2(clamp(stops * gCoefficient, -2.0, 2.0));
+}
+)"
+R"(
+#ifdef FIREDODO_ENABLE_COLOR_GRADE_LUT
+float3 postRec2020ToRec709(float3 c)
+{
+    return float3(
+         1.6604910 * c.r - 0.5876411 * c.g - 0.0728499 * c.b,
+        -0.1245505 * c.r + 1.1328999 * c.g - 0.0083494 * c.b,
+        -0.0181508 * c.r - 0.1005789 * c.g + 1.1187297 * c.b);
+}
+
+float3 postApplyLinearColorGrade(float3 c)
+{
+    if ((gGradeFlags & 1u) == 0u) return c;
+    float temp = clamp(gGradeTemperature, -1.0, 1.0);
+    float tint = clamp(gGradeTint, -1.0, 1.0);
+    if (abs(temp) > 1e-4 || abs(tint) > 1e-4)
+    {
+        float3 wbGain = float3(
+            exp2(temp * 0.35 + tint * 0.20),
+            exp2(-tint * 0.32),
+            exp2(-temp * 0.42 + tint * 0.20));
+        float wbLuma = max(postLuma709(wbGain), 1e-4);
+        c *= (wbGain / wbLuma);
+    }
+    float contrast = clamp(gGradeContrast, 0.5, 1.5);
+    if (abs(contrast - 1.0) > 1e-4)
+    {
+        const float kPivot = 0.18;
+        c = pow(max(c / kPivot, 0.0), contrast) * kPivot;
+    }
+    float sat = clamp(gGradeSaturation, 0.0, 2.0);
+    float vib = clamp(gGradeVibrance, -1.0, 1.0);
+    if (abs(sat - 1.0) > 1e-4 || abs(vib) > 1e-4)
+    {
+        float luma = postLuma709(c);
+        float maxC = max(c.r, max(c.g, c.b));
+        float minC = min(c.r, min(c.g, c.b));
+        float chroma = (maxC > 1e-5) ? saturate((maxC - minC) / maxC) : 0.0;
+        float skinProt = (vib > 0.0 && maxC > 1e-5)
+            ? (1.0 - 0.35 * smoothstep(0.05, 0.35, (c.r - c.b) / maxC) * smoothstep(0.0, 0.30, (c.g - c.b) / maxC))
+            : 1.0;
+        float effSat = max(0.0, sat + vib * (1.0 - chroma) * 0.65 * skinProt);
+        c = max(lerp(luma.xxx, c, effSat), 0.0);
+    }
+    return max(c, 0.0);
+}
+
+float3 postApplyColorLut3DSrgb(float3 sdrSrgb)
+{
+    if ((gGradeFlags & 2u) == 0u || gLutStrength <= 1e-4 || gLutSize < 2.0) return sdrSrgb;
+    float3 norm = saturate((sdrSrgb - gLutDomainMin) * gLutDomainInvSpan);
+    float scale = (gLutSize - 1.0) / gLutSize;
+    float offset = 0.5 / gLutSize;
+    float3 uvw = norm * scale + offset;
+    float3 lutRgb = tColorLut.SampleLevel(sLinearClamp, uvw, 0.0).rgb;
+    if (any(isnan(lutRgb)) || any(isinf(lutRgb))) return sdrSrgb;
+    return saturate(lerp(sdrSrgb, saturate(lutRgb), saturate(gLutStrength)));
+}
+
+float3 postApplyColorLut3DHdr10Nits(float3 nits2020, float paperWhiteNits, float peakNits)
+{
+    if ((gGradeFlags & 2u) == 0u || gLutStrength <= 1e-4 || gLutSize < 2.0) return nits2020;
+    float pw = max(paperWhiteNits, 80.0);
+    float3 lin709 = max(postRec2020ToRec709(nits2020 / pw), 0.0);
+    float peak709 = max(lin709.r, max(lin709.g, lin709.b));
+    float hdrScale = max(peak709, 1.0);
+    float3 coreSrgb = postLinearToSrgb(saturate(lin709 / hdrScale));
+    float3 gradedSrgb = postApplyColorLut3DSrgb(coreSrgb);
+    float3 gradedLin709 = postSrgbToLinear(gradedSrgb) * hdrScale;
+    return clamp(postRec709ToRec2020(gradedLin709) * pw, 0.0, max(peakNits, pw + 50.0));
+}
+#endif
 
 float4 PSWorldTonemap(float4 p : SV_Position) : SV_Target
 {
@@ -880,6 +1199,15 @@ float4 PSWorldTonemap(float4 p : SV_Position) : SV_Target
         hdrSample = tSource0.SampleLevel(sLinearClamp, sampleUv, 0.0);
     }
     float3 c = any(isnan(hdrSample.rgb)) || any(isinf(hdrSample.rgb)) ? 0.0.xxx : max(hdrSample.rgb, 0.0);
+    // Old skies (transfer 1) are shown as they are; the newer ones have an exposure.
+    float exposure = 1.0;
+    if (gTransfer != 1u && gTransfer != 5u)
+    {
+        float autoExp = ((gFlags & 1u) != 0u) ? tSource1.Load(int3(0, 0, 0)).r : 1.0;
+        if (isnan(autoExp) || isinf(autoExp)) autoExp = 1.0;
+        exposure = max(gManualExposure * autoExp, 0.0);
+    }
+    c *= postLocalExposure(c, exposure, sampleUv);
     if (gBloomActive != 0u && gBloomIntensity > 0.0)
     {
         float3 bloomRgb = tSource2.SampleLevel(sLinearClamp, sampleUv, 0.0).rgb;
@@ -899,24 +1227,37 @@ float4 PSWorldTonemap(float4 p : SV_Position) : SV_Target
         float peakNits = max(gHdrPeakNits, paperWhite + 50.0);
         if (gTransfer == 1u)
         {
+            if (hasLookLens && lookVignette > 1e-3)
+            {
+                c *= postEvalLensVignette(sampleUv, dstSz, lookVignette);
+            }
             c = postLinearToSrgb(c);
             c = 1.0 - pow(max(1.0 - saturate(c), 0.0), max(gLegacyGamma, 0.01));
             float3 nitsLegacy = postHdr10RollOffNits(postSrgbToLinear(saturate(c)), paperWhite, peakNits);
-            return float4(postLinearNitsToPq(nitsLegacy), 1.0);
+            float3 pqLegacy = postLinearNitsToPq(nitsLegacy);
+            if (hasLookLens && lookGrain > 1e-3)
+            {
+                pqLegacy = postApplyFilmGrainDisplay(pqLegacy, p.xy, lookGrain * 0.65, lookGrainSeed);
+            }
+            return float4(pqLegacy, 1.0);
         }
         if (gTransfer == 5u)
         {
             float3 nitsDirect = postHdr10RollOffNits(c, paperWhite, peakNits);
             return float4(postLinearNitsToPq(nitsDirect), 1.0);
         }
-        float autoExpHdr = ((gFlags & 1u) != 0u) ? tSource1.Load(int3(0, 0, 0)).r : 1.0;
-        if (isnan(autoExpHdr) || isinf(autoExpHdr)) autoExpHdr = 1.0;
-        float3 exposedHdr = c * max(gManualExposure * autoExpHdr, 0.0);
+        float3 exposedHdr = c * exposure;
         if (hasLookLens && lookVignette > 1e-3)
         {
             exposedHdr *= postEvalLensVignette(sampleUv, dstSz, lookVignette);
         }
+#ifdef FIREDODO_ENABLE_COLOR_GRADE_LUT
+        exposedHdr = postApplyLinearColorGrade(exposedHdr);
+#endif
         float3 nits2020 = postHdrSharedToneCurve(exposedHdr, gTransfer, gTonemapMix, paperWhite, peakNits, lookProfile);
+#ifdef FIREDODO_ENABLE_COLOR_GRADE_LUT
+        nits2020 = postApplyColorLut3DHdr10Nits(nits2020, paperWhite, peakNits);
+#endif
         float3 pqOut = postLinearNitsToPq(nits2020);
         if (hasLookLens && lookGrain > 1e-3)
         {
@@ -926,6 +1267,14 @@ float4 PSWorldTonemap(float4 p : SV_Position) : SV_Target
     }
     if (gTransfer == 1u)
     {
+        if (hasLookLens && lookVignette > 1e-3)
+        {
+            c *= postEvalLensVignette(sampleUv, dstSz, lookVignette);
+        }
+        if (hasLookLens && lookGrain > 1e-3)
+        {
+            c = postSrgbToLinear(postApplyFilmGrainDisplay(saturate(postLinearToSrgb(c)), p.xy, lookGrain, lookGrainSeed));
+        }
         c = postLinearToSrgb(c);
         c = 1.0 - pow(max(1.0 - saturate(c), 0.0), max(gLegacyGamma, 0.01));
         return float4(saturate(c), 1.0);
@@ -934,16 +1283,17 @@ float4 PSWorldTonemap(float4 p : SV_Position) : SV_Target
     {
         return float4(saturate(postLinearToSrgb(c)), 1.0);
     }
-    float autoExp = ((gFlags & 1u) != 0u) ? tSource1.Load(int3(0, 0, 0)).r : 1.0;
-    if (isnan(autoExp) || isinf(autoExp)) autoExp = 1.0;
-    float3 exposed = c * max(gManualExposure * autoExp, 0.0);
+    float3 exposed = c * exposure;
     if (hasLookLens && lookVignette > 1e-3)
     {
         exposed *= postEvalLensVignette(sampleUv, dstSz, lookVignette);
     }
-    if (lookProfile > 0u)
+#ifdef FIREDODO_ENABLE_COLOR_GRADE_LUT
+    exposed = postApplyLinearColorGrade(exposed);
+#endif
+    if (gTransfer == 6u)
     {
-        c = postApplyLookToneAndGradeLinear(exposed, lookProfile);
+        c = lerp(exposed, postToneMapAgXLinear(exposed), saturate(gTonemapMix));
     }
     else if (gTransfer == 4u)
     {
@@ -953,7 +1303,14 @@ float4 PSWorldTonemap(float4 p : SV_Position) : SV_Target
     {
         c = lerp(exposed, postPbrNeutralToneMapping(exposed), saturate(gTonemapMix));
     }
+    if (lookProfile > 0u)
+    {
+        c = postApplyLookToneAndGradeLinear(c, lookProfile);
+    }
     float3 sdrOut = saturate(postLinearToSrgb(saturate(c)));
+#ifdef FIREDODO_ENABLE_COLOR_GRADE_LUT
+    sdrOut = postApplyColorLut3DSrgb(sdrOut);
+#endif
     if (hasLookLens && lookGrain > 1e-3)
     {
         sdrOut = postApplyFilmGrainDisplay(sdrOut, p.xy, lookGrain, lookGrainSeed);
@@ -1027,21 +1384,217 @@ float4 PSDisplayCompositeMain(float4 p : SV_Position) : SV_Target
                 }
             }
 
+            if (!mSurroundingsCollectPso || !mSurroundingsSpreadPso)
+            {
+                static const char kSurroundingsHlsl[] = R"(
+// What the local exposure looks up (postLocalExposure): a bilateral grid, 64 x 36 cells over the picture with 32 steps of
+// brightness each, half a stop apart. Every pixel says how far it wants to come up, because little light falls on it, or
+// to go down, because it is very light itself. Only those that are about as light hear it: the wall of a dark room does
+// not hear the window next to it.
+//   x = what the pixels say (in stops), added up      y = how many they are, as a share of the cell
+// The last layer is about the whole cell, whatever its brightness:
+//   x = how far it wants to come up, on average       y = how far it wants to go down
+static const uint3 kCells = uint3(64u, 36u, 33u);
+static const uint kSteps = 32u;
+static const float kDarkest = -12.0; // stops
+
+cbuffer PostConstants : register(b0) // the first 16 numbers
+{
+    uint2 gSourceSize;
+    uint  gTransfer;
+    uint  gFlags;         // 1 = tExposure counts, 8 = tSurfaces shows this picture
+    float gLegacyGamma;
+    float gManualExposure;
+    float2 gRest0;
+    float gGreyInTheOpen; // what a grey card out in the open sends out under this sky, before the exposure
+    float3 gRest1;
+    float gLightPlaces;   // where they begin, in stops
+    float3 gRest2;
+};
+Texture2D<float4>   tPicture     : register(t0);
+Texture3D<float2>   tCollected   : register(t0);
+Texture2D<float4>   tExposure    : register(t1);
+Texture2D<float4>   tSurfaces    : register(t2); // their color, and in the last channel the marks (flags8 in the prepass)
+RWTexture3D<float2> uCells       : register(u0);
+SamplerState        sLinearClamp : register(s0);
+
+groupshared int  sSaid[32];
+groupshared uint sCount[32];
+groupshared uint sUp;
+groupshared uint sDown;
+
+// Of three colors: half way from how light they look to the strongest one. Blue light is light, too.
+float brightness(float3 rgb)
+{
+    return lerp(dot(rgb, float3(0.2126, 0.7152, 0.0722)), max(rgb.r, max(rgb.g, rgb.b)), 0.5);
+}
+
+// How far something lies beyond a limit, with a soft start: nothing up to a stop before it, all of it from a stop after.
+float stopsBeyond(float stops)
+{
+    float t = clamp(stops + 1.0, 0.0, 2.0);
+    return max(stops, 0.25 * t * t);
+}
+
+// How light the place is, in stops: as light as an ordinary grey surface would look there. Black clothes and dark skin in
+// the light are not a dark place.
+float placeLight(float own, float2 uv)
+{
+    if ((gFlags & 8u) == 0u) return own;
+    uint2 size;
+    tSurfaces.GetDimensions(size.x, size.y);
+    float4 surface = tSurfaces.Load(int3(uv * float2(size), 0));
+    uint marks = uint(surface.a * 255.0 + 0.5);
+    // The sky and what is drawn at full brightness are not lit by the place, and have nothing to say about it.
+    if ((marks & 1u) == 0u || (marks & 0xE2u) == 0xE0u) return 99.0;
+    // A mirror shows other places, whatever its own color.
+    if ((marks & 16u) != 0u) return own;
+    return own + max(log2(0.19 / (brightness(pow(surface.rgb, 2.2)) + 0.01)), 0.0);
+}
+
+[numthreads(8, 8, 1)]
+void CSSurroundingsCollect(uint3 cell : SV_GroupID, uint3 at : SV_GroupThreadID, uint index : SV_GroupIndex)
+{
+    if (index < kSteps)
+    {
+        sSaid[index] = 0;
+        sCount[index] = 0u;
+    }
+    if (index == 0u)
+    {
+        sUp = 0u;
+        sDown = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    float exposure = 1.0;
+    float openCountry = gGreyInTheOpen;
+    if (gTransfer != 1u && gTransfer != 5u)
+    {
+        float autoExp = ((gFlags & 1u) != 0u) ? tExposure.Load(int3(0, 0, 0)).r : 1.0;
+        if (isnan(autoExp) || isinf(autoExp)) autoExp = 1.0;
+        exposure = max(gManualExposure * autoExp, 0.0);
+        // Eyes dazzled by the sky see the ground dark. That does not make the country a dark one.
+        openCountry *= max(gManualExposure * max(autoExp, 1.0), 0.0);
+    }
+    // Dark is what is darker than the picture's middle grey, or than the open country under this sky: nights stay nights.
+    const float darkPlaces = log2(clamp(openCountry, 1e-6, 0.18));
+    // 16 x 16 points in the cell, four for each thread. Threads can only add up whole numbers.
+    for (uint i = 0u; i < 4u; ++i)
+    {
+        float2 inCell = (float2(at.xy) + float2(float(i & 1u), float(i >> 1u)) * 0.5 + 0.25) / 8.0;
+        float2 uv = (float2(cell.xy) + inCell) / float2(kCells.xy);
+        float3 lit = tPicture.SampleLevel(sLinearClamp, uv, 0.0).rgb * exposure;
+        float own = clamp(log2(max(brightness(max(lit, 0.0)), 1e-6)), kDarkest, 3.5);
+        // Dim rooms come up nearly in full. The deeper the darkness, the less of it: black stays black.
+        float up = 2.5 * (1.0 - exp(stopsBeyond(darkPlaces - placeLight(own, uv)) / -2.5));
+        float down = stopsBeyond(own - gLightPlaces);
+        InterlockedAdd(sUp, uint(up * 1024.0 + 0.5));
+        InterlockedAdd(sDown, uint(down * 1024.0 + 0.5));
+        // Shared between the two steps it lies between.
+        float level = (own - kDarkest) * 2.0;
+        uint low = min(uint(level), kSteps - 2u);
+        int toHigh = int((level - float(low)) * 1024.0 + 0.5);
+        int says = int(round((up - down) * 64.0));
+        InterlockedAdd(sCount[low], uint(1024 - toHigh));
+        InterlockedAdd(sSaid[low], says * (1024 - toHigh));
+        InterlockedAdd(sCount[low + 1u], uint(toHigh));
+        InterlockedAdd(sSaid[low + 1u], says * toHigh);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (index > kSteps) return;
+    float2 sum = float2(float(sUp), float(sDown));
+    if (index < kSteps)
+    {
+        sum = 0.0.xx;
+        for (uint k = 0u; k < kSteps; ++k)
+        {
+            // Only what is as light as the step counts: a dark ceiling must not draw a light band on the wall below it, though
+            // it is little darker. The others are heard faintly, so that no brightness is left without an answer.
+            float apart = float(k) - float(index);
+            float counts = (k == index) ? 1.0 : 0.003 * exp(-0.03 * apart * apart);
+            sum += float2(float(sSaid[k]) / 64.0, float(sCount[k])) * counts;
+        }
+    }
+    uCells[uint3(cell.xy, index)] = sum / (1024.0 * 256.0);
+}
+
+[numthreads(8, 8, 4)]
+void CSSurroundingsSpread(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= kCells)) return;
+    // Two cells to each side. The last layer is the average of a fifth of the picture, read four cells at a time.
+    const bool last = id.z == kSteps;
+    const int reach = last ? 7 : 2;
+    const float spread = last ? 6.5 : 1.25;
+    float2 sum = 0.0.xx;
+    float total = 0.0;
+    for (int y = -reach; y <= reach; ++y)
+    {
+        for (int x = -reach; x <= reach; ++x)
+        {
+            float2 d = float2(float(x), float(y));
+            if (last) d = d * 2.0 + 0.5;
+            float w = exp(-0.5 * dot(d, d) / (spread * spread));
+            sum += tCollected.SampleLevel(sLinearClamp, (float3(float2(id.xy) + d, float(id.z)) + 0.5) / float3(kCells), 0.0) * w;
+            total += w;
+        }
+    }
+    uCells[id] = sum / total;
+}
+)";
+                std::vector<std::uint8_t> collectCs, spreadCs;
+                const std::size_t surroundingsLen = sizeof(kSurroundingsHlsl) - 1u;
+                if (!firedodoCompileD3D12HlslBytecode(
+                        dev, "native_world_post_surroundings_collect_v1", kSurroundingsHlsl, surroundingsLen,
+                        "CSSurroundingsCollect", "cs", true, collectCs) ||
+                    !firedodoCompileD3D12HlslBytecode(
+                        dev, "native_world_post_surroundings_spread_v1", kSurroundingsHlsl, surroundingsLen,
+                        "CSSurroundingsSpread", "cs", true, spreadCs))
+                {
+                    return false;
+                }
+                D3D12_COMPUTE_PIPELINE_STATE_DESC csDesc = {};
+                csDesc.pRootSignature = mComputeRootSig;
+                csDesc.CS = {collectCs.data(), collectCs.size()};
+                if (!mSurroundingsCollectPso &&
+                    (FAILED(::firedodoLoadOrCreateComputePso(
+                         dev, L"post_surroundings_collect_cs_v1", csDesc, &mSurroundingsCollectPso)) || !mSurroundingsCollectPso))
+                {
+                    return false;
+                }
+                csDesc.CS = {spreadCs.data(), spreadCs.size()};
+                if (!mSurroundingsSpreadPso &&
+                    (FAILED(::firedodoLoadOrCreateComputePso(
+                         dev, L"post_surroundings_spread_cs_v1", csDesc, &mSurroundingsSpreadPso)) || !mSurroundingsSpreadPso))
+                {
+                    return false;
+                }
+            }
+
             if (!haveBloomPsos || !haveTonemapForFmt || !haveCompForFmt)
             {
-                std::vector<std::uint8_t> postVs, tonemapPs, compositePs, bloomPrefilterPs, bloomDownPs, bloomUpPs;
+                std::vector<std::uint8_t> postVs, tonemapPs, tonemapGradePs, compositePs, bloomPrefilterPs, bloomDownPs, bloomUpPs;
                 const std::size_t postHlslLen = sizeof(kWorldPostHlsl) - 1u;
+                std::string gradeHlsl;
+                gradeHlsl.reserve(postHlslLen + 48u);
+                gradeHlsl.append("#define FIREDODO_ENABLE_COLOR_GRADE_LUT 1\n");
+                gradeHlsl.append(kWorldPostHlsl, postHlslLen);
                 if (!firedodoCompileD3D12HlslBytecode(
                         dev, "native_world_post_vs_v4", kWorldPostHlsl, postHlslLen,
                         "VSPostFullScreen", "vs", true, postVs) ||
                     !firedodoCompileD3D12HlslBytecode(
-                        dev, "native_world_post_tonemap_v7", kWorldPostHlsl, postHlslLen,
+                        dev, "native_world_post_tonemap_v10", kWorldPostHlsl, postHlslLen,
                         "PSWorldTonemap", "ps", true, tonemapPs) ||
+                    !firedodoCompileD3D12HlslBytecode(
+                        dev, "native_world_post_tonemap_lut_v3", gradeHlsl.c_str(), gradeHlsl.size(),
+                        "PSWorldTonemap", "ps", true, tonemapGradePs) ||
                     !firedodoCompileD3D12HlslBytecode(
                         dev, "native_world_post_composite_v2", kWorldPostHlsl, postHlslLen,
                         "PSDisplayCompositeMain", "ps", true, compositePs) ||
                     !firedodoCompileD3D12HlslBytecode(
-                        dev, "native_world_post_bloom_prefilter_v6", kWorldPostHlsl, postHlslLen,
+                        dev, "native_world_post_bloom_prefilter_v7", kWorldPostHlsl, postHlslLen,
                         "PSBloomPrefilterKaris", "ps", true, bloomPrefilterPs) ||
                     !firedodoCompileD3D12HlslBytecode(
                         dev, "native_world_post_bloom_down_v1", kWorldPostHlsl, postHlslLen,
@@ -1081,7 +1634,60 @@ float4 PSDisplayCompositeMain(float4 p : SV_Position) : SV_Target
                     rt0.BlendEnable = FALSE;
                     rt0.DestBlend = D3D12_BLEND_ZERO;
                     if (FAILED(::firedodoLoadOrCreateGraphicsPso(
-                            dev, L"post_bloom_prefilter_v4", desc, &mBloomPrefilterPso)) || !mBloomPrefilterPso)
+                            dev, L"post_bloom_prefilter_v5", desc, &mBloomPrefilterPso)) || !mBloomPrefilterPso)
+                    {
+                        return false;
+                    }
+                }
+                if (!mBloomTemporalCsPso)
+                {
+                    static constexpr char kBloomTemporalHlsl[] = R"(
+cbuffer BloomTemporalCb : register(b0)
+{
+    uint2 gSize;
+    uint  gPad0;
+    uint  gFlags;
+    float gPad1;
+    float gPad2;
+    float gPad3;
+    float gKeep;
+    float4 gRest0;
+    float4 gRest1;
+};
+Texture2D<float4>   tBloomCurr : register(t0);
+RWTexture2D<float4> uBloomHist : register(u0);
+
+[numthreads(8, 8, 1)]
+void CSBloomTemporalStabilize(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= gSize.x || id.y >= gSize.y) return;
+    float3 curr = tBloomCurr.Load(int3(id.xy, 0)).rgb;
+    curr = (any(isnan(curr)) || any(isinf(curr))) ? 0.0.xxx : max(curr, 0.0);
+    float keep = saturate(gKeep);
+    float3 outRgb = curr;
+    if (keep > 1e-4)
+    {
+        float3 prev = uBloomHist[id.xy].rgb;
+        if (all(isfinite(prev)))
+        {
+            outRgb = lerp(curr, max(prev, 0.0), keep);
+        }
+    }
+    uBloomHist[id.xy] = float4(min(outRgb, 64.0.xxx), 1.0);
+}
+)";
+                    std::vector<std::uint8_t> bloomTemporalCs;
+                    if (!firedodoCompileD3D12HlslBytecode(
+                            dev, "native_world_post_bloom_temporal_cs_v1", kBloomTemporalHlsl, sizeof(kBloomTemporalHlsl) - 1u,
+                            "CSBloomTemporalStabilize", "cs", true, bloomTemporalCs))
+                    {
+                        return false;
+                    }
+                    D3D12_COMPUTE_PIPELINE_STATE_DESC csDesc = {};
+                    csDesc.pRootSignature = mComputeRootSig;
+                    csDesc.CS = {bloomTemporalCs.data(), bloomTemporalCs.size()};
+                    if (FAILED(::firedodoLoadOrCreateComputePso(
+                            dev, L"post_bloom_temporal_cs_v1", csDesc, &mBloomTemporalCsPso)) || !mBloomTemporalCsPso)
                     {
                         return false;
                     }
@@ -1121,13 +1727,26 @@ float4 PSDisplayCompositeMain(float4 p : SV_Position) : SV_Target
                 {
                     if (!mTonemapPsoHdr10)
                     {
+                        desc.pRootSignature = mRootSig;
                         desc.PS = {tonemapPs.data(), tonemapPs.size()};
                         desc.RTVFormats[0] = DXGI_FORMAT_R10G10B10A2_UNORM;
                         if (FAILED(::firedodoLoadOrCreateGraphicsPso(
-                                dev, L"post_tonemap_hdr10_v3", desc, &mTonemapPsoHdr10)) || !mTonemapPsoHdr10)
+                                dev, L"post_tonemap_hdr10_v4", desc, &mTonemapPsoHdr10)) || !mTonemapPsoHdr10)
                         {
                             return false;
                         }
+                    }
+                    if (!mTonemapGradePsoHdr10)
+                    {
+                        desc.pRootSignature = mTonemapGradeRootSig;
+                        desc.PS = {tonemapGradePs.data(), tonemapGradePs.size()};
+                        desc.RTVFormats[0] = DXGI_FORMAT_R10G10B10A2_UNORM;
+                        if (FAILED(::firedodoLoadOrCreateGraphicsPso(
+                                dev, L"post_tonemap_grade_lut_hdr10_v1", desc, &mTonemapGradePsoHdr10)) || !mTonemapGradePsoHdr10)
+                        {
+                            return false;
+                        }
+                        desc.pRootSignature = mRootSig;
                     }
                     if (!mDisplayCompositePsoHdr10)
                     {
@@ -1144,13 +1763,27 @@ float4 PSDisplayCompositeMain(float4 p : SV_Position) : SV_Target
                 {
                     if (!mWorldTonemapPso)
                     {
+                        desc.pRootSignature = mRootSig;
                         desc.PS = {tonemapPs.data(), tonemapPs.size()};
                         desc.RTVFormats[0] = targetFormat;
                         if (FAILED(::firedodoLoadOrCreateGraphicsPso(
-                                dev, L"post_world_tonemap_sdr_v3", desc, &mWorldTonemapPso)) || !mWorldTonemapPso)
+                                dev, L"post_world_tonemap_sdr_v4", desc, &mWorldTonemapPso)) || !mWorldTonemapPso)
                         {
                             return false;
                         }
+                        mTonemapFormat = targetFormat;
+                    }
+                    if (!mTonemapGradePsoSdr)
+                    {
+                        desc.pRootSignature = mTonemapGradeRootSig;
+                        desc.PS = {tonemapGradePs.data(), tonemapGradePs.size()};
+                        desc.RTVFormats[0] = targetFormat;
+                        if (FAILED(::firedodoLoadOrCreateGraphicsPso(
+                                dev, L"post_world_tonemap_grade_lut_sdr_v1", desc, &mTonemapGradePsoSdr)) || !mTonemapGradePsoSdr)
+                        {
+                            return false;
+                        }
+                        desc.pRootSignature = mRootSig;
                         mTonemapFormat = targetFormat;
                     }
                     if (!mDisplayCompositePsoSdr)
@@ -1232,6 +1865,31 @@ float4 PSDofBokehGather(float4 p : SV_Position) : SV_Target
 {
     float2 invSrc = 1.0 / float2(max(gSrcSize, uint2(1u, 1u)));
     float2 uv = p.xy * invSrc;
+    float centerZ = 0.0;
+    bool haveCenterZ = false;
+    // Weather Phase 6: Depth- and horizon-gated daytime Heat Haze shimmer (gWaveCPad1.x = strength, .y = timeSec)
+    // Strictly protects foreground avatars/objects (< 14m) and UI, gently shimmering distant sunlit ground/horizon.
+    if (gWaveCPad1.x > 0.01)
+    {
+        centerZ = loadWaveCLinearDepthAtUv(uv);
+        haveCenterZ = true;
+        float distGate = smoothstep(14.0, 52.0, centerZ) * (1.0 - smoothstep(280.0, 440.0, centerZ));
+        float vertGate = smoothstep(0.18, 0.52, uv.y) * (1.0 - smoothstep(0.92, 1.0, uv.y));
+        float hazeW = gWaveCPad1.x * distGate * vertGate;
+        if (hazeW > 0.004)
+        {
+            float tH = gWaveCPad1.y;
+            float w1 = sin(uv.x * 58.0 + uv.y * 19.0 + tH * 4.2) * cos(uv.y * 46.0 + tH * 5.8);
+            float w2 = sin(uv.x * 112.0 - uv.y * 34.0 + tH * 6.9 + w1 * 1.4);
+            float2 uvOff = float2((w1 * 0.60 + w2 * 0.40) * 0.0018, w2 * 0.00095) * hazeW;
+            float2 candUv = clamp(uv + uvOff, invSrc * 0.5, 1.0 - invSrc * 0.5);
+            // Foreground depth guard: never refract a nearby avatar/foreground silhouette into the background
+            if (loadWaveCLinearDepthAtUv(candUv) >= 12.0)
+            {
+                uv = candUv;
+            }
+        }
+    }
     float4 centerHdr = tSource0.SampleLevel(sLinearClamp, uv, 0.0);
     float3 centerRgb = (any(isnan(centerHdr.rgb)) || any(isinf(centerHdr.rgb))) ? 0.0.xxx : max(centerHdr.rgb, 0.0);
     if (gMaxCoCPixels <= 0.1)
@@ -1239,7 +1897,10 @@ float4 PSDofBokehGather(float4 p : SV_Position) : SV_Target
         return float4(centerRgb, 1.0);
     }
 
-    float centerZ = loadWaveCLinearDepthAtUv(uv);
+    if (!haveCenterZ)
+    {
+        centerZ = loadWaveCLinearDepthAtUv(uv);
+    }
     float centerCoC = computeSignedCoCPixels(centerZ);
     float maxFgCoC = max(-centerCoC, 0.0);
     const float2 kDilateDirs[4] = {
@@ -1330,7 +1991,7 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
         float rangeMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
         float rangeMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
         float range = rangeMax - rangeMin;
-        float edgeThresh = (gFsaaMode >= 2u) ? max(0.024, rangeMax * 0.10) : max(0.0312, rangeMax * 0.125);
+        float edgeThresh = (gFsaaMode >= 2u) ? max(0.055, rangeMax * 0.166) : max(0.0312, rangeMax * 0.125);
         if (range >= edgeThresh)
         {
             float lumaNW = fxaaPerceptualLuma(tSource0.SampleLevel(sLinearClamp, uv + float2(-rcpFrame.x, -rcpFrame.y), 0.0).rgb);
@@ -1405,7 +2066,7 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
             float lumaAvg = (1.0 / 12.0) * (2.0 * (lumaNS + lumaWE) + lumaNWSW + lumaNESE);
             float subpixOffset1 = saturate(abs(lumaAvg - lumaM) / max(range, 1e-5));
             float subpixOffset2 = (-2.0 * subpixOffset1 + 3.0) * subpixOffset1 * subpixOffset1;
-            float subpixStrength = (gFsaaMode >= 2u) ? 0.55 : 0.75;
+            float subpixStrength = (gFsaaMode >= 2u) ? 0.20 : 0.75;
             float subpixFinal = subpixOffset2 * subpixOffset2 * subpixStrength;
             finalOffset = max(finalOffset, subpixFinal);
 
@@ -1413,28 +2074,15 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
             else          finalUv.x += finalOffset * stepLen;
 
             aaRgb = tSource0.SampleLevel(sLinearClamp, finalUv, 0.0).rgb;
-            if (gFsaaMode >= 2u)
-            {
-                float diag1 = abs((lumaNW + lumaSE) - 2.0 * lumaM);
-                float diag2 = abs((lumaNE + lumaSW) - 2.0 * lumaM);
-                if (min(diag1, diag2) * 2.5 < max(diag1, diag2))
-                {
-                    float2 diagDir = (diag1 < diag2) ? float2(-0.35, -0.35) : float2(0.35, -0.35);
-                    float3 diagSample = 0.5 * (
-                        tSource0.SampleLevel(sLinearClamp, finalUv + diagDir * rcpFrame, 0.0).rgb +
-                        tSource0.SampleLevel(sLinearClamp, finalUv - diagDir * rcpFrame, 0.0).rgb);
-                    aaRgb = lerp(aaRgb, diagSample, 0.25 * saturate(range * 2.0));
-                }
-            }
         }
     }
 
     if (gCasSharpness > 0.001)
     {
-        float3 b = tSource0.SampleLevel(sLinearClamp, finalUv + float2(0.0, -rcpFrame.y), 0.0).rgb;
-        float3 d = tSource0.SampleLevel(sLinearClamp, finalUv + float2(-rcpFrame.x, 0.0), 0.0).rgb;
-        float3 f = tSource0.SampleLevel(sLinearClamp, finalUv + float2(rcpFrame.x, 0.0), 0.0).rgb;
-        float3 h = tSource0.SampleLevel(sLinearClamp, finalUv + float2(0.0, rcpFrame.y), 0.0).rgb;
+        float3 b = tSource0.SampleLevel(sLinearClamp, uv + float2(0.0, -rcpFrame.y), 0.0).rgb;
+        float3 d = tSource0.SampleLevel(sLinearClamp, uv + float2(-rcpFrame.x, 0.0), 0.0).rgb;
+        float3 f = tSource0.SampleLevel(sLinearClamp, uv + float2(rcpFrame.x, 0.0), 0.0).rgb;
+        float3 h = tSource0.SampleLevel(sLinearClamp, uv + float2(0.0, rcpFrame.y), 0.0).rgb;
         float3 e = aaRgb;
         float3 minRgb = min(min(min(b, d), min(f, h)), e);
         float3 maxRgb = max(max(max(b, d), max(f, h)), e);
@@ -1453,10 +2101,10 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
                         dev, "native_world_post_wavec_vs_v1", kWorldPostWaveCHlsl, waveCHlslLen,
                         "VSPostWaveCFullScreen", "vs", true, waveCVs) ||
                     !firedodoCompileD3D12HlslBytecode(
-                        dev, "native_world_post_dof_bokeh_v1", kWorldPostWaveCHlsl, waveCHlslLen,
+                        dev, "native_world_post_dof_bokeh_v2", kWorldPostWaveCHlsl, waveCHlslLen,
                         "PSDofBokehGather", "ps", true, dofPs) ||
                     !firedodoCompileD3D12HlslBytecode(
-                        dev, "native_world_post_fxaa_smaa_v1", kWorldPostWaveCHlsl, waveCHlslLen,
+                        dev, "native_world_post_fxaa_smaa_v2", kWorldPostWaveCHlsl, waveCHlslLen,
                         "PSWorldFxaaSmaa", "ps", true, fxaaPs))
                 {
                     return false;
@@ -1582,6 +2230,35 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
                 }
             }
 
+            for (U32 i = 0u; i < 2u; ++i)
+            {
+                if (!mSurroundingsTex[i])
+                {
+                    D3D12_RESOURCE_DESC cellDesc = {};
+                    cellDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+                    cellDesc.Width = kSurroundingsWidth;
+                    cellDesc.Height = kSurroundingsHeight;
+                    cellDesc.DepthOrArraySize = static_cast<UINT16>(kSurroundingsLayers);
+                    cellDesc.MipLevels = 1;
+                    cellDesc.Format = DXGI_FORMAT_R16G16_FLOAT;
+                    cellDesc.SampleDesc.Count = 1u;
+                    cellDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                    if (FAILED(dev->CreateCommittedResource(
+                            &defaultHeap, D3D12_HEAP_FLAG_NONE, &cellDesc,
+                            D3D12_RESOURCE_STATE_COMMON,
+                            nullptr,
+                            __uuidof(ID3D12Resource), reinterpret_cast<void**>(&mSurroundingsTex[i]))) || !mSurroundingsTex[i])
+                    {
+                        return false;
+                    }
+                    (void)mSurroundingsTex[i]->SetName(
+                        (i == 0u) ? L"Firedodo_PostSurroundingsCollected" : L"Firedodo_PostSurroundingsSpread");
+                    mHasSurroundings = false;
+                    ++mPersistentTargetsVersion;
+                    mSlotSyncedVersion.fill(0u);
+                }
+            }
+
             if (!mBloomRtvHeap)
             {
                 D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc = {};
@@ -1604,7 +2281,8 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
             const auto& st = nativeCutoverState();
             if (!dev || !st.directPresentSrvHeap || st.directPresentSrvDescriptorSize == 0u ||
                 !mTileLumBuffer || mTileLumCapTiles == 0u ||
-                !mExposureHistoryTex[0] || !mExposureHistoryTex[1])
+                !mExposureHistoryTex[0] || !mExposureHistoryTex[1] ||
+                !mSurroundingsTex[0] || !mSurroundingsTex[1])
             {
                 return false;
             }
@@ -1642,6 +2320,20 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
                 uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
                 uavDesc.Texture2D.MipSlice = 0u;
                 dev->CreateUnorderedAccessView(mExposureHistoryTex[i], nullptr, &uavDesc, srvCpuHandle(sIdx, kExpUavSlot0 + i));
+
+                D3D12_SHADER_RESOURCE_VIEW_DESC cellSrvDesc = {};
+                cellSrvDesc.Format = DXGI_FORMAT_R16G16_FLOAT;
+                cellSrvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+                cellSrvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                cellSrvDesc.Texture3D.MipLevels = 1u;
+                dev->CreateShaderResourceView(mSurroundingsTex[i], &cellSrvDesc, srvCpuHandle(sIdx, kSurroundingsSrvBase + i));
+
+                D3D12_UNORDERED_ACCESS_VIEW_DESC cellUavDesc = {};
+                cellUavDesc.Format = DXGI_FORMAT_R16G16_FLOAT;
+                cellUavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+                cellUavDesc.Texture3D.WSize = kSurroundingsLayers;
+                dev->CreateUnorderedAccessView(
+                    mSurroundingsTex[i], nullptr, &cellUavDesc, srvCpuHandle(sIdx, kSurroundingsUavBase + i));
             }
 
             D3D12_SHADER_RESOURCE_VIEW_DESC hdrSrvDesc = {};
@@ -1686,6 +2378,20 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
             aaSrvDesc.Texture2D.MipLevels = 1u;
             dev->CreateShaderResourceView(liveAa, &aaSrvDesc, srvCpuHandle(sIdx, kAaTempSrvSlot));
 
+            D3D12_SHADER_RESOURCE_VIEW_DESC lutSrvDesc = {};
+            lutSrvDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            lutSrvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+            lutSrvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            lutSrvDesc.Texture3D.MostDetailedMip = 0u;
+            lutSrvDesc.Texture3D.MipLevels = 1u;
+            dev->CreateShaderResourceView(mColorLutTex, &lutSrvDesc, srvCpuHandle(sIdx, kColorLutSrvSlot));
+
+            D3D12_UNORDERED_ACCESS_VIEW_DESC bloomHistUav = {};
+            bloomHistUav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            bloomHistUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            bloomHistUav.Texture2D.MipSlice = 0u;
+            dev->CreateUnorderedAccessView(mBloomHistTex, nullptr, &bloomHistUav, srvCpuHandle(sIdx, kBloomHistUavSlot));
+
             if (mSlotSyncedVersion[sIdx] == 0u)
             {
                 dev->CreateShaderResourceView(nullptr, &hdrSrvDesc, srvCpuHandle(sIdx, kSceneSrvBase + sIdx));
@@ -1696,6 +2402,7 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
                 rgbaNull.Texture2D.MipLevels = 1u;
                 dev->CreateShaderResourceView(nullptr, &rgbaNull, srvCpuHandle(sIdx, kCompHudlessSrvBase + sIdx));
                 dev->CreateShaderResourceView(nullptr, &rgbaNull, srvCpuHandle(sIdx, kCompUiLayerSrvBase + sIdx));
+                dev->CreateShaderResourceView(nullptr, &rgbaNull, srvCpuHandle(sIdx, kSurfacesSrvSlot));
                 D3D12_SHADER_RESOURCE_VIEW_DESC depthNull = {};
                 depthNull.Format = DXGI_FORMAT_R32_FLOAT;
                 depthNull.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -1924,6 +2631,66 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
             return true;
         }
 
+        bool ensureBloomHistTarget(ID3D12Device* dev, U32 slotIdx, U32 w, U32 h) noexcept
+        {
+            auto& st = nativeCutoverState();
+            if (!dev || !st.directPresentSrvHeap || w == 0u || h == 0u) return false;
+            if (mBloomHistTex && mBloomHistW == w && mBloomHistH == h) return true;
+
+            D3D12_HEAP_PROPERTIES defaultHeap = {};
+            defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+            defaultHeap.CreationNodeMask = 1u;
+            defaultHeap.VisibleNodeMask = 1u;
+            D3D12_RESOURCE_DESC desc = {};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            desc.Width = w;
+            desc.Height = h;
+            desc.DepthOrArraySize = 1;
+            desc.MipLevels = 1;
+            desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            desc.SampleDesc.Count = 1u;
+            desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+            ID3D12Resource* newTex = nullptr;
+            if (FAILED(dev->CreateCommittedResource(
+                    &defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
+                    D3D12_RESOURCE_STATE_COMMON, nullptr,
+                    __uuidof(ID3D12Resource), reinterpret_cast<void**>(&newTex))) || !newTex)
+            {
+                return false;
+            }
+            (void)newTex->SetName(L"Firedodo_PostBloomTemporalHist");
+            if (mBloomHistTex)
+            {
+                const U64 oldBytes = static_cast<U64>(mBloomHistW) * mBloomHistH * 8u;
+                try
+                {
+                    st.deferredReleaseQueue.push_back(
+                        {mBloomHistTex, st.directPresentFenceValue + 1u, oldBytes});
+                }
+                catch (...)
+                {
+                    mBloomHistTex->Release();
+                }
+            }
+            mBloomHistTex = newTex;
+            mBloomHistW = w;
+            mBloomHistH = h;
+            mHasBloomHist = false;
+            D3D12_UNORDERED_ACCESS_VIEW_DESC bloomHistUav = {};
+            bloomHistUav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            bloomHistUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            bloomHistUav.Texture2D.MipSlice = 0u;
+            dev->CreateUnorderedAccessView(mBloomHistTex, nullptr, &bloomHistUav, srvCpuHandle(slotIdx % 3u, kBloomHistUavSlot));
+            const U64 prevVer = mPersistentTargetsVersion;
+            ++mPersistentTargetsVersion;
+            if (mSlotSyncedVersion[slotIdx % 3u] == prevVer)
+            {
+                mSlotSyncedVersion[slotIdx % 3u] = mPersistentTargetsVersion;
+            }
+            return true;
+        }
+
         bool record(
             ID3D12Device* dev,
             ID3D12GraphicsCommandList* cmdList,
@@ -1949,7 +2716,8 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
             float farZ = 512.0f,
             bool reverseZ = false,
             bool dlssEvaluatedThisFrame = false,
-            ID3D12Resource* glowMaskSourceTex = nullptr) noexcept
+            ID3D12Resource* glowMaskSourceTex = nullptr,
+            ID3D12Resource* surfacesTex = nullptr) noexcept
         {
             mPendingCommit = false;
             if (!dev || !cmdList || !worldHdrTex || width == 0u || height == 0u) return false;
@@ -2006,19 +2774,55 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
             }
 
             const bool runExposurePass = !policy.noPost &&
-                (policy.transfer == 0u || policy.transfer == 4u) &&
+                (policy.transfer == 0u || policy.transfer == 4u || policy.transfer == 6u) &&
                 (policy.dynamicExposureEnabled || policy.useSkySettings);
             const bool useLastExposure = runExposurePass && policy.dynamicExposureEnabled &&
                 mHasHistory && (policy.epoch == mLastEpoch);
             // Freeze live adapted exposure during Snapshot Tool capture (including multi-pass PT
             // and multi-tile high-res snapshots) so brightness matches the live viewport 1:1 with
-            // zero exposure drift or tile-to-tile seams.
+            // zero exposure drift or tile-to-tile seams — even if a mid-snapshot epoch update occurs.
             const bool freezeSnapshotExposure =
-                runExposurePass && useLastExposure && firedodoCoreActiveIsSnapshot();
+                runExposurePass && policy.dynamicExposureEnabled &&
+                mHasHistory && firedodoCoreActiveIsSnapshot();
             const bool runExposureCompute = runExposurePass && !freezeSnapshotExposure;
             const bool wantBloom = !policy.noPost && policy.bloomEnabled && (policy.bloomIntensity > 1e-5f);
-            const bool wantDof = !policy.noPost && policy.dofEnabled &&
-                (policy.dofMaxCoCPixels > 0.1f) && (worldDepthTex != nullptr) && (mDofBokehPso != nullptr);
+            const bool wantHeatHaze = !policy.noPost &&
+                (policy.weatherHeatHazeStrength > 0.01f) && (worldDepthTex != nullptr) && (mDofBokehPso != nullptr);
+            const bool wantDof = (!policy.noPost && policy.dofEnabled &&
+                (policy.dofMaxCoCPixels > 0.1f) && (worldDepthTex != nullptr) && (mDofBokehPso != nullptr)) ||
+                wantHeatHaze;
+
+            // A large snapshot is taken in tiles. They look their surroundings up in the last whole picture, at their
+            // place in it, so that they fit together. Skip on legacy non-HDR skies (transfer==1) and raw passthrough (5).
+            const bool isPartOfPicture = policy.localExposurePart[2] < 0.999f;
+            const bool wantLocalExposure = policy.localExposure > 1e-3f && policy.transfer != 1u && policy.transfer != 5u;
+            const bool collectSurroundings = wantLocalExposure && !isPartOfPicture;
+            const bool useLocalExposure = collectSurroundings || (wantLocalExposure && mHasSurroundings);
+            const bool surfacesKnown = collectSurroundings && surfacesTex != nullptr;
+            if (surfacesKnown)
+            {
+                // Bound anew for every picture: the prepass may have made the texture again.
+                D3D12_SHADER_RESOURCE_VIEW_DESC surfacesSrv = {};
+                surfacesSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                surfacesSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                surfacesSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                surfacesSrv.Texture2D.MipLevels = 1u;
+                dev->CreateShaderResourceView(surfacesTex, &surfacesSrv, srvCpuHandle(slotIdx, kSurfacesSrvSlot));
+            }
+
+            const firedodo_color_lut::ColorGradeSnapshot colorGrade =
+                firedodo_color_lut::consumeColorGradeSnapshot();
+            const bool colorLutWanted =
+                !policy.noPost && (policy.transfer != 1u && policy.transfer != 5u) && colorGrade.hasActiveLut();
+            bool colorLutReady = false;
+            if (colorLutWanted && colorGrade.lut)
+            {
+                colorLutReady = ensureColorLutUploaded(dev, cmdList, slotIdx, *colorGrade.lut, colorGrade.lutRevision);
+            }
+            const bool useColorGradeOrLut =
+                !policy.noPost &&
+                (policy.transfer != 1u && policy.transfer != 5u) &&
+                (colorGrade.hasActiveColorGrade() || colorLutReady);
 
             const U32 groupsX = std::max<U32>(1u, (effSrcW + 15u) >> 4u);
             const U32 groupsY = std::max<U32>(1u, (effSrcH + 15u) >> 4u);
@@ -2126,6 +2930,33 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
             }
             const bool readyBloom = wantBloom && mBloomPrefilterPso && mBloomDownsamplePso && mBloomUpsamplePso &&
                 ensureBloomTargets(dev, slotIdx, effSrcW, effSrcH);
+            const bool isSnapshotFrame = firedodoCoreActiveIsSnapshot();
+            const bool runBloomTemporal = readyBloom && !isSnapshotFrame &&
+                (mBloomTemporalCsPso != nullptr) &&
+                ensureBloomHistTarget(dev, slotIdx, mBloomMipWidths[0], mBloomMipHeights[0]);
+            float bloomTemporalKeep = 0.0f;
+            if (runBloomTemporal && mHasBloomHist)
+            {
+                auto& ngBloom = nextGenState();
+                if (ngBloom.hasPrevCameraHistory && ngBloom.exportedCameraCutReset == 0u)
+                {
+                    float maxMatDelta = 0.0f;
+                    for (U32 mi = 0u; mi < 16u; ++mi)
+                    {
+                        const float expected = ((mi % 5u) == 0u) ? 1.0f : 0.0f;
+                        const float mv = ngBloom.exportedClipToPrevClip[mi];
+                        if (!std::isfinite(mv)) { maxMatDelta = 1.0f; break; }
+                        maxMatDelta = std::max(maxMatDelta, std::fabs(mv - expected));
+                    }
+                    const float camTrans = std::sqrt(
+                        ngBloom.prevCameraDelta[0] * ngBloom.prevCameraDelta[0] +
+                        ngBloom.prevCameraDelta[1] * ngBloom.prevCameraDelta[1] +
+                        ngBloom.prevCameraDelta[2] * ngBloom.prevCameraDelta[2]);
+                    const float motion = std::max(maxMatDelta / 0.0030f, camTrans / 0.025f);
+                    const float calm = std::clamp(1.0f - (motion - 0.12f) / 0.88f, 0.0f, 1.0f);
+                    bloomTemporalKeep = 0.76f * calm;
+                }
+            }
             const bool hasGlowMaskChannel = readyBloom && (glowMaskSourceTex != nullptr);
             const bool separateGlowMaskTex = hasGlowMaskChannel && (glowMaskSourceTex != worldHdrTex);
             const U32 glowMaskSrvIdx = separateGlowMaskTex ? (kGlowMaskSrvBase + slotIdx) : sceneSrvIdx;
@@ -2194,9 +3025,17 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
                 bool dofRan = false;
                 bool bloomRan = false;
                 bool hasGlowMaskChannel = false;
+                bool separateGlowMaskTex = false;
+                bool runBloomTemporal = false;
+                float bloomTemporalKeep = 0.0f;
                 bool runExposurePass = false;
                 bool expUsesDepth = false;
                 bool runFxaaSmaa = false;
+                bool useLocalExposure = false;
+                bool surfacesKnown = false;
+                bool useColorGradeOrLut = false;
+                bool colorLutReady = false;
+                firedodo_color_lut::ColorGradeSnapshot colorGrade{};
             };
 
             PostGraphCtx postCtx{};
@@ -2234,9 +3073,17 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
             postCtx.dofRan = readyDof;
             postCtx.bloomRan = readyBloom;
             postCtx.hasGlowMaskChannel = hasGlowMaskChannel;
+            postCtx.separateGlowMaskTex = separateGlowMaskTex;
+            postCtx.runBloomTemporal = runBloomTemporal;
+            postCtx.bloomTemporalKeep = bloomTemporalKeep;
             postCtx.runExposurePass = runExposurePass;
             postCtx.expUsesDepth = expUsesDepth;
             postCtx.runFxaaSmaa = runFxaaSmaa;
+            postCtx.useLocalExposure = useLocalExposure;
+            postCtx.surfacesKnown = surfacesKnown;
+            postCtx.useColorGradeOrLut = useColorGradeOrLut;
+            postCtx.colorLutReady = colorLutReady;
+            postCtx.colorGrade = colorGrade;
 
             // Legacy-to-Enhanced boundary: ensure worldHdrTex / worldDepthTex / glowMaskSourceTex enter RenderGraph at COMMON.
             if (ebActive)
@@ -2345,6 +3192,20 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
                 rgExpPrev = rg.declareResource(expPrevDesc);
             }
 
+            std::uint32_t rgSurroundings[2] = {UINT32_MAX, UINT32_MAX};
+            for (U32 i = collectSurroundings ? 0u : 1u; useLocalExposure && i < 2u; ++i)
+            {
+                RgResourceDesc cellDesc{};
+                cellDesc.name = (i == 0u) ? "PostSurroundingsCollected" : "PostSurroundingsSpread";
+                cellDesc.resource = mSurroundingsTex[i];
+                cellDesc.sizeBytes = 4ull * kSurroundingsWidth * kSurroundingsHeight * kSurroundingsLayers;
+                cellDesc.initialAccess = RgResourceAccess::Common;
+                cellDesc.finalAccess = RgResourceAccess::Common;
+                cellDesc.isPersistentHistory = true;
+                cellDesc.isAliasEligible = false;
+                rgSurroundings[i] = rg.declareResource(cellDesc);
+            }
+
             auto execDof = [](void* rawCtx, ID3D12GraphicsCommandList* cl) {
                 auto* ctx = static_cast<PostGraphCtx*>(rawCtx);
                 auto& pool = nextGenState().directTransientPool;
@@ -2361,11 +3222,13 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
                 dcb.focusDistance = ctx->policy.dofFocusDistance;
                 dcb.focalLengthMm = ctx->policy.dofFocalLengthMm;
                 dcb.fNumber = ctx->policy.dofFNumber;
-                dcb.maxCoCPixels = ctx->policy.dofMaxCoCPixels;
+                dcb.maxCoCPixels = ctx->policy.dofEnabled ? ctx->policy.dofMaxCoCPixels : 0.0f;
                 dcb.fovYRadians = ctx->policy.dofFovRadians;
                 dcb.nearZ = ctx->nearZ;
                 dcb.farZ = ctx->farZ;
                 dcb.reverseZ = ctx->reverseZ ? 1u : 0u;
+                dcb.pad1[0] = std::clamp(ctx->policy.weatherHeatHazeStrength, 0.0f, 1.5f);
+                dcb.pad1[1] = std::isfinite(ctx->policy.weatherHeatHazeTimeSec) ? ctx->policy.weatherHeatHazeTimeSec : 0.0f;
 
                 const D3D12_VIEWPORT dvp = {0.0f, 0.0f, static_cast<float>(ctx->effSrcW), static_cast<float>(ctx->effSrcH), 0.0f, 1.0f};
                 const D3D12_RECT dsc = {0, 0, static_cast<LONG>(ctx->effSrcW), static_cast<LONG>(ctx->effSrcH)};
@@ -2430,6 +3293,45 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
                 ctx->perf->rootDescTableCalls += 3u;
             };
 
+            auto execCollect = [](void* rawCtx, ID3D12GraphicsCommandList* cl) {
+                auto* ctx = static_cast<PostGraphCtx*>(rawCtx);
+                PostConstants ccb = ctx->cb;
+                const float headroom = ctx->useHdr10Pso
+                    ? std::log2(std::clamp(ctx->cb.hdrPeakNits / std::max(ctx->hdrPaperWhiteNits, 80.0f), 1.0f, 64.0f))
+                    : 0.0f;
+                ccb.flags |= ctx->surfacesKnown ? 8u : 0u;
+                ccb.exposureMin = std::isfinite(ctx->policy.greyInTheOpen) ? std::max(ctx->policy.greyInTheOpen, 0.0f) : 0.18f;
+                ccb.speedTarget = kLightPlacesBegin + headroom;
+                cl->SetComputeRootSignature(ctx->self->mComputeRootSig);
+                cl->SetComputeRoot32BitConstants(0u, 16u, &ccb, 0u);
+                cl->SetPipelineState(ctx->self->mSurroundingsCollectPso);
+                cl->SetComputeRootDescriptorTable(1u, ctx->self->srvGpuHandle(ctx->slotIdx, ctx->activeSceneSrvIdx));
+                cl->SetComputeRootDescriptorTable(
+                    2u,
+                    ctx->self->srvGpuHandle(
+                        ctx->slotIdx, ctx->runExposurePass ? ctx->activeExpSrvIdx : kBlackFallbackSrvSlot));
+                cl->SetComputeRootDescriptorTable(3u, ctx->self->srvGpuHandle(ctx->slotIdx, kSurroundingsUavBase));
+                // The prepass leaves its surfaces ready for compute shaders, so they need no barrier.
+                cl->SetComputeRootDescriptorTable(4u, ctx->self->srvGpuHandle(ctx->slotIdx, kSurfacesSrvSlot));
+                cl->Dispatch(kSurroundingsWidth, kSurroundingsHeight, 1u); // one group for each cell
+                ++ctx->perf->psoSwitchCount;
+                ctx->perf->rootDescTableCalls += 4u;
+            };
+
+            auto execSpread = [](void* rawCtx, ID3D12GraphicsCommandList* cl) {
+                auto* ctx = static_cast<PostGraphCtx*>(rawCtx);
+                cl->SetComputeRootSignature(ctx->self->mComputeRootSig);
+                cl->SetComputeRoot32BitConstants(0u, 16u, &ctx->cb, 0u);
+                cl->SetPipelineState(ctx->self->mSurroundingsSpreadPso);
+                cl->SetComputeRootDescriptorTable(1u, ctx->self->srvGpuHandle(ctx->slotIdx, kSurroundingsSrvBase));
+                cl->SetComputeRootDescriptorTable(2u, ctx->self->srvGpuHandle(ctx->slotIdx, kBlackFallbackSrvSlot));
+                cl->SetComputeRootDescriptorTable(3u, ctx->self->srvGpuHandle(ctx->slotIdx, kSurroundingsUavBase + 1u));
+                cl->Dispatch(
+                    (kSurroundingsWidth + 7u) / 8u, (kSurroundingsHeight + 7u) / 8u, (kSurroundingsLayers + 3u) / 4u);
+                ++ctx->perf->psoSwitchCount;
+                ctx->perf->rootDescTableCalls += 3u;
+            };
+
             auto execBloom = [](void* rawCtx, ID3D12GraphicsCommandList* cl) {
                 auto* ctx = static_cast<PostGraphCtx*>(rawCtx);
                 auto& pool = nextGenState().directTransientPool;
@@ -2466,6 +3368,10 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
                     {
                         bcb.flags |= 8u;
                     }
+                    if (ctx->separateGlowMaskTex)
+                    {
+                        bcb.flags |= 16u;
+                    }
                     bcb.sourceWidth = ctx->effSrcW;
                     bcb.sourceHeight = ctx->effSrcH;
                     bcb.tileCount = ctx->self->mBloomMipWidths[0];
@@ -2491,10 +3397,83 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
                     ++ctx->perf->psoSwitchCount;
                     ++ctx->perf->rootDescTableCalls;
                     ++ctx->perf->drawInstancedCount;
-                    pool.transitionSlot(
-                        cl, mipSlot(0u), RgResourceAccess::ShaderReadPS,
-                        RgQueueKind::Direct, ctx->ebActive,
-                        &ctx->perf->resourceBarrierCalls, &ctx->perf->resourceTransitionsCount);
+
+                    if (ctx->runBloomTemporal && ctx->self->mBloomHistTex && ctx->self->mBloomTemporalCsPso)
+                    {
+                        pool.transitionSlot(
+                            cl, mipSlot(0u), RgResourceAccess::ShaderReadCS,
+                            RgQueueKind::Direct, ctx->ebActive,
+                            &ctx->perf->resourceBarrierCalls, &ctx->perf->resourceTransitionsCount);
+                        D3D12_RESOURCE_BARRIER histBar = {};
+                        histBar.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        histBar.Transition = {
+                            ctx->self->mBloomHistTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+                        cl->ResourceBarrier(1u, &histBar);
+                        ++ctx->perf->resourceBarrierCalls;
+                        ++ctx->perf->resourceTransitionsCount;
+
+                        PostConstants tcb = ctx->cb;
+                        tcb.sourceWidth = ctx->self->mBloomMipWidths[0];
+                        tcb.sourceHeight = ctx->self->mBloomMipHeights[0];
+                        tcb.coefficient = ctx->bloomTemporalKeep;
+                        cl->SetComputeRootSignature(ctx->self->mComputeRootSig);
+                        cl->SetComputeRoot32BitConstants(0u, 16u, &tcb, 0u);
+                        cl->SetPipelineState(ctx->self->mBloomTemporalCsPso);
+                        cl->SetComputeRootDescriptorTable(1u, ctx->self->srvGpuHandle(ctx->slotIdx, kBloomMipSrvBase));
+                        cl->SetComputeRootDescriptorTable(2u, ctx->self->srvGpuHandle(ctx->slotIdx, kBlackFallbackSrvSlot));
+                        cl->SetComputeRootDescriptorTable(3u, ctx->self->srvGpuHandle(ctx->slotIdx, kBloomHistUavSlot));
+                        cl->Dispatch(
+                            (ctx->self->mBloomMipWidths[0] + 7u) / 8u,
+                            (ctx->self->mBloomMipHeights[0] + 7u) / 8u,
+                            1u);
+                        ++ctx->perf->psoSwitchCount;
+                        ctx->perf->rootDescTableCalls += 3u;
+
+                        if (ctx->bloomTemporalKeep > 1e-4f && ctx->self->mBloomMipTex[0])
+                        {
+                            pool.transitionSlot(
+                                cl, mipSlot(0u), RgResourceAccess::CopyDst,
+                                RgQueueKind::Direct, ctx->ebActive,
+                                &ctx->perf->resourceBarrierCalls, &ctx->perf->resourceTransitionsCount);
+                            histBar.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                            histBar.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                            cl->ResourceBarrier(1u, &histBar);
+                            ++ctx->perf->resourceBarrierCalls;
+                            ++ctx->perf->resourceTransitionsCount;
+
+                            cl->CopyResource(ctx->self->mBloomMipTex[0], ctx->self->mBloomHistTex);
+
+                            histBar.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                            histBar.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                            cl->ResourceBarrier(1u, &histBar);
+                            ++ctx->perf->resourceBarrierCalls;
+                            ++ctx->perf->resourceTransitionsCount;
+                            pool.transitionSlot(
+                                cl, mipSlot(0u), RgResourceAccess::ShaderReadPS,
+                                RgQueueKind::Direct, ctx->ebActive,
+                                &ctx->perf->resourceBarrierCalls, &ctx->perf->resourceTransitionsCount);
+                        }
+                        else
+                        {
+                            histBar.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                            histBar.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                            cl->ResourceBarrier(1u, &histBar);
+                            ++ctx->perf->resourceBarrierCalls;
+                            ++ctx->perf->resourceTransitionsCount;
+                            pool.transitionSlot(
+                                cl, mipSlot(0u), RgResourceAccess::ShaderReadPS,
+                                RgQueueKind::Direct, ctx->ebActive,
+                                &ctx->perf->resourceBarrierCalls, &ctx->perf->resourceTransitionsCount);
+                        }
+                    }
+                    else
+                    {
+                        pool.transitionSlot(
+                            cl, mipSlot(0u), RgResourceAccess::ShaderReadPS,
+                            RgQueueKind::Direct, ctx->ebActive,
+                            &ctx->perf->resourceBarrierCalls, &ctx->perf->resourceTransitionsCount);
+                    }
                 }
 
                 // Passes 1..activeBloomMips-1: 13-tap Jimenez downsample
@@ -2601,24 +3580,84 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
                         tcb.speedError = static_cast<float>(ctx->policy.lookFrameIndex & 255u);
                     }
                 }
+                // Local exposure, see postLocalExposure in the shader.
+                tcb.coefficient = 0.0f;
+                if (ctx->useLocalExposure)
+                {
+                    tcb.coefficient = 0.7f * std::clamp(ctx->policy.localExposure, 0.0f, 1.0f);
+                    tcb.dtSeconds = ctx->policy.localExposurePart[0];
+                    tcb.bloomThreshold = ctx->policy.localExposurePart[1];
+                    tcb.bloomKnee = ctx->policy.localExposurePart[2];
+                }
                 const D3D12_VIEWPORT vp = {0.0f, 0.0f, static_cast<float>(ctx->width), static_cast<float>(ctx->height), 0.0f, 1.0f};
                 const D3D12_RECT sc = {0, 0, static_cast<LONG>(ctx->width), static_cast<LONG>(ctx->height)};
                 const D3D12_CPU_DESCRIPTOR_HANDLE tonemapRtv =
                     ctx->runFxaaSmaa ? ctx->self->bloomRtvCpuHandle(kAaTempRtvSlot) : ctx->displayRtv;
-                cl->SetGraphicsRootSignature(ctx->self->mRootSig);
-                cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                cl->SetGraphicsRoot32BitConstants(0u, 24u, &tcb, 0u);
-                cl->RSSetViewports(1u, &vp);
-                cl->RSSetScissorRects(1u, &sc);
-                cl->OMSetRenderTargets(1u, &tonemapRtv, FALSE, nullptr);
-                cl->SetPipelineState(ctx->useHdr10Pso ? ctx->self->mTonemapPsoHdr10 : ctx->self->mWorldTonemapPso);
-                cl->SetGraphicsRootDescriptorTable(1u, ctx->self->srvGpuHandle(ctx->slotIdx, ctx->activeSceneSrvIdx));
-                cl->SetGraphicsRootDescriptorTable(2u, ctx->self->srvGpuHandle(ctx->slotIdx, ctx->activeExpSrvIdx));
-                cl->SetGraphicsRootDescriptorTable(3u, ctx->self->srvGpuHandle(ctx->slotIdx, ctx->bloomRan ? kBloomMipSrvBase : kBlackFallbackSrvSlot));
-                cl->DrawInstanced(3u, 1u, 0u, 0u);
-                ++ctx->perf->psoSwitchCount;
-                ctx->perf->rootDescTableCalls += 3u;
-                ++ctx->perf->drawInstancedCount;
+                const bool runGradeLut =
+                    ctx->useColorGradeOrLut &&
+                    ctx->self->mTonemapGradeRootSig != nullptr &&
+                    (ctx->useHdr10Pso ? (ctx->self->mTonemapGradePsoHdr10 != nullptr) : (ctx->self->mTonemapGradePsoSdr != nullptr));
+                if (runGradeLut)
+                {
+                    ColorGradeConstants gcb{};
+                    gcb.temperature = ctx->colorGrade.temperature;
+                    gcb.tint        = ctx->colorGrade.tint;
+                    gcb.contrast    = ctx->colorGrade.contrast;
+                    gcb.saturation  = ctx->colorGrade.saturation;
+                    gcb.vibrance    = ctx->colorGrade.vibrance;
+                    if (ctx->colorGrade.hasActiveColorGrade())
+                    {
+                        gcb.gradeFlags |= 1u;
+                    }
+                    if (ctx->colorLutReady && ctx->colorGrade.lut && ctx->self->mColorLutTex && ctx->self->mColorLutSize >= 2u)
+                    {
+                        const auto& lut = *ctx->colorGrade.lut;
+                        gcb.gradeFlags |= 2u;
+                        gcb.lutStrength = ctx->colorGrade.lutStrength;
+                        gcb.lutSize = static_cast<float>(ctx->self->mColorLutSize);
+                        for (int ci = 0; ci < 3; ++ci)
+                        {
+                            gcb.lutDomainMin[ci] = lut.domainMin[ci];
+                            const float span = lut.domainMax[ci] - lut.domainMin[ci];
+                            gcb.lutDomainInvSpan[ci] = (span > 1e-6f) ? (1.0f / span) : 1.0f;
+                        }
+                    }
+                    cl->SetGraphicsRootSignature(ctx->self->mTonemapGradeRootSig);
+                    cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    cl->SetGraphicsRoot32BitConstants(0u, 24u, &tcb, 0u);
+                    cl->SetGraphicsRoot32BitConstants(6u, 16u, &gcb, 0u);
+                    cl->RSSetViewports(1u, &vp);
+                    cl->RSSetScissorRects(1u, &sc);
+                    cl->OMSetRenderTargets(1u, &tonemapRtv, FALSE, nullptr);
+                    cl->SetPipelineState(ctx->useHdr10Pso ? ctx->self->mTonemapGradePsoHdr10 : ctx->self->mTonemapGradePsoSdr);
+                    cl->SetGraphicsRootDescriptorTable(1u, ctx->self->srvGpuHandle(ctx->slotIdx, ctx->activeSceneSrvIdx));
+                    cl->SetGraphicsRootDescriptorTable(2u, ctx->self->srvGpuHandle(ctx->slotIdx, ctx->activeExpSrvIdx));
+                    cl->SetGraphicsRootDescriptorTable(3u, ctx->self->srvGpuHandle(ctx->slotIdx, ctx->bloomRan ? kBloomMipSrvBase : kBlackFallbackSrvSlot));
+                    cl->SetGraphicsRootDescriptorTable(4u, ctx->self->srvGpuHandle(ctx->slotIdx, kSurroundingsSrvBase + 1u));
+                    cl->SetGraphicsRootDescriptorTable(5u, ctx->self->srvGpuHandle(ctx->slotIdx, kColorLutSrvSlot));
+                    cl->DrawInstanced(3u, 1u, 0u, 0u);
+                    ++ctx->perf->psoSwitchCount;
+                    ctx->perf->rootDescTableCalls += 5u;
+                    ++ctx->perf->drawInstancedCount;
+                }
+                else
+                {
+                    cl->SetGraphicsRootSignature(ctx->self->mRootSig);
+                    cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    cl->SetGraphicsRoot32BitConstants(0u, 24u, &tcb, 0u);
+                    cl->RSSetViewports(1u, &vp);
+                    cl->RSSetScissorRects(1u, &sc);
+                    cl->OMSetRenderTargets(1u, &tonemapRtv, FALSE, nullptr);
+                    cl->SetPipelineState(ctx->useHdr10Pso ? ctx->self->mTonemapPsoHdr10 : ctx->self->mWorldTonemapPso);
+                    cl->SetGraphicsRootDescriptorTable(1u, ctx->self->srvGpuHandle(ctx->slotIdx, ctx->activeSceneSrvIdx));
+                    cl->SetGraphicsRootDescriptorTable(2u, ctx->self->srvGpuHandle(ctx->slotIdx, ctx->activeExpSrvIdx));
+                    cl->SetGraphicsRootDescriptorTable(3u, ctx->self->srvGpuHandle(ctx->slotIdx, ctx->bloomRan ? kBloomMipSrvBase : kBlackFallbackSrvSlot));
+                    cl->SetGraphicsRootDescriptorTable(4u, ctx->self->srvGpuHandle(ctx->slotIdx, kSurroundingsSrvBase + 1u));
+                    cl->DrawInstanced(3u, 1u, 0u, 0u);
+                    ++ctx->perf->psoSwitchCount;
+                    ctx->perf->rootDescTableCalls += 4u;
+                    ++ctx->perf->drawInstancedCount;
+                }
 
                 if (ctx->runFxaaSmaa)
                 {
@@ -2757,18 +3796,50 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
                 }
             }
 
-            RgPassAccess toneAcc[2] = {};
+            std::uint32_t spreadPassId = UINT32_MAX;
+            if (collectSurroundings)
+            {
+                RgPassAccess collectAcc[3] = {};
+                std::uint32_t collectN = 0u;
+                if (!readyDof)
+                {
+                    collectAcc[collectN++] = {rgWorldHdr, RgResourceAccess::ShaderReadAll};
+                }
+                if (runExposurePass)
+                {
+                    collectAcc[collectN++] = {rgExpForRead, RgResourceAccess::ShaderReadAll};
+                }
+                collectAcc[collectN++] = {rgSurroundings[0], RgResourceAccess::UnorderedAccess};
+                const std::uint32_t collectPassId = rg.addPass(
+                    "Post_Surroundings_Collect", RgQueueKind::Direct, collectAcc, collectN, execCollect, &postCtx);
+                if (dofPassId != UINT32_MAX) rg.addDependency(dofPassId, collectPassId);
+                if (expAdaptPassId != UINT32_MAX) rg.addDependency(expAdaptPassId, collectPassId);
+
+                const RgPassAccess spreadAcc[2] = {
+                    {rgSurroundings[0], RgResourceAccess::ShaderReadCS},
+                    {rgSurroundings[1], RgResourceAccess::UnorderedAccess}};
+                spreadPassId = rg.addPass(
+                    "Post_Surroundings_Spread", RgQueueKind::Direct, spreadAcc, 2u, execSpread, &postCtx);
+                rg.addDependency(collectPassId, spreadPassId);
+            }
+
+            RgPassAccess toneAcc[3] = {};
             std::uint32_t toneN = 0u;
             if (!readyDof)
             {
                 toneAcc[toneN++] = {rgWorldHdr, RgResourceAccess::ShaderReadAll};
             }
             toneAcc[toneN++] = {rgExpForRead, RgResourceAccess::ShaderReadPS};
+            if (useLocalExposure)
+            {
+                toneAcc[toneN++] = {rgSurroundings[1], RgResourceAccess::ShaderReadPS};
+            }
             const std::uint32_t tonemapPassId = rg.addPass(
                 "Post_Tonemap", RgQueueKind::Direct, toneAcc, toneN, execTonemap, &postCtx);
             if (dofPassId != UINT32_MAX) rg.addDependency(dofPassId, tonemapPassId);
             if (expAdaptPassId != UINT32_MAX) rg.addDependency(expAdaptPassId, tonemapPassId);
             if (bloomPassId != UINT32_MAX) rg.addDependency(bloomPassId, tonemapPassId);
+            if (spreadPassId != UINT32_MAX) rg.addDependency(spreadPassId, tonemapPassId);
 
             std::uint32_t lastPostPassId = tonemapPassId;
             if (runFxaaSmaa)
@@ -2778,7 +3849,7 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
                 rg.addDependency(tonemapPassId, lastPostPassId);
             }
 
-            RgPassAccess finAcc[6] = {};
+            RgPassAccess finAcc[8] = {};
             std::uint32_t finN = 0u;
             finAcc[finN++] = {rgWorldHdr, ebActive ? RgResourceAccess::Common : RgResourceAccess::RenderTarget};
             if (separateGlowMaskTex && rgGlowMask != UINT32_MAX)
@@ -2797,6 +3868,13 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
             if (rgExpPrev != UINT32_MAX)
             {
                 finAcc[finN++] = {rgExpPrev, RgResourceAccess::Common};
+            }
+            for (const std::uint32_t cells : rgSurroundings)
+            {
+                if (cells != UINT32_MAX)
+                {
+                    finAcc[finN++] = {cells, RgResourceAccess::Common};
+                }
             }
             const std::uint32_t finPassId = rg.addPass(
                 "Post_Finalize", RgQueueKind::Direct, finAcc, finN, execFinalize, &postCtx);
@@ -2844,7 +3922,7 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
                 mPendingTileLumInUavState = false;
                 mPendingWriteParity = freezeSnapshotExposure ? mWriteParity : prevParity;
                 mPendingHasHistory = freezeSnapshotExposure ? true : policy.dynamicExposureEnabled;
-                mPendingLastEpoch = policy.epoch;
+                mPendingLastEpoch = freezeSnapshotExposure ? mLastEpoch : policy.epoch;
                 mPendingCommit = true;
             }
             else
@@ -2855,6 +3933,8 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
                 mPendingLastEpoch = policy.epoch;
                 mPendingCommit = true;
             }
+            mPendingHasSurroundings = collectSurroundings || mHasSurroundings;
+            mPendingHasBloomHist = runBloomTemporal || (isSnapshotFrame && mHasBloomHist);
 
             ng.wave3cDofActiveLastFrame.store(readyDof ? 1u : 0u, std::memory_order_relaxed);
             ng.wave3cDofFocusDistLastFrame.store(
@@ -2994,6 +4074,177 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
             dev->CreateUnorderedAccessView(mTileLumBuffer, nullptr, &uavDesc, srvCpuHandle(slotIdx, kTileLumUavSlot));
         }
 
+        bool ensureColorLutUploaded(
+            ID3D12Device* dev,
+            ID3D12GraphicsCommandList* cmdList,
+            U32 slotIdx,
+            const firedodo_color_lut::ParsedColorLut3D& lut,
+            U64 lutRevision) noexcept
+        {
+            if (!dev || !cmdList || !lut.valid())
+            {
+                return false;
+            }
+            if (mColorLutTex && mUploadedLutRevision == lutRevision && mColorLutSize == lut.size)
+            {
+                return true;
+            }
+
+            const U32 N = lut.size;
+            D3D12_RESOURCE_DESC texDesc = {};
+            texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+            texDesc.Width = N;
+            texDesc.Height = N;
+            texDesc.DepthOrArraySize = static_cast<UINT16>(N);
+            texDesc.MipLevels = 1;
+            texDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            texDesc.SampleDesc.Count = 1u;
+            texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            texDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
+            UINT numRows = 0u;
+            UINT64 rowSizeBytes = 0u;
+            UINT64 totalBytes = 0u;
+            dev->GetCopyableFootprints(&texDesc, 0u, 1u, 0u, &footprint, &numRows, &rowSizeBytes, &totalBytes);
+            if (totalBytes == 0u || rowSizeBytes < static_cast<UINT64>(N) * 8u)
+            {
+                return false;
+            }
+
+            D3D12_HEAP_PROPERTIES defaultHeap = {};
+            defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+            defaultHeap.CreationNodeMask = 1u;
+            defaultHeap.VisibleNodeMask = 1u;
+
+            ID3D12Resource* newTex = nullptr;
+            if (FAILED(dev->CreateCommittedResource(
+                    &defaultHeap, D3D12_HEAP_FLAG_NONE, &texDesc,
+                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                    __uuidof(ID3D12Resource), reinterpret_cast<void**>(&newTex))) || !newTex)
+            {
+                return false;
+            }
+            (void)newTex->SetName(L"Firedodo_PostColorLut3D");
+
+            D3D12_HEAP_PROPERTIES uploadHeap = {};
+            uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+            uploadHeap.CreationNodeMask = 1u;
+            uploadHeap.VisibleNodeMask = 1u;
+
+            D3D12_RESOURCE_DESC upDesc = {};
+            upDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            upDesc.Width = totalBytes;
+            upDesc.Height = 1u;
+            upDesc.DepthOrArraySize = 1;
+            upDesc.MipLevels = 1;
+            upDesc.Format = DXGI_FORMAT_UNKNOWN;
+            upDesc.SampleDesc.Count = 1u;
+            upDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+            ID3D12Resource* uploadBuf = nullptr;
+            if (FAILED(dev->CreateCommittedResource(
+                    &uploadHeap, D3D12_HEAP_FLAG_NONE, &upDesc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                    __uuidof(ID3D12Resource), reinterpret_cast<void**>(&uploadBuf))) || !uploadBuf)
+            {
+                newTex->Release();
+                return false;
+            }
+            (void)uploadBuf->SetName(L"Firedodo_PostColorLut3DUpload");
+
+            void* mapped = nullptr;
+            D3D12_RANGE readRange{0u, 0u};
+            if (FAILED(uploadBuf->Map(0u, &readRange, &mapped)) || !mapped)
+            {
+                uploadBuf->Release();
+                newTex->Release();
+                return false;
+            }
+
+            const std::size_t srcRowBytes = static_cast<std::size_t>(N) * 4u * sizeof(std::uint16_t);
+            const std::size_t dstRowPitch = static_cast<std::size_t>(footprint.Footprint.RowPitch);
+            const std::size_t dstSlicePitch = dstRowPitch * static_cast<std::size_t>(numRows);
+            const auto* srcBase = reinterpret_cast<const std::uint8_t*>(lut.rgba16f.data());
+            auto* dstBase = static_cast<std::uint8_t*>(mapped) + static_cast<std::size_t>(footprint.Offset);
+            for (U32 z = 0u; z < N; ++z)
+            {
+                for (U32 y = 0u; y < N; ++y)
+                {
+                    const std::size_t srcOff = (static_cast<std::size_t>(z) * N + y) * srcRowBytes;
+                    const std::size_t dstOff = static_cast<std::size_t>(z) * dstSlicePitch + static_cast<std::size_t>(y) * dstRowPitch;
+                    std::memcpy(dstBase + dstOff, srcBase + srcOff, srcRowBytes);
+                }
+            }
+            uploadBuf->Unmap(0u, nullptr);
+
+            D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
+            srcLoc.pResource = uploadBuf;
+            srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            srcLoc.PlacedFootprint = footprint;
+
+            D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
+            dstLoc.pResource = newTex;
+            dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dstLoc.SubresourceIndex = 0u;
+
+            cmdList->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
+
+            D3D12_RESOURCE_BARRIER toSrv = {};
+            toSrv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            toSrv.Transition.pResource = newTex;
+            toSrv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            toSrv.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            toSrv.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            cmdList->ResourceBarrier(1u, &toSrv);
+
+            auto& st = nativeCutoverState();
+            const U64 uploadFence = st.directPresentFenceValue + 1u;
+            const U64 oldTexFence = st.directPresentFenceValue + 3u;
+            try
+            {
+                st.deferredReleaseQueue.push_back({uploadBuf, uploadFence, totalBytes});
+            }
+            catch (...)
+            {
+                uploadBuf->Release();
+            }
+
+            if (mColorLutTex)
+            {
+                const U64 oldBytes = static_cast<U64>(mColorLutSize) * mColorLutSize * mColorLutSize * 8u;
+                try
+                {
+                    st.deferredReleaseQueue.push_back({mColorLutTex, oldTexFence, oldBytes});
+                }
+                catch (...)
+                {
+                    mColorLutTex->Release();
+                }
+            }
+
+            mColorLutTex = newTex;
+            mColorLutSize = N;
+            mUploadedLutRevision = lutRevision;
+
+            D3D12_SHADER_RESOURCE_VIEW_DESC lutSrvDesc = {};
+            lutSrvDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            lutSrvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+            lutSrvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            lutSrvDesc.Texture3D.MostDetailedMip = 0u;
+            lutSrvDesc.Texture3D.MipLevels = 1u;
+            const U32 sIdx = slotIdx % 3u;
+            dev->CreateShaderResourceView(mColorLutTex, &lutSrvDesc, srvCpuHandle(sIdx, kColorLutSrvSlot));
+
+            const U64 prevVer = mPersistentTargetsVersion;
+            ++mPersistentTargetsVersion;
+            if (mSlotSyncedVersion[sIdx] == prevVer)
+            {
+                mSlotSyncedVersion[sIdx] = mPersistentTargetsVersion;
+            }
+            return true;
+        }
+
         D3D12_CPU_DESCRIPTOR_HANDLE srvCpuHandle(U32 slotIdx, U32 index) const noexcept
         {
             const auto& st = nativeCutoverState();
@@ -3010,15 +4261,21 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
 
         ID3D12Device* mDevice = nullptr;
         ID3D12RootSignature* mRootSig = nullptr;
+        ID3D12RootSignature* mTonemapGradeRootSig = nullptr;
         ID3D12RootSignature* mComputeRootSig = nullptr;
         ID3D12PipelineState* mReduceLogLumCsPso = nullptr;
         ID3D12PipelineState* mAdaptExposureCsPso = nullptr;
         ID3D12PipelineState* mBloomPrefilterPso = nullptr;
         ID3D12PipelineState* mBloomDownsamplePso = nullptr;
         ID3D12PipelineState* mBloomUpsamplePso = nullptr;
+        ID3D12PipelineState* mBloomTemporalCsPso = nullptr;
         ID3D12PipelineState* mDofBokehPso = nullptr;
         ID3D12PipelineState* mWorldTonemapPso = nullptr;
         ID3D12PipelineState* mTonemapPsoHdr10 = nullptr;
+        ID3D12PipelineState* mTonemapGradePsoSdr = nullptr;
+        ID3D12PipelineState* mTonemapGradePsoHdr10 = nullptr;
+        ID3D12PipelineState* mSurroundingsCollectPso = nullptr;
+        ID3D12PipelineState* mSurroundingsSpreadPso = nullptr;
         ID3D12PipelineState* mWorldFxaaPso = nullptr;
         ID3D12PipelineState* mFxaaPsoHdr10 = nullptr;
         ID3D12PipelineState* mDisplayCompositePsoSdr = nullptr;
@@ -3029,6 +4286,13 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
         U64 mPersistentTargetsVersion = 1u;
         ID3D12Resource* mTileLumBuffer = nullptr;
         ID3D12Resource* mExposureHistoryTex[2] = {nullptr, nullptr};
+        ID3D12Resource* mSurroundingsTex[2] = {nullptr, nullptr}; // as collected, and spread out
+        ID3D12Resource* mColorLutTex = nullptr;
+        ID3D12Resource* mBloomHistTex = nullptr;
+        U32 mBloomHistW = 0u;
+        U32 mBloomHistH = 0u;
+        U32 mColorLutSize = 0u;
+        U64 mUploadedLutRevision = 0u;
         std::array<ID3D12Resource*, kBloomMipCount> mBloomMipTex{};
         std::array<U64, kBloomMipCount> mBloomMipGen{};
         std::array<U32, kBloomMipCount> mBloomMipWidths{};
@@ -3062,6 +4326,10 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
         U64 mPendingLastEpoch = 0u;
         U32 mPendingWriteParity = 0u;
         bool mPendingHasHistory = false;
+        bool mHasSurroundings = false;        // the spread-out cells hold a whole picture
+        bool mPendingHasSurroundings = false;
+        bool mHasBloomHist = false;
+        bool mPendingHasBloomHist = false;
         bool mPendingTileLumInUavState = false;
         bool mPendingCommit = false;
     };
@@ -3133,13 +4401,14 @@ float4 PSWorldFxaaSmaa(float4 p : SV_Position) : SV_Target
         float farZ,
         bool reverseZ,
         bool dlssEvaluatedThisFrame,
-        ID3D12Resource* glowMaskSourceTex) noexcept
+        ID3D12Resource* glowMaskSourceTex,
+        ID3D12Resource* surfacesTex) noexcept
     {
         return worldPostImpl().record(
             dev, cmdList, slot, width, height, worldHdrTex, displayFormat, displayRtv,
             rawPolicy, policyReady, hdr10Active, hdrPaperWhiteNits, hdrPeakNits, hdrMaxFullFrameNits,
             perf, srcWidth, srcHeight, worldDepthTex, depthWidth, depthHeight,
-            nearZ, farZ, reverseZ, dlssEvaluatedThisFrame, glowMaskSourceTex);
+            nearZ, farZ, reverseZ, dlssEvaluatedThisFrame, glowMaskSourceTex, surfacesTex);
     }
 
     bool NativeD3D12WorldPostEngine::recordDisplayComposite(

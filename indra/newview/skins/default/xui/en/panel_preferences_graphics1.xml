@@ -1268,7 +1268,7 @@ If you do not understand the distinction then leave this control alone."
         <panel
          border="false"
          follows="top|left|right"
-         height="730"
+         height="844"
          layout="topleft"
          left="0"
          top="0"
@@ -1479,6 +1479,43 @@ If you do not understand the distinction then leave this control alone."
            function="Pref.RenderOptionUpdate" />
         </slider>
 
+        <check_box
+         control_name="RenderDynamicResolution"
+         follows="left|top"
+         height="16"
+         label="Dynamic Resolution"
+         layout="topleft"
+         left="10"
+         top_pad="7"
+         name="RenderDynamicResolution"
+         tool_tip="Draws the world in fewer pixels while the graphics card cannot keep up with the target below, and in more pixels again when it can. The quality chosen above is the most it draws. The interface always stays sharp."
+         width="242">
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+
+        <slider
+         control_name="RenderDynamicResolutionTargetFPS"
+         decimal_digits="0"
+         follows="left|top"
+         height="16"
+         increment="5"
+         initial_value="60"
+         min_val="20"
+         max_val="240"
+         label="Target FPS"
+         label_width="130"
+         layout="topleft"
+         left="10"
+         name="RenderDynamicResolutionTargetFPS"
+         show_text="true"
+         top_pad="5"
+         tool_tip="Frames per second that Dynamic Resolution aims at."
+         width="242">
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+
         <slider
          decimal_digits="2"
          follows="left|top"
@@ -1664,21 +1701,6 @@ If you do not understand the distinction then leave this control alone."
           Hardware Ray Tracing (DXR):
         </text>
 
-        <check_box
-         control_name="RenderDirectXRaytracing"
-         follows="left|top"
-         height="16"
-         label="Enable Hardware Ray Tracing"
-         layout="topleft"
-         left="10"
-         top_pad="6"
-         name="RenderDirectXRaytracing"
-         tool_tip="Enables hardware-accelerated DirectX Raytracing (DXR) for realistic reflections, shadows, and lighting. Requires a DXR-capable GPU."
-         width="242">
-          <check_box.commit_callback
-           function="Pref.RenderOptionUpdate" />
-        </check_box>
-
         <text
          type="string"
          length="1"
@@ -1689,82 +1711,41 @@ If you do not understand the distinction then leave this control alone."
          name="dxr_pt_quality_label"
          top_pad="6"
          width="242"
-         tool_tip="Controls how ray tracing balances visual accuracy and frame rate.">
-          Ray Tracing Quality:
+         tool_tip="Selects hardware ray tracing and path tracing quality. Off uses standard D3D12 rasterization.">
+          Ray Tracing:
         </text>
         <combo_box
-         control_name="RenderDXRPathTracingQuality"
          follows="left|top"
          height="22"
+         initial_value="0"
          layout="topleft"
          left="10"
          top_pad="3"
-         name="RenderDXRPathTracingQuality"
-         tool_tip="Auto adapts between Full Path Tracing and Standard Hybrid Ray Tracing based on scene load and VRAM. Standard (Hybrid) uses lightweight ray tracing everywhere."
+         name="enhanced_dxr_mode"
+         tool_tip="Off uses standard raster lighting. Hybrid Ray Tracing adds fast RT reflections, sun shadows, and 1-bounce GI. Path Tracing - Balanced adds ray-traced local light shadows (ReSTIR). Path Tracing - Full adds 2-bounce GI and world radiance cache for best lighting."
          width="242">
-          <combo_box.item label="Auto (Adaptive)" name="pt_tier_auto" value="0" />
-          <combo_box.item label="Standard (Hybrid RT)" name="pt_tier_hybrid" value="1" />
-          <combo_box.item label="High (Direct Path Tracing)" name="pt_tier_direct" value="2" />
-          <combo_box.item label="Ultra (Full Path Tracing)" name="pt_tier_full" value="3" />
+          <combo_box.item label="Off" name="dxr_mode_off" value="0" />
+          <combo_box.item label="Hybrid Ray Tracing (Fast)" name="dxr_mode_hybrid" value="1" />
+          <combo_box.item label="Path Tracing - Balanced" name="dxr_mode_balanced" value="2" />
+          <combo_box.item label="Path Tracing - Full (Best Quality)" name="dxr_mode_full" value="3" />
           <combo_box.commit_callback
-           function="Pref.RenderOptionUpdate" />
+           function="Pref.EnhancedDxrModeUpdate" />
         </combo_box>
 
         <check_box
-         control_name="RenderRTXReflections"
+         control_name="RenderDXRAutoReduceQuality"
          follows="left|top"
          height="16"
-         label="Ray-Traced Reflections"
+         label="Auto-reduce in busy clubs / low FPS"
          layout="topleft"
          left="10"
          top_pad="6"
-         name="RenderRTXReflections"
-         tool_tip="Traces realistic reflections on glossy surfaces, including objects outside the camera view (replaces Screen Space Reflections)."
+         name="RenderDXRAutoReduceQuality"
+         tool_tip="When enabled, temporarily steps down ray tracing quality under heavy GPU load, in large avatar crowds, or under VRAM pressure, and steps back up automatically when load clears."
          width="242">
           <check_box.commit_callback
-           function="Pref.RenderOptionUpdate" />
-        </check_box>
-        <check_box
-         control_name="RenderDXRTraceShadowMask"
-         follows="left|top"
-         height="16"
-         label="Ray-Traced Sun Shadows"
-         layout="topleft"
-         left="10"
-         top_pad="5"
-         name="RenderDXRTraceShadowMask"
-         tool_tip="Traces crisp hardware ray-traced sun shadows up to 48 meters (requires Shadows enabled on the General tab)."
-         width="242">
-          <check_box.commit_callback
-           function="Pref.RenderOptionUpdate" />
-        </check_box>
-        <check_box
-         control_name="RenderRTXIndirectLighting"
-         follows="left|top"
-         height="16"
-         label="Ray-Traced Indirect Light"
-         layout="topleft"
-         left="10"
-         top_pad="5"
-         name="RenderRTXIndirectLighting"
-         tool_tip="Bounces realistic indirect light and color from sunlit surfaces into shadowed areas (replaces screen-space Indirect Light Bounce)."
-         width="242">
-          <check_box.commit_callback
-           function="Pref.RenderOptionUpdate" />
-        </check_box>
-        <check_box
-         control_name="RenderDXRRestirDi"
-         follows="left|top"
-         height="16"
-         label="Ray-Traced Local Lights"
-         layout="topleft"
-         left="10"
-         top_pad="5"
-         name="RenderDXRRestirDi"
-         tool_tip="Traces accurate shadows for nearby lamps, spotlights, and projectors to stop indoor light from leaking through walls (requires Auto, High, or Ultra quality)."
-         width="242">
-          <check_box.commit_callback
-           function="Pref.RenderOptionUpdate" />
+           function="Pref.RenderOptionUpdate"
+           parameter="dxr_auto_reduce" />
         </check_box>
         <check_box
          control_name="RenderDLSSRayReconstruction"
@@ -1775,11 +1756,66 @@ If you do not understand the distinction then leave this control alone."
          left="10"
          top_pad="5"
          name="RenderDLSSRayReconstruction"
-         tool_tip="Uses NVIDIA AI Ray Reconstruction for cleaner, sharper ray-traced reflections and lighting. Requires Ray Tracing and an active NVIDIA DLSS / DLAA mode."
+         tool_tip="Uses NVIDIA AI Ray Reconstruction for cleaner, sharper ray-traced reflections and lighting. Requires Ray Tracing and an active NVIDIA DLSS / DLAA mode (other GPUs automatically use Wildfire ReBLUR)."
          width="242">
           <check_box.commit_callback
            function="Pref.RenderOptionUpdate" />
         </check_box>
+        <check_box
+         control_name="RenderDXREmissiveLights"
+         follows="left|top"
+         height="16"
+         label="Emissive Surface Lighting (PT)"
+         layout="topleft"
+         left="10"
+         top_pad="5"
+         name="RenderDXREmissiveLights"
+         tool_tip="Lets neon signs, screens, LED walls and other glowing or fullbright surfaces light up what is near them in Path Tracing (Balanced / Full), with club-safe reach and brightness limiting."
+         width="242">
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+        <slider
+         control_name="RenderDXREmissiveLightStrength"
+         follows="left|top"
+         height="16"
+         increment="0.05"
+         initial_value="0.85"
+         min_val="0.0"
+         max_val="2.0"
+         label="Emissive Brightness"
+         label_width="130"
+         layout="topleft"
+         left="10"
+         name="RenderDXREmissiveLightStrength"
+         show_text="true"
+         top_pad="5"
+         tool_tip="Adjusts how strongly glowing neon signs, screens, and emissive fixtures illuminate nearby surfaces in Path Tracing (default 0.85 keeps dark clubs moody)."
+         width="242">
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+        <slider
+         control_name="RenderDXRRoomLight"
+         decimal_digits="0"
+         follows="left|top"
+         height="16"
+         increment="5"
+         initial_value="0"
+         min_val="0"
+         max_val="100"
+         label="Room Light (PT)"
+         label_width="130"
+         layout="topleft"
+         left="10"
+         name="RenderDXRRoomLight"
+         show_text="true"
+         top_pad="5"
+         tool_tip="How light dark rooms become in Path Tracing (Balanced / Full), the way eyes get used to the dark. 0 keeps the traced light as it is, 100 is nearly as light as without ray tracing. Below 100 a room gets no lighter than looks good on the screen, also in regions with very strong ambient light. Daylight and lamp light hardly change (default 0)."
+         width="242">
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
 
         <!-- WATER -->
         <text
@@ -1901,6 +1937,48 @@ If you do not understand the distinction then leave this control alone."
           <slider.commit_callback
            function="Pref.RenderOptionUpdate" />
         </slider>
+        <check_box
+         control_name="WildfireWaterEnhanced"
+         follows="left|top"
+         height="16"
+         label="Enhanced Water (3D Waves &amp; Foam)"
+         layout="topleft"
+         left="10"
+         top_pad="6"
+         name="WildfireWaterEnhanced"
+         tool_tip="Enables 3D FFT ocean waves, whitecaps, shoreline foam, and boat/swimmer wakes in any environment mode without altering Shared Environment skies or weather."
+         width="242">
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+        <check_box
+         control_name="WildfireWaterWakesEnabled"
+         enabled_control="WildfireWaterEnhanced"
+         follows="left|top"
+         height="16"
+         label="Boat &amp; Swimmer Wakes"
+         layout="topleft"
+         left="22"
+         top_pad="4"
+         name="WildfireWaterWakesEnabled"
+         tool_tip="Generates client-local bow foam, Kelvin V-wakes, and swimmer ripples from moving boats, watercraft, and avatars crossing the water surface."
+         width="230">
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+        <button
+         follows="left|top"
+         height="18"
+         label="Ocean &amp; Waves Settings..."
+         layout="topleft"
+         left="10"
+         name="open_ocean_waves_btn"
+         top_pad="5"
+         width="242"
+         tool_tip="Opens Personal Weather directly on the Waves tab to configure sea state, wave height, foam, and advanced ocean settings.">
+          <button.commit_callback
+           function="Pref.OpenOceanWaveSettings" />
+        </button>
 
         <!-- ============================================================= -->
         <!-- COLUMN 2: SHADOWS & LIGHTING, ATMOSPHERE & SKY, COLOR LOOK    -->
@@ -2043,12 +2121,12 @@ If you do not understand the distinction then leave this control alone."
          control_name="RenderUseSSS"
          follows="left|top"
          height="16"
-         label="Soft Skin &amp; Foliage Lighting"
+         label="Soft Skin Lighting"
          layout="topleft"
          left="264"
          top_pad="6"
          name="RenderUseSSS"
-         tool_tip="Simulates realistic warm light passing through avatar skin (ears, cheeks) and backlit leaves or petals (Subsurface Scattering)."
+         tool_tip="Adds subtle subsurface light softening, backlit ear/rim translucency, and natural bare-skin shine/pores on avatars."
          width="242">
           <check_box.commit_callback
            function="Pref.RenderOptionUpdate" />
@@ -2069,14 +2147,91 @@ If you do not understand the distinction then leave this control alone."
          name="RenderSSSSkinIntensity"
          show_text="true"
          top_pad="5"
-         tool_tip="Intensity of soft warm light diffusion on avatar skin."
+         tool_tip="Intensity of subtle subsurface light diffusion on avatar skin."
          width="242">
           <slider.commit_callback
            function="Pref.RenderOptionUpdate" />
         </slider>
         <slider
-         control_name="RenderSSSFoliageIntensity"
+         control_name="RenderSkinGlossIntensity"
          enabled_control="RenderUseSSS"
+         follows="left|top"
+         height="16"
+         increment="0.05"
+         initial_value="1.0"
+         min_val="0.0"
+         max_val="2.0"
+         label="Skin Shine"
+         label_width="130"
+         layout="topleft"
+         left="264"
+         name="RenderSkinGlossIntensity"
+         show_text="true"
+         top_pad="5"
+         tool_tip="Faint shine and fine pores on bare avatar skin. Lower it if a skin with painted highlights looks oily. Works on bodies and heads that show your own skin (Bakes on Mesh)."
+         width="242">
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+        <slider
+         control_name="RenderSkinPeachFuzzStrength"
+         enabled_control="RenderUseSSS"
+         follows="left|top"
+         height="16"
+         increment="0.05"
+         initial_value="1.0"
+         min_val="0.0"
+         max_val="2.0"
+         label="Skin Peach Fuzz"
+         label_width="130"
+         layout="topleft"
+         left="264"
+         name="RenderSkinPeachFuzzStrength"
+         show_text="true"
+         top_pad="5"
+         tool_tip="Strength of soft grazing velvet peach-fuzz sheen along bare avatar skin contours (0.0 = off, 1.0 = natural)."
+         width="242">
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+        <slider
+         control_name="RenderSkinEarTransmissionStrength"
+         enabled_control="RenderUseSSS"
+         follows="left|top"
+         height="16"
+         increment="0.05"
+         initial_value="1.0"
+         min_val="0.0"
+         max_val="2.0"
+         label="Ear &amp; Rim Glow"
+         label_width="130"
+         layout="topleft"
+         left="264"
+         name="RenderSkinEarTransmissionStrength"
+         show_text="true"
+         top_pad="5"
+         tool_tip="Warm backlit red-amber light transmission through thin ears, nostrils, and fingers (0.0 = off, 1.0 = natural)."
+         width="242">
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+        <check_box
+         control_name="RenderUseFoliageSSS"
+         follows="left|top"
+         height="16"
+         label="Backlit Foliage Lighting"
+         layout="topleft"
+         left="264"
+         top_pad="6"
+         name="RenderUseFoliageSSS"
+         tool_tip="Simulates sunlight glowing through backlit leaves, grass, and flower petals (independent from avatar skin lighting)."
+         width="242">
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+        <slider
+         control_name="RenderSSSFoliageIntensity"
+         enabled_control="RenderUseFoliageSSS"
          follows="left|top"
          height="16"
          increment="0.05"
@@ -2195,6 +2350,41 @@ If you do not understand the distinction then leave this control alone."
            function="Pref.RenderOptionUpdate" />
         </slider>
         <check_box
+         control_name="RenderIndoorDust"
+         follows="left|top"
+         height="16"
+         label="Indoor Dust &amp; Sunbeams"
+         layout="topleft"
+         left="264"
+         top_pad="6"
+         name="RenderIndoorDust"
+         tool_tip="Adds subtle drifting dust texture inside indoor window sunbeams and spotlight cones, plus floating dust motes that glint only inside direct light beams."
+         width="242">
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+        <slider
+         control_name="RenderIndoorDustIntensity"
+         enabled_control="RenderIndoorDust"
+         follows="left|top"
+         height="16"
+         increment="0.05"
+         initial_value="0.75"
+         min_val="0.0"
+         max_val="2.0"
+         label="Indoor Dust Strength"
+         label_width="130"
+         layout="topleft"
+         left="264"
+         name="RenderIndoorDustIntensity"
+         show_text="true"
+         top_pad="5"
+         tool_tip="Controls strength of indoor dust wisps and floating dust motes inside sunbeams and spotlights (default 0.75)."
+         width="242">
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
+        <check_box
          control_name="RenderCloudShadows"
          follows="left|top"
          height="16"
@@ -2243,6 +2433,34 @@ If you do not understand the distinction then leave this control alone."
           <check_box.commit_callback
            function="Pref.RenderOptionUpdate" />
         </check_box>
+        <check_box
+         control_name="RenderSoftParticles"
+         follows="left|top"
+         height="16"
+         label="Soft Particles (Smooth Depth Fade)"
+         layout="topleft"
+         left="264"
+         top_pad="5"
+         name="RenderSoftParticles"
+         tool_tip="Smoothly fades smoke, fire, mist, and dust particles where they touch floors, walls, avatars, or the camera instead of cutting off sharply."
+         width="242">
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
+        <check_box
+         control_name="RenderSmoothLodTransitions"
+         follows="left|top"
+         height="16"
+         label="Smooth Object LOD Transitions"
+         layout="topleft"
+         left="264"
+         top_pad="5"
+         name="RenderSmoothLodTransitions"
+         tool_tip="Crossfades static world objects smoothly between detail levels as you move instead of popping abruptly."
+         width="242">
+          <check_box.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </check_box>
 
         <!-- COLOR & CAMERA LOOK -->
         <text
@@ -2279,16 +2497,16 @@ If you do not understand the distinction then leave this control alone."
          left="264"
          top_pad="3"
          name="RenderLookProfile"
-         tool_tip="Optional camera color grading with zero performance cost. Choosing a custom look overrides the Tone Mapper setting on the Rendering tab."
+         tool_tip="Optional color grade layered on top of your selected Tone Mapper (Khronos Neutral, ACES, or AgX Punchy) with zero performance cost."
          width="242">
           <combo_box.commit_callback
            function="Pref.RenderOptionUpdate" />
           <combo_box.item
-           label="Second Life Default"
+           label="Second Life Default (None)"
            name="LookSLFaithful"
            value="0"/>
           <combo_box.item
-           label="Natural Filmic (AgX)"
+           label="Natural Filmic"
            name="LookAgxFilmic"
            value="1"/>
           <combo_box.item
@@ -2302,7 +2520,7 @@ If you do not understand the distinction then leave this control alone."
         </combo_box>
 
         <check_box
-         control_name="RenderCinematicEyeAdaptation"
+         control_name="RenderDynamicExposureEnabled"
          follows="left|top"
          height="16"
          label="Eye Adaptation (Auto-Exposure)"
@@ -2315,6 +2533,27 @@ If you do not understand the distinction then leave this control alone."
           <check_box.commit_callback
            function="Pref.RenderOptionUpdate" />
         </check_box>
+        <slider
+         control_name="RenderLocalExposure"
+         decimal_digits="0"
+         follows="left|top"
+         height="16"
+         increment="5"
+         initial_value="50"
+         min_val="0"
+         max_val="100"
+         label="Local Exposure"
+         label_width="130"
+         layout="topleft"
+         left="264"
+         name="RenderLocalExposure"
+         show_text="true"
+         top_pad="5"
+         tool_tip="Brings dark and light places in the same picture closer together, the way eyes do: a room and the view through its window can both be seen. Nights stay dark. 0 turns it off (default 50)."
+         width="242">
+          <slider.commit_callback
+           function="Pref.RenderOptionUpdate" />
+        </slider>
         <slider
          control_name="RenderLookVignette"
          follows="left|top"
@@ -2369,7 +2608,7 @@ If you do not understand the distinction then leave this control alone."
          left="10"
          name="enhanced_graphics_advanced_toggle"
          tool_tip="Expand or collapse expert rendering options, fine-tuning sliders, and performance diagnostics."
-         top="694"
+         top="808"
          width="496">
           <button.commit_callback
            function="Pref.ToggleEnhancedAdvanced" />
@@ -2378,11 +2617,11 @@ If you do not understand the distinction then leave this control alone."
         <panel
          border="true"
          follows="left|top"
-         height="192"
+         height="362"
          layout="topleft"
          left="10"
          name="enhanced_graphics_advanced_panel"
-         top="724"
+         top="816"
          visible="false"
          width="496">
 
@@ -2443,7 +2682,7 @@ If you do not understand the distinction then leave this control alone."
            left="10"
            top_pad="7"
            name="RenderNativeVRS"
-           tool_tip="Saves GPU shading work on flat areas. Note: Prepass VRS is automatically skipped while DLSS, TAA, Enhanced AO, or Ray Tracing are active."
+           tool_tip="Saves GPU pixel shading work on flat areas using hardware Variable Rate Shading Tier 2."
            width="232">
             <check_box.commit_callback
              function="Pref.RenderOptionUpdate" />
@@ -2505,6 +2744,20 @@ If you do not understand the distinction then leave this control alone."
              function="Pref.RenderOptionUpdate" />
           </check_box>
           <check_box
+           control_name="RenderD3D12ExactRiggedOit"
+           follows="left|top"
+           height="16"
+           label="Exact Hair &amp; Alpha Sorting (PPLL)"
+           layout="topleft"
+           left="10"
+           top_pad="5"
+           name="RenderD3D12ExactRiggedOit"
+           tool_tip="Uses pixel-exact D3D12 Per-Pixel Linked-List sorting for close-up rigged avatar hair, eyelashes, and sheer clothing (uncheck for faster approximate WBOIT)."
+           width="232">
+            <check_box.commit_callback
+             function="Pref.RenderOptionUpdate" />
+          </check_box>
+          <check_box
            control_name="RenderFiredodoDebugOverlay"
            follows="left|top"
            height="16"
@@ -2520,36 +2773,6 @@ If you do not understand the distinction then leave this control alone."
           </check_box>
 
           <!-- Advanced Right Column -->
-          <check_box
-           control_name="RenderDXRMultiBounceGi"
-           follows="left|top"
-           height="16"
-           label="Multi-Bounce Ray-Traced GI"
-           layout="topleft"
-           left="254"
-           top="10"
-           name="RenderDXRMultiBounceGi"
-           tool_tip="Adds a second ray-traced light bounce via a world-space radiance cache for richer indoor color bleeding (requires Hardware Ray Tracing and Ray-Traced Indirect Light)."
-           width="232">
-            <check_box.commit_callback
-             function="Pref.RenderOptionUpdate" />
-          </check_box>
-          <check_box
-           control_name="RenderDXROpacityMicromaps"
-           follows="left|top"
-           height="16"
-           initial_value="true"
-           label="Hardware Opacity Micromaps (OMM)"
-           layout="topleft"
-           left="254"
-           top_pad="5"
-           name="RenderDXROpacityMicromaps"
-           tool_tip="Accelerates alpha-cutout trees, foliage, and fences during ray tracing on DXR 1.2 GPUs (safe automatic fallback on older GPUs)."
-           width="232">
-            <check_box.commit_callback
-             function="Pref.RenderOptionUpdate" />
-          </check_box>
-
           <slider
            control_name="RenderGTAORadius"
            follows="left|top"
@@ -2564,7 +2787,7 @@ If you do not understand the distinction then leave this control alone."
            left="254"
            name="RenderGTAORadius"
            show_text="true"
-           top_pad="8"
+           top="10"
            tool_tip="World-space reach in meters for Enhanced Ambient Occlusion (GTAO, default 0.85 m)."
            width="232">
             <slider.commit_callback
@@ -2584,7 +2807,7 @@ If you do not understand the distinction then leave this control alone."
            left="254"
            name="RenderSSGIRadius"
            show_text="true"
-           top_pad="6"
+           top_pad="4"
            tool_tip="World-space reach in meters for screen-space Indirect Light Bounce (default 3.5 m)."
            width="232">
             <slider.commit_callback
@@ -2604,28 +2827,343 @@ If you do not understand the distinction then leave this control alone."
            left="254"
            name="RenderSSGIEmissiveBounce"
            show_text="true"
-           top_pad="6"
+           top_pad="4"
            tool_tip="Strength of colored indirect light cast by glowing neon or emissive surfaces onto nearby walls and avatars."
            width="232">
             <slider.commit_callback
              function="Pref.RenderOptionUpdate" />
           </slider>
+          <slider
+           control_name="RenderDXRSnapshotSamples"
+           decimal_digits="0"
+           follows="left|top"
+           height="16"
+           increment="4"
+           initial_value="16"
+           min_val="4"
+           max_val="32"
+           label="PT Photo Samples"
+           label_width="126"
+           layout="topleft"
+           left="254"
+           name="RenderDXRSnapshotSamples"
+           show_text="true"
+           top_pad="4"
+           tool_tip="Number of accumulated Path Tracing samples (4-32 spp) used when taking full-resolution snapshots in Path Tracing mode."
+           width="232">
+            <slider.commit_callback
+             function="Pref.RenderOptionUpdate" />
+          </slider>
+          <check_box
+           control_name="RenderHairAnisotropicSpecular"
+           follows="left|top"
+           height="16"
+           label="Anisotropic Hair Highlights"
+           layout="topleft"
+           left="254"
+           top_pad="5"
+           name="RenderHairAnisotropicSpecular"
+           tool_tip="Adds realistic dual-lobe silk sheen and backlit rim scatter along rigged avatar hair strands."
+           width="232">
+            <check_box.commit_callback
+             function="Pref.RenderOptionUpdate" />
+          </check_box>
+          <check_box
+           control_name="RenderGlassRefraction"
+           follows="left|top"
+           height="16"
+           label="Glass &amp; Crystal Refraction"
+           layout="topleft"
+           left="254"
+           top_pad="3"
+           name="RenderGlassRefraction"
+           tool_tip="Bends and frost-blurs background light realistically through windows, crystal, and translucent glass surfaces."
+           width="232">
+            <check_box.commit_callback
+             function="Pref.RenderOptionUpdate" />
+          </check_box>
+          <check_box
+           control_name="RenderUseScreenSpaceSSS"
+           enabled_control="RenderUseSSS"
+           follows="left|top"
+           height="16"
+           label="Screen-Space Skin Softening"
+           layout="topleft"
+           left="254"
+           top_pad="3"
+           name="RenderUseScreenSpaceSSS"
+           tool_tip="Two-pass dermal subsurface blur on avatar skin when Soft Skin Lighting is enabled."
+           width="232">
+            <check_box.commit_callback
+             function="Pref.RenderOptionUpdate" />
+          </check_box>
+          <check_box
+           control_name="RenderFurFluffEnhancement"
+           follows="left|top"
+           height="16"
+           label="Realistic Fur &amp; Fluffy Fabric"
+           layout="topleft"
+           left="254"
+           top_pad="3"
+           name="RenderFurFluffEnhancement"
+           tool_tip="Enhances stacked alpha-shell sweaters, mohair, Animesh animal fur, and plush objects with root-to-tip shading, velvet sheen, and fine microfibers."
+           width="232">
+            <check_box.commit_callback
+             function="Pref.RenderOptionUpdate" />
+          </check_box>
+          <check_box
+           control_name="RenderFurShellUpsample"
+           enabled_control="RenderFurFluffEnhancement"
+           follows="left|top"
+           height="16"
+           label="3D Fur Silhouette Shells (TAA/DLSS)"
+           layout="topleft"
+           left="254"
+           top_pad="3"
+           name="RenderFurShellUpsample"
+           tool_tip="Collapses stacked alpha shells into 6-20 GPU-instanced Hashed Alpha micro-shells with combed fur silhouette tips when TAA or DLSS is active."
+           width="232">
+            <check_box.commit_callback
+             function="Pref.RenderOptionUpdate" />
+          </check_box>
 
           <text
            type="string"
            length="1"
            follows="left|top"
            font="SansSerifSmall"
-           height="44"
+           height="24"
            layout="topleft"
            left="254"
            name="enhanced_advanced_note"
            text_color="LtGray"
-           top_pad="12"
+           top_pad="3"
            width="232"
            word_wrap="true">
             Tip: Master switches for Shadows, Mirrors, and Ambient Occlusion are on the General tab.
           </text>
+
+          <!-- Fas 3: 3D LUT (.cube) & Linear HDR/SDR Color Grading -->
+          <text
+           type="string"
+           length="1"
+           follows="left|top"
+           font="SansSerifBold"
+           height="14"
+           layout="topleft"
+           left="10"
+           name="color_grading_section_label"
+           top="212"
+           width="476">
+            3D Color LUT (.cube) &amp; Color Grading (HDR + SDR)
+          </text>
+
+          <!-- Color Grading Left Column: LUT selector, strength, folder/reload/reset -->
+          <text
+           type="string"
+           length="1"
+           follows="left|top"
+           height="12"
+           layout="topleft"
+           left="10"
+           name="color_lut_label"
+           top="232"
+           width="232">
+            3D Color LUT (.cube):
+          </text>
+          <combo_box
+           control_name="RenderColorLutName"
+           follows="left|top"
+           height="22"
+           layout="topleft"
+           left="10"
+           name="RenderColorLutName"
+           top="247"
+           tool_tip="Applies a standard Adobe .cube 3D color grading LUT on the GPU (supports both SDR and HDR10 displays)."
+           width="232">
+            <combo_box.commit_callback
+             function="Pref.RenderOptionUpdate" />
+            <combo_box.item
+             label="None (Off)"
+             name="ColorLutNone"
+             value="" />
+          </combo_box>
+          <slider
+           control_name="RenderColorLutStrength"
+           follows="left|top"
+           height="16"
+           increment="0.05"
+           initial_value="1.0"
+           label="LUT Strength"
+           label_width="116"
+           layout="topleft"
+           left="10"
+           max_val="1.0"
+           min_val="0.0"
+           name="RenderColorLutStrength"
+           show_text="true"
+           top="275"
+           tool_tip="Blends the selected 3D LUT with the base image (0.0 = off, 1.0 = full LUT strength)."
+           width="232">
+            <slider.commit_callback
+             function="Pref.RenderOptionUpdate" />
+          </slider>
+          <button
+           follows="left|top"
+           height="22"
+           label="LUT Folder..."
+           layout="topleft"
+           left="10"
+           name="open_color_lut_folder_btn"
+           tool_tip="Opens your personal LUT folder where you can drop custom .cube files."
+           top="299"
+           width="102">
+            <button.commit_callback
+             function="Pref.OpenColorLutFolder" />
+          </button>
+          <button
+           follows="left|top"
+           height="22"
+           label="Reload"
+           layout="topleft"
+           left="116"
+           name="refresh_color_luts_btn"
+           tool_tip="Rescans built-in and custom .cube LUT folders and reloads the active LUT from disk."
+           top="299"
+           width="58">
+            <button.commit_callback
+             function="Pref.RefreshColorLuts" />
+          </button>
+          <button
+           follows="left|top"
+           height="22"
+           label="Reset"
+           layout="topleft"
+           left="178"
+           name="reset_color_grading_btn"
+           tool_tip="Resets the 3D LUT and all color grading sliders back to neutral defaults."
+           top="299"
+           width="64">
+            <button.commit_callback
+             function="Pref.ResetColorGrading" />
+          </button>
+          <text
+           type="string"
+           length="1"
+           follows="left|top"
+           font="SansSerifSmall"
+           height="28"
+           layout="topleft"
+           left="10"
+           name="color_lut_tip"
+           text_color="LtGray"
+           top="326"
+           width="232"
+           word_wrap="true">
+            Drop custom Adobe .cube LUTs in your LUT Folder and click Reload.
+          </text>
+
+          <!-- Color Grading Right Column: 5 Pre-Tonemap Linear HDR Sliders -->
+          <slider
+           control_name="RenderColorGradeTemperature"
+           follows="left|top"
+           height="16"
+           increment="0.05"
+           initial_value="0.0"
+           label="Temperature"
+           label_width="116"
+           layout="topleft"
+           left="254"
+           max_val="1.0"
+           min_val="-1.0"
+           name="RenderColorGradeTemperature"
+           show_text="true"
+           top="232"
+           tool_tip="Shifts white balance cooler (-1.0) or warmer (+1.0) in linear HDR space before tonemapping."
+           width="232">
+            <slider.commit_callback
+             function="Pref.RenderOptionUpdate" />
+          </slider>
+          <slider
+           control_name="RenderColorGradeTint"
+           follows="left|top"
+           height="16"
+           increment="0.05"
+           initial_value="0.0"
+           label="Tint"
+           label_width="116"
+           layout="topleft"
+           left="254"
+           max_val="1.0"
+           min_val="-1.0"
+           name="RenderColorGradeTint"
+           show_text="true"
+           top_pad="7"
+           tool_tip="Shifts green (-1.0) to magenta (+1.0) white balance tint in linear HDR space."
+           width="232">
+            <slider.commit_callback
+             function="Pref.RenderOptionUpdate" />
+          </slider>
+          <slider
+           control_name="RenderColorGradeContrast"
+           follows="left|top"
+           height="16"
+           increment="0.05"
+           initial_value="1.0"
+           label="Contrast"
+           label_width="116"
+           layout="topleft"
+           left="254"
+           max_val="1.5"
+           min_val="0.5"
+           name="RenderColorGradeContrast"
+           show_text="true"
+           top_pad="7"
+           tool_tip="Adjusts mid-gray pivot contrast in linear HDR space (1.0 = neutral)."
+           width="232">
+            <slider.commit_callback
+             function="Pref.RenderOptionUpdate" />
+          </slider>
+          <slider
+           control_name="RenderColorGradeSaturation"
+           follows="left|top"
+           height="16"
+           increment="0.05"
+           initial_value="1.0"
+           label="Saturation"
+           label_width="116"
+           layout="topleft"
+           left="254"
+           max_val="2.0"
+           min_val="0.0"
+           name="RenderColorGradeSaturation"
+           show_text="true"
+           top_pad="7"
+           tool_tip="Adjusts overall color intensity (0.0 = grayscale, 1.0 = neutral, 2.0 = vivid)."
+           width="232">
+            <slider.commit_callback
+             function="Pref.RenderOptionUpdate" />
+          </slider>
+          <slider
+           control_name="RenderColorGradeVibrance"
+           follows="left|top"
+           height="16"
+           increment="0.05"
+           initial_value="0.0"
+           label="Vibrance"
+           label_width="116"
+           layout="topleft"
+           left="254"
+           max_val="1.0"
+           min_val="-1.0"
+           name="RenderColorGradeVibrance"
+           show_text="true"
+           top_pad="7"
+           tool_tip="Selectively boosts muted colors while protecting skin tones and already saturated highlights."
+           width="232">
+            <slider.commit_callback
+             function="Pref.RenderOptionUpdate" />
+          </slider>
         </panel>
 
         </panel>
@@ -2839,58 +3377,22 @@ If you do not understand the distinction then leave this control alone."
          left="20"
          name="RenderAutoMaskAlphaDeferred"
          top_pad="-1"
-         width="256"/>
+         width="230"/>
         <check_box
-         control_name="RenderGlow"
+         follows="top|left"
          height="16"
-         initial_value="true"
-         label="Render glow"
-         tool_tip="Render glow. Note that strength needs to be set to zero to disable glow when shadows are enabled."
          layout="topleft"
-         left_delta="0"
-         name="RenderGlow"
-         top_pad="1"
-         width="256"/>
-		<slider
-		enabled_control="RenderGlow"
-		control_name="RenderGlowIterations"
-		decimal_digits="0"
-		follows="left|top"
-		can_edit_text="false"
-		height="16"
-		increment="1"
-		initial_value="160"
-		label="Strength:"
-		tool_tip="Glow strength. Higher = wider and smoother (default is 2) "
-		label_width="50"
-		layout="topleft"
-		max_val="3"
-		min_val="0"
-		name="glow_strength"
-		enabled="true"
-		left_delta="240"
-		mouse_opaque="true"
-		show_text="true"
-		width="150" />
-        <slider
-         enabled_control="RenderGlow"
-         control_name="RenderGlowMinLuminance"
-         decimal_digits="2"
-         follows="left|top"
-         height="16"
-         increment="0.05"
-         initial_value="0.75"
-         label="Bloom Threshold:"
-         tool_tip="Minimum linear HDR luminance required for bright surfaces to trigger Native D3D12 9-pass bloom."
-         label_width="135"
-         layout="topleft"
-         left="20"
-         max_val="2.50"
-         min_val="0.75"
-         name="RenderBloomThreshold"
-         show_text="true"
-         top_pad="2"
-         width="260" />
+         left="255"
+         top_delta="0"
+         width="250"
+         label="Show the Scene as Wireframe"
+         name="Wireframe">
+        <check_box.on_check
+         function="Advanced.CheckWireframe"
+         parameter="Wireframe"/>
+        <check_box.check_button.commit_callback
+         function="Advanced.ToggleWireframe"/>
+        </check_box>
 		<check_box
          control_name="RenderUnloadedAvatar"
          height="16"
@@ -2901,20 +3403,6 @@ If you do not understand the distinction then leave this control alone."
          name="RenderUnloadedAvatars"
          top_pad="1"
          width="256"/>
-        <check_box
-         follows="top|left"
-         height="16"
-         layout="topleft"
-         left="20"
-         top_pad="1"
-         label="Show the Scene as Wireframe"
-         name="Wireframe">
-        <check_box.on_check
-         function="Advanced.CheckWireframe"
-         parameter="Wireframe"/>
-        <check_box.check_button.commit_callback
-         function="Advanced.ToggleWireframe"/>
-        </check_box>
         <check_box
          follows="top|left"
          height="16"
@@ -3128,6 +3616,10 @@ If you do not understand the distinction then leave this control alone."
           label="ACES"
           name="1"
           value="1"/>
+         <combo_box.item
+          label="AgX Punchy"
+          name="2"
+          value="2"/>
         </combo_box>
         <slider
          control_name="RenderTonemapMix"
@@ -3147,7 +3639,79 @@ If you do not understand the distinction then leave this control alone."
          show_text="true"
          top_pad="5"
          width="330"/>
-        <!-- End of Tone Mapping Settings-->
+        <!-- Bloom & Glow Settings (grouped with Tone Mapping) -->
+        <check_box
+         control_name="RenderGlow"
+         height="16"
+         initial_value="true"
+         label="Bloom &amp; Glow"
+         tool_tip="Enable HDR bloom and prim glow post-processing."
+         layout="topleft"
+         left="10"
+         name="RenderGlow"
+         top_pad="5"
+         width="160"/>
+        <slider
+         enabled_control="RenderGlow"
+         control_name="RenderGlowIterations"
+         decimal_digits="0"
+         follows="left|top"
+         can_edit_text="false"
+         height="16"
+         increment="1"
+         initial_value="2"
+         label="Bloom Width:"
+         tool_tip="Bloom halo spread across 2 to 5 pyramid mips (0 = tight, 1 = medium, 2 = wide, 3 = extra wide)."
+         label_width="82"
+         layout="topleft"
+         max_val="3"
+         min_val="0"
+         name="glow_strength"
+         enabled="true"
+         left="255"
+         top_delta="0"
+         mouse_opaque="true"
+         show_text="true"
+         width="250" />
+        <slider
+         enabled_control="RenderGlow"
+         control_name="RenderGlowStrength"
+         decimal_digits="2"
+         follows="left|top"
+         height="16"
+         increment="0.05"
+         initial_value="0.33"
+         label="Bloom Strength:"
+         tool_tip="Additive intensity of HDR bloom and prim glow (0.00 = off, default 0.33)."
+         label_width="95"
+         layout="topleft"
+         left="10"
+         max_val="1.00"
+         min_val="0.00"
+         name="RenderBloomStrength"
+         show_text="true"
+         top_pad="3"
+         width="235" />
+        <slider
+         enabled_control="RenderGlow"
+         control_name="RenderGlowMinLuminance"
+         decimal_digits="2"
+         follows="left|top"
+         height="16"
+         increment="0.05"
+         initial_value="1.25"
+         label="Bloom Threshold:"
+         tool_tip="Minimum post-exposure linear HDR luminance required for bright surfaces and emissive signs to bloom (1:1 linear, default 1.25)."
+         label_width="105"
+         layout="topleft"
+         left="255"
+         top_delta="0"
+         max_val="3.50"
+         min_val="0.50"
+         name="RenderBloomThreshold"
+         show_text="true"
+         width="250" />
+        <!-- End of Tone Mapping & Bloom Settings -->
     </panel>
 
 <!--Depth of Field-->
@@ -3392,6 +3956,102 @@ are saved in a preset file and properly restored on Cancel. -->
     layout="topleft"
     left="0"
     name="RenderCASSharpnessDummy"
+    top_delta="0"
+    width="0">
+  </check_box>
+
+  <check_box
+    control_name="RenderDirectXRaytracing"
+    visible="false"
+    height="0"
+    label="RenderDirectXRaytracing"
+    layout="topleft"
+    left="0"
+    name="RenderDirectXRaytracingDummy"
+    top_delta="0"
+    width="0">
+  </check_box>
+
+  <check_box
+    control_name="RenderDXRPathTracingQuality"
+    visible="false"
+    height="0"
+    label="RenderDXRPathTracingQuality"
+    layout="topleft"
+    left="0"
+    name="RenderDXRPathTracingQualityDummy"
+    top_delta="0"
+    width="0">
+  </check_box>
+
+  <check_box
+    control_name="RenderRTXReflections"
+    visible="false"
+    height="0"
+    label="RenderRTXReflections"
+    layout="topleft"
+    left="0"
+    name="RenderRTXReflectionsDummy"
+    top_delta="0"
+    width="0">
+  </check_box>
+
+  <check_box
+    control_name="RenderDXRTraceShadowMask"
+    visible="false"
+    height="0"
+    label="RenderDXRTraceShadowMask"
+    layout="topleft"
+    left="0"
+    name="RenderDXRTraceShadowMaskDummy"
+    top_delta="0"
+    width="0">
+  </check_box>
+
+  <check_box
+    control_name="RenderRTXIndirectLighting"
+    visible="false"
+    height="0"
+    label="RenderRTXIndirectLighting"
+    layout="topleft"
+    left="0"
+    name="RenderRTXIndirectLightingDummy"
+    top_delta="0"
+    width="0">
+  </check_box>
+
+  <check_box
+    control_name="RenderDXRRestirDi"
+    visible="false"
+    height="0"
+    label="RenderDXRRestirDi"
+    layout="topleft"
+    left="0"
+    name="RenderDXRRestirDiDummy"
+    top_delta="0"
+    width="0">
+  </check_box>
+
+  <check_box
+    control_name="RenderDXRMultiBounceGi"
+    visible="false"
+    height="0"
+    label="RenderDXRMultiBounceGi"
+    layout="topleft"
+    left="0"
+    name="RenderDXRMultiBounceGiDummy"
+    top_delta="0"
+    width="0">
+  </check_box>
+
+  <check_box
+    control_name="RenderDXROpacityMicromaps"
+    visible="false"
+    height="0"
+    label="RenderDXROpacityMicromaps"
+    layout="topleft"
+    left="0"
+    name="RenderDXROpacityMicromapsDummy"
     top_delta="0"
     width="0">
   </check_box>

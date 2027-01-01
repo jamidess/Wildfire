@@ -10,6 +10,8 @@
 #include "firedodo_d3d12_scene_pass_common_internal.h"
 #include "firedodo_d3d12_scene_eep_and_sky_internal.h"
 #include "firedodo_eep_sky_textures.h"
+#include "firedodo_native_lighting_parameters.h"
+#include "firedodo_weather_daylight.h"
 #include "firedodo_world_eep_lighting.h"
 #include "firedodo_world_light_input.h"
 #include <array>
@@ -37,6 +39,7 @@ namespace firedodo_d3d12_scene
         const FiredodoWorldEepLighting* completedEep = nullptr;
         FiredodoWorldEepSkyTextureProof* skyTextureProof = nullptr;
         const FiredodoWorldLightInput* lightInput = nullptr;
+        const firedodo_native::TerrainLightingParameters* surfaceLight = nullptr; // light of the region, null = not known
         bool wantProjectorShadows = false;
         ScenePassCallbacks cb{};
         std::vector<firedodo_d3d12_cutover::D3D12NativeSceneVertex>& mergedVerts;
@@ -77,11 +80,12 @@ namespace firedodo_d3d12_scene
         std::array<float, 3> probeLinearAmb{0.42f, 0.43f, 0.45f};
         std::array<float, 3> probeLinearSky{0.75f, 0.84f, 1.12f};
         std::array<float, 4> waterFogColor{0.04f, 0.22f, 0.34f, 0.86f};
+        firedodo_weather::WeatherDaylight weatherDaylight{}; // what the clouds of the weather make of the region's light
         U32 frameProjShadowCount = 0u;
         std::array<std::array<float, 16>, firedodo_d3d12_cutover::kDirectNativeProjectorShadowSlotCount> frameProjShadowVp{};
         std::array<std::array<float, 4>, firedodo_d3d12_cutover::kDirectNativeProjectorShadowSlotCount> frameProjShadowSphere{};
         std::vector<firedodo_d3d12_cutover::FiredodoGpuPunctualLight>* punctualLights = nullptr;
-        std::array<U32, 4> punctualLightSlotChangedMask{0u, 0u, 0u, 0u};
+        std::array<U32, firedodo_d3d12_cutover::kFiredodoPunctualLightMaskWords> punctualLightSlotChangedMask{};
     };
 
     void firedodoSceneHarvestWaterSkyAndLights(

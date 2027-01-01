@@ -23,7 +23,8 @@ enum class SdrTransfer : unsigned
     CapturedLegacySky,
     DiagnosticReinhard,
     AcesHillSrgb,
-    LinearSrgb
+    LinearSrgb,
+    AgxPunchySrgb
 };
 
 struct SdrToneMapConfig
@@ -37,7 +38,7 @@ struct SdrToneMapConfig
     bool valid() const
     {
         return static_cast<unsigned>(transfer)<=
-            static_cast<unsigned>(SdrTransfer::LinearSrgb) &&
+            static_cast<unsigned>(SdrTransfer::AgxPunchySrgb) &&
             std::isfinite(legacyGamma) && legacyGamma>=.01f && legacyGamma<=8.f &&
             std::isfinite(manualExposure) && manualExposure>=.5f && manualExposure<=4.f &&
             std::isfinite(tonemapMix) && tonemapMix>=0.f && tonemapMix<=1.f;
@@ -139,6 +140,25 @@ float3 pbrNeutralToneMapping(float3 color) {
     float g = 1.0 - 1.0 / (desaturation * (peak - newPeak) + 1.0);
     return lerp(color, newPeak.xxx, g);
 }
+float3 agxPunchyToneMapping(float3 color) {
+    float3 v=max(color,0.0)*1.30;
+    float3 ins=float3(
+        0.842479062253094*v.r+0.0784335999999992*v.g+0.0792237451477643*v.b,
+        0.0423282422610123*v.r+0.878468636469772*v.g+0.0791661274605434*v.b,
+        0.0423756549057051*v.r+0.0784336*v.g+0.879142973793104*v.b);
+    ins=(clamp(log2(max(ins,1e-10)),-10.2,2.4)+10.2)/12.6;
+    float3 x2=ins*ins, x4=x2*x2;
+    float3 curv=15.5*x4*x2-40.14*x4*ins+31.96*x4-6.868*x2*ins+0.4298*x2+0.1191*ins-0.00232;
+    float3 outC=float3(
+         1.19687900512017*curv.r-0.0980208811401368*curv.g-0.0990297440797205*curv.b,
+        -0.0528968517574562*curv.r+1.15190312990417*curv.g-0.0989611768448433*curv.b,
+        -0.0529716355144438*curv.r-0.0980434501171241*curv.g+1.15107367264116*curv.b);
+    float3 lin=pow(saturate(outC),1.45*2.2);
+    float luma=dot(lin,float3(0.2126,0.7152,0.0722));
+    float peak=max(lin.r,max(lin.g,lin.b));
+    float satBoost=1.0+0.14*(1.0-smoothstep(0.55,0.98,peak));
+    return saturate(lerp(luma.xxx,lin,satBoost));
+}
 float4 encoded(float3 color,float2 uv) {
     if(hasBloom!=0) color+=bloom.SampleLevel(linearSampler,uv,0).rgb;
     return float4(saturate(color),1);
@@ -163,6 +183,11 @@ float4 ps(float4 p:SV_Position):SV_Target {
     if(transfer==5) return encoded(linearToSrgb(c),uv);
     float automaticExposure=hasExposure!=0?exposureMap.Load(int3(0,0,0)):1;
     float3 exposed=c*(manualExposure*automaticExposure);
+    if(transfer==6) {
+        c=lerp(exposed,agxPunchyToneMapping(exposed),tonemapMix);
+        c=linearToSrgb(saturate(c));
+        return encoded(c,uv);
+    }
     if(transfer==4) {
         c=lerp(exposed,toneMapACES_Hill(exposed),tonemapMix);
         c=linearToSrgb(saturate(c));

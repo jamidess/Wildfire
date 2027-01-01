@@ -11,6 +11,7 @@
 #include "firedodo_d3d12_static_instancing_internal.h"
 #include "firedodo_d3d12_pos_shadow_vb_internal.h"
 #include "firedodo_d3d12_shadow_opt_internal.h"
+#include "firedodo_d3d12_shadow_view_part_internal.h"
 #include "firedodo_d3d12_hybrid_impostor_policy_internal.h"
 #include "firedodo_d3d12_dxr_alpha_policy_internal.h"
 #include "firedodo_d3d12_render_graph_internal.h"
@@ -270,17 +271,6 @@ namespace firedodo_d3d12_cutover
     unjitteredViewProj = pktViewProjMatrix;
     unjitteredInvViewProj = pktInvViewProjMatrix;
     frameJitterPixels = pktJitterPixels;
-    if ((frameJitterPixels[0] != 0.0f || frameJitterPixels[1] != 0.0f) &&
-        !frameSnapshotFlag &&
-        !(activeCameraZoomFactor() > 1.0f) &&
-        (pktProjMatrix[2] != 0.0f || pktProjMatrix[6] != 0.0f))
-    {
-        std::array<float, 16> unjitteredProj = pktProjMatrix;
-        unjitteredProj[2] = 0.0f;
-        unjitteredProj[6] = 0.0f;
-        unjitteredViewProj = multiplyMatrix4x4RowMajor(unjitteredProj, pktViewMatrix);
-        (void)invertMatrix4x4RowMajor(unjitteredViewProj, unjitteredInvViewProj);
-    }
 
     jitterNdcX = 0.0f;
     jitterNdcY = 0.0f;
@@ -1826,6 +1816,7 @@ namespace firedodo_d3d12_cutover
             const bool hasDynamicShadowCasters =
                 (sceneBuffersReady &&
                  (sceneDrawViews.dynamicOpaqueShadowCount > 0u || sceneDrawViews.dynamicMaskedShadowCount > 0u ||
+                  csmGpuDigest.lateStaticCount > 0u ||
                   (gpuCsmIndirectActiveThisFrame && csmGpuDigest.dynamicOverlayCount() > 0u))) ||
                 hasShadowImpostorCasters;
 
@@ -2026,13 +2017,37 @@ namespace firedodo_d3d12_cutover
 
                     if (activeDynMask != 0u)
                     {
+                        // Path tracing on Full: what moves is drawn only where a map is read in this frame, that is
+                        // where the camera or the flat mirror sees. The stored maps under it are always whole, and
+                        // the next frame starts from them again.
+                        const bool onlyWhereRead = firedodoGetActiveDxrQualityTier() >= 3u;
+                        const std::array<float, 16>* const mapReaders[2] = {
+                            &rasterViewProj, &planarMirrorJitteredViewProj};
+                        const std::size_t mapReaderCount = planarMirrorTargetsReadyThisFrame ? 2u : 1u;
                         for (U32 ci = 0u; ci < kDirectNativeCsmCascadeCount; ++ci)
                         {
                             if ((activeDynMask & static_cast<U8>(1u << ci)) == 0u) continue;
+                            D3D12_RECT overlayScissor = shadowScissor;
+                            if (onlyWhereRead)
+                            {
+                                auto part = firedodo_d3d12_shadow_view_part::partSeenBy(
+                                    st.csmViewProj[ci], ci, activeShadowDim, mapReaders, mapReaderCount);
+                                if (activePktSlot != nullptr)
+                                {
+                                    // The fog finds its place in the maps with the matrices that came with the
+                                    // scene, and those are from an earlier frame.
+                                    part.include(firedodo_d3d12_shadow_view_part::partSeenBy(
+                                        activePktSlot->csmViewProj[ci], ci, activeShadowDim, mapReaders, 1u));
+                                }
+                                if (part.empty()) continue;
+                                overlayScissor = {part.left, part.top, part.right, part.bottom};
+                            }
                             const D3D12_CPU_DESCRIPTOR_HANDLE shDsv = shadowDsvForCascade(ci);
                             recList->OMSetRenderTargets(0u, nullptr, FALSE, &shDsv);
                             recList->RSSetViewports(1u, &shadowVp);
-                            recList->RSSetScissorRects(1u, &shadowScissor);
+                            recList->RSSetScissorRects(1u, &overlayScissor);
+                            // No caster filter here: the lists also hold the still casters that the
+                            // stored map lacks, and nothing that is in it.
                             recordShadowDrawsForModesOnList(
                                 recList,
                                 ls,
@@ -2040,7 +2055,7 @@ namespace firedodo_d3d12_cutover
                                 0,
                                 0,
                                 ci,
-                                kBindlessPassFlagDynamicShadowCastersOnly,
+                                0u,
                                 true);
                             emitShadowImpostorCasters(ci, true);
                         }
@@ -2782,7 +2797,8 @@ namespace firedodo_d3d12_cutover
             auto allowMirrorRiggedDraw = [&](const D3D12NativeMeshDrawItem& d, bool exemptSelfCap) noexcept -> bool {
                 const bool isRigged = ((d.materialFlags & kFiredodoGpuSkinnedArenaFlag) != 0u) ||
                     (d.riggedAvatarId != 0u) || ((d.materialFlags & 128u) != 0u);
-                if (!isRigged || exemptSelfCap) return true;
+                // Simplified proxy avatars are 1-draw cheap meshes; let them bypass the 16-avatar full-3D cap.
+                if (!isRigged || exemptSelfCap || d.isProxyPerVertexMaterial) return true;
                 if (mirrorRiggedDrawCount >= kMaxMirrorRiggedDraws) return false;
                 if (d.riggedAvatarId != 0u)
                 {
@@ -2814,7 +2830,8 @@ namespace firedodo_d3d12_cutover
                     2u,
                     ng.bindlessPassCbUpload[slot]->GetGPUVirtualAddress() + 5u * kPassCbStrideMir);
                 const U32 mirPassModeFlags =
-                    makeBindlessPassModeFlags(0u) | kBindlessPassFlagPlanarMirrorClip;
+                    makeBindlessPassModeFlags(0u) | kBindlessPassFlagPlanarMirrorClip |
+                    (pktSettings.renderSkinPlanarMirrorParity ? kBindlessPassFlagPlanarMirrorSkinParity : 0u);
                 recList->SetGraphicsRoot32BitConstants(0u, 1u, &mirPassModeFlags, 2u);
 
                 ID3D12PipelineState* curMirPso = nullptr;
@@ -2976,6 +2993,59 @@ namespace firedodo_d3d12_cutover
                 ++ls.drawInstancedCount;
             }
 
+            // Render reflected water draws into the planar mirror RT (using sky+fog+glint water shading,
+            // skipping main-view screen-space refraction via kBindlessPassFlagPlanarMirrorClip).
+            if (sceneBuffersReady && bindlessActiveThisFrame &&
+                ng.bindlessWaterPso != nullptr &&
+                ng.bindlessPassCbUpload[slot] != nullptr &&
+                sceneDrawViews.waterDrawIndicesPtr != nullptr &&
+                sceneDrawViews.waterDrawIndicesCount > 0u)
+            {
+                if (!boundBindlessOnList)
+                {
+                    bindBindlessGraphicsSceneState(recList, 0u, false);
+                    boundBindlessOnList = true;
+                    recList->OMSetRenderTargets(1u, &mirRtv, FALSE, &mirDsv);
+                    recList->RSSetViewports(1u, &mirVp);
+                    recList->RSSetScissorRects(1u, &mirScissor);
+                }
+                recList->SetPipelineState(ng.bindlessWaterPso);
+                ++ls.psoSwitchCount;
+                recList->SetGraphicsRootConstantBufferView(
+                    2u,
+                    ng.bindlessPassCbUpload[slot]->GetGPUVirtualAddress() + 5u * kPassCbStrideMir);
+                const U32 mirWaterPassModeFlags =
+                    makeBindlessPassModeFlags(3u) | kBindlessPassFlagPlanarMirrorClip;
+                recList->SetGraphicsRoot32BitConstants(0u, 1u, &mirWaterPassModeFlags, 2u);
+                int curMirWaterArena = -1;
+                for (std::size_t wi = 0u; wi < sceneDrawViews.waterDrawIndicesCount; ++wi)
+                {
+                    const U32 di = sceneDrawViews.waterDrawIndicesPtr[wi];
+                    if (di >= activeDrawsTotalCount) continue;
+                    const U32 pktIdx = (sceneDrawViews.drawToPacketIdxPtr && di < sceneDrawViews.drawToPacketIdxCount)
+                        ? sceneDrawViews.drawToPacketIdxPtr[di]
+                        : 0xFFFFFFFFu;
+                    if (pktIdx == 0xFFFFFFFFu) continue;
+                    const auto& draw = activeDrawsRef[di];
+                    const int wantArena = draw.useStaticArena ? 1 : 0;
+                    if (wantArena == 1 && !staticBuffersReady) continue;
+                    if (wantArena == 0 && !dynamicBuffersReady) continue;
+                    if (curMirWaterArena != wantArena)
+                    {
+                        recList->IASetVertexBuffers(0u, 1u, wantArena == 1 ? &staticVbv : &dynamicVbv);
+                        recList->IASetIndexBuffer(wantArena == 1 ? &staticIbv : &dynamicIbv);
+                        curMirWaterArena = wantArena;
+                    }
+                    recList->SetGraphicsRoot32BitConstants(0u, 1u, &pktIdx, 0u);
+                    recList->DrawIndexedInstanced(draw.indexCount, 1u, draw.firstIndex, draw.baseVertex, 0u);
+                    ++ls.drawIndexedCount;
+                }
+                const U32 clearWaterPassFlags = makeBindlessPassModeFlags(0u);
+                recList->SetGraphicsRoot32BitConstants(0u, 1u, &clearWaterPassFlags, 2u);
+                recList->SetGraphicsRootConstantBufferView(
+                    2u, ng.bindlessPassCbUpload[slot]->GetGPUVirtualAddress());
+            }
+
             // Render non-receiver sorted alpha draws (including mirror-only mouselook self hair/lashes) within 32m in front of the mirror clip plane after sky/opaque
             if (sceneBuffersReady && bindlessActiveThisFrame &&
                 ng.bindlessAlphaPso != nullptr &&
@@ -3102,7 +3172,8 @@ namespace firedodo_d3d12_cutover
                         2u,
                         ng.bindlessPassCbUpload[slot]->GetGPUVirtualAddress() + 5u * kPassCbStrideMir);
                     const U32 mirAlphaModeFlags =
-                        makeBindlessPassModeFlags(4u) | kBindlessPassFlagPlanarMirrorClip;
+                        makeBindlessPassModeFlags(4u) | kBindlessPassFlagPlanarMirrorClip |
+                        (pktSettings.renderSkinPlanarMirrorParity ? kBindlessPassFlagPlanarMirrorSkinParity : 0u);
                     recList->SetGraphicsRoot32BitConstants(0u, 1u, &mirAlphaModeFlags, 2u);
 
                     ID3D12PipelineState* curMirAlphaPso = nullptr;
@@ -3269,6 +3340,16 @@ namespace firedodo_d3d12_cutover
                    std::fabs(a[15] - b[15]) <= kCsmRotEps;
         };
 
+        // A stored map that lacks a few casters may be kept for a while, since they are drawn on top of it.
+        auto mayKeepStoredMap = [&](U32 ci) noexcept -> bool {
+            const U32 lateCasters = csmGpuDigest.cascadeLateStaticCount[ci];
+            const U64 drawnAt = sStaticShadowCache.cascades[ci].lastBakeFrame;
+            return lateCasters == 0u ||
+                (lateCasters < firedodo_d3d12_csm_indirect::kLateCastersWorthARedraw &&
+                 st.directPresentFrameSerial >= drawnAt &&
+                 st.directPresentFrameSerial - drawnAt < 16u);
+        };
+
         if (gpuCsmIndirectActiveThisFrame)
         {
             const U64 globalMovedMask = firedodo_d3d12_csm_indirect::computeMovedStaticCasterMask(csmGpuDigest);
@@ -3343,7 +3424,8 @@ namespace firedodo_d3d12_cutover
                             sameAnchorBase &&
                             sStaticShadowCache.sliceStaticUploadedVerts[ci] == st.staticArenaGpuUploadedVerts &&
                             sStaticShadowCache.sliceStaticUploadedIndices[ci] == st.staticArenaGpuUploadedIndices &&
-                            (pendingStaticShadowMovedMask[ci] == sliceMeta.movedStaticCasterMask);
+                            (pendingStaticShadowMovedMask[ci] == sliceMeta.movedStaticCasterMask) &&
+                            mayKeepStoredMap(ci);
                         // Hold a valid anchored slice across brief (<=3 frame) caster-count drops caused
                         // by transient occlusion culling so C0/C1 never punch 1-frame holes in foliage shadows.
                         const bool holdTransientCasterDrop =
@@ -3515,6 +3597,7 @@ namespace firedodo_d3d12_cutover
                     sStaticShadowCache.sliceStaticUploadedIndices[ci] == st.staticArenaGpuUploadedIndices &&
                     sStaticShadowCache.sliceStaticRecycleEpoch[ci] == curStaticShadowRecycleEpoch &&
                     (sliceMeta.opaqueCasterCount + sliceMeta.maskedCasterCount) > 0u &&
+                    mayKeepStoredMap(ci) &&
                     csmGpuDigest.movedStaticCount == 0u &&
                     (maskedTexHashStableOrPaced || sliceMeta.maskedCasterCount == 0u);
                 rawHit[ci] =

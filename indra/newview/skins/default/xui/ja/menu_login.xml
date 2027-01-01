@@ -4,6 +4,7 @@
 		<menu_item_call label="初期設定…" name="Preferences..."/>
 		<menu_item_call label="ウィンドウを閉じる" name="Close Window"/>
 		<menu_item_check label="グリッドピッカーを表示する" name="Show Grid Picker"/>
+		<menu_item_check label="新しいログイン画面" name="New Login Screen"/>
 		<menu_item_call label="[APP_NAME]を終了" name="Quit"/>
 	</menu>
 	<menu label="ヘルプ" name="Help">

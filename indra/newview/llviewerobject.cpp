@@ -492,6 +492,12 @@ void LLViewerObject::markDead()
             ((LLViewerObject *)getParent())->removeChild(this);
         }
         firedodo_step2a_cache::noteObjectMarkedDead(this, deadInvolvesAtt, deadAttAvId);
+        {
+            const LLVector3 deadPos = getPositionAgent();
+            const bool validPos = std::isfinite(deadPos.mV[0]) && std::isfinite(deadPos.mV[1]) && std::isfinite(deadPos.mV[2]);
+            firedodo_step2a_cache::noteDxrStaticObjectEvicted(
+                getLocalID(), deadPos.mV[0], deadPos.mV[1], deadPos.mV[2], validPos);
+        }
         LLUUID mesh_id;
         {
             LLVOAvatar *av = getAvatar();
@@ -1173,7 +1179,7 @@ bool LLViewerObject::setDrawableParent(LLDrawable* parentp)
 
     gPipeline.markRebuild(mDrawable, LLDrawable::REBUILD_VOLUME);
     if( (old_parent != parentp && old_parent)
-        || (parentp && parentp->isActive()))
+        || (parentp && parentp->movesChildren()))
     {
         // *TODO we should not be relying on setDrawable parent to call markMoved
         gPipeline.markMoved(mDrawable, false);
@@ -5650,6 +5656,12 @@ void LLViewerObject::setTEImage(const U8 te, LLViewerTexture *imagep)
         mTEImages[te] = baked_texture ? baked_texture : imagep;
         updateAvatarMeshVisibility(imagep->getID(), old_image_id);
         setChanged(TEXTURE);
+        {
+            const LLVector3 tePos = getPositionAgent();
+            const bool validPos = std::isfinite(tePos.mV[0]) && std::isfinite(tePos.mV[1]) && std::isfinite(tePos.mV[2]);
+            firedodo_step2a_cache::noteDxrStaticObjectEvicted(
+                getLocalID(), tePos.mV[0], tePos.mV[1], tePos.mV[2], validPos);
+        }
         if (mDrawable.notNull())
         {
             gPipeline.markTextured(mDrawable);
@@ -5670,6 +5682,12 @@ S32 LLViewerObject::setTETextureCore(const U8 te, LLViewerTexture *image)
         mTEImages[te] = baked_texture ? baked_texture : image;
         updateAvatarMeshVisibility(uuid,old_image_id);
         setChanged(TEXTURE);
+        {
+            const LLVector3 tePos = getPositionAgent();
+            const bool validPos = std::isfinite(tePos.mV[0]) && std::isfinite(tePos.mV[1]) && std::isfinite(tePos.mV[2]);
+            firedodo_step2a_cache::noteDxrStaticObjectEvicted(
+                getLocalID(), tePos.mV[0], tePos.mV[1], tePos.mV[2], validPos);
+        }
         if (mDrawable.notNull())
         {
             gPipeline.markTextured(mDrawable);
@@ -5792,6 +5810,13 @@ S32 LLViewerObject::setTEColor(const U8 te, const LLColor4& color)
     else if (color != tep->getColor())
     {
         retval = LLPrimitive::setTEColor(te, color);
+        if (retval)
+        {
+            const LLVector3 tePos = getPositionAgent();
+            const bool validPos = std::isfinite(tePos.mV[0]) && std::isfinite(tePos.mV[1]) && std::isfinite(tePos.mV[2]);
+            firedodo_step2a_cache::noteDxrStaticObjectEvicted(
+                getLocalID(), tePos.mV[0], tePos.mV[1], tePos.mV[2], validPos);
+        }
         if (mDrawable.notNull() && retval)
         {
             // These should only happen on updates which are not the initial update.
@@ -5882,6 +5907,13 @@ S32 LLViewerObject::setTEFullbright(const U8 te, const U8 fullbright)
     {
         retval = LLPrimitive::setTEFullbright(te, fullbright);
         setChanged(TEXTURE);
+        if (retval)
+        {
+            const LLVector3 tePos = getPositionAgent();
+            const bool validPos = std::isfinite(tePos.mV[0]) && std::isfinite(tePos.mV[1]) && std::isfinite(tePos.mV[2]);
+            firedodo_step2a_cache::noteDxrStaticObjectEvicted(
+                getLocalID(), tePos.mV[0], tePos.mV[1], tePos.mV[2], validPos);
+        }
         if (mDrawable.notNull() && retval)
         {
             gPipeline.markTextured(mDrawable);
@@ -5924,6 +5956,13 @@ S32 LLViewerObject::setTEGlow(const U8 te, const F32 glow)
     {
         retval = LLPrimitive::setTEGlow(te, glow);
         setChanged(TEXTURE);
+        if (retval)
+        {
+            const LLVector3 tePos = getPositionAgent();
+            const bool validPos = std::isfinite(tePos.mV[0]) && std::isfinite(tePos.mV[1]) && std::isfinite(tePos.mV[2]);
+            firedodo_step2a_cache::noteDxrStaticObjectEvicted(
+                getLocalID(), tePos.mV[0], tePos.mV[1], tePos.mV[2], validPos);
+        }
         if (mDrawable.notNull() && retval)
         {
             gPipeline.markTextured(mDrawable);
@@ -5950,7 +5989,11 @@ S32 LLViewerObject::setTEMaterialID(const U8 te, const LLMaterialID& pMaterialID
                              << ", material " << pMaterialID
                              << LL_ENDL;
         retval = LLPrimitive::setTEMaterialID(te, pMaterialID);
-        refreshMaterials();
+        // Only what changed. Every update of an object passes here for each of its faces, and most
+        // of them say again what is known already (a hover text, the simulator going through its
+        // list from the beginning). To refresh the lot rewrote the object's vertices each time,
+        // and a worn piece was then gone for one frame while its vertices were uploaded again.
+        if (retval != TEM_CHANGE_NONE) refreshMaterials();
     }
     return retval;
 }
@@ -6089,6 +6132,12 @@ S32 LLViewerObject::setTEGLTFMaterialOverride(U8 te, LLGLTFMaterial* override_ma
 
     if (retval)
     {
+        {
+            const LLVector3 tePos = getPositionAgent();
+            const bool validPos = std::isfinite(tePos.mV[0]) && std::isfinite(tePos.mV[1]) && std::isfinite(tePos.mV[2]);
+            firedodo_step2a_cache::noteDxrStaticObjectEvicted(
+                getLocalID(), tePos.mV[0], tePos.mV[1], tePos.mV[2], validPos);
+        }
         retval = initRenderMaterial(te) | retval;
         if (override_mat)
         {
@@ -6755,6 +6804,7 @@ void LLViewerObject::updateDrawable(bool force_damped)
     {
         bool damped_motion =
             !isChanged(SHIFTED) &&                                      // not shifted between regions this frame and...
+            !isHUDAttachment() &&                                       // ...HUD prims snap directly without 300ms rotation/position damping and...
             (   force_damped ||                                     // ...forced into damped motion by application logic or...
                 (   !isSelected() &&                                    // ...not selected and...
                     (   mDrawable->isRoot() ||                              // ... is root or ...

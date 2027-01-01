@@ -435,7 +435,7 @@ public:
     void        setCanUseHTTP(bool can_use_http) {mCanUseHTTP = can_use_http;}
 
     void        forceToDeleteRequest();
-    void        loadFromFastCache();
+    bool        loadFromFastCache(bool allowDefer = false);
     void        setInFastCacheList(bool in_list) { mInFastCacheList = in_list; }
     bool        isInFastCacheList() { return mInFastCacheList; }
 
@@ -514,6 +514,7 @@ protected:
 
     LLPointer<LLImageRaw> mRawImage;
     S32 mRawDiscardLevel = -1;
+    bool mRawIsThumbnail = false; // mRawImage is the thumbnail from the fast cache, not a picture from the fetcher
 
     // Used ONLY for cloth meshes right now.  Make SURE you know what you're
     // doing if you use it for anything else! - djs

@@ -5765,4 +5765,11 @@ Nazwa zostanie zweryfikowana przed zapisaniem przypisania.
 			<button name="Cancel" text="Anuluj" />
 		</form>
 	</notification>
+
+	<notification name="WildfireLoginStopped">
+Ostatnim razem program [APP_NAME] zakończył działanie podczas otwierania nowego ekranu logowania, dlatego widzisz teraz klasyczny.
+
+Możesz ponownie wypróbować nowy: wybierz „Nowy ekran logowania” w menu Przeglądarka.
+	</notification>
+
 </notifications>

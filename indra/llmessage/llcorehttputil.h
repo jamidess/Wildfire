@@ -599,8 +599,10 @@ public:
         callbackHttpPost(url, LLCore::HttpRequest::DEFAULT_POLICY_ID, postData, success, failure);
     }
 
+    /// @param options may be left out; then the request is sent again up to five times when no answer
+    ///        comes. Pass options with setRetries(0) for a command that must not be carried out twice.
     static void callbackHttpDel(const std::string& url, LLCore::HttpRequest::policy_t policyId, completionCallback_t success = nullptr,
-                            completionCallback_t failure = nullptr);
+                            completionCallback_t failure = nullptr, LLCore::HttpOptions::ptr_t options = nullptr);
 
     /// Generic Get and post routines for HTTP via coroutines.
     /// These static methods do all required setup for the GET or POST operation.
@@ -663,7 +665,7 @@ private:
 
     static void trivialGetCoro(std::string url, LLCore::HttpRequest::policy_t policyId, completionCallback_t success, completionCallback_t failure);
     static void trivialPostCoro(std::string url, LLCore::HttpRequest::policy_t policyId, LLSD postData, completionCallback_t success, completionCallback_t failure);
-    static void trivialDelCoro(std::string url, LLCore::HttpRequest::policy_t policyId, completionCallback_t success, completionCallback_t failure);
+    static void trivialDelCoro(std::string url, LLCore::HttpRequest::policy_t policyId, completionCallback_t success, completionCallback_t failure, LLCore::HttpOptions::ptr_t options);
 
     void checkDefaultHeaders(LLCore::HttpHeaders::ptr_t &headers);
 

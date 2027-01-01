@@ -47,9 +47,40 @@ extern bool firedodoCompileD3D12HlslBytecode(
     std::vector<std::uint8_t>& outBytecode) noexcept;
 extern const char* firedodoGetGpuBcnMipAndCompressComputeHlsl() noexcept;
 extern const char* firedodoGetDlssReactiveMaskComputeHlsl() noexcept;
+extern const char* firedodoGetDxrDenoiseHlsl() noexcept;
+extern const char* firedodoGetDxrHdrReflectionCompositeHlsl() noexcept;
+extern const char* firedodoGetNativeContactShadowsComputeHlsl() noexcept;
+extern const char* firedodoGetNativeTaaResolveComputeHlsl() noexcept;
+extern const char* firedodoGetScreenSpaceSunShadowComputeHlsl() noexcept;
 
 namespace firedodo_d3d12_cutover
 {
+    namespace
+    {
+        // What the first pictures of the world take the longest to make. Only the shaders are made ahead: the
+        // places that use them (firedodo_d3d12_nextgen_targets.cpp, by the same names) find them in the cache.
+        struct WorldShader
+        {
+            const char* cacheKey;
+            const char* (*source)() noexcept;
+            const char* entry;
+            const char* stage;
+        };
+        constexpr WorldShader kWorldShaders[] = {
+            {"native_screen_sun_shadow_cs_v19", &firedodoGetScreenSpaceSunShadowComputeHlsl, "CSScreenSpaceSunShadowMaskMain", "cs"},
+            {"dxr_denoise_atrous_cs_v25", &firedodoGetDxrDenoiseHlsl, "CSDxrDenoiseAtrousMain", "cs"},
+            {"dxr_denoise_atrous_step2_lds_cs_v10", &firedodoGetDxrDenoiseHlsl, "CSDxrDenoiseAtrousStep2LdsMain", "cs"},
+            {"dxr_denoise_temporal_cs_v26", &firedodoGetDxrDenoiseHlsl, "CSDxrDenoiseTemporalMain", "cs"},
+            {"dxr_denoise_atrous_step1_lds_cs_v10", &firedodoGetDxrDenoiseHlsl, "CSDxrDenoiseAtrousStep1LdsMain", "cs"},
+            {"dxr_denoise_fast_copy_cs_v2", &firedodoGetDxrDenoiseHlsl, "CSDxrDenoiseFastCopyMain", "cs"},
+            {"dxr_denoise_reset_indirect_cs_v1", &firedodoGetDxrDenoiseHlsl, "CSDxrDenoiseResetIndirectMain", "cs"},
+            {"dxr_hdr_refl_comp_ps_v21", &firedodoGetDxrHdrReflectionCompositeHlsl, "PSDxrHdrComposite", "ps"},
+            {"dxr_hdr_refl_comp_vs_v2", &firedodoGetDxrHdrReflectionCompositeHlsl, "VSDxrHdrCompositeFullScreen", "vs"},
+            {"native_taa_resolve_cs_v3", &firedodoGetNativeTaaResolveComputeHlsl, "CSNativeTaaResolveMain", "cs"},
+            {"native_contact_shadows_cs_v6", &firedodoGetNativeContactShadowsComputeHlsl, "CSContactShadowsMain", "cs"},
+        };
+    } // namespace
+
     bool waitForDirectNativeFenceLocked(
         ID3D12Fence* fence,
         HANDLE fenceEvent,
@@ -709,10 +740,10 @@ namespace firedodo_d3d12_cutover
                     const std::uint8_t a = srcPixels[pxBase + alphaCompOffset];
                     minAlpha = std::min(minAlpha, a);
                     maxAlpha = std::max(maxAlpha, a);
-                    if (a < 64u)
+                    if (a < 16u)
                     {
                         ++transparentAlphaSamples;
-                        if (srcHasRgbChannels && a < 16u)
+                        if (srcHasRgbChannels)
                         {
                             const std::uint8_t pr = srcPixels[pxBase + 0u];
                             const std::uint8_t pg = srcPixels[pxBase + 1u];
@@ -729,7 +760,7 @@ namespace firedodo_d3d12_cutover
                             }
                         }
                     }
-                    else if (a > 210u) ++opaqueAlphaSamples;
+                    else if (a >= 224u) ++opaqueAlphaSamples;
                     else ++midAlphaSamples;
                 }
             }
@@ -749,14 +780,8 @@ namespace firedodo_d3d12_cutover
             // Never mark <=64x64 mips as fully transparent.
             return false;
         }
-        const bool hasEnoughMaskHoles =
-            (transparentAlphaSamples * 100u >= totalAlphaSamples) ||
-            (transparentAlphaSamples >= 16u && (midAlphaSamples * 4u <= transparentAlphaSamples));
-        const bool hasAlphaMaskPixels =
-            (totalAlphaSamples > 0u) &&
-            (opaqueAlphaSamples * 20u >= totalAlphaSamples) &&
-            hasEnoughMaskHoles &&
-            (midAlphaSamples * 3u <= (transparentAlphaSamples + opaqueAlphaSamples));
+        const bool hasAlphaMaskPixels = classifyWorldTextureAlphaMaskSamples(
+            transparentAlphaSamples, midAlphaSamples, opaqueAlphaSamples);
         const bool isServerBakedBomTex =
             (ownerTex != nullptr) && (ownerTex->getFTType() == FTT_SERVER_BAKE);
         const bool hasZeroAlphaColoredArtwork =
@@ -775,8 +800,19 @@ namespace firedodo_d3d12_cutover
         const bool hasSemiTransparentPixels = (minAlpha < 252u);
 
         const bool allowBc7ForThisTex = !firedodoOpaqueBc1Preferred() || hasSemiTransparentPixels;
-        // R152: Keep uncorrelated multi-channel PBR ORM & specular maps in BC7 even when opaque BC1 is active.
+        // R152: Keep uncorrelated multi-channel PBR ORM, specular, and close/self avatar textures in BC7.
         const bool preserveBc7Material = firedodoBcnCacheWantsBc7MaterialQuality(textureKey);
+        const bool isLinearDataTex =
+            isAlphaOnlyFormat ||
+            firedodoCoreWorldTexIsLinearData(textureKey) ||
+            firedodoCoreWorldBc5TrialWantsNormal(textureKey);
+        const bool isPriorityAvatarTex =
+            (ownerTex != nullptr) &&
+            (ownerTex->getBoostLevel() == LLGLTexture::BOOST_AVATAR ||
+             ownerTex->getBoostLevel() == LLGLTexture::BOOST_AVATAR_SELF ||
+             ownerTex->getBoostLevel() == LLGLTexture::BOOST_AVATAR_BAKED ||
+             ownerTex->getBoostLevel() == LLGLTexture::BOOST_AVATAR_BAKED_SELF ||
+             ownerTex->getFTType() == FTT_SERVER_BAKE);
         DXGI_FORMAT chosenFormat = hasSemiTransparentPixels ? DXGI_FORMAT_BC3_UNORM : DXGI_FORMAT_BC1_UNORM;
         if (srcHasRgbChannels &&
             (srcComponents == 3u || (srcComponents == 4u && !hasSemiTransparentPixels)) &&
@@ -784,17 +820,17 @@ namespace firedodo_d3d12_cutover
         {
             chosenFormat = DXGI_FORMAT_BC5_UNORM;
         }
-        else if (allowBc7ForThisTex &&
-                 firedodoCoreGpuBc7Enabled() && !nextGenState().bcnComputeInitFailed &&
-                 !nativeCutoverState().worldTexResidencyPressure.load(std::memory_order_relaxed) &&
-                 sPendingGpuBcnQueuedCount.load(std::memory_order_relaxed) <= 16u)
-        {
-            chosenFormat = DXGI_FORMAT_BC7_UNORM;
-        }
         else if (preserveBc7Material &&
                  firedodoCoreGpuBc7Enabled() && !nextGenState().bcnComputeInitFailed &&
                  !nativeCutoverState().worldTexResidencyPressure.load(std::memory_order_relaxed) &&
-                 sPendingGpuBcnQueuedCount.load(std::memory_order_relaxed) <= 64u)
+                 sPendingGpuBcnQueuedCount.load(std::memory_order_relaxed) <= 256u)
+        {
+            chosenFormat = DXGI_FORMAT_BC7_UNORM;
+        }
+        else if (allowBc7ForThisTex &&
+                 firedodoCoreGpuBc7Enabled() && !nextGenState().bcnComputeInitFailed &&
+                 !nativeCutoverState().worldTexResidencyPressure.load(std::memory_order_relaxed) &&
+                 sPendingGpuBcnQueuedCount.load(std::memory_order_relaxed) <= 96u)
         {
             chosenFormat = DXGI_FORMAT_BC7_UNORM;
         }
@@ -822,6 +858,7 @@ namespace firedodo_d3d12_cutover
         }
 
         U32 modeFlags = 0u;
+        const U32 srgbMipFlag = !isLinearDataTex ? kGpuBcnModeFlagSrgbGamma : 0u;
         if (chosenFormat == DXGI_FORMAT_BC5_UNORM)
         {
             modeFlags = kGpuBcnModeFlagNormalMapBc5 | (flipY ? kGpuBcnModeFlagFlipY : 0u);
@@ -837,6 +874,7 @@ namespace firedodo_d3d12_cutover
                              ? kGpuBcnModeFlagPreserveZeroAlphaNonBlackRgb : 0u) |
                 kGpuBcnModeFlagAlphaWeightedRgb |
                 (cutoutOrWhiteMatte ? kGpuBcnModeFlagCutoutMaskPreserveCoverage : 0u) |
+                srgbMipFlag |
                 (flipY ? kGpuBcnModeFlagFlipY : 0u) |
                 (isAlphaOnlyFormat ? kGpuBcnModeFlagAlphaOnly1Ch : 0u);
         }
@@ -844,6 +882,7 @@ namespace firedodo_d3d12_cutover
         {
             modeFlags = kGpuBcnModeFlagKaiserSharpen |
                 ((srcComponents == 4u && !cutoutOrWhiteMatte) ? kGpuBcnModeFlagPreserveZeroAlphaNonBlackRgb : 0u) |
+                srgbMipFlag |
                 (flipY ? kGpuBcnModeFlagFlipY : 0u) |
                 (isAlphaOnlyFormat ? kGpuBcnModeFlagAlphaOnly1Ch : 0u);
         }
@@ -893,6 +932,7 @@ namespace firedodo_d3d12_cutover
         outJob.hasAlphaMaskPixels = hasAlphaMaskPixels;
         outJob.isFullyTransparentTex = false;
         outJob.preserveBc7Material = preserveBc7Material;
+        outJob.priorityAvatarTex = isPriorityAvatarTex;
         outJob.enqueueEpoch = firedodoLoadAsyncWorldTexGlobalEpoch();
         outJob.preReservedSlotIdx = UINT32_MAX;
         outJob.preReservedSlotGen = 0u;
@@ -943,7 +983,14 @@ namespace firedodo_d3d12_cutover
                     return true;
                 }
             }
-            sPendingGpuBcnQueue.push_back(std::move(job));
+            if (job.priorityAvatarTex)
+            {
+                sPendingGpuBcnQueue.push_front(std::move(job));
+            }
+            else
+            {
+                sPendingGpuBcnQueue.push_back(std::move(job));
+            }
             queue.inserted();
             sPendingGpuBcnQueuedBytes.store(curBytes + jobBytes, std::memory_order_relaxed);
             sPendingGpuBcnQueuedCount.store(
@@ -1510,11 +1557,11 @@ namespace firedodo_d3d12_cutover
 
             const bool okPsos =
                 buildCsPso("gpu_bcn_unpack_mip0_cs_v1", "CSUnpackBaseMip0Main", ng.bcnUnpackMip0Pso) &&
-                buildCsPso("gpu_bcn_downsample_mip_cs_v1", "CSDownsampleMipPyramidMain", ng.bcnDownsampleMipPso) &&
+                buildCsPso("gpu_bcn_downsample_mip_cs_v2", "CSDownsampleMipPyramidMain", ng.bcnDownsampleMipPso) &&
                 buildCsPso("gpu_bcn_encode_bc1_cs_v1", "CSEncodeBc1Main", ng.bcnEncodeBc1Pso) &&
                 buildCsPso("gpu_bcn_encode_bc3_cs_v1", "CSEncodeBc3Main", ng.bcnEncodeBc3Pso) &&
                 buildCsPso("gpu_bcn_encode_bc5_cs_v1", "CSEncodeBc5Main", ng.bcnEncodeBc5Pso) &&
-                buildCsPso("gpu_bcn_encode_bc7_cs_v1", "CSBcnEncodeBc7Main", ng.bcnEncodeBc7Pso);
+                buildCsPso("gpu_bcn_encode_bc7_cs_v2", "CSBcnEncodeBc7Main", ng.bcnEncodeBc7Pso);
             saveDiskPsoCacheIfGrown(psoCachePath, cacheBefore);
             if (!okPsos) return false;
         }
@@ -2220,7 +2267,8 @@ namespace firedodo_d3d12_cutover
     U32 resolveDesiredDirectNativeShadowMapDim() noexcept
     {
         FiredodoRenderSettingsSnapshot rtSettingsFallback{};
-        const float rawScale = firedodoCoreActiveRenderSettings(rtSettingsFallback).renderShadowResolutionScale;
+        const auto& rtSettings = firedodoCoreActiveRenderSettings(rtSettingsFallback);
+        const float rawScale = rtSettings.renderShadowResolutionScale;
         const float scale = std::isfinite(rawScale)
             ? std::clamp(rawScale, 0.25f, 2.0f)
             : 1.0f;
@@ -2228,7 +2276,14 @@ namespace firedodo_d3d12_cutover
         {
             return 1024u;
         }
-        if (scale > 1.5f)
+        // When DXR hardware sun shadows actively replace CSM on all opaque & alpha-mask geometry,
+        // CSM only feeds translucent forward-alpha, water, and volumetric fog (6.6 mm C0 texels at 2048).
+        // Capping at 2048 cuts shadow fill by 4x and frees ~402 MB Dedicated VRAM for world textures.
+        const bool dxrSunShadowsActive =
+            firedodoGetActiveDxrQualityTier() >= 1u &&
+            rtSettings.renderDxrTraceShadowMask &&
+            rtSettings.renderRtxReplaceShadows;
+        if (scale > 1.5f && !dxrSunShadowsActive)
         {
             return 4096u;
         }
@@ -2527,14 +2582,14 @@ namespace firedodo_d3d12_cutover
                         {
                             std::vector<std::uint8_t> csBytes;
                             if (firedodoCompileD3D12HlslBytecode(
-                                    dev, "dlss_reactive_mask_cs_v1", dlssHlslCopy.c_str(),
+                                    dev, "dlss_reactive_mask_cs_v4", dlssHlslCopy.c_str(),
                                     dlssHlslCopy.size(), "CSBuildDlssReactiveMask", "cs", true, csBytes))
                             {
                                 D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
                                 desc.pRootSignature = dlssRs;
                                 desc.CS = {csBytes.data(), csBytes.size()};
                                 (void)::firedodoLoadOrCreateComputePso(
-                                    dev, L"dlss_reactive_mask_cs_v1", desc, &localDlssPso);
+                                    dev, L"dlss_reactive_mask_cs_v4", desc, &localDlssPso);
                             }
                         }
 
@@ -2549,11 +2604,11 @@ namespace firedodo_d3d12_cutover
                             };
                             static constexpr BgBcnEntry kBgBcnEntries[6] = {
                                 {"gpu_bcn_unpack_mip0_cs_v1", L"gpu_bcn_unpack_mip0_cs_v1", "CSUnpackBaseMip0Main"},
-                                {"gpu_bcn_downsample_mip_cs_v1", L"gpu_bcn_downsample_mip_cs_v1", "CSDownsampleMipPyramidMain"},
+                                {"gpu_bcn_downsample_mip_cs_v2", L"gpu_bcn_downsample_mip_cs_v2", "CSDownsampleMipPyramidMain"},
                                 {"gpu_bcn_encode_bc1_cs_v1", L"gpu_bcn_encode_bc1_cs_v1", "CSEncodeBc1Main"},
                                 {"gpu_bcn_encode_bc3_cs_v1", L"gpu_bcn_encode_bc3_cs_v1", "CSEncodeBc3Main"},
                                 {"gpu_bcn_encode_bc5_cs_v1", L"gpu_bcn_encode_bc5_cs_v1", "CSEncodeBc5Main"},
-                                {"gpu_bcn_encode_bc7_cs_v1", L"gpu_bcn_encode_bc7_cs_v1", "CSBcnEncodeBc7Main"},
+                                {"gpu_bcn_encode_bc7_cs_v2", L"gpu_bcn_encode_bc7_cs_v2", "CSBcnEncodeBc7Main"},
                             };
                             for (std::size_t bi = 0u; bi < 6u; ++bi)
                             {
@@ -2571,8 +2626,6 @@ namespace firedodo_d3d12_cutover
                                 }
                             }
                         }
-
-                        saveDiskPsoCacheIfGrown(psoCachePath, diskCacheBefore);
 
                         {
                             std::lock_guard<std::mutex> resLock(ws.mutex);
@@ -2596,6 +2649,18 @@ namespace firedodo_d3d12_cutover
                                 ws.completed = true;
                             }
                         }
+
+                        for (const WorldShader& shader : kWorldShaders)
+                        {
+                            if (ws.stopRequested.load(std::memory_order_acquire)) break;
+                            const char* const source = shader.source();
+                            if (!source) continue;
+                            std::vector<std::uint8_t> bytecode;
+                            (void)firedodoCompileD3D12HlslBytecode(
+                                dev, shader.cacheKey, source, std::strlen(source), shader.entry, shader.stage, true, bytecode);
+                        }
+
+                        saveDiskPsoCacheIfGrown(psoCachePath, diskCacheBefore);
 
                         if (bcnRs) bcnRs->Release();
                         if (dlssRs) dlssRs->Release();
@@ -2657,11 +2722,11 @@ namespace firedodo_d3d12_cutover
                     };
                     BcnWarmEntry bcnEntries[6] = {
                         {"gpu_bcn_unpack_mip0_cs_v1", L"gpu_bcn_unpack_mip0_cs_v1", "CSUnpackBaseMip0Main", &ng.bcnUnpackMip0Pso},
-                        {"gpu_bcn_downsample_mip_cs_v1", L"gpu_bcn_downsample_mip_cs_v1", "CSDownsampleMipPyramidMain", &ng.bcnDownsampleMipPso},
+                        {"gpu_bcn_downsample_mip_cs_v2", L"gpu_bcn_downsample_mip_cs_v2", "CSDownsampleMipPyramidMain", &ng.bcnDownsampleMipPso},
                         {"gpu_bcn_encode_bc1_cs_v1", L"gpu_bcn_encode_bc1_cs_v1", "CSEncodeBc1Main", &ng.bcnEncodeBc1Pso},
                         {"gpu_bcn_encode_bc3_cs_v1", L"gpu_bcn_encode_bc3_cs_v1", "CSEncodeBc3Main", &ng.bcnEncodeBc3Pso},
                         {"gpu_bcn_encode_bc5_cs_v1", L"gpu_bcn_encode_bc5_cs_v1", "CSEncodeBc5Main", &ng.bcnEncodeBc5Pso},
-                        {"gpu_bcn_encode_bc7_cs_v1", L"gpu_bcn_encode_bc7_cs_v1", "CSBcnEncodeBc7Main", &ng.bcnEncodeBc7Pso},
+                        {"gpu_bcn_encode_bc7_cs_v2", L"gpu_bcn_encode_bc7_cs_v2", "CSBcnEncodeBc7Main", &ng.bcnEncodeBc7Pso},
                     };
                     for (auto& be : bcnEntries)
                     {

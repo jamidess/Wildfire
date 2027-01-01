@@ -10,16 +10,16 @@
  label="Crash Reports"
  name="crash_reports">
     <panel.string name="PrivacyPolicyUrl">
-        https://www.firestormviewer.org/privacy-policy
+        https://github.com/Jamidess/Wildfire
     </panel.string>
     <check_box
      layout="topleft"
      follows="top|left"
      left="30"
      top="30"
-     width="250"
+     width="300"
      height="16"
-     label="Send crash reports to firestormviewer.org"
+     label="Send crash reports (disabled in Wildfire)"
      name="checkSendCrashReports"
      enabled="false" />
 

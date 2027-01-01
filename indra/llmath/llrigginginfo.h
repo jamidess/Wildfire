@@ -52,29 +52,33 @@ private:
 
 // For storing all the rigging info associated with a given avatar or
 // object, keyed by joint_num.
-// Using direct memory management instead of std::vector<> to avoid alignment issues.
+// A mesh moves with a handful of the 216 joints as a rule, and there is a table for each of its faces, so only the joints that
+// something is rigged to take any room. A full club had 0.4 GB of tables with next to nothing in them.
 class LLJointRiggingInfoTab
 {
 public:
     LLJointRiggingInfoTab();
     ~LLJointRiggingInfoTab();
-    void resize(S32 size);
     void clear();
     S32 size() const { return mSize; }
     void merge(const LLJointRiggingInfoTab& src);
-    LLJointRiggingInfo& operator[](S32 i) { return mRigInfoPtr[i]; }
-    const LLJointRiggingInfo& operator[](S32 i) const { return mRigInfoPtr[i]; };
-    bool needsUpdate() { return mNeedsUpdate; }
+    // The table for size joints, where all has one for each of them.
+    void assign(const LLJointRiggingInfo* all, S32 size);
+    // A joint that nothing is rigged to gives an empty one, the same for them all.
+    const LLJointRiggingInfo& operator[](S32 i) const;
+    bool needsUpdate() const { return mNeedsUpdate; }
     void setNeedsUpdate(bool val) { mNeedsUpdate = val; }
 
-    LLJointRiggingInfo* begin() { return mRigInfoPtr; }
-    LLJointRiggingInfo* end() { return mRigInfoPtr + mSize; }
+    // Bytes in all the tables there are
+    static S64 getTotalBytes();
 
     LLJointRiggingInfoTab& operator=(const LLJointRiggingInfoTab& src) = delete;
     LLJointRiggingInfoTab(const LLJointRiggingInfoTab& src) = delete;
 
 private:
-    LLJointRiggingInfo *mRigInfoPtr;
+    struct Used;
+
+    Used* mUsed; // nullptr if nothing is rigged to any of them
     S32 mSize;
     bool mNeedsUpdate;
 };

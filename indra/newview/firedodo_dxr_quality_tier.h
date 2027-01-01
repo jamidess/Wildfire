@@ -74,7 +74,7 @@ inline std::uint32_t skinnedPartCapForTier(QualityTier tier) noexcept
 
 struct QualityTierInputs
 {
-    std::int32_t userMode = 0;         // 0=Auto (PT where possible / RT in crowds), 1=Hybrid (RT Only), 2=PT Direct, 3=PT Full
+    std::int32_t userMode = 0;         // 0=Legacy Auto, 1=Hybrid (RT Only), 2=PT Balanced (Direct), 3=PT Full
     bool dxrEnabled = false;
     bool vramSuppressed = false;
     bool wantRestirDi = false;
@@ -85,6 +85,7 @@ struct QualityTierInputs
     bool teleportWarmupActive = false; // Wildfire R158: Hold Auto at most Hybrid (RT-only) while new region streams in
     double lastFrameTotalGpuMs = 0.0;  // I10: Full GPU frame time (ms) from previous frame (0 = unavailable/unit-test)
     bool rrActiveThisFrame = false;    // I10: True when DLSS-RR evaluated (adds incremental RR-vs-SR delta)
+    bool autoReduce = false;           // True when user opts in to auto-reduce from target userMode (1..3) under heavy load
 };
 
 struct QualityTierUpdateResult
@@ -120,20 +121,22 @@ struct QualityTierController
     static constexpr std::uint32_t kStepUp2To3Avatars  = 20u;
     static constexpr double kStepUp1To2TotalMs         = 15.5;
     static constexpr double kStepUp2To3TotalMs         = 11.2;
-    // I10: Incremental RT cost thresholds (denoise-only vs denoise + incremental RR-minus-SR)
-    // and full GPU frame-time budget triggers so Auto responds to real frame pacing.
-    static constexpr double kStepDown3To2IncNoRrMs     = 13.0;
-    static constexpr double kStepDown2To1IncNoRrMs     = 16.5;
-    static constexpr double kStepUp1To2IncNoRrMs       = 11.0;
-    static constexpr double kStepUp2To3IncNoRrMs       = 7.0;
-    static constexpr double kStepDown3To2IncRrMs       = 15.0;
-    static constexpr double kStepDown2To1IncRrMs       = 19.0;
-    static constexpr double kStepUp1To2IncRrMs         = 13.0;
-    static constexpr double kStepUp2To3IncRrMs         = 9.0;
-    static constexpr double kFrameBudgetDown3To2Ms     = 18.5;
-    static constexpr double kFrameBudgetDown2To1Ms     = 23.0;
-    static constexpr double kFrameBudgetUp2To3Ms       = 14.5;
-    static constexpr double kFrameBudgetUp1To2Ms       = 18.0;
+    // I10 + UX overhaul: Real-gameplay incremental RT + full-frame pacing thresholds when Auto-reduce
+    // is active. Only step down when Path Tracing genuinely hurts playability (< ~30 FPS / > 33.3 ms for
+    // Full -> Balanced, < ~25 FPS / > 40.0 ms for Balanced -> Hybrid), and recover cleanly once frame time
+    // settles below ~26-31 ms (instead of downgrading smooth 45-55 FPS scenes into Hybrid).
+    static constexpr double kStepDown3To2IncNoRrMs     = 18.0;
+    static constexpr double kStepDown2To1IncNoRrMs     = 23.0;
+    static constexpr double kStepUp1To2IncNoRrMs       = 15.0;
+    static constexpr double kStepUp2To3IncNoRrMs       = 11.0;
+    static constexpr double kStepDown3To2IncRrMs       = 20.0;
+    static constexpr double kStepDown2To1IncRrMs       = 25.0;
+    static constexpr double kStepUp1To2IncRrMs         = 16.5;
+    static constexpr double kStepUp2To3IncRrMs         = 12.5;
+    static constexpr double kFrameBudgetDown3To2Ms     = 33.3;
+    static constexpr double kFrameBudgetDown2To1Ms     = 40.0;
+    static constexpr double kFrameBudgetUp2To3Ms       = 26.0;
+    static constexpr double kFrameBudgetUp1To2Ms       = 31.0;
     bool includesDenoiseAndRrOverhead = false;
 
     QualityTier activeTier = QualityTier::Raster;
@@ -256,13 +259,16 @@ struct QualityTierController
             return makeResult(prev, in.activeRiggedAvatars);
         }
 
-        // Explicit user-locked modes (1=Hybrid RT Only, 2=PT Direct, 3=PT Full) respect feature toggles & VRAM guard.
-        if (in.userMode >= 1 && in.userMode <= 3)
+        // Explicit user-locked modes (1=Hybrid RT Only, 2=PT Balanced, 3=PT Full) respect feature toggles & VRAM guard.
+        // When in.autoReduce is true, the selected userMode acts as the ceiling for adaptive scaling.
+        const QualityTier targetCap = (in.userMode >= 1 && in.userMode <= 3)
+            ? static_cast<QualityTier>(std::min(static_cast<std::uint32_t>(in.userMode), static_cast<std::uint32_t>(capTier)))
+            : capTier;
+        if (in.userMode >= 1 && in.userMode <= 3 && !in.autoReduce)
         {
             const QualityTier wanted = static_cast<QualityTier>(in.userMode);
-            const std::uint32_t clamped = std::min(static_cast<std::uint32_t>(wanted), static_cast<std::uint32_t>(capTier));
-            activeTier = static_cast<QualityTier>(clamped);
-            activeReason = (clamped < static_cast<std::uint32_t>(wanted))
+            activeTier = targetCap;
+            activeReason = (static_cast<std::uint32_t>(targetCap) < static_cast<std::uint32_t>(wanted))
                 ? TransitionReason::FeatureCap
                 : TransitionReason::UserLocked;
             initialized = true;
@@ -276,12 +282,12 @@ struct QualityTierController
             return makeResult(prev, in.activeRiggedAvatars);
         }
 
-        // Wildfire R158: Mode 0 (Auto — Path Tracing where possible / Ray Tracing Only in crowds,
-        // teleport warmup, or soft VRAM pressure). Cold-start / re-entry picks the safe tier immediately
-        // instead of spiking to Tier 3 PT Full inside a 75-avatar club.
+        // Adaptive mode (legacy userMode == 0, or explicit userMode 1..3 with autoReduce enabled):
+        // Cold-start / re-entry picks the safe tier immediately (capped at targetCap) instead of spiking
+        // to Tier 3 PT Full inside a 75-avatar club.
         if (!initialized || activeTier == QualityTier::Raster)
         {
-            QualityTier startTier = capTier;
+            QualityTier startTier = targetCap;
             TransitionReason startReason = TransitionReason::CalmScene;
             if (in.ptVramSoftPressure)
             {
@@ -321,10 +327,12 @@ struct QualityTierController
             return makeResult(prev, in.activeRiggedAvatars);
         }
 
-        if (static_cast<std::uint32_t>(activeTier) > static_cast<std::uint32_t>(capTier))
+        if (static_cast<std::uint32_t>(activeTier) > static_cast<std::uint32_t>(targetCap))
         {
-            activeTier = capTier;
-            activeReason = TransitionReason::FeatureCap;
+            activeTier = targetCap;
+            activeReason = (static_cast<std::uint32_t>(targetCap) < static_cast<std::uint32_t>(capTier))
+                ? TransitionReason::UserLocked
+                : TransitionReason::FeatureCap;
             if (in.teleportWarmupActive)
             {
                 // Entering a new region resets scene-specific GPU oscillation & overhead memory.
@@ -440,8 +448,8 @@ struct QualityTierController
 
         overloadStreak = 0u;
 
-        // Check step-up eligibility when below capTier
-        if (static_cast<std::uint32_t>(activeTier) < static_cast<std::uint32_t>(capTier))
+        // Check step-up eligibility when below targetCap
+        if (static_cast<std::uint32_t>(activeTier) < static_cast<std::uint32_t>(targetCap))
         {
             const double effBaseStepUp1To2Ms = !includesDenoiseAndRrOverhead
                 ? kStepUp1To2GpuMs
@@ -458,7 +466,8 @@ struct QualityTierController
             {
                 // Phase 2 (F16): When !wantRestirDi && wantMultiBounceGi, Hybrid steps directly to PtFull;
                 // enforce the stricter PtFull threshold to avoid Hybrid <-> PtFull oscillation.
-                const bool jumpToPtFull = (!in.wantRestirDi && in.wantMultiBounceGi);
+                const bool jumpToPtFull = (!in.wantRestirDi && in.wantMultiBounceGi &&
+                    static_cast<std::uint32_t>(targetCap) >= static_cast<std::uint32_t>(QualityTier::PtFull));
                 const double effStepUpMs = jumpToPtFull
                     ? ((measuredPtFullOverheadMs > 0.0)
                         ? std::min(effBaseStepUp2To3Ms, effStepDown3To2Ms - measuredPtFullOverheadMs - 0.4)
@@ -492,7 +501,7 @@ struct QualityTierController
                     {
                         nextRaw = static_cast<std::uint32_t>(QualityTier::PtFull);
                     }
-                    activeTier = static_cast<QualityTier>(std::min(nextRaw, static_cast<std::uint32_t>(capTier)));
+                    activeTier = static_cast<QualityTier>(std::min(nextRaw, static_cast<std::uint32_t>(targetCap)));
                     activeReason = TransitionReason::CalmScene;
                     lastStepUpFromTier = prevStepTier;
                     framesSinceStepUp = 1u;

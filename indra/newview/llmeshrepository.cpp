@@ -473,7 +473,7 @@ U32 get_volume_memory_size(const LLVolume* volume)
 
     for (S32 i = 0; i < volume->getNumVolumeFaces(); ++i)
     {
-        const LLVolumeFace& face = volume->getVolumeFace(i);
+        const LLVolumeFace& face = volume->peekVolumeFace(i);
         indices += face.mNumIndices;
         vertices += face.mNumVertices;
     }
@@ -591,13 +591,13 @@ static F32 calculate_score_internal(LLVOVolume* object, bool is_header_fetch)
                 {
                     return 0.f;
                 }
-                const F32 obj_radius = object->getVolume()
-                    ? object->getVolume()->mLODScaleBias.scaledVec(object->getScale()).length()
-                    : object->getScale().length();
-                F32 capped_radius = llclamp(obj_radius, 0.15f, 0.85f);
-                if (!avatar->isControlAvatar() && !avatar->hasFirstFullAttachmentData())
+                const LLVector3* box = avatar->getLastAnimExtents();
+                const LLVector3 diag = box[1] - box[0];
+                F32 capped_radius = llclamp(diag.magVec(), 1.25f, 2.5f);
+                if (!avatar->isControlAvatar() && !avatar->isFullyLoaded())
                 {
-                    capped_radius *= 0.9f;
+                    // Prioritize arriving avatars' mesh attachments ahead of static background props.
+                    capped_radius *= 1.25f;
                 }
                 return capped_radius / llmax(av_drawable->mDistanceWRTCamera, 1.f);
             }
@@ -977,10 +977,13 @@ void log_upload_error(
 
 void write_preamble(LLFileSystem &file, S32 header_bytes, S32 flags)
 {
+    const U32 preamble[3] = {
+        CACHE_PREAMBLE_VERSION,
+        static_cast<U32>(header_bytes),
+        static_cast<U32>(flags)
+    };
     LLMeshRepository::sCacheBytesWritten += CACHE_PREAMBLE_SIZE;
-    file.write((U8*)&CACHE_PREAMBLE_VERSION, sizeof(U32));
-    file.write((U8*)&header_bytes, sizeof(U32));
-    file.write((U8*)&flags, sizeof(U32));
+    file.write(reinterpret_cast<const U8*>(preamble), CACHE_PREAMBLE_SIZE);
 }
 
 LLMeshRepoThread::LLMeshRepoThread()
@@ -2586,7 +2589,7 @@ EMeshProcessingResult LLMeshRepoThread::lodReceived(const LLVolumeParams& mesh_p
     }
 
     LLPointer<LLVolume> volume = new LLVolume(mesh_params, LLVolumeLODGroup::getVolumeScaleFromDetail(lod));
-    if (volume->unpackVolumeFaces(data, data_size))
+    if (volume->unpackVolumeFacesPacked(data, data_size))
     {
         // Use LLVolume::getNumVolumeFaces() here and not LLVolume::getNumFaces(),
         // because setMeshAssetLoaded() has not yet been called for this volume
@@ -2606,12 +2609,13 @@ EMeshProcessingResult LLMeshRepoThread::lodReceived(const LLVolumeParams& mesh_p
                     skin_info = iter->second;
                 }
             }
-            if (skin_info.notNull() && isAgentAvatarValid())
+            // The tables stay with the faces, so the avatar has to have its joints by now.
+            if (skin_info.notNull() && isAgentAvatarValid() && gAgentAvatarp->mInitFlags != 0)
             {
                 for (S32 i = 0; i < num_faces; ++i)
                 {
                     // NOTE: no need to lock gAgentAvatarp as the state being checked is not changed after initialization
-                    LLVolumeFace& face = volume->getVolumeFace(i);
+                    LLVolumeFace& face = volume->peekVolumeFace(i);
                     LLSkinningUtil::updateRiggingInfo(skin_info, gAgentAvatarp, face);
                 }
             }
@@ -4063,26 +4067,21 @@ void LLMeshHeaderHandler::processData(LLCore::BufferArray * /* body */, S32 /* b
             LLFileSystem file(mesh_id, LLAssetType::AT_MESH, LLFileSystem::READ_WRITE);
             if (file.getMaxSize() >= bytes)
             {
-                LLMeshRepository::sCacheBytesWritten += data_size;
-                ++LLMeshRepository::sCacheWrites;
-
-                // write preamble
-                U32 flags = header.getFlags();
-                write_preamble(file, header_bytes, flags);
-
-                // write header
-                file.write(data, data_size);
-
-                S32 remaining = bytes - file.tell();
-                if (remaining > 0)
+                const U32 flags = header.getFlags();
+                const U32 preamble[3] = {
+                    CACHE_PREAMBLE_VERSION,
+                    static_cast<U32>(header_bytes),
+                    flags
+                };
+                // Single-handle write + sparse/EOF zero reservation avoids allocating and writing
+                // megabytes of zero padding for LODs that have not been downloaded yet.
+                if (file.writeWithZeroReserve(
+                        reinterpret_cast<const U8*>(preamble), CACHE_PREAMBLE_SIZE,
+                        data, data_size,
+                        bytes))
                 {
-                    U8* block = new(std::nothrow) U8[remaining];
-                    if (block)
-                    {
-                        memset(block, 0, remaining);
-                        file.write(block, remaining);
-                        delete[] block;
-                    }
+                    LLMeshRepository::sCacheBytesWritten += CACHE_PREAMBLE_SIZE + data_size;
+                    ++LLMeshRepository::sCacheWrites;
                 }
             }
         }
@@ -4138,34 +4137,34 @@ void LLMeshLODHandler::processLod(U8* data, S32 data_size)
 
         if (file.getSize() >= offset + size)
         {
-            S32 header_bytes = 0;
-            U32 flags = 0;
+            if (file.seek(offset, 0) && file.write(data, size))
             {
-                LLMutexLock lock(gMeshRepo.mThread->mHeaderMutex);
+                LLMeshRepository::sCacheBytesWritten += size;
+                ++LLMeshRepository::sCacheWrites;
 
-                LLMeshRepoThread::mesh_header_map::iterator header_it = gMeshRepo.mThread->mMeshHeader.find(mMeshParams.getSculptID());
-                if (header_it != gMeshRepo.mThread->mMeshHeader.end())
+                S32 header_bytes = 0;
+                U32 flags = 0;
                 {
-                    LLMeshHeader& header = header_it->second;
-                    // update header
-                    if (!header.mLodInCache[mLOD])
+                    LLMutexLock lock(gMeshRepo.mThread->mHeaderMutex);
+
+                    LLMeshRepoThread::mesh_header_map::iterator header_it = gMeshRepo.mThread->mMeshHeader.find(mMeshParams.getSculptID());
+                    if (header_it != gMeshRepo.mThread->mMeshHeader.end())
                     {
-                        header.mLodInCache[mLOD] = true;
-                        header_bytes = header.mHeaderSize;
-                        flags = header.getFlags();
+                        LLMeshHeader& header = header_it->second;
+                        // update header only after the LOD bytes are written to disk
+                        if (!header.mLodInCache[mLOD])
+                        {
+                            header.mLodInCache[mLOD] = true;
+                            header_bytes = header.mHeaderSize;
+                            flags = header.getFlags();
+                        }
                     }
-                    // todo: handle else because we shouldn't have requested twice?
+                }
+                if (flags > 0 && file.seek(0, 0))
+                {
+                    write_preamble(file, header_bytes, flags);
                 }
             }
-            if (flags > 0)
-            {
-                write_preamble(file, header_bytes, flags);
-            }
-
-            file.seek(offset, 0);
-            file.write(data, size);
-            LLMeshRepository::sCacheBytesWritten += size;
-            ++LLMeshRepository::sCacheWrites;
         }
     }
     else
@@ -4258,35 +4257,33 @@ void LLMeshSkinInfoHandler::processSkin(U8* data, S32 data_size)
 
         if (file.getSize() >= offset + size)
         {
-            LLMeshRepository::sCacheBytesWritten += size;
-            ++LLMeshRepository::sCacheWrites;
-
-            S32 header_bytes = 0;
-            U32 flags = 0;
+            if (file.seek(offset, 0) && file.write(data, size))
             {
-                LLMutexLock lock(gMeshRepo.mThread->mHeaderMutex);
+                LLMeshRepository::sCacheBytesWritten += size;
+                ++LLMeshRepository::sCacheWrites;
 
-                LLMeshRepoThread::mesh_header_map::iterator header_it = gMeshRepo.mThread->mMeshHeader.find(mMeshID);
-                if (header_it != gMeshRepo.mThread->mMeshHeader.end())
+                S32 header_bytes = 0;
+                U32 flags = 0;
                 {
-                    LLMeshHeader& header = header_it->second;
-                    // update header
-                    if (!header.mSkinInCache)
+                    LLMutexLock lock(gMeshRepo.mThread->mHeaderMutex);
+
+                    LLMeshRepoThread::mesh_header_map::iterator header_it = gMeshRepo.mThread->mMeshHeader.find(mMeshID);
+                    if (header_it != gMeshRepo.mThread->mMeshHeader.end())
                     {
-                        header.mSkinInCache = true;
-                        header_bytes = header.mHeaderSize;
-                        flags = header.getFlags();
+                        LLMeshHeader& header = header_it->second;
+                        if (!header.mSkinInCache)
+                        {
+                            header.mSkinInCache = true;
+                            header_bytes = header.mHeaderSize;
+                            flags = header.getFlags();
+                        }
                     }
-                    // todo: handle else because we shouldn't have requested twice?
+                }
+                if (flags > 0 && file.seek(0, 0))
+                {
+                    write_preamble(file, header_bytes, flags);
                 }
             }
-            if (flags > 0)
-            {
-                write_preamble(file, header_bytes, flags);
-            }
-
-            file.seek(offset, 0);
-            file.write(data, size);
         }
     }
     else
@@ -4377,35 +4374,33 @@ void LLMeshDecompositionHandler::processData(LLCore::BufferArray * /* body */, S
 
         if (file.getSize() >= offset+size)
         {
-            LLMeshRepository::sCacheBytesWritten += size;
-            ++LLMeshRepository::sCacheWrites;
-
-            S32 header_bytes = 0;
-            U32 flags = 0;
+            if (file.seek(offset, 0) && file.write(data, size))
             {
-                LLMutexLock lock(gMeshRepo.mThread->mHeaderMutex);
+                LLMeshRepository::sCacheBytesWritten += size;
+                ++LLMeshRepository::sCacheWrites;
 
-                LLMeshRepoThread::mesh_header_map::iterator header_it = gMeshRepo.mThread->mMeshHeader.find(mMeshID);
-                if (header_it != gMeshRepo.mThread->mMeshHeader.end())
+                S32 header_bytes = 0;
+                U32 flags = 0;
                 {
-                    LLMeshHeader& header = header_it->second;
-                    // update header
-                    if (!header.mPhysicsConvexInCache)
+                    LLMutexLock lock(gMeshRepo.mThread->mHeaderMutex);
+
+                    LLMeshRepoThread::mesh_header_map::iterator header_it = gMeshRepo.mThread->mMeshHeader.find(mMeshID);
+                    if (header_it != gMeshRepo.mThread->mMeshHeader.end())
                     {
-                        header.mPhysicsConvexInCache = true;
-                        header_bytes = header.mHeaderSize;
-                        flags = header.getFlags();
+                        LLMeshHeader& header = header_it->second;
+                        if (!header.mPhysicsConvexInCache)
+                        {
+                            header.mPhysicsConvexInCache = true;
+                            header_bytes = header.mHeaderSize;
+                            flags = header.getFlags();
+                        }
                     }
-                    // todo: handle else because we shouldn't have requested twice?
+                }
+                if (flags > 0 && file.seek(0, 0))
+                {
+                    write_preamble(file, header_bytes, flags);
                 }
             }
-            if (flags > 0)
-            {
-                write_preamble(file, header_bytes, flags);
-            }
-
-            file.seek(offset, 0);
-            file.write(data, size);
         }
     }
     else
@@ -4450,35 +4445,33 @@ void LLMeshPhysicsShapeHandler::processData(LLCore::BufferArray * /* body */, S3
 
         if (file.getSize() >= offset+size)
         {
-            LLMeshRepository::sCacheBytesWritten += size;
-            ++LLMeshRepository::sCacheWrites;
-
-            S32 header_bytes = 0;
-            U32 flags = 0;
+            if (file.seek(offset, 0) && file.write(data, size))
             {
-                LLMutexLock lock(gMeshRepo.mThread->mHeaderMutex);
+                LLMeshRepository::sCacheBytesWritten += size;
+                ++LLMeshRepository::sCacheWrites;
 
-                LLMeshRepoThread::mesh_header_map::iterator header_it = gMeshRepo.mThread->mMeshHeader.find(mMeshID);
-                if (header_it != gMeshRepo.mThread->mMeshHeader.end())
+                S32 header_bytes = 0;
+                U32 flags = 0;
                 {
-                    LLMeshHeader& header = header_it->second;
-                    // update header
-                    if (!header.mPhysicsMeshInCache)
+                    LLMutexLock lock(gMeshRepo.mThread->mHeaderMutex);
+
+                    LLMeshRepoThread::mesh_header_map::iterator header_it = gMeshRepo.mThread->mMeshHeader.find(mMeshID);
+                    if (header_it != gMeshRepo.mThread->mMeshHeader.end())
                     {
-                        header.mPhysicsMeshInCache = true;
-                        header_bytes = header.mHeaderSize;
-                        flags = header.getFlags();
+                        LLMeshHeader& header = header_it->second;
+                        if (!header.mPhysicsMeshInCache)
+                        {
+                            header.mPhysicsMeshInCache = true;
+                            header_bytes = header.mHeaderSize;
+                            flags = header.getFlags();
+                        }
                     }
-                    // todo: handle else because we shouldn't have requested twice?
+                }
+                if (flags > 0 && file.seek(0, 0))
+                {
+                    write_preamble(file, header_bytes, flags);
                 }
             }
-            if (flags > 0)
-            {
-                write_preamble(file, header_bytes, flags);
-            }
-
-            file.seek(offset, 0);
-            file.write(data, size);
         }
     }
     else
@@ -5166,7 +5159,7 @@ void LLMeshRepository::notifyMeshLoaded(const LLVolumeParams& mesh_params, LLVol
             LLVolume* sys_volume = LLPrimitive::getVolumeManager()->refVolume(mesh_params, detail);
             if (sys_volume)
             {
-                sys_volume->copyVolumeFaces(volume);
+                sys_volume->takeVolumeFaces(*volume);
                 sys_volume->setMeshAssetLoaded(true);
                 LLPrimitive::getVolumeManager()->unrefVolume(sys_volume);
             }

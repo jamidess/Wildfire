@@ -4,6 +4,7 @@
 		<menu_item_call label="Tercihler..." name="Preferences..."/>
 		<menu_item_call label="Pencereyi Kapat" name="Close Window"/>
 		<menu_item_check label="Izgara Seçiciyi Göster" name="Show Grid Picker"/>
+		<menu_item_check label="Yeni oturum açma ekranı" name="New Login Screen"/>
 		<menu_item_call label="[APP_NAME]&apos;den Çık" name="Quit"/>
 	</menu>
 	<menu label="Yardım" name="Help">

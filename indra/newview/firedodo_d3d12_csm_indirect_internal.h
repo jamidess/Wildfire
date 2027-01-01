@@ -62,6 +62,12 @@ namespace firedodo_d3d12_csm_indirect
         kCullFlagShadowArenaMask;
     static_assert((kCullFlagShadowAllBitsMask & 0x7Fu) == 0u,
         "CSM shadow cullFlags bits must not collide with bits 0..6");
+    // Bits 17..20: the cascades whose stored map was drawn without this still caster. They draw it on top.
+    static constexpr std::uint32_t kCullFlagShadowMapsWithoutShift = 17u;
+    static constexpr std::uint32_t kCullFlagShadowMapsWithoutMask  = (0x0Fu << kCullFlagShadowMapsWithoutShift);
+
+    // Drawing this many casters on top of a stored map in every frame costs more than redrawing the map.
+    static constexpr std::uint32_t kLateCastersWorthARedraw = 64u;
 
     // 1-byte per-draw candidate summary stored in sDrawCsmCascadeMask[di] during GPU CSM indirect frames.
     static constexpr std::uint8_t kCsmCandEligible         = (1u << 0u);
@@ -144,8 +150,9 @@ namespace firedodo_d3d12_csm_indirect
     };
     static_assert(sizeof(CsmCullBoundsView) == 64u, "CsmCullBoundsView must match FiredodoGpuCullBounds (64B)");
 
-    // Populate shadow cullFlags bits (7..15) and shadow bounds on a 64B FiredodoGpuCullBounds entry.
+    // Populate shadow cullFlags bits (7..15, 17..20) and shadow bounds on a 64B FiredodoGpuCullBounds entry.
     // Preserves bits 0..6 and existing main-view bounds untouched when hasExistingMainViewBounds == true.
+    // mapsWithout: one bit per cascade whose stored map was drawn without this caster.
     void populateShadowCullBoundsEntry(
         CsmCullBoundsView& inoutBounds,
         std::uint32_t drawPacketIdx,
@@ -161,7 +168,8 @@ namespace firedodo_d3d12_csm_indirect
         bool useStaticArena,
         std::uint32_t actualArenaMode,
         std::uint8_t candFlags,
-        bool hasExistingMainViewBounds) noexcept;
+        bool hasExistingMainViewBounds,
+        std::uint8_t mapsWithout = 0u) noexcept;
 
     // Exact CPU reference mirror of HLSL classifyCsmDrawBuckets (for unit tests & math parity checks).
     std::uint32_t classifyCsmDrawBucketsReference(
@@ -192,6 +200,9 @@ namespace firedodo_d3d12_csm_indirect
         std::uint64_t staticSetXor = 0u;
         std::uint64_t movedStaticSum = 0u;
         std::uint64_t movedStaticXor = 0u;
+        // Still casters that a stored map lacks. They are counted as still ones above, and again in the
+        // StaticEffectiveDynamic lane below, because the cascade draws them on top of its stored map.
+        std::uint32_t lateStaticCount = 0u;
         std::uint32_t lanePsoCounts[8]{}; // [lane * 2 + psoKind]
 
         // Wave D Track 3: Per-cascade static digests and tight per-bucket candidate upper bounds.
@@ -200,6 +211,7 @@ namespace firedodo_d3d12_csm_indirect
         std::uint32_t cascadeStaticBakedOpaqueCount[kCsmCascadeCount]{};
         std::uint32_t cascadeStaticBakedMaskedCount[kCsmCascadeCount]{};
         std::uint32_t cascadeMovedStaticCount[kCsmCascadeCount]{};
+        std::uint32_t cascadeLateStaticCount[kCsmCascadeCount]{};
         std::uint64_t cascadeStaticSetSum[kCsmCascadeCount]{};
         std::uint64_t cascadeStaticSetXor[kCsmCascadeCount]{};
         std::uint64_t cascadeMovedStaticSum[kCsmCascadeCount]{};
@@ -215,6 +227,7 @@ namespace firedodo_d3d12_csm_indirect
             staticSetXor = 0u;
             movedStaticSum = 0u;
             movedStaticXor = 0u;
+            lateStaticCount = 0u;
             for (std::uint32_t i = 0u; i < 8u; ++i) lanePsoCounts[i] = 0u;
             hasPerCascadeStats = false;
             for (std::uint32_t ci = 0u; ci < kCsmCascadeCount; ++ci)
@@ -222,6 +235,7 @@ namespace firedodo_d3d12_csm_indirect
                 cascadeStaticBakedOpaqueCount[ci] = 0u;
                 cascadeStaticBakedMaskedCount[ci] = 0u;
                 cascadeMovedStaticCount[ci] = 0u;
+                cascadeLateStaticCount[ci] = 0u;
                 cascadeStaticSetSum[ci] = 0u;
                 cascadeStaticSetXor[ci] = 0u;
                 cascadeMovedStaticSum[ci] = 0u;
@@ -308,7 +322,8 @@ namespace firedodo_d3d12_csm_indirect
         const DrawT& draw,
         std::uint32_t actualArenaMode,
         std::uint8_t candFlags,
-        bool hasExistingMainViewBounds) noexcept
+        bool hasExistingMainViewBounds,
+        std::uint8_t mapsWithout = 0u) noexcept
     {
         static_assert(sizeof(BoundsT) == sizeof(CsmCullBoundsView), "BoundsT must be 64B FiredodoGpuCullBounds");
         populateShadowCullBoundsEntry(
@@ -317,7 +332,7 @@ namespace firedodo_d3d12_csm_indirect
             &draw.worldMatrixCamRel[0], &draw.localCenter[0],
             &draw.worldHalfExtents[0], &draw.riggedSortAnchorCamRel[0],
             draw.hasLocalCenter, draw.hasRiggedSortAnchor, draw.useStaticArena,
-            actualArenaMode, candFlags, hasExistingMainViewBounds);
+            actualArenaMode, candFlags, hasExistingMainViewBounds, mapsWithout);
     }
 
     inline std::uint32_t canonicalFloatBits(float f) noexcept
@@ -404,7 +419,8 @@ namespace firedodo_d3d12_csm_indirect
         std::uint32_t pbrAuthoredMaskBits = 0u,
         std::uint8_t ditherCoverage255 = 0u,
         std::uint8_t cascadeMask = 0x0Fu,
-        bool trackPerCascade = false) noexcept
+        bool trackPerCascade = false,
+        std::uint8_t mapsWithout = 0u) noexcept
     {
         const std::uint32_t lane = resolveCsmLane(actualArena, isEffectiveDynamic);
         const std::uint32_t psoKind = isAlphaMask ? 1u : 0u;
@@ -418,6 +434,23 @@ namespace firedodo_d3d12_csm_indirect
                 if ((cascadeMask & static_cast<std::uint8_t>(1u << ci)) != 0u)
                 {
                     ++dst.lanePsoCascadeCounts[csmBucketIndex(lane, ci, psoKind)];
+                }
+            }
+        }
+
+        const std::uint32_t lateCascades = static_cast<std::uint32_t>(mapsWithout & cascadeMask) & 0x0Fu;
+        if (lane == static_cast<std::uint32_t>(CsmBucketLane::StaticBaked) && lateCascades != 0u)
+        {
+            constexpr std::uint32_t onTopLane = static_cast<std::uint32_t>(CsmBucketLane::StaticEffectiveDynamic);
+            ++dst.lateStaticCount;
+            ++dst.lanePsoCounts[(onTopLane * 2u) + psoKind];
+            if (trackPerCascade)
+            {
+                for (std::uint32_t ci = 0u; ci < kCsmCascadeCount; ++ci)
+                {
+                    if ((lateCascades & (1u << ci)) == 0u) continue;
+                    ++dst.cascadeLateStaticCount[ci];
+                    ++dst.lanePsoCascadeCounts[csmBucketIndex(onTopLane, ci, psoKind)];
                 }
             }
         }
@@ -488,7 +521,8 @@ namespace firedodo_d3d12_csm_indirect
         std::uint32_t pbrAuthoredMaskBits = 0u,
         std::uint8_t ditherCoverage255 = 0u,
         std::uint8_t cascadeMask = 0x0Fu,
-        bool trackPerCascade = false) noexcept
+        bool trackPerCascade = false,
+        std::uint8_t mapsWithout = 0u) noexcept
     {
         std::uint8_t cand = kCsmCandEligible;
         if (isAlphaMask) cand |= kCsmCandAlphaMask;
@@ -498,7 +532,7 @@ namespace firedodo_d3d12_csm_indirect
         accumulateCsmCandidateDigest(
             digest, drawArenaMode, isAlphaMask, isEffectiveDynamic, dxrSliceRevision, firstIndex, indexCount, baseVertex,
             staticWorldTransformHash, textureSlot, baseColorAlpha, shadowMaskCutoff,
-            pbrAuthoredMaskBits, ditherCoverage255, cascadeMask, trackPerCascade);
+            pbrAuthoredMaskBits, ditherCoverage255, cascadeMask, trackPerCascade, mapsWithout);
         return cand;
     }
 
@@ -513,6 +547,7 @@ namespace firedodo_d3d12_csm_indirect
         dst.staticSetXor ^= src.staticSetXor;
         dst.movedStaticSum += src.movedStaticSum;
         dst.movedStaticXor ^= src.movedStaticXor;
+        dst.lateStaticCount += src.lateStaticCount;
         for (std::uint32_t i = 0u; i < 8u; ++i)
         {
             dst.lanePsoCounts[i] += src.lanePsoCounts[i];
@@ -525,6 +560,7 @@ namespace firedodo_d3d12_csm_indirect
                 dst.cascadeStaticBakedOpaqueCount[ci] += src.cascadeStaticBakedOpaqueCount[ci];
                 dst.cascadeStaticBakedMaskedCount[ci] += src.cascadeStaticBakedMaskedCount[ci];
                 dst.cascadeMovedStaticCount[ci] += src.cascadeMovedStaticCount[ci];
+                dst.cascadeLateStaticCount[ci] += src.cascadeLateStaticCount[ci];
                 dst.cascadeStaticSetSum[ci] += src.cascadeStaticSetSum[ci];
                 dst.cascadeStaticSetXor[ci] ^= src.cascadeStaticSetXor[ci];
                 dst.cascadeMovedStaticSum[ci] += src.cascadeMovedStaticSum[ci];
@@ -940,7 +976,8 @@ namespace firedodo_d3d12_csm_indirect
         MarkTouchedFn&& markTouched,
         ProjEligFn&& checkProjAndCsmEligibility,
         std::uint8_t precomputedCascadeMask = 0x0Fu,
-        bool trackPerCascade = false) noexcept
+        bool trackPerCascade = false,
+        std::uint8_t mapsWithout = 0u) noexcept
     {
         bool allowCsm = true;
         bool allowProj = false;
@@ -980,7 +1017,7 @@ namespace firedodo_d3d12_csm_indirect
                 out.csmGpuDigest, drawArenaMode, isAlphaMask, effDyn, isRigged, isSelf,
                 draw.dxrSliceRevision, draw.firstIndex, draw.indexCount, draw.baseVertex,
                 draw.staticWorldTransformHash, draw.textureSlot, draw.baseColor[3],
-                maskCutoff, pbrMaskBits, draw.ditherCoverage255, precomputedCascadeMask, trackPerCascade);
+                maskCutoff, pbrMaskBits, draw.ditherCoverage255, precomputedCascadeMask, trackPerCascade, mapsWithout);
         }
         if (isAlphaMask && camCulled && (allowCsm || allowProj)) markTouched(draw.textureSlot);
         if (allowProj || (allowCsm && camCulled))

@@ -35,6 +35,14 @@
 #include "lldiskcache.h"
 
 #include "boost/filesystem.hpp"
+#include <algorithm>
+
+#if LL_WINDOWS
+#include "llwin32headers.h"
+#include <winioctl.h>
+#else
+#include <unistd.h>
+#endif
 
 constexpr S32 LLFileSystem::READ        = 0x00000001;
 constexpr S32 LLFileSystem::WRITE       = 0x00000002;
@@ -42,6 +50,64 @@ constexpr S32 LLFileSystem::READ_WRITE  = 0x00000003;  // LLFileSystem::READ & L
 constexpr S32 LLFileSystem::APPEND      = 0x00000006;  // 0x00000004 & LLFileSystem::WRITE
 
 static LLTrace::BlockTimerStatHandle FTM_VFILE_WAIT("VFile Wait");
+
+namespace
+{
+#if LL_WINDOWS
+    bool queryFileInfoWin32(const std::wstring& wpath, WIN32_FILE_ATTRIBUTE_DATA& outData) noexcept
+    {
+        return ::GetFileAttributesExW(wpath.c_str(), GetFileExInfoStandard, &outData) != 0 &&
+               (outData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0u;
+    }
+
+    S64 getAllocatedDiskBytesWin32(const std::wstring& wpath, S64* outLogicalBytes = nullptr) noexcept
+    {
+        WIN32_FILE_ATTRIBUTE_DATA info{};
+        if (!queryFileInfoWin32(wpath, info))
+        {
+            if (outLogicalBytes) *outLogicalBytes = -1;
+            return 0;
+        }
+        const S64 logical =
+            (static_cast<S64>(info.nFileSizeHigh) << 32) | static_cast<S64>(info.nFileSizeLow);
+        if (outLogicalBytes) *outLogicalBytes = logical;
+        if ((info.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE) != 0u)
+        {
+            DWORD hi = 0u;
+            const DWORD lo = ::GetCompressedFileSizeW(wpath.c_str(), &hi);
+            if (lo != INVALID_FILE_SIZE || ::GetLastError() == NO_ERROR)
+            {
+                return (static_cast<S64>(hi) << 32) | static_cast<S64>(lo);
+            }
+        }
+        return logical;
+    }
+
+    bool writeAllHandleWin32(HANDLE h, const U8* data, S32 bytes) noexcept
+    {
+        S32 writtenTotal = 0;
+        while (writtenTotal < bytes)
+        {
+            const DWORD chunk = static_cast<DWORD>(bytes - writtenTotal);
+            DWORD wrote = 0u;
+            if (::WriteFile(h, data + writtenTotal, chunk, &wrote, nullptr) == 0 || wrote == 0u)
+            {
+                return false;
+            }
+            writtenTotal += static_cast<S32>(wrote);
+        }
+        return true;
+    }
+#endif
+
+    void notifyDiskCacheBytesDelta(S64 delta) noexcept
+    {
+        if (delta != 0 && LLDiskCache::instanceExists())
+        {
+            LLDiskCache::getInstance()->noteBytesDelta(delta);
+        }
+    }
+}
 
 LLFileSystem::LLFileSystem(const LLUUID& file_id, const LLAssetType::EType file_type, S32 mode)
 {
@@ -56,18 +122,8 @@ LLFileSystem::LLFileSystem(const LLUUID& file_id, const LLAssetType::EType file_
     // we decided to follow Henri's suggestion and move the code to update the last access time here.
     if (mode == LLFileSystem::READ)
     {
-        // build the filename (TODO: we do this in a few places - perhaps we should factor into a single function)
         const std::string filename = LLDiskCache::metaDataToFilepath(mFileID, mFileType);
-
-        // update the last access time for the file if it exists - this is required
-        // even though we are reading and not writing because this is the
-        // way the cache works - it relies on a valid "last accessed time" for
-        // each file so it knows how to remove the oldest, unused files
-        bool exists = gDirUtilp->fileExists(filename);
-        if (exists)
-        {
-            updateFileAccessTime(filename);
-        }
+        updateFileAccessTime(filename);
     }
 }
 
@@ -77,12 +133,21 @@ bool LLFileSystem::getExists(const LLUUID& file_id, const LLAssetType::EType fil
     LL_PROFILE_ZONE_SCOPED;
     const std::string filename = LLDiskCache::metaDataToFilepath(file_id, file_type);
 
+#if LL_WINDOWS
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if (!queryFileInfoWin32(ll_convert<std::wstring>(filename), info))
+    {
+        return false;
+    }
+    return info.nFileSizeHigh > 0u || info.nFileSizeLow > 0u;
+#else
     boost::system::error_code ec;
     if (boost::filesystem::exists(filename, ec) && boost::filesystem::is_regular_file(filename, ec))
     {
         return boost::filesystem::file_size(filename, ec) > 0;
     }
     return false;
+#endif
 }
 
 // static
@@ -91,7 +156,20 @@ bool LLFileSystem::removeFile(const LLUUID& file_id, const LLAssetType::EType fi
     LL_PROFILE_ZONE_COLOR(tracy::Color::Gold); // <FS:Beq> measure cache performance
     const std::string filename = LLDiskCache::metaDataToFilepath(file_id, file_type);
 
-    LLFile::remove(filename.c_str(), suppress_error);
+#if LL_WINDOWS
+    const S64 oldDiskBytes = getAllocatedDiskBytesWin32(ll_convert<std::wstring>(filename));
+#else
+    boost::system::error_code ec;
+    const S64 oldDiskBytes =
+        (boost::filesystem::exists(filename, ec) && boost::filesystem::is_regular_file(filename, ec))
+            ? static_cast<S64>(boost::filesystem::file_size(filename, ec))
+            : 0;
+#endif
+
+    if (LLFile::remove(filename.c_str(), suppress_error) == 0 && oldDiskBytes > 0)
+    {
+        notifyDiskCacheBytesDelta(-oldDiskBytes);
+    }
 
     return true;
 }
@@ -122,12 +200,22 @@ S32 LLFileSystem::getFileSize(const LLUUID& file_id, const LLAssetType::EType fi
     LL_PROFILE_ZONE_COLOR(tracy::Color::Gold); // <FS:Beq> measure cache performance
     const std::string filename = LLDiskCache::metaDataToFilepath(file_id, file_type);
 
+#if LL_WINDOWS
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if (!queryFileInfoWin32(ll_convert<std::wstring>(filename), info))
+    {
+        return 0;
+    }
+    const U64 size64 = (static_cast<U64>(info.nFileSizeHigh) << 32) | static_cast<U64>(info.nFileSizeLow);
+    return static_cast<S32>(std::min<U64>(size64, static_cast<U64>(INT_MAX)));
+#else
     boost::system::error_code ec;
     if (boost::filesystem::exists(filename, ec) && boost::filesystem::is_regular_file(filename, ec))
     {
         return static_cast<S32>(boost::filesystem::file_size(filename, ec));
     }
     return 0;
+#endif
 }
 
 bool LLFileSystem::read(U8* buffer, S32 bytes)
@@ -137,39 +225,12 @@ bool LLFileSystem::read(U8* buffer, S32 bytes)
 
     const std::string filename = LLDiskCache::metaDataToFilepath(mFileID, mFileType);
 
-    // <FS:Ansariel> IO-streams replacement
-    //llifstream file(filename, std::ios::binary);
-    //if (file.is_open())
-    //{
-    //    file.seekg(mPosition, std::ios::beg);
-
-    //    file.read((char*)buffer, bytes);
-
-    //    if (file)
-    //    {
-    //        mBytesRead = bytes;
-    //    }
-    //    else
-    //    {
-    //        mBytesRead = (S32)file.gcount();
-    //    }
-
-    //    file.close();
-
-    //    mPosition += mBytesRead;
-    //    if (mBytesRead)
-    //    {
-    //        success = true;
-    //    }
-    //}
     LLFILE* file = LLFile::fopen(filename, "rb");
     if (file)
     {
         if (fseek(file, mPosition, SEEK_SET) == 0)
         {
             mBytesRead = static_cast<S32>(fread(buffer, 1, bytes, file));
-            fclose(file);
-
             mPosition += mBytesRead;
             // It probably would be correct to check for mBytesRead == bytes,
             // but that will break avatar rezzing...
@@ -178,8 +239,8 @@ bool LLFileSystem::read(U8* buffer, S32 bytes)
                 success = true;
             }
         }
+        fclose(file);
     }
-    // </FS:Ansariel>
 
     return success;
 }
@@ -202,64 +263,21 @@ bool LLFileSystem::write(const U8* buffer, S32 bytes)
     const std::string filename = LLDiskCache::metaDataToFilepath(mFileID, mFileType);
 
     bool success = false;
+    S64 bytesDelta = 0;
 
-    // <FS:Ansariel> IO-streams replacement
-    //if (mMode == APPEND)
-    //{
-    //    llofstream ofs(filename, std::ios::app | std::ios::binary);
-    //    if (ofs)
-    //    {
-    //        ofs.write((const char*)buffer, bytes);
-
-    //        mPosition = (S32)ofs.tellp();
-
-    //        success = true;
-    //    }
-    //}
-    //else if (mMode == READ_WRITE)
-    //{
-    //    // Don't truncate if file already exists
-    //    llofstream ofs(filename, std::ios::in | std::ios::binary);
-    //    if (ofs)
-    //    {
-    //        ofs.seekp(mPosition, std::ios::beg);
-    //        ofs.write((const char*)buffer, bytes);
-    //        mPosition += bytes;
-    //        success = true;
-    //    }
-    //    else
-    //    {
-    //        // File doesn't exist - open in write mode
-    //        ofs.open(filename, std::ios::binary);
-    //        if (ofs.is_open())
-    //        {
-    //            ofs.write((const char*)buffer, bytes);
-    //            mPosition += bytes;
-    //            success = true;
-    //        }
-    //    }
-    //}
-    //else
-    //{
-    //    llofstream ofs(filename, std::ios::binary);
-    //    if (ofs)
-    //    {
-    //        ofs.write((const char*)buffer, bytes);
-
-    //        mPosition += bytes;
-
-    //        success = true;
-    //    }
-    //}
     if (mMode == APPEND)
     {
         LLFILE* ofs = LLFile::fopen(filename, "a+b");
         if (ofs)
         {
-            S32 bytes_written = static_cast<S32>(fwrite(buffer, 1, bytes, ofs));
+            const S32 bytes_written = static_cast<S32>(fwrite(buffer, 1, bytes, ofs));
             mPosition = ftell(ofs);
             fclose(ofs);
             success = (bytes_written == bytes);
+            if (bytes_written > 0)
+            {
+                bytesDelta = bytes_written;
+            }
         }
     }
     else if (mMode == READ_WRITE)
@@ -267,40 +285,188 @@ bool LLFileSystem::write(const U8* buffer, S32 bytes)
         LLFILE* ofs = LLFile::fopen(filename, "r+b");
         if (ofs)
         {
+            S64 oldEnd = 0;
+            if (fseek(ofs, 0, SEEK_END) == 0)
+            {
+                oldEnd = std::max<S64>(0, ftell(ofs));
+            }
             if (fseek(ofs, mPosition, SEEK_SET) == 0)
             {
-                S32 bytes_written = static_cast<S32>(fwrite(buffer, 1, bytes, ofs));
+                const S32 bytes_written = static_cast<S32>(fwrite(buffer, 1, bytes, ofs));
                 mPosition = ftell(ofs);
-                fclose(ofs);
                 success = (bytes_written == bytes);
+                if (bytes_written > 0)
+                {
+                    if (mPosition > oldEnd)
+                    {
+                        bytesDelta = mPosition - oldEnd;
+                    }
+                    else if (oldEnd > 65536 && bytes_written > 12)
+                    {
+                        // Filling an interior hole of a sparse mesh allocates new disk clusters;
+                        // track conservatively so purge triggers on time without an extra syscall.
+                        bytesDelta = bytes_written;
+                    }
+                }
             }
+            fclose(ofs);
         }
         else
         {
             ofs = LLFile::fopen(filename, "wb");
             if (ofs)
             {
-                S32 bytes_written = static_cast<S32>(fwrite(buffer, 1, bytes, ofs));
+                const S32 bytes_written = static_cast<S32>(fwrite(buffer, 1, bytes, ofs));
                 mPosition = ftell(ofs);
                 fclose(ofs);
                 success = (bytes_written == bytes);
+                if (bytes_written > 0)
+                {
+                    bytesDelta = bytes_written;
+                }
             }
         }
     }
     else
     {
+#if LL_WINDOWS
+        const S64 oldDiskBytes = getAllocatedDiskBytesWin32(ll_convert<std::wstring>(filename));
+#else
+        const S64 oldDiskBytes = getFileSize(mFileID, mFileType);
+#endif
         LLFILE* ofs = LLFile::fopen(filename, "wb");
         if (ofs)
         {
-            S32 bytes_written = static_cast<S32>(fwrite(buffer, 1, bytes, ofs));
+            const S32 bytes_written = static_cast<S32>(fwrite(buffer, 1, bytes, ofs));
             mPosition = ftell(ofs);
             fclose(ofs);
             success = (bytes_written == bytes);
+            bytesDelta = static_cast<S64>(bytes_written) - oldDiskBytes;
         }
     }
-    // </FS:Ansariel>
 
+    notifyDiskCacheBytesDelta(bytesDelta);
     return success;
+}
+
+bool LLFileSystem::writeWithZeroReserve(
+    const U8* prefix, S32 prefix_bytes,
+    const U8* data, S32 data_bytes,
+    S32 total_bytes)
+{
+    LL_PROFILE_ZONE_COLOR(tracy::Color::Gold);
+    if (prefix_bytes < 0 || data_bytes < 0 || total_bytes < 0)
+    {
+        return false;
+    }
+    if ((prefix_bytes > 0 && !prefix) || (data_bytes > 0 && !data))
+    {
+        return false;
+    }
+
+    const S64 writtenTarget = static_cast<S64>(prefix_bytes) + static_cast<S64>(data_bytes);
+    const S64 effectiveTotal = std::max<S64>(static_cast<S64>(total_bytes), writtenTarget);
+    if (effectiveTotal > static_cast<S64>(INT_MAX))
+    {
+        return false;
+    }
+    const S64 remaining = effectiveTotal - writtenTarget;
+    const std::string filename = LLDiskCache::metaDataToFilepath(mFileID, mFileType);
+
+#if LL_WINDOWS
+    const std::wstring wpath = ll_convert<std::wstring>(filename);
+    const S64 oldDiskBytes = getAllocatedDiskBytesWin32(wpath);
+
+    HANDLE h = ::CreateFileW(
+        wpath.c_str(),
+        GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+    {
+        return false;
+    }
+
+    // NTFS sparse compression unit is 64 KiB; only mark sparse when reserving past 64 KiB
+    // so small files avoid unnecessary sparse attribute metadata lookups during cache purges.
+    bool sparseEnabled = false;
+    if (remaining > 0 && effectiveTotal > 65536)
+    {
+        DWORD bytesReturned = 0u;
+        if (::DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0u, nullptr, 0u, &bytesReturned, nullptr) != 0)
+        {
+            sparseEnabled = true;
+        }
+    }
+
+    bool ok = true;
+    if (prefix_bytes > 0)
+    {
+        ok = writeAllHandleWin32(h, prefix, prefix_bytes);
+    }
+    if (ok && data_bytes > 0)
+    {
+        ok = writeAllHandleWin32(h, data, data_bytes);
+    }
+    if (ok && remaining > 0)
+    {
+        LARGE_INTEGER eofPos{};
+        eofPos.QuadPart = effectiveTotal;
+        ok = (::SetFilePointerEx(h, eofPos, nullptr, FILE_BEGIN) != 0) &&
+             (::SetEndOfFile(h) != 0);
+    }
+
+    ::CloseHandle(h);
+    if (!ok)
+    {
+        return false;
+    }
+
+    mPosition = static_cast<S32>(effectiveTotal);
+    S64 newDiskBytes = effectiveTotal;
+    if (sparseEnabled)
+    {
+        DWORD hi = 0u;
+        const DWORD lo = ::GetCompressedFileSizeW(wpath.c_str(), &hi);
+        if (lo != INVALID_FILE_SIZE || ::GetLastError() == NO_ERROR)
+        {
+            newDiskBytes = (static_cast<S64>(hi) << 32) | static_cast<S64>(lo);
+        }
+    }
+    notifyDiskCacheBytesDelta(newDiskBytes - oldDiskBytes);
+    return true;
+#else
+    const S64 oldDiskBytes = getFileSize(mFileID, mFileType);
+    LLFILE* ofs = LLFile::fopen(filename, "wb");
+    if (!ofs)
+    {
+        return false;
+    }
+    bool ok = true;
+    if (prefix_bytes > 0)
+    {
+        ok = static_cast<S32>(fwrite(prefix, 1, prefix_bytes, ofs)) == prefix_bytes;
+    }
+    if (ok && data_bytes > 0)
+    {
+        ok = static_cast<S32>(fwrite(data, 1, data_bytes, ofs)) == data_bytes;
+    }
+    if (ok && remaining > 0)
+    {
+        ok = (fflush(ofs) == 0) && (ftruncate(fileno(ofs), static_cast<off_t>(effectiveTotal)) == 0);
+    }
+    fclose(ofs);
+    if (!ok)
+    {
+        return false;
+    }
+    mPosition = static_cast<S32>(effectiveTotal);
+    notifyDiskCacheBytesDelta(effectiveTotal - oldDiskBytes);
+    return true;
+#endif
 }
 
 bool LLFileSystem::seek(S32 offset, S32 origin)
@@ -373,41 +539,61 @@ bool LLFileSystem::remove() const
 
 void LLFileSystem::updateFileAccessTime(const std::string& file_path)
 {
-    /**
-     * Threshold in time_t units that is used to decide if the last access time
-     * time of the file is updated or not. Added as a precaution for the concern
-     * outlined in SL-14582  about frequent writes on older SSDs reducing their
-     * lifespan. I think this is the right place for the threshold value - rather
-     * than it being a pref - do comment on that Jira if you disagree...
-     *
-     * Let's start with 1 hour in time_t units and see how that unfolds
-     */
-    constexpr std::time_t time_threshold = 1 * 60 * 60;
-
-    // current time
-    const std::time_t cur_time = std::time(nullptr);
-
-    boost::system::error_code ec;
 #if LL_WINDOWS
-    // file last write time
-    const std::time_t last_write_time = boost::filesystem::last_write_time(ll_convert<std::wstring>(file_path), ec);
-    if (ec.failed())
+    // Single GetFileAttributesExW metadata query avoids opening a handle on every mesh/asset
+    // read when the file was already touched within the last hour.
+    constexpr ULONGLONG kOneHour100ns = 3600ull * 10000000ull;
+    const std::wstring wpath = ll_convert<std::wstring>(file_path);
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if (::GetFileAttributesExW(wpath.c_str(), GetFileExInfoStandard, &info) == 0)
     {
-        LL_WARNS() << "Failed to read last write time for cache file " << file_path << ": " << ec.message() << LL_ENDL;
+        const DWORD err = ::GetLastError();
+        if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND)
+        {
+            LL_WARNS() << "Failed to read last write time for cache file " << file_path << " (winerr " << err << ")" << LL_ENDL;
+        }
+        return;
+    }
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u)
+    {
         return;
     }
 
-    // delta between cur time and last time the file was written
-    const std::time_t delta_time = cur_time - last_write_time;
-
-    // we only write the new value if the time in time_threshold has elapsed
-    // before the last one
-    if (delta_time > time_threshold)
+    FILETIME nowFt{};
+    ::GetSystemTimeAsFileTime(&nowFt);
+    const ULONGLONG now64 = (static_cast<ULONGLONG>(nowFt.dwHighDateTime) << 32) | nowFt.dwLowDateTime;
+    const ULONGLONG last64 = (static_cast<ULONGLONG>(info.ftLastWriteTime.dwHighDateTime) << 32) | info.ftLastWriteTime.dwLowDateTime;
+    if (now64 <= last64 || (now64 - last64) <= kOneHour100ns)
     {
-        boost::filesystem::last_write_time(ll_convert<std::wstring>(file_path), cur_time, ec);
+        return;
+    }
+
+    HANDLE h = ::CreateFileW(
+        wpath.c_str(),
+        FILE_WRITE_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (h != INVALID_HANDLE_VALUE)
+    {
+        if (::SetFileTime(h, nullptr, nullptr, &nowFt) == 0)
+        {
+            LL_WARNS() << "Failed to update last write time for cache file " << file_path
+                       << " (winerr " << ::GetLastError() << ")" << LL_ENDL;
+        }
+        ::CloseHandle(h);
     }
 #else
-    // file last write time
+    constexpr std::time_t time_threshold = 1 * 60 * 60;
+    const std::time_t cur_time = std::time(nullptr);
+
+    boost::system::error_code ec;
+    if (!boost::filesystem::exists(file_path, ec) || ec.failed())
+    {
+        return;
+    }
     const std::time_t last_write_time = boost::filesystem::last_write_time(file_path, ec);
     if (ec.failed())
     {
@@ -415,19 +601,13 @@ void LLFileSystem::updateFileAccessTime(const std::string& file_path)
         return;
     }
 
-    // delta between cur time and last time the file was written
-    const std::time_t delta_time = cur_time - last_write_time;
-
-    // we only write the new value if the time in time_threshold has elapsed
-    // before the last one
-    if (delta_time > time_threshold)
+    if ((cur_time - last_write_time) > time_threshold)
     {
         boost::filesystem::last_write_time(file_path, cur_time, ec);
+        if (ec.failed())
+        {
+            LL_WARNS() << "Failed to update last write time for cache file " << file_path << ": " << ec.message() << LL_ENDL;
+        }
     }
 #endif
-
-    if (ec.failed())
-    {
-        LL_WARNS() << "Failed to update last write time for cache file " << file_path << ": " << ec.message() << LL_ENDL;
-    }
 }

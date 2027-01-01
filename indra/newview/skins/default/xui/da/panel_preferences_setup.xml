@@ -12,9 +12,7 @@
 			<check_box label="Tilad media browser pop-ups" name="media_popup_enabled"/>
 		</panel>
 		<panel label="Placering" name="tab-dir">
-			<text name="cache_size_label_l">
-				Cache størrelse ([https://wiki.firestormviewer.org/cache need a suggestion?]):
-			</text>
+			<text name="one_cache_size_label">Cache størrelse:</text>
 			<text name="Cache location">
 				Cache placering:
 			</text>

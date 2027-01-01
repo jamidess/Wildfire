@@ -121,6 +121,10 @@ struct Runtime
     bool dlssSrActive = false;
     bool dlssSrResourcesAllocated = false;
     bool dlssSrFailed = false;
+    std::uint32_t dlssSrTransientFailures = 0u;
+    std::uint32_t dlssSrHealthyFrames = 0u;
+    std::uint64_t dlssSrRetryNotBeforeTick = 0u;
+    std::uint64_t dlssSrLastVramWarnTick = 0u;
     int dlssSrMode = 0;
     std::uint32_t dlssSrOutputWidth = 0u;
     std::uint32_t dlssSrOutputHeight = 0u;
@@ -130,6 +134,14 @@ struct Runtime
     bool dlssRrActive = false;
     bool dlssRrResourcesAllocated = false;
     bool dlssRrFailed = false;
+    std::uint32_t dlssRrTransientFailures = 0u;
+    std::uint32_t dlssRrHealthyFrames = 0u;
+    std::uint64_t dlssRrRetryNotBeforeTick = 0u;
+    std::uint64_t dlssRrLastVramWarnTick = 0u;
+    bool dlssRrTransparencyHintSupported = true;
+    bool dlssRrLoggedTransHintActive = false;
+    bool dlssRrSssGuideSupported = true;
+    bool dlssRrLoggedSssGuideActive = false;
     std::uint32_t dlssGMinDimension = 0u;
     bool liveFgEnabled = false;
     bool liveFgInFlight = false;
@@ -142,6 +154,7 @@ struct Runtime
     std::uint32_t liveFgRenderWidth = 0u;
     std::uint32_t liveFgRenderHeight = 0u;
     std::uint32_t liveFgFormat = 0u;
+    bool liveFgUiRecomp = false;
     std::uint64_t liveFgPresentedTotal = 0u;
     std::uint64_t liveFgGeneratedTotal = 0u;
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 4> liveFgResources;
@@ -1400,6 +1413,74 @@ bool isDlssRrSupported() noexcept
 #endif
 }
 
+bool isDlssSrInRetryCooldown() noexcept
+{
+#if defined(FIREDODO_STREAMLINE_SDK_2_14_16)
+    return !runtime.dlssSrFailed &&
+           runtime.dlssSrRetryNotBeforeTick != 0u &&
+           GetTickCount64() < runtime.dlssSrRetryNotBeforeTick;
+#else
+    return false;
+#endif
+}
+
+bool isDlssRrInRetryCooldown() noexcept
+{
+#if defined(FIREDODO_STREAMLINE_SDK_2_14_16)
+    return !runtime.dlssRrFailed &&
+           runtime.dlssRrRetryNotBeforeTick != 0u &&
+           GetTickCount64() < runtime.dlssRrRetryNotBeforeTick;
+#else
+    return false;
+#endif
+}
+
+bool hasDlssRrPendingRetryReady() noexcept
+{
+#if defined(FIREDODO_STREAMLINE_SDK_2_14_16)
+    return !runtime.dlssRrFailed &&
+           runtime.dlssRrRetryNotBeforeTick != 0u &&
+           GetTickCount64() >= runtime.dlssRrRetryNotBeforeTick;
+#else
+    return false;
+#endif
+}
+
+bool isDlssRrPermanentlyFailed() noexcept
+{
+#if defined(FIREDODO_STREAMLINE_SDK_2_14_16)
+    return runtime.dlssRrFailed;
+#else
+    return false;
+#endif
+}
+
+void resetDlssSrFault() noexcept
+{
+#if defined(FIREDODO_STREAMLINE_SDK_2_14_16)
+    runtime.dlssSrFailed = false;
+    runtime.dlssSrTransientFailures = 0u;
+    runtime.dlssSrHealthyFrames = 0u;
+    runtime.dlssSrRetryNotBeforeTick = 0u;
+    runtime.dlssSrActive = false;
+#endif
+}
+
+void resetDlssRrFault() noexcept
+{
+#if defined(FIREDODO_STREAMLINE_SDK_2_14_16)
+    runtime.dlssRrFailed = false;
+    runtime.dlssRrTransientFailures = 0u;
+    runtime.dlssRrHealthyFrames = 0u;
+    runtime.dlssRrRetryNotBeforeTick = 0u;
+    runtime.dlssRrTransparencyHintSupported = true;
+    runtime.dlssRrLoggedTransHintActive = false;
+    runtime.dlssRrSssGuideSupported = true;
+    runtime.dlssRrLoggedSssGuideActive = false;
+    runtime.dlssRrActive = false;
+#endif
+}
+
 bool isReflexSupported() noexcept
 {
 #if defined(FIREDODO_STREAMLINE_SDK_2_14_16)
@@ -1421,9 +1502,13 @@ bool queryDlssOptimalSettings(
     std::uint32_t outputHeight,
     std::uint32_t& outRenderWidth,
     std::uint32_t& outRenderHeight,
-    float& outSharpness) noexcept
+    float& outSharpness,
+    std::uint32_t* outLeastWidth,
+    std::uint32_t* outLeastHeight) noexcept
 {
     outSharpness = 0.0f;
+    if (outLeastWidth) *outLeastWidth = 0u;
+    if (outLeastHeight) *outLeastHeight = 0u;
 #if defined(FIREDODO_STREAMLINE_SDK_2_14_16)
     if (!isDlssSrSupported() || !runtime.getDlssOptimalSettings || outputWidth < 64u || outputHeight < 64u)
     {
@@ -1447,6 +1532,13 @@ bool queryDlssOptimalSettings(
         outRenderWidth = std::min(outputWidth, std::max(64u, settings.optimalRenderWidth & ~1u));
         outRenderHeight = std::min(outputHeight, std::max(64u, settings.optimalRenderHeight & ~1u));
         outSharpness = std::isfinite(settings.optimalSharpness) ? settings.optimalSharpness : 0.0f;
+        if (outLeastWidth && outLeastHeight &&
+            settings.renderWidthMin >= 64u && settings.renderHeightMin >= 64u &&
+            settings.renderWidthMin < outRenderWidth && settings.renderHeightMin < outRenderHeight)
+        {
+            *outLeastWidth = settings.renderWidthMin;
+            *outLeastHeight = settings.renderHeightMin;
+        }
         return true;
     }
 #else
@@ -1526,7 +1618,8 @@ void disableDlssRr(bool freeResources) noexcept
 bool evaluateDlssSr(const DlssSrEvalParams& params) noexcept
 {
 #if defined(FIREDODO_STREAMLINE_SDK_2_14_16)
-    if (!isDlssSrSupported() || !params.cmdList || !params.worldHdrInput || !params.worldHdrOutput ||
+    if (!isDlssSrSupported() || isDlssSrInRetryCooldown() ||
+        !params.cmdList || !params.worldHdrInput || !params.worldHdrOutput ||
         !params.depthInput || !params.velocityInput ||
         params.worldHdrInput == params.worldHdrOutput ||
         params.renderWidth < 64u || params.renderHeight < 64u ||
@@ -1582,9 +1675,23 @@ bool evaluateDlssSr(const DlssSrEvalParams& params) noexcept
         const sl::Result optRes = runtime.setDlssOptions(viewport, opts);
         if (optRes != sl::Result::eOk && optRes != sl::Result::eWarnOutOfVRAM)
         {
+            constexpr std::uint32_t kMaxDlssSrTransientRetries = 3u;
+            runtime.dlssSrHealthyFrames = 0u;
+            ++runtime.dlssSrTransientFailures;
+            if (runtime.dlssSrTransientFailures > kMaxDlssSrTransientRetries)
+            {
+                runtime.dlssSrFailed = true;
+                runtime.dlssSrRetryNotBeforeTick = 0u;
+            }
+            else
+            {
+                runtime.dlssSrRetryNotBeforeTick =
+                    GetTickCount64() + 5000ULL * static_cast<std::uint64_t>(runtime.dlssSrTransientFailures);
+            }
             LL_WARNS("Firedodo") << "[StreamlineDLSS] slDLSSSetOptions failed result="
-                                 << static_cast<int>(optRes) << LL_ENDL;
-            runtime.dlssSrFailed = true;
+                                 << static_cast<int>(optRes)
+                                 << " attempt=" << runtime.dlssSrTransientFailures
+                                 << (runtime.dlssSrFailed ? " (disabled)" : " (will retry)") << LL_ENDL;
             disableDlssSr(false);
             return false;
         }
@@ -1675,7 +1782,18 @@ bool evaluateDlssSr(const DlssSrEvalParams& params) noexcept
 
     const sl::Result evalRes = runtime.evaluateFeature(
         sl::kFeatureDLSS, *token, inputs, numInputs, params.cmdList);
-    const bool evalOk = (evalRes == sl::Result::eOk);
+    // Streamline returns eWarnOutOfVRAM (39) as a non-fatal warning when VRAM is tight while still
+    // recording the DLSS compute pass onto params.cmdList (matching slDLSSSetOptions & sl.dlss_g).
+    const bool evalOk = (evalRes == sl::Result::eOk || evalRes == sl::Result::eWarnOutOfVRAM);
+    if (evalRes == sl::Result::eWarnOutOfVRAM)
+    {
+        const std::uint64_t nowTick = GetTickCount64();
+        if (runtime.dlssSrLastVramWarnTick == 0u || (nowTick - runtime.dlssSrLastVramWarnTick) >= 10000ULL)
+        {
+            runtime.dlssSrLastVramWarnTick = nowTick;
+            LL_WARNS("Firedodo") << "[StreamlineDLSS] slEvaluateFeature(kFeatureDLSS) returned eWarnOutOfVRAM (39); keeping DLSS active." << LL_ENDL;
+        }
+    }
 
     D3D12_RESOURCE_BARRIER postBarriers[7]{};
     UINT postCount = 0u;
@@ -1714,10 +1832,31 @@ bool evaluateDlssSr(const DlssSrEvalParams& params) noexcept
 
     if (!evalOk)
     {
+        constexpr std::uint32_t kMaxDlssSrTransientRetries = 3u;
+        runtime.dlssSrHealthyFrames = 0u;
+        ++runtime.dlssSrTransientFailures;
+        if (runtime.dlssSrTransientFailures > kMaxDlssSrTransientRetries)
+        {
+            runtime.dlssSrFailed = true;
+            runtime.dlssSrRetryNotBeforeTick = 0u;
+        }
+        else
+        {
+            runtime.dlssSrRetryNotBeforeTick =
+                GetTickCount64() + 5000ULL * static_cast<std::uint64_t>(runtime.dlssSrTransientFailures);
+        }
         LL_WARNS("Firedodo") << "[StreamlineDLSS] slEvaluateFeature(kFeatureDLSS) failed result="
-                             << static_cast<int>(evalRes) << LL_ENDL;
-        runtime.dlssSrFailed = true;
+                             << static_cast<int>(evalRes)
+                             << " attempt=" << runtime.dlssSrTransientFailures
+                             << (runtime.dlssSrFailed ? " (disabled)" : " (will retry)") << LL_ENDL;
+        disableDlssSr(false);
         return false;
+    }
+    runtime.dlssSrRetryNotBeforeTick = 0u;
+    if (runtime.dlssSrTransientFailures > 0u && ++runtime.dlssSrHealthyFrames >= 30u)
+    {
+        runtime.dlssSrTransientFailures = 0u;
+        runtime.dlssSrHealthyFrames = 0u;
     }
     return true;
 #else
@@ -1729,7 +1868,8 @@ bool evaluateDlssSr(const DlssSrEvalParams& params) noexcept
 bool evaluateDlssRr(const DlssRrEvalParams& params) noexcept
 {
 #if defined(FIREDODO_STREAMLINE_SDK_2_14_16)
-    if (!isDlssRrSupported() || !params.cmdList || !params.worldHdrInput || !params.worldHdrOutput ||
+    if (!isDlssRrSupported() || isDlssRrInRetryCooldown() ||
+        !params.cmdList || !params.worldHdrInput || !params.worldHdrOutput ||
         !params.depthInput || !params.velocityInput ||
         !params.diffuseAlbedoGuide || !params.specularAlbedoGuide || !params.normalRoughnessGuide ||
         params.worldHdrInput == params.worldHdrOutput ||
@@ -1810,9 +1950,23 @@ bool evaluateDlssRr(const DlssRrEvalParams& params) noexcept
     const sl::Result optRes = runtime.setDlssDOptions(viewport, opts);
     if (optRes != sl::Result::eOk && optRes != sl::Result::eWarnOutOfVRAM)
     {
+        constexpr std::uint32_t kMaxDlssRrTransientRetries = 3u;
+        runtime.dlssRrHealthyFrames = 0u;
+        ++runtime.dlssRrTransientFailures;
+        if (runtime.dlssRrTransientFailures > kMaxDlssRrTransientRetries)
+        {
+            runtime.dlssRrFailed = true;
+            runtime.dlssRrRetryNotBeforeTick = 0u;
+        }
+        else
+        {
+            runtime.dlssRrRetryNotBeforeTick =
+                GetTickCount64() + 5000ULL * static_cast<std::uint64_t>(runtime.dlssRrTransientFailures);
+        }
         LL_WARNS("Firedodo") << "[StreamlineDLSSRR] slDLSSDSetOptions failed result="
-                             << static_cast<int>(optRes) << LL_ENDL;
-        runtime.dlssRrFailed = true;
+                             << static_cast<int>(optRes)
+                             << " attempt=" << runtime.dlssRrTransientFailures
+                             << (runtime.dlssRrFailed ? " (disabled)" : " (will retry)") << LL_ENDL;
         disableDlssRr(false);
         return false;
     }
@@ -1838,40 +1992,46 @@ bool evaluateDlssRr(const DlssRrEvalParams& params) noexcept
         return false;
     }
 
-    static bool sTransparencyHintSupported = true;
-    static bool sLoggedTransHintActive = false;
-    ID3D12Resource* const transHintTex = sTransparencyHintSupported ? params.transparencyHintInput : nullptr;
+    ID3D12Resource* const transHintTex =
+        runtime.dlssRrTransparencyHintSupported ? params.transparencyHintInput : nullptr;
+    ID3D12Resource* const sssGuideTex =
+        runtime.dlssRrSssGuideSupported ? params.sssGuideInput : nullptr;
 
-    D3D12_RESOURCE_BARRIER preBarriers[8]{};
+    D3D12_RESOURCE_BARRIER preBarriers[10]{};
     UINT preCount = 0u;
-    appendUniqueSlBarrier(preBarriers, preCount, 8u, params.worldHdrInput,
+    appendUniqueSlBarrier(preBarriers, preCount, 10u, params.worldHdrInput,
         params.worldHdrInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    appendUniqueSlBarrier(preBarriers, preCount, 8u, params.depthInput,
+    appendUniqueSlBarrier(preBarriers, preCount, 10u, params.depthInput,
         params.depthInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    appendUniqueSlBarrier(preBarriers, preCount, 8u, params.velocityInput,
+    appendUniqueSlBarrier(preBarriers, preCount, 10u, params.velocityInput,
         params.velocityInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     if (params.reactiveMaskInput)
     {
-        appendUniqueSlBarrier(preBarriers, preCount, 8u, params.reactiveMaskInput,
+        appendUniqueSlBarrier(preBarriers, preCount, 10u, params.reactiveMaskInput,
             params.reactiveMaskInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
     if (transHintTex)
     {
-        appendUniqueSlBarrier(preBarriers, preCount, 8u, transHintTex,
+        appendUniqueSlBarrier(preBarriers, preCount, 10u, transHintTex,
             params.transparencyHintInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+    if (sssGuideTex)
+    {
+        appendUniqueSlBarrier(preBarriers, preCount, 10u, sssGuideTex,
+            params.sssGuideInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
     if (params.exposureInput)
     {
-        appendUniqueSlBarrier(preBarriers, preCount, 8u, params.exposureInput,
+        appendUniqueSlBarrier(preBarriers, preCount, 10u, params.exposureInput,
             params.exposureInputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
     const UINT inputPreCount = preCount;
     if (params.worldHdrOutputStateBefore != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
     {
-        appendUniqueSlBarrier(preBarriers, preCount, 8u, params.worldHdrOutput,
+        appendUniqueSlBarrier(preBarriers, preCount, 10u, params.worldHdrOutput,
             params.worldHdrOutputStateBefore, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
-    else if (preCount < 8u)
+    else if (preCount < 10u)
     {
         D3D12_RESOURCE_BARRIER& uavPre = preBarriers[preCount++];
         uavPre = {};
@@ -1896,6 +2056,7 @@ bool evaluateDlssRr(const DlssRrEvalParams& params) noexcept
     sl::Resource resHitDist{sl::ResourceType::eTex2d, params.hitDistanceGuide, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
     sl::Resource resReactive{sl::ResourceType::eTex2d, params.reactiveMaskInput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
     sl::Resource resTransHint{sl::ResourceType::eTex2d, transHintTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    sl::Resource resSssGuide{sl::ResourceType::eTex2d, sssGuideTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
     sl::Resource resExposure{sl::ResourceType::eTex2d, params.exposureInput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
 
     constexpr auto life = sl::ResourceLifecycle::eValidUntilEvaluate;
@@ -1909,9 +2070,10 @@ bool evaluateDlssRr(const DlssRrEvalParams& params) noexcept
     sl::ResourceTag tagHitDist{&resHitDist, sl::kBufferTypeSpecularHitDistance, life, &renderExtent};
     sl::ResourceTag tagReactive{&resReactive, sl::kBufferTypeBiasCurrentColorHint, life, &renderExtent};
     sl::ResourceTag tagTransHint{&resTransHint, sl::kBufferTypeTransparencyHint, life, &renderExtent};
+    sl::ResourceTag tagSssGuide{&resSssGuide, sl::kBufferTypeScreenSpaceSubsurfaceScatteringGuide, life, &renderExtent};
     sl::ResourceTag tagExposure{&resExposure, sl::kBufferTypeExposure, life, &exposureExtent};
 
-    const sl::BaseStructure* inputs[13]{};
+    const sl::BaseStructure* inputs[14]{};
     std::uint32_t numInputs = 0u;
     inputs[numInputs++] = &viewport;
     inputs[numInputs++] = &tagColorIn;
@@ -1926,27 +2088,54 @@ bool evaluateDlssRr(const DlssRrEvalParams& params) noexcept
     if (params.exposureInput) inputs[numInputs++] = &tagExposure;
     const std::uint32_t baseNumInputs = numInputs;
     if (transHintTex) inputs[numInputs++] = &tagTransHint;
+    const std::uint32_t withTransNumInputs = numInputs;
+    if (sssGuideTex) inputs[numInputs++] = &tagSssGuide;
 
     sl::Result evalRes = runtime.evaluateFeature(
         sl::kFeatureDLSS_RR, *token, inputs, numInputs, params.cmdList);
-    if (transHintTex && evalRes != sl::Result::eOk)
+    auto isRrEvalAcceptable = [](sl::Result r) noexcept -> bool {
+        return r == sl::Result::eOk || r == sl::Result::eWarnOutOfVRAM;
+    };
+    if (sssGuideTex && !isRrEvalAcceptable(evalRes))
     {
-        sTransparencyHintSupported = false;
+        runtime.dlssRrSssGuideSupported = false;
+        LL_WARNS("Firedodo") << "[StreamlineDLSSRR] kBufferTypeScreenSpaceSubsurfaceScatteringGuide rejected (result="
+                             << static_cast<int>(evalRes) << "), disabling for session and retrying." << LL_ENDL;
+        evalRes = runtime.evaluateFeature(
+            sl::kFeatureDLSS_RR, *token, inputs, withTransNumInputs, params.cmdList);
+    }
+    else if (sssGuideTex && isRrEvalAcceptable(evalRes) && !runtime.dlssRrLoggedSssGuideActive)
+    {
+        runtime.dlssRrLoggedSssGuideActive = true;
+        LL_INFOS("Firedodo") << "[StreamlineDLSSRR] kBufferTypeScreenSpaceSubsurfaceScatteringGuide active." << LL_ENDL;
+    }
+    if (transHintTex && !isRrEvalAcceptable(evalRes))
+    {
+        runtime.dlssRrTransparencyHintSupported = false;
         LL_WARNS("Firedodo") << "[StreamlineDLSSRR] kBufferTypeTransparencyHint rejected (result="
                              << static_cast<int>(evalRes) << "), disabling for session and retrying." << LL_ENDL;
         evalRes = runtime.evaluateFeature(
             sl::kFeatureDLSS_RR, *token, inputs, baseNumInputs, params.cmdList);
     }
-    else if (transHintTex && evalRes == sl::Result::eOk && !sLoggedTransHintActive)
+    else if (transHintTex && isRrEvalAcceptable(evalRes) && !runtime.dlssRrLoggedTransHintActive)
     {
-        sLoggedTransHintActive = true;
+        runtime.dlssRrLoggedTransHintActive = true;
         LL_INFOS("Firedodo") << "[StreamlineDLSSRR] kBufferTypeTransparencyHint active." << LL_ENDL;
     }
-    const bool evalOk = (evalRes == sl::Result::eOk);
+    const bool evalOk = isRrEvalAcceptable(evalRes);
+    if (evalRes == sl::Result::eWarnOutOfVRAM)
+    {
+        const std::uint64_t nowTick = GetTickCount64();
+        if (runtime.dlssRrLastVramWarnTick == 0u || (nowTick - runtime.dlssRrLastVramWarnTick) >= 10000ULL)
+        {
+            runtime.dlssRrLastVramWarnTick = nowTick;
+            LL_WARNS("Firedodo") << "[StreamlineDLSSRR] slEvaluateFeature(kFeatureDLSS_RR) returned eWarnOutOfVRAM (39); keeping DLSS-RR active." << LL_ENDL;
+        }
+    }
 
-    D3D12_RESOURCE_BARRIER postBarriers[8]{};
+    D3D12_RESOURCE_BARRIER postBarriers[10]{};
     UINT postCount = 0u;
-    for (UINT i = 0u; i < inputPreCount && postCount < 7u; ++i)
+    for (UINT i = 0u; i < inputPreCount && postCount < 9u; ++i)
     {
         const D3D12_RESOURCE_BARRIER& pb = preBarriers[i];
         if (pb.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || !pb.Transition.pResource) continue;
@@ -1981,10 +2170,31 @@ bool evaluateDlssRr(const DlssRrEvalParams& params) noexcept
 
     if (!evalOk)
     {
+        constexpr std::uint32_t kMaxDlssRrTransientRetries = 3u;
+        runtime.dlssRrHealthyFrames = 0u;
+        ++runtime.dlssRrTransientFailures;
+        if (runtime.dlssRrTransientFailures > kMaxDlssRrTransientRetries)
+        {
+            runtime.dlssRrFailed = true;
+            runtime.dlssRrRetryNotBeforeTick = 0u;
+        }
+        else
+        {
+            runtime.dlssRrRetryNotBeforeTick =
+                GetTickCount64() + 5000ULL * static_cast<std::uint64_t>(runtime.dlssRrTransientFailures);
+        }
         LL_WARNS("Firedodo") << "[StreamlineDLSSRR] slEvaluateFeature(kFeatureDLSS_RR) failed result="
-                             << static_cast<int>(evalRes) << LL_ENDL;
-        runtime.dlssRrFailed = true;
+                             << static_cast<int>(evalRes)
+                             << " attempt=" << runtime.dlssRrTransientFailures
+                             << (runtime.dlssRrFailed ? " (disabled)" : " (will retry)") << LL_ENDL;
+        disableDlssRr(false);
         return false;
+    }
+    runtime.dlssRrRetryNotBeforeTick = 0u;
+    if (runtime.dlssRrTransientFailures > 0u && ++runtime.dlssRrHealthyFrames >= 30u)
+    {
+        runtime.dlssRrTransientFailures = 0u;
+        runtime.dlssRrHealthyFrames = 0u;
     }
     return true;
 #else
@@ -2807,6 +3017,7 @@ void disableLiveFrameGen(bool freeResources) noexcept
     runtime.liveFgRenderWidth = 0u;
     runtime.liveFgRenderHeight = 0u;
     runtime.liveFgFormat = 0u;
+    runtime.liveFgUiRecomp = false;
 #else
     (void)freeResources;
 #endif
@@ -3037,13 +3248,23 @@ bool prepareLiveFrameGenPresent(
         return false;
     }
 
+    // Enable Streamline UI recomposition on SDR backbuffers (where HUDLess + premultiplied sRGB UI
+    // match backbuffer space exactly) so optical flow never warps chat/UI glyphs while typing.
+    const bool wantUiRecomp = (swap.Format == DXGI_FORMAT_R8G8B8A8_UNORM);
+    if (runtime.liveFgEnabled && runtime.liveFgUiRecomp != wantUiRecomp)
+    {
+        // Streamline requires recreating the DLSS-G feature when enableUserInterfaceRecomposition changes.
+        disableLiveFrameGen(true);
+    }
+
     const bool configChanged =
         !runtime.liveFgEnabled ||
         runtime.liveFgWidth != inputs.width ||
         runtime.liveFgHeight != inputs.height ||
         runtime.liveFgRenderWidth != inputs.renderWidth ||
         runtime.liveFgRenderHeight != inputs.renderHeight ||
-        runtime.liveFgFormat != static_cast<std::uint32_t>(swap.Format);
+        runtime.liveFgFormat != static_cast<std::uint32_t>(swap.Format) ||
+        runtime.liveFgUiRecomp != wantUiRecomp;
     if (configChanged)
     {
         sl::DLSSGOptions options{};
@@ -3053,7 +3274,7 @@ bool prepareLiveFrameGenPresent(
         options.flags = sl::DLSSGFlags{};
         // Streamline 2.14.16 sl_dlss_g.h: eBlockNoClientQueues is Vulkan-only; D3D12 always uses eBlockPresentingClientQueue.
         options.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
-        options.enableUserInterfaceRecomposition = sl::Boolean::eFalse;
+        options.enableUserInterfaceRecomposition = wantUiRecomp ? sl::Boolean::eTrue : sl::Boolean::eFalse;
         options.numBackBuffers = swap.BufferCount;
         options.mvecDepthWidth = inputs.renderWidth;
         options.mvecDepthHeight = inputs.renderHeight;
@@ -3085,10 +3306,12 @@ bool prepareLiveFrameGenPresent(
         runtime.liveFgRenderWidth = inputs.renderWidth;
         runtime.liveFgRenderHeight = inputs.renderHeight;
         runtime.liveFgFormat = static_cast<std::uint32_t>(swap.Format);
+        runtime.liveFgUiRecomp = wantUiRecomp;
         LL_INFOS("Firedodo") << "[StreamlineFG] DLSS 3 Frame Generation activated ("
                              << inputs.renderWidth << "x" << inputs.renderHeight
                              << " -> " << inputs.width << "x" << inputs.height
                              << ", fmt=" << runtime.liveFgFormat
+                             << ", uiRecomp=" << (wantUiRecomp ? 1 : 0)
                              << ", buffers=" << swap.BufferCount << ")" << LL_ENDL;
     }
 

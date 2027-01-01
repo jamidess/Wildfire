@@ -35,6 +35,7 @@ namespace firedodo_d3d12_cutover
         const firedodo_weather::FiredodoWeatherFrameSnapshot& weatherSnap;
         float eepCloudCoverage = 0.0f;
         std::array<float, 2> eepCloudScroll{0.0f, 0.0f};
+        U64 regionHandle = 0u;
     };
 
     struct DirectNativeWeatherVolCloudsContext
@@ -48,6 +49,8 @@ namespace firedodo_d3d12_cutover
         U32 renderH = 0u;
         ID3D12Resource* sceneDepthRes = nullptr;
         ID3D12Resource* reactiveMaskRes = nullptr;
+        ID3D12Resource* alphaOptDepthRes = nullptr;
+        ID3D12Resource* preAlphaHdrRes = nullptr;
         ID3D12Resource* worldHdrRes = nullptr;
         const std::array<float, 16>& invViewProj;
         const std::array<float, 16>& prevViewProjForCurrCamRel;
@@ -67,6 +70,8 @@ namespace firedodo_d3d12_cutover
         bool worldTeleported = false;
         bool worldHdrAlreadyUav = false;
         bool runningOnComputeQueue = false;
+        U64 regionHandle = 0u;
+        firedodo_weather::WeatherDaylight weatherDaylight{};
     };
 
     bool ensureDirectNativeWeatherCloudMapResourcesLocked(
@@ -85,13 +90,23 @@ namespace firedodo_d3d12_cutover
     bool recordDirectNativeWeatherVolCloudsPassLocked(
         const DirectNativeWeatherVolCloudsContext& ctx) noexcept;
 
-    // Region Water 9C Step 3: Lazy 256x256 R32_FLOAT terrain heightfield upload to GPU SRV 8255u.
+    // Puts new maps of the ground on the graphics card. outPlaces: the corner and 1 / width of each map that is there,
+    // 0 = none. False when there is none at all.
     bool syncDirectNativeWaterTerrainHeightLocked(
         FiredodoD3D12NativeCutoverState& st,
         DirectNativeNextGenState& ng,
         D3D12FramePerfStats& perf,
         ID3D12GraphicsCommandList* cmdList,
-        U32 frameSlot) noexcept;
+        const std::array<SeaLandMap, 2>& land,
+        std::array<std::array<float, 3>, 2>& outPlaces) noexcept;
+
+    // Shows the shaders the land that stops the waves (SRV 8255u): the ground, or the ground raised to the things in the
+    // sea (recordDirectNativeSeaBedPassLocked)
+    void bindDirectNativeWaterLandLocked(
+        FiredodoD3D12NativeCutoverState& st,
+        DirectNativeNextGenState& ng,
+        U32 frameSlot,
+        ID3D12Resource* land) noexcept;
 
     void releaseDirectNativeWeatherCloudsAuxResourcesLocked() noexcept;
 } // namespace firedodo_d3d12_cutover

@@ -73,6 +73,9 @@ public:
 
     void fade(bool in);     // ## Zi: Fade teleport screens
 
+    // Is nothing seen of what lies under it? It is while it fades in and out.
+    bool coversAll() const;
+
     void setStartupComplete();
 
     // we have to preload local textures to make sure they won't be grey

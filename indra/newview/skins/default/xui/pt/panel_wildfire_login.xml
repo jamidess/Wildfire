@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<panel name="panel_login">
+  <panel.string name="forgot_password_url">http://secondlife.com/account/request.php?lang=pt</panel.string>
+  <panel.string name="ServerComboTooltip">Uma grade conhecida ou uma URI de grade</panel.string>
+  <panel name="login">
+    <panel.string name="another_account">Outra conta</panel.string>
+    <panel.string name="welcome">Boas-vindas</panel.string>
+    <panel.string name="password_needed">falta a senha</panel.string>
+    <panel.string name="ask_username">Digite seu nome de usuário para entrar.</panel.string>
+    <panel.string name="ask_password">Digite a senha desta conta para entrar.</panel.string>
+    <panel.string name="new_password">Nova senha</panel.string>
+    <panel.string name="saved_password">Usar a senha salva</panel.string>
+    <panel.string name="add_grid">Adicionar uma grade...</panel.string>
+    <panel.string name="mode">Modo:</panel.string>
+    <panel.string name="version">Versão [VERSION]</panel.string>
+    <panel.string name="pause_film">Pausar filme</panel.string>
+    <panel.string name="play_film">Reproduzir filme</panel.string>
+    <wildfire_field label="Nome de usuário" name="username_edit" tool_tip="Nome de usuário escolhido no cadastro, como &quot;berndschmidt12&quot; ou &quot;Love Sun&quot;" />
+    <wildfire_field label="Senha" name="password_edit" />
+    <wildfire_button label="Mostrar" name="password_show_btn" tool_tip="Mostrar senha" />
+    <wildfire_button label="Ocultar" name="password_hide_btn" tool_tip="Ocultar senha" />
+    <wildfire_button label="Salvar nome de usuário" name="remember_username_check" />
+    <wildfire_button label="Salvar senha" name="remember_check" />
+    <wildfire_button label="Entrar" name="connect_btn" />
+    <panel name="start_location_panel">
+      <wildfire_pick label="Nome da região" name="start_location_combo" tool_tip="Local de início">
+        <wildfire_pick.item label="Última localização" name="MyLastLocation" />
+        <wildfire_pick.item label="Casa" name="MyHome" />
+        <wildfire_pick.item label="Digitar o nome da região..." name="Typeregionname" />
+      </wildfire_pick>
+    </panel>
+    <panel name="grid_panel">
+      <wildfire_pick label="Endereço da grade" name="server_combo" />
+    </panel>
+    <wildfire_button label="Nova senha" name="password_new_btn" />
+    <wildfire_button label="Remover conta" name="remove_user_btn" tool_tip="Excluir este nome de usuário" />
+    <wildfire_button label="Outra conta" name="another_account_btn" />
+    <wildfire_button label="Contas salvas" name="saved_accounts_btn" />
+    <wildfire_button label="Configurações" name="preferences_btn" />
+    <wildfire_button label="Status da grade" name="grid_status_btn" />
+    <wildfire_button label="Esqueceu a senha?" name="forgot_password_btn" />
+    <wildfire_button label="Criar uma conta" name="create_account_btn" />
+    <wildfire_pick name="mode_combo" tool_tip="Escolha o estilo de viewer que você conhece melhor para ajustar os padrões às suas necessidades.">
+      <wildfire_pick.item label="Moderno" name="Modern" />
+      <wildfire_pick.item label="Híbrido" name="Hybrid" />
+      <wildfire_pick.item label="Texto" name="Text" />
+    </wildfire_pick>
+    <wildfire_button label="Tela de login clássica" name="firestorm_login_btn" />
+  </panel>
+</panel>

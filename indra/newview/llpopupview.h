@@ -55,8 +55,12 @@ public:
     popup_list_t getCurrentPopups() { return mPopups; }
     bool hasVisiblePaintPopup() const;
 
+    // Is something being drawn on top of everything else just now? It may have been drawn in its own place already.
+    static bool isDrawing() { return sDrawing; }
+
 private:
     bool handleMouseEvent(std::function<bool(LLView*, S32, S32)>, std::function<bool(LLView*)>, S32 x, S32 y, bool close_popups);
     popup_list_t mPopups;
+    static bool sDrawing;
 };
 #endif //LL_LLROOTVIEW_H

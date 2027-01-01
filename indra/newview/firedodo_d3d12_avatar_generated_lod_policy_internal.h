@@ -454,6 +454,27 @@ inline constexpr float kCloseInspectionMaxAvatarTriangles = 1200000.0f;
 inline constexpr float kAlphaHairNoDecimationDistMeters = 16.0f;
 inline constexpr float kSourceLodNearDistMeters = 12.0f;
 
+// Per-slice alpha/hair guard: layered alpha-blended / alpha-masked rigged slices (hair strands,
+// bangs, eyelashes, lace) stay strictly L0 within 16 m and cap at topology-preserving L1 beyond.
+// Opaque slices inherit the avatar-level decision already guarded with real avatarL0Tris in
+// selectAvatarLevel() (so >500k / >1.2M tri avatars are not overridden back to L0 per slice).
+inline std::uint8_t applyAlphaHairLodGuard(
+    std::uint8_t selectedLevel,
+    float avatarDistMeters,
+    bool isAlphaOrMaskSlice) noexcept
+{
+    if (selectedLevel == 0u || !isAlphaOrMaskSlice)
+    {
+        return selectedLevel;
+    }
+    if (!(avatarDistMeters > 0.0f) || !std::isfinite(avatarDistMeters) ||
+        avatarDistMeters <= kAlphaHairNoDecimationDistMeters)
+    {
+        return 0u;
+    }
+    return std::min<std::uint8_t>(selectedLevel, 1u);
+}
+
 inline std::uint8_t applyNearAvatarAndAlphaLodGuard(
     std::uint8_t selectedLevel,
     float avatarDistMeters,
@@ -467,15 +488,7 @@ inline std::uint8_t applyNearAvatarAndAlphaLodGuard(
     }
     if (isAlphaOrMaskSlice)
     {
-        // Layered alpha-blended / alpha-masked rigged slices (hair strands, bangs, eyelashes, lace)
-        // must never be simplified independently within 16 m, and beyond 16 m stay capped at L1
-        // (topology-preserving) so meshopt_simplifySloppy (L2/L3) never welds adjacent strands.
-        if (!(avatarDistMeters > 0.0f) || !std::isfinite(avatarDistMeters) ||
-            avatarDistMeters <= kAlphaHairNoDecimationDistMeters)
-        {
-            return 0u;
-        }
-        return std::min<std::uint8_t>(selectedLevel, 1u);
+        return applyAlphaHairLodGuard(selectedLevel, avatarDistMeters, true);
     }
     if (avatarDistMeters > 0.0f && std::isfinite(avatarDistMeters))
     {

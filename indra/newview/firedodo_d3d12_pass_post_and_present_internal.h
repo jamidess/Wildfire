@@ -37,12 +37,15 @@ namespace firedodo_d3d12_cutover
         float frameCamNearZ = 0.1f;
         float frameCamFarZ = 1024.0f;
         bool skipHandDenoiseForDlssRr = false;
+        bool restirTemporalDenoiseActive = false;
         ID3D12Resource* reactiveMaskTex = nullptr;
         ID3D12Resource* dxrHitDistTex = nullptr;
         ID3D12Resource* dxrRestirDiTex = nullptr;
         ID3D12Resource* dxrDiffGiTex = nullptr;
         const std::array<float, 16>& invViewProj;
         const std::array<float, 16>& prevViewProjForCurrCamRel;
+        float frameDeltaSec = 1.0f / 60.0f;
+        bool restirGiActive = false;
     };
 
     void recordDirectNativeDxrDenoiseCompositeLocked(
@@ -103,6 +106,11 @@ namespace firedodo_d3d12_cutover
         U64 pktFrameIndex = 0u;
         bool frameCubeSnapshotFlag = false;
         bool fsr3EvaluatedThisFrame = false;
+        float pktWaterHeight = 20.0f;
+        firedodo_weather::WeatherDaylight weatherDaylight{};
+        std::array<float, 3> pktSunDir{0.0f, 0.0f, 1.0f};
+        float elapsedTimeSec = 0.0f;
+        bool weatherShelterCurrentThisFrame = false;
     };
 
     void recordDirectNativeVrsTaaAndPostTonemapLocked(

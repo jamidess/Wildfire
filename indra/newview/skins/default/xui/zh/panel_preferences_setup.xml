@@ -31,14 +31,7 @@
 			<text name="home_page_label_l">瀏覽器首頁：</text>
 		</panel>
 		<panel label="檔案夾" name="tab-dir">
-			<text name="cache_size_label_l">快取大小（[https://wiki.firestormviewer.org/cache 需要幫助？]）：</text>
-			<text name="text_box5">mb</text>
-			<text name="asset_cache_size_label_l">
-				資料資源（資產）快取：
-			</text>
-			<text name="asset_text_box5">
-				mb
-			</text>
+			<text name="one_cache_size_label">快取大小：</text>
 			<button label="清除庫存快取" name="ClearInventoryCache" />
 			<text name="Cache location">快取位置：</text>
 			<button label="打開" label_selected="打開" name="open_cache" />

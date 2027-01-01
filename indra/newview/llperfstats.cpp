@@ -36,6 +36,11 @@
 #include <llthread.h>
 
 extern LLControlGroup gSavedSettings;
+#if LL_WINDOWS
+extern bool firedodoDynamicResolutionActsFirst(bool lowering) noexcept;
+#else
+static bool firedodoDynamicResolutionActsFirst(bool) noexcept { return false; }
+#endif
 
 namespace LLPerfStats
 {
@@ -416,6 +421,13 @@ namespace LLPerfStats
         // 1) Is the target frame time lower than current?
         if ((target_frame_time_raw + time_buf) <= tot_frame_time_raw)
         {
+            // <FS:Firedodo> A smaller picture of the world comes first, before figures and view distance are cut
+            if (firedodoDynamicResolutionActsFirst(true))
+            {
+                LLPerfStats::lastGlobalPrefChange = gFrameCount;
+                return;
+            }
+
             if (target_frame_time_raw - time_buf >= getMeanTotalFrameTime())
             {
                 belowTargetFPS = false;
@@ -526,6 +538,11 @@ namespace LLPerfStats
                     // we've reached the target and stayed long enough to consider stable.
                     // turn off if we are not locked.
                     tunables.updateUserAutoTuneEnabled(false);
+                }
+                // <FS:Firedodo> Time to spare first gives the world its full quality back
+                if (firedodoDynamicResolutionActsFirst(false))
+                {
+                    return;
                 }
                 if (renderAvatarMaxART_ns > 0 &&
                     LLPerfStats::tunedAvatars > 0 &&

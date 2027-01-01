@@ -38,6 +38,7 @@
 #include "llvoiceclient.h"
 #include "llviewermedia.h"
 #include "llviewerregion.h"
+#include "llworld.h"
 #include "llprogressview.h"
 #include "llcallbacklist.h"
 #include "llstartup.h"
@@ -466,10 +467,15 @@ void init_audio()
     }
 }
 
+namespace firedodo_d3d12_cutover
+{
+    bool firedodoTryReadPublishedOceanWaveHeight(float camX, float camY, float& outWaveDispZ) noexcept;
+}
+
 namespace
 {
     // Section 9E: Smooth camera submergence factor [0..1] across effective wave-displaced waterline
-    // (evaluated via CPU copy of the 256m-periodic wave function) to eliminate harsh air/water audio pops.
+    // (preferring live GPU FFT ocean height with CPU Gerstner fallback) to eliminate harsh air/water audio pops.
     float firedodoComputeSmoothCameraSubmergence01() noexcept
     {
         LLViewerRegion* region = gAgent.getRegion();
@@ -483,35 +489,16 @@ namespace
         const auto weatherSnap = firedodo_weather::readGlobalWeatherSnapshot();
 
         float waveOffsetZ = 0.0f;
-        if ((weatherSnap.active || weatherSnap.enhancedEepActive) &&
+        if (weatherSnap.hasEnhancedWater() &&
             weatherSnap.waterWaveStrength > 1e-3f &&
             weatherSnap.waterGeoWaveScale > 1e-3f)
         {
-            float w1x = 1.05f, w1y = -0.42f, w2x = 1.11f, w2y = -1.16f, nScaleX = 2.0f;
-            LLSettingsWater::ptr_t pwater = LLEnvironment::instance().getCurrentWater();
-            if (pwater)
+            // Flat water until the graphics card has told how high the wave at the camera is
+            if (!firedodo_d3d12_cutover::firedodoTryReadPublishedOceanWaveHeight(
+                    camPos.mV[VX], camPos.mV[VY], waveOffsetZ))
             {
-                const LLVector2 w1 = pwater->getWave1Dir();
-                const LLVector2 w2 = pwater->getWave2Dir();
-                const LLVector3 ns = pwater->getNormalScale();
-                w1x = w1.mV[VX];
-                w1y = w1.mV[VY];
-                w2x = w2.mV[VX];
-                w2y = w2.mV[VY];
-                nScaleX = ns.mV[VX];
+                waveOffsetZ = 0.0f;
             }
-            const auto waveParams = firedodo_weather::makeRegionWaterWaveParams(weatherSnap);
-            waveOffsetZ = firedodo_weather::evalRegionWaterWaveHeightCpu(
-                camPos.mV[VX],
-                camPos.mV[VY],
-                weatherSnap.waterWavePhaseTimeSec,
-                w1x, w1y, w2x, w2y,
-                weatherSnap.windXY[0],
-                weatherSnap.windXY[1],
-                nScaleX,
-                weatherSnap.waterWaveStrength,
-                weatherSnap.waterGeoWaveScale,
-                &waveParams);
         }
 
         const float effectiveWaterZ = baseWaterZ + waveOffsetZ;
@@ -714,13 +701,18 @@ void audio_update_wind(bool force_update)
             return;
         }
 
-        // mute wind when not flying
-        // <FS:Ansarriel> FIRE-12819: Disable wind sounds while under water
-        //if (gAgent.getFlying())
-        if (gAgent.getFlying() && isAgentAvatarValid() && !gAgentAvatarp->mBelowWater)
-        // </FS:Ansariel>
+        // Phase 4: Drive LGPL Hybrid Weather Audio (rain, indoor roof patter, wind/blizzard, delayed thunder)
+        const auto wSnap = firedodo_weather::readGlobalWeatherSnapshot();
+        static LLCachedControl<bool> mute_when_min(gSavedSettings, "MuteWhenMinimized");
+        const bool minimizedMuted = (!gViewerWindow->getActive() && mute_when_min());
+        const bool progressMuted = gViewerWindow->getShowProgress();
+        const bool canAudible = wSnap.hasWeatherAudio() && !minimizedMuted && !progressMuted;
+
+        // Mute legacy SL flying wind synth while Wildfire Weather Audio is active so flying avatars
+        // don't hear SL's resonant whistling LLWindGen layered on top of local weather wind.
+        if (gAgent.getFlying() && isAgentAvatarValid() && !gAgentAvatarp->mBelowWater && !canAudible)
         {
-            // volume increases by volume_delta, up to no more than max_wind_volume
+            // volume decreases/increases smoothly up to max_wind_volume
             gAudiop->mMaxWindGain = llmin(gAudiop->mMaxWindGain + volume_delta, max_wind_volume);
         }
         else
@@ -731,14 +723,8 @@ void audio_update_wind(bool force_update)
 
         gAudiop->updateWind(gRelativeWindVec, gAgentCamera.getCameraPositionAgent()[VZ] - gAgent.getRegion()->getWaterHeight());
 
-        // Phase 4: Drive LGPL Hybrid Weather Audio (rain, indoor roof patter, wind/blizzard, delayed thunder)
         {
-            const auto wSnap = firedodo_weather::readGlobalWeatherSnapshot();
             firedodo_weather::WeatherAudioControlState aCtrl{};
-            static LLCachedControl<bool> mute_when_min(gSavedSettings, "MuteWhenMinimized");
-            const bool minimizedMuted = (!gViewerWindow->getActive() && mute_when_min());
-            const bool progressMuted = gViewerWindow->getShowProgress();
-            const bool canAudible = wSnap.hasWeatherAudio() && !minimizedMuted && !progressMuted;
             aCtrl.active = canAudible;
             aCtrl.masterVolume = canAudible ? (max_wind_volume * wSnap.weatherAudioVolume) : 0.0f;
             if (canAudible)
@@ -747,6 +733,7 @@ void audio_update_wind(bool force_update)
                 const float frontW = wSnap.evalCoastalFrontWeightAtXY(camPos.mV[VX], camPos.mV[VY]);
                 aCtrl.rainIntensity = wSnap.rainIntensity * frontW;
                 aCtrl.snowIntensity = wSnap.snowIntensity * frontW;
+                aCtrl.temperatureC = wSnap.temperatureC;
                 const float wx = wSnap.windXY[0];
                 const float wy = wSnap.windXY[1];
                 const float wSpeed = std::sqrt(wx * wx + wy * wy);
@@ -778,9 +765,83 @@ void audio_update_wind(bool force_update)
                         aCtrl.underRoof, aCtrl.enclosure, aCtrl.roofDistM);
                 }
                 aCtrl.underwaterFactor = firedodoComputeSmoothCameraSubmergence01();
+                aCtrl.wetness = wSnap.wetness * wSnap.evalCoastalFrontSurfaceWakeAtXY(camPos.mV[VX], camPos.mV[VY]);
+                aCtrl.sleetFactor = (wSnap.rainIntensity > 0.05f && wSnap.snowIntensity > 0.05f)
+                    ? std::clamp(std::min(wSnap.rainIntensity, wSnap.snowIntensity) * 3.0f, 0.0f, 1.0f)
+                    : 0.0f;
+                // V18: Attenuate hail audio by coastal squall front weight just like rain and snow.
+                aCtrl.hailIntensity = wSnap.hailIntensity * frontW;
+                if (LLViewerRegion* regWater = gAgent.getRegion())
+                {
+                    const float waterZ = regWater->getWaterHeight();
+                    const float altAboveWater = camPos.mV[VZ] - waterZ;
+                    if (altAboveWater > -3.0f && altAboveWater < 26.0f)
+                    {
+                        // Cached radial horizontal distance-to-water probe (CPU RAM heightmap, zero GPU stall)
+                        static LLVector3 sLastWaterProbePos(0.0f, 0.0f, -1e6f);
+                        static F64 sLastWaterProbeTime = -10.0;
+                        static float sCachedShoreProx = 0.0f;
+                        const F64 nowSec = LLTimer::getTotalSeconds();
+                        if ((nowSec - sLastWaterProbeTime) >= 0.15 ||
+                            (camPos - sLastWaterProbePos).magVecSquared() > 0.25f)
+                        {
+                            sLastWaterProbeTime = nowSec;
+                            sLastWaterProbePos = camPos;
+                            float minDistM = 999.0f;
+                            auto isWaterAt = [&](float px, float py) -> bool {
+                                LLVector3 probePt(px, py, camPos.mV[VZ]);
+                                LLVector3 localPt;
+                                if (!LLWorld::getInstance()->resolveRegionAgent(localPt, probePt))
+                                {
+                                    return false;
+                                }
+                                return LLWorld::getInstance()->resolveLandHeightAgent(probePt) < (waterZ + 0.35f);
+                            };
+                            if (isWaterAt(camPos.mV[VX], camPos.mV[VY]))
+                            {
+                                minDistM = 0.0f;
+                            }
+                            else
+                            {
+                                static constexpr float kRadii[6] = {2.0f, 5.0f, 8.5f, 12.5f, 17.5f, 23.0f};
+                                static constexpr float kCos8[8] = {1.0f, 0.7071f, 0.0f, -0.7071f, -1.0f, -0.7071f, 0.0f, 0.7071f};
+                                static constexpr float kSin8[8] = {0.0f, 0.7071f, 1.0f, 0.7071f, 0.0f, -0.7071f, -1.0f, -0.7071f};
+                                for (float r : kRadii)
+                                {
+                                    bool hit = false;
+                                    for (int d = 0; d < 8; ++d)
+                                    {
+                                        if (isWaterAt(camPos.mV[VX] + kCos8[d] * r, camPos.mV[VY] + kSin8[d] * r))
+                                        {
+                                            minDistM = r;
+                                            hit = true;
+                                            break;
+                                        }
+                                    }
+                                    if (hit) break;
+                                }
+                            }
+                            // Squared smoothstep gives a gentle perceptual rolloff over ~23 m without a cliff at the edge.
+                            const float tDist = std::clamp((minDistM - 1.5f) / 21.5f, 0.0f, 1.0f);
+                            const float sDist = 1.0f - tDist * tDist * (3.0f - 2.0f * tDist);
+                            sCachedShoreProx = sDist * sDist;
+                        }
+                        const float tAlt = std::clamp((altAboveWater - 3.0f) / 20.0f, 0.0f, 1.0f);
+                        const float sAlt = 1.0f - tAlt * tAlt * (3.0f - 2.0f * tAlt);
+                        const float altProx = sAlt * sAlt;
+                        aCtrl.waterProximity01 = sCachedShoreProx * altProx;
+                        aCtrl.oceanEnergy01 = (wSnap.waterWaveStrength > 1e-3f) ? std::clamp(wSnap.sea.heightM / 1.1f, 0.0f, 1.0f) : 0.0f;
+                    }
+                }
                 aCtrl.lightningBoltId = wSnap.lightningBoltId;
+                aCtrl.thunderCancelSerial = wSnap.thunderCancelSerial;
                 aCtrl.lightningDistanceM = wSnap.lightningDistanceM;
                 aCtrl.lightningDirXY = wSnap.lightningDirXY;
+                if (wSnap.hasSnowFootstepAudio())
+                {
+                    firedodo_weather::readWeatherSnowFootstepEvent(
+                        aCtrl.snowStepSerial, aCtrl.snowStepIntensity, aCtrl.snowStepPanR, aCtrl.snowStepIsSlush);
+                }
             }
             firedodo_weather::WeatherAudioEngine::instance().update(aCtrl);
         }

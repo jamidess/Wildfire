@@ -10,10 +10,13 @@
 #include "firedodo_d3d12_pso_library_internal.h"
 #include "lldir.h"
 #include "llerror.h"
+#define XXH_INLINE_ALL
+#include "xxhash/xxhash.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -21,490 +24,20 @@
 #include <d3dcompiler.h>
 #include <dxgi1_4.h>
 #include <filesystem>
+#include <functional>
+#include <limits>
+#include <memory>
 #include <mutex>
+#include <semaphore>
 #include <string>
 #include <thread>
 #include <type_traits>
 #include <unordered_set>
+#include <utility>
 #include <vector>
-
-extern bool gHeadlessClient;
 
 namespace firedodo_d3d12_cutover
 {
-#if defined(_WIN32)
-    namespace shader_compile_overlay_detail
-    {
-        static constexpr int kOverlayWidth = 440;
-        static constexpr int kOverlayHeight = 116;
-        static constexpr UINT_PTR kTimerId = 1u;
-        static constexpr ULONGLONG kShowDelayMs = 400ull;
-        static constexpr wchar_t kClassName[] = L"WildfireShaderCompileOverlayWnd";
-
-        struct OverlayState
-        {
-            std::atomic<bool> dismissed{false};
-            std::atomic<bool> stopRequested{false};
-            std::atomic<bool> threadStarted{false};
-            std::atomic<ULONGLONG> firstMissTickMs{0ull};
-            std::atomic<U32> compiledCount{0u};
-            std::mutex mutex;
-            std::wstring currentLabel;
-            std::thread thread;
-            HWND hwnd = nullptr;
-            HFONT titleFont = nullptr;
-            HFONT bodyFont = nullptr;
-            HFONT smallFont = nullptr;
-            ULONGLONG paintStartTickMs = 0ull;
-            bool lastTopmost = true;
-
-            ~OverlayState() noexcept
-            {
-                stopRequested.store(true, std::memory_order_release);
-                dismissed.store(true, std::memory_order_relaxed);
-                if (thread.joinable())
-                {
-                    // Avoid loader-lock deadlocks at process teardown if shutdown wasn't called.
-                    thread.detach();
-                }
-            }
-        };
-
-        OverlayState& state() noexcept
-        {
-            static OverlayState s;
-            return s;
-        }
-
-        void computeCenteredRect(int& outX, int& outY) noexcept
-        {
-            RECT anchor{};
-            bool haveAnchor = false;
-            const HWND fg = ::GetForegroundWindow();
-            if (fg)
-            {
-                DWORD pid = 0u;
-                ::GetWindowThreadProcessId(fg, &pid);
-                if (pid == ::GetCurrentProcessId() && ::GetWindowRect(fg, &anchor))
-                {
-                    const int aw = anchor.right - anchor.left;
-                    const int ah = anchor.bottom - anchor.top;
-                    if (aw >= 200 && ah >= 150)
-                    {
-                        haveAnchor = true;
-                    }
-                }
-            }
-            if (!haveAnchor)
-            {
-                if (!::SystemParametersInfoW(SPI_GETWORKAREA, 0u, &anchor, 0u))
-                {
-                    anchor.left = 0;
-                    anchor.top = 0;
-                    anchor.right = ::GetSystemMetrics(SM_CXSCREEN);
-                    anchor.bottom = ::GetSystemMetrics(SM_CYSCREEN);
-                }
-            }
-            outX = anchor.left + ((anchor.right - anchor.left) - kOverlayWidth) / 2;
-            outY = anchor.top + ((anchor.bottom - anchor.top) - kOverlayHeight) / 2;
-        }
-
-        void paintOverlay(HWND hwnd) noexcept
-        {
-            PAINTSTRUCT ps{};
-            HDC screenDc = ::BeginPaint(hwnd, &ps);
-            if (!screenDc)
-            {
-                return;
-            }
-            RECT rc{};
-            ::GetClientRect(hwnd, &rc);
-            const int w = rc.right - rc.left;
-            const int h = rc.bottom - rc.top;
-            if (w <= 0 || h <= 0)
-            {
-                ::EndPaint(hwnd, &ps);
-                return;
-            }
-
-            HDC memDc = ::CreateCompatibleDC(screenDc);
-            HBITMAP memBmp = memDc ? ::CreateCompatibleBitmap(screenDc, w, h) : nullptr;
-            if (!memDc || !memBmp)
-            {
-                if (memBmp) ::DeleteObject(memBmp);
-                if (memDc) ::DeleteDC(memDc);
-                ::EndPaint(hwnd, &ps);
-                return;
-            }
-            HGDIOBJ oldBmp = ::SelectObject(memDc, memBmp);
-
-            HBRUSH bgBrush = ::CreateSolidBrush(RGB(20, 24, 31));
-            HBRUSH borderBrush = ::CreateSolidBrush(RGB(62, 74, 92));
-            HBRUSH troughBrush = ::CreateSolidBrush(RGB(40, 48, 60));
-            HBRUSH accentBrush = ::CreateSolidBrush(RGB(235, 115, 42));
-
-            ::FillRect(memDc, &rc, bgBrush);
-            ::FrameRect(memDc, &rc, borderBrush);
-
-            auto& st = state();
-            const ULONGLONG nowMs = ::GetTickCount64();
-            const ULONGLONG startMs = st.firstMissTickMs.load(std::memory_order_relaxed);
-            const double elapsedSec = (startMs > 0ull && nowMs >= startMs)
-                ? (static_cast<double>(nowMs - startMs) * 0.001)
-                : 0.0;
-            const U32 count = st.compiledCount.load(std::memory_order_relaxed);
-            std::wstring label;
-            if (st.mutex.try_lock())
-            {
-                label = st.currentLabel;
-                st.mutex.unlock();
-            }
-
-            ::SetBkMode(memDc, TRANSPARENT);
-
-            // Title row
-            HGDIOBJ oldFont = ::SelectObject(memDc, st.titleFont ? st.titleFont : ::GetStockObject(DEFAULT_GUI_FONT));
-            ::SetTextColor(memDc, RGB(240, 244, 250));
-            RECT titleRc{20, 16, w - 92, 38};
-            ::DrawTextW(memDc, L"Wildfire", -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-            wchar_t elapsedBuf[32] = {};
-            std::swprintf(elapsedBuf, _countof(elapsedBuf), L"%.1f s", elapsedSec);
-            ::SelectObject(memDc, st.smallFont ? st.smallFont : ::GetStockObject(DEFAULT_GUI_FONT));
-            ::SetTextColor(memDc, RGB(150, 165, 185));
-            RECT timeRc{w - 92, 16, w - 20, 38};
-            ::DrawTextW(memDc, elapsedBuf, -1, &timeRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-            // Status row
-            wchar_t statusBuf[96] = {};
-            std::swprintf(statusBuf, _countof(statusBuf), L"Compiling shaders\u2026 (%u)", static_cast<unsigned>(count));
-            ::SelectObject(memDc, st.bodyFont ? st.bodyFont : ::GetStockObject(DEFAULT_GUI_FONT));
-            ::SetTextColor(memDc, RGB(205, 215, 228));
-            RECT statusRc{20, 42, w - 20, 64};
-            ::DrawTextW(memDc, statusBuf, -1, &statusRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-            // Current shader/PSO label row
-            ::SelectObject(memDc, st.smallFont ? st.smallFont : ::GetStockObject(DEFAULT_GUI_FONT));
-            ::SetTextColor(memDc, RGB(130, 145, 165));
-            RECT labelRc{20, 64, w - 20, 82};
-            ::DrawTextW(
-                memDc,
-                label.empty() ? L"Preparing D3D12 pipelines" : label.c_str(),
-                -1,
-                &labelRc,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-
-            // Animated indeterminate progress bar
-            const int barLeft = 20;
-            const int barRight = w - 20;
-            const int barTop = 90;
-            const int barBottom = 98;
-            const int barW = barRight - barLeft;
-            RECT troughRc{barLeft, barTop, barRight, barBottom};
-            ::FillRect(memDc, &troughRc, troughBrush);
-
-            const int chunkW = std::max(48, barW / 3);
-            const ULONGLONG animPhase = (nowMs - st.paintStartTickMs) % 1400ull;
-            const int travel = barW + chunkW;
-            const int offset = static_cast<int>((animPhase * static_cast<ULONGLONG>(travel)) / 1400ull) - chunkW;
-            RECT chunkRc{
-                std::max(barLeft, barLeft + offset),
-                barTop,
-                std::min(barRight, barLeft + offset + chunkW),
-                barBottom};
-            if (chunkRc.right > chunkRc.left)
-            {
-                ::FillRect(memDc, &chunkRc, accentBrush);
-            }
-
-            ::SelectObject(memDc, oldFont);
-            ::BitBlt(screenDc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
-
-            ::DeleteObject(bgBrush);
-            ::DeleteObject(borderBrush);
-            ::DeleteObject(troughBrush);
-            ::DeleteObject(accentBrush);
-            ::SelectObject(memDc, oldBmp);
-            ::DeleteObject(memBmp);
-            ::DeleteDC(memDc);
-            ::EndPaint(hwnd, &ps);
-        }
-
-        LRESULT CALLBACK overlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) noexcept
-        {
-            switch (msg)
-            {
-                case WM_ERASEBKGND:
-                    return 1;
-                case WM_PAINT:
-                    paintOverlay(hwnd);
-                    return 0;
-                case WM_TIMER:
-                    if (wParam == kTimerId)
-                    {
-                        auto& st = state();
-                        if (st.stopRequested.load(std::memory_order_acquire) ||
-                            st.dismissed.load(std::memory_order_relaxed))
-                        {
-                            ::DestroyWindow(hwnd);
-                            return 0;
-                        }
-                        // Only stay topmost while our own viewer process is active.
-                        const HWND fg = ::GetForegroundWindow();
-                        DWORD fgPid = 0u;
-                        if (fg) ::GetWindowThreadProcessId(fg, &fgPid);
-                        const bool wantTop = (fgPid == ::GetCurrentProcessId());
-                        if (wantTop != st.lastTopmost)
-                        {
-                            st.lastTopmost = wantTop;
-                            ::SetWindowPos(
-                                hwnd,
-                                wantTop ? HWND_TOPMOST : HWND_NOTOPMOST,
-                                0, 0, 0, 0,
-                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                        }
-                        ::InvalidateRect(hwnd, nullptr, FALSE);
-                        return 0;
-                    }
-                    break;
-                case WM_CLOSE:
-                    ::DestroyWindow(hwnd);
-                    return 0;
-                case WM_DESTROY:
-                    ::KillTimer(hwnd, kTimerId);
-                    ::PostQuitMessage(0);
-                    return 0;
-                default:
-                    break;
-            }
-            return ::DefWindowProcW(hwnd, msg, wParam, lParam);
-        }
-
-        void overlayThreadMain() noexcept
-        {
-            auto& st = state();
-            if (st.stopRequested.load(std::memory_order_acquire) ||
-                st.dismissed.load(std::memory_order_relaxed))
-            {
-                return;
-            }
-
-            HINSTANCE hInst = ::GetModuleHandleW(nullptr);
-            WNDCLASSEXW wc{};
-            wc.cbSize = sizeof(wc);
-            wc.lpfnWndProc = &overlayWndProc;
-            wc.hInstance = hInst;
-            wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
-            wc.lpszClassName = kClassName;
-            ::RegisterClassExW(&wc);
-
-            st.paintStartTickMs = ::GetTickCount64();
-            st.titleFont = ::CreateFontW(
-                -15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-            st.bodyFont = ::CreateFontW(
-                -13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-            st.smallFont = ::CreateFontW(
-                -11, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-
-            int x = 0, y = 0;
-            computeCenteredRect(x, y);
-            const HWND hwnd = ::CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                kClassName,
-                L"Wildfire",
-                WS_POPUP,
-                x, y, kOverlayWidth, kOverlayHeight,
-                nullptr, nullptr, hInst, nullptr);
-
-            if (hwnd)
-            {
-                bool abortNow = false;
-                {
-                    std::lock_guard<std::mutex> lock(st.mutex);
-                    if (st.stopRequested.load(std::memory_order_acquire) ||
-                        st.dismissed.load(std::memory_order_relaxed))
-                    {
-                        abortNow = true;
-                    }
-                    else
-                    {
-                        st.hwnd = hwnd;
-                        st.lastTopmost = true;
-                    }
-                }
-                if (abortNow)
-                {
-                    ::DestroyWindow(hwnd);
-                }
-                else
-                {
-                    ::ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                    ::UpdateWindow(hwnd);
-                    ::SetTimer(hwnd, kTimerId, 50u, nullptr);
-
-                    MSG msg{};
-                    while (::GetMessageW(&msg, nullptr, 0u, 0u) > 0)
-                    {
-                        ::TranslateMessage(&msg);
-                        ::DispatchMessageW(&msg);
-                    }
-                }
-            }
-
-            {
-                std::lock_guard<std::mutex> lock(st.mutex);
-                st.hwnd = nullptr;
-            }
-            if (st.titleFont) { ::DeleteObject(st.titleFont); st.titleFont = nullptr; }
-            if (st.bodyFont)  { ::DeleteObject(st.bodyFont);  st.bodyFont = nullptr; }
-            if (st.smallFont) { ::DeleteObject(st.smallFont); st.smallFont = nullptr; }
-            ::UnregisterClassW(kClassName, hInst);
-        }
-
-        void storeLabelAndMaybeShow(const std::wstring& label) noexcept
-        {
-            auto& st = state();
-            if (st.dismissed.load(std::memory_order_relaxed) || gHeadlessClient)
-            {
-                return;
-            }
-            const ULONGLONG nowMs = ::GetTickCount64();
-            ULONGLONG expectedStart = 0ull;
-            (void)st.firstMissTickMs.compare_exchange_strong(
-                expectedStart, nowMs, std::memory_order_acq_rel, std::memory_order_relaxed);
-            const ULONGLONG startMs = (expectedStart == 0ull) ? nowMs : expectedStart;
-            st.compiledCount.fetch_add(1u, std::memory_order_relaxed);
-
-            if (st.mutex.try_lock())
-            {
-                try
-                {
-                    if (label.size() > 96u)
-                    {
-                        st.currentLabel.assign(label.data(), 96u);
-                    }
-                    else
-                    {
-                        st.currentLabel = label;
-                    }
-                }
-                catch (...)
-                {
-                }
-                st.mutex.unlock();
-            }
-
-            if (nowMs >= startMs && (nowMs - startMs) >= kShowDelayMs)
-            {
-                bool expectedStarted = false;
-                if (st.threadStarted.compare_exchange_strong(
-                        expectedStarted, true, std::memory_order_acq_rel, std::memory_order_relaxed))
-                {
-                    try
-                    {
-                        std::lock_guard<std::mutex> lock(st.mutex);
-                        if (!st.dismissed.load(std::memory_order_relaxed) &&
-                            !st.stopRequested.load(std::memory_order_relaxed))
-                        {
-                            st.thread = std::thread(&overlayThreadMain);
-                        }
-                    }
-                    catch (...)
-                    {
-                    }
-                }
-            }
-        }
-    } // namespace shader_compile_overlay_detail
-#endif
-
-    void firedodoNotifyShaderCompileProgress(const char* stageLabel) noexcept
-    {
-#if defined(_WIN32)
-        if (shader_compile_overlay_detail::state().dismissed.load(std::memory_order_relaxed) || gHeadlessClient)
-        {
-            return;
-        }
-        try
-        {
-            std::wstring wide;
-            if (stageLabel && stageLabel[0] != '\0')
-            {
-                wide = firedodoUtf8ToWidePath(stageLabel);
-            }
-            shader_compile_overlay_detail::storeLabelAndMaybeShow(wide);
-        }
-        catch (...)
-        {
-        }
-#else
-        (void)stageLabel;
-#endif
-    }
-
-    void firedodoNotifyShaderCompileProgressW(const wchar_t* stageLabel) noexcept
-    {
-#if defined(_WIN32)
-        if (shader_compile_overlay_detail::state().dismissed.load(std::memory_order_relaxed) || gHeadlessClient)
-        {
-            return;
-        }
-        try
-        {
-            shader_compile_overlay_detail::storeLabelAndMaybeShow(
-                (stageLabel && stageLabel[0] != L'\0') ? std::wstring(stageLabel) : std::wstring());
-        }
-        catch (...)
-        {
-        }
-#else
-        (void)stageLabel;
-#endif
-    }
-
-    void firedodoHideShaderCompileOverlay() noexcept
-    {
-#if defined(_WIN32)
-        auto& st = shader_compile_overlay_detail::state();
-        if (st.dismissed.exchange(true, std::memory_order_acq_rel))
-        {
-            return;
-        }
-        st.stopRequested.store(true, std::memory_order_release);
-        HWND hwndToClose = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(st.mutex);
-            hwndToClose = st.hwnd;
-        }
-        if (hwndToClose)
-        {
-            ::PostMessageW(hwndToClose, WM_CLOSE, 0u, 0);
-        }
-#endif
-    }
-
-    void firedodoShutdownShaderCompileOverlay() noexcept
-    {
-#if defined(_WIN32)
-        firedodoHideShaderCompileOverlay();
-        auto& st = shader_compile_overlay_detail::state();
-        std::thread toJoin;
-        {
-            std::lock_guard<std::mutex> lock(st.mutex);
-            if (st.thread.joinable())
-            {
-                toJoin = std::move(st.thread);
-            }
-        }
-        if (toJoin.joinable())
-        {
-            toJoin.join();
-        }
-#endif
-    }
     std::wstring firedodoUtf8ToWidePath(const std::string& utf8)
     {
         if (utf8.empty())
@@ -859,7 +392,7 @@ namespace firedodo_d3d12_cutover
         try
         {
             const std::wstring extFinal = firedodoToExtendedWin32PathW(finalPathW);
-            if (extFinal.empty() || !firedodoEnsureParentDirectoryTreeW(extFinal))
+            if (extFinal.empty())
             {
                 return false;
             }
@@ -871,6 +404,8 @@ namespace firedodo_d3d12_cutover
                 static_cast<unsigned long long>(seq));
             const std::wstring tmpPath = extFinal + suffix;
 
+            // Fast path: parent shard directory already exists on >99.9% of writes; avoid walking
+            // every ancestor with CreateDirectoryW/GetFileAttributesW unless creation hits PATH_NOT_FOUND.
             HANDLE hFile = ::CreateFileW(
                 tmpPath.c_str(),
                 GENERIC_WRITE,
@@ -879,6 +414,21 @@ namespace firedodo_d3d12_cutover
                 CREATE_ALWAYS,
                 FILE_ATTRIBUTE_NORMAL,
                 nullptr);
+            if (hFile == INVALID_HANDLE_VALUE && ::GetLastError() == ERROR_PATH_NOT_FOUND)
+            {
+                if (!firedodoEnsureParentDirectoryTreeW(extFinal))
+                {
+                    return false;
+                }
+                hFile = ::CreateFileW(
+                    tmpPath.c_str(),
+                    GENERIC_WRITE,
+                    0u,
+                    nullptr,
+                    CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    nullptr);
+            }
             if (hFile == INVALID_HANDLE_VALUE)
             {
                 return false;
@@ -953,22 +503,25 @@ namespace firedodo_d3d12_cutover
             {
                 return false;
             }
-            const std::vector<std::uint8_t> data = serializeToBytes();
-            if (data.empty())
-            {
-                return false;
-            }
-            static std::atomic<U64> sPsoSaveTmpSeq{0u};
-            if (!firedodoAtomicWriteBytesExtendedW(
-                    pathW, data.data(), data.size(), nullptr, 0u, sPsoSaveTmpSeq))
-            {
-                return false;
-            }
-            {
+            // Cleared first: what is stored while the file is being written belongs to the next time.
+            const auto setDirty = [this](bool dirty) {
                 std::lock_guard<std::mutex> lock(mMutex);
-                mDirty = false;
+                mDirty = dirty;
+            };
+            setDirty(false);
+            bool written = false;
+            try
+            {
+                const std::vector<std::uint8_t> data = serializeToBytes();
+                static std::atomic<U64> sPsoSaveTmpSeq{0u};
+                written = firedodoAtomicWriteBytesExtendedW(
+                    pathW, data.data(), data.size(), nullptr, 0u, sPsoSaveTmpSeq);
             }
-            return true;
+            catch (...)
+            {
+            }
+            if (!written) setDirty(true);
+            return written;
         }
         catch (...)
         {
@@ -1015,7 +568,7 @@ namespace firedodo_d3d12_cutover
             LARGE_INTEGER fileSizeLi{};
             if (!::GetFileSizeEx(hFile, &fileSizeLi) ||
                 fileSizeLi.QuadPart < 24LL ||
-                fileSizeLi.QuadPart > static_cast<LONGLONG>(64LL * 1024LL * 1024LL))
+                fileSizeLi.QuadPart > static_cast<LONGLONG>(kMaxFileBytes))
             {
                 ::CloseHandle(hFile);
                 return rejectCorrupt();
@@ -1210,7 +763,7 @@ namespace firedodo_d3d12_cutover
         const std::wstring wSourceName = asciiToWide(relativeShaderPath);
         const std::wstring wEntry = asciiToWide(entryPoint);
         const std::wstring wProfile = asciiToWide(targetProfile);
-        LPCWSTR args[] = {L"-O3"};
+        LPCWSTR args[] = {L"-O3", L"-HV", L"2021"};
 
         IDxcOperationResultMinimal* opResult = nullptr;
         const HRESULT compHr = dxcCompiler->Compile(
@@ -1219,7 +772,7 @@ namespace firedodo_d3d12_cutover
             wEntry.c_str(),
             wProfile.c_str(),
             args,
-            1u,
+            3u,
             defines.empty() ? nullptr : defines.data(),
             static_cast<UINT32>(defines.size()),
             nullptr,
@@ -1277,8 +830,17 @@ namespace firedodo_d3d12_cutover
         {
             return true;
         }
-        firedodoNotifyShaderCompileProgress(
-            !entryPoint.empty() ? entryPoint.c_str() : relativeShaderPath.c_str());
+        if (auto* collector = FiredodoPipelineCollector::active())
+        {
+            if (collector->takeShader(cacheKey, [=]() {
+                    std::vector<std::uint8_t> unused;
+                    (void)FiredodoD3D12ShaderCompiler::instance().compileOrGetCached(
+                        relativeShaderPath, entryPoint, targetProfileSm50, hlslSource, permutationFlags, unused);
+                }, outBytecode))
+            {
+                return true;
+            }
+        }
 
         const bool wantsSm6 =
             targetProfileSm50.find("_6_") != std::string::npos;
@@ -1432,7 +994,7 @@ namespace firedodo_d3d12_cutover
     struct FiredodoDriverPsoLibHeader
     {
         static constexpr U64 kMagic = 0x31424C5044323144ull; // "D12DPLB1"
-        static constexpr U32 kVersion = 2u; // v2: stable driverVersion + PCI IDs (replaces volatile per-reboot LUID)
+        static constexpr U32 kVersion = 3u; // v3: other names for the pipelines (v2: stable driverVersion + PCI IDs, replaces volatile per-reboot LUID)
 
         U64 magic = kMagic;
         U32 version = kVersion;
@@ -1576,12 +1138,7 @@ namespace firedodo_d3d12_cutover
             mix64(static_cast<U64>(bc.BytecodeLength));
             if (bc.pShaderBytecode && bc.BytecodeLength > 0u)
             {
-                const auto* bytes = static_cast<const std::uint8_t*>(bc.pShaderBytecode);
-                for (std::size_t i = 0u; i < bc.BytecodeLength; ++i)
-                {
-                    h ^= static_cast<U64>(bytes[i]);
-                    h *= 0x100000001B3ull;
-                }
+                h = XXH3_64bits_withSeed(bc.pShaderBytecode, bc.BytecodeLength, h); // 18 MB each time all pipelines are asked for
             }
             return h;
         }
@@ -1657,6 +1214,25 @@ namespace firedodo_d3d12_cutover
             return out;
         }
 
+        // What the library calls it, together with the root signature it was made for.
+        static U64 keyOf(const wchar_t* name, U64 descHash, const ID3D12RootSignature* rootSignature) noexcept
+        {
+            U64 h = descHash;
+            for (const wchar_t* c = name; c && *c; ++c)
+            {
+                h = hashRawPodBytes(h, c, sizeof(*c));
+            }
+            return hashRawPodBytes(h, &rootSignature, sizeof(rootSignature));
+        }
+        static U64 keyOf(const wchar_t* name, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) noexcept
+        {
+            return keyOf(name, hashGraphicsDesc(desc), desc.pRootSignature);
+        }
+        static U64 keyOf(const wchar_t* name, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc) noexcept
+        {
+            return keyOf(name, hashComputeDesc(desc), desc.pRootSignature);
+        }
+
         HRESULT loadOrCreateGraphicsPso(
             ID3D12Device* dev,
             const wchar_t* name,
@@ -1710,7 +1286,6 @@ namespace firedodo_d3d12_cutover
                 }
             }
 
-            firedodoNotifyShaderCompileProgressW(name);
             const HRESULT createHr = createTimed();
             if (FAILED(createHr) || !*outPso)
             {
@@ -1774,7 +1349,6 @@ namespace firedodo_d3d12_cutover
                 }
             }
 
-            firedodoNotifyShaderCompileProgressW(name);
             const HRESULT createHr = createTimed();
             if (FAILED(createHr) || !*outPso)
             {
@@ -2344,7 +1918,7 @@ namespace firedodo_d3d12_cutover
         std::atomic<U64> mTmpSeq{0u};
     };
 
-    void saveDiskPsoCacheIfGrown(
+    static void saveDiskPsoCacheNow(
         const std::string& cacheFilePath,
         std::size_t entriesBefore) noexcept
     {
@@ -2365,9 +1939,101 @@ namespace firedodo_d3d12_cutover
         (void)FiredodoD3D12DriverPsoLibrary::instance().saveIfDirty();
     }
 
+    namespace
+    {
+        constexpr std::size_t kOnlyIfDirty = std::numeric_limits<std::size_t>::max();
+
+        // Both files are written as a whole, 80 MB together, and every small group of pipelines asks for it when
+        // it is made: 21 times in the first second of the world, on the thread that draws. In the viewer one
+        // thread of its own does it, when nobody has asked for two seconds.
+        class PipelineSaver
+        {
+        public:
+            void ask() noexcept
+            {
+                std::lock_guard<std::mutex> lock(mMutex);
+                mAsked = true;
+                mQuiet = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                try
+                {
+                    if (!mThread.joinable()) mThread = std::thread([this]() noexcept { run(); });
+                }
+                catch (...)
+                {
+                    // finish() writes what is left.
+                }
+                mWake.notify_all();
+            }
+
+            void finish() noexcept
+            {
+                {
+                    std::lock_guard<std::mutex> lock(mMutex);
+                    mStop = true;
+                    mWake.notify_all();
+                }
+                if (mThread.joinable()) mThread.join();
+                const bool left = std::exchange(mAsked, false);
+                mStop = false;
+                if (left) saveDiskPsoCacheNow(ensureDiskPsoCacheLoadedOnce(), kOnlyIfDirty);
+            }
+
+        private:
+            void run() noexcept
+            {
+                (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                std::unique_lock<std::mutex> lock(mMutex);
+                while (!mStop)
+                {
+                    if (!mAsked)
+                    {
+                        mWake.wait(lock);
+                    }
+                    else if (std::chrono::steady_clock::now() < mQuiet)
+                    {
+                        mWake.wait_until(lock, mQuiet);
+                    }
+                    else
+                    {
+                        mAsked = false;
+                        lock.unlock();
+                        saveDiskPsoCacheNow(ensureDiskPsoCacheLoadedOnce(), kOnlyIfDirty);
+                        lock.lock();
+                    }
+                }
+            }
+
+            std::mutex mMutex;
+            std::condition_variable mWake;
+            std::thread mThread;
+            std::chrono::steady_clock::time_point mQuiet;
+            bool mAsked = false;
+            bool mStop = false;
+        };
+
+        PipelineSaver& pipelineSaver() noexcept
+        {
+            static PipelineSaver* const sSaver = new PipelineSaver();
+            return *sSaver;
+        }
+    } // namespace
+
+    void saveDiskPsoCacheIfGrown(
+        const std::string& cacheFilePath,
+        std::size_t entriesBefore) noexcept
+    {
+        if (firedodoPipelinesBuiltBehindThePicture())
+        {
+            pipelineSaver().ask();
+            return;
+        }
+        saveDiskPsoCacheNow(cacheFilePath, entriesBefore);
+    }
+
     void firedodoShutdownDriverPsoLibrary() noexcept
     {
-        firedodoShutdownShaderCompileOverlay();
+        FiredodoPipelineBuild::stopAll(); // the library keeps what they make
+        pipelineSaver().finish();
         FiredodoD3D12DriverPsoLibrary::instance().shutdown();
     }
 
@@ -2614,10 +2280,12 @@ namespace firedodo_d3d12_cutover
 
         const auto tBatch0 = std::chrono::steady_clock::now();
         const std::size_t jobCount = mJobs.size();
+        // A collector sits on this thread and only writes down, so there is nothing to share out.
+        const bool collecting = FiredodoPipelineCollector::active() != nullptr;
         const std::size_t workerCount = firedodoComputeParallelPsoWorkerCount(
             jobCount,
             std::thread::hardware_concurrency(),
-            firedodoParallelPsoCompileEnabled());
+            firedodoParallelPsoCompileEnabled() && !collecting);
 
         std::atomic<std::size_t> nextIdx{0u};
         auto runWorker = [&]() noexcept {
@@ -2678,7 +2346,7 @@ namespace firedodo_d3d12_cutover
             FiredodoD3D12DriverPsoLibrary::instance().recordParallelBatchStats(
                 jobCount, workerCount, wallUs);
         }
-        if (jobCount >= 4u)
+        if (jobCount >= 4u && !collecting)
         {
             LL_INFOS("Firedodo") << "[D3D12ParallelPso] jobs=" << jobCount
                                  << " workers=" << workerCount
@@ -2700,7 +2368,7 @@ namespace firedodo_d3d12_cutover
                 *j.outPso = j.createdPso;
                 j.createdPso = nullptr; // ownership transferred
             }
-            else if (!ok)
+            else if (!ok && j.hr != E_PENDING) // written down: a later round has it
             {
                 if (j.csmDiagCritical && outCsmDiagFailed)
                 {
@@ -2720,7 +2388,484 @@ namespace firedodo_d3d12_cutover
         releaseJobRefs();
         return allRequiredOk;
     }
+
+    // ------------------------------------------------------------------------------------------------------
+    // Building ahead and side by side
+    // ------------------------------------------------------------------------------------------------------
+    namespace
+    {
+        thread_local FiredodoPipelineCollector* tCollector = nullptr;
+        // Not a shader container, so nothing can take it for a shader.
+        constexpr std::uint8_t kStandIn[8] = {'W', 'F', 'L', 'A', 'T', 'E', 'R', 0u};
+
+        std::atomic<bool> sBehindThePicture{false};
+        std::atomic<bool> sRayTracingMade{false};
+
+        // The figures start over when nothing is being built any more.
+        struct Progress
+        {
+            std::mutex mutex;
+            std::size_t done = 0u;
+            std::size_t total = 0u;
+            unsigned builds = 0u;
+
+            void begin() noexcept
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                ++builds;
+            }
+            void expect(std::size_t& mine, std::size_t pieces) noexcept
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                total = total - mine + pieces;
+                mine = pieces;
+            }
+            void oneMade() noexcept
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                ++done;
+            }
+            void end() noexcept
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (--builds == 0u) done = total = 0u;
+            }
+        };
+        Progress& progress() noexcept
+        {
+            static Progress* sProgress = new Progress();
+            return *sProgress;
+        }
+
+        bool usesStandIn(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) noexcept
+        {
+            for (const D3D12_SHADER_BYTECODE* code : {&desc.VS, &desc.PS, &desc.DS, &desc.HS, &desc.GS})
+            {
+                if (FiredodoPipelineCollector::isStandIn(code->pShaderBytecode, code->BytecodeLength)) return true;
+            }
+            return false;
+        }
+
+        bool usesStandIn(const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc) noexcept
+        {
+            return FiredodoPipelineCollector::isStandIn(desc.CS.pShaderBytecode, desc.CS.BytecodeLength);
+        }
+
+        // All builds together use half the threads of the processor: the rest have the window, the network and
+        // the picture to look after. More than sixteen gained nothing (31 shaders: 57 seconds one at a time,
+        // 7.8 with eight, 6.2 with sixteen, 5.5 with thirty-two), and each may take 170 MB of memory.
+        std::size_t mostJobsAtOnce() noexcept
+        {
+            return std::clamp<std::size_t>(std::thread::hardware_concurrency() / 2u, 2u, 16u);
+        }
+        std::counting_semaphore<>& workplaces() noexcept
+        {
+            static std::counting_semaphore<>* const sPlaces =
+                new std::counting_semaphore<>(static_cast<std::ptrdiff_t>(mostJobsAtOnce()));
+            return *sPlaces;
+        }
+
+        struct AllBuilds
+        {
+            std::mutex mutex;
+            std::vector<FiredodoPipelineBuild*> builds;
+        };
+        AllBuilds& allBuilds() noexcept
+        {
+            static AllBuilds* const sAll = new AllBuilds();
+            return *sAll;
+        }
+
+        // A batch of one keeps everything the description points at alive until it is made.
+        struct OnePipeline
+        {
+            explicit OnePipeline(ID3D12Device* dev) noexcept : batch(dev) {}
+            void enqueue(const wchar_t* name, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) noexcept
+            {
+                batch.enqueueGraphics(name, desc, &pso);
+            }
+            void enqueue(const wchar_t* name, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc) noexcept
+            {
+                batch.enqueueCompute(name, desc, &pso);
+            }
+
+            FiredodoParallelPsoBatch batch;
+            ID3D12PipelineState* pso = nullptr;
+        };
+    } // namespace
+
+    void FiredodoPipelineCollector::Made::clear() noexcept
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (auto& entry : pipelines)
+        {
+            if (entry.second) entry.second->Release();
+        }
+        pipelines.clear();
+        shaders.clear();
+    }
+
+    FiredodoPipelineCollector::OnThisThread::OnThisThread(FiredodoPipelineCollector* collector) noexcept
+        : mBefore(tCollector)
+    {
+        tCollector = collector;
+    }
+
+    FiredodoPipelineCollector::OnThisThread::~OnThisThread() noexcept
+    {
+        tCollector = mBefore;
+    }
+
+    FiredodoPipelineCollector* FiredodoPipelineCollector::active() noexcept
+    {
+        return tCollector;
+    }
+
+    bool FiredodoPipelineCollector::isStandIn(const void* bytes, std::size_t size) noexcept
+    {
+        return bytes && size == sizeof(kStandIn) && std::memcmp(bytes, kStandIn, sizeof(kStandIn)) == 0;
+    }
+
+    bool FiredodoPipelineCollector::takeShader(
+        U64 key,
+        std::function<void()> build,
+        std::vector<std::uint8_t>& outBytecode) noexcept
+    {
+        try
+        {
+            if (std::find(mMade.shaders.begin(), mMade.shaders.end(), key) != mMade.shaders.end())
+            {
+                return false;
+            }
+            if (std::find(mNewShaders.begin(), mNewShaders.end(), key) == mNewShaders.end())
+            {
+                mNewShaders.reserve(mNewShaders.size() + 1u);
+                mJobs.push_back(std::move(build));
+                mNewShaders.push_back(key);
+            }
+            outBytecode.assign(std::begin(kStandIn), std::end(kStandIn));
+            mHeldBack = true;
+            return true;
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
+    bool FiredodoPipelineCollector::takeObject(
+        U64 key,
+        const std::function<std::function<ID3D12Pageable*()>()>& describe,
+        ID3D12Pageable*& outFound) noexcept
+    {
+        outFound = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mMade.mutex);
+            const auto it = mMade.pipelines.find(key);
+            if (it != mMade.pipelines.end())
+            {
+                if (!it->second) return false;
+                it->second->AddRef();
+                outFound = it->second;
+                return true;
+            }
+        }
+        try
+        {
+            if (std::find(mNewPipelines.begin(), mNewPipelines.end(), key) == mNewPipelines.end())
+            {
+                mNewPipelines.reserve(mNewPipelines.size() + 1u);
+                mJobs.push_back([made = &mMade, key, build = describe()]() {
+                    ID3D12Pageable* object = build();
+                    std::lock_guard<std::mutex> lock(made->mutex);
+                    made->pipelines[key] = object;
+                });
+                mNewPipelines.push_back(key);
+            }
+        }
+        catch (...)
+        {
+            return false;
+        }
+        mHeldBack = true;
+        return true;
+    }
+
+    HRESULT FiredodoPipelineCollector::waitForShaders() noexcept
+    {
+        mHeldBack = true;
+        ++mWaiting;
+        return E_PENDING;
+    }
+
+    template <class Desc>
+    bool FiredodoPipelineCollector::takePipeline(
+        ID3D12Device* dev, const wchar_t* name, const Desc& desc, U64 key,
+        ID3D12PipelineState** outPso, HRESULT& outHr) noexcept
+    {
+        if (!dev || !outPso) return false;
+        ID3D12Pageable* found = nullptr;
+        const bool taken = takeObject(key, [&]() -> std::function<ID3D12Pageable*()> {
+            auto one = std::make_shared<OnePipeline>(dev);
+            one->enqueue(name, desc);
+            return [one]() -> ID3D12Pageable* {
+                (void)one->batch.executeAndJoin();
+                return std::exchange(one->pso, nullptr);
+            };
+        }, found);
+        if (!taken) return false;
+        *outPso = static_cast<ID3D12PipelineState*>(found);
+        outHr = found ? S_OK : E_PENDING;
+        return true;
+    }
+
+    bool FiredodoPipelineCollector::takeGraphics(
+        ID3D12Device* dev, const wchar_t* name, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
+        ID3D12PipelineState** outPso, HRESULT& outHr) noexcept
+    {
+        if (usesStandIn(desc))
+        {
+            outHr = waitForShaders();
+            return true;
+        }
+        return takePipeline(dev, name, desc, FiredodoD3D12DriverPsoLibrary::keyOf(name, desc), outPso, outHr);
+    }
+
+    bool FiredodoPipelineCollector::takeCompute(
+        ID3D12Device* dev, const wchar_t* name, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
+        ID3D12PipelineState** outPso, HRESULT& outHr) noexcept
+    {
+        if (usesStandIn(desc))
+        {
+            outHr = waitForShaders();
+            return true;
+        }
+        return takePipeline(dev, name, desc, FiredodoD3D12DriverPsoLibrary::keyOf(name, desc), outPso, outHr);
+    }
+
+    bool FiredodoPipelineCollector::takeStateObject(
+        const std::vector<std::uint8_t>& library,
+        std::function<ID3D12StateObject*()> build,
+        ID3D12StateObject** outObject,
+        HRESULT& outHr) noexcept
+    {
+        if (!outObject) return false;
+        if (isStandIn(library.data(), library.size()))
+        {
+            outHr = waitForShaders();
+            return true;
+        }
+        U64 key = 0xCBF29CE484222325ull;
+        for (const std::uint8_t byte : library) key = (key ^ byte) * 0x100000001B3ull;
+        ID3D12Pageable* found = nullptr;
+        const bool taken = takeObject(
+            key, [&]() -> std::function<ID3D12Pageable*()> { return std::move(build); }, found);
+        if (!taken) return false;
+        *outObject = static_cast<ID3D12StateObject*>(found);
+        outHr = found ? S_OK : E_PENDING;
+        return true;
+    }
+
+    std::vector<std::function<void()>> FiredodoPipelineCollector::takeJobs() noexcept
+    {
+        try
+        {
+            mMade.shaders.insert(mMade.shaders.end(), mNewShaders.begin(), mNewShaders.end());
+        }
+        catch (...)
+        {
+            return {};
+        }
+        mNewShaders.clear();
+        mNewPipelines.clear();
+        return std::move(mJobs);
+    }
+
+    FiredodoPipelineBuild::FiredodoPipelineBuild()
+    {
+        AllBuilds& all = allBuilds();
+        std::lock_guard<std::mutex> lock(all.mutex);
+        all.builds.push_back(this);
+    }
+
+    FiredodoPipelineBuild::~FiredodoPipelineBuild() noexcept
+    {
+        stop();
+        AllBuilds& all = allBuilds();
+        std::lock_guard<std::mutex> lock(all.mutex);
+        all.builds.erase(std::remove(all.builds.begin(), all.builds.end(), this), all.builds.end());
+    }
+
+    void FiredodoPipelineBuild::stopAll() noexcept
+    {
+        AllBuilds& all = allBuilds();
+        std::lock_guard<std::mutex> lock(all.mutex);
+        for (FiredodoPipelineBuild* build : all.builds) build->stop();
+    }
+
+    bool FiredodoPipelineBuild::runOneJob() noexcept
+    {
+        const std::size_t index = mNext.fetch_add(1u, std::memory_order_acq_rel);
+        if (index >= mJobs.size()) return false;
+        if (!mStop.load(std::memory_order_acquire))
+        {
+            try
+            {
+                mJobs[index]();
+            }
+            catch (...)
+            {
+            }
+        }
+        mJobs[index] = nullptr; // it holds the whole source text
+        progress().oneMade();
+        mLeft.fetch_sub(1u, std::memory_order_acq_rel);
+        return true;
+    }
+
+    void FiredodoPipelineBuild::runJobs(bool worker) noexcept
+    {
+        for (bool more = true; more;)
+        {
+            if (worker) workplaces().acquire();
+            more = runOneJob();
+            if (worker) workplaces().release();
+        }
+    }
+
+    void FiredodoPipelineBuild::startJobs(
+        std::vector<std::function<void()>>&& jobs, bool behindThePicture) noexcept
+    {
+        mJobs = std::move(jobs);
+        mNext.store(0u, std::memory_order_release);
+        mLeft.store(mJobs.size(), std::memory_order_release);
+        const std::size_t threads = std::min(mJobs.size(), mostJobsAtOnce());
+        try
+        {
+            mWorkers.reserve(threads);
+            while (mWorkers.size() < threads)
+            {
+                mWorkers.emplace_back([this, behindThePicture]() noexcept {
+                    if (behindThePicture)
+                    {
+                        (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
+                    runJobs(true);
+                });
+            }
+        }
+        catch (...)
+        {
+            // Whoever waits for them lends a hand below, and with no worker at all that is this thread.
+        }
+        if (mWorkers.empty()) runJobs(false);
+    }
+
+    void FiredodoPipelineBuild::finishJobs() noexcept
+    {
+        runJobs(false);
+        for (std::thread& worker : mWorkers)
+        {
+            if (worker.joinable()) worker.join();
+        }
+        mWorkers.clear();
+        mDone += mJobs.size();
+        mJobs.clear();
+        saveDiskPsoCacheIfGrown(ensureDiskPsoCacheLoadedOnce(), kOnlyIfDirty);
+    }
+
+    bool FiredodoPipelineBuild::step(const std::function<bool()>& ask, bool mayWait, bool& outAnswer) noexcept
+    {
+        // Three rounds are enough: the shaders, the pipelines made of them, and the one that finds it all. A few
+        // sets of pipelines are asked for one after the other, which takes two rounds more each.
+        // A piece that never settles must not hold the picture up for ever.
+        constexpr unsigned kMostRounds = 8u;
+        outAnswer = false;
+        for (;;)
+        {
+            if (!mJobs.empty())
+            {
+                if (!mayWait && mLeft.load(std::memory_order_acquire) > 0u) return false;
+                finishJobs();
+            }
+            if (mStop.load(std::memory_order_acquire)) return false;
+
+            FiredodoPipelineCollector collector(mMade);
+            {
+                const FiredodoPipelineCollector::OnThisThread on(mRounds < kMostRounds ? &collector : nullptr);
+                outAnswer = ask();
+            }
+            std::vector<std::function<void()>> jobs = collector.takeJobs();
+            if (!collector.heldBack() || jobs.empty())
+            {
+                if (mRounds > 0u)
+                {
+                    LL_INFOS("Firedodo") << "[D3D12PipelineBuild] pieces=" << mDone << " rounds=" << mRounds
+                                         << " wallMs=" << std::chrono::duration<double, std::milli>(
+                                                std::chrono::steady_clock::now() - mBegan).count()
+                                         << " behindThePicture=" << (mayWait ? 0 : 1) << LL_ENDL;
+                    forget();
+                }
+                return true;
+            }
+            if (mRounds++ == 0u)
+            {
+                mBegan = std::chrono::steady_clock::now();
+                progress().begin();
+            }
+            progress().expect(mTotal, mDone + jobs.size() + collector.waiting());
+            startJobs(std::move(jobs), !mayWait);
+            if (!mayWait) return false;
+        }
+    }
+
+    void FiredodoPipelineBuild::stop() noexcept
+    {
+        mStop.store(true, std::memory_order_release);
+        if (!mJobs.empty()) finishJobs();
+        if (mRounds > 0u) forget();
+        mStop.store(false, std::memory_order_release);
+    }
+
+    void FiredodoPipelineBuild::forget() noexcept
+    {
+        progress().expect(mTotal, mDone);
+        progress().end();
+        mMade.clear();
+        mRounds = 0u;
+        mDone = 0u;
+        mTotal = 0u;
+    }
+
+    bool firedodoPipelinesBuiltBehindThePicture() noexcept
+    {
+        return sBehindThePicture.load(std::memory_order_acquire) && firedodoParallelPsoCompileEnabled();
+    }
+
+    bool firedodoRayTracingAwaited() noexcept
+    {
+        return firedodoPipelinesBuiltBehindThePicture() && !sRayTracingMade.load(std::memory_order_acquire);
+    }
+
+    void firedodoSetRayTracingPipelinesMade(bool made) noexcept
+    {
+        sRayTracingMade.store(made, std::memory_order_release);
+    }
 } // namespace firedodo_d3d12_cutover
+
+void firedodoBuildPipelinesBehindThePicture() noexcept
+{
+    firedodo_d3d12_cutover::sBehindThePicture.store(true, std::memory_order_release);
+}
+
+bool firedodoPipelineBuildProgress(std::size_t& outDone, std::size_t& outTotal) noexcept
+{
+    auto& all = firedodo_d3d12_cutover::progress();
+    std::lock_guard<std::mutex> lock(all.mutex);
+    outTotal = all.total;
+    outDone = std::min(all.done, all.total);
+    return all.builds > 0u;
+}
 
 HRESULT firedodoLoadOrCreateGraphicsPso(
     ID3D12Device* dev,
@@ -2728,6 +2873,11 @@ HRESULT firedodoLoadOrCreateGraphicsPso(
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
     ID3D12PipelineState** outPso) noexcept
 {
+    if (auto* collector = firedodo_d3d12_cutover::FiredodoPipelineCollector::active())
+    {
+        HRESULT hr = E_FAIL;
+        if (collector->takeGraphics(dev, name, desc, outPso, hr)) return hr;
+    }
     return firedodo_d3d12_cutover::FiredodoD3D12DriverPsoLibrary::instance()
         .loadOrCreateGraphicsPso(dev, name, desc, outPso);
 }
@@ -2738,6 +2888,11 @@ HRESULT firedodoLoadOrCreateComputePso(
     const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
     ID3D12PipelineState** outPso) noexcept
 {
+    if (auto* collector = firedodo_d3d12_cutover::FiredodoPipelineCollector::active())
+    {
+        HRESULT hr = E_FAIL;
+        if (collector->takeCompute(dev, name, desc, outPso, hr)) return hr;
+    }
     return firedodo_d3d12_cutover::FiredodoD3D12DriverPsoLibrary::instance()
         .loadOrCreateComputePso(dev, name, desc, outPso);
 }

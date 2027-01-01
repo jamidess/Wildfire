@@ -9,6 +9,7 @@
 #include "firedodo_d3d12_cutover_internal.h"
 #include "firedodo_d3d12_texture_slab_allocator_internal.h"
 #include "firedodo_d3d12_residency_guard_internal.h"
+#include "firedodo_d3d12_kept_surfaces_internal.h"
 
 #include <algorithm>
 #include <atomic>
@@ -26,11 +27,20 @@
 static constexpr GUID kPinnedHighResidencyGuid = {
     0x4a8e1b29u, 0x91f4u, 0x4c32u, {0xb8u, 0x50u, 0x71u, 0xd9u, 0x0eu, 0x3cu, 0x62u, 0xa4u}};
 
+// The memory below a kept surface (dynamic resolution) has its priority already, and the surface itself can have none.
+static bool keptSurfaceIsPinned(ID3D12Pageable* pageable) noexcept
+{
+    if (!firedodo_d3d12_kept_surfaces::isKeptSurface(pageable)) return false;
+    const std::uint8_t marker = 1u;
+    (void)pageable->SetPrivateData(kPinnedHighResidencyGuid, sizeof(marker), &marker);
+    return true;
+}
+
 void setD3D12PageableResidencyPriorityHigh(
     ID3D12Device* dev,
     ID3D12Pageable* pageable) noexcept
 {
-    if (!dev || !pageable) return;
+    if (!dev || !pageable || keptSurfaceIsPinned(pageable)) return;
     // D3D12 contract: Shader-visible ID3D12DescriptorHeaps are kernel-pinned in local VRAM by D3D12/WDDM
     // and must NEVER be passed to ID3D12Device1::SetResidencyPriority (#999 SETRESIDENCYPRIORITY_INVALID_PAGEABLE).
     ID3D12DescriptorHeap* descHeap = nullptr;
@@ -62,7 +72,7 @@ void setD3D12PageableResidencyPriorityMaximum(
     ID3D12Device* dev,
     ID3D12Pageable* pageable) noexcept
 {
-    if (!dev || !pageable) return;
+    if (!dev || !pageable || keptSurfaceIsPinned(pageable)) return;
     // D3D12 contract: Shader-visible ID3D12DescriptorHeaps are kernel-pinned in local VRAM by D3D12/WDDM
     // and must NEVER be passed to ID3D12Device1::SetResidencyPriority (#999 SETRESIDENCYPRIORITY_INVALID_PAGEABLE).
     ID3D12DescriptorHeap* descHeap = nullptr;

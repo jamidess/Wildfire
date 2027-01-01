@@ -1364,6 +1364,7 @@ void LLEnvironment::setEnvironment(LLEnvironment::EnvSelection_t env, const LLSe
     environment->setDay(pday, daylength, dayoffset);
     environment->setSkyTrack(mCurrentTrack);
     environment->animate();
+    ++mEnvironmentSelectionRevision;
 
     if (!mSignalEnvChanged.empty())
     {
@@ -1476,6 +1477,7 @@ void LLEnvironment::setEnvironment(LLEnvironment::EnvSelection_t env, LLEnvironm
     { // the sky changed in a way that merits a reset of reflection probes
         gPipeline.mReflectionMapManager.reset();
     }
+    ++mEnvironmentSelectionRevision;
 
     if (!mSignalEnvChanged.empty())
     {
@@ -1579,6 +1581,7 @@ void LLEnvironment::clearEnvironment(LLEnvironment::EnvSelection_t env)
     LL_DEBUGS("ENVIRONMENT") << "Cleaning environment " << env_selection_to_string(env) << LL_ENDL;
 
     mEnvironments[env].reset();
+    ++mEnvironmentSelectionRevision;
 
     if (!mSignalEnvChanged.empty())
     {
@@ -1787,6 +1790,7 @@ void LLEnvironment::updateEnvironment(LLSettingsBase::Seconds transition, bool f
             mCurrentEnvironment = pinstance;
         }
 
+        ++mEnvironmentSelectionRevision;
         updateSettingsUniforms();
     }
 }
@@ -1892,6 +1896,7 @@ LLVector4 LLEnvironment::getRotatedLightNorm() const
 }
 
 extern bool gCubeSnapshot;
+extern bool gSnapshot;
 
 namespace
 {
@@ -1925,7 +1930,7 @@ void LLEnvironment::update(const LLViewerCamera * cam, FiredodoWorldEepLighting*
         }
     }
     //F32Seconds now(LLDate::now().secondsSinceEpoch());
-    if (!gCubeSnapshot)
+    if (!gCubeSnapshot && !gSnapshot)
     {
         static LLFrameTimer timer;
 

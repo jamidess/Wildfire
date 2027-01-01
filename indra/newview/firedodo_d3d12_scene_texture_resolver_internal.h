@@ -128,18 +128,34 @@ namespace firedodo_d3d12_scene
             U32 srvSlot,
             U64 expectedKey,
             const LLViewerTexture* optTex = nullptr) noexcept;
+        // versionInUseIsEnough: the answer is about the texels in the slot now, however small that version is.
         static bool texSlotIsVerifiedOpaqueBc1ByKey(
             U32 srvSlot,
             U64 expectedKey,
-            const LLViewerTexture* optTex = nullptr) noexcept;
+            const LLViewerTexture* optTex = nullptr,
+            bool versionInUseIsEnough = false) noexcept;
+        // A texture with an alpha channel but no holes leaves nothing to cut away or to blend, so the draw is an
+        // ordinary solid one. The viewer files such a face as a cut-out when the texture has just been downloaded.
+        // Lit as a leaf, a wall then lets the sun through, and it costs an alpha test in every pass. kind and cutoff
+        // are the draw's own, from before its texture was looked at.
+        static bool alphaDrawIsSolidByKey(
+            U32 kind,
+            float cutoff,
+            U32 srvSlot,
+            U64 expectedKey,
+            const LLViewerTexture* tex) noexcept;
+        // The same question for a texture alone; false while it has no slot.
+        static bool worldTextureIsSolid(const LLViewerTexture* tex) noexcept;
         bool texSlotIsMasked(U32 srvSlot) const noexcept;
         bool texSlotIsFullyTransparent(U32 srvSlot) const noexcept;
         bool texSlotHasAlphaChannel(
             U32 srvSlot,
             const LLViewerTexture* optTex = nullptr) const noexcept;
-        bool texSlotIsVerifiedOpaqueBc1(
+        bool alphaDrawIsSolid(
+            U32 kind,
+            float cutoff,
             U32 srvSlot,
-            const LLViewerTexture* optTex = nullptr) const noexcept;
+            const LLViewerTexture* tex) const noexcept;
         static bool isBuiltInInvisibleTexture(const LLViewerTexture* tex) noexcept;
         static double worldHarvestStartElapsedSec() noexcept;
         static void resetPersistentTexCacheAndWarmup(double elapsedSec) noexcept;

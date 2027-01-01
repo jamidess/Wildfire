@@ -4,6 +4,7 @@
 		<menu_item_call label="偏好設定…" name="Preferences..." />
 		<menu_item_call label="關閉視窗" name="Close Window" />
 		<menu_item_check label="顯示類比網路挑選器" name="Show Grid Picker" />
+		<menu_item_check label="新的登入畫面" name="New Login Screen"/>
 		<menu_item_call label="退出 [APP_NAME]" name="Quit" />
 	</menu>
 	<menu label="幫助" name="Help">

@@ -124,9 +124,16 @@ set(viewer_SOURCE_FILES
     fsexportperms.cpp
     fsfloateraddtocontactset.cpp
     fsfavoritegroups.cpp
+    wildfire_film.cpp
     wildfire_firestorm_inv_importer.cpp
     wildfire_firestorm_local_importer.cpp
     wildfire_floater_firestorm_import.cpp
+    wildfire_login_view.cpp
+    wildfire_memory_watch.cpp
+    wildfire_outfit_requests.cpp
+    wildfire_texture_previews.cpp
+    wildfire_ui_controls.cpp
+    wildfire_ui_shapes.cpp
     fsinventorycustomtabs.cpp
     fsfloaterassetblacklist.cpp
     fsfloateravataralign.cpp
@@ -991,10 +998,20 @@ set(viewer_HEADER_FILES
     fsexportperms.h
     fsfloateraddtocontactset.h
     fsfavoritegroups.h
+    wildfire_cache_size.h
+    wildfire_film.h
     wildfire_firestorm_inv_importer.h
     wildfire_firestorm_local_importer.h
     wildfire_firestorm_settings_filter.h
     wildfire_floater_firestorm_import.h
+    wildfire_login_view.h
+    wildfire_memory_watch.h
+    wildfire_outfit_request_policy.h
+    wildfire_outfit_requests.h
+    wildfire_picture_cache.h
+    wildfire_texture_previews.h
+    wildfire_ui_controls.h
+    wildfire_ui_shapes.h
     fsinventorycustomtabs.h
     fsfloaterassetblacklist.h
     fsfloateravatarrendersettings.h
@@ -1783,6 +1800,7 @@ set(viewer_HEADER_FILES
     firedodo_d3d12_texture_slab_allocator_internal.h
     firedodo_d3d12_nextgen_state_internal.h
     firedodo_d3d12_world_post_engine_internal.h
+    firedodo_color_lut.h
     firedodo_d3d12_arenas_internal.h
     firedodo_d3d12_buffer_factory_internal.h
     firedodo_d3d12_crowd_budget_policy_internal.h
@@ -1793,6 +1811,7 @@ set(viewer_HEADER_FILES
     firedodo_d3d12_pass_epilogue_compute_internal.h
     firedodo_d3d12_weather_precip.h
     firedodo_d3d12_weather_clouds.h
+    firedodo_d3d12_weather_snow_trails.h
     firedodo_d3d12_water_ocean.h
     firedodo_d3d12_world_tex_encoder_internal.h
     firedodo_d3d12_ray_picking_internal.h
@@ -1818,6 +1837,7 @@ set(viewer_HEADER_FILES
     firedodo_d3d12_caps_internal.h
     firedodo_d3d12_vram_governor_internal.h
     firedodo_d3d12_shadow_opt_internal.h
+    firedodo_d3d12_shadow_view_part_internal.h
     firedodo_d3d12_arena_indirection_internal.h
     firedodo_d3d12_reserved_arena_internal.h
     firedodo_d3d12_reserved_compact_internal.h
@@ -1825,6 +1845,10 @@ set(viewer_HEADER_FILES
     firedodo_d3d12_root_sig_helper_internal.h
     firedodo_d3d12_hybrid_impostor_policy_internal.h
     firedodo_d3d12_crowd_step0_telemetry_internal.h
+    firedodo_d3d12_skin_class_internal.h
+    firedodo_d3d12_hair_class_internal.h
+    firedodo_d3d12_fur_shell_class_internal.h
+    firedodo_d3d12_skin_look_hlsl_internal.h
     firedodo_d3d12_animated_avatar_proxy_internal.h
     firedodo_d3d12_animated_avatar_proxy_manager.h
     firedodo_d3d12_split_crowd_regulator_internal.h
@@ -1833,6 +1857,13 @@ set(viewer_HEADER_FILES
     firedodo_d3d12_compact_rigged_vb_internal.h
     firedodo_d3d12_static_instancing_internal.h
     firedodo_d3d12_dxr_alpha_policy_internal.h
+    firedodo_d3d12_dxr_arena_moves_internal.h
+    firedodo_d3d12_dxr_air_light_internal.h
+    firedodo_d3d12_probe_fade_internal.h
+    firedodo_d3d12_seen_textures_internal.h
+    firedodo_d3d12_dynamic_resolution_internal.h
+    firedodo_d3d12_kept_surfaces_internal.h
+    firedodo_d3d12_world_size_switch_internal.h
     firedodo_d3d12_pos_shadow_vb_internal.h
     firedodo_render_bridge_interop_scopes_internal.h
     firedodo_viewer_d3d12_scopes_internal.h
@@ -2408,6 +2439,7 @@ if (WINDOWS)
         firedodo_d3d12_ui_engine.cpp
         firedodo_d3d12_texture_slab_allocator.cpp
         firedodo_d3d12_world_post_engine.cpp
+        firedodo_color_lut.cpp
         firedodo_d3d12_arenas.cpp
         firedodo_d3d12_buffer_factory.cpp
         firedodo_d3d12_pipelines.cpp
@@ -2416,6 +2448,8 @@ if (WINDOWS)
         firedodo_d3d12_pass_epilogue_compute.cpp
         firedodo_d3d12_weather_precip.cpp
         firedodo_d3d12_weather_clouds.cpp
+        firedodo_d3d12_world_size_switch.cpp
+        firedodo_d3d12_weather_snow_trails.cpp
         firedodo_d3d12_water_ocean.cpp
         firedodo_d3d12_world_tex_encoder.cpp
         firedodo_d3d12_ray_picking.cpp
@@ -2484,6 +2518,7 @@ if (WINDOWS)
         firedodo_d3d12_ui_engine.cpp
         firedodo_d3d12_texture_slab_allocator.cpp
         firedodo_d3d12_world_post_engine.cpp
+        firedodo_color_lut.cpp
         firedodo_d3d12_arenas.cpp
         firedodo_d3d12_pipelines.cpp
         firedodo_d3d12_nextgen_targets.cpp
@@ -2491,6 +2526,8 @@ if (WINDOWS)
         firedodo_d3d12_pass_epilogue_compute.cpp
         firedodo_d3d12_weather_precip.cpp
         firedodo_d3d12_weather_clouds.cpp
+        firedodo_d3d12_world_size_switch.cpp
+        firedodo_d3d12_weather_snow_trails.cpp
         firedodo_d3d12_water_ocean.cpp
         firedodo_d3d12_world_tex_encoder.cpp
         firedodo_d3d12_ray_picking.cpp
@@ -2532,7 +2569,7 @@ if (WINDOWS)
         firedodo_d3d12_backend_interop.cpp
         firedodo_d3d12_streaming_session.cpp
         firedodo_d3d12_rtx_features.cpp
-        PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_cutover_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_core_shared_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_core_present_recorder_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pso_library_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_bcn_disk_cache_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_ui_engine_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_texture_slab_allocator_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_nextgen_state_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_world_post_engine_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_arenas_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pipelines_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_nextgen_targets_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_queues_and_bcn_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pass_epilogue_compute_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_world_tex_encoder_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_ray_picking_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_reflection_probes_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_readbacks_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pass_post_and_present_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_dxr_and_skin_queries_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pass_gtao_and_hiz_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pass_water_prep_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pass_vrs_and_depth_resolve_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_material_and_trace_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_rigged_helpers_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_drawinfo_cache_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_impostor_tracker_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_eep_and_sky_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_texture_resolver_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_crowd_prepass_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_gbuffer_recorder_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_caps_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_vram_governor_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_shadow_opt_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_arena_indirection_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_reserved_arena_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_reserved_compact_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_residency_guard_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_root_sig_helper_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_hybrid_impostor_policy_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_crowd_step0_telemetry_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_animated_avatar_proxy_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_animated_avatar_proxy_manager.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_split_crowd_regulator_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_tiled_impostor_atlas_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_cpu_c6_opt_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_compact_rigged_vb_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_static_instancing_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_dxr_alpha_policy_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pos_shadow_vb_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_render_bridge_interop_scopes_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_viewer_d3d12_scopes_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_render_bridge_internal.h"
+        PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_cutover_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_core_shared_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_core_present_recorder_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pso_library_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_bcn_disk_cache_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_ui_engine_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_texture_slab_allocator_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_nextgen_state_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_world_post_engine_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_arenas_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pipelines_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_nextgen_targets_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_queues_and_bcn_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pass_epilogue_compute_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_world_tex_encoder_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_ray_picking_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_reflection_probes_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_readbacks_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pass_post_and_present_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_dxr_and_skin_queries_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pass_gtao_and_hiz_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pass_water_prep_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pass_vrs_and_depth_resolve_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_material_and_trace_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_rigged_helpers_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_drawinfo_cache_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_impostor_tracker_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_eep_and_sky_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_texture_resolver_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_crowd_prepass_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_scene_gbuffer_recorder_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_caps_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_vram_governor_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_shadow_opt_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_shadow_view_part_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_arena_indirection_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_reserved_arena_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_reserved_compact_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_residency_guard_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_root_sig_helper_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_hybrid_impostor_policy_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_crowd_step0_telemetry_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_skin_class_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_hair_class_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_fur_shell_class_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_skin_look_hlsl_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_animated_avatar_proxy_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_animated_avatar_proxy_manager.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_split_crowd_regulator_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_tiled_impostor_atlas_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_cpu_c6_opt_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_compact_rigged_vb_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_static_instancing_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_dxr_alpha_policy_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_dxr_arena_moves_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_dxr_air_light_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_probe_fade_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_seen_textures_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_pos_shadow_vb_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_render_bridge_interop_scopes_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_viewer_d3d12_scopes_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_render_bridge_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_dynamic_resolution_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_kept_surfaces_internal.h;${CMAKE_CURRENT_SOURCE_DIR}/firedodo_d3d12_world_size_switch_internal.h"
     )
     # Wildfire BYO-DLL Streamline integration uses vendored MIT-licensed Streamline v2.14.16 host headers
     # (sl_nvperf.h and all proprietary NVIDIA binaries are excluded). Runtime DLLs are supplied optionally
@@ -2640,7 +2677,8 @@ if (WINDOWS)
       ${CMAKE_CURRENT_SOURCE_DIR}/licenses-win32.txt
       ${CMAKE_CURRENT_SOURCE_DIR}/featuretable.txt
       ${viewer_APPSETTINGS_FILES}
-      ${CMAKE_CURRENT_SOURCE_DIR}/skins/default/xui/en/panel_preferences_graphics1.xml
+      ${viewer_XUI_FILES}
+      ${viewer_FONT_FILES}
       ${ARCH_PREBUILT_DIRS_RELEASE}/growl.dll
       ${SHARED_LIB_STAGING_DIR}/glod.dll # <FS:Beq> Restore GLOD build dependencies
       SLPlugin

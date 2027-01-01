@@ -146,10 +146,14 @@ public:
     F32 updateXform(bool undamped);
 
     virtual void makeActive();
+    void makeChildrenActive();
     /*virtual*/ void makeStatic(bool warning_enabled = true);
 
     bool isActive() const                           { return isState(ACTIVE); }
     bool isStatic() const                           { return !isActive(); }
+    // A building moves as a whole only when its root does. Until then a door that opens, a seat that is
+    // taken or a lamp that changes colour leaves all the other prims where they are.
+    bool movesChildren() const                      { return isActive() && !isState(CHILDREN_STILL); }
     bool isAnimating() const;
 
     virtual bool updateMove();
@@ -250,6 +254,7 @@ public:
     typedef enum e_drawable_flags
     {
         IN_REBUILD_Q    = 0x00000001,
+        CHILDREN_STILL  = 0x00000002,   // active root that has not moved itself: its linked prims are still in the groups of the region
         EARLY_MOVE      = 0x00000004,
         MOVE_UNDAMPED   = 0x00000008,
         ON_MOVE_LIST    = 0x00000010,

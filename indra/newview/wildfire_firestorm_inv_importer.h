@@ -47,6 +47,7 @@ struct InventoryImportResult
     bool wearableSourceFound = false;
 
     size_t aoSetsImported = 0;
+    size_t aoSetsRepaired = 0;
     size_t aoSetsSkipped = 0;
     size_t aoLinksCreated = 0;
 
@@ -55,6 +56,7 @@ struct InventoryImportResult
     size_t wearableLinksSkipped = 0;
 
     size_t brokenLinksSkipped = 0;
+    size_t failedOps = 0;
     std::string errorMessage;
 };
 
@@ -91,6 +93,7 @@ public:
 
     void cancel();
 
+    void cleanupSingleton() override;
     bool tick() override;
 
 private:
@@ -103,10 +106,20 @@ private:
         Cloning
     };
 
+    enum class NodeKind
+    {
+        AOSetRoot = 0,
+        AOSubfolder,
+        WearablesRoot,
+        WearablesSubfolder
+    };
+
     struct FolderCloneNode
     {
         std::string folderName;
         LLUUID existingDestCategoryID;
+        NodeKind kind = NodeKind::WearablesSubfolder;
+        bool isRepair = false;
         std::vector<LLUUID> sourceItemIDs;
         std::vector<FolderCloneNode> children;
     };
@@ -117,15 +130,25 @@ private:
     void beginCloning();
     void snapshotAOPlan(std::vector<FolderCloneNode>& outNodes);
     void snapshotWearablesPlan(FolderCloneNode& outRootNode);
-    void snapshotAOSubtree(const LLUUID& srcCatID, FolderCloneNode& outNode);
+    void snapshotAOSubtree(
+        const LLUUID& srcCatID,
+        const LLUUID& existingDstCatID,
+        FolderCloneNode& outNode);
     void snapshotWearablesSubtree(
         const LLUUID& srcCatID,
         const LLUUID& existingDstCatID,
         FolderCloneNode& outNode,
         bool isRoot);
-
-    void dispatchNode(const LLUUID& parentCatID, std::shared_ptr<FolderCloneNode> node);
-    void dispatchLinks(const LLUUID& dstCatID, const std::vector<LLUUID>& sourceItemIDs);
+    void dispatchNode(
+        const LLUUID& parentCatID,
+        std::shared_ptr<FolderCloneNode> node,
+        std::shared_ptr<bool> repairTracked = nullptr);
+    void dispatchLinks(
+        const LLUUID& dstCatID,
+        const std::vector<LLUUID>& sourceItemIDs,
+        bool isAO,
+        std::shared_ptr<bool> repairTracked = nullptr);
+    void completePendingOps(size_t count);
     void onOperationComplete();
 
     void disableFolderLocks();
@@ -160,6 +183,7 @@ private:
 
     size_t mPendingOps = 0;
     U32 mPhaseTicks = 0;
+    U32 mCloneTotalTicks = 0;
     U32 mGeneration = 0; // Invalidates callbacks from cancelled/stale runs
 };
 

@@ -107,8 +107,8 @@ namespace firedodo_d3d12_cutover
         U32 clusterY = kDirectNativeClusterCountY;
         U32 clusterZ = kDirectNativeClusterCountZ;
         U32 maxIndices = kDirectNativeClusterMaxLightIndices;
-        U32 pad0 = 0u;
-        U32 pad1 = 0u;
+        float projOffsetX = 0.0f;
+        float projOffsetY = 0.0f;
         U32 pad2 = 0u;
     };
     static_assert(sizeof(FiredodoClusterBuildCbCPU) == 96u);

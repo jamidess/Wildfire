@@ -170,6 +170,10 @@ namespace firedodo_d3d12_scene
         std::array<float, 3> localMaxE{0.0f, 0.0f, 0.0f};
         bool checkSingleSidedDet = false;
         bool doubleSidedMaterialOrTree = false;
+        bool geomFurShell = false;
+        firedodo_d3d12_fur_shell_class::FurShellTier geomFurShellTier =
+            firedodo_d3d12_fur_shell_class::FurShellTier::FineKnit;
+        std::shared_ptr<const firedodo_d3d12_fur_shell_class::FurShellCollapseData> furShellCollapse;
         U32 baseMatFlags = 0u;
         U32 basePipelineKind = 0u;
         float baseAlphaCutoff = 0.0f;

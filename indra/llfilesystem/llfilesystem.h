@@ -45,6 +45,15 @@ class LLFileSystem
         bool eof() const;
 
         bool write(const U8* buffer, S32 bytes);
+        /**
+         * Write an optional prefix followed by data in a single open/close and reserve
+         * zero-filled space up to total_bytes. On Windows NTFS (when total_bytes > 64 KiB
+         * and trailing bytes remain), marks the file sparse before setting EOF so unfetched
+         * tail ranges consume zero disk clusters and avoid writing zero bytes to SSD.
+         */
+        bool writeWithZeroReserve(const U8* prefix, S32 prefix_bytes,
+                                  const U8* data, S32 data_bytes,
+                                  S32 total_bytes);
         bool seek(S32 offset, S32 origin = -1);
         S32  tell() const;
 

@@ -107,6 +107,7 @@
 #include "firedodo_render_bridge.h"
 #include "firedodo_viewer_d3d12_scopes_internal.h"
 #include "firedodo_startup_render_gate.h"
+#include "wildfire_film.h"
 #include "llconsole.h"
 #include "lldebugview.h"
 #include "llfloatermap.h"
@@ -376,7 +377,13 @@ void display_startup()
     // Startup can request several progress redraws inside one main-loop
     // iteration. Network/state work happens in the caller and continues even
     // when the next loading image is not due yet. The first image is immediate.
-    if (!sStartupRenderGate.shouldRender(std::chrono::steady_clock::now())) return;
+    // A film needs an image for every refresh of the screen. The present waits for the screen then, and here it is only
+    // seen to that there are not many more of them where it does not wait after all.
+    using Gate = decltype(sStartupRenderGate);
+    const F64 pace = WildfireFilm::pace();
+    const auto interval = pace > 0. ? std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<F64>(0.6 / pace))
+                                    : Gate::minimumInterval;
+    if (!sStartupRenderGate.shouldRender(std::chrono::steady_clock::now(), interval)) return;
     StartupRenderTiming startupTiming("loading-screen", true);
 
     extern void firedodoSyncNativeD3D12ZeroGlModeFromSettings() noexcept;
@@ -462,6 +469,7 @@ void display_startup()
 
     if (gViewerWindow && gViewerWindow->getWindow())
     {
+        const FiredodoLoadingScreenPictureScope notTheWorld;
         (void)FiredodoRenderBridge::getInstance().presentD3D12();
     }
     startupTiming.mark("present");
@@ -2193,9 +2201,13 @@ void display(bool rebuild, F32 zoom_factor, int subfield, bool for_snapshot,
                 render_ui(zoom_factor, subfield);
                 if (gViewerWindow)
                 {
-                    (void)firedodoRenderOffscreenNativeD3D12SnapshotFrame(
-                        static_cast<U32>(gViewerWindow->getWindowWidthRaw()),
-                        static_cast<U32>(gViewerWindow->getWindowHeightRaw()));
+                    const bool snapUiVisible =
+                        gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI);
+                    const U32 snapTargetW = static_cast<U32>(
+                        snapUiVisible ? gViewerWindow->getWindowWidthRaw() : gViewerWindow->getWorldViewWidthRaw());
+                    const U32 snapTargetH = static_cast<U32>(
+                        snapUiVisible ? gViewerWindow->getWindowHeightRaw() : gViewerWindow->getWorldViewHeightRaw());
+                    (void)firedodoRenderOffscreenNativeD3D12SnapshotFrame(snapTargetW, snapTargetH);
                 }
                 gDisplaySwapBuffers = false;
             }

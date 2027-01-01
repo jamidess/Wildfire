@@ -233,6 +233,8 @@ namespace firedodo_d3d12_cutover
         return defaultVal;
     }
 
+    extern float dynamicResolutionTargetFpsMainThread() noexcept;
+
     inline FiredodoRenderSettingsSnapshot captureRenderSettingsSnapshotMainThreadImpl() noexcept
     {
         FiredodoRenderSettingsSnapshot snap{};
@@ -283,6 +285,15 @@ namespace firedodo_d3d12_cutover
         }
         {
             bool explicitEnv = false;
+            const bool envVal = readEnvBoolFlag("FIREDODO_D3D12_EXACT_RIGGED_OIT", true, &explicitEnv);
+            snap.renderD3D12ExactRiggedOit = explicitEnv
+                ? envVal
+                : (gSavedSettings.controlExists("RenderD3D12ExactRiggedOit")
+                    ? static_cast<bool>(gSavedSettings.getBOOL("RenderD3D12ExactRiggedOit"))
+                    : true);
+        }
+        {
+            bool explicitEnv = false;
             const bool envVal = readEnvBoolFlag("FIREDODO_D3D12_PERSISTENT_GPU_SCENE", true, &explicitEnv);
             snap.renderD3D12PersistentGpuScene = explicitEnv
                 ? envVal
@@ -328,12 +339,7 @@ namespace firedodo_d3d12_cutover
                     : true);
             sGpuMipFeedbackEnabledAtomic.store(snap.renderD3D12GpuMipFeedback, std::memory_order_relaxed);
         }
-        {
-            const U32 fsCacheMb = gSavedSettings.controlExists("FSDiskCacheSize")
-                ? static_cast<U32>(gSavedSettings.getU32("FSDiskCacheSize"))
-                : 0u;
-            FiredodoD3D12DiskBcnCache::instance().syncMainThreadConfig(fsCacheMb);
-        }
+        FiredodoD3D12DiskBcnCache::instance().syncMainThreadConfig();
 
         auto getBool = [](const char* key, bool def) noexcept -> bool {
             return gSavedSettings.controlExists(key)
@@ -358,15 +364,23 @@ namespace firedodo_d3d12_cutover
 
         snap.renderNativeTaa = getBool("RenderNativeTAA", false);
         snap.renderNativeRenderScale = getF32("RenderNativeRenderScale", 1.0f);
+        snap.renderDynamicResolutionFps = dynamicResolutionTargetFpsMainThread();
         snap.renderNativeVrs = getBool("RenderNativeVRS", false);
 
         snap.renderRtxReplaceShadows = getBool("RenderRTXReplaceShadows", false);
         snap.renderDxrTraceShadowMask = getBool("RenderDXRTraceShadowMask", false);
         snap.renderDxrRestirDi = getBool("RenderDXRRestirDi", true);
+        snap.renderDxrRestirGi = getBool("RenderDXRRestirGi", true);
         snap.renderDxrMultiBounceGi = getBool("RenderDXRMultiBounceGi", true);
         snap.renderDxrOpacityMicromaps = getBool("RenderDXROpacityMicromaps", true);
-        snap.renderRtxSkipHandDenoiseForRr = getBool("RenderRTXSkipHandDenoiseForRR", false);
-        snap.renderDxrPathTracingQuality = getS32("RenderDXRPathTracingQuality", 0);
+        snap.renderRtxSkipHandDenoiseForRr = getBool("RenderRTXSkipHandDenoiseForRR", true);
+        snap.renderDxrRestirTemporalDenoise = getBool("RenderDXRRestirTemporalDenoise", true);
+        snap.renderDxrNeuralRadianceCache = getBool("RenderDXRNeuralRadianceCache", false);
+        snap.renderDxrEmissiveLights = getBool("RenderDXREmissiveLights", true);
+        snap.renderDxrEmissiveLightStrength = getF32("RenderDXREmissiveLightStrength", 0.85f);
+        snap.renderDxrRoomLight = getF32("RenderDXRRoomLight", 0.0f);
+        snap.renderDxrPathTracingQuality = getS32("RenderDXRPathTracingQuality", 3);
+        snap.renderDxrAutoReduceQuality = getBool("RenderDXRAutoReduceQuality", false);
         snap.renderRtxShadowPenumbra = getF32("RenderRTXShadowPenumbra", 1.0f);
         snap.renderRtxShadowClarity = getF32("RenderRTXShadowClarity", 0.5f);
 
@@ -389,12 +403,30 @@ namespace firedodo_d3d12_cutover
         snap.renderCloudShadows = getBool("RenderCloudShadows", false);
         snap.renderCloudShadowStrength = getF32("RenderCloudShadowStrength", 0.65f);
         snap.renderUseSss = getBool("RenderUseSSS", false);
+        snap.renderUseScreenSpaceSss = getBool("RenderUseScreenSpaceSSS", true);
+        snap.renderUseFoliageSss = getBool("RenderUseFoliageSSS", true);
         snap.renderSssSkinIntensity = getF32("RenderSSSSkinIntensity", 1.0f);
         snap.renderSssFoliageIntensity = getF32("RenderSSSFoliageIntensity", 1.0f);
+        snap.renderSkinGlossIntensity = getF32("RenderSkinGlossIntensity", 1.0f);
+        snap.renderSkinPeachFuzzStrength = getF32("RenderSkinPeachFuzzStrength", 1.0f);
+        snap.renderSkinEarTransmissionStrength = getF32("RenderSkinEarTransmissionStrength", 1.0f);
+        snap.renderEyeEnhancement = getBool("RenderEyeEnhancement", true);
+        snap.renderSkinSharpShadowFloor = getBool("RenderSkinSharpShadowFloor", true);
+        snap.renderSkinDirectSpecLayer = getBool("RenderSkinDirectSpecLayer", true);
+        snap.renderSkinPlanarMirrorParity = getBool("RenderSkinPlanarMirrorParity", true);
+        snap.renderDlssRrSssGuide = getBool("RenderDlssRrSssGuide", true);
         snap.renderLitParticles = getBool("RenderLitParticles", false);
+        snap.renderSoftParticles = getBool("RenderSoftParticles", true);
+        snap.renderSmoothLodTransitions = getBool("RenderSmoothLodTransitions", true);
+        snap.renderHairAnisotropicSpecular = getBool("RenderHairAnisotropicSpecular", true);
+        snap.renderHairAnisoIntensity = getF32("RenderHairAnisoIntensity", 1.0f);
+        snap.renderGlassRefraction = getBool("RenderGlassRefraction", true);
+        snap.renderFurFluffEnhancement = getBool("RenderFurFluffEnhancement", true);
+        snap.renderFurFluffIntensity = getF32("RenderFurFluffIntensity", 1.0f);
+        snap.renderFurShellUpsample = getBool("RenderFurShellUpsample", true);
 
         snap.renderCameraJitter = getBool("RenderCameraJitter", true);
-        snap.renderDirectXRaytracing = getBool("RenderDirectXRaytracing", false);
+        snap.renderDirectXRaytracing = getBool("RenderDirectXRaytracing", false) && !firedodoRayTracingAwaited();
         snap.renderRtxIndirectLighting = getBool("RenderRTXIndirectLighting", false);
         snap.renderRtxReflections = getBool("RenderRTXReflections", false);
         snap.renderDlssRayReconstruction = getBool("RenderDLSSRayReconstruction", false);
@@ -416,6 +448,8 @@ namespace firedodo_d3d12_cutover
         snap.renderVolumetricDensity = getF32("RenderVolumetricDensity", 1.0f);
         snap.renderVolumetricFog = getBool("RenderVolumetricFog", false);
         snap.renderVolumetricFogDensity = getF32("RenderVolumetricFogDensity", 0.75f);
+        snap.renderIndoorDust = getBool("RenderIndoorDust", true);
+        snap.renderIndoorDustIntensity = getF32("RenderIndoorDustIntensity", 0.75f);
 
         snap.renderHdr10PaperWhiteNits = getF32("RenderHDR10PaperWhiteNits", 203.0f);
         snap.renderHdrEnabled = getBool("RenderHDREnabled", true);
@@ -541,6 +575,7 @@ namespace firedodo_d3d12_cutover
     bool alphaGroupOrderTrialEnabled() noexcept;
     bool riggedAlphaOrderedTrialEnabled() noexcept;
     bool riggedAlphaWboitEnabled() noexcept;
+    bool exactRiggedOitEnabled() noexcept;
     bool pbrGeometricAlphaTrialEnabled() noexcept;
     bool pbrAlphaSidednessTrialEnabled() noexcept;
     bool wboitTrialEnabled() noexcept;
@@ -840,6 +875,7 @@ namespace firedodo_d3d12_cutover
         U32 modeFlags = 0u;
         bool vrsCoarse = false;
         bool isWboitRun = false;
+        bool isPpllRun = false;
         bool hasWboitScissor = false;
         D3D12_RECT wboitScissor{0, 0, 0, 0};
     };
@@ -856,9 +892,16 @@ namespace firedodo_d3d12_cutover
         U64 riggedAlphaOrderedDraws = 0u;
         U64 riggedAlphaTwoPassDraws = 0u;
         U64 riggedAlphaWboitDraws = 0u;
+        U64 riggedAlphaPpllDraws = 0u;
         U64 riggedPbrGeometricAlphaDraws = 0u;
         U64 pbrGeometricAlphaDraws = 0u;
         U64 pbrAlphaSidednessDraws = 0u;
+        U32 furShellAlphaDraws = 0u;
+        U32 furShellPpllDraws = 0u;
+        U32 unlitAlphaDraws = 0u;
+        U32 pbrLitAlphaDraws = 0u;
+        U32 legacyLitAlphaDraws = 0u;
+        U32 ppllBracketCount = 0u;
         U32 staticArenaDraws = 0u;
         U32 dynamicArenaDraws = 0u;
         std::array<U32, 6> subPassRunBegin{};
@@ -911,6 +954,7 @@ namespace firedodo_d3d12_cutover
         std::array<std::vector<U32>, kDirectNativeCsmCascadeCount> sDynamicMaskedShadowByCascade;
         std::vector<U8> sDrawCsmCascadeMask;
         std::vector<U8> sDrawEffectiveDynamicShadow;
+        std::vector<U8> sDrawShadowMapsWithout; // one bit per cascade whose stored map lacks the draw
         std::vector<OpaqueSortEntry> sSortedOpaqueDraws;
         std::vector<OpaqueSortEntry> sOpaqueMergeScratch;
         std::vector<OpaqueSortEntry> sMirrorOnlyOpaqueDraws;
@@ -918,6 +962,19 @@ namespace firedodo_d3d12_cutover
         std::vector<U32> sWaterExclusionDrawIndices;
         std::vector<AlphaSortEntry> sSortedAlphaDraws;
         std::vector<AlphaSortEntry> sMirrorOnlyAlphaDraws;
+        struct FurShellUpsampleEntry
+        {
+            U32 drawIdx = 0u;
+            U32 drawPacketIdx = 0u;
+            U32 shellCount = 0u;
+            U32 furDescIdx = 0u;
+            U32 arenaMode = 0u;
+            U32 collapsedFirstIdx = 0u;
+            U32 collapsedIdxCount = 0u;
+            U8  useCollapsedIb = 0u;
+            float distSq = 0.0f;
+        };
+        std::vector<FurShellUpsampleEntry> sFurShellUpsampleDraws;
         std::vector<U32> sDrawToPacketIdx;
         std::vector<U32> sDrawToStagedPacketIdx;
         std::vector<U8> sPrepassDrawMode;
@@ -1004,6 +1061,7 @@ namespace firedodo_d3d12_cutover
         std::array<std::vector<U32>, kDirectNativeCsmCascadeCount>& sDynamicMaskedShadowByCascade = tls.sDynamicMaskedShadowByCascade;
         std::vector<U8>& sDrawCsmCascadeMask = tls.sDrawCsmCascadeMask;
         std::vector<U8>& sDrawEffectiveDynamicShadow = tls.sDrawEffectiveDynamicShadow;
+        std::vector<U8>& sDrawShadowMapsWithout = tls.sDrawShadowMapsWithout;
         std::vector<OpaqueSortEntry>& sSortedOpaqueDraws = tls.sSortedOpaqueDraws;
         std::vector<OpaqueSortEntry>& sOpaqueMergeScratch = tls.sOpaqueMergeScratch;
         std::vector<OpaqueSortEntry>& sMirrorOnlyOpaqueDraws = tls.sMirrorOnlyOpaqueDraws;
@@ -1011,6 +1069,7 @@ namespace firedodo_d3d12_cutover
         std::vector<U32>& sWaterExclusionDrawIndices = tls.sWaterExclusionDrawIndices;
         std::vector<AlphaSortEntry>& sSortedAlphaDraws = tls.sSortedAlphaDraws;
         std::vector<AlphaSortEntry>& sMirrorOnlyAlphaDraws = tls.sMirrorOnlyAlphaDraws;
+        std::vector<DirectNativePresentTlsState::FurShellUpsampleEntry>& sFurShellUpsampleDraws = tls.sFurShellUpsampleDraws;
         std::vector<U32>& sDrawToPacketIdx = tls.sDrawToPacketIdx;
         std::vector<U32>& sDrawToStagedPacketIdx = tls.sDrawToStagedPacketIdx;
         std::vector<U8>& sPrepassDrawMode = tls.sPrepassDrawMode;
@@ -1284,6 +1343,8 @@ namespace firedodo_d3d12_cutover
         bool gtaoPassReadyThisFrame = false;
         U64 pktFrameIndex = 0u;
         float pktWaterHeight = 0.0f;
+        const SeaSurfaceFrame* pktSeaSurface = nullptr;
+        const firedodo_weather::WeatherDaylight* pktWeatherDaylight = nullptr;
         bool pktPlanarMirrorActive = false;
         float pktSsaoFactor = 1.0f;
         float pktSsaoEffect = 1.0f;
@@ -1317,6 +1378,7 @@ namespace firedodo_d3d12_cutover
         std::size_t rankedAlphaDrawCount = 0u;
         bool wboitActiveThisFrame = false;
         bool riggedAlphaWboitActiveThisFrame = false;
+        bool exactRiggedOitActiveThisFrame = false;
         bool hasNonWboitAlphaDrawsThisFrame = false;
         bool frameCamUnderwater = false;
         float frameSunAndCamConsts[8]{};
@@ -1329,6 +1391,18 @@ namespace firedodo_d3d12_cutover
         D3D12_INDEX_BUFFER_VIEW dedicatedWaterExclIbv{};
         bool hasWaterExclDrawsThisFrame = false;
         bool hasWaterDrawsThisFrame = false;
+        bool snowBlanket3DActiveThisFrame = false;
+        bool furFluffActiveThisFrame = false;
+        bool furShellUpsampleActiveThisFrame = false;
+        bool furShellUpsampleStagedThisFrame = false;
+        U32 furFlaggedDrawsThisFrame = 0u;
+        U32 furSkipNoColThisFrame = 0u;
+        U32 furSkipGateThisFrame = 0u;
+        U32 furSkipFarThisFrame = 0u;
+        U32 fur3DCollapsedDrawsThisFrame = 0u;
+        U32 fur3DShellInstancesThisFrame = 0u;
+        U32 furAlphaDrawsThisFrame = 0u;
+        U32 furPpllDrawsThisFrame = 0u;
         bool runWaveBWaterPrePasses = false;
         bool needWaterExclusionMaskPass = false;
         std::atomic<bool> waterExclInCommon{true};
@@ -1490,6 +1564,19 @@ namespace firedodo_d3d12_cutover
         void emitBindlessSkyPassOnList(
             ID3D12GraphicsCommandList* recList,
             WorkerSceneRecordStats& ls) noexcept;
+        void emitBindlessSnowBlanketPrepassOnList(
+            ID3D12GraphicsCommandList* recList,
+            WorkerSceneRecordStats& ls) noexcept;
+        void emitBindlessSnowBlanketLitOnList(
+            ID3D12GraphicsCommandList* recList,
+            WorkerSceneRecordStats& ls) noexcept;
+        bool prepareFurShellUpsampleBuffersLocked() noexcept;
+        void emitBindlessFurShellPrepassOnList(
+            ID3D12GraphicsCommandList* recList,
+            WorkerSceneRecordStats& ls) noexcept;
+        void emitBindlessFurShellLitOnList(
+            ID3D12GraphicsCommandList* recList,
+            WorkerSceneRecordStats& ls) noexcept;
         void emitMeshDrawItemOnList(
             ID3D12GraphicsCommandList* recList,
             WorkerSceneRecordStats& ls,
@@ -1526,6 +1613,8 @@ namespace firedodo_d3d12_cutover
         void recordOpaqueShoreDepthSnapshotOnList(
             ID3D12GraphicsCommandList* recList,
             WorkerSceneRecordStats& ls) noexcept;
+        // Where the picture behind glass is kept, or null when no glass bends anything this frame.
+        ID3D12Resource* glassBackdrop() noexcept;
         bool isEligibleMirrorGlassAlphaDraw(
             const D3D12NativeMeshDrawItem& alphaDraw,
             U32 cleanFlags) noexcept;

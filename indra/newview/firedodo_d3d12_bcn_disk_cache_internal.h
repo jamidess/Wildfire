@@ -117,12 +117,38 @@ namespace firedodo_d3d12_cutover
     inline constexpr U8 kFiredodoBcnMetaFlagAlphaClassKnown = 0x08u;
     inline constexpr U8 kFiredodoBcnMetaFlagPreserveBc7Material = 0x10u;
     inline constexpr U8 kFiredodoBcnMetaFlagZeroAlphaRgbPreserved = 0x20u;
+    inline constexpr U8 kFiredodoBcnMetaFlagStrictAlphaMaskV2 = 0x40u;
+
+    // Strict cutout alpha-mask classifier shared by CPU and GPU BCn encoders.
+    // Buckets: transparent (a < 16), mid (16 <= a < 224), opaque (a >= 224).
+    // Requires BOTH a low total mid-alpha fraction (<= 1/12) AND a low visible-pixel
+    // mid-alpha fraction (mid <= 20% of mid+opaque) so sparse soft baked-AO / shadow
+    // overlays (mostly a==0 with soft gradient fringes) stay smooth ALPHA_BLEND.
+    inline bool classifyWorldTextureAlphaMaskSamples(
+        U32 transparentAlphaSamples,
+        U32 midAlphaSamples,
+        U32 opaqueAlphaSamples) noexcept
+    {
+        const U32 totalAlphaSamples = transparentAlphaSamples + midAlphaSamples + opaqueAlphaSamples;
+        const U32 visibleAlphaSamples = midAlphaSamples + opaqueAlphaSamples;
+        if (totalAlphaSamples == 0u || visibleAlphaSamples == 0u)
+        {
+            return false;
+        }
+        const bool hasEnoughMaskHoles =
+            (transparentAlphaSamples * 100u >= totalAlphaSamples) ||
+            (transparentAlphaSamples >= 16u && (midAlphaSamples * 4u <= transparentAlphaSamples));
+        return (opaqueAlphaSamples * 20u >= totalAlphaSamples) &&
+               hasEnoughMaskHoles &&
+               (midAlphaSamples * 12u <= totalAlphaSamples) &&
+               (midAlphaSamples * 5u <= visibleAlphaSamples);
+    }
 
     #pragma pack(push, 1)
     struct D3D12BcnCacheHeader
     {
         U64 magic = 0x314E43424F444F46ULL; // "FODOBCN1"
-        U16 version = 1u;
+        U16 version = 1u;                  // 1 = legacy uncompressed largest-first FNV-1a; 2 = smallest-first per-mip zlib-ng + XXH3
         U16 encoderRevision = kFiredodoEffectiveBcnEncoderRevision;
         U8  assetUuid[16]{};
         U16 dxgiFormat = 0u;
@@ -133,14 +159,26 @@ namespace firedodo_d3d12_cutover
         U16 fullHeight = 0u;
         U8  mipCount = 0u;
         U8  metaFlags = 0u;
-        U16 reserved0 = 0u;
+        U16 reserved0 = 0u;                // v2: format flags (smallest-first | raw-deflate)
         U32 unpaddedGpuBytes = 0u;
-        U32 tightPayloadBytes = 0u;
-        U32 reserved1 = 0u;
-        U64 hash64 = 0u;
+        U32 tightPayloadBytes = 0u;        // v1: raw tight bytes; v2: total stored mip bytes after mip table
+        U32 reserved1 = 0u;                // v2: mip table byte size (mipCount * sizeof(D3D12BcnV2MipDesc))
+        U64 hash64 = 0u;                   // v1: FNV-1a of header+payload; v2: XXH3-64 of header+mip table
+    };
+    struct D3D12BcnV2MipDesc
+    {
+        U32 storedBytes = 0u;              // bytes stored on disk for this mip (compressed if bit 31 of flagsAndRaw is set)
+        U32 flagsAndRaw = 0u;              // bit 31: 1 = raw deflate, 0 = raw; bits 0..30: uncompressed tight bytes
+        U64 rawHash64 = 0u;                // HBXXH64::digest (XXH3-64) of uncompressed tight mip bytes
     };
     #pragma pack(pop)
     static_assert(sizeof(D3D12BcnCacheHeader) == 64u, "D3D12BcnCacheHeader must be exactly 64 bytes");
+    static_assert(sizeof(D3D12BcnV2MipDesc) == 16u, "D3D12BcnV2MipDesc must be exactly 16 bytes");
+
+    inline constexpr U16 kFiredodoBcnV2FlagSmallestFirst = 0x0001u;
+    inline constexpr U16 kFiredodoBcnV2FlagRawDeflate    = 0x0002u;
+    inline constexpr U32 kFiredodoBcnV2MipCompressedBit  = 0x80000000u;
+    inline constexpr U32 kFiredodoBcnV2MipRawBytesMask   = 0x7FFFFFFFu;
 
     inline bool isZeroAssetUuid16(const U8 uuidBytes[16]) noexcept
     {
@@ -205,6 +243,7 @@ namespace firedodo_d3d12_cutover
         U32* outLoadedH,
         std::uint8_t* outComponents = nullptr,
         bool* outIsAlphaMask = nullptr) noexcept;
+    void forgetDiskBcnWarmCommitInfo(const U8 assetUuidBytes[16]) noexcept;
     bool enqueuePendingWorldTexStaging(PendingWorldTexStagingItem&& item) noexcept;
     bool firedodoIsWorldTexStagingNearCapacity() noexcept;
     U64 firedodoLoadAsyncWorldTexGlobalEpoch() noexcept;
@@ -212,9 +251,9 @@ namespace firedodo_d3d12_cutover
     class FiredodoD3D12DiskBcnCache
     {
     public:
-        static constexpr U16 kCacheVersion = 1u;
+        static constexpr U16 kCacheVersionV1 = 1u;
+        static constexpr U16 kCacheVersion = 2u;
         static constexpr U16 kEncoderRevision = kFiredodoEffectiveBcnEncoderRevision;
-        static constexpr U64 kDefaultMaxCacheBytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
 
         struct TelemetrySnapshot
         {
@@ -223,6 +262,8 @@ namespace firedodo_d3d12_cutover
             U64 warmCommits = 0u;
             U64 writes = 0u;
             U64 corruptRejected = 0u;
+            U64 thrownOut = 0u;      // files, to make room
+            U64 comesBackBytes = 0u; // kept for places that are visited again and again, when room was last made
             U64 entryCount = 0u;
             U64 totalBytes = 0u;
             U64 warmSliced = 0u;
@@ -231,6 +272,31 @@ namespace firedodo_d3d12_cutover
             U64 diskReads = 0u;
             U64 diskReadTotalUs = 0u;
             U64 diskReadMaxUs = 0u;
+            // Pictures as they were downloaded. The times and the hits above are for those that are ready-made.
+            U64 downloadsRead = 0u;
+            U64 downloadsNotThere = 0u;
+            U64 downloadsWritten = 0u;
+            U64 downloadBytes = 0u; // of the total
+            // Write queue backpressure, download churn, and 2048 mip-0 usage diagnostics.
+            U64 writesDropped = 0u;
+            U64 writeQueuePeakJobs = 0u;
+            U64 writeQueuePeakBytes = 0u;
+            U64 compressQueuePeakJobs = 0u;
+            U64 compressQueuePeakBytes = 0u;
+            U64 downloadsSuperseded = 0u;
+            U64 downloadsThrownOutSpare = 0u;
+            U64 downloadsReadWithBcn = 0u;
+            U64 downloadCacheHits = 0u;
+            U64 bcnSuperseded = 0u;
+            U64 warm2048Reads = 0u;
+            U64 warm2048UsedTopMip = 0u;
+            U64 v2Reads = 0u;
+            U64 v2Writes = 0u;
+            U64 v2PrefixBytesSkipped = 0u;
+            U64 v2Trimmed2048 = 0u;
+            U64 v2TrimSavedBytes = 0u;
+            U64 v1Migrated = 0u;
+            U64 v1MigratedSavedBytes = 0u;
         };
 
         struct AsyncTightWriteJob
@@ -244,12 +310,14 @@ namespace firedodo_d3d12_cutover
             U16 fullHeight = 0u;
             U8 mipCount = 0u;
             U8 metaFlags = 0u;
+            bool isV1Migration = false;
             U32 unpaddedGpuBytes = 0u;
+            U64 v1OriginalDiskBytes = 0u;
             std::vector<U8> tightBytes;
         };
 
         static FiredodoD3D12DiskBcnCache& instance() noexcept;
-        void syncMainThreadConfig(U32 fsDiskCacheSizeMb) noexcept;
+        void syncMainThreadConfig() noexcept;
         void primeMainThreadConfigIfUnset() noexcept;
         void notifyWarmStagedCommitted() noexcept;
         void invalidateWarmHold(U64 textureKey) noexcept;
@@ -269,6 +337,8 @@ namespace firedodo_d3d12_cutover
             U32 exactW,
             U32 exactH,
             bool wantBc5Normal) noexcept;
+        // Never waits for the list of files. False as well when nobody has looked for it.
+        bool knownToBeMissing(const U8 assetUuidBytes[16], U64 textureKey, bool wantBc5Normal) const noexcept;
         bool tryReadPayloadOnWorker(
             const U8 assetUuidBytes[16],
             U32 targetW,
@@ -311,7 +381,8 @@ namespace firedodo_d3d12_cutover
             U64 textureKey,
             LLViewerFetchedTexture* ownerTex,
             S32 requestedGoalDim,
-            bool wantBc5Normal) noexcept;
+            bool wantBc5Normal,
+            bool* outEnqueuedNewRead = nullptr) noexcept;
         bool shouldHoldFetch(
             U64 textureKey,
             S32 desiredDiscard,

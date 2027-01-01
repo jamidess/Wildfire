@@ -852,7 +852,7 @@ namespace firedodo_d3d12_cutover
                 {nullptr, nullptr},
             };
             if (!firedodoCompileD3D12Sm66BindlessBytecode(
-                    dev, "bindless_cluster_lights_build_cs_v1",
+                    dev, "bindless_cluster_lights_build_cs_v3",
                     csHlsl, csLen, "CSClusterLightBuildMain", "cs_6_6",
                     clWaveOn ? nullptr : kClDisableWave, csBytes))
             {
@@ -867,7 +867,7 @@ namespace firedodo_d3d12_cutover
             psoDesc.pRootSignature = ng.clusterBuildRootSig;
             psoDesc.CS = {csBytes.data(), csBytes.size()};
             if (FAILED(::firedodoLoadOrCreateComputePso(
-                    dev, L"bindless_cluster_lights_build_cs_v1", psoDesc, &ng.clusterBuildPso)) ||
+                    dev, L"bindless_cluster_lights_build_cs_v3", psoDesc, &ng.clusterBuildPso)) ||
                 !ng.clusterBuildPso)
             {
                 ng.clusterPsoInitFailed = true;

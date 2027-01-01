@@ -173,6 +173,7 @@ static_assert(LLVertexBuffer::COLD_PIN_DEVICE_LOSS == firedodo_static_vbo_evicti
 static_assert(LLVertexBuffer::COLD_PIN_MISS_REBUILD == firedodo_static_vbo_eviction::kPinMissRebuild);
 extern void firedodoNoteSelfAvatarWorldTextureKey(U64 texKey) noexcept;
 extern bool firedodoIsNativeRtxBudgetSuppressed() noexcept;
+extern bool firedodoQueryCurrentFramePtReplaceIndirectActive() noexcept;
 extern bool firedodoIsFailedFetchedGltfMaterial(const LLGLTFMaterial* mat) noexcept;
 extern bool firedodoGltfMaterialHttpForbidden(const LLGLTFMaterial* mat) noexcept;
 
@@ -475,6 +476,7 @@ namespace firedodo_d3d12_scene
         std::uint32_t firstIndex = 0u;
         std::uint32_t indexCount = 0u;
         std::int32_t  baseVertex = 0;
+        std::uint32_t vertexCount = 0u;
         bool hasLocalBounds = false;
         std::array<float, 3> localMin{0.0f, 0.0f, 0.0f};
         std::array<float, 3> localMax{0.0f, 0.0f, 0.0f};
@@ -491,6 +493,7 @@ namespace firedodo_d3d12_scene
         std::uint32_t borrowedFirstIndex = 0u;
         std::uint32_t borrowedIndexCount = 0u;
         firedodo_d3d12_gpu_scene::FiredodoGpuLodEntry lodEntry{};
+        std::array<std::uint32_t, 4> lodVertexCount{0u, 0u, 0u, 0u};
         U32 lastRetryFrame = 0u;
         bool lod3PermanentlyUnavailable = false;
         bool hasLod3LocalBounds = false;
@@ -504,6 +507,7 @@ namespace firedodo_d3d12_scene
         std::uint32_t baseSliceFirstIndex = 0u;
         std::uint32_t baseSliceIndexCount = 0u;
         firedodo_d3d12_gpu_scene::FiredodoGpuLodEntry lodEntry{};
+        std::array<std::uint32_t, 4> lodVertexCount{0u, 0u, 0u, 0u};
     };
 
     struct BakeVbRange
@@ -1152,6 +1156,13 @@ namespace firedodo_d3d12_scene
         bool needsAlphaOrMaskBoost = false;
     };
 
+    // A texture that has an alpha channel but no holes, so the kept draws that use it are drawn as solid.
+    struct RetainedSpatialGroupSolidTexRef
+    {
+        U64 key = 0u;
+        U32 srvSlot = 0u;
+    };
+
     struct RetainedUniqueVbRef
     {
         const LLVertexBuffer* vb = nullptr;
@@ -1181,10 +1192,16 @@ namespace firedodo_d3d12_scene
         std::vector<RetainedSpatialGroupDrawEntry> draws;
         std::vector<RetainedSpatialGroupTemplateDraw> templateDraws;
         std::vector<RetainedSpatialGroupUniqueTexRef> uniqueTexRefs;
+        std::vector<RetainedSpatialGroupSolidTexRef> solidTexRefs;
         std::vector<RetainedSpatialGroupDrawableStamp> drawableStamps;
         std::vector<RetainedInvisibleVbMark> invisibleVbMarks;
         std::vector<std::uint64_t> vboSerials;
         std::vector<RetainedUniqueVbRef> uniqueVbs;
+
+        // Only a draw taken as solid because of its texture has another kind than its own. A sharper version of that
+        // texture can show a hole that a smaller one had averaged away, so the group remembers which ones to watch.
+        void noteSolidTextures();
+        bool solidTextureShowsHole() const noexcept;
     };
 
 
@@ -1842,6 +1859,8 @@ namespace firedodo_d3d12_scene
         // Round 33: the same for the classic body of a profiled avatar (the bodyTime window).
         ClubAvatarLoopProfile* bodyStageProfile = nullptr;
         bool activeHarvestDynamicShadowCaster = false;
+        bool activeHarvestIsAttachment = false;
+        bool activeHarvestIsFlexible = false;
         float cameraWaterHeight = 20.0f;
         const std::array<float, 16> identityCamRelMatrix{
             1.0f, 0.0f, 0.0f, 0.0f,
@@ -1883,6 +1902,7 @@ namespace firedodo_d3d12_scene
         LLCullResult::WorldAlphaGroups alphaGroups{};
         bool cameraInsideWaterExclusion = false;
         bool sunShadowSweepActive = false;
+        bool roofsWanted = false; // roofs over the head are kept also when they are out of view
         std::array<float, 3> sunShadowToLight{0.0f, 0.0f, 1.0f};
         U32 frameRetainedStampedGroupsCount = 0u;
         U64 frameRetainedStampedGroupsHash = 0u;
@@ -2034,11 +2054,12 @@ namespace firedodo_d3d12_scene
         static bool texSlotIsMaskedByKey(U32 srvSlot, U64 expectedKey) noexcept { return SceneWorldTexResolver::texSlotIsMaskedByKey(srvSlot, expectedKey); }
         static bool texSlotIsFullyTransparentByKey(U32 srvSlot, U64 expectedKey) noexcept { return SceneWorldTexResolver::texSlotIsFullyTransparentByKey(srvSlot, expectedKey); }
         static bool texSlotHasAlphaChannelByKey(U32 srvSlot, U64 expectedKey, const LLViewerTexture* optTex = nullptr) noexcept { return SceneWorldTexResolver::texSlotHasAlphaChannelByKey(srvSlot, expectedKey, optTex); }
-        static bool texSlotIsVerifiedOpaqueBc1ByKey(U32 srvSlot, U64 expectedKey, const LLViewerTexture* optTex = nullptr) noexcept { return SceneWorldTexResolver::texSlotIsVerifiedOpaqueBc1ByKey(srvSlot, expectedKey, optTex); }
+        static bool texSlotIsVerifiedOpaqueBc1ByKey(U32 srvSlot, U64 expectedKey, const LLViewerTexture* optTex = nullptr, bool versionInUseIsEnough = false) noexcept { return SceneWorldTexResolver::texSlotIsVerifiedOpaqueBc1ByKey(srvSlot, expectedKey, optTex, versionInUseIsEnough); }
+        static bool alphaDrawIsSolidByKey(U32 kind, float cutoff, U32 srvSlot, U64 expectedKey, const LLViewerTexture* tex) noexcept { return kind != 0u && SceneWorldTexResolver::alphaDrawIsSolidByKey(kind, cutoff, srvSlot, expectedKey, tex); }
         bool texSlotIsMasked(U32 srvSlot) { return texResolverPtr->texSlotIsMasked(srvSlot); }
         bool texSlotIsFullyTransparent(U32 srvSlot) { return texResolverPtr->texSlotIsFullyTransparent(srvSlot); }
         bool texSlotHasAlphaChannel(U32 srvSlot, const LLViewerTexture* optTex = nullptr) { return texResolverPtr->texSlotHasAlphaChannel(srvSlot, optTex); }
-        bool texSlotIsVerifiedOpaqueBc1(U32 srvSlot, const LLViewerTexture* optTex = nullptr) { return texResolverPtr->texSlotIsVerifiedOpaqueBc1(srvSlot, optTex); }
+        bool alphaDrawIsSolid(U32 kind, float cutoff, U32 srvSlot, const LLViewerTexture* tex) { return kind != 0u && texResolverPtr->alphaDrawIsSolid(kind, cutoff, srvSlot, tex); }
         static bool isBuiltInInvisibleTexture(const LLViewerTexture* tex) noexcept { return SceneWorldTexResolver::isBuiltInInvisibleTexture(tex); }
         using SnapshotDrawRangePtr = decltype(&snapshotDrawProof->ranges[0]);
         ClubClock::time_point clubNow();

@@ -204,6 +204,9 @@ namespace firedodo_d3d12_avatar_skin_cadence
 
 extern void firedodoQueryLastFrameGpuAndHarvestMs(double& outGpuMs, double& outHarvestMs) noexcept;
 extern double firedodoQueryLastFrameAvatarHarvestMs() noexcept;
+extern double firedodoQueryLastFrameGpuRasterMs() noexcept;
+extern bool firedodoIsNativePtVramSoftPressure() noexcept;
+extern U32 firedodoQueryUnifiedVramGovernorLevel() noexcept;
 
 namespace firedodo_d3d12_scene
 {
@@ -491,6 +494,8 @@ namespace firedodo_d3d12_scene
         bool recheckMissingNearPart = false;
         U32 lastSeenFrame = 0u;
         bool hasLastPoseYaw = false;
+        std::uint8_t proxyCrossfade3DCov = 255u;
+        bool proxyCrossfadeInit = false;
     };
     struct AvatarPolicySideKeyHash
     {
@@ -507,6 +512,13 @@ namespace firedodo_d3d12_scene
         firedodo_step2a_cache::AvatarUuidKey,
         AvatarPolicyStep2aSideState,
         AvatarPolicySideKeyHash> sAvatarPolicySideCache;
+
+    void resetAvatarProxyCrossfadeState(U64 uuidLo, U64 uuidHi, std::uint8_t cov255) noexcept
+    {
+        auto& side = sAvatarPolicySideCache[firedodo_step2a_cache::AvatarUuidKey{uuidLo, uuidHi}];
+        side.proxyCrossfade3DCov = cov255;
+        side.proxyCrossfadeInit = true;
+    }
 
     // Round 25: the wake loop ran resumeD3D12Avatar3D for an owner whose repair check queued a
     // near repair wake this frame. Remember the woken parts and log the first flagged part: once
@@ -1389,6 +1401,15 @@ namespace firedodo_d3d12_scene
             return (!gHeadlessClient || avatarProfile != nullptr) ? ClubClock::now() : ClubClock::time_point{};
         };
         const auto tAvatarRoster = rosterPhaseNow();
+        static std::vector<U32> sPrevFrameEyeCorneaAvatars;
+        sPrevFrameEyeCorneaAvatars.clear();
+        for (const auto& prevDec : sRoFrameAvatarDecisions)
+        {
+            if (prevDec.avLocalId != 0u && prevDec.observedEyeCorneaOverlayThisFrame)
+            {
+                sPrevFrameEyeCorneaAvatars.push_back(prevDec.avLocalId);
+            }
+        }
         sRoFrameAvatarDecisions.clear();
         sRoFrameAvatarDecisions.push_back(FrameAvatarDecisionEntry{}); // index 0 = none
         sActive3DCrowdCountThisFrame = 0u;
@@ -1455,23 +1476,43 @@ namespace firedodo_d3d12_scene
         // CPU spikes tighten animation/skin cadence without evicting near 3D seats when GPU has headroom;
         // GPU pressure independently adjusts 3D seat cap + animated proxy LOD bias.
         static thread_local firedodo_d3d12_split_crowd_regulator::SplitCrowdRegulator sSplitCrowdReg;
+        const bool userRequestedNoNonImpostorLimit =
+            (rawMaxNonImp == 0u) ||
+            (rawMaxNonImp >= static_cast<U32>(LLVOAvatar::NON_IMPOSTORS_MAX_SLIDER));
         const bool splitRegEnabled =
             firedodo_d3d12_split_crowd_regulator::splitCrowdRegulatorEnvEnabled() &&
             !gHeadlessClient &&
-            dynamicCrowdSeatCap == 0u;
+            dynamicCrowdSeatCap == 0u &&
+            !userRequestedNoNonImpostorLimit;
         std::uint8_t splitCpuCadenceLevel = 0u;
+        bool splitRegGpuUnderPressure = false;
+        bool splitRegGpuRecovered = true;
         if (splitRegEnabled)
         {
+            const U32 userMaxSeats = std::max<U32>(1u, rawMaxNonImp);
+            const U32 userMinSeats = std::min<U32>(8u, userMaxSeats);
+            const U32 userCpuOverflowFloor = std::min<U32>(10u, userMaxSeats);
+            sSplitCrowdReg.setSeatBounds(userMinSeats, userMaxSeats, userCpuOverflowFloor);
             double splitGpuMs = 0.0;
             double splitHarvMs = 0.0;
             ::firedodoQueryLastFrameGpuAndHarvestMs(splitGpuMs, splitHarvMs);
+            // Decouple DXR/PT Full cost from the avatar raster crowd regulator: feed raster-only
+            // GPU pass time (copyUpload + shadow + planarMirror + opaque + alpha) when available
+            // so ray tracing does not pin gpuSeatCap=8 and gpuLodBias=2 while raster has headroom.
+            const double splitRasterGpuMs = ::firedodoQueryLastFrameGpuRasterMs();
+            const double effSplitGpuMs =
+                (std::isfinite(splitRasterGpuMs) && splitRasterGpuMs > 0.0) ? splitRasterGpuMs : splitGpuMs;
             const double splitAvHarvMs = ::firedodoQueryLastFrameAvatarHarvestMs();
             const double effAvHarvMs = (splitAvHarvMs > 0.0) ? splitAvHarvMs : splitHarvMs;
             const auto prevGpuCap = sSplitCrowdReg.gpuSeatCap();
             const auto prevCpuLvl = sSplitCrowdReg.cpuCadenceLevel();
-            const auto splitDec = sSplitCrowdReg.update(splitGpuMs, effAvHarvMs, sPrevActive3DCrowdCount);
+            const auto splitDec = sSplitCrowdReg.update(effSplitGpuMs, effAvHarvMs, sPrevActive3DCrowdCount);
             dynamicCrowdSeatCap = splitDec.gpuSeatCap;
             splitCpuCadenceLevel = splitDec.cpuCadenceLevel;
+            // Fynd 2: Propagate genuine raster-only GPU pressure from SplitCrowdRegulator
+            // to downstream pressure consumers (cost-weighted rank, shadow culling, generated LOD).
+            splitRegGpuUnderPressure = (splitDec.gpuProxyLodBias > 0u);
+            splitRegGpuRecovered = !splitRegGpuUnderPressure && (splitDec.gpuPressure <= 0.85f);
 
             auto& splitTel = firedodo_d3d12_split_crowd_regulator::splitCrowdRegulatorTelemetry();
             splitTel.gpuSeatCap.store(splitDec.gpuSeatCap, std::memory_order_relaxed);
@@ -1494,6 +1535,8 @@ namespace firedodo_d3d12_scene
                     << " gpuLodBias=" << static_cast<U32>(splitDec.gpuProxyLodBias)
                     << " cpuCadenceLvl=" << static_cast<U32>(splitDec.cpuCadenceLevel)
                     << " gpuEmaMs=" << splitDec.gpuEmaMs
+                    << " rasterGpuMs=" << splitRasterGpuMs
+                    << " rawGpuMs=" << splitGpuMs
                     << " avHarvEmaMs=" << splitDec.cpuEmaMs
                     << " gpuP=" << splitDec.gpuPressure
                     << " cpuP=" << splitDec.cpuPressure
@@ -1528,7 +1571,8 @@ namespace firedodo_d3d12_scene
                 hybridLastAvatarHarvMs, hybridLastHarvMs);
         const bool adaptive3ZoneActiveNow =
             generatedLodMode && !gHeadlessClient && hybridCfg.enabled &&
-            hybridCfg.adaptive3ZoneAvatarsEnabled && dynamicCrowdSeatCap == 0u;
+            hybridCfg.adaptive3ZoneAvatarsEnabled && dynamicCrowdSeatCap == 0u &&
+            !userRequestedNoNonImpostorLimit;
         firedodo_d3d12_hybrid_impostor::sHybridTelemetry.adaptive3ZoneActive.store(
             adaptive3ZoneActiveNow ? 1u : 0u, std::memory_order_relaxed);
         const U32 effectiveHybridSliderInput =
@@ -1538,7 +1582,7 @@ namespace firedodo_d3d12_scene
                 rawMaxNonImp,
                 static_cast<U32>(LLVOAvatar::NON_IMPOSTORS_MAX_SLIDER));
         const auto hybridDecision = sHybridImpostorCtrl.evaluate(
-            generatedLodMode,
+            generatedLodMode && !userRequestedNoNonImpostorLimit,
             !gHeadlessClient,
             dynamicCrowdSeatCap,
             effectiveHybridSliderInput,
@@ -1559,7 +1603,9 @@ namespace firedodo_d3d12_scene
             hybridLastGpuMs,
             hybridRegHarvMs);
         const bool effectiveCrowdUnderPressure =
-            hybridDecision.autoRegUnderPressure || classicPressureDecision.underPressure;
+            hybridDecision.autoRegUnderPressure ||
+            classicPressureDecision.underPressure ||
+            splitRegGpuUnderPressure;
         const bool hybridDistantImpostorsActive = hybridDecision.active;
         const U32 hybridDistantSeatCap = hybridDecision.seatCap;
         if (hybridDecision.autoRegChanged)
@@ -1582,11 +1628,22 @@ namespace firedodo_d3d12_scene
             (rawMaxNonImp < static_cast<U32>(LLVOAvatar::NON_IMPOSTORS_MAX_SLIDER)) ||
             hybridDistantImpostorsActive ||
             (dynamicCrowdSeatCap > 0u);
-        const U32 maxNonImpostors = (dynamicCrowdSeatCap > 0u)
+        const bool animatedProxyBudgetMode =
+            !gHeadlessClient && firedodo_d3d12_avatar_proxy::animatedAvatarProxyEnvEnabled();
+        const bool proxyVramSoftPressure =
+            animatedProxyBudgetMode &&
+            (::firedodoIsNativePtVramSoftPressure() || ::firedodoQueryUnifiedVramGovernorLevel() >= 2u);
+        U32 maxNonImpostors = (dynamicCrowdSeatCap > 0u)
             ? dynamicCrowdSeatCap
             : (hybridDistantImpostorsActive
                    ? hybridDistantSeatCap
                    : (limitNonImpostors ? rawMaxNonImp : 0u));
+        // Under VRAM soft pressure in Animated Proxy mode, smoothly shift up to 4 full-3D seats
+        // onto High-tier Animated 3D Proxies (max 10 full-3D) so RiggedBindArena stays compact.
+        if (limitNonImpostors && proxyVramSoftPressure && maxNonImpostors > 10u)
+        {
+            maxNonImpostors = 10u;
+        }
         sFas17SceneTelemetry.maxNonImpostorsEffective.store(maxNonImpostors, std::memory_order_relaxed);
         sFas17SceneTelemetry.limitNonImpostorsActive.store(limitNonImpostors ? 1u : 0u, std::memory_order_relaxed);
 
@@ -1824,7 +1881,9 @@ namespace firedodo_d3d12_scene
                         ? ((distSq > firedodo_d3d12_avatar_skin_cadence::kAnimeshHalfRateDistSq)
                             ? 4u
                             : ((distSq > firedodo_d3d12_avatar_skin_cadence::kAnimeshFullRateDistSq) ? 2u : 1u))
-                        : ((distSq > 1225.0f) ? 4u : ((distSq > 196.0f) ? 2u : 1u)));
+                        : ((distSq > firedodo_d3d12_avatar_skin_cadence::kHalfRateDistSq)
+                            ? 4u
+                            : ((distSq > firedodo_d3d12_avatar_skin_cadence::kFullRateDistSq) ? 2u : 1u)));
                 if (isJellyDoll)
                 {
                     throttleFrames = std::max(throttleFrames, 4u);
@@ -1989,6 +2048,11 @@ namespace firedodo_d3d12_scene
             dec.throttleFrames = throttleFrames;
             dec.isSelf = isSelf;
             dec.isInvisible = isInvisible;
+            dec.bodyIsBaked = firedodo_d3d12_skin_class::isBodyBaked(avatarp->getAttachmentBakeMask());
+            dec.hasEyeCorneaOverlay = (dec.avLocalId != 0u) &&
+                (std::find(sPrevFrameEyeCorneaAvatars.begin(), sPrevFrameEyeCorneaAvatars.end(), dec.avLocalId) !=
+                 sPrevFrameEyeCorneaAvatars.end());
+            dec.observedEyeCorneaOverlayThisFrame = false;
             dec.isJellyDoll = isJellyDoll;
             dec.isCloudUnready = isCloudUnready;
             dec.culledOffFrustum = culledOffFrustum;
@@ -2120,7 +2184,8 @@ namespace firedodo_d3d12_scene
                     if (protect)
                     {
                         dec.selfProximityFloorExempt = true;
-                        dec.rankDistSq = nearDistSq;
+                        // Preserve camera-centered focus priority (distSq * 0.35f) over behind-back neighbors.
+                        dec.rankDistSq = std::min(dec.rankDistSq, nearDistSq);
                         ++protected3DCount;
                     }
                 }
@@ -2132,7 +2197,8 @@ namespace firedodo_d3d12_scene
         // Nearby/protected avatars (< minDistMeters) always preserve pure distance order; headless W21 is inert.
         const bool applyCostWeightedRank =
             ((hybridDistantImpostorsActive && hybridDecision.autoRegUnderPressure) ||
-             classicPressureDecision.underPressure) &&
+             classicPressureDecision.underPressure ||
+             splitRegGpuUnderPressure) &&
             hybridCfg.costWeightedRankEnabled;
         firedodo_d3d12_hybrid_impostor::sHybridTelemetry.costWeightedRankEnabled.store(
             hybridCfg.costWeightedRankEnabled ? 1u : 0u, std::memory_order_relaxed);
@@ -2241,7 +2307,8 @@ namespace firedodo_d3d12_scene
         {
             auto& rDec = sRoFrameAvatarDecisions[sCrowdRankIndices[rk]];
             rDec.crowdRank = rk;
-            if (sActive3DCrowdCountThisFrame >= 6u && rk >= 4u)
+            if (sActive3DCrowdCountThisFrame >= firedodo_d3d12_avatar_skin_cadence::kCrowdRankThrottleMinActive &&
+                rk >= firedodo_d3d12_avatar_skin_cadence::kCrowdRankThrottleMinRank)
             {
                 LLControlAvatar* rCtrlAv =
                     (rDec.avatarp != nullptr && rDec.avatarp->isControlAvatar())
@@ -2257,9 +2324,13 @@ namespace firedodo_d3d12_scene
                     (rCtrlAv->getAttachedAvatar() != nullptr);
                 if (!isNearStandaloneAnimeshRank && !isAttachedAnimeshRank)
                 {
-                    rDec.throttleFrames = std::max<U32>(
-                        rDec.throttleFrames,
-                        (rk >= 12u || rDec.distSq > 196.0f) ? 8u : 4u);
+                    const U32 rankFloor = (rDec.distSq > firedodo_d3d12_avatar_skin_cadence::kHalfRateDistSq)
+                        ? 8u
+                        : ((rk >= firedodo_d3d12_avatar_skin_cadence::kCrowdRankHalfRateMaxRank ||
+                            rDec.distSq > firedodo_d3d12_avatar_skin_cadence::kFullRateDistSq)
+                               ? 4u
+                               : 2u);
+                    rDec.throttleFrames = std::max<U32>(rDec.throttleFrames, rankFloor);
                 }
             }
         }
@@ -2489,30 +2560,44 @@ namespace firedodo_d3d12_scene
             return (parsed >= 64000ul && parsed <= 16000000ul) ? static_cast<U32>(parsed) : 0u;
         }();
         const auto crowdVertCaps = firedodo_d3d12_hybrid_impostor::computeCrowdVertexAndNearCaps(
-            hybridDistantImpostorsActive, sEnvCrowd3DVertCap, maxNonImpostors);
-        const U32 crowd3DVertCap = (sEnvCrowd3DVertCap != 0u)
+            hybridDistantImpostorsActive, sEnvCrowd3DVertCap, maxNonImpostors, animatedProxyBudgetMode);
+        const U32 rawCrowd3DVertCap = (sEnvCrowd3DVertCap != 0u)
             ? sEnvCrowd3DVertCap
             : (hybridDistantImpostorsActive
                    ? firedodo_d3d12_hybrid_impostor::kHybridCrowd3DVertCap
                    : crowdVertCaps.crowd3DVertCap);
+        const U32 crowd3DVertCap =
+            (proxyVramSoftPressure && sEnvCrowd3DVertCap == 0u)
+                ? std::min<U32>(rawCrowd3DVertCap, 5000000u)
+                : rawCrowd3DVertCap;
         const U32 kMinGuaranteed3DCrowdAvatars = (sEnvCrowd3DVertCap != 0u)
             ? std::min<U32>(maxNonImpostors, 3u)
             : std::min<U32>(maxNonImpostors, 4u);
         constexpr float kCoreSelfProximityFloorDistSq =
             firedodo_d3d12_avatar_impostor::kSelfProximityFloorDistMeters *
             firedodo_d3d12_avatar_impostor::kSelfProximityFloorDistMeters;
-        constexpr U64 kProtectedOuterNearVertBudget = 4000000ull;
-        constexpr U64 kProtectedOuterNearRetainVertBudget = 4600000ull;
-        const U64 effectiveProtectedOuterNearVertBudget = hybridDistantImpostorsActive
-            ? crowdVertCaps.protectedOuterNearVertBudget
-            : kProtectedOuterNearVertBudget;
-        const U64 effectiveProtectedOuterNearRetainVertBudget = hybridDistantImpostorsActive
-            ? crowdVertCaps.protectedOuterNearRetainVertBudget
-            : kProtectedOuterNearRetainVertBudget;
+        const U64 effectiveProtectedOuterNearVertBudget = crowdVertCaps.protectedOuterNearVertBudget;
+        const U64 effectiveProtectedOuterNearRetainVertBudget = crowdVertCaps.protectedOuterNearRetainVertBudget;
         const U64 kHardProtected3DVertCeiling = crowdVertCaps.hardProtected3DVertCeiling;
+        const U32 kProtectedCoreNearSeatCap = crowdVertCaps.protectedCoreNearSeatCap;
         const U32 kProtectedOuterNearSeatCap = crowdVertCaps.protectedOuterNearSeatCap;
         const U32 kProtectedOuterNearRetainSeatCap = crowdVertCaps.protectedOuterNearRetainSeatCap;
         U32 effectiveMaxNonImpostors = maxNonImpostors;
+        struct Crowd3DBudgetDiagSnapshot
+        {
+            bool vertLoopRan = false;
+            bool vertBudgetReduced = false;
+            U32 postVertCap = 0u;
+            U32 admittedByVertBudget = 0u;
+            U32 rawProtectedCount = 0u;
+            U64 running3DRiggedVerts = 0u;
+            U64 runningProtectedChargeVerts = 0u;
+            bool protectedEntryExhausted = false;
+            bool protectedRetainExhausted = false;
+        };
+        Crowd3DBudgetDiagSnapshot crowdBudgetDiag{};
+        crowdBudgetDiag.postVertCap = maxNonImpostors;
+        crowdBudgetDiag.rawProtectedCount = protected3DCount;
         if (limitNonImpostors && sActive3DCrowdCountThisFrame > kMinGuaranteed3DCrowdAvatars)
         {
             const U32 rawProtectedCount = protected3DCount;
@@ -2714,7 +2799,18 @@ namespace firedodo_d3d12_scene
                         if (avatarProfile) avatarProfile->riggedEstimateTime += ClubClock::now() - tRiggedEstimate;
                     }
                 }
-                const U64 avRiggedVerts = static_cast<U64>(rRec.cachedRiggedVertCount);
+                // Drawn-vertex budget: scale cached L0 source vertices by this avatar's active
+                // Generated LOD drawn ratio so L1/L2/L3 avatars are charged for drawn geometry.
+                const U64 rawAvRiggedVerts = static_cast<U64>(rRec.cachedRiggedVertCount);
+                const float genLodDrawnRatio = (generatedLodMode && rDec.avLocalId != 0u)
+                    ? firedodo_d3d12_avatar_generated_lod::queryAvatarDrawnRatio(rDec.avLocalId)
+                    : 1.0f;
+                const U64 avRiggedVerts = (rawAvRiggedVerts > 0u && genLodDrawnRatio < 0.999f)
+                    ? std::max<U64>(
+                          1u,
+                          static_cast<U64>(std::llround(
+                              static_cast<double>(rawAvRiggedVerts) * static_cast<double>(genLodDrawnRatio))))
+                    : rawAvRiggedVerts;
                 const U64 nextRiggedVerts = running3DRiggedVerts + avRiggedVerts;
                 if (rDec.selfProximityFloorExempt)
                 {
@@ -2725,9 +2821,13 @@ namespace firedodo_d3d12_scene
                     bool keepProtected = false;
                     if (isCoreNearFloor)
                     {
+                        const bool withinCoreSeatCap =
+                            (kProtectedCoreNearSeatCap == 0u) || (keptProtected3DCount < kProtectedCoreNearSeatCap);
                         keepProtected = !protectedRetainExhausted &&
                             (rk < kMinGuaranteed3DCrowdAvatars ||
-                             nextRiggedVerts <= kHardProtected3DVertCeiling);
+                             (withinCoreSeatCap &&
+                              nextRiggedVerts <= kHardProtected3DVertCeiling &&
+                              nextProtectedChargeVerts <= kHardProtected3DVertCeiling));
                     }
                     else if (alreadyOuter3D)
                     {
@@ -2789,7 +2889,16 @@ namespace firedodo_d3d12_scene
                 effectiveMaxNonImpostors = std::max<U32>(
                     kMinGuaranteed3DCrowdAvatars,
                     admittedByVertBudget);
+                crowdBudgetDiag.vertBudgetReduced = (effectiveMaxNonImpostors < maxNonImpostors);
             }
+            crowdBudgetDiag.vertLoopRan = true;
+            crowdBudgetDiag.postVertCap = effectiveMaxNonImpostors;
+            crowdBudgetDiag.admittedByVertBudget = admittedByVertBudget;
+            crowdBudgetDiag.rawProtectedCount = rawProtectedCount;
+            crowdBudgetDiag.running3DRiggedVerts = running3DRiggedVerts;
+            crowdBudgetDiag.runningProtectedChargeVerts = runningProtectedChargeVerts;
+            crowdBudgetDiag.protectedEntryExhausted = protectedEntryExhausted;
+            crowdBudgetDiag.protectedRetainExhausted = protectedRetainExhausted;
         }
         effectiveMaxNonImpostors = std::max(effectiveMaxNonImpostors, protected3DCount);
         // Round 24: read by rigged-slice eviction (isWithinCrowd3DRankLimit).
@@ -3981,7 +4090,10 @@ namespace firedodo_d3d12_scene
                 hold.crowdRank = dec.crowdRank;
                 hold.rankLimit = effectiveMaxNonImpostors;
                 hold.drawn3DLastFrame = hadMainAvatarDrawsLastFrame(dec, frameNum);
-                hold.hasCompleteImpostor = dec.hasActiveCompleteImpostor;
+                // In Animated Proxy mode, 2D impostors are never baked; keep the 3 s / 30-frame
+                // anti-oscillation dwell intact while removing the impossible 2D-impostor gate.
+                // Once released, proxy routing holds full 3D seamlessly until hasReadyProxy is true.
+                hold.hasCompleteImpostor = animatedProxyModeOn ? true : dec.hasActiveCompleteImpostor;
                 hold.heldFrames = frameNum - side.nearDemoteSince;
                 hold.heldSec = curSceneElapsedSec - side.nearDemoteSinceSec;
                 if (nearDemoteHoldKeeps3D(hold))
@@ -4351,10 +4463,13 @@ namespace firedodo_d3d12_scene
                 }
                 else
                 {
-                    // RC-JELLY-3: Suppress 3D main-view JellyDolls even on the 1 frame their 512x512 impostor bakes!
-                    dec.suppress3DInMainView = dec.isJellyDoll;
+                    // RC-JELLY-3: Suppress 3D main-view JellyDolls only when 2D impostor baking is active;
+                    // in Animated Proxy mode (no 2D impostor baking), render JellyDolls directly as solid
+                    // 3D silhouettes so complexity-capped/muted/non-friend avatars never vanish invisibly.
+                    const bool suppressJelly3DFor2DBake = dec.isJellyDoll && !animatedProxyModeOn;
+                    dec.suppress3DInMainView = suppressJelly3DFor2DBake;
                     dec.emitImpostorBillboard = false;
-                    dec.ditherCoverage3D = dec.isJellyDoll ? 0u : 255u;
+                    dec.ditherCoverage3D = suppressJelly3DFor2DBake ? 0u : 255u;
                     dec.ditherCoverageImpostor = 0u;
                 }
             }
@@ -4876,9 +4991,21 @@ namespace firedodo_d3d12_scene
             for (std::size_t di = 1u; di < decCntProxy; ++di)
             {
                 auto& dec = sRoFrameAvatarDecisions[di];
-                if (dec.isSelf || dec.isInvisible || dec.isJellyDoll || dec.isCloudUnready ||
+                if (dec.isSelf || dec.isInvisible || dec.isCloudUnready ||
                     dec.avatarp == nullptr || dec.avatarp->isControlAvatar())
                 {
+                    continue;
+                }
+                if (dec.isJellyDoll)
+                {
+                    // Animated Proxy mode disables 2D impostor baking, so complexity-capped / muted /
+                    // non-friend / RLV silhouette avatars must render directly as solid-color 3D silhouettes.
+                    dec.suppress3DInMainView = false;
+                    dec.emitImpostorBillboard = false;
+                    dec.isBakingImpostorThisFrame = false;
+                    dec.hasValidGpuImpostor = false;
+                    dec.ditherCoverage3D = 255u;
+                    dec.ditherCoverageImpostor = 0u;
                     continue;
                 }
                 const bool hasReadyProxy =
@@ -4909,8 +5036,14 @@ namespace firedodo_d3d12_scene
                     const auto* wakeEntry = hasReadyProxy
                         ? proxyMgrTouch.lookupOrCreateEntryMainThread(dec.avLocalId, 0u, false)
                         : nullptr;
-                    dec.preBakeUnsuppressThisFrame =
-                        !hasReadyProxy || (wakeEntry != nullptr && wakeEntry->builtWithIncompleteVbos);
+                    const bool needIncompleteProxyWake =
+                        (wakeEntry != nullptr) &&
+                        wakeEntry->builtWithIncompleteVbos &&
+                        (wakeEntry->incompleteUpgradeCount < 3u) &&
+                        (wakeEntry->lastCaptureAttemptFrame == 0u ||
+                         frameNum < wakeEntry->lastCaptureAttemptFrame ||
+                         (frameNum - wakeEntry->lastCaptureAttemptFrame) >= 60u);
+                    dec.preBakeUnsuppressThisFrame = !hasReadyProxy || needIncompleteProxyWake;
                     if (hasReadyProxy)
                     {
                         dec.suppress3DInMainView = true;
@@ -4946,6 +5079,151 @@ namespace firedodo_d3d12_scene
                 return idx < sRoFrameAvatarDecisions.size() &&
                        sRoFrameAvatarDecisions[idx].useAnimatedProxy;
             });
+        }
+
+        if (!gHeadlessClient)
+        {
+            static thread_local U32 sBudgetDiagWinFrames = 0u;
+            static thread_local U32 sBudgetDiagWinVertCappedFrames = 0u;
+            ++sBudgetDiagWinFrames;
+            if (crowdBudgetDiag.vertBudgetReduced)
+            {
+                ++sBudgetDiagWinVertCappedFrames;
+            }
+            if ((frameNum % 300u) == 0u)
+            {
+                const char* capRule = "seat-cap";
+                if (!limitNonImpostors)
+                {
+                    capRule = "unlimited";
+                }
+                else if (!crowdBudgetDiag.vertLoopRan)
+                {
+                    capRule = "small-crowd";
+                }
+                else if (effectiveMaxNonImpostors > maxNonImpostors ||
+                         protected3DCount > crowdBudgetDiag.postVertCap)
+                {
+                    capRule = crowdBudgetDiag.vertBudgetReduced ? "near-protect+vert-cap" : "near-protect";
+                }
+                else if (crowdBudgetDiag.vertBudgetReduced)
+                {
+                    capRule = (crowdBudgetDiag.postVertCap <= kMinGuaranteed3DCrowdAvatars)
+                        ? "vert-budget-floor"
+                        : "vert-budget";
+                }
+
+                U32 d3Total = 0u;
+                U32 d3InCap = 0u;
+                U32 d3NearProtOver = 0u;
+                U32 d3DemoteHold = 0u;
+                U32 d3Hyst = 0u;
+                U32 d3WaitProxy = 0u;
+                U32 d3Friend = 0u;
+                U32 d3NearProtAll = 0u;
+                U32 proxyReadyCnt = 0u;
+                U32 proxyColdHideCnt = 0u;
+                U32 otherSupCnt = 0u;
+                U32 animeshCnt = 0u;
+                for (const std::uint16_t di : sCrowdRankIndices)
+                {
+                    if (di == 0u || di >= sRoFrameAvatarDecisions.size())
+                    {
+                        continue;
+                    }
+                    const auto& dec = sRoFrameAvatarDecisions[di];
+                    if (dec.avatarp == nullptr || dec.avatarp->isControlAvatar())
+                    {
+                        ++animeshCnt;
+                        continue;
+                    }
+                    if (dec.useAnimatedProxy)
+                    {
+                        if (dec.suppress3DInMainView)
+                        {
+                            if (dec.hasReadyAnimatedProxy) ++proxyReadyCnt;
+                            else ++proxyColdHideCnt;
+                        }
+                        else
+                        {
+                            ++d3Total;
+                            ++d3WaitProxy;
+                            if (dec.selfProximityFloorExempt) ++d3NearProtAll;
+                        }
+                    }
+                    else if (!dec.suppress3DInMainView)
+                    {
+                        ++d3Total;
+                        if (dec.selfProximityFloorExempt) ++d3NearProtAll;
+                        const bool isFriendEx =
+                            (complexityRenderMode > LLVOAvatar::AV_RENDER_LIMIT_BY_COMPLEXITY) &&
+                            dec.avatarp->isBuddy();
+                        const auto sideIt = sAvatarPolicySideCache.find({dec.uuidLo, dec.uuidHi});
+                        const bool heldByNearDemote =
+                            (sideIt != sAvatarPolicySideCache.end()) && (sideIt->second.nearDemoteSince != 0u);
+                        if (!limitNonImpostors)
+                        {
+                            ++d3InCap;
+                        }
+                        else if (isFriendEx && dec.crowdRank >= effectiveMaxNonImpostors)
+                        {
+                            ++d3Friend;
+                        }
+                        else if (dec.selfProximityFloorExempt)
+                        {
+                            if (dec.crowdRank < crowdBudgetDiag.postVertCap) ++d3InCap;
+                            else ++d3NearProtOver;
+                        }
+                        else if (dec.crowdRank < effectiveMaxNonImpostors)
+                        {
+                            ++d3InCap;
+                        }
+                        else if (heldByNearDemote)
+                        {
+                            ++d3DemoteHold;
+                        }
+                        else
+                        {
+                            ++d3Hyst;
+                        }
+                    }
+                    else
+                    {
+                        ++otherSupCnt;
+                    }
+                }
+                const U32 protExhBits =
+                    (crowdBudgetDiag.protectedEntryExhausted ? 1u : 0u) |
+                    (crowdBudgetDiag.protectedRetainExhausted ? 2u : 0u);
+                LL_INFOS("Firedodo") << "[D3D12Crowd3DBudget] frame=" << frameNum
+                    << " ranked=" << sActive3DCrowdCountThisFrame
+                    << " maxCap=" << maxNonImpostors
+                    << " effCap=" << effectiveMaxNonImpostors
+                    << " rule=" << capRule
+                    << " vertAdmit=" << crowdBudgetDiag.admittedByVertBudget
+                    << " vertCap=" << crowd3DVertCap
+                    << " vertUsed=" << crowdBudgetDiag.running3DRiggedVerts
+                    << " nearProt=" << protected3DCount << "/" << crowdBudgetDiag.rawProtectedCount
+                    << " nearProtVerts=" << crowdBudgetDiag.runningProtectedChargeVerts
+                    << "/" << effectiveProtectedOuterNearVertBudget
+                    << " protExh=" << protExhBits
+                    << " full3D=" << d3Total
+                    << " (inCap=" << d3InCap
+                    << ",nearProtOver=" << d3NearProtOver
+                    << ",demoteHold=" << d3DemoteHold
+                    << ",hyst=" << d3Hyst
+                    << ",waitProxy=" << d3WaitProxy
+                    << ",friend=" << d3Friend
+                    << ",nearProtAll=" << d3NearProtAll << ")"
+                    << " proxy=" << proxyReadyCnt
+                    << " (coldHide=" << proxyColdHideCnt
+                    << ",otherSup=" << otherSupCnt
+                    << ",animesh=" << animeshCnt << ")"
+                    << " winVertCapped=" << sBudgetDiagWinVertCappedFrames << "/" << sBudgetDiagWinFrames
+                    << LL_ENDL;
+                sBudgetDiagWinFrames = 0u;
+                sBudgetDiagWinVertCappedFrames = 0u;
+            }
         }
 
         if (!sColdUnbakedOverflowDecIndices.empty())
@@ -6071,8 +6349,8 @@ namespace firedodo_d3d12_scene
 
         // Publish lock-free 3D-suppressed avatar snapshot for cross-TU CPU skinning/LOD skip queries (#361).
         {
-            constexpr float kDistantCloudSuppressMinDistSq = 400.0f; // > 20m
-            constexpr std::uint32_t kMaxDistantCloudStreamSlotsPerFrame = 3u;
+            constexpr float kDistantCloudSuppressMinDistSq = 1024.0f; // > 32m
+            constexpr std::uint32_t kMaxDistantCloudStreamSlotsPerFrame = 12u;
             static thread_local std::size_t sDistantCloudStreamCursor = 1u;
             std::array<std::size_t, kMaxDistantCloudStreamSlotsPerFrame> activeCloudStreamDis{};
             std::uint32_t activeCloudStreamCount = 0u;
@@ -6173,8 +6451,15 @@ namespace firedodo_d3d12_scene
                     !dec.avatarp->isControlAvatar() &&
                     dec.avatarp->isFullyLoaded())
                 {
+                    const auto sideIt = sAvatarPolicySideCache.find(
+                        firedodo_step2a_cache::AvatarUuidKey{dec.uuidLo, dec.uuidHi});
+                    const bool settledCrossfadeAtProxy =
+                        (sideIt == sAvatarPolicySideCache.end()) ||
+                        !sideIt->second.proxyCrossfadeInit ||
+                        (sideIt->second.proxyCrossfade3DCov == 0u);
                     const auto* pEntry = proxyMgrSnap.lookupOrCreateEntryMainThread(dec.avLocalId, 0u, false);
-                    if (pEntry != nullptr &&
+                    if (settledCrossfadeAtProxy &&
+                        pEntry != nullptr &&
                         pEntry->readyProxy != nullptr &&
                         pEntry->readyProxy->materialCount > 0u &&
                         !pEntry->buildInFlight &&
@@ -6204,7 +6489,8 @@ namespace firedodo_d3d12_scene
 
         const auto tAvatarWake = rosterPhaseNow();
         // Wake promoted avatars after publishing the new visibility, before skin palette prep.
-        constexpr double kMaxLiveAvatarWakeMs = 1.5;
+        constexpr double kMaxLiveAvatarWakeMs = 3.0;
+        const U32 effectiveLiveAvatarWakeCap = std::max<U32>(kMaxLiveAvatarWakesPerFrame, 6u);
         for (std::size_t di = 1u; di < sRoFrameAvatarDecisions.size(); ++di)
         {
             const auto& dec = sRoFrameAvatarDecisions[di];
@@ -6249,7 +6535,7 @@ namespace firedodo_d3d12_scene
             {
                 const double wakeSpentMs = std::chrono::duration<double, std::milli>(
                     ClubClock::now() - tWakeBudgetStart).count();
-                if (wakesDone >= kMaxLiveAvatarWakesPerFrame || wakeSpentMs >= kMaxLiveAvatarWakeMs)
+                if (wakesDone >= effectiveLiveAvatarWakeCap || wakeSpentMs >= kMaxLiveAvatarWakeMs)
                 {
                     if (!promotingFromImpostor)
                     {
@@ -6422,6 +6708,54 @@ namespace firedodo_d3d12_scene
             propagateAttachedAnimeshSuppression();
         }
 
+        // Fynd 8: Smooth 7-frame complementary 4x4 Bayer crossfade between Full 3D and ready
+        // Animated 3D Proxies. Runs AFTER all promotion-wake-budget, rig-rebuild, and animesh
+        // holds so held transitions stay 100% solid Proxy until 3D is actually ready to draw.
+        if (animatedProxyModeOn)
+        {
+            const std::size_t cfDecCount = sRoFrameAvatarDecisions.size();
+            for (std::size_t di = 1u; di < cfDecCount; ++di)
+            {
+                auto& dec = sRoFrameAvatarDecisions[di];
+                if (dec.isSelf || dec.avatarp == nullptr || dec.avatarp->isControlAvatar())
+                {
+                    continue;
+                }
+                auto& side = sAvatarPolicySideCache[firedodo_step2a_cache::AvatarUuidKey{dec.uuidLo, dec.uuidHi}];
+                const bool targetIsProxy = dec.useAnimatedProxy && dec.suppress3DInMainView;
+                const bool asyncHeldNow =
+                    (dec.avLocalId != 0u && sPreStep2aAsyncHeldAvIds.contains(dec.avLocalId));
+                const bool instantSnap =
+                    !dec.hasReadyAnimatedProxy ||
+                    dec.isInvisible ||
+                    dec.isJellyDoll ||
+                    dec.isCloudUnready ||
+                    dec.culledOffFrustum ||
+                    dec.proxyDiscoveryHold ||
+                    dec.defer3DReentryOneFrame ||
+                    asyncHeldNow ||
+                    frameCameraTeleportCut32m ||
+                    gHeadlessClient ||
+                    !side.proxyCrossfadeInit;
+                const std::uint8_t nextCov =
+                    firedodo_d3d12_avatar_proxy::stepProxyCrossfadeCoverage(
+                        side.proxyCrossfade3DCov, targetIsProxy, instantSnap);
+                side.proxyCrossfade3DCov = nextCov;
+                side.proxyCrossfadeInit = true;
+                if (nextCov >= 1u && nextCov <= 254u)
+                {
+                    dec.proxyCrossfadeActive = true;
+                    dec.suppress3DInMainView = false;
+                    dec.ditherCoverage3D = nextCov;
+                    dec.ditherCoverageImpostor = static_cast<std::uint8_t>(255u - nextCov);
+                }
+                else
+                {
+                    dec.proxyCrossfadeActive = false;
+                }
+            }
+        }
+
         const auto tAvatarReplayReset = rosterPhaseNow();
         if (sRoFrameAvatarBakeReplays.size() < sRoFrameAvatarDecisions.size())
         {
@@ -6448,6 +6782,17 @@ namespace firedodo_d3d12_scene
                     .beginActiveProxyPeriodFrameMainThread();
             }
             static std::uint64_t sSkinCadencePaletteSkipsSeen = 0u;
+            // Track smoothed viewer FPS for time-based proxy skeleton cadence (target Hz instead
+            // of fixed frame skips, so low FPS never drops proxies to 3-7 Hz slideshows).
+            static thread_local double sPrevCadenceElapsedSec = 0.0;
+            static thread_local double sEmaFrameDtSec = 1.0 / 60.0;
+            if (curSceneElapsedSec > sPrevCadenceElapsedSec && sPrevCadenceElapsedSec > 0.0)
+            {
+                const double dtSec = std::clamp(curSceneElapsedSec - sPrevCadenceElapsedSec, 1.0 / 360.0, 0.25);
+                sEmaFrameDtSec = sEmaFrameDtSec * 0.90 + dtSec * 0.10;
+            }
+            sPrevCadenceElapsedSec = curSceneElapsedSec;
+            const float smoothedViewerFps = static_cast<float>(1.0 / std::max(sEmaFrameDtSec, 1.0 / 360.0));
             for (std::size_t di = 1u; di < sRoFrameAvatarDecisions.size(); ++di)
             {
                 FrameAvatarDecisionEntry& dec = sRoFrameAvatarDecisions[di];
@@ -6514,24 +6859,15 @@ namespace firedodo_d3d12_scene
                     dec.avatarp != nullptr)
                 {
                     const std::uint64_t uuidHash = dec.uuidLo ^ (dec.uuidHi * 0x9E3779B97F4A7C15ULL);
-                    // Round 134/135/144/148: Distance-tiered skeleton/idle cadence for settled visible
-                    // Animated Proxies (2..4f within 14 m, 3..5f at 14-22 m, 4..6f beyond 22 m, plus
-                    // +1f under splitCpuCadenceLevel >= 1) synchronized with dec.skinCadence so both
-                    // objUpd.av and proxy palette/skin CPU stay smooth under full club crowds.
-                    if (splitRegEnabled && splitCpuCadenceLevel >= 1u)
-                    {
-                        dec.skinCadence = std::min<U32>(std::max<U32>(dec.skinCadence, 2u) + 1u, 6u);
-                    }
-                    U32 proxyTargetCadence = std::clamp<U32>(dec.skinCadence, 2u, 4u);
-                    if (dec.distSq > (22.0f * 22.0f))
-                    {
-                        proxyTargetCadence = std::clamp<U32>(dec.skinCadence + 2u, 4u, 6u);
-                    }
-                    else if (dec.distSq > (14.0f * 14.0f))
-                    {
-                        proxyTargetCadence = std::clamp<U32>(dec.skinCadence + 1u, 3u, 5u);
-                    }
-                    dec.skinCadence = std::max<U32>(dec.skinCadence, proxyTargetCadence);
+                    // Time-based skeleton cadence (20/15/10 Hz normal, 15/11/8 Hz under CPU pressure)
+                    // paired with bone-palette interpolation on intermediate frames keeps proxy motion
+                    // fluid across 20-120 FPS while preserving objUpd.av CPU savings at high FPS.
+                    const U32 proxyTargetCadence =
+                        firedodo_d3d12_avatar_proxy::computeTimeBasedProxyCadence(
+                            smoothedViewerFps,
+                            dec.distSq,
+                            splitRegEnabled ? splitCpuCadenceLevel : 0u);
+                    dec.skinCadence = proxyTargetCadence;
                     const int targetPeriod = static_cast<int>(proxyTargetCadence);
                     firedodo_d3d12_avatar_proxy::AnimatedAvatarProxyManager::instance()
                         .noteActiveProxyPeriodMainThread((uuidHash != 0u) ? uuidHash : 1u, targetPeriod);
@@ -6654,9 +6990,11 @@ namespace firedodo_d3d12_scene
                     dec.distMeters);
             }
             const bool genLodGpuUnderPressure =
-                hybridDecision.active && hybridDecision.autoRegUnderPressure;
+                (hybridDecision.active && hybridDecision.autoRegUnderPressure) ||
+                splitRegGpuUnderPressure;
             const bool genLodGpuRecovered =
                 !genLodGpuUnderPressure &&
+                (!splitRegEnabled || splitRegGpuRecovered) &&
                 (!hybridDecision.active || hybridDecision.gpuEmaMs <= 0.0 ||
                  hybridDecision.gpuEmaMs <=
                      (hybridCfg.targetGpuMs * firedodo_d3d12_hybrid_impostor::kAutoRegRecoverGpuRatio));
@@ -6805,45 +7143,56 @@ namespace firedodo_d3d12_scene
 
         const LLMatrix4* lastCanonicalRenderMatrix = nullptr;
         std::uint16_t lastCanonicalRenderOwner = 0u;
+        std::uint8_t lastCanonicalRenderAttachPt = 0u;
         const LLSpatialBridge* lastCanonicalSpatialBridge = nullptr;
         std::uint16_t lastCanonicalSpatialBridgeOwner = 0u;
+        std::uint8_t lastCanonicalSpatialBridgeAttachPt = 0u;
         const LLVertexBuffer* lastCanonicalVb = nullptr;
         std::uint16_t lastCanonicalVbOwner = 0u;
+        auto attachmentPointIdOfObject = [](const LLViewerObject* obj) noexcept -> std::uint8_t {
+            if (!obj || obj->isDead()) return 0u;
+            const LLViewerObject* rootObj = static_cast<const LLViewerObject*>(obj->getRootEdit());
+            if (!rootObj || rootObj->isDead()) rootObj = obj;
+            const S32 rawId = ATTACHMENT_ID_FROM_STATE(rootObj->getAttachmentState());
+            return (rawId > 0 && rawId <= 255) ? static_cast<std::uint8_t>(rawId) : 0u;
+        };
         auto registerAttachmentDrawableForOwner = [&](
             LLDrawable* d,
             std::uint16_t decIdx,
             bool canonical = false,
-            OwnerAvatarCacheEntry* keySink = nullptr) noexcept {
+            OwnerAvatarCacheEntry* keySink = nullptr,
+            std::uint8_t attachPoint = 0u) noexcept {
             if (!d || d->isDead() || decIdx == 0u) return;
             const auto* renderMatrix = &d->getRenderMatrix();
             const auto* worldMatrix = &d->getWorldMatrix();
             // Linked siblings often resolve to their parent's render matrix. The
             // canonical pass processes all attachments of one owner consecutively.
             if (!kCacheAttachmentOwnerHierarchy || !canonical || lastCanonicalRenderOwner != decIdx ||
-                lastCanonicalRenderMatrix != renderMatrix)
+                lastCanonicalRenderMatrix != renderMatrix || lastCanonicalRenderAttachPt != attachPoint)
             {
-                sRoFrameAttachmentOwners.insertPtr(sRoFrameAttachmentOwners.matPtrSlots, renderMatrix, decIdx);
+                sRoFrameAttachmentOwners.insertPtr(sRoFrameAttachmentOwners.matPtrSlots, renderMatrix, decIdx, attachPoint);
                 if (keySink) keySink->recordMatPtr(renderMatrix);
             }
             if (kCacheAttachmentOwnerHierarchy && canonical)
             {
                 lastCanonicalRenderMatrix = renderMatrix;
                 lastCanonicalRenderOwner = decIdx;
+                lastCanonicalRenderAttachPt = attachPoint;
             }
             if (!kCacheAttachmentOwnerHierarchy || worldMatrix != renderMatrix)
             {
-                sRoFrameAttachmentOwners.insertPtr(sRoFrameAttachmentOwners.matPtrSlots, worldMatrix, decIdx);
+                sRoFrameAttachmentOwners.insertPtr(sRoFrameAttachmentOwners.matPtrSlots, worldMatrix, decIdx, attachPoint);
                 if (keySink) keySink->recordMatPtr(worldMatrix);
             }
             if (LLSpatialBridge* sb = d->getSpatialBridge())
             {
                 if (!kCacheAttachmentOwnerHierarchy || !canonical || lastCanonicalSpatialBridgeOwner != decIdx ||
-                    lastCanonicalSpatialBridge != sb)
+                    lastCanonicalSpatialBridge != sb || lastCanonicalSpatialBridgeAttachPt != attachPoint)
                 {
                     const auto* sbRm = &sb->getRenderMatrix();
                     const auto* sbWm = &sb->getWorldMatrix();
-                    sRoFrameAttachmentOwners.insertPtr(sRoFrameAttachmentOwners.matPtrSlots, sbRm, decIdx);
-                    sRoFrameAttachmentOwners.insertPtr(sRoFrameAttachmentOwners.matPtrSlots, sbWm, decIdx);
+                    sRoFrameAttachmentOwners.insertPtr(sRoFrameAttachmentOwners.matPtrSlots, sbRm, decIdx, attachPoint);
+                    sRoFrameAttachmentOwners.insertPtr(sRoFrameAttachmentOwners.matPtrSlots, sbWm, decIdx, attachPoint);
                     if (keySink)
                     {
                         keySink->recordMatPtr(sbRm);
@@ -6853,8 +7202,8 @@ namespace firedodo_d3d12_scene
                     {
                         const auto* sbdRm = &sb->mDrawable->getRenderMatrix();
                         const auto* sbdWm = &sb->mDrawable->getWorldMatrix();
-                        sRoFrameAttachmentOwners.insertPtr(sRoFrameAttachmentOwners.matPtrSlots, sbdRm, decIdx);
-                        sRoFrameAttachmentOwners.insertPtr(sRoFrameAttachmentOwners.matPtrSlots, sbdWm, decIdx);
+                        sRoFrameAttachmentOwners.insertPtr(sRoFrameAttachmentOwners.matPtrSlots, sbdRm, decIdx, attachPoint);
+                        sRoFrameAttachmentOwners.insertPtr(sRoFrameAttachmentOwners.matPtrSlots, sbdWm, decIdx, attachPoint);
                         if (keySink)
                         {
                             keySink->recordMatPtr(sbdRm);
@@ -6865,6 +7214,7 @@ namespace firedodo_d3d12_scene
                     {
                         lastCanonicalSpatialBridge = sb;
                         lastCanonicalSpatialBridgeOwner = decIdx;
+                        lastCanonicalSpatialBridgeAttachPt = attachPoint;
                     }
                 }
             }
@@ -6875,8 +7225,8 @@ namespace firedodo_d3d12_scene
                 {
                     const auto* selfRm = &selfSb->mDrawable->getRenderMatrix();
                     const auto* selfWm = &selfSb->mDrawable->getWorldMatrix();
-                    sRoFrameAttachmentOwners.insertPtr(sRoFrameAttachmentOwners.matPtrSlots, selfRm, decIdx);
-                    sRoFrameAttachmentOwners.insertPtr(sRoFrameAttachmentOwners.matPtrSlots, selfWm, decIdx);
+                    sRoFrameAttachmentOwners.insertPtr(sRoFrameAttachmentOwners.matPtrSlots, selfRm, decIdx, attachPoint);
+                    sRoFrameAttachmentOwners.insertPtr(sRoFrameAttachmentOwners.matPtrSlots, selfWm, decIdx, attachPoint);
                     if (keySink)
                     {
                         keySink->recordMatPtr(selfRm);
@@ -6913,7 +7263,8 @@ namespace firedodo_d3d12_scene
             LLViewerObject* attObj,
             std::uint16_t decIdx,
             bool canonical = false,
-            OwnerAvatarCacheEntry* keySink = nullptr) noexcept {
+            OwnerAvatarCacheEntry* keySink = nullptr,
+            std::uint8_t attachPoint = 0u) noexcept {
             if ((!kCacheAttachmentOwnerHierarchy || !canonical) &&
                 (!attObj || attObj->isDead() || attObj->isHUDAttachment() || decIdx == 0u)) return;
             if (canonical)
@@ -6942,7 +7293,8 @@ namespace firedodo_d3d12_scene
             }
             if (attObj->mDrawable.notNull())
             {
-                registerAttachmentDrawableForOwner(attObj->mDrawable.get(), decIdx, canonical, keySink);
+                const std::uint8_t effAttachPt = (attachPoint != 0u) ? attachPoint : attachmentPointIdOfObject(attObj);
+                registerAttachmentDrawableForOwner(attObj->mDrawable.get(), decIdx, canonical, keySink, effAttachPt);
             }
         };
         static thread_local std::vector<LLViewerObject*> sOwnerAttStack;
@@ -6977,6 +7329,7 @@ namespace firedodo_d3d12_scene
                             s.key = 0u;
                             s.gen = 0u;
                             s.decIdx = 0u;
+                            s.attachPoint = 0u;
                         });
                 }
             };
@@ -7575,8 +7928,10 @@ namespace firedodo_d3d12_scene
             avCache.populated = true;
             lastCanonicalRenderMatrix = nullptr;
             lastCanonicalRenderOwner = 0u;
+            lastCanonicalRenderAttachPt = 0u;
             lastCanonicalSpatialBridge = nullptr;
             lastCanonicalSpatialBridgeOwner = 0u;
+            lastCanonicalSpatialBridgeAttachPt = 0u;
             lastCanonicalVb = nullptr;
             lastCanonicalVbOwner = 0u;
             if (appendAttachmentPoints)
@@ -7589,6 +7944,8 @@ namespace firedodo_d3d12_scene
             {
                 LLViewerJointAttachment* attPt = attPair.second;
                 if (!attPt || attPt->getIsHUDAttachment() || attPt->mAttachedObjects.empty()) continue;
+                const std::uint8_t attPointId =
+                    (attPair.first > 0 && attPair.first <= 255) ? static_cast<std::uint8_t>(attPair.first) : 0u;
                 avCache.activeAttPts.push_back(attPt);
                 avCache.activeRootCount += attPt->mAttachedObjects.size();
                 if (appendAttachmentPoints)
@@ -7601,12 +7958,14 @@ namespace firedodo_d3d12_scene
                 for (const LLPointer<LLViewerObject>& attRoot : attPt->mAttachedObjects)
                 {
                     if (attRoot.isNull() || attRoot->isDead() || attRoot->isHUDAttachment()) continue;
+                    const std::uint8_t rootAttachPt =
+                        (attPointId != 0u) ? attPointId : attachmentPointIdOfObject(attRoot.get());
                     U32 visited = 0;
                     if constexpr (kCacheAttachmentOwnerHierarchy)
                     {
                         if (attRoot->getChildren().empty())
                         {
-                            registerAttachmentObjectForOwner(attRoot.get(), decIdx, true, &avCache);
+                            registerAttachmentObjectForOwner(attRoot.get(), decIdx, true, &avCache, rootAttachPt);
                             appendAvatarAttPrimVbSummary(primVbSummaries, attRoot.get(), primSummaryComplete);
                             ++outCounts.rootsRebuilt;
                             ++outCounts.hierarchyObjectsRebuilt;
@@ -7706,7 +8065,7 @@ namespace firedodo_d3d12_scene
                                 }
                                 if (LLDrawable* d = obj->mDrawable.get())
                                 {
-                                    registerAttachmentDrawableForOwner(d, decIdx, true, &avCache);
+                                    registerAttachmentDrawableForOwner(d, decIdx, true, &avCache, rootAttachPt);
                                     appendAvatarAttPrimVbSummary(primVbSummaries, obj, primSummaryComplete);
                                 }
                                 else if (obj->getLocalID() != 0u)
@@ -7746,7 +8105,7 @@ namespace firedodo_d3d12_scene
                     {
                         LLViewerObject* curAtt = sOwnerAttStack.back();
                         sOwnerAttStack.pop_back();
-                        registerAttachmentObjectForOwner(curAtt, decIdx, true, &avCache);
+                        registerAttachmentObjectForOwner(curAtt, decIdx, true, &avCache, rootAttachPt);
                         appendAvatarAttPrimVbSummary(primVbSummaries, curAtt, primSummaryComplete);
                         ++visited;
                         for (const LLPointer<LLViewerObject>& childObj : curAtt->getChildren())
@@ -7831,15 +8190,25 @@ namespace firedodo_d3d12_scene
         auto registerAttachmentDrawableForOwnerIdempotent = [&](
             LLDrawable* d,
             std::uint16_t decIdx,
-            OwnerAvatarCacheEntry& keySink) noexcept -> bool {
+            OwnerAvatarCacheEntry& keySink,
+            std::uint8_t attachPoint = 0u) noexcept -> bool {
             if (!d || d->isDead() || decIdx == 0u) return false;
             bool changed = false;
             auto insertMatIfNew = [&](const void* matPtr) noexcept {
-                if (matPtr && sRoFrameAttachmentOwners.findPtr(sRoFrameAttachmentOwners.matPtrSlots, matPtr) != decIdx)
+                if (matPtr)
                 {
-                    sRoFrameAttachmentOwners.insertPtr(sRoFrameAttachmentOwners.matPtrSlots, matPtr, decIdx);
-                    keySink.recordMatPtr(matPtr);
-                    changed = true;
+                    const bool missingOwner =
+                        sRoFrameAttachmentOwners.findPtr(sRoFrameAttachmentOwners.matPtrSlots, matPtr) != decIdx;
+                    const bool missingAttachPt =
+                        (attachPoint != 0u) &&
+                        (sRoFrameAttachmentOwners.findPtrAttachPoint(sRoFrameAttachmentOwners.matPtrSlots, matPtr) == 0u);
+                    if (missingOwner || missingAttachPt)
+                    {
+                        sRoFrameAttachmentOwners.insertPtr(
+                            sRoFrameAttachmentOwners.matPtrSlots, matPtr, decIdx, attachPoint);
+                        if (missingOwner) keySink.recordMatPtr(matPtr);
+                        changed = true;
+                    }
                 }
             };
             insertMatIfNew(&d->getRenderMatrix());
@@ -7884,7 +8253,8 @@ namespace firedodo_d3d12_scene
         auto registerAttachmentObjectForOwnerIdempotent = [&](
             LLViewerObject* attObj,
             std::uint16_t decIdx,
-            OwnerAvatarCacheEntry& keySink) noexcept -> bool {
+            OwnerAvatarCacheEntry& keySink,
+            std::uint8_t attachPoint = 0u) noexcept -> bool {
             if (!attObj || attObj->isDead() || attObj->isHUDAttachment() || decIdx == 0u) return false;
             bool changed = false;
             if (sRoFrameAttachmentOwners.findPtr(sRoFrameAttachmentOwners.visitedObjPtrSlots, attObj) != decIdx)
@@ -7920,7 +8290,9 @@ namespace firedodo_d3d12_scene
             }
             if (attObj->mDrawable.notNull())
             {
-                if (registerAttachmentDrawableForOwnerIdempotent(attObj->mDrawable.get(), decIdx, keySink))
+                const std::uint8_t effAttachPt = (attachPoint != 0u) ? attachPoint : attachmentPointIdOfObject(attObj);
+                if (registerAttachmentDrawableForOwnerIdempotent(
+                        attObj->mDrawable.get(), decIdx, keySink, effAttachPt))
                 {
                     changed = true;
                 }
@@ -8703,8 +9075,9 @@ namespace firedodo_d3d12_scene
                                         if (bDecIdx != 0u && bDecIdx < sOwnerAvatarCaches.size())
                                         {
                                             auto& bCache = sOwnerAvatarCaches[bDecIdx];
-                                            const bool objAdded = registerAttachmentObjectForOwnerIdempotent(vobj, bDecIdx, bCache);
-                                            const bool drwAdded = registerAttachmentDrawableForOwnerIdempotent(bd, bDecIdx, bCache);
+                                            const std::uint8_t bAttPt = attachmentPointIdOfObject(vobj);
+                                            const bool objAdded = registerAttachmentObjectForOwnerIdempotent(vobj, bDecIdx, bCache, bAttPt);
+                                            const bool drwAdded = registerAttachmentDrawableForOwnerIdempotent(bd, bDecIdx, bCache, bAttPt);
                                             if (objAdded || drwAdded)
                                             {
                                                 anyMappingChanged = true;
@@ -8895,8 +9268,9 @@ namespace firedodo_d3d12_scene
                             const std::uint16_t decIdx = ownerAv ? sRoFrameAttachmentOwners.findByAvatar(ownerAv) : 0u;
                             if (decIdx != 0u && decIdx < sOwnerAvatarCaches.size())
                             {
-                                const bool bObjAdd = registerAttachmentObjectForOwnerIdempotent(vobj, decIdx, sOwnerAvatarCaches[decIdx]);
-                                const bool bDrwAdd = registerAttachmentDrawableForOwnerIdempotent(bd, decIdx, sOwnerAvatarCaches[decIdx]);
+                                const std::uint8_t bAttPt = attachmentPointIdOfObject(vobj);
+                                const bool bObjAdd = registerAttachmentObjectForOwnerIdempotent(vobj, decIdx, sOwnerAvatarCaches[decIdx], bAttPt);
+                                const bool bDrwAdd = registerAttachmentDrawableForOwnerIdempotent(bd, decIdx, sOwnerAvatarCaches[decIdx], bAttPt);
                                 if ((bObjAdd || bDrwAdd) && decIdx < sOwnerAvatarPrimSummaryComplete.size())
                                 {
                                     sOwnerAvatarPrimSummaryComplete[decIdx] = 0u;

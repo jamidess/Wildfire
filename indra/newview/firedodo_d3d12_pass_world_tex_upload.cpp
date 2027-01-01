@@ -8,10 +8,61 @@
 #include "llviewerprecompiledheaders.h"
 #include "firedodo_d3d12_core_present_recorder_internal.h"
 #include "firedodo_d3d12_bcn_disk_cache_internal.h"
+#include "firedodo_d3d12_probe_fade_internal.h"
+#include "firedodo_d3d12_root_sig_helper_internal.h"
 #include "firedodo_weather_director.h"
 
 namespace firedodo_d3d12_cutover
 {
+    void firedodoCopyWaterAvatarNoFoam(
+        std::uint64_t regionHandle,
+        std::array<std::array<float, 4>, 16>& outAvatars) noexcept;
+
+    // What this frame shows of the probe that follows the camera: its picture, or a mix on the way there.
+    static ProbeFade::Picture showProbeSoftlyLocked(
+        FiredodoD3D12NativeCutoverState& st,
+        ID3D12GraphicsCommandList* cmdList,
+        U32 slot,
+        const std::shared_ptr<const CutoverLocalProbePublication>& probe,
+        D3D12FramePerfStats& perf)
+    {
+        ProbeFade::Picture next;
+        if (probe)
+        {
+            const auto cubeOf = [](const auto& cube) {
+                return cube.valid() ? ProbeFade::Cube{cube.resource(), cube.srv(), cube.info().generation} : ProbeFade::Cube{}; };
+            next.radiance = cubeOf(probe->radiance);
+            next.irradiance = cubeOf(probe->irradiance);
+            next.origin = probe->origin;
+            next.radius = probe->radius;
+            next.key = probe->probeKey;
+            next.region = probe->region;
+            next.owner = probe;
+        }
+        ProbeFade& fade = probeFade();
+        ID3D12Device* device = st.directPresentDevice;
+        if (next.radiance.resource)
+        {
+            fade.prepare(
+                [device](const D3D12_ROOT_SIGNATURE_DESC& desc, ID3D12RootSignature*& root) {
+                    return firedodo_d3d12_root_sig::createRootSignature1_1OrFallback(
+                        device, desc, L"Firedodo_ProbeFadeRootSig", root); },
+                [device](ID3D12RootSignature* root, const char* hlsl, const char* entry, ID3D12PipelineState*& program) {
+                    return compileAndCreateNativeComputePsoLocked(
+                        device, root, "native_probe_fade_cs_v1", hlsl, entry, program); });
+        }
+        // The proof of a publication is about the picture itself.
+        const bool proofWanted = firedodoCoreGetLocalProbePublicationProof() != nullptr;
+        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        bool heapReplaced = false;
+        const ProbeFade::Picture shown = fade.show(device, proofWanted ? nullptr : cmdList, slot, next, now, heapReplaced);
+        if (heapReplaced)
+        {
+            bindUnifiedDescriptorHeaps(cmdList, st.directPresentSrvHeap, nextGenState().bindlessSamplerHeap, &perf);
+        }
+        return shown;
+    }
+
     bool DirectNativePresentRecorder::runWorldTextureUploadAndAsyncDispatch()
     {
         const auto& pktSettings = *pktSettingsPtr;
@@ -86,6 +137,17 @@ namespace firedodo_d3d12_cutover
         (void)pktLocalProbePosAndRadius; (void)pktLocalProbeExtentsAndAmbiance; (void)pktLocalProbeKeys; (void)pktLocalProbeInvQuat; (void)pktDisplayPolicy;
     NativeSceneCpuPhaseScope textureUploadCpu(cpuProbe, CpuPhase::TextureUpload);
     const auto tTexUpload0 = std::chrono::steady_clock::now();
+    // What it has been waiting for, in ms. Written to the log when it was far too long.
+    struct
+    {
+        double queue = 0.0, makeRoom = 0.0, newTextures = 0.0, buffer = 0.0, copy = 0.0, commands = 0.0, compress = 0.0;
+    } lasted;
+    auto tLastPart = tTexUpload0;
+    const auto partEnds = [&tLastPart](double& ms) noexcept {
+        const auto now = std::chrono::steady_clock::now();
+        ms += std::chrono::duration<double, std::milli>(now - tLastPart).count();
+        tLastPart = now;
+    };
     {
         D3D12ScopedPixEvent pixTexScope(cmdList, L"Pass_TextureUploads");
         {
@@ -192,6 +254,7 @@ namespace firedodo_d3d12_cutover
         {
             drainPendingWorldTexStagingLocked(st, UINT32_MAX, UINT64_MAX, 0.0, false);
         }
+        partEnds(lasted.queue);
         if (firedodoIsResidentWorldMediaPending())
             drainResidentWorldMediaPaints();
         if (pbrBrdfLutTrialEnabled())
@@ -290,6 +353,7 @@ namespace firedodo_d3d12_cutover
                 removeWorldTextureMipRestoreLocked(wi);
             bumpWorldTexSlotGenerationLocked(st, wi, oldKey);
             st.worldTexLastSubmittedFrame[wi] = 0u;
+            st.worldTexLastHudSubmittedFrame[wi] = 0u;
             st.worldTexUploadedFrame[wi] = 0u;
             st.directPresentWorldTexKeyAtomic[wi].store(0u, std::memory_order_release);
             st.directPresentWorldTexSrcExtent[wi] = 0u;
@@ -321,6 +385,156 @@ namespace firedodo_d3d12_cutover
             ++st.worldGpuBudgetEvictionsTotal;
         };
 
+        // Shared GPU 1-mip-tail in-place trim helper used by Tier-1 Shrink-Before-Evict,
+        // R40 Pressure Mip-Trim, and R115 (Punkt 5) Demand-Driven Bidirectional Mip Shrink.
+        // Caller holds WorldTexRegistryLockGuard.
+        auto trimWorldTexSlotOneMipLocked = [&](
+            U32 wi,
+            U64 fallbackPhysBytes,
+            U64 curTexCheckFrame,
+            bool resetUploadedFrame,
+            U64& outNewPhysBytes,
+            U64& outSavedBytes,
+            U32& outNewExtent) -> bool
+        {
+            outNewPhysBytes = 0u;
+            outSavedBytes = 0u;
+            outNewExtent = 0u;
+            ID3D12Resource* const oldTex = st.directPresentWorldTexD3D12[wi];
+            const U64 key = st.directPresentWorldTexKey[wi];
+            const U32 oldSubmittedExtent = st.directPresentWorldTexSubmittedExtent[wi];
+            if (!oldTex || key == 0u || st.directPresentWorldTexDirty[wi]) return false;
+
+            const D3D12_RESOURCE_DESC oldDesc = oldTex->GetDesc();
+            D3D12_RESOURCE_DESC tailDesc{};
+            if (!makeWorldTextureMipTailDesc(oldDesc, oldSubmittedExtent, tailDesc)) return false;
+            const D3D12WorldTexUploadLayout tailLayout = computeD3D12WorldTexUploadLayout(
+                static_cast<U32>(tailDesc.Width), tailDesc.Height, tailDesc.Format, tailDesc.MipLevels);
+            const U32 oldLogicalBytes = st.directPresentWorldTexGpuBytes[wi];
+            if (tailLayout.totalGpuBytes == 0u ||
+                (oldLogicalBytes != 0u && tailLayout.totalGpuBytes >= oldLogicalBytes))
+            {
+                return false;
+            }
+            try
+            {
+                pendingWorldTexAllocs.reserve(pendingWorldTexAllocs.size() + 1u);
+                st.deferredReleaseQueue.reserve(
+                    st.deferredReleaseQueue.size() + pendingWorldTexAllocs.size() + 1u);
+            }
+            catch (...)
+            {
+                return false;
+            }
+            ID3D12Resource* newTex = nullptr;
+            U64 newAllocBytes = 0u;
+            if (!textureSlabAllocator().allocateTexture2D(
+                    st.directPresentDevice,
+                    tailDesc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    newTex,
+                    newAllocBytes) ||
+                !newTex)
+            {
+                if (newTex) newTex->Release();
+                return false;
+            }
+            const U64 oldAllocBytes = st.directPresentWorldTexAllocationBytes[wi];
+            const U64 oldRetireBytes = oldLogicalBytes
+                ? static_cast<U64>(oldLogicalBytes)
+                : fallbackPhysBytes;
+            const U64 oldPhysBytes = (oldAllocBytes != 0u && oldAllocBytes != UINT64_MAX)
+                ? oldAllocBytes
+                : oldRetireBytes;
+            const U64 newPhysBytes = (newAllocBytes != 0u && newAllocBytes != UINT64_MAX)
+                ? newAllocBytes
+                : static_cast<U64>(tailLayout.totalGpuBytes);
+            if (newPhysBytes >= oldPhysBytes)
+            {
+                newTex->Release();
+                return false;
+            }
+
+            recordWorldTextureMipTail(cmdList, oldTex, newTex, tailDesc.MipLevels);
+            perf.resourceBarrierCalls += 2u;
+            perf.resourceTransitionsCount += 3u;
+
+            const U16 newW16 = static_cast<U16>(std::min<U64>(tailDesc.Width, 65535u));
+            const U16 newH16 = static_cast<U16>(std::min<U32>(tailDesc.Height, 65535u));
+            const U32 newExtent = static_cast<U32>(std::max<U64>(tailDesc.Width, tailDesc.Height));
+            const U8 newMipCount8 = static_cast<U8>(std::min<UINT16>(tailDesc.MipLevels, 255u));
+
+            pendingWorldTexAllocs.push_back(PendingWorldTexAllocCommit{
+                wi,
+                oldTex,
+                oldAllocBytes,
+                oldRetireBytes,
+                oldLogicalBytes,
+                oldSubmittedExtent,
+                true,
+                newTex,
+                newPhysBytes,
+                st.directPresentWorldTexWidth[wi],
+                st.directPresentWorldTexHeight[wi],
+                st.directPresentWorldTexMipCount[wi],
+                st.directPresentWorldTexSrcExtent[wi]});
+
+            const bool slotHasAlpha = st.directPresentWorldTexHasAlpha[wi];
+            const bool slotHasSemiAlpha =
+                (gpuMipFeedbackTable().hasSemiAlpha[wi].load(std::memory_order_relaxed) != 0u);
+            st.directPresentWorldTexD3D12[wi] = newTex;
+            syncWorldTexGpuBc5BitLocked(wi, tailDesc.Format == DXGI_FORMAT_BC5_UNORM);
+            st.directPresentWorldTexWidth[wi] = newW16;
+            st.directPresentWorldTexHeight[wi] = newH16;
+            st.directPresentWorldTexMipCount[wi] = newMipCount8;
+            st.directPresentWorldTexGpuBytes[wi] = tailLayout.totalGpuBytes;
+            st.directPresentWorldTexAllocationBytes[wi] = newAllocBytes;
+            st.directPresentWorldTexSubmittedExtent[wi] = newExtent;
+            st.directPresentWorldTexSrcExtent[wi] = newExtent;
+            st.directPresentWorldTexSrcExtentAtomic[wi].store(newExtent, std::memory_order_release);
+            st.directPresentWorldTexResourceInSrvState[wi] = true;
+            if (resetUploadedFrame)
+            {
+                st.worldTexUploadedFrame[wi] = curTexCheckFrame;
+            }
+            bumpWorldTexSlotGenerationLocked(st, wi);
+            if (slotHasSemiAlpha)
+            {
+                gpuMipFeedbackTable().hasSemiAlpha[wi].store(1u, std::memory_order_release);
+            }
+            recordWorldTexDirtyResidencySlot(wi);
+            bumpWorldTexResidencyMutationEpoch();
+            st.residentWorldTexGpuBytes =
+                ((st.residentWorldTexGpuBytes >= oldPhysBytes)
+                    ? (st.residentWorldTexGpuBytes - oldPhysBytes)
+                    : 0u) + newPhysBytes;
+
+            const U32 srvSlot = firedodoWorldTexPoolIdxToSrvSlot(wi);
+            D3D12_SHADER_RESOURCE_VIEW_DESC trimmedSrv = {};
+            trimmedSrv.Format = tailDesc.Format;
+            trimmedSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            trimmedSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            trimmedSrv.Texture2D.MostDetailedMip = 0u;
+            trimmedSrv.Texture2D.MipLevels = std::max<UINT>(1u, tailDesc.MipLevels);
+            D3D12_CPU_DESCRIPTOR_HANDLE cpuSrv =
+                st.directPresentSrvMasterHeap->GetCPUDescriptorHandleForHeapStart();
+            cpuSrv.ptr += static_cast<SIZE_T>(srvSlot) * st.directPresentSrvDescriptorSize;
+            st.directPresentDevice->CreateShaderResourceView(newTex, &trimmedSrv, cpuSrv);
+            markMasterSrvDescriptorDirtyLocked(srvSlot);
+
+            updateWorldTexStagedMirrorOnCommit(
+                0u, key, static_cast<U32>(tailDesc.Width), tailDesc.Height,
+                newExtent, tailDesc.Format, true, slotHasAlpha, slotHasSemiAlpha);
+            // Drop any 30s disk-cache satisfied warm hold so a later legitimate upgrade
+            // back to a higher mip is never blocked after this slot was trimmed.
+            sEvictedWorldTexKeysToInvalidate.push_back(key);
+
+            outNewPhysBytes = newPhysBytes;
+            outSavedBytes = oldPhysBytes - newPhysBytes;
+            outNewExtent = newExtent;
+            return true;
+        };
+
         const bool pacedBudgetSweep = worldBudgetSweepPaced();
         const U64 budgetSweepSerial = st.directPresentFrameSerial;
         const bool resumeBudgetSweep = pacedBudgetSweep && sWorldBudgetSweepNextSlot < kDirectNativeWorldTexSlotCount;
@@ -346,8 +560,11 @@ namespace firedodo_d3d12_cutover
             const U64 maxResidentWorldTexBytes = directNativeEffectiveWorldTexBudgetBytes(
                 dxgiBudget, st.lastMemoryStats.dxgiLocalUsageBytes, st.residentWorldTexGpuBytes);
             const U64 targetResidentBytes = (maxResidentWorldTexBytes * 92u) / 100u;
-            const U64 slabBackedWorldBytes = D3D12TextureSlabAllocator::instance().worldBackedDxgiBytesFast();
-            const U64 effectiveWorldBytes = std::max(st.residentWorldTexGpuBytes, slabBackedWorldBytes);
+            const U64 effectiveWorldBytes = worldTexBytesAgainstBudget(
+                st.residentWorldTexGpuBytes,
+                D3D12TextureSlabAllocator::instance().worldBackedDxgiBytesFast(),
+                dxgiBudget,
+                st.lastMemoryStats.dxgiLocalUsageBytes);
             const bool recoverBudget = resumeBudgetSweep || st.worldTexResidencyPressure.load(std::memory_order_relaxed);
             // Round 39: the pressure tier (see worldTexVramPressureTierActive).
             const bool vramPressureTier = worldTexVramPressureTierActive(
@@ -365,6 +582,7 @@ namespace firedodo_d3d12_cutover
                 struct RankedSweepCandidate
                 {
                     WorldTexEvictionRank rank{};
+                    U32 sparseSlabRank = UINT32_MAX;
                     U32 wi = 0u;
                 };
                 static thread_local std::vector<RankedSweepCandidate> sSweepCandidates;
@@ -389,7 +607,50 @@ namespace firedodo_d3d12_cutover
                         if (rank.eligible(false) ||
                             (vramPressureTier && worldTexVramPressureTierAccepts(rank, curTexCheckFrame)))
                         {
-                            sSweepCandidates.push_back({rank, cwi});
+                            sSweepCandidates.push_back({rank, UINT32_MAX, cwi});
+                        }
+                    }
+                }
+                // When world texture slabs have >= 512 MiB of slack (or urgent slab reclaim is active),
+                // prefer evicting candidates that live in the sparsest 64 MiB slabs within each tier
+                // so evictions empty whole slabs back to DXGI instead of scattering holes everywhere.
+                const U64 sweepBackedFast = D3D12TextureSlabAllocator::instance().worldBackedDxgiBytesFast();
+                const U64 sweepSlackApprox = (sweepBackedFast > st.residentWorldTexGpuBytes)
+                    ? (sweepBackedFast - st.residentWorldTexGpuBytes)
+                    : 0u;
+                if (!sSweepCandidates.empty() &&
+                    (sweepSlackApprox >= (512ull * 1024ull * 1024ull) ||
+                     firedodoIsUrgentSlabReclaimRequested()))
+                {
+                    constexpr U32 kSweepSparseSlabCount = 24u;
+                    U32 sweepSparseSlabs[kSweepSparseSlabCount] = {};
+                    const U32 foundSparse =
+                        D3D12TextureSlabAllocator::instance().selectSparsestWorldSlabsForDefrag(
+                            48ull * 1024ull * 1024ull,
+                            96u,
+                            2u,
+                            sweepSparseSlabs,
+                            kSweepSparseSlabCount);
+                    if (foundSparse > 0u)
+                    {
+                        static thread_local std::vector<const void*> sSweepCandKeys;
+                        static thread_local std::vector<U32> sSweepCandRanks;
+                        sSweepCandKeys.resize(sSweepCandidates.size());
+                        sSweepCandRanks.resize(sSweepCandidates.size());
+                        for (std::size_t ci = 0u; ci < sSweepCandidates.size(); ++ci)
+                        {
+                            sSweepCandKeys[ci] = static_cast<const void*>(
+                                static_cast<IUnknown*>(st.directPresentWorldTexD3D12[sSweepCandidates[ci].wi]));
+                        }
+                        D3D12TextureSlabAllocator::instance().mapResourcesToTargetSlabRanks(
+                            sSweepCandKeys.data(),
+                            static_cast<U32>(sSweepCandKeys.size()),
+                            sweepSparseSlabs,
+                            foundSparse,
+                            sSweepCandRanks.data());
+                        for (std::size_t ci = 0u; ci < sSweepCandidates.size(); ++ci)
+                        {
+                            sSweepCandidates[ci].sparseSlabRank = sSweepCandRanks[ci];
                         }
                     }
                 }
@@ -397,13 +658,22 @@ namespace firedodo_d3d12_cutover
                     sSweepCandidates.begin(),
                     sSweepCandidates.end(),
                     [](const RankedSweepCandidate& a, const RankedSweepCandidate& b) noexcept {
+                        if (a.rank.tier != b.rank.tier) return a.rank.tier < b.rank.tier;
+                        // Only let sparse-slab defragmenting override LRU age in cold Tier 0 (>30 s unseen);
+                        // in warm Tier 1 (recently off-screen during a camera zoom), strictly prefer oldest first
+                        // so nearby static meshes (e.g. sheep/scenery) aren't kicked out ahead of older scenery.
+                        if (a.rank.tier == 0u && a.sparseSlabRank != b.sparseSlabRank) return a.sparseSlabRank < b.sparseSlabRank;
                         if (a.rank < b.rank) return true;
                         if (b.rank < a.rank) return false;
+                        if (a.sparseSlabRank != b.sparseSlabRank) return a.sparseSlabRank < b.sparseSlabRank;
                         return a.wi < b.wi;
                     });
 
                 const U64 evictionsBefore = st.worldGpuBudgetEvictionsTotal;
                 U64 retiredBytes = 0u;
+                U32 budgetShrinksThisSweep = 0u;
+                constexpr U32 kMaxBudgetTier1ShrinksPerSweep = 24u;
+                const auto budgetShrinkStartTp = std::chrono::steady_clock::now();
                 std::size_t candIdx = 0u;
                 constexpr U32 kMaxProbationMarksPerSweep = 256u;
                 U32 probationMarksThisSweep = 0u;
@@ -420,6 +690,14 @@ namespace firedodo_d3d12_cutover
                     return estEffectiveNow > maxResidentWorldTexBytes &&
                            st.residentWorldTexGpuBytes > slabExcessFloorBytes;
                 };
+                const bool allowTier1ShrinkBeforeEvict =
+                    !vramPressureTier &&
+                    !isWorldTextureBudgetCapForTestActive() &&
+                    st.directPresentWorldStarted &&
+                    st.directPresentDevice != nullptr &&
+                    cmdList != nullptr &&
+                    st.directPresentSrvMasterHeap != nullptr &&
+                    !st.localProbePendingScene;
                 for (; candIdx < sSweepCandidates.size() && sweepStillOverTarget(); ++candIdx)
                 {
                     if (pacedBudgetSweep && (st.worldGpuBudgetEvictionsTotal - evictionsBefore >= kPacedWorldBudgetMaxEvictions ||
@@ -460,6 +738,56 @@ namespace firedodo_d3d12_cutover
                             }
                             continue;
                         }
+                        // Shrink-before-evict on warm Tier 1 static world textures (>= 256 px):
+                        // drop 1 top mip in-place (-75% VRAM per step: 2048 -> 1024 -> 512 -> 256 -> 128 px)
+                        // so recently off-screen static meshes never drop to grey when the camera zooms back.
+                        if (allowTier1ShrinkBeforeEvict &&
+                            sSweepCandidates[candIdx].rank.tier == 1u &&
+                            st.directPresentWorldTexSubmittedExtent[wi] >= 256u &&
+                            st.directPresentWorldTexResourceInSrvState[wi] &&
+                            st.directPresentWorldTexFirstResidentMip[wi] == 0u &&
+                            !wasWorldTexUploadRecorded(wi) &&
+                            !worldTextureMipSourceCapturedByProbe(st, st.directPresentWorldTexD3D12[wi]))
+                        {
+                            if (budgetShrinksThisSweep >= kMaxBudgetTier1ShrinksPerSweep)
+                            {
+                                break;
+                            }
+                            if (budgetShrinksThisSweep > 0u)
+                            {
+                                const double shrinkElapsedMs = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - budgetShrinkStartTp).count();
+                                if (shrinkElapsedMs >= 1.5)
+                                {
+                                    break;
+                                }
+                            }
+                            U64 newPhysBytes = 0u;
+                            U64 savedBytes = 0u;
+                            U32 newExtent = 0u;
+                            if (trimWorldTexSlotOneMipLocked(
+                                    wi, physBytes, curTexCheckFrame, false,
+                                    newPhysBytes, savedBytes, newExtent))
+                            {
+                                st.directPresentWorldTexOverGoalEpochs[wi] = 0u;
+                                st.directPresentWorldTexDemandShrunkExtent[wi] =
+                                    static_cast<std::uint16_t>(std::min<U32>(newExtent, 65535u));
+                                st.directPresentWorldTexDemandShrunkKind[wi] =
+                                    static_cast<std::uint8_t>(WorldTexDemandShrinkKind::Unseen);
+                                const U64 accumSaved =
+                                    static_cast<U64>(st.directPresentWorldTexDemandShrunkSavedBytes[wi]) + savedBytes;
+                                st.directPresentWorldTexDemandShrunkSavedBytes[wi] =
+                                    static_cast<U32>(std::min<U64>(accumSaved, 0xFFFFFFFFull));
+                                sWorldTexDemandMipShrinksTotal.fetch_add(1u, std::memory_order_relaxed);
+                                sWorldTexDemandMipShrinksUnseen.fetch_add(1u, std::memory_order_relaxed);
+                                sWorldTexDemandMipSavedBytesTotal.fetch_add(savedBytes, std::memory_order_relaxed);
+                                sWorldTexDemandMipNetSavedBytes.fetch_add(
+                                    static_cast<std::int64_t>(savedBytes), std::memory_order_relaxed);
+                                retiredBytes += savedBytes;
+                                ++budgetShrinksThisSweep;
+                                continue;
+                            }
+                        }
                         retireCleanWorldTexSlotLocked(wi, srvDescFallback, physBytes, slotBytes, allocBytes);
                         retiredBytes += physBytes;
                         if (sSweepCandidates[candIdx].rank.tier == 3u)
@@ -468,12 +796,17 @@ namespace firedodo_d3d12_cutover
                         }
                     }
                 }
+                if (budgetShrinksThisSweep > 0u)
+                {
+                    st.worldTexCommitSerialAtomic.fetch_add(1u, std::memory_order_release);
+                }
                 sWorldBudgetEvictionHistory.sweepPeak = std::max(sWorldBudgetEvictionHistory.sweepPeak,
                     st.worldGpuBudgetEvictionsTotal - evictionsBefore);
                 sWorldBudgetSweepPeakRetiredBytes = std::max(sWorldBudgetSweepPeakRetiredBytes, retiredBytes);
                 if (pacedBudgetSweep)
                 {
-                    const bool madeEvictionProgress = (st.worldGpuBudgetEvictionsTotal > evictionsBefore);
+                    const bool madeEvictionProgress =
+                        (st.worldGpuBudgetEvictionsTotal > evictionsBefore) || (budgetShrinksThisSweep > 0u);
                     sWorldBudgetSweepNextSlot = (madeEvictionProgress && sweepStillOverTarget() && candIdx < sSweepCandidates.size())
                         ? 0u : kDirectNativeWorldTexSlotCount;
                 }
@@ -655,155 +988,6 @@ namespace firedodo_d3d12_cutover
         }
         flushEvictedWorldTexWarmHoldsUnlocked();
 
-        // Shared GPU 1-mip-tail in-place trim helper used by both R40 Pressure Mip-Trim and
-        // R115 (Punkt 5) Demand-Driven Bidirectional Mip Shrink. Caller holds WorldTexRegistryLockGuard.
-        auto trimWorldTexSlotOneMipLocked = [&](
-            U32 wi,
-            U64 fallbackPhysBytes,
-            U64 curTexCheckFrame,
-            bool resetUploadedFrame,
-            U64& outNewPhysBytes,
-            U64& outSavedBytes,
-            U32& outNewExtent) -> bool
-        {
-            outNewPhysBytes = 0u;
-            outSavedBytes = 0u;
-            outNewExtent = 0u;
-            ID3D12Resource* const oldTex = st.directPresentWorldTexD3D12[wi];
-            const U64 key = st.directPresentWorldTexKey[wi];
-            const U32 oldSubmittedExtent = st.directPresentWorldTexSubmittedExtent[wi];
-            if (!oldTex || key == 0u || st.directPresentWorldTexDirty[wi]) return false;
-
-            const D3D12_RESOURCE_DESC oldDesc = oldTex->GetDesc();
-            D3D12_RESOURCE_DESC tailDesc{};
-            if (!makeWorldTextureMipTailDesc(oldDesc, oldSubmittedExtent, tailDesc)) return false;
-            const D3D12WorldTexUploadLayout tailLayout = computeD3D12WorldTexUploadLayout(
-                static_cast<U32>(tailDesc.Width), tailDesc.Height, tailDesc.Format, tailDesc.MipLevels);
-            const U32 oldLogicalBytes = st.directPresentWorldTexGpuBytes[wi];
-            if (tailLayout.totalGpuBytes == 0u ||
-                (oldLogicalBytes != 0u && tailLayout.totalGpuBytes >= oldLogicalBytes))
-            {
-                return false;
-            }
-            try
-            {
-                pendingWorldTexAllocs.reserve(pendingWorldTexAllocs.size() + 1u);
-                st.deferredReleaseQueue.reserve(
-                    st.deferredReleaseQueue.size() + pendingWorldTexAllocs.size() + 1u);
-            }
-            catch (...)
-            {
-                return false;
-            }
-            ID3D12Resource* newTex = nullptr;
-            U64 newAllocBytes = 0u;
-            if (!textureSlabAllocator().allocateTexture2D(
-                    st.directPresentDevice,
-                    tailDesc,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    newTex,
-                    newAllocBytes) ||
-                !newTex)
-            {
-                if (newTex) newTex->Release();
-                return false;
-            }
-            const U64 oldAllocBytes = st.directPresentWorldTexAllocationBytes[wi];
-            const U64 oldRetireBytes = oldLogicalBytes
-                ? static_cast<U64>(oldLogicalBytes)
-                : fallbackPhysBytes;
-            const U64 oldPhysBytes = (oldAllocBytes != 0u && oldAllocBytes != UINT64_MAX)
-                ? oldAllocBytes
-                : oldRetireBytes;
-            const U64 newPhysBytes = (newAllocBytes != 0u && newAllocBytes != UINT64_MAX)
-                ? newAllocBytes
-                : static_cast<U64>(tailLayout.totalGpuBytes);
-            if (newPhysBytes >= oldPhysBytes)
-            {
-                newTex->Release();
-                return false;
-            }
-
-            recordWorldTextureMipTail(cmdList, oldTex, newTex, tailDesc.MipLevels);
-            perf.resourceBarrierCalls += 2u;
-            perf.resourceTransitionsCount += 3u;
-
-            const U16 newW16 = static_cast<U16>(std::min<U64>(tailDesc.Width, 65535u));
-            const U16 newH16 = static_cast<U16>(std::min<U32>(tailDesc.Height, 65535u));
-            const U32 newExtent = static_cast<U32>(std::max<U64>(tailDesc.Width, tailDesc.Height));
-            const U8 newMipCount8 = static_cast<U8>(std::min<UINT16>(tailDesc.MipLevels, 255u));
-
-            pendingWorldTexAllocs.push_back(PendingWorldTexAllocCommit{
-                wi,
-                oldTex,
-                oldAllocBytes,
-                oldRetireBytes,
-                oldLogicalBytes,
-                oldSubmittedExtent,
-                true,
-                newTex,
-                newPhysBytes,
-                st.directPresentWorldTexWidth[wi],
-                st.directPresentWorldTexHeight[wi],
-                st.directPresentWorldTexMipCount[wi],
-                st.directPresentWorldTexSrcExtent[wi]});
-
-            const bool slotHasAlpha = st.directPresentWorldTexHasAlpha[wi];
-            const bool slotHasSemiAlpha =
-                (gpuMipFeedbackTable().hasSemiAlpha[wi].load(std::memory_order_relaxed) != 0u);
-            st.directPresentWorldTexD3D12[wi] = newTex;
-            syncWorldTexGpuBc5BitLocked(wi, tailDesc.Format == DXGI_FORMAT_BC5_UNORM);
-            st.directPresentWorldTexWidth[wi] = newW16;
-            st.directPresentWorldTexHeight[wi] = newH16;
-            st.directPresentWorldTexMipCount[wi] = newMipCount8;
-            st.directPresentWorldTexGpuBytes[wi] = tailLayout.totalGpuBytes;
-            st.directPresentWorldTexAllocationBytes[wi] = newAllocBytes;
-            st.directPresentWorldTexSubmittedExtent[wi] = newExtent;
-            st.directPresentWorldTexSrcExtent[wi] = newExtent;
-            st.directPresentWorldTexSrcExtentAtomic[wi].store(newExtent, std::memory_order_release);
-            st.directPresentWorldTexResourceInSrvState[wi] = true;
-            if (resetUploadedFrame)
-            {
-                st.worldTexUploadedFrame[wi] = curTexCheckFrame;
-            }
-            bumpWorldTexSlotGenerationLocked(st, wi);
-            if (slotHasSemiAlpha)
-            {
-                gpuMipFeedbackTable().hasSemiAlpha[wi].store(1u, std::memory_order_release);
-            }
-            recordWorldTexDirtyResidencySlot(wi);
-            bumpWorldTexResidencyMutationEpoch();
-            st.residentWorldTexGpuBytes =
-                ((st.residentWorldTexGpuBytes >= oldPhysBytes)
-                    ? (st.residentWorldTexGpuBytes - oldPhysBytes)
-                    : 0u) + newPhysBytes;
-
-            const U32 srvSlot = firedodoWorldTexPoolIdxToSrvSlot(wi);
-            D3D12_SHADER_RESOURCE_VIEW_DESC trimmedSrv = {};
-            trimmedSrv.Format = tailDesc.Format;
-            trimmedSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            trimmedSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            trimmedSrv.Texture2D.MostDetailedMip = 0u;
-            trimmedSrv.Texture2D.MipLevels = std::max<UINT>(1u, tailDesc.MipLevels);
-            D3D12_CPU_DESCRIPTOR_HANDLE cpuSrv =
-                st.directPresentSrvMasterHeap->GetCPUDescriptorHandleForHeapStart();
-            cpuSrv.ptr += static_cast<SIZE_T>(srvSlot) * st.directPresentSrvDescriptorSize;
-            st.directPresentDevice->CreateShaderResourceView(newTex, &trimmedSrv, cpuSrv);
-            markMasterSrvDescriptorDirtyLocked(srvSlot);
-
-            updateWorldTexStagedMirrorOnCommit(
-                0u, key, static_cast<U32>(tailDesc.Width), tailDesc.Height,
-                newExtent, tailDesc.Format, true, slotHasAlpha, slotHasSemiAlpha);
-            // Drop any 30s disk-cache satisfied warm hold so a later legitimate upgrade
-            // back to a higher mip is never blocked after this slot was trimmed.
-            sEvictedWorldTexKeysToInvalidate.push_back(key);
-
-            outNewPhysBytes = newPhysBytes;
-            outSavedBytes = oldPhysBytes - newPhysBytes;
-            outNewExtent = newExtent;
-            return true;
-        };
-
         // Round 40 + Paket B: Live GPU BC1/BC3/BC5/BC7/RGBA8 top-mip trimming under DXGI VRAM pressure.
         // Unlike eviction (which drops slots and causes immediate 1K/2K re-upload thrashing),
         // dropping mip 0 via CopyTextureRegion keeps the texture valid and resident at 25% VRAM.
@@ -821,10 +1005,13 @@ namespace firedodo_d3d12_cutover
         {
             const U64 dxgiBudget = st.lastMemoryStats.dxgiLocalBudgetBytes;
             const U64 dxgiUsage = st.lastMemoryStats.dxgiLocalUsageBytes;
-            const U64 slabBackedBytes = D3D12TextureSlabAllocator::instance().worldBackedDxgiBytesFast();
             const U64 maxWorldBytes = directNativeEffectiveWorldTexBudgetBytes(
                 dxgiBudget, dxgiUsage, st.residentWorldTexGpuBytes);
-            const U64 effectiveWorldBytes = std::max(st.residentWorldTexGpuBytes, slabBackedBytes);
+            const U64 effectiveWorldBytes = worldTexBytesAgainstBudget(
+                st.residentWorldTexGpuBytes,
+                D3D12TextureSlabAllocator::instance().worldBackedDxgiBytesFast(),
+                dxgiBudget,
+                dxgiUsage);
             if (worldTexPressureMipTrimActive(dxgiBudget, dxgiUsage, effectiveWorldBytes, maxWorldBytes))
             {
                 const U64 headroom = (dxgiBudget > dxgiUsage) ? (dxgiBudget - dxgiUsage) : 0u;
@@ -877,6 +1064,7 @@ namespace firedodo_d3d12_cutover
                             st.directPresentWorldTexFirstResidentMip[wi] != 0u ||
                             wasWorldTexUploadRecorded(wi) ||
                             isPinnedWorldTexKey(key) ||
+                            isWorldTexSlotHudProtected(st, wi, curTexCheckFrame) ||
                             worldTextureMipSourceCapturedByProbe(st, oldTex))
                         {
                             continue;
@@ -931,12 +1119,13 @@ namespace firedodo_d3d12_cutover
 
                 U32 trimmedCount = 0u;
                 U64 trimmedNewBytes = 0u;
-                constexpr U32 kMaxPressureMipTrimsPerSweep = 4u;
-                constexpr U64 kMaxPressureMipTrimNewBytesPerSweep = 8ull * 1024ull * 1024ull;
+                const U32 baseMaxPressureMipTrims = severePressure ? 10u : 4u;
+                const U64 baseMaxPressureMipTrimNewBytes =
+                    severePressure ? (16ull * 1024ull * 1024ull) : (8ull * 1024ull * 1024ull);
                 const U32 effectiveMaxPressureMipTrims =
-                    std::max(kMaxPressureMipTrimsPerSweep, govTrimMaxTex);
+                    std::max(baseMaxPressureMipTrims, govTrimMaxTex);
                 const U64 effectiveMaxPressureMipTrimNewBytes =
-                    std::max(kMaxPressureMipTrimNewBytesPerSweep, govTrimMaxBytes);
+                    std::max(baseMaxPressureMipTrimNewBytes, govTrimMaxBytes);
                 const auto trimStartTime = std::chrono::steady_clock::now();
                 for (const auto& cand : sPressureTrimCands)
                 {
@@ -994,10 +1183,13 @@ namespace firedodo_d3d12_cutover
                 sLastDemandEpochTime = nowDemandTp;
                 const U64 dxgiBudgetDem = st.lastMemoryStats.dxgiLocalBudgetBytes;
                 const U64 dxgiUsageDem = st.lastMemoryStats.dxgiLocalUsageBytes;
-                const U64 slabBackedDem = D3D12TextureSlabAllocator::instance().worldBackedDxgiBytesFast();
                 const U64 maxWorldDem = directNativeEffectiveWorldTexBudgetBytes(
                     dxgiBudgetDem, dxgiUsageDem, st.residentWorldTexGpuBytes);
-                const U64 effWorldDem = std::max(st.residentWorldTexGpuBytes, slabBackedDem);
+                const U64 effWorldDem = worldTexBytesAgainstBudget(
+                    st.residentWorldTexGpuBytes,
+                    D3D12TextureSlabAllocator::instance().worldBackedDxgiBytesFast(),
+                    dxgiBudgetDem,
+                    dxgiUsageDem);
                 const bool softBudgetTier =
                     (maxWorldDem > 0u) && (effWorldDem * 100ull >= maxWorldDem * 75ull);
                 const U64 curEpochViewerFrame = activeViewerFrameCount64();
@@ -1043,6 +1235,10 @@ namespace firedodo_d3d12_cutover
                             st.directPresentWorldTexDemandShrinkKind[wi] = 0u;
                             st.directPresentWorldTexDemandTargetDim[wi] = 0u;
                             continue;
+                        }
+                        if (isWorldTexSlotHudProtected(st, wi, curEpochViewerFrame))
+                        {
+                            ownerMask |= kWorldTexOwnerBitHud;
                         }
                         if (ownerMask == 0u)
                         {
@@ -1135,7 +1331,10 @@ namespace firedodo_d3d12_cutover
                         const std::uint8_t gpuMinMip = firedodoQueryWorldTexPoolGpuMipFeedback(wi);
                         const WorldTexDemandShrinkPlan plan = firedodoRefineDemandShrinkPlanWithGpuFeedback(
                             basePlan, curExtent, gpuMinMip);
-                        if (plan.kind == WorldTexDemandShrinkKind::None)
+                        // Two of three textures that were shrunk because nobody looked at them had to be loaded again.
+                        // Only do that when the room is needed.
+                        if (plan.kind == WorldTexDemandShrinkKind::None ||
+                            (plan.kind == WorldTexDemandShrinkKind::Unseen && !softBudgetTier))
                         {
                             st.directPresentWorldTexOverGoalEpochs[wi] = 0u;
                             st.directPresentWorldTexDemandShrinkKind[wi] = 0u;
@@ -1154,8 +1353,23 @@ namespace firedodo_d3d12_cutover
                 }
             }
 
+            const U64 dxgiBudgetShrinkNow = st.lastMemoryStats.dxgiLocalBudgetBytes;
+            const U64 dxgiUsageShrinkNow = st.lastMemoryStats.dxgiLocalUsageBytes;
+            const U64 maxWorldShrinkNow = directNativeEffectiveWorldTexBudgetBytes(
+                dxgiBudgetShrinkNow, dxgiUsageShrinkNow, st.residentWorldTexGpuBytes);
+            const U64 effWorldShrinkNow = worldTexBytesAgainstBudget(
+                st.residentWorldTexGpuBytes,
+                D3D12TextureSlabAllocator::instance().worldBackedDxgiBytesFast(),
+                dxgiBudgetShrinkNow,
+                dxgiUsageShrinkNow);
+            // When world textures approach or exceed >=90% of their VRAM budget target (e.g. heavy
+            // clubs with thousands of over-goal textures), accelerate demand mip-shrink cadence and
+            // per-sweep throughput so excess mips drain smoothly BEFORE DXR hits vram-pressure.
+            const bool highWorldBudgetPressure =
+                (maxWorldShrinkNow > 0u) && (effWorldShrinkNow * 100ull >= maxWorldShrinkNow * 90ull);
             const bool demandShrinkFrameDue =
-                !pressureTrimFrameDue && ((budgetSweepSerial & 7u) == 2u);
+                !pressureTrimFrameDue &&
+                (highWorldBudgetPressure ? ((budgetSweepSerial & 3u) == 2u) : ((budgetSweepSerial & 7u) == 2u));
             if (demandShrinkFrameDue &&
                 st.directPresentDevice &&
                 cmdList &&
@@ -1251,27 +1465,27 @@ namespace firedodo_d3d12_cutover
                     auto bytesDesc = [](const DemandShrinkCand& a, const DemandShrinkCand& b) noexcept {
                         return a.allocBytes > b.allocBytes;
                     };
-                    constexpr std::size_t kPerBucketKeep = 4u;
+                    const std::size_t perBucketKeep = highWorldBudgetPressure ? 8u : 4u;
                     for (auto& b : sDemandShrinkBuckets)
                     {
-                        if (b.size() > kPerBucketKeep)
+                        if (b.size() > perBucketKeep)
                         {
                             std::partial_sort(
                                 b.begin(),
-                                b.begin() + static_cast<std::ptrdiff_t>(kPerBucketKeep),
+                                b.begin() + static_cast<std::ptrdiff_t>(perBucketKeep),
                                 b.end(),
                                 bytesDesc);
-                            b.resize(kPerBucketKeep);
+                            b.resize(perBucketKeep);
                         }
                         else
                         {
                             std::sort(b.begin(), b.end(), bytesDesc);
                         }
                     }
-                    constexpr std::size_t kDemandCandKeepCount = 8u;
-                    for (std::size_t round = 0u; round < kPerBucketKeep && sDemandShrinkCands.size() < kDemandCandKeepCount; ++round)
+                    const std::size_t demandCandKeepCount = highWorldBudgetPressure ? 16u : 8u;
+                    for (std::size_t round = 0u; round < perBucketKeep && sDemandShrinkCands.size() < demandCandKeepCount; ++round)
                     {
-                        for (std::size_t bi = 0u; bi < sDemandShrinkBuckets.size() && sDemandShrinkCands.size() < kDemandCandKeepCount; ++bi)
+                        for (std::size_t bi = 0u; bi < sDemandShrinkBuckets.size() && sDemandShrinkCands.size() < demandCandKeepCount; ++bi)
                         {
                             if (round < sDemandShrinkBuckets[bi].size())
                             {
@@ -1282,13 +1496,15 @@ namespace firedodo_d3d12_cutover
 
                     U32 demandTrimmedCount = 0u;
                     U64 demandTrimmedNewBytes = 0u;
-                    constexpr U32 kMaxDemandMipShrinksPerSweep = 6u;
-                    constexpr U64 kMaxDemandMipShrinkNewBytesPerSweep = 8ull * 1024ull * 1024ull;
+                    const U32 maxDemandMipShrinksPerSweep = highWorldBudgetPressure ? 12u : 6u;
+                    const U64 maxDemandMipShrinkNewBytesPerSweep =
+                        highWorldBudgetPressure ? (16ull * 1024ull * 1024ull) : (8ull * 1024ull * 1024ull);
+                    const double demandTrimTimeCapMs = highWorldBudgetPressure ? 1.25 : 0.75;
                     const auto demandTrimStart = std::chrono::steady_clock::now();
                     for (const auto& cand : sDemandShrinkCands)
                     {
-                        if (demandTrimmedCount >= kMaxDemandMipShrinksPerSweep ||
-                            demandTrimmedNewBytes >= kMaxDemandMipShrinkNewBytesPerSweep)
+                        if (demandTrimmedCount >= maxDemandMipShrinksPerSweep ||
+                            demandTrimmedNewBytes >= maxDemandMipShrinkNewBytesPerSweep)
                         {
                             break;
                         }
@@ -1296,7 +1512,7 @@ namespace firedodo_d3d12_cutover
                         {
                             const double elapsedMs = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - demandTrimStart).count();
-                            if (elapsedMs >= 0.75) break;
+                            if (elapsedMs >= demandTrimTimeCapMs) break;
                         }
                         U64 newPhysBytes = 0u;
                         U64 savedBytes = 0u;
@@ -1369,10 +1585,20 @@ namespace firedodo_d3d12_cutover
         const U64 approxSlabSlackNow = (worldBackedFastForDefrag > st.residentWorldTexGpuBytes)
             ? (worldBackedFastForDefrag - st.residentWorldTexGpuBytes)
             : 0u;
-        const bool highSlackCadence = (approxSlabSlackNow >= (512ull * 1024ull * 1024ull));
+        const bool urgentSlabReclaimNow =
+            firedodoIsUrgentSlabReclaimRequested() ||
+            (firedodoQueryDxrReservedVramForResumeBytes() > 0u);
+        const bool highSlackCadence =
+            (approxSlabSlackNow >= (512ull * 1024ull * 1024ull)) ||
+            (urgentSlabReclaimNow && approxSlabSlackNow >= (256ull * 1024ull * 1024ull));
+        const bool urgentDefragCadence =
+            (urgentSlabReclaimNow && approxSlabSlackNow >= (256ull * 1024ull * 1024ull)) ||
+            (approxSlabSlackNow >= (1024ull * 1024ull * 1024ull));
         const bool defragFrameDue =
-            ((budgetSweepSerial & 31u) == 8u) || (highSlackCadence && (budgetSweepSerial & 7u) == 0u);
-        const double defragUploadGateMs = highSlackCadence ? 2.0 : 0.75;
+            ((budgetSweepSerial & 31u) == 8u) ||
+            (highSlackCadence && (budgetSweepSerial & 7u) == 0u) ||
+            (urgentDefragCadence && (budgetSweepSerial & 1u) == 0u);
+        const double defragUploadGateMs = urgentDefragCadence ? 4.0 : (highSlackCadence ? 2.0 : 0.75);
         if (defragFrameDue &&
             (!st.directPresentWorldStarted || texUploadElapsedMsNow() < defragUploadGateMs))
         {
@@ -1527,6 +1753,7 @@ namespace firedodo_d3d12_cutover
                             removeWorldTextureMipRestoreLocked(wi);
                         bumpWorldTexSlotGenerationLocked(st, wi, oldKey);
                         st.worldTexLastSubmittedFrame[wi] = 0u;
+                        st.worldTexLastHudSubmittedFrame[wi] = 0u;
                         st.worldTexUploadedFrame[wi] = 0u;
                         st.directPresentWorldTexKeyAtomic[wi].store(0u, std::memory_order_release);
                         st.directPresentWorldTexSrcExtent[wi] = 0u;
@@ -1538,6 +1765,7 @@ namespace firedodo_d3d12_cutover
                         st.directPresentWorldTexHasAlphaAtomic[wi].store(false, std::memory_order_release);
                         gpuMipFeedbackTable().hasSemiAlpha[wi].store(0u, std::memory_order_release);
                         st.directPresentWorldTexIsFullyTransparentAtomic[wi].store(false, std::memory_order_release);
+                        clearWorldTexDemandTrackingSlot(st, wi);
                         st.directPresentWorldTexSubmittedExtent[wi] = 0u;
                         st.directPresentWorldTexFirstResidentMip[wi] = 0u;
                         st.directPresentWorldTexResourceInSrvState[wi] = false;
@@ -1565,9 +1793,10 @@ namespace firedodo_d3d12_cutover
                     !st.localProbePendingScene)
                 {
                     // Round 46/47: 3-tier slack-scaled, emptiest-slab-first slab defragmentation
-                    // so 1.5-2.3 GB of slab slack drains whole 64 MB slabs to 0 live resources.
+                    // so 1.5-3.0 GB of slab slack drains whole 64 MB slabs to 0 live resources.
                     const bool severeSlabFragmentation =
-                        (unusedWorldSlabBytes >= (1280ull * 1024ull * 1024ull));
+                        (unusedWorldSlabBytes >= (1024ull * 1024ull * 1024ull)) ||
+                        (urgentSlabReclaimNow && unusedWorldSlabBytes >= (256ull * 1024ull * 1024ull));
                     const bool highSlabFragmentation =
                         severeSlabFragmentation ||
                         (unusedWorldSlabBytes >= (512ull * 1024ull * 1024ull)) ||
@@ -1577,28 +1806,30 @@ namespace firedodo_d3d12_cutover
                     constexpr U32 kMaxSparseSlabCompactionsPerSweep = 4u;
                     constexpr U64 kMaxSparseSlabCompactionBytesPerSweep = 8ull * 1024ull * 1024ull;
                     const U32 effectiveMaxSparseSlabCompactions =
-                        severeSlabFragmentation ? 48u : (highSlabFragmentation ? 24u : kMaxSparseSlabCompactionsPerSweep);
+                        severeSlabFragmentation ? 96u : (highSlabFragmentation ? 32u : kMaxSparseSlabCompactionsPerSweep);
                     const U64 effectiveMaxSparseSlabCompactionBytes =
                         severeSlabFragmentation
-                            ? (48ull * 1024ull * 1024ull)
-                            : (highSlabFragmentation ? (24ull * 1024ull * 1024ull) : kMaxSparseSlabCompactionBytesPerSweep);
+                            ? (96ull * 1024ull * 1024ull)
+                            : (highSlabFragmentation ? (32ull * 1024ull * 1024ull) : kMaxSparseSlabCompactionBytesPerSweep);
                     const U64 sparseSlabMaxUsedBytes =
                         severeSlabFragmentation
-                            ? (48ull * 1024ull * 1024ull)
+                            ? (52ull * 1024ull * 1024ull)
                             : (highSlabFragmentation ? (40ull * 1024ull * 1024ull) : (24ull * 1024ull * 1024ull));
                     const U32 sparseSlabMaxLiveCount =
-                        severeSlabFragmentation ? 64u : (highSlabFragmentation ? 48u : 16u);
+                        severeSlabFragmentation ? 96u : (highSlabFragmentation ? 48u : 16u);
                     const double effectiveCompactCpuBudgetMs =
-                        severeSlabFragmentation ? 3.0 : (highSlabFragmentation ? 2.0 : 1.25);
+                        severeSlabFragmentation ? 4.5 : (highSlabFragmentation ? 2.0 : 1.25);
 
-                    U32 targetSlabIds[kMaxTargetDefragSlabs] = {};
+                    // More than a few: what a reflection probe is reading cannot move, and it lies in the sparsest blocks as well.
+                    constexpr U32 kMaxSourceSlabs = 32u;
+                    U32 targetSlabIds[kMaxSourceSlabs] = {};
                     const U32 targetSlabCount =
                         D3D12TextureSlabAllocator::instance().selectSparsestWorldSlabsForDefrag(
                             sparseSlabMaxUsedBytes,
                             sparseSlabMaxLiveCount,
                             2u,
                             targetSlabIds,
-                            kMaxTargetDefragSlabs);
+                            kMaxSourceSlabs);
 
                     if (targetSlabCount > 0u)
                     {
@@ -1620,8 +1851,7 @@ namespace firedodo_d3d12_cutover
                                     !st.directPresentWorldTexResourceInSrvState[wi] ||
                                     st.directPresentWorldTexSubmittedExtent[wi] == 0u ||
                                     st.directPresentWorldTexFirstResidentMip[wi] != 0u ||
-                                    wasWorldTexUploadRecorded(wi) ||
-                                    worldTextureMipSourceCapturedByProbe(st, oldTex))
+                                    wasWorldTexUploadRecorded(wi))
                                 {
                                     continue;
                                 }
@@ -1645,6 +1875,7 @@ namespace firedodo_d3d12_cutover
                             const U32 rk = sDefragSlotRanks[k];
                             if (rk >= targetSlabCount) continue;
                             const U32 wi = sDefragSlotIdx[k];
+                            if (worldTextureMipSourceCapturedByProbe(st, st.directPresentWorldTexD3D12[wi])) continue;
                             const U64 allocBytes = st.directPresentWorldTexAllocationBytes[wi];
                             const U64 physBytes = (allocBytes != 0u && allocBytes != UINT64_MAX)
                                 ? allocBytes
@@ -1661,21 +1892,20 @@ namespace firedodo_d3d12_cutover
                             });
 
                         const auto compactStartTime = std::chrono::steady_clock::now();
+                        U64 noHoleBytes = UINT64_MAX; // no block has a hole for a texture of this size
                         for (const DefragSlotCand& cand : sDefragCandidates)
                         {
+                            if (cand.allocBytes >= noHoleBytes) continue;
                             if (sparseSlabCompacted >= effectiveMaxSparseSlabCompactions ||
                                 sparseSlabCompactedBytes >= effectiveMaxSparseSlabCompactionBytes)
                             {
                                 break;
                             }
-                            if (sparseSlabCompacted > 0u)
+                            const double compactElapsedMs = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - compactStartTime).count();
+                            if (compactElapsedMs >= effectiveCompactCpuBudgetMs)
                             {
-                                const double compactElapsedMs = std::chrono::duration<double, std::milli>(
-                                    std::chrono::steady_clock::now() - compactStartTime).count();
-                                if (compactElapsedMs >= effectiveCompactCpuBudgetMs)
-                                {
-                                    break;
-                                }
+                                break;
                             }
                             const U32 wi = cand.wi;
                             ID3D12Resource* const oldTex = st.directPresentWorldTexD3D12[wi];
@@ -1700,6 +1930,7 @@ namespace firedodo_d3d12_cutover
                                     newAllocBytes) ||
                                 !newTex)
                             {
+                                noHoleBytes = cand.allocBytes;
                                 continue;
                             }
 
@@ -1784,9 +2015,11 @@ namespace firedodo_d3d12_cutover
         flushEvictedWorldTexWarmHoldsUnlocked();
 
         // Round 40/47: promptly return emptied 64 MB world texture slabs to DXGI (4x cadence when
-        // slab slack >= 512 MiB), and gently reclaim long-idle textures (>3600 frames untouched).
+        // slab slack >= 512 MiB, every 2 frames during urgent VRAM reclaim), and gently reclaim long-idle textures (>3600 frames untouched).
         const bool reapSlabsDue =
-            ((budgetSweepSerial & 31u) == 16u) || (highSlackCadence && (budgetSweepSerial & 7u) == 4u);
+            ((budgetSweepSerial & 31u) == 16u) ||
+            (highSlackCadence && (budgetSweepSerial & 7u) == 4u) ||
+            (urgentDefragCadence && (budgetSweepSerial & 1u) == 1u);
         if (reapSlabsDue && st.directPresentWorldStarted)
         {
             const auto slabSnap = D3D12TextureSlabAllocator::instance().queryStats();
@@ -1795,7 +2028,20 @@ namespace firedodo_d3d12_cutover
                 : 0u;
             if (slabSnap.worldSlabCount >= 2u && unusedSlabs >= (64ull * 1024ull * 1024ull))
             {
-                (void)D3D12TextureSlabAllocator::instance().reapEmptySlabs(1u);
+                const bool reapZeroWarm =
+                    urgentSlabReclaimNow ||
+                    (unusedSlabs >= (512ull * 1024ull * 1024ull)) ||
+                    worldTexVramPressureTierActive(
+                        st.lastMemoryStats.dxgiLocalBudgetBytes,
+                        st.lastMemoryStats.dxgiLocalUsageBytes);
+                if (reapZeroWarm)
+                {
+                    (void)D3D12TextureSlabAllocator::instance().reapEmptySlabs(0u);
+                }
+                else
+                {
+                    (void)D3D12TextureSlabAllocator::instance().reapEmptySlabs(1u);
+                }
             }
             // R116 (Punkt 7): Release the 96 MiB GPU BCn DEFAULT scratch buffers once idle (~20 s).
             if ((budgetSweepSerial & 127u) == 16u)
@@ -2017,6 +2263,7 @@ namespace firedodo_d3d12_cutover
             }
         }
         flushEvictedWorldTexWarmHoldsUnlocked();
+        partEnds(lasted.makeRoom);
 
         struct PendingWorldTexArenaUpload
         {
@@ -2060,8 +2307,10 @@ namespace firedodo_d3d12_cutover
             }
         }
         const bool vramPressuredUpload = st.worldTexResidencyPressure.load(std::memory_order_relaxed);
+        // With a backlog the bytes and the time below set the pace. The number only has to stop a flood: small first versions
+        // take 0.01 ms each, and as long as they stand in the slots the sharp ones wait behind them.
         const U32 maxTexUploadsThisFrame = st.directPresentWorldStarted
-            ? (vramPressuredUpload ? 16u : (dirtyUploadBacklog ? 48u : 24u))
+            ? (vramPressuredUpload ? 16u : (dirtyUploadBacklog ? 128u : 24u))
             : 192u;
         const U64 maxTexUploadBytesThisFrame = st.directPresentWorldStarted
             ? (vramPressuredUpload
@@ -2082,6 +2331,10 @@ namespace firedodo_d3d12_cutover
         U64 frameTexUploadBytes = 0u;
         U32 totalArenaUploadBytes = 0u;
         bool cleanedStaleDirtySlot = false;
+        // It goes on where it stopped in the last frame. From the start of the table each time, the textures at the end of it
+        // would never get their turn while others keep coming, and they take up the room that roomInSlots() gives.
+        static std::size_t sNextDirtyWord = 0u;
+        const std::size_t firstDirtyWord = sNextDirtyWord;
         for (U32 priorityPass = 0u; anyDirtyWorldSlots && priorityPass < 2u; ++priorityPass)
         {
             if (syncTexUploadWallCapHit ||
@@ -2090,8 +2343,9 @@ namespace firedodo_d3d12_cutover
             {
                 break;
             }
-            for (std::size_t dirtyWordIdx = 0u; dirtyWordIdx < dirtyBitsSnap.size(); ++dirtyWordIdx)
+            for (std::size_t wordTurn = 0u; wordTurn < dirtyBitsSnap.size(); ++wordTurn)
             {
+                const std::size_t dirtyWordIdx = (firstDirtyWord + wordTurn) % dirtyBitsSnap.size();
                 U64 dirtyWord = dirtyBitsSnap[dirtyWordIdx] & ~recordedWorldTexUploadMask[dirtyWordIdx];
                 if (dirtyWord == 0u) continue;
                 if (syncTexUploadWallCapHit ||
@@ -2383,6 +2637,7 @@ namespace firedodo_d3d12_cutover
                         std::move(extractedStagedBytes)});
                     recordedWorldTexUploadMask[wi / 64u] |= U64{1} << (wi % 64u);
                     recordedWorldTexUploads[recordedWorldTexUploadCount++] = {wi, std::max(texW, texH)};
+                    sNextDirtyWord = dirtyWordIdx;
                     const U64 uploadBytes = static_cast<U64>(requiredUploadBytes);
                     perf.textureBytesUploaded += uploadBytes;
                     frameTexUploadBytes += uploadBytes;
@@ -2395,6 +2650,7 @@ namespace firedodo_d3d12_cutover
             WorldTexRegistryLockGuard regLock(st);
             refreshDirtyWorldTexBacklogAtomicsLocked(st);
         }
+        partEnds(lasted.newTextures);
 
         // Round 44: keep warm texture upload arenas up to 32 MB for 1800 idle frames (~30-60 s)
         // instead of discarding >4 MB arenas after only 256 frames, which triggered 253-281 ms
@@ -2461,6 +2717,7 @@ namespace firedodo_d3d12_cutover
                 sWorldTexUploadIdleFrames[slot] = 0u;
             }
             auto* arenaBasePtr = static_cast<std::uint8_t*>(st.directPresentTexUploadArenaMapped[slot]);
+            partEnds(lasted.buffer);
             for (auto& item : sReadyWorldTexUploads)
             {
                 std::memcpy(
@@ -2479,6 +2736,7 @@ namespace firedodo_d3d12_cutover
                     sTexToCopyBarriers.push_back(toCopy);
                 }
             }
+            partEnds(lasted.copy);
 
             if (!sTexToCopyBarriers.empty())
             {
@@ -2573,6 +2831,8 @@ namespace firedodo_d3d12_cutover
             }
         }
 
+        partEnds(lasted.commands);
+
         // Phase 11 Domain 2: Zero-Stall GPU Compute Mip Pyramid + BC1/BC3/BC5 Pipeline
         if (gpuBcnEnabled() &&
             sPendingGpuBcnQueuedCount.load(std::memory_order_relaxed) > 0u &&
@@ -2603,10 +2863,10 @@ namespace firedodo_d3d12_cutover
             const double elapsedBeforeGpuBcnMs =
                 std::chrono::duration<double, std::milli>(tGpuBcnBatch0 - tTexUpload0).count();
             const double remainingGpuBcnBudgetMs = st.directPresentWorldStarted
-                ? std::max(0.0, 2.25 - elapsedBeforeGpuBcnMs)
+                ? std::max(0.0, 3.5 - elapsedBeforeGpuBcnMs)
                 : 8.0;
             const double maxGpuBcnWallMs = st.directPresentWorldStarted
-                ? std::min(1.5, remainingGpuBcnBudgetMs)
+                ? std::min(2.5, remainingGpuBcnBudgetMs)
                 : 8.0;
             const auto& ngBcnCap = nextGenState();
             U32 bcnInflightSlots = 0u;
@@ -2617,16 +2877,16 @@ namespace firedodo_d3d12_cutover
                     ++bcnInflightSlots;
                 }
             }
-            const U32 adaptiveWorldBcnCap = (bcnInflightSlots <= 2u) ? 12u : 6u;
+            const U32 adaptiveWorldBcnCap = (bcnInflightSlots <= 2u) ? 16u : 8u;
             const bool bcnVramPressure = st.worldTexResidencyPressure.load(std::memory_order_relaxed);
             const U32 steadyWorldBcnCap = bcnVramPressure
-                ? std::min<U32>(adaptiveWorldBcnCap, 4u)
-                : std::min<U32>(adaptiveWorldBcnCap, 6u);
+                ? std::min<U32>(adaptiveWorldBcnCap, 8u)
+                : std::min<U32>(adaptiveWorldBcnCap, 12u);
             const U32 gpuBcnFrameCap = st.directPresentWorldStarted
                 ? ((remainingGpuBcnBudgetMs >= 0.25) ? steadyWorldBcnCap : 0u)
                 : kGpuBcnMaxTexturesPerFrame;
             const U32 maxRawBytesPerBcnBatch = st.directPresentWorldStarted
-                ? (bcnVramPressure ? (12u * 1024u * 1024u) : (16u * 1024u * 1024u))
+                ? (bcnVramPressure ? (16u * 1024u * 1024u) : (24u * 1024u * 1024u))
                 : kGpuBcnMaxRawUploadBytesPerSlot;
             const U32 maxBatchItems = std::min<U32>(
                 gpuBcnFrameCap,
@@ -3095,6 +3355,7 @@ namespace firedodo_d3d12_cutover
                                 }
                                 bumpWorldTexSlotGenerationLocked(st, chosenIdx, evictedKey);
                                 st.worldTexLastSubmittedFrame[chosenIdx] = 0u;
+                                st.worldTexLastHudSubmittedFrame[chosenIdx] = 0u;
                             }
                             if (evictedKey != 0u && evictedKey != texKey)
                             {
@@ -3458,6 +3719,7 @@ namespace firedodo_d3d12_cutover
                         rbItem.metaFlags = static_cast<U8>(
                             kFiredodoBcnMetaFlagAlphaClassKnown |
                             kFiredodoBcnMetaFlagZeroAlphaRgbPreserved |
+                            kFiredodoBcnMetaFlagStrictAlphaMaskV2 |
                             (item.job.hasAlphaMaskPixels ? kFiredodoBcnMetaFlagHasAlphaMaskPixels : 0u) |
                             (item.job.hasSemiTransparentPixels ? kFiredodoBcnMetaFlagHasSemiTransparentPixels : 0u) |
                             (item.job.preserveBc7Material ? kFiredodoBcnMetaFlagPreserveBc7Material : 0u));
@@ -3642,9 +3904,43 @@ namespace firedodo_d3d12_cutover
             }
         }
     }
-    if (recordedWorldTexUploadCount > 0u) ++sCsmWorldTexUploadEpoch;
+    if (recordedWorldTexUploadCount > 0u)
+    {
+        bool anyAlphaUploadForCsm = false;
+        for (U32 ui = 0u; ui < recordedWorldTexUploadCount; ++ui)
+        {
+            const U32 uwi = recordedWorldTexUploads[ui].slot;
+            if (uwi < kDirectNativeWorldTexSlotCount &&
+                st.directPresentWorldTexHasAlphaAtomic[uwi].load(std::memory_order_relaxed))
+            {
+                anyAlphaUploadForCsm = true;
+                break;
+            }
+        }
+        if (anyAlphaUploadForCsm)
+        {
+            ++sCsmWorldTexUploadEpoch;
+        }
+    }
     const auto tTexUpload1 = std::chrono::steady_clock::now();
     perf.cpuTexUploadRecordMs = std::chrono::duration<double, std::milli>(tTexUpload1 - tTexUpload0).count();
+    partEnds(lasted.compress);
+    if (perf.cpuTexUploadRecordMs >= 100.0)
+    {
+        LL_INFOS("Firedodo")
+            << "[D3D12TexUploadSlow] frame=" << st.directPresentFrameSerial
+            << " ms=" << perf.cpuTexUploadRecordMs
+            << " queue=" << lasted.queue
+            << " makeRoom=" << lasted.makeRoom
+            << " newTextures=" << lasted.newTextures
+            << " buffer=" << lasted.buffer
+            << " copy=" << lasted.copy
+            << " commands=" << lasted.commands
+            << " compress=" << lasted.compress
+            << " uploads=" << recordedWorldTexUploadCount
+            << " uploadedMB=" << (static_cast<double>(perf.textureBytesUploaded) / (1024.0 * 1024.0))
+            << LL_ENDL;
+    }
     textureUploadCpu.finish();
     return true;
     }
@@ -3851,7 +4147,7 @@ namespace firedodo_d3d12_cutover
                       static_cast<float>(20.0 * (kCascadeRad[1] / 24.0)),
                       static_cast<float>(68.0 * (kCascadeRad[2] / 78.0)),
                       220.0f}
-                : std::array<float, 4>{10.0f, 30.0f, 90.0f, 220.0f};
+                : std::array<float, 4>{6.25f, 28.0f, 90.0f, 220.0f};
             for (std::size_t ci = 0u; ci < kDirectNativeCsmStaticCacheCascadeCount; ++ci)
             {
                 auto& sliceMeta = sStaticShadowCache.cascades[ci];
@@ -4000,9 +4296,11 @@ namespace firedodo_d3d12_cutover
                 directReqs[directReqN++] = makeGtaoReq(RgTransientSlot::GtaoRaw, 0u, 0u);
                 directReqs[directReqN++] = makeGtaoReq(RgTransientSlot::GtaoOcclusion, 0u, 3u);
             }
+            // Keep WaterExclusion alive through Epilogue VolFogComposite (pass 6) so per-pixel water
+            // exclusion masks never alias with DlssReactiveMask (4..6) or DxrScratchA/B (5..6).
             directReqs[directReqN++] = makeTexReq(
                 RgTransientSlot::WaterExclusion, renderW, renderH, DXGI_FORMAT_R8_UNORM,
-                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, 2u, 3u, true, 0.0f, 0.0f);
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, 2u, 6u, true, 0.0f, 0.0f);
             if (wboitTrialEnabled() || riggedAlphaWboitEnabled())
             {
                 directReqs[directReqN++] = makeTexReq(
@@ -4487,6 +4785,7 @@ namespace firedodo_d3d12_cutover
         ngMp.wave2bMultiProbeCountLastFrame.store(
             activeMultiProbeCubeCount, std::memory_order_relaxed);
     }
+    const ProbeFade::Picture shownProbe = showProbeSoftlyLocked(st, cmdList, slot, frameProbe, perf);
 
     clampedPunctualLightCount =
         static_cast<U32>(std::min<std::size_t>(pktPunctualLights.size(), kFiredodoMaxPunctualLights));
@@ -4717,20 +5016,35 @@ namespace firedodo_d3d12_cutover
             pbrLight.skySunlightScale, pbrLight.skyAmbientScale, pbrLight.densityMultiplier, pbrLight.maxY};
         frameCb.pbrSelectedWorldLightAndLightnormY = {
             pbrLight.lightDirection[0], pbrLight.lightDirection[1], pbrLight.lightDirection[2], pbrLight.lightNorm[1]};
-        const bool hasValidRadProbe = frameProbe && frameProbe->radiance.valid();
-        const bool hasValidIrrProbe = frameProbe && frameProbe->irradiance.valid();
+        const firedodo_weather::WeatherDaylight& daylight = *pktWeatherDaylight;
+        frameCb.weatherDaylight = {
+            daylight.onWhite[0], daylight.onWhite[1], daylight.onWhite[2], daylight.closed};
+        frameCb.weatherDaylightShares = {
+            daylight.fromSky,
+            daylight.disc,
+            firedodo_weather::linearSunLeft(daylight, pbrLight.classicMode > 0.5f),
+            daylight.ground};
+        const float waterShare = firedodo_weather::waterColourShare(daylight);
+        for (std::size_t c = 0u; c < 3u && waterShare < 1.0f; ++c)
+        {
+            using namespace firedodo_weather::daylight_detail;
+            frameCb.eepWaterFogColorAndDensity[c] = toSrgb(toLinear(pktEepWaterFogColor[c]) * waterShare);
+        }
+        const bool hasValidRadProbe = shownProbe.radiance.resource != nullptr;
+        const bool hasValidIrrProbe = shownProbe.irradiance.resource != nullptr;
+        const bool primaryIsAutoProbe = hasValidRadProbe && ((shownProbe.key >> 63u) != 0u);
         if (frameProbe)
         {
             frameCb.reflectionProbePosRadius = {
-                frameProbe->origin[0] - pktCamOrigin[0],
-                frameProbe->origin[1] - pktCamOrigin[1],
-                frameProbe->origin[2] - pktCamOrigin[2],
-                frameProbe->radius};
+                shownProbe.origin[0] - pktCamOrigin[0],
+                shownProbe.origin[1] - pktCamOrigin[1],
+                shownProbe.origin[2] - pktCamOrigin[2],
+                shownProbe.radius};
         }
         frameCb.reflectionProbeParams = {
-            hasValidRadProbe ? static_cast<float>(frameProbe->radiance.srv().TextureCube.MipLevels - 1u) : 0.0f,
+            hasValidRadProbe ? static_cast<float>(shownProbe.radiance.srv.TextureCube.MipLevels - 1u) : 0.0f,
             hasValidIrrProbe ? 1.0f : 0.0f,
-            hasValidRadProbe ? 1.0f : 0.0f,
+            hasValidRadProbe ? (primaryIsAutoProbe ? 2.0f : 1.0f) : 0.0f,
             std::isfinite(pktEepAmbientColor[3]) ? std::max(0.0f, pktEepAmbientColor[3]) : 0.0f};
 
         // Wave B (Etapp 3) frame constant block fields (offsets 640..1296):
@@ -4887,6 +5201,10 @@ namespace firedodo_d3d12_cutover
                 : st.punctualLightSlotChangedMask;
             ngVfCheck.lastFrameCamNearZ = frameCamNearZ;
             ngVfCheck.lastFrameCamFarZ = frameCamFarZ;
+            const bool restirEmissiveWantedThisFrame =
+                pktSettings.renderDxrEmissiveLights &&
+                (pktSettings.renderDxrEmissiveLightStrength > 0.01f) &&
+                firedodoQueryDirectNativeDxrEmissiveLightsEnabled();
             const bool restirDiOpaqueActiveThisFrame =
                 hdrWorldColor &&
                 !zeroGlStartupOrDisconnected &&
@@ -4898,7 +5216,7 @@ namespace firedodo_d3d12_cutover
                 (ngVfCheck.directPresentVelocityD3D12 != nullptr) &&
                 (ngVfCheck.targetsWidth == renderW) &&
                 (ngVfCheck.targetsHeight == renderH) &&
-                (clampedPunctualLightCount > 0u) &&
+                ((clampedPunctualLightCount > 0u) || restirEmissiveWantedThisFrame) &&
                 pktSettings.renderDirectXRaytracing &&
                 pktSettings.renderDxrRestirDi &&
                 firedodoQueryDirectNativeDxrRestirDiEnabled() &&
@@ -4917,6 +5235,7 @@ namespace firedodo_d3d12_cutover
                 !zeroGlStartupOrDisconnected &&
                 !frameCubeSnapshotFlag &&
                 pktSettings.renderDirectXRaytracing &&
+                firedodoQueryDirectNativeDxrReflectionsEnabled() &&
                 !firedodoIsNativeRtxBudgetSuppressed() &&
                 FiredodoRenderBridge::getInstance().isDXREnabled() &&
                 FiredodoRenderBridge::getInstance().isDXRActive();
@@ -4962,28 +5281,45 @@ namespace firedodo_d3d12_cutover
             waveBFlags |= kWaveCFlagRtxReplaceShadowsActive;
         }
         const auto weatherCbSnap = firedodo_weather::readGlobalWeatherSnapshot();
+        const bool weatherClearOnly =
+            weatherCbSnap.active &&
+            (weatherCbSnap.targetPreset == firedodo_weather::WeatherPresetId::Clear) &&
+            !weatherCbSnap.coastalFrontActive;
+        (void)weatherClearOnly;
         float effectiveCloudShadowStrength = std::clamp(pktSettings.renderCloudShadowStrength, 0.0f, 1.0f);
-        const bool weatherWantsCloudShadows =
-            (weatherCbSnap.active && weatherCbSnap.cloudBlendWeight > 0.05f && weatherCbSnap.cloudCoverage > 0.15f) ||
-            (weatherCbSnap.enhancedEepActive && weatherCbSnap.enhancedEepStrength > 1e-3f);
-        if (weatherWantsCloudShadows && effectiveCloudShadowStrength < 0.45f)
+        // V6 & V8: Respect the user's Cloud Shadows checkbox and strength slider (never force <0.45 up to 0.65
+        // or force cloud shadows back on when unchecked), and do not hard-cut cloud shadows during a smooth
+        // transition to Clear (let cloudBlendWeight * cloudCoverage fade them out naturally).
+        const bool activeWeatherWantsCloudShadows =
+            pktSettings.renderCloudShadows &&
+            weatherCbSnap.active &&
+            weatherCbSnap.cloudBlendWeight > 0.02f && weatherCbSnap.cloudCoverage > 0.10f;
+        const bool enhEepWantsCloudShadows =
+            weatherCbSnap.enhancedEepActive && weatherCbSnap.enhancedEepStrength > 1e-3f;
+        const bool weatherWantsCloudShadows = activeWeatherWantsCloudShadows || enhEepWantsCloudShadows;
+        if (enhEepWantsCloudShadows && !pktSettings.renderCloudShadows)
         {
-            effectiveCloudShadowStrength = 0.65f;
+            // V20: Start smoothly from 0 at enhancedEepStrength -> 0 instead of jumping to 19%.
+            effectiveCloudShadowStrength = std::clamp(weatherCbSnap.enhancedEepStrength * 0.38f, 0.0f, 0.48f);
         }
         const float clampedCloudShadowStrength = effectiveCloudShadowStrength;
-        const float clampedSssSkinIntensity = std::clamp(pktSettings.renderSssSkinIntensity, 0.0f, 3.0f);
-        const float clampedSssFoliageIntensity = std::clamp(pktSettings.renderSssFoliageIntensity, 0.0f, 3.0f);
+        const float clampedSssSkinIntensity = pktSettings.skinScatterStrength();
+        const float clampedSssFoliageIntensity = pktSettings.leafScatterStrength();
         if ((pktSettings.renderCloudShadows || weatherWantsCloudShadows) && clampedCloudShadowStrength > 1e-3f)
         {
             waveBFlags |= kWaveCFlagCloudShadowsActive;
         }
-        if (pktSettings.renderUseSss && (clampedSssSkinIntensity > 1e-3f || clampedSssFoliageIntensity > 1e-3f))
+        if (clampedSssSkinIntensity > 1e-3f || clampedSssFoliageIntensity > 1e-3f)
         {
             waveBFlags |= kWaveCFlagSssActive;
         }
         if (pktSettings.renderLitParticles)
         {
             waveBFlags |= kWaveCFlagLitParticlesActive;
+        }
+        if (pktSettings.renderSoftParticles)
+        {
+            waveBFlags |= kWaveDFlagSoftParticlesActive;
         }
         if (weatherCbSnap.hasSurfaceWeather())
         {
@@ -5010,8 +5346,7 @@ namespace firedodo_d3d12_cutover
                 ? std::clamp(weatherCbSnap.waterGeoWaveScale, 0.0f, 1.5f)
                 : 0.0f;
         const bool denseWaterActiveForCb =
-            st.denseWaterGridActive &&
-            (st.denseWaterHalfExtentM > 4.0f) &&
+            pktSeaSurface->moves &&
             (waterGeoWaveAmpCb > 1e-3f) &&
             ((weatherCbSnap.active || weatherCbSnap.enhancedEepActive) && weatherCbSnap.waterWaveStrength > 1e-3f);
         if (denseWaterActiveForCb)
@@ -5095,6 +5430,22 @@ namespace firedodo_d3d12_cutover
             clampedSssSkinIntensity,
             clampedSssFoliageIntensity,
             static_cast<float>(pktFrameIndex & 0xFFFFu)};
+        const float hairAnisoStrength = pktSettings.hairAnisoStrength();
+        const float glassRefractionStrength =
+            (pktSettings.renderGlassRefraction &&
+             waterTargetsReadyThisFrame &&
+             !zeroGlStartupOrDisconnected &&
+             nextGenState().waterPreAlphaHdrD3D12 != nullptr)
+                ? 1.0f
+                : 0.0f;
+        const float skinSheenStrength = pktSettings.skinPeachFuzzStrength();
+        const float furFluffStrength = pktSettings.furFluffStrength();
+        frameCb.skinLookParams = {pktSettings.skinGlossStrength(), hairAnisoStrength, glassRefractionStrength, skinSheenStrength};
+        frameCb.skinDetailParams = {
+            pktSettings.skinEarTransmissionStrength(),
+            pktSettings.renderUseSss ? std::clamp(pktSettings.skinScatterStrength(), 0.0f, 1.5f) : 0.0f,
+            furFluffStrength,
+            pktSettings.eyeGlossStrength()};
 
         const U32 regionWaterFlagBits = (activeWaterRegionCount > 0u)
             ? (kFas19WaterFlagRegionWaterTableValid |
@@ -5156,9 +5507,9 @@ namespace firedodo_d3d12_cutover
                 finiteOr(eep.cloudColor[2], 0.41f),
                 gatedStarBrightness};
             frameCb.eepWaterFogColorAndDensityRaw = {
-                std::max(0.0f, finiteOr(eep.waterFogColorLinear[0], 0.04f)),
-                std::max(0.0f, finiteOr(eep.waterFogColorLinear[1], 0.22f)),
-                std::max(0.0f, finiteOr(eep.waterFogColorLinear[2], 0.34f)),
+                std::max(0.0f, finiteOr(eep.waterFogColorLinear[0], 0.04f)) * waterShare,
+                std::max(0.0f, finiteOr(eep.waterFogColorLinear[1], 0.22f)) * waterShare,
+                std::max(0.0f, finiteOr(eep.waterFogColorLinear[2], 0.34f)) * waterShare,
                 std::max(0.0f, finiteOr(eep.waterFogDensity, 0.25f))};
             frameCb.eepUnderwaterFogParams = {
                 std::max(0.0f, finiteOr(eep.waterFogDensityAbove, 0.25f)),
@@ -5190,7 +5541,7 @@ namespace firedodo_d3d12_cutover
         // Weather Phase 1b / 2 / 9C Step 1: pack wave strength, cloud shadow override, rain ripples, and wind.
         {
             const float waterWaveStr =
-                (weatherCbSnap.active || weatherCbSnap.enhancedEepActive)
+                weatherCbSnap.hasEnhancedWater()
                     ? std::clamp(weatherCbSnap.waterWaveStrength, 0.0f, 1.5f)
                     : 0.0f;
             const float cloudShadowOv = weatherCbSnap.active
@@ -5202,7 +5553,8 @@ namespace firedodo_d3d12_cutover
             const float weatherFlagsF = static_cast<float>(
                 (weatherCbSnap.active ? 1u : 0u) |
                 (weatherCbSnap.enhancedEepActive ? 2u : 0u) |
-                (weatherCbSnap.coastalFrontActive ? 4u : 0u));
+                (weatherCbSnap.coastalFrontActive ? 4u : 0u) |
+                (weatherCbSnap.hasWaterWakes() ? 8u : 0u));
             frameCb.weatherWaterAndWaveParams = {
                 waterWaveStr,
                 cloudShadowOv,
@@ -5221,8 +5573,12 @@ namespace firedodo_d3d12_cutover
                 weatherCbSnap.shelterOcclusionEnabled &&
                 ngWeather.weatherShelterValid &&
                 ngWeather.weatherShelterDepthD3D12 != nullptr;
+            const bool skyOpennessKnown =
+                (weatherCbSnap.active || weatherCbSnap.enhancedEepActive) && weatherCbSnap.shelterOcclusionEnabled &&
+                ngWeather.weatherShelterValid && ngWeather.weatherSkyOpennessValid;
             const float surfFlagsF = static_cast<float>(
                 (shelterActiveForSurface ? 1u : 0u) |
+                (skyOpennessKnown ? 8u : 0u) |
                 (weatherCbSnap.coastalFrontActive ? 2u : 0u) |
                 (weatherCbSnap.avatarWeatherEnabled ? 4u : 0u));
             frameCb.weatherSurfaceParams = {
@@ -5234,7 +5590,7 @@ namespace firedodo_d3d12_cutover
                 ngWeather.weatherShelterAnchorWorld[0],
                 ngWeather.weatherShelterAnchorWorld[1],
                 ngWeather.weatherShelterAnchorWorld[2] + 96.0f,
-                shelterActiveForSurface ? 128.0f : 0.0f};
+                (shelterActiveForSurface || skyOpennessKnown) ? 192.0f : 0.0f};
             const float frontHalfW = std::clamp(weatherCbSnap.coastalFrontHalfWidth, 4.0f, 1000.0f);
             frameCb.weatherFrontGeo = {
                 weatherCbSnap.coastalFrontOriginXY[0],
@@ -5245,11 +5601,13 @@ namespace firedodo_d3d12_cutover
                 weatherCbSnap.coastalFrontPosAlongDir,
                 frontHalfW,
                 std::max(frontHalfW * 2.4f, 90.0f),
-                0.0f};
+                ngWeather.weatherSnowTrailValid ? ngWeather.weatherSnowTrailRefZ : 0.0f};
 
             // Weather Phase 4: 2D Cloud Map (SRV 8253u), Volumetric 3D Clouds, Storm Lightning
             const float cloudMapWeight = weatherCbSnap.active
-                ? std::clamp(std::max(weatherCbSnap.cloudCoverage * weatherCbSnap.cloudBlendWeight, eepReady ? eep.cloudShadow : 0.0f), 0.0f, 1.0f)
+                ? (weatherClearOnly
+                    ? std::clamp(weatherCbSnap.cloudCoverage * weatherCbSnap.cloudBlendWeight, 0.0f, 1.0f)
+                    : std::clamp(std::max(weatherCbSnap.cloudCoverage * weatherCbSnap.cloudBlendWeight, eepReady ? eep.cloudShadow : 0.0f), 0.0f, 1.0f))
                 : std::clamp(eepReady ? eep.cloudShadow : 0.0f, 0.0f, 1.0f);
             frameCb.weatherCloudMapParams = {
                 ngWeather.weatherCloudMapOriginXY[0],
@@ -5258,7 +5616,10 @@ namespace firedodo_d3d12_cutover
                 cloudMapReadyForCb ? cloudMapWeight : 0.0f};
             const float volCloudBlend = volCloudsActiveForCb
                 ? (weatherCbSnap.active
-                    ? std::clamp(weatherCbSnap.cloudBlendWeight * 0.95f + (weatherCbSnap.coastalFrontActive ? 0.85f : 0.0f), 0.25f, 1.0f)
+                    ? std::clamp(
+                        weatherCbSnap.cloudBlendWeight * 0.95f + (weatherCbSnap.coastalFrontActive ? 0.85f : 0.0f),
+                        weatherClearOnly ? 0.0f : 0.25f,
+                        1.0f)
                     : std::clamp(weatherCbSnap.enhancedEepStrength * 0.85f, 0.0f, 1.0f))
                 : 0.0f;
             frameCb.weatherVolCloudAndLightningParams = {
@@ -5267,41 +5628,90 @@ namespace firedodo_d3d12_cutover
                 weatherCbSnap.lightningDirXY[0],
                 weatherCbSnap.lightningDirXY[1]};
 
-            // Region Water 9C Step 2-3: Shared dense water grid anchor (main camera + probes/mirrors)
-            // + 256x256 terrain heightfield SRV (8255u) for shallow-water wave damping & shoreline foam.
+            // The grids that the waves move. Where the maps of the land lie is filled in when they are uploaded.
             frameCb.waterDenseGridParams = {
-                st.denseWaterAnchorXY[0],
-                st.denseWaterAnchorXY[1],
-                denseWaterActiveForCb ? st.denseWaterHalfExtentM : 0.0f,
+                pktSeaSurface->anchor[0],
+                pktSeaSurface->anchor[1],
+                pktSeaSurface->moves ? kSeaGridHalfM : 0.0f,
                 denseWaterActiveForCb ? waterGeoWaveAmpCb : 0.0f};
-            const bool waterTerrainReady =
-                ngWeather.waterTerrainHeightValid && (ngWeather.waterTerrainHeightD3D12 != nullptr) &&
-                (st.waterTerrainRegionSizeM > 1.0f);
-            const float shoreFoamStr =
-                (weatherCbSnap.active || weatherCbSnap.enhancedEepActive)
-                    ? std::clamp(weatherCbSnap.waterShoreFoamStrength, 0.0f, 1.5f)
-                    : 0.0f;
+            const bool seaInWeather = weatherCbSnap.active || weatherCbSnap.enhancedEepActive;
+            const firedodo_weather::RegionSeaState& sea = weatherCbSnap.sea;
             frameCb.waterTerrainHeightParams = {
-                st.waterTerrainRegionOriginXY[0],
-                st.waterTerrainRegionOriginXY[1],
-                waterTerrainReady ? (1.0f / st.waterTerrainRegionSizeM) : 0.0f,
-                shoreFoamStr};
-            frameCb.waterWaveSpectralParams = {
-                std::clamp(weatherCbSnap.waterWaveLongWeight, 0.0f, 2.0f),
-                std::clamp(weatherCbSnap.waterWaveMidWeight, 0.0f, 2.0f),
-                std::clamp(weatherCbSnap.waterWaveChopWeight, 0.0f, 2.0f),
-                std::clamp(weatherCbSnap.waterWaveSteepness, 0.1f, 1.4f)};
-            frameCb.waterWaveMotionParams = {
+                0.0f, 0.0f, 0.0f, seaInWeather ? std::clamp(weatherCbSnap.waterShoreFoamStrength, 0.0f, 1.5f) : 0.0f};
+            firedodoCopyWaterAvatarNoFoam(pktLocalProbeSceneRegion, frameCb.waterAvatarNoFoam);
+            // The sea of this weather. What the waves are when they have been drawn (their spread, their direction and
+            // where the foam is) is filled in after the ocean pass, together with waterGlintAndFftParams.z = 1.
+            frameCb.waterSeaShape = {
+                seaInWeather ? sea.heightM : 0.0f, firedodo_weather::kSeaTroughScale, sea.leanM, 1.0f};
+            frameCb.waterSeaLook = {
                 std::isfinite(weatherCbSnap.waterWavePhaseTimeSec) ? weatherCbSnap.waterWavePhaseTimeSec : 0.0f,
-                std::clamp(weatherCbSnap.waterWaveGroupStrength, 0.0f, 1.0f),
-                std::clamp(weatherCbSnap.waterWaveCrossSwell, 0.0f, 1.0f),
-                std::clamp(weatherCbSnap.waterWaveSpreadExp, 2.0f, 14.0f)};
+                seaInWeather ? sea.foamShare : 0.0f,
+                0.0f,
+                seaInWeather ? sea.spray : 0.0f};
             frameCb.waterGlintAndFftParams = {
-                waterSunGlintActive ? clampedSunGlintIntensity : 0.0f,
-                waterSunGlintActive ? clampedMoonGlintIntensity : 0.0f,
+                clampedSunGlintIntensity,
+                clampedMoonGlintIntensity,
                 0.0f,
                 waterSunGlintActive ? 1.0f : 0.0f};
-            frameCb.waterFoamSimParams = {0.0f, 0.0f, 0.0f, 0.0f};
+            frameCb.waterSeaDirAndFoamShift = {weatherCbSnap.seaDirXY[0], weatherCbSnap.seaDirXY[1], 0.0f, 0.0f};
+            // Weather Phase 5: Flowing Rain (3-zone walls/windows/slopes/flat) & Deep Snow Trails (SRV 8199u)
+            const bool flowRainOn = weatherCbSnap.active && weatherCbSnap.flowingRainEnabled &&
+                (weatherCbSnap.flowingRainStrength > 1e-3f);
+            const bool glassRainOn = flowRainOn && weatherCbSnap.windowRainDropsEnabled;
+            const bool snowPomOn = weatherCbSnap.hasSnowTrails();
+            const bool snowTrailReady = snowPomOn && ngWeather.weatherSnowTrailValid &&
+                (ngWeather.weatherSnowTrailSpanM > 1.0f);
+            const bool terrainLiftOn = snowPomOn && weatherCbSnap.terrainSnowLiftEnabled;
+            const U32 phase5Flags =
+                (snowTrailReady ? 1u : 0u) |
+                (snowPomOn ? 2u : 0u) |
+                (flowRainOn ? 4u : 0u) |
+                (glassRainOn ? 8u : 0u) |
+                (terrainLiftOn ? 16u : 0u);
+            frameCb.weatherSnowTrailParams = {
+                snowTrailReady ? ngWeather.weatherSnowTrailOriginXY[0] : 0.0f,
+                snowTrailReady ? ngWeather.weatherSnowTrailOriginXY[1] : 0.0f,
+                snowTrailReady ? (1.0f / ngWeather.weatherSnowTrailSpanM) : 0.0f,
+                snowPomOn ? std::clamp(weatherCbSnap.snowDepthCm * 0.01f, 0.0f, 0.30f) : 0.0f};
+            frameCb.weatherFlowRainParams = {
+                flowRainOn ? std::clamp(weatherCbSnap.flowingRainStrength, 0.0f, 1.5f) : 0.0f,
+                glassRainOn ? std::clamp(weatherCbSnap.flowingRainStrength, 0.0f, 1.5f) : 0.0f,
+                snowTrailReady ? std::clamp(static_cast<float>(ngWeather.weatherSnowTrailFrameCount) * 0.25f, 0.25f, 1.0f) : 0.0f,
+                static_cast<float>(phase5Flags)};
+            frameCb.waterRegionWaveUvOffset = computeRegionWaveUvOffsets(pktLocalProbeSceneRegion);
+            // Weather Phase 6: Physical Temperature, Hoarfrost, Window Frost, Frozen Puddles & Shore Rim Ice
+            // V14: Decouple window frost (bit 2) from Window Raindrops / Flowing Rain so sub-zero frost
+            // appears on exterior glass whenever Thermal Surface FX is active.
+            const bool thermalSurfOn = weatherCbSnap.active && weatherCbSnap.thermalSurfaceFxEnabled;
+            const U32 thermalFlags = thermalSurfOn
+                ? ((weatherCbSnap.frostCover > 1e-3f ? 1u : 0u) |
+                   (weatherCbSnap.frostCover > 1e-3f ? 2u : 0u) |
+                   (weatherCbSnap.iceFreeze > 1e-3f ? 4u : 0u) |
+                   ((weatherCbSnap.iceFreeze > 0.20f && weatherCbSnap.temperatureC <= -3.5f) ? 8u : 0u))
+                : 0u;
+            frameCb.weatherTempParams = {
+                weatherCbSnap.active ? std::clamp(weatherCbSnap.temperatureC, -25.0f, 45.0f) : 16.0f,
+                thermalSurfOn ? std::clamp(weatherCbSnap.frostCover, 0.0f, 1.0f) : 0.0f,
+                thermalSurfOn ? std::clamp(weatherCbSnap.iceFreeze, 0.0f, 1.0f) : 0.0f,
+                static_cast<float>(thermalFlags)};
+            frameCb.weatherThermalExtraParams = {
+                weatherCbSnap.active ? std::clamp(weatherCbSnap.snowPowderFactor, 0.0f, 1.0f) : 0.5f,
+                weatherCbSnap.active ? std::clamp(weatherCbSnap.heatHazeIntensity, 0.0f, 1.5f) : 0.0f,
+                weatherCbSnap.active ? std::clamp(weatherCbSnap.heatSteamIntensity, 0.0f, 1.0f) : 0.0f,
+                weatherCbSnap.active ? std::clamp(weatherCbSnap.diamondDustIntensity, 0.0f, 1.0f) : 0.0f};
+            const auto regWeatherOff = computeRegionModOffsetXY(pktLocalProbeSceneRegion, 2048u);
+            frameCb.weatherRegionOriginXY = {regWeatherOff[0], regWeatherOff[1], 0.0f, 0.0f};
+        }
+        {
+            // Propagate active DLSS/FSR3/TAA negative MipLODBias as a SampleGrad UV-gradient scale
+            // (D3D12 SampleGrad ignores SamplerState.MipLODBias) via unused mipFeedbackParams[1].
+            const float activeBias = nextGenState().activeDlssMipBias.load(std::memory_order_relaxed);
+            const float gradScale = (std::isfinite(activeBias) && activeBias < -1e-4f)
+                ? std::clamp(std::exp2(std::clamp(activeBias, -3.0f, 0.0f)), 0.125f, 1.0f)
+                : 1.0f;
+            U32 gradScaleBits = 0u;
+            std::memcpy(&gradScaleBits, &gradScale, sizeof(U32));
+            frameCb.mipFeedbackParams[1] = gradScaleBits;
         }
 
         if (st.directPresentFrameCbvMapped[slot])
@@ -5313,10 +5723,8 @@ namespace firedodo_d3d12_cutover
     // The frame-slot fence retired this region before any shader-visible writes.
     // Keep the CPU master mutable; submitted frames retain their own snapshots.
     {
-        ID3D12Resource* curRadRes =
-            (frameProbe && frameProbe->radiance.valid()) ? frameProbe->radiance.resource() : nullptr;
-        const U64 curRadGen =
-            (frameProbe && frameProbe->radiance.valid()) ? frameProbe->radiance.info().generation : 0u;
+        ID3D12Resource* curRadRes = shownProbe.radiance.resource;
+        const U64 curRadGen = shownProbe.radiance.generation;
         if (!masterSrvCacheState().hasInitializedNullLocalProbeSrvs ||
             curRadRes != masterSrvCacheState().lastBoundLocalProbeRadRes ||
             curRadGen != masterSrvCacheState().lastBoundLocalProbeRadGen)
@@ -5326,7 +5734,7 @@ namespace firedodo_d3d12_cutover
             probeSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
             probeSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             probeSrv.TextureCube.MipLevels = 1u;
-            if (frameProbe && frameProbe->radiance.valid()) probeSrv = frameProbe->radiance.srv();
+            if (curRadRes) probeSrv = shownProbe.radiance.srv;
             D3D12_CPU_DESCRIPTOR_HANDLE masterProbeSrv =
                 st.directPresentSrvMasterHeap->GetCPUDescriptorHandleForHeapStart();
             masterProbeSrv.ptr +=
@@ -5337,10 +5745,8 @@ namespace firedodo_d3d12_cutover
             masterSrvCacheState().lastBoundLocalProbeRadGen = curRadGen;
         }
 
-        ID3D12Resource* curIrrRes =
-            (frameProbe && frameProbe->irradiance.valid()) ? frameProbe->irradiance.resource() : nullptr;
-        const U64 curIrrGen =
-            (frameProbe && frameProbe->irradiance.valid()) ? frameProbe->irradiance.info().generation : 0u;
+        ID3D12Resource* curIrrRes = shownProbe.irradiance.resource;
+        const U64 curIrrGen = shownProbe.irradiance.generation;
         if (!masterSrvCacheState().hasInitializedNullLocalProbeSrvs ||
             curIrrRes != masterSrvCacheState().lastBoundLocalProbeIrrRes ||
             curIrrGen != masterSrvCacheState().lastBoundLocalProbeIrrGen)
@@ -5350,7 +5756,7 @@ namespace firedodo_d3d12_cutover
             irrProbeSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
             irrProbeSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             irrProbeSrv.TextureCube.MipLevels = 1u;
-            if (frameProbe && frameProbe->irradiance.valid()) irrProbeSrv = frameProbe->irradiance.srv();
+            if (curIrrRes) irrProbeSrv = shownProbe.irradiance.srv;
             D3D12_CPU_DESCRIPTOR_HANDLE masterIrrProbeSrv =
                 st.directPresentSrvMasterHeap->GetCPUDescriptorHandleForHeapStart();
             masterIrrProbeSrv.ptr +=
@@ -5740,6 +6146,8 @@ namespace firedodo_d3d12_cutover
             cb.viewRow2[2] = pktViewMatrix[10];
             cb.projScaleX = std::max(1e-4f, std::fabs(pktProjMatrix[0]));
             cb.projScaleY = std::max(1e-4f, std::fabs(pktProjMatrix[5]));
+            cb.projOffsetX = std::isfinite(pktProjMatrix[2]) ? pktProjMatrix[2] : 0.0f;
+            cb.projOffsetY = std::isfinite(pktProjMatrix[6]) ? pktProjMatrix[6] : 0.0f;
             cb.nearZ = std::clamp(frameCamNearZ, 0.05f, 16.0f);
             cb.farZ = std::max(frameCamFarZ, 512.0f);
             cb.lightCount = clampedPunctualLightCount;

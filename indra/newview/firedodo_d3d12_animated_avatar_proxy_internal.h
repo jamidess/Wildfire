@@ -48,7 +48,7 @@ namespace firedodo_d3d12_avatar_proxy
     inline constexpr std::uint32_t kProxyLodTierCount              = 3u;
 
     inline constexpr std::uint32_t kProxyBlobMagic                 = 0x31585046u; // "FPX1"
-    inline constexpr std::uint32_t kProxyBlobVersion               = 8u;
+    inline constexpr std::uint32_t kProxyBlobVersion               = 12u;
 
     // R145: FIREDODO_D3D12_ANIMATED_AVATAR_PROXY defaults ON (=1) after live club A/B validation;
     // set FIREDODO_D3D12_ANIMATED_AVATAR_PROXY=0 (or false/off) to revert to legacy impostor path.
@@ -112,6 +112,37 @@ namespace firedodo_d3d12_avatar_proxy
         11000u,
         2600u,
     };
+
+    // Fynd 8: Complementary 4x4 Bayer crossfade step (32 = 2 * 16 -> exact hole-free 1-to-1
+    // partition across all 16 Bayer thresholds for c3D in {32,64,96,128,160,192,224} and cProxy = 255-c3D).
+    inline constexpr std::uint8_t kProxyCrossfadeStep = 32u;
+
+    constexpr std::uint8_t stepProxyCrossfadeCoverage(
+        std::uint8_t currentCov,
+        bool targetIsProxy,
+        bool instantSnap) noexcept
+    {
+        if (instantSnap)
+        {
+            return targetIsProxy ? 0u : 255u;
+        }
+        if (targetIsProxy)
+        {
+            if (currentCov == 255u) return static_cast<std::uint8_t>(256u - kProxyCrossfadeStep);
+            if (currentCov <= kProxyCrossfadeStep) return 0u;
+            return static_cast<std::uint8_t>(currentCov - kProxyCrossfadeStep);
+        }
+        if (currentCov == 0u) return kProxyCrossfadeStep;
+        if (currentCov >= static_cast<std::uint8_t>(256u - kProxyCrossfadeStep)) return 255u;
+        return static_cast<std::uint8_t>(currentCov + kProxyCrossfadeStep);
+    }
+
+    // DXR TLAS crossfade admission: solid draws (0 or 255) always enter; during Bayer crossfade
+    // (1..254), only the >=50% side (>=128) enters so exactly one of 3D or Proxy is in TLAS.
+    constexpr bool shouldAdmitDitheredDrawToDxr(std::uint8_t ditherCoverage255) noexcept
+    {
+        return ditherCoverage255 == 0u || ditherCoverage255 >= 128u;
+    }
 
     // Hysteresis-stabilized screen-height LOD selector (avoids ping-ponging near 256 px / 128 px).
     constexpr ProxyLodTier selectProxyLodTierByScreenHeight(
@@ -320,6 +351,81 @@ namespace firedodo_d3d12_avatar_proxy
         std::unordered_multimap<std::uint64_t, std::uint32_t> mBucketByHash;
     };
 
+    // Computes a frame-skip cadence from smoothed viewer FPS and distance so proxy skeletons
+    // target consistent Hz (20/15/10 Hz normal, 15/11/8 Hz under CPU pressure) instead of
+    // turning into 3-7 Hz slideshows when FPS drops in crowded clubs.
+    inline std::uint32_t computeTimeBasedProxyCadence(
+        float smoothedFps,
+        float distSq,
+        std::uint8_t cpuCadenceLevel) noexcept
+    {
+        const float fps = (std::isfinite(smoothedFps) && smoothedFps >= 5.0f && smoothedFps <= 360.0f)
+            ? smoothedFps
+            : 60.0f;
+        float targetHz = 20.0f;
+        std::uint32_t maxSkip = 4u;
+        if (distSq > (22.0f * 22.0f))
+        {
+            targetHz = (cpuCadenceLevel >= 2u) ? 8.0f : 10.0f;
+            maxSkip = 6u;
+        }
+        else if (distSq > (14.0f * 14.0f))
+        {
+            targetHz = (cpuCadenceLevel >= 2u) ? 11.0f : 15.0f;
+            maxSkip = 5u;
+        }
+        else
+        {
+            targetHz = (cpuCadenceLevel >= 2u) ? 15.0f : 20.0f;
+            maxSkip = 4u;
+        }
+        const int rounded = static_cast<int>(std::lround(fps / targetHz));
+        const int clamped = std::clamp(rounded, 1, static_cast<int>(maxSkip));
+        return static_cast<std::uint32_t>(clamped);
+    }
+
+    // Checks whether two 3x4-row bone palettes are close enough (max bone translation delta <=
+    // maxJumpMeters) for smooth linear palette interpolation without teleport/sit-stand smear.
+    inline bool canInterpolateProxyBonePalette(
+        const float* startPalette,
+        const float* targetPalette,
+        std::size_t floatCount,
+        float maxJumpMeters = 0.75f) noexcept
+    {
+        if (!startPalette || !targetPalette || floatCount < 12u || (floatCount % 12u) != 0u)
+        {
+            return false;
+        }
+        const float maxJumpSq = maxJumpMeters * maxJumpMeters;
+        for (std::size_t off = 0u; off + 11u < floatCount; off += 12u)
+        {
+            const float dx = targetPalette[off + 3u] - startPalette[off + 3u];
+            const float dy = targetPalette[off + 7u] - startPalette[off + 7u];
+            const float dz = targetPalette[off + 11u] - startPalette[off + 11u];
+            const float dSq = dx * dx + dy * dy + dz * dz;
+            if (!std::isfinite(dSq) || dSq > maxJumpSq)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    inline void blendProxyBonePalette(
+        const float* startPalette,
+        const float* targetPalette,
+        float alpha,
+        std::size_t floatCount,
+        float* outPalette) noexcept
+    {
+        const float t = std::clamp(alpha, 0.0f, 1.0f);
+        const float invT = 1.0f - t;
+        for (std::size_t i = 0u; i < floatCount; ++i)
+        {
+            outPalette[i] = startPalette[i] * invT + targetPalette[i] * t;
+        }
+    }
+
     // Evaluates the GPU bone palette (3 float4 rows per palette entry) for one skin chunk
     // from the avatar's live canonical joint world matrices.
     inline void evaluateProxyChunkBonePalette(
@@ -364,7 +470,8 @@ namespace firedodo_d3d12_avatar_proxy
         bool          isHairOrFineAlpha = false;
         bool          isBodySkin = false;      // true for classic body or BOM-baked skin faces
         bool          isAlphaHidden = false;   // hidden by BOM/HUD alpha cut -> stripped completely!
-        bool          isFlexiOrParticleOrLight = false; // excluded from proxy mesh
+        bool          isFlexiOrParticleOrLight = false; // explicit exclusion flag (legacy/test)
+        bool          isFlexiblePrim = false;  // Fynd 9: flexible hair/skirt snapshotted rigidly
         bool          isRigidAttachment = false;
         std::uint16_t rigidAttachJointIdx = 0u;
         Mat3x4        bindShapeMatrix = Mat3x4::identity(); // baked into bind pos/norm (or rigid local mat)
@@ -401,40 +508,57 @@ namespace firedodo_d3d12_avatar_proxy
 
     inline std::uint64_t computeProxyGeometryHash(const std::vector<ProxySourceFace>& faces) noexcept
     {
-        Fnv1a64 h{};
-        h.mixU32(kProxyBlobVersion);
+        std::vector<std::uint64_t> faceHashes;
+        faceHashes.reserve(faces.size());
         for (const auto& f : faces)
         {
             if (f.isAlphaHidden || f.isFlexiOrParticleOrLight || f.vertices.empty() || f.indices.size() < 3u)
             {
                 continue;
             }
-            h.mixU64(f.sourceFaceId);
-            h.mixU32(static_cast<std::uint32_t>(f.materialIndex));
-            h.mixU32(static_cast<std::uint32_t>(f.bucket));
-            h.mixU32(f.isHairOrFineAlpha ? 1u : 0u);
-            h.mixU32(f.isBodySkin ? 1u : 0u);
-            h.mixU32(f.isRigidAttachment ? 1u : 0u);
-            h.mixU32(static_cast<std::uint32_t>(f.rigidAttachJointIdx));
-            h.mixU32(static_cast<std::uint32_t>(f.vertices.size()));
-            h.mixU32(static_cast<std::uint32_t>(f.indices.size()));
-            // Quantize at 1 cm (100.0f) so sub-millimeter animation/floating-point drift on
-            // rigid attachment transforms or classic morph breathing never triggers false rebuilds.
-            for (float v : f.bindShapeMatrix.m) h.mixQuantizedFloat(v, 100.0f);
+            Fnv1a64 fh{};
+            fh.mixU64(f.sourceFaceId);
+            fh.mixU32(static_cast<std::uint32_t>(f.bucket));
+            fh.mixU32(f.isHairOrFineAlpha ? 1u : 0u);
+            fh.mixU32(f.isBodySkin ? 1u : 0u);
+            fh.mixU32(f.isRigidAttachment ? 1u : 0u);
+            fh.mixU32(static_cast<std::uint32_t>(f.rigidAttachJointIdx));
+            fh.mixU32(static_cast<std::uint32_t>(f.vertices.size()));
+            fh.mixU32(static_cast<std::uint32_t>(f.indices.size()));
+            // Exclude live-pose rigid bindShapeMatrix (invAttachJointWorld * objWorld) from the
+            // cache hash because f.sourceFaceId already mixes persistent attachJointIdx/scale/localPos,
+            // and exclude classic system-mesh live morphed/breathing vertex coords (ownerAttachmentId==0).
+            if (!f.isRigidAttachment)
+            {
+                for (float v : f.bindShapeMatrix.m) fh.mixQuantizedFloat(v, 100.0f);
+            }
             for (const auto& jm : f.localJointMap)
             {
-                h.mixU32(jm.canonicalJointIdx);
-                for (float v : jm.invBind.m) h.mixQuantizedFloat(v, 100.0f);
+                fh.mixU32(jm.canonicalJointIdx);
+                for (float v : jm.invBind.m) fh.mixQuantizedFloat(v, 100.0f);
             }
-            // Sample first/mid/last vertex positions (1 cm quantization)
-            const std::size_t n = f.vertices.size();
-            const std::size_t sampleIdx[3] = {0u, n / 2u, n - 1u};
-            for (std::size_t si : sampleIdx)
+            if (f.ownerAttachmentId != 0u && !f.isFlexiblePrim)
             {
-                h.mixQuantizedFloat(f.vertices[si].pos[0], 100.0f);
-                h.mixQuantizedFloat(f.vertices[si].pos[1], 100.0f);
-                h.mixQuantizedFloat(f.vertices[si].pos[2], 100.0f);
+                // Sample first/mid/last bind-pose vertex positions (1 cm quantization)
+                const std::size_t n = f.vertices.size();
+                const std::size_t sampleIdx[3] = {0u, n / 2u, n - 1u};
+                for (std::size_t si : sampleIdx)
+                {
+                    fh.mixQuantizedFloat(f.vertices[si].pos[0], 100.0f);
+                    fh.mixQuantizedFloat(f.vertices[si].pos[1], 100.0f);
+                    fh.mixQuantizedFloat(f.vertices[si].pos[2], 100.0f);
+                }
             }
+            faceHashes.push_back(fh.finish());
+        }
+        // Sort per-face hashes so geomHash is 100% independent of attachment traversal order.
+        std::sort(faceHashes.begin(), faceHashes.end());
+        Fnv1a64 h{};
+        h.mixU32(kProxyBlobVersion);
+        h.mixU32(static_cast<std::uint32_t>(faceHashes.size()));
+        for (std::uint64_t fh : faceHashes)
+        {
+            h.mixU64(fh);
         }
         return h.finish();
     }
@@ -856,8 +980,13 @@ namespace firedodo_d3d12_avatar_proxy
             std::uint32_t ownerAttachmentId,
             bool isBodySkin,
             ProxyDrawBucket bucket,
-            std::uint32_t tier) const noexcept
+            std::uint32_t tier,
+            bool* outDeepOpaqueCovered = nullptr) const noexcept
         {
+            if (outDeepOpaqueCovered)
+            {
+                *outDeepOpaqueCovered = false;
+            }
             if (samples.empty() || tier >= kProxyLodTierCount)
             {
                 return 0.0f;
@@ -959,10 +1088,16 @@ namespace firedodo_d3d12_avatar_proxy
                                 ? 1.0f
                                 : std::clamp((maxNormD - dNorm) / (maxNormD - fullNormD), 0.0f, 1.0f);
                             const float candInset = baseInset * latW * normW;
+                            if (outDeepOpaqueCovered && isBodySkin && sampleOpaque &&
+                                candInset >= kBodyUnderOpaqueInset[tier] * 0.90f)
+                            {
+                                *outDeepOpaqueCovered = true;
+                            }
                             if (candInset > bestInset)
                             {
                                 bestInset = candInset;
-                                if (bestInset >= maxPossible * 0.995f)
+                                if (bestInset >= maxPossible * 0.995f &&
+                                    (!outDeepOpaqueCovered || *outDeepOpaqueCovered || !isBodySkin))
                                 {
                                     return bestInset;
                                 }
@@ -993,6 +1128,7 @@ namespace firedodo_d3d12_avatar_proxy
             std::vector<Mat3x4> skinMats;                // localJoint -> jointWorld * invBind (or rigid mat)
             std::uint32_t rigidGlobalJoint = 0u;
             std::uint32_t srcTris = 0u;
+            double        surfaceArea = 0.0;
         };
 
         std::vector<PreparedFace> activeFaces;
@@ -1000,6 +1136,7 @@ namespace firedodo_d3d12_avatar_proxy
         std::uint16_t maxMatIdx = 0u;
         bool hasAnyMat = false;
         std::uint64_t totalSourceTris = 0u;
+        double totalSurfaceArea = 0.0;
 
         for (const auto& f : faces)
         {
@@ -1025,6 +1162,39 @@ namespace firedodo_d3d12_avatar_proxy
             pf.src = &f;
             pf.srcTris = static_cast<std::uint32_t>(f.indices.size() / 3u);
             totalSourceTris += pf.srcTris;
+            {
+                // Fynd 13: Estimate metric surface area in bind/local space for area-weighted LOD budgets.
+                double areaSum = 0.0;
+                const std::size_t vCnt = f.vertices.size();
+                const std::size_t idxCnt = (f.indices.size() / 3u) * 3u;
+                for (std::size_t ti = 0u; ti < idxCnt; ti += 3u)
+                {
+                    const std::uint32_t i0 = f.indices[ti + 0u];
+                    const std::uint32_t i1 = f.indices[ti + 1u];
+                    const std::uint32_t i2 = f.indices[ti + 2u];
+                    if (i0 >= vCnt || i1 >= vCnt || i2 >= vCnt) continue;
+                    float p0[3]{}, p1[3]{}, p2[3]{};
+                    transformPoint3x4(f.bindShapeMatrix, f.vertices[i0].pos, p0);
+                    transformPoint3x4(f.bindShapeMatrix, f.vertices[i1].pos, p1);
+                    transformPoint3x4(f.bindShapeMatrix, f.vertices[i2].pos, p2);
+                    const double e1x = static_cast<double>(p1[0]) - static_cast<double>(p0[0]);
+                    const double e1y = static_cast<double>(p1[1]) - static_cast<double>(p0[1]);
+                    const double e1z = static_cast<double>(p1[2]) - static_cast<double>(p0[2]);
+                    const double e2x = static_cast<double>(p2[0]) - static_cast<double>(p0[0]);
+                    const double e2y = static_cast<double>(p2[1]) - static_cast<double>(p0[1]);
+                    const double e2z = static_cast<double>(p2[2]) - static_cast<double>(p0[2]);
+                    const double cx = e1y * e2z - e1z * e2y;
+                    const double cy = e1z * e2x - e1x * e2z;
+                    const double cz = e1x * e2y - e1y * e2x;
+                    const double cSq = cx * cx + cy * cy + cz * cz;
+                    if (std::isfinite(cSq) && cSq > 0.0)
+                    {
+                        areaSum += 0.5 * std::sqrt(cSq);
+                    }
+                }
+                pf.surfaceArea = std::max(areaSum, 1e-6);
+                totalSurfaceArea += pf.surfaceArea;
+            }
             if (!hasAnyMat || f.materialIndex > maxMatIdx)
             {
                 maxMatIdx = f.materialIndex;
@@ -1269,30 +1439,55 @@ namespace firedodo_d3d12_avatar_proxy
 
             std::vector<ProxySourceVertex> simpVerts;
             std::vector<std::uint32_t> simpIdx;
+            std::vector<std::uint8_t> vertDeepOpaqueCovered;
+            const std::size_t estTierVerts = std::min<std::size_t>(
+                static_cast<std::size_t>(kProxyTierTargetTris[tier]) * 2u, 65536u);
+            lod.vertices.reserve(estTierVerts);
 
             for (const auto& pf : activeFaces)
             {
                 const ProxySourceFace& f = *pf.src;
                 // Keep hair/fine alpha highest, give outer clothing 1.25x share on Medium/Low,
                 // and let covered body skin use a leaner 0.75x share on Medium/Low.
-                double effRatio = tierRatio;
+                double semMult = 1.0;
                 if (f.isHairOrFineAlpha)
                 {
-                    effRatio = std::min(1.0, tierRatio * 1.5);
+                    semMult = 1.5;
                 }
                 else if (tier >= 1u)
                 {
-                    effRatio = f.isBodySkin
-                        ? (tierRatio * 0.75)
-                        : std::min(1.0, tierRatio * 1.25);
+                    semMult = f.isBodySkin ? 0.75 : 1.25;
                 }
                 else if (f.isBodySkin)
                 {
-                    effRatio = tierRatio * 0.70;
+                    semMult = 0.70;
                 }
-                const std::uint32_t targetTris = std::max<std::uint32_t>(
-                    4u,
-                    static_cast<std::uint32_t>(std::ceil(static_cast<double>(pf.srcTris) * effRatio)));
+                std::uint32_t targetTris = pf.srcTris;
+                if (totalSourceTris > kProxyTierTargetTris[tier] && totalSourceTris > 0u)
+                {
+                    // Fynd 13: Blend 50% source triangle share + 50% metric surface-area share
+                    // so large silhouettes (coats, dresses, hair, heads) keep fidelity while tiny
+                    // over-tessellated trinkets decimate aggressively.
+                    const double triShare =
+                        static_cast<double>(pf.srcTris) / static_cast<double>(totalSourceTris);
+                    const double areaShare = (totalSurfaceArea > 1e-6)
+                        ? (pf.surfaceArea / totalSurfaceArea)
+                        : triShare;
+                    const double blendedShare = 0.5 * triShare + 0.5 * areaShare;
+                    const double rawTarget =
+                        static_cast<double>(kProxyTierTargetTris[tier]) * blendedShare * semMult;
+                    targetTris = std::clamp<std::uint32_t>(
+                        static_cast<std::uint32_t>(std::ceil(rawTarget)),
+                        4u,
+                        std::max<std::uint32_t>(4u, pf.srcTris));
+                }
+                else
+                {
+                    const double effRatio = std::min(1.0, tierRatio * semMult);
+                    targetTris = std::max<std::uint32_t>(
+                        4u,
+                        static_cast<std::uint32_t>(std::ceil(static_cast<double>(pf.srcTris) * effRatio)));
+                }
                 simplifyFaceForProxyTier(
                     f.vertices,
                     f.indices,
@@ -1359,14 +1554,20 @@ namespace firedodo_d3d12_avatar_proxy
 
                 const std::uint32_t baseVert = static_cast<std::uint32_t>(lod.vertices.size());
                 const std::uint32_t matColorPacked = packProxyMatOffsetColor(f.materialIndex);
-                lod.vertices.reserve(lod.vertices.size() + simpVerts.size());
 
                 const bool checkInnerInset =
                     !outerHash.empty() &&
                     (f.isBodySkin || f.bucket != ProxyDrawBucket::AlphaBlend);
-
-                for (const auto& sv : simpVerts)
+                const bool cullDeeplyOccludedBodyTris =
+                    checkInnerInset && f.isBodySkin && (tier >= 1u);
+                if (cullDeeplyOccludedBodyTris)
                 {
+                    vertDeepOpaqueCovered.assign(simpVerts.size(), 0u);
+                }
+
+                for (std::size_t svi = 0u; svi < simpVerts.size(); ++svi)
+                {
+                    const auto& sv = simpVerts[svi];
                     firedodo_d3d12_compact_rigged_vb::GpuRiggedBindVertex40 gv{};
                     if (f.isRigidAttachment)
                     {
@@ -1381,8 +1582,14 @@ namespace firedodo_d3d12_avatar_proxy
                                 f, pf.skinMats, sv, bp, bn, posePos, poseNorm, metricScale);
                             if (metricScale > 1e-4f)
                             {
+                                bool deepOpaque = false;
                                 const float insetM = outerHash.queryCoveredInsetMeters(
-                                    posePos, poseNorm, f.ownerAttachmentId, f.isBodySkin, f.bucket, tier);
+                                    posePos, poseNorm, f.ownerAttachmentId, f.isBodySkin, f.bucket, tier,
+                                    cullDeeplyOccludedBodyTris ? &deepOpaque : nullptr);
+                                if (cullDeeplyOccludedBodyTris && deepOpaque)
+                                {
+                                    vertDeepOpaqueCovered[svi] = 1u;
+                                }
                                 if (insetM > 0.0f)
                                 {
                                     const float localShift = insetM / metricScale;
@@ -1416,8 +1623,14 @@ namespace firedodo_d3d12_avatar_proxy
                                 f, pf.skinMats, sv, bakedPos, bakedNorm, posePos, poseNorm, metricScale);
                             if (metricScale > 1e-4f)
                             {
+                                bool deepOpaque = false;
                                 const float insetM = outerHash.queryCoveredInsetMeters(
-                                    posePos, poseNorm, f.ownerAttachmentId, f.isBodySkin, f.bucket, tier);
+                                    posePos, poseNorm, f.ownerAttachmentId, f.isBodySkin, f.bucket, tier,
+                                    cullDeeplyOccludedBodyTris ? &deepOpaque : nullptr);
+                                if (cullDeeplyOccludedBodyTris && deepOpaque)
+                                {
+                                    vertDeepOpaqueCovered[svi] = 1u;
+                                }
                                 if (insetM > 0.0f)
                                 {
                                     const float localShift = insetM / metricScale;
@@ -1465,10 +1678,25 @@ namespace firedodo_d3d12_avatar_proxy
 
                 const std::size_t bIdx = std::min<std::size_t>(static_cast<std::size_t>(f.bucket), 2u);
                 auto& dstIdx = bucketIndices[bIdx];
-                dstIdx.reserve(dstIdx.size() + simpIdx.size());
-                for (std::uint32_t li : simpIdx)
+                const std::size_t triIdxCount = (simpIdx.size() / 3u) * 3u;
+                for (std::size_t ti = 0u; ti < triIdxCount; ti += 3u)
                 {
-                    dstIdx.push_back(baseVert + li);
+                    const std::uint32_t i0 = simpIdx[ti + 0u];
+                    const std::uint32_t i1 = simpIdx[ti + 1u];
+                    const std::uint32_t i2 = simpIdx[ti + 2u];
+                    if (cullDeeplyOccludedBodyTris &&
+                        i0 < vertDeepOpaqueCovered.size() &&
+                        i1 < vertDeepOpaqueCovered.size() &&
+                        i2 < vertDeepOpaqueCovered.size() &&
+                        vertDeepOpaqueCovered[i0] != 0u &&
+                        vertDeepOpaqueCovered[i1] != 0u &&
+                        vertDeepOpaqueCovered[i2] != 0u)
+                    {
+                        continue;
+                    }
+                    dstIdx.push_back(baseVert + i0);
+                    dstIdx.push_back(baseVert + i1);
+                    dstIdx.push_back(baseVert + i2);
                 }
             }
 

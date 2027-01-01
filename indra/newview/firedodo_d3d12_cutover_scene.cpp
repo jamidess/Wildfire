@@ -12,6 +12,7 @@
 #include "llviewermedia.h"
 #include "firedodo_native_media_paint.h"
 #include "firedodo_d3d12_cutover_internal.h"
+#include "firedodo_weather_director.h"
 #include "firedodo_d3d12_animated_avatar_proxy_manager.h"
 #include "firedodo_d3d12_hybrid_impostor_policy_internal.h"
 #include "firedodo_world_light_input.h"
@@ -125,7 +126,6 @@
 #include "firedodo_d3d12_avatar_generated_lod_internal.h"
 #include "firedodo_d3d12_avatar_outfit_hold_policy_internal.h"
 #include "firedodo_d3d12_avatar_body_diag_internal.h"
-#include "firedodo_network_arrival_policy_internal.h"
 #include "llavatarnamecache.h" // Round 39: names in [D3D12AvatarBody]
 #include "firedodo_d3d12_rigged_async_pack_internal.h"
 #include "firedodo_d3d12_scene_material_and_trace_internal.h"
@@ -356,6 +356,14 @@ namespace firedodo_d3d12_avatar_body_diag
         {
             rec.ids[rec.next++ % rec.ids.size()] = object.getAttachmentItemID();
         }
+    }
+
+    bool wasAttachmentKilled(const LLVOAvatar& avatar, const LLUUID& id)
+    {
+        const auto it = sAttachmentKills.find(avatar.getID());
+        return it != sAttachmentKills.end() &&
+            it->second.lastSec >= LLFrameTimer::getElapsedSeconds() - avatar.debugGetExistenceTimeElapsedF32() &&
+            std::find(it->second.ids.begin(), it->second.ids.end(), id) != it->second.ids.end();
     }
 
     namespace
@@ -589,7 +597,6 @@ namespace firedodo_d3d12_avatar_body_diag
                     }
                 }
             }
-            const auto killIt = sAttachmentKills.find(avatar.getID());
             for (std::size_t i = 0u; i < missing.size(); ++i)
             {
                 const LLUUID& id = missing[i].first;
@@ -606,8 +613,7 @@ namespace firedodo_d3d12_avatar_body_diag
                     facts.attachedHere = wearer == &avatar;
                     facts.attachedElsewhere = wearer && wearer != &avatar;
                 }
-                facts.killed = killIt != sAttachmentKills.end() &&
-                    std::find(killIt->second.ids.begin(), killIt->second.ids.end(), id) != killIt->second.ids.end();
+                facts.killed = wasAttachmentKilled(avatar, id);
                 const MissingAttachment kind = classifyMissingAttachment(facts);
                 ++report.byKind[static_cast<std::size_t>(kind)];
                 ++report.missing;
@@ -923,7 +929,9 @@ namespace firedodo_d3d12_scene
                         d.emitted3DDrawCount > 0u;
                     const bool proxyAllowsRelease =
                         proxyReadyEmitting &&
-                        (!pEntry->builtWithIncompleteVbos || pEntry->incompleteRebuildRetries >= 2u);
+                        (!pEntry->builtWithIncompleteVbos ||
+                         pEntry->incompleteRebuildRetries >= 1u ||
+                         pEntry->lastCapturedAttachmentFaceCount > 0u);
                     const auto* rec = sCrowdImpostorTracker.findPtr(d.uuidLo, d.uuidHi);
                     if (proxyAllowsRelease)
                     {
@@ -1153,146 +1161,6 @@ namespace firedodo_d3d12_scene
         thread_local U32 sAvatarReasonFrame = 0;
         thread_local std::vector<const char*> sAvatarReasons;
 
-        // Round 40: bounded one-shot InterestList recovery when multiple avatars remain stuck
-        // with not-sent announced attachments (and zero KillObject kills) after region arrival.
-        void evaluateInterestListRecovery(double nowSec)
-        {
-            if (gHeadlessClient || LLStartUp::getStartupState() < STATE_STARTED) return;
-            static double sLastEvalSec = -1.0;
-            if (sLastEvalSec >= 0.0 && (nowSec - sLastEvalSec) < 2.0) return;
-            sLastEvalSec = nowSec;
-
-            LLViewerRegion* regionp = gAgent.getRegion();
-            const U64 regionHandle = regionp ? regionp->getHandle() : 0ull;
-            const bool teleportActive = (gAgent.getTeleportState() != LLAgent::TELEPORT_NONE);
-            const bool regionReady = regionp && regionp->isAlive() &&
-                regionp->capabilitiesReceived() && !regionp->getCapability("InterestList").empty();
-
-            static firedodo_network_arrival::InterestListAvatarQuotaTracker sAvatarQuota;
-            sAvatarQuota.resetForRegion(regionHandle);
-
-            U32 stuckAvatars = 0u;
-            U32 totalMissingNotSent = 0u;
-            U32 nakedZeroRootAvatars = 0u;
-            U32 unriggedMissingAvatars = 0u;
-            U32 eligibleNewNakedAvatars = 0u;
-            std::array<std::uint64_t, 64u> eligibleKeys{};
-            std::size_t eligibleKeyCount = 0u;
-            if (regionReady && !teleportActive)
-            {
-                namespace body = firedodo_d3d12_avatar_body_diag;
-                using firedodo_d3d12_avatar_outfit_hold::OutfitData;
-                for (std::size_t i = 1u; i < sRoFrameAvatarDecisions.size(); ++i)
-                {
-                    const auto& d = sRoFrameAvatarDecisions[i];
-                    if (!d.avatarp || d.isSelf || d.avatarp->isDead() || d.avatarp->isControlAvatar()) continue;
-                    LLVOAvatar& av = *d.avatarp;
-                    const F32 ageSec = av.debugGetExistenceTimeElapsedF32();
-                    if (ageSec < firedodo_network_arrival::kInterestListMinAvatarAgeSec)
-                    {
-                        continue;
-                    }
-                    if (av.mSimAttachments.empty() || worldOutfitData(av) != OutfitData::Announced) continue;
-                    if (body::attachmentKillsOf(av.getID(), nowSec).first != 0u) continue;
-                    const auto report = body::reportMissingAttachments(av);
-                    const U32 notSent =
-                        report.byKind[static_cast<std::size_t>(body::MissingAttachment::NotSent)];
-                    if (notSent >= firedodo_network_arrival::kInterestListMinMissingNotSentPerAvatar)
-                    {
-                        ++stuckAvatars;
-                        totalMissingNotSent += notSent;
-                    }
-                    const U32 simCount = static_cast<U32>(av.mSimAttachments.size());
-                    // Round 43/44: detect completely naked avatars (roots==0) and avatars with 0
-                    // rigged mesh roots missing >=50% (>=3) of their server-announced attachments
-                    // for >=25 s (catches late club teleports that received a few non-rigged roots
-                    // but zero rigged 3D body parts).
-                    if (ageSec >= firedodo_network_arrival::kInterestListMinNakedAvatarAgeSec &&
-                        simCount >= firedodo_network_arrival::kInterestListMinNakedSimAttachments &&
-                        notSent >= firedodo_network_arrival::kInterestListMinNakedSimAttachments &&
-                        (notSent * 2u >= simCount))
-                    {
-                        const bool allNotSent = (notSent >= simCount);
-                        const auto bodySample = body::sampleBody(av, true);
-                        const bool isZeroRoot = allNotSent && body::sampleBody(av, true).roots == 0u;
-                        if (isZeroRoot)
-                        {
-                            ++nakedZeroRootAvatars;
-                        }
-                        if (bodySample.riggedRoots == 0u)
-                        {
-                            ++unriggedMissingAvatars;
-                            std::uint64_t lo = 0u;
-                            std::uint64_t hi = 0u;
-                            std::memcpy(&lo, av.getID().mData, sizeof(lo));
-                            std::memcpy(&hi, av.getID().mData + sizeof(lo), sizeof(hi));
-                            std::uint64_t avKey = lo ^ (hi * 0x9E3779B97F4A7C15ull);
-                            if (avKey == 0u) avKey = 1u;
-                            if (sAvatarQuota.isAvatarEligible(avKey))
-                            {
-                                ++eligibleNewNakedAvatars;
-                                if (eligibleKeyCount < eligibleKeys.size())
-                                {
-                                    eligibleKeys[eligibleKeyCount++] = avKey;
-                                }
-                            }
-                            else if (isZeroRoot && !d.culledOffFrustum && d.distMeters <= 12.0f && ageSec >= 60.0f)
-                            {
-                                // Paket C: If a completely zero-root avatar spent its initial arrival quota
-                                // while far away/off-frustum during the club storm and is still naked once
-                                // zoomed within 12 m in view, allow bounded close-range recovery attempts
-                                // while the camera actually points at them (gated by 75s cooldown + cap 24).
-                                std::uint64_t nearKey = avKey ^ 0x4E4541525F524543ull;
-                                if (nearKey == 0u) nearKey = 2u;
-                                if (sAvatarQuota.isAvatarEligible(nearKey))
-                                {
-                                    ++eligibleNewNakedAvatars;
-                                    if (eligibleKeyCount < eligibleKeys.size())
-                                    {
-                                        eligibleKeys[eligibleKeyCount++] = nearKey;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            static firedodo_network_arrival::InterestListRecoveryController sRecovery;
-            const firedodo_network_arrival::InterestListRecoveryObservation obs{
-                regionHandle, nowSec, teleportActive, regionReady, stuckAvatars, totalMissingNotSent,
-                nakedZeroRootAvatars, true, eligibleNewNakedAvatars};
-            const auto action = sRecovery.evaluate(obs, firedodo_network_arrival::autoResetInterestListEnabled());
-            if (action == firedodo_network_arrival::InterestListRecoveryAction::ResetInterestList && regionp)
-            {
-                sAvatarQuota.recordResetForAvatars(eligibleKeys.data(), eligibleKeyCount);
-                regionp->resetInterestList();
-                LL_INFOS("Firedodo") << "[FiredodoInterestListRecovery] action=reset regionHandle=" << regionHandle
-                    << " attempt=" << sRecovery.resetsSentForRegion()
-                    << "/" << firedodo_network_arrival::kInterestListHardSafetyCapPerRegion
-                    << " elapsedSec=" << sRecovery.elapsedSinceArrivalSec(nowSec)
-                    << " stuckAvatars=" << stuckAvatars
-                    << " nakedAvatars=" << unriggedMissingAvatars
-                    << " zeroRoot=" << nakedZeroRootAvatars
-                    << " eligibleNew=" << eligibleNewNakedAvatars
-                    << " totalMissingNotSent=" << totalMissingNotSent << LL_ENDL;
-            }
-            else if (action == firedodo_network_arrival::InterestListRecoveryAction::LogFollowup)
-            {
-                LL_INFOS("Firedodo") << "[FiredodoInterestListRecovery] action=followup regionHandle=" << regionHandle
-                    << " attempt=" << sRecovery.resetsSentForRegion()
-                    << "/" << firedodo_network_arrival::kInterestListHardSafetyCapPerRegion
-                    << " elapsedSec=" << sRecovery.elapsedSinceArrivalSec(nowSec)
-                    << " stuckBefore=" << sRecovery.stuckAtReset()
-                    << " stuckNow=" << stuckAvatars
-                    << " nakedBefore=" << sRecovery.nakedAtReset()
-                    << " nakedNow=" << unriggedMissingAvatars
-                    << " eligibleNew=" << eligibleNewNakedAvatars
-                    << " missingBefore=" << sRecovery.missingAtReset()
-                    << " missingNow=" << totalMissingNotSent << LL_ENDL;
-            }
-        }
-
         U32 captureAvatarRepresentations(U32 frame, bool mainView,
                                           std::vector<D3D12NativeMeshDrawItem>& draws,
                                           std::vector<FiredodoAvatarImpostorBillboardItem>& billboards)
@@ -1304,7 +1172,6 @@ namespace firedodo_d3d12_scene
             static thread_local std::vector<U8> outfitHeld;
             if (updateOutfitHolds(frame, mainView, outfitHeld)) hideOutfitHeldDraws(draws, outfitHeld);
             if (!mainView) return 0u;
-            evaluateInterestListRecovery(LLFrameTimer::getElapsedSeconds());
             static thread_local std::unordered_map<U32, AvatarLoadingHold> holds;
             if (sRoFrameAvatarDecisions.size() <= 1u)
             {
@@ -1695,6 +1562,7 @@ namespace firedodo_d3d12_scene
     thread_local U32 sFramePreWaterAlphaCount = 0u;
     thread_local U32 sFramePostWaterAlphaCount = 0u;
     thread_local U32 sFramePreWaterBodyDepthCount = 0u;
+    thread_local float sFrameWaterWaveSplitEps = 0.05f;
     thread_local U32 sFrameStraddlingWaterAlphaCount = 0u;
     thread_local U32 sFrameWaterRegionDiscontinuitiesCount = 0u;
     FiredodoRetainedSceneDiagCounters sRetainedSceneDiag;
@@ -2735,7 +2603,17 @@ namespace firedodo_d3d12_scene
         bool isFoliageCard,
         bool alreadySanitized)
     {
-        D3D12NativeMeshDrawItem d = srcDraw;
+        const bool directInPlace = !sBakeRedirect.active;
+        D3D12NativeMeshDrawItem bakeStackDraw{};
+        if (directInPlace)
+        {
+            mergedDraws.push_back(srcDraw);
+        }
+        else
+        {
+            bakeStackDraw = srcDraw;
+        }
+        D3D12NativeMeshDrawItem& d = directInPlace ? mergedDraws.back() : bakeStackDraw;
         if (!alreadySanitized)
         {
             sanitizeAndPadSceneDrawCullBounds(d, isFoliageCard);
@@ -2791,8 +2669,8 @@ namespace firedodo_d3d12_scene
                 wcy,
                 sFrameHomeWaterZ);
             const bool camUnderwater = !sFrameCameraInsideWaterExclusion && (camOriginArr[2] < cameraWaterHeight);
-            const bool hasBelowWaterPart = (d.worldMinZ <= localWaterZ + 0.05f);
-            const bool hasAboveWaterPart = (d.worldMaxZ >= localWaterZ - 0.05f);
+            const bool hasBelowWaterPart = (d.worldMinZ <= localWaterZ + sFrameWaterWaveSplitEps);
+            const bool hasAboveWaterPart = (d.worldMaxZ >= localWaterZ - sFrameWaterWaveSplitEps);
             std::uint8_t waterMask = 0u;
             if (!camUnderwater)
             {
@@ -2933,9 +2811,24 @@ namespace firedodo_d3d12_scene
         {
             d.hideInMainCameraView = true;
         }
-        d.ditherCoverage255 = 255u;
-        d.invertBayerDither = 0u;
-        const std::size_t pushedIdx = mergedDraws.size();
+        if (!d.isProxyPerVertexMaterial)
+        {
+            d.ditherCoverage255 =
+                (ownerDecIdx > 0u && ownerDecIdx < sRoFrameAvatarDecisions.size())
+                    ? sRoFrameAvatarDecisions[ownerDecIdx].ditherCoverage3D
+                    : 255u;
+            d.invertBayerDither = 0u;
+            const bool hasOwnerDec = (ownerDecIdx > 0u && ownerDecIdx < sRoFrameAvatarDecisions.size());
+            d.ownerBodyIsBaked = hasOwnerDec && sRoFrameAvatarDecisions[ownerDecIdx].bodyIsBaked;
+            if (hasOwnerDec && d.isEyeCorneaOverlayCandidate)
+            {
+                sRoFrameAvatarDecisions[ownerDecIdx].observedEyeCorneaOverlayThisFrame = true;
+            }
+            d.ownerHasEyeCorneaOverlay = hasOwnerDec &&
+                (sRoFrameAvatarDecisions[ownerDecIdx].hasEyeCorneaOverlay ||
+                 sRoFrameAvatarDecisions[ownerDecIdx].observedEyeCorneaOverlayThisFrame);
+        }
+        const std::size_t pushedIdx = directInPlace ? (mergedDraws.size() - 1u) : mergedDraws.size();
         if (d.hasTexMatrix2x3)
         {
             ++sFrameGpuTexMatrixDrawsCount;
@@ -2955,17 +2848,18 @@ namespace firedodo_d3d12_scene
         {
             firedodo_d3d12_gpu_scene::FiredodoCpuDrawPersistentMeta pMeta{};
             const bool isGpuSkinnedDraw = (d.materialFlags & kFiredodoGpuSkinnedArenaFlag) != 0u;
-            const bool isStaticPersistableDraw =
+            const bool isStaticIdentityEligible =
                 persistentGpuSceneWant &&
                 d.useStaticArena &&
                 !d.isTerrain &&
                 !d.isWater &&
                 !d.isParticle &&
                 !d.isHudAttachment &&
-                !d.hideInMainCameraView &&
                 !d.isDynamicShadowCaster &&
                 (ownerDecIdx == 0u) &&
                 (d.materialFlags & (128u | kFiredodoGpuSkinnedArenaFlag)) == 0u;
+            const bool isStaticPersistableDraw =
+                isStaticIdentityEligible && !d.hideInMainCameraView;
             pMeta.isStaticPersistable = isStaticPersistableDraw;
             pMeta.volumeObjKey64 = sPendingVolObjKey64;
             if (isGpuSkinnedDraw)
@@ -2990,9 +2884,11 @@ namespace firedodo_d3d12_scene
                 pMeta.worldTranslation[2] = d.worldMatrixCamRel[11] + camOriginArr[2];
                 pMeta.hasExactWorldTranslation = false;
             }
-            if (isStaticPersistableDraw)
+            std::array<std::uint32_t, 4> matchedLodVertCounts{0u, 0u, 0u, 0u};
+            bool matchedMultiLodRecord = false;
+            if (isStaticIdentityEligible)
             {
-                if (sPendingMultiLodSliceKey != 0u)
+                if (sPendingMultiLodSliceKey != 0u && !sSliceKeyToMultiLodMap.empty())
                 {
                     auto itLod = sSliceKeyToMultiLodMap.find(sPendingMultiLodSliceKey);
                     if (itLod != sSliceKeyToMultiLodMap.end() &&
@@ -3002,6 +2898,8 @@ namespace firedodo_d3d12_scene
                         itLod->second.baseSliceIndexCount == d.indexCount)
                     {
                         pMeta.lodEntry = itLod->second.lodEntry;
+                        matchedLodVertCounts = itLod->second.lodVertexCount;
+                        matchedMultiLodRecord = true;
                     }
                 }
                 const std::uint64_t words[6] = {
@@ -3018,13 +2916,54 @@ namespace firedodo_d3d12_scene
                     baseKey ^= static_cast<std::uint64_t>(occ) * 0xBF58476D1CE4E5B9ull + 0x9E3779B97F4A7C15ull;
                 }
                 pMeta.persistentKey64 = (baseKey != 0u) ? baseKey : 1ull;
+                // Synchronize the draw's active span to the camera-distance LOD AFTER computing the
+                // stable persistentKey64 so crowd fallback (!usePersistentGpuScenePath), planar mirrors,
+                // projector shadows, and DXR static BLASes render the exact same smooth LOD as GPU cull.
+                if (matchedMultiLodRecord &&
+                    (pMeta.lodEntry.sceneFlags & firedodo_d3d12_gpu_scene::kSceneLodFlagMultiLodActive) != 0u)
+                {
+                    const auto& wm = d.worldMatrixCamRel;
+                    float cCamRel[3] = {wm[3], wm[7], wm[11]};
+                    if (d.hasLocalCenter)
+                    {
+                        cCamRel[0] += wm[0] * d.localCenter[0] + wm[1] * d.localCenter[1] + wm[2] * d.localCenter[2];
+                        cCamRel[1] += wm[4] * d.localCenter[0] + wm[5] * d.localCenter[1] + wm[6] * d.localCenter[2];
+                        cCamRel[2] += wm[8] * d.localCenter[0] + wm[9] * d.localCenter[1] + wm[10] * d.localCenter[2];
+                    }
+                    const U32 selLod = firedodo_d3d12_gpu_scene::selectGpuLodIndexCamRel(
+                        pMeta.lodEntry, cCamRel, d.worldHalfExtents.data(), LLVOVolume::sLODFactor);
+                    if (selLod < 4u &&
+                        (pMeta.lodEntry.availLodMask & (1u << selLod)) != 0u &&
+                        pMeta.lodEntry.lodIndexCount[selLod] >= 3u)
+                    {
+                        const bool lodSwitched =
+                            (d.firstIndex != pMeta.lodEntry.lodFirstIndex[selLod]) ||
+                            (d.indexCount != pMeta.lodEntry.lodIndexCount[selLod]) ||
+                            (d.baseVertex != pMeta.lodEntry.lodBaseVertex[selLod]);
+                        d.firstIndex = pMeta.lodEntry.lodFirstIndex[selLod];
+                        d.indexCount = pMeta.lodEntry.lodIndexCount[selLod];
+                        d.baseVertex = pMeta.lodEntry.lodBaseVertex[selLod];
+                        if (matchedLodVertCounts[selLod] >= 3u)
+                        {
+                            d.dxrSliceVertexCount = matchedLodVertCounts[selLod];
+                        }
+                        if (lodSwitched)
+                        {
+                            d.shadowIndexCount = 0u;
+                            d.shadowFirstIndex = 0u;
+                        }
+                    }
+                }
             }
             stagedPersistentMeta.push_back(pMeta);
         }
         sPendingExactWorldTransValid = false;
         sPendingMultiLodSliceKey = 0u;
         sPendingVolObjKey64 = 0u;
-        mergedDraws.push_back(d);
+        if (!directInPlace)
+        {
+            mergedDraws.push_back(std::move(bakeStackDraw));
+        }
         mergedDrawVelocityKeys.push_back(velocityKey);
     }
 
@@ -3730,26 +3669,28 @@ namespace firedodo_d3d12_scene
         }
 
         showDebugAlpha = LLDrawPoolAlpha::sShowDebugAlpha && !gCubeSnapshot;
+        // 4.13: Ambient Occlusion (RenderDeferredSSAO) works standalone even when Enhanced AO (GTAO)
+        // is unchecked; Enhanced AO boosts corner reach and darkening contrast cleanly.
         frameGtaoEnabled =
             !displayAndExposurePolicy.noPost &&
             !gCubeSnapshot &&
-            LLPipeline::RenderDeferredSSAO &&
-            LLPipeline::RenderUseGTAO;
+            LLPipeline::RenderDeferredSSAO;
         frameSsaoFactor = std::isfinite(LLPipeline::RenderSSAOFactor)
             ? std::clamp(LLPipeline::RenderSSAOFactor, 0.01f, 100.0f)
             : 1.0f;
         const float rawSsaoEffectX = LLPipeline::RenderSSAOEffect.mV[0];
-        // Paket 3: Stock SL RenderSSAOEffect.x (default 0.80) is the occluded brightness floor
-        // (1.0 = no darkening, 0.80 = keep 80% ambient / max 20% darkening). Convert to darkening
-        // strength (1 - floor) for firedodoSampleScreenGtao's lerp(1.0, rawGtao, effect).
+        // Paket 3 + 4.13: Stock SL RenderSSAOEffect.x (default 0.80) gave at most 20% darkening;
+        // scale into Firestorm-comparable corner contrast (~38% standard AO, ~48% Enhanced AO).
         const float ssaoKeepFloor = std::isfinite(rawSsaoEffectX)
             ? std::clamp(rawSsaoEffectX, 0.0f, 1.0f)
             : 0.8f;
-        frameSsaoEffect = std::clamp(1.0f - ssaoKeepFloor, 0.0f, 1.0f);
+        const float aoStrengthMul = LLPipeline::RenderUseGTAO ? 2.4f : 1.9f;
+        frameSsaoEffect = std::clamp((1.0f - ssaoKeepFloor) * aoStrengthMul, 0.0f, 0.85f);
         const float configuredGtaoRadius = LLPipeline::RenderGTAORadius;
-        frameGtaoRadiusMeters = std::isfinite(configuredGtaoRadius)
+        const float baseGtaoRadius = std::isfinite(configuredGtaoRadius)
             ? std::clamp(configuredGtaoRadius, 0.25f, 3.5f)
             : 0.85f;
+        frameGtaoRadiusMeters = LLPipeline::RenderUseGTAO ? baseGtaoRadius : std::min(baseGtaoRadius, 0.65f);
         const float rawSsaoMaxScale = static_cast<float>(LLPipeline::RenderSSAOMaxScale);
         frameSsaoMaxScale = std::isfinite(rawSsaoMaxScale)
             ? std::clamp(rawSsaoMaxScale, 1.0f, 4096.0f)
@@ -3826,6 +3767,7 @@ namespace firedodo_d3d12_scene
         reverseMainDepth = nativeMainReverseZTrialEnabled();
         viewMat = {}; projMat = {}; viewProjMat = {}; invViewProjMat = {};
         jitterPx = {0.0f, 0.0f};
+        float cameraScaleY = 1.7320508f; // the camera's own vertical scale, before its picture is widened to the window
         // Match Firestorm's active camera orientation and perspective projection exactly (zero unrequested jitter)
         if (cam)
         {
@@ -3945,6 +3887,12 @@ namespace firedodo_d3d12_scene
                     << ',' << bits(offsetX) << ',' << bits(offsetY) << ',' << bits(perspectiveW)
                     << LL_ENDL;
             }
+            cameraScaleY = projMat[5];
+            if (mainWorldProjection)
+            {
+                widenProjectionToWindow(projMat, camera_projection->windowLeft, camera_projection->windowBottom,
+                                        camera_projection->windowWide, camera_projection->windowHigh);
+            }
             jitterPx = {0.0f, 0.0f};
             viewProjMat = multiplyMatrix4x4RowMajor(projMat, viewMat);
             (void)invertMatrix4x4RowMajor(viewProjMat, invViewProjMat);
@@ -3967,10 +3915,17 @@ namespace firedodo_d3d12_scene
                 viewProjMat,
                 invViewProjMat,
                 jitterPx);
+            // The scene's projection never holds the sub-pixel shift of the upscaler: the recorder adds this frame's own.
+            projMat[2] = 0.0f;
+            projMat[6] = 0.0f;
+            jitterPx = {0.0f, 0.0f};
+            viewProjMat = multiplyMatrix4x4RowMajor(projMat, viewMat);
+            (void)invertMatrix4x4RowMajor(viewProjMat, invViewProjMat);
+            cameraScaleY = projMat[5];
         }
 
         const float fovZoomFactor = std::clamp(
-            std::isfinite(projMat[5]) ? (std::fabs(projMat[5]) / 1.7320508f) : 1.0f,
+            std::isfinite(cameraScaleY) ? (std::fabs(cameraScaleY) / 1.7320508f) : 1.0f,
             1.0f,
             8.0f);
         bool isAltOrbitInspect = false;
@@ -4018,6 +3973,16 @@ namespace firedodo_d3d12_scene
         sFramePreWaterAlphaCount = 0u;
         sFramePostWaterAlphaCount = 0u;
         sFramePreWaterBodyDepthCount = 0u;
+        {
+            const auto wsSplit = firedodo_weather::readGlobalWeatherSnapshot();
+            const float waveMargin =
+                (wsSplit.hasEnhancedWater() &&
+                 wsSplit.waterWaveStrength > 1e-3f &&
+                 std::isfinite(wsSplit.sea.heightM))
+                    ? std::clamp(wsSplit.sea.heightM * 1.5f, 0.0f, 4.0f)
+                    : 0.0f;
+            sFrameWaterWaveSplitEps = 0.05f + waveMargin;
+        }
         sFrameStraddlingWaterAlphaCount = 0u;
         sFrameWaterRegionDiscontinuitiesCount = 0u;
 
@@ -4054,7 +4019,7 @@ namespace firedodo_d3d12_scene
         texResolverInit.camOriginArr = camOriginArr;
         texResolverInit.camZoomFactor = camZoomFactor;
         texResolverInit.viewportHeight = height;
-        texResolverInit.projMat5 = projMat[5];
+        texResolverInit.projMat5 = cameraScaleY;
         texResolverInit.frameNum = frameNum;
         texResolverInit.isZoomOrOrbitInspect = isZoomOrOrbitInspect;
         texResolverInit.maxTextureUploadsPerFrame = kMaxTextureUploadsPerFrame;
@@ -4188,6 +4153,8 @@ namespace firedodo_d3d12_scene
         sBakeRedirect = {};
         activeHarvestAvatarDecIdx = 0u;
         activeHarvestDynamicShadowCaster = false;
+        activeHarvestIsAttachment = false;
+        activeHarvestIsFlexible = false;
         if (mergedVerts.capacity() > 1048576u)
         {
             std::vector<D3D12NativeSceneVertex>().swap(mergedVerts);
@@ -5096,7 +5063,8 @@ namespace firedodo_d3d12_scene
                 bool candIsThinMirror = false;
                 std::array<float, 3> candMirrorNormal{0.0f, 0.0f, 1.0f};
                 std::array<float, 3> candMirrorOrigin{0.0f, 0.0f, 0.0f};
-                if (liveIsMirror && liveIsBox && sRenderMirrors && sRenderPlanarMirrors)
+                // Let RenderMirrors alone control planar mirrors (removing the broken RenderPlanarMirrors sub-toggle).
+                if (liveIsMirror && liveIsBox && sRenderMirrors)
                 {
                     const LLQuaternion mirrorQuat = probeEffQuat;
                     const float s0 = std::max(0.02f, pScale.mV[0]);
@@ -5183,7 +5151,7 @@ namespace firedodo_d3d12_scene
                     const float mirrorRadius = std::max(0.25f, pScale.magVec() * 0.5f);
                     const float heroProbeDist = std::max(0.0f, static_cast<float>(sRenderHeroProbeDistance));
                     const float maxMirrorDist = (heroProbeDist > 0.0f)
-                        ? (heroProbeDist + std::clamp(heroProbeDist * 0.5f, 0.0f, 8.0f) + mirrorRadius)
+                        ? (std::max(24.0f, heroProbeDist * 2.0f) + mirrorRadius)
                         : 0.0f;
                     const float pcxPre = pPos.mV[0] - camOriginArr[0];
                     const float pcyPre = pPos.mV[1] - camOriginArr[1];

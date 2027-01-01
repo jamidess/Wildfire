@@ -40,6 +40,12 @@ namespace firedodo_d3d12_avatar_proxy
         std::uint64_t lastPoseHash = 0u;
         bool          uploaded = false;
         std::vector<std::vector<float>> prevChunkPalettes;
+        // Continuous bone-palette interpolation between skeleton cadence keyframes.
+        std::vector<std::vector<float>> interpStartChunkPalettes;
+        std::vector<std::vector<float>> interpTargetChunkPalettes;
+        std::uint32_t interpSpanFrames = 1u;
+        std::uint32_t interpStepFrames = 0u;
+        bool          interpActive = false;
     };
 
     struct ProxyCachedMatSlot
@@ -83,14 +89,20 @@ namespace firedodo_d3d12_avatar_proxy
     {
         std::uint32_t avatarLocalId = 0u;
         std::shared_ptr<const BuiltAvatarProxy> readyProxy;
+        std::shared_ptr<const BuiltAvatarProxy> pendingReadyProxy;
         std::uint64_t readyGeomHash = 0u;
+        std::uint64_t pendingReadyGeomHash = 0u;
         std::uint64_t pendingGeomHash = 0u;
         bool          buildInFlight = false;
         std::uint32_t lastTouchedFrame = 0u;
+        std::uint32_t pendingReadySinceFrame = 0u;
         std::uint32_t lastCaptureAttemptFrame = 0u;
+        std::uint32_t lastOutfitChangeObservedFrame = 0u;
+        std::uint32_t firstOutfitChangePendingFrame = 0u;
         std::uint64_t lastCapturedOutfitSig = 0u;
         std::uint64_t lastCheckedDirtyEpoch = 0u;
         std::uint32_t lastCheckedRootCount = 0u;
+        bool          lastCheckedPendingMeshes = false;
         std::uint64_t cachedOutfitSig = 0u;
         ProxyLodTier  activeLodTier = ProxyLodTier::Medium;
         bool          releasedOld3DSlices = false;
@@ -106,8 +118,13 @@ namespace firedodo_d3d12_avatar_proxy
         bool          builtWithIncompleteVbos = false;
         bool          builtWithCoarseSourceLod = false;
         std::uint8_t  incompleteVboCaptureAttempts = 0u;
+        std::uint8_t  initialCaptureFailStreak = 0u;
+        std::uint8_t  zeroRootInitialWaitAttempts = 0u;
+        std::uint32_t firstZeroRootDeferFrame = 0u;
         std::uint8_t  incompleteRebuildRetries = 0u;
+        std::uint8_t  incompleteUpgradeCount = 0u;
         std::uint8_t  coarseLodUpgradeRetries = 0u;
+        std::uint8_t  coarseLodUpgradeCount = 0u;
         std::uint8_t  consecutiveUnreadyMatRefreshes = 0u;
         std::uint32_t lastCapturedAttachmentFaceCount = 0u;
         std::uint32_t lastCapturedRootCount = 0u;
@@ -147,7 +164,9 @@ namespace firedodo_d3d12_avatar_proxy
             std::uint64_t geomHash,
             std::vector<ProxySourceFace>&& faces,
             std::uint32_t frameNum,
-            std::vector<Mat3x4> canonicalJointWorlds = {});
+            std::vector<Mat3x4> canonicalJointWorlds = {},
+            bool allowDiskCacheSave = true,
+            float priorityScore = 0.0f);
 
         // Evicts entries not touched within maxIdleFrames and updates telemetry counts.
         void pruneStaleEntriesMainThread(
@@ -204,6 +223,8 @@ namespace firedodo_d3d12_avatar_proxy
             std::uint64_t geomHash = 0u;
             std::vector<ProxySourceFace> faces;
             std::vector<Mat3x4> canonicalJointWorlds;
+            bool allowDiskCacheSave = true;
+            float priorityScore = 0.0f;
         };
 
         struct CompletedBuild
@@ -219,16 +240,20 @@ namespace firedodo_d3d12_avatar_proxy
         std::filesystem::path makeDiskCachePath(std::uint64_t geomHash) const;
         bool tryLoadFromDiskCache(std::uint64_t geomHash, BuiltAvatarProxy& outProxy) const;
         void trySaveToDiskCache(const BuiltAvatarProxy& proxy) const;
+        void pruneDiskCacheIfNeeded(bool startupScan) const;
 
         std::mutex mQueueMutex;
         std::condition_variable mQueueCv;
         std::deque<BuildJob> mPendingJobs;
         std::vector<CompletedBuild> mCompletedBuilds;
-        std::thread mWorkerThread;
+        std::vector<std::thread> mWorkerThreads;
         bool mStopRequested = false;
         bool mWorkerStarted = false;
 
         mutable std::mutex mCacheDirMutex;
+        mutable std::mutex mDiskPruneMutex;
+        mutable std::atomic<std::uint32_t> mDiskSavesSincePrune{0u};
+        mutable std::atomic<bool> mDiskStartupPruneDone{false};
         std::string mDiskCacheDir;
         bool mDiskCacheDirInitialized = false;
 

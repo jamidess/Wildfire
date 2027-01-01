@@ -1169,11 +1169,11 @@ void LLViewerObjectList::updateApparentAngles(LLAgent &agent)
                     }
                     if (!attAv->isFullyLoaded() && !attAv->isControlAvatar() && !attAv->isUIAvatar())
                     {
-                        constexpr F32 kNearCloudRadiusSq = 20.0f * 20.0f;
+                        constexpr F32 kNearCloudRadiusSq = 32.0f * 32.0f;
                         const LLVector3 avPos = attAv->getRenderPosition();
                         if ((avPos - angleCamOrigin).lengthSquared() > kNearCloudRadiusSq &&
                             (avPos - angleSelfPos).lengthSquared() > kNearCloudRadiusSq &&
-                            (((angleFrameNum + static_cast<U32>(attAv->getLocalID())) & 7u) != 0u))
+                            (((angleFrameNum + static_cast<U32>(attAv->getLocalID())) & 1u) != 0u))
                         {
                             continue;
                         }
@@ -1432,20 +1432,24 @@ void LLViewerObjectList::update(LLAgent &agent)
                             continue;
                         }
                     }
-                    else if (!attAv->isUIAvatar() && !attAv->isDead() &&
-                             (((idleFrameNum + static_cast<U32>(objectp->getLocalID())) & 7u) != 0u))
+                    else if (!attAv->isUIAvatar() && !attAv->isDead())
                     {
-                        const LLVector3 avPos = attAv->getRenderPosition();
-                        const F32 camDistSq = (avPos - idleCamOrigin).lengthSquared();
-                        const F32 selfDistSq = (avPos - idleSelfPos).lengthSquared();
-                        const F32 minDistSq = (camDistSq < selfDistSq) ? camDistSq : selfDistSq;
-                        const F32 gateRadiusSq = (!attAv->isFullyLoaded() && !attAv->isControlAvatar())
-                            ? (20.0f * 20.0f)
-                            : (24.0f * 24.0f);
-                        if (minDistSq > gateRadiusSq)
+                        const bool avStillLoading = !attAv->isFullyLoaded() && !attAv->isControlAvatar();
+                        const U32 staggerMask = avStillLoading ? 1u : 7u;
+                        if (((idleFrameNum + static_cast<U32>(objectp->getLocalID())) & staggerMask) != 0u)
                         {
-                            if (sampleObjUpd) ++frameVolSkipCount;
-                            continue;
+                            const LLVector3 avPos = attAv->getRenderPosition();
+                            const F32 camDistSq = (avPos - idleCamOrigin).lengthSquared();
+                            const F32 selfDistSq = (avPos - idleSelfPos).lengthSquared();
+                            const F32 minDistSq = (camDistSq < selfDistSq) ? camDistSq : selfDistSq;
+                            const F32 gateRadiusSq = avStillLoading
+                                ? (32.0f * 32.0f)
+                                : (24.0f * 24.0f);
+                            if (minDistSq > gateRadiusSq)
+                            {
+                                if (sampleObjUpd) ++frameVolSkipCount;
+                                continue;
+                            }
                         }
                     }
                 }

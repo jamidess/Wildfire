@@ -528,6 +528,10 @@ void LLPresetsManager::loadPreset(const std::string& subdirectory, std::string n
 
     bool appearance_camera_movement = gSavedSettings.getBOOL("AppearanceCameraMovement");
     bool edit_camera_movement = gSavedSettings.getBOOL("EditCameraMovement");
+    const bool has_hdr_paper_white = gSavedSettings.controlExists("RenderHDR10PaperWhiteNits");
+    const bool has_hdr_peak_nits = gSavedSettings.controlExists("RenderHDR10PeakNitsOverride");
+    const F32 saved_hdr_paper_white = has_hdr_paper_white ? gSavedSettings.getF32("RenderHDR10PaperWhiteNits") : 220.0f;
+    const F32 saved_hdr_peak_nits = has_hdr_peak_nits ? gSavedSettings.getF32("RenderHDR10PeakNitsOverride") : 0.0f;
 
     const bool is_graphic_preset = (PRESETS_GRAPHIC == subdirectory);
     LLSD preset_map;
@@ -571,6 +575,17 @@ void LLPresetsManager::loadPreset(const std::string& subdirectory, std::string n
                         }
                     }
                 }
+            }
+
+            // Preserve per-monitor HDR display calibration across all graphics preset loads (including
+            // older or Firestorm-imported presets that should never overwrite monitor nits calibration).
+            if (has_hdr_paper_white)
+            {
+                gSavedSettings.setF32("RenderHDR10PaperWhiteNits", saved_hdr_paper_white);
+            }
+            if (has_hdr_peak_nits)
+            {
+                gSavedSettings.setF32("RenderHDR10PeakNitsOverride", saved_hdr_peak_nits);
             }
 
             gSavedSettings.setString("PresetGraphicActive", name);

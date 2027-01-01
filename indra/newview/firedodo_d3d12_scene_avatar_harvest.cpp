@@ -28,6 +28,7 @@ namespace firedodo_d3d12_scene
                            U32 next, bool preparing, bool readyToGather, const char* phase, U32 worked);
     bool hasFirstBakeWorkLease(const FrameAvatarDecisionEntry& dec, U32 frame) noexcept;
     bool holdsStagedFirstBakeSeat(const FrameAvatarDecisionEntry& dec, U32 frame) noexcept; // crowd_prepass.cpp
+    void resetAvatarProxyCrossfadeState(U64 uuidLo, U64 uuidHi, std::uint8_t cov255) noexcept; // crowd_prepass.cpp
     bool retainsStagedFirstBakeBinds(const FrameAvatarDecisionEntry& dec, U32 frame) noexcept; // crowd_prepass.cpp
     bool rigSliceOwnerKeepsNear3D(const FrameAvatarDecisionEntry& owner, U32 frame) noexcept; // slice_cache.cpp
     bool isReplacedRigSlice(U32 sliceLive3DFrame, U32 ownerNewestLive3DFrame) noexcept; // slice_cache.cpp
@@ -120,21 +121,40 @@ namespace firedodo_d3d12_scene
                 : nullptr;
             if (gm != nullptr)
             {
-                return (gm->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_BLEND &&
-                        gm->mBaseColor.mV[3] < 0.004f);
+                const bool pbrIsMask = (gm->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_MASK);
+                const bool pbrIsBlend = (gm->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_BLEND);
+                if (pbrIsBlend && gm->mBaseColor.mV[3] < 0.004f)
+                {
+                    return true;
+                }
+                if (pbrIsMask && gm->mBaseColor.mV[3] < std::clamp(gm->mAlphaCutoff, 0.01f, 0.99f))
+                {
+                    return true;
+                }
+                if ((pbrIsMask || pbrIsBlend) &&
+                    isBuiltInInvisibleTexId(gm->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR]))
+                {
+                    return true;
+                }
+                return false;
             }
             if (te ? te->getColor().mV[3] < 0.004f : face && face->getFaceColor().mV[3] < 0.004f)
             {
                 return true;
             }
+            const LLMaterial* legacyMat = te ? te->getMaterialParams().get() : nullptr;
+            const bool usesAlpha = !legacyMat || legacyMat->getDiffuseAlphaMode() != LLMaterial::DIFFUSE_ALPHA_MODE_NONE;
             if (const LLViewerTexture* primTex = face ? face->getTexture() : nullptr)
             {
-                if (primTex->getID() == IMG_INVISIBLE)
+                if (primTex->getID() == IMG_INVISIBLE ||
+                    (usesAlpha && isBuiltInInvisibleTexId(primTex->getID())))
                 {
                     return true;
                 }
             }
-            if (te != nullptr && te->getID() == IMG_INVISIBLE)
+            if (te != nullptr &&
+                (te->getID() == IMG_INVISIBLE ||
+                 (usesAlpha && isBuiltInInvisibleTexId(te->getID()))))
             {
                 return true;
             }
@@ -145,7 +165,7 @@ namespace firedodo_d3d12_scene
         {
             const auto* volume = object.getVolume();
             if (!volume || index >= volume->getNumVolumeFaces() || index >= object.getNumTEs()) return false;
-            const auto& surface = volume->getVolumeFace(index);
+            const auto& surface = volume->peekVolumeFace(index);
             return surface.mNumVertices >= 3 && surface.mNumIndices >= 3 && !isFaceIntentionallyHidden(&object, face, index);
         }
 
@@ -1021,7 +1041,7 @@ namespace firedodo_d3d12_scene
                             return root.notNull() && !root->isDead() && !root->isHUDAttachment();
                         });
                 });
-            if (!anyWorldAttachment) return OutfitData::NoList;
+            if (!anyWorldAttachment && avatar.mLastUpdateReceivedCOFVersion == -1) return OutfitData::NoList;
         }
         return avatar.hasPendingAttachedMeshes() ? OutfitData::PendingMeshes : OutfitData::Complete;
     }
@@ -2884,11 +2904,11 @@ namespace firedodo_d3d12_scene
     clubAvatarLoop = {};
     attStageProfile = nullptr;
     bodyStageProfile = nullptr;
-    constexpr auto kMaxCrowdTexPrewarmBudget = std::chrono::microseconds(500);
+    constexpr auto kMaxCrowdTexPrewarmBudget = std::chrono::microseconds(1000);
     ClubClock::duration frameCrowdTexPrewarmSpent{};
     const auto& prewarmCutoverSt = nativeCutoverState();
     const U32 prewarmWorldTexCommitSerial = prewarmCutoverSt.worldTexCommitSerialAtomic.load(std::memory_order_acquire);
-    const bool skipCrowdTexPrewarm = isCameraMovingForBudget || (sActive3DCrowdCountThisFrame >= 12u);
+    const bool skipCrowdTexPrewarm = isCameraMovingForBudget || (sActive3DCrowdCountThisFrame >= 48u);
     auto prewarmAvatarTexturesForCrowd = [&](LLVOAvatar* avp, bool isSelfAvatar, bool isImpostorTarget, U32 cloudGoalDim) {
         if (!avp || avp->isDead()) return;
         const U32 effCloudGoalDim = isImpostorTarget
@@ -3324,9 +3344,18 @@ namespace firedodo_d3d12_scene
 
         // Round 128/140 (Step 2B): Animated Merged 3D Avatar Proxy path (opt-in FIREDODO_D3D12_ANIMATED_AVATAR_PROXY=1).
         // When ready, emits 1-3 GPU-skinned draws for the entire avatar and skips the 200-attachment harvest loop
-        // (unless dec.proxyDiscoveryHold is active, where proxy draws stay on screen while Step 2b discovers cold 3D slices).
-        if (dec.useAnimatedProxy)
+        // (unless dec.proxyDiscoveryHold or dec.proxyCrossfadeActive is active).
+        std::size_t crossfadeProxyDrawStart = 0u;
+        std::size_t crossfadeProxyDrawEnd = 0u;
+        std::size_t crossfadeProxyMatStart = 0u;
+        std::size_t crossfadeProxyMatEnd = 0u;
+        U32 crossfadeProxyEmittedCount = 0u;
+        bool crossfadeProxyEmittedThisAvatar = false;
+        if (dec.useAnimatedProxy || dec.proxyCrossfadeActive)
         {
+            const std::size_t drawStartBeforeProxy = mergedDraws.size();
+            const std::size_t matStartBeforeProxy = proxyMaterialDraws.size();
+            const U32 emittedBeforeProxy = dec.emitted3DDrawCount;
             const auto tProxyCall = sample2bAvClock ? ClubClock::now() : ClubClock::time_point{};
             const bool proxyEmitted = tryHarvestOrScheduleAnimatedAvatarProxy(
                 dec, attachments, proxyCapturesThisFrame, frameProxyDraws, frameProxyVerts, frameProxyTris);
@@ -3334,7 +3363,7 @@ namespace firedodo_d3d12_scene
             {
                 clubAvatarLoop.proxyMs += std::chrono::duration<double, std::milli>(ClubClock::now() - tProxyCall).count();
             }
-            if (proxyEmitted && !dec.proxyDiscoveryHold)
+            if (proxyEmitted && !dec.proxyDiscoveryHold && !dec.proxyCrossfadeActive)
             {
                 // R145: Step 2bOct rejects ready Animated Proxy attachments in O(1) via
                 // sRoFrameAttachmentOwners + sStep2bSuppressedAvPtrs; skip per-prim key stamping.
@@ -3344,6 +3373,18 @@ namespace firedodo_d3d12_scene
                 }
                 markObjKey64Rendered(avObjKey64);
                 continue;
+            }
+            if (proxyEmitted && dec.proxyCrossfadeActive)
+            {
+                crossfadeProxyDrawStart = drawStartBeforeProxy;
+                crossfadeProxyDrawEnd = mergedDraws.size();
+                crossfadeProxyMatStart = matStartBeforeProxy;
+                crossfadeProxyMatEnd = proxyMaterialDraws.size();
+                crossfadeProxyEmittedCount =
+                    (dec.emitted3DDrawCount >= emittedBeforeProxy)
+                        ? (dec.emitted3DDrawCount - emittedBeforeProxy)
+                        : 0u;
+                crossfadeProxyEmittedThisAvatar = true;
             }
             // Round 140/142 anti-invisibility & state-parity guard: If a ready proxy could not be
             // emitted while 3D was suppressed, unsuppress 3D fallback; and whenever !proxyEmitted
@@ -3359,6 +3400,28 @@ namespace firedodo_d3d12_scene
             {
                 dec.useAnimatedProxy = false;
                 dec.proxyDiscoveryHold = false;
+                if (dec.proxyCrossfadeActive)
+                {
+                    dec.proxyCrossfadeActive = false;
+                    dec.ditherCoverage3D = 255u;
+                    dec.ditherCoverageImpostor = 0u;
+                    resetAvatarProxyCrossfadeState(dec.uuidLo, dec.uuidHi, 255u);
+                    // Step 2a may already have emitted rigged 3D draws for this avatar at partial
+                    // Bayer coverage; restore them to 100% solid so the avatar never fades out.
+                    for (auto& existingDraw : mergedDraws)
+                    {
+                        if (!existingDraw.isProxyPerVertexMaterial &&
+                            existingDraw.ditherCoverage255 >= 1u &&
+                            existingDraw.ditherCoverage255 <= 254u &&
+                            (existingDraw.riggedAvatarId == dec.avLocalId ||
+                             (existingDraw.drawId != 0u &&
+                              sRoFrameAttachmentOwners.findByObjLocalId(existingDraw.drawId) == di)))
+                        {
+                            existingDraw.ditherCoverage255 = 255u;
+                            existingDraw.invertBayerDither = 0u;
+                        }
+                    }
+                }
             }
         }
 
@@ -5000,10 +5063,10 @@ namespace firedodo_d3d12_scene
         }
         else if (!dec.isSelf && dec.isJellyDoll)
         {
-            // RC-JELLY-3: ALL AOA_JELLYDOLL avatars render exclusively as flat solid-color 2D Impostors at all distances
-            // (eliminating < 22m 3D LLPolyMesh CPU skinning stalls and overlapping joint seams).
+            // Render AOA_JELLYDOLL avatars either into their 2D impostor bake or directly as
+            // solid-color 3D silhouettes in the main view when Animated Proxy mode disables 2D bakes.
             stampAllAvatarAttachmentsRendered(avatarp, attachments, dec.attachmentDirtyEpoch);
-            if (bakingThisAvatar)
+            if (bakingThisAvatar || !dec.suppress3DInMainView)
             {
                 if (avatarp->mRoot)
                 {
@@ -5731,16 +5794,50 @@ namespace firedodo_d3d12_scene
             // for lockstep compaction (without a complete previous 3D mesh) OR emitted literally 0
             // 3D draws this frame (e.g. gen-wait, unbuilt VBOs, source-lod, upload-cap, frustum entry),
             // emit its live Animated Proxy on this exact frame so it NEVER flashes invisible (3d -> none)!
+            // Fynd 8 safety invariant: if a crossfade proxy was emitted this frame while 3D produced
+            // zero live draws (or was deferred into async packing), promote the already-emitted proxy
+            // draws back to 100% solid and hold crossfade at 0 so the avatar never fades into nothing.
+            const U32 actual3DDrawsEmitted =
+                (dec.emitted3DDrawCount >= crossfadeProxyEmittedCount)
+                    ? (dec.emitted3DDrawCount - crossfadeProxyEmittedCount)
+                    : 0u;
+            if (dec.proxyCrossfadeActive && crossfadeProxyEmittedThisAvatar &&
+                (actual3DDrawsEmitted == 0u || deferredAsyncThisFrame))
+            {
+                for (std::size_t pd = crossfadeProxyDrawStart;
+                     pd < crossfadeProxyDrawEnd && pd < mergedDraws.size();
+                     ++pd)
+                {
+                    mergedDraws[pd].ditherCoverage255 = 255u;
+                    mergedDraws[pd].invertBayerDither = 0u;
+                }
+                for (std::size_t pm = crossfadeProxyMatStart;
+                     pm < crossfadeProxyMatEnd && pm < proxyMaterialDraws.size();
+                     ++pm)
+                {
+                    proxyMaterialDraws[pm].ditherCoverage255 = 255u;
+                    proxyMaterialDraws[pm].invertBayerDither = 0u;
+                }
+                dec.proxyCrossfadeActive = false;
+                dec.useAnimatedProxy = true;
+                dec.ditherCoverage3D = 0u;
+                dec.ditherCoverageImpostor = 0u;
+                resetAvatarProxyCrossfadeState(dec.uuidLo, dec.uuidHi, 0u);
+            }
             const bool zeroDrawOrDeferredProxyFallback =
                 !dec.isSelf && !dec.isJellyDoll && !dec.isInvisible && !dec.isCloudUnready &&
                 !dec.suppress3DInMainView && !dec.useAnimatedProxy && !dec.emitImpostorBillboard &&
                 !bakingThisAvatar && dec.hasReadyAnimatedProxy && avLocalId != 0u &&
-                (dec.emitted3DDrawCount == 0u ||
+                (actual3DDrawsEmitted == 0u ||
                  (deferredAsyncThisFrame && !hasPreviousMainAvatarMesh(dec, frameNum)));
             if (zeroDrawOrDeferredProxyFallback)
             {
                 const std::uint16_t savedActiveHarvestDecIdx = activeHarvestAvatarDecIdx;
                 activeHarvestAvatarDecIdx = 0u;
+                dec.proxyCrossfadeActive = false;
+                dec.ditherCoverage3D = 0u;
+                dec.ditherCoverageImpostor = 0u;
+                resetAvatarProxyCrossfadeState(dec.uuidLo, dec.uuidHi, 0u);
                 dec.useAnimatedProxy = true;
                 const auto tProxyFbCall = sample2bAvClock ? ClubClock::now() : ClubClock::time_point{};
                 const bool proxyFallbackEmitted = tryHarvestOrScheduleAnimatedAvatarProxy(

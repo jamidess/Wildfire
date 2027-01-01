@@ -6,9 +6,10 @@ if (NOT DEFINED VIEWER_SHORT_VERSION) # will be true in indra/, false in indra/n
     if(NOT VIEWER_CHANNEL MATCHES "^Wildfire( [A-Za-z0-9_-]+)*$")
         message(FATAL_ERROR "Use a Wildfire channel, for example 'Wildfire Beta'.")
     endif()
-    # <FS:Ansariel> Use own version file to avoid LL's year-as-major-version thing
-    # set(VIEWER_VERSION_BASE_FILE "${CMAKE_CURRENT_SOURCE_DIR}/newview/VIEWER_VERSION.txt")
-    set(VIEWER_VERSION_BASE_FILE "${CMAKE_CURRENT_SOURCE_DIR}/newview/VIEWER_VERSION_FS.txt")
+    # Wildfire uses its own semantic version file (VIEWER_VERSION_WILDFIRE.txt)
+    # while preserving upstream Firestorm (VIEWER_VERSION_FS.txt) and Linden Lab
+    # (VIEWER_VERSION.txt) versions for About parity display and UI generation labels.
+    set(VIEWER_VERSION_BASE_FILE "${CMAKE_CURRENT_SOURCE_DIR}/newview/VIEWER_VERSION_WILDFIRE.txt")
 
     if ( EXISTS ${VIEWER_VERSION_BASE_FILE} )
         file(STRINGS ${VIEWER_VERSION_BASE_FILE} VIEWER_SHORT_VERSION REGEX "^[0-9]+\\.[0-9]+\\.[0-9]+")
@@ -25,6 +26,19 @@ if (NOT DEFINED VIEWER_SHORT_VERSION) # will be true in indra/, false in indra/n
     else ( EXISTS ${VIEWER_VERSION_BASE_FILE} )
         message(SEND_ERROR "Cannot get viewer version from '${VIEWER_VERSION_BASE_FILE}'") 
     endif ( EXISTS ${VIEWER_VERSION_BASE_FILE} )
+
+    # Upstream Firestorm base version and viewer generation (for About & UI mode labels)
+    set(VIEWER_VERSION_FS_FILE "${CMAKE_CURRENT_SOURCE_DIR}/newview/VIEWER_VERSION_FS.txt")
+    set(VIEWER_VERSION_FS "unknown")
+    set(VIEWER_VERSION_FS_MAJOR 7)
+    if (EXISTS ${VIEWER_VERSION_FS_FILE})
+        file(STRINGS ${VIEWER_VERSION_FS_FILE} VIEWER_VERSION_FS LIMIT_COUNT 1)
+        string(STRIP "${VIEWER_VERSION_FS}" VIEWER_VERSION_FS)
+        if (VIEWER_VERSION_FS MATCHES "^([0-9]+)\\.[0-9]+\\.[0-9]+")
+            set(VIEWER_VERSION_FS_MAJOR "${CMAKE_MATCH_1}")
+        endif ()
+        message(STATUS "Upstream Firestorm base version: ${VIEWER_VERSION_FS} (generation ${VIEWER_VERSION_FS_MAJOR})")
+    endif ()
 
     # <FS:PP>
     set(VIEWER_VERSION_LL_FILE "${CMAKE_CURRENT_SOURCE_DIR}/newview/VIEWER_VERSION.txt")

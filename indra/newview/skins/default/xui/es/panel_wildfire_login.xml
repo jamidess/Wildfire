@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<panel name="panel_login">
+  <panel.string name="forgot_password_url">http://secondlife.com/account/request.php?lang=es</panel.string>
+  <panel.string name="ServerComboTooltip">Una cuadrícula existente o su URI</panel.string>
+  <panel name="login">
+    <panel.string name="another_account">Otra cuenta</panel.string>
+    <panel.string name="welcome">Te damos la bienvenida</panel.string>
+    <panel.string name="password_needed">falta la contraseña</panel.string>
+    <panel.string name="ask_username">Escribe tu nombre de usuario para iniciar sesión.</panel.string>
+    <panel.string name="ask_password">Escribe la contraseña de esta cuenta para iniciar sesión.</panel.string>
+    <panel.string name="new_password">Nueva contraseña</panel.string>
+    <panel.string name="saved_password">Usar la contraseña guardada</panel.string>
+    <panel.string name="add_grid">Añadir una cuadrícula...</panel.string>
+    <panel.string name="mode">Modo:</panel.string>
+    <panel.string name="version">Versión [VERSION]</panel.string>
+    <panel.string name="pause_film">Pausar vídeo</panel.string>
+    <panel.string name="play_film">Reproducir vídeo</panel.string>
+    <wildfire_field label="Nombre de usuario" name="username_edit" tool_tip="El nombre de usuario que elegiste al registrarte, como bobsmith12 o Steller Sunshine" />
+    <wildfire_field label="Contraseña" name="password_edit" />
+    <wildfire_button label="Mostrar" name="password_show_btn" tool_tip="Mostrar la contraseña" />
+    <wildfire_button label="Ocultar" name="password_hide_btn" tool_tip="Ocultar la contraseña" />
+    <wildfire_button label="Recordar el nombre" name="remember_username_check" />
+    <wildfire_button label="Recordar la contraseña" name="remember_check" />
+    <wildfire_button label="Iniciar sesión" name="connect_btn" />
+    <panel name="start_location_panel">
+      <wildfire_pick label="Nombre de la región" name="start_location_combo" tool_tip="Posición inicial">
+        <wildfire_pick.item label="Mi última posición" name="MyLastLocation" />
+        <wildfire_pick.item label="Mi Base" name="MyHome" />
+        <wildfire_pick.item label="Escribir el nombre de la región..." name="Typeregionname" />
+      </wildfire_pick>
+    </panel>
+    <panel name="grid_panel">
+      <wildfire_pick label="Dirección de la cuadrícula" name="server_combo" />
+    </panel>
+    <wildfire_button label="Nueva contraseña" name="password_new_btn" />
+    <wildfire_button label="Quitar la cuenta" name="remove_user_btn" tool_tip="Quitar este nombre de usuario" />
+    <wildfire_button label="Otra cuenta" name="another_account_btn" />
+    <wildfire_button label="Cuentas guardadas" name="saved_accounts_btn" />
+    <wildfire_button label="Preferencias" name="preferences_btn" />
+    <wildfire_button label="Estado de la cuadrícula" name="grid_status_btn" />
+    <wildfire_button label="¿Olvidaste la contraseña?" name="forgot_password_btn" />
+    <wildfire_button label="Crear una cuenta" name="create_account_btn" />
+    <wildfire_pick name="mode_combo" tool_tip="Elige el estilo de visor que mejor conozcas para ajustar los valores predeterminados.">
+      <wildfire_pick.item label="Moderno" name="Modern" />
+      <wildfire_pick.item label="Híbrido" name="Hybrid" />
+      <wildfire_pick.item label="Texto" name="Text" />
+    </wildfire_pick>
+    <wildfire_button label="Pantalla de inicio clásica" name="firestorm_login_btn" />
+  </panel>
+</panel>

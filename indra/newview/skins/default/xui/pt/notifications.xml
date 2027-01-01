@@ -6284,4 +6284,11 @@ Gostaria de salvá-las primeiro?
 			<button name="Cancel" text="Cancelar"/>
 		</form>
 	</notification>
+
+	<notification name="WildfireLoginStopped">
+Da última vez, o [APP_NAME] foi encerrado enquanto a nova tela de login era aberta, por isso você está vendo a clássica.
+
+Você pode tentar a nova outra vez: escolha "Nova tela de login" no menu Visualizador.
+	</notification>
+
 </notifications>

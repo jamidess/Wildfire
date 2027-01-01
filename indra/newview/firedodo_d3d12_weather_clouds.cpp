@@ -5,11 +5,13 @@
  * @brief Native D3D12 Phase 4: 2D world-space Cloud Coverage Map (SRV 8253u),
  *        one-time GPU-baked 128^3 + 32^3 Perlin-Worley 3D noise textures,
  *        quarter-res volumetric 3D clouds with 4-frame temporal reprojection (SRV 8254u),
- *        and Region Water 9C Step 3 terrain heightfield upload (SRV 8255u).
+ *        and the upload of the land around the camera for the waves (SRV 8255u).
  */
 
 #include "firedodo_d3d12_weather_clouds.h"
-#include "firedodo_d3d12_pipelines_internal.h"
+#include "firedodo_d3d12_kept_surfaces_internal.h"
+#include "firedodo_d3d12_nextgen_targets_internal.h"
+#include "firedodo_d3d12_pso_library_internal.h"
 
 #include <algorithm>
 #include <cmath>
@@ -265,7 +267,8 @@ cbuffer VolCloudsCB : register(b0)
     float4 uLightningParams;          // x=flashIntensity[0..1], yz=boltDirXY, w=farZ
     float4 uPrevCamDeltaAndPad;       // xyz=prevCamDelta, w=unused
     uint4  uDims;                     // x=fullW, y=fullH, z=qW, w=qH
-    uint4  uFrameAndFlags;            // x=frameIdx, y=flags(bit0=revZ, bit1=histValid, bit2=hasReactive), zw=pad
+    uint4  uFrameAndFlags;            // x=frameIdx, y=flags(bit0=revZ, bit1=histValid, bit2=hasReactive, bit3=hasAlphaOptDepth, bit4=hasPreAlphaHdr), zw=pad
+    float4 uDeck;                     // rgb=light on white things below closed clouds (linear), w=how closed they are (WeatherDaylight)
 };
 
 Texture2D<float>    gCloudMap2D     : register(t0);
@@ -275,10 +278,12 @@ Texture2D<float>    gSceneDepth     : register(t3);
 Texture2D<float4>   gPrevCloudsHist : register(t4);
 RWTexture2D<float4> gCurrCloudsOut  : register(u0);
 
-Texture2D<float4>   gVolCloudsSrv     : register(t5);
-Texture2D<float>    gSceneDepthComp   : register(t6);
-Texture2D<float>    gReactiveMaskComp : register(t7);
-RWTexture2D<float4> gWorldHdrUav      : register(u1);
+Texture2D<float4>   gVolCloudsSrv      : register(t5);
+Texture2D<float>    gSceneDepthComp    : register(t6);
+Texture2D<float>    gReactiveMaskComp  : register(t7);
+Texture2D<uint>     gAlphaOptDepthComp : register(t8);
+Texture2D<float4>   gPreAlphaHdrComp   : register(t9);
+RWTexture2D<float4> gWorldHdrUav       : register(u1);
 
 SamplerState sLinearWrap  : register(s0);
 SamplerState sLinearClamp : register(s1);
@@ -338,6 +343,17 @@ bool vcIntersectSphereLayer(float rayDirZ, float hLayer, out float tNeg, out flo
     tNeg = -b - s;
     tPos = -b + s;
     return true;
+}
+
+// How much of a cloud so far away [m] is left to see, and how much haze there is in front of it
+float vcSeenFrom(float t)
+{
+    return 1.0f - smoothstep(3200.0f, 6600.0f, t);
+}
+
+float vcHaze(float t)
+{
+    return 0.72f * saturate((t - 2200.0f) * (1.0f / 4200.0f));
 }
 
 float vcSampleCloudDensity(float3 pCamRel, float3 camPos, bool useDetail)
@@ -492,6 +508,7 @@ void CSWeatherVolCloudsRaymarch(uint3 dtid : SV_DispatchThreadID)
     const float3 ambBot = max(uSkyHorizonAndCloudCov.rgb, float3(0.015f, 0.018f, 0.024f)) * lerp(0.62f, 0.30f, darkness);
     const float3 horizonHazeCol = max(uSkyHorizonAndCloudCov.rgb, float3(0.015f, 0.018f, 0.024f));
     const float3 cloudTint = max(uCloudColorAndBlend.rgb, float3(0.25f, 0.25f, 0.28f));
+    const float deckContrast = lerp(0.22f, 0.50f, darkness);
 
     // Storm sheet-lightning angular glow concentrated near the active bolt bearing
     const float flashInt = saturate(uLightningParams.x);
@@ -541,13 +558,18 @@ void CSWeatherVolCloudsRaymarch(uint3 dtid : SV_DispatchThreadID)
             float3 stepRadiance =
                 (sunLight * (beer * powder * (0.55f + 2.65f * phase)) + ambCol * (0.65f + 0.35f * beer) + lightningCol) * cloudTint;
 
-            // Aerial perspective melts far horizon clouds smoothly into the EEP horizon sky haze
-            const float aerialBlend = saturate((t - 2200.0f) * (1.0f / 4200.0f));
-            stepRadiance = lerp(stepRadiance, horizonHazeCol, aerialBlend * 0.72f);
+            // From below, a closed deck shines with the light that it lets through: about as bright as white things on
+            // the ground, darker where it is thick.
+            const float thick = 1.0f - exp(-sunTau * 0.42f);
+            const float3 deckRadiance = uDeck.rgb * ((0.50f + 0.75f * saturate(rayDir.z)) * lerp(1.0f + deckContrast, 1.0f - deckContrast, thick));
+            stepRadiance = lerp(stepRadiance, deckRadiance + lightningCol * cloudTint, uDeck.w);
+
+            // The haze in front of a closed deck has the colour of the deck near the horizon. For open clouds: see below.
+            stepRadiance = lerp(stepRadiance, horizonHazeCol, vcHaze(t) * uDeck.w);
 
             const float stepExt = dens * stepLen;
             const float stepTrans = exp(-stepExt);
-            const float distFade = (1.0f - smoothstep(3200.0f, 6600.0f, t)) * horizonElevFade;
+            const float distFade = lerp(1.0f - smoothstep(6000.0f, kMaxCloudDist, t), vcSeenFrom(t) * horizonElevFade, uDeck.w);
             const float effTrans = lerp(1.0f, stepTrans, distFade);
             const float contrib = transmittance * (1.0f - effTrans);
             accumLight += stepRadiance * contrib;
@@ -561,6 +583,14 @@ void CSWeatherVolCloudsRaymarch(uint3 dtid : SV_DispatchThreadID)
             }
         }
     }
+
+    // Far away open clouds melt into the haze, which has the colour of the sky behind them. That has to be done to the sum:
+    // when it was taken from every step, forty thin steps far away still added up to a dark band that ended sharply just
+    // above the horizon. A closed deck hides the sky all the way down.
+    const float meanDist = (weightSum > 1e-4f) ? (weightedDist / weightSum) : tStart;
+    const float left = lerp(vcSeenFrom(meanDist) * horizonElevFade * (1.0f - vcHaze(meanDist)), 1.0f, uDeck.w);
+    accumLight *= left;
+    transmittance = lerp(1.0f, transmittance, left);
 
     float4 curCloud = float4(min(accumLight, float3(24.0f, 24.0f, 24.0f)), saturate(transmittance));
 
@@ -648,25 +678,89 @@ void CSWeatherVolCloudsComposite(uint3 dtid : SV_DispatchThreadID)
         return;
     }
 
-    float reactiveKeep = 1.0f;
-    if ((uFrameAndFlags.y & 4u) != 0u)
-    {
-        const float react = saturate(gReactiveMaskComp.Load(int3(px, 0)));
-        reactiveKeep = isSky ? (1.0f - react * 0.70f) : (1.0f - react);
-    }
-
-    const float effBlend = saturate(blendW * depthVis * reactiveKeep);
-    if (effBlend <= 1e-3f)
-    {
-        return;
-    }
     const float4 hdr = gWorldHdrUav[px];
     if (any(isnan(hdr.rgb)) || any(isinf(hdr.rgb)))
     {
         return;
     }
+
+    const bool hasReactive = ((uFrameAndFlags.y & 4u) != 0u);
+    const bool hasAlphaOptDepth = ((uFrameAndFlags.y & 8u) != 0u);
+    const bool hasPreAlphaHdr = ((uFrameAndFlags.y & 16u) != 0u);
+
+    float3 preAlphaSky = float3(0.0f, 0.0f, 0.0f);
+    bool preAlphaValid = false;
+    if (hasPreAlphaHdr)
+    {
+        const float3 rawPre = gPreAlphaHdrComp.Load(int3(px, 0)).rgb;
+        if (all(isfinite(rawPre)))
+        {
+            preAlphaSky = max(rawPre, 0.0f);
+            preAlphaValid = true;
+        }
+    }
+
+    // Physical foreground-alpha transmittance: alpha-blended tree foliage / glass does not write
+    // opaque depth (so isSky == true). Using exact log-domain optical depth + pre-alpha sky color
+    // composites volumetric clouds strictly BEHIND foreground alpha geometry without bleaching leaves.
+    float alphaTrans = 1.0f;
+    if (hasAlphaOptDepth)
+    {
+        const uint tauQ = gAlphaOptDepthComp.Load(int3(px, 0));
+        if (tauQ > 0u)
+        {
+            alphaTrans = exp(-float(tauQ) * (1.0f / 4096.0f));
+        }
+        else if (hasReactive)
+        {
+            alphaTrans = 1.0f - saturate(gReactiveMaskComp.Load(int3(px, 0)));
+        }
+    }
+    else
+    {
+        if (hasReactive)
+        {
+            alphaTrans = 1.0f - saturate(gReactiveMaskComp.Load(int3(px, 0)));
+        }
+        if (preAlphaValid)
+        {
+            // Darkening coverage over pre-alpha sky (unaffected by additive VolRays sunbeams):
+            // catches LDR alpha-blended foliage cleanly even when DXR optical depth is inactive.
+            const float3 darkCover = max(preAlphaSky - max(hdr.rgb, 0.0f), 0.0f);
+            const float maxDark = max(darkCover.r, max(darkCover.g, darkCover.b));
+            const float skyRef = max(0.06f, max(preAlphaSky.r, max(preAlphaSky.g, preAlphaSky.b)));
+            const float darkAlphaCov = smoothstep(0.025f, 0.14f, maxDark / skyRef);
+            alphaTrans = min(alphaTrans, 1.0f - darkAlphaCov);
+        }
+    }
+
+    if (alphaTrans <= 1e-3f)
+    {
+        return;
+    }
+
+    const float effBlend = saturate(blendW * depthVis);
+    if (effBlend <= 1e-3f)
+    {
+        return;
+    }
     const float effTrans = lerp(1.0f, saturate(cloud.a), effBlend);
-    const float3 outRgb = max(hdr.rgb, 0.0f) * effTrans + max(cloud.rgb, 0.0f) * effBlend;
+    float3 outRgb;
+    if (preAlphaValid)
+    {
+        // Exact compositing behind foreground alpha:
+        // hdr = C_fg + T_alpha * C_sky  =>  C_fg + T_alpha * (C_sky * effTrans + cloud * effBlend)
+        //                                 = hdr + T_alpha * (C_sky * (effTrans - 1) + cloud * effBlend)
+        outRgb = max(
+            max(hdr.rgb, 0.0f) + alphaTrans * (preAlphaSky * (effTrans - 1.0f) + max(cloud.rgb, 0.0f) * effBlend),
+            0.0f);
+    }
+    else
+    {
+        const float scaledBlend = effBlend * alphaTrans;
+        const float scaledTrans = lerp(1.0f, saturate(cloud.a), scaledBlend);
+        outRgb = max(hdr.rgb, 0.0f) * scaledTrans + max(cloud.rgb, 0.0f) * scaledBlend;
+    }
     gWorldHdrUav[px] = float4(outRgb, hdr.a);
 }
 )");
@@ -679,7 +773,6 @@ void CSWeatherVolCloudsComposite(uint3 dtid : SV_DispatchThreadID)
         constexpr float kCloudMapSpanM = 2048.0f;
         constexpr U32 kCloudShapeNoiseDim = 64u;
         constexpr U32 kCloudDetailNoiseDim = 32u;
-        constexpr U32 kTerrainHeightDim = 256u;
 
         struct CloudMapRootConstsCpu
         {
@@ -706,7 +799,7 @@ void CSWeatherVolCloudsComposite(uint3 dtid : SV_DispatchThreadID)
             std::array<float, 4> prevCamDeltaAndPad;
             std::array<U32, 4> dims;
             std::array<U32, 4> frameAndFlags;
-            std::array<U32, 4> pad256;
+            std::array<float, 4> deck;
         };
         static_assert(sizeof(VolCloudsCbCpu) == 336u);
         constexpr std::size_t kVolCloudsCbSlotStride = 512u;
@@ -938,30 +1031,11 @@ void CSWeatherVolCloudsComposite(uint3 dtid : SV_DispatchThreadID)
             }
         }
 
-        if (!ng.weatherCloudMapPso)
-        {
-            const char* hlsl = firedodoGetNativeWeatherCloudMapHlsl();
-            std::vector<std::uint8_t> csBytes;
-            if (!compileDirectNativeHlslCached(
-                    "weather_cloudmap2d_cs_v4", hlsl,
-                    "CSWeatherCloudMap2D", "cs_5_0", csBytes) ||
-                csBytes.empty())
-            {
-                ng.weatherCloudMapInitFailed = true;
-                return false;
-            }
-            D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc = {};
-            psoDesc.pRootSignature = ng.weatherCloudMapRootSig;
-            psoDesc.CS = {csBytes.data(), csBytes.size()};
-            if (FAILED(dev->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&ng.weatherCloudMapPso))) ||
-                !ng.weatherCloudMapPso)
-            {
-                ng.weatherCloudMapInitFailed = true;
-                return false;
-            }
-        }
-
-        return true;
+        return ensurePassPipelines(ng.weatherCloudMapInitFailed, [&]() noexcept {
+            return compileAndCreateSm50ComputePsoLocked(
+                dev, ng.weatherCloudMapRootSig, "weather_cloudmap2d_cs_v4", firedodoGetNativeWeatherCloudMapHlsl(),
+                "CSWeatherCloudMap2D", ng.weatherCloudMapPso);
+        });
     }
 
     bool recordDirectNativeWeatherCloudMapPassLocked(
@@ -983,14 +1057,26 @@ void CSWeatherVolCloudsComposite(uint3 dtid : SV_DispatchThreadID)
         const float snapY = std::floor(ctx.camOrigin[1] / kTexelWorldM) * kTexelWorldM;
         ctx.ng.weatherCloudMapOriginXY = {snapX, snapY};
 
+        const bool clearWeatherOnly =
+            ctx.weatherSnap.active &&
+            (ctx.weatherSnap.targetPreset == firedodo_weather::WeatherPresetId::Clear) &&
+            !ctx.weatherSnap.coastalFrontActive;
         const float effCov = ctx.weatherSnap.active
-            ? std::clamp(std::max(ctx.weatherSnap.cloudCoverage * ctx.weatherSnap.cloudBlendWeight, ctx.eepCloudCoverage), 0.0f, 1.0f)
+            ? (clearWeatherOnly
+                ? std::clamp(ctx.weatherSnap.cloudCoverage * ctx.weatherSnap.cloudBlendWeight, 0.0f, 1.0f)
+                : std::clamp(std::max(ctx.weatherSnap.cloudCoverage * ctx.weatherSnap.cloudBlendWeight, ctx.eepCloudCoverage), 0.0f, 1.0f))
             : std::clamp(ctx.eepCloudCoverage, 0.0f, 1.0f);
-        const float driftX = ctx.weatherSnap.cloudDriftXY[0];
-        const float driftY = ctx.weatherSnap.cloudDriftXY[1];
+        const auto regCloudOff = computeRegionModOffsetXY(ctx.regionHandle, 2048u);
+        auto wrapCloud2048 = [](float v) noexcept -> float {
+            float w = std::fmod(v, 2048.0f);
+            if (w < 0.0f) w += 2048.0f;
+            return w;
+        };
+        const float driftX = wrapCloud2048(ctx.weatherSnap.cloudDriftXY[0] - regCloudOff[0]);
+        const float driftY = wrapCloud2048(ctx.weatherSnap.cloudDriftXY[1] - regCloudOff[1]);
 
         CloudMapRootConstsCpu rc{};
-        rc.originAndSpan = {snapX, snapY, kCloudMapSpanM, ctx.weatherSnap.weatherTimeSec};
+        rc.originAndSpan = {snapX, snapY, kCloudMapSpanM, ctx.weatherSnap.cloudTimeSec};
         rc.covAndWind = {effCov, ctx.weatherSnap.cloudDarkness, driftX, driftY};
         rc.frontGeo = {
             ctx.weatherSnap.coastalFrontOriginXY[0],
@@ -1118,7 +1204,14 @@ void CSWeatherVolCloudsComposite(uint3 dtid : SV_DispatchThreadID)
             {
                 if (ng.weatherVolCloudsHistoryD3D12[i])
                 {
-                    ng.weatherVolCloudsHistoryD3D12[i]->Release();
+                    // The pictures that are still on their way may read them.
+                    const U64 oldBytes = static_cast<U64>(ng.weatherVolCloudsWidth) * ng.weatherVolCloudsHeight * 8u;
+                    try
+                    {
+                        st.deferredReleaseQueue.push_back(
+                            {ng.weatherVolCloudsHistoryD3D12[i], st.directPresentFenceValue + 1u, oldBytes});
+                    }
+                    catch (...) { ng.weatherVolCloudsHistoryD3D12[i]->Release(); }
                     ng.weatherVolCloudsHistoryD3D12[i] = nullptr;
                 }
             }
@@ -1133,10 +1226,10 @@ void CSWeatherVolCloudsComposite(uint3 dtid : SV_DispatchThreadID)
             histDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
             for (U32 i = 0u; i < 2u; ++i)
             {
-                if (FAILED(dev->CreateCommittedResource(
-                        &defHeap, D3D12_HEAP_FLAG_NONE, &histDesc,
+                if (FAILED(firedodo_d3d12_kept_surfaces::createWorldSurface(
+                        dev, &defHeap, D3D12_HEAP_FLAG_NONE, &histDesc,
                         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        nullptr, IID_PPV_ARGS(&ng.weatherVolCloudsHistoryD3D12[i]))) ||
+                        nullptr, &ng.weatherVolCloudsHistoryD3D12[i])) ||
                     !ng.weatherVolCloudsHistoryD3D12[i])
                 {
                     ng.weatherVolCloudsInitFailed = true;
@@ -1152,7 +1245,7 @@ void CSWeatherVolCloudsComposite(uint3 dtid : SV_DispatchThreadID)
             ng.lastBoundWeatherVolClouds = nullptr;
         }
 
-        // 3. Noise bake root sig & PSO
+        // 3. Noise bake root sig
         if (!ng.weatherCloudBakeRootSig)
         {
             D3D12_DESCRIPTOR_RANGE uavRange = {};
@@ -1195,30 +1288,8 @@ void CSWeatherVolCloudsComposite(uint3 dtid : SV_DispatchThreadID)
                 return false;
             }
         }
-        if (!ng.weatherCloudBakePso)
-        {
-            const char* hlsl = firedodoGetNativeWeatherCloudNoiseBakeHlsl();
-            std::vector<std::uint8_t> csBytes;
-            if (!compileDirectNativeHlslCached(
-                    "weather_cloudnoise_bake_cs_v3", hlsl,
-                    "CSWeatherBakeCloudNoise3D", "cs_5_0", csBytes) ||
-                csBytes.empty())
-            {
-                ng.weatherVolCloudsInitFailed = true;
-                return false;
-            }
-            D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc = {};
-            psoDesc.pRootSignature = ng.weatherCloudBakeRootSig;
-            psoDesc.CS = {csBytes.data(), csBytes.size()};
-            if (FAILED(dev->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&ng.weatherCloudBakePso))) ||
-                !ng.weatherCloudBakePso)
-            {
-                ng.weatherVolCloudsInitFailed = true;
-                return false;
-            }
-        }
 
-        // 4. Separate tight Root Signatures & PSOs for Raymarch (t0..t4, u0) and Composite (t5..t7, u1)
+        // 4. Separate tight Root Signatures for Raymarch (t0..t4, u0) and Composite (t5..t7, u1)
         //    so no root descriptor table is ever left unbound or state-crossed across barriers.
         D3D12_STATIC_SAMPLER_DESC vcSamps[2] = {};
         vcSamps[0].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
@@ -1289,7 +1360,7 @@ void CSWeatherVolCloudsComposite(uint3 dtid : SV_DispatchThreadID)
         {
             D3D12_DESCRIPTOR_RANGE compRanges[2] = {};
             compRanges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-            compRanges[0].NumDescriptors = 3u;
+            compRanges[0].NumDescriptors = 5u; // t5=currHist, t6=depth, t7=reactiveMask, t8=alphaOptDepth, t9=preAlphaHdr
             compRanges[0].BaseShaderRegister = 5u;
             compRanges[0].RegisterSpace = 0u;
             compRanges[0].OffsetInDescriptorsFromTableStart = 0u;
@@ -1297,7 +1368,7 @@ void CSWeatherVolCloudsComposite(uint3 dtid : SV_DispatchThreadID)
             compRanges[1].NumDescriptors = 1u;
             compRanges[1].BaseShaderRegister = 1u;
             compRanges[1].RegisterSpace = 0u;
-            compRanges[1].OffsetInDescriptorsFromTableStart = 3u;
+            compRanges[1].OffsetInDescriptorsFromTableStart = 5u;
 
             D3D12_ROOT_PARAMETER params[2] = {};
             params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
@@ -1337,52 +1408,23 @@ void CSWeatherVolCloudsComposite(uint3 dtid : SV_DispatchThreadID)
             (void)ng.weatherVolCloudsCompRootSig->SetName(L"Firedodo_WeatherVolCloudsCompRootSig");
         }
 
-        if (!ng.weatherVolCloudsRaymarchPso || !ng.weatherVolCloudsCompositePso)
+        if (ng.weatherCloudBakePso && ng.weatherVolCloudsRaymarchPso && ng.weatherVolCloudsCompositePso)
         {
-            const char* hlsl = firedodoGetNativeWeatherVolCloudsHlsl();
-            if (!ng.weatherVolCloudsRaymarchPso)
-            {
-                std::vector<std::uint8_t> csBytes;
-                if (!compileDirectNativeHlslCached(
-                        "weather_volclouds_raymarch_cs_v4", hlsl,
-                        "CSWeatherVolCloudsRaymarch", "cs_5_0", csBytes) ||
-                    csBytes.empty())
-                {
-                    ng.weatherVolCloudsInitFailed = true;
-                    return false;
-                }
-                D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc = {};
-                psoDesc.pRootSignature = ng.weatherVolCloudsRootSig;
-                psoDesc.CS = {csBytes.data(), csBytes.size()};
-                if (FAILED(dev->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&ng.weatherVolCloudsRaymarchPso))))
-                {
-                    ng.weatherVolCloudsInitFailed = true;
-                    return false;
-                }
-            }
-            if (!ng.weatherVolCloudsCompositePso)
-            {
-                std::vector<std::uint8_t> csBytes;
-                if (!compileDirectNativeHlslCached(
-                        "weather_volclouds_composite_cs_v3", hlsl,
-                        "CSWeatherVolCloudsComposite", "cs_5_0", csBytes) ||
-                    csBytes.empty())
-                {
-                    ng.weatherVolCloudsInitFailed = true;
-                    return false;
-                }
-                D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc = {};
-                psoDesc.pRootSignature = ng.weatherVolCloudsCompRootSig;
-                psoDesc.CS = {csBytes.data(), csBytes.size()};
-                if (FAILED(dev->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&ng.weatherVolCloudsCompositePso))))
-                {
-                    ng.weatherVolCloudsInitFailed = true;
-                    return false;
-                }
-            }
+            return true;
         }
-
-        return true;
+        return ensurePassPipelines(ng.weatherVolCloudsInitFailed, [&]() noexcept {
+            const char* hlsl = firedodoGetNativeWeatherVolCloudsHlsl();
+            const bool bake = compileAndCreateSm50ComputePsoLocked(
+                dev, ng.weatherCloudBakeRootSig, "weather_cloudnoise_bake_cs_v3", firedodoGetNativeWeatherCloudNoiseBakeHlsl(),
+                "CSWeatherBakeCloudNoise3D", ng.weatherCloudBakePso);
+            const bool raymarch = compileAndCreateSm50ComputePsoLocked(
+                dev, ng.weatherVolCloudsRootSig, "weather_volclouds_raymarch_cs_v5", hlsl,
+                "CSWeatherVolCloudsRaymarch", ng.weatherVolCloudsRaymarchPso);
+            const bool composite = compileAndCreateSm50ComputePsoLocked(
+                dev, ng.weatherVolCloudsCompRootSig, "weather_volclouds_composite_cs_v4", hlsl,
+                "CSWeatherVolCloudsComposite", ng.weatherVolCloudsCompositePso);
+            return bake && raymarch && composite;
+        });
     }
 
     bool recordDirectNativeWeatherVolCloudsPassLocked(
@@ -1393,8 +1435,14 @@ void CSWeatherVolCloudsComposite(uint3 dtid : SV_DispatchThreadID)
         {
             return false;
         }
+        const bool clearWeatherOnly =
+            ctx.weatherSnap.active &&
+            (ctx.weatherSnap.targetPreset == firedodo_weather::WeatherPresetId::Clear) &&
+            !ctx.weatherSnap.coastalFrontActive;
         const float effCov = ctx.weatherSnap.active
-            ? std::clamp(std::max(ctx.weatherSnap.cloudCoverage * ctx.weatherSnap.cloudBlendWeight, ctx.eepCloudCoverage), 0.0f, 1.0f)
+            ? (clearWeatherOnly
+                ? std::clamp(ctx.weatherSnap.cloudCoverage * ctx.weatherSnap.cloudBlendWeight, 0.0f, 1.0f)
+                : std::clamp(std::max(ctx.weatherSnap.cloudCoverage * ctx.weatherSnap.cloudBlendWeight, ctx.eepCloudCoverage), 0.0f, 1.0f))
             : std::clamp(ctx.eepCloudCoverage, 0.0f, 1.0f);
         if (effCov <= 0.025f && !ctx.weatherSnap.coastalFrontActive)
         {
@@ -1478,7 +1526,10 @@ void CSWeatherVolCloudsComposite(uint3 dtid : SV_DispatchThreadID)
         const float skyHdrScale = std::max(std::fabs(ctx.eepSunColorAndScale[3]), 0.12f);
         const float sunVis = std::clamp(ctx.sunDir[2] * 3.0f + 0.35f, 0.08f, 1.0f);
         const float cloudBlend = ctx.weatherSnap.active
-            ? std::clamp(ctx.weatherSnap.cloudBlendWeight * 0.95f + (ctx.weatherSnap.coastalFrontActive ? 0.85f : 0.0f), 0.25f, 1.0f)
+            ? std::clamp(
+                ctx.weatherSnap.cloudBlendWeight * 0.95f + (ctx.weatherSnap.coastalFrontActive ? 0.85f : 0.0f),
+                clearWeatherOnly ? 0.0f : 0.25f,
+                1.0f)
             : std::clamp(ctx.weatherSnap.enhancedEepStrength * 0.85f, 0.0f, 1.0f);
 
         // Keep cloud slab gracefully above camera if user flies to a skybox, otherwise 210m..530m world Z
@@ -1488,7 +1539,7 @@ void CSWeatherVolCloudsComposite(uint3 dtid : SV_DispatchThreadID)
         VolCloudsCbCpu cb{};
         cb.invViewProj = ctx.invViewProj;
         cb.prevViewProjForCurrCamRel = ctx.prevViewProjForCurrCamRel;
-        cb.camOriginAndTime = {ctx.camOrigin[0], ctx.camOrigin[1], ctx.camOrigin[2], ctx.weatherSnap.weatherTimeSec};
+        cb.camOriginAndTime = {ctx.camOrigin[0], ctx.camOrigin[1], ctx.camOrigin[2], ctx.weatherSnap.cloudTimeSec};
         cb.sunDirAndVis = {ctx.sunDir[0], ctx.sunDir[1], ctx.sunDir[2], sunVis};
         cb.sunColorAndSkyScale = {
             wcSrgbToLinear(ctx.eepSunColorAndScale[0]) * skyHdrScale * 2.2f,
@@ -1515,9 +1566,15 @@ void CSWeatherVolCloudsComposite(uint3 dtid : SV_DispatchThreadID)
             ctx.ng.weatherCloudMapOriginXY[1],
             1.0f / kCloudMapSpanM,
             (ctx.ng.weatherCloudMapValid && ctx.ng.weatherCloudMapD3D12) ? 1.0f : 0.0f};
+        const auto regVolCloudOff = computeRegionModOffsetXY(ctx.regionHandle, 2048u);
+        auto wrapVolCloud2048 = [](float v) noexcept -> float {
+            float w = std::fmod(v, 2048.0f);
+            if (w < 0.0f) w += 2048.0f;
+            return w;
+        };
         cb.windDriftAndSlab = {
-            ctx.weatherSnap.cloudDriftXY[0],
-            ctx.weatherSnap.cloudDriftXY[1],
+            wrapVolCloud2048(ctx.weatherSnap.cloudDriftXY[0] - regVolCloudOff[0]),
+            wrapVolCloud2048(ctx.weatherSnap.cloudDriftXY[1] - regVolCloudOff[1]),
             slabBottomZ,
             slabTopZ};
         cb.lightningParams = {
@@ -1530,8 +1587,15 @@ void CSWeatherVolCloudsComposite(uint3 dtid : SV_DispatchThreadID)
         const U32 flags =
             (ctx.reverseZ ? 1u : 0u) |
             ((ctx.ng.weatherVolCloudsHistoryValid && ctx.hasValidPrevHistory && !ctx.worldTeleported) ? 2u : 0u) |
-            ((ctx.reactiveMaskRes != nullptr) ? 4u : 0u);
+            ((ctx.reactiveMaskRes != nullptr) ? 4u : 0u) |
+            ((ctx.alphaOptDepthRes != nullptr) ? 8u : 0u) |
+            ((ctx.preAlphaHdrRes != nullptr) ? 16u : 0u);
         cb.frameAndFlags = {ctx.frameIndex, flags, 0u, 0u};
+        cb.deck = {
+            ctx.weatherDaylight.onWhite[0],
+            ctx.weatherDaylight.onWhite[1],
+            ctx.weatherDaylight.onWhite[2],
+            ctx.weatherDaylight.closed};
 
         std::memcpy(
             static_cast<std::uint8_t*>(u.cbMapped) + static_cast<std::size_t>(slot) * kVolCloudsCbSlotStride,
@@ -1573,6 +1637,9 @@ void CSWeatherVolCloudsComposite(uint3 dtid : SV_DispatchThreadID)
         D3D12_SHADER_RESOURCE_VIEW_DESC srvReact = srv2dR16;
         srvReact.Format = DXGI_FORMAT_R8_UNORM;
 
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvOptDepth = srv2dR16;
+        srvOptDepth.Format = DXGI_FORMAT_R32_UINT;
+
         D3D12_UNORDERED_ACCESS_VIEW_DESC uavRgba16 = {};
         uavRgba16.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
         uavRgba16.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
@@ -1589,11 +1656,13 @@ void CSWeatherVolCloudsComposite(uint3 dtid : SV_DispatchThreadID)
         ctx.st.directPresentDevice->CreateShaderResourceView(prevHistTex, &srvRgba16, vcCpu(4u));
         ctx.st.directPresentDevice->CreateUnorderedAccessView(currHistTex, nullptr, &uavRgba16, vcCpu(5u));
 
-        // Composite table [6..9]: t5=currHist, t6=depth, t7=reactiveMask, u1=worldHdr
+        // Composite table [6..11]: t5=currHist, t6=depth, t7=reactiveMask, t8=alphaOptDepth, t9=preAlphaHdr, u1=worldHdr
         ctx.st.directPresentDevice->CreateShaderResourceView(currHistTex, &srvRgba16, vcCpu(6u));
         ctx.st.directPresentDevice->CreateShaderResourceView(ctx.sceneDepthRes, &srvDepth, vcCpu(7u));
         ctx.st.directPresentDevice->CreateShaderResourceView(ctx.reactiveMaskRes, &srvReact, vcCpu(8u));
-        ctx.st.directPresentDevice->CreateUnorderedAccessView(ctx.worldHdrRes, nullptr, &uavRgba16, vcCpu(9u));
+        ctx.st.directPresentDevice->CreateShaderResourceView(ctx.alphaOptDepthRes, &srvOptDepth, vcCpu(9u));
+        ctx.st.directPresentDevice->CreateShaderResourceView(ctx.preAlphaHdrRes, &srvRgba16, vcCpu(10u));
+        ctx.st.directPresentDevice->CreateUnorderedAccessView(ctx.worldHdrRes, nullptr, &uavRgba16, vcCpu(11u));
 
         // On Async Compute queue, stageABars/stageBBars bracket hist[0..1] in NON_PIXEL_SHADER_RESOURCE;
         // on Direct queue, hist[0..1] rest in PS|NON_PS so pixel shaders can sample slot 8254u safely.
@@ -1668,20 +1737,23 @@ void CSWeatherVolCloudsComposite(uint3 dtid : SV_DispatchThreadID)
         DirectNativeNextGenState& ng,
         D3D12FramePerfStats& perf,
         ID3D12GraphicsCommandList* cmdList,
-        U32 frameSlot) noexcept
+        const std::array<SeaLandMap, 2>& land,
+        std::array<std::array<float, 3>, 2>& outPlaces) noexcept
     {
+        constexpr std::size_t kMaps = kSeaLandSpanM.size();
+        constexpr std::size_t kMapBytes = static_cast<std::size_t>(kSeaLandTexels * kSeaLandTexels) * sizeof(float);
+        static_assert(kSeaLandTexels * sizeof(float) % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT == 0u);
+        static_assert(kMapBytes % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT == 0u);
         ID3D12Device* dev = st.directPresentDevice;
-        if (!dev || !cmdList || !st.directPresentSrvMasterHeap || !st.directPresentSrvHeap ||
-            st.directPresentSrvDescriptorSize == 0u ||
-            st.waterTerrainHeightsCpu.size() < static_cast<std::size_t>(kTerrainHeightDim * kTerrainHeightDim))
+        if (!dev || !cmdList)
         {
             return false;
         }
-
-        const bool needUpload =
-            (!ng.waterTerrainHeightD3D12) ||
-            (!ng.waterTerrainHeightValid) ||
-            (ng.waterTerrainHeightUploadedGen != st.waterTerrainCpuGen);
+        outPlaces = {};
+        if (!land[0].heights && !land[1].heights)
+        {
+            return false;
+        }
 
         if (!ng.waterTerrainHeightD3D12)
         {
@@ -1692,9 +1764,9 @@ void CSWeatherVolCloudsComposite(uint3 dtid : SV_DispatchThreadID)
 
             D3D12_RESOURCE_DESC texDesc = {};
             texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            texDesc.Width = kTerrainHeightDim;
-            texDesc.Height = kTerrainHeightDim;
-            texDesc.DepthOrArraySize = 1u;
+            texDesc.Width = kSeaLandTexels;
+            texDesc.Height = kSeaLandTexels;
+            texDesc.DepthOrArraySize = static_cast<UINT16>(kMaps);
             texDesc.MipLevels = 1u;
             texDesc.Format = DXGI_FORMAT_R32_FLOAT;
             texDesc.SampleDesc.Count = 1u;
@@ -1707,6 +1779,7 @@ void CSWeatherVolCloudsComposite(uint3 dtid : SV_DispatchThreadID)
                 return false;
             }
             (void)ng.waterTerrainHeightD3D12->SetName(L"Firedodo_WaterTerrainHeight256");
+            ng.waterTerrainHeightUploadedGen = {0u, 0u};
         }
 
         if (!ng.waterTerrainHeightUpload)
@@ -1716,9 +1789,10 @@ void CSWeatherVolCloudsComposite(uint3 dtid : SV_DispatchThreadID)
             upHeap.CreationNodeMask = 1u;
             upHeap.VisibleNodeMask = 1u;
 
+            // Each map has its own half, and is made anew less often than every third picture.
             D3D12_RESOURCE_DESC bufDesc = {};
             bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            bufDesc.Width = static_cast<UINT64>(kTerrainHeightDim) * static_cast<UINT64>(kTerrainHeightDim) * sizeof(float);
+            bufDesc.Width = static_cast<UINT64>(kMaps * kMapBytes);
             bufDesc.Height = 1u;
             bufDesc.DepthOrArraySize = 1u;
             bufDesc.MipLevels = 1u;
@@ -1736,81 +1810,101 @@ void CSWeatherVolCloudsComposite(uint3 dtid : SV_DispatchThreadID)
             (void)ng.waterTerrainHeightUpload->SetName(L"Firedodo_WaterTerrainHeightUpload");
         }
 
-        if (needUpload)
+        for (std::size_t m = 0u; m < kMaps; ++m)
         {
+            const auto& heights = land[m].heights;
             void* mapped = nullptr;
             D3D12_RANGE rr{0u, 0u};
-            if (SUCCEEDED(ng.waterTerrainHeightUpload->Map(0u, &rr, &mapped)) && mapped)
+            if (!heights || heights->size() * sizeof(float) != kMapBytes ||
+                land[m].version == ng.waterTerrainHeightUploadedGen[m] ||
+                FAILED(ng.waterTerrainHeightUpload->Map(0u, &rr, &mapped)) || !mapped)
             {
-                const std::size_t bytes =
-                    static_cast<std::size_t>(kTerrainHeightDim) * static_cast<std::size_t>(kTerrainHeightDim) * sizeof(float);
-                std::memcpy(mapped, st.waterTerrainHeightsCpu.data(), bytes);
-                ng.waterTerrainHeightUpload->Unmap(0u, nullptr);
+                continue;
+            }
+            std::memcpy(static_cast<std::uint8_t*>(mapped) + m * kMapBytes, heights->data(), kMapBytes);
+            ng.waterTerrainHeightUpload->Unmap(0u, nullptr);
 
-                D3D12_RESOURCE_BARRIER toCopy = {};
-                toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                toCopy.Transition.pResource = ng.waterTerrainHeightD3D12;
-                toCopy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                toCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-                toCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-                cmdList->ResourceBarrier(1u, &toCopy);
+            D3D12_RESOURCE_BARRIER toCopy = {};
+            toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            toCopy.Transition.pResource = ng.waterTerrainHeightD3D12;
+            toCopy.Transition.Subresource = static_cast<UINT>(m);
+            toCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            toCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            cmdList->ResourceBarrier(1u, &toCopy);
 
-                D3D12_TEXTURE_COPY_LOCATION dst = {};
-                dst.pResource = ng.waterTerrainHeightD3D12;
-                dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                dst.SubresourceIndex = 0u;
+            D3D12_TEXTURE_COPY_LOCATION dst = {};
+            dst.pResource = ng.waterTerrainHeightD3D12;
+            dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dst.SubresourceIndex = static_cast<UINT>(m);
 
-                D3D12_TEXTURE_COPY_LOCATION src = {};
-                src.pResource = ng.waterTerrainHeightUpload;
-                src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-                src.PlacedFootprint.Offset = 0u;
-                src.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32_FLOAT;
-                src.PlacedFootprint.Footprint.Width = kTerrainHeightDim;
-                src.PlacedFootprint.Footprint.Height = kTerrainHeightDim;
-                src.PlacedFootprint.Footprint.Depth = 1u;
-                src.PlacedFootprint.Footprint.RowPitch = kTerrainHeightDim * sizeof(float); // 1024B (256B aligned)
+            D3D12_TEXTURE_COPY_LOCATION src = {};
+            src.pResource = ng.waterTerrainHeightUpload;
+            src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            src.PlacedFootprint.Offset = static_cast<UINT64>(m * kMapBytes);
+            src.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32_FLOAT;
+            src.PlacedFootprint.Footprint.Width = kSeaLandTexels;
+            src.PlacedFootprint.Footprint.Height = kSeaLandTexels;
+            src.PlacedFootprint.Footprint.Depth = 1u;
+            src.PlacedFootprint.Footprint.RowPitch = kSeaLandTexels * sizeof(float);
 
-                cmdList->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+            cmdList->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
 
-                D3D12_RESOURCE_BARRIER toSrv = toCopy;
-                toSrv.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-                toSrv.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-                cmdList->ResourceBarrier(1u, &toSrv);
+            D3D12_RESOURCE_BARRIER toSrv = toCopy;
+            toSrv.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            toSrv.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            cmdList->ResourceBarrier(1u, &toSrv);
 
-                perf.resourceBarrierCalls += 2u;
-                perf.resourceTransitionsCount += 2u;
-                ng.waterTerrainHeightUploadedGen = st.waterTerrainCpuGen;
-                ng.waterTerrainHeightValid = true;
+            perf.resourceBarrierCalls += 2u;
+            perf.resourceTransitionsCount += 2u;
+            ng.waterTerrainHeightUploadedGen[m] = land[m].version;
+        }
+        bool anyThere = false;
+        for (std::size_t m = 0u; m < kMaps; ++m)
+        {
+            if (land[m].heights && land[m].version == ng.waterTerrainHeightUploadedGen[m])
+            {
+                outPlaces[m] = {land[m].corner[0], land[m].corner[1], 1.0f / kSeaLandSpanM[m]};
+                anyThere = true;
             }
         }
+        return anyThere;
+    }
 
-        if (ng.waterTerrainHeightValid &&
-            (ng.lastBoundWaterTerrainHeight != ng.waterTerrainHeightD3D12 ||
-             ng.lastBoundWaterTerrainHeightHeap != st.directPresentSrvMasterHeap))
+    void bindDirectNativeWaterLandLocked(
+        FiredodoD3D12NativeCutoverState& st,
+        DirectNativeNextGenState& ng,
+        U32 frameSlot,
+        ID3D12Resource* land) noexcept
+    {
+        ID3D12Device* dev = st.directPresentDevice;
+        if (!dev || !land || !st.directPresentSrvMasterHeap || !st.directPresentSrvHeap ||
+            st.directPresentSrvDescriptorSize == 0u ||
+            (ng.boundWaterLandD3D12 == land && ng.boundWaterLandHeap == st.directPresentSrvMasterHeap))
         {
-            D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-            srvDesc.Format = DXGI_FORMAT_R32_FLOAT;
-            srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            srvDesc.Texture2D.MipLevels = 1u;
-
-            D3D12_CPU_DESCRIPTOR_HANDLE masterCpu =
-                st.directPresentSrvMasterHeap->GetCPUDescriptorHandleForHeapStart();
-            masterCpu.ptr += static_cast<SIZE_T>(kDirectNativeWaterTerrainHeightSrvSlot) *
-                             st.directPresentSrvDescriptorSize;
-            dev->CreateShaderResourceView(ng.waterTerrainHeightD3D12, &srvDesc, masterCpu);
-            firedodoCoreMarkMasterSrvDescriptorDirtyLocked(kDirectNativeWaterTerrainHeightSrvSlot);
-
-            const D3D12_CPU_DESCRIPTOR_HANDLE curSlotCpu = unifiedSvCpuHandle(
-                st.directPresentSrvHeap, st.directPresentSrvDescriptorSize,
-                frameSlot % kDirectNativeSrvFrameRegionCount, 0u, kDirectNativeWaterTerrainHeightSrvSlot);
-            dev->CopyDescriptorsSimple(
-                1u, curSlotCpu, masterCpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-
-            ng.lastBoundWaterTerrainHeight = ng.waterTerrainHeightD3D12;
-            ng.lastBoundWaterTerrainHeightHeap = st.directPresentSrvMasterHeap;
+            return;
         }
-        return ng.waterTerrainHeightValid;
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+        srvDesc.Format = DXGI_FORMAT_R32_FLOAT;
+        srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvDesc.Texture2DArray.MipLevels = 1u;
+        srvDesc.Texture2DArray.ArraySize = land->GetDesc().DepthOrArraySize; // the shaders ask for it (firedodoOceanLandRises)
+
+        D3D12_CPU_DESCRIPTOR_HANDLE masterCpu =
+            st.directPresentSrvMasterHeap->GetCPUDescriptorHandleForHeapStart();
+        masterCpu.ptr += static_cast<SIZE_T>(kDirectNativeWaterTerrainHeightSrvSlot) *
+                         st.directPresentSrvDescriptorSize;
+        dev->CreateShaderResourceView(land, &srvDesc, masterCpu);
+        firedodoCoreMarkMasterSrvDescriptorDirtyLocked(kDirectNativeWaterTerrainHeightSrvSlot);
+
+        const D3D12_CPU_DESCRIPTOR_HANDLE curSlotCpu = unifiedSvCpuHandle(
+            st.directPresentSrvHeap, st.directPresentSrvDescriptorSize,
+            frameSlot % kDirectNativeSrvFrameRegionCount, 0u, kDirectNativeWaterTerrainHeightSrvSlot);
+        dev->CopyDescriptorsSimple(
+            1u, curSlotCpu, masterCpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+        ng.boundWaterLandD3D12 = land;
+        ng.boundWaterLandHeap = st.directPresentSrvMasterHeap;
     }
 
     void releaseDirectNativeWeatherCloudsAuxResourcesLocked() noexcept

@@ -6036,4 +6036,11 @@ https://wiki.firestormviewer.org/antivirus_whitelisting
 			<button name="Cancel" text="取消"/>
 		</form>
 	</notification>
+
+	<notification name="WildfireLoginStopped">
+上次開啟新的登入畫面時 [APP_NAME] 停止了，因此現在顯示傳統的登入畫面。
+
+您可以再試一次：在「我自己」選單中選擇「新的登入畫面」。
+	</notification>
+
 </notifications>

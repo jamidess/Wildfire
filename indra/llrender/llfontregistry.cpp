@@ -31,6 +31,7 @@
 #include "llfontgl.h"
 #include "llfontregistry.h"
 #include <boost/tokenizer.hpp>
+#include <charconv>
 #include "llcontrol.h"
 #include "lldir.h"
 #include "llwindow.h"
@@ -522,6 +523,16 @@ bool LLFontRegistry::nameToSize(const std::string& size_name, F32& size)
     if (it != mFontSizes.end())
     {
         size = it->second;
+        return true;
+    }
+
+    // A plain number is a size in points, for text whose size belongs to one place only ("45", "11.25").
+    F32 points = 0.f;
+    const char* const end = size_name.data() + size_name.size();
+    const auto [rest, error] = std::from_chars(size_name.data(), end, points);
+    if (error == std::errc() && rest == end && points >= 4.f && points <= 200.f)
+    {
+        size = points + mFontSizeMod;
         return true;
     }
     return false;

@@ -4556,4 +4556,10 @@ Atama kaydedilmeden önce ad doğrulanacaktır.
   </notification>
 <!-- Firestorm Region Group Titles -->
 
+	<notification name="WildfireLoginStopped">
+[APP_NAME] geçen sefer yeni oturum açma ekranı açılırken kapandı, bu nedenle şimdi klasik ekranı görüyorsunuz.
+
+Yenisini tekrar deneyebilirsiniz: Ben menüsünden "Yeni oturum açma ekranı" seçeneğini seçin.
+	</notification>
+
 </notifications>

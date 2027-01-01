@@ -132,6 +132,10 @@ public:
         // if we have a SLURL or sim string ("Ahern/123/45") that started
         // the viewer, dispatch it
 
+    // True while the viewer's shaders and pipelines are being made: what the login and loading screens say about
+    // it, and how much of it is ready (0 to 1).
+    static bool isPreparingGraphics(std::string& text, F32& ready);
+
     static void postStartupState();
 
 // <AW: opensim>
