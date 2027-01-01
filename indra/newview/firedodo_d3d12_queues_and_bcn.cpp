@@ -67,7 +67,7 @@ namespace firedodo_d3d12_cutover
             const char* stage;
         };
         constexpr WorldShader kWorldShaders[] = {
-            {"native_screen_sun_shadow_cs_v19", &firedodoGetScreenSpaceSunShadowComputeHlsl, "CSScreenSpaceSunShadowMaskMain", "cs"},
+            {"native_screen_sun_shadow_cs_v21", &firedodoGetScreenSpaceSunShadowComputeHlsl, "CSScreenSpaceSunShadowMaskMain", "cs"},
             {"dxr_denoise_atrous_cs_v25", &firedodoGetDxrDenoiseHlsl, "CSDxrDenoiseAtrousMain", "cs"},
             {"dxr_denoise_atrous_step2_lds_cs_v10", &firedodoGetDxrDenoiseHlsl, "CSDxrDenoiseAtrousStep2LdsMain", "cs"},
             {"dxr_denoise_temporal_cs_v26", &firedodoGetDxrDenoiseHlsl, "CSDxrDenoiseTemporalMain", "cs"},

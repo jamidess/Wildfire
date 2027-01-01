@@ -16,6 +16,7 @@
 #include "llappviewer.h"
 #include "llfloaterreg.h"
 #include "llimagepng.h"
+#include "lllocalcliprect.h"
 #include "llnotificationsutil.h"
 #include "llprogressview.h"
 #include "llrender2dutils.h"
@@ -43,6 +44,7 @@ static LLPanelInjector<WildfireLoginView> register_wildfire_login_view("wildfire
 namespace
 {
     constexpr F32 kFadeIn = 0.5f;           // seconds
+    constexpr F32 kFadeOut = 0.35f;
     constexpr F32 kGlide = 0.24f;
     constexpr F32 kTriedAfter = 2.f;
 
@@ -59,13 +61,6 @@ namespace
 
     const LLFontGL* plainFont()     { return font(400, 15.f); }
     const LLFontGL* linkFont()      { return font(400, 14.f); }
-
-    // Quick at first and soft at the end.
-    F32 eased(F32 part)
-    {
-        const F32 left = 1.f - llclamp(part, 0.f, 1.f);
-        return 1.f - left * left * left;
-    }
 
     // Things beside each other, which go on in a new row where there is no more room.
     class Row
@@ -136,26 +131,29 @@ namespace
     {
         return gSecAPIHandler->loadCredential(credential)->getAuthenticator()["secret"].asString();
     }
+}
 
-    // An account is saved under its name as it was typed. A first and a last name are shown with capitals, as in the world.
-    std::string shownName(std::string name)
+bool WildfireLoginView::sRegionWasSlow = false;
+
+// static
+std::string WildfireLoginView::shownName(std::string name)
+{
+    // A first and a last name are shown with capitals, as in the world.
+    std::size_t space = name.find(' ');
+    if (space == std::string::npos) space = name.find_first_of("._");
+    if (space == std::string::npos || space + 1 >= name.size()) return name;
+
+    std::string last = name.substr(space + 1);
+    LLStringUtil::toLower(last);
+    if (last == "resident") return name.substr(0, space);
+
+    name[space] = ' ';
+    for (char* letter : { &name[0], &name[space + 1] })
     {
-        std::size_t space = name.find(' ');
-        if (space == std::string::npos) space = name.find_first_of("._");
-        if (space == std::string::npos || space + 1 >= name.size()) return name;
-
-        std::string last = name.substr(space + 1);
-        LLStringUtil::toLower(last);
-        if (last == "resident") return name.substr(0, space);
-
-        name[space] = ' ';
-        for (char* letter : { &name[0], &name[space + 1] })
-        {
-            // Not more than these: a letter from another alphabet is several bytes long.
-            if (*letter >= 'a' && *letter <= 'z') *letter -= 'a' - 'A';
-        }
-        return name;
+        // Not more than these: a letter from another alphabet is several bytes long.
+        if (*letter >= 'a' && *letter <= 'z') *letter -= 'a' - 'A';
     }
+    return name;
 }
 
 // static
@@ -217,8 +215,8 @@ private:
 };
 
 WildfireLoginView::WildfireLoginView()
-:   mPicture("windows/wildfire_login_still.jpg"),
-    mMark("windows/wildfire_login_mark.png"),
+:   mPicture("windows/wildfire_login_still.jpg", animationsAreOff() ? 0.f : kFadeIn),
+    mMark("windows/wildfire_login_mark.png", animationsAreOff() ? 0.f : kFadeIn),
     mStill(animationsAreOff())
 {
 }
@@ -853,13 +851,14 @@ S32 WildfireLoginView::arrangeForm(S32 top, bool place)
         if (remember_name && !name) add(row, mRememberName, mRememberName->wantedWidth());
         add(row, mRememberPassword, mRememberPassword->wantedWidth());
         y = row.bottom();
-        if (!mMessage.empty())
-        {
-            if (place) mMessageTop = y + 8;
-            y += 8 + 22;
-        }
-        y += mNew ? 22 : 14;
     }
+    if (!mMessage.empty())
+    {
+        y += password ? 8 : 0;
+        if (place) mMessageTop = y;
+        y += 22;
+    }
+    if (password || !mMessage.empty()) y += mNew ? 22 : 14;
 
     Row row(left, y, width, kButtonHeight, kGap, 0);
     add(row, mConnect, mConnect->wantedWidth());
@@ -927,71 +926,46 @@ F32 WildfireLoginView::seen(F32 top, F32 height) const
 
 void WildfireLoginView::draw()
 {
-    // After Log In the loading screen lies over this one until the login server has answered. If the viewer stops then, it is
-    // not because of this one.
-    const LLProgressView* loading = gViewerWindow->getProgressView();
-    if (loading && loading->coversAll())
-    {
-        endTrial();
-        return;
-    }
-
     mStep = llmin(mSinceDrawn.getElapsedTimeAndResetF32(), 0.1f);
     if (!mShown)
     {
         mShown = true;
+        mStep = 0.f;
         mSinceShown.reset();
+        if (sRegionWasSlow)
+        {
+            sRegionWasSlow = false;
+            mMessage = utf8str_to_wstring(getString("region_was_slow"));
+            if (mPlace->isInVisibleChain()) focusOn(mPlace);
+        }
     }
-    else if (mSinceShown.getElapsedTimeF32() > kTriedAfter && (!mFilm || mFilm->wasTried()))
+
+    // After Log In a loading screen lies over this one until the login server has answered. If the viewer stops then, it is not
+    // because of this one. Wildfire's own shows the same picture with the same fire, but not the words.
+    const LLProgressView* loading = gViewerWindow->getProgressView();
+    const bool covered = loading && loading->coversAll(), quiet = loading && loading->isOverLogin();
+    if (covered || quiet || (mSinceShown.getElapsedTimeF32() > kTriedAfter && (!mFilm || mFilm->wasTried())))
     {
         endTrial();
     }
+    mWords = quiet ? llmax(mWords - mStep / kFadeOut, 0.f) : mStill ? 1.f : llmin(mWords + mStep / kFadeIn, 1.f);
+    if (covered) return;
 
     arrange();
-    drawPicture();
+    {
+        LLRect window;
+        screenRectToLocal(getRootView()->getLocalRect(), &window);
+        LLLocalClipRect clip(getLocalRect());
+        drawPicture(window);
+        drawShades();
+    }
 
-    LLViewDrawContext context(passed(mSinceShown, kFadeIn));
+    LLViewDrawContext context(eased(mWords));
     drawHeader();
     drawAccounts();
     drawForm();
     drawFooter();
     if (mFilmButton->getVisible()) drawChild(mFilmButton);
-}
-
-WildfireLoginView::Picture::Picture(const std::string& file)
-:   image(LLViewerTextureManager::getFetchedTextureFromFile(file, FTT_LOCAL_FILE, true, LLGLTexture::BOOST_UI))
-{
-    // It comes from the skin's own folder, with smaller copies of itself, so it is smooth at every size.
-    image->setAddressMode(LLTexUnit::TAM_CLAMP);
-    image->getGLTexture()->setAllowCompression(false);
-    // It has to be there at once when it is needed again, also after a while in a window that was minimized or very low.
-    image->setNoDelete();
-}
-
-WildfireLoginView::Picture::~Picture()
-{
-    // Nobody looks at it in the world, so there it may leave the graphics card's memory.
-    image->forceActive();
-}
-
-bool WildfireLoginView::Picture::isHere()
-{
-    if (!shown && image->hasGLTexture() && image->getOriginalWidth() > 0)
-    {
-        shown = true;
-        since.reset();
-    }
-    return shown;
-}
-
-void WildfireLoginView::drawImage(Picture& picture, S32 left, S32 bottom, S32 width, S32 height, F32 opacity) const
-{
-    if (!picture.isHere()) return;
-
-    // In memory it lies in the corner of a larger one, whose sides are powers of two.
-    LLViewerFetchedTexture* image = picture.image;
-    const LLRectf part(0.f, (F32)image->getOriginalHeight() / (F32)image->getFullHeight(), (F32)image->getOriginalWidth() / (F32)image->getFullWidth(), 0.f);
-    gl_draw_scaled_image(left, bottom, width, height, image, LLColor4::white % (opacity * passed(picture.since, kFadeIn)), part);
 }
 
 WildfireLoginView::Film::Film()
@@ -1092,25 +1066,22 @@ bool WildfireLoginView::Film::draw(const LLRect& page, bool on, F32 step)
     return on || mOpacity > 0.f;
 }
 
-void WildfireLoginView::drawPicture()
+void WildfireLoginView::drawStill(const LLRect& window, F32 opacity)
 {
-    const F32 width = (F32)getRect().getWidth(), height = (F32)getRect().getHeight();
-    gl_rect_2d(getLocalRect(), rgb(0x070c18));
-    if (mPicture.isHere())
-    {
-        // It covers the page and keeps its shape.
-        const F32 wide = (F32)mPicture.image->getOriginalWidth(), high = (F32)mPicture.image->getOriginalHeight();
-        const F32 scale = llmax(width / wide, height / high);
-        LLRect page;
-        page.setOriginAndSize(0, 0, llceil(wide * scale), llceil(high * scale));
-        page.translate(((S32)width - page.getWidth()) / 2, ((S32)height - page.getHeight()) / 2);
-        drawImage(mPicture, page.mLeft, page.mBottom, page.getWidth(), page.getHeight(), 1.f);
+    gl_rect_2d(window, rgb(0x070c18, opacity));
+    mPicture.draw(mPicture.covering(window), opacity);
+}
 
-        drawFilm(page);
-    }
+void WildfireLoginView::drawPicture(const LLRect& window)
+{
+    drawStill(window, 1.f);
+    if (mPicture.isHere()) drawFilm(mPicture.covering(window));
+}
 
+void WildfireLoginView::drawShades()
+{
     // Darker behind the words.
-    const F32 shown = passed(mSinceShown, kFadeIn);
+    const F32 width = (F32)getRect().getWidth(), height = (F32)getRect().getHeight(), shown = eased(mWords);
     const auto shade = [shown](F32 opacity) { return rgb(0x050a18, opacity * shown); };
     fadeAcross(LLRectf(0.f, height, 440.f, 0.f), shade(0.46f), shade(0.30f));
     fadeAcross(LLRectf(440.f, height, 820.f, 0.f), shade(0.30f), shade(0.f));
@@ -1142,7 +1113,7 @@ void WildfireLoginView::drawHeader()
 
     const F32 opacity = getDrawContext().mAlpha;
     const S32 side = 46, top = getRect().getHeight() - 40;
-    drawImage(mMark, mPage.left - 8, top - side, side, side, opacity);
+    mMark.draw(LLRect(mPage.left - 8, top, mPage.left - 8 + side, top - side), opacity);
     drawText(bold, name, left, baselineFor(bold, (F32)(top - side / 2)), spacing, textColor(opacity));
 }
 
@@ -1196,10 +1167,11 @@ void WildfireLoginView::drawForm()
         const F32 middle = height - (F32)mTitleTop - 0.5f * (F32)mPage.big, opacity = getDrawContext().mAlpha * seen((F32)mTitleTop, (F32)mPage.big);
         drawTitle(mTitleFont, mTitle, (F32)mPage.left, baselineFor(mTitleFont, middle), mTitleSpacing, opacity);
     }
-    if ((mNew || wantsPassword()) && !mMessage.empty())
+    if (!mMessage.empty())
     {
         const F32 middle = height - (F32)mMessageTop - 11.f, opacity = getDrawContext().mAlpha * seen((F32)mMessageTop, 22.f);
-        drawText(plainFont(), mMessage, (F32)mPage.left, baselineFor(plainFont(), middle), 0.f, rgb(0xffcf9c, opacity));
+        drawText(plainFont(), fitted(plainFont(), mMessage, 0.f, (F32)mPage.width), (F32)mPage.left, baselineFor(plainFont(), middle), 0.f,
+                 rgb(0xffcf9c, opacity));
     }
 
     // The button that shows the password lies on the field it belongs to.

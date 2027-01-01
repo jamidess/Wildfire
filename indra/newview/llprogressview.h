@@ -37,6 +37,7 @@ class LLButton;
 class LLProgressBar;
 class LLViewerTexture;
 class LLTextBox;
+class WildfireLoadingView;
 
 class LLProgressView :
     public LLPanel,
@@ -75,6 +76,13 @@ public:
 
     // Is nothing seen of what lies under it? It is while it fades in and out.
     bool coversAll() const;
+
+    // Makes Wildfire's own loading screen ready for somebody to log in, if it is the one to show.
+    void prepareForLogin() { chooseLook(); }
+    // Is it that one that lies over the login? The fire goes on burning there, without the login's words.
+    bool isOverLogin() const;
+    // And is the fire still to be seen, although the login server has let somebody in? This starts the fade to the next picture.
+    bool isLeavingLogin();
 
     void setStartupComplete();
 
@@ -124,6 +132,12 @@ protected:
     void initStartTexture(S32 location_id, bool is_in_production);
 
 private:
+    // While somebody logs in with the new interface this is what is seen here, in place of all the rest.
+    WildfireLoadingView* mWildfire = nullptr;
+    void chooseLook();
+    void dropWildfire();
+    void drawContents(F32 alpha);
+
     // We need to draw textures on login, but only once.
     // So this vector gets filled up for textures to render and gets cleaned later
     // Some textures have unusual requirements, so we are rendering directly

@@ -451,6 +451,7 @@ bool configureSwapChainHdr10ColorSpaceAndMetadata(
 
 std::atomic<ID3D12Resource*> sLastDxrShadowHitDistRes{nullptr};
 std::atomic<ID3D12Resource*> sPrevFrameDxrShadowMaskRes{nullptr};
+std::atomic<ID3D12Resource*> sCurrentFrameDxrSunShadowRes{nullptr};
 } // namespace
 
 ID3D12Resource* firedodoGetLastDxrShadowHitDistResource() noexcept
@@ -472,6 +473,7 @@ void firedodoPublishPrevFrameDxrShadowMaskResource(ID3D12Resource* mask) noexcep
 void firedodoInvalidatePrevFrameDxrShadowMaskResource() noexcept
 {
     sPrevFrameDxrShadowMaskRes.store(nullptr, std::memory_order_release);
+    sCurrentFrameDxrSunShadowRes.store(nullptr, std::memory_order_release);
     sLastDxrShadowHitDistRes.store(nullptr, std::memory_order_release);
 }
 
@@ -2097,6 +2099,7 @@ bool FiredodoRenderBridge::presentD3D12()
         if (!pkt.camera.cubeSnapshot)
         {
             sLastDxrShadowHitDistRes.store(nullptr, std::memory_order_relaxed);
+            sCurrentFrameDxrSunShadowRes.store(nullptr, std::memory_order_release);
             if (!runNativeDxrWorker)
             {
                 sPrevFrameDxrShadowMaskRes.store(nullptr, std::memory_order_release);
@@ -2105,6 +2108,31 @@ bool FiredodoRenderBridge::presentD3D12()
         if (runNativeDxrWorker)
         {
             prePostDispatch.context = &prePostCtx;
+            if (pkt.settings.renderDxrTraceShadowMask)
+            {
+                prePostDispatch.preLitCallback = [](void* rawCtx, uint64_t pendingWorldSub, ID3D12Resource** outSunShadowTex) noexcept {
+                    if (outSunShadowTex) *outSunShadowTex = nullptr;
+                    auto* ctx = static_cast<DxrPrePostBridgeCtx*>(rawCtx);
+                    if (!ctx || !ctx->bridge || !ctx->pack || !ctx->fillPack || !ctx->traceDxrSunShadow)
+                    {
+                        sCurrentFrameDxrSunShadowRes.store(nullptr, std::memory_order_release);
+                        return;
+                    }
+                    ScopedRtxPresentFrameAllocator rtxFrameAllocGuard;
+                    (*ctx->fillPack)(*ctx->pack, 0u);
+                    void* sunShadowVoid = nullptr;
+                    if (ctx->bridge->dispatchPreLitSunShadowOnly(*ctx->pack, pendingWorldSub, &sunShadowVoid) && sunShadowVoid)
+                    {
+                        ID3D12Resource* const sunTex = reinterpret_cast<ID3D12Resource*>(sunShadowVoid);
+                        sCurrentFrameDxrSunShadowRes.store(sunTex, std::memory_order_release);
+                        if (outSunShadowTex) *outSunShadowTex = sunTex;
+                    }
+                    else
+                    {
+                        sCurrentFrameDxrSunShadowRes.store(nullptr, std::memory_order_release);
+                    }
+                };
+            }
             prePostDispatch.callback = [](void* rawCtx, uint64_t pendingWorldSub, ID3D12Resource** outReflectionTex) noexcept {
                 if (outReflectionTex) *outReflectionTex = nullptr;
                 sLastDxrShadowHitDistRes.store(nullptr, std::memory_order_relaxed);

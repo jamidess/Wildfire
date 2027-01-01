@@ -362,6 +362,7 @@ namespace firedodo_d3d12_rtx
 
     extern ID3D12RootSignature*          sDxrBindlessRootSig;
     extern ID3D12PipelineState*          sDxrBindlessCsPso;
+    extern ID3D12PipelineState*          sDxrSunShadowOnlyPso;
     extern ID3D12PipelineState*          sDxrRestirTemporalPso;
     extern ID3D12PipelineState*          sDxrRestirSpatialShadePso;
     extern ID3D12PipelineState*          sDxrRestirDenoisePso;

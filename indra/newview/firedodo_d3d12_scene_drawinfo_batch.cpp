@@ -2119,14 +2119,18 @@ namespace firedodo_d3d12_scene
             }
             return LLAvatarAppearanceDefines::BAKED_NUM_INDICES;
         };
-        // R109 + Wildfire R150: Identify BoM baked body/head/limb/eye textures (excluding only BAKED_HAIR)
+        // R109 + Wildfire R150: Identify solid BoM baked body/head/limb/eye textures (excluding BAKED_HAIR
+        // and sheer BAKED_AUX1..3 overlay layers used on mesh heads for BoM eyelashes/brows/babyhair/makeup)
         // so BoM mesh bodies and BoM eyeballs (BAKED_EYES) stay in opaque/ALPHA_MASK (inside DXR TLAS so
         // DLSS-RR receives true white sclera uRrDiff instead of 0.18 fallback) while non-baked avatar hair,
-        // eyelashes, eyebrows, and jewelry stay ALPHA_BLEND.
+        // eyelashes, eyebrows, BAKED_AUX1..3 overlays, and jewelry stay ALPHA_BLEND.
         auto isBomBakedBodyMaskTex = [&](const LLViewerTexture* tex) noexcept -> bool {
             const auto bi = bakedIndexOfTex(tex);
             return bi != LLAvatarAppearanceDefines::BAKED_NUM_INDICES &&
-                   bi != LLAvatarAppearanceDefines::BAKED_HAIR;
+                   bi != LLAvatarAppearanceDefines::BAKED_HAIR &&
+                   bi != LLAvatarAppearanceDefines::BAKED_AUX1 &&
+                   bi != LLAvatarAppearanceDefines::BAKED_AUX2 &&
+                   bi != LLAvatarAppearanceDefines::BAKED_AUX3;
         };
         const bool isPrimaryBomBakedBodyTex = isBomBakedBodyMaskTex(primaryTex);
         // Core solid BoM body bakes (head/upper/lower/eyes/skirt/limbs — excluding BAKED_HAIR and
@@ -2345,7 +2349,8 @@ namespace firedodo_d3d12_scene
             (!fallbackFaceColor || fallbackFaceColor->mV[3] >= 0.99f) &&
             (info->mMaterial.isNull() ||
              (info->mMaterial->getDiffuseAlphaMode() != LLMaterial::DIFFUSE_ALPHA_MODE_NONE &&
-              info->mMaterial->getDiffuseAlphaMode() != LLMaterial::DIFFUSE_ALPHA_MODE_EMISSIVE));
+              info->mMaterial->getDiffuseAlphaMode() != LLMaterial::DIFFUSE_ALPHA_MODE_EMISSIVE &&
+              info->mMaterial->getDiffuseAlphaMode() != LLMaterial::DIFFUSE_ALPHA_MODE_BLEND));
         const float bomSolidBodyMaskCutoff =
             (info->mAlphaMaskCutoff > 0.01f && info->mAlphaMaskCutoff < 1.0f)
                 ? info->mAlphaMaskCutoff

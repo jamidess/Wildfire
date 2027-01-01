@@ -5192,7 +5192,7 @@ float2 PSSkyVelocityMain(VSSkyVelOut pin) : SV_Target0
         {
             const char* ssHlsl = firedodoGetScreenSpaceSunShadowComputeHlsl();
             if (!compileAndCreateNativeComputePsoLocked(
-                    dev, ng.screenShadowRootSig, "native_screen_sun_shadow_cs_v19", ssHlsl,
+                    dev, ng.screenShadowRootSig, "native_screen_sun_shadow_cs_v21", ssHlsl,
                     "CSScreenSpaceSunShadowMaskMain", ng.screenShadowPso))
             {
                 ng.screenShadowInitFailed = true;
@@ -5200,7 +5200,7 @@ float2 PSSkyVelocityMain(VSSkyVelOut pin) : SV_Target0
             }
         }
 
-        if (!ng.screenShadowMaskTex || !ng.screenShadowLinDepthTex[0] || !ng.screenShadowLinDepthTex[1] ||
+        if (!ng.screenShadowMaskTex ||
             ng.screenShadowMaskW != renderW || ng.screenShadowMaskH != renderH)
         {
             const U64 oldBytes = static_cast<U64>(ng.screenShadowMaskW) * ng.screenShadowMaskH;
@@ -5214,6 +5214,7 @@ float2 PSSkyVelocityMain(VSSkyVelOut pin) : SV_Target0
                 }
             };
             retireTex(ng.screenShadowMaskTex, oldBytes);
+            // Zero-lag pre-lit DXR sun shadows no longer need the ~26 MB linear-depth ping-pong buffers.
             retireTex(ng.screenShadowLinDepthTex[0], oldBytes * 4u);
             retireTex(ng.screenShadowLinDepthTex[1], oldBytes * 4u);
             ng.screenShadowLinDepthPingPongIdx = 0u;
@@ -5246,25 +5247,6 @@ float2 PSSkyVelocityMain(VSSkyVelOut pin) : SV_Target0
                 return false;
             }
             (void)ng.screenShadowMaskTex->SetName(L"Firedodo_ScreenSpaceSunShadowMask");
-
-            D3D12_RESOURCE_DESC linDepthDesc = maskDesc;
-            linDepthDesc.Format = DXGI_FORMAT_R32_FLOAT;
-            for (U32 li = 0u; li < 2u; ++li)
-            {
-                if (FAILED(kept::createWorldSurface(
-                        dev, &defHeap, D3D12_HEAP_FLAG_NONE, &linDepthDesc,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        nullptr, &ng.screenShadowLinDepthTex[li])) ||
-                    !ng.screenShadowLinDepthTex[li])
-                {
-                    retireTex(ng.screenShadowMaskTex, static_cast<U64>(renderW) * renderH);
-                    retireTex(ng.screenShadowLinDepthTex[0], static_cast<U64>(renderW) * renderH * 4u);
-                    retireTex(ng.screenShadowLinDepthTex[1], static_cast<U64>(renderW) * renderH * 4u);
-                    return false;
-                }
-                (void)ng.screenShadowLinDepthTex[li]->SetName(
-                    li == 0u ? L"Firedodo_ScreenShadowLinDepth0" : L"Firedodo_ScreenShadowLinDepth1");
-            }
             ng.screenShadowMaskW = renderW;
             ng.screenShadowMaskH = renderH;
         }

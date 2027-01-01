@@ -146,11 +146,32 @@ namespace
         width = font->getWidthF32(text.c_str(), index, 1);
         return font->getWidthF32(text.c_str(), 0, index + 1) - width + spacing * (F32)index;
     }
+
+    bool isDigit(llwchar letter)
+    {
+        return letter >= '0' && letter <= '9';
+    }
+
+    F32 widestDigit(const LLFontGL* font)
+    {
+        F32 widest = 0.f;
+        for (llwchar digit = '0'; digit <= '9'; ++digit)
+        {
+            widest = llmax(widest, font->getWidthF32(&digit, 0, 1));
+        }
+        return widest;
+    }
 }
 
 LLColor4 rgb(U32 hex, F32 opacity)
 {
     return LLColor4((F32)((hex >> 16) & 0xff) / 255.f, (F32)((hex >> 8) & 0xff) / 255.f, (F32)(hex & 0xff) / 255.f, opacity);
+}
+
+F32 eased(F32 part)
+{
+    const F32 left = 1.f - llclamp(part, 0.f, 1.f);
+    return 1.f - left * left * left;
 }
 
 F32 pixel()
@@ -405,6 +426,35 @@ void drawText(const LLFontGL* font, const LLWString& text, F32 x, F32 baseline, 
     {
         F32 width = 0.f;
         const F32 left = letterAt(font, text, i, spacing, width);
+        font->render(text, i, x + left, baseline, between(along, (left + 0.5f * width) / whole),
+                     LLFontGL::LEFT, LLFontGL::BASELINE, LLFontGL::NORMAL, LLFontGL::NO_SHADOW, 1);
+    }
+}
+
+F32 countingWidth(const LLFontGL* font, const LLWString& text, F32 spacing)
+{
+    const F32 widest = widestDigit(font);
+    F32 width = textWidth(font, text, spacing);
+    for (llwchar letter : text)
+    {
+        if (isDigit(letter)) width += widest - font->getWidthF32(&letter, 0, 1);
+    }
+    return width;
+}
+
+void drawCounting(const LLFontGL* font, const LLWString& text, F32 x, F32 baseline, F32 spacing, const Shade& along)
+{
+    const F32 whole = llmax(countingWidth(font, text, spacing), 1.f), widest = widestDigit(font);
+    F32 moved = 0.f;
+    for (S32 i = 0; i < (S32)text.size(); ++i)
+    {
+        F32 width = 0.f;
+        F32 left = letterAt(font, text, i, spacing, width) + moved;
+        if (isDigit(text[i]))
+        {
+            left += 0.5f * (widest - width);
+            moved += widest - width;
+        }
         font->render(text, i, x + left, baseline, between(along, (left + 0.5f * width) / whole),
                      LLFontGL::LEFT, LLFontGL::BASELINE, LLFontGL::NORMAL, LLFontGL::NO_SHADOW, 1);
     }

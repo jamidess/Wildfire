@@ -8,6 +8,7 @@
     <panel.string name="password_needed">mot de passe requis</panel.string>
     <panel.string name="ask_username">Saisissez votre nom de résident(e) pour vous connecter.</panel.string>
     <panel.string name="ask_password">Saisissez le mot de passe de ce compte pour vous connecter.</panel.string>
+    <panel.string name="region_was_slow">La région a tardé à répondre. Choisissez un autre lieu ou réessayez.</panel.string>
     <panel.string name="new_password">Nouveau mot de passe</panel.string>
     <panel.string name="saved_password">Utiliser le mot de passe enregistré</panel.string>
     <panel.string name="add_grid">Ajouter une grille...</panel.string>

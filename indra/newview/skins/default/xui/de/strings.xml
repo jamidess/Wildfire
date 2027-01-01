@@ -133,6 +133,9 @@ Voice-Serverversion: [VOICE_VERSION]
 	<string name="LoginPrecaching">
 		Welt wird geladen...
 	</string>
+	<string name="LoginPreparingGraphics">
+		Grafik wird vorbereitet: [DONE] von [TOTAL]
+	</string>
 	<string name="LoginInitializingBrowser">
 		Integrierter Webbrowser wird initialisiert...
 	</string>

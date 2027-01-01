@@ -111,6 +111,9 @@ Versión del servidor de voz: [VOICE_VERSION]
 	<string name="LoginPrecaching">
 		Cargando el mundo...
 	</string>
+	<string name="LoginPreparingGraphics">
+		Preparando los gráficos: [DONE] de [TOTAL]
+	</string>
 	<string name="LoginInitializingBrowser">
 		Inicializando el navegador web incorporado...
 	</string>

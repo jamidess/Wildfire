@@ -59,6 +59,7 @@ namespace firedodo_d3d12_cutover
         ID3D12Resource* prevDxrShadowTex = nullptr;
         ID3D12Resource* curLinDepthTex = nullptr;
         bool prevLinDepthValid = false;
+        bool isCurrentFrameDxr = false;
     };
 
     void recordDirectNativeScreenShadowMaskLocked(
@@ -84,5 +85,6 @@ namespace firedodo_d3d12_cutover
         const DirectNativeGtaoContext& gtaoCtx,
         const DirectNativeScreenShadowContext& screenShadowCtx,
         ID3D12GraphicsCommandList* recList,
-        WorkerSceneRecordStats& ls) noexcept;
+        WorkerSceneRecordStats& ls,
+        bool runScreenShadowMask = true) noexcept;
 } // namespace firedodo_d3d12_cutover

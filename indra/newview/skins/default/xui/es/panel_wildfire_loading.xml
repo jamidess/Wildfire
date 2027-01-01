@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<panel name="wildfire_loading">
+  <panel.string name="slow">La región tarda en responder</panel.string>
+  <panel.string name="slow_since">[SECONDS] segundos hasta ahora. Espera o elige otro lugar.</panel.string>
+  <panel.string name="first_time">Solo la primera vez después de una actualización</panel.string>
+  <panel.string name="last_location">mi última posición</panel.string>
+  <panel.string name="home">mi Base</panel.string>
+  <wildfire_button label="Volver al inicio de sesión" name="back_btn" />
+</panel>

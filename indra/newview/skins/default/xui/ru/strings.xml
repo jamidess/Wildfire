@@ -141,6 +141,9 @@ SLURL: &lt;nolink&gt;[SLURL]&lt;/nolink&gt;
 	<string name="LoginPrecaching">
 		Загрузка мира...
 	</string>
+	<string name="LoginPreparingGraphics">
+		Подготовка графики: [DONE] из [TOTAL]
+	</string>
 	<string name="LoginInitializingBrowser">
 		Инициализация встроенного веб-браузера...
 	</string>

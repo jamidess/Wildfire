@@ -45,10 +45,10 @@ NOTICE.txt).
 Login Picture: The background picture on the login screen may have been
 generated with an AI image tool (possibly Google's Nano Banana). There is no
 record of how it was made. The Wildfire creators claim no copyright in it, and
-it is not part of the reserved branding above. The picture and the film on the
-new login screen were generated with Google's AI models, and the picture was
-edited for Wildfire. No copyright is claimed in them either, and they are not
-part of the reserved branding (see NOTICE.txt).
+it is not part of the reserved branding above. The pictures and the film on the
+new login and loading screens were generated with Google's AI models, and the
+pictures were edited for Wildfire. No copyright is claimed in them either, and
+they are not part of the reserved branding (see NOTICE.txt).
 
 3. BUNDLED THIRD-PARTY RUNTIME COMPONENTS
 -----------------------------------------

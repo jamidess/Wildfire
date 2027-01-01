@@ -23,6 +23,9 @@ namespace wildfire_ui
     // The colour as it is written on the web: 0xff8c38 and how much of it is seen.
     LLColor4 rgb(U32 hex, F32 opacity = 1.f);
 
+    // Quick at first and soft at the end: how much of a way from 0 to 1 is done after this part of its time.
+    F32 eased(F32 part);
+
     // How large one of the screen's own pixels is.
     F32 pixel();
 
@@ -66,6 +69,10 @@ namespace wildfire_ui
     void drawText(const LLFontGL* font, const LLWString& text, F32 x, F32 baseline, F32 spacing, const LLColor4& color);
     // The colour changes from the first letter over a point on the way to the last one.
     void drawText(const LLFontGL* font, const LLWString& text, F32 x, F32 baseline, F32 spacing, const Shade& along);
+    // For a text with a number in it that changes: every digit gets as much room as the widest one, so that the rest of the
+    // line stands still.
+    F32 countingWidth(const LLFontGL* font, const LLWString& text, F32 spacing = 0.f);
+    void drawCounting(const LLFontGL* font, const LLWString& text, F32 x, F32 baseline, F32 spacing, const Shade& along);
     // The baseline that puts a line of text in the middle of a row.
     F32 baselineFor(const LLFontGL* font, F32 middle);
     // The text, cut and ended with three dots if it is wider than there is room for.

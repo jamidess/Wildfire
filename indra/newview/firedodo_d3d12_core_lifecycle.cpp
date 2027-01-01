@@ -491,6 +491,11 @@ namespace firedodo_d3d12_cutover
         }
         releaseRs(ng.dxrDenoiseRootSig);
         ng.dxrDenoiseInitFailed = false;
+        if (ng.dxrPreLitPhase1BCmdList)
+        {
+            ng.dxrPreLitPhase1BCmdList->Release();
+            ng.dxrPreLitPhase1BCmdList = nullptr;
+        }
         if (ng.dxrPrePostCmdList)
         {
             ng.dxrPrePostCmdList->Release();
@@ -508,6 +513,11 @@ namespace firedodo_d3d12_cutover
         }
         for (U32 i = 0u; i < 3u; ++i)
         {
+            if (ng.dxrPreLitPhase1BCmdAlloc[i])
+            {
+                ng.dxrPreLitPhase1BCmdAlloc[i]->Release();
+                ng.dxrPreLitPhase1BCmdAlloc[i] = nullptr;
+            }
             if (ng.dxrPrePostCmdAlloc[i])
             {
                 ng.dxrPrePostCmdAlloc[i]->Release();

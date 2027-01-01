@@ -520,6 +520,8 @@ void process_logout_reply(LLMessageSystem* msg, void**)
     if((agent_id != gAgent.getID()) || (session_id != gAgent.getSessionID()))
     {
         LL_WARNS("Messaging") << "Bogus Logout Reply" << LL_ENDL;
+        // It is about an earlier login to the same region, that somebody did not want to wait for. This one goes on.
+        return;
     }
 
     LLInventoryModel::update_map_t parents;
@@ -3847,7 +3849,6 @@ void process_agent_movement_complete(LLMessageSystem* msg, void**)
     LL_INFOS("Teleport","Messaging") << "Received ProcessAgentMovementComplete" << LL_ENDL;
 
     gShiftFrame = true;
-    gAgentMovementCompleted = true;
 
     LLUUID agent_id;
     msg->getUUIDFast(_PREHASH_AgentData, _PREHASH_AgentID, agent_id);
@@ -3861,6 +3862,8 @@ void process_agent_movement_complete(LLMessageSystem* msg, void**)
                                           << ", ignoring" << LL_ENDL;
         return;
     }
+    // Not before it is known whom it is about: somebody may have gone back to the login, and wait for the same region again.
+    gAgentMovementCompleted = true;
 
     // *TODO: check timestamp to make sure the movement compleation
     // makes sense.
@@ -5715,6 +5718,14 @@ void process_kick_user(LLMessageSystem *msg, void** /*user_data*/)
     std::string message;
 
     msg->getStringFast(_PREHASH_UserInfo, _PREHASH_Reason, message);
+
+    LLUUID session_id;
+    msg->getUUIDFast(_PREHASH_UserInfo, _PREHASH_SessionID, session_id);
+    if (LLStartUp::isLeftSession(session_id))
+    {
+        LL_INFOS("Messaging") << "Ignoring a kick for a login that was left already: " << message << LL_ENDL;
+        return;
+    }
 
     LLAppViewer::instance()->forceDisconnect(message);
 }

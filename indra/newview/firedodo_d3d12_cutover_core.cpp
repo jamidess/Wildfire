@@ -5484,7 +5484,292 @@ namespace firedodo_d3d12_cutover
         }
 
         if (preDrawSetupCpuStorage) { preDrawSetupCpuStorage->finish(); preDrawSetupCpuStorage.reset(); }
-        recordMultiClAndSerialScene();
+        phase1ASubmittedLists = {};
+        phase1ASubmittedListCount = 0u;
+        U64 phase1ABcnComputeSigVal = 0u;
+        splitDxrSunShadowThisFrame =
+            prePostDxr != nullptr &&
+            prePostDxr->preLitCallback != nullptr &&
+            !zeroGlStartupOrDisconnected &&
+            prepassTargetsReadyThisFrame &&
+            screenShadowPassReadyThisFrame &&
+            st.directPresentWorldStarted &&
+            (swapChainBackBuffer != nullptr || frameSnapshotFlag) &&
+            !frameCubeSnapshotFlag &&
+            pktSettings.renderDirectXRaytracing &&
+            pktSettings.renderDxrTraceShadowMask &&
+            (sceneBuffersReady || mainImpostorBillboardCount > 0u) &&
+            st.directPresentFence != nullptr &&
+            st.directPresentFenceValue < UINT64_MAX - 4u;
+        if (!splitDxrSunShadowThisFrame)
+        {
+            recordMultiClAndSerialScene();
+        }
+        else
+        {
+            if (!recordMultiClAndSerialScenePhase1A())
+            {
+                return false;
+            }
+            // Wait early async-copy / GPU-BCn / scene-compute queues and emit pending SRV transitions on Phase 1A cmdList.
+            {
+                if (asyncCopySubmittedEarly || bcnComputeSubmittedEarly)
+                {
+                    if (frameWorldMediaSrvSlotSnap != 0u && st.worldMedia.slot < kDirectNativeWorldTexSlotCount)
+                    {
+                        noteWorldTexUploadReferencedForAsyncSync(st.worldMedia.slot);
+                    }
+                    if (pktSelectionFaceOverlay.indexCount != 0u && pktSelectionFaceOverlay.textureSlot != 0u)
+                    {
+                        noteWorldTexUploadReferencedForAsyncSync(
+                            firedodoWorldTexSrvSlotToPoolIdx(pktSelectionFaceOverlay.textureSlot));
+                    }
+                    if (recordedMediaRefreshes)
+                    {
+                        asyncCopyBatchReferencedByFrame.store(true, std::memory_order_relaxed);
+                        gpuBcnBatchReferencedByFrame.store(true, std::memory_order_relaxed);
+                    }
+                }
+                bool waitEarlyCopyOnQueue = false;
+                bool waitEarlyBcnOnQueue = false;
+                static thread_local std::vector<D3D12_RESOURCE_BARRIER> sPhase1AAsyncToSrvBars;
+                sPhase1AAsyncToSrvBars.clear();
+                if (asyncCopySubmittedEarly && !sAsyncCopyToSrvItems.empty())
+                {
+                    const bool copyDone = (ng.copyFence && ng.copyFence->GetCompletedValue() >= earlyAsyncCopySigVal);
+                    const bool copyRef = asyncCopyBatchReferencedByFrame.load(std::memory_order_relaxed);
+                    if (copyRef || copyDone)
+                    {
+                        waitEarlyCopyOnQueue = (copyRef && !copyDone);
+                        for (const auto& item : sAsyncCopyToSrvItems)
+                        {
+                            D3D12_RESOURCE_BARRIER toSrv = {};
+                            toSrv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                            toSrv.Transition = {item.resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                            sPhase1AAsyncToSrvBars.push_back(toSrv);
+                        }
+                    }
+                    else
+                    {
+                        for (const auto& item : sAsyncCopyToSrvItems)
+                        {
+                            if (item.wi < kDirectNativeWorldTexSlotCount)
+                            {
+                                deferredAsyncTexToSrvMask[item.wi / 64u] |= U64{1} << (item.wi % 64u);
+                                try { ng.deferredAsyncTexToSrvBarriers.push_back({item.wi, item.resource, earlyAsyncCopySigVal, false}); }
+                                catch (...) { waitEarlyCopyOnQueue = true; }
+                            }
+                        }
+                    }
+                }
+                if (bcnComputeSubmittedEarly && !sBcnComputeToSrvItems.empty())
+                {
+                    const bool bcnDone = (ng.bcnComputeFence && ng.bcnComputeFence->GetCompletedValue() >= earlyBcnComputeSigVal);
+                    const bool bcnRef = gpuBcnBatchReferencedByFrame.load(std::memory_order_relaxed);
+                    if (bcnRef || bcnDone)
+                    {
+                        waitEarlyBcnOnQueue = (bcnRef && !bcnDone);
+                        for (const auto& item : sBcnComputeToSrvItems)
+                        {
+                            D3D12_RESOURCE_BARRIER toSrv = {};
+                            toSrv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                            toSrv.Transition = {item.resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                            sPhase1AAsyncToSrvBars.push_back(toSrv);
+                        }
+                    }
+                    else
+                    {
+                        for (const auto& item : sBcnComputeToSrvItems)
+                        {
+                            if (item.wi < kDirectNativeWorldTexSlotCount)
+                            {
+                                deferredAsyncTexToSrvMask[item.wi / 64u] |= U64{1} << (item.wi % 64u);
+                                try { ng.deferredAsyncTexToSrvBarriers.push_back({item.wi, item.resource, earlyBcnComputeSigVal, true}); }
+                                catch (...) { waitEarlyBcnOnQueue = true; }
+                            }
+                        }
+                    }
+                }
+                if (!sPhase1AAsyncToSrvBars.empty())
+                {
+                    cmdList->ResourceBarrier(static_cast<UINT>(sPhase1AAsyncToSrvBars.size()), sPhase1AAsyncToSrvBars.data());
+                    ++perf.resourceBarrierCalls;
+                    perf.resourceTransitionsCount += static_cast<U32>(sPhase1AAsyncToSrvBars.size());
+                }
+                HRESULT p1aCloseHr = unsubmittedGuard.close(cmdList);
+                unsubmittedGuard.closed = true;
+                sDirectNativeCmdListOpen = false;
+                for (U32 wi = 0u; wi < unsubmittedGuard.openWorkerCount; ++wi)
+                {
+                    if (unsubmittedGuard.openWorkerLists[wi])
+                    {
+                        const HRESULT wHr = unsubmittedGuard.close(unsubmittedGuard.openWorkerLists[wi]);
+                        if (SUCCEEDED(p1aCloseHr) && FAILED(wHr)) p1aCloseHr = wHr;
+                        unsubmittedGuard.openWorkerLists[wi] = nullptr;
+                    }
+                }
+                unsubmittedGuard.openWorkerCount = 0u;
+                HRESULT copyCloseHr = S_OK;
+                if (!asyncCopySubmittedEarly && ng.copyCmdListOpen && ng.copyCmdList)
+                {
+                    copyCloseHr = ng.copyCmdList->Close();
+                    ng.copyCmdListOpen = false;
+                }
+                HRESULT bcnCloseHr = S_OK;
+                if (!bcnComputeSubmittedEarly && ng.bcnComputeCmdListOpen && ng.bcnComputeCmdList)
+                {
+                    bcnCloseHr = ng.bcnComputeCmdList->Close();
+                    ng.bcnComputeCmdListOpen = false;
+                }
+                if (FAILED(p1aCloseHr) ||
+                    (!asyncCopySubmittedEarly && asyncCopyRecordedCount > 0u && FAILED(copyCloseHr)) ||
+                    (!bcnComputeSubmittedEarly && gpuBcnComputeRecordedCount > 0u && FAILED(bcnCloseHr)))
+                {
+                    return false;
+                }
+                if (asyncCopySubmittedEarly)
+                {
+                    if (waitEarlyCopyOnQueue && ng.copyFence && ng.copyFence->GetCompletedValue() < earlyAsyncCopySigVal &&
+                        FAILED(st.directPresentQueue->Wait(ng.copyFence, earlyAsyncCopySigVal)))
+                    {
+                        (void)drainDirectNativeAsyncCopyQueueLocked(st, "p1a-early-copy-wait-fail", true);
+                        return false;
+                    }
+                }
+                else if (asyncCopyRecordedCount > 0u)
+                {
+                    ID3D12CommandList* copyLists[] = {ng.copyCmdList};
+                    ng.copyQueue->ExecuteCommandLists(1u, copyLists);
+                    const U64 copySigVal = ++ng.copyFenceValue;
+                    ng.copySlotFenceValues[slot] = copySigVal;
+                    if (FAILED(ng.copyQueue->Signal(ng.copyFence, copySigVal)) ||
+                        FAILED(st.directPresentQueue->Wait(ng.copyFence, copySigVal)))
+                    {
+                        (void)drainDirectNativeAsyncCopyQueueLocked(st, "p1a-copy-sync-fail", true);
+                        return false;
+                    }
+                    ng.asyncCopyTexturesUploaded += asyncCopyRecordedCount;
+                    ng.asyncCopyBytesUploaded += asyncCopyRecordedBytes;
+                    ++perf.executeCommandListsCount;
+                }
+                if (bcnComputeSubmittedEarly)
+                {
+                    phase1ABcnComputeSigVal = earlyBcnComputeSigVal;
+                    if (waitEarlyBcnOnQueue && ng.bcnComputeFence && ng.bcnComputeFence->GetCompletedValue() < earlyBcnComputeSigVal &&
+                        FAILED(st.directPresentQueue->Wait(ng.bcnComputeFence, earlyBcnComputeSigVal)))
+                    {
+                        (void)drainDirectNativeGpuBcnQueueLocked(st, "p1a-early-bcn-wait-fail", true);
+                        return false;
+                    }
+                }
+                else if (gpuBcnComputeRecordedCount > 0u)
+                {
+                    ID3D12CommandList* bcnLists[] = {ng.bcnComputeCmdList};
+                    ng.bcnComputeQueue->ExecuteCommandLists(1u, bcnLists);
+                    phase1ABcnComputeSigVal = ++ng.bcnComputeFenceValue;
+                    ng.bcnComputeSlotFenceValues[slot] = phase1ABcnComputeSigVal;
+                    ng.bcnLastSubmitFrame = activeViewerFrameCount64();
+                    ng.bcnLastSubmitTime = std::chrono::steady_clock::now();
+                    if (FAILED(ng.bcnComputeQueue->Signal(ng.bcnComputeFence, phase1ABcnComputeSigVal)) ||
+                        FAILED(st.directPresentQueue->Wait(ng.bcnComputeFence, phase1ABcnComputeSigVal)))
+                    {
+                        (void)drainDirectNativeGpuBcnQueueLocked(st, "p1a-bcn-sync-fail", true);
+                        return false;
+                    }
+                    ++perf.executeCommandListsCount;
+                }
+                if (preGfxComputeSubmitted && ng.sceneComputeFence && preGfxComputeSigVal > 0u)
+                {
+                    if (ng.sceneComputeFence->GetCompletedValue() < preGfxComputeSigVal &&
+                        FAILED(st.directPresentQueue->Wait(ng.sceneComputeFence, preGfxComputeSigVal)))
+                    {
+                        (void)drainDirectNativeSceneComputeQueueLocked(st, "p1a-pregfx-wait-fail", true);
+                        return false;
+                    }
+                }
+                asyncCopyRecordedCount = 0u;
+                gpuBcnComputeRecordedCount = 0u;
+                asyncCopySubmittedEarly = false;
+                bcnComputeSubmittedEarly = false;
+                preGfxComputeSubmitted = false;
+                unsubmittedGuard.earlyCopySubmitted = false;
+                unsubmittedGuard.earlyBcnSubmitted = false;
+                unsubmittedGuard.earlyPreGfxComputeSubmitted = false;
+                sAsyncCopyToSrvItems.clear();
+                sBcnComputeToSrvItems.clear();
+
+                std::array<ID3D12CommandList*, FiredodoD3D12NativeCutoverState::kMaxSceneCmdLists + 1u> p1aExec{};
+                for (U32 li = 0u; li < submitSceneListCount; ++li)
+                {
+                    p1aExec[li] = submitSceneLists[li];
+                    phase1ASubmittedLists[li] = submitSceneLists[li];
+                }
+                phase1ASubmittedListCount = submitSceneListCount;
+                st.directPresentQueue->ExecuteCommandLists(submitSceneListCount, p1aExec.data());
+                ++perf.executeCommandListsCount;
+                const U64 phase1AFence = ++st.directPresentFenceValue;
+                if (FAILED(st.directPresentQueue->Signal(st.directPresentFence, phase1AFence)))
+                {
+                    return false;
+                }
+                ng.dxrInstanceCountSlot[slot] = preparedDxrInstanceCount;
+                ng.dxrSlotInvViewProj[slot] = rasterInvViewProj;
+                ng.dxrSlotViewProj[slot] = rasterViewProj;
+                const U64 preLitTargetSerial = st.directPresentFrameSerial + 1u;
+                publishSubmittedDxrStaticSnapshot(preLitTargetSerial, phase1AFence);
+                st.dxrPrePostActiveSlotValid = true;
+                st.dxrPrePostActiveSlot = slot;
+                st.dxrPrePostTargetSerial = preLitTargetSerial;
+                ID3D12Resource* curDxrSunShadowTex = nullptr;
+                {
+                    const auto tPreLit0 = std::chrono::steady_clock::now();
+                    prePostDxr->preLitCallback(prePostDxr->context, preLitTargetSerial, &curDxrSunShadowTex);
+                    const auto tPreLit1 = std::chrono::steady_clock::now();
+                    perf.cpuDxrCallbackMs += std::chrono::duration<double, std::milli>(tPreLit1 - tPreLit0).count();
+                }
+                st.dxrPrePostActiveSlotValid = false;
+
+                ID3D12Resource* validCurSunTex = nullptr;
+                if (curDxrSunShadowTex != nullptr)
+                {
+                    const D3D12_RESOURCE_DESC sunDesc = curDxrSunShadowTex->GetDesc();
+                    if (sunDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                        sunDesc.Width == static_cast<UINT64>(renderW) &&
+                        sunDesc.Height == renderH)
+                    {
+                        validCurSunTex = curDxrSunShadowTex;
+                    }
+                }
+                D3D12_SHADER_RESOURCE_VIEW_DESC preSunSrv = {};
+                preSunSrv.Format = (validCurSunTex != nullptr)
+                    ? validCurSunTex->GetDesc().Format
+                    : DXGI_FORMAT_R16G16_FLOAT;
+                preSunSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                preSunSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                preSunSrv.Texture2D.MipLevels = 1u;
+                st.directPresentDevice->CreateShaderResourceView(
+                    validCurSunTex, &preSunSrv,
+                    unifiedSvCpuHandle(
+                        st.directPresentSrvHeap,
+                        st.directPresentSrvDescriptorSize,
+                        slot,
+                        kUnifiedPostPassesBase + kUnifiedScreenShadowOffset,
+                        3u));
+                screenShadowPrevDxrTexThisFrame = validCurSunTex;
+                screenShadowIsCurrentFrameDxrThisFrame = (validCurSunTex != nullptr);
+                screenShadowCurLinDepthTexThisFrame = nullptr;
+                screenShadowPrevLinDepthValidThisFrame = false;
+
+                if (!recordMultiClAndSerialScenePhase1B())
+                {
+                    return false;
+                }
+                unsubmittedGuard.list = ng.dxrPreLitPhase1BCmdList;
+                unsubmittedGuard.closed = false;
+            }
+        }
         NativeSceneCpuPhaseScope sceneEpilogueCpu(cpuProbe, CpuPhase::SceneEpilogue);
         if (ng.alphaOpticalDepthValidThisFrame || ng.indirectSplitValidThisFrame ||
             ng.waterRtTargetsValidThisFrame || ng.skinDirectSpecValidThisFrame)
@@ -6134,7 +6419,9 @@ namespace firedodo_d3d12_cutover
                 return recorded->Close();
             };
             if (csmCpuTrace) csmCpuTrace->stage1Close.beginNs = csmCpuTrace->now();
-            HRESULT closeHr = closeStage1List(cmdList, unsubmittedGuard.openWorkerCount == 0u);
+            ID3D12GraphicsCommandList* const mainStage1CloseList =
+                unsubmittedGuard.list ? unsubmittedGuard.list : cmdList;
+            HRESULT closeHr = closeStage1List(mainStage1CloseList, unsubmittedGuard.openWorkerCount == 0u);
             unsubmittedGuard.closed = true;
             sDirectNativeCmdListOpen = false;
             for (U32 wi = 0u; wi < unsubmittedGuard.openWorkerCount; ++wi)
@@ -6228,7 +6515,7 @@ namespace firedodo_d3d12_cutover
                 ng.asyncCopyBytesUploaded += asyncCopyRecordedBytes;
                 ++perf.executeCommandListsCount;
             }
-            outBcnComputeSigVal = 0u;
+            outBcnComputeSigVal = phase1ABcnComputeSigVal;
             if (bcnComputeSubmittedEarly)
             {
                 outBcnComputeSigVal = earlyBcnComputeSigVal;
@@ -6367,7 +6654,14 @@ namespace firedodo_d3d12_cutover
             const U64 retireFence = st.directPresentFenceValue + 1u;
             const U64 targetSerial = st.directPresentFrameSerial + 1u;
             commitSceneAndPrepassAfterExecute(retireFence, targetSerial);
-            publishSubmittedDxrStaticSnapshot(targetSerial, retireFence);
+            if (!splitDxrSunShadowThisFrame)
+            {
+                publishSubmittedDxrStaticSnapshot(targetSerial, retireFence);
+            }
+            else if (st.submittedDxrStaticSceneSerial == targetSerial)
+            {
+                st.submittedDxrStaticWorldFence = retireFence;
+            }
             st.dxrPrePostActiveSlotValid = true;
             st.dxrPrePostActiveSlot = slot;
             st.dxrPrePostTargetSerial = targetSerial;
@@ -8094,10 +8388,14 @@ namespace firedodo_d3d12_cutover
             st.dxrPrePostActiveSlotValid = false;
             if (sceneProbe.submitted)
             {
-                if (ranDxrPrePostSplit || ranAsyncEpilogueSplit)
+                if (ranDxrPrePostSplit || ranAsyncEpilogueSplit || phase1ASubmittedListCount > 0u)
                 {
-                    std::array<ID3D12GraphicsCommandList*, FiredodoD3D12NativeCutoverState::kMaxSceneCmdLists + 4u> allLists{};
+                    std::array<ID3D12GraphicsCommandList*, FiredodoD3D12NativeCutoverState::kMaxSceneCmdLists * 2u + 4u> allLists{};
                     U32 allCount = 0u;
+                    for (U32 li = 0u; li < phase1ASubmittedListCount; ++li)
+                    {
+                        allLists[allCount++] = phase1ASubmittedLists[li];
+                    }
                     for (U32 li = 0u; li < submitSceneListCount; ++li)
                     {
                         allLists[allCount++] = submitSceneLists[li];

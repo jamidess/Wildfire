@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<panel name="wildfire_loading">
+  <panel.string name="slow">Region gec cavab verir</panel.string>
+  <panel.string name="slow_since">Artıq [SECONDS] saniyədir. Gözləyin və ya başqa yer seçin.</panel.string>
+  <panel.string name="first_time">Yalnız yeniləmədən sonra ilk dəfə</panel.string>
+  <panel.string name="last_location">keçmiş yer</panel.string>
+  <panel.string name="home">evim</panel.string>
+  <wildfire_button label="Girişə qayıt" name="back_btn" />
+</panel>

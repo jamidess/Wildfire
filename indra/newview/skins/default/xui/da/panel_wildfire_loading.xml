@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<panel name="wildfire_loading">
+  <panel.string name="slow">Regionen er længe om at svare</panel.string>
+  <panel.string name="slow_since">[SECONDS] sekunder indtil videre. Vent, eller vælg et andet sted.</panel.string>
+  <panel.string name="first_time">Kun første gang efter en opdatering</panel.string>
+  <panel.string name="last_location">min sidste lokation</panel.string>
+  <panel.string name="home">hjem</panel.string>
+  <wildfire_button label="Tilbage til login" name="back_btn" />
+</panel>

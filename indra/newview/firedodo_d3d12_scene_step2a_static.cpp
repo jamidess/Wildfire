@@ -3117,10 +3117,17 @@ namespace firedodo_d3d12_scene
             const bool isBomBakedBodyFaceTex = [&]() noexcept -> bool {
                 if (!isAvatarAttachmentFace || hasPbrMaterial) return false;
                 auto isBodyBakeUuid = [](const LLUUID& tid) noexcept -> bool {
-                    return tid.notNull() &&
-                        LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::isBakedImageId(tid) &&
-                        LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::assetIdToBakedTextureIndex(tid) !=
-                            LLAvatarAppearanceDefines::BAKED_HAIR;
+                    if (!tid.notNull() ||
+                        !LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::isBakedImageId(tid))
+                    {
+                        return false;
+                    }
+                    const auto bi =
+                        LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::assetIdToBakedTextureIndex(tid);
+                    return bi != LLAvatarAppearanceDefines::BAKED_HAIR &&
+                           bi != LLAvatarAppearanceDefines::BAKED_AUX1 &&
+                           bi != LLAvatarAppearanceDefines::BAKED_AUX2 &&
+                           bi != LLAvatarAppearanceDefines::BAKED_AUX3;
                 };
                 if ((faceTex && isBodyBakeUuid(faceTex->getID())) || (te && isBodyBakeUuid(te->getID())))
                 {
@@ -3139,9 +3146,6 @@ namespace firedodo_d3d12_scene
                         LLAvatarAppearanceDefines::BAKED_SKIRT,
                         LLAvatarAppearanceDefines::BAKED_LEFT_ARM,
                         LLAvatarAppearanceDefines::BAKED_LEFT_LEG,
-                        LLAvatarAppearanceDefines::BAKED_AUX1,
-                        LLAvatarAppearanceDefines::BAKED_AUX2,
-                        LLAvatarAppearanceDefines::BAKED_AUX3,
                     };
                     for (const auto bi : kBodyBakes)
                     {
@@ -3156,6 +3160,8 @@ namespace firedodo_d3d12_scene
             }();
             const bool hasExplicitFaceBlinnMask =
                 (teMat != nullptr && teMat->getDiffuseAlphaMode() == LLMaterial::DIFFUSE_ALPHA_MODE_MASK);
+            const bool hasExplicitFaceBlinnBlend =
+                (teMat != nullptr && teMat->getDiffuseAlphaMode() == LLMaterial::DIFFUSE_ALPHA_MODE_BLEND);
             U32 fallbackMode = 0u;
             if (isLegacyTreeOrGrass)
             {
@@ -3163,6 +3169,7 @@ namespace firedodo_d3d12_scene
             }
             else if (!hasPbrMaterial &&
                      teCol.mV[3] >= 0.99f &&
+                     !hasExplicitFaceBlinnBlend &&
                      (hasExplicitFaceBlinnMask ||
                       ((!isAvatarAttachmentFace || isBomBakedBodyFaceTex) &&
                        (facePoolType == LLDrawPool::POOL_ALPHA_MASK ||
@@ -3172,7 +3179,8 @@ namespace firedodo_d3d12_scene
                 fallbackMode = 1u;
             }
             else if (!hasPbrMaterial &&
-                     (facePoolType == LLDrawPool::POOL_ALPHA ||
+                     (hasExplicitFaceBlinnBlend ||
+                      facePoolType == LLDrawPool::POOL_ALPHA ||
                       face->isInAlphaPool() ||
                       teCol.mV[3] < 0.99f ||
                       (isAvatarAttachmentFace &&

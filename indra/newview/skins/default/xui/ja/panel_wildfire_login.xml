@@ -8,6 +8,7 @@
     <panel.string name="password_needed">パスワードが必要</panel.string>
     <panel.string name="ask_username">ログインするにはユーザ名を入力してください。</panel.string>
     <panel.string name="ask_password">ログインするにはこのアカウントのパスワードを入力してください。</panel.string>
+    <panel.string name="region_was_slow">リージョンの応答が遅れていました。別の場所を選ぶか、もう一度お試しください。</panel.string>
     <panel.string name="new_password">新しいパスワード</panel.string>
     <panel.string name="saved_password">保存したパスワードを使う</panel.string>
     <panel.string name="add_grid">グリッドを追加…</panel.string>

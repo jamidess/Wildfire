@@ -7,6 +7,7 @@
     <panel.string name="password_needed">parola gerekli</panel.string>
     <panel.string name="ask_username">Oturum açmak için kullanıcı adınızı girin.</panel.string>
     <panel.string name="ask_password">Oturum açmak için bu hesabın parolasını girin.</panel.string>
+    <panel.string name="region_was_slow">Bölge yavaş yanıt verdi. Başka bir yer seçin veya yeniden deneyin.</panel.string>
     <panel.string name="new_password">Yeni parola</panel.string>
     <panel.string name="saved_password">Kayıtlı parolayı kullan</panel.string>
     <panel.string name="add_grid">Ağ ekle...</panel.string>

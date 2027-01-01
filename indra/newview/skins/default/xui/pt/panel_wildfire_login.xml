@@ -8,6 +8,7 @@
     <panel.string name="password_needed">falta a senha</panel.string>
     <panel.string name="ask_username">Digite seu nome de usuário para entrar.</panel.string>
     <panel.string name="ask_password">Digite a senha desta conta para entrar.</panel.string>
+    <panel.string name="region_was_slow">A região demorou a responder. Escolha outro lugar ou tente novamente.</panel.string>
     <panel.string name="new_password">Nova senha</panel.string>
     <panel.string name="saved_password">Usar a senha salva</panel.string>
     <panel.string name="add_grid">Adicionar uma grade...</panel.string>

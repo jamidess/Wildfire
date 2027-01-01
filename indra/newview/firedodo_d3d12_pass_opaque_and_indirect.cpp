@@ -4131,7 +4131,10 @@ namespace firedodo_d3d12_cutover
             screenShadowPassReadyThisFrame, reverseMainDepthPrepass, rtxReplaceShadowsActive,
             pktSettings.renderRtxReplaceShadows, screenShadowPrevDxrTexThisFrame, screenShadowCurLinDepthTexThisFrame, screenShadowPrevLinDepthValidThisFrame};
         recordDirectNativeWaveCGtaoLocked(gtaoCtx, recList, ls);
-        recordDirectNativeScreenShadowMaskLocked(ssCtx, recList, ls);
+        if (!splitDxrSunShadowThisFrame)
+        {
+            recordDirectNativeScreenShadowMaskLocked(ssCtx, recList, ls);
+        }
     }
 
     void DirectNativePresentRecorder::recordHiZOrFallback(
@@ -4199,7 +4202,7 @@ namespace firedodo_d3d12_cutover
         emitDirectNativeSkyVelocityFill(
             recList, ls, ng, hasValidPrevCamRelHistory, reverseMainDepthPrepass,
             renderW, renderH, vpDesc, fullScissor, dsv, unjitteredInvViewProj);
-        recordDirectNativeHiZOrFallbackLocked(hizCtx, gtaoCtx, ssCtx, recList, ls);
+        recordDirectNativeHiZOrFallbackLocked(hizCtx, gtaoCtx, ssCtx, recList, ls, !splitDxrSunShadowThisFrame);
     }
 
     void DirectNativePresentRecorder::emitSkyProceduralPassOnList(
@@ -7398,5 +7401,445 @@ namespace firedodo_d3d12_cutover
         epilogueCmdList = cmdList;
     }
     sceneRecordCpu.finish();
+    }
+
+    bool DirectNativePresentRecorder::recordMultiClAndSerialScenePhase1A()
+    {
+        phase1ASubmittedLists = {};
+        phase1ASubmittedListCount = 0u;
+        phase1ANextWorkerPoolSlot = 0u;
+        phase1AUsedMultiCl = false;
+
+        useMultiCl = multiCommandListEnabled() && !zeroGlStartupOrDisconnected &&
+            (sceneBuffersReady || mainImpostorBillboardCount > 0u);
+        if (useMultiCl)
+        {
+            enum class Phase1ATaskKind : U8
+            {
+                ShadowBakeStaticCascade = 0u,
+                ShadowAndClear = 1u,
+                PrepassPart0 = 2u,
+                PrepassPart1AndHiZ = 3u,
+                IndirectPrepassAndHiZ = 4u
+            };
+            struct Phase1ATaskDesc
+            {
+                Phase1ATaskKind kind = Phase1ATaskKind::ShadowAndClear;
+                ID3D12GraphicsCommandList* cl = nullptr;
+                std::size_t beg = 0u;
+                std::size_t end = 0u;
+                bool flag0 = false;
+                WorkerSceneRecordStats stats{};
+            };
+            std::array<Phase1ATaskDesc, FiredodoD3D12NativeCutoverState::kMaxSceneCmdLists> tasks{};
+            std::size_t taskCount = 0u;
+            U32 nextWorkerPoolSlot = 0u;
+            bool allocFailed = false;
+            auto allocTaskCl = [&]() noexcept -> ID3D12GraphicsCommandList* {
+                ID3D12GraphicsCommandList* wCl = acquireWorkerSceneCmdList(nextWorkerPoolSlot++);
+                if (!wCl) allocFailed = true;
+                return wCl;
+            };
+
+            const bool splitCsmBakeWorkers =
+                shadowsToRecord && csmCanUseStaticShadowCache && csmNumCacheMissSlices >= 2u;
+            if (splitCsmBakeWorkers)
+            {
+                for (U32 mi = 0u; mi + 1u < csmNumCacheMissSlices && !allocFailed; ++mi)
+                {
+                    auto& tBake = tasks[taskCount++];
+                    tBake.kind = Phase1ATaskKind::ShadowBakeStaticCascade;
+                    tBake.cl = allocTaskCl();
+                    tBake.beg = csmMissCascades[mi];
+                }
+                if (!allocFailed)
+                {
+                    auto& t = tasks[taskCount++];
+                    t.kind = Phase1ATaskKind::ShadowAndClear;
+                    t.cl = allocTaskCl();
+                    t.beg = csmMissCascades[csmNumCacheMissSlices - 1u];
+                    t.flag0 = true;
+                }
+            }
+            else if (shadowsToRecord || projShadowsToRecord || planarMirrorTargetsReadyThisFrame)
+            {
+                auto& t = tasks[taskCount++];
+                t.kind = Phase1ATaskKind::ShadowAndClear;
+                t.cl = allocTaskCl();
+                t.beg = 0u;
+                t.flag0 = false;
+            }
+
+            if (indirectActiveThisFrame)
+            {
+                if (!allocFailed)
+                {
+                    auto& tIndPre = tasks[taskCount++];
+                    tIndPre.kind = Phase1ATaskKind::IndirectPrepassAndHiZ;
+                    tIndPre.cl = allocTaskCl();
+                }
+            }
+            else
+            {
+                const bool splitPrepass = prepassTargetsReadyThisFrame && prepassRanDraws && totalPrepassDraws >= 256u;
+                const std::size_t prepassMid = splitPrepass ? (totalPrepassDraws / 2u) : 0u;
+                if (splitPrepass && !allocFailed)
+                {
+                    auto& t0 = tasks[taskCount++];
+                    t0.kind = Phase1ATaskKind::PrepassPart0;
+                    t0.cl = allocTaskCl();
+                    t0.beg = 0u;
+                    t0.end = prepassMid;
+                }
+                if (prepassTargetsReadyThisFrame && !allocFailed)
+                {
+                    auto& t1 = tasks[taskCount++];
+                    t1.kind = Phase1ATaskKind::PrepassPart1AndHiZ;
+                    t1.cl = allocTaskCl();
+                    t1.beg = prepassMid;
+                    t1.end = totalPrepassDraws;
+                    t1.flag0 = !splitPrepass;
+                }
+            }
+
+            if (allocFailed)
+            {
+                if (unsubmittedOpenWorkerCountPtr && unsubmittedOpenWorkerListsPtr)
+                {
+                    for (U32 wi = 0u; wi < *unsubmittedOpenWorkerCountPtr; ++wi)
+                    {
+                        if (unsubmittedOpenWorkerListsPtr[wi])
+                        {
+                            if (sceneProbe.closing) sceneProbe.closing(sceneProbe.context, unsubmittedOpenWorkerListsPtr[wi]);
+                            (void)unsubmittedOpenWorkerListsPtr[wi]->Close();
+                            unsubmittedOpenWorkerListsPtr[wi] = nullptr;
+                        }
+                    }
+                    *unsubmittedOpenWorkerCountPtr = 0u;
+                }
+                useMultiCl = false;
+            }
+            else
+            {
+                if (!shadowsToRecord && !projShadowsToRecord && !planarMirrorTargetsReadyThisFrame)
+                {
+                    WorkerSceneRecordStats prolClearStats{};
+                    recordTimestamp2AndMainTargetClear(cmdList, prolClearStats, false);
+                    perf.resourceBarrierCalls += prolClearStats.resourceBarrierCalls;
+                    perf.resourceTransitionsCount += prolClearStats.resourceTransitionsCount;
+                }
+                if (shadowsToRecord && csmCanUseStaticShadowCache && csmNumCacheMissSlices > 0u)
+                {
+                    sP23CoreDiag.parallelCsmWorkerListsLastBake.store(
+                        splitCsmBakeWorkers ? csmNumCacheMissSlices : 1u, std::memory_order_relaxed);
+                }
+
+                Phase1ATaskDesc* const tasksPtr = tasks.data();
+                const std::size_t tasksCap = tasks.size();
+                std::atomic<U64> workerSlotMask{0u};
+                FiredodoD3D12MultiCorePool::instance().parallelRecordChunks(
+                    taskCount, [&](std::size_t taskIdx, U32 workerSlot) noexcept {
+                        if (workerSlot < 64u)
+                        {
+                            workerSlotMask.fetch_or(U64{1u} << workerSlot, std::memory_order_relaxed);
+                        }
+                        if (taskIdx >= taskCount || taskIdx >= tasksCap) return;
+                        auto& task = tasksPtr[taskIdx];
+                        switch (task.kind)
+                        {
+                        case Phase1ATaskKind::ShadowBakeStaticCascade:
+                            recordSingleStaticShadowCascadeBakeOnList(
+                                task.cl, task.stats, static_cast<U32>(task.beg), nullptr);
+                            break;
+                        case Phase1ATaskKind::ShadowAndClear:
+                            recordShadowPassAndClear(
+                                task.cl, task.stats, true, task.flag0, static_cast<U32>(task.beg), nullptr);
+                            break;
+                        case Phase1ATaskKind::PrepassPart0:
+                            recordPrepassDrawsRange(task.cl, task.stats, task.beg, task.end, true, true);
+                            break;
+                        case Phase1ATaskKind::PrepassPart1AndHiZ:
+                            recordPrepassDrawsRange(task.cl, task.stats, task.beg, task.end, task.flag0, true);
+                            if (st.directPresentTimestampQueryHeap)
+                            {
+                                task.cl->EndQuery(
+                                    st.directPresentTimestampQueryHeap,
+                                    D3D12_QUERY_TYPE_TIMESTAMP,
+                                    slot * FiredodoD3D12NativeCutoverState::kDirectPresentTimestampSlotsPerFrame + 8u);
+                                noteDirectNativeTimestampMask(st, slot, 1u << 8u);
+                            }
+                            recordHiZOrFallback(task.cl, task.stats);
+                            break;
+                        case Phase1ATaskKind::IndirectPrepassAndHiZ:
+                            recordIndirectPrepassAndHiZ(task.cl, task.stats);
+                            break;
+                        }
+                    }, cpuProbe);
+
+                WorldSlotBitset mergedUpgrades{};
+                WorldSlotBitset mergedNormals{};
+                WorldSlotBitset mergedOthers{};
+                if (bindlessActiveThisFrame)
+                {
+                    mergeWorkerSceneStats(bindlessPrepStats, mergedUpgrades, mergedNormals, mergedOthers);
+                }
+                for (std::size_t ti = 0u; ti < taskCount; ++ti)
+                {
+                    submitSceneLists[submitSceneListCount++] = tasks[ti].cl;
+                    mergeWorkerSceneStats(tasks[ti].stats, mergedUpgrades, mergedNormals, mergedOthers);
+                }
+                flushMergedWorldSlotUsage(mergedUpgrades, mergedNormals, mergedOthers);
+                U64 usedMask = workerSlotMask.load(std::memory_order_relaxed);
+                U32 usedCount = 0u;
+                while (usedMask != 0u) { usedMask &= (usedMask - 1ull); ++usedCount; }
+                parallelSceneWorkersUsedThisFrame = std::max<U32>(1u, usedCount);
+                phase1ANextWorkerPoolSlot = nextWorkerPoolSlot;
+                phase1AUsedMultiCl = true;
+            }
+        }
+
+        if (!useMultiCl)
+        {
+            WorkerSceneRecordStats seqStats{};
+            recordShadowPassAndClear(cmdList, seqStats, false, false, 0u, nullptr);
+            if (indirectActiveThisFrame)
+            {
+                recordIndirectPrepassAndHiZ(cmdList, seqStats);
+            }
+            else if (prepassTargetsReadyThisFrame)
+            {
+                recordPrepassDrawsRange(cmdList, seqStats, 0u, totalPrepassDraws, true, false);
+                if (st.directPresentTimestampQueryHeap)
+                {
+                    cmdList->EndQuery(
+                        st.directPresentTimestampQueryHeap,
+                        D3D12_QUERY_TYPE_TIMESTAMP,
+                        slot * FiredodoD3D12NativeCutoverState::kDirectPresentTimestampSlotsPerFrame + 8u);
+                    noteDirectNativeTimestampMask(st, slot, 1u << 8u);
+                }
+                recordHiZOrFallback(cmdList, seqStats);
+            }
+            WorldSlotBitset mergedUpgrades{};
+            WorldSlotBitset mergedNormals{};
+            WorldSlotBitset mergedOthers{};
+            if (bindlessActiveThisFrame)
+            {
+                mergeWorkerSceneStats(bindlessPrepStats, mergedUpgrades, mergedNormals, mergedOthers);
+            }
+            mergeWorkerSceneStats(seqStats, mergedUpgrades, mergedNormals, mergedOthers);
+            flushMergedWorldSlotUsage(mergedUpgrades, mergedNormals, mergedOthers);
+            phase1ANextWorkerPoolSlot = 0u;
+            phase1AUsedMultiCl = false;
+        }
+        return true;
+    }
+
+    bool DirectNativePresentRecorder::recordMultiClAndSerialScenePhase1B()
+    {
+        auto& ng = nextGenState();
+        if (!ng.dxrPreLitPhase1BCmdAlloc[slot] &&
+            FAILED(st.directPresentDevice->CreateCommandAllocator(
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                __uuidof(ID3D12CommandAllocator),
+                reinterpret_cast<void**>(&ng.dxrPreLitPhase1BCmdAlloc[slot]))))
+        {
+            return false;
+        }
+        if (FAILED(ng.dxrPreLitPhase1BCmdAlloc[slot]->Reset()))
+        {
+            return false;
+        }
+        if (!ng.dxrPreLitPhase1BCmdList)
+        {
+            if (FAILED(st.directPresentDevice->CreateCommandList(
+                    0u,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ng.dxrPreLitPhase1BCmdAlloc[slot],
+                    nullptr,
+                    __uuidof(ID3D12GraphicsCommandList),
+                    reinterpret_cast<void**>(&ng.dxrPreLitPhase1BCmdList))) ||
+                !ng.dxrPreLitPhase1BCmdList)
+            {
+                return false;
+            }
+        }
+        else if (FAILED(ng.dxrPreLitPhase1BCmdList->Reset(ng.dxrPreLitPhase1BCmdAlloc[slot], nullptr)))
+        {
+            return false;
+        }
+
+        ID3D12GraphicsCommandList* const headCl = ng.dxrPreLitPhase1BCmdList;
+        if (sceneProbe.opened)
+        {
+            sceneProbe.opened(sceneProbe.context, headCl);
+        }
+        sDirectNativeCmdListOpen = true;
+        bindUnifiedDescriptorHeaps(headCl, st.directPresentSrvHeap, ng.bindlessSamplerHeap, &perf);
+
+        WorkerSceneRecordStats headStats{};
+        const auto& pktSettings = *pktSettingsPtr;
+        const DirectNativeScreenShadowContext ssCtx{
+            st, ng, slot, renderW, renderH, pktFrameIndex, activeShadowDim,
+            screenShadowPassReadyThisFrame, reverseMainDepthPrepass, rtxReplaceShadowsActive,
+            pktSettings.renderRtxReplaceShadows, screenShadowPrevDxrTexThisFrame,
+            screenShadowCurLinDepthTexThisFrame, screenShadowPrevLinDepthValidThisFrame,
+            screenShadowIsCurrentFrameDxrThisFrame};
+        recordDirectNativeScreenShadowMaskLocked(ssCtx, headCl, headStats);
+
+        submitSceneLists = {};
+        submitSceneListCount = 0u;
+        submitSceneLists[submitSceneListCount++] = headCl;
+
+        const bool canParallelPhase1B =
+            phase1AUsedMultiCl &&
+            (phase1ANextWorkerPoolSlot + 3u <= FiredodoD3D12NativeCutoverState::kMaxSceneCmdLists);
+        bool usedParallelPhase1B = false;
+        if (canParallelPhase1B)
+        {
+            enum class Phase1BTaskKind : U8
+            {
+                OpaqueChunk = 0u,
+                WaterAndAlpha = 1u,
+                IndirectLitAndSky = 2u
+            };
+            struct Phase1BTaskDesc
+            {
+                Phase1BTaskKind kind = Phase1BTaskKind::OpaqueChunk;
+                ID3D12GraphicsCommandList* cl = nullptr;
+                std::size_t beg = 0u;
+                std::size_t end = 0u;
+                bool flag0 = false;
+                WorkerSceneRecordStats stats{};
+            };
+            std::array<Phase1BTaskDesc, FiredodoD3D12NativeCutoverState::kMaxSceneCmdLists> tasks{};
+            std::size_t taskCount = 0u;
+            U32 nextWorkerPoolSlot = phase1ANextWorkerPoolSlot;
+            bool allocFailed = false;
+            auto allocTaskCl = [&]() noexcept -> ID3D12GraphicsCommandList* {
+                ID3D12GraphicsCommandList* wCl = acquireWorkerSceneCmdList(nextWorkerPoolSlot++);
+                if (!wCl) allocFailed = true;
+                return wCl;
+            };
+
+            if (indirectActiveThisFrame)
+            {
+                if (!allocFailed)
+                {
+                    auto& tIndLit = tasks[taskCount++];
+                    tIndLit.kind = Phase1BTaskKind::IndirectLitAndSky;
+                    tIndLit.cl = allocTaskCl();
+                }
+            }
+            else
+            {
+                const std::size_t nOpaqueTotal = sceneDrawViews.sortedOpaqueCount;
+                const U32 remainingSlots = (FiredodoD3D12NativeCutoverState::kMaxSceneCmdLists > (nextWorkerPoolSlot + 2u))
+                    ? (FiredodoD3D12NativeCutoverState::kMaxSceneCmdLists - (nextWorkerPoolSlot + 2u))
+                    : 1u;
+                const std::size_t maxOpaqueChunks = std::min<std::size_t>(6u, std::max<U32>(1u, remainingSlots));
+                const std::size_t opaqueChunkCount =
+                    std::clamp<std::size_t>((nOpaqueTotal + 319u) / 320u, 1u, maxOpaqueChunks);
+                const std::size_t opaqueDrawsPerChunk =
+                    (nOpaqueTotal > 0u) ? ((nOpaqueTotal + opaqueChunkCount - 1u) / opaqueChunkCount) : 0u;
+                for (std::size_t oc = 0u; oc < opaqueChunkCount && !allocFailed; ++oc)
+                {
+                    const std::size_t cBeg = std::min<std::size_t>(nOpaqueTotal, oc * opaqueDrawsPerChunk);
+                    const std::size_t cEnd = (oc + 1u == opaqueChunkCount)
+                        ? nOpaqueTotal
+                        : std::min<std::size_t>(nOpaqueTotal, cBeg + opaqueDrawsPerChunk);
+                    auto& tOp = tasks[taskCount++];
+                    tOp.kind = Phase1BTaskKind::OpaqueChunk;
+                    tOp.cl = allocTaskCl();
+                    tOp.beg = cBeg;
+                    tOp.end = cEnd;
+                    tOp.flag0 = (oc + 1u == opaqueChunkCount);
+                }
+            }
+            if (!allocFailed)
+            {
+                auto& tAlpha = tasks[taskCount++];
+                tAlpha.kind = Phase1BTaskKind::WaterAndAlpha;
+                tAlpha.cl = allocTaskCl();
+            }
+            ID3D12GraphicsCommandList* clEpilogue = !allocFailed ? allocTaskCl() : nullptr;
+            if (allocFailed || !clEpilogue)
+            {
+                if (unsubmittedOpenWorkerCountPtr && unsubmittedOpenWorkerListsPtr)
+                {
+                    for (U32 wi = 0u; wi < *unsubmittedOpenWorkerCountPtr; ++wi)
+                    {
+                        if (unsubmittedOpenWorkerListsPtr[wi])
+                        {
+                            if (sceneProbe.closing) sceneProbe.closing(sceneProbe.context, unsubmittedOpenWorkerListsPtr[wi]);
+                            (void)unsubmittedOpenWorkerListsPtr[wi]->Close();
+                            unsubmittedOpenWorkerListsPtr[wi] = nullptr;
+                        }
+                    }
+                    *unsubmittedOpenWorkerCountPtr = 0u;
+                }
+            }
+            else
+            {
+                Phase1BTaskDesc* const tasksPtr = tasks.data();
+                const std::size_t tasksCap = tasks.size();
+                FiredodoD3D12MultiCorePool::instance().parallelRecordChunks(
+                    taskCount, [&](std::size_t taskIdx, U32 /*workerSlot*/) noexcept {
+                        if (taskIdx >= taskCount || taskIdx >= tasksCap) return;
+                        auto& task = tasksPtr[taskIdx];
+                        switch (task.kind)
+                        {
+                        case Phase1BTaskKind::OpaqueChunk:
+                            recordOpaqueChunkOnList(task.cl, task.stats, task.beg, task.end, true, task.flag0);
+                            break;
+                        case Phase1BTaskKind::WaterAndAlpha:
+                            recordWaterAndAlphaOnList(task.cl, task.stats, true);
+                            break;
+                        case Phase1BTaskKind::IndirectLitAndSky:
+                            recordIndirectLitAndSky(task.cl, task.stats, true);
+                            break;
+                        }
+                    }, cpuProbe);
+
+                WorldSlotBitset mergedUpgrades{};
+                WorldSlotBitset mergedNormals{};
+                WorldSlotBitset mergedOthers{};
+                mergeWorkerSceneStats(headStats, mergedUpgrades, mergedNormals, mergedOthers);
+                for (std::size_t ti = 0u; ti < taskCount; ++ti)
+                {
+                    submitSceneLists[submitSceneListCount++] = tasks[ti].cl;
+                    mergeWorkerSceneStats(tasks[ti].stats, mergedUpgrades, mergedNormals, mergedOthers);
+                }
+                flushMergedWorldSlotUsage(mergedUpgrades, mergedNormals, mergedOthers);
+
+                WorkerSceneRecordStats epilogueInitStats{};
+                initSceneGraphicsCmdListState(clEpilogue, epilogueInitStats, true, lastPbrEmissiveRgb);
+                perf.rootDescTableCalls += epilogueInitStats.rootDescTableCalls;
+                submitSceneLists[submitSceneListCount++] = clEpilogue;
+                epilogueCmdList = clEpilogue;
+                usedParallelPhase1B = true;
+            }
+        }
+
+        if (!usedParallelPhase1B)
+        {
+            initSceneGraphicsCmdListState(headCl, headStats, true, lastPbrEmissiveRgb);
+            if (indirectActiveThisFrame)
+            {
+                recordIndirectLitAndSky(headCl, headStats, false);
+                recordWaterAndAlphaOnList(headCl, headStats, false);
+            }
+            else
+            {
+                recordOpaqueChunkOnList(headCl, headStats, 0u, sceneDrawViews.sortedOpaqueCount, false, true);
+                recordWaterAndAlphaOnList(headCl, headStats, false);
+            }
+            WorldSlotBitset mergedUpgrades{};
+            WorldSlotBitset mergedNormals{};
+            WorldSlotBitset mergedOthers{};
+            mergeWorkerSceneStats(headStats, mergedUpgrades, mergedNormals, mergedOthers);
+            flushMergedWorldSlotUsage(mergedUpgrades, mergedNormals, mergedOthers);
+            epilogueCmdList = headCl;
+        }
+        return true;
     }
 } // namespace firedodo_d3d12_cutover

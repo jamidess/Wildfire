@@ -8,6 +8,7 @@
     <panel.string name="password_needed">Kennwort nötig</panel.string>
     <panel.string name="ask_username">Geben Sie Ihren Benutzernamen ein, um sich anzumelden.</panel.string>
     <panel.string name="ask_password">Geben Sie das Kennwort für dieses Konto ein, um sich anzumelden.</panel.string>
+    <panel.string name="region_was_slow">Die Region hat langsam geantwortet. Wählen Sie einen anderen Ort, oder versuchen Sie es noch einmal.</panel.string>
     <panel.string name="new_password">Neues Kennwort</panel.string>
     <panel.string name="saved_password">Gespeichertes Kennwort verwenden</panel.string>
     <panel.string name="add_grid">Grid hinzufügen...</panel.string>

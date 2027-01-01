@@ -14,7 +14,7 @@
 #include "llcoord.h"
 #include "llframetimer.h"
 #include "llpanel.h"
-#include "llpointer.h"
+#include "wildfire_ui_picture.h"
 
 #include <map>
 #include <memory>
@@ -23,7 +23,6 @@
 class FSPanelLogin;
 class LLComboBox;
 class LLFontGL;
-class LLViewerFetchedTexture;
 class WildfireButton;
 class WildfireField;
 class WildfirePick;
@@ -37,6 +36,9 @@ public:
     // Is this the screen that was chosen? A fault in it must not keep anybody out of the viewer: if the viewer disappeared
     // the last time while it was coming up the answer is no, Firestorm's is chosen again, and the person is told so.
     static bool mayTry();
+
+    // An account is saved under its name as it was typed. This is how the name is shown.
+    static std::string shownName(std::string account);
 
     bool postBuild() override;
     void draw() override;
@@ -58,6 +60,15 @@ public:
     // Is there a name and a password to log in with? If not, what is missing gets asked for.
     bool readyToConnect();
     void giveFocus();
+
+    // For Wildfire's loading screen, which lies over this one until the login server has answered. The picture covers the
+    // whole window, and not only this screen: then it stands still when it is another that draws it.
+    void drawPicture(const LLRect& window);
+    void drawStill(const LLRect& window, F32 opacity);
+    // Is there nothing else to see here any more?
+    bool wordsAreGone() const { return mWords <= 0.f; }
+    // And when somebody did not want to wait for a region any longer, the next one of these tells them what they can do.
+    static void regionWasSlow() { sRegionWasSlow = true; }
 
 private:
     // A line of the list. It glides to its new place when another account is chosen.
@@ -98,24 +109,11 @@ private:
     void put(LLView* view, S32 left, S32 top, S32 width, S32 height);
     void glideTo(Line& line, S32 top);
 
-    // A picture that fades in when it has been read.
-    struct Picture
-    {
-        explicit Picture(const std::string& file);
-        ~Picture();
-        bool isHere();
-
-        LLPointer<LLViewerFetchedTexture> image;
-        LLFrameTimer since;
-        bool shown = false;
-    };
-    void drawImage(Picture& picture, S32 left, S32 bottom, S32 width, S32 height, F32 opacity) const;
-
     // What moves in the picture. Without it there is the still one.
     class Film;
 
-    void drawPicture();
     void drawFilm(const LLRect& page);
+    void drawShades();
     void drawHeader();
     void drawAccounts();
     void drawForm();
@@ -189,14 +187,16 @@ private:
     S32 mRoom = 0;
     bool mKeepInView = true;
 
-    Picture mPicture;
+    WildfirePicture mPicture;
     std::unique_ptr<Film> mFilm;
-    Picture mMark;
+    WildfirePicture mMark;
     LLFrameTimer mSinceDrawn;
     F32 mStep = 0.f;            // seconds since it was drawn the last time. The viewer's own number for it is 0 until one is in the world
     LLFrameTimer mSinceShown;
     LLFrameTimer mSinceMoved;
+    F32 mWords = 0.f;           // how much is seen of what stands on the picture, from 0 to 1
     bool mShown = false;
     bool mTried = false;        // it has been on the screen for a while and the film has gone round, or it was left
     bool mStill = false;        // Windows is set to show no animations
+    static bool sRegionWasSlow;
 };

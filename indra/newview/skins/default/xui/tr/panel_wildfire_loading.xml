@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<panel name="wildfire_loading">
+  <panel.string name="slow">Bölge yavaş yanıt veriyor</panel.string>
+  <panel.string name="slow_since">[SECONDS] saniye oldu. Bekleyin veya başka bir yer seçin.</panel.string>
+  <panel.string name="first_time">Yalnızca güncellemeden sonraki ilk seferde</panel.string>
+  <panel.string name="last_location">son konumum</panel.string>
+  <panel.string name="home">ana konumum</panel.string>
+  <wildfire_button label="Oturum açmaya dön" name="back_btn" />
+</panel>

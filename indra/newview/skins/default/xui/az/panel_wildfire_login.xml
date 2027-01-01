@@ -7,6 +7,7 @@
     <panel.string name="password_needed">şifrə lazımdır</panel.string>
     <panel.string name="ask_username">Daxil olmaq üçün istifadəçi adınızı yazın.</panel.string>
     <panel.string name="ask_password">Daxil olmaq üçün bu hesabın şifrəsini yazın.</panel.string>
+    <panel.string name="region_was_slow">Region gec cavab verdi. Başqa yer seçin və ya yenidən cəhd edin.</panel.string>
     <panel.string name="new_password">Yeni şifrə</panel.string>
     <panel.string name="saved_password">Yadda saxlanmış şifrədən istifadə et</panel.string>
     <panel.string name="add_grid">Grid əlavə et...</panel.string>

@@ -7,6 +7,7 @@
     <panel.string name="password_needed">需要密碼</panel.string>
     <panel.string name="ask_username">請輸入使用者名稱以登入。</panel.string>
     <panel.string name="ask_password">請輸入此帳戶的密碼以登入。</panel.string>
+    <panel.string name="region_was_slow">區域回應緩慢。請選擇其他地點，或再試一次。</panel.string>
     <panel.string name="new_password">新密碼</panel.string>
     <panel.string name="saved_password">使用已儲存的密碼</panel.string>
     <panel.string name="add_grid">新增類比網格…</panel.string>

@@ -380,7 +380,8 @@ namespace firedodo_d3d12_cutover
             (ctx.prevDxrShadowTex != nullptr ? 4u : 0u) |
             (ctx.allowPcss ? 8u : 0u) |
             (ctx.prevLinDepthValid ? 16u : 0u) |
-            (ctx.curLinDepthTex != nullptr ? 32u : 0u);
+            (ctx.curLinDepthTex != nullptr ? 32u : 0u) |
+            (ctx.isCurrentFrameDxr ? 64u : 0u);
         const ScreenShadowRootConsts8 rootConsts = {
             ctx.renderW,
             ctx.renderH,
@@ -432,7 +433,8 @@ namespace firedodo_d3d12_cutover
         const DirectNativeGtaoContext& gtaoCtx,
         const DirectNativeScreenShadowContext& screenShadowCtx,
         ID3D12GraphicsCommandList* recList,
-        WorkerSceneRecordStats& ls) noexcept
+        WorkerSceneRecordStats& ls,
+        bool runScreenShadowMask) noexcept
     {
         FiredodoD3D12NativeCutoverState& st = ctx.st;
         DirectNativeNextGenState& ng = ctx.ng;
@@ -691,6 +693,9 @@ namespace firedodo_d3d12_cutover
             noteDirectNativeTimestampMask(st, slot, 1u << 9u);
         }
         recordDirectNativeWaveCGtaoLocked(gtaoCtx, recList, ls);
-        recordDirectNativeScreenShadowMaskLocked(screenShadowCtx, recList, ls);
+        if (runScreenShadowMask)
+        {
+            recordDirectNativeScreenShadowMaskLocked(screenShadowCtx, recList, ls);
+        }
     }
 } // namespace firedodo_d3d12_cutover

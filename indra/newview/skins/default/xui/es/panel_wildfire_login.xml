@@ -8,6 +8,7 @@
     <panel.string name="password_needed">falta la contraseña</panel.string>
     <panel.string name="ask_username">Escribe tu nombre de usuario para iniciar sesión.</panel.string>
     <panel.string name="ask_password">Escribe la contraseña de esta cuenta para iniciar sesión.</panel.string>
+    <panel.string name="region_was_slow">La región tardó en responder. Elige otro lugar o vuelve a intentarlo.</panel.string>
     <panel.string name="new_password">Nueva contraseña</panel.string>
     <panel.string name="saved_password">Usar la contraseña guardada</panel.string>
     <panel.string name="add_grid">Añadir una cuadrícula...</panel.string>

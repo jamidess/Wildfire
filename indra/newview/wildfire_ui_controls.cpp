@@ -32,6 +32,7 @@ namespace
     constexpr F32 kSign = 13.f;
     constexpr F32 kSignGap = 9.f;
     constexpr F32 kSignRight = 15.f;
+    constexpr F32 kPillPad = 20.f;      // beside the words of a quiet button
     constexpr F32 kArrowRoom = 26.f;    // after the words of a choice
     constexpr S32 kFieldSide = 14;      // the box around a choice while it is typed in reaches out this far
     const LLColor4 kMarked = rgb(0x8f5027);     // behind marked text, which is white
@@ -57,6 +58,20 @@ namespace
         };
         return Shade(lit(0xffbd7c), lit(0xff8c38), 0.46f, lit(0xea6518));
     }
+
+    // The light that large letters give off, as if they were one bar as high as the small letters are.
+    void titleGlow(const LLFontGL* font, F32 x, F32 baseline, F32 width, F32 opacity)
+    {
+        const F32 high = 0.5f * font->getAscenderHeight();
+        glow(LLRectf(x, baseline + high, x + width, baseline), 26.f, rgb(0xff8228, 0.16f * opacity));
+    }
+
+    Shade titleShade(F32 opacity)
+    {
+        Shade along(rgb(0xffffff, opacity), rgb(0xffdfb6, opacity), 0.70f, rgb(0xff9d50, opacity));
+        along.begins = 0.34f;
+        return along;
+    }
 }
 
 LLColor4 wildfire_ui::textColor(F32 opacity)  { return rgb(0xf4f6fb, opacity); }
@@ -65,13 +80,14 @@ LLColor4 wildfire_ui::warmColor(F32 opacity)  { return rgb(0xffd2a1, opacity); }
 
 void wildfire_ui::drawTitle(const LLFontGL* font, const LLWString& text, F32 x, F32 baseline, F32 spacing, F32 opacity)
 {
-    // The light that the letters give off, as if they were one bar as high as the small letters are.
-    const F32 high = 0.5f * font->getAscenderHeight();
-    glow(LLRectf(x, baseline + high, x + textWidth(font, text, spacing), baseline), 26.f, rgb(0xff8228, 0.16f * opacity));
+    titleGlow(font, x, baseline, textWidth(font, text, spacing), opacity);
+    drawText(font, text, x, baseline, spacing, titleShade(opacity));
+}
 
-    Shade along(rgb(0xffffff, opacity), rgb(0xffdfb6, opacity), 0.70f, rgb(0xff9d50, opacity));
-    along.begins = 0.34f;
-    drawText(font, text, x, baseline, spacing, along);
+void wildfire_ui::drawTitleNumber(const LLFontGL* font, const LLWString& text, F32 x, F32 baseline, F32 spacing, F32 opacity)
+{
+    titleGlow(font, x, baseline, countingWidth(font, text, spacing), opacity);
+    drawCounting(font, text, x, baseline, spacing, titleShade(opacity));
 }
 
 void wildfire_ui::drawKeyboardRing(const LLRect& box, F32 opacity)
@@ -100,7 +116,8 @@ WildfireButton::WildfireButton(const Params& p)
     mColor(quietColor()),
     mHoverColor(warmColor()),
     mRing(false),
-    mLook(p.look() == "fire" ? FIRE : p.look() == "title" ? TITLE : p.look() == "check" ? CHECK : p.look() == "film" ? FILM : WORDS)
+    mLook(p.look() == "fire" ? FIRE : p.look() == "title" ? TITLE : p.look() == "check" ? CHECK : p.look() == "film" ? FILM :
+          p.look() == "pill" ? PILL : WORDS)
 {
     mHoverHandCursor = true;
     if (mLook == CHECK)
@@ -125,7 +142,7 @@ S32 WildfireButton::wantedWidth() const
 {
     const F32 words = textWidth(mWords, getCurrentLabel().getWString(), mSpacing);
     return llceil(words + (mLook == FIRE ? 2.f * kButtonPad : mLook == CHECK ? kTick + kTickGap :
-                           mLook == FILM ? kSignLeft + kSign + kSignGap + kSignRight : 0.f));
+                           mLook == FILM ? kSignLeft + kSign + kSignGap + kSignRight : mLook == PILL ? 2.f * kPillPad : 0.f));
 }
 
 bool WildfireButton::isDown() const
@@ -153,6 +170,10 @@ void WildfireButton::draw()
     {
         drawFilm(opacity);
     }
+    else if (mLook == PILL)
+    {
+        drawPill(opacity);
+    }
     else
     {
         const LLWString words = fitted(mWords, getCurrentLabel().getWString(), mSpacing, (F32)getRect().getWidth() + 1.f);
@@ -167,7 +188,7 @@ void WildfireButton::draw()
         }
     }
 
-    if (mRing && hasFocus() && (mLook == FIRE || mLook == FILM))
+    if (mRing && hasFocus() && (mLook == FIRE || mLook == FILM || mLook == PILL))
     {
         const LLRectf around = grown(snapped(getLocalRect()), 6.f);
         roundLine(around, 0.5f * around.getHeight(), 2.f, rgb(0xffc49a, opacity));
@@ -224,6 +245,18 @@ void WildfireButton::drawFilm(F32 opacity) const
     }
     const F32 left = kSignLeft + kSign + kSignGap, room = (F32)getRect().getWidth() - left - kSignRight + 1.f;
     drawText(mWords, fitted(mWords, getCurrentLabel().getWString(), mSpacing, room), left, baselineFor(mWords, middle), mSpacing, textColor(opacity));
+}
+
+void WildfireButton::drawPill(F32 opacity) const
+{
+    const LLRectf box = snapped(getLocalRect());
+    const F32 radius = 0.5f * box.getHeight(), room = (F32)getRect().getWidth() - 2.f * kPillPad + 1.f;
+    if (isDown()) roundBox(box, radius, rgb(0xffffff, 0.1f * opacity));
+    roundLine(box, radius, 1.f, isOver() || getToggleState() ? rgb(0xffb473, opacity) : rgb(0xffffff, 0.34f * opacity));
+
+    const LLWString words = fitted(mWords, getCurrentLabel().getWString(), mSpacing, room);
+    drawText(mWords, words, 0.5f * ((F32)getRect().getWidth() - textWidth(mWords, words, mSpacing)),
+             baselineFor(mWords, 0.5f * (F32)getRect().getHeight()), mSpacing, textColor(opacity));
 }
 
 void WildfireButton::drawCheck(F32 opacity) const

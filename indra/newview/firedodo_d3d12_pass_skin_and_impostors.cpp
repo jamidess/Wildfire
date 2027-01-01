@@ -388,6 +388,7 @@ namespace firedodo_d3d12_cutover
     screenShadowPrevDxrTexThisFrame = nullptr;
     screenShadowCurLinDepthTexThisFrame = nullptr;
     screenShadowPrevLinDepthValidThisFrame = false;
+    screenShadowIsCurrentFrameDxrThisFrame = false;
     if (screenShadowTargetsReadyThisFrame &&
         prepassTargetsReadyThisFrame &&
         st.directPresentDepthD3D12 != nullptr &&
@@ -395,8 +396,6 @@ namespace firedodo_d3d12_cutover
         ng.directPresentThinGBufferD3D12 != nullptr &&
         ng.directPresentVelocityD3D12 != nullptr &&
         ng.screenShadowMaskTex != nullptr &&
-        ng.screenShadowLinDepthTex[0] != nullptr &&
-        ng.screenShadowLinDepthTex[1] != nullptr &&
         ng.screenShadowRootSig != nullptr &&
         ng.screenShadowPso != nullptr &&
         ng.screenShadowCbUpload[slot] != nullptr &&
@@ -442,11 +441,9 @@ namespace firedodo_d3d12_cutover
             ssData.rtxShadowParams[1] = std::isfinite(pktSettings.renderRtxShadowPenumbra)
                 ? std::clamp(pktSettings.renderRtxShadowPenumbra, 0.0f, 2.5f)
                 : 1.0f;
-            // Wildfire R150: Extend DXR shadow fusion reach to 64m (CSDxrBindlessTraceMain already traces
-            // full-res shadowVis out to 256m) so mid-distance shadows stay crisp ray-traced instead of falling
-            // back early to coarse CSM cascades, and fuse at full 1.0 weight when confident so 1-frame CSM
-            // double-shadow outlines never leak over moving or static DXR shadows.
-            ssData.rtxShadowParams[2] = 64.0f;
+            // Pre-lit DXR traces full-res sun shadows out to 256m at 0 frames lag; match fusion reach to
+            // maxShadowDist (up to 220m) so mid/far shadows do not pop onto coarse CSM cascades at 50-64m.
+            ssData.rtxShadowParams[2] = std::clamp(ssData.sunDirAndMaxDist[3], 64.0f, 220.0f);
             ssData.rtxShadowParams[3] = 1.0f;
             ssData.camNearFar[0] = frameCamNearZ;
             ssData.camNearFar[1] = frameCamFarZ;
@@ -454,50 +451,13 @@ namespace firedodo_d3d12_cutover
             ssData.camNearFar[3] = 0.0f;
             std::memcpy(ng.screenShadowCbMapped[slot], &ssData, sizeof(ssData));
 
-            extern ID3D12Resource* firedodoGetPrevFrameDxrShadowMaskResource() noexcept;
-            ID3D12Resource* validPrevDxrShadow = nullptr;
-            if (pktSettings.renderDirectXRaytracing &&
-                pktSettings.renderDxrTraceShadowMask &&
-                hasValidPrevCamRelHistory &&
-                !worldTeleportedThisFrame)
-            {
-                if (ID3D12Resource* candDxr = firedodoGetPrevFrameDxrShadowMaskResource())
-                {
-                    const D3D12_RESOURCE_DESC dDesc = candDxr->GetDesc();
-                    if (dDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-                        dDesc.Width == static_cast<UINT64>(renderW) &&
-                        dDesc.Height == renderH)
-                    {
-                        validPrevDxrShadow = candDxr;
-                    }
-                }
-            }
-            screenShadowPrevDxrTexThisFrame = validPrevDxrShadow;
-            // Dedicated DLSS-RR-independent linear-depth ping-pong so 2x2 depth-validated DXR shadow
-            // reprojection remains active when Pass_ReblurSplitDenoiseDxrSpecAndDiffGi is bypassed.
-            const U32 prevLinIdx = ng.screenShadowLinDepthPingPongIdx & 1u;
-            const U32 curLinIdx = prevLinIdx ^ 1u;
-            ID3D12Resource* const curLinDepthTex = ng.screenShadowLinDepthTex[curLinIdx];
-            ID3D12Resource* validPrevLinDepth = nullptr;
-            if (validPrevDxrShadow != nullptr &&
-                ng.screenShadowLinDepthValid &&
-                ng.screenShadowMaskW == renderW &&
-                ng.screenShadowMaskH == renderH)
-            {
-                ID3D12Resource* const candPrevDepth = ng.screenShadowLinDepthTex[prevLinIdx];
-                if (candPrevDepth != nullptr)
-                {
-                    const D3D12_RESOURCE_DESC pdDesc = candPrevDepth->GetDesc();
-                    if (pdDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-                        pdDesc.Width == static_cast<UINT64>(renderW) &&
-                        pdDesc.Height == renderH)
-                    {
-                        validPrevLinDepth = candPrevDepth;
-                    }
-                }
-            }
-            screenShadowCurLinDepthTexThisFrame = curLinDepthTex;
-            screenShadowPrevLinDepthValidThisFrame = (validPrevLinDepth != nullptr);
+            // Always bind null here; Phase 1B binds the current-frame pre-lit R16G16_FLOAT texture directly.
+            ID3D12Resource* const validPrevDxrShadow = nullptr;
+            screenShadowPrevDxrTexThisFrame = nullptr;
+            ID3D12Resource* const curLinDepthTex = nullptr;
+            ID3D12Resource* const validPrevLinDepth = nullptr;
+            screenShadowCurLinDepthTexThisFrame = nullptr;
+            screenShadowPrevLinDepthValidThisFrame = false;
 
             auto ssCpu = [&](U32 idx) noexcept -> D3D12_CPU_DESCRIPTOR_HANDLE {
                 return unifiedSvCpuHandle(

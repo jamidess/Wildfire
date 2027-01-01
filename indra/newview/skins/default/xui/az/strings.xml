@@ -136,6 +136,9 @@ Səs serveri versiyası: [VOICE_VERSION]
 	<string name="LoginPrecaching">
 		Dünya yüklənir...
 	</string>
+	<string name="LoginPreparingGraphics">
+		Qrafika hazırlanır: [DONE] / [TOTAL]
+	</string>
 	<string name="LoginInitializingBrowser">
 		Daxil olunmuş brauzerin başlanması...
 	</string>

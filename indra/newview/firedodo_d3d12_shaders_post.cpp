@@ -3849,16 +3849,216 @@ void CSScreenSpaceSunShadowMaskMain(uint3 dtid : SV_DispatchThreadID)
         }
     }
 
-    // R85 (DXR 6.2) + R108: Fuse velocity-reprojected DXR ray-traced sun shadow visibility within near/mid range
-    // with depth/normal-guided 3x3 bilateral filtering and grazing terminator fade so curved avatar faces never
-    // develop speckled/mottled binary shadow blotches or silhouette bleed under DLSS Ray Reconstruction.
+    // Current-frame zero-lag DXR sun shadow fusion (Alternativ A, uFlags & 64u):
+    // gPrevDxrShadow holds THIS frame's pre-lit R16G16_FLOAT (shadowVis, signedShadowHitT) rendered
+    // from exact current-frame depth + TLAS, so zero velocity reprojection or disocclusion heuristics apply.
     const float dxrMaxDist = max(fd.rtxShadowParams.z, 32.0f);
-    if (((uFlags & 4u) != 0u) && camDist < dxrMaxDist)
+    if (((uFlags & 64u) != 0u) && camDist < dxrMaxDist)
     {
-        // Animated rigged avatars: skip gVelocity reprojection of the 1-frame-lagged DXR sun shadow
-        // mask so limb/body skinning motion never causes shadow jumping or ghosting across the torso;
-        // 2x2 gPrevLinDepth and neighbor velEdgeStab still fall back cleanly to CSM on camera orbits.
-        const float2 velPx = isRiggedAvatar ? float2(0.0f, 0.0f) : gVelocity.Load(int3(px, 0));
+        const int2 maxPx = int2(max(int(uWidth) - 1, 0), max(int(uHeight) - 1, 0));
+        const float2 centerRG = gPrevDxrShadow.Load(int3(px, 0)).rg;
+        const float dxrCenter = saturate(centerRG.r);
+        const float centerHitT = abs(centerRG.g);
+        const float depthTol = max(camDist * 0.030f, 0.06f);
+        float nbSum = 0.0f;
+        float nbWSum = 0.0f;
+        float nbMin = 1.0f;
+        float nbMax = 0.0f;
+        float dxrMin = dxrCenter;
+        float dxrMax = dxrCenter;
+        float blockerHitTSum = (centerHitT > 0.01f) ? (centerHitT * 2.0f) : 0.0f;
+        float blockerHitTWSum = (centerHitT > 0.01f) ? 2.0f : 0.0f;
+        [unroll]
+        for (int oy = -1; oy <= 1; ++oy)
+        {
+            [unroll]
+            for (int ox = -1; ox <= 1; ++ox)
+            {
+                if (ox == 0 && oy == 0)
+                {
+                    continue;
+                }
+                const int2 nbPx = clamp(px + int2(ox, oy), int2(0, 0), maxPx);
+                const float nbRawD = gDepth.Load(int3(nbPx, 0));
+                if (ssIsSkyDepth(nbRawD))
+                {
+                    continue;
+                }
+                const float nbDist = length(ssReconstructCamRel((float2(nbPx) + 0.5f) * invDims, nbRawD, fd.invViewProj));
+                if (abs(nbDist - camDist) > depthTol)
+                {
+                    continue;
+                }
+                const float3 nbN = ssDecodeOctahedral(gThinGBuf.Load(int3(nbPx, 0)).xy);
+                const float nAlign = dot(nbN, N);
+                if (nAlign < 0.56f)
+                {
+                    continue;
+                }
+                const float2 nbRG = gPrevDxrShadow.Load(int3(nbPx, 0)).rg;
+                const float nbVis = saturate(nbRG.r);
+                const float nbHitT = abs(nbRG.g);
+                const float wSp = ((ox == 0) || (oy == 0)) ? 1.0f : 0.70f;
+                const float wNb = wSp * saturate((nAlign - 0.56f) * 2.27f);
+                if (wNb <= 1e-4f)
+                {
+                    continue;
+                }
+                nbSum += nbVis * wNb;
+                nbWSum += wNb;
+                if (nbHitT > 0.01f)
+                {
+                    blockerHitTSum += nbHitT * wNb;
+                    blockerHitTWSum += wNb;
+                }
+                nbMin = min(nbMin, nbVis);
+                nbMax = max(nbMax, nbVis);
+                dxrMin = min(dxrMin, nbVis);
+                dxrMax = max(dxrMax, nbVis);
+            }
+        }
+        float effCenter = dxrCenter;
+        if (nbWSum >= 1.5f)
+        {
+            const float clampedCenter = clamp(dxrCenter, nbMin, nbMax);
+            const float outlierDist = abs(dxrCenter - clampedCenter);
+            if (outlierDist > 0.12f)
+            {
+                effCenter = lerp(dxrCenter, clampedCenter, smoothstep(0.12f, 0.42f, outlierDist));
+            }
+            const float dxrNbMean = nbSum / nbWSum;
+            const float centerSpike = abs(effCenter - dxrNbMean);
+            const float nbSpreadLocal = saturate(dxrMax - dxrMin);
+            const float despikeLo = lerp(0.55f, 0.42f, smoothstep(0.30f, 0.70f, nbSpreadLocal));
+            const float despikeHi = lerp(0.82f, 0.70f, smoothstep(0.30f, 0.70f, nbSpreadLocal));
+            effCenter = lerp(effCenter, dxrNbMean, smoothstep(despikeLo, despikeHi, centerSpike));
+        }
+        float dxrVis = saturate((effCenter * 2.0f + nbSum) / max(2.0f + nbWSum, 1e-4f));
+        const float curPenScale = clamp(fd.rtxShadowParams.y, 0.0f, 2.5f);
+        const float localPenSpread = saturate(dxrMax - dxrMin);
+        bool nearPenumbraEdge = (dxrVis < 0.995f || localPenSpread > 0.005f || blockerHitTWSum > 1e-4f);
+        if (!nearPenumbraEdge && curPenScale > 0.05f && camDist < dxrMaxDist * 0.85f)
+        {
+            static const int2 kCurFastProbes[8] = {
+                int2(7, 0), int2(-7, 0), int2(0, 7), int2(0, -7),
+                int2(5, 5), int2(-5, 5), int2(5, -5), int2(-5, -5)
+            };
+            [unroll]
+            for (uint fi = 0u; fi < 8u; ++fi)
+            {
+                const int2 fp = clamp(px + kCurFastProbes[fi], int2(0, 0), maxPx);
+                const float fpRawD = gDepth.Load(int3(fp, 0));
+                if (ssIsSkyDepth(fpRawD))
+                {
+                    continue;
+                }
+                const float fpDist = length(ssReconstructCamRel((float2(fp) + 0.5f) * invDims, fpRawD, fd.invViewProj));
+                if (abs(fpDist - camDist) > depthTol * 2.0f)
+                {
+                    continue;
+                }
+                const float2 fSh = gPrevDxrShadow.Load(int3(fp, 0)).rg;
+                if (fSh.x < 0.99f || abs(fSh.y) > 0.01f)
+                {
+                    nearPenumbraEdge = true;
+                    break;
+                }
+            }
+        }
+        if (curPenScale > 0.05f && nearPenumbraEdge)
+        {
+            float blockerHitT = (blockerHitTWSum > 1e-4f) ? (blockerHitTSum / blockerHitTWSum) : 0.0f;
+            if (blockerHitT <= 0.01f)
+            {
+                static const int2 kCurPenProbes[12] = {
+                    int2(4, 0), int2(-4, 0), int2(0, 4), int2(0, -4),
+                    int2(8, 0), int2(-8, 0), int2(0, 8), int2(0, -8),
+                    int2(6, 6), int2(-6, 6), int2(6, -6), int2(-6, -6)
+                };
+                [unroll]
+                for (uint pi = 0u; pi < 12u; ++pi)
+                {
+                    const int2 pPx = clamp(px + kCurPenProbes[pi], int2(0, 0), maxPx);
+                    const float pRawD = gDepth.Load(int3(pPx, 0));
+                    if (!ssIsSkyDepth(pRawD))
+                    {
+                        const float pDist = length(ssReconstructCamRel((float2(pPx) + 0.5f) * invDims, pRawD, fd.invViewProj));
+                        if (abs(pDist - camDist) <= depthTol * 2.0f)
+                        {
+                            const float pHitT = abs(gPrevDxrShadow.Load(int3(pPx, 0)).g);
+                            if (pHitT > blockerHitT)
+                            {
+                                blockerHitT = pHitT;
+                            }
+                        }
+                    }
+                }
+            }
+            const uint surface = uint(gPrimaryAlbedo.Load(int3(px, 0)).a * 255.0f + 0.5f);
+            if (blockerHitT > 0.01f && (surface & 5u) == 5u)
+            {
+                const bool isLegacyGuessAvatar = ((surface & 2u) == 0u) && (((surface >> 6u) & 3u) == 2u);
+                const float avatarFloorM = (fd.camNearFar.z > 0.01f) ? fd.camNearFar.z : 0.11f;
+                blockerHitT = max(blockerHitT, isLegacyGuessAvatar ? 0.32f : avatarFloorM);
+            }
+            if (blockerHitT > 0.04f)
+            {
+                const float sunTanHalfAngle = tan(0.45f * curPenScale * 0.01745329f);
+                const float3 posRight = ssReconstructCamRel(uv + float2(invDims.x, 0.0f), rawD, fd.invViewProj);
+                const float pxWorldSize = max(length(posRight - worldCamRel), 1e-4f);
+                const float blurPx = clamp((blockerHitT * sunTanHalfAngle) / pxWorldSize, 0.0f, 8.0f);
+                if (blurPx > 0.35f)
+                {
+                    const float penRot = frac(52.9829189f * frac(dot(float2(px), float2(0.06711056f, 0.00583715f)))) * 6.2831853f;
+                    float penSum = dxrVis * 1.15f;
+                    float penWSum = 1.15f;
+                    const float wideDepthTol = max(depthTol * 2.0f, camDist * 0.05f);
+                    [unroll]
+                    for (uint ti = 0u; ti < 12u; ++ti)
+                    {
+                        const float2 vOff = ssVogelDisk(ti, 12u, penRot);
+                        const int2 tapPx = clamp(px + int2(round(vOff * blurPx)), int2(0, 0), maxPx);
+                        const float tapRawD = gDepth.Load(int3(tapPx, 0));
+                        if (ssIsSkyDepth(tapRawD))
+                        {
+                            continue;
+                        }
+                        const float tapDist = length(ssReconstructCamRel((float2(tapPx) + 0.5f) * invDims, tapRawD, fd.invViewProj));
+                        const float tapDepthErr = abs(tapDist - camDist);
+                        if (tapDepthErr > wideDepthTol)
+                        {
+                            continue;
+                        }
+                        const float3 tapN = ssDecodeOctahedral(gThinGBuf.Load(int3(tapPx, 0)).xy);
+                        const float tapNAlign = dot(tapN, N);
+                        if (tapNAlign < 0.62f)
+                        {
+                            continue;
+                        }
+                        const float tapVis = saturate(gPrevDxrShadow.Load(int3(tapPx, 0)).r);
+                        const float r2 = dot(vOff, vOff);
+                        const float wTap = exp(-1.6f * r2) * (1.0f - smoothstep(wideDepthTol * 0.4f, wideDepthTol, tapDepthErr)) * saturate((tapNAlign - 0.62f) * 2.63f);
+                        penSum += tapVis * wTap;
+                        penWSum += wTap;
+                    }
+                    const float softVis = saturate(penSum / max(penWSum, 1e-4f));
+                    dxrVis = lerp(dxrVis, softVis, smoothstep(0.35f, 1.6f, blurPx));
+                }
+            }
+        }
+        const float distFade = 1.0f - smoothstep(dxrMaxDist * 0.78f, dxrMaxDist, camDist);
+        const float terminatorConf = isRiggedAvatar
+            ? smoothstep(0.004f, 0.055f, NdotL)
+            : smoothstep(0.02f, 0.14f, NdotL);
+        const float dxrW = saturate(distFade * terminatorConf * clamp(fd.rtxShadowParams.w, 0.0f, 1.0f));
+        vis = lerp(vis, dxrVis, dxrW);
+    }
+    // Legacy 1-frame-lagged velocity-reprojected DXR path (retained for FIREDODO_D3D12_SPLIT_DXR_SUN_SHADOW=0 A/B).
+    else if (((uFlags & 4u) != 0u) && camDist < dxrMaxDist)
+    {
+)"
+R"(
+        const float2 velPx = gVelocity.Load(int3(px, 0));
         const float2 prevUv = uv + velPx * float2(uMotionScaleX, uMotionScaleY);
         if (prevUv.x > 0.002f && prevUv.x < 0.998f && prevUv.y > 0.002f && prevUv.y < 0.998f)
         {
@@ -4322,8 +4522,12 @@ R"(
             const float motionConf = hasPrevLinDepth
                 ? (1.0f - smoothstep(260.0f, 560.0f, motionNormPx))
                 : (1.0f - smoothstep(12.0f, 36.0f, motionNormPx));
-            const float velDiffLo = hasPrevLinDepth ? max(3.5f * resScale, motionPx * 0.14f) : 1.5f * resScale;
-            const float velDiffHi = hasPrevLinDepth ? max(10.0f * resScale, motionPx * 0.35f) : 4.5f * resScale;
+            const float velDiffLo = hasPrevLinDepth
+                ? (isRiggedAvatar ? max(12.0f * resScale, motionPx * 0.45f) : max(3.5f * resScale, motionPx * 0.14f))
+                : 1.5f * resScale;
+            const float velDiffHi = hasPrevLinDepth
+                ? (isRiggedAvatar ? max(28.0f * resScale, motionPx * 0.85f) : max(10.0f * resScale, motionPx * 0.35f))
+                : 4.5f * resScale;
             const float velEdgeStab = 1.0f - smoothstep(velDiffLo, velDiffHi, velDiffMax);
             const float silEdgeStab = hasPrevLinDepth
                 ? (1.0f - smoothstep(18.0f, 64.0f, motionNormPx) * saturate(float(depthRejectedNbCount) * 0.08f))

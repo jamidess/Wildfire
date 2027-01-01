@@ -2990,6 +2990,196 @@ float4 dxrApplyRrBypassRoomLight(float4 diffGiOut, float3 hitWorldPos, float3 wo
     return diffGiOut;
 }
 )") + std::string(R"(
+// Shared deterministic sun shadow RayQuery helper (called by both CSDxrSunShadowOnlyMain
+// during the pre-lit pass and CSDxrBindlessTraceMain when no pretraced shadow is bound).
+void dxrTraceSunShadowRay(
+    float3 hitWorldPos,
+    float3 worldN,
+    float viewDist,
+    float ndotv,
+    bool hasPrimaryAlbedoGBuf,
+    uint pFlags8,
+    uint maxShadowReflSteps,
+    out float shadowVis,
+    out float shadowHitT,
+    out bool shadowHitRigged)
+{
+    float3 sunDir = uDxrSunDirAndMaxDist.xyz;
+    const float sunLenSq = dot(sunDir, sunDir);
+    sunDir = (sunLenSq > 1e-8f) ? (sunDir * rsqrt(sunLenSq)) : float3(0.0f, 0.0f, 1.0f);
+    const float maxShadowDist = (uDxrSunDirAndMaxDist.w > 0.1f) ? uDxrSunDirAndMaxDist.w : 256.0f;
+
+    shadowVis = 1.0f;
+    shadowHitT = 0.0f;
+    shadowHitRigged = false;
+
+    const float nDotL = dot(worldN, sunDir);
+    if (nDotL <= 0.0f)
+    {
+        shadowVis = 0.0f;
+        return;
+    }
+
+    const bool sunSurfRigged = hasPrimaryAlbedoGBuf && ((pFlags8 & 5u) == 5u);
+    const bool sunSurfRiggedCutout = hasPrimaryAlbedoGBuf && ((pFlags8 & 13u) == 13u);
+    const bool sharpBodySunShadow = dxrSkinSharpShadowFloorActive() && sunSurfRigged && !sunSurfRiggedCutout;
+    // R108 + Small-object contact shadows: static world geometry uses a tight distance-adaptive
+    // origin bias (~6mm + 4mm TMin) so small props/clutter/cups cast grounded sun shadows without
+    // detachment, while curved rigged avatar meshes keep terminator-safe grazing bias.
+    const float grazingSun = 1.0f - saturate(nDotL);
+    const float staticSunNormBias = clamp((0.0012f + 0.0022f * (1.0f - ndotv)) * min(viewDist, 32.0f), 0.006f, 0.028f);
+    const float riggedSunNormBias = clamp(
+        (0.0020f + 0.0035f * (1.0f - ndotv)) * min(viewDist, 24.0f),
+        sunSurfRiggedCutout ? 0.012f : (sharpBodySunShadow ? 0.0018f : 0.009f),
+        0.032f);
+    const float shNormBias = sunSurfRigged
+        ? (riggedSunNormBias * (1.0f + (sunSurfRiggedCutout ? 1.10f : (sharpBodySunShadow ? 0.65f : 0.75f)) * grazingSun * grazingSun))
+        : (staticSunNormBias * (1.0f + 0.60f * grazingSun * grazingSun));
+    const float3 shadowOrigin = hitWorldPos +
+        worldN * shNormBias +
+        sunDir * ((sunSurfRigged ? (sunSurfRiggedCutout ? 0.012f : (sharpBodySunShadow ? 0.0015f : 0.007f)) : 0.004f) * grazingSun);
+    // Keep sun shadow rays deterministic along sunDir so 1-spp Owen-Sobol cone jitter does not strobe
+    // dense alpha-cutout foliage (e.g. cherry blossom canopies). Soft contact-hardening penumbra is
+    // already applied deterministically in CSScreenSpaceSunShadowMaskMain via blockerHitT.
+    const float3 shadowRayDir = sunDir;
+    RayDesc shadowRay;
+    shadowRay.Origin = shadowOrigin;
+    shadowRay.Direction = shadowRayDir;
+    shadowRay.TMin = sunSurfRigged ? (sunSurfRiggedCutout ? 0.010f : (sharpBodySunShadow ? 0.0015f : 0.006f)) : 0.004f;
+    shadowRay.TMax = maxShadowDist;
+
+    float shadowTrans = 1.0f;
+    float minAlphaHitT = 1e9f;
+    // On rigged surfaces, force non-opaque candidate evaluation so DXR 1.2 hardware OMM OPAQUE
+    // microtriangles and FORCE_OPAQUE curved hair caps cannot bypass hairSelfFade (1..4.5 cm)
+    // or DOM hair transmittance; static/opaque non-rigged blockers still commit in 1 step with 0 fetches.
+    const uint sunShadowRayFlags = sunSurfRigged ? RAY_FLAG_FORCE_NON_OPAQUE : RAY_FLAG_NONE;
+    FIREDODO_RAYQUERY rqShadow;
+    rqShadow.TraceRayInline(
+        gSceneTlas,
+        sunShadowRayFlags,
+        0x02u,
+        shadowRay);
+
+    uint shadowSteps = 0u;
+    uint emptyAlphaSkips = 0u;
+    const uint shadowMaxSteps = max(maxShadowReflSteps, 96u);
+    while (rqShadow.Proceed() && shadowSteps < shadowMaxSteps)
+    {
+        if (rqShadow.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            const float rawCandT = rqShadow.CandidateTriangleRayT();
+            const float candT = max(rawCandT, 0.25f);
+            const uint candInstId = rqShadow.CandidateInstanceID();
+            const bool candIsRiggedHair = (candInstId < uInstanceCount) && (gInstanceMeta[candInstId].vbArenaKind == 2u);
+            const bool candIsOpaqueInst = (candInstId < uInstanceCount) &&
+                ((gInstanceMeta[candInstId].materialFlags & (16u | 16384u | 65536u | 524288u | 16777216u)) == 0u) &&
+                (gInstanceMeta[candInstId].uvScaleAndCutoff.z <= 0.0f);
+            const bool candIsOpaqueRigged = candIsRiggedHair && candIsOpaqueInst;
+            const bool candIsSolidAvatarBody = candIsRiggedHair &&
+                ((gInstanceMeta[candInstId].materialFlags & 0x80000000u) != 0u);
+            const bool candUseSharpBodyShadow = dxrSkinSharpShadowFloorActive() && candIsSolidAvatarBody;
+            // Suppress razor-sharp 1-texel self-shadow acne and curved BLAS terminator triangles
+            // when stacked hair cards cast onto the same head/scalp within 1..4.5 cm; solid BoM/opaque
+            // avatar heads, noses, limbs, and clothing use a tight 1.2..3.2 mm self-fade and real blocker
+            // distance so nose/eyelid/lip shadows stay grounded without Peter-Panning onto the philtrum.
+            const float hairSelfFade = (sunSurfRigged && candIsRiggedHair)
+                ? (candUseSharpBodyShadow
+                    ? smoothstep(0.0012f, 0.0032f, rawCandT)
+                    : smoothstep(0.010f, 0.045f, rawCandT))
+                : 1.0f;
+            // Fast zero-fetch opaque blocker commit: static opaque walls/roofs (and solid rigged
+            // limbs past their self-fade zone) commit immediately without VB/IB/texture reads.
+            if (candIsOpaqueInst && (!candIsRiggedHair || hairSelfFade >= 0.999f))
+            {
+                shadowTrans = 0.0f;
+                rqShadow.CommitNonOpaqueTriangleHit();
+                rqShadow.Abort();
+                break;
+            }
+            if (hairSelfFade <= 1e-3f && emptyAlphaSkips < 160u)
+            {
+                ++emptyAlphaSkips;
+                continue;
+            }
+            // Wildfire R159c: Keep DXR alpha-cutout shadow transmittance strictly commutative
+            // (order-independent across arbitrary hardware BVH visit order) by computing shMipLod
+            // solely from each candidate's own candT and giving overlapping foliage generous budgets.
+            const float shMipLodBase = clamp(log2(max(candT * 0.14f, 1.0f)), 0.25f, 1.25f);
+            const float shMipLod = (sunSurfRigged && candIsRiggedHair && !candUseSharpBodyShadow)
+                ? max(shMipLodBase, 2.75f)
+                : shMipLodBase;
+            const float cov = evaluateDxrCandidateAlphaCoverage(
+                candInstId,
+                rqShadow.CandidatePrimitiveIndex(),
+                rqShadow.CandidateTriangleBarycentrics(),
+                shMipLod);
+            if (cov <= 0.01f && emptyAlphaSkips < 160u)
+            {
+                ++emptyAlphaSkips;
+                continue;
+            }
+            ++shadowSteps;
+            if (cov > 0.15f && hairSelfFade > 0.15f)
+            {
+                const float hitRecT = candUseSharpBodyShadow ? max(rawCandT, 0.015f) : candT;
+                if (hitRecT < minAlphaHitT)
+                {
+                    minAlphaHitT = hitRecT;
+                    shadowHitRigged = candIsRiggedHair;
+                }
+            }
+            // Phase 4C: Deep-Opacity-Map-style multi-layer hair transmittance — outer wisps filter
+            // sunlight smoothly (~26% per layer) before dense overlapping cores reach full shadow.
+            // Solid opaque/BoM rigged heads, noses, limbs, and clothing commit full solid shadows.
+            const bool candIsHairDom = candIsRiggedHair && !candIsOpaqueRigged && (dxrHairAnisoStrength() > 1e-3f);
+            const bool candEffHairDom = candIsHairDom && !candUseSharpBodyShadow;
+            const bool candSolidCommitEligible = candIsOpaqueRigged || candUseSharpBodyShadow;
+            if (cov >= 0.98f && !candEffHairDom && (!(sunSurfRigged && candIsRiggedHair) || (candSolidCommitEligible && hairSelfFade >= 0.999f)))
+            {
+                shadowTrans = 0.0f;
+                rqShadow.CommitNonOpaqueTriangleHit();
+                rqShadow.Abort();
+                break;
+            }
+            const float effCov = candIsHairDom ? (cov * 0.74f) : cov;
+            const float bodyEffCov = candUseSharpBodyShadow ? cov : effCov;
+            const float selfEffCov = ((sunSurfRiggedCutout && candEffHairDom) ? (bodyEffCov * 0.55f) : bodyEffCov) * hairSelfFade;
+            shadowTrans *= (1.0f - selfEffCov);
+            if (shadowTrans <= 0.02f)
+            {
+                shadowTrans = 0.0f;
+                rqShadow.CommitNonOpaqueTriangleHit();
+                rqShadow.Abort();
+                break;
+            }
+        }
+        else
+        {
+            ++shadowSteps;
+        }
+    }
+    if (rqShadow.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+    {
+        shadowVis = 0.0f;
+        shadowHitT = max(rqShadow.CommittedRayT(), 0.015f);
+        const uint hitInstId = rqShadow.CommittedInstanceID();
+        shadowHitRigged = (hitInstId < uInstanceCount) && (gInstanceMeta[hitInstId].vbArenaKind == 2u);
+    }
+    else
+    {
+        shadowVis = saturate(shadowTrans);
+        if (shadowVis < 0.98f && minAlphaHitT < 1e8f)
+        {
+            shadowHitT = minAlphaHitT;
+        }
+        else
+        {
+            shadowHitRigged = false;
+        }
+    }
+}
+)") + std::string(R"(
 void dxrTracePixelBody(uint2 dtid)
 {
     const uint reflSlot   = (uReflUavSlot != 0u)   ? min(uReflUavSlot, 32767u)   : 8206u;
@@ -3020,6 +3210,7 @@ void dxrTracePixelBody(uint2 dtid)
     const bool writeRrGuides = ((uDxrFlags.x & 16u) != 0u);
     const bool traceSunShadows = ((uDxrFlags.x & 32u) != 0u);
     const bool traceReflections = ((uDxrFlags.x & 64u) != 0u);
+    const bool usePretracedSunShadow = ((uDxrFlags.x & 128u) != 0u);
     const bool writeRrHitDist = writeRrGuides && ((uDxrRadCacheParams.z & 1u) != 0u);
     const bool nrcActive = ((uDxrRadCacheParams.z & 128u) != 0u) && (uDxrRadCacheParams.x > 0u);
     const bool nrcWarmup = nrcActive && ((uDxrRadCacheParams.z & 256u) != 0u);
@@ -3118,7 +3309,7 @@ void dxrTracePixelBody(uint2 dtid)
         pFlags8 = uint(primGbuf.a * 255.0f + 0.5f);
     }
 )") + std::string(R"(
-    // 1. Sun Shadow Ray (DXR 1.1 Inline RayQuery: hardware RT cores on FORCE_OPAQUE instances, alpha-cutout callback on FORCE_NON_OPAQUE)
+    // 1. Sun Shadow Ray (DXR 1.1 Inline RayQuery, or reuse pre-lit current-frame R16G16_FLOAT slot 25340u)
     float3 sunDir = uDxrSunDirAndMaxDist.xyz;
     const float sunLenSq = dot(sunDir, sunDir);
     sunDir = (sunLenSq > 1e-8f) ? (sunDir * rsqrt(sunLenSq)) : float3(0.0f, 0.0f, 1.0f);
@@ -3129,171 +3320,20 @@ void dxrTracePixelBody(uint2 dtid)
     bool shadowHitRigged = false;
     if (traceSunShadows)
     {
-        const float nDotL = dot(worldN, sunDir);
-        if (nDotL <= 0.0f)
+        if (usePretracedSunShadow)
         {
-            shadowVis = 0.0f;
+            Texture2D<float2> tPretracedSunShadow = ResourceDescriptorHeap[uSrvHeapFrameBase + 25340u];
+            const float2 preSh = tPretracedSunShadow.Load(int3(dtid.xy, 0));
+            shadowVis = saturate(preSh.x);
+            shadowHitT = abs(preSh.y);
+            shadowHitRigged = (preSh.y < 0.0f);
         }
         else
         {
-            const bool sunSurfRigged = hasPrimaryAlbedoGBuf && ((pFlags8 & 5u) == 5u);
-            const bool sunSurfRiggedCutout = hasPrimaryAlbedoGBuf && ((pFlags8 & 13u) == 13u);
-            const bool sharpBodySunShadow = dxrSkinSharpShadowFloorActive() && sunSurfRigged && !sunSurfRiggedCutout;
-            // R108 + Small-object contact shadows: static world geometry uses a tight distance-adaptive
-            // origin bias (~6mm + 4mm TMin) so small props/clutter/cups cast grounded sun shadows without
-            // detachment, while curved rigged avatar meshes keep terminator-safe grazing bias.
-            const float grazingSun = 1.0f - saturate(nDotL);
-            const float staticSunNormBias = clamp((0.0012f + 0.0022f * (1.0f - ndotv)) * min(viewDist, 32.0f), 0.006f, 0.028f);
-            const float riggedSunNormBias = clamp(
-                (0.0020f + 0.0035f * (1.0f - ndotv)) * min(viewDist, 24.0f),
-                sunSurfRiggedCutout ? 0.012f : (sharpBodySunShadow ? 0.0018f : 0.009f),
-                0.032f);
-            const float shNormBias = sunSurfRigged
-                ? (riggedSunNormBias * (1.0f + (sunSurfRiggedCutout ? 1.10f : (sharpBodySunShadow ? 0.65f : 0.75f)) * grazingSun * grazingSun))
-                : (staticSunNormBias * (1.0f + 0.60f * grazingSun * grazingSun));
-            const float3 shadowOrigin = hitWorldPos +
-                worldN * shNormBias +
-                sunDir * ((sunSurfRigged ? (sunSurfRiggedCutout ? 0.012f : (sharpBodySunShadow ? 0.0015f : 0.007f)) : 0.004f) * grazingSun);
-            // Keep sun shadow rays deterministic along sunDir so 1-spp Owen-Sobol cone jitter does not strobe
-            // dense alpha-cutout foliage (e.g. cherry blossom canopies). Soft contact-hardening penumbra is
-            // already applied deterministically in CSScreenSpaceSunShadowMaskMain via blockerHitT.
-            const float3 shadowRayDir = sunDir;
-            RayDesc shadowRay;
-            shadowRay.Origin = shadowOrigin;
-            shadowRay.Direction = shadowRayDir;
-            shadowRay.TMin = sunSurfRigged ? (sunSurfRiggedCutout ? 0.010f : (sharpBodySunShadow ? 0.0015f : 0.006f)) : 0.004f;
-            shadowRay.TMax = maxShadowDist;
-
-            float shadowTrans = 1.0f;
-            float minAlphaHitT = 1e9f;
-            // On rigged surfaces, force non-opaque candidate evaluation so DXR 1.2 hardware OMM OPAQUE
-            // microtriangles and FORCE_OPAQUE curved hair caps cannot bypass hairSelfFade (1..4.5 cm)
-            // or DOM hair transmittance; static/opaque non-rigged blockers still commit in 1 step with 0 fetches.
-            const uint sunShadowRayFlags = sunSurfRigged ? RAY_FLAG_FORCE_NON_OPAQUE : RAY_FLAG_NONE;
-            FIREDODO_RAYQUERY rqShadow;
-            rqShadow.TraceRayInline(
-                gSceneTlas,
-                sunShadowRayFlags,
-                0x02u,
-                shadowRay);
-
-            uint shadowSteps = 0u;
-            uint emptyAlphaSkips = 0u;
-            const uint shadowMaxSteps = max(maxShadowReflSteps, 96u);
-            while (rqShadow.Proceed() && shadowSteps < shadowMaxSteps)
-            {
-                if (rqShadow.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
-                {
-                    const float rawCandT = rqShadow.CandidateTriangleRayT();
-                    const float candT = max(rawCandT, 0.25f);
-                    const uint candInstId = rqShadow.CandidateInstanceID();
-                    const bool candIsRiggedHair = (candInstId < uInstanceCount) && (gInstanceMeta[candInstId].vbArenaKind == 2u);
-                    const bool candIsOpaqueInst = (candInstId < uInstanceCount) &&
-                        ((gInstanceMeta[candInstId].materialFlags & (16u | 16384u | 65536u | 524288u | 16777216u)) == 0u) &&
-                        (gInstanceMeta[candInstId].uvScaleAndCutoff.z <= 0.0f);
-                    const bool candIsOpaqueRigged = candIsRiggedHair && candIsOpaqueInst;
-                    const bool candIsSolidAvatarBody = candIsRiggedHair &&
-                        ((gInstanceMeta[candInstId].materialFlags & 0x80000000u) != 0u);
-                    const bool candUseSharpBodyShadow = dxrSkinSharpShadowFloorActive() && candIsSolidAvatarBody;
-                    // Suppress razor-sharp 1-texel self-shadow acne and curved BLAS terminator triangles
-                    // when stacked hair cards cast onto the same head/scalp within 1..4.5 cm; solid BoM/opaque
-                    // avatar heads, noses, limbs, and clothing use a tight 1.2..3.2 mm self-fade and real blocker
-                    // distance so nose/eyelid/lip shadows stay grounded without Peter-Panning onto the philtrum.
-                    const float hairSelfFade = (sunSurfRigged && candIsRiggedHair)
-                        ? (candUseSharpBodyShadow
-                            ? smoothstep(0.0012f, 0.0032f, rawCandT)
-                            : smoothstep(0.010f, 0.045f, rawCandT))
-                        : 1.0f;
-                    // Fast zero-fetch opaque blocker commit: static opaque walls/roofs (and solid rigged
-                    // limbs past their self-fade zone) commit immediately without VB/IB/texture reads.
-                    if (candIsOpaqueInst && (!candIsRiggedHair || hairSelfFade >= 0.999f))
-                    {
-                        shadowTrans = 0.0f;
-                        rqShadow.CommitNonOpaqueTriangleHit();
-                        rqShadow.Abort();
-                        break;
-                    }
-                    if (hairSelfFade <= 1e-3f && emptyAlphaSkips < 160u)
-                    {
-                        ++emptyAlphaSkips;
-                        continue;
-                    }
-                    // Wildfire R159c: Keep DXR alpha-cutout shadow transmittance strictly commutative
-                    // (order-independent across arbitrary hardware BVH visit order) by computing shMipLod
-                    // solely from each candidate's own candT and giving overlapping foliage generous budgets.
-                    const float shMipLodBase = clamp(log2(max(candT * 0.14f, 1.0f)), 0.25f, 1.25f);
-                    const float shMipLod = (sunSurfRigged && candIsRiggedHair && !candUseSharpBodyShadow)
-                        ? max(shMipLodBase, 2.75f)
-                        : shMipLodBase;
-                    const float cov = evaluateDxrCandidateAlphaCoverage(
-                        candInstId,
-                        rqShadow.CandidatePrimitiveIndex(),
-                        rqShadow.CandidateTriangleBarycentrics(),
-                        shMipLod);
-                    if (cov <= 0.01f && emptyAlphaSkips < 160u)
-                    {
-                        ++emptyAlphaSkips;
-                        continue;
-                    }
-                    ++shadowSteps;
-                    if (cov > 0.15f && hairSelfFade > 0.15f)
-                    {
-                        const float hitRecT = candUseSharpBodyShadow ? max(rawCandT, 0.015f) : candT;
-                        if (hitRecT < minAlphaHitT)
-                        {
-                            minAlphaHitT = hitRecT;
-                            shadowHitRigged = candIsRiggedHair;
-                        }
-                    }
-                    // Phase 4C: Deep-Opacity-Map-style multi-layer hair transmittance — outer wisps filter
-                    // sunlight smoothly (~26% per layer) before dense overlapping cores reach full shadow.
-                    // Solid opaque/BoM rigged heads, noses, limbs, and clothing commit full solid shadows.
-                    const bool candIsHairDom = candIsRiggedHair && !candIsOpaqueRigged && (dxrHairAnisoStrength() > 1e-3f);
-                    const bool candEffHairDom = candIsHairDom && !candUseSharpBodyShadow;
-                    const bool candSolidCommitEligible = candIsOpaqueRigged || candUseSharpBodyShadow;
-                    if (cov >= 0.98f && !candEffHairDom && (!(sunSurfRigged && candIsRiggedHair) || (candSolidCommitEligible && hairSelfFade >= 0.999f)))
-                    {
-                        shadowTrans = 0.0f;
-                        rqShadow.CommitNonOpaqueTriangleHit();
-                        rqShadow.Abort();
-                        break;
-                    }
-                    const float effCov = candIsHairDom ? (cov * 0.74f) : cov;
-                    const float bodyEffCov = candUseSharpBodyShadow ? cov : effCov;
-                    const float selfEffCov = ((sunSurfRiggedCutout && candEffHairDom) ? (bodyEffCov * 0.55f) : bodyEffCov) * hairSelfFade;
-                    shadowTrans *= (1.0f - selfEffCov);
-                    if (shadowTrans <= 0.02f)
-                    {
-                        shadowTrans = 0.0f;
-                        rqShadow.CommitNonOpaqueTriangleHit();
-                        rqShadow.Abort();
-                        break;
-                    }
-                }
-                else
-                {
-                    ++shadowSteps;
-                }
-            }
-            if (rqShadow.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-            {
-                shadowVis = 0.0f;
-                shadowHitT = max(rqShadow.CommittedRayT(), 0.015f);
-                const uint hitInstId = rqShadow.CommittedInstanceID();
-                shadowHitRigged = (hitInstId < uInstanceCount) && (gInstanceMeta[hitInstId].vbArenaKind == 2u);
-            }
-            else
-            {
-                shadowVis = saturate(shadowTrans);
-                if (shadowVis < 0.98f && minAlphaHitT < 1e8f)
-                {
-                    shadowHitT = minAlphaHitT;
-                }
-                else
-                {
-                    shadowHitRigged = false;
-                }
-            }
+            dxrTraceSunShadowRay(
+                hitWorldPos, worldN, viewDist, ndotv,
+                hasPrimaryAlbedoGBuf, pFlags8, maxShadowReflSteps,
+                shadowVis, shadowHitT, shadowHitRigged);
         }
     }
     float reflHitDist = 0.0f;
@@ -4373,6 +4413,94 @@ void RGDxrBindlessSerMain()
 void CSDxrBindlessTraceMain(uint3 dtid : SV_DispatchThreadID)
 {
     dxrTracePixelBody(dtid.xy);
+}
+#endif
+)") + std::string(R"(
+#ifndef FIREDODO_DXR_ENABLE_SER
+// Pre-lit zero-lag DXR sun shadow pass: traces ONLY the deterministic 0x02u sun shadow ray
+// against current-frame opaque/alpha-cutout prepass depth + thin-GBuffer and writes (shadowVis,
+// signedShadowHitT) into R16G16_FLOAT slot uShadowUavSlot (default 25339u).
+[numthreads(8, 8, 1)]
+void CSDxrSunShadowOnlyMain(uint3 dtid : SV_DispatchThreadID)
+{
+    const uint shadowSlot = (uShadowUavSlot != 0u) ? min(uShadowUavSlot, 32767u) : 25339u;
+    const uint depthSlot  = (uDepthSrvSlot != 0u)  ? min(uDepthSrvSlot, 32767u)  : 8201u;
+    const uint thinSlot   = (uThinGBufSrvSlot != 0u) ? min(uThinGBufSrvSlot, 32767u) : 8202u;
+
+    RWTexture2D<float2> uSunShadowOut = ResourceDescriptorHeap[uSrvHeapFrameBase + shadowSlot];
+
+    uint vpW = uViewportWidth;
+    uint vpH = uViewportHeight;
+    if (vpW == 0u || vpH == 0u)
+    {
+        uSunShadowOut.GetDimensions(vpW, vpH);
+    }
+    if (dtid.x >= vpW || dtid.y >= vpH || vpW == 0u || vpH == 0u)
+    {
+        return;
+    }
+
+    Texture2D<float>  tDepth    = ResourceDescriptorHeap[uSrvHeapFrameBase + depthSlot];
+    Texture2D<float4> tThinGBuf = ResourceDescriptorHeap[uSrvHeapFrameBase + thinSlot];
+
+    const float rawDepth = tDepth.Load(int3(dtid.xy, 0));
+    const bool reverseZ = ((uDxrFlags.x & 1u) != 0u);
+    const bool isSky = reverseZ ? (rawDepth <= 1e-6f) : (rawDepth >= 0.999999f);
+    if (isSky)
+    {
+        uSunShadowOut[dtid.xy] = float2(1.0f, 0.0f);
+        return;
+    }
+
+    const float4 thin = tThinGBuf.Load(int3(dtid.xy, 0));
+    float3 worldN = decodeOctahedralNormal(thin.rg);
+
+    const float2 uv = (float2(dtid.xy) + 0.5f) / float2(vpW, vpH);
+    const float2 ndcXy = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
+    const float3 nearWorldPos = unprojectDxrPoint(ndcXy, reverseZ ? 1.0f : 0.0f);
+    const float3 hitWorldPos  = unprojectDxrPoint(ndcXy, rawDepth);
+
+    const float3 viewRayVec = hitWorldPos - nearWorldPos;
+    const float viewDist = sqrt(max(dot(viewRayVec, viewRayVec), 1e-8f));
+    const float3 incidentDir = viewRayVec / viewDist;
+    {
+        const float3 dxrViewDir = -incidentDir;
+        float dxrNv = dot(worldN, dxrViewDir);
+        if (dxrNv < -0.50f)
+        {
+            worldN = -worldN;
+            dxrNv = -dxrNv;
+        }
+        if (dxrNv < 0.03f)
+        {
+            const float3 projN = worldN - dxrViewDir * (dxrNv - 0.03f);
+            const float projLenSq = dot(projN, projN);
+            worldN = (projLenSq > 1e-8f && isfinite(projLenSq)) ? (projN * rsqrt(projLenSq)) : dxrViewDir;
+        }
+    }
+    const float ndotv = saturate(dot(worldN, -incidentDir));
+
+    const bool hasPrimaryAlbedoGBuf = ((uDxrFlags.z & 2u) != 0u);
+    uint pFlags8 = 0u;
+    if (hasPrimaryAlbedoGBuf)
+    {
+        Texture2D<float4> tPrimaryAlbedo = ResourceDescriptorHeap[uSrvHeapFrameBase + 8238u];
+        const float4 primGbuf = tPrimaryAlbedo.Load(int3(dtid.xy, 0));
+        pFlags8 = uint(primGbuf.a * 255.0f + 0.5f);
+    }
+    const uint dxrAlphaCapPrimaryRaw = (uDxrFlags.x >> 8u) & 0xFFu;
+    const uint maxShadowReflSteps = (dxrAlphaCapPrimaryRaw >= 6u) ? min(dxrAlphaCapPrimaryRaw, 64u) : 12u;
+
+    float shadowVis = 1.0f;
+    float shadowHitT = 0.0f;
+    bool shadowHitRigged = false;
+    dxrTraceSunShadowRay(
+        hitWorldPos, worldN, viewDist, ndotv,
+        hasPrimaryAlbedoGBuf, pFlags8, maxShadowReflSteps,
+        shadowVis, shadowHitT, shadowHitRigged);
+
+    const float encodedShadowHitT = clamp(shadowHitT, 0.0f, 256.0f) * (shadowHitRigged ? -1.0f : 1.0f);
+    uSunShadowOut[dtid.xy] = float2(shadowVis, encodedShadowHitT);
 }
 #endif
 )") + std::string(R"(

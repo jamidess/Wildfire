@@ -66,6 +66,9 @@ public:
 
     static bool isCredentialSet() { return sCredentialSet; }
 
+    // Wildfire's own login screen, if it is up.
+    static WildfireLoginView* getWildfire() { return sInstance ? sInstance->mWildfire : nullptr; }
+
     static bool areCredentialFieldsDirty();
     static void setLocation(const LLSLURL& slurl);
     static void autologinToLocation(const LLSLURL& slurl);

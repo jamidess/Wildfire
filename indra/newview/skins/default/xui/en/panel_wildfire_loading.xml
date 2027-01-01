@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes" ?>
+<!-- Wildfire's own loading screen. Only what there is on it is written here: WildfireLoadingView (wildfire_loading_view.cpp)
+     places and draws it. The lines that Firestorm's loading screen has too are in strings.xml. -->
+<panel
+  follows="all"
+  height="768"
+  layout="topleft"
+  mouse_opaque="true"
+  name="wildfire_loading"
+  width="1024">
+  <panel.string name="slow">The region is slow to answer</panel.string>
+  <panel.string name="slow_since">[SECONDS] seconds so far. Wait, or choose another place.</panel.string>
+  <panel.string name="first_time">Only the first time after an update</panel.string>
+  <panel.string name="last_location">last location</panel.string>
+  <panel.string name="home">home</panel.string>
+  <wildfire_button
+    height="42"
+    label="Back to log in"
+    layout="topleft"
+    left="0"
+    look="pill"
+    name="back_btn"
+    top="0"
+    visible="false"
+    width="150" />
+  <wildfire_button
+    height="42"
+    layout="topleft"
+    left="0"
+    look="pill"
+    name="quit_btn"
+    top="0"
+    width="100" />
+</panel>

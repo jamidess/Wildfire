@@ -4765,8 +4765,11 @@ namespace firedodo_d3d12_scene
                         const bool isStep2bAvatarAtt = (objSkinPalette != nullptr || isRiggedVolume || obj->isAttachment());
                         const bool hasExplicitStep2bMask =
                             (teMat != nullptr && teMat->getDiffuseAlphaMode() == LLMaterial::DIFFUSE_ALPHA_MODE_MASK);
+                        const bool hasExplicitStep2bBlend =
+                            (teMat != nullptr && teMat->getDiffuseAlphaMode() == LLMaterial::DIFFUSE_ALPHA_MODE_BLEND);
                         if (!hasPbrMaterial &&
-                            (teCol.mV[3] < 0.99f ||
+                            (hasExplicitStep2bBlend ||
+                             teCol.mV[3] < 0.99f ||
                              (dFace && dFace->getPoolType() == LLDrawPool::POOL_ALPHA) ||
                              (isStep2bAvatarAtt && !hasExplicitStep2bMask && dFace &&
                               (dFace->getPoolType() == LLDrawPool::POOL_ALPHA_MASK ||
@@ -4777,6 +4780,7 @@ namespace firedodo_d3d12_scene
                             slice.alphaCutoff = 0.01f;
                         }
                         else if (!hasPbrMaterial &&
+                                 !hasExplicitStep2bBlend &&
                                  (hasExplicitStep2bMask ||
                                   (!isStep2bAvatarAtt && dFace &&
                                    (dFace->getPoolType() == LLDrawPool::POOL_ALPHA_MASK ||
@@ -4996,10 +5000,17 @@ namespace firedodo_d3d12_scene
                         const bool isStep2bBomBodyMaskTex = [&]() noexcept -> bool {
                             if (!isStep2bAvatarAtt || !faceTex) return false;
                             auto isBodyBakeUuid = [](const LLUUID& tid) noexcept -> bool {
-                                return tid.notNull() &&
-                                    LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::isBakedImageId(tid) &&
-                                    LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::assetIdToBakedTextureIndex(tid) !=
-                                        LLAvatarAppearanceDefines::BAKED_HAIR;
+                                if (!tid.notNull() ||
+                                    !LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::isBakedImageId(tid))
+                                {
+                                    return false;
+                                }
+                                const auto bi =
+                                    LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::assetIdToBakedTextureIndex(tid);
+                                return bi != LLAvatarAppearanceDefines::BAKED_HAIR &&
+                                       bi != LLAvatarAppearanceDefines::BAKED_AUX1 &&
+                                       bi != LLAvatarAppearanceDefines::BAKED_AUX2 &&
+                                       bi != LLAvatarAppearanceDefines::BAKED_AUX3;
                             };
                             if (isBodyBakeUuid(faceTex->getID()) || (te != nullptr && isBodyBakeUuid(te->getID())))
                             {
@@ -5016,9 +5027,6 @@ namespace firedodo_d3d12_scene
                                     LLAvatarAppearanceDefines::BAKED_SKIRT,
                                     LLAvatarAppearanceDefines::BAKED_LEFT_ARM,
                                     LLAvatarAppearanceDefines::BAKED_LEFT_LEG,
-                                    LLAvatarAppearanceDefines::BAKED_AUX1,
-                                    LLAvatarAppearanceDefines::BAKED_AUX2,
-                                    LLAvatarAppearanceDefines::BAKED_AUX3,
                                 };
                                 for (const auto bi : kBodyBakes)
                                 {
@@ -5082,7 +5090,8 @@ namespace firedodo_d3d12_scene
                             slice.baseColor[3] >= 0.99f &&
                             (teMat == nullptr ||
                              (teMat->getDiffuseAlphaMode() != LLMaterial::DIFFUSE_ALPHA_MODE_NONE &&
-                              teMat->getDiffuseAlphaMode() != LLMaterial::DIFFUSE_ALPHA_MODE_EMISSIVE));
+                              teMat->getDiffuseAlphaMode() != LLMaterial::DIFFUSE_ALPHA_MODE_EMISSIVE &&
+                              teMat->getDiffuseAlphaMode() != LLMaterial::DIFFUSE_ALPHA_MODE_BLEND));
                         const bool isMaskedSliceTex = texSlotIsMasked(slice.textureSlot);
                         if ((slice.pipelineKind == 0u || slice.pipelineKind == 2u) &&
                             canPromoteStep2bBomBodyMask &&

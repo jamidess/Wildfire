@@ -62,6 +62,7 @@
 #include "llviewermenu.h"           // for handle_preferences()
 #include "llviewernetwork.h"
 #include "llviewerwindow.h"         // to link into child list
+#include "llprogressview.h"
 #include "lluictrlfactory.h"
 #include "llweb.h"
 #include "llmediactrl.h"
@@ -646,6 +647,10 @@ void FSPanelLogin::show(const LLRect &rect,
 
     // Make sure that focus always goes here (and use the latest sInstance that was just created)
     gFocusMgr.setDefaultKeyboardFocus(sInstance);
+
+    // The loading screen that comes after the login is made already now. The login's fire would stop for it later.
+    LLProgressView* loading = gViewerWindow->getProgressView();
+    if (sInstance->mWildfire && loading) loading->prepareForLogin();
 }
 
 //static

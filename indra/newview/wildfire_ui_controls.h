@@ -23,6 +23,8 @@ namespace wildfire_ui
 
     // The one large line of a screen, white that turns into fire.
     void drawTitle(const LLFontGL* font, const LLWString& text, F32 x, F32 baseline, F32 spacing, F32 opacity);
+    // And a large number that changes.
+    void drawTitleNumber(const LLFontGL* font, const LLWString& text, F32 x, F32 baseline, F32 spacing, F32 opacity);
 
     // The line around what the keyboard would act on. It is shown to those who move with the Tab key only.
     void drawKeyboardRing(const LLRect& box, F32 opacity);
@@ -30,7 +32,8 @@ namespace wildfire_ui
 }
 
 // <wildfire_button look="fire"> is the one glowing button of a screen, "title" its large line, "words" some words to click,
-// "check" a box to tick with its words after it, and "film" what a film is stopped with, or started if it is not toggled on.
+// "check" a box to tick with its words after it, "film" what a film is stopped with, or started if it is not toggled on, and
+// "pill" a quiet one with a line around it, which is warm if it is toggled on.
 class WildfireButton : public LLButton
 {
 public:
@@ -66,11 +69,12 @@ protected:
     bool mRing;     // the keyboard brought us here
 
 private:
-    enum ELook { WORDS, TITLE, FIRE, CHECK, FILM };
+    enum ELook { WORDS, TITLE, FIRE, CHECK, FILM, PILL };
 
     void drawFire(F32 opacity) const;
     void drawCheck(F32 opacity) const;
     void drawFilm(F32 opacity) const;
+    void drawPill(F32 opacity) const;
 
     ELook mLook;
 };

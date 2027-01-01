@@ -7,6 +7,7 @@
     <panel.string name="password_needed">mangler password</panel.string>
     <panel.string name="ask_username">Indtast dit brugernavn for at logge på.</panel.string>
     <panel.string name="ask_password">Indtast passwordet til denne konto for at logge på.</panel.string>
+    <panel.string name="region_was_slow">Regionen var længe om at svare. Vælg et andet sted, eller prøv igen.</panel.string>
     <panel.string name="new_password">Nyt password</panel.string>
     <panel.string name="saved_password">Brug det gemte password</panel.string>
     <panel.string name="add_grid">Tilføj et grid...</panel.string>

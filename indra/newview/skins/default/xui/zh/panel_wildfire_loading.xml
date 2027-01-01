@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<panel name="wildfire_loading">
+  <panel.string name="slow">區域回應緩慢</panel.string>
+  <panel.string name="slow_since">已等待 [SECONDS] 秒。請繼續等待，或選擇其他地點。</panel.string>
+  <panel.string name="first_time">僅在更新後的第一次</panel.string>
+  <panel.string name="last_location">我上一次的位置</panel.string>
+  <panel.string name="home">我的家</panel.string>
+  <wildfire_button label="返回登入" name="back_btn" />
+</panel>

@@ -128,11 +128,13 @@ set(viewer_SOURCE_FILES
     wildfire_firestorm_inv_importer.cpp
     wildfire_firestorm_local_importer.cpp
     wildfire_floater_firestorm_import.cpp
+    wildfire_loading_view.cpp
     wildfire_login_view.cpp
     wildfire_memory_watch.cpp
     wildfire_outfit_requests.cpp
     wildfire_texture_previews.cpp
     wildfire_ui_controls.cpp
+    wildfire_ui_picture.cpp
     wildfire_ui_shapes.cpp
     fsinventorycustomtabs.cpp
     fsfloaterassetblacklist.cpp
@@ -1004,6 +1006,7 @@ set(viewer_HEADER_FILES
     wildfire_firestorm_local_importer.h
     wildfire_firestorm_settings_filter.h
     wildfire_floater_firestorm_import.h
+    wildfire_loading_view.h
     wildfire_login_view.h
     wildfire_memory_watch.h
     wildfire_outfit_request_policy.h
@@ -1011,6 +1014,7 @@ set(viewer_HEADER_FILES
     wildfire_picture_cache.h
     wildfire_texture_previews.h
     wildfire_ui_controls.h
+    wildfire_ui_picture.h
     wildfire_ui_shapes.h
     fsinventorycustomtabs.h
     fsfloaterassetblacklist.h

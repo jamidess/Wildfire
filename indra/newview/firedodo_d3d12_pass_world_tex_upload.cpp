@@ -4882,6 +4882,7 @@ namespace firedodo_d3d12_cutover
     screenShadowPrevDxrTexThisFrame = nullptr;
     screenShadowCurLinDepthTexThisFrame = nullptr;
     screenShadowPrevLinDepthValidThisFrame = false;
+    screenShadowIsCurrentFrameDxrThisFrame = false;
     nextGenState().r85ScreenShadowActiveLastFrame.store(0u, std::memory_order_relaxed);
     nextGenState().r85ScreenShadowDxrFusedLastFrame.store(0u, std::memory_order_relaxed);
     activeProjectorShadowCount = 0u;

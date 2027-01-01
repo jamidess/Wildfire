@@ -30,6 +30,7 @@
     <panel.string name="password_needed">password needed</panel.string>
     <panel.string name="ask_username">Enter your username to log in.</panel.string>
     <panel.string name="ask_password">Enter the password for this account to log in.</panel.string>
+    <panel.string name="region_was_slow">The region was slow to answer. Choose another place, or try again.</panel.string>
     <panel.string name="new_password">New password</panel.string>
     <panel.string name="saved_password">Use the saved password</panel.string>
     <panel.string name="add_grid">Add a grid...</panel.string>

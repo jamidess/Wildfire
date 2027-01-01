@@ -41,6 +41,7 @@
 #   include <sys/stat.h>        // mkdir()
 #endif
 #include <memory>                   // std::unique_ptr
+#include <set>
 #include <chrono>
 
 #include "llviewermedia_streamingaudio.h"
@@ -292,6 +293,8 @@ static std::string sInitialOutfit;
 static std::string sInitialOutfitGender;    // "male" or "female"
 
 static bool gUseCircuitCallbackCalled = false;
+static bool sGoBackToLogin = false;
+static std::set<LLUUID> sLeftSessions;
 
 EStartupState LLStartUp::gStartupState = STATE_FIRST;
 LLSLURL LLStartUp::sStartSLURL;
@@ -335,6 +338,7 @@ void asset_callback_nothing(const LLUUID&, LLAssetType::EType, void*, S32);
 bool callback_choose_gender(const LLSD& notification, const LLSD& response);
 void release_start_screen();
 void reset_login();
+static void leave_first_region();
 LLSD transform_cert_args(LLPointer<LLCertificate> cert);
 void general_cert_done(const LLSD& notification, const LLSD& response);
 void trust_cert_done(const LLSD& notification, const LLSD& response);
@@ -1448,6 +1452,8 @@ bool idle_startup()
 
     if (STATE_LOGIN_CLEANUP == LLStartUp::getStartupState())
     {
+        sGoBackToLogin = false;
+
         // <FS:Ansariel> Check for test build expiration
         if (is_testbuild_expired())
         {
@@ -2056,6 +2062,13 @@ bool idle_startup()
     if (STATE_WORLD_INIT == LLStartUp::getStartupState())
     {
         set_startup_status(0.30f, LLTrans::getString("LoginInitializingWorld"), gAgent.mMOTD);
+
+        // The fire on Wildfire's login burns until the picture of the world lies over it. From here on the viewer is now and
+        // then busy for so long at a time that nothing could move evenly.
+        if (gViewerWindow->getProgressView()->isLeavingLogin())
+        {
+            return false;
+        }
         do_startup_frame();
 
         // close login UI before world UI is initialized, if it is still visible
@@ -2199,6 +2212,18 @@ bool idle_startup()
         LLStartUp::fontInit();
         LLStartUp::setStartupState( STATE_SEED_GRANTED_WAIT );
         do_startup_frame();
+        return false;
+    }
+
+    //---------------------------------------------------------------------
+    // Somebody does not want to wait for the region any longer
+    //---------------------------------------------------------------------
+    if (sGoBackToLogin && !LLStartUp::isLetIn() && (STATE_SEED_GRANTED_WAIT == LLStartUp::getStartupState() ||
+                                                    STATE_WORLD_WAIT == LLStartUp::getStartupState() ||
+                                                    STATE_AGENT_WAIT == LLStartUp::getStartupState()))
+    {
+        leave_first_region();
+        show_connect_box = true;
         return false;
     }
 
@@ -4296,6 +4321,10 @@ void reset_login()
     LLWorld::getInstance()->resetClass();
     LLAppearanceMgr::getInstance()->cleanup();
 
+    // The region of the next login has to answer for itself.
+    gGotUseCircuitCodeAck = false;
+    gAgentMovementCompleted = false;
+
     if ( gViewerWindow )
     {   // Hide menus and normal buttons
         gViewerWindow->setNormalControlsVisible( false );
@@ -5376,6 +5405,48 @@ bool process_login_success_response(U32 &first_sim_size_x, U32 &first_sim_size_y
     LLAppViewer* pApp = LLAppViewer::instance();
     pApp->writeDebugInfo();     //Write our static data now that we have username, session_id, etc.
     return success;
+}
+
+// static
+bool LLStartUp::isLetIn()
+{
+    // One's own avatar is made once as long as the viewer runs. The login after this one would wait for it in vain.
+    return gAgentAvatarp.notNull() || getStartupState() >= STATE_INVENTORY_SEND;
+}
+
+// static
+void LLStartUp::goBackToLogin()
+{
+    sGoBackToLogin = true;
+}
+
+// static
+bool LLStartUp::isLeftSession(const LLUUID& session_id)
+{
+    return sLeftSessions.count(session_id) > 0;
+}
+
+static void leave_first_region()
+{
+    LL_INFOS("AppInit") << "Going back to the login, as it was asked for, from " << LLStartUp::getStartupStateString() << LL_ENDL;
+    sGoBackToLogin = false;
+    sLeftSessions.insert(gAgent.getSessionID());
+
+    // The region is told. While its seed capability is waited for it cannot be: there is no circuit to it yet, so nothing is sent,
+    // and the region gives the session up by itself.
+    LLMessageSystem* msg = gMessageSystem;
+    msg->newMessageFast(_PREHASH_LogoutRequest);
+    msg->nextBlockFast(_PREHASH_AgentData);
+    msg->addUUIDFast(_PREHASH_AgentID, gAgent.getID());
+    msg->addUUIDFast(_PREHASH_SessionID, gAgent.getSessionID());
+    gAgent.sendReliableMessage();
+
+    // What it has not answered must not be sent again. At the next login to the same region the request would end that one. A
+    // circuit that is gone before its first packet was answered shows a box about it, and goes back to the login once more.
+    gUseCircuitCallbackCalled = true;
+    msg->mCircuitInfo.removeCircuitData(gFirstSim);
+
+    transition_back_to_login_panel(LLStringUtil::null);
 }
 
 void transition_back_to_login_panel(const std::string& emsg)

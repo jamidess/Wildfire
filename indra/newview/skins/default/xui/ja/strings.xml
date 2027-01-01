@@ -120,6 +120,9 @@ LibVLCのバージョン：[LIBVLC_VERSION]
 	<string name="LoginPrecaching">
 		ワールドを読み込んでいます…
 	</string>
+	<string name="LoginPreparingGraphics">
+		グラフィックを準備中：[DONE] / [TOTAL]
+	</string>
 	<string name="LoginInitializingBrowser">
 		内蔵Webブラウザを初期化しています…
 	</string>

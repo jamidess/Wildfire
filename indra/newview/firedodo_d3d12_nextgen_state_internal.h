@@ -611,6 +611,8 @@ namespace firedodo_d3d12_cutover
         ID3D12DescriptorHeap* lastBoundMultiProbeMetaHeap = nullptr;
 
         // Same-frame Pre-Post DXR split + HDR Reflection/GI Denoiser & Composite
+        ID3D12CommandAllocator* dxrPreLitPhase1BCmdAlloc[3] = {nullptr, nullptr, nullptr};
+        ID3D12GraphicsCommandList* dxrPreLitPhase1BCmdList = nullptr;
         ID3D12CommandAllocator* dxrPrePostCmdAlloc[3] = {nullptr, nullptr, nullptr};
         ID3D12GraphicsCommandList* dxrPrePostCmdList = nullptr;
         ID3D12RootSignature* dxrCompositeRootSig = nullptr;

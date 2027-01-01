@@ -114,6 +114,9 @@ Ses Sunucusu Sürümü: [VOICE_VERSION]
 	<string name="LoginPrecaching">
 		Dünya yükleniyor...
 	</string>
+	<string name="LoginPreparingGraphics">
+		Grafikler hazırlanıyor: [DONE] / [TOTAL]
+	</string>
 	<string name="LoginInitializingBrowser">
 		Katıştırılmış web tarayıcısı başlatılıyor...
 	</string>

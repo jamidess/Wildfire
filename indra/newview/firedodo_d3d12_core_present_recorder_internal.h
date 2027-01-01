@@ -1207,6 +1207,12 @@ namespace firedodo_d3d12_cutover
         ID3D12Resource* screenShadowPrevDxrTexThisFrame = nullptr;
         ID3D12Resource* screenShadowCurLinDepthTexThisFrame = nullptr;
         bool screenShadowPrevLinDepthValidThisFrame = false;
+        bool screenShadowIsCurrentFrameDxrThisFrame = false;
+        bool splitDxrSunShadowThisFrame = false;
+        U32 phase1ASubmittedListCount = 0u;
+        std::array<ID3D12GraphicsCommandList*, FiredodoD3D12NativeCutoverState::kMaxSceneCmdLists + 1u> phase1ASubmittedLists{};
+        U32 phase1ANextWorkerPoolSlot = 0u;
+        bool phase1AUsedMultiCl = false;
         U64 dxrStaticTexMatrixDigestThisFrame = 0u;
         U32 drawTexMatrixCountThisFrame = 0u;
         bool csmShadowDetailEnabled = false;
@@ -1642,6 +1648,8 @@ namespace firedodo_d3d12_cutover
         bool runWorldTextureUploadAndAsyncDispatch();
         bool runFrameConstantsTargetsAndVertexUpload();
         void recordMultiClAndSerialScene();
+        bool recordMultiClAndSerialScenePhase1A();
+        bool recordMultiClAndSerialScenePhase1B();
         bool record() noexcept;
     };
 } // namespace firedodo_d3d12_cutover

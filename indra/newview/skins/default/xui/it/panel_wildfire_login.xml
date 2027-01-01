@@ -7,6 +7,7 @@
     <panel.string name="password_needed">password necessaria</panel.string>
     <panel.string name="ask_username">Inserisci il nome utente per entrare.</panel.string>
     <panel.string name="ask_password">Inserisci la password di questo account per entrare.</panel.string>
+    <panel.string name="region_was_slow">La regione ha tardato a rispondere. Scegli un altro luogo o riprova.</panel.string>
     <panel.string name="new_password">Nuova password</panel.string>
     <panel.string name="saved_password">Usa la password salvata</panel.string>
     <panel.string name="add_grid">Aggiungi una griglia...</panel.string>

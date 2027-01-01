@@ -56,6 +56,7 @@ extern bool gDisconnected;
 //#include "llpanellogin.h"
 #include "fspanellogin.h"
 // </FS:Ansariel> [FS Login Panel]
+#include "wildfire_loading_view.h"
 
 LLProgressView* LLProgressView::sInstance = NULL;
 LLProgressViewMini* LLProgressViewMini::sInstance = NULL;
@@ -194,6 +195,11 @@ bool LLProgressView::handleHover(S32 x, S32 y, MASK mask)
 
 bool LLProgressView::handleKeyHere(KEY key, MASK mask)
 {
+    if (mWildfire && mWildfire->handleKeyHere(key, mask))
+    {
+        return true;
+    }
+
     // Suck up all keystokes except CTRL-Q.
     if( ('Q' == key) && (MASK_CONTROL == mask) )
     {
@@ -204,6 +210,9 @@ bool LLProgressView::handleKeyHere(KEY key, MASK mask)
 
 void LLProgressView::revealIntroPanel()
 {
+    // The login's picture with the fire is part of Wildfire's loading screen. LLStartUp closes the login when that is over.
+    if (mWildfire) return;
+
     // if user hasn't yet seen intro video
     std::string intro_url = gSavedSettings.getString("PostFirstLoginIntroURL");
     if ( intro_url.length() > 0 &&
@@ -235,8 +244,7 @@ void LLProgressView::setStartupComplete()
     // if we are not showing a video, fade into world
     if (!mMediaCtrl->getVisible())
     {
-        mFadeFromLoginTimer.stop();
-        mFadeToWorldTimer.start();
+        fade(false);
     }
 
     // <FS:NickyD> FIRE-3063; Enable Audio for all media sources again. They got disabled during postBuild(), but as we never reach LLProgressView::draw
@@ -254,6 +262,7 @@ void LLProgressView::setVisible(bool visible)
     if (getVisible() && !visible)
     {
         LLPanel::setVisible(false);
+        if (LLStartUp::getStartupState() >= STATE_STARTED) dropWildfire();
     }
     // showing progress view
     else if (visible && (!getVisible() || mFadeToWorldTimer.getStarted()))
@@ -269,21 +278,72 @@ void LLProgressView::fade(bool in)
 {
     if(in)
     {
-        mFadeFromLoginTimer.start();
+        chooseLook();
+        if (mWildfire)
+        {
+            if (!isOverLogin()) mWildfire->begin();
+            mFadeFromLoginTimer.stop();     // it fades in by itself
+        }
+        else
+        {
+            mFadeFromLoginTimer.start();
+        }
         mFadeToWorldTimer.stop();
+        setEnabled(true);
         setVisible(true);
+        if (mWildfire) mWildfire->setFocus(true);
     }
     else
     {
         mFadeFromLoginTimer.stop();
         mFadeToWorldTimer.start();
+        if (mWildfire)
+        {
+            // What is seen through it can be clicked and typed into at once.
+            gFocusMgr.releaseFocusIfNeeded(mWildfire);
+            setEnabled(false);
+        }
         // set visibility will be done in the draw() method after fade
     }
 }
 // </FS:Zi> Fade teleport screens
 
+void LLProgressView::chooseLook()
+{
+    if (LLStartUp::getStartupState() >= STATE_STARTED || !WildfireLoadingView::isChosen())
+    {
+        dropWildfire();
+    }
+    else if (!mWildfire)
+    {
+        mWildfire = WildfireLoadingView::create(this);
+    }
+}
+
+void LLProgressView::dropWildfire()
+{
+    if (!mWildfire) return;
+
+    gFocusMgr.releaseFocusIfNeeded(mWildfire);
+    removeChild(mWildfire);
+    mWildfire->die();
+    mWildfire = nullptr;
+}
+
+bool LLProgressView::isOverLogin() const
+{
+    return mWildfire && getVisible() && !mFadeToWorldTimer.getStarted();
+}
+
+bool LLProgressView::isLeavingLogin()
+{
+    return isOverLogin() && mWildfire->isLeavingLogin();
+}
+
 bool LLProgressView::coversAll() const
 {
+    if (mWildfire) return isOverLogin() && mWildfire->coversAll();
+
     return getVisible() && !mFadeToWorldTimer.getStarted() &&
         (!mFadeFromLoginTimer.getStarted() || mFadeFromLoginTimer.getElapsedTimeF32() > FADE_TO_WORLD_TIME);
 }
@@ -365,6 +425,21 @@ void LLProgressView::drawLogos(F32 alpha)
     }
 }
 
+void LLProgressView::drawContents(F32 alpha)
+{
+    if (mWildfire)
+    {
+        drawChild(mWildfire);
+        return;
+    }
+    if (!mMediaCtrl->getVisible() || !mFadeFromLoginTimer.getStarted())
+    {
+        drawStartTexture(alpha);
+    }
+    LLPanel::draw();
+    drawLogos(alpha);
+}
+
 void LLProgressView::draw()
 {
     static LLTimer timer;
@@ -380,14 +455,7 @@ void LLProgressView::draw()
     {
         F32 alpha = clamp_rescale(mFadeFromLoginTimer.getElapsedTimeF32(), 0.f, FADE_TO_WORLD_TIME, 0.f, 1.f);
         LLViewDrawContext context(alpha);
-
-        if (!mMediaCtrl->getVisible())
-        {
-            drawStartTexture(alpha);
-        }
-
-        LLPanel::draw();
-        drawLogos(alpha);
+        drawContents(alpha);
         return;
     }
 
@@ -397,10 +465,7 @@ void LLProgressView::draw()
         // draw fading panel
         F32 alpha = clamp_rescale(mFadeToWorldTimer.getElapsedTimeF32(), 0.f, FADE_TO_WORLD_TIME, 1.f, 0.f);
         LLViewDrawContext context(alpha);
-
-        drawStartTexture(alpha);
-        LLPanel::draw();
-        drawLogos(alpha);
+        drawContents(alpha);
 
         // faded out completely - remove panel and reveal world
         if (mFadeToWorldTimer.getElapsedTimeF32() > FADE_TO_WORLD_TIME )
@@ -432,10 +497,7 @@ void LLProgressView::draw()
         return;
     }
 
-    drawStartTexture(1.0f);
-    // draw children
-    LLPanel::draw();
-    drawLogos(1.0f);
+    drawContents(1.0f);
 }
 
 void LLProgressView::setText(const std::string& text)
@@ -446,10 +508,12 @@ void LLProgressView::setText(const std::string& text)
 void LLProgressView::setPercent(const F32 percent)
 {
     mProgressBar->setValue(percent);
+    if (mWildfire) mWildfire->setPercent(percent);
 }
 
 void LLProgressView::setMessage(const std::string& msg)
 {
+    if (mWildfire) mWildfire->setMessage(msg);
     mMessage = msg;
     mMessageText->setValue(mMessage);
     S32 height = mMessageText->getTextPixelHeight();
@@ -642,6 +706,10 @@ void LLProgressView::initStartTexture(S32 location_id, bool is_in_production)
 
 void LLProgressView::initTextures(S32 location_id, bool is_in_production)
 {
+    // Wildfire's loading screen has pictures of its own.
+    chooseLook();
+    if (mWildfire) return;
+
     initStartTexture(location_id, is_in_production);
     initLogos();
 
@@ -727,6 +795,7 @@ bool LLProgressView::handleUpdate(const LLSD& event_data)
     if(desc.isDefined())
     {
         setText(desc.asString());
+        if (mWildfire) mWildfire->setServerSays(desc.asString());
     }
 
     if(percent.isDefined())

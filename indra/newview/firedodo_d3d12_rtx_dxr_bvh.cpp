@@ -70,6 +70,7 @@ firedodo_dxr_static::BlasHistory sStaticArenaBlasHistory;
 
 ID3D12RootSignature*          sDxrBindlessRootSig = nullptr;
 ID3D12PipelineState*          sDxrBindlessCsPso = nullptr;
+ID3D12PipelineState*          sDxrSunShadowOnlyPso = nullptr;
 ID3D12PipelineState*          sDxrRestirTemporalPso = nullptr;
 ID3D12PipelineState*          sDxrRestirSpatialShadePso = nullptr;
 ID3D12PipelineState*          sDxrRestirDenoisePso = nullptr;
@@ -1752,7 +1753,7 @@ static void releaseDxrObject(T*& object) noexcept
 static void releaseDxrPipelines() noexcept
 {
     for (ID3D12PipelineState** pso :
-         {&sDxrBindlessCsPso, &sDxrRestirTemporalPso, &sDxrRestirSpatialShadePso, &sDxrRestirDenoisePso,
+         {&sDxrBindlessCsPso, &sDxrSunShadowOnlyPso, &sDxrRestirTemporalPso, &sDxrRestirSpatialShadePso, &sDxrRestirDenoisePso,
           &sDxrRestirGiTemporalPso, &sDxrRestirGiSpatialPso,
           &sDxrRadCacheResolvePso, &sDxrWaterReflPso, &sDxrAirLightPso, &sDxrNrcTrainGradPso, &sDxrNrcTrainOptPso,
           &sDxrOmmBakePso})
@@ -2009,7 +2010,7 @@ static void buildDxrPipelines(ID3D12Device5* dev5) noexcept
     {
         if (firedodoCompileD3D12Sm69BindlessBytecode(
                 nativeDevice.get(),
-                "dxr_bindless_inline_trace_cs69_omm_v48",
+                "dxr_bindless_inline_trace_cs69_omm_v49",
                 hlslSrc,
                 std::strlen(hlslSrc),
                 "CSDxrBindlessTraceMain",
@@ -2034,7 +2035,7 @@ static void buildDxrPipelines(ID3D12Device5* dev5) noexcept
     {
         if (!firedodoCompileD3D12Sm66BindlessBytecode(
                 nativeDevice.get(),
-                "dxr_bindless_inline_trace_cs66_v59",
+                "dxr_bindless_inline_trace_cs66_v60",
                 hlslSrc,
                 std::strlen(hlslSrc),
                 "CSDxrBindlessTraceMain",
@@ -2101,8 +2102,8 @@ static void buildDxrPipelines(ID3D12Device5* dev5) noexcept
     HRESULT hrPso = firedodoLoadOrCreateComputePso(
         dev5,
         useSm69OmmPath
-            ? L"dxr_sm69_bindless_inline_rayquery_omm_cs_v38"
-            : L"dxr_sm66_bindless_inline_rayquery_cs_v48",
+            ? L"dxr_sm69_bindless_inline_rayquery_omm_cs_v39"
+            : L"dxr_sm66_bindless_inline_rayquery_cs_v49",
         psoDesc,
         &pso);
     if ((FAILED(hrPso) || !pso) && hrPso != E_PENDING && useSm69OmmPath)
@@ -2114,7 +2115,7 @@ static void buildDxrPipelines(ID3D12Device5* dev5) noexcept
         compileErr.clear();
         if (firedodoCompileD3D12Sm66BindlessBytecode(
                 nativeDevice.get(),
-                "dxr_bindless_inline_trace_cs66_v59",
+                "dxr_bindless_inline_trace_cs66_v60",
                 hlslSrc,
                 std::strlen(hlslSrc),
                 "CSDxrBindlessTraceMain",
@@ -2128,7 +2129,7 @@ static void buildDxrPipelines(ID3D12Device5* dev5) noexcept
             psoDesc.CS.BytecodeLength = csBytecode.size();
             hrPso = firedodoLoadOrCreateComputePso(
                 dev5,
-                L"dxr_sm66_bindless_inline_rayquery_cs_v48",
+                L"dxr_sm66_bindless_inline_rayquery_cs_v49",
                 psoDesc,
                 &pso);
         }
@@ -2193,6 +2194,9 @@ static void buildDxrPipelines(ID3D12Device5* dev5) noexcept
     buildRestirPso("dxr_rad_cache_resolve_cs66_v3", nullptr, "CSDxrRadCacheResolveMain", L"dxr_sm66_rad_cache_resolve_cs_v3", nullptr, false, sDxrRadCacheResolvePso);
     buildRestirPso("dxr_water_refl_cs66_v10", "dxr_water_refl_cs69_omm_v10", "CSDxrWaterReflMain", L"dxr_sm66_water_refl_cs_v10", L"dxr_sm69_water_refl_omm_cs_v10", true, sDxrWaterReflPso);
     buildRestirPso("dxr_air_light_cs66_v8", "dxr_air_light_cs69_omm_v8", "CSDxrAirLightMain", L"dxr_sm66_air_light_cs_v8", L"dxr_sm69_air_light_omm_cs_v8", true, sDxrAirLightPso);
+#ifndef FIREDODO_DXR_ENABLE_SER
+    buildRestirPso("dxr_sun_shadow_only_cs66_v2", "dxr_sun_shadow_only_cs69_omm_v2", "CSDxrSunShadowOnlyMain", L"dxr_sm66_sun_shadow_only_cs_v2", L"dxr_sm69_sun_shadow_only_omm_cs_v2", true, sDxrSunShadowOnlyPso);
+#endif
 
     // Wildfire Phase 2 (Neural Radiance Cache): Standalone 5-parameter Root Signature (12 root constants + 4 Root UAVs)
     // and SM 6.6 online training PSOs (CSDxrNrcTrainGradMain + CSDxrNrcTrainOptMain), ready for SM 6.10 dx::linalg upgrade.
@@ -2350,7 +2354,7 @@ static void buildDxrPipelines(ID3D12Device5* dev5) noexcept
         std::string serErr;
         if (firedodoCompileD3D12Sm69BindlessBytecode(
                 nativeDevice.get(),
-                "dxr_bindless_ser_lib69_v38",
+                "dxr_bindless_ser_lib69_v39",
                 hlslSrc,
                 std::strlen(hlslSrc),
                 "",
@@ -2447,6 +2451,7 @@ static void buildDxrPipelines(ID3D12Device5* dev5) noexcept
                          << ", NRC=" << ((sDxrNrcTrainGradPso && sDxrNrcTrainOptPso) ? 1 : 0)
                          << ", WaterRT=" << (sDxrWaterReflPso ? 1 : 0)
                          << ", AirLight=" << (sDxrAirLightPso ? 1 : 0)
+                         << ", SunOnly=" << (sDxrSunShadowOnlyPso ? 1 : 0)
                          << ", OMM=" << (sDxrSm69OmmPsoActive ? 1 : 0)
                          << ", SER_HW=" << (sDxrSerActuallyReorders ? 1 : 0)
                          << ", SER_RTPSO=" << (sDxrSerRtPsoActive ? 1 : 0) << ")." << LL_ENDL;
@@ -2485,14 +2490,15 @@ bool ensureDxrBindlessComputePipeline(ID3D12Device5* dev5) noexcept
         uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
         D3D12_RESOURCE_DESC cbBufDesc = {};
         cbBufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        cbBufDesc.Width = static_cast<UINT64>(sizeof(DxrBindlessFrameCBData)) * 3ULL;
+        // 6 slices: [0..2] = Phase 2 / Full, [3..5] = Pre-Lit SunShadowOnly (zero CPU->GPU overwrite race).
+        cbBufDesc.Width = static_cast<UINT64>(sizeof(DxrBindlessFrameCBData)) * 6ULL;
         cbBufDesc.Height = 1u;
         cbBufDesc.DepthOrArraySize = 1u;
         cbBufDesc.MipLevels = 1u;
         cbBufDesc.SampleDesc.Count = 1u;
         cbBufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         D3D12_RESOURCE_DESC metaBufDesc = cbBufDesc;
-        metaBufDesc.Width = 256ULL * 3ULL;
+        metaBufDesc.Width = 256ULL * 6ULL;
         if (!sDxrBindlessCbUpload)
         {
             (void)dev5->CreateCommittedResource(

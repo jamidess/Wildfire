@@ -151,6 +151,9 @@ Voice Server Version: [VOICE_VERSION]
 	<string name="LoginPrecaching">
 		載入世界...
 	</string>
+	<string name="LoginPreparingGraphics">
+		正在準備圖形：[DONE] / [TOTAL]
+	</string>
 	<string name="LoginInitializingBrowser">
 		初始化內嵌網頁瀏覽器...
 	</string>

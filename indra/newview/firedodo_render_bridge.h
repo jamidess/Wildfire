@@ -327,6 +327,7 @@ public:
     U64  getRaysDispatchedCount() const { return mRaysDispatchedCount; }
     bool buildSceneBVH();
     bool dispatchRayTracing(const Firedodo3DGuidancePack& pack);
+    bool dispatchPreLitSunShadowOnly(const Firedodo3DGuidancePack& pack, U64 targetSerial, void** outSunShadowTex) noexcept;
     bool dispatchRayTracingForSnapshot(const float camPos[3], const float camFwd[3], void** outReflectionTex) noexcept;
     bool allocateRTResources(U32 w, U32 h);
     void followWorldSize(U32 w, U32 h, void* shadowDepth) noexcept;
@@ -736,6 +737,7 @@ private:
     void* mRTShadowSharedD3D12 = nullptr;
     void* mRTShadowGL = nullptr;
     void* mRTShadowGLHandle = nullptr;
+    void* mRTSunShadowPreLitD3D12 = nullptr; // R16G16_FLOAT current-frame pre-lit DXR sun shadow (.r=vis, .g=signedHitT)
 
     // Split Demodulated Diffuse GI Raw Output (Phase 2 ReBLUR)
     void* mRTDiffuseGiSharedD3D12 = nullptr;

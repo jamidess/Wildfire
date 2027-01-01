@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<panel name="wildfire_loading">
+  <panel.string name="slow">リージョンの応答が遅れています</panel.string>
+  <panel.string name="slow_since">[SECONDS] 秒経過。このまま待つか、別の場所を選んでください。</panel.string>
+  <panel.string name="first_time">更新後の初回のみです</panel.string>
+  <panel.string name="last_location">最後にログアウトした場所</panel.string>
+  <panel.string name="home">ホーム</panel.string>
+  <wildfire_button label="ログインに戻る" name="back_btn" />
+</panel>

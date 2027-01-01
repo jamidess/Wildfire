@@ -136,6 +136,14 @@ public:
     // it, and how much of it is ready (0 to 1).
     static bool isPreparingGraphics(std::string& text, F32& ready);
 
+    // Has the region let one in? Until then somebody may not want to wait for it any longer, and the steps that wait for it go
+    // back to the login.
+    static bool isLetIn();
+    static void goBackToLogin();
+    // Is this a login that somebody went back from? Its region may still have something to say about it, and that is not about
+    // the one that is going on now.
+    static bool isLeftSession(const LLUUID& session_id);
+
     static void postStartupState();
 
 // <AW: opensim>

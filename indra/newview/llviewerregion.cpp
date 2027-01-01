@@ -270,6 +270,10 @@ void LLViewerRegionImpl::requestBaseCapabilitiesCoro(U64 regionHandle)
     LLSD result;
     LLViewerRegion *regionp = NULL;
 
+    // While this waits somebody may go back to the login, and log in to the same region again. That one asks for itself, and what
+    // is answered here is of no use to it.
+    const LLUUID session_id = gAgent.getSessionID();
+
     // This loop is used for retrying a capabilities request.
     do
     {
@@ -329,7 +333,7 @@ void LLViewerRegionImpl::requestBaseCapabilitiesCoro(U64 regionHandle)
         impl = NULL;
         result = httpAdapter->postAndSuspend(httpRequest, url, capabilityNames);
 
-        if (STATE_WORLD_INIT > LLStartUp::getStartupState())
+        if (STATE_WORLD_INIT > LLStartUp::getStartupState() || session_id != gAgent.getSessionID())
         {
             LL_INFOS("AppInit", "Capabilities") << "Aborting capabilities request, reason: returned to login screen" << LL_ENDL;
             return;

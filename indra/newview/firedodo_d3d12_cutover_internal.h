@@ -3639,6 +3639,14 @@ namespace firedodo_d3d12_cutover
     static constexpr U32 kUnifiedSkinDirectSpecUavOffset = kUnifiedFurCombOffset + kUnifiedFurCombCount;
     static constexpr U32 kUnifiedSkinDirectSpecUavCount = 1u; // RWTexture2D<float3> R11G11B10_FLOAT direct-only skin specular+fuzz
     static constexpr U32 kDirectNativeSkinDirectSpecUavSlot = kUnifiedPostPassesBase + kUnifiedSkinDirectSpecUavOffset;
+    // Dedicated pre-lit DXR sun shadow slots (disjoint from BRDF/IBL 8203..8205 and Phase 2 8201..8202 so
+    // CPU writes for Phase 2 never overwrite descriptors still pending on GPU for Pre-Lit).
+    static constexpr U32 kUnifiedDxrPreLitSunShadowOffset = kUnifiedSkinDirectSpecUavOffset + kUnifiedSkinDirectSpecUavCount;
+    static constexpr U32 kUnifiedDxrPreLitSunShadowCount = 4u;
+    static constexpr U32 kDirectNativeDxrPreLitSunUavSlot = kUnifiedPostPassesBase + kUnifiedDxrPreLitSunShadowOffset + 0u;      // 25339u
+    static constexpr U32 kDirectNativeDxrPreLitSunSrvSlot = kUnifiedPostPassesBase + kUnifiedDxrPreLitSunShadowOffset + 1u;      // 25340u
+    static constexpr U32 kDirectNativeDxrPreLitDepthSrvSlot = kUnifiedPostPassesBase + kUnifiedDxrPreLitSunShadowOffset + 2u;    // 25341u
+    static constexpr U32 kDirectNativeDxrPreLitThinGBufSrvSlot = kUnifiedPostPassesBase + kUnifiedDxrPreLitSunShadowOffset + 3u; // 25342u
     static constexpr U32 kUnifiedUiPoolBase = 25344u;
     static constexpr U32 kUnifiedUiPoolCount = kDirectNativeSrvHeapDescriptors - kUnifiedUiPoolBase;
 
@@ -3672,6 +3680,8 @@ namespace firedodo_d3d12_cutover
     static_assert(kUnifiedPostPassesBase + kUnifiedIndoorDustOffset + kUnifiedIndoorDustCount <= kUnifiedUiPoolBase);
     static_assert(kUnifiedPostPassesBase + kUnifiedFurCombOffset + kUnifiedFurCombCount <= kUnifiedUiPoolBase);
     static_assert(kUnifiedPostPassesBase + kUnifiedSkinDirectSpecUavOffset + kUnifiedSkinDirectSpecUavCount <= kUnifiedUiPoolBase);
+    static_assert(kUnifiedPostPassesBase + kUnifiedDxrPreLitSunShadowOffset + kUnifiedDxrPreLitSunShadowCount <= kUnifiedUiPoolBase);
+    static_assert(kDirectNativeDxrPreLitSunUavSlot == 25339u && kDirectNativeDxrPreLitSunSrvSlot == 25340u);
     static_assert(kUnifiedUiPoolBase + kUnifiedUiPoolCount == kDirectNativeSrvHeapDescriptors);
 
     inline constexpr U32 unifiedSvSlotIndex(U32 frameSlot, U32 subBase, U32 localOffset) noexcept
@@ -5041,6 +5051,7 @@ bool firedodoIsNativeD3D12FullCutoverActive() noexcept;
 
 struct FiredodoDxrPrePostDispatch
 {
+    void (*preLitCallback)(void* context, uint64_t worldSubmission, ID3D12Resource** outSunShadowTex) noexcept = nullptr;
     void (*callback)(void* context, uint64_t worldSubmission, ID3D12Resource** outReflectionTex) noexcept = nullptr;
     void* context = nullptr;
 };

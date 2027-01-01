@@ -35,7 +35,10 @@
 		Tidligere forsø på login fejlede. Logger på, forsøg [NUMBER]
 	</string>
 	<string name="LoginPrecaching">
-		verden...
+		Indlæser verden...
+	</string>
+	<string name="LoginPreparingGraphics">
+		Forbereder grafikken: [DONE] af [TOTAL]
 	</string>
 	<string name="LoginInitializingBrowser">
 		Klargør indbyggede web browser...

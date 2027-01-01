@@ -7,6 +7,7 @@
     <panel.string name="password_needed">нужен пароль</panel.string>
     <panel.string name="ask_username">Чтобы войти, введите имя пользователя.</panel.string>
     <panel.string name="ask_password">Чтобы войти, введите пароль этого аккаунта.</panel.string>
+    <panel.string name="region_was_slow">Регион долго не отвечал. Выберите другое место или попробуйте ещё раз.</panel.string>
     <panel.string name="new_password">Новый пароль</panel.string>
     <panel.string name="saved_password">Использовать сохранённый пароль</panel.string>
     <panel.string name="add_grid">Добавить сетку...</panel.string>

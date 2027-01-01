@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<panel name="wildfire_loading">
+  <panel.string name="slow">Регион долго не отвечает</panel.string>
+  <panel.string name="slow_since">Прошло [SECONDS] с. Подождите или выберите другое место.</panel.string>
+  <panel.string name="first_time">Только в первый раз после обновления</panel.string>
+  <panel.string name="last_location">прошлое место</panel.string>
+  <panel.string name="home">Мой Дом</panel.string>
+  <wildfire_button label="Вернуться ко входу" name="back_btn" />
+</panel>
