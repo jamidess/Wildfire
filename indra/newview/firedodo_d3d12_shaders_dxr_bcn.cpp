@@ -3592,7 +3592,8 @@ void dxrTracePixelBody(uint2 dtid)
         // Rough metal shadows part of its own reflection, which the raster takes from its table.
         const float2 roughReflectance = dxrRoughReflectance(roughness, ndotv);
         const float roughMetal = tracesRoughMetal ? smoothstep(0.20f, 0.45f, roughness) : 0.0f;
-        const float3 eyeCorneaFresnelRgb = float3(0.018f, 0.018f, 0.018f) + float3(0.182f, 0.182f, 0.182f) * fresnelPow5;
+        // Aqueous tear-film / cornea Fresnel (IOR ~1.376 -> F0 = 0.025, crisp glassy rim 0.32).
+        const float3 eyeCorneaFresnelRgb = float3(0.025f, 0.025f, 0.025f) + float3(0.295f, 0.295f, 0.295f) * fresnelPow5;
         const float3 nonMirrorSpecRgb = primIsEyeCornea
             ? saturate(glossWeight * eyeCorneaFresnelRgb)
             : saturate(glossWeight * lerp(nonMirrorFresnelRgb, nonMirrorF0Rgb * roughReflectance.x + roughReflectance.y, roughMetal));
@@ -3621,7 +3622,7 @@ void dxrTracePixelBody(uint2 dtid)
         float seenT = reflGeomHitT;
         float2 seenBary = reflHitBary;
         float3x4 seenO2W = reflHitO2W;
-        float3 seenFrom = rayOrigin;
+        float3 seenFrom = primIsEyeCornea ? eyeReflOrigin : rayOrigin;
         float3 seenDir = reflDir;
         float seenPathT = reflGeomHitT;
         float seenConeSpread = 0.004f + roughness * roughness * 0.45f;
@@ -3777,17 +3778,14 @@ void dxrTracePixelBody(uint2 dtid)
                     ? ((dot(reflSeenRgb, reflSeenRgb) > 1e-6f) ? 1.0f : 0.0f)
                     : missScale;
             }
-            if (primIsEyeCornea)
+            if (primIsEyeCornea && sawSky)
             {
-                // Preserve deep dark brown irises in shadow: tame broad unoccluded sky dome haze when the
-                // eye is shaded while keeping bright pinpoint window/lamp/sun catchlights crisp and vivid.
+                // Keep real reflected surfaces/windows/eyelids (!sawSky) at full crisp mirror reflectance;
+                // gently tame only uniform open-sky dome haze in shadow so dark brown irises never look milky.
                 const float eyeShadowVis = traceSunShadows ? shadowVis : saturate(dot(worldN, sunDir) * 4.0f);
                 const float eyeReflLuma = dot(max(reflSeenRgb, 0.0f), float3(0.2126f, 0.7152f, 0.0722f));
-                const float eyeBrightCatch = smoothstep(2.4f, 6.0f, eyeReflLuma);
-                const float eyeShadowScale = sawSky
-                    ? lerp(0.24f, 1.0f, max(eyeShadowVis, eyeBrightCatch))
-                    : lerp(0.45f, 1.0f, max(eyeShadowVis, eyeBrightCatch));
-                specScale *= eyeShadowScale;
+                const float eyeBrightCatch = smoothstep(1.2f, 3.0f, eyeReflLuma);
+                specScale *= lerp(0.40f, 1.0f, max(eyeShadowVis, eyeBrightCatch));
             }
             reflWeight = saturate(specScale * nonMirrorAlpha);
             reflTint = saturate(specScale * nonMirrorSpecRgb);
@@ -3802,7 +3800,7 @@ void dxrTracePixelBody(uint2 dtid)
     {
         float3 rrDiffuse = max(sharedPrimRawAlbedo, float3(0.0f, 0.0f, 0.0f)) * (1.0f - sharedPrimMetallic);
         float3 rrF0 = primIsEyeCornea
-            ? float3(0.018f, 0.018f, 0.018f)
+            ? float3(0.025f, 0.025f, 0.025f)
             : lerp(float3(0.04f, 0.04f, 0.04f), max(sharedPrimRawAlbedo, float3(0.0f, 0.0f, 0.0f)), sharedPrimMetallic);
         if (actAsPlanarMirrorPx)
         {
@@ -5160,14 +5158,14 @@ float3 evalRestirLightContribution(
             const float rEff = clamp(hairRoughR, 0.20f, 0.65f);
             const float rt = (rEff - 0.20f) * (1.0f / 0.45f);
             const float albLuma = dot(max(baseAlbedo, 0.0f), float3(0.2126f, 0.7152f, 0.0722f));
-            const float depthR = lerp(0.16f, 1.0f, pow(smoothstep(0.003f, 0.10f, albLuma), 0.65f));
-            const float depthG = lerp(0.10f, 1.0f, pow(smoothstep(0.003f, 0.16f, albLuma), 0.75f));
+            const float depthR = lerp(0.18f, 1.0f, smoothstep(0.006f, 0.12f, albLuma));
+            const float depthG = lerp(0.12f, 1.0f, smoothstep(0.006f, 0.16f, albLuma));
             const float3 hairTint = lerp(float3(0.24f, 0.25f, 0.28f), saturate(pow(max(baseAlbedo, 0.004f), 0.75f) * 1.12f), 0.88f);
             const float specH = smoothstep(0.02f, 0.40f, dot(N, outL));
             const float nvH = saturate(abs(dot(N, V)));
             const float fresH = 0.046f + 0.954f * pow(1.0f - nvH, 5.0f);
-            const float3 lobeR = float3(1.0f, 1.0f, 1.0f) * (pow(sin1, lerp(145.0f, 64.0f, rt)) * (0.20f + 0.30f * fresH) * depthR);
-            const float3 lobeTRT = hairTint * (pow(sin2, lerp(48.0f, 22.0f, rt)) * 0.26f * depthG);
+            const float3 lobeR = float3(1.0f, 1.0f, 1.0f) * (pow(sin1, lerp(110.0f, 52.0f, rt)) * (0.20f + 0.30f * fresH) * depthR);
+            const float3 lobeTRT = hairTint * (pow(sin2, lerp(42.0f, 20.0f, rt)) * 0.26f * depthG);
             const float blinnBalR = isPbr ? 0.68f : lerp(0.72f, 0.48f, saturate(1.0f - roughness));
             totalLit += clamp((lobeR + lobeTRT) * specH * (hairStr * blinnBalR), 0.0f, 3.0f) * baseRad;
             // Include a view-independent conservative floor in outTargetPdf so grazing lights cannot

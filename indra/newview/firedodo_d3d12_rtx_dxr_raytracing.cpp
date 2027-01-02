@@ -1561,6 +1561,7 @@ struct PreLitDxrFrameState
     bool useCombinedMultiPartTlas = false;
     bool ommEnabledThisFrame = false;
     bool reusedCachedStaticSnap = false;
+    bool activeStaticPartsInCachedSnap = false;
     bool useCachedStaticFastPath = false;
     bool tlasCameraCut = false;
     bool canUpdateTLASInPlace = false;
@@ -2951,7 +2952,9 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
     bool useStaticArenaBlas = reusePreLit ? preLitSnap.useStaticArenaBlas : false;
     bool reusedCachedStaticSnap = reusePreLit ? preLitSnap.reusedCachedStaticSnap : false;
     const std::vector<FiredodoDxrStaticPartV1>* activeStaticPartsPtr =
-        (reusePreLit && preLitSnap.reusedCachedStaticSnap) ? &sCachedMultiPartStaticSnap.admittedParts : &staticParts;
+        (reusePreLit && (preLitSnap.reusedCachedStaticSnap || preLitSnap.activeStaticPartsInCachedSnap))
+            ? &sCachedMultiPartStaticSnap.admittedParts
+            : &staticParts;
     const std::vector<std::size_t>* activeStaticCacheIndicesPtr =
         reusePreLit ? &preLitSnap.activeStaticCacheIndices : &multiPartCacheIndices;
     D3D12_GPU_VIRTUAL_ADDRESS desiredSlot0BlasAddr = reusePreLit ? preLitSnap.desiredSlot0BlasAddr : blasRes->GetGPUVirtualAddress();
@@ -6059,7 +6062,8 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
                     constexpr float kEmissiveMergeDistSq = 0.85f * 0.85f;
                     static thread_local std::vector<DxrEmissiveLightsResources::CachedWorldEntry> sEmCands;
                     sEmCands.clear();
-                    for (std::size_t pi = 0u; pi < activeStaticPartCount; ++pi)
+                    const std::size_t emissiveStaticCount = std::min(activeStaticPartCount, activeStaticParts.size());
+                    for (std::size_t pi = 0u; pi < emissiveStaticCount; ++pi)
                     {
                         const FiredodoDxrStaticPartV1& part = activeStaticParts[pi];
                         const std::uint32_t mFlags = part.instanceMeta.materialFlags;
@@ -8063,6 +8067,7 @@ bool FiredodoRenderBridge::dispatchRayTracing(const Firedodo3DGuidancePack& pack
         stSaved.useCombinedMultiPartTlas = useCombinedMultiPartTlas;
         stSaved.ommEnabledThisFrame = ommEnabledThisFrame;
         stSaved.reusedCachedStaticSnap = reusedCachedStaticSnap;
+        stSaved.activeStaticPartsInCachedSnap = (activeStaticPartsPtr == &sCachedMultiPartStaticSnap.admittedParts);
         stSaved.useCachedStaticFastPath = useCachedStaticFastPath;
         stSaved.tlasCameraCut = tlasCameraCut;
         stSaved.canUpdateTLASInPlace = canUpdateTLASInPlace;

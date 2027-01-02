@@ -402,7 +402,7 @@ namespace firedodo_d3d12_cutover
 
         snap.renderCloudShadows = getBool("RenderCloudShadows", false);
         snap.renderCloudShadowStrength = getF32("RenderCloudShadowStrength", 0.65f);
-        snap.renderUseSss = getBool("RenderUseSSS", false);
+        snap.renderUseSss = getBool("RenderUseSSS", true);
         snap.renderUseScreenSpaceSss = getBool("RenderUseScreenSpaceSSS", true);
         snap.renderUseFoliageSss = getBool("RenderUseFoliageSSS", true);
         snap.renderSssSkinIntensity = getF32("RenderSSSSkinIntensity", 1.0f);

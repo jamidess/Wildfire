@@ -61,7 +61,7 @@ struct FiredodoRenderSettingsSnapshot
 
     bool renderCloudShadows = false;
     float renderCloudShadowStrength = 0.65f;
-    bool renderUseSss = false;
+    bool renderUseSss = true;
     bool renderUseScreenSpaceSss = true;
     bool renderUseFoliageSss = true;
     float renderSssSkinIntensity = 1.0f;

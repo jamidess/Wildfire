@@ -1002,7 +1002,7 @@ float3 firedodoEvalHairAnisoIbl(
     const float nv = saturate(abs(dot(N, V)));
     const float fresnel = 0.046f + 0.954f * pow(1.0f - nv, 4.5f);
     const float albLuma = dot(max(hairLinAlb, 0.0f), float3(0.2126f, 0.7152f, 0.0722f));
-    const float strandDepth = lerp(0.08f, 1.0f, pow(smoothstep(0.003f, 0.16f, albLuma), 0.75f));
+    const float strandDepth = lerp(0.10f, 1.0f, smoothstep(0.006f, 0.16f, albLuma));
     const float3 richPigment = saturate(pow(max(hairLinAlb, 0.004f), 0.75f) * 1.12f);
     const float3 multiPigment = saturate(pow(max(hairLinAlb, 0.004f), 1.45f) * 1.35f);
     const float smoothF = 1.0f - clamp(hairRoughness, 0.20f, 0.75f);
@@ -1053,8 +1053,8 @@ float3 firedodoEvalHairAnisotropicSpec(
     const float tdh2 = clamp(dot(T2, H), -1.0f, 1.0f);
     const float sinTH1 = sqrt(max(0.0f, 1.0f - tdh1 * tdh1));
     const float sinTH2 = sqrt(max(0.0f, 1.0f - tdh2 * tdh2));
-    const float exp1 = lerp(145.0f, 64.0f, roughT);
-    const float exp2 = lerp(48.0f, 22.0f, roughT);
+    const float exp1 = lerp(112.0f, 52.0f, roughT);
+    const float exp2 = lerp(42.0f, 20.0f, roughT);
 
     // Marschner azimuthal scattering plane perpendicular to strand tangent T.
     const float3 lPerp = L - T * dot(T, L);
@@ -1071,8 +1071,8 @@ float3 firedodoEvalHairAnisotropicSpec(
     // Preserve deep shadow crevices between hair strands while letting raised strand ridges catch silky highlights
     // without magnifying per-pixel BC compression noise into grainy speckles on dark Blinn hair.
     const float strandRidge = lerp(0.78f, 1.12f, saturate(strandShift * (0.5f / 0.07f) + 0.5f));
-    const float strandDepthR = lerp(0.16f, 1.0f, pow(smoothstep(0.003f, 0.10f, albLuma), 0.65f)) * strandRidge;
-    const float strandDepth = lerp(0.10f, 1.0f, pow(smoothstep(0.003f, 0.16f, albLuma), 0.75f)) * strandRidge;
+    const float strandDepthR = lerp(0.18f, 1.0f, smoothstep(0.006f, 0.12f, albLuma)) * strandRidge;
+    const float strandDepth = lerp(0.12f, 1.0f, smoothstep(0.006f, 0.16f, albLuma)) * strandRidge;
     const float3 richPigment = saturate(pow(max(hairLinAlb, 0.004f), 0.75f) * 1.12f);
     const float3 hairTint = lerp(float3(0.24f, 0.25f, 0.28f), richPigment, 0.88f);
     // Dual Scattering multiple-bounce pigment warmth for blonde/copper/brown hair volumes.
@@ -5976,6 +5976,8 @@ float4 shadeLitMeshCommonWithGlow(
     float3 hairSmoothN = normalize(lerp(geomN, N, 0.35f));
     float hairStrandShift = 0.0f;
     float hairStrandRidge = 1.0f;
+    float3 hairFilteredLinAlb = float3(0.0f, 0.0f, 0.0f);
+    bool hasHairFilteredAlb = false;
     float hairAnisoStrength = 0.0f;
     float hairProtectW = 0.0f;
     uint hairClass = 0u;
@@ -6147,7 +6149,13 @@ float4 shadeLitMeshCommonWithGlow(
             if (htw >= 16u && hth >= 16u)
             {
                 const float hairLumaLod = clamp(float(hMips) - 8.5f, 1.5f, 3.0f);
-                filteredHairLuma = dot(max(hairTex.SampleLevel(hairSamp, baseUv, hairLumaLod).rgb, 0.0f), float3(0.2126f, 0.7152f, 0.0722f));
+                const float3 filteredHairTexRgb = max(hairTex.SampleLevel(hairSamp, baseUv, hairLumaLod).rgb, 0.0f);
+                filteredHairLuma = dot(filteredHairTexRgb, float3(0.2126f, 0.7152f, 0.0722f));
+                const float3 hairTintFactor = max(input.color.rgb * uBaseColorFactor.rgb, 0.0f);
+                hairFilteredLinAlb = isGltfPbr
+                    ? (firedodoSrgbToLinearRgb(filteredHairTexRgb) * hairTintFactor)
+                    : firedodoSrgbToLinearRgb(filteredHairTexRgb * hairTintFactor);
+                hasHairFilteredAlb = true;
             }
             const float hairRelStrand = clamp((filteredHairLuma - hairAvgLuma) / max(hairAvgLuma, 0.06f), -1.0f, 1.0f);
             hairStrandShift = hairRelStrand * 0.07f;
@@ -6930,15 +6938,16 @@ float4 shadeLitMeshCommonWithGlow(
                 ? lerp(max(legacyEnvRad, 0.0f), max(iblRadiance, 0.0f), capturedRadWeight)
                 : max(legacyEnvRad, 0.0f);
             // Keep broad sky IBL subtle in shadow so dark brown irises never acquire a milky haze
-            // while pinpoint direct sun/lamp catchlights stay crisp.
+            // while preserving crisp watery gloss and pinpoint direct sun/lamp catchlights.
             eyeEnvLin = eyeIblSrc *
-                (eyeGloss * firedodoEyeEnvGloss(eyeNdotV) * 0.65f * matAoFactor *
+                (eyeGloss * firedodoEyeEnvGloss(eyeNdotV) * 0.85f * matAoFactor *
                  computeSpecularAO(eyeNdotV, gtaoAo, 0.08f, uPunctualAndWaveBCounts.w) *
-                 lerp(0.18f, 1.0f, shadowVis));
+                 lerp(0.28f, 1.0f, shadowVis));
         }
         if (hairAnisoStrength > 1e-3f)
         {
-            const float3 hairIblAlb = useLinearMeshAlbedo ? albedo : firedodoSrgbToLinearRgb(max(albedo, 0.0f));
+            const float3 rawHairIblAlb = useLinearMeshAlbedo ? albedo : firedodoSrgbToLinearRgb(max(albedo, 0.0f));
+            const float3 hairIblAlb = hasHairFilteredAlb ? lerp(rawHairIblAlb, hairFilteredLinAlb, 0.85f) : rawHairIblAlb;
             const float hairIblRough = isGltfPbr ? roughness : hairBlinnRough;
             // Keep anisotropic hair IBL subtle on both PBR and Blinn hair (with strand-ridge crevice modulation)
             // so dark/black hair retains rich velvety strand depth instead of washing out to chalky grey.
@@ -7905,10 +7914,12 @@ float4 shadeLitMeshCommonWithGlow(
     }
     if (hairAnisoStrength > 1e-3f)
     {
-        const float3 hairLinAlb = useLinearMeshAlbedo ? albedo : firedodoSrgbToLinearRgb(max(albedo, 0.0f));
+        const float3 rawHairLinAlb = useLinearMeshAlbedo ? albedo : firedodoSrgbToLinearRgb(max(albedo, 0.0f));
+        const float3 hairLinAlb = hasHairFilteredAlb ? lerp(rawHairLinAlb, hairFilteredLinAlb, 0.85f) : rawHairLinAlb;
         const float hairRough = isGltfPbr ? roughness : clamp(0.40f - legacyGloss * 0.16f, 0.24f, 0.40f);
+        const float3 hairEvalN = isGltfPbr ? hairSmoothN : normalize(lerp(geomN, hairSmoothN, 0.55f));
         const float3 hairAdd = firedodoEvalHairAnisotropicSpec(
-            hairSmoothN, hairTangent, V, L, hairLinAlb, hairRough, hairStrandShift, hairAnisoStrength, sssSunLin, shadowVis) + hairEnvLin;
+            hairEvalN, hairTangent, V, L, hairLinAlb, hairRough, hairStrandShift, hairAnisoStrength, sssSunLin, shadowVis) + hairEnvLin;
         splitSpecIbl += hairEnvLin;
         if (useLinearMeshAlbedo)
         {

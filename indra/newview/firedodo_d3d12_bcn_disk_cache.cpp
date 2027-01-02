@@ -4475,9 +4475,10 @@ namespace firedodo_d3d12_cutover
 
         static bool visitTraceEnabledByEnv() noexcept
         {
+            // Opt-in diagnostic trace (set FIREDODO_D3D12_CACHE_VISIT_TRACE=1 or =raw to collect).
             static const bool sEnabled = []() noexcept -> bool {
                 const char* raw = std::getenv("FIREDODO_D3D12_CACHE_VISIT_TRACE");
-                if (!raw || !*raw) return true;
+                if (!raw || !*raw) return false;
                 return std::strcmp(raw, "0") != 0 && std::strcmp(raw, "off") != 0;
             }();
             return sEnabled;
